@@ -3214,6 +3214,7 @@ end
             }
             app.routes = routes;
             synthesize_rails_health_controller(&mut app);
+            super::turbo_native::expand_controllers(&mut app);
         }
     }
 
@@ -4646,6 +4647,7 @@ end
     record_mixin_sends(&mut app);
     // Not at model ingest: the `select` naming a model's aliases can sit in another model, class, controller or view.
     super::select_aliases::stamp(&mut app);
+    super::turbo_native::expand_views(&mut app);
     super::helper_method_delegates::drop_declared(&mut app);
     super::partial_name_locals::expand(&mut app);
     super::formless_fields::stamp(&mut app);

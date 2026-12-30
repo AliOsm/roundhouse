@@ -721,6 +721,7 @@ fn ingest_registered_model(
         shares_attributes_with_clones: false,
         imported_by_gem: false,
         commit_callbacks_reversed: false,
+        suppressed_broadcasts: Vec::new(),
         singleton_coders: Vec::new(),
         span: Span {
             file: super::sources::file_id(file),

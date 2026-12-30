@@ -1079,12 +1079,31 @@ impl Analyzer {
                 ("broadcast_replace_to", Ty::Nil),
                 ("broadcast_update_to", Ty::Nil),
                 ("broadcast_remove_to", Ty::Nil),
+                // Only the Ruby family's trees answer the rest; `lower::broadcast_calls` reports them for another.
+                ("broadcast_before_to", Ty::Nil), ("broadcast_after_to", Ty::Nil),
+                ("broadcast_action_to", Ty::Nil), ("broadcast_action_later_to", Ty::Nil),
+                ("broadcast_render_to", Ty::Nil), ("broadcast_render_later_to", Ty::Nil),
+                ("broadcast_refresh_to", Ty::Nil), ("broadcast_refresh_later_to", Ty::Nil),
+                ("broadcast_append_later_to", Ty::Nil), ("broadcast_prepend_later_to", Ty::Nil),
+                ("broadcast_replace_later_to", Ty::Nil), ("broadcast_update_later_to", Ty::Nil),
+                ("broadcast_append", Ty::Nil), ("broadcast_append_later", Ty::Nil),
+                ("broadcast_prepend", Ty::Nil), ("broadcast_prepend_later", Ty::Nil),
+                ("broadcast_replace", Ty::Nil), ("broadcast_replace_later", Ty::Nil),
+                ("broadcast_update", Ty::Nil), ("broadcast_update_later", Ty::Nil),
+                ("broadcast_action", Ty::Nil), ("broadcast_action_later", Ty::Nil),
+                ("broadcast_render", Ty::Nil), ("broadcast_render_later", Ty::Nil),
+                ("broadcast_refresh", Ty::Nil), ("broadcast_refresh_later", Ty::Nil),
+                ("broadcast_remove", Ty::Nil),
             ] {
                 // Not over an included module's or parent's own definition, as the catalog's seeds above.
                 if inherited(name) {
                     continue;
                 }
                 cls.instance_methods.entry(Symbol::from(name)).or_insert(ty);
+            }
+            // The block's value, which nothing here types.
+            for (name, ty) in [("suppressing_turbo_broadcasts", Ty::Untyped), ("suppressed_turbo_broadcasts?", Ty::Bool)] {
+                cls.class_methods.entry(Symbol::from(name)).or_insert(ty);
             }
             // Not the catalog's `Str`: a key that is not a literal reads whatever its column holds.
             for name in ["read_attribute", "write_attribute"] {

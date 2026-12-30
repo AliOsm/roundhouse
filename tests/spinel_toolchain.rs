@@ -609,6 +609,18 @@ mod cable_transmit_contract;
 mod active_model_conversion_contract;
 #[path = "spinel_toolchain/active_model_conversion.rs"]
 mod active_model_conversion;
+#[path = "support/named_segments.rs"]
+mod named_segments_contract;
+#[path = "spinel_toolchain/named_segments.rs"]
+mod named_segments;
+#[path = "support/turbo_native.rs"]
+mod turbo_native_contract;
+#[path = "spinel_toolchain/turbo_native.rs"]
+mod turbo_native;
+#[path = "support/turbo_suppress.rs"]
+mod turbo_suppress_contract;
+#[path = "spinel_toolchain/turbo_suppress.rs"]
+mod turbo_suppress;
 #[path = "support/turbo_sender.rs"]
 mod turbo_sender_contract;
 #[path = "spinel_toolchain/turbo_action_helper.rs"]
