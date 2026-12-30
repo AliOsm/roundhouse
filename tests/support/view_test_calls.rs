@@ -9,7 +9,7 @@ pub fn overlay() -> emit_and_run::Overlay {
         TEST,
         r##"require "test_helper"
 
-class GivenChannel < ApplicationCable::Channel; end
+class GivenChannel; end
 
 class FramesHelperTest < ActionView::TestCase
   setup { @held = articles(:one) }

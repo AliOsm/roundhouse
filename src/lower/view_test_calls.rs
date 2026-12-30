@@ -1,6 +1,6 @@
 //! turbo-rails' helpers called bare in an `ActionView::TestCase`: `turbo_frame_tag(record) { … }`. A template's call is written
-//! out as markup where it stands, so on Spinel, which has no helper to call, each becomes a partial of its own and the test
-//! calls that.
+//! out as markup where it stands, so here each becomes a partial of its own and the test calls that: Spinel has no helper to
+//! call, and the overlay's answers fewer forms than a template's.
 
 use std::collections::BTreeMap;
 
@@ -17,7 +17,7 @@ const HELPERS: [&str; 2] = ["turbo_frame_tag", "turbo_stream_from"];
 
 pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
     let called = |tm: &TestModule| in_view_test(tm) && bodies(tm).any(contains_call);
-    if target != BuildTarget::Spinel || !app.test_modules.iter().any(called) {
+    if !matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) || !app.test_modules.iter().any(called) {
         return None;
     }
     let mut lowered = app.clone();
