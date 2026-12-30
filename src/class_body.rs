@@ -366,6 +366,13 @@ impl ClassBody {
         self.0.splice(index..index, methods);
     }
 
+    /// `call`, ahead of the first statement `there` picks, else after all that ran.
+    pub fn insert_call_before(&mut self, call: Expr, there: impl Fn(&BodyStatement) -> bool) {
+        let index = self.0.iter().position(there).unwrap_or(self.0.len());
+        let by = self.0.get(index).map_or(RanBy::Pass, |s| s.by.or_if_written(RanBy::Pass));
+        self.0.insert(index, BodyStatement { item: BodyItem::Call(call), by });
+    }
+
     /// Methods the class's own of the same name override, so none goes behind one of those. A generated one goes
     /// ahead of every method. A written one is placed as [`ClassBody::add_method`] places it, unless the class has
     /// its name: then it is ahead of that one.

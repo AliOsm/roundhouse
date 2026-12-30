@@ -7099,6 +7099,8 @@ pub(super) fn concern_class_method_copy(
 /// mixin is a Ruby-family-only mechanism, and this lands once in the IR
 /// for all thirteen targets.
 ///
+/// Except where a module the class extends overrides one: see `concern_extends`.
+///
 /// Precedence follows Ruby's ancestor order for the LIST form campfire
 /// writes (`include Attachment, Broadcasts, Mentionee`), where
 /// `Module#include` inserts left to right so the EARLIER argument wins;
@@ -7202,6 +7204,7 @@ fn splice_concern_class_methods_into_includers(
     use crate::dialect::ModelBodyItem;
     use crate::ident::{ClassId, Symbol};
     use crate::det::{HashMap, HashSet};
+    use super::concern_extends::{self, AppModules};
 
     let nested_carriers: HashSet<&ClassId> = carriers.iter()
         .filter(|c| c.has_nested_carrier).map(|c| &c.owner).collect();
@@ -7366,7 +7369,7 @@ fn splice_concern_class_methods_into_includers(
         Some((forwarded, block, synth_block_param))
     };
 
-    let copies = |order: Vec<ClassId>, mut taken: HashSet<Symbol>, own: &mut [&mut crate::dialect::MethodDef], prepended: &HashSet<ClassId>| {
+    let copies = |order: Vec<ClassId>, mut taken: HashSet<Symbol>, own: &mut [&mut crate::dialect::MethodDef], prepended: &HashSet<ClassId>, overridden: &HashSet<Symbol>| {
         let mut added: Vec<crate::dialect::MethodDef> = Vec::new();
         let mut provenance: HashMap<Symbol, ClassId> = HashMap::default();
         let mut chain_origin: HashMap<Symbol, Symbol> = HashMap::default();
@@ -7381,6 +7384,9 @@ fn splice_concern_class_methods_into_includers(
         for (idx, concern) in order.iter().enumerate() {
             let Some((methods, consts)) = class_side.get(concern) else { continue };
             for m in methods {
+                if !prepended.contains(concern) && overridden.contains(&m.name) {
+                    continue;
+                }
                 if taken.insert(m.name.clone()) {
                     provenance.insert(m.name.clone(), concern.clone());
                     added.push(concern_class_method_copy(m, consts));
@@ -7532,6 +7538,21 @@ fn splice_concern_class_methods_into_includers(
         inherited
     };
 
+    // For the names a module the class extends overrides: see `concern_extends`.
+    let app_modules = AppModules::of(&app.library_classes);
+    // Farthest first, as `include` extends them.
+    let extendable = |order: &[ClassId], prepended: &HashSet<ClassId>| -> Vec<ClassId> {
+        order.iter().rev().filter(|c| !prepended.contains(c) && class_side.contains_key(c)).cloned().collect()
+    };
+    let class_methods_of = |concerns: &[ClassId]| {
+        concerns.iter().filter_map(|c| class_side.get_key_value(c)).flat_map(|(c, (methods, _))| methods.iter().map(move |m| (c, m))).collect::<Vec<_>>()
+    };
+    let brings = |module: &ClassId, concern: &ClassId| include_graph.ancestors(vec![vec![module.clone()]], &HashSet::default()).contains(concern);
+    let defined_of = |concern: &ClassId, names: &HashSet<Symbol>| -> HashSet<Symbol> {
+        class_methods_of(std::slice::from_ref(concern)).iter().map(|(_, m)| &m.name).filter(|name| names.contains(*name)).cloned().collect()
+    };
+    let mut overridden_modules = concern_extends::OverriddenModules::default();
+
     let mut spliced: HashMap<ClassId, HashMap<Symbol, ClassId>> = HashMap::default();
     for model in &mut app.models {
         let taken: HashSet<Symbol> = model.methods()
@@ -7573,6 +7594,19 @@ fn splice_concern_class_methods_into_includers(
             }
         }
         let prepended: HashSet<ClassId> = prepends.into_iter().collect();
+        let calls = model.body.iter().filter_map(|item| match item {
+            ModelBodyItem::Unknown { expr, .. } => Some(expr),
+            _ => None,
+        });
+        let concerns = extendable(&order, &prepended);
+        let overridden = app_modules.overridden(&model.name, calls, &class_methods_of(&concerns), brings);
+        for concern in &concerns {
+            let names = defined_of(concern, &overridden);
+            if !names.is_empty() {
+                let module = overridden_modules.module(concern, names);
+                concern_extends::extend_in_model(model, &module, |included| brings(included, concern));
+            }
+        }
         let mut own_class_methods: Vec<&mut crate::dialect::MethodDef> = model
             .body
             .iter_mut()
@@ -7581,7 +7615,7 @@ fn splice_concern_class_methods_into_includers(
                 _ => None,
             })
             .collect();
-        let (added, provenance) = copies(order, taken, &mut own_class_methods, &prepended);
+        let (added, provenance) = copies(order, taken, &mut own_class_methods, &prepended, &overridden);
         model.body.extend(added.into_iter().map(|method| ModelBodyItem::Method {
             method,
             leading_comments: Vec::new(),
@@ -7640,16 +7674,31 @@ fn splice_concern_class_methods_into_includers(
             entry.insert(m.name.clone());
         }
     }
+    // What any opening of a class extends counts for all of them.
+    let mut lc_overridden: HashMap<ClassId, HashSet<Symbol>> = HashMap::default();
+    for (lc, order) in app.library_classes.iter().zip(&lc_orders).filter(|(lc, _)| !lc.is_module) {
+        let calls = app.library_classes.iter().filter(|o| !o.is_module && o.name == lc.name).flat_map(|o| o.calls());
+        let names = app_modules.overridden(&lc.name, calls, &class_methods_of(&extendable(order, &no_prepends)), brings);
+        lc_overridden.entry(lc.name.clone()).or_default().extend(names);
+    }
     for (lc, order) in app.library_classes.iter_mut().zip(lc_orders) {
         if lc.is_module {
             continue;
+        }
+        let overridden = lc_overridden.get(&lc.name).cloned().unwrap_or_default();
+        for concern in &extendable(&order, &no_prepends) {
+            let names = defined_of(concern, &overridden);
+            if !names.is_empty() {
+                let module = overridden_modules.module(concern, names);
+                concern_extends::extend_in_class(lc, &module, |included| brought[included].contains(concern));
+            }
         }
         let taken = lc_taken_by_class.get(&lc.name).cloned().unwrap_or_default();
         let mut own_class_methods: Vec<&mut crate::dialect::MethodDef> = lc
             .methods_mut()
             .filter(|m| m.receiver == MethodReceiver::Class)
             .collect();
-        let (added, provenance) = copies(order, taken, &mut own_class_methods, &no_prepends);
+        let (added, provenance) = copies(order, taken, &mut own_class_methods, &no_prepends, &overridden);
         {
             let taken_entry = lc_taken_by_class.entry(lc.name.clone()).or_default();
             for m in &added {
@@ -7664,6 +7713,11 @@ fn splice_concern_class_methods_into_includers(
         if !provenance.is_empty() {
             spliced.entry(lc.name.clone()).or_default().extend(provenance);
         }
+    }
+    for (concern, module, names) in overridden_modules.into_modules() {
+        let Some((methods, constants)) = class_side.get(&concern) else { continue };
+        let methods = methods.iter().filter(|m| names.contains(&m.name));
+        app.library_classes.push(concern_extends::overridden_module(module, methods, constants));
     }
     app.concern_spliced_class_methods = spliced;
 }
