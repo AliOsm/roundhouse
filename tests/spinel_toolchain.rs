@@ -431,6 +431,10 @@ mod model_markup;
 mod data_attribute_app;
 #[path = "spinel_toolchain/data_attribute_values.rs"]
 mod data_attribute_values;
+#[path = "support/current_page_in_helper_app.rs"]
+mod current_page_in_helper_app;
+#[path = "spinel_toolchain/current_page_in_helper.rs"]
+mod current_page_in_helper;
 #[path = "support/helper_escaping_app.rs"]
 mod helper_escaping_app;
 #[path = "spinel_toolchain/helper_escaping.rs"]

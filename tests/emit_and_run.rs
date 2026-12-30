@@ -239,6 +239,10 @@ mod record_time_iso8601_app;
 mod view_request;
 #[path = "emit_and_run/current_page.rs"]
 mod current_page;
+#[path = "support/current_page_in_helper_app.rs"]
+mod current_page_in_helper_app;
+#[path = "emit_and_run/current_page_in_helper.rs"]
+mod current_page_in_helper;
 #[path = "emit_and_run/strict_json_render_escape.rs"]
 mod strict_json_render_escape;
 #[path = "emit_and_run/stylesheet_helper.rs"]
