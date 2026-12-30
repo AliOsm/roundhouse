@@ -316,3 +316,26 @@ fn lowered_warnings(files: &[(&str, &str)], target: BuildTarget) -> Vec<String> 
     std::fs::remove_dir_all(&root).ok();
     ingest.into_iter().chain(lowered).map(|d| d.message).filter(|m| m.contains("validates :")).collect()
 }
+
+/// `check` reads the app before any target is chosen, so it must not call dropped what the Ruby family runs.
+#[test]
+fn check_reports_no_validator_the_ruby_family_runs() {
+    let errors = emit_and_run::real_blog()
+        .write("app/validators/slug_validator.rb", SLUG)
+        .write("app/validators/whole_validator.rb", "class WholeValidator < ActiveModel::Validator\n  def validate(record)\n    record.errors.add(:base, \"whole\") if record.title == options[:bad]\n  end\nend\n")
+        .write(
+            "app/models/entry.rb",
+            "class Entry < ApplicationRecord\n  self.table_name = \"articles\"\n  validates :title, slug: true\n  validates :title, presence: true, slug: { reserved: [\"x\"] }\n  validates_with WholeValidator, bad: \"z\"\nend\n",
+        )
+        .check_errors();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn a_strict_target_refuses_validates_with() {
+    let (_, errors) = emit_and_run::real_blog()
+        .write("app/validators/whole_validator.rb", "class WholeValidator < ActiveModel::Validator\n  def validate(record)\n    record.errors.add(:base, \"whole\")\n  end\nend\n")
+        .write("app/models/entry.rb", "class Entry < ApplicationRecord\n  self.table_name = \"articles\"\n  validates_with WholeValidator\nend\n")
+        .emit(BuildTarget::Go);
+    assert!(errors.iter().any(|e| e.contains("`validates_with` in `Entry` runs only on the Ruby family")), "{errors:?}");
+}
