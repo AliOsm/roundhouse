@@ -6,6 +6,13 @@ use crate::build_target::BuildTarget;
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
 use crate::expr::{Expr, ExprNode, Literal};
 
+/// Active Support's `Delegation::RESERVED_METHOD_NAMES`, and `__target`.
+const RESERVED: &[&str] = &[
+    "__ENCODING__", "__LINE__", "__FILE__", "alias", "and", "BEGIN", "begin", "break", "case", "class", "def", "defined?", "do", "else", "elsif", "END", "end",
+    "ensure", "false", "for", "if", "in", "module", "next", "nil", "not", "or", "redo", "rescue", "retry", "return", "self", "super", "then", "true", "undef",
+    "unless", "until", "when", "while", "yield", "_", "arg", "args", "block", "__target",
+];
+
 pub(super) fn expand(app: &mut App) {
     for lc in app.library_classes.iter_mut().filter(|lc| !lc.is_module) {
         let declared: Vec<&Expr> = lc.calls().filter(|call| is_declaration(call)).collect();
@@ -19,8 +26,9 @@ pub(super) fn expand(app: &mut App) {
         let nil_target = if allow_nil {
             "nil".to_string()
         } else {
-            let shown = target.trim_start_matches("self.");
-            format!("raise ::ActiveSupport::DelegationError, \"#{{method}} delegated to {shown}, but {shown} is nil\"")
+            // Rails qualifies, and so names with `self.`, only what its generated method would read as its own.
+            let shown = target.strip_prefix("self.").filter(|name| !RESERVED.contains(name)).unwrap_or(&target);
+            format!("::Kernel.raise ::ActiveSupport::DelegationError, \"#{{method}} delegated to {shown}, but {shown} is nil\"")
         };
         // Not `(method, ...)`: keywords are named apart, so that an empty set of them is not an argument.
         let source = format!(
@@ -40,6 +48,13 @@ pub(super) fn expand(app: &mut App) {
 pub(crate) fn settle(app: &mut App, target: BuildTarget) {
     let runs = matches!(target, BuildTarget::Ruby | BuildTarget::Jruby);
     for lc in app.library_classes.iter_mut().filter(|lc| lc.calls().any(is_declaration)) {
+        let Some(at) = lc.calls().find(|call| is_declaration(call)).map(|call| call.span) else { continue };
+        // By its place: a plain `delegate :method_missing` has no name of its own in the source either.
+        let written_here = |m: &MethodDef| {
+            m.receiver == MethodReceiver::Instance
+                && matches!(m.name.as_str(), "method_missing" | "respond_to_missing?")
+                && (m.name_span.file, m.name_span.start, m.name_span.end) == (at.file, at.start, at.start)
+        };
         if !lc.methods().any(written_here) {
             continue;
         }
@@ -50,10 +65,6 @@ pub(crate) fn settle(app: &mut App, target: BuildTarget) {
             lc.retain_methods(|m| !written_here(m));
         }
     }
-}
-
-fn written_here(m: &MethodDef) -> bool {
-    m.receiver == MethodReceiver::Instance && matches!(m.name.as_str(), "method_missing" | "respond_to_missing?") && m.name_span.start == m.name_span.end
 }
 
 fn is_declaration(call: &Expr) -> bool {

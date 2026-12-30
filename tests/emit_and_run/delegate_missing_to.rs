@@ -52,6 +52,21 @@ const MAYBE: &str = r##"class MaybeHeld
 end
 "##;
 
+const ODD: &str = r##"class Odd
+  delegate_missing_to :args
+
+  def initialize(args)
+    @args = args
+  end
+
+  def raise(*) = "own raise"
+
+  private
+
+  attr_reader :args
+end
+"##;
+
 const TOOL: &str = r##"class Tool
   def run(size, unit: "cm", &block) = "#{size}#{unit}#{block ? block.call : nil}"
   def bare(*args, **opts) = [args, opts]
@@ -95,6 +110,8 @@ want.(MaybeHeld.new(nil).title, nil)
 want.(MaybeHeld.new(Tool.new).run(4), "4cm")
 want.(raised.(NoMethodError) { ApplicationDecorator.new(nil).title }, "title delegated to @object, but @object is nil")
 want.(raised.(NoMethodError) { Series.new(nil).last }, "last delegated to values, but values is nil")
+want.(raised.(NoMethodError) { Odd.new(nil).title }, "title delegated to self.args, but self.args is nil")
+want.(Odd.new([4]).first, 4)
 puts "ok"
 "##;
 
@@ -106,6 +123,7 @@ fn a_class_answers_what_it_delegates_the_missing_to() {
         .write("app/models/series.rb", SERIES)
         .write("app/models/maybe_held.rb", MAYBE)
         .write("app/models/tool.rb", TOOL)
+        .write("app/models/odd.rb", ODD)
         .run_ruby(SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("ok"), "{}", run.stdout);
