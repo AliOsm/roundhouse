@@ -171,6 +171,31 @@ module ActiveRecord
       share_lists
     end
 
+    # The values a scope gives the records built in it. Merged with what a record is given itself, it keeps both: Rails
+    # assigns the scope's first, and then the given ones in the order given.
+    class ScopeValues < Hash
+      attr_accessor :scope, :given
+
+      def merge(*others)
+        given = others.first
+        return super if others.length != 1 || block_given? || !given.respond_to?(:to_hash)
+        merged = ScopeValues.new.update(self)
+        merged.scope = self
+        merged.given = []
+        given.to_hash.each do |name, value|
+          name = name.to_s.to_sym
+          merged.given.delete(name)
+          merged.given << name
+          merged[name] = value
+        end
+        merged
+      end
+    end
+
+    def scope_attributes
+      @scope_attributes.empty? ? @scope_attributes : ScopeValues.new.update(@scope_attributes)
+    end
+
     def copy_scope_attributes(attrs)
       return NO_HASH if attrs.nil? || attrs.empty?
       attrs.dup

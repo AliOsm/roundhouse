@@ -1594,7 +1594,7 @@ fn unconverted_comment(stmt: &Expr) -> Vec<String> {
 /// wrong.
 const RAILS_VOCABULARY: &[&str] = &[
     // persistence
-    "save", "save!", "update", "update!", "update_attribute", "update_attributes",
+    "save", "save!", "update", "update!", "update_attribute", "update_attribute!", "update_attributes",
     "update_column", "update_columns", "touch", "reload", "becomes", "toggle!",
     "increment!", "decrement!", "destroy_all", "delete_all", "record_timestamps=",
     "valid?", "invalid?", "errors", "full_messages", "transaction",

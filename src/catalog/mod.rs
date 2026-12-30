@@ -160,6 +160,8 @@ pub enum ReturnKind {
     /// Returns `Bool`. Example: `Model.exists?`, `#save`,
     /// `#valid?`, `#persisted?`.
     Bool,
+    /// Returns `Bool | Nil`. `#update_attribute!` returns nil on `ActiveRecord::Rollback`.
+    BoolOrNil,
     /// Returns `Hash<Str, untyped>`. Example: `#attributes` and
     /// `#attributes_before_type_cast` — each column's value (cast or
     /// raw stored), String-keyed as Rails keys it.
@@ -969,6 +971,20 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
         effect: EffectClass::DbWrite,
         chain: ChainKind::NotApplicable,
         return_kind: Some(ReturnKind::SelfType),
+    },
+    CatalogedMethod {
+        name: "update_attribute",
+        receiver: ReceiverContext::Instance,
+        effect: EffectClass::DbWrite,
+        chain: ChainKind::NotApplicable,
+        return_kind: Some(ReturnKind::Bool),
+    },
+    CatalogedMethod {
+        name: "update_attribute!",
+        receiver: ReceiverContext::Instance,
+        effect: EffectClass::DbWrite,
+        chain: ChainKind::NotApplicable,
+        return_kind: Some(ReturnKind::BoolOrNil),
     },
     // `destroy`/`destroy!` are `() -> Base` in the same sidecar, for
     // the same reason `save!` is — see the comment there.
