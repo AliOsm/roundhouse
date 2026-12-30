@@ -116,6 +116,8 @@ pub struct ColumnSlot<'a> {
     /// + `encrypts :credentials`): the stored text is encrypted JSON, so reads decrypt before
     /// JSON decode and writes encrypt after JSON dump.
     encrypted: Option<super::encrypts::EncryptedOpts>,
+    /// The model whose `normalizes` covers a JSON column: Rails normalizes what the cast answers.
+    normalizer: Option<ClassId>,
 }
 
 impl<'a> ColumnSlot<'a> {
@@ -138,7 +140,8 @@ impl<'a> ColumnSlot<'a> {
         let serialized = matches!(codec, Some(Codec::Json)) && super::serialize::json_serialize_columns(model).contains(&col.name);
         let hstore = matches!(codec, Some(Codec::Json)) && col.col_type == ColumnType::Hstore && coded.is_none() && !store && !serialized;
         let json_encrypted = if matches!(codec, Some(Codec::Json)) { encrypted } else { None };
-        Self { col, codec, store, hstore, serialized, coded, encrypted: json_encrypted }
+        let normalizer = (matches!(codec, Some(Codec::Json)) && super::normalizes::normalizes_attribute(model, &col.name)).then(|| model.name.clone());
+        Self { col, codec, store, hstore, serialized, coded, encrypted: json_encrypted, normalizer }
     }
 
     pub fn is_temporal(&self) -> bool {
@@ -298,50 +301,98 @@ impl<'a> ColumnSlot<'a> {
         Some(active_support(cast.span, logical.format(), vec![cast], logical.stored_ty()))
     }
 
-    /// `RoundhouseJsonColumn.dump` (an hstore's `cast_hstore`), typed as the string slot. `None` for every
-    /// other column, including temporal — those format instead.
+    /// The text a write stores, typed as the string slot, of a value the record holds as it was given until its first read
+    /// or save: `(@__<col>_held = RoundhouseJsonColumn.give(value)).from`. `None` for every other column, including
+    /// temporal, which format instead.
     pub fn json_dump(&self, value: Expr) -> Option<Expr> {
         if !self.is_json() {
             return None;
         }
         let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
-        let wrap_encrypt = |span: Span, dumped: Expr| -> Expr {
-            match self.encrypted {
-                Some(opts) => encrypt_column_call(span, dumped, opts, slot_ty.clone()),
-                None => dumped,
-            }
-        };
-        if let Some(coded) = &self.coded {
-            // `dump_coded(…).tap { @__<col>_assigned = true; @__<col>_held = nil }`: once the coder has written the
-            // value (a raise leaves the record as it was), a new record given one, nil too, no longer takes its
-            // `default:`, and the next read loads what was written, whatever the held value was
-            let mark = with_ty(
-                Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name: assigned_name(self.col) }, value: with_ty(Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Bool { value: true } }), Ty::Bool) }),
-                Ty::Bool,
-            );
-            let drop = self.json_held_reset().expect("a coded column is JSON-held");
-            let block = Expr::new(
-                Span::synthetic(),
-                ExprNode::Lambda {
-                    extra_params: Vec::new(),
-                    rest_param: None,
-                    params: Vec::new(),
-                    block_param: None,
-                    block_locals: Vec::new(),
-                    body: with_ty(Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![mark, drop] }), Ty::Nil),
-                    block_style: crate::expr::BlockStyle::Brace,
-                },
-            );
-            let span = value.span;
-            let dump = wrap_encrypt(span, json_column(span, "dump_coded", vec![coder_ref(coded), value], slot_ty.clone()));
-            return Some(with_ty(
-                Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(dump), method: Symbol::from("tap"), args: Vec::new(), block: Some(block), parenthesized: false }),
-                slot_ty,
-            ));
-        }
         let span = value.span;
-        let dump = if self.hstore { "cast_hstore".to_string() } else { self.json_method("dump") };
-        Some(wrap_encrypt(span, json_column(span, &dump, vec![value], slot_ty.clone())))
+        let given = match (&self.normalizer, &self.coded) {
+            (Some(_), _) => json_column(span, "give_as", vec![value.clone(), self.normalized_text(value)], held_ty()),
+            (None, Some(coded)) => json_column(span, "give_coded", vec![coder_ref(coded), value], held_ty()),
+            (None, None) => json_column(span, &self.json_method("give"), vec![value], held_ty()),
+        };
+        let hold = set_ivar(held_name(self.col), given);
+        let mut text = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(hold), method: Symbol::from("from"), args: Vec::new(), block: None, parenthesized: false }),
+            slot_ty.clone(),
+        );
+        if let Some(opts) = self.encrypted {
+            // By these the read knows the text the held value has.
+            text = set_ivar(self.enc_key_name(), encrypt_column_call(span, set_ivar(self.enc_plain_name(), text), opts, slot_ty.clone()));
+        }
+        if self.coded.is_none() {
+            return Some(text);
+        }
+        // `.tap { @__<col>_assigned = true }`: once the coder has written the value (a raise leaves the record as it was),
+        // a new record given one, nil too, no longer takes its `default:`.
+        let mark = set_ivar(assigned_name(self.col), super::typing::lit_bool(true));
+        let block = Expr::new(
+            Span::synthetic(),
+            ExprNode::Lambda {
+                extra_params: Vec::new(),
+                rest_param: None,
+                params: Vec::new(),
+                block_param: None,
+                block_locals: Vec::new(),
+                body: mark,
+                block_style: crate::expr::BlockStyle::Brace,
+            },
+        );
+        Some(with_ty(
+            Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(text), method: Symbol::from("tap"), args: Vec::new(), block: Some(block), parenthesized: false }),
+            slot_ty,
+        ))
+    }
+
+    /// The text of `value` cast and then normalized, `dump(Model._normalize_<col>(load(dump(value))))`.
+    fn normalized_text(&self, value: Expr) -> Expr {
+        let model = self.normalizer.as_ref().expect("a normalized column");
+        let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
+        let (load, dump) = match &self.coded {
+            Some(_) => ("load_coded".to_string(), "dump_coded".to_string()),
+            None => (self.json_method("load"), if self.hstore { "cast_hstore".to_string() } else { self.json_method("dump") }),
+        };
+        let of = |method: &str, arg: Expr, ty: Ty| {
+            let args = self.coded.iter().map(coder_ref).chain([arg]).collect();
+            json_column(Span::synthetic(), method, args, ty)
+        };
+        let cast = of(&load, of(&dump, value, slot_ty.clone()), Ty::Untyped);
+        of(&dump, super::normalizes::call_normalizer(model, &self.col.name, cast), slot_ty)
+    }
+
+    /// Ahead of a read or a save of a normalized column still held as given: its text is written from what the object is by
+    /// now, where that is not what it was given as.
+    fn normalize_given(&self) -> Option<Expr> {
+        self.normalizer.as_ref()?;
+        let nil = || with_ty(Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Nil }), Ty::Nil);
+        let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
+        let plain = if self.encrypted.is_some() { self.enc_plain_ivar() } else { self.stored() };
+        let cond = json_column(Span::synthetic(), "given?", vec![plain, self.held()], Ty::Bool);
+        let given = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(with_ty(self.held(), held_ty())), method: Symbol::from("value"), args: Vec::new(), block: None, parenthesized: false }),
+            Ty::Untyped,
+        );
+        let mut text = self.normalized_text(given);
+        if let Some(opts) = self.encrypted {
+            text = set_ivar(self.enc_key_name(), encrypt_column_call(Span::synthetic(), set_ivar(self.enc_plain_name(), text), opts, slot_ty));
+        }
+        // The text made at the assignment stays the attribute's while the object is as it was given: Rails normalizes once.
+        let as_given = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(with_ty(self.held(), held_ty())), method: Symbol::from("as_given?"), args: Vec::new(), block: None, parenthesized: false }),
+            Ty::Bool,
+        );
+        let changed = with_ty(Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(as_given), method: Symbol::from("!"), args: Vec::new(), block: None, parenthesized: false }), Ty::Bool);
+        let again = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::If { cond: changed, then_branch: set_ivar(self.storage_name(), text), else_branch: nil() }),
+            Ty::Nil,
+        );
+        let exprs = vec![again, set_ivar(held_name(self.col), nil())];
+        let then_branch = with_ty(Expr::new(Span::synthetic(), ExprNode::Seq { exprs }), Ty::Nil);
+        Some(with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond, then_branch, else_branch: nil() }), Ty::Nil))
     }
 
     /// `ActiveRecord::Encryption.encrypt_column`, typed as the string slot.
@@ -537,13 +588,30 @@ impl<'a> ColumnSlot<'a> {
             Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(read), method: Symbol::from("value"), args: Vec::new(), block: None, parenthesized: false }),
             Ty::Untyped,
         );
-        let mut exprs = Vec::with_capacity(3);
-        if let Some(sync) = prelude {
-            exprs.push(sync);
-        }
+        let mut exprs = Vec::with_capacity(4);
+        exprs.extend(prelude);
+        exprs.extend(self.normalize_given());
         exprs.push(assign);
         exprs.push(value);
         with_ty(Expr::new(Span::synthetic(), ExprNode::Seq { exprs }), Ty::Untyped)
+    }
+
+    /// The ivars a JSON column keeps beside its text, each nil or a value: a clone shares them with it (`clone_share`).
+    pub fn json_state(&self) -> Vec<(Symbol, Ty)> {
+        if !self.is_json() {
+            return Vec::new();
+        }
+        let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
+        let nilable = |ty: Ty| Ty::Union { variants: vec![ty, Ty::Nil].into() };
+        let mut state = vec![(held_name(self.col), nilable(held_ty()))];
+        if self.coded.is_some() {
+            state.push((assigned_name(self.col), nilable(Ty::Bool)));
+        }
+        if self.encrypted.is_some() {
+            state.push((self.enc_key_name(), slot_ty.clone()));
+            state.push((self.enc_plain_name(), slot_ty));
+        }
+        state
     }
 
     /// `@__<col>_held = nil`, for a reload: the row's NULL is the same `nil` the held value was decoded from, so the
@@ -587,6 +655,28 @@ impl<'a> ColumnSlot<'a> {
     /// `@<col> = RoundhouseJsonColumn.settle(@<col>, @__<col>_held)`: a change made in place on the held value becomes
     /// the stored text, as Rails' `changed_in_place?` makes it the attribute's change. `None` for a column not JSON.
     pub fn json_settle(&self) -> Option<Expr> {
+        let settle = self.settle_text()?;
+        let Some(normalize) = self.normalize_given() else { return Some(settle) };
+        // Not over a text set anew since, by which the held value is no longer the column's.
+        let normalize = match self.encrypted {
+            Some(_) => with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If {
+                        cond: self.enc_key_matches(),
+                        then_branch: normalize,
+                        else_branch: with_ty(Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Nil }), Ty::Nil),
+                    },
+                ),
+                Ty::Nil,
+            ),
+            None => normalize,
+        };
+        let ty = settle.ty.clone().unwrap_or(Ty::Nil);
+        Some(with_ty(Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![normalize, settle] }), ty))
+    }
+
+    fn settle_text(&self) -> Option<Expr> {
         if !self.is_json() {
             return None;
         }
@@ -754,6 +844,11 @@ pub(crate) fn hstore_reads(text: &str) -> bool {
         };
     }
     true
+}
+
+fn set_ivar(name: Symbol, value: Expr) -> Expr {
+    let ty = value.ty.clone().unwrap_or(Ty::Untyped);
+    with_ty(Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name }, value }), ty)
 }
 
 /// Set by a coded column's writer: a new record given a value no longer takes its `default:`.

@@ -1795,6 +1795,8 @@ pub struct AssocRegistry {
     has_many_held: HashSet<(ClassId, Symbol)>,
     /// Of those, the ones whose `create` runs an association callback before the save (`__create_<name>`).
     has_many_called_back: HashSet<(ClassId, Symbol)>,
+    /// The models whose record casts what it was given when an association builds it (`lower::association_built`).
+    cast_when_built: HashSet<ClassId>,
     /// (model, has_many name, prefix): `<prefix><name>` is a method of the model a call that takes from, or adds to, the
     /// association goes to (`ingest::collection_writes`).
     has_many_writes: HashSet<(ClassId, Symbol, &'static str)>,
@@ -2414,6 +2416,7 @@ impl AssocRegistry {
             has_many_inverse,
             has_many_held,
             has_many_called_back,
+            cast_when_built: _,
             has_many_writes,
             through_built,
             has_many_through,
@@ -2814,6 +2817,9 @@ pub fn belongs_to_inverse(models: &[Model], owner: &Model, assoc: &Association) 
 pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
     let resolver = app.const_resolver.for_sources(&app.sources);
     let mut reg = build_assoc_registry(&app.models).with_finder_classes(&crate::analyze::source_finder_classes(app, &resolver));
+    if app.models.iter().any(|m| m.methods().any(|m| m.name.as_str().starts_with("__hold_"))) {
+        reg.cast_when_built = super::association_built::holding_models(app);
+    }
     reg.stubbed_class_methods = super::arel::collect_stubbed_model_class_methods_for_app(app);
     for model in &app.models {
         for (name, scale) in app.schema.tables.get(&model.table.0).into_iter().flat_map(crate::lower::sum_symbol::decimal_columns) {
@@ -7199,7 +7205,30 @@ fn scoped_add(expr: &Expr, ctx: &Ctx) -> Option<(Expr, &'static str, Symbol)> {
     }
 }
 
+/// `room.lamps.where(…).new(…)`: a record built through an association's narrowed list, or ahead of a block it is given to,
+/// is written out as the model's own `new`, which leaves what it was given as it is.
+fn builds_in_a_list(expr: &Expr, ctx: &Ctx) -> bool {
+    let ExprNode::Send { recv: Some(list), method, .. } = &*expr.node else { return false };
+    if ctx.assocs.cast_when_built.is_empty() || !matches!(method.as_str(), "build" | "new") {
+        return false;
+    }
+    std::iter::successors(Some(list), |read| match &*read.node {
+        ExprNode::Send { recv, .. } => recv.as_ref(),
+        _ => None,
+    })
+    .any(|read| matches!(&*read.node, ExprNode::Send { method, args, .. } if args.is_empty() && ctx.assocs.is_held_name(method)))
+}
+
 pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
+    let in_a_list = builds_in_a_list(expr, ctx);
+    let model = rewrite_added(expr, ctx, locals);
+    if in_a_list {
+        super::association_built::cast_given(expr, &ctx.assocs.cast_when_built);
+    }
+    model
+}
+
+fn rewrite_added(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
     let Some((owner, prefix, name)) = scoped_add(expr, ctx) else { return rewrite_as_written(expr, ctx, locals) };
     let after_block = expr.decisions & crate::expr::ADDED_AFTER_BLOCK != 0;
     let model = rewrite_as_written(expr, ctx, locals);

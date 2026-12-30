@@ -1338,7 +1338,11 @@ pub(super) fn push_schema_methods(
     }
     // `def _settle_held_columns`: each JSON column's held value written to its stored text when changed in place, ahead
     // of the row write (the ruby-family `save_after_validation` calls it) and of `attributes`.
-    methods.extend(synth_held_columns(owner, "_settle_held_columns", settled_columns(table, model)));
+    let settle = synth_held_columns(owner, "_settle_held_columns", settled_columns(table, model, runtime_relation));
+    if settle.is_some() && runtime_relation == super::RuntimeRelation::Present {
+        methods.push(synth_cast_given(owner));
+    }
+    methods.extend(settle);
     // `def _reread_held_columns`, once the row is written.
     let reread = table.columns.iter().filter_map(|c| ColumnSlot::classify(c, model).hstore_reread()).collect();
     methods.extend(synth_held_columns(owner, "_reread_held_columns", reread));
@@ -1347,7 +1351,7 @@ pub(super) fn push_schema_methods(
     // def [](name): dispatch by public column name, then selected alias.
     methods.push(synth_index_read(owner, table, model, runtime_relation));
     if runtime_relation == super::RuntimeRelation::Present {
-        methods.extend(synth_clear_for_dup(owner, table, model, models));
+        methods.extend(synth_clear_for_dup(owner, table, model, models, runtime_relation));
     }
 
     // def []=(name, value); case name; when :col then @col = value; ...; end; end
@@ -1828,7 +1832,7 @@ pub fn col_storage_name(col: &Column) -> Symbol {
 
 /// The setter-method name synthesized internal writes dispatch to
 /// (`<col>=`, or `<col>_raw=` for a temporal column).
-fn col_storage_setter(col: &Column) -> Symbol {
+pub(super) fn col_storage_setter(col: &Column) -> Symbol {
     Symbol::from(format!("{}=", col_storage_name(col).as_str()))
 }
 
@@ -2499,7 +2503,7 @@ fn synth_attr_writer(owner: &ClassId, col: &Column, model: &Model, raw_inputs: b
     let rhs = if let Some(assigned) = json_assignment {
         assigned
     } else if slot.is_json() {
-        let value = crate::lower::normalizes::normalized_write(model, &col.name, value.clone()).unwrap_or(value);
+        // The slot normalizes it, as it casts it.
         slot.json_dump(value.clone()).unwrap_or(value)
     } else {
         let normalized = crate::lower::normalizes::normalized_write(model, &col.name, value.clone());
@@ -3996,15 +4000,15 @@ fn synth_initialize(
     // statements below read an empty Hash, and `given` is assigned after them.
     let in_turn = assigns_in_turn(model, table, runtime_relation);
     let given = Symbol::from("__rh_given");
+    // Not run here: at the first read (`late_defaults`).
+    let late = super::late_defaults::columns(model, table, runtime_relation);
+    let without_late = (!late.is_empty()).then(|| super::late_defaults::without_late(model, &late));
+    let model = without_late.as_ref().unwrap_or(model);
     // Not computed for an attribute that was given, as Rails computes none.
     let mut computed_default: Option<(usize, Symbol)> = None;
-    let mut late_defaults: Vec<(Symbol, Vec<Expr>)> = Vec::new();
     let mut only_where_not_given = |stmts: &mut Vec<Expr>, (start, name): (usize, Symbol)| {
         let body: Vec<Expr> = stmts.drain(start..).collect();
         let was_given = with_ty(bool_send(var_ref(given.clone()), "key?", lit_sym(name.clone())), Ty::Bool);
-        if in_turn {
-            late_defaults.push((name, body.clone()));
-        }
         stmts.push(Expr::new(
             Span::synthetic(),
             ExprNode::If {
@@ -4261,44 +4265,6 @@ fn synth_initialize(
                 }));
             }
             stmts.push(guard_unless_nil(lookup, raw_assign));
-            // `attribute :placed_at, :datetime, default: -> { Time.current }`: a
-            // record not given the attribute starts at the default, formatted as
-            // a given value is, and evaluated only then, as Rails' lazy default
-            // is. Ruby-family only: a strict target reports it
-            // (`temporal_attribute_default_diagnostics`).
-            // Not under a static `default_scope { where(col: v) }`: its value
-            // (nil too) is what Rails seeds `new` with, over the default.
-            if runtime_relation == super::RuntimeRelation::Present
-                && scoped.is_none()
-                && let Some(attr_default) = model.attribute_defaults.get(&col.name)
-            {
-                let given = Expr::new(Span::synthetic(), ExprNode::Send {
-                    recv: Some(var_ref(attrs.clone())),
-                    method: Symbol::from("key?"),
-                    args: vec![lit_sym(col.name.clone())],
-                    block: None,
-                    parenthesized: false,
-                });
-                // Lifted from the class body before the post-analyze lowerings
-                // ran: the calendar reads (`Date.current`, `Time.zone.now`) and
-                // `Time.current` are grounded here (`ActiveSupport.now`, the
-                // zoned, travelled clock this branch's targets carry), as they
-                // are in a method body. No app `to_fs` formats are in reach.
-                let mut attr_default = attr_default.clone();
-                crate::lower::fused::walk_postorder(&mut attr_default, &mut |e| {
-                    crate::lower::time_calendar::rewrite_string_to_date(e);
-                    crate::lower::time_calendar::rewrite_node(e);
-                });
-                crate::lower::time_current::rewrite_time_current(&mut attr_default, &Default::default(), true);
-                let assign = Expr::new(Span::synthetic(), ExprNode::Send {
-                    recv: Some(self_ref()),
-                    method: col_storage_setter(col),
-                    args: vec![column.format_cast(attr_default).expect("temporal format")],
-                    block: None,
-                    parenthesized: false,
-                });
-                stmts.push(Expr::new(Span::synthetic(), ExprNode::If { cond: given, then_branch: nil_lit(), else_branch: assign }));
-            }
         } else {
             // A has_json column: `new(settings: { … })` is Rails'
             // `settings=`, the per-key cast-and-merge — through the
@@ -4358,12 +4324,12 @@ fn synth_initialize(
             // The default alone, by no writer: a subclass may have its own, which Rails does not call with one.
             // Not for a value the column's own writer makes of nil: a `store`'s empty one, `has_json`'s defaults.
             let made_by_writer = column.is_store() || column.is_serialized() || crate::lower::has_json::declares(model, &col.name);
-            // The text of an empty value, which only the column's own writer makes: the app's takes what `new` was given.
+            // The app's writer takes what `new` was given alone. NULL here, but for a `store`, whose empty value has a text.
             if in_turn
                 && column.is_json()
-                && app_defines_writer(model, &col.name)
+                && (app_defines_writer(model, &col.name) || super::has_writer_elsewhere(&model.name, Some(&col.name)))
                 && !crate::lower::has_json::declares(model, &col.name)
-                && let Some(empty) = if nullable { column.json_dump(nil_lit()) } else { Some(default.clone()) }
+                && let Some(empty) = if !nullable { Some(default.clone()) } else if column.is_store() { column.json_dump(nil_lit()) } else { Some(nil_lit()) }
             {
                 let slot_ty = super::ty_of_column_slot(col);
                 stmts.push(with_ty(Expr::new(Span::synthetic(), ExprNode::Assign {
@@ -4537,6 +4503,26 @@ fn synth_initialize(
     }
     if let Some(start) = run.take() {
         close_run(&mut stmts, start);
+    }
+    // After the columns' own statements, which may write one not given, and before what `in_turn` assigns.
+    for col in late {
+        let loaded = with_ty(bool_send(var_ref(attrs.clone()), "equal?", hydrate_attrs_const()), Ty::Bool);
+        let given = with_ty(bool_send(var_ref(attrs.clone()), "key?", lit_sym(col.name.clone())), Ty::Bool);
+        let or = |left: Expr, right: Expr| {
+            with_ty(Expr::new(Span::synthetic(), ExprNode::BoolOp { op: BoolOpKind::Or, surface: BoolOpSurface::Symbol, left, right }), Ty::Bool)
+        };
+        // `new(room: nil)` gives the key too, which the statement for the association below skips.
+        let by_association = model.associations().filter(|assoc| match assoc {
+            Association::BelongsTo { name, foreign_key, polymorphic, foreign_type, .. } => {
+                *foreign_key == col.name
+                    || *polymorphic && foreign_type.as_ref().map_or_else(|| format!("{name}_type"), |t| t.to_string()) == col.name.as_str()
+            }
+            _ => false,
+        });
+        let given = by_association
+            .map(|assoc| with_ty(bool_send(var_ref(attrs.clone()), "key?", lit_sym(assoc.name().clone())), Ty::Bool))
+            .fold(or(loaded, given), or);
+        stmts.push(super::late_defaults::raise_flag(col, given));
     }
     // `hydrating = attrs.equal?(ActiveRecord::Base::HYDRATE_ATTRS)`, right
     // after `super`, for the blocks above: a built record takes every
@@ -5054,37 +5040,7 @@ fn synth_initialize(
             ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("Base"), Symbol::from("EMPTY_ATTRS")] },
         );
         stmts.splice(1..1, [set(&given, var_ref(attrs.clone())), unless_loading(set(&attrs, empty))]);
-        // Computed for a writer that may read it before it is assigned, as Rails computes it at that read, and before one
-        // that may assign it: computed later, it would take the place of what that one assigned.
-        let mut before = Vec::new();
-        for (name, default) in late_defaults {
-            let late = Symbol::from(format!("__rh_late_{}", name.as_str()));
-            let set_late = |value: Expr| set(&late, with_ty(value, Ty::Bool));
-            stmts.push(set_late(bool_send(var_ref(given.clone()), "key?", lit_sym(name.clone()))));
-            // Not before a name whose writer has nothing to do with the attribute. Another may be a subclass's.
-            let plain = table.columns.iter().map(|c| c.name.clone())
-                .chain(virtual_writer_fields(model, table))
-                .filter(|field| *field == name || !own_writer_may_use(model, field, &name))
-                .map(lit_sym)
-                .collect();
-            let plain = Expr::new(Span::synthetic(), ExprNode::Array { elements: plain, style: Default::default() });
-            let key = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from("__rh_name") });
-            let by_a_writer = with_ty(no_arg_send(with_ty(bool_send(plain, "include?", key), Ty::Bool), "!"), Ty::Bool);
-            let cond = with_ty(Expr::new(Span::synthetic(), ExprNode::BoolOp {
-                op: BoolOpKind::And,
-                surface: BoolOpSurface::Symbol,
-                left: with_ty(var_ref(late.clone()), Ty::Bool),
-                right: by_a_writer,
-            }), Ty::Bool);
-            let mut body = vec![set_late(crate::lower::typing::lit_bool(false))];
-            body.extend(default);
-            before.push(Expr::new(Span::synthetic(), ExprNode::If { cond, then_branch: seq(body), else_branch: nil_lit() }));
-            let value = Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(var_ref(given.clone())), method: Symbol::from("[]"), args: vec![lit_sym(name.clone())], block: None, parenthesized: false });
-            let text = with_ty(Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: name.as_str().to_string() } }), Ty::Str);
-            let assign = Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(self_ref()), method: Symbol::from("_assign_mass_attribute"), args: vec![text, value], block: None, parenthesized: true });
-            apart.push((name, seq(vec![set_late(crate::lower::typing::lit_bool(false)), assign])));
-        }
-        stmts.push(unless_loading(assign_given_in_turn(&given, before, apart)));
+        stmts.push(unless_loading(assign_given_in_turn(&given, apart)));
     }
     stmts.extend(assoc_writes);
     let defers = model_declares_after_initialize(model);
@@ -5214,7 +5170,7 @@ fn synth_attributes(owner: &ClassId, table: &Table, model: &Model, runtime_relat
         hash_ty.clone(),
     );
     // A change made in place on a JSON column's held value is in the hash Dirty diffs, as Rails' `changed_in_place?` finds it.
-    let body = if settled_columns(table, model).is_empty() {
+    let body = if settled_columns(table, model, runtime_relation).is_empty() {
         hash
     } else {
         let settle = with_ty(
@@ -5359,7 +5315,7 @@ fn synth_attributes_snapshot(
         Expr::new(Span::synthetic(), ExprNode::Hash { entries, kwargs: false }),
         hash_ty.clone(),
     );
-    let body = if settled_columns(table, model).is_empty() {
+    let body = if settled_columns(table, model, runtime_relation).is_empty() {
         hash
     } else {
         let settle = with_ty(
@@ -5390,8 +5346,9 @@ fn synth_attributes_snapshot(
     })
 }
 
-fn settled_columns(table: &Table, model: &Model) -> Vec<Expr> {
-    let mut stmts: Vec<Expr> = table.columns.iter().filter_map(|c| ColumnSlot::classify(c, model).json_settle()).collect();
+fn settled_columns(table: &Table, model: &Model, runtime_relation: super::RuntimeRelation) -> Vec<Expr> {
+    let mut stmts = super::late_defaults::settle(model, table, runtime_relation);
+    stmts.extend(table.columns.iter().filter_map(|c| ColumnSlot::classify(c, model).json_settle()));
     stmts.extend(crate::lower::typed_store::settle_statements(model));
     stmts
 }
@@ -5419,6 +5376,26 @@ fn synth_held_columns(owner: &ClassId, name: &str, mut stmts: Vec<Expr>) -> Opti
         mutates_self: false,
         block_param: None,
     })
+}
+
+/// `def _cast_given; _settle_held_columns; self; end` (`lower::association_built`).
+fn synth_cast_given(owner: &ClassId) -> MethodDef {
+    let settle = Expr::new(
+        Span::synthetic(),
+        ExprNode::Send { recv: None, method: Symbol::from("_settle_held_columns"), args: Vec::new(), block: None, parenthesized: false },
+    );
+    let own = Ty::Class { id: owner.clone(), args: vec![].into() };
+    let mut method = synth_held_columns(owner, crate::lower::association_built::CAST_GIVEN, vec![with_ty(settle, Ty::Nil)]).expect("a statement");
+    method.body = match *method.body.node {
+        ExprNode::Seq { mut exprs } => {
+            exprs.pop();
+            exprs.push(with_ty(Expr::new(Span::synthetic(), ExprNode::SelfRef), own.clone()));
+            with_ty(seq(exprs), own.clone())
+        }
+        _ => unreachable!("two statements"),
+    };
+    method.signature = Some(fn_sig(vec![], own));
+    method
 }
 
 // Not `attributes`: Rails serializes every attribute, `id` among them, through its reader (a Time, an enum's label), not the stored value.
@@ -5469,7 +5446,7 @@ fn synth_serializable_hash(owner: &ClassId, table: &Table, model: &Model, runtim
 /// (connection.rb) calls them around the callback. The first drops every association the record had loaded, held or
 /// marked stale, its parent models' too, for an inherited one, and gives the copy each JSON column's held value as its
 /// own. Not through `super`: Spinel's per-receiver copy of the method finds no superclass method by the copy's name.
-fn synth_clear_for_dup(owner: &ClassId, table: &Table, model: &Model, models: &[Model]) -> [MethodDef; 2] {
+fn synth_clear_for_dup(owner: &ClassId, table: &Table, model: &Model, models: &[Model], runtime_relation: super::RuntimeRelation) -> [MethodDef; 2] {
     let assign = |name: Symbol, value: Expr| {
         Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name }, value })
     };
@@ -5485,6 +5462,8 @@ fn synth_clear_for_dup(owner: &ClassId, table: &Table, model: &Model, models: &[
     });
     // Rails' `@attributes.deep_dup`: an attribute's value is the copy's own.
     key.extend(table.columns.iter().filter_map(|c| ColumnSlot::classify(c, model).json_held_dup()));
+    // Rails reads the copy's values there, which runs its defaults; the original runs its own at its first read.
+    key.extend(super::late_defaults::settle(model, table, runtime_relation));
     let rest = clear(&|c: &Column| matches!(c.name.as_str(), "created_at" | "created_on" | "updated_at" | "updated_on"));
     let mut lineage: Vec<&Model> = vec![model];
     while let Some(parent) = lineage.last().and_then(|m| m.parent.as_ref()) {
@@ -7781,12 +7760,15 @@ fn autosaved_has_ones(model: &Model, runtime_relation: super::RuntimeRelation) -
         .collect()
 }
 
-/// Whether the attributes are assigned in the order they are given: a writer the model itself defines may write a column too.
+/// Whether the attributes are assigned in the order they are given: a writer the app defines, in the model or in what the
+/// model's records have besides, may write a column too.
 fn assigns_in_turn(model: &Model, table: &Table, runtime_relation: super::RuntimeRelation) -> bool {
     runtime_relation == super::RuntimeRelation::Present
-        && (virtual_writer_fields(model, table).iter().any(|field| {
-            super::associations::model_defines_instance_method(model, &Symbol::from(format!("{}=", field.as_str())))
-        }) || table.columns.iter().any(|col| app_defines_writer(model, &col.name)))
+        && (super::has_writer_elsewhere(&model.name, None)
+            || virtual_writer_fields(model, table)
+                .iter()
+                .any(|field| super::associations::model_defines_instance_method(model, &Symbol::from(format!("{}=", field.as_str()))))
+            || table.columns.iter().any(|col| app_defines_writer(model, &col.name)))
 }
 
 fn virtual_writer_fields(model: &Model, table: &Table) -> std::collections::BTreeSet<Symbol> {
@@ -7794,7 +7776,10 @@ fn virtual_writer_fields(model: &Model, table: &Table) -> std::collections::BTre
     // A module's public writer is assignable too (Devise's `DatabaseAuthenticatable#password=`): Rails assigns through `public_send`.
     for module in crate::analyze::model_includes(model) {
         for writer in super::included_module_writers(module.0.as_str()) {
-            virtuals.insert(writer);
+            // One the model redefines is taken below, where it is public.
+            if !super::model_defines_writer(model, &writer) {
+                virtuals.insert(writer);
+            }
         }
     }
     for item in &model.body {
@@ -7996,7 +7981,7 @@ fn synth_mass_attribute_writer(model: &Model, table: &Table, through_joins: &sup
 
 /// `_each_attribute_given(given) { |name, from| _assign_mass_attribute(name.to_s, from[name]) }`, but for the names of `apart`, assigned by its own.
 // Not `_each_attribute_in_turn`: a relation's own values come in the same Hash, and Rails assigns those first.
-fn assign_given_in_turn(given: &Symbol, mut before: Vec<Expr>, apart: Vec<(Symbol, Expr)>) -> Expr {
+fn assign_given_in_turn(given: &Symbol, apart: Vec<(Symbol, Expr)>) -> Expr {
     let syn = |node| Expr::new(Span::synthetic(), node);
     let key = Symbol::from("__rh_name");
     let key_ref = || syn(ExprNode::Var { id: crate::ident::VarId(0), name: key.clone() });
@@ -8008,14 +7993,12 @@ fn assign_given_in_turn(given: &Symbol, mut before: Vec<Expr>, apart: Vec<(Symbo
         .into_iter()
         .map(|(name, body)| crate::expr::Arm { pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: name } }, guard: None, body })
         .collect();
-    let body = if arms.is_empty() {
+    let mut body = if arms.is_empty() {
         assign
     } else {
         arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Wildcard, guard: None, body: assign });
         syn(ExprNode::Case { scrutinee: key_ref(), arms })
     };
-    before.push(body);
-    let mut body = seq(before);
     // Not from what was given: a relation's own value may have the same name.
     let from = Symbol::from("__rh_from");
     crate::lower::tag_block_passing::rename_var(&mut body, given.as_str(), from.as_str());
@@ -8031,64 +8014,60 @@ fn assign_given_in_turn(given: &Symbol, mut before: Vec<Expr>, apart: Vec<(Symbo
     call(Some(self_ref()), "_each_attribute_given", vec![var_ref(given.clone())], Some(block))
 }
 
-/// Whether the model's own writer of `field`, or a method of the model it calls, may read or assign `name`: by the name,
-/// through what takes any (`attributes`, `self[key]`, `send`), or by handing the record on.
-fn own_writer_may_use(model: &Model, field: &Symbol, name: &Symbol) -> bool {
-    fn uses(e: &Expr, name: &str, calls: &mut Vec<Symbol>) -> bool {
-        // `token`, `token?`, `token=` and what Rails names after it (`token_before_type_cast`, `token_was`).
-        let named = |text: &str| text.strip_prefix(name).is_some_and(|rest| matches!(rest, "" | "?" | "=") || rest.starts_with('_'));
-        let literal = |key: &Expr| matches!(&*key.node, ExprNode::Lit { .. });
-        let assigns = |target: &LValue| match target {
-            LValue::Attr { name, .. } | LValue::Ivar { name } => named(name.as_str()),
-            LValue::Index { recv, index } => matches!(&*recv.node, ExprNode::SelfRef) && !literal(index),
-            _ => false,
-        };
-        let mut found = match &*e.node {
-            ExprNode::Send { recv, method, args, .. } => {
-                if recv.as_ref().is_none_or(|recv| matches!(&*recv.node, ExprNode::SelfRef)) {
-                    calls.push(method.clone());
-                }
-                named(method.as_str())
-                    || matches!(method.as_str(), "attributes" | "attributes_before_type_cast" | "as_json" | "to_json" | "serializable_hash" | "send" | "public_send" | "__send__" | "slice" | "inspect" | "attributes=" | "assign_attributes" | "instance_variable_set")
-                    || matches!(method.as_str(), "[]" | "[]=" | "read_attribute" | "_read_attribute" | "read_attribute_before_type_cast" | "write_attribute" | "_write_attribute") && !args.first().is_some_and(literal)
-                    || args.iter().any(|a| matches!(&*a.node, ExprNode::SelfRef))
-            }
-            ExprNode::Assign { target: LValue::Attr { recv, name }, .. } | ExprNode::OpAssign { target: LValue::Attr { recv, name }, .. }
-                if matches!(&*recv.node, ExprNode::SelfRef) =>
-            {
-                calls.push(Symbol::from(format!("{}=", name.as_str())));
-                calls.push(name.clone());
-                false
-            }
-            ExprNode::Lit { value: Literal::Sym { value } } => named(value.as_str()),
-            ExprNode::Lit { value: Literal::Str { value } } => named(value),
-            ExprNode::Ivar { name: ivar } => named(ivar.as_str()),
-            _ => false,
-        };
-        found |= match &*e.node {
-            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => assigns(target),
-            ExprNode::MultiAssign { targets, .. } => targets.iter().any(assigns),
-            _ => false,
-        };
-        e.node.for_each_child(&mut |child| found |= uses(child, name, calls));
-        found
-    }
-    let mut left = vec![Symbol::from(format!("{}=", field.as_str()))];
-    let mut seen = std::collections::BTreeSet::new();
-    while let Some(called) = left.pop() {
-        if !seen.insert(called.clone()) {
-            continue;
-        }
-        if model.methods().any(|m| m.receiver == MethodReceiver::Instance && !m.name_span.is_synthetic() && m.name == called && uses(&m.body, name.as_str(), &mut left)) {
-            return true;
-        }
-    }
-    false
-}
-
 /// `attrs.each_key`, handing each name that `stmts` does not read from `attrs` to `_assign_unlisted_attribute`.
 // Not left alone: a name nothing here reads (`tag_ids`, a writer of a parent class, a typo) lost its value without a word.
 fn assign_unlisted_attributes(stmts: &[Expr], attrs: &Symbol) -> Expr {
+    let syn = |node| Expr::new(Span::synthetic(), node);
+    let key = Symbol::from("__rh_name");
+    let mut arms = arms_reading(stmts, attrs);
+    let assign = assign_unlisted(&key, attrs);
+    // Not a `case` with only an `else`, which Ruby does not parse: a model may have no column.
+    let body = if arms.is_empty() {
+        assign
+    } else {
+        arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Wildcard, guard: None, body: assign });
+        syn(ExprNode::Case { scrutinee: syn(ExprNode::Var { id: crate::ident::VarId(0), name: key.clone() }), arms })
+    };
+    let block = syn(ExprNode::Lambda {
+        params: vec![key],
+        rest_param: None,
+        extra_params: Vec::new(),
+        block_param: None,
+        block_locals: Vec::new(),
+        body,
+        block_style: Default::default(),
+    });
+    let each = syn(ExprNode::Send { recv: Some(var_ref(attrs.clone())), method: Symbol::from("each_key"), args: Vec::new(), block: Some(block), parenthesized: false });
+    where_a_hash(attrs, each)
+}
+
+/// Not a permitted `<Resource>Params`: it lists its names itself, and one without a writer is reported when it is lowered.
+fn where_a_hash(attrs: &Symbol, body: Expr) -> Expr {
+    let syn = |node| Expr::new(Span::synthetic(), node);
+    let hash = syn(ExprNode::Const { path: vec![Symbol::from("Hash")] });
+    let cond = with_ty(
+        syn(ExprNode::Send { recv: Some(var_ref(attrs.clone())), method: Symbol::from("is_a?"), args: vec![hash], block: None, parenthesized: true }),
+        Ty::Bool,
+    );
+    syn(ExprNode::If { cond, then_branch: body, else_branch: nil_lit() })
+}
+
+/// `_assign_unlisted_attribute(<key>, attrs[<key>])`.
+fn assign_unlisted(key: &Symbol, attrs: &Symbol) -> Expr {
+    let syn = |node| Expr::new(Span::synthetic(), node);
+    let key_ref = || syn(ExprNode::Var { id: crate::ident::VarId(0), name: key.clone() });
+    let value = syn(ExprNode::Send { recv: Some(var_ref(attrs.clone())), method: Symbol::from("[]"), args: vec![key_ref()], block: None, parenthesized: false });
+    syn(ExprNode::Send {
+        recv: None,
+        method: Symbol::from("_assign_unlisted_attribute"),
+        args: vec![key_ref(), value],
+        block: None,
+        parenthesized: true,
+    })
+}
+
+/// An arm that does nothing for each name `stmts` read from `attrs`.
+fn arms_reading(stmts: &[Expr], attrs: &Symbol) -> Vec<crate::expr::Arm> {
     fn names_read(e: &Expr, attrs: &Symbol, names: &mut std::collections::BTreeSet<Symbol>) {
         match &*e.node {
             ExprNode::Send { recv: Some(recv), method, args, .. }
@@ -8114,45 +8093,10 @@ fn assign_unlisted_attributes(stmts: &[Expr], attrs: &Symbol) -> Expr {
     for stmt in stmts {
         names_read(stmt, attrs, &mut names);
     }
-    let syn = |node| Expr::new(Span::synthetic(), node);
-    let key = Symbol::from("__rh_name");
-    let key_ref = || syn(ExprNode::Var { id: crate::ident::VarId(0), name: key.clone() });
-    let value = syn(ExprNode::Send { recv: Some(var_ref(attrs.clone())), method: Symbol::from("[]"), args: vec![key_ref()], block: None, parenthesized: false });
-    let assign = syn(ExprNode::Send {
-        recv: None,
-        method: Symbol::from("_assign_unlisted_attribute"),
-        args: vec![key_ref(), value],
-        block: None,
-        parenthesized: true,
-    });
-    let mut arms: Vec<crate::expr::Arm> = names
+    names
         .into_iter()
         .map(|name| crate::expr::Arm { pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: name } }, guard: None, body: nil_lit() })
-        .collect();
-    // Not a `case` with only an `else`, which Ruby does not parse: a model may have no column.
-    let body = if arms.is_empty() {
-        assign
-    } else {
-        arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Wildcard, guard: None, body: assign });
-        syn(ExprNode::Case { scrutinee: key_ref(), arms })
-    };
-    let block = syn(ExprNode::Lambda {
-        params: vec![key.clone()],
-        rest_param: None,
-        extra_params: Vec::new(),
-        block_param: None,
-        block_locals: Vec::new(),
-        body,
-        block_style: Default::default(),
-    });
-    let each = syn(ExprNode::Send { recv: Some(var_ref(attrs.clone())), method: Symbol::from("each_key"), args: Vec::new(), block: Some(block), parenthesized: false });
-    // Not a permitted `<Resource>Params`: it lists its names itself, and one without a writer is reported when it is lowered.
-    let hash = syn(ExprNode::Const { path: vec![Symbol::from("Hash")] });
-    let cond = with_ty(
-        syn(ExprNode::Send { recv: Some(var_ref(attrs.clone())), method: Symbol::from("is_a?"), args: vec![hash], block: None, parenthesized: true }),
-        Ty::Bool,
-    );
-    syn(ExprNode::If { cond, then_branch: each, else_branch: nil_lit() })
+        .collect()
 }
 
 fn synth_update_hash(
@@ -8231,7 +8175,7 @@ fn synth_update_hash(
         } else {
             Vec::new()
         };
-    // A writer the model itself defines may write a column too, so it takes its turn among them.
+    // A writer the app defines may write a column too, so it takes its turn among them.
     let virtuals_in_turn = assigns_in_turn(model, table, runtime_relation);
     let ordered_dispatch = virtuals_in_turn || !ruby_belongs_to_writers.is_empty();
     let mut ordered_arms: Vec<crate::expr::Arm> = Vec::new();
@@ -8443,7 +8387,17 @@ fn synth_update_hash(
     if ordered_dispatch {
         let key = Symbol::from("__rh_attr_key");
         let key_ref = Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: key.clone() });
-        let case = Expr::new(Span::synthetic(), ExprNode::Case { scrutinee: key_ref, arms: ordered_arms });
+        if virtuals_in_turn {
+            // A name listed nowhere here may have a writer in a module or a subclass, and takes its turn too.
+            let body = where_a_hash(&attrs, assign_unlisted(&key, &attrs));
+            ordered_arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Wildcard, guard: None, body });
+        }
+        // Not a `case` with only an `else`, which Ruby does not parse: a model may have no column.
+        let case = if virtuals_in_turn && ordered_arms.len() == 1 {
+            ordered_arms.remove(0).body
+        } else {
+            Expr::new(Span::synthetic(), ExprNode::Case { scrutinee: key_ref, arms: ordered_arms })
+        };
         let block = Expr::new(
             Span::synthetic(),
             ExprNode::Lambda {
@@ -8478,7 +8432,7 @@ fn synth_update_hash(
         ));
     }
 
-    if runtime_relation == super::RuntimeRelation::Present {
+    if runtime_relation == super::RuntimeRelation::Present && !virtuals_in_turn {
         stmts.push(assign_unlisted_attributes(&stmts, &attrs));
     }
     stmts.push(Expr::new(

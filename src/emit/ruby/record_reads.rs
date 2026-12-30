@@ -2288,7 +2288,7 @@ fn dedup_update_methods(lc: &mut LibraryClass) {
     let (prefix, save_call, save_bang_call, self_ref_tail) = {
         let ExprNode::Seq { exprs: u_exprs } = &*lc.method_at(upd_idx).body.node else { return };
         let ExprNode::Seq { exprs: b_exprs } = &*lc.method_at(bang_idx).body.node else { return };
-        if u_exprs.len() < 4 || b_exprs.len() != u_exprs.len() + 1 {
+        if u_exprs.len() < 3 || b_exprs.len() != u_exprs.len() + 1 {
             return;
         }
         let u_last = &u_exprs[u_exprs.len() - 1];

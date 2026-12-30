@@ -606,6 +606,7 @@ mod tests {
             enum_defaults: Default::default(),
             enum_validated: Default::default(),
             attribute_defaults: Default::default(),
+            subclass_late_defaults: Default::default(),
             class_attr_defaults: Default::default(),
             lexical_shadows: Vec::new(),
             shares_attributes_with_clones: false,

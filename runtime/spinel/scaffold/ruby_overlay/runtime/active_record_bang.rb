@@ -390,7 +390,15 @@ module ActiveRecord
     alias_method :_shared_assign_attributes_hash, :_assign_attributes_hash if method_defined?(:_assign_attributes_hash) && !method_defined?(:_shared_assign_attributes_hash)
 
     def _assign_attributes_hash(attributes)
-      _shared_assign_attributes_hash(_attributes_given(attributes))
+      given = _attributes_given(attributes)
+      if given.is_a?(Hash)
+        # Of two Hash values given one name, as a String and as a Symbol, Rails assigns the last alone, in the first's place.
+        names = {}
+        hashes = {}
+        given.each { |name, value| hashes[names[name.to_s] ||= name] = value if value.is_a?(Hash) }
+        given = given.reject { |_, value| value.is_a?(Hash) }.merge(hashes) unless hashes.empty?
+      end
+      _shared_assign_attributes_hash(given)
     end
 
     # The Hash of what was given: a permitted `<Resource>Params`, say, is none.
@@ -409,10 +417,45 @@ module ActiveRecord
       attributes
     end
 
+    # Attributes that name one both as a String and as a Symbol. Read by a name they answer the last value; `pairs` has
+    # each name and value in the order given, as Rails assigns them.
+    class GivenTwice < Hash
+      attr_accessor :pairs
+    end
+
+    def _given_by_symbol(attrs)
+      attrs = _attributes_given(attrs)
+      return attrs unless attrs.is_a?(Hash)
+      symbolized = attrs.to_h { |name, value| [name.to_s.to_sym, value] }
+      return symbolized if symbolized.length == attrs.length
+      pairs = attrs.map { |name, value| [name.to_s.to_sym, value] }
+      given = GivenTwice.new.update(symbolized)
+      given.pairs = pairs
+      given
+    end
+
+    # Rails assigns each value that is no Hash in turn, and then the Hash ones, the last of a name's. A name's last value
+    # is read from `given`: an association sets its key there.
+    def _each_pair_given(given, pairs)
+      last = {}
+      pairs.each_with_index { |(name, _), at| last[name] = at }
+      hashes = {}
+      pairs.each_with_index do |(name, value), at|
+        value = given[name] if last[name] == at
+        value.is_a?(Hash) ? hashes[name] = value : yield(name, value)
+      end
+      hashes.each { |name, value| yield name, value }
+      nil
+    end
+
     # The values of the relation the record is built in first, and then the given ones, a Hash value last, as Rails does.
     # Each name with the Hash that has its value: the two may give one name.
     def _each_attribute_given(attrs)
       given = _attributes_given(attrs)
+      if given.is_a?(GivenTwice)
+        _each_pair_given(given, given.pairs) { |name, value| yield name, { name => value } }
+        return
+      end
       # Rails asks for `each_pair` alone, with a block.
       names = []
       given.each_pair { |name, _value| names << name }
@@ -420,6 +463,10 @@ module ActiveRecord
         names = given.given || []
         scope = given.scope || given
         scope.each_key { |name| yield name.to_sym, scope }
+        if given.pairs
+          _each_pair_given(given, given.pairs) { |name, value| yield name, { name => value } }
+          return
+        end
       end
       hashes, others = names.partition { |name| given[name].is_a?(Hash) }
       # Not `given`: permitted params keep the names as Strings and read either.
@@ -432,6 +479,16 @@ module ActiveRecord
     def _each_attribute_in_turn(attrs)
       given = _attributes_given(attrs)
       raise ArgumentError, "When assigning attributes, you must pass a hash as an argument, #{attrs.class} passed." unless given.is_a?(Hash)
+      if given.is_a?(GivenTwice)
+        # The block reads the value from `attrs`.
+        last = given.dup
+        _each_pair_given(last, given.pairs) do |name, value|
+          attrs[name] = value
+          yield name
+        end
+        attrs.update(last)
+        return
+      end
       given.each { |name, value| yield name.to_sym unless value.is_a?(Hash) }
       given.each { |name, value| yield name.to_sym if value.is_a?(Hash) }
       nil
@@ -1758,6 +1815,7 @@ module ActiveRecord
     # `self[attr]` fallback) before type-casting wrappers like `ActionText::Content`.
     def read_attribute_before_type_cast(attr_name)
       key = attr_name.to_s
+      __send__(:"_take_late_#{key}") if instance_variable_get(:"@__late_#{key}")
       raw_ivar = :"@#{key}_raw"
       return instance_variable_get(raw_ivar) if instance_variable_defined?(raw_ivar)
       ivar = :"@#{key}"
@@ -1893,11 +1951,13 @@ module ActiveRecord
         if init_params.length >= 2 && init_params[1][1] == :defer_initialize_callbacks
           obj = allocate
           obj.send(:initialize, ActiveRecord::Base::EMPTY_ATTRS, true)
+          obj._drop_late_defaults
           obj.attributes.freeze
         elsif init_params == [[:opt, :attrs]]
           obj = allocate
           obj.define_singleton_method(:after_initialize) { nil }
           obj.send(:initialize, ActiveRecord::Base::EMPTY_ATTRS)
+          obj._drop_late_defaults
           obj.attributes.freeze
         else
           ActiveRecord::Base::EMPTY_ATTRS
@@ -1905,6 +1965,36 @@ module ActiveRecord
       rescue StandardError
         ActiveRecord::Base::EMPTY_ATTRS
       end
+    end
+
+    # A model with an `attribute` default run at its first read defines its own two: not run at all (what a new record's
+    # changes are read against has none of its own), and each run now.
+    def _drop_late_defaults
+      nil
+    end
+
+    def _take_late_defaults
+      nil
+    end
+
+    # Not left to a read of the frozen record, which could not keep them.
+    def freeze
+      _settle_held_columns unless frozen?
+      super
+    end
+
+    # A clone that shares its original's attributes shares a default that waits too; another would run it once more.
+    def clone(freeze: nil)
+      _take_late_defaults unless respond_to?(:__share_columns)
+      super
+    end
+
+    alias_method :_shared_clear_attribute_change, :clear_attribute_change
+
+    # Against the column defaults, as a new record's changes are read: the other attributes keep theirs.
+    def clear_attribute_change(name)
+      @__last_saved_attributes = self.class._new_record_defaults_snapshot if new_record? && _dirty_baseline.nil?
+      _shared_clear_attribute_change(name)
     end
 
     SCALAR_DIRTY_KINDS = {
@@ -4392,6 +4482,7 @@ module ActiveRecord
     end
 
     def inspect
+      _settle_held_columns unless frozen?
       filters = self.class.filter_attributes
       return super if filters.nil? || filters.empty?
       attrs = attributes

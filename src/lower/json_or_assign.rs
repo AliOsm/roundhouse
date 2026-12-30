@@ -1,15 +1,10 @@
 //! `(record.options ||= {})["k"] = "v"` on a column that holds a decoded value (`json`, `hstore`, `serialize`, `store`):
-//! where it assigns, its value is the column's, `record.options || (given = {}; record.options = given; held = record.options;
-//! held.is_a?(Hash) && held.keys == given.keys ? held : given)`, an Array by its length.
+//! `record.options || (given = {}; record.options = given; given)`.
 //!
-//! Ruby's `||=` answers the `{}` it assigned. Rails keeps that object and casts it at the first read or save, so what is
-//! put into it before then is saved. The emitted writer dumps it at once, and only the object its reader answers is
-//! written back.
-//!
-//! Not what is read back with other keys than were given: a Symbol the cast made a String (in a Hash within it too), one
-//! a writer added, the text of a String column of that name. A value the cast changed (a Time) is read back: what is put
-//! in beside it is saved. Only for a Hash or Array literal, and only where the value is used. A receiver that may answer
-//! another record the second time (`Lamp.first`, an ivar a writer sets) is held in a local.
+//! Ruby's `||=` answers the `{}` it assigned, which the column holds until its first read or save
+//! (`RoundhouseJsonColumn::Held#given`). Written out since Spinel answers what the writer returns for the assignment.
+//! Only for a Hash or Array literal, and only where the value is used. A receiver that may answer another record the
+//! second time (`Lamp.first`, an ivar a writer sets) is held in a local.
 
 use crate::app::App;
 use crate::det::HashSet;
@@ -117,54 +112,12 @@ impl Pass {
         let give = of_value(ExprNode::Assign { target: local(&given), value: value.clone() });
         let given = of_value(ExprNode::Var { id: VarId(0), name: given });
         let assign = node(ExprNode::Assign { target: LValue::Attr { recv: again.clone(), name: name.clone() }, value: given.clone() });
-        let held = self.fresh_local();
-        let hold = node(ExprNode::Assign { target: local(&held), value: read_of(again) });
-        let held = node(ExprNode::Var { id: VarId(0), name: held });
-        let ask = |recv: &Expr, method: &str, args: Vec<Expr>, ty: Ty| {
-            super::typing::with_ty(node(ExprNode::Send { recv: Some(recv.clone()), method: Symbol::from(method), args, block: None, parenthesized: true }), ty)
-        };
-        let (class, part, ty) = match &*value.node {
-            ExprNode::Hash { .. } => ("Hash", "keys", Ty::Untyped),
-            _ => ("Array", "length", Ty::Int),
-        };
-        let class = node(ExprNode::Const { path: vec![Symbol::from(""), Symbol::from(class)] });
-        let kept = super::typing::with_ty(
-            node(ExprNode::BoolOp {
-                op: BoolOpKind::And,
-                surface: BoolOpSurface::Symbol,
-                left: ask(&held, "is_a?", vec![class], Ty::Bool),
-                right: ask(&ask(&held, part, vec![], ty.clone()), "==", vec![ask(&given, part, vec![], ty)], Ty::Bool),
-            }),
-            Ty::Bool,
-        );
-        let answer = node(ExprNode::If { cond: kept, then_branch: held, else_branch: given.clone() });
         // Where a class body runs the statement stays where the rewrite runs it.
         let placement = e.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::BODY_STATEMENT | crate::expr::SINGLETON_BODY);
-        // Not `assign && held`: Spinel answers what the writer returns for the assignment.
-        let mut filled = both(read_of(first), node(ExprNode::Seq { exprs: if has_symbol_key(value) { vec![give, assign, given] } else { vec![give, assign, hold, answer] } }));
+        let mut filled = both(read_of(first), node(ExprNode::Seq { exprs: vec![give, assign, given] }));
         filled.ty = e.ty.clone();
         *e = filled;
         e.decisions |= placement;
-    }
-}
-
-/// Whether the cast may make a Symbol key of a Hash within the literal a String. The keys of the literal itself are compared
-/// as the program runs.
-fn has_symbol_key(value: &Expr) -> bool {
-    match &*value.node {
-        ExprNode::Hash { entries, .. } => entries.iter().any(|(_, value)| may_have_symbol_key(value)),
-        ExprNode::Array { elements, .. } => elements.iter().any(may_have_symbol_key),
-        _ => false,
-    }
-}
-
-fn may_have_symbol_key(value: &Expr) -> bool {
-    match &*value.node {
-        ExprNode::Hash { entries, .. } => {
-            entries.iter().any(|(key, value)| !(matches!(&*key.node, ExprNode::Lit { value: Literal::Str { .. } }) || key.ty == Some(Ty::Str)) || may_have_symbol_key(value))
-        }
-        ExprNode::Array { elements, .. } => elements.iter().any(may_have_symbol_key),
-        _ => matches!(&value.ty, Some(Ty::Hash { key, .. }) if **key == Ty::Sym),
     }
 }
 

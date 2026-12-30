@@ -50,6 +50,14 @@ pub(super) fn apply(
         }
         columns.push((name, ty));
     }
+    // The value a decoded column was given or read as, with its text.
+    for col in &table.columns {
+        columns.extend(crate::lower::column_slot::ColumnSlot::classify(col, model).json_state());
+    }
+    // Whether a column's default still waits, with the column.
+    for col in super::late_defaults::columns(model, table, super::RuntimeRelation::Present) {
+        columns.push((super::late_defaults::flag_name(&col.name), nilable(Ty::Bool)));
+    }
     let column_ivars: crate::det::HashSet<&str> = columns.iter().map(|(n, _)| n.as_str().trim_start_matches('@')).collect();
 
     let mut taken: crate::det::HashSet<String> = methods.iter().map(|m| m.name.as_str().to_string()).collect();

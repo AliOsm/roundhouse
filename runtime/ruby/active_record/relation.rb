@@ -5342,7 +5342,10 @@ module ActiveRecord
     end
 
     def build(conditions)
-      new_in_scope(conditions)
+      built = new_in_scope(conditions)
+      # Not left as given, as Rails' `build_record` leaves nothing uncast (an association's `build` comes here too).
+      built._settle_held_columns
+      built
     end
 
     # ---- SQL composition --------------------------------------------

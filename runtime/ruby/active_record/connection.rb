@@ -3081,6 +3081,9 @@ module ActiveRecord
         end
         raise ActiveRecord::Rollback unless status
       end
+      # Rails puts the attributes back as they were, which casts them: after the rollback, which would undo what a default
+      # run by it writes.
+      _settle_held_columns unless status
       status
     end
 
@@ -3153,6 +3156,7 @@ module ActiveRecord
         end
         raise ActiveRecord::Rollback unless status
       end
+      _settle_held_columns unless status
       status
     end
 
@@ -3168,6 +3172,7 @@ module ActiveRecord
         status = create_or_update
         raise ActiveRecord::Rollback unless status
       end
+      _settle_held_columns unless status
       raise RecordNotSaved.new("Failed to save the record", self) unless status
       self
     end
