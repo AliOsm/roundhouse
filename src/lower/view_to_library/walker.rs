@@ -3695,6 +3695,7 @@ mod tests {
             model_lineage: Default::default(),
             slug_models: Default::default(),
             sti_route_stems: Default::default(),
+            sti_named_by_row: Default::default(),
             bool_readers: Default::default(),
             int_readers: Default::default(),
             scalar_columns: Default::default(),

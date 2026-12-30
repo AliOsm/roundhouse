@@ -76,6 +76,37 @@ pub(crate) fn expand(app: &mut App) -> Vec<crate::diagnostic::Diagnostic> {
     diagnostics
 }
 
+fn is_declaration(expr: &crate::expr::Expr) -> bool {
+    matches!(&*expr.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "validates_with")
+}
+
+/// Whether [`expand`] takes `expr`, a statement of `model`'s body.
+pub(crate) fn expands(app: &App, model: &crate::dialect::Model, expr: &crate::expr::Expr) -> bool {
+    is_declaration(expr)
+        && source_text(&app.sources, expr.span)
+            .and_then(|text| generated_source(text, "__validates_with", None))
+            .is_some_and(|src| ingest_source_with_constants(&src, &model.name, &constants_at(&app.sources, expr.span)).is_some())
+}
+
+/// One error per declaration [`expand`] would take, on a target that does not expand it: nothing else reports it there.
+pub(crate) fn refuse(app: &App, target: &str) -> Vec<crate::diagnostic::Diagnostic> {
+    let mut out = Vec::new();
+    for model in &app.models {
+        for item in &model.body {
+            let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            if expands(app, model, expr) {
+                out.push(crate::diagnostic::Diagnostic::unsupported(
+                    expr.span,
+                    Some(crate::ident::Symbol::from(target)),
+                    "validates_with",
+                    format!("`validates_with` in `{}` runs only on the Ruby family, so it would be dropped from the output", model.name.0.as_str()),
+                ));
+            }
+        }
+    }
+    out
+}
+
 fn source_text(sources: &[crate::span::SourceFile], span: crate::span::Span) -> Option<&str> {
     let file = sources.get((span.file.0 as usize).checked_sub(1)?)?;
     file.text.get(span.start as usize..span.end as usize)

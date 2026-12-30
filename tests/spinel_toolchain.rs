@@ -489,6 +489,10 @@ mod collection_writes;
 mod sti_belongs_to_app;
 #[path = "spinel_toolchain/sti_belongs_to.rs"]
 mod sti_belongs_to;
+#[path = "support/sti_field_names_app.rs"]
+mod sti_field_names_app;
+#[path = "spinel_toolchain/sti_field_names.rs"]
+mod sti_field_names;
 #[path = "support/message_translations_app.rs"]
 mod message_translations_app;
 #[path = "spinel_toolchain/message_translations.rs"]
@@ -637,6 +641,10 @@ mod partial_named_name;
 mod named_segments_contract;
 #[path = "spinel_toolchain/named_segments.rs"]
 mod named_segments;
+#[path = "support/turbo_target_escape.rs"]
+mod turbo_target_escape_contract;
+#[path = "spinel_toolchain/turbo_target_escape.rs"]
+mod turbo_target_escape;
 #[path = "support/turbo_forms.rs"]
 mod turbo_forms_contract;
 #[path = "spinel_toolchain/turbo_forms.rs"]
@@ -1930,6 +1938,10 @@ mod attribute_api_attribute_names;
 mod delegate_block_app;
 #[path = "spinel_toolchain/delegate_block.rs"]
 mod delegate_block;
+#[path = "support/delegate_over_ignored_column_app.rs"]
+mod delegate_over_ignored_column_app;
+#[path = "spinel_toolchain/delegate_over_ignored_column.rs"]
+mod delegate_over_ignored_column;
 #[path = "support/as_json_only_list_app.rs"]
 mod as_json_only_list_app;
 #[path = "spinel_toolchain/as_json_only_list.rs"]

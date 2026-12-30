@@ -699,6 +699,10 @@ mod partial_named_name;
 mod named_segments_contract;
 #[path = "emit_and_run/named_segments.rs"]
 mod named_segments;
+#[path = "support/turbo_target_escape.rs"]
+mod turbo_target_escape_contract;
+#[path = "emit_and_run/turbo_target_escape.rs"]
+mod turbo_target_escape;
 #[path = "support/turbo_forms.rs"]
 mod turbo_forms_contract;
 #[path = "emit_and_run/turbo_forms.rs"]
@@ -23102,6 +23106,10 @@ mod recurring_task_api;
 mod job_instance_enqueue;
 #[path = "emit_and_run/delegate_missing_to.rs"]
 mod delegate_missing_to;
+#[path = "support/delegate_over_ignored_column_app.rs"]
+mod delegate_over_ignored_column_app;
+#[path = "emit_and_run/delegate_over_ignored_column.rs"]
+mod delegate_over_ignored_column;
 #[path = "emit_and_run/job_rescue_from.rs"]
 mod job_rescue_from;
 #[path = "emit_and_run/enqueue_callback_abort.rs"]
@@ -24565,6 +24573,10 @@ mod select_without_text_key;
 mod self_join_nested_hop;
 #[path = "emit_and_run/sti_custom_inheritance_column.rs"]
 mod sti_custom_inheritance_column;
+#[path = "support/sti_field_names_app.rs"]
+mod sti_field_names_app;
+#[path = "emit_and_run/sti_field_names.rs"]
+mod sti_field_names;
 #[path = "emit_and_run/where_bound_sql_literal.rs"]
 mod where_bound_sql_literal;
 

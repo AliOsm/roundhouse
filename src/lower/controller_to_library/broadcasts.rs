@@ -229,6 +229,47 @@ fn payload(
     )))
 }
 
+/// An interpolated `target:` escaped, for the targets whose runtime writes it into the tag as given. Not CRuby's or JRuby's,
+/// which escapes it as it sends: a second time would send another id. Spinel's `broadcast_action_to` does too, and is not one of these.
+pub fn lower_for_target(app: &crate::App, target: crate::build_target::BuildTarget) -> Option<crate::App> {
+    use crate::build_target::BuildTarget::{Blog, Futamura, Jruby, Roda, Ruby};
+    fn written_as_given(method: &str) -> bool {
+        matches!(method, "broadcast_append_to" | "broadcast_prepend_to" | "broadcast_replace_to" | "broadcast_update_to" | "broadcast_remove_to")
+    }
+    fn escape(e: &mut Expr, found: &mut bool) {
+        e.node.for_each_child_mut(&mut |c| escape(c, found));
+        let ExprNode::Send { method, args, .. } = &mut *e.node else { return };
+        if !written_as_given(method.as_str()) {
+            return;
+        }
+        let Some(ExprNode::Hash { entries, .. }) = args.last_mut().map(|a| &mut *a.node) else { return };
+        for (key, value) in entries {
+            if literal_text(key).is_some_and(|k| k.as_str() == "target") && matches!(&*value.node, ExprNode::StringInterp { .. }) {
+                *value = Expr { ty: Some(Ty::Str), ..crate::lower::view_to_library::view_helpers_call("html_escape", vec![value.clone()]) };
+                *found = true;
+            }
+        }
+    }
+    fn broadcasts(e: &Expr) -> bool {
+        let mut any = matches!(&*e.node, ExprNode::Send { method, .. } if written_as_given(method.as_str()));
+        e.node.for_each_child(&mut |c| any = any || broadcasts(c));
+        any
+    }
+    if matches!(target, Blog | Futamura | Jruby | Roda | Ruby) || !app.controllers.iter().flat_map(|c| c.actions()).any(|a| broadcasts(&a.body)) {
+        return None;
+    }
+    let mut lowered = app.clone();
+    let mut found = false;
+    for controller in &mut lowered.controllers {
+        for item in &mut controller.body {
+            if let crate::dialect::ControllerBodyItem::Action { action, .. } = item {
+                escape(&mut action.body, &mut found);
+            }
+        }
+    }
+    found.then_some(lowered)
+}
+
 /// `target: :shared_rooms` → `"shared_rooms"`; record DOM targets use
 /// `ViewHelpers.dom_id` at runtime so its persisted-record branch is
 /// preserved (`new_article`, not `article_0`, for an unsaved record).
@@ -240,6 +281,12 @@ fn dom_target(value: &Expr, span: Span) -> Option<Expr> {
         // — an id the app spells itself. Already a String; nothing to
         // resolve, and rebuilding it would only be a chance to differ.
         ExprNode::StringInterp { .. } => Some(value.clone()),
+        // One `lower_for_target` escaped.
+        ExprNode::Send { recv: Some(r), method, .. }
+            if method.as_str() == "html_escape" && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "ViewHelpers")) =>
+        {
+            Some(value.clone())
+        }
         // `target: helpers.dom_id(record[, :prefix])` (or a bare
         // `dom_id(…)`). Keep this as the runtime helper call: lowering
         // it to dom_prefix/dom_record_key interpolation loses Rails'

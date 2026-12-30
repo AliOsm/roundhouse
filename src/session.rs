@@ -249,6 +249,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found.extend(crate::ingest::has_one_write::refuse(app, false));
         found.extend(crate::ingest::own_serializable_hash::refuse(app, target.as_str()));
         found.extend(crate::ingest::validate_block::refuse(app, target.as_str()));
+        found.extend(crate::ingest::validates_with::refuse(app, target.as_str()));
         found.extend(crate::ingest::before_commit::refuse_non_ruby(app, target.as_str()));
         if !matches!(target, crate::build_target::BuildTarget::Blog | crate::build_target::BuildTarget::Futamura) {
             found.extend(crate::lower::encrypts::refuse_non_ruby(app, target.as_str()));
