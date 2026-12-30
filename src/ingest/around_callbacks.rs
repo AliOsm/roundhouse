@@ -18,8 +18,11 @@
 //!
 //! Left as written, and reported: a `yield` that is no statement of its own at the top of the method (a condition's, a
 //! `rescue`'s, `saved = yield`), more than one, a `return` ahead of it, which saves nothing, a local a `rescue` or a
-//! pattern binds ahead of it, and any option but `if:` and `unless:`; and in a family of models, one whose method a
-//! subclass overrides, and one beside a parent's own `around_*` or `after_*` of the same write.
+//! pattern binds ahead of it, a closure made ahead of it, and any option but `if:` and `unless:`; and in a family of
+//! models, one whose method a subclass overrides, and one beside a parent's own `around_*`, or `after_*` of the same write.
+//!
+//! Not kept apart: a save that raised past a `yield`, when the app rescues it and saves the same record again. Should a
+//! `before_*` stop that one ahead of the callback, the second half still runs, for the first save.
 
 use crate::dialect::{Callback, CallbackHook, MethodDef, MethodReceiver, Model, ModelBodyItem};
 use crate::expr::{BoolOpKind, Expr, ExprNode, LValue, Literal, OpAssignOp};
@@ -104,7 +107,8 @@ fn family(app: &crate::App, model: &Model) -> Family {
             _ => continue,
         };
         for write in ["save", "create", "update", "destroy"] {
-            if called == format!("after_{write}") || called == format!("around_{write}") {
+            // Any `around_*` of a parent's: `_around_exits` runs the child's whole list ahead of it, whichever is inside.
+            if called == format!("after_{write}") || called.starts_with("around_") {
                 family.after.insert(write);
             }
         }
@@ -221,7 +225,7 @@ fn split(model: &Model, name: &str, target: &Symbol, condition: Option<Expr>) ->
     };
     let at = statements.iter().position(|e| matches!(&*e.node, ExprNode::Yield { args } if args.is_empty()))?;
     let (ahead, behind) = (&statements[..at], &statements[at + 1..]);
-    if ahead.iter().any(leaves) || ahead.iter().any(binds_otherwise) {
+    if ahead.iter().any(leaves) || ahead.iter().any(binds_otherwise) || ahead.iter().any(makes_closure) {
         return None;
     }
     let span = method.body.span;
@@ -247,7 +251,10 @@ fn split(model: &Model, name: &str, target: &Symbol, condition: Option<Expr>) ->
         Some(cond) => node(ExprNode::If { cond, then_branch: truth(true), else_branch: truth(false) }),
         None => truth(true),
     };
-    let now = Symbol::from("rh_around_entered");
+    let mut now = Symbol::from("rh_around_entered");
+    while statements.iter().any(|e| reads(e, &now)) {
+        now = Symbol::from(format!("{}_", now.as_str()));
+    }
     let mut stay = hold(&entered_name, &entered, truth(false)).to_vec();
     stay.push(node(ExprNode::Return { value: nil() }));
     let mut first = vec![
@@ -296,6 +303,27 @@ fn binds_otherwise(e: &Expr) -> bool {
     };
     e.node.for_each_child(&mut |c| found = found || binds_otherwise(c));
     found
+}
+
+/// Whether it makes a proc to call later, which shares its locals with the method and not with their copies.
+fn makes_closure(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lambda { .. } => true,
+        ExprNode::Send { recv, method, args, block: Some(block), .. } => {
+            let made = matches!(method.as_str(), "lambda" | "proc")
+                || method.as_str() == "new" && matches!(recv.as_ref().map(|r| &*r.node), Some(ExprNode::Const { path }) if path.last().is_some_and(|name| name.as_str() == "Proc"));
+            let body = match &*block.node {
+                ExprNode::Lambda { body, .. } => makes_closure(body),
+                _ => makes_closure(block),
+            };
+            made || body || recv.as_ref().is_some_and(makes_closure) || args.iter().any(makes_closure)
+        }
+        _ => {
+            let mut found = false;
+            e.node.for_each_child(&mut |c| found = found || makes_closure(c));
+            found
+        }
+    }
 }
 
 /// The locals assigned outside any block, whose own do not outlive it.
