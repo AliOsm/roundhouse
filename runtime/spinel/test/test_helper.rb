@@ -980,6 +980,14 @@ end
 # `Room::PushMessageJob.perform_later`) that made this necessary.
 ActiveJob.enqueue_without_running
 
+# What a test of a broadcast includes; the harness has its methods.
+module Turbo
+  module Broadcastable
+    module TestHelper
+    end
+  end
+end
+
 # ---- ActionCable::TestHelper ----------------------------------------
 #
 # `assert_broadcasts stream, 1 do … end`. Reads `Broadcasts::LOG` — the

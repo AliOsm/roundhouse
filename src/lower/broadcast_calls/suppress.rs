@@ -160,7 +160,5 @@ fn each_body(app: &mut App, f: &mut dyn FnMut(&mut Expr, Option<&ClassId>)) {
             }
         }
     }
-    for test in app.test_modules.iter_mut().flat_map(|m| &mut m.tests) {
-        f(&mut test.body, None);
-    }
+    crate::lower::for_each_test_body(app, &mut |body| f(body, None));
 }

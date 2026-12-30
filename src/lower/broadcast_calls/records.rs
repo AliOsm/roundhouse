@@ -124,11 +124,11 @@ pub(super) fn apply(app: &mut App) -> Vec<Diagnostic> {
         let owner = records.models.get(class.name.0.as_str());
         class.methods().for_each(|m| records.report(&m.body, owner, &mut left));
     }
-    for module in &mut app.test_modules {
-        for test in &mut module.tests {
-            records.rewrite(&mut test.body, None);
-        }
-    }
+    app.test_modules.iter_mut().for_each(call_through);
+    crate::lower::for_each_test_body(app, &mut |body| {
+        inline_options(body);
+        records.rewrite(body, None);
+    });
     let after = given(app);
     keep_locals(app, &before, &after);
     left
@@ -258,7 +258,7 @@ impl Call {
 
 impl<'a> Records<'a> {
     fn rewrite(&self, e: &mut Expr, owner: Option<&Kind>) {
-        if let Some(written) = self.call(e, owner) {
+        if let Some(written) = self.call(e, owner).or_else(|| self.channel(e)).or_else(|| self.rendered(e)) {
             *e = written;
             return;
         }
@@ -391,22 +391,9 @@ impl<'a> Records<'a> {
         let mut written = self.written(&call, model, &record, stream, given_action, options, span)?;
         // A refresh asks for its own job.
         if call.later && call.action != "refresh" {
-            let job = if call.action == "render" { "Turbo::Streams::BroadcastJob" } else { "Turbo::Streams::ActionBroadcastJob" };
             // Not as the job runs: only the partial is rendered then, and what it is given is the call's.
             hoist(&mut written, &mut binds);
-            let work = Expr::new(
-                span,
-                ExprNode::Lambda {
-                    params: Vec::new(),
-                    rest_param: None,
-                    extra_params: Vec::new(),
-                    block_param: None,
-                    block_locals: Vec::new(),
-                    body: written,
-                    block_style: crate::expr::BlockStyle::Brace,
-                },
-            );
-            written = send(streams_channel(span), "_rh_later", vec![lit_str(job, span), work], span);
+            written = later(call.action, written, span);
         }
         written = super::suppress::unless_suppressed(written, &ClassId(Symbol::from(model.name)), model.suppressed, model.by_type, Some(&record));
         if binds.is_empty() {
@@ -518,6 +505,83 @@ impl<'a> Records<'a> {
         if !given.iter().any(|(k, _)| k.as_str() == element) {
             given.push((Symbol::from(element.as_str()), record.clone()));
         }
+        self.view(&path, given, stream, span)
+    }
+
+    /// `Turbo::StreamsChannel.broadcast_replace_to "s", target: "t", partial: "a/b", locals: { … }`: the partial a call names
+    /// is one to compile in. A call that names none is the runtime's to answer.
+    fn channel(&self, e: &Expr) -> Option<Expr> {
+        let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node else { return None };
+        let ExprNode::Const { path } = &*recv.node else { return None };
+        if path.iter().map(|s| s.as_str().trim_start_matches("::")).filter(|s| !s.is_empty()).collect::<Vec<_>>() != ["Turbo", "StreamsChannel"] {
+            return None;
+        }
+        let call = Call::named(method.as_str()).filter(|c| c.to && c.action != "refresh")?;
+        let span = e.span;
+        let (positional, mut options) = options(args)?;
+        let mut take = |name: &str| options.iter().position(|(k, _)| k.as_str() == name).map(|i| options.remove(i).1);
+        let (partial, locals) = (take("partial")?, take("locals"));
+        let ExprNode::Lit { value: Literal::Str { value: path } } = &*partial.node else { return None };
+        let given = locals_of(locals)?;
+        let html = self.view(path, given, call.action == "render", span)?;
+        let stream = stream_name(&positional.iter().map(|s| self.streamable(s, None)).collect::<Option<Vec<_>>>().filter(|s| !s.is_empty())?);
+        let mut written = if call.action == "render" {
+            if !options.is_empty() {
+                return None;
+            }
+            broadcasts("broadcast_raw", vec![("stream", stream), ("html", html)], span)
+        } else {
+            let action = match take("action") {
+                Some(name) if call.action == "action" => literal(&name)?,
+                None if call.action != "action" => call.action.to_string(),
+                _ => return None,
+            };
+            let mut attributes = take("attributes").map_or(Some(String::new()), |a| shared::element_attributes(&a, span))?;
+            let target = match (take("target"), take("targets")) {
+                (Some(target), None) => lit_str(&crate::lower::view_to_library::html_escape_fold(&literal(&target)?), span),
+                (None, Some(targets)) => {
+                    attributes.push_str(&format!(" targets=\"{}\"", crate::lower::view_to_library::html_escape_fold(&literal(&targets)?)));
+                    lit_str("", span)
+                }
+                _ => return None,
+            };
+            if !options.is_empty() || action == "remove" {
+                return None;
+            }
+            let name = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(action.as_str()) } });
+            broadcasts("record", vec![("action", name), ("stream", stream), ("target", target), ("html", html), ("attributes", lit_str(&attributes, span))], span)
+        };
+        if !call.later {
+            return Some(written);
+        }
+        let mut binds = Vec::new();
+        hoist(&mut written, &mut binds);
+        binds.push(later(call.action, written, span));
+        let mut all = Expr::new(span, ExprNode::Seq { exprs: binds });
+        all.ty = Some(Ty::Nil);
+        Some(all)
+    }
+
+    /// `ApplicationController.render(record)`: the record's own partial.
+    fn rendered(&self, e: &Expr) -> Option<Expr> {
+        let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node else { return None };
+        let ([record], "render") = (args.as_slice(), method.as_str()) else { return None };
+        if !matches!(&*recv.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str().ends_with("Controller"))) {
+            return None;
+        }
+        if let ExprNode::Hash { entries, .. } = &*record.node {
+            let mut options = entries.iter().map(|(k, v)| Some((key(k)?, v.clone()))).collect::<Option<Vec<_>>>()?;
+            let mut take = |name: &str| options.iter().position(|(k, _)| k.as_str() == name).map(|i| options.remove(i).1);
+            // `attributes:` is a broadcast's, which a render given the same Hash reads nothing of.
+            let (partial, locals, _) = (take("partial")?, take("locals"), take("attributes"));
+            let ExprNode::Lit { value: Literal::Str { value: path } } = &*partial.node else { return None };
+            return if options.is_empty() { self.view(path, locals_of(locals)?, false, e.span) } else { None };
+        }
+        let model = self.model_of(record).or_else(|| self.named_after(record)).filter(|m| !m.by_type && m.named)?;
+        self.partial(model, record, None, None, false, e.span)
+    }
+
+    fn view(&self, path: &str, given: Vec<(Symbol, Expr)>, stream: bool, span: Span) -> Option<Expr> {
         let (dir, stem) = path.rsplit_once('/')?;
         let at = (crate::naming::camelize_path(&snake_case(dir)), stem.trim_start_matches('_').to_string());
         let contract = self.partials.get(&at)?;
@@ -526,7 +590,7 @@ impl<'a> Records<'a> {
         if !contract.closure.is_empty() || self.streams.contains(&at) != stream {
             return None;
         }
-        let mut view = crate::lower::controller_to_library::rewrites::partial_view_call_with_record(&path, &given, None, None, &self.partials, None, span)?;
+        let mut view = crate::lower::controller_to_library::rewrites::partial_view_call_with_record(path, &given, None, None, &self.partials, None, span)?;
         if stream && let ExprNode::Send { method, .. } = &mut *view.node {
             *method = crate::lower::view::view_method_name_for(&at.1, "turbo_stream");
         }
@@ -710,6 +774,161 @@ fn lit_str(value: &str, span: Span) -> Expr {
     let mut e = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: value.to_string() } });
     e.ty = Some(Ty::Str);
     e
+}
+
+fn locals_of(locals: Option<Expr>) -> Option<Vec<(Symbol, Expr)>> {
+    match locals.map(|l| *l.node) {
+        None => Some(Vec::new()),
+        Some(ExprNode::Hash { entries, .. }) => entries.into_iter().map(|(k, v)| Some((key(&k)?, v))).collect(),
+        Some(_) => None,
+    }
+}
+
+fn later(action: &str, body: Expr, span: Span) -> Expr {
+    let job = if action == "render" { "Turbo::Streams::BroadcastJob" } else { "Turbo::Streams::ActionBroadcastJob" };
+    let work = Expr::new(
+        span,
+        ExprNode::Lambda {
+            params: Vec::new(),
+            rest_param: None,
+            extra_params: Vec::new(),
+            block_param: None,
+            block_locals: Vec::new(),
+            body,
+            block_style: crate::expr::BlockStyle::Brace,
+        },
+    );
+    send(streams_channel(span), "_rh_later", vec![lit_str(job, span), work], span)
+}
+
+/// A test's `delegate :render, to: ApplicationController`: its calls ask the controller, and the method that passes anything on,
+/// which a compiled tree has nothing to pass to, goes.
+fn call_through(tests: &mut crate::dialect::TestModule) {
+    let through: Vec<(Symbol, Expr)> = tests
+        .helpers
+        .iter()
+        .filter_map(|h| {
+            let ExprNode::Send { recv: Some(recv), method, .. } = &*h.body.node else { return None };
+            let class = matches!(&*recv.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str().ends_with("Controller")));
+            let any = !h.params.is_empty() && h.params.iter().all(|p| p.rest);
+            (class && any && *method == h.name && method.as_str() == "render").then(|| (h.name.clone(), recv.clone()))
+        })
+        .collect();
+    if through.is_empty() {
+        return;
+    }
+    fn ask(e: &mut Expr, through: &[(Symbol, Expr)]) {
+        e.node.for_each_child_mut(&mut |c| ask(c, through));
+        if let ExprNode::Send { recv: recv @ None, method, .. } = &mut *e.node
+            && let Some((_, class)) = through.iter().find(|(name, _)| name == method)
+        {
+            *recv = Some(class.clone());
+        }
+    }
+    tests.helpers.retain(|h| !through.iter().any(|(name, _)| *name == h.name));
+    tests.setup.iter_mut().chain(tests.tests.iter_mut().map(|t| &mut t.body)).chain(tests.helpers.iter_mut().map(|h| &mut h.body)).for_each(|body| ask(body, &through));
+}
+
+/// `options = { partial: … }` of a test, put where `render(options)` and `**options` read it, which name the partial there. Only
+/// one assigned once, of values that are the same wherever they are read.
+fn inline_options(body: &mut Expr) {
+    fn fixed(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Lit { .. } | ExprNode::Ivar { .. } => true,
+            ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| fixed(k) && fixed(v)),
+            _ => false,
+        }
+    }
+    fn collect(e: &Expr, found: &mut HashMap<Symbol, Option<Expr>>) {
+        if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node {
+            let literal = matches!(&*value.node, ExprNode::Hash { .. }) && fixed(value);
+            let once = !found.contains_key(name);
+            found.insert(name.clone(), (literal && once).then(|| value.clone()));
+        }
+        // One it is asked to change is not the Hash it was.
+        if let ExprNode::Send { recv: Some(r), .. } = &*e.node
+            && let ExprNode::Var { name, .. } = &*r.node
+        {
+            found.insert(name.clone(), None);
+        }
+        e.node.for_each_child(&mut |c| collect(c, found));
+    }
+    fn held<'a>(e: &Expr, found: &'a HashMap<Symbol, Option<Expr>>) -> Option<&'a Expr> {
+        let ExprNode::Var { name, .. } = &*e.node else { return None };
+        found.get(name)?.as_ref()
+    }
+    /// The pairs `value` holds: a Hash as it is written, the local, or one merged into another.
+    fn pairs(value: &Expr, found: &HashMap<Symbol, Option<Expr>>) -> Option<Vec<(Expr, Expr)>> {
+        match &*value.node {
+            ExprNode::Hash { entries, .. } => Some(entries.clone()),
+            ExprNode::Send { recv: Some(under), method, args, block: None, .. } if method.as_str() == "merge" => {
+                let [over] = args.as_slice() else { return None };
+                let over = pairs(over, found)?;
+                let named = |k: &Expr| over.iter().any(|(o, _)| key(o).is_some() && key(o) == key(k));
+                let mut all: Vec<(Expr, Expr)> = pairs(under, found)?.into_iter().filter(|(k, _)| !named(k)).collect();
+                all.extend(over.iter().cloned());
+                Some(all)
+            }
+            _ => pairs(held(value, found)?, found),
+        }
+    }
+    fn put(e: &mut Expr, found: &HashMap<Symbol, Option<Expr>>) {
+        e.node.for_each_child_mut(&mut |c| put(c, found));
+        let ExprNode::Send { recv: Some(_), method, args, .. } = &mut *e.node else { return };
+        if method.as_str() == "render"
+            && let [only] = args.as_mut_slice()
+            && let Some(hash) = held(only, found)
+        {
+            *only = hash.clone();
+        }
+        if !method.as_str().starts_with("broadcast_") {
+            return;
+        }
+        let mut entries = Vec::new();
+        let mut spread = false;
+        for arg in args.iter() {
+            match &*arg.node {
+                ExprNode::KeywordSplat { value } => {
+                    let Some(more) = pairs(value, found) else { return };
+                    spread = true;
+                    entries.extend(more);
+                }
+                ExprNode::Hash { entries: own, kwargs: true } => {
+                    for (k, v) in own {
+                        match &*k.node {
+                            ExprNode::KeywordSplat { value } => {
+                                let Some(more) = pairs(value, found) else { return };
+                                spread = true;
+                                entries.extend(more);
+                            }
+                            _ => entries.push((k.clone(), v.clone())),
+                        }
+                    }
+                }
+                // `target: "t", **options` as ingest writes it: the pairs, and the Hash merged into them.
+                ExprNode::Send { method, .. } if method.as_str() == "merge" => {
+                    let Some(more) = pairs(arg, found) else { return };
+                    spread = true;
+                    entries.extend(more);
+                }
+                _ => {}
+            }
+        }
+        if spread {
+            let span = args.last().map_or(e.span, |a| a.span);
+            args.retain(|a| match &*a.node {
+                ExprNode::KeywordSplat { .. } | ExprNode::Hash { kwargs: true, .. } => false,
+                ExprNode::Send { method, .. } => method.as_str() != "merge",
+                _ => true,
+            });
+            args.push(Expr::new(span, ExprNode::Hash { entries, kwargs: true }));
+        }
+    }
+    let mut found = HashMap::default();
+    collect(body, &mut found);
+    if found.values().any(Option::is_some) {
+        put(body, &found);
+    }
 }
 
 /// Moves what `call` is given out of it, each to a local bound before it, down to the arguments of the partial it renders.

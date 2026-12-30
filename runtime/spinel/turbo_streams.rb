@@ -537,6 +537,27 @@ module Turbo
       end
     end
     
+    def self.broadcast_replace_later_to(*streamables, **rendering)
+      broadcast_action_later_to(*streamables, action: :replace, **rendering)
+    end
+
+    def self.broadcast_update_later_to(*streamables, **rendering)
+      broadcast_action_later_to(*streamables, action: :update, **rendering)
+    end
+
+    def self.broadcast_append_later_to(*streamables, **rendering)
+      broadcast_action_later_to(*streamables, action: :append, **rendering)
+    end
+
+    def self.broadcast_prepend_later_to(*streamables, **rendering)
+      broadcast_action_later_to(*streamables, action: :prepend, **rendering)
+    end
+
+    # Markup as it is, not a `<turbo-stream>` made of it.
+    def self.broadcast_stream_to(*streamables, content:)
+      broadcast_render_to(*streamables, content: content)
+    end
+
     # What a record's `broadcast_*_later` call does, written out by `lower::broadcast_calls::records`.
     def self._rh_later(job, work)
       if defined?(ActiveJob) && ActiveJob.enqueue_only
