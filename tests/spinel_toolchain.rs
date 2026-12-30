@@ -40,6 +40,10 @@ mod route_params;
 mod macro_argument_block_app;
 #[path = "spinel_toolchain/macro_argument_block.rs"]
 mod macro_argument_block;
+#[path = "support/marked_labels_app.rs"]
+mod marked_labels_app;
+#[path = "spinel_toolchain/marked_labels.rs"]
+mod marked_labels;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "spinel_toolchain/relation_argument_forms.rs"]

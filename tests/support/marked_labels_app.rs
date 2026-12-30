@@ -1,0 +1,67 @@
+//! `html_safe` text as a link's label, a tag's content and one side of a condition. The test passes on Rails 8.1.4.
+
+use super::emit_and_run::{Overlay, empty_app};
+
+pub const TEST: &str = "test/controllers/shelves_controller_test.rb";
+
+pub fn app() -> Overlay {
+    empty_app()
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/shelves\", to: \"shelves#index\"\nend\n")
+        .write("db/schema.rb", "ActiveRecord::Schema.define(version: 1) do\n  create_table \"shelves\" do |t|\n    t.string \"name\"\n  end\nend\n")
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
+        .write("app/models/shelf.rb", "class Shelf < ApplicationRecord\nend\n")
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+        .write("app/controllers/shelves_controller.rb", "class ShelvesController < ApplicationController\n  def index\n    @back = \"/back?a=1&b=2\"\n  end\nend\n")
+        .write("app/views/shelves/index.html.erb", INDEX)
+        .write(TEST, ANSWERS)
+}
+
+const INDEX: &str = r##"<p>a<%= link_to "&laquo; <b>".html_safe, params[:url], rel: "prev" %></p>
+<p>b<%= link_to "<i>", params[:url], rel: "prev" %></p>
+<p>c<%= params[:on] ? link_to("on", "/on") : "&ndash;".html_safe %></p>
+<p>d<%= if params[:on] then "<b>on</b>".html_safe elsif params[:name] then "<i>off</i>".html_safe end %></p>
+<p>e<%= content_tag :b, (params[:on] ? "<u>on</u>".html_safe : params[:name]), id: params[:id] %></p>
+<p>f<%= link_to((params[:on] ? "&uarr;".html_safe : params[:name]), @back) %></p>
+<p>g<%= link_to_unless params[:on], "&darr;".html_safe, @back, class: params[:id] %></p>
+<p>h<%= content_tag :b, (params[:on] ? params[:id] : params[:name]) %></p>
+<p>i<%= link_to_if params[:on], (params[:id] ? "&para;".html_safe : params[:name]), @back %></p>
+"##;
+
+const ANSWERS: &str = r##"require "test_helper"
+
+class ShelvesControllerTest < ActionDispatch::IntegrationTest
+  def shown
+    response.body.scan(/<p>(.*?)<\/p>/m).flatten
+  end
+
+  test "one side" do
+    get "/shelves", params: { url: "/x?a=1&b=2", on: "1", id: "k<", name: "<n>" }
+    assert_equal [
+      'a<a rel="prev" href="/x?a=1&amp;b=2">&laquo; <b></a>',
+      'b<a rel="prev" href="/x?a=1&amp;b=2">&lt;i&gt;</a>',
+      'c<a href="/on">on</a>',
+      'd<b>on</b>',
+      'e<b id="k&lt;"><u>on</u></b>',
+      'f<a href="/back?a=1&amp;b=2">&uarr;</a>',
+      'g&darr;',
+      'h<b>k&lt;</b>',
+      'i<a href="/back?a=1&amp;b=2">&para;</a>'
+    ], shown
+  end
+
+  test "the other" do
+    get "/shelves", params: { url: "/x", name: "<n>" }
+    assert_equal [
+      'a<a rel="prev" href="/x">&laquo; <b></a>',
+      'b<a rel="prev" href="/x">&lt;i&gt;</a>',
+      'c&ndash;',
+      'd<i>off</i>',
+      'e<b>&lt;n&gt;</b>',
+      'f<a href="/back?a=1&amp;b=2">&lt;n&gt;</a>',
+      'g<a href="/back?a=1&amp;b=2">&darr;</a>',
+      'h<b>&lt;n&gt;</b>',
+      'i&lt;n&gt;'
+    ], shown
+  end
+end
+"##;

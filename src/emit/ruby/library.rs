@@ -10733,7 +10733,7 @@ fn rewrite_helper_calls(
     // their ViewHelpers.* form.
     if let ExprNode::Send { recv: Some(r), method, args, .. } = &mut *expr.node {
         if method.as_str() == "link_to" && is_view_helpers_const(r) && !args.is_empty() {
-            let raw_inner = match &*args[0].node {
+            let raw_inner = match &*strip_to_s(&args[0]).node {
                 ExprNode::Send { recv: Some(r2), method: m2, args: a2, .. }
                     if m2.as_str() == "raw"
                         && a2.len() == 1
@@ -10741,6 +10741,8 @@ fn rewrite_helper_calls(
                 {
                     Some(a2[0].clone())
                 }
+                // `x.html_safe`, which a String on Spinel does not answer.
+                ExprNode::Send { recv: Some(marked), method: m2, args: a2, block: None, .. } if m2.as_str() == "html_safe" && a2.is_empty() => Some(marked.clone()),
                 _ => None,
             };
             if let Some(inner) = raw_inner {
