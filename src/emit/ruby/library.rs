@@ -8942,6 +8942,7 @@ fn is_framework_view_helper(name: &str) -> bool {
             // reference to the vanished symbol. Same hole and same
             // answer as `polymorphic_url` above.
             | "form_with"
+            | "current_page?"
             | "content_tag"
             | "time_ago_in_words"
             | "distance_of_time_in_words"
