@@ -2312,6 +2312,11 @@ impl<'a> BodyTyper<'a> {
                 {
                     return param.clone();
                 }
+                // A nominal bound describes instances. The universal
+                // Class#new fallback does not apply to a value of T.
+                if method.as_str() == "new" && !self.defines_instance_method(id, method) {
+                    return unknown();
+                }
                 bound = crate::rbs::map_class_instance(id.0.as_str(), Vec::new());
                 (Some(&bound), true, Some(param))
             } else {
@@ -2800,7 +2805,7 @@ impl<'a> BodyTyper<'a> {
                 }
             }
             return match recv_ty {
-                Some(t) => self.receiver_method_return_union(t),
+                Some(t) => self.receiver_method_return_union(t, bounded_self.unwrap_or(t)),
                 None => Ty::Untyped,
             };
         }
@@ -4481,8 +4486,8 @@ impl<'a> BodyTyper<'a> {
     /// carry on at least one method), the union absorbs to `Untyped` —
     /// the honest type for an opaque dynamic call. A non-class receiver
     /// (Var / primitive) carries no method table, so → `Untyped`.
-    fn receiver_method_return_union(&self, recv_ty: &Ty) -> Ty {
-        let Ty::Class { id, .. } = recv_ty else {
+    fn receiver_method_return_union(&self, lookup: &Ty, receiver: &Ty) -> Ty {
+        let Ty::Class { id, .. } = lookup else {
             return Ty::Untyped;
         };
         let mut rets: Vec<Ty> = Vec::new();
@@ -4496,7 +4501,7 @@ impl<'a> BodyTyper<'a> {
             for ty in cls.instance_methods.values() {
                 // `-> self` on an ancestor answers the receiver, not
                 // the ancestor — substitute before the return is read.
-                let r = unwrap_fn_ret(&ty.subst_receiver(&cid, recv_ty));
+                let r = unwrap_fn_ret(&ty.subst_receiver(&cid, receiver));
                 // A single gradual method makes the dynamic union
                 // gradual — bail early with the absorbing type.
                 if matches!(r, Ty::Untyped) {

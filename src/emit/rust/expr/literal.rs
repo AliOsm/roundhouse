@@ -487,6 +487,9 @@ pub(super) fn string_interp_fmt_and_args(parts: &[InterpPart]) -> (String, Vec<S
                     _ if expr_recv_is_value(expr) => {
                         args.push(format!("({arg}).ruby_to_s()"));
                     }
+                    Some(ty) if super::util::is_option_ty(ty) && ty.peel_nilable().nominal_bound().is_some() => {
+                        args.push(format!("({arg}).as_ref().map(|v| v.to_string()).unwrap_or_default()"));
+                    }
                     // Not every optional: one the typer calls nilable may be held as the bare value.
                     Some(ty) if super::util::is_option_ty(ty) && is_held_as_option(expr) => {
                         args.push(format!("{arg}.map(|v| v.to_string()).unwrap_or_default()"));

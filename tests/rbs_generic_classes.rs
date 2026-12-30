@@ -3480,6 +3480,48 @@ end
 }
 
 #[test]
+fn bounded_reflection_uses_instance_methods_and_keeps_self() {
+    let classes = parse_library_with_rbs(
+        br#"
+class Entry
+  def again; self; end
+end
+class Factory
+  def new; 42; end
+end
+class Caller
+  def dynamic(item, name); item.send(name); end
+  def public_call(item, name); item.public_send(name); end
+  def missing(item); item.new; end
+  def indirect(item); item.send(:new); end
+  def declared(factory); factory.new; end
+  def construct; Entry.new; end
+end
+"#,
+        r#"
+class Entry
+  def again: () -> self
+end
+class Factory
+  def new: () -> Integer
+end
+class Caller[T < Entry, U < Factory]
+  def dynamic: (T item, Symbol name) -> untyped
+  def public_call: (T item, Symbol name) -> untyped
+  def missing: (T item) -> untyped
+  def indirect: (T item) -> untyped
+  def declared: (U factory) -> untyped
+  def construct: () -> untyped
+end
+"#,
+        "caller.rb",
+    ).unwrap();
+    let caller = classes.iter().find(|c| c.name.0.as_str() == "Caller").unwrap();
+    let types: Vec<_> = caller.methods().map(|m| print_ty(m.body.ty.as_ref().unwrap())).collect();
+    assert_eq!(types, ["T", "T", "untyped", "untyped", "Integer", "Entry"]);
+}
+
+#[test]
 fn bounded_self_returns_keep_the_parameter_but_named_returns_do_not() {
     let classes = parse_library_with_rbs(
         br#"
@@ -3565,17 +3607,48 @@ end"),
 }
 
 #[test]
-fn rust_bounded_to_s_requires_only_the_converted_parameter() {
+fn rust_bounded_operations_require_traits_only_on_the_used_parameters() {
     let classes = parse_library_with_rbs(
-        b"class Label; def text(item, other); item.to_s; end; end",
-        "class Label[T < String, U < Object]\n  def text: (T item, U other) -> String\nend",
+        br##"
+class Label
+  def text(item, other); item.to_s; end
+  def optional(item); item.to_s; end
+  def format_item(item); "val=#{item}"; end
+  def format_optional(item); "val=#{item}"; end
+  def same(a, b); a == b; end
+  def different(a, b); a != b; end
+end
+"##,
+        r#"
+class Label[T < String, U < Object, V < String, W < String, X < String, E < Object, F < Object]
+  def text: (T item, U other) -> String
+  def optional: (V? item) -> String
+  def format_item: (W item) -> String
+  def format_optional: (X? item) -> String
+  def same: (E a, E b) -> bool
+  def different: (F a, F b) -> bool
+end
+"#,
         "label.rb",
     ).unwrap();
     let mut rs = rust::emit_library_classes(&classes).unwrap();
     rs.push_str(r#"
 fn main() {
-    let label = Label::<String, ()>::default();
-    assert_eq!(label.text("abc".into(), ()), "abc");
+    #[derive(Clone, Default)]
+    struct Opaque;
+    #[derive(Clone, Default, PartialEq)]
+    struct Key(i64);
+    // Give each operation a distinct slot so one use cannot mask a
+    // missing trait on another. Opaque supports neither formatting nor equality.
+    let label = Label::<String, Opaque, String, String, String, Key, Key>::default();
+    assert_eq!(label.text("abc".into(), Opaque), "abc");
+    assert_eq!(label.optional(None), "");
+    assert_eq!(label.optional(Some("abc".into())), "abc");
+    assert_eq!(label.format_item("abc".into()), "val=abc");
+    assert_eq!(label.format_optional(None), "val=");
+    assert_eq!(label.format_optional(Some("abc".into())), "val=abc");
+    assert!(label.same(Key(3), Key(3)));
+    assert!(label.different(Key(3), Key(4)));
 }
 "#);
     let dir = scratch::dir("bounded-string");

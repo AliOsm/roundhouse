@@ -299,7 +299,14 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                 let param = (class.name.clone(), i);
                 if ctx.generic_hash_keys.contains(&param) { bound.push_str(" + Eq + std::hash::Hash"); }
                 if ctx.generic_hash_defaults.contains(&param) { bound.push_str(" + Default"); }
-                if ctx.generic_json.to_string_params.contains(&param) { bound.push_str(" + ToString"); }
+                if ctx.generic_json.equality.contains(&param) && !ctx.generic_hash_keys.contains(&param) {
+                    bound.push_str(" + PartialEq");
+                }
+                if ctx.generic_json.display.contains(&param) {
+                    bound.push_str(" + std::fmt::Display");
+                } else if ctx.generic_json.to_string_params.contains(&param) {
+                    bound.push_str(" + ToString");
+                }
                 if ctx.generic_json.params.contains(&param) { bound.push_str(" + serde::Serialize"); }
                 if ctx.generic_json.decode.contains(&param) { bound.push_str(" + serde::de::DeserializeOwned"); }
             }
@@ -596,6 +603,8 @@ pub(crate) struct JsonBounds {
     pub params: ParamSet,
     pub decode: ParamSet,
     pub to_string_params: ParamSet,
+    pub display: ParamSet,
+    pub equality: ParamSet,
     pub classes: crate::det::HashSet<crate::ident::ClassId>,
 }
 
@@ -628,8 +637,13 @@ impl JsonBounds {
         }
     }
 
+    fn parameter_count(&self) -> usize {
+        self.params.len() + self.decode.len() + self.to_string_params.len()
+            + self.display.len() + self.equality.len()
+    }
+
     fn len(&self) -> usize {
-        self.params.len() + self.decode.len() + self.to_string_params.len() + self.classes.len()
+        self.parameter_count() + self.classes.len()
     }
 
     fn require_decode(&mut self, storage: &Ty) {
@@ -722,13 +736,32 @@ pub(super) fn generic_bounds<'a>(
         {
             storage_bounds(e, storage, json);
         }
-        // The same ToString requirement as a converted hash key, only
-        // when a bounded parameter actually receives to_s.
-        if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
-            && method.as_str() == "to_s"
-            && let Some(ty) = &recv.ty && ty.nominal_bound().is_some()
-        {
-            json.require_to_string(ty);
+        // A nullable conversion formats the contained value. A direct
+        // interpolation uses Rust's Display, which also supplies ToString.
+        let bounded = |value: &Expr| {
+            let ty = value.ty.as_ref()?.peel_nilable();
+            let Ty::TypeParam { binder, index } = ty else { return None };
+            ty.nominal_bound().map(|_| (binder.owner.clone(), *index))
+        };
+        match &*e.node {
+            ExprNode::Send { recv: Some(recv), method, args, .. } => match method.as_str() {
+                "to_s" => json.to_string_params.extend(bounded(recv)),
+                "==" | "!=" if args.len() == 1 && !super::expr::is_nil_test(method.as_str(), args) => {
+                    json.equality.extend(bounded(recv));
+                    json.equality.extend(bounded(&args[0]));
+                }
+                _ => {}
+            },
+            ExprNode::StringInterp { parts } => for part in parts {
+                if let crate::expr::InterpPart::Expr { expr } = part {
+                    if expr.ty.as_ref().is_some_and(super::expr::util::is_option_ty) {
+                        json.to_string_params.extend(bounded(expr));
+                    } else {
+                        json.display.extend(bounded(expr));
+                    }
+                }
+            },
+            _ => {}
         }
         // Mirror the receiver substitution used by generic_value for
         // constructors and instance calls. The registry uses short names.
@@ -835,7 +868,7 @@ pub(super) fn generic_bounds<'a>(
             }
             // Propagate a callee's bound to each concrete argument, even
             // when the caller has no class parameters of its own.
-            if !json.params.is_empty() || !json.decode.is_empty() || !json.to_string_params.is_empty() {
+            if json.parameter_count() != 0 {
                 for ty in types {
                     super::ty::visit_rendered(ty, &mut |ty| {
                         if let Ty::Class { id, args } = ty {
@@ -843,6 +876,11 @@ pub(super) fn generic_bounds<'a>(
                                 if json.params.contains(&(id.clone(), i)) { json.require(arg); }
                                 if json.decode.contains(&(id.clone(), i)) { json.require_decode(arg); }
                                 if json.to_string_params.contains(&(id.clone(), i)) { json.require_to_string(arg); }
+                                if let Ty::TypeParam { binder, index } = arg {
+                                    let key = (binder.owner.clone(), *index);
+                                    if json.display.contains(&(id.clone(), i)) { json.display.insert(key.clone()); }
+                                    if json.equality.contains(&(id.clone(), i)) { json.equality.insert(key); }
+                                }
                             }
                         }
                     });
