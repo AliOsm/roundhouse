@@ -5,3 +5,5 @@ LINES << Form::History.new.label
 LINES << Parts.of({ "a(1i)" => "2025", "a(2i)" => "3", "a(3i)" => "4", "kept" => "k" })
 LINES << Parts.of({ "b(1i)" => "1" })
 LINES << Parts.history("2025-06-07") << Parts.history("")
+LINES << Form::Span.new({ "from(1i)" => "2025", "from(2i)" => "3", "from(3i)" => "4", "kept" => "k" }).label
+LINES << Form::Span.new({ "kept" => "k" }).label << Form::Span.again({ "kept" => "k" })

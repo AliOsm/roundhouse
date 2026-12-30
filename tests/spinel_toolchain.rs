@@ -36,10 +36,10 @@ mod layout_by_action;
 mod route_params_app;
 #[path = "spinel_toolchain/route_params.rs"]
 mod route_params;
-#[path = "support/paginate_array_app.rs"]
-mod paginate_array_app;
-#[path = "spinel_toolchain/paginate_array.rs"]
-mod paginate_array;
+#[path = "support/macro_argument_block_app.rs"]
+mod macro_argument_block_app;
+#[path = "spinel_toolchain/macro_argument_block.rs"]
+mod macro_argument_block;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "spinel_toolchain/relation_argument_forms.rs"]
@@ -255,6 +255,10 @@ mod scopeless_form_fields;
 mod importmap_nonce_app;
 #[path = "spinel_toolchain/importmap_nonce.rs"]
 mod importmap_nonce;
+#[path = "support/importmap_preloads_app.rs"]
+mod importmap_preloads_app;
+#[path = "spinel_toolchain/importmap_preloads.rs"]
+mod importmap_preloads;
 #[path = "support/command_argument_parens_app.rs"]
 mod command_argument_parens_app;
 #[path = "spinel_toolchain/command_argument_parens.rs"]
@@ -415,6 +419,10 @@ mod closure_tree_app;
 mod closure_tree;
 #[path = "spinel_toolchain/prepended_form.rs"]
 mod prepended_form;
+#[path = "support/date_from_parts_app.rs"]
+mod date_from_parts_app;
+#[path = "spinel_toolchain/date_from_parts.rs"]
+mod date_from_parts;
 #[path = "support/local_object_defs_app.rs"]
 mod local_object_defs_app;
 #[path = "spinel_toolchain/local_object_defs.rs"]
@@ -1157,6 +1165,10 @@ mod view_captured_local;
 mod view_captured_local_app;
 #[path = "spinel_toolchain/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
+#[path = "support/paginate_array_app.rs"]
+mod paginate_array_app;
+#[path = "spinel_toolchain/paginate_array.rs"]
+mod paginate_array;
 #[path = "support/sti_with_options_app.rs"]
 mod sti_with_options_app;
 #[path = "spinel_toolchain/sti_with_options.rs"]

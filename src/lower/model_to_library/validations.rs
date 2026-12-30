@@ -31,7 +31,7 @@ pub(super) fn push_validate_method(
     table: Option<&crate::schema::Table>,
     schema: &crate::schema::Schema,
 ) {
-    let model_msgs = Messages(Some(model), None, None);
+    let model_msgs = Messages(Some(model), None, None, None);
     let mut stmts: Vec<Expr> = Vec::new();
     // The strict targets' uniqueness probes (`adapter_emit::uniqueness`),
     // added beside `validate`, which calls them.
@@ -77,7 +77,7 @@ pub(super) fn push_validate_method(
         match item {
             crate::dialect::ModelBodyItem::Validation { validation: v, .. } => {
                 // The validation's own `message:` replaces every error's default.
-                let msgs = Messages(Some(model), v.message.as_deref(), v.message_key.as_ref().map(|s| s.as_str()));
+                let msgs = Messages(Some(model), v.message.as_deref(), v.message_key.as_ref().map(|s| s.as_str()), v.message_proc.as_ref());
                 // Column type from the model's attributes row (when present).
                 // Lets the per-rule generator skip dead `is_a?(Array)` branches
                 // for fields the schema declares as `Str` — tsc narrows
@@ -541,7 +541,7 @@ pub(super) fn push_validate_method(
 fn secure_password_checks(model: &Model, attr: &Symbol) -> Vec<Expr> {
     let mut out = Vec::new();
     let human = model.human_attribute_name(attr.as_str());
-    let msgs = Messages(Some(model), None, None);
+    let msgs = Messages(Some(model), None, None, None);
     let plain = ivar(attr);
     let digest = ivar(&crate::lower::secure_password::digest_column(model, attr));
     let confirmation = ivar(&Symbol::from(format!("{}_confirmation", attr.as_str())));
@@ -3630,7 +3630,13 @@ fn strip_persisted_context_fallback(expr: &Expr) -> Expr {
 #[derive(Clone, Copy, Default)]
 /// The second field is a validation's own `message:` String, used in
 /// place of each error's default (see [`Messages::error`]).
-pub(crate) struct Messages<'a>(pub(crate) Option<&'a Model>, pub(crate) Option<&'a str>, pub(crate) Option<&'a str>);
+/// The last is a Proc `message:`'s body, which stands where the String would.
+pub(crate) struct Messages<'a>(pub(crate) Option<&'a Model>, pub(crate) Option<&'a str>, pub(crate) Option<&'a str>, pub(crate) Option<&'a Expr>);
+
+/// Holds a Proc `message:`'s place while the text around it is worked out.
+const PROC_TEXT: &str = "\u{1}message\u{1}";
+/// The local the texts read it from: Rails calls the Proc once for a read of the errors.
+const PROC_LOCAL: &str = "__message";
 
 use crate::i18n::ErrorOpts;
 
@@ -3641,7 +3647,8 @@ impl Messages<'_> {
         // validation's own `message:`, which the lookup uses after a
         // model-specific translation, as Rails' `generate_message` does.
         let overridden;
-        let (opts, lookup_kind) = match (self.1, self.2, &opts.message) {
+        let own = self.1.or(self.3.map(|_| PROC_TEXT));
+        let (opts, lookup_kind) = match (own, self.2, &opts.message) {
             (_, _, Some(_)) => (opts, kind),
             (Some(message), _, None) => {
                 overridden = ErrorOpts { message: Some(message.to_string()), ..opts.clone() };
@@ -3652,15 +3659,25 @@ impl Messages<'_> {
         };
         let default = crate::i18n::ModelI18n::default();
         let i18n = self.0.map(|m| &m.i18n).unwrap_or(&default);
+        let bare = i18n.error(attr, lookup_kind, opts);
+        // Not a message of the locale files for this very model and attribute, which wins over the Proc.
+        let proc = self.3.filter(|_| bare.iter().any(|p| matches!(p, crate::i18n::Part::Text(text) if text.contains(PROC_TEXT))));
         let parts = |p| value_parts_expr(p, attr);
         Message {
+            proc: proc.cloned(),
             full: parts(i18n.full_error(attr, lookup_kind, opts)),
             kind: kind.to_string(),
-            bare: parts(i18n.error(attr, lookup_kind, opts)),
+            bare: parts(bare),
             // The others carry `count:`, `value:` or `attribute:` beside the type in Rails' `details`.
             optionless: matches!(kind, "blank" | "present" | "required" | "accepted" | "password_too_long"),
         }
     }
+}
+
+fn proc_local() -> Expr {
+    let mut local = Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(PROC_LOCAL) });
+    local.ty = Some(Ty::Str);
+    local
 }
 
 /// A message's parts as one String expression, `%{value}` read as
@@ -3668,6 +3685,26 @@ impl Messages<'_> {
 /// target, where a nullable field's bare read is an `Option` a strict
 /// target can't interpolate.
 fn value_parts_expr(parts: Vec<crate::i18n::Part>, attr: &str) -> Expr {
+    if parts.iter().any(|p| matches!(p, crate::i18n::Part::Text(text) if text.contains(PROC_TEXT))) {
+        let local = || proc_local();
+        if matches!(parts.as_slice(), [crate::i18n::Part::Text(text)] if text == PROC_TEXT) {
+            return local();
+        }
+        let mut pieces = Vec::new();
+        for part in parts {
+            // Not `%{value}` beside it: only `errors.format` stands around the Proc's text, and it names none.
+            let crate::i18n::Part::Text(text) = part else { continue };
+            for (i, text) in text.split(PROC_TEXT).enumerate() {
+                if i > 0 {
+                    pieces.push(crate::expr::InterpPart::Expr { expr: local() });
+                }
+                if !text.is_empty() {
+                    pieces.push(crate::expr::InterpPart::Text { value: text.to_string() });
+                }
+            }
+        }
+        return Expr::new(Span::synthetic(), ExprNode::StringInterp { parts: pieces });
+    }
     if !parts.iter().any(|p| matches!(p, crate::i18n::Part::Value)) {
         return crate::lower::errors_add::parts_expr(Span::synthetic(), parts, None, attr);
     }
@@ -3691,6 +3728,8 @@ fn value_parts_expr(parts: Vec<crate::i18n::Part>, attr: &str) -> Expr {
 }
 
 pub(crate) struct Message {
+    /// What [`PROC_LOCAL`] holds in the two texts.
+    proc: Option<Expr>,
     full: Expr,
     kind: String,
     bare: Expr,
@@ -3804,7 +3843,10 @@ fn errors_push(attribute: &str, msg: Message) -> Expr {
         },
     );
     let kind = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: msg.kind } });
-    crate::lower::errors_add::attributed_push(send(errors_call, "<<", vec![msg.full]), None, attribute, kind, true, msg.optionless, msg.bare, Span::synthetic())
+    let push = crate::lower::errors_add::attributed_push(send(errors_call, "<<", vec![msg.full]), None, attribute, kind, true, msg.optionless, msg.bare, Span::synthetic());
+    let Some(proc) = msg.proc else { return push };
+    let target = crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from(PROC_LOCAL) };
+    seq(vec![Expr::new(Span::synthetic(), ExprNode::Assign { target, value: proc }), push])
 }
 
 fn if_with_nil_else(cond: Expr, then_branch: Expr) -> Expr {

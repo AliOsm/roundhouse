@@ -42,6 +42,7 @@ pub mod model_associations;
 pub mod persistence;
 pub mod controller_to_library;
 pub mod fixture_to_library;
+pub(crate) mod importmap_tags;
 pub mod importmap_to_library;
 pub mod jbuilder_to_library;
 pub mod library_extras;
@@ -592,6 +593,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("view_helper_proxy", &[]),
     ("turbo_stream_forms", &[]),
     ("turbo_assertions", &[]),
+    ("importmap_tags", &[]),
     ("tag_builder", &["view_helper_proxy"]),
     // Independent rewrites after tag_builder, before kwsplat: one fused
     // controller/library/model walk in `fused::apply_fused_narrow_rewrites`
@@ -1208,6 +1210,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("turbo_stream_forms");
     turbo_assertions::apply(app, target);
     ran!("turbo_assertions");
+    diags.extend(importmap_tags::apply(app));
+    ran!("importmap_tags");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));
     ran!("tag_builder");
     crate::timings::phase("post-analyze: fused narrow rewrites", || {
@@ -1685,6 +1689,9 @@ pub(crate) fn for_each_sided_hook_body(
                     if let Some(cond) = &mut validation.unless_cond {
                         f(cond);
                     }
+                    if let Some(message) = &mut validation.message_proc {
+                        f(message);
+                    }
                     for rule in &mut validation.rules {
                         if let crate::dialect::ValidationRule::Uniqueness {
                             conditions: Some(cond),
@@ -1867,6 +1874,9 @@ pub(crate) fn for_each_sided_hook_body_ref(
                     }
                     if let Some(cond) = &validation.unless_cond {
                         f(cond);
+                    }
+                    if let Some(message) = &validation.message_proc {
+                        f(message);
                     }
                     for rule in &validation.rules {
                         if let crate::dialect::ValidationRule::Uniqueness {
