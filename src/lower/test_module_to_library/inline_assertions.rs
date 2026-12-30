@@ -536,6 +536,9 @@ fn lower_assert_raises(span: Span, args: &[Expr], block: Option<&Expr>) -> Optio
         if clearly_string || non_const_after_consts {
             classes.pop();
         }
+    } else if matches!(classes.as_slice(), [only] if matches!(&*only.node, ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. })) {
+        // `assert_raise "why"` names no class: Minitest expects a StandardError, as a bare `rescue` does.
+        classes.clear();
     }
     let matcher = args.iter().find_map(|a| match &*a.node {
         ExprNode::Hash { entries, .. } => entries.iter().find_map(|(k, v)| match &*k.node {

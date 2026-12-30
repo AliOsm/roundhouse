@@ -157,6 +157,10 @@ pub struct Model {
     /// before 7.1, or it sets `active_record.run_after_transaction_callbacks_in_order_defined = false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub commit_callbacks_reversed: bool,
+    /// The classes the app keeps quiet with `suppressing_turbo_broadcasts`, stamped after analysis by
+    /// `lower::broadcast_calls::suppress`; the lowering of a broadcast asks before it sends for one of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressed_broadcasts: Vec<ClassId>,
 
     /// `serialize … coder: Const` paths that resolve to a program class with its own `load` and `dump` (stamped by
     /// `lower::serialize::stamp_singleton_coders` at the end of ingest). Only these are claimed as coder classes.

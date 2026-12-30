@@ -74,6 +74,7 @@ fn seat_optional_segments(app: &mut App) {
             orders.entry(format!("{}{suffix}", route.as_name)).or_insert(order);
         }
     }
+    let whole = whole_orders(app);
     let segments: HashSet<String> = orders.values().flat_map(|o| o.names.iter().cloned()).collect();
     let given: HashMap<ClassId, HashSet<String>> = url_defaults(app, &segments)
         .into_iter()
@@ -88,6 +89,7 @@ fn seat_optional_segments(app: &mut App) {
     let seat = |body: &mut Expr, given: &HashSet<String>| {
         name_format(body, &counts);
         seat(body, &orders, given);
+        seat_named(body, &whole);
     };
     super::for_each_owned_hook_body(app, &mut |class, body| seat(body, class.and_then(|c| given.get(c)).unwrap_or(&any)));
     let by_path = controllers_by_path(app);
@@ -136,6 +138,59 @@ fn name_format(expr: &mut Expr, counts: &HashMap<String, usize>) {
         Some(ExprNode::Hash { entries, .. }) => entries.insert(0, (key, format)),
         _ => args.push(Expr::new(span, ExprNode::Hash { entries: vec![(key, format)], kwargs: true })),
     }
+}
+
+/// The routes whose helper requires every segment, but for a name the app defines itself.
+fn whole_orders(app: &App) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::default();
+    for route in super::routes::flatten_routes_for_helpers(app).into_iter().filter(|r| r.named && !r.path_params.is_empty()) {
+        let whole = route.required_params == route.path_params.len() && super::routes::keyworded_segments(&route).is_empty();
+        for suffix in ["_path", "_url"] {
+            let names = if whole { route.path_params.clone() } else { Vec::new() };
+            out.entry(format!("{}{suffix}", route.as_name)).or_insert(names);
+        }
+    }
+    out.retain(|_, names| !names.is_empty());
+    super::for_each_method_name(app, &mut |name, _| {
+        out.remove(name.as_str());
+    });
+    out
+}
+
+/// `article_path(id: 1)` as `article_path(1)`, which is how the helper takes a segment: CRuby's reads the Hash, and a compiled
+/// tree's fills the segment with it.
+fn seat_named(expr: &mut Expr, orders: &HashMap<String, Vec<String>>) {
+    expr.node.for_each_child_mut(&mut |c| seat_named(c, orders));
+    let ExprNode::Send { recv, method, args, block: None, .. } = &mut *expr.node else { return };
+    if !names_a_route(recv.as_ref()) {
+        return;
+    }
+    let Some(names) = orders.get(method.as_str()) else { return };
+    let Some((last, positional)) = args.split_last() else { return };
+    let ExprNode::Hash { entries, kwargs: true } = &*last.node else { return };
+    if positional.iter().any(|a| matches!(&*a.node, ExprNode::Hash { .. } | ExprNode::Splat { .. } | ExprNode::KeywordSplat { .. })) {
+        return;
+    }
+    let mut named: Vec<Option<Expr>> = vec![None; names.len()];
+    let mut rest: Vec<(Expr, Expr)> = Vec::new();
+    for (k, v) in entries {
+        let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node else { return };
+        match names.iter().position(|n| n == value.as_str()) {
+            Some(at) => named[at] = Some(v.clone()),
+            None => rest.push((k.clone(), v.clone())),
+        }
+    }
+    let open = named.iter().filter(|n| n.is_none()).count();
+    // Not one that leaves a segment to the request, or to `default_url_options`.
+    if open == names.len() || open != positional.len() {
+        return;
+    }
+    let mut left = positional.iter().cloned();
+    let mut seated: Vec<Expr> = named.into_iter().filter_map(|n| n.or_else(|| left.next())).collect();
+    if !rest.is_empty() {
+        seated.push(Expr::new(last.span, ExprNode::Hash { entries: rest, kwargs: true }));
+    }
+    *args = seated;
 }
 
 struct Order {

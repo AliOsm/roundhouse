@@ -43,3 +43,11 @@ fn callers_that_know_less_of_the_record_share_the_partial() {
     let (_emitted, errors) = app().write("app/views/loans/new.html.erb", page).emit(BuildTarget::Spinel);
     assert!(!errors.iter().any(|e| e.contains("bind it differently")), "{errors:?}");
 }
+
+/// An outer builder handed on beside the nil record of an inner one, whose own builder is not.
+#[test]
+fn a_nil_record_itself_may_be_handed_on() {
+    let page = "<%= fields_for :card, @card do |g| %><%= fields_for :spare, Card.find_by(tag1: \"none\") do |f| %><%= render \"loans/card\", f: g, title: f.object.inspect %><% end %><% end %>";
+    let test = "require \"test_helper\"\n\nclass LoansControllerTest < ActionDispatch::IntegrationTest\n  test \"nil\" do\n    get \"/loans/new\"\n    assert_response :success\n    assert_includes response.body, %(<label for=\"card_tag1\">nil</label>)\n  end\nend\n";
+    app().write("app/views/loans/new.html.erb", page).write(TEST, test).run_test(TEST).assert_passes();
+}

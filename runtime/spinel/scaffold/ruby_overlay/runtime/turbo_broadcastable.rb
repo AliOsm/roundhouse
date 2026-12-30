@@ -9,16 +9,12 @@ module Turbo
         model_name.plural
       end
 
-      def suppressing_turbo_broadcasts
-        before = Thread.current[:__rh_suppressing_turbo_broadcasts]
-        Thread.current[:__rh_suppressing_turbo_broadcasts] = true
-        yield
-      ensure
-        Thread.current[:__rh_suppressing_turbo_broadcasts] = before
+      def suppressing_turbo_broadcasts(&block)
+        Turbo::Broadcastable.suppressing(name, &block)
       end
 
       def suppressed_turbo_broadcasts?
-        Thread.current[:__rh_suppressing_turbo_broadcasts] == true
+        Turbo::Broadcastable.suppressed?(name)
       end
 
       # The name `broadcasts_refreshes`' callbacks ask by (runtime/ruby/active_record/base.rb).
