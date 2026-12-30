@@ -24,6 +24,10 @@
 //! (article_broadcasts, views suite) tracked in
 //! `project_lowered_ir_gaps_for_runnability`.
 
+#[path = "support/helper_simple_format_app.rs"]
+mod helper_simple_format_app;
+#[path = "spinel_toolchain/helper_simple_format.rs"]
+mod helper_simple_format;
 #[path = "support/layout_by_action_app.rs"]
 mod layout_by_action_app;
 #[path = "spinel_toolchain/layout_by_action.rs"]
