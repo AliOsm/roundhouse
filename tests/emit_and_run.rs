@@ -23098,6 +23098,10 @@ mod recurring_task_api;
 mod job_instance_enqueue;
 #[path = "emit_and_run/delegate_missing_to.rs"]
 mod delegate_missing_to;
+#[path = "support/delegate_over_ignored_column_app.rs"]
+mod delegate_over_ignored_column_app;
+#[path = "emit_and_run/delegate_over_ignored_column.rs"]
+mod delegate_over_ignored_column;
 #[path = "emit_and_run/job_rescue_from.rs"]
 mod job_rescue_from;
 #[path = "emit_and_run/enqueue_callback_abort.rs"]
