@@ -1783,7 +1783,7 @@ module ActiveRecord
         attrs = scope_attributes
         owned = @__assoc_owner && @__assoc_name
         # Rails answers nil when one of them is not valid, and writes none; through another list it raises.
-        Base.transaction do
+        @model.transaction do
           flat.each do |rec|
             attrs.each do |k, v|
               setter = :"#{k}="
@@ -1859,7 +1859,7 @@ module ActiveRecord
     # Rails' `delete_records` for a has_many: each of `records` is destroyed, deleted, or left in its table without its owner.
     def _leave_owner(records, dependent)
       saved = records.reject(&:new_record?)
-      Base.transaction do
+      @model.transaction do
         if dependent == :destroy
           saved.each(&:destroy!)
         elsif !saved.empty?

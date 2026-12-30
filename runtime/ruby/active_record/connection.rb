@@ -3248,7 +3248,7 @@ module ActiveRecord
       added = _left_out(wanted, rest)
       ids = []
       gone.each { |record| ids << record._primary_key_value unless record.new_record? }
-      ActiveRecord::Base.transaction do
+      self.class.transaction do
         _leave_list(name, gone, ids, :delete) if gone.length > 0
         added.each { |record| _save_in_list(name, record, true) }
       end

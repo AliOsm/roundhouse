@@ -2749,7 +2749,7 @@ module ActiveRecord
       return self if owner.nil? || name.nil?
       rows = @records
       rows = [] if rows.nil? && owner.new_record?
-      ActiveRecord::Base.transaction do
+      @model.transaction do
         records.each do |record|
           if !owner.new_record?
             owner._save_in_list(name, record, true)
@@ -2772,7 +2772,7 @@ module ActiveRecord
       ids = []
       records.each { |record| ids << record._primary_key_value unless record.new_record? }
       left = 0
-      ActiveRecord::Base.transaction { left = owner._leave_list(name, records, ids, how) }
+      @model.transaction { left = owner._leave_list(name, records, ids, how) }
       rows = @records
       @records = owner._without(rows, records) unless rows.nil?
       @list_held = owner._without(waiting_records, records)
