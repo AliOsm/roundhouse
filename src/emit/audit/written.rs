@@ -33,9 +33,11 @@ struct Call {
     method: String,
     line: usize,
     problem: String,
+    /// A name a template calls without a receiver, which its module does not define.
+    unanswered_in_template: bool,
 }
 
-pub(super) fn findings(index: &Index, classes: &[LibraryClass], files: &[(String, String)]) -> Vec<Diagnostic> {
+pub(super) fn findings(index: &Index, classes: &[LibraryClass], files: &[(String, String)], sources: &[crate::span::SourceFile]) -> Vec<Diagnostic> {
     let mut held: HashMap<&str, Vec<&LibraryClass>> = HashMap::default();
     for lc in classes {
         held.entry(lc.name.0.as_str()).or_default().push(lc);
@@ -54,10 +56,24 @@ pub(super) fn findings(index: &Index, classes: &[LibraryClass], files: &[(String
             let Some(lcs) = held.get(call.owner.as_str()) else { continue };
             let total = call.caller.as_ref().and_then(|c| counts.get(&(call.owner.clone(), c.clone(), call.method.clone()))).copied();
             let span = source_span(lcs, &call, total.unwrap_or(0));
-            out.push(warning(span, &call.target, &call.method, format!("{} ({path}:{})", call.problem, call.line)));
+            let mut found = warning(span, &call.target, &call.method, format!("{} ({path}:{})", call.problem, call.line));
+            if call.unanswered_in_template && template_spells(sources, span, &call.method) {
+                found.severity = crate::diagnostic::Severity::Error;
+                found.message = format!("the view calls `{}`, which the emitted Ruby defines nowhere it can reach", call.method);
+            }
+            out.push(found);
         }
     }
     out
+}
+
+/// Whether the app's file at `span` spells `method` as a word of its own. A call the compiler wrote is not the app's.
+fn template_spells(sources: &[crate::span::SourceFile], span: Span, method: &str) -> bool {
+    let Some(file) = (span.file.0 as usize).checked_sub(1).and_then(|i| sources.get(i)) else { return false };
+    let of_a_name = |c: char| c.is_alphanumeric() || c == '_';
+    file.text.match_indices(method).any(|(at, _)| {
+        !file.text[..at].ends_with(of_a_name) && !file.text[at + method.len()..].starts_with(of_a_name)
+    })
 }
 
 fn last_segment(name: &str) -> &str {
@@ -228,7 +244,10 @@ impl<'pr> Visit<'pr> for Reader<'_> {
         {
             let start = node.message_loc().unwrap_or_else(|| node.location()).start_offset();
             let line = self.text.as_bytes()[..start].iter().filter(|b| **b == b'\n').count() + 1;
-            self.found.push(Call { owner: self.owner.clone(), caller: self.caller.clone(), nth, target, method: method.clone(), line, problem });
+            let unanswered_in_template = node.receiver().is_none()
+                && self.owner.starts_with("Views::")
+                && self.index.defines(&target, &method, true) == Lookup::Missing;
+            self.found.push(Call { owner: self.owner.clone(), caller: self.caller.clone(), nth, target, method: method.clone(), line, problem, unanswered_in_template });
         }
         // `Class.new { … }`, `instance_exec(…) { … }`: the block's bare calls are another object's.
         let other_self = node.block().is_some_and(|b| b.as_block_node().is_some())
@@ -337,7 +356,7 @@ mod tests {
     fn findings(src: &str) -> Vec<String> {
         let classes = crate::ingest::ingest_library_classes(src.as_bytes(), "a.rb").expect("ingest");
         let files = [("a.rb".to_string(), src.to_string())];
-        super::findings(&super::Index::of(&files), &classes, &files).into_iter().map(|d| d.message).collect()
+        super::findings(&super::Index::of(&files), &classes, &files, &[]).into_iter().map(|d| d.message).collect()
     }
 
     #[test]
@@ -489,7 +508,7 @@ mod tests {
         let src = "module Helpers\n  def self.a\n    1\n  end\nend\n\nmodule Holder\n  VALUE = Helpers.missing\nend\n";
         let classes = crate::ingest::ingest_library_classes(src.as_bytes(), "a.rb").expect("ingest");
         let files = [("a.rb".to_string(), src.to_string())];
-        let found = super::findings(&super::Index::of(&files), &classes, &files);
+        let found = super::findings(&super::Index::of(&files), &classes, &files, &[]);
         assert_eq!(found.len(), 1);
         assert!(!found[0].span.is_synthetic());
     }

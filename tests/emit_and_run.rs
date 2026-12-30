@@ -17987,6 +17987,8 @@ mod data_attribute_values;
 mod string_bytes;
 #[path = "support/helper_escaping_app.rs"]
 mod helper_escaping_app;
+#[path = "emit_and_run/undefined_view_helper.rs"]
+mod undefined_view_helper;
 #[path = "emit_and_run/helper_escaping.rs"]
 mod helper_escaping;
 #[path = "emit_and_run/class_body_unknown_call.rs"]
