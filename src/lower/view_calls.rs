@@ -29,7 +29,7 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
     let mut modules = std::mem::take(&mut lowered.test_modules);
     let mut count = 0;
     for tm in modules.iter_mut().filter(|tm| called(tm)) {
-        let own: Vec<Symbol> = tm.helpers.iter().map(|m| m.name.clone()).collect();
+        let own: Vec<Symbol> = tm.helpers.iter().map(|m| &m.name).chain(tm.included_module_methods()).cloned().collect();
         let constants: Vec<Symbol> =
             tm.constants.iter().map(|(n, _)| n.clone()).chain(tm.inner_classes.iter().map(|c| c.name.0.clone())).collect();
         let host = Host { dir: TESTS, own: &own, constants: &constants, views: None };
@@ -48,7 +48,7 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
         let (mut own, dirs) = lineage(&app.controllers, at);
         // A concern's method is the controller's too, and no template's.
         let modules = app.library_classes.iter().filter(|lc| lc.is_module && !app.helper_modules.contains(&lc.name));
-        own.extend(modules.flat_map(|lc| lc.methods()).map(|m| m.name.clone()).filter(|name| !app.helper_method_index.contains_key(name)));
+        own.extend(modules.flat_map(|lc| lc.methods()).map(|m| m.name.clone()).filter(|name| name.as_str() != "render" && !app.helper_method_index.contains_key(name)));
         let host = Host { dir: STREAMS, own: &own, constants: &[], views: Some(&dirs) };
         for item in &mut controllers[at].body {
             let body = match item {
@@ -219,12 +219,12 @@ fn extract(e: &mut Expr, host: &Host, forms: &crate::lower::turbo_stream_forms::
     let span = e.span;
     let mut call = e.clone();
     channel_by_name(&mut call);
-    let mut given = Given { own: host.own, constants: host.constants, values: Vec::new(), refused: false };
+    let mut given = Given { own: host.own, constants: host.constants, values: Vec::new(), refused: false, always: true, taken: names_in(e) };
     if let Some(dirs) = host.views {
         as_in_a_template(&mut call, dirs, app, &mut given.refused);
     }
     given.take(&mut call, &mut Vec::new());
-    if given.refused || matches!(&*call.node, ExprNode::Send { method, .. } if host.own.contains(method)) {
+    if given.refused || matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if host.own.contains(method)) {
         return;
     }
     let stem = format!("call_{count}");
@@ -273,17 +273,32 @@ struct Given<'a> {
     /// In the order Ruby would read them.
     values: Vec<(String, Expr)>,
     refused: bool,
+    /// Whether what is read here is read once however the call runs: not in a block, nor in one arm of a choice.
+    always: bool,
+    /// The names the call itself holds, which one made here must not be.
+    taken: crate::det::HashSet<String>,
 }
 
 impl Given<'_> {
+    fn fresh(&mut self, name: &str) -> String {
+        let mut name = name.to_string();
+        while !self.taken.insert(name.clone()) {
+            name.push('_');
+        }
+        name
+    }
+
     fn take(&mut self, e: &mut Expr, bound: &mut Vec<Symbol>) {
         let (name, held) = match &*e.node {
             ExprNode::Var { name, .. } if !bound.contains(name) => (name.as_str().to_string(), e.clone()),
-            ExprNode::Ivar { name } => (format!("held_{}", name.as_str()), e.clone()),
+            ExprNode::Ivar { name } => {
+                let given = self.values.iter().find(|(_, v)| matches!(&*v.node, ExprNode::Ivar { name: n } if n == name)).map(|(n, _)| n.clone());
+                (given.unwrap_or_else(|| self.fresh(&format!("held_{}", name.as_str()))), e.clone())
+            }
             // Each call its own: it may answer another value the next time.
             ExprNode::Send { recv: None, method, block: None, .. } if self.own.contains(method) => {
-                self.refused = self.refused || reads_any(e, bound);
-                (format!("own_{}_{}", method.as_str().trim_end_matches(['?', '!']), self.values.len()), e.clone())
+                self.refused = self.refused || !self.always || reads_any(e, bound);
+                (self.fresh(&format!("own_{}_{}", method.as_str().trim_end_matches(['?', '!']), self.values.len())), e.clone())
             }
             ExprNode::Send { recv: None, method, .. } if self.own.contains(method) => {
                 self.refused = true;
@@ -308,8 +323,16 @@ impl Given<'_> {
                 let before = bound.len();
                 bound.extend(rest_param.iter().chain(block_param.iter()).cloned());
                 bound.extend(params.iter().cloned().chain(extra_params.iter().map(|p| p.name.clone())).chain(block_locals.iter().cloned()));
+                let always = std::mem::replace(&mut self.always, false);
                 e.node.for_each_child_mut(&mut |c| self.take(c, bound));
+                self.always = always;
                 bound.truncate(before);
+                return;
+            }
+            ExprNode::If { .. } | ExprNode::BoolOp { .. } | ExprNode::Case { .. } => {
+                let always = std::mem::replace(&mut self.always, false);
+                e.node.for_each_child_mut(&mut |c| self.take(c, bound));
+                self.always = always;
                 return;
             }
             _ => {
@@ -317,11 +340,6 @@ impl Given<'_> {
                 return;
             }
         };
-        // `@item` beside a local `held_item`.
-        let mut name = name;
-        while self.values.iter().any(|(n, v)| *n == name && std::mem::discriminant(&*v.node) != std::mem::discriminant(&*held.node)) {
-            name.push('_');
-        }
         *e.node = ExprNode::Var { id: VarId(0), name: Symbol::from(name.as_str()) };
         if !self.values.iter().any(|(n, _)| *n == name) {
             self.values.push((name, held));
@@ -333,4 +351,21 @@ fn reads_any(e: &Expr, bound: &[Symbol]) -> bool {
     let mut found = matches!(&*e.node, ExprNode::Var { name, .. } if bound.contains(name));
     e.node.for_each_child(&mut |c| found = found || reads_any(c, bound));
     found
+}
+
+fn names_in(e: &Expr) -> crate::det::HashSet<String> {
+    fn walk(e: &Expr, out: &mut crate::det::HashSet<String>) {
+        match &*e.node {
+            ExprNode::Var { name, .. } => drop(out.insert(name.as_str().to_string())),
+            ExprNode::Lambda { params, extra_params, block_locals, rest_param, block_param, .. } => {
+                let names = params.iter().chain(extra_params.iter().map(|p| &p.name)).chain(block_locals).chain(rest_param).chain(block_param);
+                out.extend(names.map(|n| n.as_str().to_string()));
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    let mut out = crate::det::HashSet::default();
+    walk(e, &mut out);
+    out
 }

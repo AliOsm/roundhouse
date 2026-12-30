@@ -19,7 +19,7 @@ pub fn apply(app: &mut App, target: BuildTarget) {
     let models: crate::det::HashSet<ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
     for tm in &mut app.test_modules {
         // An app's own of the name is its harness's to call.
-        if !integration(tm) || tm.helpers.iter().any(|m| ASSERTIONS.contains(&m.name.as_str())) {
+        if !integration(tm) || tm.helpers.iter().map(|m| &m.name).chain(tm.included_module_methods()).any(|name| ASSERTIONS.contains(&name.as_str())) {
             continue;
         }
         tm.setup.iter_mut().for_each(|b| rewrite(b, &models));
@@ -72,7 +72,7 @@ fn checks(e: &Expr, models: &crate::det::HashSet<ClassId>) -> Option<Expr> {
             selector.attribute("target", element(std::slice::from_ref(&target), models)?);
         }
         if let Some(targets) = targets {
-            selector.attribute("targets", text(targets)?);
+            selector.attribute("targets", given_text(targets)?);
         }
         let status = status.unwrap_or_else(|| symbol("ok", span));
         out.push(call(None, "assert_response", vec![status], span));
@@ -87,7 +87,7 @@ fn checks(e: &Expr, models: &crate::det::HashSet<ClassId>) -> Option<Expr> {
         selector.attribute("id", element(ids, models)?);
         for (name, value) in given {
             if let Some(value) = value {
-                selector.attribute(name, text(value)?);
+                selector.attribute(name, given_text(value)?);
             }
         }
     }
@@ -141,6 +141,14 @@ fn text(e: Expr) -> Option<Vec<InterpPart>> {
         ExprNode::StringInterp { parts } => parts.clone(),
         _ => vec![InterpPart::Expr { expr: e }],
     })
+}
+
+/// Not one that may be nil, whose attribute turbo-rails leaves out.
+fn given_text(e: Expr) -> Option<Vec<InterpPart>> {
+    let sure = matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::StringInterp { .. })
+        || matches!(e.ty, Some(Ty::Str | Ty::Sym | Ty::Int))
+        || matches!(&*e.node, ExprNode::Send { recv: None, method, .. } if method.as_str().ends_with("_path") || method.as_str().ends_with("_url"));
+    if sure { text(e) } else { None }
 }
 
 /// A record's element id, or the ids joined. Not one of no known type, which may be either.

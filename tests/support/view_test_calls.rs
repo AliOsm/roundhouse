@@ -22,6 +22,8 @@ class FramesHelperTest < ActionView::TestCase
     subject = "tray"
     held_held = "x"
     assert_dom_equal %(<turbo-frame id="tray" class="x" target="article_#{@held.id}"></turbo-frame>), turbo_frame_tag(subject, class: held_held, target: dom_id(@held))
+    @item = "outer"
+    assert_dom_equal %(<turbo-frame id="tray">outer</turbo-frame>), turbo_frame_tag("tray") { ["in"].map { |held_item| @item }.join }
     [1, 2].each { |n| assert_dom_equal %(<turbo-frame id="n_#{n}"></turbo-frame>), turbo_frame_tag("n", n) }
   end
 

@@ -727,7 +727,8 @@ impl<'a> Records<'a> {
         };
         // One of no known type, by the model it is named after: another answers no id of an element, and Ruby raises.
         let model = self.model_of(of).filter(|_| matches!(of.ty, Some(Ty::Class { .. }))).or_else(|| self.named_after(of).filter(|m| !m.rowless))?;
-        element_id(model, of, prefix.as_deref(), span)
+        // A key may be text of the app's users.
+        Some(escaped(element_id(model, of, prefix.as_deref(), span)?, span))
     }
 
     fn named_record<'m>(&'m self, e: &Expr, model: &'m Kind<'a>, record: &Expr) -> Option<&'m Kind<'a>> {
@@ -761,7 +762,7 @@ impl<'a> Records<'a> {
         };
         let mut named = e.clone();
         if let ExprNode::Send { args, .. } = &mut *named.node {
-            args[0] = sure;
+            args.splice(..positional.len(), [sure]);
         }
         let sent = self.call(&named, owner)?;
         let cond = Expr { ty: Some(Ty::Bool), ..missing };

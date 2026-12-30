@@ -260,7 +260,17 @@ pub(super) fn turbo_stream_named(target: &Expr, all: bool, ctx: &ViewCtx) -> Exp
     if !(all && record) {
         return value;
     }
-    string_interp(vec![InterpPart::Text { value: "#".to_string() }, InterpPart::Expr { expr: value }])
+    string_interp(vec![InterpPart::Text { value: "#".to_string() }, InterpPart::Expr { expr: in_an_attribute(value) }])
+}
+
+/// Text for an attribute: a record's key may be its users' own.
+fn in_an_attribute(value: Expr) -> Expr {
+    let settled = match &*value.node {
+        ExprNode::Lit { .. } => true,
+        ExprNode::Send { method, .. } => method.as_str() == "html_escape",
+        _ => false,
+    };
+    if settled { value } else { view_helpers_call("html_escape", vec![value]) }
 }
 
 /// The element with its content: a selector's is written here, as no target's `Broadcasts` takes one.
@@ -1668,7 +1678,8 @@ pub(super) fn record_url(record: &Expr, ctx: &ViewCtx) -> Option<Expr> {
     let member = by_type.or_else(|| emit_url_arg(record, ctx, true))?;
     let Some(Ty::Class { id, .. }) = record.ty.as_ref().map(Ty::peel_nilable) else { return Some(member) };
     let collection = format!("{}_path", crate::naming::pluralize_snake(&snake_case(id.0.as_str()).replace("::", "_")));
-    if ctx.route_helper_arity.get(collection.as_str()) != Some(&0) {
+    // Not one a call answers, which would be made again to be asked.
+    if ctx.route_helper_arity.get(collection.as_str()) != Some(&0) || bare_record_name(record).is_none() {
         return Some(member);
     }
     let mut saved = send(Some(record.clone()), "persisted?", Vec::new(), None, false);

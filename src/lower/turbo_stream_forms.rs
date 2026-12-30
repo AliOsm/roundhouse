@@ -115,7 +115,7 @@ impl Forms {
             // The other arms' options and block are not read where there is content.
             let turbo: Vec<(Expr, Expr)> = entries.iter().filter(|(k, _)| named(k, "method")).cloned().collect();
             if let Some(record) = self.typed(content) {
-                return (!self.names_itself(content) || !turbo.is_empty())
+                return (!self.names_itself(content, record) || !turbo.is_empty())
                     .then(|| with(&turbo, None, Some(ruby_block(self.render(record, content, e.span), e.span))))
                     .flatten();
             }
@@ -195,8 +195,9 @@ impl Forms {
     }
 
     /// Whether `view_to_library` finds the record's partial by the name it is held under.
-    fn names_itself(&self, e: &Expr) -> bool {
-        crate::lower::view_to_library::bare_record_name(e).is_some_and(|n| self.by_name.contains_key(&n))
+    fn names_itself(&self, e: &Expr, record: &(String, String)) -> bool {
+        let class = crate::lower::view_to_library::bare_record_name(e).and_then(|n| self.by_name.get(&n));
+        class.and_then(|class| self.partials.get(class)) == Some(record)
     }
 
     fn render(&self, (path, local): &(String, String), record: &Expr, span: Span) -> Expr {

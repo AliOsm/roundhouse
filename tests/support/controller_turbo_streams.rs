@@ -6,7 +6,7 @@ pub const TEST: &str = "test/controllers/lists_controller_test.rb";
 
 pub fn overlay() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
-        .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  resources :lists, only: %i[show] do\n    member do\n      get :redirect\n      get :many\n      get :partials\n      get :framed\n    end\n  end\n")
+        .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  resources :lists, only: %i[show update] do\n    member do\n      get :redirect\n      get :many\n      get :partials\n      get :framed\n    end\n  end\n")
         .write("app/controllers/concerns/numbered.rb", "module Numbered\n  extend ActiveSupport::Concern\n\n  private\n\n  def next_number\n    @number = @number.to_i + 1\n  end\nend\n")
         .write(
             "app/controllers/lists_controller.rb",
@@ -19,6 +19,10 @@ pub fn overlay() -> emit_and_run::Overlay {
     respond_to do |format|
       format.turbo_stream { render turbo_stream: turbo_stream.update("list", "plain <b>text</b>") }
     end
+  end
+
+  def update
+    render turbo_stream: turbo_stream.update("list", html: "<")
   end
 
   def redirect
@@ -70,6 +74,11 @@ class ListsControllerTest < ActionDispatch::IntegrationTest
   test "an action of the app's" do
     get redirect_list_url(@article, format: :turbo_stream)
     assert_equal %(<turbo-stream action="redirect" target="/articles/#{@article.id}"><template></template></turbo-stream>), response.body
+  end
+
+  test "from an action of the builder's own name" do
+    patch list_url(@article, format: :turbo_stream)
+    assert_equal %(<turbo-stream action="update" target="list"><template>&lt;</template></turbo-stream>), response.body
   end
 
   test "several" do
