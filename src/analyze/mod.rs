@@ -101,6 +101,7 @@ use render::{
     extract_partial_render_sites, is_layout_view_name, is_partial_view_name,
 };
 pub(crate) use body::{never_falsy, union_of};
+pub(crate) use body::is_bigdecimal;
 pub(crate) use body::rebound_names;
 pub use preload::{missing_preload_report, PreloadCoverage};
 

@@ -1,4 +1,4 @@
-// Not `Integer#to_d` / `Float#to_d` / `BigDecimal#floor` as written: `to_d` is a `bigdecimal/util` reopen no emitted tree loads and spinel cannot dispatch, and spinel's BigDecimal rounds only through `round`.
+// Not `Integer#to_d` or `Float#to_d` as written: `to_d` is a `bigdecimal/util` reopen no emitted tree loads and spinel cannot dispatch.
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
@@ -49,20 +49,6 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
             let mut support = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] });
             support.ty = Some(Ty::Class { id: ClassId(Symbol::from("ActiveSupport")), args: vec![].into() });
             send(span, Some(support), "loose_to_d", vec![r.clone()], bigdecimal())
-        }
-        ("floor" | "ceil", Some(t), _) if is_decimal(t) && args.len() <= 1 => {
-            let mode = if method.as_str() == "floor" { "floor" } else { "ceiling" };
-            let mut sym = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(mode) } });
-            sym.ty = Some(Ty::Sym);
-            match args.first() {
-                Some(digits) => send(span, Some(r.clone()), "round", vec![digits.clone(), sym], bigdecimal()),
-                None => {
-                    let mut zero = Expr::new(span, ExprNode::Lit { value: Literal::Int { value: 0 } });
-                    zero.ty = Some(Ty::Int);
-                    let rounded = send(span, Some(r.clone()), "round", vec![zero, sym], bigdecimal());
-                    send(span, Some(rounded), "to_i", vec![], Ty::Int)
-                }
-            }
         }
         _ => return,
     };
