@@ -7,7 +7,8 @@ pub fn app() -> Overlay {
         .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :papers, only: :index\nend\n")
         .write("db/schema.rb", SCHEMA)
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
-        .write("app/models/paper.rb", "class Paper < ApplicationRecord\n  validates :name, presence: true\nend\n")
+        .write("app/models/paper.rb", PAPER)
+        .write("app/models/concerns/counted.rb", COUNTED)
         .write("app/models/note_paper.rb", NOTE)
         .write("app/models/map_paper.rb", MAP)
         .write("app/models/mark.rb", "class Mark < ApplicationRecord\n  belongs_to :paper\n  validates :text, presence: true\nend\n")
@@ -33,6 +34,32 @@ const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
   create_table "folds" do |t|
     t.integer "paper_id"
     t.string "side"
+  end
+end
+"##;
+
+const PAPER: &str = r##"class Paper < ApplicationRecord
+  include Counted
+  after_save :tag_folds
+  validates :name, presence: true
+
+  def tag_folds
+    Fold.where(paper_id: id, side: "back").update_all(side: "tagged")
+  end
+end
+"##;
+
+const COUNTED: &str = r##"module Counted
+  extend ActiveSupport::Concern
+
+  included do
+    after_save :count_folds
+  end
+
+  attr_reader :counted
+
+  def count_folds
+    @counted = Fold.where(paper_id: id, side: "back").count
   end
 end
 "##;
@@ -70,6 +97,12 @@ class PaperTest < ActiveSupport::TestCase
     assert map.save
     assert_equal ["left", "right"], Fold.order(:id).map(&:side)
     assert_equal [map.id, map.id], Fold.order(:id).map(&:paper_id)
+  end
+
+  test "the model's own callbacks find the records saved" do
+    map = MapPaper.create!(name: "coast", folds_attributes: [{ side: "left" }, { side: "back" }])
+    assert_equal 1, map.counted
+    assert_equal ["left", "tagged"], Fold.order(:id).map(&:side)
   end
 
   test "one is changed by its id, and one of another paper is not found" do

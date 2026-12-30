@@ -401,6 +401,23 @@ fn runs_before_after_save(callback: &str) -> bool {
     matches!(callback, "set_callback" | "after_create" | "after_update" | "around_create" | "around_update" | "around_save")
 }
 
+/// Whether the model has a callback around its save that is not one plain `after_save`, which could be put after the moved one's.
+fn wraps_the_save(model: &crate::dialect::Model) -> bool {
+    model.body.iter().any(|item| {
+        matches!(item, ModelBodyItem::Unknown { expr, .. }
+            if matches!(&*expr.node, ExprNode::Send { recv: None, method, .. } if matches!(method.as_str(), "around_save" | "after_save" | "set_callback")))
+    })
+}
+
+/// Puts the model's `after_save` callbacks after the moved declarations: Rails saves a `has_many`'s records before any of them.
+fn save_records_first(model: &mut crate::dialect::Model) {
+    let (after, mut body): (Vec<_>, Vec<_>) = std::mem::take(&mut model.body)
+        .into_iter()
+        .partition(|item| matches!(item, ModelBodyItem::Callback { callback, .. } if matches!(callback.hook, crate::dialect::CallbackHook::AfterSave)));
+    body.extend(after);
+    model.body = body;
+}
+
 /// Whether `class` has `ancestor` above it.
 fn descends(app: &App, class: &ClassId, ancestor: &ClassId) -> bool {
     let mut at = class.0.to_string();
@@ -505,15 +522,16 @@ pub(super) fn apply(
             let writer = format!("{name}_attributes=");
             app.library_classes.iter().any(|lc| (lc.is_module || descends(app, &h.class, &lc.name)) && lc.methods().any(|m| m.name.as_str() == writer))
         };
-        // A callback of a class under it, as one after the call in its own body.
+        // A callback of a class under it, or of another opening of its own, as one after the call in its own body.
         let below = app.library_classes.iter().any(|lc| {
-            descends(app, &lc.name, &h.class)
+            (lc.name == h.class || descends(app, &lc.name, &h.class))
                 && lc.calls().any(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if runs_before_after_save(method.as_str())))
         });
-        let keep: Vec<bool> = h.nested.iter().map(|(_, names, _)| !below && names.iter().all(|name| moved(name) && !written(name) && !written_between(name))).collect();
+        let keep: Vec<bool> = h.nested.iter().map(|(_, names, _)| !below && !wraps_the_save(&app.models[*i]) && names.iter().all(|name| moved(name) && !written(name) && !written_between(name))).collect();
         let mut keep = keep.into_iter();
         h.nested.retain(|_| keep.next().unwrap_or(false));
     }
+    let nesting: crate::det::HashSet<usize> = placed.iter().filter(|(_, _, h)| !h.nested.is_empty()).map(|(_, i, _)| *i).collect();
     for (_, i, mut h) in placed {
         require_parents(&mut h, required_by_default);
         limit_dependents(&mut h, &mut app.models[i]);
@@ -557,6 +575,9 @@ pub(super) fn apply(
         if let Some(lc) = app.library_classes.iter_mut().find(|c| c.name == h.class) {
             lc.retain_calls(|call| !h.calls.contains(&(call.span.start, call.span.end)));
         }
+    }
+    for i in nesting {
+        save_records_first(&mut app.models[i]);
     }
 }
 

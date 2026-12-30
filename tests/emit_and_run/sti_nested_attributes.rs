@@ -37,6 +37,10 @@ fn one_the_model_cannot_stand_for_is_reported() {
             format!("{many}\n  accepts_nested_attributes_for :folds"),
             own,
         ),
+        (
+            format!("{many}\n  accepts_nested_attributes_for :folds"),
+            "  around_save :told\n\n  def told\n    yield\n  end\n",
+        ),
     ] {
         let (_emitted, errors) = app()
             .write(
@@ -94,4 +98,21 @@ fn one_beside_other_subclasses_is_reported() {
             "{above}{below}: {errors:?}"
         );
     }
+}
+
+/// Which opening Rails loads first is not known here.
+#[test]
+fn a_callback_in_another_opening_is_reported() {
+    let (_emitted, errors) = app()
+        .write(
+            "app/models/map_paper_tags.rb",
+            "class MapPaper < Paper\n  after_create :tag_folds\nend\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("accepts_nested_attributes_for") && e.contains("MapPaper")),
+        "{errors:?}"
+    );
 }
