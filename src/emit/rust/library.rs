@@ -1142,6 +1142,40 @@ fn constructor_helpers(
         helpers.insert(key, alias);
     }
     if let Some(helper) = stateful {
+        // The indexed initializer loop rereads the field so in-place mutations
+        // stay visible. Ruby keeps the original array if the field is rebound.
+        let mut pending = vec![&init.body];
+        while let Some(expr) = pending.pop() {
+            expr.node.for_each_child(&mut |c| pending.push(c));
+            let ExprNode::Send { recv: Some(r), method, block: Some(block), .. } = &*expr.node else { continue };
+            let ExprNode::Ivar { name } = &*r.node else { continue };
+            if method.as_str() != "each" || !matches!(r.ty, Some(Ty::Array { .. })) { continue; }
+            let mut seen = HashSet::default();
+            let mut body = vec![block];
+            while let Some(e) = body.pop() {
+                let writes = |target: &LValue| match target {
+                    LValue::Ivar { name: field } => field == name,
+                    LValue::Attr { recv, name: field } => field == name && matches!(&*recv.node, ExprNode::SelfRef),
+                    _ => false,
+                };
+                let replaces = match &*e.node {
+                    ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => writes(target),
+                    ExprNode::MultiAssign { targets, .. } => targets.iter().any(writes),
+                    ExprNode::Send { recv, method, .. }
+                        if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) => {
+                        if seen.insert(method) && let Some(callee) = methods.get(method.as_str()) {
+                            body.push(&callee.body);
+                        }
+                        method.as_str().strip_suffix('=') == Some(name.as_str())
+                    }
+                    _ => false,
+                };
+                if replaces {
+                    return Err(format!("{}#initialize: reassigning @{name} during @{name}.each is unsupported", class.name.0));
+                }
+                e.node.for_each_child(&mut |c| body.push(c));
+            }
+        }
         let mut name = "__rh_initialize".to_string();
         while occupied.contains(&name) { name.push('_'); }
         return Ok((HashMap::default(), Some(super::method::ReceiverInit { name, helper })));

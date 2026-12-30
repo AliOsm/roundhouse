@@ -219,6 +219,8 @@ end
         ("[[x = bump], {y: (y = bump)}]; @count = x + y", 5, 5),
         ("return [[@values, bump], {x: @values, y: bump}]", 3, 3),
         ("if flag; @values; else; bump; end", 1, 2),
+        (r#"if flag; "a"; else; "v#{bump}"; end"#, 1, 2),
+        (r#"if flag; "v#{bump}"; else; "a"; end"#, 2, 1),
         ("case @count; when 1; bump; end", 2, 2),
         ("@count = flag ? 7 : 9", 7, 9),
         (r#"callback = -> { return "a" if flag; "b" }; bump if callback.call == "a""#, 2, 1),
@@ -256,6 +258,43 @@ fn main() {{
 "#));
         compile_and_run(&rs);
     }
+}
+
+#[test]
+fn initializer_each_keeps_in_place_mutation_but_rejects_rebinding_the_array() {
+    let rbs = r#"
+class Sample
+  @values: Array[Integer]
+  @count: Integer
+  def initialize: (Array[Integer] values) -> void
+  def replace: () -> Integer
+  def relay: () -> Integer
+  def visit: () -> Integer
+end
+"#;
+    let emit = |body: &str| {
+        let source = format!(r#"
+class Sample
+  def initialize(values)
+    @values = values
+    @count = 0
+    @values.each {{ {body} }}
+  end
+  def replace; @values = [9]; @count; end
+  def relay; self.replace; end
+  def visit; @count += 1; @values.push(9) if @count == 1; @count; end
+end
+"#);
+        let classes = parse_library_with_rbs(source.as_bytes(), rbs, "sample.rb").unwrap();
+        rust::emit_library_classes(&classes)
+    };
+    for body in ["replace", "|n| relay", "visit; @values = [9]"] {
+        let err = emit(body).expect_err(body);
+        assert!(err.contains("reassigning @values during @values.each"), "{body}: {err}");
+    }
+    let mut rs = emit("visit").unwrap();
+    rs.push_str("fn main() { let s = Sample::new(vec![1, 2]); assert_eq!(s.count, 3); }");
+    compile_and_run(&rs);
 }
 
 #[test]

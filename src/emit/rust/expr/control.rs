@@ -241,7 +241,10 @@ pub(super) fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> St
         s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).is_some_and(|s| !s.replace("\\\\", "").replace("\\\"", "").contains('"'))
     };
     let is_owned = |s: &str| s.ends_with(".to_string()") || s.starts_with("format!(") || s.starts_with("ViewHelpers::raw(");
-    let (then_s, else_s) = if is_str_lit(then_branch) && owned(else_branch, &else_s) {
+    let (then_s, else_s) = if super::discarded_initializer_tail() {
+        // Both arms are complete statements. No string value escapes.
+        (then_s, else_s)
+    } else if is_str_lit(then_branch) && owned(else_branch, &else_s) {
         (format!("{then_s}.to_string()"), else_s)
     } else if is_str_lit(else_branch) && owned(then_branch, &then_s) {
         (then_s, format!("{else_s}.to_string()"))
