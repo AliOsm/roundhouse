@@ -37,10 +37,10 @@ mod child_form_model;
 mod route_params_app;
 #[path = "emit_and_run/route_params.rs"]
 mod route_params;
-#[path = "support/model_method_gaps_app.rs"]
-mod model_method_gaps_app;
-#[path = "emit_and_run/model_method_gaps.rs"]
-mod model_method_gaps;
+#[path = "support/macro_argument_block_app.rs"]
+mod macro_argument_block_app;
+#[path = "emit_and_run/macro_argument_block.rs"]
+mod macro_argument_block;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "emit_and_run/relation_argument_forms.rs"]
@@ -204,6 +204,10 @@ mod view_defs;
 mod prepended_form_app;
 #[path = "emit_and_run/prepended_form.rs"]
 mod prepended_form;
+#[path = "support/date_from_parts_app.rs"]
+mod date_from_parts_app;
+#[path = "emit_and_run/date_from_parts.rs"]
+mod date_from_parts;
 #[path = "support/local_object_defs_app.rs"]
 mod local_object_defs_app;
 #[path = "emit_and_run/local_object_defs.rs"]
@@ -723,6 +727,10 @@ mod turbo_view_helpers;
 mod turbo_target_escape_contract;
 #[path = "emit_and_run/turbo_target_escape.rs"]
 mod turbo_target_escape;
+#[path = "support/test_bodies.rs"]
+mod test_bodies_contract;
+#[path = "emit_and_run/test_bodies.rs"]
+mod test_bodies;
 #[path = "support/test_creates.rs"]
 mod test_creates_contract;
 #[path = "emit_and_run/test_creates.rs"]
@@ -889,6 +897,10 @@ mod controller_test_case;
 mod assert_recognizes;
 #[path = "emit_and_run/assert_routing.rs"]
 mod assert_routing;
+#[path = "support/model_method_gaps_app.rs"]
+mod model_method_gaps_app;
+#[path = "emit_and_run/model_method_gaps.rs"]
+mod model_method_gaps;
 #[path = "emit_and_run/test_folders.rs"]
 mod test_folders;
 #[path = "emit_and_run/class_new_constants.rs"]
@@ -1398,6 +1410,8 @@ mod relation_from_aggregates;
 mod validates_exclusion;
 #[path = "emit_and_run/validates_lambda_conditions.rs"]
 mod validates_lambda_conditions;
+#[path = "emit_and_run/validates_length_bound_messages.rs"]
+mod validates_length_bound_messages;
 #[path = "emit_and_run/validates_format_flags.rs"]
 mod validates_format_flags;
 #[path = "emit_and_run/concern_included_constants.rs"]
@@ -1406,6 +1420,8 @@ mod concern_included_constants;
 mod validates_rule_on;
 #[path = "emit_and_run/validates_presence_allow_nil.rs"]
 mod validates_presence_allow_nil;
+#[path = "emit_and_run/validates_proc_messages.rs"]
+mod validates_proc_messages;
 #[path = "emit_and_run/validates_custom_message.rs"]
 mod validates_custom_message;
 #[path = "emit_and_run/presence_rails_blank.rs"]
@@ -3271,13 +3287,13 @@ fn human_attribute_name_answers_the_locale_on_spinel() {
     human_attribute_name_app().run_spinel(HUMAN_ATTRIBUTE_NAME_ASSERTIONS).assert_passes();
 }
 
+/// The runtime names one on an Active Record model; a form object has no such method there.
 #[test]
-fn human_attribute_name_on_a_dynamic_attribute_stays_an_error() {
+fn human_attribute_name_on_a_form_objects_dynamic_attribute_stays_an_error() {
     let (_emitted, errors) = emit_and_run::real_blog()
-        .edit(
-            "app/models/article.rb",
-            "  validates :title, presence: true\n",
-            "  validates :title, presence: true\n\n  def self.label_for(field)\n    Article.human_attribute_name(field)\n  end\n",
+        .write(
+            "app/models/signup.rb",
+            "class Signup\n  include ActiveModel::Model\n\n  attr_accessor :email\n\n  def self.label_for(field)\n    Signup.human_attribute_name(field)\n  end\nend\n",
         )
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("human_attribute_name")), "{errors:?}");
@@ -22795,6 +22811,10 @@ mod spin_test_missing_file;
 mod importmap_nonce_app;
 #[path = "emit_and_run/importmap_nonce.rs"]
 mod importmap_nonce;
+#[path = "support/importmap_preloads_app.rs"]
+mod importmap_preloads_app;
+#[path = "emit_and_run/importmap_preloads.rs"]
+mod importmap_preloads;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]

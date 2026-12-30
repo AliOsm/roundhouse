@@ -22,6 +22,7 @@ pub fn apply_reset_counters_lowering(app: &mut App) {
     let models = app.models.clone();
     let schema = app.schema.clone();
     super::for_each_hook_body(app, &mut |body| rewrite(body, &models, &schema));
+    super::for_each_test_body(app, &mut |body| rewrite(body, &models, &schema));
 }
 
 fn rewrite(expr: &mut Expr, models: &[Model], schema: &crate::schema::Schema) {

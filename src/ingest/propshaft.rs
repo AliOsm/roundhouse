@@ -425,7 +425,7 @@ fn digest_pins(pins: &mut Vec<crate::app::ImportmapPin>, paths: &BTreeMap<String
                 true
             }
             // Not every unresolved pin is missing: a gem's own assets (turbo-rails' `turbo.min.js`) are not in this table.
-            None => !(logical.starts_with("./") || logical.starts_with("../")),
+            None => !(pin.of_a_directory || logical.starts_with("./") || logical.starts_with("../")),
         }
     });
 }

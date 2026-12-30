@@ -417,7 +417,7 @@ pub(super) fn is_markup_helper_call(e: &Expr, ctx: &ViewCtx) -> bool {
                 super::walker::classify_template_helper(method.as_str(), args, *parenthesized, ctx),
                 Some(LinkTo { .. } | LinkToIf { .. } | ButtonTo { .. } | ContentTag { .. }
                     | CsrfMetaTags | CspMetaTag | TurboRefreshTag { .. } | StylesheetLinkTag { .. }
-                    | JavascriptImportmapTags { .. } | EngineImportmapTags { .. }
+                    | JavascriptImportmapTags { .. } | EngineImportmapTags { .. } | SettledImportmap { .. }
                     | TurboStreamFrom { .. } | ContentForGetter { .. })
             ))
 }
@@ -786,6 +786,9 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         // a constant; their per-target emit will migrate to the
         // method form when each target retires its lowered_importmap
         // emitter.
+        SettledImportmap { method, args } => {
+            Some(view_helpers_call(method, args.iter().map(|a| rewrite_helpers_in_expr(a, ctx)).collect()))
+        }
         JavascriptImportmapTags { entry: Some(entry) } => {
             let pins = super::send(
                 Some(Expr::new(
