@@ -73,8 +73,8 @@ fn broadcastable(class: &LibraryClass) -> bool {
 struct Records<'a> {
     models: HashMap<&'a str, Kind<'a>>,
     partials: Partials,
-    /// The partials with a Turbo Stream template and no HTML one.
-    streams: crate::det::HashSet<(String, String)>,
+    /// The partials with a Turbo Stream template, which may stand beside an HTML one of the name.
+    streams: Partials,
     /// The HTML templates that read nothing of a controller's, by the path a render names.
     alone: HashMap<String, (String, Symbol)>,
     /// Every method the app defines: a call of one of these names on a receiver of no known type may be the app's own.
@@ -90,8 +90,10 @@ pub(super) fn apply(app: &mut App) -> Vec<Diagnostic> {
     let before = given(app);
     let owners: Vec<Model> = app.models.clone();
     let classes: Vec<LibraryClass> = app.library_classes.iter().filter(|c| broadcastable(c)).cloned().collect();
-    let partials = crate::lower::view_to_library::partial_call_contracts(&app.views, &app.controllers, &app.library_classes, &app.models);
-    let records = Records { models: classes.iter().map(|c| (c.name.0.as_str(), Kind::of_class(c))).chain(owners.iter().map(|m| (m.name.0.as_str(), Kind::of_model(m)))).collect(), partials, streams: stream_partials(app), own: own_methods(app), alone: templates_alone(app) };
+    let (streams, pages): (Vec<_>, Vec<_>) = app.views.iter().cloned().partition(|v| v.format.as_str() == "turbo_stream");
+    let contracts = |views: &[crate::dialect::View]| crate::lower::view_to_library::partial_call_contracts(views, &app.controllers, &app.library_classes, &app.models);
+    let (partials, streams) = (contracts(&pages), contracts(&streams));
+    let records = Records { models: classes.iter().map(|c| (c.name.0.as_str(), Kind::of_class(c))).chain(owners.iter().map(|m| (m.name.0.as_str(), Kind::of_model(m)))).collect(), partials, streams, own: own_methods(app), alone: templates_alone(app) };
     for model in &mut app.models {
         let owner = records.models.get(model.name.0.as_str());
         for item in &mut model.body {
@@ -221,18 +223,6 @@ fn templates_alone(app: &App) -> HashMap<String, (String, Symbol)> {
 fn own_methods(app: &App) -> crate::det::HashSet<Symbol> {
     let models = app.models.iter().flat_map(|m| m.methods()).map(|m| m.name.clone());
     models.chain(app.library_classes.iter().flat_map(|c| c.methods()).map(|m| m.name.clone())).collect()
-}
-
-fn stream_partials(app: &App) -> crate::det::HashSet<(String, String)> {
-    let named = |stream: bool| {
-        app.views.iter().filter(move |v| (v.format.as_str() == "turbo_stream") == stream).filter_map(|v| {
-            let (dir, base) = v.name.as_str().rsplit_once('/')?;
-            let base = base.split('.').next()?.strip_prefix('_')?;
-            Some((crate::naming::camelize_path(&snake_case(dir)), base.to_string()))
-        })
-    };
-    let others: crate::det::HashSet<_> = named(false).collect();
-    named(true).filter(|k| !others.contains(k)).collect()
 }
 
 fn mentions_broadcast(app: &App) -> bool {
@@ -395,6 +385,11 @@ impl<'a> Records<'a> {
         if call.to == positional.is_empty() {
             return None;
         }
+        // Blank parts are left out of the name, and a broadcast to nothing but those is none.
+        let positional: Vec<Expr> = flat(positional).into_iter().filter(|s| !blank(s)).collect();
+        if call.to && positional.is_empty() {
+            return Some(Expr::new(span, ExprNode::Lit { value: Literal::Nil }));
+        }
         let stream = if call.to {
             stream_name(&positional.iter().map(|s| self.streamable(s, owner)).collect::<Option<Vec<_>>>()?)
         } else {
@@ -436,7 +431,15 @@ impl<'a> Records<'a> {
                 send(streams_channel(span), method, vec![stream], span)
             });
         }
-        let (partial, locals, html) = (take("partial"), take("locals"), take("html"));
+        let (partial, locals, mut html) = (take("partial"), take("locals"), take("html"));
+        if html.is_none() && partial.is_none() {
+            html = match (take("render"), take("template")) {
+                (Some(render), None) if matches!(&*render.node, ExprNode::Lit { value: Literal::Bool { value: false } }) => Some(lit_str("", span)),
+                (None, Some(template)) if locals.is_none() => Some(self.page(&literal(&template)?, span)?),
+                (None, None) => None,
+                _ => return None,
+            };
+        }
         // Not dropped: Ruby works the locals out though the markup needs none.
         if html.is_some() && locals.is_some() {
             return None;
@@ -544,7 +547,7 @@ impl<'a> Records<'a> {
         let ExprNode::Lit { value: Literal::Str { value: path } } = &*partial.node else { return None };
         let given = locals_of(locals)?;
         let html = self.view(path, given, call.action == "render", span)?;
-        let stream = stream_name(&positional.iter().map(|s| self.streamable(s, None)).collect::<Option<Vec<_>>>().filter(|s| !s.is_empty())?);
+        let stream = stream_name(&flat(positional).iter().map(|s| self.streamable(s, None)).collect::<Option<Vec<_>>>().filter(|s| !s.is_empty())?);
         let mut written = if call.action == "render" {
             if !options.is_empty() {
                 return None;
@@ -593,11 +596,7 @@ impl<'a> Records<'a> {
             && let ExprNode::Hash { entries, .. } = &*options.node
             && matches!(entries.as_slice(), [(k, v)] if key(k).is_some_and(|k| k.as_str() == "layout") && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } }))
         {
-            let (module, method) = self.alone.get(path.as_str())?;
-            let views = std::iter::once("Views").chain(module.split("::")).map(Symbol::from).collect();
-            let mut page = send(Expr::new(e.span, ExprNode::Const { path: views }), method.as_str(), Vec::new(), e.span);
-            page.ty = Some(Ty::Str);
-            return Some(shared::wrap_broadcast_render(page));
+            return self.page(path, e.span);
         }
         let [record] = args.as_slice() else { return None };
         if let ExprNode::Hash { entries, .. } = &*record.node {
@@ -612,16 +611,25 @@ impl<'a> Records<'a> {
         self.partial(model, record, None, None, false, e.span)
     }
 
+    /// A template with no layout around it.
+    fn page(&self, path: &str, span: Span) -> Option<Expr> {
+        let (module, method) = self.alone.get(path)?;
+        let views = std::iter::once("Views").chain(module.split("::")).map(Symbol::from).collect();
+        let mut page = send(Expr::new(span, ExprNode::Const { path: views }), method.as_str(), Vec::new(), span);
+        page.ty = Some(Ty::Str);
+        Some(shared::wrap_broadcast_render(page))
+    }
+
     fn view(&self, path: &str, given: Vec<(Symbol, Expr)>, stream: bool, span: Span) -> Option<Expr> {
         let (dir, stem) = path.rsplit_once('/')?;
         let at = (crate::naming::camelize_path(&snake_case(dir)), stem.trim_start_matches('_').to_string());
-        let contract = self.partials.get(&at)?;
-        // Not one that reads a controller's `@…`: there is no request here to answer it. Nor a template of the other
-        // format: Rails looks for a Turbo Stream one where the call renders the stream itself, and for HTML otherwise.
-        if !contract.closure.is_empty() || self.streams.contains(&at) != stream {
+        // Rails looks for a Turbo Stream template where the call renders the stream itself, and for HTML otherwise.
+        let partials = if stream { &self.streams } else { &self.partials };
+        // Not one that reads a controller's `@…`: there is no request here to answer it.
+        if !partials.get(&at)?.closure.is_empty() {
             return None;
         }
-        let mut view = crate::lower::controller_to_library::rewrites::partial_view_call_with_record(path, &given, None, None, &self.partials, None, span)?;
+        let mut view = crate::lower::controller_to_library::rewrites::partial_view_call_with_record(path, &given, None, None, partials, None, span)?;
         if stream && let ExprNode::Send { method, .. } = &mut *view.node {
             *method = crate::lower::view::view_method_name_for(&at.1, "turbo_stream");
         }
@@ -770,6 +778,25 @@ fn options(args: &[Expr]) -> Option<(&[Expr], Vec<(Symbol, Expr)>)> {
     let ExprNode::Hash { entries, kwargs: true } = &*last.node else { return Some((args, Vec::new())) };
     let options = entries.iter().map(|(k, v)| Some((key(k)?, v.clone()))).collect::<Option<Vec<_>>>()?;
     Some((rest, options))
+}
+
+fn blank(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } } => true,
+        ExprNode::Lit { value: Literal::Str { value } } => value.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// `[message, :special]` as a stream is `message, :special`: turbo-rails flattens what it is given.
+fn flat(streamables: &[Expr]) -> Vec<Expr> {
+    streamables
+        .iter()
+        .flat_map(|s| match &*s.node {
+            ExprNode::Array { elements, .. } => flat(elements),
+            _ => vec![s.clone()],
+        })
+        .collect()
 }
 
 fn no_method(message: &str, span: Span) -> Expr {

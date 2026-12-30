@@ -609,6 +609,10 @@ mod active_model_conversion;
 mod named_segments_contract;
 #[path = "spinel_toolchain/named_segments.rs"]
 mod named_segments;
+#[path = "support/turbo_forms.rs"]
+mod turbo_forms_contract;
+#[path = "spinel_toolchain/turbo_forms.rs"]
+mod turbo_forms;
 #[path = "support/turbo_native.rs"]
 mod turbo_native_contract;
 #[path = "spinel_toolchain/turbo_native.rs"]

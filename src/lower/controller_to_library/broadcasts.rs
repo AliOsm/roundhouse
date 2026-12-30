@@ -147,8 +147,8 @@ pub(crate) fn element_attributes(value: &Expr, span: Span) -> Option<String> {
     };
     let mut out = String::new();
     for (k, v) in entries {
-        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
-            return decline(span, "attributes: key is not a symbol");
+        let Some(key) = literal_text(k) else {
+            return decline(span, "attributes: key is not a literal");
         };
         let text = match &*v.node {
             ExprNode::Lit { value: Literal::Nil } => continue,
