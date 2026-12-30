@@ -1109,6 +1109,10 @@ mod view_captured_local;
 mod view_captured_local_app;
 #[path = "spinel_toolchain/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
+#[path = "support/sti_with_options_app.rs"]
+mod sti_with_options_app;
+#[path = "spinel_toolchain/sti_with_options.rs"]
+mod sti_with_options;
 #[path = "support/sti_subclass_associations_app.rs"]
 mod sti_subclass_associations_app;
 #[path = "spinel_toolchain/stdlib_singleton.rs"]

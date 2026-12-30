@@ -24839,6 +24839,10 @@ mod key_named_validator_listed;
 mod presence_reads_delegated_column;
 #[path = "emit_and_run/sti_subclass_validators_listed.rs"]
 mod sti_subclass_validators_listed;
+#[path = "support/sti_with_options_app.rs"]
+mod sti_with_options_app;
+#[path = "emit_and_run/sti_with_options.rs"]
+mod sti_with_options;
 #[path = "emit_and_run/validates_on_context_constant.rs"]
 mod validates_on_context_constant;
 #[path = "emit_and_run/validates_with_built_once_listed.rs"]
