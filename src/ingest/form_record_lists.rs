@@ -778,6 +778,7 @@ fn substitute(e: &mut Expr, local: &Symbol, shape: &Shape) {
 /// place, as Rails reads whichever list the local holds when the form runs.
 pub(super) fn specialize_view_locals(app: &mut App) {
     for view in &mut app.views {
+        unwrap_lists_of_one(&mut view.body);
         let mut lists: crate::det::HashMap<Symbol, Option<Vec<Expr>>> =
             crate::det::HashMap::default();
         list_assignments(&view.body, false, &mut lists);
@@ -1026,6 +1027,31 @@ fn reads_form_list(e: &Expr, local: &Symbol) -> bool {
     found
 }
 
+/// Rails' `model: [x]` is `model: x`.
+fn only_element(list: &Expr) -> Option<&Expr> {
+    match &*list.node {
+        ExprNode::Array { elements, .. } => match elements.as_slice() {
+            [one] if !matches!(&*one.node, ExprNode::Lit { .. } | ExprNode::Splat { .. }) => Some(one),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn unwrap_lists_of_one(e: &mut Expr) {
+    if let ExprNode::Send { recv: None, method, args, .. } = &mut *e.node
+        && matches!(method.as_str(), "form_with" | "form_for")
+    {
+        let form_with = method.as_str() == "form_with";
+        if let Some(model) = form_model_mut(args, form_with)
+            && let Some(one) = only_element(model).cloned()
+        {
+            *model = one;
+        }
+    }
+    e.node.for_each_child_mut(&mut unwrap_lists_of_one);
+}
+
 fn write_form_list(e: &mut Expr, local: &Symbol, list: &Expr) {
     if lambda_binds(e, local) {
         return;
@@ -1035,16 +1061,7 @@ fn write_form_list(e: &mut Expr, local: &Symbol, list: &Expr) {
     {
         let form_with = method.as_str() == "form_with";
         if let Some(model) = form_model_mut(args, form_with) {
-            // Rails' `model: [x]` is `model: x`.
-            *model = match &*list.node {
-                ExprNode::Array { elements, .. }
-                    if elements.len() == 1
-                        && !matches!(&*elements[0].node, ExprNode::Lit { .. }) =>
-                {
-                    elements[0].clone()
-                }
-                _ => list.clone(),
-            };
+            *model = only_element(list).unwrap_or(list).clone();
         }
     }
     e.node

@@ -87,6 +87,10 @@ const PAGE: &str = r##"<%= form_with model: [@card.loan, @card] do |f| %><%= f.t
 <%= form_with model: [:admin, @bill.invoice] do |f| %><%= f.text_field :name %><% end %>
 <% either = [:admin, @card] %><% if @card.loan.present? %><% either = [:admin, @card.loan, @card] %><% end %><%= form_with model: either do |f| %><%= f.text_field :tag1 %><% end %>
 <% bill = [:admin, @bill.invoice] %><%= form_with model: bill do |f| %><%= f.text_field :name %><% end %>
+<% fresh = [:admin, Card.new(tag1: "z")] %><%= form_with model: fresh do |f| %><%= f.text_field :tag1 %><% end %>
+<%= form_with model: [:admin, Card.new] do |f| %><%= f.text_field :tag1 %><% end %>
+<%= form_with model: [@other] do |f| %><%= f.text_field :name %><% end %>
+<%= form_for [@blank], url: "/made" do |f| %><%= f.text_field :tag1 %><% end %>
 "##;
 
 const REQUESTS: &str = r##"require "test_helper"
@@ -104,6 +108,10 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
     ["/admin/billing_invoices/5", "patch", "billing_invoice[name]", "i"],
     ["/admin/loans/4/cards/7", "patch", "card[tag1]", "a"],
     ["/admin/billing_invoices/5", "patch", "billing_invoice[name]", "i"],
+    ["/admin/cards", "", "card[tag1]", "z"],
+    ["/admin/cards", "", "card[tag1]", ""],
+    ["/loans/4", "patch", "loan[name]", "o"],
+    ["/made", "", "card[tag1]", ""],
   ]
 
   test "the forms" do
