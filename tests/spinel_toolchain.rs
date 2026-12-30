@@ -1970,6 +1970,10 @@ mod rescue_from_env_guard;
 mod url_options_hash_local_app;
 #[path = "spinel_toolchain/url_options_hash_local.rs"]
 mod url_options_hash_local;
+#[path = "support/validates_associated_app.rs"]
+mod validates_associated_app;
+#[path = "spinel_toolchain/validates_associated.rs"]
+mod validates_associated;
 #[path = "support/formless_collection_select_app.rs"]
 mod formless_collection_select_app;
 #[path = "spinel_toolchain/formless_collection_select.rs"]
@@ -2189,6 +2193,10 @@ mod relation_past_array;
 mod attachments_partial_app;
 #[path = "spinel_toolchain/attachments_partial.rs"]
 mod attachments_partial;
+#[path = "support/attr_readonly_app.rs"]
+mod attr_readonly_app;
+#[path = "spinel_toolchain/attr_readonly.rs"]
+mod attr_readonly;
 #[path = "support/none_and_where_scope_app.rs"]
 mod none_and_where_scope_app;
 #[path = "spinel_toolchain/none_and_where_scope.rs"]
