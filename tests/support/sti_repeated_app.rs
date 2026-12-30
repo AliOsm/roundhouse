@@ -140,7 +140,7 @@ class PaperTest < ActiveSupport::TestCase
 
   test "a has_many written again destroys its records once" do
     map = MapPaper.create!(title: "Atlas", shelf: Shelf.create!(name: "a"), desk: Desk.create!(name: "d"))
-    map.marks.create!(text: "x")
+    Mark.create!(text: "x", markable: map)
     kept = Mark.create!(text: "y", markable: Paper.create!(title: "p", shelf: map.shelf))
     assert_equal ["x"], map.marks.map { |mark| mark.text }
     assert_equal "Paper", map.marks.first.markable_type
