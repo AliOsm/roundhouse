@@ -24,6 +24,10 @@
 //! (article_broadcasts, views suite) tracked in
 //! `project_lowered_ir_gaps_for_runnability`.
 
+#[path = "support/helper_simple_format_app.rs"]
+mod helper_simple_format_app;
+#[path = "spinel_toolchain/helper_simple_format.rs"]
+mod helper_simple_format;
 #[path = "support/layout_by_action_app.rs"]
 mod layout_by_action_app;
 #[path = "spinel_toolchain/layout_by_action.rs"]
@@ -673,6 +677,10 @@ mod turbo_view_helpers;
 mod turbo_target_escape_contract;
 #[path = "spinel_toolchain/turbo_target_escape.rs"]
 mod turbo_target_escape;
+#[path = "support/test_bodies.rs"]
+mod test_bodies_contract;
+#[path = "spinel_toolchain/test_bodies.rs"]
+mod test_bodies;
 #[path = "support/test_creates.rs"]
 mod test_creates_contract;
 #[path = "spinel_toolchain/test_creates.rs"]
@@ -1113,6 +1121,10 @@ mod inserted_rows_result;
 mod stdlib_singleton_contract;
 #[path = "spinel_toolchain/sti_has_many.rs"]
 mod sti_has_many;
+#[path = "support/sti_repeated_app.rs"]
+mod sti_repeated_app;
+#[path = "spinel_toolchain/sti_repeated.rs"]
+mod sti_repeated;
 #[path = "support/route_forms_app.rs"]
 mod route_forms_app;
 #[path = "spinel_toolchain/route_forms.rs"]

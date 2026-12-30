@@ -137,7 +137,26 @@ fn used_names(app: &App) -> BTreeSet<String> {
     for view in &app.views {
         each(&view.body, &mut out);
     }
+    // What the seeds and the tests push alone: an Array's own `<<` would take the record and save nothing. A `create` or a
+    // `build` of theirs is written out with its owner, and needs none of this.
+    app.seeds.iter().for_each(|body| pushed(body, &mut out));
+    for tm in &app.test_modules {
+        tm.setup.iter().for_each(|body| pushed(body, &mut out));
+        tm.tests.iter().for_each(|t| pushed(&t.body, &mut out));
+        tm.helpers.iter().for_each(|h| pushed(&h.body, &mut out));
+    }
     out
+}
+
+fn pushed(e: &Expr, out: &mut BTreeSet<String>) {
+    if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
+        && matches!(method.as_str(), "<<" | "push" | "append" | "concat")
+        && let ExprNode::Send { recv: Some(_), method: name, args, .. } = &*recv.node
+        && args.is_empty()
+    {
+        out.insert(name.as_str().to_string());
+    }
+    e.node.for_each_child(&mut |c| pushed(c, out));
 }
 
 /// The Symbol keys of a Hash a model's `new` / `create` / `create!` is handed (`Article.new(comments: [...])`

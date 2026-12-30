@@ -719,6 +719,10 @@ mod turbo_view_helpers;
 mod turbo_target_escape_contract;
 #[path = "emit_and_run/turbo_target_escape.rs"]
 mod turbo_target_escape;
+#[path = "support/test_bodies.rs"]
+mod test_bodies_contract;
+#[path = "emit_and_run/test_bodies.rs"]
+mod test_bodies;
 #[path = "support/test_creates.rs"]
 mod test_creates_contract;
 #[path = "emit_and_run/test_creates.rs"]
@@ -1238,6 +1242,10 @@ mod before_commit;
 mod sti_global_id;
 #[path = "emit_and_run/sti_has_many.rs"]
 mod sti_has_many;
+#[path = "support/sti_repeated_app.rs"]
+mod sti_repeated_app;
+#[path = "emit_and_run/sti_repeated.rs"]
+mod sti_repeated;
 #[path = "support/sti_has_many_app.rs"]
 mod sti_has_many_app;
 #[path = "emit_and_run/select_alias_forms.rs"]
@@ -1390,6 +1398,8 @@ mod relation_from_aggregates;
 mod validates_exclusion;
 #[path = "emit_and_run/validates_lambda_conditions.rs"]
 mod validates_lambda_conditions;
+#[path = "emit_and_run/validates_length_bound_messages.rs"]
+mod validates_length_bound_messages;
 #[path = "emit_and_run/validates_format_flags.rs"]
 mod validates_format_flags;
 #[path = "emit_and_run/concern_included_constants.rs"]
@@ -3263,13 +3273,13 @@ fn human_attribute_name_answers_the_locale_on_spinel() {
     human_attribute_name_app().run_spinel(HUMAN_ATTRIBUTE_NAME_ASSERTIONS).assert_passes();
 }
 
+/// The runtime names one on an Active Record model; a form object has no such method there.
 #[test]
-fn human_attribute_name_on_a_dynamic_attribute_stays_an_error() {
+fn human_attribute_name_on_a_form_objects_dynamic_attribute_stays_an_error() {
     let (_emitted, errors) = emit_and_run::real_blog()
-        .edit(
-            "app/models/article.rb",
-            "  validates :title, presence: true\n",
-            "  validates :title, presence: true\n\n  def self.label_for(field)\n    Article.human_attribute_name(field)\n  end\n",
+        .write(
+            "app/models/signup.rb",
+            "class Signup\n  include ActiveModel::Model\n\n  attr_accessor :email\n\n  def self.label_for(field)\n    Signup.human_attribute_name(field)\n  end\nend\n",
         )
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("human_attribute_name")), "{errors:?}");
@@ -17981,6 +17991,10 @@ mod to_json_escapes_app;
 mod to_json_escapes;
 #[path = "emit_and_run/string_to_d.rs"]
 mod string_to_d;
+#[path = "support/helper_simple_format_app.rs"]
+mod helper_simple_format_app;
+#[path = "emit_and_run/helper_simple_format.rs"]
+mod helper_simple_format;
 #[path = "emit_and_run/helper_text_methods.rs"]
 mod helper_text_methods;
 #[path = "support/render_to_string_html_app.rs"]
