@@ -36,6 +36,10 @@ mod layout_by_action;
 mod route_params_app;
 #[path = "spinel_toolchain/route_params.rs"]
 mod route_params;
+#[path = "support/concern_block_variables_app.rs"]
+mod concern_block_variables_app;
+#[path = "spinel_toolchain/concern_block_variables.rs"]
+mod concern_block_variables;
 #[path = "support/macro_argument_block_app.rs"]
 mod macro_argument_block_app;
 #[path = "spinel_toolchain/macro_argument_block.rs"]

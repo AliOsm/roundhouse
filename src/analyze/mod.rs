@@ -3379,6 +3379,7 @@ impl Analyzer {
         // into controller bodies. Dispatch reads the registry.
         let _typing_models = crate::timings::begin("typing: models");
         let superclasses = class_state::superclasses(app);
+        let module_writes = instance_variables_of_modules(app);
         for model in &mut app.models {
             // A model the round did not move feeds nothing but the
             // registry, and the harvest at the top of the round already
@@ -3423,6 +3424,19 @@ impl Analyzer {
             // a schema column of the same name).
             for name in collect_attr_accessor_names(&model.body) {
                 class_ivars.entry(name).or_insert(Ty::Untyped);
+            }
+            // What a module it includes writes: a `def` of that module's `included` block is the model's own, and no write
+            // of the model's names the variable.
+            let mut pending = self.classes.get(&model.name).map(|cls| cls.includes.clone()).unwrap_or_default();
+            let mut seen = crate::det::HashSet::default();
+            while let Some(id) = pending.pop() {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                for name in module_writes.get(&id).into_iter().flatten() {
+                    class_ivars.entry(name.clone()).or_insert(Ty::Untyped);
+                }
+                pending.extend(self.classes.get(&id).into_iter().flat_map(|cls| cls.includes.iter().cloned()));
             }
             // A tableless model's `errors` fills `@errors`, which no source
             // line writes: unseeded, a read of it was nil alone, and
@@ -14062,6 +14076,15 @@ fn ivars_assigned_by_statement(body: &Expr) -> Vec<Symbol> {
             }
             _ => {}
         }
+    }
+    out
+}
+
+/// The instance variables each module's own methods write.
+fn instance_variables_of_modules(app: &App) -> HashMap<ClassId, Vec<Symbol>> {
+    let mut out: HashMap<ClassId, Vec<Symbol>> = HashMap::default();
+    for module in app.library_classes.iter().filter(|c| c.is_module) {
+        out.entry(module.name.clone()).or_default().extend(module_ivar_writes(module, HashMap::default()).into_keys());
     }
     out
 }
