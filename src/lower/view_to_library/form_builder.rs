@@ -4361,7 +4361,7 @@ fn raise_where_handed(e: &mut Expr, param: &str) {
     }
     if matches!(&*e.node, ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "render"
         && hands_names(e)
-        && args.iter().any(|a| mentions_var(a, &name)))
+        && args.iter().any(|a| holds_builder(a, param)))
     {
         let error = Expr::new(e.span, ExprNode::Const { path: vec![Symbol::from("ArgumentError")] });
         let why = lit_str("fields_for outside a form: its builder is handed to a partial, which needs a record and got nil".to_string());
@@ -4371,21 +4371,22 @@ fn raise_where_handed(e: &mut Expr, param: &str) {
     e.node.for_each_child_mut(&mut |c| raise_where_handed(c, param));
 }
 
+/// `cf: cf`, or `locals: { cf: cf }`: the builder itself, not `cf.object`.
+fn holds_builder(e: &Expr, param: &str) -> bool {
+    match &*e.node {
+        ExprNode::Var { name, .. } => name.as_str() == param,
+        ExprNode::Hash { entries, .. } => entries.iter().any(|(_, v)| holds_builder(v, param)),
+        _ => false,
+    }
+}
+
 /// Whether a block hands its builder to a `render` (`render "poll_fields", f: poll_form`).
 fn hands_to_render(body: &Expr, param: &str) -> bool {
     let mut found = false;
     fn walk(e: &Expr, param: &str, found: &mut bool) {
-        // `locals: { cf: cf }` as well as `cf: cf`.
-        fn holds(e: &Expr, param: &str) -> bool {
-            match &*e.node {
-                ExprNode::Var { name, .. } => name.as_str() == param,
-                ExprNode::Hash { entries, .. } => entries.iter().any(|(_, v)| holds(v, param)),
-                _ => false,
-            }
-        }
         if let ExprNode::Send { recv: None, method, args, .. } = &*e.node
             && method.as_str() == "render"
-            && args.iter().any(|a| holds(a, param))
+            && args.iter().any(|a| holds_builder(a, param))
             // One that hands the names is bound without the object.
             && !hands_names(e)
         {
