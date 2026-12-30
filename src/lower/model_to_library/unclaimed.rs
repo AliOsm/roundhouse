@@ -495,10 +495,13 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
     let resolver = app.const_resolver.for_sources(&app.sources);
     for model in &app.models {
         let mut unclaimed = calls(model, &app.schema, Some((&resolver, &app.extensions)));
-        // The ruby family runs these as methods; every other target refuses them itself (`validate_block::refuse`).
+        // The ruby family runs these as methods; every other target refuses them itself (each module's `refuse`).
         unclaimed.retain(|call| {
             !model.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
-                if expr.span == call.span && crate::ingest::validate_block::expands(app, model, expr)))
+                if expr.span == call.span
+                    && (crate::ingest::validate_block::expands(app, model, expr)
+                        || crate::ingest::validates_with::expands(app, model, expr)
+                        || crate::ingest::each_validator::expands(app, model, expr))))
         });
         // The same for a type declared over a column (`project::report_attribute_column_types`).
         if unclaimed.iter().any(|call| call.name == "attribute") {
