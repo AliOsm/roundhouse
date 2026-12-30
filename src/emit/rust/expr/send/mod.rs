@@ -682,7 +682,13 @@ fn writer_expression(path: &str, method: &str, args: &[Expr], params: &[crate::T
     let (rhs, indices) = args.split_last()?;
     let (formal, keys) = params.split_last()?;
     if indices.len() != keys.len() { return None; }
-    let actual = rhs.ty.as_ref().unwrap_or(formal);
+    // An ivar read may carry an extra nil layer from analysis. Ruby
+    // returns the original RHS, whose storage is the declared field.
+    let field = match &*rhs.node {
+        ExprNode::Ivar { name } => super::ivar_field_ty(name.as_str()),
+        _ => None,
+    };
+    let actual = field.as_ref().or(rhs.ty.as_ref()).unwrap_or(formal);
     let mut values = indices.iter().zip(keys)
         .map(|(index, ty)| coerce_arg_for_param_ty(index, ty)).collect::<Vec<_>>();
     let nil_tail = matches!(actual, crate::Ty::Nil) && super::in_return_tail()

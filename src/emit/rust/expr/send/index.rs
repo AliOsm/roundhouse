@@ -419,6 +419,13 @@ pub(super) fn try_recv_typed_method(
                 // with Value::from when its Ty isn't already
                 // serde_json::Value-shaped.
                 if !is_builtin_container_class(cls) {
+                    // A declared []= needs ordinary parameter substitution
+                    // and a mutable receiver, just like a named writer.
+                    if !matches!(&*r.node, ExprNode::Const { .. })
+                        && super::registered_receiver(r, method, args).is_some()
+                    {
+                        return None;
+                    }
                     let rhs = emit_expr(&args[1]);
                     let coerced_rhs = coerce_to_value(&args[1], &rhs);
                     return Some(format!(
@@ -624,7 +631,8 @@ pub(super) fn try_recv_typed_method(
             }
             let recv_s = emit_expr(r);
             if default_is_nil {
-                return Some(format!("{recv_s}.get({key_s}).cloned()"));
+                let flatten = if map_holds_option(r.ty.as_ref().map(peel_nil)) { ".flatten()" } else { "" };
+                return Some(format!("{recv_s}.get({key_s}).cloned(){flatten}"));
             }
             // Coerce the default against the receiver's value Ty so a
             // `{}` Hash literal default against `HashMap<String, Value>`

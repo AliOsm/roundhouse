@@ -302,7 +302,6 @@ fn generic_initializers() -> Vec<roundhouse::dialect::LibraryClass> {
     for (name, body) in [
         ("ByIf", "if flag; @value=a; else; @value=b; end"),
         ("ByCase", "case flag; when true; @value=a; else; @value=b; end"),
-        ("ByElsif", "if flag; @value=a; elsif flag; @value=a; else; @value=b; end"),
         ("ByBranch", "if flag; self.value=a; else; self.value=b; end"),
         ("ByExpr", "@value=flag ? a : b"),
         ("BySetter", "self.value = a"),
@@ -310,6 +309,8 @@ fn generic_initializers() -> Vec<roundhouse::dialect::LibraryClass> {
         rb += &format!("class {name}\n def initialize(a,b,flag); {body}; end\n def value=(x); @value=x; end\n def value; @value; end\nend\n");
         rbs += &format!("class {name}[T]\n @value: T\n def initialize: (T a,T b,bool flag) -> void\n def value=: (T x) -> T\n def value: () -> T\nend\n");
     }
+    rb += "class ByElsif\n def initialize(a,b,c,first,second); if first; @value=a; elsif second; @value=b; else; @value=c; end; end\n def value; @value; end\nend";
+    rbs += "class ByElsif[T]\n @value: T\n def initialize: (T a,T b,T c,bool first,bool second) -> void\n def value: () -> T\nend";
     parse_library_with_rbs(rb.as_bytes(), &rbs, "init.rb").unwrap()
 }
 
@@ -328,7 +329,10 @@ fn main() {
         let expected = if flag { 1 } else { 42 };
         assert_eq!(ByIf::new(1,42,flag).value(), expected);
         assert_eq!(ByCase::new(1,42,flag).value(), expected);
-        assert_eq!(ByElsif::new(1,42,flag).value(), expected);
+        for second in [false, true] {
+            let selected = if flag { 1 } else if second { 2 } else { 3 };
+            assert_eq!(ByElsif::new(1,2,3,flag,second).value(), selected);
+        }
         assert_eq!(ByBranch::new(1,42,flag).value(), expected);
         assert_eq!(ByExpr::new(1,42,flag).value(), expected);
         assert_eq!(BySetter::new(1,42,flag).value(), 1);
@@ -364,21 +368,41 @@ fn rust_untyped_class_writers_require_serialization_only_for_the_forwarded_param
     let code = rust::emit_library_classes(&classes).unwrap();
     assert!(code.contains("impl<T: Clone + serde::Serialize>"), "{code}");
     assert!(code.contains("sink.track(serde_json::to_value("), "{code}");
+
+    // The writer's result is the original Option<T>, never Option<Option<T>>.
+    let classes = parse_library_with_rbs(
+        b"class Sender\n def initialize(x);@x=x;end\n def self.value=(x);x;end\n def forward;Sender.value=@x;end\nend",
+        "class Sender[T]\n @x: T?\n def initialize: (T? x) -> void\n def self.value=: (untyped x) -> untyped\n def forward: () -> T?\nend",
+        "sender.rb",
+    ).unwrap();
+    let code = rust::emit_library_classes(&classes).unwrap();
+    assert!(code.contains("Sender::set_value(") && !code.contains(".map(Some)"), "{code}");
 }
 
 #[test]
 fn rust_requires_explicit_nullability_for_generic_hash_nil_tests() {
+    // The second column is the expected result for a present value when flag is false.
     let cases = [
-        "@data[key].nil?",
-        "item = @data[key]; item.nil?",
-        "item = @data[key]; other = item; other.nil?",
-        "(item = @data[key]; item).nil?",
+        ("@data[key].nil?", false),
+        ("item = @data[key]; item.nil?", false),
+        ("item = @data[key]; other = item; other.nil?", false),
+        ("(item = @data[key]; item).nil?", false),
+        ("@data[key] == nil", false),
+        ("item = nil; while flag; item = @data[key]; flag = false; next unless flag; item = nil; end; item.nil?", true),
+        ("item = nil; while flag; item = @data[key]; break if flag; item = nil; end; item.nil?", true),
+        ("@data.fetch(key, nil) == nil", false),
+        ("item = nil; case flag; when true; item = @data[key]; else; item = nil; end; item.nil?", true),
+        ("(item = @data[key]; item).nil?; item.nil?", false),
+        ("item = @data[key]; item == nil", false),
+        ("item = @data[key]; case flag; when true; item = @data[key]; else; item = nil; end; item.nil?", true),
+        ("item = @data[key]; case flag; when false; item = nil; end; item.nil?", true),
+        ("item = @data[key]; while !flag; item = nil; flag = true; end; item.nil?", true),
     ];
     let mut program = String::new();
-    for (index, body) in cases.iter().enumerate() {
-        let ruby = format!("class Cache\n def initialize(data);@data=data;end\n def missing(key);{body};end\nend");
+    for (index, (body, _)) in cases.iter().enumerate() {
+        let ruby = format!("class Cache\n def initialize(data);@data=data;end\n def missing(key,flag);{body};end\nend");
         let emit = |value: &str| {
-            let sig = format!("class Cache[K,V]\n @data: Hash[K,{value}]\n def initialize: (Hash[K,{value}] data) -> void\n def missing: (K key) -> bool\nend");
+            let sig = format!("class Cache[K,V]\n @data: Hash[K,{value}]\n def initialize: (Hash[K,{value}] data) -> void\n def missing: (K key, bool flag) -> bool\nend");
             let classes = parse_library_with_rbs(ruby.as_bytes(), &sig, "cache.rb").unwrap();
             rust::emit_library_classes(&classes)
         };
@@ -387,17 +411,170 @@ fn rust_requires_explicit_nullability_for_generic_hash_nil_tests() {
         assert!(code.contains(".flatten()") && code.contains(".is_none()"), "{code}");
         program.push_str(&format!("mod case{index} {{ {code} }}\n"));
     }
-    program.push_str("fn main() {\n");
-    for index in 0..cases.len() {
+    let loop_cache = |value: &str| {
+        let sig = format!("class Retry[K,V]\n @data: Hash[K,{value}]\n def initialize: (Hash[K,{value}] data) -> void\n def read: (K key) -> bool\nend");
+        let classes = parse_library_with_rbs(
+            br#"
+class Retry
+  def initialize(data); @data = data; end
+  def read(key)
+    item = nil
+    once = true
+    while item.nil?
+      return false unless once
+      once = false
+      item = @data[key]
+    end
+    true
+  end
+end
+"#,
+            &sig, "retry.rb",
+        ).unwrap();
+        rust::emit_library_classes(&classes)
+    };
+    assert!(loop_cache("V").unwrap_err().contains("V?"));
+    program.push_str(&loop_cache("V?").unwrap());
+    let classes = parse_library_with_rbs(
+        br#"
+class Reader
+  def initialize(x); @x = x; end
+  def read; @x; end
+  def empty; (a = 1; self.read) == nil; end
+  def present; self.read != nil; end
+end
+class MaybeInput
+  def initialize(x); @x = x; end
+  def repeated(x); (item = x; item).nil?; item.nil?; end
+  def inverted(x); if !(item = x; item).nil?; item.nil?; else; true; end; end
+  def saved(x); empty = (item = x; item).nil?; item.nil?; end
+  def assigned(x); (item = x).nil?; item.nil?; end
+  def empty(x); x == nil; end
+  def present(x); x != nil; end
+end
+"#,
+        r#"
+class Reader[T]
+  @x: T?
+  def initialize: (T? x) -> void
+  def read: () -> T?
+  def empty: () -> bool
+  def present: () -> bool
+end
+class MaybeInput[T]
+  @x: T
+  def initialize: (T x) -> void
+  def repeated: (T? x) -> bool
+  def inverted: (T? x) -> bool
+  def saved: (T? x) -> bool
+  def assigned: (T? x) -> bool
+  def empty: (T? x) -> bool
+  def present: (T? x) -> bool
+end
+"#,
+        "input.rb",
+    ).unwrap();
+    program.push_str(&rust::emit_library_classes(&classes).unwrap());
+    program.push_str(r#"
+fn main() {
+    #[derive(Clone)]
+    struct Payload;
+    let retry = Retry::new(std::collections::HashMap::from([(1, Some(Payload))]));
+    assert!(retry.read(1) && !retry.read(2));
+    let none = Reader::<Payload>::new(None);
+    let some = Reader::new(Some(Payload));
+    assert!(none.empty() && !none.present() && !some.empty() && some.present());
+    let input = MaybeInput::new(Payload);
+    assert!(input.repeated(None) && !input.repeated(Some(Payload)));
+    assert!(input.inverted(None) && !input.inverted(Some(Payload)));
+    assert!(input.assigned(None) && !input.assigned(Some(Payload)));
+    assert!(input.saved(None) && !input.saved(Some(Payload)));
+    assert!(input.empty(None) && !input.empty(Some(Payload)));
+    assert!(input.present(Some(Payload)) && !input.present(None));
+"#);
+    for (index, (_, missing)) in cases.iter().enumerate() {
         program.push_str(&format!(r#"
     let cache = case{index}::Cache::new(std::collections::HashMap::from([(1, None), (2, Some(42))]));
-    assert!(cache.missing(1));
-    assert!(!cache.missing(2));
-    assert!(cache.missing(3));
+    assert!(cache.missing(1, true));
+    assert!(!cache.missing(2, true));
+    assert!(cache.missing(3, true));
+    assert_eq!(cache.missing(2, false), {missing});
 "#));
     }
     program.push('}');
     let dir = scratch::dir("generic-hash-nil");
+    std::fs::write(dir.join("main.rs"), program).unwrap();
+    run(Command::new("rustc").current_dir(&dir).args(["--edition=2021", "main.rs", "-o", "probe"]));
+    run(&mut Command::new(dir.join("probe")));
+}
+
+#[test]
+fn generic_rest_setter_is_not_a_direct_field_initializer() {
+    let classes = parse_library_with_rbs(
+        b"class Box\n def initialize(x);self.items=x;end\n def items=(*xs);@items=xs;end\nend",
+        "class Box[T]\n @items: Array[T]\n def initialize: (T x) -> void\n def items=: (*T xs) -> void\nend",
+        "box.rb",
+    ).unwrap();
+    let error = rust::emit_library_classes(&classes).unwrap_err();
+    assert!(error.contains("before its instance is available"), "{error}");
+    let (_, diagnostics) = roundhouse::emit::diagnostics::scope(|| {
+        kotlin::emit_library_classes(&classes).unwrap()
+    });
+    assert!(format!("{diagnostics:?}").contains("rest-parameter writer"));
+}
+
+#[test]
+fn rust_generic_index_assignment_mutates_the_receiver_and_fetch_flattens_nil() {
+    let classes = parse_library_with_rbs(
+        br#"
+class Box
+  def initialize(x); @x = x; end
+  def []=(i, x); @x = x; end
+  def read; @x; end
+  def self.run; b = Box.new(1); b[0] = 42; b.read; end
+end
+class Groups
+  def initialize(data); @data = data; end
+  def missing(k); @data.fetch(k, nil) == nil; end
+end
+class Cache
+  def initialize(data); @data = data; end
+  def read(k); @data.fetch(k, nil); end
+end
+"#,
+        r#"
+class Box[T]
+  @x: T
+  def initialize: (T x) -> void
+  def []=: (Integer i, T x) -> T
+  def read: () -> T
+  def self.run: () -> Integer
+end
+class Groups[K,V]
+  @data: Hash[K,Array[V]]
+  def initialize: (Hash[K,Array[V]] data) -> void
+  def missing: (K k) -> bool
+end
+class Cache[K,V]
+  @data: Hash[K,V?]
+  def initialize: (Hash[K,V?] data) -> void
+  def read: (K k) -> V?
+end
+"#, "box.rb",
+    ).unwrap();
+    let mut program = rust::emit_library_classes(&classes).unwrap();
+    program.push_str(r#"
+fn main() {
+    assert_eq!(Box::run(), 42);
+    let groups = Groups::new(std::collections::HashMap::from([(1, vec![42])]));
+    assert!(!groups.missing(1) && groups.missing(2));
+    let cache = Cache::new(std::collections::HashMap::from([(1, Some(42)), (2, None)]));
+    assert_eq!(cache.read(1), Some(42));
+    assert_eq!(cache.read(2), None);
+    assert_eq!(cache.read(3), None);
+}
+"#);
+    let dir = scratch::dir("generic-index-and-fetch");
     std::fs::write(dir.join("main.rs"), program).unwrap();
     run(Command::new("rustc").current_dir(&dir).args(["--edition=2021", "main.rs", "-o", "probe"]));
     run(&mut Command::new(dir.join("probe")));

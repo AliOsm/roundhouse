@@ -262,6 +262,44 @@ pub(super) fn emit_while(cond: &Expr, body: &Expr, until_form: bool) -> String {
     format!("while {cond_clause} {{\n{}\n}}", indent(&body_s, 1))
 }
 
+// Follow only expressions evaluated first and unconditionally. In
+// particular never lift a statement out of a branch or a loop body.
+pub(super) fn split_nil_test(e: &Expr) -> Option<(&[Expr], Expr)> {
+    let (prefix, value) = match &*e.node {
+        ExprNode::If { cond, .. } => split_nil_test(cond)?,
+        ExprNode::Assign { target: LValue::Var { .. }, value } => split_nil_test(value)?,
+        ExprNode::Send { recv: Some(r), method, args, .. } if method.as_str() == "!" && args.is_empty() =>
+            split_nil_test(r)?,
+        ExprNode::Send { recv: Some(r), method, args, .. } if super::is_nil_test(method.as_str(), args)
+            && r.ty.as_ref().is_some_and(|ty| super::util::is_option_ty(ty) && ty.contains_class_param()) =>
+        {
+            let exprs = match &*r.node {
+                ExprNode::Seq { exprs } => exprs.as_slice(),
+                ExprNode::Assign { .. } => std::slice::from_ref(r),
+                _ => return None,
+            };
+            let (last, prefix) = exprs.split_last()?;
+            if let ExprNode::Assign { target: LValue::Var { id, name }, .. } = &*last.node {
+                let mut read = Expr::new(last.span, ExprNode::Var { id: *id, name: name.clone() });
+                read.ty = last.ty.clone();
+                (exprs, read)
+            } else if !prefix.is_empty() {
+                (prefix, last.clone())
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let mut test = e.clone();
+    match &mut *test.node {
+        ExprNode::If { cond: child, .. } | ExprNode::Assign { value: child, .. }
+        | ExprNode::Send { recv: Some(child), .. } => *child = value,
+        _ => unreachable!(),
+    }
+    Some((prefix, test))
+}
+
 pub(super) fn emit_seq(exprs: &[Expr]) -> String {
     with_rebound_vars_scope(|| {
         // Rust statements are `;`-terminated; the last expression is
@@ -299,6 +337,15 @@ pub(super) fn emit_seq(exprs: &[Expr]) -> String {
                 continue;
             }
             let e = &exprs[i];
+            // A nil test evaluates its receiver unconditionally. Keep the
+            // receiver's leading assignments in the surrounding Ruby scope
+            // so later statements can still read the locals they introduce.
+            let expanded;
+            let e = if let Some((prefix, test)) = split_nil_test(e) {
+                for stmt in prefix { lines.push(format!("{};", emit_expr(stmt))); }
+                expanded = test;
+                &expanded
+            } else { e };
             // Trailing `nil` in a void-return Ruby method: drop. Lit::Nil
             // emits as `None` (Option::None constructor), which fails
             // E0308 in a function declared `-> ()`. Rust functions

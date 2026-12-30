@@ -1153,6 +1153,18 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
         ExprNode::BoolOp { op, left, right, .. } => emit_bool_op(*op, left, right, e),
         ExprNode::Send { recv, method, args, block, .. } => {
             let rendered = emit_send(recv.as_ref(), method.as_str(), args, block.as_ref(), e.ty.as_ref());
+            // Reading a collection through Box<*> gives a captured element
+            // type. Erase it at the call so a local and a direct return
+            // keep the same mutable object and the same invariant type.
+            use crate::Ty;
+            if let Some(ret) = &e.ty
+                && matches!(ret.peel_nilable(), Ty::Array { .. } | Ty::Hash { .. })
+                && let Some(Ty::Class { id, args }) = call_receiver_ty(recv.as_ref())
+                && args.is_empty() && class_arity(&type_name(id.0.as_str())).is_some()
+                && ret.find_type(&|t| matches!(t, Ty::Untyped)).is_some()
+            {
+                return format!("({rendered} as {})", kotlin_ty(ret));
+            }
             coerce_nullable_finder(rendered, recv.as_ref(), method.as_str(), e.ty.as_ref())
         }
         // `("rtl" if false)` as an argument: Kotlin's `if` expression needs
@@ -2744,10 +2756,10 @@ fn emit_send(
         // Kotlin `.map` yields a read-only `List`; roundhouse models arrays
         // as `MutableList`, so coerce back to match declared types.
         let tail = if method == "map" { ".toMutableList()" } else { "" };
-        if args_s.is_empty() {
+        if args.is_empty() {
             return format!("{base} {lam}{tail}");
         }
-        return format!("{base}({}) {lam}{tail}", args_s.join(", "));
+        return format!("{base}({}) {lam}{tail}", emit_call_args(recv, method, args, None));
     }
 
     // General call. A trailing `kwargs: true` hash splats into Kotlin named

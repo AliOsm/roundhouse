@@ -288,7 +288,7 @@ pub(crate) fn emits_generic_class(app: &crate::App, class: &LibraryClass) -> boo
 /// Keep the initialized field outside the branch scope. Both typed
 /// targets need a single binding, including when the argument names
 /// differ from the field. Only fold exhaustive, single-write arms.
-fn normalize_generic_init(e: &mut Expr, class: &LibraryClass) {
+fn normalize_generic_init(e: &mut Expr, class: &LibraryClass) -> Result<(), String> {
     use crate::expr::{LValue, Pattern};
     fn field(e: &Expr) -> Option<&Symbol> {
         match &*e.node {
@@ -301,23 +301,23 @@ fn normalize_generic_init(e: &mut Expr, class: &LibraryClass) {
     }
     let name = match &mut *e.node {
         ExprNode::Seq { exprs } => {
-            for stmt in exprs { normalize_generic_init(stmt, class); }
-            return;
+            for stmt in exprs { normalize_generic_init(stmt, class)?; }
+            return Ok(());
         }
         ExprNode::If { then_branch, else_branch, .. } => {
-            normalize_generic_init(then_branch, class);
-            normalize_generic_init(else_branch, class);
-            let Some(name) = field(then_branch).cloned() else { return };
-            if field(else_branch) != Some(&name) { return; }
+            normalize_generic_init(then_branch, class)?;
+            normalize_generic_init(else_branch, class)?;
+            let Some(name) = field(then_branch).cloned() else { return Ok(()) };
+            if field(else_branch) != Some(&name) { return Ok(()); }
             unwrap_write(then_branch);
             unwrap_write(else_branch);
             name
         }
         ExprNode::Case { arms, .. } => {
-            for arm in arms.iter_mut() { normalize_generic_init(&mut arm.body, class); }
-            let Some(name) = arms.first().and_then(|arm| field(&arm.body)).cloned() else { return };
+            for arm in arms.iter_mut() { normalize_generic_init(&mut arm.body, class)?; }
+            let Some(name) = arms.first().and_then(|arm| field(&arm.body)).cloned() else { return Ok(()) };
             if !arms.iter().any(|a| a.guard.is_none() && matches!(a.pattern, Pattern::Wildcard | Pattern::Bind { .. }))
-                || !arms.iter().all(|a| field(&a.body) == Some(&name)) { return; }
+                || !arms.iter().all(|a| field(&a.body) == Some(&name)) { return Ok(()); }
             for arm in arms { unwrap_write(&mut arm.body); }
             name
         }
@@ -327,17 +327,23 @@ fn normalize_generic_init(e: &mut Expr, class: &LibraryClass) {
             if matches!(&*r.node, ExprNode::SelfRef) && args.len() == 1
                 && method.as_str().strip_suffix('=').is_some_and(|s| s.ends_with(|c: char| c.is_alphanumeric() || c == '_')) =>
         {
-            let Some(writer) = class.methods().find(|m| m.receiver == MethodReceiver::Instance && m.name == *method) else { return };
-            let [param] = writer.params.as_slice() else { return };
-            let ExprNode::Assign { target: LValue::Ivar { name }, value } = &*writer.body.node else { return };
-            if !matches!(&*value.node, ExprNode::Var { name, .. } if *name == param.name) { return; }
+            let Some(writer) = class.methods().find(|m| m.receiver == MethodReceiver::Instance && m.name == *method) else { return Ok(()) };
+            let [param] = writer.params.as_slice() else { return Ok(()) };
+            // A rest writer stores an array, not the argument itself.
+            if param.keyword { return Ok(()); }
+            if param.rest {
+                return Err(format!("{}#initialize calls rest-parameter writer {method} before its instance is available", class.name.0));
+            }
+            let ExprNode::Assign { target: LValue::Ivar { name }, value } = &*writer.body.node else { return Ok(()) };
+            if !matches!(&*value.node, ExprNode::Var { name, .. } if *name == param.name) { return Ok(()); }
             let name = name.clone();
             *e = args[0].clone();
             name
         }
-        _ => return,
+        _ => return Ok(()),
     };
     e.node = Box::new(ExprNode::Assign { target: LValue::Ivar { name }, value: e.clone() });
+    Ok(())
 }
 
 impl LibraryClass {
@@ -400,7 +406,7 @@ impl LibraryClass {
         if generic && let Some(index) = self.methods().position(|m|
             m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")
         {
-            normalize_generic_init(&mut class.to_mut().method_at_mut(index).body, self);
+            normalize_generic_init(&mut class.to_mut().method_at_mut(index).body, self)?;
         }
         // Keep the destination type on a generic lookup or literal passed
         // through a final local. Preserve earlier statements and their effects.

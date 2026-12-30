@@ -166,6 +166,9 @@ class Store
   def put(value); @item = value; end
   def put_rows(values); @rows = values; end
   def put_index(values); @index = values; end
+  def rows; @rows; end
+  def index; @index; end
+  def accept(h); yield h["a"]; end
   def replace(values); @rows = values; @item; end
   def put_optional(values); @optional = values; end
 end
@@ -177,6 +180,9 @@ class Writes
   def nested(grid, row); grid.put([row], {"k" => row}); end
   def fresh(grid); grid.put([[42]], {"k" => [42]}); end
   def read(box); box.replace([42]); end
+  def rows(box); box.rows; end
+  def index(box); data = box.index; data; end
+  def with_block(box); box.accept({"a" => "ok"}) { |v| v }; end
   def shadow_param(box, other); box=box; box.put(41); box=other; box.put(42); end
   def route(box, other, flag); target=box; target=other if flag; target.put(42); end
   def nullable(box); box.put(nil); box.put(42); end
@@ -250,6 +256,9 @@ class Store[T]
   def put: (T value) -> void
   def put_rows: (Array[T] values) -> void
   def put_index: (Hash[String, T] values) -> void
+  def rows: () -> Array[T]
+  def index: () -> Hash[String,T]
+  def accept: (Hash[String,T] h) { (T?) -> String? } -> String?
   def replace: (Array[T] values) -> T
   def put_optional: (Array[T?] values) -> void
 end
@@ -263,6 +272,9 @@ class Writes
   def nested: (Grid grid, Array[Integer] row) -> void
   def fresh: (Grid grid) -> void
   def read: (Store box) -> untyped
+  def rows: (Store box) -> Array[untyped]
+  def index: (Store box) -> Hash[String,untyped]
+  def with_block: (Store[String] box) -> String?
   def shadow_param: (Store box, Store[Integer] other) -> void
   def route: (Store box, Store[Integer] other, bool flag) -> void
   def nullable: (Store box) -> void
@@ -342,7 +354,10 @@ fun main() {
         check(ByIf(1L,42L,flag).value() == expected)
         check(ByCase(1L,42L,flag).value() == expected)
         check(ByBranch(1L,42L,flag).value() == expected)
-        check(ByElsif(1L,42L,flag).value() == expected)
+        for (second in listOf(false, true)) {
+            val selected = if (flag) 1L else if (second) 2L else 3L
+            check(ByElsif(1L,2L,3L,flag,second).value() == selected)
+        }
         check(ByExpr(1L,42L,flag).value() == expected)
         check(BySetter(1L,42L,flag).value() == 1L)
     }
@@ -350,6 +365,13 @@ fun main() {
     Standalone("x").forward(receiver)
     check(receiver.item == 42L)
     val writes = Writes()
+    val reader = Store(1L, mutableListOf(1L), mutableMapOf("a" to 1L))
+    check(writes.rows(reader) === reader.rows())
+    check(writes.index(reader) === reader.index())
+    writes.rows(reader)[0] = 42L
+    writes.index(reader)["a"] = 42L
+    check(reader.rows()[0] == 42L && reader.index()["a"] == 42L)
+    check(writes.withBlock(Store("", mutableListOf(), mutableMapOf())) == "ok")
     val store = Store(0L, mutableListOf<Long>(), mutableMapOf<String, Long>())
     val text = Store("x", mutableListOf<String>(), mutableMapOf<String, String>())
     writes.viaAlias(store)

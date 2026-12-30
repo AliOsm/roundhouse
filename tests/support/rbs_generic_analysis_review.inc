@@ -188,6 +188,18 @@ end
 }
 
 #[test]
+fn dual_rbs_singleton_without_instance_uses_nominal_type() {
+    let classes = parse_library_with_rbs(
+        b"class T; end\nclass Box\n def self.item; T.new; end\nend",
+        "class T\nend\nclass Box[T]\n def self?.item: () -> T\nend",
+        "box.rb",
+    ).unwrap();
+    let method = classes.iter().flat_map(|c| c.methods()).find(|m| m.name.as_str() == "item").unwrap();
+    assert!(matches!(&method.signature, Some(Ty::Fn(sig))
+        if matches!(sig.ret.as_ref(), Ty::Class { id, .. } if id.0.as_str() == "T")));
+}
+
+#[test]
 fn dual_rbs_scopes_match_separate_declarations() {
     use roundhouse::dialect::MethodReceiver::{Class, Instance};
     use roundhouse::rbs::{

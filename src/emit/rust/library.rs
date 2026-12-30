@@ -890,9 +890,8 @@ fn check_generic_nil_tests(class: &LibraryClass) -> Result<Vec<crate::ident::Sym
     type Lookups = crate::det::HashSet<Symbol>;
     fn lookup(e: &Expr, locals: &Lookups) -> bool {
         match &*e.node {
-            ExprNode::Send { recv: Some(map), method, .. } if method.as_str() == "[]" =>
-                matches!(map.ty.as_ref().map(Ty::peel_nilable),
-                    Some(Ty::Hash { value, .. }) if matches!(value.as_ref(), Ty::TypeParam { .. })),
+            ExprNode::Send { .. } =>
+                matches!(super::expr::nullable_lookup_value(e), Some(Ty::TypeParam { .. })),
             ExprNode::Var { name, .. } => locals.contains(name),
             ExprNode::Assign { value, .. } => lookup(value, locals),
             ExprNode::Seq { exprs } => exprs.last().is_some_and(|last| lookup(last, locals)),
@@ -903,7 +902,14 @@ fn check_generic_nil_tests(class: &LibraryClass) -> Result<Vec<crate::ident::Sym
     }
 
     #[derive(Default)]
+    struct LoopEdges {
+        breaks: Lookups,
+        next: Lookups,
+    }
+
+    #[derive(Default)]
     struct NilChecks {
+        edges: Option<LoopEdges>,
         writes: Vec<Symbol>,
         fields: Vec<Symbol>,
         hash_lookup: bool,
@@ -921,6 +927,50 @@ fn check_generic_nil_tests(class: &LibraryClass) -> Result<Vec<crate::ident::Sym
             locals.extend(then_locals);
             params.retain(|name, _| left.contains_key(name));
             return Ok(());
+        }
+        // Each case arm sees the incoming bindings. A lookup can
+        // reach the join through any arm, including a missing else.
+        if let ExprNode::Case { scrutinee, arms } = &*e.node {
+            use crate::expr::Pattern;
+            collect(scrutinee, params, locals, seen)?;
+            let exhaustive = arms.iter().any(|arm| arm.guard.is_none()
+                && matches!(arm.pattern, Pattern::Wildcard | Pattern::Bind { .. }));
+            let mut possible = if exhaustive { Lookups::default() } else { locals.clone() };
+            let mut unchanged = params.clone();
+            for arm in arms {
+                let (mut branch, mut lookups) = (params.clone(), locals.clone());
+                if let Some(guard) = &arm.guard {
+                    collect(guard, &mut branch, &mut lookups, seen)?;
+                }
+                collect(&arm.body, &mut branch, &mut lookups, seen)?;
+                possible.extend(lookups);
+                unchanged.retain(|name, _| branch.contains_key(name));
+            }
+            *locals = possible;
+            *params = unchanged;
+            return Ok(());
+        }
+        if let ExprNode::While { cond, body, .. } = &*e.node {
+            // The condition can observe a lookup from the previous
+            // iteration. Join the entry path with the back edge until
+            // no new locals are possible and no parameter proof is lost.
+            let outer = seen.edges.replace(LoopEdges::default());
+            loop {
+                let entry = locals.clone();
+                let proofs = params.len();
+                collect(cond, params, locals, seen)?;
+                let exit = locals.clone();
+                collect(body, params, locals, seen)?;
+                let edges = seen.edges.as_mut().unwrap();
+                locals.extend(edges.next.drain());
+                locals.extend(entry.iter().cloned());
+                if entry.len() == locals.len() && proofs == params.len() {
+                    *locals = exit;
+                    locals.extend(edges.breaks.drain());
+                    seen.edges = outer;
+                    return Ok(());
+                }
+            }
         }
         // Check a write at its source, including assignments in a captured
         // block or while evaluating the receiver of a subsequent call.
@@ -986,10 +1036,20 @@ fn check_generic_nil_tests(class: &LibraryClass) -> Result<Vec<crate::ident::Sym
             }
             _ => {}
         }
+        // A block has its own break/next target.
+        let block_edges = matches!(&*e.node, ExprNode::Lambda { .. }).then(|| seen.edges.take());
         let mut result = Ok(());
         e.node.for_each_child(&mut |c| {
             if result.is_ok() { result = collect(c, params, locals, seen); }
         });
+        if let Some(outer) = block_edges { seen.edges = outer; }
+        if let Some(edges) = &mut seen.edges {
+            match &*e.node {
+                ExprNode::Break { .. } => edges.breaks.extend(locals.iter().cloned()),
+                ExprNode::Next { .. } => edges.next.extend(locals.iter().cloned()),
+                _ => {}
+            }
+        }
         // The receiver itself can bind the local being checked.
         if let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node
             && super::expr::is_nil_test(method.as_str(), args) && lookup(r, locals)

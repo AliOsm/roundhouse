@@ -482,8 +482,9 @@ pub fn parse_methods_with_rbs(
     )
 }
 
-/// The signature of each side, for a name a class defines on both (`Policy.iana_special_use` and
-/// `#iana_special_use`): `parse_app_signatures` keeps one type for it. `key` names an RBS class as `defined` does.
+/// The flat signature table prefers the instance side. A singleton
+/// implementation of a dual RBS method needs its own signature even
+/// when Ruby defines no instance method (class parameters are out of scope).
 fn two_sided_signatures<'a>(
     rbs_src: &str,
     defined: impl Iterator<Item = (&'a str, &'a MethodDef)>,
@@ -496,16 +497,17 @@ fn two_sided_signatures<'a>(
             seen.push(m.receiver);
         }
     }
-    sides.retain(|_, seen| seen.len() == 2);
+    sides.retain(|_, seen| seen.contains(&MethodReceiver::Class));
     let mut out = crate::det::HashMap::default();
     if sides.is_empty() {
         return Ok(out);
     }
     for side in [MethodReceiver::Class, MethodReceiver::Instance] {
+        if !sides.values().any(|seen| seen.contains(&side)) { continue; }
         for (class, sigs) in crate::rbs::parse_signatures_on(rbs_src, Some(side))? {
             for (name, ty) in sigs {
                 let class = key(class.0.as_str()).to_string();
-                if sides.contains_key(&(class.clone(), name.clone())) {
+                if sides.get(&(class.clone(), name.clone())).is_some_and(|seen| seen.contains(&side)) {
                     out.insert((class, name, side), ty);
                 }
             }

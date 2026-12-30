@@ -401,7 +401,13 @@ fn needs_function_tail_some_wrap(body: &crate::expr::Expr, return_ty: Option<&Ty
     // `Option<String>` slot). The expression's own `ty` can have been
     // narrowed to the inner type by then, so the field table is the
     // authority, same as the `Cast` arm in expr/mod.rs.
-    if let ExprNode::Ivar { name } = &*tail.node {
+    // A Ruby writer expression also evaluates to its original RHS.
+    let value = match &*tail.node {
+        ExprNode::Send { method, args, .. } if is_writer_name(method.as_str())
+            && return_ty.is_some_and(Ty::contains_class_param) => args.last().unwrap_or(tail),
+        _ => tail,
+    };
+    if let ExprNode::Ivar { name } = &*value.node {
         if super::expr::ivar_field_ty(name.as_str())
             .map(|t| matches!(t, Ty::Union { ref variants } if variants.iter().any(|v| matches!(v, Ty::Nil))))
             .unwrap_or(false)

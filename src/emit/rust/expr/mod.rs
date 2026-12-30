@@ -87,6 +87,19 @@ pub(super) fn is_nil_test(method: &str, args: &[Expr]) -> bool {
         && matches!(args, [arg] if matches!(&*arg.node, ExprNode::Lit { value: crate::expr::Literal::Nil })))
 }
 
+// These two Ruby reads have the same missing-key and stored-nil
+// semantics. Keep the validation pass and the emitted nil test in sync.
+pub(super) fn nullable_lookup_value(e: &Expr) -> Option<&crate::Ty> {
+    let ExprNode::Send { recv: Some(map), method, args, block: None, .. } = &*e.node else { return None };
+    match (method.as_str(), args.as_slice()) {
+        ("[]", [_]) => {}
+        ("fetch", [_, default]) if matches!(&*default.node, ExprNode::Lit { value: crate::expr::Literal::Nil }) => {}
+        _ => return None,
+    }
+    let crate::Ty::Hash { value, .. } = map.ty.as_ref()?.peel_nilable() else { return None };
+    Some(value)
+}
+
 fn is_rebound_var(name: &str) -> bool {
     current_emit_ctx()
         .map(|ctx| ctx.rebound_vars.borrow().contains(name))
@@ -899,6 +912,17 @@ fn emit_expr_inner(e: &Expr) -> String {
     if let Some(s) = core_calls::emit(e) {
         return s;
     }
+    // Without an enclosing sequence the whole test (including both
+    // branches of an if) is the scope that needs the receiver's locals.
+    if matches!(&*e.node, ExprNode::If { .. } | ExprNode::Send { .. })
+        && let Some((prefix, test)) = control::split_nil_test(e)
+    {
+        return with_declared_vars_scope(|| {
+            let mut lines: Vec<_> = prefix.iter().map(|stmt| format!("{};", emit_expr(stmt))).collect();
+            lines.push(emit_expr_inner(&test));
+            format!("{{ {} }}", lines.join("\n"))
+        });
+    }
     match &*e.node {
         ExprNode::Lit { value } => emit_literal(value),
         ExprNode::Var { name, .. } => {
@@ -1028,29 +1052,23 @@ fn emit_expr_inner(e: &Expr) -> String {
         ExprNode::Send { recv, method, args, block, .. } => {
             if is_nil_test(method.as_str(), args) && let Some(r) = recv {
                 let predicate = if method.as_str() == "!=" { "is_some" } else { "is_none" };
-                // Render a nullable generic sequence once. Speculative
-                // dispatch would consume its local declaration before
-                // emitting the actual test.
-                if matches!(&*r.node, ExprNode::Seq { .. })
-                    && r.ty.as_ref().is_some_and(|t| util::is_option_ty(t) && t.contains_class_param())
-                {
-                    return format!("{{ {} }}.{predicate}()", with_declared_vars_scope(|| emit_expr(r)));
-                }
-                // Comparing an Option<T> with None would require T: PartialEq.
-                if method.as_str() != "nil?" && let ExprNode::Ivar { name } = &*r.node
-                    && let Some(ty) = ivar_field_ty(name.as_str())
-                    && util::is_option_ty(&ty) && ty.contains_class_param()
-                {
-                    return format!("{}.{predicate}()", emit_expr(r));
-                }
-                // A guard may already have narrowed the read of a T? parameter.
-                // Test its storage, not the unwrapped T.
-                if let ExprNode::Var { name, .. } = &*r.node
-                    && let Some(t @ crate::ty::Ty::TypeParam { .. }) = &r.ty
-                    && param_ty(name.as_str()).is_some_and(|p| util::is_option_of(&p, t))
-                    && !is_rebound_var(name.as_str())
-                {
-                    return format!("{}.{predicate}()", util::escape_rust_keyword(name.as_str()));
+                // A narrowed read can unwrap the stored Option. A hash
+                // lookup also adds an Option for a missing key, even if
+                // the value itself is a non-nullable collection.
+                let optional = |ty: &crate::Ty| util::is_option_ty(ty) && ty.contains_class_param();
+                let test_option = match &*r.node {
+                    ExprNode::Var { name, .. } => !is_rebound_var(name.as_str())
+                        && local_var_ty(name.as_str()).or_else(|| param_ty(name.as_str())).as_ref().is_some_and(optional),
+                    ExprNode::Ivar { name } => ivar_field_ty(name.as_str()).as_ref().is_some_and(optional),
+                    _ => nullable_lookup_value(r).is_some_and(crate::Ty::contains_class_param)
+                        || r.ty.as_ref().is_some_and(optional),
+                };
+                if test_option {
+                    let value = match &*r.node {
+                        ExprNode::Var { name, .. } => util::escape_rust_keyword(name.as_str()).to_string(),
+                        _ => emit_expr(r),
+                    };
+                    return format!("{value}.{predicate}()");
                 }
             }
             // `recv.each { ... }` on Hash / Vec — Ruby returns the
