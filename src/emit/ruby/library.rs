@@ -6623,18 +6623,18 @@ pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
 
     for lc in lcs.iter_mut() {
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
-        let names: Vec<(Symbol, Symbol, bool)> = model
+        let names: Vec<(Symbol, Symbol, bool, bool)> = model
             .spanned_associations()
             .filter_map(|(span, a)| match a {
                 Association::BelongsTo { name, foreign_key, .. } => {
                     // `autosave: false`: the target is held, and never saved for the owner.
                     let saves = !crate::ingest::nested_attributes::declares_no_autosave(&app.sources, span);
-                    Some((name.clone(), foreign_key.clone(), saves))
+                    Some((name.clone(), foreign_key.clone(), saves, crate::ingest::nested_attributes::declares_autosave(&app.sources, span)))
                 }
                 _ => None,
             })
             .collect();
-        for (name, fk, saves) in names {
+        for (name, fk, saves, declared) in names {
             let writer = Symbol::from(format!("{}=", name.as_str()));
             let Some(w) = lc
                 .methods_mut()
@@ -6685,13 +6685,14 @@ pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
             // A polymorphic writer reads the record's declared key, which
             // need not be its `id`: the autosave assigns through it again.
             // Rails inserts no autosaved target marked for destruction; without autosave the mark has no effect.
-            let skips_marked = [format!("__autosave_{}_save", name.as_str()), format!("__nested_{}_save", name.as_str())]
-                .iter()
-                .any(|hook| lc.methods().any(|m| m.name.as_str() == hook));
+            let has_hook = |hook: String| lc.methods().any(|m| m.name.as_str() == hook);
+            let nested = has_hook(format!("__nested_{}_save", name.as_str()));
+            // A polymorphic one has neither hook.
+            let autosaves = nested || declared;
             // Not with `autosave: true`, whose own `before_save` saves it: a target that refuses was asked twice.
-            let saves = saves && !lc.methods().any(|m| m.name.as_str() == format!("__autosave_{}_save", name.as_str()));
+            let saves = saves && !has_hook(format!("__autosave_{}_save", name.as_str()));
             if saves {
-                lc.add_method(autosave_method(&lc.name, &name, &fk, &key, keyed_switch || sequence, skips_marked));
+                lc.add_method(autosave_method(&lc.name, &name, &fk, &key, keyed_switch || sequence, nested, autosaves));
                 let class_name = lc.name.clone();
                 lc.edit_methods(|methods| fold_autosave_call_into_hook(methods, &class_name, &name));
             }
@@ -6875,7 +6876,8 @@ fn autosave_method(
     fk: &Symbol,
     key: &Symbol,
     rekey_through_writer: bool,
-    skips_marked: bool,
+    nested: bool,
+    autosaves: bool,
 ) -> crate::dialect::MethodDef {
     let span = Span::synthetic();
     let syn = |n| Expr::new(span, n);
@@ -6897,6 +6899,14 @@ fn autosave_method(
             right: r,
         })
     };
+    let or = |l: Expr, r: Expr| {
+        syn(ExprNode::BoolOp {
+            op: crate::expr::BoolOpKind::Or,
+            surface: crate::expr::BoolOpSurface::default(),
+            left: l,
+            right: r,
+        })
+    };
     // (nil: a key the writer took from an unsaved target, whose `id` is Rails' nil; 0: the sentinel a key keeps)
     let fk_zero = syn(ExprNode::BoolOp {
         op: crate::expr::BoolOpKind::Or,
@@ -6911,12 +6921,7 @@ fn autosave_method(
         }),
     });
     // Not the empty key alone: an unsaved target may have its key already (`Shop.new(id: 5)`, a `primary_key: :code`).
-    let unsaved = syn(ExprNode::BoolOp {
-        op: crate::expr::BoolOpKind::Or,
-        surface: crate::expr::BoolOpSurface::default(),
-        left: fk_zero,
-        right: send(cache(), "new_record?"),
-    });
+    let unsaved = or(fk_zero, send(cache(), "new_record?"));
     let cond = and(
         and(
             syn(ExprNode::Ivar { name: Symbol::from(format!("{}_loaded", name.as_str())) }),
@@ -6924,17 +6929,25 @@ fn autosave_method(
         ),
         unsaved,
     );
-    let cond = if skips_marked { and(cond, send(send(cache(), "marked_for_destruction?"), "!")) } else { cond };
+    let cond = and(cond, send(send(cache(), "destroyed?"), "!"));
+    // Nor one that `<name>_attributes=` was given another for, which `__nested_<name>_save` saves.
+    let given = send(syn(ExprNode::SelfRef), &format!("__nested_{}_given", name.as_str()));
+    let cond = if nested { and(and(cond, send(send(cache(), "marked_for_destruction?"), "!")), send(given, "!")) } else { cond };
     let body = syn(ExprNode::If {
         cond,
         then_branch: syn(ExprNode::Seq {
             exprs: vec![
-                // Not a target saved meanwhile: Rails takes its key alone.
-                syn(ExprNode::If {
-                    cond: send(cache(), "new_record?"),
-                    then_branch: send(cache(), "save"),
-                    else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
-                }),
+                // Not a target saved meanwhile, whose key alone Rails takes, but where it is autosaved: what it saves with
+                // it does not show in `changed?`.
+                if autosaves {
+                    send(cache(), "save")
+                } else {
+                    syn(ExprNode::If {
+                        cond: send(cache(), "new_record?"),
+                        then_branch: send(cache(), "save"),
+                        else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+                    })
+                },
                 // A polymorphic writer reads the saved record's declared
                 // key, which is not every class's `id`.
                 if rekey_through_writer {

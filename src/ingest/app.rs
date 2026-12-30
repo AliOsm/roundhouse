@@ -13668,10 +13668,10 @@ fn map_enum_labels(app: &mut App) {
             }
             let one_value = single_attribute(method);
             for arg in args.iter_mut() {
-                if others_call {
-                    map_in_calls(arg, table, others, kept);
-                } else if one_value {
+                if one_value {
                     map_in_value(arg, table, others, kept);
+                } else if others_call {
+                    map_in_calls(arg, table, others, kept);
                 } else {
                     map_in_subtree(arg, table, others, kept, writer || merged);
                 }
@@ -13731,7 +13731,7 @@ fn map_enum_labels(app: &mut App) {
     /// Rule two: `Model.method(…)` anywhere in the app.
     fn map_const_receiver_sites(
         expr: &mut Expr,
-        tables: &HashMap<ClassId, EnumTable>,
+        tables: &HashMap<ClassId, (EnumTable, Vec<ClassId>)>,
         kept: &BTreeSet<Symbol>,
         in_value: bool,
     ) {
@@ -13754,33 +13754,33 @@ fn map_enum_labels(app: &mut App) {
         let id = ClassId(Symbol::from(
             path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"),
         ));
-        let Some(table) = tables.get(&id) else { return };
+        let Some((table, others)) = tables.get(&id) else { return };
         let in_writer = crate::lower::ENUM_WRITER_METHODS.contains(&method.as_str());
         for arg in args.iter_mut() {
-            map_in_subtree(arg, table, &[], kept, in_writer);
+            map_in_subtree(arg, table, others, kept, in_writer);
         }
     }
 
-    let tables: HashMap<ClassId, EnumTable> = app
+    // Each model's own labels, and the other models.
+    let models: Vec<ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
+    let tables: HashMap<ClassId, (EnumTable, Vec<ClassId>)> = app
         .models
         .iter()
         .filter(|m| !m.enums.is_empty())
-        .map(|m| (m.name.clone(), m.enums.clone()))
+        .map(|m| (m.name.clone(), (m.enums.clone(), models.iter().filter(|name| **name != m.name).cloned().collect())))
         .collect();
     if tables.is_empty() {
         return;
     }
     let kept = crate::analyze::raw_input_columns(app);
 
-    let models: Vec<ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
     for model in &mut app.models {
-        let Some(table) = tables.get(&model.name).cloned() else { continue };
-        let others: Vec<ClassId> = models.iter().filter(|name| **name != model.name).cloned().collect();
+        let Some((table, others)) = tables.get(&model.name) else { continue };
         for item in &mut model.body {
             match item {
-                ModelBodyItem::Method { method, .. } => map_in_subtree(&mut method.body, &table, &others, &kept, false),
-                ModelBodyItem::Scope { scope, .. } => map_in_subtree(&mut scope.body, &table, &others, &kept, false),
-                ModelBodyItem::Unknown { expr, .. } => map_in_subtree(expr, &table, &others, &kept, false),
+                ModelBodyItem::Method { method, .. } => map_in_subtree(&mut method.body, table, others, &kept, false),
+                ModelBodyItem::Scope { scope, .. } => map_in_subtree(&mut scope.body, table, others, &kept, false),
+                ModelBodyItem::Unknown { expr, .. } => map_in_subtree(expr, table, others, &kept, false),
                 _ => {}
             }
         }

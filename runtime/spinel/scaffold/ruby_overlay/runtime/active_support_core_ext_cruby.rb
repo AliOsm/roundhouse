@@ -1,14 +1,25 @@
 # frozen_string_literal: true
 
+require "bigdecimal"
 require "cgi/escape"
 require "singleton"
 
 module ActiveSupport
-  # A Rational compared as itself, where the shared function answers the nearest Float, and a Complex, as Rails does.
+  # A Rational or BigDecimal compared as itself, where the shared function answers the nearest Float, and a Complex, as
+  # Rails does. A Float, or one a text is read as, by its 15 digits, but for a column's scale by that alone.
   module ExactNumericality
-    def numericality_number(raw, value)
+    def numericality_number(raw, value, digits = Float::DIG)
       given = raw.nil? || raw == false ? value : raw
-      given.is_a?(Rational) || given.is_a?(Complex) ? given : super
+      return given if given.is_a?(Rational) || given.is_a?(Complex) || given.is_a?(BigDecimal) && given.finite?
+      number = super(raw, value)
+      # Greater or less than nothing, where the check asks the reverse.
+      return nil if number.is_a?(Float) && number.nan?
+      digits && number.is_a?(Float) && number.finite? ? BigDecimal(number, digits) : number
+    end
+
+    def numericality_at_scale(raw, value, scale)
+      number = numericality_number(raw, value, nil)
+      number.is_a?(BigDecimal) || number.is_a?(Float) && number.finite? ? number.round(scale) : number
     end
   end
   singleton_class.prepend(ExactNumericality)

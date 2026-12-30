@@ -498,7 +498,7 @@ fn source(target: &Target) -> String {
     );
     let save = match kind {
         Kind::BelongsTo => format!(
-            "  def __nested_{name}_save\n    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      children.each do |child|\n        next if child.marked_for_destruction?\n        child.save!\n        self.{foreign_key} = child.id\n      end\n    end\n{destroy_target}    self.{foreign_key} = nil if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n  end\n\n  before_save :__nested_{name}_save\n\n  def __nested_{name}_destroy\n{destroy_doomed}  end\n\n  after_save :__nested_{name}_destroy\n\n  def __nested_{name}_marked\n    return true if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n    return false unless {name}_loaded?\n    __rh_target = {name}\n    !__rh_target.nil? && __rh_target.marked_for_destruction?\n  end\n\n",
+            "  def __nested_{name}_save\n    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      children.each do |child|\n        next if child.marked_for_destruction?\n        child.save!\n        self.{foreign_key} = child.id\n      end\n    end\n{destroy_target}    self.{foreign_key} = nil if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n  end\n\n  before_save :__nested_{name}_save\n\n  def __nested_{name}_destroy\n{destroy_doomed}  end\n\n  after_save :__nested_{name}_destroy\n\n  def __nested_{name}_given\n    !{ivar}.nil? && {ivar}.any? {{ |record| !record.marked_for_destruction? }}\n  end\n\n  def __nested_{name}_marked\n    return true if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n    return false unless {name}_loaded?\n    __rh_target = {name}\n    !__rh_target.nil? && __rh_target.marked_for_destruction?\n  end\n\n",
             destroy_target = destroy_marked(&format!("        self.{foreign_key} = nil\n"), "throw :abort if __rh_target.persisted? && !__rh_target.destroy")
         ),
         Kind::HasMany | Kind::HasOne => {
@@ -648,6 +648,9 @@ fn sti_bases(app: &App) -> crate::det::HashMap<String, String> {
 pub(crate) fn expand_autosave(app: &mut App) {
     let sources = app.sources.clone();
     let snapshot: Vec<Model> = app.models.clone();
+    // Anywhere in the app: the target may be of a subclass, or have it from a parent or a concern.
+    let is_save = |m: &crate::dialect::MethodDef| m.name.as_str() == "save" && m.receiver == crate::dialect::MethodReceiver::Instance;
+    let own_save = snapshot.iter().any(|m| m.methods().any(is_save)) || app.library_classes.iter().any(|c| c.methods().any(is_save));
     for model in &mut app.models {
         let body = std::mem::take(&mut model.body);
         let defined: Vec<String> = body
@@ -687,6 +690,7 @@ pub(crate) fn expand_autosave(app: &mut App) {
                             assoc_pk.as_str(),
                             &humanize(name.as_str()),
                             skip_validate,
+                            own_save,
                         )
                     );
                     ingest_source(&src, &model.name)
@@ -705,8 +709,9 @@ pub(crate) fn expand_autosave(app: &mut App) {
 /// parent that is new or changed is validated with the owner (unless
 /// `validate: false`) and saved before the owner so the owner carries
 /// its configured association key. Not validated again by that save, and
-/// the owner is not saved where it is refused, as in Rails. One saved apart since needs no save, but its key is copied.
-fn belongs_to_autosave_source(name: &str, foreign_key: &str, assoc_pk: &str, human: &str, skip_validate: bool) -> String {
+/// the owner is not saved where it is refused, as in Rails. One the owner has no key of is saved whatever it is: what it
+/// saves with it (`lamps_attributes=`) does not show in `changed?`. One destroyed since is left alone.
+fn belongs_to_autosave_source(name: &str, foreign_key: &str, assoc_pk: &str, human: &str, skip_validate: bool, own_save: bool) -> String {
     let valid_block = if skip_validate {
         String::new()
     } else {
@@ -715,13 +720,15 @@ fn belongs_to_autosave_source(name: &str, foreign_key: &str, assoc_pk: &str, hum
             "  def __autosave_{name}_valid\n    return if @__autosave_{name}_validating\n    return unless {name}_loaded?\n    child = self.{name}\n    return if child.nil?\n    return if child.marked_for_destruction?\n    return unless child.new_record? || child.changed?\n    @__autosave_{name}_validating = true\n    begin\n      return if child.valid?\n      added = []\n{copied}    ensure\n      @__autosave_{name}_validating = false\n    end\n  end\n\n  validate :__autosave_{name}_valid\n\n"
         )
     };
+    // `save(validate: false)` is lowered to a call that no `save` of the app's sees.
+    let save = if own_save && !skip_validate { "save" } else { "save(validate: false)" };
     format!(
-        "{valid_block}  def __autosave_{name}_save\n    return unless {name}_loaded?\n    child = self.{name}\n    return if child.nil?\n    if child.marked_for_destruction?\n      self.{foreign_key} = nil\n      throw :abort if child.persisted? && !child.destroy\n      return\n    end\n    __rh_saves = child.new_record? || child.changed?\n    throw :abort if __rh_saves && !child.save(validate: false)\n    if (__rh_saves || !self.{foreign_key} || self.{foreign_key} == 0) && self.{foreign_key} != child.{assoc_pk}\n      self.{foreign_key} = child.{assoc_pk}\n      @{name}_cache = child\n      @{name}_loaded = true\n    end\n  end\n\n  before_save :__autosave_{name}_save\n\n  def __autosave_{name}_marked\n    return false unless {name}_loaded?\n    child = self.{name}\n    !child.nil? && child.marked_for_destruction?\n  end\n\n"
+        "{valid_block}  def __autosave_{name}_save\n    return unless {name}_loaded?\n    child = self.{name}\n    return if child.nil? || child.destroyed?\n    if child.marked_for_destruction?\n      self.{foreign_key} = nil\n      throw :abort if child.persisted? && !child.destroy\n      return\n    end\n    __rh_keyed = !self.{foreign_key}.nil? && self.{foreign_key} != 0\n    __rh_changed = child.new_record? || child.changed?\n    __rh_saves = __rh_changed || !__rh_keyed\n    __rh_saved = __rh_saves ? child.{save} : true\n    throw :abort if __rh_changed && !__rh_saved\n    if __rh_saves && self.{foreign_key} != child.{assoc_pk}\n      self.{foreign_key} = child.{assoc_pk}\n      @{name}_cache = child\n      @{name}_loaded = true\n    end\n  end\n\n  before_save :__autosave_{name}_save\n\n  def __autosave_{name}_marked\n    return false unless {name}_loaded?\n    child = self.{name}\n    !child.nil? && child.marked_for_destruction?\n  end\n\n"
     )
 }
 
 /// Does the declaration at `span` pass `autosave: true`?
-fn declares_autosave(sources: &[crate::span::SourceFile], span: crate::span::Span) -> bool {
+pub(crate) fn declares_autosave(sources: &[crate::span::SourceFile], span: crate::span::Span) -> bool {
     declared_option(sources, span, "autosave") == Some(true)
 }
 

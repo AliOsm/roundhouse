@@ -54,11 +54,38 @@ const BADGE: &str = r#"class Badge < Pinned
     update_attribute!(:extra, data.update(kind: :gold))
   end
 
+  def self.label_pair!(pair) = Pair.find(pair.id).update_attribute!(:extra, { kind: :gold }.dup)
+
   # A label of another model's enum is that one's.
   def self.gold_pairs = Pair.where(kind: :gold).count
 
   # A query's label is the column's, also within the value.
   def label_counted! = update_attribute!(:extra, { "gold" => Badge.where(kind: :gold).count })
+end
+"#;
+
+/// The record it belongs to takes nested attributes, which autosave it.
+const HOOK: &str = r#"class Hook < ApplicationRecord
+  self.table_name = "badges"
+  belongs_to :room, optional: true
+  accepts_nested_attributes_for :room
+end
+"#;
+
+/// The record it is saved with has a `save` of its own.
+const SHELF: &str = r#"class Shelf < ApplicationRecord
+  self.table_name = "badges"
+  belongs_to :attic, optional: true, class_name: "Plinth", foreign_key: :room_id, autosave: true
+end
+"#;
+
+const PLINTH: &str = r#"class Plinth < ApplicationRecord
+  self.table_name = "rooms"
+
+  def save(**)
+    return false if title == "refused"
+    super
+  end
 end
 "#;
 
@@ -208,6 +235,11 @@ const LAMP: &str = r#"class Lamp < ApplicationRecord
 
   def save_anyway = save(validate: false)
 
+  # Each model's label is its own, also in a query within another's.
+  def self.golden_pairs
+    Pair.where(name: Badge.where(name: "golden").where(kind: :gold).select(:name)).count
+  end
+
   def self.filled_desk
     desk = DeskLamp.new(name: "desk")
     (desk.prefs ||= {})["k"] = "v"
@@ -291,7 +323,7 @@ const TOKEN: &str = r#"class Token < Pinned
   self.table_name = "badges"
   default_scope { where(room_id: Token.home) }
 
-  def self.home = 7
+  def self.home = 700
 
   def room=(value)
     super
@@ -414,6 +446,51 @@ apart.save!
 ledger.save!
 check "with an autosaved one saved apart", [Ledger.find(ledger.id).room_id == apart.id, ledger.room.equal?(apart)], [true, true]
 
+hung = Room.new(title: "hung")
+ledger = Ledger.new(name: "l", room: hung)
+ledger.save!
+hung.title = "changed"
+ledger.save!
+check "with an autosaved one changed later", [ledger.room.equal?(hung), Room.find(hung.id).title], [true, "changed"]
+hung.mark_for_destruction
+ledger.save!
+check "with an autosaved one marked later", [Room.exists?(hung.id), Ledger.find(ledger.id).room_id], [false, nil]
+shelf = Shelf.new(attic: Plinth.new(title: "refused"))
+check "with an autosaved one whose own save refuses", [shelf.save, shelf.persisted?], [false, false]
+shelf = Shelf.new(attic: Plinth.new(title: "kept"))
+check "with an autosaved one of its own save", [shelf.save, Plinth.find(shelf.room_id).title], [true, "kept"]
+gone = Room.new(title: "gone")
+lamp = Lamp.new(room: gone)
+ledger = Ledger.new(name: "l", room: gone)
+gone.save!
+gone.destroy!
+lamp.update_attribute(:name, "x")
+ledger.save!
+check "with one destroyed meanwhile", [Lamp.find(lamp.id).room_id, Ledger.find(ledger.id).room_id], [nil, nil]
+hung = Room.new(title: "hung")
+hook = Hook.new(room: hung, name: "kept")
+hung.save!
+hung.title = "changed"
+hook.save!
+check "with a changed one of nested attributes", [Hook.find(hook.id).room_id == hung.id, Room.find(hung.id).title], [true, "changed"]
+hung = Room.new(title: "hung")
+hook = Hook.new(room: hung)
+hung.save!
+hung.lamps_attributes = [{ name: "pending" }]
+hook.save!
+check "with what one of nested attributes saves with it", Lamp.where(name: "pending", room_id: hung.id).count, 1
+hung = Room.new(title: "hung")
+ledger = Ledger.new(name: "l", room: hung)
+hung.save!
+hung.lamps_attributes = [{ name: "autosaved" }]
+ledger.save!
+check "with what an autosaved one saves with it", Lamp.where(name: "autosaved", room_id: hung.id).count, 1
+rooms = Room.count
+hook = Hook.new(room: Room.new(title: "replaced"))
+hook.room_attributes = { title: "given" }
+hook.update_attribute(:name, "x")
+check "with one replaced by nested attributes", [Room.count - rooms, Room.find(hook.room_id).title], [1, "given"]
+
 room = Room.create!(title: "r")
 child = Lamp.create!(room_id: room.id, name: "c", prefs: { "k" => 1 })
 room.update!(lamps_attributes: [{ id: child.id, color: "blue", nick: "xyz" }])
@@ -492,8 +569,11 @@ check "a label in an updated value", Badge.find(badge.id).extra, { "b" => 1, "ki
 Badge.create!(name: "golden", kind: :gold)
 badge.label_counted!
 check "a label in a query in the value", Badge.find(badge.id).extra, { "gold" => 1 }
-Pair.create!(name: "p", kind: :gold)
+pair = Pair.create!(name: "p", kind: :gold)
+Badge.label_pair!(pair)
+check "a label in another model's json value", Pair.find(pair.id).extra, { "kind" => "gold" }
 check "another model's label", [Badge.gold_pairs, Badge.where(kind: :gold).count], [1, 1]
+check "a label in a query within another model's", Lamp.golden_pairs, 1
 check "a scope's nil normalized", [Plate.new.code, Plate.new(both: "n").code], ["none", "none"]
 room.hang(%w[p q])
 check "built", Lamp.where(name: %w[p q]).order(:name).map(&:prefs), [{ "k" => "p" }, { "k" => "q" }]
@@ -547,7 +627,7 @@ check "new in a scope, a Hash last", Lamp.create_with(prefs: shared, name: "s").
 check "new over a scope", [Lamp.where(name: "s").new(both: "c", name: "x").name, Lamp.create_with(both: "s").new(name: "x", both: "c").name], ["x", "c"]
 check "new after a scope", [Lamp.new(prefs: shared, color: "red").prefs, shared], [{ "k" => 1 }, { "k" => 1 }]
 check "a subclass's writer of a column", [TallLamp.new(room_id: 1).room_id, TallLamp.new.room_id], [2, nil]
-check "a writer of an inherited association", [Token.new(room: room).name, Token.new(room: room, name: "n").name, Token.new.room_id], ["r", "n", 7]
+check "a writer of an inherited association", [Token.new(room: room).name, Token.new(room: room, name: "n").name, Token.new.room_id], ["r", "n", 700]
 check "an inherited association over a scope", Token.new(room: room).room_id, room.id
 check "new of a subclass", [made.nick, made.sized, made.type], ["N", "wide 1", "DeskLamp"]
 [nil, []].each do |given|
@@ -646,6 +726,9 @@ fn app() -> Overlay {
         .write("app/models/badge.rb", BADGE)
         .write("app/models/plate.rb", PLATE)
         .write("app/models/ledger.rb", LEDGER)
+        .write("app/models/hook.rb", HOOK)
+        .write("app/models/shelf.rb", SHELF)
+        .write("app/models/plinth.rb", PLINTH)
         .write("app/models/pair.rb", PAIR)
         .write("app/models/desk_lamp.rb", DESK_LAMP)
         .write("app/models/room.rb", ROOM)
@@ -707,7 +790,7 @@ ActiveRecord::Schema.define do
 {BADGE_COLUMNS}  end
   create_table(:rooms) {{ |t| t.string :title; t.string :type; t.text :prefs; t.text :notes; t.json :settings }}
 end
-{BASE}{CODER}{SHADE}{LAMP}{DESK_LAMP}{PINNED}{BADGE}{PLATE}{LEDGER}{PAIR}{TALL_LAMP}{TOKEN}{room}{ATTIC}{WRITES}{SUBCLASS}"#
+{BASE}{CODER}{SHADE}{LAMP}{DESK_LAMP}{PINNED}{BADGE}{PLATE}{LEDGER}{HOOK}{PLINTH}{SHELF}{PAIR}{TALL_LAMP}{TOKEN}{room}{ATTIC}{WRITES}{SUBCLASS}"#
     );
     let Some(out) = prerequisite::output_of(std::process::Command::new("ruby").args(["-e", &script])) else {
         return;

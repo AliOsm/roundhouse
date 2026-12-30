@@ -397,6 +397,7 @@ module ActiveRecord
         if attributes.instance_variable_defined?(:@__rh_permitted_values)
           attributes = attributes.to_h
         elsif attributes.respond_to?(:permitted?)
+          return {} if attributes.empty?
           raise ActiveModel::ForbiddenAttributesError unless attributes.permitted?
           attributes = attributes.to_h
         elsif attributes.respond_to?(:to_hash)
@@ -410,7 +411,9 @@ module ActiveRecord
     # Each name with the Hash that has its value: the two may give one name.
     def _each_attribute_given(attrs)
       given = _attributes_given(attrs)
-      names = given.keys
+      # Rails asks for `each_pair` alone, with a block.
+      names = []
+      given.each_pair { |name, _value| names << name }
       if given.is_a?(ActiveRecord::Relation::ScopeValues)
         names = given.given || []
         scope = given.scope || given
