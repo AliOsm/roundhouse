@@ -525,6 +525,14 @@ pub(super) struct ReceiverInit {
 /// return. Evaluate its expression once before leaving the unit helper.
 fn discard_initializer_result(e: &mut crate::expr::Expr) {
     use crate::expr::{Expr, ExprNode, Literal};
+    // A return in an ordinary call block exits initialize. A standalone
+    // lambda or a strict lambda passed with & owns its own returns.
+    if let ExprNode::Send { block: Some(block), .. } = &mut *e.node
+        && !matches!(block.hint(), Some(crate::expr::IrHint::StrictLambdaBlock))
+        && let ExprNode::Lambda { body, .. } = &mut *block.node
+    {
+        discard_initializer_result(body);
+    }
     match &mut *e.node {
         ExprNode::Lambda { .. } => {}
         ExprNode::Return { value } if !matches!(&*value.node, ExprNode::Lit { value: Literal::Nil }) => {
@@ -550,7 +558,16 @@ fn constructor_seed(
     use crate::expr::{ExprNode, LValue};
     let mut inputs = crate::det::HashMap::default();
     if let ExprNode::Seq { exprs } = &mut *body.node {
-        for expr in exprs.iter() {
+        // Lowering prepends p = p for parameters mutated later. Leave those
+        // local bindings in the helper and consume only the adjacent stores.
+        let start = exprs.iter().take_while(|expr| {
+            matches!(&*expr.node, ExprNode::Assign {
+                target: LValue::Var { id, name }, value,
+            } if params.contains_key(name.as_str())
+                && matches!(&*value.node, ExprNode::Var { id: read, name: src }
+                    if read == id && src == name))
+        }).count();
+        for expr in &exprs[start..] {
             let ExprNode::Assign {
                 target: LValue::Ivar { name },
                 value,
@@ -577,7 +594,7 @@ fn constructor_seed(
             };
             inputs.insert(name.as_str().to_string(), input);
         }
-        exprs.drain(..inputs.len());
+        exprs.drain(start..start + inputs.len());
     }
     let mut fields = Vec::new();
     for (name, ty) in ivars {

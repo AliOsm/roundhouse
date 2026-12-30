@@ -23,6 +23,10 @@ class Bucket
     @count = instance
     step
     @snapshot = @count
+    if instance == -4
+      [1].each { return finish }
+      advance
+    end
     return finish if instance == 0
     return if instance == -1
     return (return finish if instance == -3) if instance < -2
@@ -78,13 +82,71 @@ fn main() {
     assert_eq!((stopped.owner.0, stopped.snapshot, stopped.count), (8, 1, 2));
     assert_eq!(Bucket::new(Owner(8), -1).count, 0);
     assert_eq!(Bucket::new(Owner(8), -3).count, -1);
+    // finish runs once and returns from initialize, skipping the final advance.
+    let from_block = Bucket::new(Owner(8), -4);
+    assert_eq!((from_block.snapshot, from_block.count), (-3, -2));
     let skipped = Bucket::new(Owner(9), -2);
     assert_eq!((skipped.snapshot, skipped.count), (-1, -1));
 }
 "#,
     );
+    compile_and_run(&rs);
+}
+
+#[test]
+fn parameter_rebindings_do_not_hide_initial_field_stores() {
+    let source = br#"
+class Counter
+  def initialize(owner, count, delta)
+    @owner = owner
+    @count = count
+    advance
+    count += 1
+    delta = 2 if delta == 0
+    @snapshot = count + delta
+  end
+
+  def advance
+    @count += 10
+    nil
+  end
+end
+"#;
+    let rbs = r#"
+class Counter[T]
+  @owner: T
+  @count: Integer
+  @snapshot: Integer
+  def initialize: (T owner, Integer count, Integer delta) -> void
+  def advance: () -> void
+end
+"#;
+    let classes = parse_library_with_rbs(source, rbs, "counter.rb").unwrap();
+    let mut rs = rust::emit_library_classes(&classes).unwrap();
+    rs.push_str(
+        r#"
+#[derive(Clone)]
+struct Owner(i64);
+fn main() {
+    let counter = Counter::new(Owner(7), 5, 0);
+    assert_eq!((counter.owner.0, counter.count, counter.snapshot), (7, 15, 8));
+    let counter = Counter::new(Owner(9), 5, 4);
+    assert_eq!((counter.owner.0, counter.count, counter.snapshot), (9, 15, 10));
+}
+"#,
+    );
+    compile_and_run(&rs);
+
+    // A helper call before the store must still prevent hoisting it.
+    let late = String::from_utf8_lossy(source).replace("@owner = owner", "advance; @owner = owner");
+    let classes = parse_library_with_rbs(late.as_bytes(), rbs, "counter.rb").unwrap();
+    let error = rust::emit_library_classes(&classes).unwrap_err();
+    assert!(error.contains("@owner needs an initial value"), "{error}");
+}
+
+fn compile_and_run(rs: &str) {
     let dir = scratch::dir("rust-initializer-helpers");
-    std::fs::write(dir.join("main.rs"), &rs).unwrap();
+    std::fs::write(dir.join("main.rs"), rs).unwrap();
     let output = Command::new("rustc")
         .current_dir(&dir)
         .args(["--edition=2024", "main.rs", "-o", "probe"])
