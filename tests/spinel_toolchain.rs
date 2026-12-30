@@ -2053,7 +2053,6 @@ mod jbuilder_trees;
 mod param_rows_pluck_app;
 #[path = "spinel_toolchain/param_rows_pluck.rs"]
 mod param_rows_pluck;
-||||||| parent of bd2cedc2467 (Find by a list on the model itself)
 #[path = "support/find_a_list_app.rs"]
 mod find_a_list_app;
 #[path = "spinel_toolchain/find_a_list.rs"]
