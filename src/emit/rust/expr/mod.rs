@@ -132,6 +132,35 @@ pub(super) fn var_decl_ty(name: &str) -> Option<crate::ty::Ty> {
     param_ty(name).or_else(|| local_var_ty(name))
 }
 
+// A block parameter shadows the method binding only inside the block.
+// Use the stored element type: Array[T?] binds Option<T> even if a method
+// parameter with the same name is a bare T (and vice versa).
+fn emit_array_body(array: &Expr, param: &str, body: &Expr) -> String {
+    if let Some(crate::ty::Ty::Array { elem }) = array.ty.as_ref().map(peel_nil)
+        && util::bounded_class_param(elem).is_some()
+        && param != "_"
+        && var_decl_ty(param).is_some()
+        && let Some(ctx) = current_emit_ctx()
+    {
+        let mut types = ctx.param_types.borrow().clone();
+        types.insert(param.to_owned(), (**elem).clone());
+        return with_param_types(types, || emit_expr(body));
+    }
+    emit_expr(body)
+}
+
+// Rust indexing yields the stored element, without the extra nil arm
+// introduced by analysis for an out-of-bounds Ruby read.
+pub(super) fn equality_operand(expr: &Expr) -> Option<&crate::ty::Ty> {
+    if send::is_array_index_read(expr)
+        && let ExprNode::Send { recv: Some(array), .. } = &*expr.node
+        && let Some(crate::ty::Ty::Array { elem }) = &array.ty
+    {
+        return Some(elem);
+    }
+    expr.ty.as_ref()
+}
+
 /// Shared narrowing-write-back: when the body-typer narrowed `name`
 /// from its declared `Option<T>` to `T` (or from `Untyped`→`T` via
 /// `is_a?`), produce the unwrap-shape that exposes the narrowed runtime
@@ -1259,7 +1288,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                                 indent(&body, 1)
                             );
                         }
-                        let body_s = emit_expr(body);
+                        let body_s = emit_array_body(r, p, body);
                         let closure = if body_s.contains('\n') {
                             format!("|{p}| {{\n{};\n}}", indent(&body_s, 1))
                         } else {
@@ -1338,7 +1367,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                             let was_option = field_ty.or_else(|| r.ty.clone()).is_some_and(|t| util::is_option_ty(&t));
                             let iter = if was_option { ".iter().flatten()" } else { ".iter()" };
                             // Not the closure's own `&&T`: the body reads the element as the `&T` every other block here binds
-                            return format!("{}{iter}.find(|__x| {{ let {p} = *__x; {} }}).cloned()", emit_expr(r), emit_expr(body));
+                            return format!("{}{iter}.find(|__x| {{ let {p} = *__x; {} }}).cloned()", emit_expr(r), emit_array_body(r, p, body));
                         }
                     }
                 }
@@ -1359,7 +1388,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                         if params.len() == 1 || no_params {
                             let recv_s = emit_expr(r);
                             let p = params.first().map_or("_", |s| s.as_str());
-                            let body_s = emit_expr(body);
+                            let body_s = emit_array_body(r, p, body);
                             let closure = if body_s.contains('\n') {
                                 format!("|{p}| {{\n{}\n}}", indent(&body_s, 1))
                             } else {

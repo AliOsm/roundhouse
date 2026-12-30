@@ -45,12 +45,14 @@ pub(crate) fn is_option_ty(ty: &crate::ty::Ty) -> bool {
 
 // Array[T?] indexing adds another nil for a missing element. The
 // conversion requirement belongs to T irrespective of those nil arms.
-pub(in crate::emit::rust) fn bounded_string_param(mut ty: &crate::ty::Ty) -> Option<(crate::ident::ClassId, usize)> {
+pub(in crate::emit::rust) fn bounded_class_param(mut ty: &crate::ty::Ty) -> Option<(crate::ident::ClassId, usize)> {
     while is_option_ty(ty) {
         ty = ty.peel_nilable();
     }
     let crate::ty::Ty::TypeParam { binder, index } = ty else { return None };
-    ty.nominal_bound().map(|_| (binder.owner.clone(), *index))
+    // A bound on any slot makes the entire declaration generic, including
+    // siblings which used to be erased with the rest of the declaration.
+    binder.upper_bounds.iter().any(Option::is_some).then(|| (binder.owner.clone(), *index))
 }
 
 pub(crate) fn is_option_of(outer: &crate::ty::Ty, inner: &crate::ty::Ty) -> bool {

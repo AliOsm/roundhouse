@@ -3664,6 +3664,22 @@ fn rust_bounded_comparisons_and_indexed_interpolation_use_rendered_types() {
 class Cmp
   def same(a, b); a == b; end
 end
+class Mixed
+  def same(a, b); a == b; end
+end
+class Direction
+  def arrays(a, b); a == b; end
+  def element(items, b); items[0] == b; end
+  def forwarded(cmp, a, b); cmp.same(a, b); end
+end
+class Siblings
+  def same(a, b); a == b; end
+  def text(item); "#{item}"; end
+  def shadow(item, items)
+    items.each { |item| "#{item}" }
+    "#{item}"
+  end
+end
 class Checks
   def arrays(a, b); a == b; end
   def element(items, b); items[0] == b; end
@@ -3680,6 +3696,19 @@ end
         r#"
 class Cmp[V < Object]
   def same: (V a, V b) -> bool
+end
+class Mixed[L < String, R < String]
+  def same: (L a, R b) -> bool
+end
+class Direction[A < String, B < String, C < String, D < String, E < String, F < String]
+  def arrays: (Array[A] a, Array[B] b) -> bool
+  def element: (Array[C] items, D b) -> bool
+  def forwarded: (Mixed[Array[E], Array[F]] cmp, Array[E] a, Array[F] b) -> bool
+end
+class Siblings[T < String, U, V, W]
+  def same: (U a, U b) -> bool
+  def text: (V item) -> String
+  def shadow: (T item, Array[T?] items) -> String
 end
 class Checks[A < Object, B < Object, L < String, R < String, T < String, U < Object, V < Object, W < String]
   def arrays: (Array[A] a, Array[A] b) -> bool
@@ -3720,6 +3749,15 @@ fn main() {
     assert_eq!(checks.nullable(vec![None]), "x=");
     assert_eq!(checks.saved_nullable(vec![Some("ok".into())]), "x=ok");
     checks.unused(Opaque);
+    // Keep each pair independent so one comparison cannot supply another's bound.
+    let direction = Direction::<Left, Right, Left, Right, Left, Right>::default();
+    assert!(direction.arrays(vec![Left(1)], vec![Right(1)]));
+    assert!(!direction.element(vec![Left(1)], Right(2)));
+    assert!(direction.forwarded(Mixed::default(), vec![Left(1)], vec![Right(1)]));
+    let siblings = Siblings::<String, i64, String, Opaque>::default();
+    assert!(siblings.same(1, 1));
+    assert_eq!(siblings.text("text".into()), "text");
+    assert_eq!(siblings.shadow("outer".into(), vec![None, Some("inner".into())]), "outer");
 }
 "#);
     let dir = scratch::dir("bounded-comparisons");

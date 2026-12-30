@@ -644,7 +644,7 @@ impl JsonBounds {
         }
     }
 
-    // Only nominally bounded uses introduce new requirements. A caller
+    // Only classes declaring a nominal bound introduce new requirements. A caller
     // forwarding those requirements may itself have unbounded parameters.
     fn require_equality(&mut self, lhs: &Ty, rhs: &Ty, forwarded: bool) {
         // An indexed T and a plain T compare as peers even when the
@@ -652,11 +652,14 @@ impl JsonBounds {
         if lhs.peel_nilable() == rhs.peel_nilable() {
             super::ty::visit_rendered(lhs, &mut |ty| {
                 if let Ty::TypeParam { binder, index } = ty
-                    && (forwarded || ty.nominal_bound().is_some())
+                    && (forwarded || binder.upper_bounds.iter().any(Option::is_some))
                 {
                     self.equality.insert((binder.owner.clone(), *index, *index));
                 }
             });
+        } else if let (Ty::Array { elem: left }, Ty::Array { elem: right }) = (lhs, rhs) {
+            // Vec<L> == Vec<R> requires L: PartialEq<R>, in that direction.
+            self.require_equality(left, right, forwarded);
         } else if let (Ty::TypeParam { binder: left, index: i }, Ty::TypeParam { binder: right, index: j }) = (lhs, rhs)
             && left.owner == right.owner
             && (forwarded || (lhs.nominal_bound().is_some() && lhs.nominal_bound() == rhs.nominal_bound()))
@@ -766,12 +769,12 @@ pub(super) fn generic_bounds<'a>(
         }
         // A nullable conversion formats the contained value. A direct
         // interpolation uses Rust's Display, which also supplies ToString.
-        let bounded = |value: &Expr| value.ty.as_ref().and_then(super::expr::util::bounded_string_param);
+        let bounded = |value: &Expr| value.ty.as_ref().and_then(super::expr::util::bounded_class_param);
         match &*e.node {
             ExprNode::Send { recv: Some(recv), method, args, .. } => match method.as_str() {
                 "to_s" => json.to_string_params.extend(bounded(recv)),
                 "==" | "!=" if args.len() == 1 && !super::expr::is_nil_test(method.as_str(), args) => {
-                    if let (Some(lhs), Some(rhs)) = (&recv.ty, &args[0].ty) {
+                    if let (Some(lhs), Some(rhs)) = (super::expr::equality_operand(recv), super::expr::equality_operand(&args[0])) {
                         json.require_equality(lhs, rhs, false);
                     }
                 }

@@ -487,7 +487,7 @@ pub(super) fn string_interp_fmt_and_args(parts: &[InterpPart]) -> (String, Vec<S
                     _ if expr_recv_is_value(expr) => {
                         args.push(format!("({arg}).ruby_to_s()"));
                     }
-                    Some(ty) if super::util::is_option_ty(ty) && super::util::bounded_string_param(ty).is_some() => {
+                    Some(ty) if super::util::is_option_ty(ty) && super::util::bounded_class_param(ty).is_some() => {
                         let optional = match &*expr.node {
                             ExprNode::Send { recv: Some(array), method, .. } if method.as_str() == "[]" =>
                                 super::send::array_element_is_optional(array),
