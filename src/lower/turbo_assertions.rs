@@ -22,9 +22,9 @@ pub fn apply(app: &mut App, target: BuildTarget) {
         if !integration(tm) || tm.helpers.iter().map(|m| &m.name).chain(tm.included_module_methods()).any(|name| ASSERTIONS.contains(&name.as_str())) {
             continue;
         }
-        tm.setup.iter_mut().for_each(|b| rewrite(b, &models));
-        tm.tests.iter_mut().for_each(|t| rewrite(&mut t.body, &models));
-        tm.helpers.iter_mut().for_each(|m| rewrite(&mut m.body, &models));
+        tm.setup.iter_mut().for_each(|b| rewrite(b, &models, target));
+        tm.tests.iter_mut().for_each(|t| rewrite(&mut t.body, &models, target));
+        tm.helpers.iter_mut().for_each(|m| rewrite(&mut m.body, &models, target));
     }
 }
 
@@ -32,8 +32,13 @@ fn integration(tm: &TestModule) -> bool {
     tm.parent.as_ref().is_some_and(|p| p.0.as_str().trim_start_matches("::") == "ActionDispatch::IntegrationTest")
 }
 
-fn rewrite(e: &mut Expr, models: &crate::det::HashSet<ClassId>) {
-    e.node.for_each_child_mut(&mut |c| rewrite(c, models));
+fn rewrite(e: &mut Expr, models: &crate::det::HashSet<ClassId>, target: BuildTarget) {
+    e.node.for_each_child_mut(&mut |c| rewrite(c, models, target));
+    // Spinel's harness has no node set to hand a block, and what the block asks of one refuses the whole file's build.
+    let handed = matches!(&*e.node, ExprNode::Send { block: Some(b), .. } if matches!(&*b.node, ExprNode::Lambda { params, .. } if !params.is_empty()));
+    if handed && target == BuildTarget::Spinel {
+        return;
+    }
     if let Some(checks) = checks(e, models) {
         *e = checks;
     }
