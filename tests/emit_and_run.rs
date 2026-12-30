@@ -23184,6 +23184,8 @@ mod roda_form_fields;
 mod boolop_precedence;
 #[path = "emit_and_run/concern_marker_then_copy.rs"]
 mod concern_marker_then_copy;
+#[path = "emit_and_run/concern_extend_order.rs"]
+mod concern_extend_order;
 #[path = "emit_and_run/concern_with_options.rs"]
 mod concern_with_options;
 

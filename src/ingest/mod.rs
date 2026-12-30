@@ -223,6 +223,7 @@ mod gem_shadowed_files;
 pub(crate) mod column_accessors;
 pub(crate) mod model_macros;
 mod referenced_carriers;
+mod concern_extends;
 mod extend_splice;
 mod included_extend;
 pub mod on_load_reopen;
