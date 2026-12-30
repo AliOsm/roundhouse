@@ -17985,6 +17985,10 @@ mod to_json_escapes_app;
 mod to_json_escapes;
 #[path = "emit_and_run/string_to_d.rs"]
 mod string_to_d;
+#[path = "support/helper_simple_format_app.rs"]
+mod helper_simple_format_app;
+#[path = "emit_and_run/helper_simple_format.rs"]
+mod helper_simple_format;
 #[path = "emit_and_run/helper_text_methods.rs"]
 mod helper_text_methods;
 #[path = "support/render_to_string_html_app.rs"]

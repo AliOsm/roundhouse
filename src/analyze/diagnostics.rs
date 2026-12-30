@@ -1299,15 +1299,17 @@ fn unlowered_simple_format(app: &App) -> Vec<Diagnostic> {
     if app.helper_method_index.contains_key(&name) || app.view_visible_controller_methods.contains(&name) {
         return Vec::new();
     }
-    fn visit(expr: &Expr, site: Option<bool>, out: &mut Vec<Diagnostic>) {
+    fn visit(expr: &Expr, site: Option<bool>, helper: Option<&App>, out: &mut Vec<Diagnostic>) {
         if !expr.span.is_synthetic()
-            && let ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+            && let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node
             && method.as_str() == "simple_format"
         {
             // `Some(unreachable)` for a template, `None` for a library class.
-            let reason = match site {
-                Some(_) => crate::lower::view::simple_format_form(args).err(),
-                None => Some("a library class's `simple_format` is not lowered (only a template's `sanitize: false` form is)"),
+            let reason = match (site, helper) {
+                (Some(_), _) => crate::lower::view::simple_format_form(args).err(),
+                (None, Some(_)) if block.is_some() => Some("a block is not lowered"),
+                (None, Some(app)) => crate::lower::view_helper_proxy::helper_simple_format_refusal(app, args, expr.span),
+                (None, None) => Some("a library class's `simple_format` is not lowered (only a template's `sanitize: false` form is)"),
             };
             if let Some(reason) = reason {
                 let mut d = Diagnostic::unsupported(expr.span, None, "simple_format", reason);
@@ -1317,17 +1319,21 @@ fn unlowered_simple_format(app: &App) -> Vec<Diagnostic> {
                 out.push(d);
             }
         }
-        expr.node.for_each_child(&mut |child| visit(child, site, out));
+        expr.node.for_each_child(&mut |child| visit(child, site, helper, out));
     }
     let mut out = Vec::new();
     for view in &app.views {
-        visit(&view.body, Some(app.unreachable_views.contains(&view.name)), &mut out);
+        visit(&view.body, Some(app.unreachable_views.contains(&view.name)), None, &mut out);
     }
     // An app helper's runs on CRuby and JRuby (`ViewHelpers.simple_format_text`), and so does one of a module a helper includes.
-    let in_a_view = |name: &ClassId| app.helper_modules.contains(name) || app.helper_method_index.values().any(|owner| owner == name);
-    for lc in app.library_classes.iter().filter(|lc| !(app.native_object_extend && in_a_view(&lc.name))) {
+    // Elsewhere the lowering writes one it can read (`lower::view_helper_proxy`).
+    for lc in &app.library_classes {
+        let helper = crate::lower::view_helper_proxy::answers_a_view(app, &lc.name);
+        if helper && app.native_object_extend {
+            continue;
+        }
         for method in lc.methods() {
-            visit(&method.body, None, &mut out);
+            visit(&method.body, None, helper.then_some(app), &mut out);
         }
     }
     out
