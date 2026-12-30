@@ -1206,7 +1206,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         });
         sig_params.push(TyParam {
             name: record.name.clone(),
-            ty: declared_local_ty(view, sl[0].name.as_str(), &known_models, lx.app).into(),
+            ty: if view.any_record { Ty::Untyped } else { declared_local_ty(view, sl[0].name.as_str(), &known_models, lx.app) }.into(),
             kind: ParamKind::Required,
         });
         for iv in &closure {
@@ -6946,6 +6946,9 @@ pub(crate) fn partial_record_ty(
     use crate::ty::Ty;
     let by_dir = record_arg_ty(dir, is_layout, known_models);
     let Ty::Class { id: dir_model, .. } = &by_dir else { return by_dir };
+    if app.views.iter().any(|v| v.name == *view && v.any_record) {
+        return Ty::Untyped;
+    }
     // Not where the local is named for that model too: the render sites' types hold only the last site's.
     if ivar_ty(arg, known_models) == by_dir {
         return by_dir;

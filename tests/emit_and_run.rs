@@ -695,6 +695,10 @@ mod partial_named_name;
 mod named_segments_contract;
 #[path = "emit_and_run/named_segments.rs"]
 mod named_segments;
+#[path = "support/turbo_forms.rs"]
+mod turbo_forms_contract;
+#[path = "emit_and_run/turbo_forms.rs"]
+mod turbo_forms;
 #[path = "support/turbo_native.rs"]
 mod turbo_native_contract;
 #[path = "emit_and_run/turbo_native.rs"]

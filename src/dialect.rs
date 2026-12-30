@@ -3012,6 +3012,10 @@ pub struct View {
     /// partial's parameters are read off the calls, and that one no longer names it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broadcast_locals: Vec<String>,
+    /// A broadcast hands this partial something that is no record under its record's name (`locals: { message: "hello" }`), so
+    /// the parameter is not the model's alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any_record: bool,
     /// A `.jbuilder` template: its body is `json.*` DSL Ruby, lowered by
     /// `jbuilder_to_library`, not `_buf` text. Format alone can't say so
     /// any more — a `.json.erb` (campfire's PWA manifest) is json-format

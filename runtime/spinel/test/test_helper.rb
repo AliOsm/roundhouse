@@ -980,6 +980,14 @@ end
 # `Room::PushMessageJob.perform_later`) that made this necessary.
 ActiveJob.enqueue_without_running
 
+# What a test of a broadcast includes; the harness has its methods.
+module Turbo
+  module Broadcastable
+    module TestHelper
+    end
+  end
+end
+
 # ---- ActionCable::TestHelper ----------------------------------------
 #
 # `assert_broadcasts stream, 1 do … end`. Reads `Broadcasts::LOG` — the
@@ -1763,11 +1771,57 @@ class TestBase
   # is what Nokogiri's `element["name"]` answers. `Broadcasts.
   # render_fragment` writes `action` always and `target` for every
   # action but `refresh`.
+  class StreamTemplate
+    def initialize(html)
+      @html = html
+    end
+
+    def inner_html
+      @html
+    end
+
+    # The elements at the top of the markup, each its start tag's.
+    def element_children
+      found = []
+      depth = 0
+      at = 0
+      while (lt = @html.index("<", at))
+        close = @html.index(">", lt)
+        break if close.nil?
+        tag = @html[lt, close - lt + 1].to_s
+        at = close + 1
+        next if tag.start_with?("<!")
+        if tag.start_with?("</")
+          depth -= 1
+        else
+          found << TurboStreamElement.new("", "", "", tag) if depth == 0
+          name = tag[1, tag.length].to_s.split(/[ >\/]/).first.to_s.downcase
+          depth += 1 unless tag.end_with?("/>") || VOID.include?(name)
+        end
+      end
+      found
+    end
+
+    VOID = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]
+  end
+
   class TurboStreamElement
-    def initialize(action, target, html = "")
+    # `tag`: the start tag of an element inside a stream, which is one of these too. Not a class of its own: Spinel types the
+    # whole program at once, and one more `[]` retypes the calls of it elsewhere.
+    def initialize(action, target, html = "", tag = "")
       @action = action
       @target = target
       @html = html
+      @tag = tag
+    end
+
+    def tag_attribute(name)
+      open = " " + name + "=\""
+      at = @tag.index(open)
+      return nil if at.nil?
+      from = at + open.length
+      close = @tag.index("\"", from)
+      close.nil? ? nil : @tag[from, close - from]
     end
 
     # Each `<turbo-stream …>` start tag in `html`, appended to `into`.
@@ -1799,6 +1853,12 @@ class TestBase
         end
       end
       into
+    end
+
+    # `at("template")`, the one element of its own a stream holds: nil for an action that renders none.
+    def at(name)
+      return nil if name != "template" || @action == "remove" || @action == "refresh"
+      StreamTemplate.new(@html)
     end
 
     # The elements whose content an HTML parser reads as text.
@@ -1920,6 +1980,7 @@ class TestBase
     end
 
     def [](name)
+      return tag_attribute(name.to_s) unless @tag.empty?
       case name.to_s
       when "action" then @action
       when "target" then @target

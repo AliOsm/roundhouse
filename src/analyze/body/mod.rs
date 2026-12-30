@@ -4150,6 +4150,15 @@ impl<'a> BodyTyper<'a> {
                 ) {
                     return t;
                 }
+                // `ApplicationController.render(…)`, the class's own renderer, answers the text: the table's `render` is an
+                // action's, which writes the response and answers nothing.
+                if method.as_str() == "render"
+                    && !args.is_empty()
+                    && matches!(recv.as_ref().map(|r| &*r.node), Some(ExprNode::Const { path }) if path.last().is_some_and(|s| s.as_str().ends_with("Controller")))
+                    && !self.defines_class_method(recv_ty.as_ref(), "render")
+                {
+                    return Ty::Str;
+                }
                 // `async_count` answers a Promise of that same count.
                 if let Some(t) = self.async_count_ty(
                     recv.as_ref(),
