@@ -25776,6 +25776,10 @@ mod undecided_owner_query;
 mod untyped_return_app;
 #[path = "emit_and_run/untyped_return.rs"]
 mod untyped_return;
+#[path = "support/untyped_test_helper_app.rs"]
+mod untyped_test_helper_app;
+#[path = "emit_and_run/untyped_test_helper.rs"]
+mod untyped_test_helper;
 #[path = "support/action_rendered_partial_app.rs"]
 mod action_rendered_partial_app;
 #[path = "emit_and_run/action_rendered_partial.rs"]
