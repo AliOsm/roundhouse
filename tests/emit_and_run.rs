@@ -9,10 +9,6 @@
 mod formless_builder_handed_app;
 #[path = "emit_and_run/formless_builder_handed.rs"]
 mod formless_builder_handed;
-#[path = "support/association_in_form_list_app.rs"]
-mod association_in_form_list_app;
-#[path = "emit_and_run/association_in_form_list.rs"]
-mod association_in_form_list;
 #[path = "support/record_in_json_arm_app.rs"]
 mod record_in_json_arm_app;
 #[path = "emit_and_run/record_in_json_arm.rs"]
@@ -257,6 +253,10 @@ mod multiparameter_params;
 mod fields_for_records;
 #[path = "emit_and_run/form_record_lists.rs"]
 mod form_record_lists;
+#[path = "support/association_in_form_list_app.rs"]
+mod association_in_form_list_app;
+#[path = "emit_and_run/association_in_form_list.rs"]
+mod association_in_form_list;
 #[path = "emit_and_run/time_select.rs"]
 mod time_select;
 #[path = "support/time_select_app.rs"]

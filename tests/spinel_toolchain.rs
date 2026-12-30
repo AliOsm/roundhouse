@@ -52,10 +52,6 @@ mod child_form_model;
 mod formless_builder_handed_app;
 #[path = "spinel_toolchain/formless_builder_handed.rs"]
 mod formless_builder_handed;
-#[path = "support/association_in_form_list_app.rs"]
-mod association_in_form_list_app;
-#[path = "spinel_toolchain/association_in_form_list.rs"]
-mod association_in_form_list;
 #[path = "support/record_in_json_arm_app.rs"]
 mod record_in_json_arm_app;
 #[path = "spinel_toolchain/record_in_json_arm.rs"]
@@ -407,6 +403,10 @@ mod local_object_defs;
 mod form_choice_fields_app;
 #[path = "spinel_toolchain/form_choice_fields.rs"]
 mod form_choice_fields;
+#[path = "support/association_in_form_list_app.rs"]
+mod association_in_form_list_app;
+#[path = "spinel_toolchain/association_in_form_list.rs"]
+mod association_in_form_list;
 #[path = "support/temporal_fields_app.rs"]
 mod temporal_fields_app;
 #[path = "spinel_toolchain/temporal_fields.rs"]
