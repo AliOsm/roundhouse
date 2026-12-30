@@ -136,9 +136,14 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
                 );
             }
         }
+        // `_first_page.en`, a locale's own, too.
         for view in app.views.iter_mut().filter(|v| {
-            seen.iter()
-                .any(|name| v.name.as_str() == format!("{folder}/_{name}"))
+            seen.iter().any(|name| {
+                v.name
+                    .as_str()
+                    .strip_prefix(&format!("{folder}/_{name}"))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            })
         }) {
             write_template(&mut view.body, &folder, extra);
         }
@@ -269,6 +274,15 @@ impl Call {
         {
             return None;
         }
+        // Each goes to the templates as a local's name.
+        let local = |key: &String| {
+            key.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !crate::ruby_core::is_keyword(key)
+        };
+        if !read.keys().all(local) {
+            return None;
+        }
         if let Some(params) = read.get("params") {
             let ExprNode::Hash { entries, .. } = &*params.node else {
                 return None;
@@ -303,6 +317,9 @@ impl Call {
             }
         }
         let named = read.get("param_name").and_then(literal);
+        if named.as_deref().is_some_and(|name| !gem_reads(name)) {
+            return None;
+        }
         if config.in_paths.contains(
             named
                 .as_deref()
@@ -560,6 +577,13 @@ fn write_template(e: &mut Expr, folder: &str, extra: &BTreeSet<String>) {
         .for_each_child_mut(&mut |c| write_template(c, folder, extra));
 }
 
+/// Kaminari raises on the first page's link for a name with anything else (`page-number`).
+fn gem_reads(param_name: &str) -> bool {
+    param_name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_.[]".contains(c))
+}
+
 fn extra_none() -> &'static BTreeSet<String> {
     static NONE: BTreeSet<String> = BTreeSet::new();
     &NONE
@@ -633,13 +657,16 @@ impl Config {
             for (name, value) in
                 super::app::kaminari_settings(text.as_bytes(), &file.display().to_string())
             {
-                let number = value.parse::<u32>().is_ok();
+                let number = super::app::integer_literal(&value).map(|n| n.to_string());
                 let slot = match name.as_str() {
                     "window" => &mut config.window,
                     "outer_window" => &mut config.outer_window,
                     "left" => &mut config.left,
                     "right" => &mut config.right,
-                    "param_name" if value.starts_with([':', '"', '\'']) => {
+                    "param_name"
+                        if value.starts_with([':', '"', '\''])
+                            && gem_reads(value.trim_matches([':', '"', '\''])) =>
+                    {
                         config.param_name = value;
                         continue;
                     }
@@ -647,10 +674,7 @@ impl Config {
                     "param_name" | "params_on_first_page" => return None,
                     _ => continue,
                 };
-                if !number {
-                    return None;
-                }
-                *slot = value;
+                *slot = number?;
             }
         }
         Some(config)

@@ -194,7 +194,7 @@ module Kaminari
         @query.each { |key, value| asked[key.to_s] = value }
         %w[authenticity_token commit utf8 _method script_name original_script_name].each { |key| asked.delete(key) }
         @params.each { |key, value| asked[key.to_s] = value }
-        asked = with_page(asked, @param_name.scan(/[\w.]+/), number <= 1 ? nil : number)
+        asked = with_page(asked, @param_name.delete("]").split("["), number <= 1 ? nil : number)
         # As the router drops them, at the top alone.
         given = {}
         asked.each { |key, value| given[key] = value unless value.nil? }

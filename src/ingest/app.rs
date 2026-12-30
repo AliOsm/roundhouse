@@ -20523,7 +20523,7 @@ pub(super) fn kaminari_default_per_page(source: &[u8], file: &str) -> (bool, Opt
             continue;
         }
         recognized = true;
-        found = value.replace('_', "").parse::<u64>().ok().filter(|&n| n > 0);
+        found = integer_literal(&value).filter(|&n| n > 0);
         if found.is_none() {
             survey::record(&IngestError::Unsupported {
                 file: file.to_string(),
@@ -20532,6 +20532,20 @@ pub(super) fn kaminari_default_per_page(source: &[u8], file: &str) -> (bool, Opt
         }
     }
     (recognized, found)
+}
+
+/// An Integer literal's value: `1_000`, `0x10`, `010`.
+pub(super) fn integer_literal(text: &str) -> Option<u64> {
+    let digits = text.replace('_', "").to_ascii_lowercase();
+    let (digits, radix) = match digits.as_bytes() {
+        [b'0', b'x', ..] => (&digits[2..], 16),
+        [b'0', b'b', ..] => (&digits[2..], 2),
+        [b'0', b'o', ..] => (&digits[2..], 8),
+        [b'0', b'd', ..] => (&digits[2..], 10),
+        [b'0', _, ..] => (&digits[1..], 8),
+        _ => (digits.as_str(), 10),
+    };
+    u64::from_str_radix(digits, radix).ok()
 }
 
 /// Each `c.<name> = <value>` of the source's `Kaminari.configure do |c| … end`, the value as written.
