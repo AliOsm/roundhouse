@@ -56,6 +56,10 @@ mod formless_builder_handed;
 mod association_in_form_list_app;
 #[path = "spinel_toolchain/association_in_form_list.rs"]
 mod association_in_form_list;
+#[path = "support/record_in_json_arm_app.rs"]
+mod record_in_json_arm_app;
+#[path = "spinel_toolchain/record_in_json_arm.rs"]
+mod record_in_json_arm;
 #[path = "support/numbered_fields_for_app.rs"]
 mod numbered_fields_for_app;
 #[path = "spinel_toolchain/numbered_fields_for.rs"]
