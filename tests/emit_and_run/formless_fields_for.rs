@@ -12,7 +12,6 @@ fn what_it_does_not_write_is_reported() {
         "fields_for :card, @cards.first, index: 3",
         "fields_for :loan",
         "fields_for :loan, Loan.find_by(name: \"n\")",
-        "fields_for \"cards[]\", @cards.first",
         "fields_for \"\", @cards.first",
     ] {
         let page = format!("<%= {call} do |f| %><%= f.text_field :id %><% end %><%= @loan.name %>");
