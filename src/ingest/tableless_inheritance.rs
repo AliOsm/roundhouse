@@ -15,8 +15,8 @@
 //! its own declarations and shadow the parent's. This pass prepends the
 //! parent's declarations to the child's body instead: its
 //! `include ActiveModel::*`, `attribute` (unless the child redeclares the
-//! name), `attr_*`, validations (`validates_with` too) and callbacks.
-//! Methods and aliases are not copied: the emitted child is still
+//! name), `attr_*` and validations (`validates_with` too).
+//! Callbacks, methods and aliases are not copied: the emitted child is still
 //! `< Parent`, so Ruby inherits them.
 
 use crate::dialect::{Model, ModelBodyItem};
@@ -199,7 +199,8 @@ fn defines_initialize(model: &Model) -> bool {
 
 fn inherited_item(item: &ModelBodyItem, own_attributes: &[Symbol]) -> bool {
     match item {
-        ModelBodyItem::Validation { .. } | ModelBodyItem::Callback { .. } => true,
+        ModelBodyItem::Validation { .. } => true,
+        // Not a callback: the child's hook calls the parent's with `super`, and a copy would run it twice.
         ModelBodyItem::Unknown { expr, .. } => {
             if active_model_includes(expr).next().is_some() {
                 return true;

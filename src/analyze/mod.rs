@@ -755,6 +755,9 @@ impl Analyzer {
             // `has_secure_password` generates `password=`/
             // `password_confirmation=` writers + `authenticate`.
             register_has_secure_password(&model.body, &mut cls.instance_methods, &mut cls.class_methods, &self_ty);
+            for decl in crate::lower::secure_token::secure_token_decls(&model.body) {
+                cls.instance_methods.entry(Symbol::from(format!("regenerate_{}", decl.attr))).or_insert(Ty::Bool);
+            }
             // `generates_token_for :purpose` — the token round-trip
             // Rails 7.1 added (the guide's unsubscribe link).
             register_generates_token_for(model, &mut cls.instance_methods, &mut cls.class_methods, &self_ty);
@@ -2018,6 +2021,9 @@ impl Analyzer {
                     // it can't lower reports on its own line.
                     let known = crate::ingest::util::is_view_helper_marker_include(&segs)
                         || segs == ["ActiveModel", "Attributes"]
+                        || crate::ingest::util::is_serialization_marker_include(&segs)
+                        // Its one method is the class's when extended; included, it defines a method no form object calls.
+                        || segs == ["ActiveModel", "Callbacks"]
                         || in_every_record(&segs.join("::"))
                         || self.classes.contains_key(&id)
                         || body::RUBY_TOP_LEVEL.contains(&name.as_str());

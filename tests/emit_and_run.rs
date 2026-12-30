@@ -897,6 +897,10 @@ mod controller_test_case;
 mod assert_recognizes;
 #[path = "emit_and_run/assert_routing.rs"]
 mod assert_routing;
+#[path = "support/model_method_gaps_app.rs"]
+mod model_method_gaps_app;
+#[path = "emit_and_run/model_method_gaps.rs"]
+mod model_method_gaps;
 #[path = "emit_and_run/test_folders.rs"]
 mod test_folders;
 #[path = "emit_and_run/class_new_constants.rs"]

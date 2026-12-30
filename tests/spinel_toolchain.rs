@@ -471,6 +471,10 @@ mod view_component;
 mod class_attribute;
 #[path = "support/service_params_class.rs"]
 mod service_params_class;
+#[path = "support/model_method_gaps_app.rs"]
+mod model_method_gaps_app;
+#[path = "spinel_toolchain/model_method_gaps.rs"]
+mod model_method_gaps;
 #[path = "support/class_configuration.rs"]
 mod class_configuration;
 #[path = "support/class_body_calls.rs"]
