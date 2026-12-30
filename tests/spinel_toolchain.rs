@@ -367,6 +367,10 @@ mod rfc822_zone;
 mod json_held_values_app;
 #[path = "spinel_toolchain/json_held_values.rs"]
 mod json_held_values;
+#[path = "support/core_method_gaps_app.rs"]
+mod core_method_gaps_app;
+#[path = "spinel_toolchain/core_method_gaps.rs"]
+mod core_method_gaps;
 #[path = "support/helper_super_tag_app.rs"]
 mod helper_super_tag_app;
 #[path = "spinel_toolchain/i18n_runtime_keys.rs"]

@@ -679,6 +679,10 @@ mod gem_array_first_contract;
 mod gem_array_first;
 #[path = "support/stdlib_singleton.rs"]
 mod stdlib_singleton_contract;
+#[path = "support/core_method_gaps_app.rs"]
+mod core_method_gaps_app;
+#[path = "emit_and_run/core_method_gaps.rs"]
+mod core_method_gaps;
 #[path = "emit_and_run/stdlib_singleton.rs"]
 mod stdlib_singleton;
 #[path = "support/mutable_literals.rs"]
