@@ -80,16 +80,18 @@ pub(crate) fn apply_create_block_inline_for(app: &mut App, tap: bool) -> Vec<Dia
         .flat_map(|m| m.methods().filter_map(|d| Some((m.name.clone(), d.name.as_str().strip_prefix("__hold_")?.to_string()))))
         .collect();
     if called_back.is_empty() && held.is_empty() {
-        super::for_each_hook_body(app, &mut |body| {
+        let mut inline = |body: &mut Expr| {
             let names = local_name_counts(body);
             let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &|_| None, holder: &|_| None, unknown: &|_| false, deferred: &deferred, tap, names: &names };
             rewrite_create_block(body, &cx, &mut diags)
-        });
+        };
+        super::for_each_hook_body(app, &mut inline);
+        super::for_each_test_body(app, &mut inline);
         return diags;
     }
     let scopes: crate::det::HashSet<Symbol> = app.models.iter().flat_map(|m| m.scopes().map(|s| s.name.clone())).collect();
     let narrows = |hop: &Symbol| crate::catalog::is_relation_builder_name(hop.as_str()) || scopes.contains(hop);
-    super::for_each_owned_hook_body(app, &mut |class, body| {
+    let mut inline = |class: Option<&crate::ident::ClassId>, body: &mut Expr| {
         let adder = |recv: &Expr| association_owner(recv, class, &called_back, &narrows);
         let holder = |recv: &Expr| association_owner(recv, class, &held, &narrows);
         let unknown = |recv: &Expr| {
@@ -101,7 +103,9 @@ pub(crate) fn apply_create_block_inline_for(app: &mut App, tap: bool) -> Vec<Dia
         let names = local_name_counts(body);
         let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &adder, holder: &holder, unknown: &unknown, deferred: &deferred, tap, names: &names };
         rewrite_create_block(body, &cx, &mut diags)
-    });
+    };
+    super::for_each_owned_hook_body(app, &mut inline);
+    super::for_each_test_body(app, &mut |body| inline(None, body));
     diags
 }
 

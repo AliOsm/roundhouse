@@ -703,6 +703,10 @@ mod named_segments;
 mod turbo_target_escape_contract;
 #[path = "emit_and_run/turbo_target_escape.rs"]
 mod turbo_target_escape;
+#[path = "support/test_creates.rs"]
+mod test_creates_contract;
+#[path = "emit_and_run/test_creates.rs"]
+mod test_creates;
 #[path = "support/turbo_forms.rs"]
 mod turbo_forms_contract;
 #[path = "emit_and_run/turbo_forms.rs"]

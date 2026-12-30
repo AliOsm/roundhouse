@@ -44,6 +44,10 @@ pub fn apply_create_rows_lowering(app: &mut App) {
         let mut bound = 0;
         rewrite(&mut view.body, None, &models, &defines, &mut bound);
     }
+    super::for_each_test_body(app, &mut |body| {
+        let mut bound = 0;
+        rewrite(body, None, &models, &defines, &mut bound);
+    });
 }
 
 fn rewrite(
