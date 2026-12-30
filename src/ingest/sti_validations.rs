@@ -21,6 +21,9 @@
 //! model or another subclass has by the same name, and one that writes when
 //! its record is saved (`touch:`, `counter_cache:`, `default:`), stays reported.
 //!
+//! One the model has already, written again with the same class and key, changes nothing of it: Rails keeps the parent's
+//! reader, `touch:` and check, and adds the check of a required `belongs_to` once more, for the subclass ([`keep_repeated`]).
+//!
 //! A `has_many` or `has_one` goes there with its key named after the subclass, as Rails names it, and its `dependent:` acts for
 //! the subclass's records alone (`Model::dependent_guards`). One with any part that is not read whole ([`read_whole`]) stays
 //! reported, as do one the subclass answers itself, a defaulted key under `inverse_of:`, a `has_one` that deletes or nullifies, and a `dependent:` with a scope or that a hook of
@@ -108,8 +111,9 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
             let Some(got) = got.filter(|got: &Vec<ModelBodyItem>| !got.is_empty() && got.iter().all(is_declaration)) else {
                 continue;
             };
-            // An association or a scope is read from its own call, as below.
-            if method == "with_options" && !got.iter().all(|item| matches!(item, ModelBodyItem::Validation { .. })) {
+            // An association or a scope is read from its own call, as below. Nor one whose calls may be the class's own.
+            let answered = own.iter().any(|name| matches!(name.as_str(), "validate" | "validates" | "with_options"));
+            if method == "with_options" && (answered || !got.iter().all(|item| matches!(item, ModelBodyItem::Validation { .. }))) {
                 continue;
             }
             if let [ModelBodyItem::Scope { scope, .. }] = got.as_slice() {
@@ -125,6 +129,10 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
                 }
             }
             if let [ModelBodyItem::Association { assoc: assoc @ Association::BelongsTo { .. }, .. }] = got.as_slice() {
+                // Nor where the call, or the check it leaves, is a method of the class's own.
+                if !belongs_plainly(&call) || own.iter().any(|name| matches!(name.as_str(), "belongs_to" | "validates" | "validate")) {
+                    continue;
+                }
                 // `message: :required`, as Rails' builder writes it.
                 let text = format!("{}validates :{}, presence: {{ message: :required }}", " ".repeat(start), assoc.name().as_str());
                 let Some(ModelBodyItem::Validation { validation, .. }) =
@@ -313,6 +321,26 @@ fn read_whole(call: &ruby_prism::CallNode<'_>, scope: Option<&Expr>) -> bool {
         })
 }
 
+/// Whether a `belongs_to` has none but the options its model holds, each a value the parser reads: `dependent:` would be
+/// dropped, and `foreign_key: KEY` would fall back to the default.
+fn belongs_plainly(call: &ruby_prism::CallNode<'_>) -> bool {
+    use super::util::{bool_value, string_value, symbol_value};
+    let args: Vec<_> = call.arguments().map(|args| args.arguments().iter().collect()).unwrap_or_default();
+    args.iter().skip(1).all(|arg| match arg.as_keyword_hash_node() {
+        None => arg.as_lambda_node().is_some(),
+        Some(hash) => hash.elements().iter().all(|el| {
+            let Some(option) = el.as_assoc_node() else { return false };
+            let value = option.value();
+            match symbol_value(&option.key()).as_deref() {
+                Some("class_name") => string_value(&value).is_some(),
+                Some("foreign_key" | "primary_key" | "inverse_of") => symbol_value(&value).or_else(|| string_value(&value)).is_some(),
+                Some("optional" | "required") => bool_value(&value).is_some(),
+                _ => false,
+            }
+        }),
+    })
+}
+
 /// Whether the class's keys may not be named after it as `snake_case` names them: `APIItem` is `api_item`, and the app's
 /// acronyms change others, and a `model_name` or a `query_constraints` of its own says otherwise.
 fn named_apart(path: &[String], stmts: &[ruby_prism::Node<'_>], own: &[String]) -> bool {
@@ -427,6 +455,7 @@ pub(super) fn apply(
             }
         }
     }
+    keep_repeated(app, &mut placed, required_by_default);
     decline_shared_names(app, &mut placed);
     for (_, i, mut h) in placed {
         require_parents(&mut h, required_by_default);
@@ -557,6 +586,70 @@ fn require_parents(h: &mut Harvested, required_by_default: bool) {
         }
     }
     h.items = items;
+}
+
+/// Leaves of each association the model already has as written what it adds: the check of a required parent, or nothing.
+///
+/// Beside a `has_many` the second of two equal errors is dropped (Rails' `_ensure_no_duplicate_errors`), so a check a class
+/// above has already made adds nothing there.
+fn keep_repeated(app: &App, placed: &mut [(usize, usize, Harvested)], required_by_default: bool) {
+    let known = |name: &str| app.models.iter().any(|m| m.name.0.as_str() == name) || app.library_classes.iter().any(|c| c.name.0.as_str() == name);
+    let class_of = |from: &ClassId, target: &ClassId| {
+        let name = target.0.as_str();
+        match name.strip_prefix("::") {
+            Some(rooted) => rooted.to_string(),
+            None => super::app::namespaced_target(from.0.as_str(), target, known).0.as_str().trim_start_matches("::").to_string(),
+        }
+    };
+    let many = |assoc: &Association| matches!(assoc, Association::HasMany { .. } | Association::HasAndBelongsToMany { .. });
+    let holds_many: Vec<ClassId> = placed
+        .iter()
+        .filter(|(_, _, h)| h.items.iter().any(|item| matches!(item, ModelBodyItem::Association { assoc, .. } if many(assoc))))
+        .map(|(_, _, h)| h.class.clone())
+        .collect();
+    let mut checked: Vec<(ClassId, Symbol)> = Vec::new();
+    for (_, i, h) in placed.iter_mut() {
+        let model = &app.models[*i];
+        let above = |class: &ClassId| *class == h.class || descends(app, &h.class, class);
+        let once = model.associations().any(many) || holds_many.iter().any(above);
+        let required = |optional: bool, unwritten: bool| if unwritten { required_by_default } else { !optional };
+        let repeats = |assoc: &Association| model.associations().any(|own| match (own, assoc) {
+            (
+                Association::BelongsTo { name, target, foreign_key, polymorphic: false, scope: None, primary_key: None, counter_cache: None, default: None, .. },
+                Association::BelongsTo { name: again, target: to, foreign_key: key, scope: None, primary_key: None, .. },
+            ) => name == again && foreign_key == key && class_of(&model.name, target) == class_of(&h.class, to),
+            // Its key follows the class that declares it, unless the other side names it.
+            (
+                Association::HasMany { name, target, foreign_key, as_interface: Some(side), scope: None, through: None, primary_key: None, dependent, inverse_of, extension, callbacks, .. },
+                Association::HasMany { name: again, target: to, foreign_key: key, as_interface: Some(other), scope: None, primary_key: None, dependent: then, inverse_of: back, .. },
+            ) => name == again && side == other && foreign_key == key && dependent == then && inverse_of == back && extension.is_empty() && callbacks.is_empty() && class_of(&model.name, target) == class_of(&h.class, to),
+            _ => false,
+        });
+        let mut items = Vec::new();
+        for item in std::mem::take(&mut h.items) {
+            let ModelBodyItem::Association { assoc, span, .. } = &item else {
+                items.push(item);
+                continue;
+            };
+            if !repeats(assoc) {
+                items.push(item);
+                continue;
+            }
+            if let Association::BelongsTo { name, optional, optional_unwritten, .. } = assoc
+                && required(*optional, *optional_unwritten)
+                && !(once
+                    && (checked.iter().any(|(class, of)| of == name && above(class))
+                        || model.associations().any(|own| matches!(own, Association::BelongsTo { name: of, optional, optional_unwritten, .. }
+                            if of == name && required(*optional, *optional_unwritten)))))
+                && let Some((_, validation)) = h.presence.iter().find(|(of, _)| of == name)
+            {
+                let check = ModelBodyItem::Validation { validation: validation.clone(), span: *span, leading_comments: Vec::new(), leading_blank_line: false };
+                items.push(guarded(check, &h.guard));
+                checked.push((h.class.clone(), name.clone()));
+            }
+        }
+        h.items = items;
+    }
 }
 
 /// The constants, classes and class methods a class body gives the class itself.

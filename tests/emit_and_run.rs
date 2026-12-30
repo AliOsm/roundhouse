@@ -1238,6 +1238,10 @@ mod before_commit;
 mod sti_global_id;
 #[path = "emit_and_run/sti_has_many.rs"]
 mod sti_has_many;
+#[path = "support/sti_repeated_app.rs"]
+mod sti_repeated_app;
+#[path = "emit_and_run/sti_repeated.rs"]
+mod sti_repeated;
 #[path = "support/sti_has_many_app.rs"]
 mod sti_has_many_app;
 #[path = "emit_and_run/select_alias_forms.rs"]
@@ -23148,6 +23152,10 @@ mod param_rows_pluck;
 mod find_a_list_app;
 #[path = "emit_and_run/find_a_list.rs"]
 mod find_a_list;
+#[path = "support/job_keyword_defaults_app.rs"]
+mod job_keyword_defaults_app;
+#[path = "emit_and_run/job_keyword_defaults.rs"]
+mod job_keyword_defaults;
 #[path = "emit_and_run/delegate_missing_to.rs"]
 mod delegate_missing_to;
 #[path = "support/delegate_over_ignored_column_app.rs"]
@@ -23224,6 +23232,8 @@ mod roda_form_fields;
 mod boolop_precedence;
 #[path = "emit_and_run/concern_marker_then_copy.rs"]
 mod concern_marker_then_copy;
+#[path = "emit_and_run/concern_extend_order.rs"]
+mod concern_extend_order;
 #[path = "emit_and_run/concern_with_options.rs"]
 mod concern_with_options;
 

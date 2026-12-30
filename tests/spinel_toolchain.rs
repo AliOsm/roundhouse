@@ -1109,6 +1109,10 @@ mod inserted_rows_result;
 mod stdlib_singleton_contract;
 #[path = "spinel_toolchain/sti_has_many.rs"]
 mod sti_has_many;
+#[path = "support/sti_repeated_app.rs"]
+mod sti_repeated_app;
+#[path = "spinel_toolchain/sti_repeated.rs"]
+mod sti_repeated;
 #[path = "support/route_forms_app.rs"]
 mod route_forms_app;
 #[path = "spinel_toolchain/route_forms.rs"]
@@ -2061,6 +2065,10 @@ mod param_rows_pluck;
 mod find_a_list_app;
 #[path = "spinel_toolchain/find_a_list.rs"]
 mod find_a_list;
+#[path = "support/job_keyword_defaults_app.rs"]
+mod job_keyword_defaults_app;
+#[path = "spinel_toolchain/job_keyword_defaults.rs"]
+mod job_keyword_defaults;
 #[path = "spinel_toolchain/jbuilder_blocks_and_values.rs"]
 mod jbuilder_blocks_and_values;
 #[path = "support/time_tag_text_app.rs"]

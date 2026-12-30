@@ -399,6 +399,7 @@ module ActiveRecord
         if attributes.instance_variable_defined?(:@__rh_permitted_values)
           attributes = attributes.to_h
         elsif attributes.respond_to?(:permitted?)
+          return {} if attributes.empty?
           raise ActiveModel::ForbiddenAttributesError unless attributes.permitted?
           attributes = attributes.to_h
         elsif attributes.respond_to?(:to_hash)
@@ -406,6 +407,25 @@ module ActiveRecord
         end
       end
       attributes
+    end
+
+    # The values of the relation the record is built in first, and then the given ones, a Hash value last, as Rails does.
+    # Each name with the Hash that has its value: the two may give one name.
+    def _each_attribute_given(attrs)
+      given = _attributes_given(attrs)
+      # Rails asks for `each_pair` alone, with a block.
+      names = []
+      given.each_pair { |name, _value| names << name }
+      if given.is_a?(ActiveRecord::Relation::ScopeValues)
+        names = given.given || []
+        scope = given.scope || given
+        scope.each_key { |name| yield name.to_sym, scope }
+      end
+      hashes, others = names.partition { |name| given[name].is_a?(Hash) }
+      # Not `given`: permitted params keep the names as Strings and read either.
+      others.each { |name| yield name.to_sym, attrs }
+      hashes.each { |name| yield name.to_sym, attrs }
+      nil
     end
 
     # A permitted `<Resource>Params` keeps the names as Strings.
