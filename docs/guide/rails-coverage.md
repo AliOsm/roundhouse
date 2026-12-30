@@ -188,8 +188,7 @@ they are read as that class's body. A statement the includer is not
 given is an error that names it. A keyword `alias` in a model's
 Concern still stops ingest. A controller is given its Concerns'
 filters, delegates and aliases, and any other block statement is still
-a warning there. On Spinel, a `cattr_accessor` or `mattr_accessor` with
-no `default:` is refused, in a class body or a Concern's block.
+a warning there.
 
 ### SQL identifier boundary
 

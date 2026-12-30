@@ -280,7 +280,7 @@ fn loaded_serializable_hash(body: &mut Expr) {
 }
 
 /// `body` with `stmt` run first, its value still the body's.
-fn prepend(body: &mut Expr, stmt: Expr) {
+pub(super) fn prepend(body: &mut Expr, stmt: Expr) {
     match &mut *body.node {
         ExprNode::Seq { exprs } => exprs.insert(0, stmt),
         _ => {
