@@ -13630,32 +13630,58 @@ fn map_enum_labels(app: &mut App) {
         matches!(method.as_str(), "update_attribute" | "update_attribute!")
     }
 
+    /// Whether a call chain starts at another model (`Medal.active.where(kind: :gold)` in `Badge`): the keys are not
+    /// this one's columns.
+    fn on_another_model(recv: &Expr, others: &[ClassId]) -> bool {
+        match &*recv.node {
+            ExprNode::Send { recv: Some(recv), .. } => on_another_model(recv, others),
+            ExprNode::Const { path } => {
+                let name = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+                others.iter().any(|other| other.0.as_str().strip_suffix(name.as_str()).is_some_and(|scope| scope.is_empty() || scope.ends_with("::")))
+            }
+            _ => false,
+        }
+    }
+
+    /// The calls within what another model's call is given: a query of this one may be there.
+    fn map_in_calls(expr: &mut Expr, table: &EnumTable, others: &[ClassId], kept: &BTreeSet<Symbol>) {
+        match &*expr.node {
+            ExprNode::Send { method, .. } if !matches!(method.as_str(), "merge" | "merge!" | "reverse_merge" | "reverse_merge!") => {
+                map_in_subtree(expr, table, others, kept, false)
+            }
+            _ => expr.node.for_each_child_mut(&mut |child| map_in_calls(child, table, others, kept)),
+        }
+    }
+
     /// Rewrite every hash entry in this subtree whose key names a column
     /// in `table` and whose value is a label of that column.
-    fn map_in_subtree(expr: &mut Expr, table: &EnumTable, kept: &BTreeSet<Symbol>, in_writer: bool) {
+    fn map_in_subtree(expr: &mut Expr, table: &EnumTable, others: &[ClassId], kept: &BTreeSet<Symbol>, in_writer: bool) {
         if let ExprNode::Send { recv, method, args, block, .. } = &mut *expr.node {
             // Only a writer's own arguments, through the `merge` a double
             // splat desugars to, are assigned. A query in its receiver or
             // inside an argument compares against the column.
             let writer = crate::lower::ENUM_WRITER_METHODS.contains(&method.as_str());
             let merged = in_writer && matches!(method.as_str(), "merge" | "merge!" | "reverse_merge" | "reverse_merge!");
+            let others_call = recv.as_ref().is_some_and(|recv| on_another_model(recv, others));
             if let Some(recv) = recv {
-                map_in_subtree(recv, table, kept, merged);
+                map_in_subtree(recv, table, others, kept, merged);
             }
             let one_value = single_attribute(method);
             for arg in args.iter_mut() {
-                if one_value {
-                    map_in_value(arg, table, kept);
+                if others_call {
+                    map_in_calls(arg, table, others, kept);
+                } else if one_value {
+                    map_in_value(arg, table, others, kept);
                 } else {
-                    map_in_subtree(arg, table, kept, writer || merged);
+                    map_in_subtree(arg, table, others, kept, writer || merged);
                 }
             }
             if let Some(block) = block {
-                map_in_subtree(block, table, kept, false);
+                map_in_subtree(block, table, others, kept, false);
             }
             return;
         }
-        expr.node.for_each_child_mut(&mut |child| map_in_subtree(child, table, kept, in_writer));
+        expr.node.for_each_child_mut(&mut |child| map_in_subtree(child, table, others, kept, in_writer));
         let ExprNode::Hash { entries, .. } = &mut *expr.node else { return };
         for (key, value) in entries.iter_mut() {
             let ExprNode::Lit { value: Literal::Sym { value: column } } = &*key.node else {
@@ -13686,13 +13712,13 @@ fn map_enum_labels(app: &mut App) {
 
     /// What one attribute is given: a Hash anywhere in it is a json column's value, whose keys name no column, but for
     /// what a query or a write within it takes.
-    fn map_in_value(expr: &mut Expr, table: &EnumTable, kept: &BTreeSet<Symbol>) {
-        if matches!(&*expr.node, ExprNode::Send { method, .. }
-            if crate::lower::enum_symbols::takes_attributes(method.as_str()))
+    fn map_in_value(expr: &mut Expr, table: &EnumTable, others: &[ClassId], kept: &BTreeSet<Symbol>) {
+        if matches!(&*expr.node, ExprNode::Send { recv, method, .. }
+            if crate::lower::enum_symbols::takes_attributes(recv.as_ref(), method.as_str()))
         {
-            map_in_subtree(expr, table, kept, false);
+            map_in_subtree(expr, table, others, kept, false);
         } else {
-            expr.node.for_each_child_mut(&mut |child| map_in_value(child, table, kept));
+            expr.node.for_each_child_mut(&mut |child| map_in_value(child, table, others, kept));
         }
     }
 
@@ -13720,7 +13746,7 @@ fn map_enum_labels(app: &mut App) {
         for arg in args.iter_mut() {
             map_const_receiver_sites(arg, tables, kept, in_value || one_value);
         }
-        if one_value || (in_value && !crate::lower::enum_symbols::takes_attributes(method.as_str())) {
+        if one_value || (in_value && !crate::lower::enum_symbols::takes_attributes(recv.as_ref(), method.as_str())) {
             return;
         }
         let Some(recv) = recv else { return };
@@ -13731,7 +13757,7 @@ fn map_enum_labels(app: &mut App) {
         let Some(table) = tables.get(&id) else { return };
         let in_writer = crate::lower::ENUM_WRITER_METHODS.contains(&method.as_str());
         for arg in args.iter_mut() {
-            map_in_subtree(arg, table, kept, in_writer);
+            map_in_subtree(arg, table, &[], kept, in_writer);
         }
     }
 
@@ -13746,13 +13772,15 @@ fn map_enum_labels(app: &mut App) {
     }
     let kept = crate::analyze::raw_input_columns(app);
 
+    let models: Vec<ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
     for model in &mut app.models {
         let Some(table) = tables.get(&model.name).cloned() else { continue };
+        let others: Vec<ClassId> = models.iter().filter(|name| **name != model.name).cloned().collect();
         for item in &mut model.body {
             match item {
-                ModelBodyItem::Method { method, .. } => map_in_subtree(&mut method.body, &table, &kept, false),
-                ModelBodyItem::Scope { scope, .. } => map_in_subtree(&mut scope.body, &table, &kept, false),
-                ModelBodyItem::Unknown { expr, .. } => map_in_subtree(expr, &table, &kept, false),
+                ModelBodyItem::Method { method, .. } => map_in_subtree(&mut method.body, &table, &others, &kept, false),
+                ModelBodyItem::Scope { scope, .. } => map_in_subtree(&mut scope.body, &table, &others, &kept, false),
+                ModelBodyItem::Unknown { expr, .. } => map_in_subtree(expr, &table, &others, &kept, false),
                 _ => {}
             }
         }

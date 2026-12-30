@@ -3016,6 +3016,7 @@ module ActiveRecord
       saved = false
       refused = false
       self.class.transaction do
+        _autosave_belongs_to
         saved = create_or_update
         refused = !saved
         raise ActiveRecord::Rollback unless saved
@@ -3114,6 +3115,7 @@ module ActiveRecord
       @_save_halted = false
       self.class.transaction do
         begin
+          _autosave_belongs_to
           status = create_or_update
         rescue ActiveRecord::RecordInvalid
           status = false
@@ -3131,6 +3133,7 @@ module ActiveRecord
       @_save_halted = false
       status = false
       self.class.transaction do
+        _autosave_belongs_to
         status = create_or_update
         raise ActiveRecord::Rollback unless status
       end

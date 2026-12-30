@@ -268,20 +268,22 @@ fn literal_eq(a: &Literal, b: &Literal) -> bool {
     }
 }
 
-/// Whether a call takes a Hash of attributes, and not one it only adds to, as `merge` does.
-pub(crate) fn takes_attributes(method: &str) -> bool {
-    method != "merge" && ATTR_METHODS.contains(&method)
+/// Whether a call within what one attribute is given takes a Hash of attributes, and not one it only adds to another, as
+/// `merge` does. An `update` there is a Hash's, but for a class's or the record's own: a record's answers no data.
+pub(crate) fn takes_attributes(recv: Option<&Expr>, method: &str) -> bool {
+    let of_hash = || recv.is_some_and(|recv| !matches!(&*recv.node, ExprNode::Const { .. } | ExprNode::SelfRef));
+    ATTR_METHODS.contains(&method) && method != "merge" && !(method == "update" && of_hash())
 }
 
-/// The `merge`s that build what `update_attribute` gives one attribute (`update_attribute(:extra, {}.merge(kind: :gold))`):
+/// The `merge`s, and a Hash's `update`s, that build what `update_attribute` gives one attribute (`update_attribute(:extra, {}.merge(kind: :gold))`):
 /// a json column's value. Not one within a query or a write in it.
 pub(crate) fn merges_in_a_value(body: &Expr) -> Vec<crate::span::Span> {
     fn walk(e: &Expr, in_value: bool, found: &mut Vec<crate::span::Span>) {
         let ExprNode::Send { recv, method, args, block, .. } = &*e.node else {
             return e.node.for_each_child(&mut |child| walk(child, in_value, found));
         };
-        let in_value = in_value && !takes_attributes(method.as_str());
-        if in_value && method.as_str() == "merge" && e.span != crate::span::Span::synthetic() {
+        let in_value = in_value && !takes_attributes(recv.as_ref(), method.as_str());
+        if in_value && ATTR_METHODS.contains(&method.as_str()) && e.span != crate::span::Span::synthetic() {
             found.push(e.span);
         }
         let one_value = matches!(method.as_str(), "update_attribute" | "update_attribute!");
@@ -297,7 +299,7 @@ pub(crate) fn merges_in_a_value(body: &Expr) -> Vec<crate::span::Span> {
 /// receiverless `where(role: …)` in a model's body is on that model.
 /// `values` are the calls [`merges_in_a_value`] found: their keys are no columns.
 pub(crate) fn rewrite_node(expr: &mut Expr, map: &EnumMap, owner: Option<&crate::ident::ClassId>, values: &[crate::span::Span]) {
-    if values.contains(&expr.span) && matches!(&*expr.node, ExprNode::Send { method, .. } if method.as_str() == "merge") {
+    if values.contains(&expr.span) && matches!(&*expr.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "merge" | "update")) {
         return;
     }
     let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else {

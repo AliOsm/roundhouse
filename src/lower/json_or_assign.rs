@@ -148,13 +148,22 @@ impl Pass {
     }
 }
 
-/// Whether the cast makes a Symbol key of the literal, or of one within it, a String.
+/// Whether the cast may make a Symbol key of a Hash within the literal a String. The keys of the literal itself are compared
+/// as the program runs.
 fn has_symbol_key(value: &Expr) -> bool {
     match &*value.node {
+        ExprNode::Hash { entries, .. } => entries.iter().any(|(_, value)| may_have_symbol_key(value)),
+        ExprNode::Array { elements, .. } => elements.iter().any(may_have_symbol_key),
+        _ => false,
+    }
+}
+
+fn may_have_symbol_key(value: &Expr) -> bool {
+    match &*value.node {
         ExprNode::Hash { entries, .. } => {
-            entries.iter().any(|(key, value)| matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) || has_symbol_key(value))
+            entries.iter().any(|(key, value)| !(matches!(&*key.node, ExprNode::Lit { value: Literal::Str { .. } }) || key.ty == Some(Ty::Str)) || may_have_symbol_key(value))
         }
-        ExprNode::Array { elements, .. } => elements.iter().any(has_symbol_key),
+        ExprNode::Array { elements, .. } => elements.iter().any(may_have_symbol_key),
         _ => matches!(&value.ty, Some(Ty::Hash { key, .. }) if **key == Ty::Sym),
     }
 }

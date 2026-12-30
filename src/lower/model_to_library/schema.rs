@@ -8035,7 +8035,8 @@ fn assign_given_in_turn(given: &Symbol, mut before: Vec<Expr>, apart: Vec<(Symbo
 /// through what takes any (`attributes`, `self[key]`, `send`), or by handing the record on.
 fn own_writer_may_use(model: &Model, field: &Symbol, name: &Symbol) -> bool {
     fn uses(e: &Expr, name: &str, calls: &mut Vec<Symbol>) -> bool {
-        let named = |text: &str| text.trim_end_matches(['?', '=']) == name;
+        // `token`, `token?`, `token=` and what Rails names after it (`token_before_type_cast`, `token_was`).
+        let named = |text: &str| text.strip_prefix(name).is_some_and(|rest| matches!(rest, "" | "?" | "=") || rest.starts_with('_'));
         let literal = |key: &Expr| matches!(&*key.node, ExprNode::Lit { .. });
         let assigns = |target: &LValue| match target {
             LValue::Attr { name, .. } | LValue::Ivar { name } => named(name.as_str()),
@@ -8048,8 +8049,8 @@ fn own_writer_may_use(model: &Model, field: &Symbol, name: &Symbol) -> bool {
                     calls.push(method.clone());
                 }
                 named(method.as_str())
-                    || matches!(method.as_str(), "attributes" | "as_json" | "to_json" | "serializable_hash" | "send" | "public_send" | "__send__" | "slice" | "inspect" | "attributes=" | "assign_attributes" | "instance_variable_set")
-                    || matches!(method.as_str(), "[]" | "[]=" | "read_attribute" | "_read_attribute" | "write_attribute" | "_write_attribute") && !args.first().is_some_and(literal)
+                    || matches!(method.as_str(), "attributes" | "attributes_before_type_cast" | "as_json" | "to_json" | "serializable_hash" | "send" | "public_send" | "__send__" | "slice" | "inspect" | "attributes=" | "assign_attributes" | "instance_variable_set")
+                    || matches!(method.as_str(), "[]" | "[]=" | "read_attribute" | "_read_attribute" | "read_attribute_before_type_cast" | "write_attribute" | "_write_attribute") && !args.first().is_some_and(literal)
                     || args.iter().any(|a| matches!(&*a.node, ExprNode::SelfRef))
             }
             ExprNode::Assign { target: LValue::Attr { recv, name }, .. } | ExprNode::OpAssign { target: LValue::Attr { recv, name }, .. }

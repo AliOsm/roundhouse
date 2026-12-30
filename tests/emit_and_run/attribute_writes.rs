@@ -49,6 +49,14 @@ const BADGE: &str = r#"class Badge < Pinned
 
   def label_merged! = update_attribute!(:extra, { "a" => 1 }.merge(kind: :gold))
 
+  def label_updated!
+    data = { "b" => 1 }
+    update_attribute!(:extra, data.update(kind: :gold))
+  end
+
+  # A label of another model's enum is that one's.
+  def self.gold_pairs = Pair.where(kind: :gold).count
+
   # A query's label is the column's, also within the value.
   def label_counted! = update_attribute!(:extra, { "gold" => Badge.where(kind: :gold).count })
 end
@@ -58,6 +66,7 @@ end
 const LEDGER: &str = r#"class Ledger < ApplicationRecord
   self.table_name = "badges"
   serialize :token, coder: JSON
+  belongs_to :room, optional: true, autosave: true
 
   def token=(value)
     super(value.merge("by" => "w"))
@@ -72,6 +81,7 @@ end
 /// The table of badges: no writer but a column's.
 const PAIR: &str = r#"class Pair < ApplicationRecord
   self.table_name = "badges"
+  enum :kind, { plain: 0, silver: 1, gold: 2 }
 
   class Hash
   end
@@ -190,7 +200,13 @@ const LAMP: &str = r#"class Lamp < ApplicationRecord
     (Lamp.new.prefs ||= { "in" => { a: 1 } })["in"][:a]
   end
 
+  def self.key_kept_within(key)
+    (Lamp.new.prefs ||= { "in" => { key => 1 } })["in"][key]
+  end
+
   def name!(value) = update_attribute!(:name, value)
+
+  def save_anyway = save(validate: false)
 
   def self.filled_desk
     desk = DeskLamp.new(name: "desk")
@@ -291,6 +307,13 @@ end
 const ROOM: &str = r#"class Room < ApplicationRecord
   has_many :lamps
   has_one :spot, class_name: "Lamp"
+  attr_accessor :asked
+  before_save :refuse_once
+
+  def refuse_once
+    self.asked = asked.to_i + 1
+    throw :abort if title == "refused" && asked == 1
+  end
 
   # A text column, where Lamp has a json one.
   def prefs=(value)
@@ -363,6 +386,28 @@ end
 check "another record's save halted", [nested, Lamp.find(made.id).name], [:refused, "refused"]
 check "rolled back", [made.name!("rolled"), Lamp.find(made.id).name], [nil, "refused"]
 
+hung = Room.new(title: "hung")
+lamp = Lamp.new(room: hung)
+check "with a new record it belongs to", [lamp.name!("x"), hung.persisted?, Lamp.find(lamp.id).room_id == hung.id], [true, true, true]
+hung = Room.new(title: "hung")
+lamp = Lamp.new(room: hung)
+check "with one, by update_attribute", [lamp.update_attribute(:name, "x"), hung.persisted?, Lamp.find(lamp.id).room_id == hung.id], [true, true, true]
+hung = Room.new(title: "hung")
+lamp = Lamp.new(room: hung)
+check "with one, not validated", [lamp.save_anyway, hung.persisted?, Lamp.find(lamp.id).room_id == hung.id], [true, true, true]
+
+hung = Room.new(title: "hung")
+lamp = Lamp.new(room: hung)
+hung.save!
+hung.title = "changed"
+check "with one saved meanwhile", [lamp.name!("x"), Lamp.find(lamp.id).room_id == hung.id, Room.find(hung.id).title], [true, true, "hung"]
+hung = Room.new(title: "refused")
+ledger = Ledger.new(room: hung)
+check "with an autosaved one that refuses", [ledger.update_attribute(:name, "x"), hung.asked, hung.persisted?, ledger.persisted?], [false, 1, false, false]
+hung = Room.new(title: "hung")
+ledger = Ledger.new(room: hung, name: "kept")
+check "with an autosaved one", [ledger.save, hung.asked, Ledger.find(ledger.id).room_id == hung.id], [true, 1, true]
+
 room = Room.create!(title: "r")
 child = Lamp.create!(room_id: room.id, name: "c", prefs: { "k" => 1 })
 room.update!(lamps_attributes: [{ id: child.id, color: "blue", nick: "xyz" }])
@@ -396,6 +441,7 @@ check "filled as the local changes", Lamp.filled_as_it_changes, [{ "z" => "two",
 check "a writer that adds to it", Plate.filled, [{ "a" => 1 }, { "a" => 1, "by" => "w" }]
 check "a Symbol key", Lamp.symbol_kept, 0
 check "a Symbol key within", Lamp.symbol_kept_within, 1
+check "a key within that is a Symbol", Lamp.key_kept_within(:a), 1
 Lamp.create!(name: "own")
 check "a local of the same name", Lamp.beside_own_local, "mine"
 check "a writer that keeps it as nil", Lamp.new.fill_extra, "Hash"
@@ -435,9 +481,13 @@ badge.label_set!
 check "a label in an assigned value", Badge.find(badge.id).extra, { "kind" => "gold" }
 badge.label_merged!
 check "a label in a merged value", Badge.find(badge.id).extra, { "a" => 1, "kind" => "gold" }
+badge.label_updated!
+check "a label in an updated value", Badge.find(badge.id).extra, { "b" => 1, "kind" => "gold" }
 Badge.create!(name: "golden", kind: :gold)
 badge.label_counted!
 check "a label in a query in the value", Badge.find(badge.id).extra, { "gold" => 1 }
+Pair.create!(name: "p", kind: :gold)
+check "another model's label", [Badge.gold_pairs, Badge.where(kind: :gold).count], [1, 1]
 check "a scope's nil normalized", [Plate.new.code, Plate.new(both: "n").code], ["none", "none"]
 room.hang(%w[p q])
 check "built", Lamp.where(name: %w[p q]).order(:name).map(&:prefs), [{ "k" => "p" }, { "k" => "q" }]

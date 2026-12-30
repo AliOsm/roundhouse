@@ -6688,6 +6688,8 @@ pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
             let skips_marked = [format!("__autosave_{}_save", name.as_str()), format!("__nested_{}_save", name.as_str())]
                 .iter()
                 .any(|hook| lc.methods().any(|m| m.name.as_str() == hook));
+            // Not with `autosave: true`, whose own `before_save` saves it: a target that refuses was asked twice.
+            let saves = saves && !lc.methods().any(|m| m.name.as_str() == format!("__autosave_{}_save", name.as_str()));
             if saves {
                 lc.add_method(autosave_method(&lc.name, &name, &fk, &key, keyed_switch || sequence, skips_marked));
                 let class_name = lc.name.clone();
@@ -6927,7 +6929,12 @@ fn autosave_method(
         cond,
         then_branch: syn(ExprNode::Seq {
             exprs: vec![
-                send(cache(), "save"),
+                // Not a target saved meanwhile: Rails takes its key alone.
+                syn(ExprNode::If {
+                    cond: send(cache(), "new_record?"),
+                    then_branch: send(cache(), "save"),
+                    else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+                }),
                 // A polymorphic writer reads the saved record's declared
                 // key, which is not every class's `id`.
                 if rekey_through_writer {
