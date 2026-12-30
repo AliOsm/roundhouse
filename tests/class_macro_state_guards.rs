@@ -134,12 +134,12 @@ fn a_block_parameter_shadows_the_captured_local() {
 
 const SETTER: &str = "class Sprocket\n  @state = :old\n\n  def self.mode=(value)\n    @before = @state\n  end\nend\n\n";
 
-/// The setter reads the variable before the write after it, and after the write above it, whose type the read has.
+/// The setter reads the variable before the write after it. `check` reports that read, which has no type yet.
 #[test]
 fn an_instance_variable_write_after_a_program_setter_keeps_its_order() {
     app("    self.mode = 1\n    @state = :new\n    define_method(:value) { 1 }", SETTER)
         .run_ruby("got = [:@before, :@state].map { |name| Sprocket.instance_variable_get(name) }\nraise got.inspect unless got == [:old, :new]\nputs \"PASS\"\n")
-        .assert_passes();
+        .assert_runs_reporting("@state has no known type");
 }
 
 /// A setter given a value known only when it runs stays a call, which the class writes after the variable.

@@ -205,3 +205,57 @@ fn a_plain_class_and_a_model_refuse_the_same_statements() {
         }
     }
 }
+
+/// A local the statement binds itself is not a local of the class body, even
+/// under the same name.
+#[test]
+fn a_statement_with_its_own_locals_runs() {
+    const SHAPES: &[(&str, &str)] = &[
+        ("x = :unused\n@probe = [1].map { |x| x }", "[1]"),
+        ("x = :unused\n[1].each { |x| @probe << x }", "[1]"),
+        ("x = :unused\n[1].each { |y; x| x = y\n  @probe << x }", "[1]"),
+        ("x = :unused\n->(x) { @probe << x }.call(1) if true", "[1]"),
+        ("[[1, 2]].each { |a, b| @probe.push(a, b) }", "[1, 2]"),
+        ("[1].each do |v|\n  a, b = v, v\n  @probe.push(a, b)\nend", "[1, 1]"),
+    ];
+    let checks: String = SHAPES
+        .iter()
+        .enumerate()
+        .map(|(i, (_, want))| {
+            format!("[PlainShape{i}, ModelShape{i}].each {{ |c| raise \"#{{c}}: #{{c.seen.inspect}}\" unless c.seen == {want} }}\n")
+        })
+        .collect();
+    with_shapes(SHAPES).run_ruby(&format!("{checks}puts \"ran\"\n")).assert_passes();
+}
+
+#[test]
+fn a_statement_reading_a_local_bound_outside_it_is_an_error() {
+    const REFUSED: &[(&str, &str)] = &[
+        ("key, unused = [1, 2]\n@probe, @other = key, 3", ""),
+        ("key, unused = [1, 2]\n@probe << key", ""),
+        ("key = 1\nkey += 1\n@probe << key", ""),
+        ("key = 1\n[2].each { |x| key += x\n  @probe << key }", ""),
+    ];
+    let (_emitted, app, errors) = with_shapes(REFUSED).emit_with_app(BuildTarget::Ruby);
+    let errors: Vec<String> = errors.iter().map(|d| d.render(&app.sources)).collect();
+    for i in 0..REFUSED.len() {
+        for file in [format!("plain_shape{i}.rb"), format!("model_shape{i}.rb")] {
+            assert!(errors.iter().any(|e| e.contains(&file)), "{file} is not refused: {errors:#?}");
+        }
+    }
+}
+
+/// Refusals only a plain class can raise.
+#[test]
+fn a_statement_that_would_read_the_wrong_value_is_an_error() {
+    for (body, why) in [
+        // A constant replays its locals' writes, so a state statement cannot also own one.
+        ("  x = 1\n  x = (@a = 2)\n  SNAP = x\n", "a local of the class body that a constant is built from"),
+        // A read above the first write is `nil`, not of the type written below it.
+        ("  @seen = @x.respond_to?(:to_ary) ? 1 : 2\n  @x = []\n", "@x has no known type"),
+    ] {
+        let (_emitted, errors) =
+            real_blog().write("app/services/gauge.rb", &format!("class Gauge\n{body}end\n")).emit(BuildTarget::Ruby);
+        assert!(errors.iter().any(|e| e.contains(why)), "{why}: {errors:#?}");
+    }
+}

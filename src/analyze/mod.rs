@@ -5309,15 +5309,22 @@ impl Analyzer {
             let owner = class_state::Owner { name: lc_name.0.as_str(), constants: lc.constants().map(|(name, _)| name).collect() };
             let class_side_flow = class_state::class_bindings(&owner, lc.methods(), lc.ran.expressions(), superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
             // A statement of the body reads what the ones above it wrote (`@h = {}`, then `@h[:a] = 1`).
-            if retype && !class_side_flow.is_empty() {
+            if retype && lc.ran.has_variables() {
+                let constants: Vec<Symbol> = lc.constants().map(|(name, _)| name.clone()).collect();
+                let owner_of_body = class_state::Owner { name: lc_name.0.as_str(), constants: constants.iter().collect() };
                 let body_ctx = Ctx {
                     class_side: true,
                     self_ty: Some(Ty::Class { id: lc.name.clone(), args: vec![].into() }),
-                    ivar_bindings: class_side_flow.clone(),
                     ..class_ctx.clone()
                 };
+                // Only what ran by then: a read above the first write is not of the written type.
+                let methods: Vec<MethodDef> = lc.methods().cloned().collect();
+                let mut ran: Vec<Expr> = Vec::new();
                 for initializer in lc.ran.variables_mut() {
-                    self.body_typer().analyze_expr(initializer, &body_ctx);
+                    let above = ran.iter().map(|e| (e, true));
+                    let ivar_bindings = class_state::class_bindings(&owner_of_body, &methods, above, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
+                    self.body_typer().analyze_expr(initializer, &Ctx { ivar_bindings, ..body_ctx.clone() });
+                    ran.push(initializer.clone());
                 }
             }
             if mailer_names.contains(&lc_name) {

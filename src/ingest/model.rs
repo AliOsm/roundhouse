@@ -621,6 +621,10 @@ fn ingest_registered_model(
                 CLASSIFYING_MODEL_BODY.with(|c| c.set(was));
                 items
             };
+            // A statement run for its state runs without the body's locals.
+            if super::library_class::runs_for_state(stmt) && super::library_class::reads_outer_local(stmt) {
+                super::library_class::refuse_state_statement(stmt, file, super::library_class::READS_OUTER_LOCAL);
+            }
             let items = match classified {
                 Ok(items) => items,
                 Err(err) if spliced => {
