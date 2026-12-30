@@ -16,7 +16,7 @@ pub fn app() -> Overlay {
         .write(TEST, ANSWERS)
 }
 
-pub const TEST: &str = "test/jobs/renew_job_test.rb";
+pub const TEST: &str = "test/models/renew_job_test.rb";
 
 const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
   create_table "loans" do |t|
