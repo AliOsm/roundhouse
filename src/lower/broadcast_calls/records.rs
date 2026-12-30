@@ -394,8 +394,13 @@ impl<'a> Records<'a> {
         if call.to == positional.is_empty() {
             return None;
         }
+        let positional = flat(positional);
+        // turbo-rails' `broadcast_render_later_to` alone names its stream with the blank parts in it.
+        if call.later && call.action == "render" && positional.iter().any(blank) {
+            return None;
+        }
         // Blank parts are left out of the name, and a broadcast to nothing but those is none.
-        let positional: Vec<Expr> = flat(positional).into_iter().filter(|s| !blank(s)).collect();
+        let positional: Vec<Expr> = positional.into_iter().filter(|s| !blank(s)).collect();
         if call.to && positional.is_empty() {
             return Some(Expr::new(span, ExprNode::Lit { value: Literal::Nil }));
         }
@@ -882,9 +887,19 @@ fn call_through(tests: &mut crate::dialect::TestModule) {
         .helpers
         .iter()
         .filter_map(|h| {
-            let ExprNode::Send { recv: Some(recv), method, .. } = &*h.body.node else { return None };
+            let ExprNode::Send { recv: Some(recv), method, args, .. } = &*h.body.node else { return None };
             let class = matches!(&*recv.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str().ends_with("Controller")));
-            let any = !h.params.is_empty() && h.params.iter().all(|p| p.rest);
+            // Only one that passes on what it is given, whatever that is.
+            let given = |e: &Expr| matches!(&*e.node, ExprNode::Var { name, .. } if h.params.iter().any(|p| p.name == *name));
+            fn passes(e: &Expr, given: &dyn Fn(&Expr) -> bool) -> bool {
+                match &*e.node {
+                    ExprNode::Splat { value } | ExprNode::KeywordSplat { value } => given(value),
+                    ExprNode::Hash { entries, kwargs: true } => entries.iter().all(|(k, _)| passes(k, given)),
+                    ExprNode::ForwardArgs => true,
+                    _ => given(e),
+                }
+            }
+            let any = !h.params.is_empty() && h.params.iter().all(|p| p.rest) && !args.is_empty() && args.iter().all(|a| passes(a, &given));
             (class && any && *method == h.name && method.as_str() == "render").then(|| (h.name.clone(), recv.clone()))
         })
         .collect();
@@ -998,8 +1013,23 @@ fn inline_options(body: &mut Expr) {
             args.push(Expr::new(span, ExprNode::Hash { entries, kwargs: true }));
         }
     }
+    fn writes(e: &Expr, out: &mut crate::det::HashSet<Symbol>) {
+        if let ExprNode::Assign { target: LValue::Ivar { name }, .. } | ExprNode::OpAssign { target: LValue::Ivar { name }, .. } = &*e.node {
+            out.insert(name.clone());
+        }
+        e.node.for_each_child(&mut |c| writes(c, out));
+    }
+    fn reads(e: &Expr, written: &crate::det::HashSet<Symbol>) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Ivar { name } if written.contains(name));
+        e.node.for_each_child(&mut |c| found = found || reads(c, written));
+        found
+    }
     let mut found = HashMap::default();
     collect(body, &mut found);
+    let mut written = Default::default();
+    writes(body, &mut written);
+    // Read where the Hash was made, not where it is used: the test may have set it again.
+    found.values_mut().filter(|h| h.as_ref().is_some_and(|h| reads(h, &written))).for_each(|h| *h = None);
     if found.values().any(Option::is_some) {
         put(body, &found);
     }

@@ -1771,6 +1771,26 @@ class TestBase
   # is what Nokogiri's `element["name"]` answers. `Broadcasts.
   # render_fragment` writes `action` always and `target` for every
   # action but `refresh`.
+  class StreamChild
+    def initialize(tag)
+      @tag = tag
+      @attributes = {}
+      TurboStreamElement.read_attributes(tag, name.length + 1, @attributes)
+    end
+
+    def name
+      @tag[1, @tag.length].to_s.split(/[\s>\/]/).first.to_s.downcase
+    end
+
+    def [](attribute)
+      @attributes[attribute.to_s]
+    end
+
+    def to_s
+      @tag
+    end
+  end
+
   class StreamTemplate
     def initialize(html)
       @html = html
@@ -1780,7 +1800,7 @@ class TestBase
       @html
     end
 
-    # The start tags at the top of the markup, each as it is written.
+    # The elements at the top of the markup, each its start tag's.
     def element_children
       found = []
       depth = 0
@@ -1794,7 +1814,7 @@ class TestBase
         if tag.start_with?("</")
           depth -= 1
         else
-          found << tag if depth == 0
+          found << StreamChild.new(tag) if depth == 0
           name = tag[1, tag.length].to_s.split(/[ >\/]/).first.to_s.downcase
           depth += 1 unless tag.end_with?("/>") || VOID.include?(name)
         end

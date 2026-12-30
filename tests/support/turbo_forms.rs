@@ -93,6 +93,19 @@ class FormsTest < ActionCable::Channel::TestCase
     ], sent("n")
   end
 
+  include Turbo::Broadcastable::TestHelper
+
+  test "what a captured stream holds" do
+    streams = capture_turbo_stream_broadcasts("h") do
+      Turbo::StreamsChannel.broadcast_append_to "h", target: "t", html: %(<div id="m" class="c"><p id="in">x</p></div><br><i>y</i>)
+      Turbo::StreamsChannel.broadcast_remove_to "h", target: "t"
+    end
+    children = streams.first.at("template").element_children
+    assert_equal ["div", "br", "i"], children.map(&:name)
+    assert_equal "m", children.first["id"]
+    assert_nil streams.last.at("template")
+  end
+
   test "a page with no layout" do
     assert_equal "<p>plain</p>\n", Forms.page
   end
