@@ -1,16 +1,17 @@
 //! A Concern's class methods reach an includer by `extend ClassMethods`, so a
-//! module the class extends later answers ahead of them. A copy of them is the
-//! class's own method, ahead of every module it extends. So where an extended
-//! module defines one of their names, the class gets the `extend` Rails makes,
-//! and no copy. Only the Ruby targets carry an app module's `extend`; the
-//! others refuse it, so no target loses a copy it could have run.
+//! module the class extends later answers ahead of them. A copy of one is the
+//! class's own method, ahead of every module it extends. So a name an extended
+//! module also defines is not copied: the class gets the `extend` Rails makes,
+//! of an `OverriddenClassMethods` holding those names. Only the Ruby targets carry an app
+//! module's `extend`; the others refuse it, so no target loses a copy it could
+//! have run.
 //!
-//! Not for every class that extends a module: the Ruby emit writes a call that
-//! reaches its method by `extend` after the body's assignments, which a call of
-//! a copy is not.
+//! Every other name is still copied. Macro expansion reads the copies, and the
+//! Ruby emit keeps a call of a copy in its place in the body, where it writes a
+//! call that reaches its method by `extend` after the body's assignments.
 
-use crate::det::{HashMap, HashSet};
 use crate::app::IncludeGraph;
+use crate::det::{HashMap, HashSet};
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver, Model, ModelBodyItem};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
@@ -36,13 +37,13 @@ impl AppModules {
         Self(given.collect())
     }
 
-    /// Whether a module that `calls`, in the body of `owner`, extend defines the name of one of `methods`.
-    pub(super) fn override_any<'a, 'm>(
+    /// The names of `methods` that a module `calls`, in the body of `owner`, extend also defines.
+    pub(super) fn overridden<'a, 'm>(
         &self,
         owner: &ClassId,
         calls: impl Iterator<Item = &'a Expr>,
-        mut methods: impl Iterator<Item = &'m MethodDef>,
-    ) -> bool {
+        methods: impl Iterator<Item = &'m MethodDef>,
+    ) -> HashSet<Symbol> {
         let scope: Vec<&str> = owner.0.as_str().split("::").collect();
         // Each name as Ruby looks it up: from the class outward.
         let extended: Vec<&HashSet<Symbol>> = calls
@@ -54,7 +55,7 @@ impl AppModules {
                 })
             })
             .collect();
-        !extended.is_empty() && methods.any(|m| extended.iter().any(|names| names.contains(&m.name)))
+        methods.filter(|m| extended.iter().any(|names| names.contains(&m.name))).map(|m| m.name.clone()).collect()
     }
 }
 
@@ -74,7 +75,7 @@ pub(super) fn mixed_in<'a>(call: &'a Expr, mixin: &'a str) -> impl Iterator<Item
     })
 }
 
-/// Writes `extend concern::ClassMethods` ahead of the `include` that `brings` the Concern.
+/// Writes `extend concern::OverriddenClassMethods` ahead of the `include` that `brings` the Concern.
 pub(super) fn extend_in_model(model: &mut Model, concern: &ClassId, brings: impl Fn(&ClassId) -> bool) {
     let include = model.body.iter().enumerate().find_map(|(i, item)| match item {
         ModelBodyItem::Unknown { expr, .. } if mixed_in(expr, "include").any(|m| brings(&m)) => Some((i, expr.span)),
@@ -92,8 +93,12 @@ pub(super) fn extend_in_class(class: &mut LibraryClass, concern: &ClassId, bring
     class.ran.insert_call_before(extend_call(concern, span), there);
 }
 
-/// The module those `extend`s name, which Concern's `class_methods` makes in Rails.
-pub(super) fn class_methods_module(concern: &ClassId, methods: &[MethodDef], constants: &LexicalConstants) -> LibraryClass {
+/// The module those `extend`s name. Not `ClassMethods`, which in Rails holds all of the Concern's.
+pub(super) fn overridden_module<'a>(
+    concern: &ClassId,
+    methods: impl Iterator<Item = &'a MethodDef>,
+    constants: &LexicalConstants,
+) -> LibraryClass {
     let mut module = LibraryClass::new(module_name(concern));
     module.is_module = true;
     for method in methods {
@@ -106,7 +111,7 @@ pub(super) fn class_methods_module(concern: &ClassId, methods: &[MethodDef], con
 }
 
 fn module_name(concern: &ClassId) -> ClassId {
-    ClassId(Symbol::from(format!("{}::ClassMethods", concern.0.as_str())))
+    ClassId(Symbol::from(format!("{}::OverriddenClassMethods", concern.0.as_str())))
 }
 
 fn extend_call(concern: &ClassId, span: Span) -> Expr {

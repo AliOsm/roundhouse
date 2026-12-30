@@ -77,3 +77,28 @@ fn module_of(name: &str) -> String {
     let end = MODULES[start..].find("\nend\n").expect("its end") + start + "\nend\n".len();
     MODULES[start..end].to_string()
 }
+
+const TAGS: &str = r#"module Tags
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def shout = "concern"
+    def tagged(name) = has_many(name, class_name: "Comment", foreign_key: :article_id)
+    def noted = (@noted ||= []) << @limit
+    def notes = @noted
+  end
+end
+"#;
+
+/// A name the extended module lacks is still the class's own copy: a macro
+/// declares its association, and a call in the body keeps its place.
+#[test]
+fn a_clash_leaves_the_other_class_methods_as_they_were() {
+    real_blog()
+        .write("app/models/concerns/tags.rb", TAGS)
+        .write("app/models/concerns/loud.rb", "module Loud\n  def shout = \"loud\"\nend\n")
+        .write("app/models/ordered.rb", "class Ordered\n  include Tags\n  @limit = 2\n  noted\n  @limit = 3\n  noted\n  extend Loud\nend\n")
+        .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  include Tags\n  extend Loud\n  tagged :extra_comments\n")
+        .run_ruby("got = [Ordered.shout, Ordered.notes, Article.shout, Article.new.respond_to?(:extra_comments)]\nraise got.inspect unless got == ['loud', [2, 3], 'loud', true]\n")
+        .assert_passes();
+}
