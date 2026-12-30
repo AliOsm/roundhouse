@@ -3750,6 +3750,15 @@ class Checks
   def different(a, b); a != b; end
   def indexed(items); "x=#{items[0]}"; end
   def saved(items); item = items[0]; "x=#{item}"; end
+  def reset(item, items); item = items[0]; "#{item}"; end
+  def branch(items, flag); "#{flag ? items[0] : items[1]}"; end
+  def maybe(items, flag); "#{flag ? items[0] : items[1]}"; end
+  def contains(items, needle)
+    found = false
+    items.each { |item| found = true if item == needle }
+    found
+  end
+  def different_item(items, needle); items.find { |item| item != needle }; end
   def nullable(items); "x=#{items[0]}"; end
   def saved_nullable(items); item = items[0]; "x=#{item}"; end
   def unused(item); item; end
@@ -3810,6 +3819,11 @@ class Checks[A < Object, B < Object, L < String, R < String, T < String, U < Obj
   def different: (L a, R b) -> bool
   def indexed: (Array[T] items) -> String
   def saved: (Array[T] items) -> String
+  def reset: (T? item, Array[T] items) -> String
+  def branch: (Array[T] items, bool flag) -> String
+  def maybe: (Array[W?] items, bool flag) -> String
+  def contains: (Array[T] items, T? needle) -> bool
+  def different_item: (Array[T] items, T? needle) -> T?
   def nullable: (Array[W?] items) -> String
   def saved_nullable: (Array[W?] items) -> String
   def unused: (U item) -> U
@@ -3838,6 +3852,15 @@ fn main() {
     assert!(checks.different(Left(1), Right(2)));
     assert_eq!(checks.indexed(vec!["ok".into()]), "x=ok");
     assert_eq!(checks.saved(vec!["ok".into()]), "x=ok");
+    assert_eq!(checks.reset(None, vec!["ok".into()]), "ok");
+    assert_eq!(checks.branch(vec!["a".into(), "b".into()], true), "a");
+    assert_eq!(checks.branch(vec!["a".into(), "b".into()], false), "b");
+    assert_eq!(checks.maybe(vec![None, Some("b".into())], true), "");
+    assert_eq!(checks.maybe(vec![None, Some("b".into())], false), "b");
+    assert!(checks.contains(vec!["a".into()], Some("a".into())));
+    assert!(!checks.contains(vec!["a".into()], None));
+    assert_eq!(checks.different_item(vec!["a".into(), "b".into()], Some("a".into())), Some("b".into()));
+    assert_eq!(checks.different_item(vec!["a".into()], None), Some("a".into()));
     assert_eq!(checks.nullable(vec![None]), "x=");
     assert_eq!(checks.saved_nullable(vec![Some("ok".into())]), "x=ok");
     checks.unused(Opaque);

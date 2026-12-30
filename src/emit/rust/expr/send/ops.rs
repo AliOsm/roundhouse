@@ -210,7 +210,10 @@ pub(super) fn try_binary_operator(
                 return Some(format!("({}).as_ref() {method} Some(&({}))", emit_expr(r), emit_expr(&args[0])));
             }
             if super::super::util::is_option_of(&right, &left) {
-                return Some(format!("Some(&({})) {method} ({}).as_ref()", emit_expr(r), emit_expr(&args[0])));
+                // On the left, Some has no expected type. Coerce borrowed
+                // each/find bindings to &T instead of inferring &&T.
+                let ty = super::super::super::ty::rust_ty(&left);
+                return Some(format!("Some::<&{ty}>(&({})) {method} ({}).as_ref()", emit_expr(r), emit_expr(&args[0])));
             }
         }
         let is_str_lit = |e: &Expr| {

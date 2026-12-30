@@ -491,9 +491,10 @@ pub(super) fn string_interp_fmt_and_args(parts: &[InterpPart]) -> (String, Vec<S
                         let optional = match &*expr.node {
                             ExprNode::Send { recv: Some(array), method, .. } if method.as_str() == "[]" =>
                                 super::send::array_element_is_optional(array),
-                            ExprNode::Var { name, .. } => super::var_decl_ty(name.as_str()).as_ref().map(super::util::is_option_ty),
                             ExprNode::Ivar { name } => super::ivar_field_ty(name.as_str()).as_ref().map(super::util::is_option_ty),
-                            _ => None,
+                            // An indexed local can shadow an optional parameter. Branches
+                            // selecting indexed values have the same storage as their arms.
+                            _ => super::indexed_storage(expr, &super::local_var_ty).as_ref().map(super::util::is_option_ty),
                         };
                         if optional == Some(false) {
                             args.push(format!("({arg}).to_string()"));
