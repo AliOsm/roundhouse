@@ -403,6 +403,10 @@ mod closure_tree_app;
 mod closure_tree;
 #[path = "spinel_toolchain/prepended_form.rs"]
 mod prepended_form;
+#[path = "support/date_from_parts_app.rs"]
+mod date_from_parts_app;
+#[path = "spinel_toolchain/date_from_parts.rs"]
+mod date_from_parts;
 #[path = "support/local_object_defs_app.rs"]
 mod local_object_defs_app;
 #[path = "spinel_toolchain/local_object_defs.rs"]
