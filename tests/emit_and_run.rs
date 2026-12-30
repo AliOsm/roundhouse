@@ -9,6 +9,10 @@
 mod formless_builder_handed_app;
 #[path = "emit_and_run/formless_builder_handed.rs"]
 mod formless_builder_handed;
+#[path = "support/named_for_a_model_app.rs"]
+mod named_for_a_model_app;
+#[path = "emit_and_run/named_for_a_model.rs"]
+mod named_for_a_model;
 #[path = "support/record_in_json_arm_app.rs"]
 mod record_in_json_arm_app;
 #[path = "emit_and_run/record_in_json_arm.rs"]
