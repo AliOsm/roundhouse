@@ -25,6 +25,7 @@ const INDEX: &str = r##"<p>a<%= link_to "&laquo; <b>".html_safe, params[:url], r
 <p>g<%= link_to_unless params[:on], "&darr;".html_safe, @back, class: params[:id] %></p>
 <p>h<%= content_tag :b, (params[:on] ? params[:id] : params[:name]) %></p>
 <p>i<%= link_to_if params[:on], (params[:id] ? "&para;".html_safe : params[:name]), @back %></p>
+<p>j<%= link_to((params[:on] ? (label = "&uarr;".html_safe) : (label = "&darr;".html_safe)), @back) %><% label = params[:name] %><%= params[:on] ? label : "<i>off</i>".html_safe %></p>
 "##;
 
 const ANSWERS: &str = r##"require "test_helper"
@@ -45,7 +46,8 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       'f<a href="/back?a=1&amp;b=2">&uarr;</a>',
       'g&darr;',
       'h<b>k&lt;</b>',
-      'i<a href="/back?a=1&amp;b=2">&para;</a>'
+      'i<a href="/back?a=1&amp;b=2">&para;</a>',
+      'j<a href="/back?a=1&amp;b=2">&uarr;</a>&lt;n&gt;'
     ], shown
   end
 
@@ -60,7 +62,8 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       'f<a href="/back?a=1&amp;b=2">&lt;n&gt;</a>',
       'g<a href="/back?a=1&amp;b=2">&darr;</a>',
       'h<b>&lt;n&gt;</b>',
-      'i&lt;n&gt;'
+      'i&lt;n&gt;',
+      'j<a href="/back?a=1&amp;b=2">&darr;</a><i>off</i>'
     ], shown
   end
 end

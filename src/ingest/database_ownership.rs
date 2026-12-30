@@ -606,7 +606,7 @@ fn each_body(app: &mut App, f: &mut dyn FnMut(&mut Expr)) {
                     Association::HasAndBelongsToMany { .. } => {}
                 },
                 ModelBodyItem::Validation { validation, .. } => {
-                    validation.if_cond.iter_mut().chain(validation.unless_cond.iter_mut()).for_each(&mut *f);
+                    validation.if_cond.iter_mut().chain(validation.unless_cond.iter_mut()).chain(validation.message_proc.iter_mut()).for_each(&mut *f);
                     for rule in &mut validation.rules {
                         match rule {
                             ValidationRule::InclusionCall { set } | ValidationRule::ExclusionCall { set } => f(set),

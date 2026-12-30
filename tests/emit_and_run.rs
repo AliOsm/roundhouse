@@ -49,10 +49,6 @@ mod paginate_helper;
 mod macro_argument_block_app;
 #[path = "emit_and_run/macro_argument_block.rs"]
 mod macro_argument_block;
-#[path = "support/marked_labels_app.rs"]
-mod marked_labels_app;
-#[path = "emit_and_run/marked_labels.rs"]
-mod marked_labels;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "emit_and_run/relation_argument_forms.rs"]
@@ -1428,6 +1424,8 @@ mod concern_included_constants;
 mod validates_rule_on;
 #[path = "emit_and_run/validates_presence_allow_nil.rs"]
 mod validates_presence_allow_nil;
+#[path = "emit_and_run/validates_proc_messages.rs"]
+mod validates_proc_messages;
 #[path = "emit_and_run/validates_custom_message.rs"]
 mod validates_custom_message;
 #[path = "emit_and_run/presence_rails_blank.rs"]
@@ -23134,6 +23132,10 @@ mod included_block_attribute_writes;
 mod included_block_app;
 #[path = "support/accessor_without_default_app.rs"]
 mod accessor_without_default_app;
+#[path = "support/marked_labels_app.rs"]
+mod marked_labels_app;
+#[path = "emit_and_run/marked_labels.rs"]
+mod marked_labels;
 #[path = "emit_and_run/accessor_without_default.rs"]
 mod accessor_without_default;
 #[path = "emit_and_run/included_block_statements.rs"]

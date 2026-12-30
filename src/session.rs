@@ -241,6 +241,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found
     } else {
         let mut found = crate::ingest::each_validator::refuse(app, target.as_str());
+        found.extend(crate::ingest::message_translations::drop_computed_keys(app, target.as_str()));
         found.extend(crate::ingest::has_many_hold::dropped_callbacks(app, false));
         found.extend(crate::ingest::sitemap_config::refuse(app, target.as_str()));
         found.extend(crate::lower::serialize::refuse_coded(app, target.as_str()));

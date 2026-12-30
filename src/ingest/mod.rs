@@ -51,7 +51,7 @@ pub(crate) mod mailer_defaults;
 pub(crate) mod collection_writes;
 mod belongs_to_default;
 pub(crate) mod habtm;
-mod message_translations;
+pub(crate) mod message_translations;
 pub(crate) mod has_many_hold;
 pub(crate) mod has_one_write;
 pub(crate) mod mailer_helpers;

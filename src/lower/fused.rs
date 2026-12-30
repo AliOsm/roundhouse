@@ -270,7 +270,7 @@ pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::
                             super::attribute_aliases::rewrite_node(e, &models, true);
                         });
                     }
-                    if let Some(cond) = &mut validation.unless_cond {
+                    for cond in validation.unless_cond.iter_mut().chain(&mut validation.message_proc) {
                         walk_postorder(cond, &mut |e| {
                             super::attribute_aliases::rewrite_node(e, &models, true);
                         });
