@@ -10,9 +10,10 @@ pub fn app() -> Overlay {
         .write("db/schema.rb", SCHEMA)
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/models/library.rb", "class Library < ApplicationRecord\n  before_save { raise \"closed\" if name == \"shut\" }\nend\n")
-        .write("app/models/shelf.rb", "class Shelf < ApplicationRecord\n  belongs_to :library, optional: true\n  has_many :books\n  has_one :card\n  accepts_nested_attributes_for :library, :books, :card\nend\n")
+        .write("app/models/shelf.rb", "class Shelf < ApplicationRecord\n  belongs_to :library, optional: true\n  has_many :books\n  has_one :card\n  has_one :label, dependent: :destroy\n  accepts_nested_attributes_for :library, :books, :card, :label\nend\n")
         .write("app/models/book.rb", "class Book < ApplicationRecord\n  belongs_to :shelf\n  before_save :jam\n\n  def jam\n    raise \"jam\" if title == \"stuck\" && Library.count == 0\n  end\nend\n")
-        .write("app/models/card.rb", "class Card < ApplicationRecord\n  belongs_to :shelf\n  before_save { raise \"torn\" if Library.count == 0 }\nend\n")
+        .write("app/models/card.rb", "class Card < ApplicationRecord\n  belongs_to :shelf, optional: true\n  before_save { raise \"torn\" if text == \"t\" && Library.count == 0 }\nend\n")
+        .write("app/models/label.rb", "class Label < ApplicationRecord\n  belongs_to :shelf\n  before_save { raise \"torn\" if text == \"t\" && Library.count == 0 }\nend\n")
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("app/controllers/shelves_controller.rb", "class ShelvesController < ApplicationController\n  def index\n    render plain: Shelf.count.to_s\n  end\nend\n")
         .write(TEST, ANSWERS)
@@ -28,6 +29,10 @@ const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
   end
   create_table "books" do |t|
     t.string "title"
+    t.integer "shelf_id"
+  end
+  create_table "labels" do |t|
+    t.string "text"
     t.integer "shelf_id"
   end
   create_table "cards" do |t|
@@ -67,6 +72,17 @@ class ShelfTest < ActiveSupport::TestCase
     Library.create!(name: "open")
     assert shelf.save
     assert_equal [["t", shelf.id]], Card.pluck(:text, :shelf_id)
+  end
+
+  test "one in the place of another" do
+    shelf = Shelf.create!(name: "A")
+    Card.create!(text: "old", shelf: shelf)
+    shelf = Shelf.find(shelf.id)
+    assert_raises(RuntimeError) { shelf.update(card_attributes: { text: "t" }) }
+    assert_equal ["old"], Card.where(shelf_id: shelf.id).pluck(:text)
+    Library.create!(name: "open")
+    assert shelf.save
+    assert_equal ["old", "t"], Card.where(shelf_id: shelf.id).order(:id).pluck(:text)
   end
 
   test "a parent's parent" do
