@@ -1092,8 +1092,19 @@ fn emit_expr_inner(e: &Expr) -> String {
             // receivers fall through to the generic path (their
             // `.each` shape needs a per-value-shape bridge that's
             // separate work).
-            if method.as_str() == "each" && args.is_empty() && recv.is_some() {
-                let r = recv.as_ref().unwrap();
+            let each = recv.as_ref().filter(|_| method.as_str() == "each" && args.is_empty());
+            let (was_option, declared) = each.map(each_storage).unwrap_or_default();
+            let native = each.is_some() && native_each_loop(e, was_option, declared.as_ref());
+            if !native && let Some(block) = block
+                && !is_strict_lambda(block)
+                && let ExprNode::Lambda { body, .. } = &*block.node
+                && let Some(ctx) = current_emit_ctx()
+                && ctx.initializer_closure_exit.get() == Some(false)
+                && returns_from_method(body)
+            {
+                ctx.initializer_closure_exit.set(Some(true));
+            }
+            if let Some(r) = each {
                 let block_lambda: Option<(&[crate::ident::Symbol], &Expr, bool)> =
                     block.as_ref().and_then(|b| match &*b.node {
                         ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } => {
@@ -1193,7 +1204,6 @@ fn emit_expr_inner(e: &Expr) -> String {
                     // and binds none: the closure's parameter is `_`.
                     if is_array_after_peel && (params.len() == 1 || no_params) {
                         let p = params.first().map_or("_", |s| s.as_str());
-                        let (was_option, declared) = each_storage(r);
                         // A block that mutates its element (calls a
                         // `mutates_self` method on the param — the
                         // `_preload_<assoc>` distribute loop) must
@@ -1215,7 +1225,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                             && each_block_mutates_param(body, p)
                             && matches!(&*r.node, ExprNode::Var { name, .. } if is_mut_var(name.as_str()));
                         let recv_s = if recv_mutated { emit_send_recv(r) } else { emit_expr(r) };
-                        if native_each_loop(e, was_option, declared.as_ref()) {
+                        if native {
                             let param = (p != "_").then_some(p);
                             let mut assignments = crate::det::HashMap::default();
                             collect_var_assign_counts(body, &mut assignments);
@@ -1727,27 +1737,34 @@ fn native_each_loop(e: &Expr, optional: bool, declared: Option<&crate::ty::Ty>) 
         && !is_strict_lambda(block) && (contains_jump(body) || contains_each_return(body))
 }
 
-pub(super) fn initializer_return_in_closure(e: &Expr) -> bool {
-    fn visit(e: &Expr, closure: bool) -> bool {
-        match &*e.node {
-            ExprNode::Return { .. } if closure => return true,
-            ExprNode::Lambda { .. } => return false,
-            ExprNode::Send { recv, block: Some(block), .. } if !is_strict_lambda(block) => {
-                if let ExprNode::Lambda { body, .. } = &*block.node {
-                    let native = recv.as_ref().is_some_and(|r| {
-                        let (optional, declared) = each_storage(r);
-                        native_each_loop(e, optional, declared.as_ref())
-                    });
-                    if visit(body, closure || !native) { return true; }
-                }
-            }
-            _ => {}
-        }
-        let mut found = false;
-        e.node.for_each_child(&mut |c| found = found || visit(c, closure));
-        found
+// A local's storage is known only after emitting its assignment. Check
+// each block when choosing its iterator, not in a prepass over the body.
+pub(super) fn emit_initializer_body(body: &Expr) -> Result<String, String> {
+    let ctx = current_emit_ctx().expect("initializer outside with_emit_ctx");
+    let previous = ctx.initializer_closure_exit.replace(Some(false));
+    let code = emit_expr(body);
+    if ctx.initializer_closure_exit.replace(previous) == Some(true) {
+        return Err("initialize: return from a block emitted as a Rust closure is unsupported".into());
     }
-    visit(e, false)
+    Ok(code)
+}
+
+// A return also crosses any enclosing ordinary blocks, including
+// a native each nested inside a closure. A lambda owns its returns.
+fn returns_from_method(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Return { .. } => return true,
+        ExprNode::Lambda { .. } => return false,
+        ExprNode::Send { block: Some(block), .. } if !is_strict_lambda(block) => {
+            if let ExprNode::Lambda { body, .. } = &*block.node && returns_from_method(body) {
+                return true;
+            }
+        }
+        _ => {}
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || returns_from_method(c));
+    found
 }
 
 fn is_strict_lambda(block: &Expr) -> bool {

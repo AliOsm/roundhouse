@@ -698,10 +698,7 @@ pub(super) fn emit_instance_method(
     };
     let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone().filter(|_| !is_writer_name(m.name.as_str())), || super::expr::with_method_scope(&m.body, || {
         Ok::<_, String>(if let Some((_, _, body)) = &initializer {
-            if super::expr::initializer_return_in_closure(body) {
-                return Err("initialize: return from a block emitted as a Rust closure is unsupported".into());
-            }
-            emit_expr(body)
+            super::expr::emit_initializer_body(body)?
         } else if is_init {
             let mut fields: Vec<_> = ivars.iter()
                 .map(|(n, _)| super::expr::util::escape_rust_keyword(n)).collect();

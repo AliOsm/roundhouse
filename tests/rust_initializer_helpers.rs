@@ -32,6 +32,11 @@ class Bucket
       advance
     end
     ["x"].each { advance } if instance == -6
+    if instance == -7
+      items = [1, 2]
+      items.each { return finish }
+      advance
+    end
     return finish if instance == 0
     return if instance == -1
     return (return finish if instance == -3) if instance < -2
@@ -92,6 +97,7 @@ fn main() {
     assert_eq!((from_block.snapshot, from_block.count), (-3, -2));
     assert_eq!(Bucket::new(Owner(8), -5).count, -3);
     assert_eq!(Bucket::new(Owner(8), -6).count, -4);
+    assert_eq!(Bucket::new(Owner(8), -7).count, -5);
     let skipped = Bucket::new(Owner(9), -2);
     assert_eq!((skipped.snapshot, skipped.count), (-1, -1));
 }
@@ -105,13 +111,16 @@ fn initializer_returns_cannot_stop_at_a_closure_boundary() {
     let rbs = r#"
 class Counter
   @count: Integer
-  def initialize: (Array[Integer]? values) -> void
+  def initialize: (Array[Integer]? values, Array[Integer] | Integer raw) -> void
   def bump: () -> Integer
 end
 "#;
     for block in [
         r#"["x"].each { return bump }"#,
         "values.each { return bump }",
+        "raw.each { return bump } if raw.is_a?(Array)",
+        "items = raw; items.each { return bump } if items.is_a?(Array)",
+        "items = raw; items.each { [1].each { return bump } } if items.is_a?(Array)",
         "{a: 1}.each { |k, v| return bump }",
         "[1].map { return bump }",
         r#"["x"].each { return }"#,
@@ -120,7 +129,7 @@ end
     ] {
         let source = format!(r#"
 class Counter
-  def initialize(values)
+  def initialize(values, raw)
     @count = 0
     bump
     {block}

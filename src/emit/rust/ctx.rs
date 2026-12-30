@@ -191,6 +191,10 @@ pub struct EmitCtx {
     /// through a closure boundary.
     pub in_native_loop: Cell<bool>,
 
+    /// During receiver initialization, record whether a closure would
+    /// intercept a method return. None outside the initializer helper.
+    pub initializer_closure_exit: Cell<Option<bool>>,
+
     /// True while rendering the body of a `pub fn new(...) -> Self`
     /// (Ruby `def initialize`). Rust constructors have no `self`
     /// mid-body — ivar reads emit as bare locals, ivar assigns emit
