@@ -75,6 +75,14 @@ fn noted_left_out(flag: &Symbol, span: crate::span::Span) -> Expr {
     both
 }
 
+/// The locals a default sets, which the wrapper that repeats it has too.
+fn assigned_locals(e: &Expr, out: &mut Vec<Symbol>) {
+    if let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: crate::expr::LValue::Var { name, .. }, .. } = &*e.node {
+        out.push(name.clone());
+    }
+    e.node.for_each_child(&mut |c| assigned_locals(c, out));
+}
+
 /// A value that reads the same wherever and whenever it is evaluated: a literal, or an Array or Hash of them.
 fn is_literal_value(e: &Expr) -> bool {
     match &*e.node {
@@ -432,7 +440,9 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
         // same wherever and whenever it is evaluated. `label: Time.now`
         // or `label: default_label` would be evaluated at the wrong time
         // or not resolve at all, so that one stays `perform`'s.
-        let names: Vec<&str> = perform.params.iter().map(|p| p.name.as_str()).collect();
+        let mut names: Vec<Symbol> = perform.params.iter().map(|p| p.name.clone()).collect();
+        perform.params.iter().filter_map(|p| p.default.as_ref()).for_each(|d| assigned_locals(d, &mut names));
+        let names: Vec<&str> = names.iter().map(|name| name.as_str()).collect();
         let left: Vec<(Symbol, Symbol)> = perform
             .params
             .iter()
@@ -791,8 +801,8 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
             ));
         }
 
-        // A payload has no way to say a keyword was left out: that job is queued as its Proc.
-        if left.is_empty() && wrappers.iter().any(|w| w.name.as_str() == "perform_later") {
+        // One with a default left to `perform` too: its plan fails, which queues the Proc, or reports it where the queue is a store.
+        if wrappers.iter().any(|w| w.name.as_str() == "perform_later") {
             payload_jobs.insert(lc.name.0.as_str().to_string());
         }
         // `perform_later_with(at, queue, args)`, for a job a `set(...)`

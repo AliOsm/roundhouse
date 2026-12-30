@@ -11,6 +11,7 @@ pub fn app() -> Overlay {
         .write("app/models/clock.rb", CLOCK)
         .write("app/jobs/application_job.rb", "class ApplicationJob < ActiveJob::Base\nend\n")
         .write("app/jobs/renew_job.rb", JOB)
+        .write("app/jobs/stamp_job.rb", STAMP_JOB)
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("app/controllers/loans_controller.rb", "class LoansController < ApplicationController\n  def index\n    render plain: \"loans\"\n  end\nend\n")
         .write(TEST, ANSWERS)
@@ -55,6 +56,14 @@ const JOB: &str = r##"class RenewJob < ApplicationJob
 end
 "##;
 
+// Its first default sets a local of the name a wrapper would take for its own.
+const STAMP_JOB: &str = r##"class StampJob < ApplicationJob
+  def perform(seed = (due_left = "ink"), due: "day #{Clock.day}")
+    "#{seed} #{due}"
+  end
+end
+"##;
+
 const ANSWERS: &str = r##"require "test_helper"
 
 class RenewJobTest < ActiveJob::TestCase
@@ -92,6 +101,11 @@ class RenewJobTest < ActiveJob::TestCase
     Clock.pass
     perform_enqueued_jobs
     assert_equal ["day 2", "plain by the job"], kept
+  end
+
+  test "a local of another default is not taken for one left out" do
+    assert_equal "ink Friday", StampJob.perform_now(due: "Friday")
+    assert_equal "ink day 1", StampJob.perform_now
   end
 end
 "##;
