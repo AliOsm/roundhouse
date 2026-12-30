@@ -145,6 +145,10 @@ mod lobsters_zero;
 mod loaded_framework_branch_app;
 #[path = "spinel_toolchain/loaded_framework_branch.rs"]
 mod loaded_framework_branch;
+#[path = "support/sti_nested_attributes_app.rs"]
+mod sti_nested_attributes_app;
+#[path = "spinel_toolchain/sti_nested_attributes.rs"]
+mod sti_nested_attributes;
 #[path = "support/alias_delegated_method_app.rs"]
 mod alias_delegated_method_app;
 #[path = "spinel_toolchain/alias_delegated_method.rs"]

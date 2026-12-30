@@ -233,6 +233,10 @@ mod singleton_url_options_app;
 mod slot_macro_constructor;
 #[path = "emit_and_run/singleton_url_options.rs"]
 mod singleton_url_options;
+#[path = "support/sti_nested_attributes_app.rs"]
+mod sti_nested_attributes_app;
+#[path = "emit_and_run/sti_nested_attributes.rs"]
+mod sti_nested_attributes;
 #[path = "support/layout_controller_name_app.rs"]
 mod layout_controller_name_app;
 #[path = "emit_and_run/layout_controller_name.rs"]
