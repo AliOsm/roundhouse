@@ -1070,7 +1070,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     crate::timings::phase("post-analyze: fused send rewrites", || {
         fused::apply_fused_independent_rewrites(app, target);
     });
-    save_without_validation::apply_bare_model_saves(app);
+    save_without_validation::apply_bare_model_saves_for(app, save_without_validation::raises(target));
     defined_ivar_read::apply_defined_ivar_read_lowering(app);
     ran!("pathname_ctor");
     ran!("array_ordinal");
