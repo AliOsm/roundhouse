@@ -1394,6 +1394,8 @@ mod relation_from_aggregates;
 mod validates_exclusion;
 #[path = "emit_and_run/validates_lambda_conditions.rs"]
 mod validates_lambda_conditions;
+#[path = "emit_and_run/validates_length_bound_messages.rs"]
+mod validates_length_bound_messages;
 #[path = "emit_and_run/validates_format_flags.rs"]
 mod validates_format_flags;
 #[path = "emit_and_run/concern_included_constants.rs"]
