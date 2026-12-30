@@ -37,6 +37,10 @@ mod child_form_model;
 mod route_params_app;
 #[path = "emit_and_run/route_params.rs"]
 mod route_params;
+#[path = "support/errors_by_name_app.rs"]
+mod errors_by_name_app;
+#[path = "emit_and_run/errors_by_name.rs"]
+mod errors_by_name;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "emit_and_run/relation_argument_forms.rs"]

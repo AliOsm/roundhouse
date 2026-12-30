@@ -36,6 +36,10 @@ mod layout_by_action;
 mod route_params_app;
 #[path = "spinel_toolchain/route_params.rs"]
 mod route_params;
+#[path = "support/errors_by_name_app.rs"]
+mod errors_by_name_app;
+#[path = "spinel_toolchain/errors_by_name.rs"]
+mod errors_by_name;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "spinel_toolchain/relation_argument_forms.rs"]
