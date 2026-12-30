@@ -1,5 +1,5 @@
-//! `record.save(validate: false)` / `record.save!(validate: false)` →
-//! `record.save_after_validation`.
+//! `record.save(validate: false)` → `record.save_after_validation`, and
+//! `record.save!(validate: false)` → `record.save_after_validation!`.
 //!
 //! Rails' `validate: false` skips validations and their callbacks and
 //! runs the save callbacks — which is exactly the post-validation half
@@ -17,10 +17,9 @@
 //! (`legacy.save!(validate: false)`) and then asserts the re-POST is
 //! rejected; the seed itself was rejected first.
 //!
-//! The bang form loses nothing: `save!(validate: false)` cannot raise
-//! `RecordInvalid` (nothing validated), and the runtime's
-//! `save_after_validation` has no abortable callbacks to turn into
-//! `RecordNotSaved`. A `validate: true` — Rails' default, written out —
+//! The bang form cannot raise `RecordInvalid` (nothing validated): a
+//! save that writes nothing, a destroyed record's, raises all the
+//! same (`RecordNotSaved` on the Ruby targets). A `validate: true` — Rails' default, written out —
 //! is the plain call it means, and a computed value picks between the
 //! two at run time. Any other kwarg is not this pass's to read.
 //!
@@ -34,10 +33,6 @@ use crate::ident::Symbol;
 
 // Not every bare `save(validate: false)`: outside a model's own instance method, or on a model defining `save` itself, it is another method that may take the kwarg.
 pub fn apply_bare_model_saves(app: &mut App) {
-    apply_bare_model_saves_for(app, false);
-}
-
-pub fn apply_bare_model_saves_for(app: &mut App, bang_save_after_validation: bool) {
     for model in &mut app.models {
         let own_save = model.methods().any(|m| matches!(m.name.as_str(), "save" | "save!"));
         if own_save {
@@ -47,7 +42,7 @@ pub fn apply_bare_model_saves_for(app: &mut App, bang_save_after_validation: boo
             if !matches!(method.receiver, crate::dialect::MethodReceiver::Instance) {
                 continue;
             }
-            rewrite_bare(&mut method.body, bang_save_after_validation);
+            rewrite_bare(&mut method.body);
         }
     }
     // A module only models include, defining no `save` of its own (Devise's `Recoverable`): its bare `save` is the
@@ -93,25 +88,25 @@ pub fn apply_bare_model_saves_for(app: &mut App, bang_save_after_validation: boo
             continue;
         }
         for method in lc.methods_mut().filter(|m| matches!(m.receiver, crate::dialect::MethodReceiver::Instance)) {
-            rewrite_bare(&mut method.body, bang_save_after_validation);
+            rewrite_bare(&mut method.body);
         }
     }
 }
 
-fn rewrite_bare(expr: &mut Expr, bang_save_after_validation: bool) {
-    expr.node.for_each_child_mut(&mut |c| rewrite_bare(c, bang_save_after_validation));
+fn rewrite_bare(expr: &mut Expr) {
+    expr.node.for_each_child_mut(&mut rewrite_bare);
     if matches!(&*expr.node, ExprNode::Send { recv: None, .. }) {
-        rewrite_kwarg(expr, bang_save_after_validation);
+        rewrite_kwarg(expr);
     }
 }
 
-pub(crate) fn rewrite_node_for(expr: &mut Expr, bang_save_after_validation: bool) {
+pub(crate) fn rewrite_node(expr: &mut Expr) {
     if matches!(&*expr.node, ExprNode::Send { recv: Some(_), .. }) {
-        rewrite_kwarg(expr, bang_save_after_validation);
+        rewrite_kwarg(expr);
     }
 }
 
-fn rewrite_kwarg(expr: &mut Expr, bang_save_after_validation: bool) {
+fn rewrite_kwarg(expr: &mut Expr) {
     let span = expr.span;
     let ExprNode::Send { recv, method, args, block: None, .. } = &mut *expr.node else {
         return;
@@ -127,7 +122,7 @@ fn rewrite_kwarg(expr: &mut Expr, bang_save_after_validation: bool) {
     if !key_is_validate {
         return;
     }
-    let skipped_name = if bang_save_after_validation && method.as_str() == "save!" {
+    let skipped_name = if method.as_str() == "save!" {
         "save_after_validation!"
     } else {
         "save_after_validation"

@@ -1432,6 +1432,13 @@ module ActiveRecord
       self
     end
 
+    # `save!(validate: false)`. A destroyed record's raises what `save!` raises here; the Ruby targets (connection.rb) raise
+    # Rails' `RecordNotSaved` from both.
+    def save_after_validation!
+      raise RecordInvalid, self unless save_after_validation
+      self
+    end
+
     # `record.touch` — write the current time to `updated_at` and
     # UPDATE, skipping validations and save callbacks. The catalog has
     # typed this as an instance DbWrite returning Bool since before it
