@@ -84,10 +84,29 @@ fn a_call_whose_links_or_templates_are_not_known_here_is_reported() {
     }
 }
 
+fn with_page_in_a_path_of(controller: &str) -> Overlay {
+    let routes = format!(
+        "Rails.application.routes.draw do\n  get \"/shelves\", to: \"shelves#index\"\n  get \"/of/:page\", to: \"{controller}#index\"\n  get \"/shelves/short\", to: \"shelves#short\"\n  get \"/shelves/list\", to: \"shelves#list\"\nend\n"
+    );
+    app()
+        .write("config/routes.rb", &routes)
+        .write("app/controllers/readers_controller.rb", "class ReadersController < ApplicationController\n  def index\n    render plain: params[:page]\n  end\nend\n")
+        .write("app/controllers/lists_controller.rb", "class ListsController < ApplicationController\n  def index\n    @shelves = Shelf.page(params[:page])\n    render template: \"shelves/index\"\n  end\nend\n")
+        .write("app/controllers/small_shelves_controller.rb", "class SmallShelvesController < ShelvesController\nend\n")
+}
+
 #[test]
 fn a_route_with_the_page_in_its_path_is_reported() {
-    let routes = "Rails.application.routes.draw do\n  get \"/shelves\", to: \"shelves#index\"\n  get \"/shelves/page/:page\", to: \"shelves#index\"\n  get \"/shelves/short\", to: \"shelves#short\"\n  get \"/shelves/list\", to: \"shelves#list\"\nend\n";
-    refused(app().write("config/routes.rb", routes));
+    for controller in ["shelves", "lists", "small_shelves"] {
+        refused(with_page_in_a_path_of(controller));
+    }
+}
+
+#[test]
+fn a_route_of_a_controller_that_shows_no_link_is_not() {
+    with_page_in_a_path_of("readers")
+        .run_test(TEST)
+        .assert_passes();
 }
 
 #[test]

@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::App;
+use crate::controller_layout::controller_path;
 use crate::diagnostic::DiagnosticKind;
 use crate::dialect::View;
 use crate::expr::{Expr, ExprNode, Literal};
@@ -52,8 +53,11 @@ struct Config {
     left: String,
     right: String,
     param_name: String,
-    /// What the routes name in their paths, where Rails would put the page.
-    in_paths: BTreeSet<String>,
+    /// What the routes name in their paths, where Rails would put the page, with the view folders each one's controller shows.
+    in_paths: BTreeMap<String, BTreeSet<String>>,
+    controllers: BTreeSet<String>,
+    /// The folder of the template being read.
+    folder: String,
 }
 
 struct Call {
@@ -87,13 +91,23 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
         }
         return;
     };
-    config.in_paths = crate::lower::routes::flatten_routes(app)
-        .into_iter()
-        .flat_map(|route| route.path_params)
+    config.controllers = app
+        .controllers
+        .iter()
+        .map(|c| controller_path(c.name.0.as_str()))
         .collect();
+    for route in crate::lower::routes::flatten_routes(app) {
+        for param in route.path_params {
+            let folders = config.in_paths.entry(param).or_default();
+            if !folders.contains(&controller_path(route.controller.0.as_str())) {
+                folders.extend(shown_folders(app, route.controller.0.as_str()));
+            }
+        }
+    }
     // What the calls of one theme hand its templates beside the gem's own.
     let mut themes: BTreeMap<Option<String>, BTreeSet<String>> = BTreeMap::new();
     for view in &app.views {
+        config.folder = folder_of(view);
         for_each_call(&view.body, &mut |e| {
             if let Some(call) = Call::read(e, &config) {
                 let extra = call
@@ -157,12 +171,61 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
         true
     });
     for view in &mut app.views {
+        config.folder = folder_of(view);
         write_calls(&mut view.body, &themes, &config);
         decline(
             &mut view.body,
             "its theme, options or route give links the emitted app can't write the same",
         );
     }
+}
+
+fn folder_of(view: &View) -> String {
+    let name = view.name.as_str();
+    name.rsplit_once('/')
+        .map_or("", |(folder, _)| folder)
+        .to_string()
+}
+
+/// The view folders the controller `name` shows: its own, those of the classes above it, and those a string in any of
+/// them names (`render template: "articles/index"`).
+fn shown_folders(app: &App, name: &str) -> BTreeSet<String> {
+    fn strings(e: &Expr, wanted: &mut Vec<String>) {
+        if let ExprNode::Lit {
+            value: Literal::Str { value },
+        } = &*e.node
+            && let Some((folder, _)) = value.rsplit_once('/')
+        {
+            wanted.push(folder.to_string());
+        }
+        e.node.for_each_child(&mut |c| strings(c, wanted));
+    }
+    let mut wanted = Vec::new();
+    let mut at = Some(name.to_string());
+    let mut above = 0;
+    while let Some(class) = at.take_if(|_| above < 16) {
+        wanted.push(controller_path(&class));
+        if let Some(controller) = app.controllers.iter().find(|c| c.name.0.as_str() == class) {
+            controller
+                .actions()
+                .for_each(|action| strings(&action.body, &mut wanted));
+            at = controller
+                .parent
+                .as_ref()
+                .map(|parent| parent.0.to_string());
+        }
+        above += 1;
+    }
+    let mut shown = BTreeSet::new();
+    while let Some(folder) = wanted.pop() {
+        if shown.insert(folder.clone()) {
+            app.views
+                .iter()
+                .filter(|v| folder_of(v) == folder)
+                .for_each(|v| strings(&v.body, &mut wanted));
+        }
+    }
+    shown
 }
 
 /// Told here: a template's call of a helper nothing defines is emitted as written.
@@ -332,11 +395,14 @@ impl Call {
         if named.as_deref().is_some_and(|name| !gem_reads(name)) {
             return None;
         }
-        if config.in_paths.contains(
-            named
-                .as_deref()
-                .unwrap_or(config.param_name.trim_matches([':', '"', '\''])),
-        ) {
+        let name = named
+            .as_deref()
+            .unwrap_or(config.param_name.trim_matches([':', '"', '\'']));
+        if config
+            .in_paths
+            .get(name)
+            .is_some_and(|folders| config.may_show(folders))
+        {
             return None;
         }
         let theme = match read.get("theme") {
@@ -648,6 +714,20 @@ fn rendered_block(e: &Expr) -> Option<&Expr> {
 }
 
 impl Config {
+    /// Whether the template being read is under one of `folders`, or under no controller's, which any may show.
+    fn may_show(&self, folders: &BTreeSet<String>) -> bool {
+        let mut above = Some(self.folder.as_str());
+        let mut owned = false;
+        while let Some(folder) = above {
+            if folders.contains(folder) {
+                return true;
+            }
+            owned = owned || self.controllers.contains(folder);
+            above = folder.rsplit_once('/').map(|(up, _)| up);
+        }
+        !owned
+    }
+
     /// None for a setting that is no literal here.
     fn read<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<Config> {
         let mut config = Config {
@@ -656,7 +736,9 @@ impl Config {
             left: "0".into(),
             right: "0".into(),
             param_name: ":page".into(),
-            in_paths: BTreeSet::new(),
+            in_paths: BTreeMap::new(),
+            controllers: BTreeSet::new(),
+            folder: String::new(),
         };
         let folder = dir.join("config/initializers");
         if !vfs.is_dir(&folder) {
