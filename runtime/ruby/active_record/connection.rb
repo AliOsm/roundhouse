@@ -829,6 +829,34 @@ module ActiveRecord
       self
     end
 
+    # A model with an `attr_readonly` answers its own list (`ingest::attr_readonly`).
+    def self.readonly_attributes
+      none = [""]
+      none.pop
+      none
+    end
+
+    def self.readonly_attribute?(name)
+      readonly_attributes.include?(name)
+    end
+
+    def _readonly_attributes?
+      false
+    end
+
+    # What the writer of an `attr_readonly` column starts with (`lower::readonly_attributes`).
+    def _assigned_readonly(name)
+      raise ReadonlyAttributeError.new(name) unless new_record?
+      nil
+    end
+
+    # Rails checks `update_column` and its kin apart from an assignment, ahead of it and with another error.
+    def _verify_readonly_attribute(name)
+      column = self.class._resolve_attribute_alias(name)
+      raise ActiveRecordError.new("#{column} is marked as readonly") if self.class.readonly_attribute?(column)
+      nil
+    end
+
     def _raise_readonly_record_error
       raise ReadOnlyRecord.new("#{self.class.name} is marked as readonly")
     end
@@ -2122,6 +2150,7 @@ module ActiveRecord
       _raise_readonly_record_error if readonly?
       _enlist_direct_write
       key = name.to_s
+      _verify_readonly_attribute(key) if _readonly_attributes?
       _note_lock unless self.class._lock_column == ""
       self[key.to_sym] = _direct_write_value(key, value)
       @__write_only = [key]
@@ -2210,6 +2239,7 @@ module ActiveRecord
     # changes, as in Rails; other unsaved changes stay pending.
     def update_columns(attributes)
       _raise_readonly_record_error if readonly?
+      attributes.each_key { |name| _verify_readonly_attribute(name.to_s) } if _readonly_attributes?
       _enlist_direct_write
       names = [""]
       names.pop
@@ -2998,6 +3028,7 @@ module ActiveRecord
     # would break exactly the sites that reach for it. Enters save's
     # extracted post-validation half directly.
     def update_attribute(name, value)
+      _verify_readonly_attribute(name.to_s) if _readonly_attributes?
       _assign_mass_attribute(name.to_s, value)
       save_after_validation
     end

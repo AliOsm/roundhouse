@@ -17,6 +17,7 @@
 
 mod after_initialize;
 mod alba;
+pub(crate) mod attr_readonly;
 mod built_send;
 pub(crate) mod field_error_proc;
 mod conditional_permit;

@@ -24501,6 +24501,10 @@ mod array_as_json_elements;
 mod association_named_ivars;
 #[path = "emit_and_run/attr_reader_splat_list.rs"]
 mod attr_reader_splat_list;
+#[path = "support/attr_readonly_app.rs"]
+mod attr_readonly_app;
+#[path = "emit_and_run/attr_readonly.rs"]
+mod attr_readonly;
 #[path = "emit_and_run/class_body_macro_loop.rs"]
 mod class_body_macro_loop;
 #[path = "emit_and_run/class_body_singleton_loop.rs"]

@@ -139,6 +139,11 @@ module ActiveRecord
     def readonly!: () -> Base
     def _eager_row?: () -> bool
     def _eager_row!: () -> Base
+    def self.readonly_attributes: () -> Array[String]
+    def self.readonly_attribute?: (String name) -> bool
+    def _readonly_attributes?: () -> bool
+    def _assigned_readonly: (String name) -> nil
+    def _verify_readonly_attribute: (String name) -> nil
     def _raise_readonly_record_error: () -> nil
     def _add_in_list: (Symbol _name, Base _record) -> nil
     def _save_in_list: (Symbol name, Base record, bool bang) -> bool

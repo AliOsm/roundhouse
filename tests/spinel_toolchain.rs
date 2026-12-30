@@ -2173,6 +2173,10 @@ mod relation_past_array;
 mod attachments_partial_app;
 #[path = "spinel_toolchain/attachments_partial.rs"]
 mod attachments_partial;
+#[path = "support/attr_readonly_app.rs"]
+mod attr_readonly_app;
+#[path = "spinel_toolchain/attr_readonly.rs"]
+mod attr_readonly;
 #[path = "support/none_and_where_scope_app.rs"]
 mod none_and_where_scope_app;
 #[path = "spinel_toolchain/none_and_where_scope.rs"]
