@@ -192,6 +192,11 @@ pub struct App {
     pub views: Vec<View>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_modules: Vec<TestModule>,
+    /// Runtime-provided test helper modules mixed into a reopened Rails test
+    /// base in `test/test_helper.rb` (e.g. `Devise::Test::IntegrationHelpers`,
+    /// `Warden::Test::Helpers`), emitted as `(base_class, module_name)` pairs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_base_runtime_includes: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixtures: Vec<Fixture>,
     /// Body of `db/seeds.rb` as a typed expression (usually a
@@ -1862,6 +1867,7 @@ impl App {
             routes: RouteTable::default(),
             views: Vec::new(),
             test_modules: Vec::new(),
+            test_base_runtime_includes: Vec::new(),
             fixtures: Vec::new(),
             seeds: None,
             seed_helper_spans: Vec::new(),

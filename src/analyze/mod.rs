@@ -663,6 +663,8 @@ impl Analyzer {
                     // What was assigned, in any form the writer takes, or the stored value.
                     let raw_ty = Ty::Union { variants: vec![ty.clone(), Ty::Str, Ty::Sym, Ty::Nil].into() };
                     cls.instance_methods.entry(Symbol::from(format!("{n}_before_type_cast"))).or_insert(raw_ty);
+                } else {
+                    cls.instance_methods.entry(Symbol::from(format!("{n}_before_type_cast"))).or_insert(Ty::Untyped);
                 }
                 let predicate = Symbol::from(format!("{n}?"));
                 cls.instance_methods.entry(predicate).or_insert(Ty::Bool);
@@ -672,7 +674,7 @@ impl Analyzer {
                 // for every column: `<col>_changed?`,
                 // `<col>_previously_changed?`, `saved_change_to_<col>?`
                 // (predicates) and `<col>_was` (the prior value).
-                for suffix in ["_changed?", "_previously_changed?"] {
+                for suffix in ["_changed?", "_previously_changed?", "_came_from_user?"] {
                     cls.instance_methods
                         .entry(Symbol::from(format!("{n}{suffix}")))
                         .or_insert(Ty::Bool);

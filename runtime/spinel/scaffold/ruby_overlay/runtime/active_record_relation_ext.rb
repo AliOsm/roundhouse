@@ -3527,6 +3527,13 @@ module ActiveRecord
       depth = Db._txn_depth
       depth > 0 && ActiveRecord::Base._txn_parent_joinable?(depth)
     end
+
+    # Rails 7.2/8's `current_transaction.open?`: true inside an open joinable
+    # transaction; false on Rails' NullTransaction (no active transaction or
+    # non-joinable test wrapper).
+    def open?
+      joinable?
+    end
   end
 
   class Base

@@ -812,7 +812,12 @@ pub(super) fn push_schema_methods(
             // call-form list), for an answer that is the constant
             // false/nil on those lanes anyway.
             let demanded = demanded.get_or_insert_with(|| demanded_names(models));
+            let is_enum = model.enums.contains_key(&col.name);
+            let is_decimal = matches!(col.col_type, crate::schema::ColumnType::Decimal { .. });
             for (name, runtime, ret) in pending_change_methods(col) {
+                if name.as_str().ends_with("_before_type_cast") && (is_enum || is_decimal) {
+                    continue;
+                }
                 // Not over a column of that name (`foo_change` beside `foo`): its reader answers it.
                 if demanded.contains(&name)
                     && !table.columns.iter().any(|c| c.name == name)
@@ -1459,7 +1464,11 @@ pub fn shakeable_synthesized_names(table: &Table, model: &Model) -> Vec<Symbol> 
             names.push(prev_changed_name(col));
             names.push(saved_change_name(col));
             names.push(prev_was_name(col));
-            names.extend(pending_change_methods(col).into_iter().map(|(n, _, _)| n));
+            let skip_btc = model.enums.contains_key(&col.name)
+                || matches!(col.col_type, crate::schema::ColumnType::Decimal { .. });
+            names.extend(pending_change_methods(col).into_iter().filter_map(|(n, _, _)| {
+                (!(skip_btc && n.as_str().ends_with("_before_type_cast"))).then_some(n)
+            }));
         }
     }
     // Read only by the runtime's bulk writes (`_conflict_target`).
@@ -3588,6 +3597,8 @@ pub(crate) fn is_pending_change_spelling(name: &str) -> bool {
         || name.ends_with("_in_database")
         || name.starts_with("saved_change_to_")
         || name.ends_with("_before_last_save")
+        || name.ends_with("_came_from_user?")
+        || name.ends_with("_before_type_cast")
 }
 
 fn pending_change_methods(col: &Column) -> Vec<(Symbol, &'static str, Ty)> {
@@ -3595,6 +3606,8 @@ fn pending_change_methods(col: &Column) -> Vec<(Symbol, &'static str, Ty)> {
     vec![
         (Symbol::from(format!("{n}_changed?")), "attribute_changed?", Ty::Bool),
         (Symbol::from(format!("will_save_change_to_{n}?")), "attribute_changed?", Ty::Bool),
+        (Symbol::from(format!("{n}_came_from_user?")), "attribute_came_from_user?", Ty::Bool),
+        (Symbol::from(format!("{n}_before_type_cast")), "read_attribute_before_type_cast", Ty::Untyped),
         (Symbol::from(format!("{n}_was")), "attribute_was", Ty::Untyped),
         // `clear_<col>_change` and `restore_<col>!`: ActiveModel::Dirty's
         // other two affixes, forgetting the pending change and writing

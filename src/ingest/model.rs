@@ -2058,6 +2058,7 @@ pub(super) fn expand_class_body_dsl(
         call,
         file,
         leading_comments,
+        class_consts,
         resolve_constant,
     )? {
         Some(items) => return Ok(Some(ClassBodyExpansion::DelegatedType(items))),
@@ -5260,7 +5261,7 @@ impl ClassConsts {
         None
     }
 
-    fn enum_load_labels(&self, node: &Node<'_>) -> Option<Vec<String>> {
+    pub(super) fn enum_load_labels(&self, node: &Node<'_>) -> Option<Vec<String>> {
         self.load_list(node)?
             .into_iter()
             .map(|lit| match lit {

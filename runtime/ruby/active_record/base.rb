@@ -1343,6 +1343,18 @@ module ActiveRecord
       changes_to_save.keys
     end
 
+    def changed_attribute_names_to_save
+      changes_to_save.keys
+    end
+
+    def attribute_came_from_user?(name)
+      attribute_changed?(name.to_s)
+    end
+
+    def read_attribute_before_type_cast(name)
+      attribute_was(name.to_s)
+    end
+
     # `changed_attributes`: nothing is pending here (see `changes_to_save`), so it is empty. The ruby family's
     # connection.rb reopen holds the real one.
     def changed_attributes

@@ -1127,10 +1127,15 @@ module ActiveRecord
     # as `_shared_initialize`, so a test can hold the two to the same ivars.
     alias_method :_shared_initialize, :initialize
 
-    def initialize(_attrs = {})
+    def initialize(attrs = EMPTY_ATTRS)
       @id_previously_changed = false
       @persisted = false
       @destroyed = false
+      if attrs.is_a?(Hash) && !attrs.empty? && !attrs.equal?(HYDRATE_ATTRS) && !attrs.equal?(EMPTY_ATTRS)
+        fu = {}
+        attrs.each { |k, v| fu[k.to_s] = [v, :__rh_init] }
+        @__rh_from_user = fu
+      end
     end
 
     # Accept arbitrary forwarded arguments (`def create_or_update(...); super; end`)
@@ -1243,6 +1248,7 @@ module ActiveRecord
       @__rh_raw_cols = nil
       @__touched_updated_at = nil
       @__unloaded_writes = nil
+      @__rh_from_user = nil
       nil
     end
 
@@ -1752,16 +1758,49 @@ module ActiveRecord
       saved_change_to_attribute(attr_name)
     end
 
+    def changed_attribute_names_to_save
+      changes_to_save.keys
+    end
+
+    def attribute_came_from_user?(attr_name)
+      key = attr_name.to_s
+      return true if @__rh_from_user && @__rh_from_user.key?(key)
+      attribute_changed?(key)
+    end
+
     # Rails' `ActiveModel::AttributeMethods::BeforeTypeCast#read_attribute_before_type_cast`:
-    # returns the raw stored ivar (`@<attr>_raw` for temporal columns, `@<attr>`
-    # for serialized / rich-text columns like `ActionText::RichText#body`, or
-    # `self[attr]` fallback) before type-casting wrappers like `ActionText::Content`.
+    # returns the raw user-supplied value when recorded via `new` / `assign_attributes` /
+    # `write_attribute`, falling back to `@<attr>_raw`, `@<attr>` (decrypting user-assigned
+    # ciphertext so encrypted attribute validators see the user's input), or `self[attr]`.
     def read_attribute_before_type_cast(attr_name)
       key = attr_name.to_s
-      raw_ivar = :"@#{key}_raw"
-      return instance_variable_get(raw_ivar) if instance_variable_defined?(raw_ivar)
       ivar = :"@#{key}"
-      return instance_variable_get(ivar) if instance_variable_defined?(ivar)
+      raw_ivar = :"@#{key}_raw"
+      has_enc = defined?(ActiveRecord::Encryption) && ActiveRecord::Encryption.respond_to?(:encryptor)
+      if @__rh_from_user && @__rh_from_user.key?(key)
+        entry = @__rh_from_user[key]
+        raw = entry[0]
+        snap = entry[1]
+        cur = instance_variable_defined?(ivar) ? instance_variable_get(ivar) : nil
+        if snap.equal?(:__rh_init)
+          if cur.is_a?(String) && has_enc && ActiveRecord::Encryption.encryptor.encrypted?(cur)
+            dec = ActiveRecord::Encryption.decrypt_column(cur, false, nil)
+            return dec == raw.to_s ? raw : dec
+          end
+          return cur if !cur.nil? && !raw.nil? && cur.class.equal?(raw.class) && cur != raw
+          return raw
+        elsif cur == snap
+          return raw
+        end
+      end
+      return instance_variable_get(raw_ivar) if instance_variable_defined?(raw_ivar)
+      if instance_variable_defined?(ivar)
+        val = instance_variable_get(ivar)
+        if val.is_a?(String) && has_enc && ActiveRecord::Encryption.encryptor.encrypted?(val) && attribute_came_from_user?(key)
+          return ActiveRecord::Encryption.decrypt_column(val, false, nil)
+        end
+        return val
+      end
       self[key]
     end
 
@@ -2476,12 +2515,41 @@ module ActiveRecord
       nil
     end
 
+    def _note_hydrated
+      @__rh_from_user = nil
+      super
+    end
+
     def _note_reloaded
       @__selected_aliases = nil
       @__rh_alias0_key = nil
       @__rh_alias0_val = nil
+      @__rh_from_user = nil
       _rh_set_batch_peers(nil)
       super
+    end
+
+    def _assign_attributes_hash(attributes)
+      res = super
+      if attributes.is_a?(Hash) && !attributes.empty?
+        fu = (@__rh_from_user ||= {})
+        attributes.each do |name, value|
+          key = name.to_s
+          ivar = :"@#{key}"
+          snap = instance_variable_defined?(ivar) ? instance_variable_get(ivar) : nil
+          fu[key] = [value, snap]
+        end
+      end
+      res
+    end
+
+    def write_attribute(name, value)
+      res = super
+      key = name.to_s
+      ivar = :"@#{key}"
+      snap = instance_variable_defined?(ivar) ? instance_variable_get(ivar) : nil
+      (@__rh_from_user ||= {})[key] = [value, snap]
+      res
     end
 
     def has_attribute?(name)
@@ -2513,6 +2581,13 @@ module ActiveRecord
         unless selected.nil?
           return selected[key] if selected.key?(key)
         end
+        if key.end_with?("_came_from_user?")
+          base = key.delete_suffix("_came_from_user?")
+          return attribute_came_from_user?(base) if has_attribute?(base)
+        elsif key.end_with?("_before_type_cast")
+          base = key.delete_suffix("_before_type_cast")
+          return read_attribute_before_type_cast(base) if has_attribute?(base)
+        end
       end
       super
     end
@@ -2521,7 +2596,13 @@ module ActiveRecord
       key = name.is_a?(Symbol) ? name.name : name.to_s
       return true if @__rh_alias0_key == key
       selected = @__selected_aliases
-      (!selected.nil? && selected.key?(key)) || super
+      return true if !selected.nil? && selected.key?(key)
+      if key.end_with?("_came_from_user?")
+        return true if has_attribute?(key.delete_suffix("_came_from_user?"))
+      elsif key.end_with?("_before_type_cast")
+        return true if has_attribute?(key.delete_suffix("_before_type_cast"))
+      end
+      super
     end
   end
   Base.prepend(DynamicSelectedAliases)

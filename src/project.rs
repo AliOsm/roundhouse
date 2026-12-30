@@ -7667,7 +7667,7 @@ fn ruby_family_runtime_files(
     if !app.gem_middlewares.is_empty() {
         let stacked = stack_middlewares(&app.gem_middlewares, &app.gem_middleware_blocks, &app.gem_middleware_args, "app");
         let body = format!(
-            "# frozen_string_literal: true\n# The Rack middleware the app's gems put on Rails' stack from their\n# Railties (`App::gem_middlewares`), outermost first.\nmodule GemMiddleware\n  def self.wrap(app)\n    stack = {stacked}\n    # Rails finalizes the routes once the stack is built (a gem's `RouteSet#finalize!`).\n    ActionDispatch::Routing::RouteSet.finalize_app!\n    stack\n  end\n\n  # The test harness's request through the stack (Rails' integration tests run it), the block at its bottom.\n  def self.around(env, &inner)\n    wrap(inner).call(env)\n  end\n\n  # `Controller.action(name)`'s endpoint (runtime/action_controller_endpoint.rb), over the env it is called with.\n  def self.endpoint(controller, action, env)\n    unless defined?(::Main) && ::Main.respond_to?(:run_endpoint)\n      main_rb = File.join(Rails.root.to_s, \"main.rb\")\n      require main_rb if File.file?(main_rb)\n    end\n    ::Main.run_endpoint(controller, action, env)\n  end\nend\n"
+            "# frozen_string_literal: true\n# The Rack middleware the app's gems put on Rails' stack from their\n# Railties (`App::gem_middlewares`), outermost first.\nmodule GemMiddleware\n  def self.wrap(app)\n    stack = {stacked}\n    # Rails finalizes the routes once the stack is built (a gem's `RouteSet#finalize!`).\n    ActionDispatch::Routing::RouteSet.finalize_app!\n    stack\n  end\n\n  # The test harness's request through the stack (Rails' integration tests run it), the block at its bottom.\n  # Build the Rack middleware stack once per process (matching Rails boot) so middleware state\n  # configured by `RouteSet.finalize_app!` (such as Devise's Warden config) persists across requests.\n  def self.around(env, &inner)\n    prev = Thread.current[:__rh_gem_middleware_inner]\n    Thread.current[:__rh_gem_middleware_inner] = inner\n    (@__rh_around_stack ||= wrap(->(e) {{ Thread.current[:__rh_gem_middleware_inner].call(e) }})).call(env)\n  ensure\n    Thread.current[:__rh_gem_middleware_inner] = prev\n  end\n\n  # `Controller.action(name)`'s endpoint (runtime/action_controller_endpoint.rb), over the env it is called with.\n  def self.endpoint(controller, action, env)\n    unless defined?(::Main) && ::Main.respond_to?(:run_endpoint)\n      main_rb = File.join(Rails.root.to_s, \"main.rb\")\n      require main_rb if File.file?(main_rb)\n    end\n    ::Main.run_endpoint(controller, action, env)\n  end\nend\n"
         );
         for (path, content) in files.iter_mut() {
             if path == "runtime/gem_middleware.rb" {
@@ -7733,7 +7733,7 @@ fn ruby_family_runtime_files(
     // base's eagerly-rewritten one at dedupe) and strips routes.rb's eager
     // controller-require header.
     apply_controller_dispatch(&mut files, app, true);
-    apply_cruby_test_support(&mut files);
+    apply_cruby_test_support(&mut files, app);
     apply_route_table_root(&mut files, app);
     rack_mounts::apply(&mut files, app, true)?;
     apply_cable_strip(&mut files, app)?;
@@ -11932,7 +11932,7 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
 /// can run — `stub_const`) at the END of the ruby tree's test helper,
 /// after `TestBase` exists. The spinel tree never gets the file, so a
 /// test calling one fails there as the gap it is.
-fn apply_cruby_test_support(files: &mut [(String, String)]) {
+fn apply_cruby_test_support(files: &mut [(String, String)], app: &App) {
     if !files.iter().any(|(p, _)| p == "test/test_support_cruby.rb") {
         return;
     }
@@ -11944,6 +11944,12 @@ fn apply_cruby_test_support(files: &mut [(String, String)]) {
             }
             helper.push_str(line);
             helper.push('\n');
+        }
+        for (base, module) in &app.test_base_runtime_includes {
+            let stmt = format!("{base}.include({module}) if defined?({base}) && defined?({module})\n");
+            if !helper.contains(&stmt) {
+                helper.push_str(&stmt);
+            }
         }
     }
 }

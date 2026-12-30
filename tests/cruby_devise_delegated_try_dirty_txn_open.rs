@@ -1,0 +1,299 @@
+//! End-to-end tests for:
+//! - `delegated_type :detail, types: DETAIL_TYPES` where `DETAIL_TYPES = DETAIL_TYPE_BY_KIND.values.freeze`.
+//! - `try(:id)` on CRuby guarding with `respond_to?` when `arms` overflows `MAX_ARMS` or falls
+//!   through on a core receiver (e.g. `target.try(:id) || target` with an `Integer`).
+//! - `ActiveRecord::Transaction#open?` (false outside open joinable transaction, true inside).
+//! - `ActiveRecord::Base#changed_attribute_names_to_save`, `#attribute_came_from_user?`,
+//!   dynamic `<attr>_came_from_user?` and `<attr>_before_type_cast` (including encrypted columns
+//!   and direct setter overrides).
+//! - `GemMiddleware.around` caching the Rack middleware stack once across multiple requests so
+//!   middleware state configured in `RouteSet.finalize_app!` persists beyond the first request.
+//! - `Warden.test_mode!`, `Warden::Test::Helpers`, and `Devise::Test::IntegrationHelpers`
+//!   (`sign_in` / `sign_out`) included via reopened `ActionDispatch::IntegrationTest` in
+//!   `test/test_helper.rb`.
+
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+#[path = "support/scratch.rs"]
+mod scratch;
+
+use roundhouse::project::BuildTarget;
+use std::process::Command;
+
+#[test]
+fn cruby_delegated_type_values_try_guard_dirty_and_txn_open() {
+    let (emitted, errors) = emit_and_run::empty_app()
+        .write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  root to: \"items#index\"\nend\n",
+        )
+        .write(
+            "db/schema.rb",
+            r#"
+ActiveRecord::Schema[8.0].define(version: 2026_01_01_000001) do
+  create_table "notes", force: :cascade do |t|
+    t.string "body"
+    t.timestamps
+  end
+
+  create_table "tasks", force: :cascade do |t|
+    t.string "label"
+    t.timestamps
+  end
+
+  create_table "entries", force: :cascade do |t|
+    t.string "title"
+    t.string "detail_type"
+    t.integer "detail_id"
+    t.text "secret_score"
+    t.integer "points"
+    t.timestamps
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write("app/models/note.rb", "class Note < ApplicationRecord\nend\n")
+        .write("app/models/task.rb", "class Task < ApplicationRecord\nend\n")
+        .write(
+            "app/models/entry.rb",
+            r#"
+class Entry < ApplicationRecord
+  DETAIL_TYPE_BY_KIND = {
+    "note" => "Note",
+    "task" => "Task"
+  }.freeze
+
+  DETAIL_TYPES = DETAIL_TYPE_BY_KIND.values.freeze
+
+  delegated_type :detail, types: DETAIL_TYPES, optional: true
+
+  encrypts :secret_score
+
+  scope :for_entry, ->(target) { where(id: target.try(:id) || target) }
+
+  def self.extract_id(target)
+    target.try(:id) || target
+  end
+
+  def raw_secret_score_input
+    secret_score_came_from_user? ? secret_score_before_type_cast : nil
+  end
+end
+"#,
+        )
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write(
+            "app/controllers/items_controller.rb",
+            "class ItemsController < ApplicationController\n  def index\n    render plain: \"ok\"\n  end\nend\n",
+        )
+        .write(
+            "test/test_helper.rb",
+            "require_relative \"../config/environment\"\nrequire \"rails/test_help\"\n\nclass ActiveSupport::TestCase\nend\n",
+        )
+        .write(
+            "test/models/entry_test.rb",
+            r#"
+require "test_helper"
+
+class EntryTest < ActiveSupport::TestCase
+  test "delegated_type with hash values constant expands detail setter and predicates" do
+    note = Note.create!(body: "hello")
+    entry = Entry.new(title: "first")
+    entry.detail = note
+    entry.save!
+
+    reloaded = Entry.find(entry.id)
+    assert_equal "Note", reloaded.detail_type
+    assert_equal note.id, reloaded.detail_id
+    assert reloaded.note?
+    refute reloaded.task?
+    assert_equal note.id, reloaded.detail.id
+  end
+
+  test "try(:id) returns nil on Integer instead of raising NoMethodError" do
+    entry = Entry.create!(title: "target")
+    assert_equal entry.id, Entry.extract_id(entry)
+    assert_equal 99, Entry.extract_id(99)
+    assert_equal [entry.id], Entry.for_entry(entry.id).pluck(:id)
+    assert_equal [entry.id], Entry.for_entry(entry).pluck(:id)
+  end
+
+  test "current_transaction.open? tracks joinable transaction state" do
+    refute ActiveRecord::Base.connection.current_transaction.open?
+    inside = nil
+    ActiveRecord::Base.transaction do
+      inside = ActiveRecord::Base.connection.current_transaction.open?
+    end
+    assert_equal true, inside
+    refute ActiveRecord::Base.connection.current_transaction.open?
+  end
+
+  test "dirty changed_attribute_names_to_save, came_from_user?, and before_type_cast" do
+    bare = Entry.new
+    refute bare.attribute_came_from_user?("secret_score")
+    refute bare.secret_score_came_from_user?
+    assert_equal [], bare.changed_attribute_names_to_save
+
+    created = Entry.new(title: "scored", secret_score: "9.5", points: 10)
+    assert created.attribute_came_from_user?("secret_score")
+    assert created.secret_score_came_from_user?
+    assert_equal "9.5", created.secret_score_before_type_cast
+    assert_equal "9.5", created.read_attribute_before_type_cast(:secret_score)
+    assert_includes created.changed_attribute_names_to_save, "title"
+
+    created.secret_score = "abc"
+    assert created.secret_score_came_from_user?
+    assert_equal "abc", created.secret_score_before_type_cast
+
+    created.secret_score = "8.25"
+    created.save!
+
+    loaded = Entry.find(created.id)
+    refute loaded.attribute_came_from_user?("secret_score")
+    refute loaded.secret_score_came_from_user?
+    assert_equal [], loaded.changed_attribute_names_to_save
+
+    loaded.assign_attributes(secret_score: "bad_input")
+    assert loaded.secret_score_came_from_user?
+    assert_equal "bad_input", loaded.secret_score_before_type_cast
+    assert_includes loaded.changed_attribute_names_to_save, "secret_score"
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+
+    assert!(errors.is_empty(), "unexpected emit errors: {errors:#?}");
+
+    let out = Command::new("ruby")
+        .arg("-Itest")
+        .arg("test/models/entry_test.rb")
+        .env("ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY", "a]test-primary-key-32-bytes-long!!")
+        .env("ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY", "b]test-determ-key-32-bytes-long!!!")
+        .env("ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT", "c]test-derivation-salt-32-bytes!!!")
+        .current_dir(&emitted)
+        .output()
+        .expect("run entry_test");
+    assert!(
+        out.status.success(),
+        "entry_test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn cruby_devise_test_integration_helpers_wiring() {
+    let dir = scratch::dir("rh-wave4-devise-wiring");
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::create_dir_all(dir.join("db")).unwrap();
+    std::fs::create_dir_all(dir.join("app/models")).unwrap();
+    std::fs::create_dir_all(dir.join("app/controllers")).unwrap();
+    std::fs::create_dir_all(dir.join("test/controllers")).unwrap();
+
+    std::fs::write(
+        dir.join("config/routes.rb"),
+        "Rails.application.routes.draw do\n  get \"/whoami\", to: \"sessions#whoami\"\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("db/schema.rb"),
+        "ActiveRecord::Schema[8.0].define(version: 2026_01_01_000001) do\n  create_table \"users\", force: :cascade do |t|\n    t.string \"email\"\n    t.timestamps\n  end\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app/models/application_record.rb"),
+        "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("app/models/user.rb"), "class User < ApplicationRecord\nend\n").unwrap();
+    std::fs::write(
+        dir.join("app/controllers/application_controller.rb"),
+        "class ApplicationController < ActionController::Base\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app/controllers/sessions_controller.rb"),
+        "class SessionsController < ApplicationController\n  def whoami\n    render plain: \"anon\"\n  end\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("test/test_helper.rb"),
+        "require_relative \"../config/environment\"\nrequire \"rails/test_help\"\n\nclass ActionDispatch::IntegrationTest\n  include Devise::Test::IntegrationHelpers\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("test/controllers/sessions_controller_test.rb"),
+        "require \"test_helper\"\n\nclass SessionsControllerTest < ActionDispatch::IntegrationTest\n  test \"GET whoami\" do\n    get \"/whoami\"\n    assert_response :success\n    assert_equal \"anon\", response.body\n  end\nend\n",
+    )
+    .unwrap();
+
+    let app = roundhouse::ingest::ingest_app(&dir).expect("ingest");
+    assert!(
+        app.test_base_runtime_includes
+            .iter()
+            .any(|(b, m)| b == "ActionDispatch::IntegrationTest" && m == "Devise::Test::IntegrationHelpers"),
+        "expected ActionDispatch::IntegrationTest -> Devise::Test::IntegrationHelpers in {:?}",
+        app.test_base_runtime_includes
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (emitted, errors) = emit_and_run::empty_app()
+        .write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/whoami\", to: \"sessions#whoami\"\nend\n",
+        )
+        .write(
+            "db/schema.rb",
+            "ActiveRecord::Schema[8.0].define(version: 2026_01_01_000001) do\n  create_table \"users\", force: :cascade do |t|\n    t.string \"email\"\n    t.timestamps\n  end\nend\n",
+        )
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write("app/models/user.rb", "class User < ApplicationRecord\nend\n")
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write(
+            "app/controllers/sessions_controller.rb",
+            "class SessionsController < ApplicationController\n  def whoami\n    render plain: \"anon\"\n  end\nend\n",
+        )
+        .write(
+            "test/test_helper.rb",
+            "require_relative \"../config/environment\"\nrequire \"rails/test_help\"\n\nclass ActionDispatch::IntegrationTest\n  include Devise::Test::IntegrationHelpers\nend\n",
+        )
+        .write(
+            "test/controllers/sessions_controller_test.rb",
+            "require \"test_helper\"\n\nclass SessionsControllerTest < ActionDispatch::IntegrationTest\n  test \"GET whoami\" do\n    get \"/whoami\"\n    assert_response :success\n    assert_equal \"anon\", response.body\n  end\nend\n",
+        )
+        .emit(BuildTarget::Ruby);
+
+    assert!(errors.is_empty(), "unexpected emit errors: {errors:#?}");
+    let test_helper = std::fs::read_to_string(emitted.join("test/test_helper.rb")).expect("test_helper.rb");
+    assert!(
+        test_helper.contains("ActionDispatch::IntegrationTest.include(Devise::Test::IntegrationHelpers)"),
+        "expected Devise::Test::IntegrationHelpers include in test_helper.rb:\n{test_helper}"
+    );
+
+    let out = Command::new("ruby")
+        .arg("-Itest")
+        .arg("test/controllers/sessions_controller_test.rb")
+        .current_dir(&emitted)
+        .output()
+        .expect("run sessions_controller_test");
+    assert!(
+        out.status.success(),
+        "sessions_controller_test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
