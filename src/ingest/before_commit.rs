@@ -2,9 +2,9 @@
 //! ahead of the outermost COMMIT for each record the transaction wrote (`Base._run_before_commits_from`). `kind` is 0 for
 //! a create, 1 for an update and 2 for a destroy, as for the commit callbacks.
 //!
-//! Left as written, and reported: a block with a parameter or a `return`, and any option but `if:`, `unless:` and `on:`.
+//! Left as written, and reported: a block with a parameter, a local, a `return` or a `next`, and any option but `if:`, `unless:` and `on:`.
 
-use super::around_callbacks::{both, every, leaves};
+use super::around_callbacks::{all_of, every, needs_its_scope};
 use crate::dialect::{AccessorKind, MethodDef, MethodReceiver, MethodVisibility, ModelBodyItem, Param};
 use crate::effect::EffectSet;
 use crate::expr::{BoolOpKind, Expr, ExprNode, Literal};
@@ -84,11 +84,7 @@ fn written(expr: &Expr) -> Option<Vec<Expr>> {
         return None;
     }
     let mut run = Vec::new();
-    let mut condition: Option<Expr> = None;
-    let mut add = |one: Expr| condition = Some(match condition.take() {
-        Some(left) => both(left, one),
-        None => one,
-    });
+    let mut asked: Vec<(bool, Expr)> = Vec::new();
     for arg in args {
         match &*arg.node {
             ExprNode::Lit { value: Literal::Sym { value: name } } => {
@@ -98,9 +94,10 @@ fn written(expr: &Expr) -> Option<Vec<Expr>> {
                 for (key, value) in entries {
                     let ExprNode::Lit { value: Literal::Sym { value: key } } = &*key.node else { return None };
                     match key.as_str() {
-                        "if" => add(every(value, false)?),
-                        "unless" => add(every(value, true)?),
-                        "on" => add(on(value)?),
+                        "if" => asked.push((false, every(value, false)?)),
+                        "unless" => asked.push((true, every(value, true)?)),
+                        // Ahead of the others, where Rails puts it.
+                        "on" => asked.insert(0, (false, on(value)?)),
                         _ => return None,
                     }
                 }
@@ -110,7 +107,7 @@ fn written(expr: &Expr) -> Option<Vec<Expr>> {
     }
     if let Some(block) = block {
         let ExprNode::Lambda { params, extra_params, rest_param: None, body, .. } = &*block.node else { return None };
-        if !params.is_empty() || !extra_params.is_empty() || leaves(body) {
+        if !params.is_empty() || !extra_params.is_empty() || needs_its_scope(body) {
             return None;
         }
         run.push(body.clone());
@@ -118,6 +115,7 @@ fn written(expr: &Expr) -> Option<Vec<Expr>> {
     if run.is_empty() {
         return None;
     }
+    let condition = all_of(asked);
     // Asked again for each, as each is a callback of its own.
     Some(run.into_iter().map(|call| match &condition {
         Some(cond) => Expr::new(call.span, ExprNode::If {

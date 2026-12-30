@@ -18,7 +18,8 @@
 //!
 //! Left as written, and reported: a `yield` that is no statement of its own at the top of the method (a condition's, a
 //! `rescue`'s, `saved = yield`), more than one, a `return` ahead of it, which saves nothing, a local a `rescue` or a
-//! pattern binds ahead of it, a closure made ahead of it, and any option but `if:` and `unless:`; and in a family of
+//! pattern binds ahead of it, a closure made ahead of it, a `block_given?`, a condition whose lambda has a local or a
+//! `next`, and any option but `if:` and `unless:`; and in a family of
 //! models, one whose method a subclass overrides, and one beside a parent's own `around_*`, or `after_*` of the same write.
 //!
 //! Not kept apart: a save that raised past a `yield`, when the app rescues it and saves the same record again. Should a
@@ -159,24 +160,26 @@ fn declared(item: &ModelBodyItem) -> Option<Declared> {
         [] => None,
         [options] => {
             let ExprNode::Hash { entries, .. } = &*options.node else { return None };
-            let mut all: Option<Expr> = None;
+            let mut asked: Vec<(bool, Expr)> = Vec::new();
             for (key, value) in entries {
                 let ExprNode::Lit { value: Literal::Sym { value: key } } = &*key.node else { return None };
-                let one = match key.as_str() {
-                    "if" => every(value, false)?,
-                    "unless" => every(value, true)?,
+                match key.as_str() {
+                    "if" => asked.push((false, every(value, false)?)),
+                    "unless" => asked.push((true, every(value, true)?)),
                     _ => return None,
-                };
-                all = Some(match all {
-                    Some(left) => both(left, one),
-                    None => one,
-                });
+                }
             }
-            all
+            all_of(asked)
         }
         _ => return None,
     };
     Some((name, hooks, target.clone(), condition))
+}
+
+/// Every condition, the `if:` ones first whatever the order written, as Rails asks them.
+pub(super) fn all_of(mut asked: Vec<(bool, Expr)>) -> Option<Expr> {
+    asked.sort_by_key(|(negated, _)| *negated);
+    asked.into_iter().map(|(_, one)| one).reduce(both)
 }
 
 pub(super) fn both(left: Expr, right: Expr) -> Expr {
@@ -192,7 +195,7 @@ pub(super) fn every(value: &Expr, negated: bool) -> Option<Expr> {
         ExprNode::Lit { value: Literal::Sym { value: name } } => {
             Expr::new(value.span, ExprNode::Send { recv: None, method: name.clone(), args: vec![], block: None, parenthesized: false })
         }
-        ExprNode::Lambda { params, extra_params, rest_param: None, body, .. } if params.is_empty() && extra_params.is_empty() && !leaves(body) => body.clone(),
+        ExprNode::Lambda { params, extra_params, rest_param: None, body, .. } if params.is_empty() && extra_params.is_empty() && !needs_its_scope(body) => body.clone(),
         _ => return None,
     };
     if !negated {
@@ -207,6 +210,26 @@ fn yields(e: &Expr) -> usize {
     count
 }
 
+/// Whether a block's body means something else as part of a method: a `return` or a `next` would leave the method, and
+/// a local would be the method's.
+pub(super) fn needs_its_scope(body: &Expr) -> bool {
+    fn jumps(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Redo);
+        e.node.for_each_child(&mut |c| found = found || jumps(c));
+        found
+    }
+    let mut own = Vec::new();
+    locals_assigned(body, &mut own);
+    leaves(body) || jumps(body) || !own.is_empty()
+}
+
+/// Whether it asks for the block Rails gives the method, which neither half has.
+fn asks_for_its_block(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "block_given?");
+    e.node.for_each_child(&mut |c| found = found || asks_for_its_block(c));
+    found
+}
+
 /// Whether it may leave the method, which here would leave one half of it.
 pub(super) fn leaves(e: &Expr) -> bool {
     let mut found = matches!(&*e.node, ExprNode::Return { .. });
@@ -216,7 +239,7 @@ pub(super) fn leaves(e: &Expr) -> bool {
 
 fn split(model: &Model, name: &str, target: &Symbol, condition: Option<Expr>) -> Option<(MethodDef, MethodDef)> {
     let method = model.methods().find(|m| m.name == *target && m.receiver == MethodReceiver::Instance)?;
-    if !method.params.is_empty() || method.block_param.is_some() || yields(&method.body) != 1 {
+    if !method.params.is_empty() || method.block_param.is_some() || yields(&method.body) != 1 || asks_for_its_block(&method.body) {
         return None;
     }
     let statements = match &*method.body.node {

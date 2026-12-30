@@ -32,7 +32,7 @@ end
 const LOAN: &str = r##"class Loan < ApplicationRecord
   before_commit :settle, if: :open?
   before_commit { Note.write("second #{pages.inspect}") }
-  before_commit :first_time, on: :create
+  before_commit :first_time, on: :create, unless: -> { name.empty? }, if: -> { !name.nil? }
   before_commit(on: [:update, :destroy], unless: -> { name == "quiet" }) { Note.write("later") }
   after_commit { Note.write("committed") }
 
@@ -106,6 +106,11 @@ class LoanTest < ActiveSupport::TestCase
       Note.write("end")
     end
     assert_equal ["end", "settle a", "second 4", "later", "settle quiet", "second nil", "first time", "committed", "committed"], Note.take
+  end
+
+  test "an if: is asked ahead of an unless:" do
+    Loan.create!(pages: 1)
+    assert_equal ["settle ", "second 1", "committed"], Note.take
   end
 
   test "what one of them writes" do
