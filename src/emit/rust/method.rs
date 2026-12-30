@@ -521,35 +521,6 @@ pub(super) struct ReceiverInit {
     pub helper: String,
 }
 
-/// Ruby ignores the return value of initialize, including an explicit
-/// return. Evaluate its expression once before leaving the unit helper.
-fn discard_initializer_result(e: &mut crate::expr::Expr) {
-    use crate::expr::{Expr, ExprNode, Literal};
-    // A return in an ordinary call block exits initialize. A standalone
-    // lambda or a strict lambda passed with & owns its own returns.
-    if let ExprNode::Send { block: Some(block), .. } = &mut *e.node
-        && !matches!(block.hint(), Some(crate::expr::IrHint::StrictLambdaBlock))
-        && let ExprNode::Lambda { body, .. } = &mut *block.node
-    {
-        discard_initializer_result(body);
-    }
-    match &mut *e.node {
-        ExprNode::Lambda { .. } => {}
-        // A bare field read has no effects. Discarding it as a Rust
-        // statement would move a non-Copy field out of the receiver.
-        ExprNode::Return { value } if matches!(&*value.node, ExprNode::Ivar { .. }) => {
-            *value = Expr::new(e.span, ExprNode::Lit { value: Literal::Nil });
-        }
-        ExprNode::Return { value } if !matches!(&*value.node, ExprNode::Lit { value: Literal::Nil }) => {
-            discard_initializer_result(value);
-            let nil = Expr::new(e.span, ExprNode::Lit { value: Literal::Nil });
-            let exit = Expr::new(e.span, ExprNode::Return { value: nil });
-            *e.node = ExprNode::Seq { exprs: vec![value.clone(), exit] };
-        }
-        _ => e.node.for_each_child_mut(&mut discard_initializer_result),
-    }
-}
-
 /// Seed leading parameter stores directly in the literal. In particular a
 /// generic field initialized from an argument need not implement Default.
 /// The remaining statements run in source order on the instance.
@@ -600,6 +571,9 @@ fn constructor_seed(
             inputs.insert(name.as_str().to_string(), input);
         }
         exprs.drain(start..start + inputs.len());
+        // Every top-level statement result is discarded, including the
+        // implicit return. A standalone field read needs no move or clone.
+        exprs.retain(|stmt| !matches!(&*stmt.node, ExprNode::Ivar { .. }));
     }
     let mut fields = Vec::new();
     for (name, ty) in ivars {
@@ -689,7 +663,6 @@ pub(super) fn emit_instance_method(
     let param_types = collect_param_types(m);
     let initializer = if let Some(init) = receiver_init.filter(|_| is_init) {
         let mut body = m.body.clone();
-        discard_initializer_result(&mut body);
         let mut seed = constructor_seed(&mut body, &param_types, ivars, &init.helper)?;
         if let Some(field) = marker {
             if !seed.is_empty() {

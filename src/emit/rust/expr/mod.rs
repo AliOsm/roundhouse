@@ -1101,7 +1101,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                 && let ExprNode::Lambda { body, .. } = &*block.node
                 && let Some(ctx) = current_emit_ctx()
                 && let Some(scope @ (InitializerScope::Method | InitializerScope::Lambda)) = ctx.initializer_scope.get()
-                && returns_from_method(body)
+                && has_return(body, |_| true)
             {
                 let owner = if scope == InitializerScope::Lambda { "lambda" } else { "initialize" };
                 ctx.initializer_scope.set(Some(InitializerScope::Intercepted(owner)));
@@ -1437,6 +1437,17 @@ fn emit_expr_inner(e: &Expr) -> String {
             }
             emit_expr(&crate::expr::desugar_op_assign(target, *op, value, e.span))
         }
+        // Ruby ignores initialize's result, but evaluates it before exiting.
+        // Keep ordinary return-tail ownership inside compound expressions.
+        ExprNode::Return { value }
+            if current_emit_ctx().is_some_and(|ctx| ctx.initializer_scope.get() == Some(InitializerScope::Method)) =>
+        {
+            if matches!(&*value.node, ExprNode::Ivar { .. } | ExprNode::Lit { value: crate::expr::Literal::Nil }) {
+                return "return".into();
+            }
+            let result = with_return_tail(true, || emit_expr_tail(value));
+            format!("{{ {result}; return; }}")
+        }
         ExprNode::Return { value } => emit_return(value),
         ExprNode::Next { value: None } if native_loop => "continue".to_string(),
         ExprNode::Break { value: None } if native_loop => "break".to_string(),
@@ -1755,7 +1766,9 @@ fn native_each_loop(e: &Expr, optional: bool, declared: Option<&crate::ty::Ty>) 
 pub(super) fn emit_initializer_body(body: &Expr) -> Result<String, String> {
     let ctx = current_emit_ctx().expect("initializer outside with_emit_ctx");
     let previous = ctx.initializer_scope.replace(Some(InitializerScope::Method));
-    let code = emit_expr(body);
+    let code = with_current_return_ty(Some(crate::ty::Ty::Nil), || {
+        with_return_tail(true, || emit_expr_tail(body))
+    });
     if let Some(InitializerScope::Intercepted(owner)) = ctx.initializer_scope.replace(previous) {
         return Err(format!("{owner}: return from a block emitted as a Rust closure is unsupported"));
     }
@@ -1764,32 +1777,36 @@ pub(super) fn emit_initializer_body(body: &Expr) -> Result<String, String> {
 
 fn emit_lambda_body(body: &Expr) -> String {
     let Some(ctx) = current_emit_ctx() else { return emit_expr(body) };
-    if ctx.initializer_scope.get() != Some(InitializerScope::Method) {
+    let Some(owner @ (InitializerScope::Method | InitializerScope::Lambda)) = ctx.initializer_scope.get() else {
         return emit_expr(body);
-    }
+    };
     ctx.initializer_scope.set(Some(InitializerScope::Lambda));
-    let code = emit_expr(body);
+    // A bare return needs a unit tail. Otherwise the callback owns its
+    // result type, even inside a unit initializer or another callback.
+    let bare = has_return(body, |v| matches!(&*v.node, ExprNode::Lit { value: crate::expr::Literal::Nil }));
+    let ret = if bare { Some(crate::ty::Ty::Nil) } else { body.ty.clone() };
+    let code = with_current_return_ty(ret, || emit_expr(body));
     if ctx.initializer_scope.get() == Some(InitializerScope::Lambda) {
-        ctx.initializer_scope.set(Some(InitializerScope::Method));
+        ctx.initializer_scope.set(Some(owner));
     }
     code
 }
 
 // A return also crosses any enclosing ordinary blocks, including
 // a native each nested inside a closure. A lambda owns its returns.
-fn returns_from_method(e: &Expr) -> bool {
+fn has_return(e: &Expr, accepts: fn(&Expr) -> bool) -> bool {
     match &*e.node {
-        ExprNode::Return { .. } => return true,
+        ExprNode::Return { value } if accepts(value) => return true,
         ExprNode::Lambda { .. } => return false,
         ExprNode::Send { block: Some(block), .. } if !is_strict_lambda(block) => {
-            if let ExprNode::Lambda { body, .. } = &*block.node && returns_from_method(body) {
+            if let ExprNode::Lambda { body, .. } = &*block.node && has_return(body, accepts) {
                 return true;
             }
         }
         _ => {}
     }
     let mut found = false;
-    e.node.for_each_child(&mut |c| found = found || returns_from_method(c));
+    e.node.for_each_child(&mut |c| found = found || has_return(c, accepts));
     found
 }
 

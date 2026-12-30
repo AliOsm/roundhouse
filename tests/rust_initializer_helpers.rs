@@ -156,8 +156,13 @@ class Sample
     unused = -> { ["x"].each { return } }
     callback = -> { ["x"].each { return }; bump }
     callback.call
+    @values
+    number = -> { ["x"].each { return 7 if values.length == 1 }; 9 }
+    bump if number.call == 7
+    return @values if values.length == 1
+    return (@count == 1 ? @values : values) if values.length == 2
     bump
-    return @values
+    @values
   end
   def bump; @count += 1; @count; end
 end
@@ -175,11 +180,17 @@ end
         rust::emit_library_classes(&classes)
     };
     let mut rs = emit(source).unwrap();
+    assert!(!rs.contains("self.values.clone();"), "{rs}");
     rs.push_str(r#"
 fn main() {
     let sample = Sample::new(vec![1]);
     assert_eq!(sample.values, vec![1]);
     assert_eq!(sample.count, 2);
+    let branch = Sample::new(vec![1, 2]);
+    assert_eq!(branch.values, vec![1, 2]);
+    assert_eq!(branch.count, 1);
+    let implicit = Sample::new(vec![]);
+    assert_eq!(implicit.count, 2);
 }
 "#);
     compile_and_run(&rs);
