@@ -311,16 +311,17 @@ fn ingest_registered_model(
         let enclosing = class.body().map(flatten_statements).unwrap_or_default();
         let multi_constants = super::multi_constants::ClassSide::of(&owner, &enclosing);
         let mut walk: Vec<WalkStmt<'_>> = Vec::with_capacity(stmts.len());
+        let mut scopes = 1;
         for (at, statement) in stmts.into_iter().enumerate() {
             // A settled load-only conditional: the include its branch is, or nothing.
             if let Some(settled) = settled_loads.remove(&statement.location().start_offset()) {
                 if let Some(include) = settled {
-                    walk.push(WalkStmt { node: include, file, source, hook: None });
+                    walk.push(WalkStmt { node: include, scope: 0, file, source, hook: None });
                 }
                 continue;
             }
             let fired = super::load_hooks::fired_by(&statement).is_some();
-            walk.push(WalkStmt { node: statement, file, source, hook: None });
+            walk.push(WalkStmt { node: statement, scope: 0, file, source, hook: None });
             if !fired {
                 continue;
             }
@@ -337,14 +338,19 @@ fn ingest_registered_model(
                 let Some(index) = hook_files.iter().position(|kept| kept.file == splice.file) else { continue };
                 super::load_hooks::mark_spliced(splice, class_name.as_str());
                 for node in super::load_hooks::block_statements(hook_parses[index].node(), splice.span.start as usize) {
-                    walk.push(WalkStmt { node, file: &splice.file, source: &splice.text, hook: Some(&splice.hook) });
+                    walk.push(WalkStmt { node, scope: scopes, file: &splice.file, source: &splice.text, hook: Some(&splice.hook) });
                 }
+                scopes += 1;
             }
         }
+        // A model does not run `@@` statements, so they are among those not kept.
+        let unkept: Vec<_> = (0..scopes)
+            .map(|scope| super::library_class::unkept_locals(walk.iter().filter(|item| item.scope == scope).map(|item| &item.node), false))
+            .collect();
         for item in walk {
             // The statement's own file: the model's, or the initializer a
             // spliced hook block was written in.
-            let WalkStmt { node: statement, file, source, hook } = item;
+            let WalkStmt { node: statement, scope, file, source, hook } = item;
             let spliced = hook.is_some();
             // A spliced statement's loops see its initializer's constants, not
             // the class body's, and a declaration the ingest would drop with a
@@ -621,6 +627,9 @@ fn ingest_registered_model(
                 CLASSIFYING_MODEL_BODY.with(|c| c.set(was));
                 items
             };
+            if super::library_class::runs_for_state(stmt, false) && super::library_class::shares_an_unkept_local(stmt, &unkept[scope]) {
+                super::library_class::refuse_state_statement(stmt, file, super::library_class::SHARES_A_LOCAL);
+            }
             let items = match classified {
                 Ok(items) => items,
                 Err(err) if spliced => {
@@ -735,6 +744,8 @@ fn ingest_registered_model(
 /// `ActiveSupport.on_load` block spliced in where the body fires it.
 struct WalkStmt<'a> {
     node: Node<'a>,
+    /// Which run of statements shares its locals: 0 for the body, one per spliced hook block.
+    scope: usize,
     /// The file its spans name: the model's, or the initializer the hook block
     /// was written in.
     file: &'a str,

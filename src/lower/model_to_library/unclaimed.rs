@@ -159,6 +159,10 @@ fn calls(
         if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0 {
             continue;
         }
+        // Kernel's own call around the class's state runs there too (`loop do @l << 1 … end`).
+        if super::touches_class_ivar(expr) && plain_call_without_macros(expr) {
+            continue;
+        }
         // Class-scope constants — claimed by analyze::extract_const_assignments.
         if matches!(&*expr.node, ExprNode::Assign { target: LValue::Const { .. }, .. }) {
             continue;
@@ -460,6 +464,28 @@ fn calls(
         out.push(Unclaimed { span: expr.span, name: name.to_string(), reason });
     }
     out
+}
+
+/// A receiverless or `self.` call in `PLAIN_CALLS` whose block and arguments
+/// make no call that could be a macro of the class.
+fn plain_call_without_macros(statement: &crate::expr::Expr) -> bool {
+    use crate::expr::Expr;
+    fn on_class(e: &Expr) -> Option<&str> {
+        match &*e.node {
+            ExprNode::Send { recv, method, .. } if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) => {
+                Some(method.as_str())
+            }
+            _ => None,
+        }
+    }
+    fn macro_inside(e: &Expr) -> bool {
+        let mut found = false;
+        e.node.for_each_child(&mut |child| {
+            found = found || on_class(child).is_some_and(|m| !super::PLAIN_CALLS.contains(&m)) || macro_inside(child);
+        });
+        found
+    }
+    on_class(statement).is_some_and(|m| super::PLAIN_CALLS.contains(&m)) && !macro_inside(statement)
 }
 
 /// One error per unclaimed statement of every model.

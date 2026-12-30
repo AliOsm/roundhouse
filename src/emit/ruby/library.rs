@@ -16256,11 +16256,7 @@ fn emit_library_class_decl_inner(
     let body_file = model_file.or_else(|| lc.ran.variables().find_map(|init| {
         (!init.span.is_synthetic()
             && !in_block(&init.span)
-            && matches!(
-                &*init.node,
-                ExprNode::Assign { target: LValue::Ivar { .. }, .. }
-                    | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. }
-            ))
+            && crate::lower::model_to_library::touches_class_ivar(init))
         .then_some(init.span.file)
     })).or_else(|| replayed_in_place.iter().find(|call| !in_block(&call.span)).map(|call| call.span.file))
         // Only a Concern's block runs statements here: the file is the `include`'s.
@@ -24080,14 +24076,9 @@ fn contains_super(expr: &Expr) -> bool {
 }
 
 /// A class-body write a source-ordered body places where the source has it:
-/// a written `@ivar` or `@@cvar` assignment, not a synthesized seed.
+/// a written statement that touches an `@ivar` or `@@cvar`, not a synthesized seed.
 fn source_ordered_initializer(init: &Expr) -> bool {
-    !init.span.is_synthetic()
-        && match &*init.node {
-            ExprNode::Assign { target: LValue::Ivar { .. }, .. } | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. } => true,
-            ExprNode::Assign { target: LValue::Var { name, .. }, .. } => name.as_str().starts_with("@@"),
-            _ => false,
-        }
+    !init.span.is_synthetic() && crate::lower::model_to_library::touches_class_state(init, true)
 }
 
 #[cfg(test)]
