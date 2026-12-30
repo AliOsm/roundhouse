@@ -448,7 +448,9 @@ impl<'a> BodyTyper<'a> {
         while let Some(ExprNode::Send { recv, method, args, block: None, .. }) = at.map(|e| &*e.node) {
             if method.as_str() == "group" {
                 groups.push(Some(args));
-            } else if !crate::lower::group_count::COUNT_CHAIN_REFINERS.contains(&method.as_str()) {
+            } else if crate::lower::group_count::drops_groups(method.as_str(), args) {
+                break;
+            } else if !crate::lower::group_count::keeps_groups(method.as_str(), args) {
                 let Some(cls) = cls.filter(|cls| Self::scope_of(cls, model, method)) else { break };
                 if cls.grouping_scopes.contains(method) {
                     groups.push(None);
@@ -702,6 +704,10 @@ impl<'a> BodyTyper<'a> {
         let ExprNode::Lit { value: crate::expr::Literal::Sym { value: col } } = &*arg.node else {
             return None;
         };
+        // An enum's comes back as its label.
+        if self.classes().get(model)?.label_columns.contains(col) {
+            return self.grouped_key_ty(model, args);
+        }
         self.classes().get(model)?.attributes.fields.get(col).cloned()
     }
 

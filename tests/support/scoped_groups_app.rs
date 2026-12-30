@@ -45,7 +45,7 @@ const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
   create_table "loans" do |t|
     t.integer "library_id"
     t.integer "shelf_id"
-    t.string "place_type"
+    t.string "place_kind"
     t.integer "place_id"
     t.string "reader"
     t.string "day"
@@ -59,7 +59,7 @@ end
 const LOAN: &str = r##"class Loan < ApplicationRecord
   belongs_to :library, optional: true
   belongs_to :shelf, optional: true
-  belongs_to :place, polymorphic: true, optional: true
+  belongs_to :place, polymorphic: true, foreign_type: :place_kind, optional: true
 
   enum :state, { out: 0, back: 1 }
 
@@ -70,6 +70,14 @@ const LOAN: &str = r##"class Loan < ApplicationRecord
 
   def self.per_reader
     group(:reader)
+  end
+
+  def self.chosen
+    group(:state)
+  end
+
+  def self.chosen
+    where.not(fee: nil)
   end
 
   def told
@@ -107,6 +115,14 @@ class LoanTest < ActiveSupport::TestCase
     assert_equal({ "out" => 2, "back" => 1 }, Loan.by_state.charged.count)
   end
 
+  test "groups taken away, and a class method defined again" do
+    assert_equal 4, Loan.group(:reader).except(:group).count
+    assert_equal({ "ann" => 2, "bob" => 2 }, Loan.order(:id).group(:reader).except(:order).count)
+    assert_equal 3, Loan.chosen.count
+    Loan.where(reader: "ann").update_all(state: 0)
+    assert_equal ["OUT"], Loan.where(reader: "ann").group(:state).charged.sum(:fee).keys.map(&:upcase)
+  end
+
   test "both, and what is read from the answer" do
     sums = @library.loans.charged.group(:reader).by_day(7).sum(:fee)
     assert_equal({ ["ann", "2026-01"] => 3, ["ann", "2026-02"] => 4, ["bob", "2026-01"] => 5 }, sums)
@@ -138,6 +154,10 @@ class LoanTest < ActiveSupport::TestCase
     assert_nil loan.saved_change_to_id
     loan.save!
     assert_equal [nil, loan.id], loan.saved_change_to_id
+    given = loan.id
+    loan.id = given + 100
+    assert_equal [nil, given], loan.saved_change_to_id
+    loan.id = given
     loan.update!(reader: "dee")
     assert_nil loan.saved_change_to_id
   end

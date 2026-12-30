@@ -1196,6 +1196,9 @@ fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
         if group_args.is_empty() {
             return None;
         }
+        if !crate::lower::group_count::always_grouped(recv, &|name| crate::lower::group_count::scope_body(model, name)) {
+            return Some((name, "a scope of the chain groups on some of its paths alone, so it answers a number or a Hash".to_string()));
+        }
         if name == "average" {
             return Some((name, "no runtime computes a grouped average".to_string()));
         }

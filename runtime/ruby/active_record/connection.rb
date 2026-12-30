@@ -3958,7 +3958,7 @@ module ActiveRecord
     end
 
     def saved_change_to_id
-      id_previously_changed? ? [nil, id] : nil
+      saved_changes["id"]
     end
 
     def has_attribute?(name)

@@ -602,6 +602,7 @@ mod tests {
         "strip_heredoc",
         "ordinalize",
         "parameterize",
+        "tableize",
     ];
 
     #[test]

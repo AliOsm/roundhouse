@@ -12830,6 +12830,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport::NumberHelper", "number_to_human_size"),
     ("ActiveSupport", "errors_attribute_names"),
     ("ActiveSupport", "errors_delete"),
+    ("ActiveSupport", "tableize"),
     ("ActiveSupport", "errors_details"),
     ("ActiveSupport", "errors_group_by_attribute"),
     ("ActiveSupport", "error_detail"),

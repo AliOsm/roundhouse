@@ -14,7 +14,7 @@
 //! every target consumes the grounded form.
 
 use crate::app::App;
-use crate::expr::{Expr, ExprNode};
+use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
 use crate::ty::Ty;
 
@@ -113,7 +113,7 @@ pub fn group_in_relation_chain(expr: &Expr) -> Option<GroupedCount<'_>> {
         if method.as_str() == "group" {
             return Some(GroupedCount { base: recv.as_ref(), group_args: args });
         }
-        if !COUNT_CHAIN_REFINERS.contains(&method.as_str()) {
+        if !keeps_groups(method.as_str(), args) {
             return None;
         }
         cur = recv.as_ref()?;
@@ -138,7 +138,7 @@ pub(crate) fn groups_past_scopes<'a>(expr: &'a Expr, scope: &dyn Fn(&Symbol) -> 
             ExprNode::Send { recv, method, args, block: None, .. } => {
                 if method.as_str() == "group" {
                     out.push(args);
-                } else if !COUNT_CHAIN_REFINERS.contains(&method.as_str()) {
+                } else if !keeps_groups(method.as_str(), args) {
                     let Some(body) = scope(method) else { return };
                     // Not without end: two scopes may name each other.
                     if depth < 8 {
@@ -157,22 +157,68 @@ pub(crate) fn groups_past_scopes<'a>(expr: &'a Expr, scope: &dyn Fn(&Symbol) -> 
     out
 }
 
+/// Whether a chain is grouped whichever way its scopes go: `flag ? group(:state) : all` is not, nor a body that may
+/// leave before its end.
+pub(crate) fn always_grouped<'a>(expr: &'a Expr, scope: &dyn Fn(&Symbol) -> Option<&'a Expr>) -> bool {
+    fn leaves(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Return { .. });
+        e.node.for_each_child(&mut |c| found = found || leaves(c));
+        found
+    }
+    fn walk<'a>(e: &'a Expr, scope: &dyn Fn(&Symbol) -> Option<&'a Expr>, depth: usize) -> bool {
+        !leaves(e) && match &*e.node {
+            ExprNode::Seq { exprs } => exprs.last().is_some_and(|last| walk(last, scope, depth)),
+            ExprNode::Lambda { body, .. } => walk(body, scope, depth),
+            ExprNode::If { then_branch, else_branch, .. } => walk(then_branch, scope, depth) && walk(else_branch, scope, depth),
+            ExprNode::Send { recv, method, args, block: None, .. } => {
+                if method.as_str() == "group" {
+                    return true;
+                }
+                if !keeps_groups(method.as_str(), args) {
+                    let Some(body) = scope(method) else { return false };
+                    if depth < 8 && walk(body, scope, depth + 1) {
+                        return true;
+                    }
+                }
+                recv.as_ref().is_some_and(|recv| walk(recv, scope, depth))
+            }
+            _ => false,
+        }
+    }
+    walk(expr, scope, 0)
+}
+
+/// Whether a call on a grouped relation answers one grouped the same way: a refiner, or an `except(:order)`.
+pub(crate) fn keeps_groups(method: &str, args: &[Expr]) -> bool {
+    COUNT_CHAIN_REFINERS.contains(&method) || (matches!(method, "except" | "unscope" | "only") && !drops_groups(method, args))
+}
+
+/// Whether `except(:group)`, `unscope(:group)` or an `only` without it takes the groups before it away.
+pub(crate) fn drops_groups(method: &str, args: &[Expr]) -> bool {
+    let names_group = args.iter().any(|arg| !matches!(&*arg.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() != "group"));
+    match method {
+        "except" | "unscope" => names_group,
+        "only" => !args.iter().any(|arg| matches!(&*arg.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "group")),
+        _ => false,
+    }
+}
+
 /// The model's scopes and class methods whose own chain has a `group(...)`.
 pub(crate) fn grouping_scopes(model: &crate::dialect::Model) -> crate::det::HashSet<Symbol> {
-    let class_methods = model.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Class).map(|m| (&m.name, &m.body));
+    let class_methods = model.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Class).map(|m| &m.name);
     model
         .scopes()
-        .map(|s| (&s.name, &s.body))
+        .map(|s| &s.name)
         .chain(class_methods)
-        .filter(|(_, body)| !groups_past_scopes(body, &|name| scope_body(model, name)).is_empty())
-        .map(|(name, _)| name.clone())
+        .filter(|name| scope_body(model, name).is_some_and(|body| always_grouped(body, &|name| scope_body(model, name))))
+        .cloned()
         .collect()
 }
 
-/// The body of the model's own scope, or class method, called `name`.
+/// The body of the model's own scope, or class method, called `name`: of two class methods, the later.
 pub(crate) fn scope_body<'a>(model: &'a crate::dialect::Model, name: &Symbol) -> Option<&'a Expr> {
     let class_method = |m: &&crate::dialect::MethodDef| m.receiver == crate::dialect::MethodReceiver::Class && m.name == *name;
-    model.scopes().find(|s| s.name == *name).map(|s| &s.body).or_else(|| model.methods().find(class_method).map(|m| &m.body))
+    model.scopes().find(|s| s.name == *name).map(|s| &s.body).or_else(|| model.methods().filter(class_method).last().map(|m| &m.body))
 }
 
 pub(crate) fn rewrite_body(expr: &mut Expr) -> bool {

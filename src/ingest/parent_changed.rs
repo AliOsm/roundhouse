@@ -50,19 +50,32 @@ pub(super) fn expand(app: &mut App) {
                 name,
                 foreign_key,
                 polymorphic,
+                foreign_type,
                 ..
             } = assoc
             else {
                 continue;
             };
+            // Its own reader may build the record it is asked for.
+            if model.methods().any(|m| m.name == *name) {
+                continue;
+            }
             for suffix in [PREVIOUSLY, CHANGED] {
                 let method = format!("{name}{suffix}");
                 if !called.contains(&method) || own(&method) {
                     continue;
                 }
-                let mut asked = format!("{foreign_key}{suffix}");
+                // Not `{foreign_key}_changed?`, which a model may define for itself.
+                let changed = |column: &str| match suffix {
+                    CHANGED => format!("attribute_changed?(\"{column}\")"),
+                    _ => format!("saved_changes.key?(\"{column}\")"),
+                };
+                let mut asked = changed(foreign_key.as_str());
                 if *polymorphic {
-                    asked += &format!(" || {name}_type{suffix}");
+                    let kind = foreign_type
+                        .as_ref()
+                        .map_or_else(|| format!("{name}_type"), |kind| kind.to_string());
+                    asked += &format!(" || {}", changed(&kind));
                 }
                 if suffix == CHANGED {
                     asked += &format!(" || ({foreign_key}.nil? && {name}&.new_record? == true)");
