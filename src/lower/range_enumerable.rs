@@ -20,7 +20,12 @@ pub(crate) fn iterated_elem(ty: Option<&Ty>) -> Option<Ty> {
         return None;
     }
     let elem = elem.clone().strip_nil();
-    matches!(elem, Ty::Int | Ty::Date | Ty::Untyped).then_some(elem)
+    match elem {
+        // Bounds no caller types, as a method nothing calls takes.
+        Ty::Var { .. } => Some(Ty::Untyped),
+        Ty::Int | Ty::Date | Ty::Untyped => Some(elem),
+        _ => None,
+    }
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr) {
