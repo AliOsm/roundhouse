@@ -687,6 +687,10 @@ mod block_arg_conditional_contract;
 mod active_model_conversion_contract;
 #[path = "emit_and_run/active_model_conversion.rs"]
 mod active_model_conversion;
+#[path = "support/partial_named_name.rs"]
+mod partial_named_name_contract;
+#[path = "emit_and_run/partial_named_name.rs"]
+mod partial_named_name;
 #[path = "support/named_segments.rs"]
 mod named_segments_contract;
 #[path = "emit_and_run/named_segments.rs"]

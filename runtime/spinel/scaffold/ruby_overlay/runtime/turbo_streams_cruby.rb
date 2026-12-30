@@ -36,10 +36,12 @@ module Turbo
         fmt_list << "html" unless fmt_list.include?("html")
 
         candidates = []
+        # Not `_#{base}` for every stem: `_new_into` is a method of `new.html.erb`. The names are `lower::view::MODULE_METHODS`.
+        own = %w[new name class hash method send inspect freeze include extend instance_method].include?(base) ? "_#{base}" : base
         stems = is_partial ? ["#{base}_partial", base] : [base]
         fmt_list.each do |fmt|
           stems.each do |stem|
-            candidates << (fmt == "html" ? stem.to_sym : :"#{stem}_#{fmt}")
+            candidates << (fmt == "html" ? (stem == base ? own : stem).to_sym : :"#{stem}_#{fmt}")
           end
         end
 

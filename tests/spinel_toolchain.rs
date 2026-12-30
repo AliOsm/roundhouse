@@ -625,6 +625,10 @@ mod cable_transmit_contract;
 mod active_model_conversion_contract;
 #[path = "spinel_toolchain/active_model_conversion.rs"]
 mod active_model_conversion;
+#[path = "support/partial_named_name.rs"]
+mod partial_named_name_contract;
+#[path = "spinel_toolchain/partial_named_name.rs"]
+mod partial_named_name;
 #[path = "support/named_segments.rs"]
 mod named_segments_contract;
 #[path = "spinel_toolchain/named_segments.rs"]
