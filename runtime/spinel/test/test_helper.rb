@@ -3561,7 +3561,12 @@ module RequestDispatch
   end
 
   def dispatch_controller_action(controller, action)
-    controller.process_action(action)
+    Thread.current[:turbo_request_over] = false
+    begin
+      controller.process_action(action)
+    ensure
+      Thread.current[:turbo_request_over] = true
+    end
   end
 
   # A `headers:` key as the env spells it — Rails' `Http::Headers#
