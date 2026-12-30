@@ -6619,10 +6619,36 @@ impl<'a> NamedBuilders<'a> {
     }
 }
 
+/// `child.save` of an `autosave: true` hook, called for a `save` the app defines, with the `validate: false` Rails gives
+/// it: the owner's validation ran the target's. Not in the shared source, where that call becomes one that passes the
+/// app's `save` over, nor on Spinel, whose `save` takes no argument.
+fn skip_second_autosave_validation(lc: &mut LibraryClass) {
+    fn rewrite(expr: &mut Expr) {
+        expr.node.for_each_child_mut(&mut rewrite);
+        let span = expr.span;
+        let ExprNode::Send { recv: Some(recv), method, args, block: None, parenthesized } = &mut *expr.node else { return };
+        if method.as_str() != "save" || !args.is_empty() || !matches!(&*recv.node, ExprNode::Var { name, .. } if name.as_str() == "child") {
+            return;
+        }
+        let lit = |value: Literal| Expr::new(span, ExprNode::Lit { value });
+        let entries = vec![(lit(Literal::Sym { value: Symbol::from("validate") }), lit(Literal::Bool { value: false }))];
+        args.push(Expr::new(span, ExprNode::Hash { entries, kwargs: true }));
+        *parenthesized = true;
+    }
+    for method in lc.methods_mut() {
+        if method.name.as_str().strip_prefix("__autosave_").is_some_and(|rest| rest.ends_with("_save")) {
+            rewrite(&mut method.body);
+        }
+    }
+}
+
 pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
     use crate::dialect::Association;
 
     for lc in lcs.iter_mut() {
+        if app.native_library_keywords {
+            skip_second_autosave_validation(lc);
+        }
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
         let names: Vec<(Symbol, Symbol, bool, bool)> = model
             .spanned_associations()

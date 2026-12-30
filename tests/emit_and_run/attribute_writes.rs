@@ -81,6 +81,12 @@ end
 
 const PLINTH: &str = r#"class Plinth < ApplicationRecord
   self.table_name = "rooms"
+  attr_accessor :checks
+  before_validation :count_check
+
+  def count_check
+    self.checks = (checks || 0) + 1
+  end
 
   def save(**)
     return false if title == "refused"
@@ -628,7 +634,12 @@ check "new over a scope", [Lamp.where(name: "s").new(both: "c", name: "x").name,
 check "new after a scope", [Lamp.new(prefs: shared, color: "red").prefs, shared], [{ "k" => 1 }, { "k" => 1 }]
 check "a subclass's writer of a column", [TallLamp.new(room_id: 1).room_id, TallLamp.new.room_id], [2, nil]
 check "a writer of an inherited association", [Token.new(room: room).name, Token.new(room: room, name: "n").name, Token.new.room_id], ["r", "n", 700]
-check "an inherited association over a scope", Token.new(room: room).room_id, room.id
+check "an inherited association over a scope", [Token.new(room: room).room_id, room.id == Token.new.room_id], [room.id, false]
+attic = Plinth.new(title: "new")
+shelf = Shelf.new(attic: attic)
+check "an autosaved one validated once", [shelf.save, attic.checks], [true, 1]
+attic.title = "changed"
+check "a changed one validated once", [shelf.save, attic.checks, Plinth.find(attic.id).title], [true, 2, "changed"]
 check "new of a subclass", [made.nick, made.sized, made.type], ["N", "wide 1", "DeskLamp"]
 [nil, []].each do |given|
   desk.update(given)
