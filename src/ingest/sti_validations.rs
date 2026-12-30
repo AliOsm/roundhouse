@@ -129,6 +129,9 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
                 }
             }
             if let [ModelBodyItem::Association { assoc: assoc @ Association::BelongsTo { .. }, .. }] = got.as_slice() {
+                if !belongs_plainly(&call) {
+                    continue;
+                }
                 // `message: :required`, as Rails' builder writes it.
                 let text = format!("{}validates :{}, presence: {{ message: :required }}", " ".repeat(start), assoc.name().as_str());
                 let Some(ModelBodyItem::Validation { validation, .. }) =
@@ -315,6 +318,15 @@ fn read_whole(call: &ruby_prism::CallNode<'_>, scope: Option<&Expr>) -> bool {
                 }
             }),
         })
+}
+
+/// Whether a `belongs_to` has none but the options its model holds: `dependent:` and `autosave:` would be dropped.
+fn belongs_plainly(call: &ruby_prism::CallNode<'_>) -> bool {
+    let args: Vec<_> = call.arguments().map(|args| args.arguments().iter().collect()).unwrap_or_default();
+    args.iter().filter_map(|arg| arg.as_keyword_hash_node()).flat_map(|hash| hash.elements().iter().collect::<Vec<_>>()).all(|el| {
+        let key = el.as_assoc_node().and_then(|option| super::util::symbol_value(&option.key()));
+        matches!(key.as_deref(), Some("class_name" | "foreign_key" | "primary_key" | "optional" | "required" | "inverse_of"))
+    })
 }
 
 /// Whether the class's keys may not be named after it as `snake_case` names them: `APIItem` is `api_item`, and the app's
