@@ -241,12 +241,12 @@ module RoundhouseSelectorAssertions
     count = matches.size
     if tests[:minimum] && count < tests[:minimum]
       detail = message ? "#{message}. " : ""
-      raise "#{detail}expected at least #{tests[:minimum]} element(s) matching #{selector.inspect}" \
+      raise Minitest::Assertion, "#{detail}expected at least #{tests[:minimum]} element(s) matching #{selector.inspect}" \
             "#{match_with ? " with #{match_with.inspect}" : ""}, found #{count}"
     end
     if tests[:maximum] && count > tests[:maximum]
       detail = message ? "#{message}. " : ""
-      raise "#{detail}expected at most #{tests[:maximum]} element(s) matching #{selector.inspect}" \
+      raise Minitest::Assertion, "#{detail}expected at most #{tests[:maximum]} element(s) matching #{selector.inspect}" \
             "#{match_with ? " with #{match_with.inspect}" : ""}, found #{count}"
     end
 
