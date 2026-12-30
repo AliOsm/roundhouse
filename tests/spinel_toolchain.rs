@@ -887,6 +887,10 @@ mod route_files_as_drawn;
 mod route_files_contract;
 #[path = "support/field_named_at_render_app.rs"]
 mod field_named_at_render_app;
+#[path = "support/nested_save_retry_app.rs"]
+mod nested_save_retry_app;
+#[path = "spinel_toolchain/nested_save_retry.rs"]
+mod nested_save_retry;
 #[path = "spinel_toolchain/field_named_at_render.rs"]
 mod field_named_at_render;
 #[path = "support/render_strings_app.rs"]
