@@ -196,6 +196,7 @@ mod model_delegate;
 pub mod thread_mattr;
 pub mod model;
 mod model_reopen;
+mod delegate_missing;
 mod delegated_type;
 mod app_extension_calls;
 mod body_statements;
