@@ -189,6 +189,7 @@ impl<'a> BodyTyper<'a> {
         }
         let sent = match key.ty.as_ref()? {
             Ty::Untyped => true,
+            Ty::Union { variants } if variants.iter().all(|v| matches!(v, Ty::Untyped | Ty::Var { .. } | Ty::Nil)) => true,
             // `params.require(:ids)`, whose value is a Hash's unless a list was sent.
             Ty::Class { id, .. } if id.0.as_str() == "ActionController::Parameters" => true,
             Ty::Var { .. } => true,
@@ -4904,6 +4905,37 @@ fn array_find(method: &Symbol, args: &[crate::expr::Expr], block_ret: Option<&Ty
         && args[0].ty.as_ref().is_some_and(lists)
 }
 
+/// The type of a `find(ids)` known for a list's: typed again once the request's values are untyped, it stays one, until
+/// its argument is known for one id.
+pub(super) fn kept_list_find(expr: &mut crate::expr::Expr, ty: Ty) -> Ty {
+    fn open(ty: &Ty) -> bool {
+        match ty {
+            Ty::Untyped | Ty::Var { .. } | Ty::Nil | Ty::Array { .. } => true,
+            Ty::Union { variants } if variants.iter().all(open) => true,
+            _ => is_request_row(ty),
+        }
+    }
+    let ExprNode::Send { method, args, block: None, .. } = &*expr.node else { return ty };
+    let [key] = args.as_slice() else { return ty };
+    if method.as_str() != "find" {
+        return ty;
+    }
+    let known = expr.cold().finds_a_list;
+    let arg_open = key.ty.as_ref().is_none_or(open);
+    match &ty {
+        Ty::Array { elem } if matches!(**elem, Ty::Class { .. }) && key.ty.as_ref().is_some_and(lists) => {
+            crate::expr::ExprCold::update(&mut expr.cold, |c| c.finds_a_list = true);
+            ty
+        }
+        Ty::Class { .. } if known && arg_open => Ty::Array { elem: std::sync::Arc::new(ty) },
+        Ty::Class { .. } => {
+            crate::expr::ExprCold::update(&mut expr.cold, |c| c.finds_a_list = false);
+            ty
+        }
+        _ => ty,
+    }
+}
+
 /// An Array, or one that may be nil: `find(nil)` raises, so what is answered is the list's.
 fn lists(ty: &Ty) -> bool {
     match ty {
@@ -6594,7 +6626,7 @@ pub(crate) fn is_request_row(ty: &Ty) -> bool {
     match ty {
         Ty::Union { variants } => {
             variants.iter().any(parameters)
-                && variants.iter().all(|v| parameters(v) || matches!(v, Ty::Str | Ty::Array { .. } | Ty::Nil | Ty::Untyped) || named(v, "ActionDispatch::Http::UploadedFile"))
+                && variants.iter().all(|v| parameters(v) || matches!(v, Ty::Str | Ty::Array { .. } | Ty::Nil | Ty::Untyped | Ty::Var { .. } | Ty::Bottom) || named(v, "ActionDispatch::Http::UploadedFile"))
         }
         ty => parameters(ty),
     }

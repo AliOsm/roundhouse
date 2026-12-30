@@ -7534,7 +7534,6 @@ fn finds_a_list(expr: &Expr) -> Option<&ClassId> {
 /// says a list was given, which a later typing of the argument would not.
 fn find_a_list(expr: &mut Expr, of: &ClassId, ctx: &Ctx, locals: &Locals) {
     let span = expr.span;
-    let list = expr.ty.clone();
     let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else { return };
     if method.as_str() != "find" {
         return;
@@ -7555,7 +7554,7 @@ fn find_a_list(expr: &mut Expr, of: &ClassId, ctx: &Ctx, locals: &Locals) {
     if !matches!(args[0].ty, Some(crate::ty::Ty::Array { .. })) {
         *method = Symbol::from("find_list");
     }
-    expr.ty = list.or_else(|| Some(crate::ty::Ty::Array { elem: std::sync::Arc::new(crate::ty::Ty::Class { id: of.clone(), args: vec![].into() }) }));
+    expr.ty = Some(crate::ty::Ty::Array { elem: std::sync::Arc::new(crate::ty::Ty::Class { id: of.clone(), args: vec![].into() }) });
 }
 
 fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {

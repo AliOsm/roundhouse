@@ -1417,6 +1417,7 @@ impl<'a> BodyTyper<'a> {
             }
             _ => ty,
         };
+        let ty = send::kept_list_find(expr, ty);
         expr.ty = Some(ty.clone());
         expr.decisions &= !crate::expr::CLASS_OBJECT_VALUE;
         if self.is_class_object(expr, ctx) || self.each_branch_is_class_object(expr, ctx) {
@@ -3596,6 +3597,7 @@ impl<'a> BodyTyper<'a> {
                     Some(r) => match self.found_by_a_sent_list(r, method, ctx) {
                         Some(list) => {
                             r.ty = Some(list.clone());
+                            crate::expr::ExprCold::update(&mut r.cold, |c| c.finds_a_list = true);
                             Some(list)
                         }
                         None => recv_ty,
