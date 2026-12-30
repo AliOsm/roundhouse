@@ -1772,6 +1772,8 @@ pub(crate) fn touches_class_state(expr: &Expr, cvars: bool) -> bool {
         match &*e.node {
             ExprNode::Ivar { .. } => return true,
             ExprNode::Var { name, .. } if cvars && name.as_str().starts_with("@@") => return true,
+            // Not evaluated, so `for_each_child` leaves it out; the statement still names the state.
+            ExprNode::Defined { operand } => return mentions(operand, cvars),
             ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } if named(target, cvars) => return true,
             ExprNode::MultiAssign { targets, .. } if targets.iter().any(|t| named(t, cvars)) => return true,
             ExprNode::Send { recv, method, args, .. } if METHOD_BODY_CALLS.contains(&method.as_str()) => {

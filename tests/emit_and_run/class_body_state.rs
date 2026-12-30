@@ -166,6 +166,8 @@ const SHAPES: &[(&str, &str)] = &[
     ("puts(@probe << 1) if false\n@probe << 2", "[2]"),
     ("Array(@probe << 1)", "[1]"),
     ("instance_eval { @probe << 1 }", "[1]"),
+    // `defined?` does not evaluate its operand, and still names the state.
+    ("key = defined?(@probe.size)\n@probe << key", "[\"method\"]"),
 ];
 
 fn indented(body: &str) -> String {
