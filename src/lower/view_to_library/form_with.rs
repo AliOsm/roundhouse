@@ -2596,7 +2596,8 @@ fn nested_resource_form(
     }
     // Scope symbols alone are `scoped_record_form`'s, where the record is a name.
     let named = match &*child.node {
-        ExprNode::Var { .. } | ExprNode::Ivar { .. } => true,
+        ExprNode::Var { name, .. } => !name.as_str().starts_with(crate::ingest::form_record_lists::HELD_ELEMENT),
+        ExprNode::Ivar { .. } => true,
         ExprNode::Send { recv: None, args, block: None, .. } => args.is_empty(),
         _ => false,
     };
@@ -2608,7 +2609,7 @@ fn nested_resource_form(
     // `Class.new(...)`, by definition not persisted: the nested collection path with method :post.
     let constructed = match &*child.node {
         ExprNode::Send { recv: Some(child_recv), method, .. } if method.as_str() == "new" => match &*child_recv.node {
-            ExprNode::Const { path } => Some(path.last()?.as_str().to_string()),
+            ExprNode::Const { path } => Some(path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::")),
             _ => None,
         },
         _ => None,
@@ -2616,13 +2617,12 @@ fn nested_resource_form(
     // A record of a known model (`comment`): the member path once persisted, as Rails' `polymorphic_path` picks.
     let typed = match child.ty.as_ref().map(|t| t.peel_nilable()) {
         Some(crate::ty::Ty::Class { id, .. }) if constructed.is_none() && !matches!(&*child.node, ExprNode::Send { method, .. } if method.as_str() == "new") => {
-            Some(id.0.as_str().rsplit("::").next()?.to_string())
+            Some(id.0.as_str().to_string())
         }
         _ => None,
     };
     let class_name = constructed.clone().or(typed)?;
-    let class_name = class_name.as_str();
-    let child_singular = snake_case(class_name);
+    let child_singular = ctx.model_param_keys.get(&class_name).cloned().unwrap_or_else(|| crate::naming::model_param_key(&class_name));
     let child_plural = crate::naming::pluralize_snake(&child_singular);
     let child_collection = crate::lower::routes::collection_name(&child_singular, &child_plural);
 

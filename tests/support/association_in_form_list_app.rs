@@ -9,8 +9,11 @@ pub fn app() -> Overlay {
         .write("db/schema.rb", SCHEMA)
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/models/reader.rb", "class Reader < ApplicationRecord\nend\n")
-        .write("app/models/loan.rb", "class Loan < ApplicationRecord\n  belongs_to :owner, class_name: \"Reader\"\nend\n")
+        .write("app/models/loan.rb", "class Loan < ApplicationRecord\n  belongs_to :owner, class_name: \"Reader\"\n  has_many :cards\nend\n")
         .write("app/models/card.rb", "class Card < ApplicationRecord\n  belongs_to :loan\nend\n")
+        .write("app/models/billing.rb", "module Billing\n  def self.table_name_prefix\n    \"billing_\"\n  end\nend\n")
+        .write("app/models/billing/invoice.rb", "class Billing::Invoice < ApplicationRecord\nend\n")
+        .write("app/models/bill.rb", "class Bill < ApplicationRecord\n  belongs_to :invoice, class_name: \"Billing::Invoice\"\nend\n")
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("app/controllers/loans_controller.rb", CONTROLLER)
         .write("app/views/loans/new.html.erb", PAGE)
@@ -27,6 +30,8 @@ const ROUTES: &str = r##"Rails.application.routes.draw do
     resources :loans do
       resources :cards
     end
+    resources :billing_invoices
+    resources :cards
     resources :readers do
       resources :loans
     end
@@ -44,6 +49,14 @@ const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
     t.integer "owner_id"
   end
 
+  create_table "billing_invoices" do |t|
+    t.string "name"
+  end
+
+  create_table "bills" do |t|
+    t.integer "invoice_id"
+  end
+
   create_table "cards" do |t|
     t.string "tag1"
     t.integer "loan_id"
@@ -57,6 +70,8 @@ const CONTROLLER: &str = r##"class LoansController < ApplicationController
     loan = Loan.create!(id: 3, name: "n", owner: reader)
     @card = Card.create!(id: 7, tag1: "a", loan: loan)
     @blank = Card.new
+    @other = Loan.create!(id: 4, name: "o", owner: reader)
+    @bill = Bill.create!(invoice: Billing::Invoice.create!(id: 5, name: "i"))
   end
 end
 "##;
@@ -67,6 +82,11 @@ const PAGE: &str = r##"<%= form_with model: [@card.loan, @card] do |f| %><%= f.t
 <%= form_with model: [@card.loan, @blank] do |f| %><%= f.text_field :tag1 %><% end %>
 <%= form_with model: [:admin, @card.loan] do |f| %><%= f.text_field :name %><% end %>
 <% route = [:admin, @card.loan, @card] %><%= form_with model: route, method: :patch do |f| %><%= f.text_field :tag1 %><% end %>
+<% held = [:admin, @card.loan, @card] %><% @card.loan = @other %><%= form_with model: held do |f| %><%= f.text_field :tag1 %><% end %>
+<% made = [:admin, @card.loan, @card.loan.cards.build(tag1: "b")] %><%= form_with model: made do |f| %><%= f.text_field :tag1 %><% end %><p><%= @other.cards.size %></p>
+<%= form_with model: [:admin, @bill.invoice] do |f| %><%= f.text_field :name %><% end %>
+<% either = [:admin, @card] %><% if @card.loan.present? %><% either = [:admin, @card.loan, @card] %><% end %><%= form_with model: either do |f| %><%= f.text_field :tag1 %><% end %>
+<% bill = [:admin, @bill.invoice] %><%= form_with model: bill do |f| %><%= f.text_field :name %><% end %>
 "##;
 
 const REQUESTS: &str = r##"require "test_helper"
@@ -79,6 +99,11 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
     ["/loans/3/cards", "", "card[tag1]", ""],
     ["/admin/loans/3", "patch", "loan[name]", "n"],
     ["/admin/loans/3/cards/7", "patch", "card[tag1]", "a"],
+    ["/admin/loans/3/cards/7", "patch", "card[tag1]", "a"],
+    ["/admin/loans/4/cards", "", "card[tag1]", "b"],
+    ["/admin/billing_invoices/5", "patch", "billing_invoice[name]", "i"],
+    ["/admin/loans/4/cards/7", "patch", "card[tag1]", "a"],
+    ["/admin/billing_invoices/5", "patch", "billing_invoice[name]", "i"],
   ]
 
   test "the forms" do
@@ -90,6 +115,7 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
       [form[/action="([^"]*)"/, 1].to_s, verb[/value="([^"]*)"/, 1].to_s, field[/name="([^"]*)"/, 1].to_s, field[/value="([^"]*)"/, 1].to_s]
     end
     assert_equal WANT, forms
+    assert_includes response.body, "<p>1</p>"
   end
 end
 "##;

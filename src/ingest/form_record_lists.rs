@@ -385,16 +385,52 @@ fn shape_of(list: &Expr) -> Option<Shape> {
         })
 }
 
-/// An element that reads the same where the form runs: a Symbol, a named read, or readers called on one (`@card.loan`).
-fn read_again(e: &Expr) -> bool {
-    match &*e.node {
-        ExprNode::Lit { value: Literal::Sym { .. } } | ExprNode::Ivar { .. } => true,
-        // Not one that makes a record: the form would make a second.
-        ExprNode::Send { recv: Some(recv), method, args, block: None, .. } => {
-            args.is_empty() && !method.as_str().ends_with('!') && !matches!(method.as_str(), "new" | "build" | "create" | "dup" | "clone") && read_again(recv)
+/// The start of a local's name that holds an element of a list, `__rlist_route_1` for the second of `route`'s.
+pub(crate) const HELD_ELEMENT: &str = "__rlist_";
+
+/// `route = [:admin, @card.loan]` → `__rlist_route_1 = @card.loan; route = [:admin, __rlist_route_1]`.
+// Not read again where the form runs: the association may have changed by then, and a `build` would make a second.
+fn hold_elements(e: &mut Expr, local: &Symbol, k: &mut usize) {
+    if let ExprNode::Seq { exprs } = &mut *e.node {
+        // Beside the assignment, not in a sequence of their own, whose locals the analysis does not read outside it.
+        for mut stmt in std::mem::take(exprs) {
+            exprs.extend(held_elements(&mut stmt, local, k));
+            hold_elements(&mut stmt, local, k);
+            exprs.push(stmt);
         }
-        _ => local_read(e).is_some(),
+        return;
     }
+    let mut held = held_elements(e, local, k);
+    if held.is_empty() {
+        e.node.for_each_child_mut(&mut |c| hold_elements(c, local, k));
+        return;
+    }
+    let span = e.span;
+    held.push(std::mem::replace(e, Expr::new(span, ExprNode::Seq { exprs: vec![] })));
+    *e = Expr::new(span, ExprNode::Seq { exprs: held });
+}
+
+/// The assignments of the elements of the list `e` assigns `local`, which now names them.
+fn held_elements(e: &mut Expr, local: &Symbol, k: &mut usize) -> Vec<Expr> {
+    let span = e.span;
+    let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } = &mut *e.node else { return vec![] };
+    let ExprNode::Array { elements, .. } = &mut *value.node else { return vec![] };
+    if name != local || !elements.iter().any(called) {
+        return vec![];
+    }
+    let held = elements.iter_mut().filter(|e| !matches!(&*e.node, ExprNode::Lit { .. })).map(|element| {
+        *k += 1;
+        let name = Symbol::from(format!("{HELD_ELEMENT}{}_{k}", local.as_str()));
+        let read = Expr::new(element.span, ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
+        let value = std::mem::replace(element, read);
+        Expr::new(span, ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name }, value })
+    });
+    held.collect()
+}
+
+/// `@card.loan`: a call on something.
+fn called(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: Some(_), block: None, .. })
 }
 
 /// A list's elements, or the record itself when the render passed it bare.
@@ -747,6 +783,12 @@ pub(super) fn specialize_view_locals(app: &mut App) {
         list_assignments(&view.body, false, &mut lists);
         let mut used = Vec::new();
         form_list_locals(&view.body, &mut used);
+        let mut k = 0;
+        for local in used.iter().filter(|local| matches!(lists.get(*local), Some(Some(_)))) {
+            hold_elements(&mut view.body, local, &mut k);
+        }
+        lists.clear();
+        list_assignments(&view.body, false, &mut lists);
         let mut writes: crate::det::HashMap<String, usize> = crate::det::HashMap::default();
         count_writes(&view.body, &mut writes);
         for local in used {
@@ -835,7 +877,7 @@ fn list_assignments(
         } => {
             let entry = out.entry(name.clone()).or_insert_with(|| Some(Vec::new()));
             match (&*value.node, in_block, entry.as_mut()) {
-                (ExprNode::Array { elements, .. }, false, Some(lists)) if shape_of(value).is_some() || elements.iter().all(read_again) => {
+                (ExprNode::Array { elements, .. }, false, Some(lists)) if shape_of(value).is_some() || elements.iter().any(called) && elements.iter().all(|e| called(e) || matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { .. } } | ExprNode::Ivar { .. }) || local_read(e).is_some()) => {
                     lists.push(value.clone())
                 }
                 _ => *entry = None,
