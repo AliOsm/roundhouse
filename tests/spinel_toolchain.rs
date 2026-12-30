@@ -1952,6 +1952,14 @@ mod ivar_yield_helper_app;
 mod ivar_yield_helper;
 #[path = "support/bare_render_app.rs"]
 mod bare_render_app;
+#[path = "support/param_rows_pluck_app.rs"]
+mod param_rows_pluck_app;
+#[path = "spinel_toolchain/param_rows_pluck.rs"]
+mod param_rows_pluck;
+#[path = "support/find_a_list_app.rs"]
+mod find_a_list_app;
+#[path = "spinel_toolchain/find_a_list.rs"]
+mod find_a_list;
 #[path = "spinel_toolchain/bare_render.rs"]
 mod bare_render;
 #[path = "support/activerecord_import_app.rs"]

@@ -581,6 +581,7 @@ module ActiveRecord
     def friendly_find: (?(Integer | Float | String | Array[Integer | Float | String] | nil) id) -> (Base | Array[Base])
     def friendly_first: (?String id) -> Base?
     def friendly_history_first: (?String id) -> Base?
+    def find_list: (Integer | Float | String | Array[Integer | Float | String] | nil ids) -> Array[Base]
     def find_ids: (Array[Integer | Float | String] ids) -> Array[Base]
     def with_borrowed_condition: (Hash[Symbol, untyped] | String | nil conditions) { () -> untyped } -> untyped
     def find_by: (Hash[Symbol, untyped] | String | nil conditions) -> Base?
