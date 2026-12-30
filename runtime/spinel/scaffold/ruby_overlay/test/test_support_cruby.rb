@@ -574,6 +574,9 @@ module Minitest
   class Assertion < RuntimeError; end unless const_defined?(:Assertion)
 end
 
+# As turbo-rails' engine sets it for a test case.
+Turbo::ThreadDebouncer.debouncer_class = Turbo::ImmediateDebouncer if defined?(Turbo::ThreadDebouncer)
+
 class TestBase
   def before_setup
     nil
@@ -596,8 +599,18 @@ class TestBase
 
   # The shared harness fails with a String alone, as Spinel has no `Minitest::Assertion`; a test may expect one.
   def raise(*args, **options)
-    return super unless args.length == 1 && args[0].is_a?(String) && caller_locations(1, 1).first&.path.to_s.end_with?("test/test_helper.rb")
-    super(Minitest::Assertion, args[0], caller(1))
+    return super if args.empty?
+    if args[0].is_a?(String)
+      failed = caller_locations(1, 1).first&.path.to_s.end_with?("test/test_helper.rb")
+      error = (failed ? Minitest::Assertion : RuntimeError).new(args[0])
+    elsif args[0].respond_to?(:exception)
+      error = args.length > 1 ? args[0].exception(args[1]) : args[0].exception
+    else
+      return super
+    end
+    # Not left to `super`, which would name this method as where it was raised.
+    error.set_backtrace(args[2] || caller(1)) if args[2] || error.backtrace.nil?
+    super(error, **options)
   end
 end
 

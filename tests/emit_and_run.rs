@@ -703,6 +703,10 @@ mod named_segments;
 mod controller_turbo_streams_contract;
 #[path = "emit_and_run/controller_turbo_streams.rs"]
 mod controller_turbo_streams;
+#[path = "support/turbo_counts.rs"]
+mod turbo_counts_contract;
+#[path = "emit_and_run/turbo_counts.rs"]
+mod turbo_counts;
 #[path = "support/view_test_calls.rs"]
 mod view_test_calls_contract;
 #[path = "emit_and_run/view_test_calls.rs"]

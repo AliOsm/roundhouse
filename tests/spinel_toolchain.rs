@@ -645,6 +645,10 @@ mod named_segments;
 mod controller_turbo_streams_contract;
 #[path = "spinel_toolchain/controller_turbo_streams.rs"]
 mod controller_turbo_streams;
+#[path = "support/turbo_counts.rs"]
+mod turbo_counts_contract;
+#[path = "spinel_toolchain/turbo_counts.rs"]
+mod turbo_counts;
 #[path = "support/view_test_calls.rs"]
 mod view_test_calls_contract;
 #[path = "spinel_toolchain/view_test_calls.rs"]
