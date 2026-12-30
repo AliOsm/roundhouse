@@ -272,6 +272,10 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         // Not beside `copy_down`: the passes since then may still give a module a method.
         refused.extend(crate::ingest::module_methods::copy_into_models(app, target.as_str()));
     }
+    // Not before that copy: `reject_if:` may name a method it gives the model, and the declaration then reads as one that runs.
+    if !target.lowers_nested_attributes() {
+        refused.extend(crate::ingest::nested_attributes::refuse(app, target.as_str()));
+    }
     refused.extend(analyze_and_lower_with_target(app, target));
     if strict {
         crate::ingest::module_methods::drop_included(app);

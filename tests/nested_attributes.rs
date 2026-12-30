@@ -722,3 +722,36 @@ fn a_limit_reading_an_instance_variable_stays_reported() {
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("accepts_nested_attributes_for")), "{errors:#?}");
 }
+
+/// `check` reads the app before any target is chosen, so it must not call dropped what the Ruby family runs.
+#[test]
+fn check_reports_only_a_declaration_no_target_runs() {
+    let errors = |article: &str, comment: &str| {
+        emit_and_run::real_blog()
+            .edit("app/models/article.rb", "  has_many :comments, dependent: :destroy\n", &format!("  has_many :comments, dependent: :destroy{article}\n"))
+            .edit("app/models/comment.rb", "  belongs_to :article\n", &format!("  belongs_to :article\n{comment}"))
+            .check_errors()
+    };
+    let runs = errors(
+        "\n  accepts_nested_attributes_for :comments, allow_destroy: true, reject_if: :all_blank, limit: 3",
+        "  accepts_nested_attributes_for :article\n",
+    );
+    assert!(runs.is_empty(), "{runs:?}");
+    let dropped = errors(", primary_key: :title\n  accepts_nested_attributes_for :comments", "");
+    assert!(dropped.iter().any(|e| e.contains("accepts_nested_attributes_for not supported")), "{dropped:?}");
+}
+
+/// A module's method is copied into the model on a strict target, after which the declaration reads as one that runs.
+#[test]
+fn a_strict_target_refuses_a_declaration_whose_method_a_concern_has() {
+    let (_, errors) = emit_and_run::real_blog()
+        .write("app/models/concerns/comment_filter.rb", "module CommentFilter\n  def skip_comments\n    false\n  end\nend\n")
+        .edit(
+            "app/models/article.rb",
+            "  has_many :comments, dependent: :destroy\n",
+            "  include CommentFilter\n  has_many :comments, dependent: :destroy\n  accepts_nested_attributes_for :comments, reject_if: :skip_comments\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Rust);
+    let reported = errors.iter().filter(|e| e.contains("accepts_nested_attributes_for")).count();
+    assert_eq!(reported, 1, "{errors:?}");
+}
