@@ -36,7 +36,8 @@ module Turbo
         fmt_list << "html" unless fmt_list.include?("html")
 
         candidates = []
-        stems = is_partial ? ["#{base}_partial", base] : [base]
+        # `_name`, first: a stem a module answers itself is emitted so (`lower::view::view_method_name`).
+        stems = (is_partial ? ["#{base}_partial"] : []) + ["_#{base}", base]
         fmt_list.each do |fmt|
           stems.each do |stem|
             candidates << (fmt == "html" ? stem.to_sym : :"#{stem}_#{fmt}")

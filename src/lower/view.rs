@@ -1289,10 +1289,15 @@ pub fn view_method_name_for(stem: &str, format: &str) -> crate::ident::Symbol {
     view_method_name(&format!("{stem}_{format}"))
 }
 
+/// Stems a view module already answers as a module. `Views::Articles.name` of a `_name.html.erb` is not only a surprise to what
+/// asks a class its name: Spinel refuses the build, as every `x.name` there may then be the partial's.
+const MODULE_METHODS: [&str; 11] =
+    ["new", "name", "class", "hash", "method", "send", "inspect", "freeze", "include", "extend", "instance_method"];
+
 pub fn view_method_name(stem: &str) -> crate::ident::Symbol {
     // A template file name need not be an identifier (`shop-404.html.erb`).
     let stem = &stem.replace(|c: char| !(c.is_alphanumeric() || c == '_'), "_");
-    if stem.chars().next().is_some_and(|c| c.is_ascii_digit()) || stem == "new" {
+    if stem.chars().next().is_some_and(|c| c.is_ascii_digit()) || MODULE_METHODS.contains(&stem.as_str()) {
         crate::ident::Symbol::from(format!("_{stem}"))
     } else {
         crate::ident::Symbol::from(stem.as_str())
