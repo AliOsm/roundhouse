@@ -489,7 +489,9 @@ fn rewrite_render_json_unwritten(e: &Expr, tabled: &HashSet<ClassId>) -> Option<
         ty => ty,
     };
     rendered_class(given).filter(|(id, _)| tabled.contains(*id))?;
-    Some(with_plain_text(e, runtime_encoded(value.clone())))
+    // The controller's own setting, as `rewrites::json_render_encode` reads it outside an arm.
+    let escape = Expr::new(value.span, ExprNode::Send { recv: None, method: Symbol::from("json_render_escape"), args: vec![], block: None, parenthesized: true });
+    Some(with_plain_text(e, runtime_encoded(value.clone(), with_ty(escape, Ty::Bool))))
 }
 
 /// `render json: record, methods: [:a]` of a `plain` model → `render json: record.as_json(…).merge("a" => record.a)`.
@@ -1194,19 +1196,19 @@ pub(super) fn collection_text(value: &Expr, id: &ClassId) -> Expr {
 fn runtime_collection_text(value: &Expr, id: &ClassId) -> Expr {
     collection_text_with(value, id, |item| {
         let as_json = ExprNode::Send { recv: Some(item.clone()), method: Symbol::from("as_json"), args: vec![], block: None, parenthesized: true };
-        runtime_encoded(with_ty(Expr::new(item.span, as_json), Ty::Untyped))
+        let escape = json_render_call(item.span, "response_escape", vec![], Ty::Bool);
+        runtime_encoded(with_ty(Expr::new(item.span, as_json), Ty::Untyped), escape)
     })
 }
 
-/// `ActionController::JsonRender.encode(<v>, ActionController::JsonRender.response_escape)`.
-fn runtime_encoded(value: Expr) -> Expr {
-    let span = value.span;
-    let json_render = |method: &str, args: Vec<Expr>| {
-        let recv = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActionController"), Symbol::from("JsonRender")] });
-        Expr::new(span, ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true })
-    };
-    let escape = with_ty(json_render("response_escape", vec![]), Ty::Bool);
-    with_ty(json_render("encode", vec![value, escape]), Ty::Str)
+/// `ActionController::JsonRender.encode(<v>, <escape>)`.
+fn runtime_encoded(value: Expr, escape: Expr) -> Expr {
+    json_render_call(value.span, "encode", vec![value, escape], Ty::Str)
+}
+
+fn json_render_call(span: crate::span::Span, method: &str, args: Vec<Expr>, ty: Ty) -> Expr {
+    let recv = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActionController"), Symbol::from("JsonRender")] });
+    with_ty(Expr::new(span, ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true }), ty)
 }
 
 fn collection_text_named(value: &Expr, id: &ClassId, name: &str) -> Expr {
