@@ -395,8 +395,10 @@ fn a_block_is_not_a_positional_parameter() {
 #[test]
 fn late_openings_bind_class_and_instance_methods_independently() {
     let reader = "class Box[T]\n def initialize: (T x) -> void\n def item: () -> T\nend\n";
-    let class_item = "class Box[T]\n def self.item: () -> String\nend\n";
-    let plain = "class Box\n def self.item: () -> String\nend\n";
+    // The body alone yields String. Only the declaration adds nil.
+    let class_item = "class Box[T]\n def self.item: () -> String?\nend\n";
+    let plain = "class Box\n def self.item: () -> String?\nend\n";
+    let nullable_string = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
     let both = format!("{reader}{class_item}");
     let reversed = format!("{class_item}{reader}");
     for eval in ["instance_eval", "class_eval", "module_eval", "class_exec", "module_exec"] {
@@ -413,8 +415,8 @@ fn late_openings_bind_class_and_instance_methods_independently() {
             (vec![plain], Some(both.as_str())),
         ] {
             let app = receiver_app(&ruby, &sigs, gem, "Box.item");
-            assert_eq!(probe(&app), &Ty::Str, "{eval} {sigs:?}");
-            assert_item_signatures(&app, Ty::Bool, Ty::Str);
+            assert_eq!(probe(&app), &nullable_string, "{eval} {sigs:?}");
+            assert_item_signatures(&app, Ty::Bool, nullable_string.clone());
         }
     }
 }
