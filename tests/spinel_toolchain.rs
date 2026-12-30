@@ -997,6 +997,10 @@ mod stdlib_rexml_include;
 mod argument_packets_spinel;
 #[path = "spinel_toolchain/argument_packets.rs"]
 mod argument_packets;
+#[path = "support/around_callbacks_app.rs"]
+mod around_callbacks_app;
+#[path = "spinel_toolchain/around_callbacks.rs"]
+mod around_callbacks;
 #[path = "support/untyped_argument_app.rs"]
 mod untyped_argument_app;
 #[path = "spinel_toolchain/untyped_argument.rs"]
