@@ -92,7 +92,7 @@ class HelpersControllerTest < ActionDispatch::IntegrationTest
     id = articles(:one).id
     expected = [
 {expected}    ]
-    get helpers_url
+    get helpers_url(id: id)
     expected.each_with_index do |answer, i|
       written = response.body.split("[#{{i}}]").last.to_s.split("[/#{{i}}]").first.to_s
       assert_equal answer, written.gsub(/--[0-9a-f]{{64}}/, "")
@@ -103,7 +103,7 @@ end
     );
     emit_and_run::real_blog()
         .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  resources :helpers, only: %i[index]\n")
-        .write("app/controllers/helpers_controller.rb", "class HelpersController < ApplicationController\n  def index\n    @article = Article.order(:id).first\n    @named = \"Given\"\n  end\nend\n")
+        .write("app/controllers/helpers_controller.rb", "class HelpersController < ApplicationController\n  def index\n    @article = Article.find(params[:id])\n    @named = \"Given\"\n  end\nend\n")
         .write("app/views/helpers/_boxed.html.erb", "<p><%= yield %></p>\n")
         .write("app/views/articles/_article.html.erb", "<h2><%= article.title %></h2>\n")
         .write("app/views/helpers/index.html.erb", &view)

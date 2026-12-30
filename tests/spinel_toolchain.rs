@@ -641,6 +641,10 @@ mod partial_named_name;
 mod named_segments_contract;
 #[path = "spinel_toolchain/named_segments.rs"]
 mod named_segments;
+#[path = "support/view_test_calls.rs"]
+mod view_test_calls_contract;
+#[path = "spinel_toolchain/view_test_calls.rs"]
+mod view_test_calls;
 #[path = "support/turbo_view_helpers.rs"]
 mod turbo_view_helpers_contract;
 #[path = "spinel_toolchain/turbo_view_helpers.rs"]
