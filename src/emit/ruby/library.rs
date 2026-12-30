@@ -21203,7 +21203,7 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
         }
         // Not a runtime helper: a tree that loads its models without the boot (a framework test) has none, and this
         // reads nothing of a typed params object, nor allocates for the empty Hash a bare record is built from.
-        // `attrs = attrs.to_h { |k, v| [k.to_s.to_sym, v] } if attrs.is_a?(Hash) && attrs.any? { |k, _| k.is_a?(String) }`
+        // `attrs = attrs.to_a.reverse.uniq { |k, _| k.to_s }.reverse.to_h { |k, v| [k.to_s.to_sym, v] } if attrs.is_a?(Hash) && attrs.any? { |k, _| k.is_a?(String) }`
         let string_key = send(var("k"), "is_a?", vec![sp_expr(ExprNode::Const { path: vec![Symbol::from("String")] })], None);
         let cond = sp_expr(ExprNode::BoolOp {
             op: crate::expr::BoolOpKind::And,
@@ -21215,7 +21215,12 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
             elements: vec![send(send(var("k"), "to_s", Vec::new(), None), "to_sym", Vec::new(), None), var("v")],
             style: Default::default(),
         });
-        let symbolized = send(var("attrs"), "to_h", Vec::new(), Some(block(&["k", "v"], pair)));
+        // Of a name given both as a String and as a Symbol the last stands, in its own place: `new` may assign in turn.
+        let key_text = || send(var("k"), "to_s", Vec::new(), None);
+        let last_of_each = ["reverse", "uniq", "reverse"].into_iter().fold(send(var("attrs"), "to_a", Vec::new(), None), |pairs, method| {
+            send(pairs, method, Vec::new(), (method == "uniq").then(|| block(&["k", "_"], key_text())))
+        });
+        let symbolized = send(last_of_each, "to_h", Vec::new(), Some(block(&["k", "v"], pair)));
         let assign = sp_expr(ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("attrs") }, value: symbolized });
         let guarded = sp_expr(ExprNode::If { cond, then_branch: assign, else_branch: sp_expr(ExprNode::Lit { value: Literal::Nil }) });
         let body = std::mem::replace(&mut init.body, sp_expr(ExprNode::Lit { value: Literal::Nil }));
@@ -21568,6 +21573,7 @@ fn read_raw_in_numericality_checks(e: &mut Expr, checked: &BTreeSet<Symbol>) {
 }
 
 fn replace_ivar_reads(e: &mut Expr, col: &Symbol, with: &Expr) {
+    crate::lower::model_to_library::validations::whole_bound(e, col);
     if matches!(&*e.node, ExprNode::Ivar { name } if name == col) {
         *e = with.clone();
         return;

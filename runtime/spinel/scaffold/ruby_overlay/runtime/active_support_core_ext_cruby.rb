@@ -3,6 +3,17 @@
 require "cgi/escape"
 require "singleton"
 
+module ActiveSupport
+  # A Rational compared as itself, where the shared function answers the nearest Float, and a Complex, as Rails does.
+  module ExactNumericality
+    def numericality_number(raw, value)
+      given = raw.nil? || raw == false ? value : raw
+      given.is_a?(Rational) || given.is_a?(Complex) ? given : super
+    end
+  end
+  singleton_class.prepend(ExactNumericality)
+end
+
 # For a receiver the analysis did not type: the lowering hands a typed one to the same functions.
 module ActiveSupport
   module CoreExtFallbacks

@@ -25,6 +25,69 @@ const BADGE: &str = r#"class Badge < Pinned
   def both=(value)
     self.name = value
   end
+
+  def copied=(_value)
+    self.name = token
+  end
+
+  def indexed=(_value)
+    self.name = self[:token]
+  end
+
+  def cleared=(_value)
+    self.token = nil
+    self.name = token
+  end
+
+  def label!(value) = update_attribute!(:extra, value ? { kind: :gold } : {})
+end
+"#;
+
+/// The table of badges: a writer of a `serialize` column that takes no nil.
+const LEDGER: &str = r#"class Ledger < ApplicationRecord
+  self.table_name = "badges"
+  serialize :token, coder: JSON
+
+  def token=(value)
+    super(value.merge("by" => "w"))
+  end
+
+  def both=(value)
+    self.name = value
+  end
+end
+"#;
+
+/// The table of badges: no writer but a column's.
+const PAIR: &str = r#"class Pair < ApplicationRecord
+  self.table_name = "badges"
+
+  def name=(value)
+    super
+    self.code = value
+  end
+end
+"#;
+
+/// The table of badges: a scope's nil that is normalized, and a writer that adds to what it is given.
+const PLATE: &str = r#"class Plate < ApplicationRecord
+  self.table_name = "badges"
+  normalizes :code, with: ->(value) { value || "none" }, apply_to_nil: true
+  default_scope { where(code: nil) }
+
+  def both=(value)
+    self.name = value
+  end
+
+  def extra=(value)
+    super(value.merge("by" => "w"))
+  end
+
+  def self.filled
+    plate = Plate.new
+    given = (plate.extra ||= { "a" => 1 })
+    [given, plate.extra]
+  end
 end
 "#;
 
@@ -36,6 +99,7 @@ const LAMP: &str = r#"class Lamp < ApplicationRecord
   serialize :marks, coder: BlankCoder
   attr_accessor :memo
   before_save { throw :abort if name == "halt" }
+  before_update { raise ActiveRecord::Rollback if name == "rolled" }
   validates :name, exclusion: { in: ["refused"] }
 
   def nick=(value)
@@ -87,6 +151,14 @@ const LAMP: &str = r#"class Lamp < ApplicationRecord
     (lamp.prefs ||= { "z" => 0, "in" => { "on" => true }, "n" => count })["k"] = "v"
     lamp.save!
     Lamp.find(lamp.id).prefs
+  end
+
+  # The Hash is given to the first record, whatever it leaves in the local.
+  def self.filled_as_it_changes
+    lamp = Lamp.new(name: "one")
+    first = lamp
+    (lamp.prefs ||= { "z" => (lamp = Lamp.new(name: "two")).name })["k"] = "v"
+    [first.prefs, lamp.prefs]
   end
 
   # With a Symbol it is not: Rails has the Hash itself here.
@@ -259,6 +331,7 @@ rescue ActiveRecord::RecordNotSaved
   :refused
 end
 check "halted", halted, :refused
+check "rolled back", [made.name!("rolled"), Lamp.find(made.id).name], [nil, "refused"]
 
 room = Room.create!(title: "r")
 child = Lamp.create!(room_id: room.id, name: "c", prefs: { "k" => 1 })
@@ -289,6 +362,8 @@ Lamp.create!(name: "first")
 check "a record read twice", Lamp.first_filled, { "k" => "v" }
 check "a subclass's record", Lamp.filled_desk, { "k" => "v" }
 check "filled with values", Lamp.filled_with(2), { "z" => 0, "in" => { "on" => true }, "n" => 2, "k" => "v" }
+check "filled as the local changes", Lamp.filled_as_it_changes, [{ "z" => "two", "k" => "v" }, nil]
+check "a writer that adds to it", Plate.filled, [{ "a" => 1 }, { "a" => 1, "by" => "w" }]
 check "a Symbol key", Lamp.symbol_kept, 0
 Lamp.create!(name: "own")
 check "a local of the same name", Lamp.beside_own_local, "mine"
@@ -303,15 +378,38 @@ check "a class's attribute", Shade.tag, [1]
 check "an empty value stored as NULL", Lamp.new.mark, "Hash"
 badge = Badge.new(token: "x", kind: :gold, extra: { "a" => 1 }, room: room, both: "b")
 check "a default not computed", [badge.token, badge.kind, badge.extra, badge.name, Room.where(title: "fresh").count], ["x", "gold", { "a" => 1 }, "b", 0]
+check "a default nothing reads", [Badge.new(both: "b", token: "x").token, Room.where(title: "fresh").count], ["x", 0]
 check "an abstract class's association", [badge.room_id, Badge.new(room_id: nil, room: room).room_id, Badge.new(room: room, room_id: nil).room_id, Badge.new(room_id: 1, room: nil).room_id], [room.id, room.id, nil, nil]
 check "a default normalized", Badge.new.code, "ab"
 check "a default computed", [Badge.new.token, Badge.new.kind], ["fresh", "plain"]
+check "a default read before its turn", [Badge.new(copied: 1, token: "x").name, Badge.new(token: "x", copied: 1).name], ["fresh", "x"]
+badge = Badge.new(copied: 1, token: "x")
+check "a default read, then given", badge.token, "x"
+badge = Badge.create!(name: "labelled")
+badge.label!(true)
+check "a default read by its name", Badge.new(indexed: 1, token: "x").name, "fresh"
+badge = Badge.new(cleared: 1, token: "x")
+check "a default after a nil", [badge.name, badge.token], [nil, "x"]
+check "a column's own writer in turn", [Pair.new(code: "a", name: "b").code, Pair.new(name: "b", code: "a").code], ["b", "a"]
+check "a serialize column's own writer", [Ledger.new.token, Ledger.new(token: { "a" => 1 }).token], [nil, { "a" => 1, "by" => "w" }]
+badge = Badge.find_by!(name: "labelled")
+check "a label in a json value", Badge.find(badge.id).extra, { "kind" => "gold" }
+check "a scope's nil normalized", [Plate.new.code, Plate.new(both: "n").code], ["none", "none"]
 room.hang(%w[p q])
 check "built", Lamp.where(name: %w[p q]).order(:name).map(&:prefs), [{ "k" => "p" }, { "k" => "q" }]
 "##;
 
 /// A subclass's writer, which Spinel leaves an unknown attribute, String keys, which its `update!` does not take, and what only this runtime's lookup and casts could mistake.
 const SUBCLASS: &str = r##"check "a text column of that name", [Attic.new.fill, Attic.fill_new], ["Hash", ["Hash", "Hash", "{}"]]
+check "one of two classes", [Attic.either(true), Attic.either(false)], [{ "a" => 1 }, { "a" => 1 }]
+over = Rational(100000000000000000001, 100000000000000000000)
+check "a Rational checked", [over, 1r / 2, 3r / 2].map { |ratio| Attic.new(ratio: ratio).valid? }, [true, false, true]
+check "a Rational equal to", [over, 1r, 1].map { |exact| Attic.new(exact: exact).valid? }, [false, true, true]
+check "filled where a lambda sets the local", Attic.filled_by_lambda, [{ "z" => 1, "k" => "v" }, nil]
+check "filled with a value that is cast", Lamp.filled_with(:two)["n"], "two"
+check "a scope's value read by a writer", [Badge.where(token: "x").new(copied: 1, token: "y")].map { |b| [b.name, b.token] }, [["x", "y"]]
+check "one name as a String and a Symbol", Lamp.new("both" => "first", name: "middle", both: "last").name, "last"
+check "a Complex checked", Attic.new(phase: Complex(1, 2)).valid?, true
 check "read through a json column", Room.fill_notes, { "k" => "v" }
 check "another record's self", Attic.new.fill_lamp(Lamp.new(name: "lent")), { "k" => "v" }
 desk = DeskLamp.create!(name: "d")
@@ -389,6 +487,26 @@ const NOTES: &str = r#"  # A text column read through the json one.
 
 /// Fills a text column, which Spinel does not compile.
 const ATTIC: &str = r#"class Attic < Room
+  attr_accessor :ratio, :phase, :exact
+  validates :exact, numericality: { equal_to: 1 }, allow_nil: true
+  validates :ratio, numericality: { greater_than: :floor }, allow_nil: true
+  validates :phase, numericality: true, allow_nil: true
+
+  def floor = 1
+
+  def self.filled_by_lambda
+    lamp = Lamp.new
+    first = lamp
+    change = -> { lamp = Lamp.new; 1 }
+    (lamp.prefs ||= { "z" => change.call })["k"] = "v"
+    [first.prefs, lamp.prefs]
+  end
+
+  def self.either(flag)
+    record = flag ? Lamp.new : Room.new
+    (record.prefs ||= { "a" => 1 })
+  end
+
   def fill
     (self.prefs ||= {}).class.name
   end
@@ -424,6 +542,9 @@ fn app() -> Overlay {
         .write("app/models/lamp.rb", LAMP)
         .write("app/models/pinned.rb", PINNED)
         .write("app/models/badge.rb", BADGE)
+        .write("app/models/plate.rb", PLATE)
+        .write("app/models/ledger.rb", LEDGER)
+        .write("app/models/pair.rb", PAIR)
         .write("app/models/desk_lamp.rb", DESK_LAMP)
         .write("app/models/room.rb", ROOM)
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
@@ -484,7 +605,7 @@ ActiveRecord::Schema.define do
 {BADGE_COLUMNS}  end
   create_table(:rooms) {{ |t| t.string :title; t.string :type; t.text :prefs; t.text :notes; t.json :settings }}
 end
-{BASE}{CODER}{SHADE}{LAMP}{DESK_LAMP}{PINNED}{BADGE}{TALL_LAMP}{TOKEN}{room}{ATTIC}{WRITES}{SUBCLASS}"#
+{BASE}{CODER}{SHADE}{LAMP}{DESK_LAMP}{PINNED}{BADGE}{PLATE}{LEDGER}{PAIR}{TALL_LAMP}{TOKEN}{room}{ATTIC}{WRITES}{SUBCLASS}"#
     );
     let Some(out) = prerequisite::output_of(std::process::Command::new("ruby").args(["-e", &script])) else {
         return;

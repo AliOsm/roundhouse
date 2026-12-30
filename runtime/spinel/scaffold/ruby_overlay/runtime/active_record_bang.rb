@@ -406,18 +406,22 @@ module ActiveRecord
       attributes
     end
 
-    # A Hash value last, as Rails assigns it, but not one of the relation the record is built in: Rails assigns that first.
+    # The values of the relation the record is built in first, and then the given ones, a Hash value last, as Rails does.
     def _each_attribute_given(attrs)
       given = _attributes_given(attrs)
-      last = nil
-      given.each do |name, value|
-        if value.is_a?(Hash) && !ActiveRecord::Relation::SCOPE_HASHES.key?(value)
-          (last ||= []) << name.to_sym
-        else
+      names = given.keys
+      if given.is_a?(ActiveRecord::Relation::ScopeValues)
+        names = given.given || []
+        (given.scope || given.dup).each do |name, value|
+          own = given[name]
+          given[name] = value
           yield name.to_sym
+          given[name] = own
         end
       end
-      last&.each { |name| yield name }
+      hashes, others = names.partition { |name| given[name].is_a?(Hash) }
+      others.each { |name| yield name.to_sym }
+      hashes.each { |name| yield name.to_sym }
       nil
     end
 

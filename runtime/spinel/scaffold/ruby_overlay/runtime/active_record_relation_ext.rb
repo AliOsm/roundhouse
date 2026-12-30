@@ -171,32 +171,29 @@ module ActiveRecord
       share_lists
     end
 
-    # The Hashes among a scope's values, by identity: a record is assigned these before what it is given itself.
-    SCOPE_HASHES = ObjectSpace::WeakMap.new
-
-    # The values a scope gives the records built in it. One the record is given too takes the place it is given in.
+    # The values a scope gives the records built in it. Merged with what a record is given itself, it keeps both: Rails
+    # assigns the scope's first, and then the given ones in the order given.
     class ScopeValues < Hash
+      attr_accessor :scope, :given
+
       def merge(*others)
         given = others.first
-        return super if others.length != 1 || !given.is_a?(Hash) || block_given?
-        merged = {}
-        each { |name, value| merged[name] = value unless given.key?(name) || given.key?(name.to_s) }
-        merged.update(given)
+        return super if others.length != 1 || block_given? || !given.respond_to?(:to_hash)
+        merged = ScopeValues.new.update(self)
+        merged.scope = self
+        merged.given = []
+        given.to_hash.each do |name, value|
+          name = name.to_s.to_sym
+          merged.given.delete(name)
+          merged.given << name
+          merged[name] = value
+        end
+        merged
       end
     end
 
     def scope_attributes
-      return @scope_attributes if @scope_attributes.empty?
-      values = ScopeValues.new
-      @scope_attributes.each do |name, value|
-        if value.is_a?(Hash)
-          # A copy: the same Hash may be given to a record outside the scope too.
-          value = value.dup
-          SCOPE_HASHES[value] = true
-        end
-        values[name] = value
-      end
-      values
+      @scope_attributes.empty? ? @scope_attributes : ScopeValues.new.update(@scope_attributes)
     end
 
     def copy_scope_attributes(attrs)

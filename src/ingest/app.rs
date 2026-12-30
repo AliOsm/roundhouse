@@ -13643,8 +13643,13 @@ fn map_enum_labels(app: &mut App) {
             if let Some(recv) = recv {
                 map_in_subtree(recv, table, kept, merged);
             }
+            let one_value = matches!(method.as_str(), "update_attribute" | "update_attribute!");
             for arg in args.iter_mut() {
-                map_in_subtree(arg, table, kept, writer || merged);
+                if one_value {
+                    map_in_value(arg, table, kept);
+                } else {
+                    map_in_subtree(arg, table, kept, writer || merged);
+                }
             }
             if let Some(block) = block {
                 map_in_subtree(block, table, kept, false);
@@ -13677,6 +13682,21 @@ fn map_enum_labels(app: &mut App) {
             };
             let Some((_, stored)) = mapping.iter().find(|(l, _)| *l == label) else { continue };
             *value.node = ExprNode::Lit { value: stored.clone() };
+        }
+    }
+
+    /// What one attribute is given: a Hash there is a json column's value, whose keys name no column.
+    fn map_in_value(expr: &mut Expr, table: &EnumTable, kept: &BTreeSet<Symbol>) {
+        match &mut *expr.node {
+            node @ (ExprNode::Hash { .. } | ExprNode::Array { .. } | ExprNode::BoolOp { .. }) => {
+                node.for_each_child_mut(&mut |child| map_in_value(child, table, kept))
+            }
+            ExprNode::If { cond, then_branch, else_branch } => {
+                map_in_subtree(cond, table, kept, false);
+                map_in_value(then_branch, table, kept);
+                map_in_value(else_branch, table, kept);
+            }
+            _ => map_in_subtree(expr, table, kept, false),
         }
     }
 

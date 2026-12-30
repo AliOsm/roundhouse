@@ -970,6 +970,20 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
         chain: ChainKind::NotApplicable,
         return_kind: Some(ReturnKind::SelfType),
     },
+    CatalogedMethod {
+        name: "update_attribute",
+        receiver: ReceiverContext::Instance,
+        effect: EffectClass::DbWrite,
+        chain: ChainKind::NotApplicable,
+        return_kind: Some(ReturnKind::Bool),
+    },
+    CatalogedMethod {
+        name: "update_attribute!",
+        receiver: ReceiverContext::Instance,
+        effect: EffectClass::DbWrite,
+        chain: ChainKind::NotApplicable,
+        return_kind: Some(ReturnKind::Bool),
+    },
     // `destroy`/`destroy!` are `() -> Base` in the same sidecar, for
     // the same reason `save!` is — see the comment there.
     CatalogedMethod {

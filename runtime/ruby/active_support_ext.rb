@@ -1757,7 +1757,7 @@ module ActiveSupport
     return nil if v.nil?
     return v if v.is_a?(Integer) || v.is_a?(Float)
     # A Rational, whose text (`1/4`) is no number.
-    return v.to_f if v.is_a?(Numeric)
+    return v.to_f if v.is_a?(Rational)
     text = v.to_s
     return text.to_i if text.match?(/\A[+-]?\d+\z/)
     return nil if text.match?(/\A[+-]?0[xX]/)

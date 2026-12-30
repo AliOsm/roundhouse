@@ -3008,10 +3008,16 @@ module ActiveRecord
       save_after_validation
     end
 
-    # `update_attribute`, raising where a callback halts the save.
+    # `update_attribute`, raising where a callback halts the save. nil where one raises `ActiveRecord::Rollback`, which
+    # the transaction takes.
     def update_attribute!(name, value)
       _assign_mass_attribute(name.to_s, value)
-      save_after_validation!
+      begin
+        save_after_validation!
+      rescue RecordNotSaved
+        raise unless @_save_rolled_back
+        return nil
+      end
       true
     end
 
@@ -3121,8 +3127,10 @@ module ActiveRecord
     def save_after_validation!
       @_save_halted = false
       status = false
+      @_save_rolled_back = true
       self.class.transaction do
         status = create_or_update
+        @_save_rolled_back = false
         raise ActiveRecord::Rollback unless status
       end
       raise RecordNotSaved.new("Failed to save the record", self) unless status
