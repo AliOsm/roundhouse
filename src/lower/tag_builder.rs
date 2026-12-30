@@ -1460,8 +1460,14 @@ fn rewrite_turbo_frame_tag(expr: &mut Expr, models: &crate::det::HashSet<String>
     if method.as_str() != "turbo_frame_tag" {
         return false;
     }
-    let is_record = |e: &Expr| turbo_frames::names_a_record(e, models);
-    let Some(mut parts) = turbo_frames::frame_open_parts(args, &is_record) else {
+    let typed = |e: &Expr| matches!(e.ty.as_ref().map(crate::ty::Ty::peel_nilable), Some(crate::ty::Ty::Class { id, .. }) if models.contains(&crate::naming::snake_case(id.0.as_str())));
+    let is_record = |e: &Expr| turbo_frames::names_a_record(e, models) || typed(e);
+    let class_key = |class: &str| {
+        let key = crate::naming::snake_case(class);
+        models.contains(&key).then(|| key.replace('/', "_"))
+    };
+    let args = turbo_frames::settled_ids(args, &class_key);
+    let Some(mut parts) = turbo_frames::frame_open_parts(&args, &is_record) else {
         return false;
     };
     let span = expr.span;

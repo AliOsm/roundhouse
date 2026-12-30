@@ -219,6 +219,7 @@ pub mod redirect_back;
 mod render_content_type;
 pub mod numeric_unary;
 pub mod tag_builder;
+pub mod turbo_stream_forms;
 pub mod view_helper_proxy;
 pub mod kwsplat;
 pub mod arel_sql_order;
@@ -585,6 +586,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Before `tag_builder`, which takes a `tag.div` call apart.
     ("class_lists", &[]),
     ("view_helper_proxy", &[]),
+    ("turbo_stream_forms", &[]),
     ("tag_builder", &["view_helper_proxy"]),
     // Independent rewrites after tag_builder, before kwsplat: one fused
     // controller/library/model walk in `fused::apply_fused_narrow_rewrites`
@@ -1197,6 +1199,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("class_lists");
     diags.extend(view_helper_proxy::apply_view_helper_proxy_lowering(app, target));
     ran!("view_helper_proxy");
+    turbo_stream_forms::apply(app, target);
+    ran!("turbo_stream_forms");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));
     ran!("tag_builder");
     crate::timings::phase("post-analyze: fused narrow rewrites", || {
