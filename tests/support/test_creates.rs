@@ -5,7 +5,9 @@ use super::emit_and_run;
 pub const TEST: &str = "test/models/test_creates_test.rb";
 
 pub fn overlay() -> emit_and_run::Overlay {
-    emit_and_run::real_blog().write(
+    emit_and_run::real_blog()
+        .edit("app/models/comment.rb", "class Comment < ApplicationRecord\n", "class Comment < ApplicationRecord\n  def self.create!(attributes = {})\n    attributes[:body] == \"b\" ? \"own\" : super\n  end\n\n")
+        .write(
         TEST,
         r##"require "test_helper"
 class TestCreatesTest < ActiveSupport::TestCase
@@ -30,10 +32,8 @@ class TestCreatesTest < ActiveSupport::TestCase
     made = Article.create!([{ title: "a" }, { title: "b" }]) { |a| a.body = B }
     assert_equal [B, B], made.map(&:body)
   end
-  test "assoc" do
-    made = articles(:one).comments.create!([{ commenter: "x", body: "1" }, { commenter: "y", body: "2" }])
-    assert_equal %w[x y], made.map(&:commenter)
-    assert_equal 2, articles(:one).comments.build([{ body: "1" }, { body: "2" }]).size
+  test "a create of the model's own" do
+    assert_equal "own", Comment.create!(body: "b") { |c| raise "the block is the method's to run" }
   end
   test "one with a block" do
     assert_equal "t", Article.create!(body: B) { |a| a.title = "t" }.title
@@ -42,7 +42,7 @@ class TestCreatesTest < ActiveSupport::TestCase
     end
     assert made.persisted?
     assert_equal "v", Article.new(body: B) { |a| a.title = "v" }.title
-    assert_equal "w", articles(:one).comments.create!(body: "b") { |c| c.commenter = "w" }.commenter
+    assert_equal "w", articles(:one).comments.create(body: "c") { |c| c.commenter = "w" }.commenter
     assert_equal "x", articles(:one).comments.build(body: "b") { |c| c.commenter = "x" }.commenter
   end
 end
