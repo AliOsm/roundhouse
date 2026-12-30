@@ -121,7 +121,7 @@ pub(crate) use send::HashEnumerator;
 pub(crate) use send::is_bigdecimal;
 mod active_storage;
 mod buffered_stdlib;
-pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE, is_param_value};
+pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE, is_param_value, is_request_row};
 pub(crate) use send::{creates_rows, indexed_pluck, string_answers};
 #[cfg(test)]
 pub(crate) use send::counted_first_last;

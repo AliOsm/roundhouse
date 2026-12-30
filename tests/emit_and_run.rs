@@ -23136,6 +23136,10 @@ mod solid_queue_worker;
 mod recurring_task_api;
 #[path = "emit_and_run/job_instance_enqueue.rs"]
 mod job_instance_enqueue;
+#[path = "support/param_rows_pluck_app.rs"]
+mod param_rows_pluck_app;
+#[path = "emit_and_run/param_rows_pluck.rs"]
+mod param_rows_pluck;
 #[path = "emit_and_run/delegate_missing_to.rs"]
 mod delegate_missing_to;
 #[path = "support/delegate_over_ignored_column_app.rs"]

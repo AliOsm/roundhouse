@@ -2468,15 +2468,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 // Each a value of the request again, whose own reads take a Symbol; a row of them for several keys.
                 if method.as_str() == "pluck" && !args.is_empty() {
-                    let value = Ty::Union { variants: vec![param_value_ty(), Ty::Nil].into() };
-                    let splat = args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. }));
-                    let elem = match args.len() {
-                        // How many keys a splat holds is known when it runs.
-                        _ if splat => Ty::Untyped,
-                        1 => value,
-                        _ => Ty::Array { elem: std::sync::Arc::new(value) },
-                    };
-                    return Ty::Array { elem: std::sync::Arc::new(elem) };
+                    return param_pluck(args);
                 }
                 return param_value_method(method, block_ret).unwrap_or_else(|| str_method(method));
             }
@@ -3993,6 +3985,9 @@ impl<'a> BodyTyper<'a> {
                     };
                 }
                 if block_ret.is_none() {
+                    if method.as_str() == "pluck" && !args.is_empty() && is_request_row(elem) {
+                        return param_pluck(args);
+                    }
                     if let Some(t) = indexed_pluck(method, elem, args) {
                         return t;
                     }
@@ -4877,6 +4872,8 @@ pub(crate) fn indexed_pluck(method: &Symbol, elem: &Ty, args: &[crate::expr::Exp
     // block, so a computed key would run once per element.
     let [key] = args else { return None };
     if method.as_str() != "pluck"
+        // Nor a row of the request: a Symbol does not read its Hash here.
+        || is_request_row(elem)
         || !matches!(&*key.node, ExprNode::Lit { .. } | ExprNode::Var { .. })
     {
         return None;
@@ -6540,6 +6537,32 @@ pub(crate) fn is_param_value(ty: &Ty) -> bool {
         }
         _ => false,
     }
+}
+
+/// A value of the request as one of a list: `is_param_value`, or `registry::controllers::param_value_ty` spelled out.
+pub(crate) fn is_request_row(ty: &Ty) -> bool {
+    let named = |ty: &Ty, name: &str| matches!(ty, Ty::Class { id, .. } if id.0.as_str() == name);
+    let parameters = |ty: &Ty| is_param_value(ty) || named(ty, "ActionController::Parameters");
+    match ty {
+        Ty::Union { variants } => {
+            variants.iter().any(parameters)
+                && variants.iter().all(|v| parameters(v) || matches!(v, Ty::Str | Ty::Array { .. } | Ty::Nil | Ty::Untyped) || named(v, "ActionDispatch::Http::UploadedFile"))
+        }
+        ty => parameters(ty),
+    }
+}
+
+/// `pluck` on a request's list, or on a list of its values: `lower::enumerable_ext` writes both as `pluck_param`.
+fn param_pluck(args: &[crate::expr::Expr]) -> Ty {
+    let value = Ty::Union { variants: vec![param_value_ty(), Ty::Nil].into() };
+    let splat = args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. }));
+    let elem = match args.len() {
+        // How many keys a splat holds is known when it runs.
+        _ if splat => Ty::Untyped,
+        1 => value,
+        _ => Ty::Array { elem: std::sync::Arc::new(value) },
+    };
+    Ty::Array { elem: std::sync::Arc::new(elem) }
 }
 
 pub(crate) fn param_value_ty() -> Ty {
