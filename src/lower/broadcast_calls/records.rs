@@ -81,6 +81,8 @@ struct Records<'a> {
     loose: std::cell::RefCell<crate::det::HashSet<(String, String)>>,
     /// Every method the app defines: a call of one of these names on a receiver of no known type may be the app's own.
     own: crate::det::HashSet<Symbol>,
+    /// Whether a controller class of the app defines a `render` of its own.
+    own_render: bool,
 }
 
 pub(super) fn apply(app: &mut App) -> Vec<Diagnostic> {
@@ -92,10 +94,22 @@ pub(super) fn apply(app: &mut App) -> Vec<Diagnostic> {
     let before = given(app);
     let owners: Vec<Model> = app.models.clone();
     let classes: Vec<LibraryClass> = app.library_classes.iter().filter(|c| broadcastable(c)).cloned().collect();
-    let (streams, pages): (Vec<_>, Vec<_>) = app.views.iter().cloned().partition(|v| v.format.as_str() == "turbo_stream");
-    let contracts = |views: &[crate::dialect::View]| crate::lower::view_to_library::partial_call_contracts(views, &app.controllers, &app.library_classes, &app.models);
-    let (partials, streams) = (contracts(&pages), contracts(&streams));
-    let records = Records { models: classes.iter().map(|c| (c.name.0.as_str(), Kind::of_class(c))).chain(owners.iter().map(|m| (m.name.0.as_str(), Kind::of_model(m)))).collect(), partials, streams, own: own_methods(app), alone: templates_alone(app), loose: Default::default() };
+    // Read of every view at once, as the emit reads them: two formats of one partial share the locals either is given.
+    let contracts = |stream: bool| {
+        let (of_format, mut views): (Vec<_>, Vec<_>) = app.views.iter().cloned().partition(|v| (v.format.as_str() == "turbo_stream") == stream);
+        let named: crate::det::HashSet<(String, String)> = of_format
+            .iter()
+            .filter_map(|v| v.name.as_str().rsplit_once('/'))
+            .map(|(dir, base)| (crate::naming::camelize_path(&snake_case(dir)), base.trim_start_matches('_').to_string()))
+            .collect();
+        // Last, as the later of two views of a name is the one answered.
+        views.extend(of_format);
+        let mut all = crate::lower::view_to_library::partial_call_contracts(&views, &app.controllers, &app.library_classes, &app.models);
+        all.retain(|at, _| named.contains(at));
+        all
+    };
+    let (partials, streams) = (contracts(false), contracts(true));
+    let records = Records { models: classes.iter().map(|c| (c.name.0.as_str(), Kind::of_class(c))).chain(owners.iter().map(|m| (m.name.0.as_str(), Kind::of_model(m)))).collect(), partials, streams, own: own_methods(app), own_render: defines_render(app), alone: templates_alone(app), loose: Default::default() };
     for model in &mut app.models {
         let owner = records.models.get(model.name.0.as_str());
         for item in &mut model.body {
@@ -212,14 +226,14 @@ fn keep_locals(app: &mut App, before: &HashMap<(String, String), Vec<String>>, a
 }
 
 fn templates_alone(app: &App) -> HashMap<String, (String, Symbol)> {
-    fn reads_ivar(e: &Expr) -> bool {
-        let mut found = matches!(&*e.node, ExprNode::Ivar { .. });
-        e.node.for_each_child(&mut |c| found = found || reads_ivar(c));
-        found
-    }
+    let closures = crate::lower::view_to_library::view_ivar_closures(&app.views, &app.controllers);
+    let reads_ivar = |v: &crate::dialect::View| {
+        let Some((dir, base)) = v.name.as_str().rsplit_once('/') else { return true };
+        closures.get(&(crate::naming::camelize_path(&snake_case(dir)), base.to_string())).is_none_or(|read| !read.is_empty())
+    };
     app.views
         .iter()
-        .filter(|v| v.format.as_str() == "html" && !v.jbuilder && !reads_ivar(&v.body))
+        .filter(|v| v.format.as_str() == "html" && !v.jbuilder && !reads_ivar(v))
         .filter_map(|v| {
             let (dir, base) = v.name.as_str().rsplit_once('/')?;
             let stem = base.split('.').next()?;
@@ -232,6 +246,12 @@ fn templates_alone(app: &App) -> HashMap<String, (String, Symbol)> {
 fn own_methods(app: &App) -> crate::det::HashSet<Symbol> {
     let models = app.models.iter().flat_map(|m| m.methods()).map(|m| m.name.clone());
     models.chain(app.library_classes.iter().flat_map(|c| c.methods()).map(|m| m.name.clone())).collect()
+}
+
+fn defines_render(app: &App) -> bool {
+    let own = |m: &crate::dialect::MethodDef| m.name.as_str() == "render" && m.receiver == MethodReceiver::Class;
+    app.library_classes.iter().filter(|c| c.name.0.as_str().ends_with("Controller")).flat_map(|c| c.methods()).any(own)
+        || app.controllers.iter().flat_map(|c| &c.body).any(|item| matches!(item, ControllerBodyItem::ClassMethod { method, .. } if own(method)))
 }
 
 fn mentions_broadcast(app: &App) -> bool {
@@ -402,7 +422,9 @@ impl<'a> Records<'a> {
         // Blank parts are left out of the name, and a broadcast to nothing but those is none.
         let positional: Vec<Expr> = positional.into_iter().filter(|s| !blank(s)).collect();
         if call.to && positional.is_empty() {
-            return Some(Expr::new(span, ExprNode::Lit { value: Literal::Nil }));
+            let mut nothing = Expr::new(span, ExprNode::Seq { exprs: bind.into_iter().chain([Expr::new(span, ExprNode::Lit { value: Literal::Nil })]).collect() });
+            nothing.ty = Some(Ty::Nil);
+            return Some(nothing);
         }
         let stream = if call.to {
             stream_name(&positional.iter().map(|s| self.streamable(s, owner)).collect::<Option<Vec<_>>>()?)
@@ -574,7 +596,7 @@ impl<'a> Records<'a> {
             let target = match (take("target"), take("targets")) {
                 (Some(target), None) => match literal(&target) {
                     Some(id) => lit_str(&crate::lower::view_to_library::html_escape_fold(&id), span),
-                    None if matches!(&*target.node, ExprNode::StringInterp { .. }) || matches!(target.ty, Some(Ty::Str)) => target,
+                    None if matches!(&*target.node, ExprNode::StringInterp { .. }) || matches!(target.ty, Some(Ty::Str)) => escaped(target, span),
                     None => return None,
                 },
                 (None, Some(targets)) => {
@@ -602,7 +624,7 @@ impl<'a> Records<'a> {
     /// `ApplicationController.render(record)`: the record's own partial.
     fn rendered(&self, e: &Expr) -> Option<Expr> {
         let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node else { return None };
-        if method.as_str() != "render" || !matches!(&*recv.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str().ends_with("Controller"))) {
+        if self.own_render || method.as_str() != "render" || !matches!(&*recv.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str().ends_with("Controller"))) {
             return None;
         }
         if let [template, options] = args.as_slice()
@@ -669,11 +691,7 @@ impl<'a> Records<'a> {
         if let Some(named) = self.named_record(&value, model, record) {
             return element_id(named, &value, None, span);
         }
-        let value = text(value)?;
-        let helpers = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")] });
-        let mut escaped = send(helpers, "html_escape", vec![value], span);
-        escaped.ty = Some(Ty::Str);
-        Some(escaped)
+        Some(escaped(text(value)?, span))
     }
 
     fn named_record<'m>(&'m self, e: &Expr, model: &'m Kind<'a>, record: &Expr) -> Option<&'m Kind<'a>> {
@@ -851,6 +869,13 @@ fn literal(e: &Expr) -> Option<String> {
 fn text(e: Expr) -> Option<Expr> {
     let known = matches!(&*e.node, ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. }) || matches!(e.ty, Some(Ty::Str));
     known.then_some(e)
+}
+
+fn escaped(value: Expr, span: Span) -> Expr {
+    let helpers = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")] });
+    let mut escaped = send(helpers, "html_escape", vec![value], span);
+    escaped.ty = Some(Ty::Str);
+    escaped
 }
 
 fn lit_str(value: &str, span: Span) -> Expr {

@@ -158,6 +158,11 @@ pub(crate) fn element_attributes(value: &Expr, span: Span) -> Option<String> {
             ExprNode::Lit { value: Literal::Sym { value } } => value.as_str().to_string(),
             _ => return decline(span, "attributes: value is not a literal"),
         };
+        let boolean = crate::lower::view_to_library::attr_parts::is_boolean_attr(key.as_str());
+        if boolean && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } }) {
+            continue;
+        }
+        let text = if boolean { key.as_str().to_string() } else { text };
         out.push(' ');
         out.push_str(key.as_str());
         out.push_str("=\"");

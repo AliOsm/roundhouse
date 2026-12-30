@@ -36,6 +36,16 @@ pub fn overlay() -> emit_and_run::Overlay {
     Turbo::StreamsChannel.broadcast_replace_to "n", target: "t", partial: "articles/said", locals: { article: "text", mark: "!" }
   end
 
+  def self.of_a_target_given(id)
+    Turbo::StreamsChannel.broadcast_action_to "e", action: :replace, target: "#{id}", html: "ok"
+    Turbo::StreamsChannel.broadcast_update_to "e", target: "t", html: "k", attributes: { "hidden" => false, "async" => true }
+  end
+
+  def self.of_two_formats
+    Turbo::StreamsChannel.broadcast_update_to "f", target: "t", partial: "pages/two", locals: { zzz: "z" }
+    Turbo::StreamsChannel.broadcast_render_to "f", partial: "pages/two", locals: { aaa: "a" }
+  end
+
   def self.page
     ApplicationController.render("pages/plain", layout: false)
   end
@@ -45,6 +55,8 @@ end
         .write("app/views/articles/_said.html.erb", "<%# locals: (article:, mark: nil) %>\n<u><%= article %><%= mark %></u>\n")
         .write("app/views/articles/_titled.html.erb", "<b><%= article.respond_to?(:title) ? article.title : article %></b>\n")
         .write("app/views/pages/plain.html.erb", "<p>plain</p>\n")
+        .write("app/views/pages/_two.html.erb", "<b><%= zzz %></b>\n")
+        .write("app/views/pages/_two.turbo_stream.erb", "<i><%= aaa %></i>\n")
         .write("app/views/pages/_both.html.erb", "<b><%= article.title %><%= mark %></b>\n")
         .write("app/views/pages/_both.turbo_stream.erb", "<%= turbo_stream.remove article %><i><%= mark %></i>\n")
         .write(
@@ -104,6 +116,19 @@ class FormsTest < ActionCable::Channel::TestCase
     assert_equal 3, children.length
     assert_equal "m", children.first["id"]
     assert_nil streams.last.at("template")
+  end
+
+  test "a target and attributes as a tag writes them" do
+    Forms.of_a_target_given("slot\" data-injected=\"yes")
+    assert_equal [
+      %(<turbo-stream action="replace" target="slot&quot; data-injected=&quot;yes"><template>ok</template></turbo-stream>),
+      %(<turbo-stream async="async" action="update" target="t"><template>k</template></turbo-stream>)
+    ], sent("e")
+  end
+
+  test "two formats of a partial that read different locals" do
+    Forms.of_two_formats
+    assert_equal [%(<turbo-stream action="update" target="t"><template><b>z</b>\n</template></turbo-stream>), "<i>a</i>\n"], sent("f")
   end
 
   test "a page with no layout" do

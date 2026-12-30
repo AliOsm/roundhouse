@@ -4154,6 +4154,7 @@ impl<'a> BodyTyper<'a> {
                 if method.as_str() == "render"
                     && !args.is_empty()
                     && matches!(recv.as_ref().map(|r| &*r.node), Some(ExprNode::Const { path }) if path.last().is_some_and(|s| s.as_str().ends_with("Controller")))
+                    && !self.defines_class_method(recv_ty.as_ref(), "render")
                 {
                     return Ty::Str;
                 }
