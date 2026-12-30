@@ -37,6 +37,8 @@ const ROUTES: &str = r##"Rails.application.routes.draw do
       resources :cards
     end
     resources :billing_invoices
+    resources :papers
+    resources :papers_maps
     resources :cards
     resources :readers do
       resources :loans
@@ -83,6 +85,7 @@ const CONTROLLER: &str = r##"class LoansController < ApplicationController
     @blank = Card.new
     @lone = Card.create!(id: 8, tag1: "l")
     Papers::Map.create!(id: 9, name: "m")
+    @sheet = Paper.find(9)
     @other = Loan.create!(id: 4, name: "o", owner: reader)
     @bill = Bill.create!(invoice: Billing::Invoice.create!(id: 5, name: "i"))
   end
@@ -112,6 +115,10 @@ const PAGE: &str = r##"<%= form_with model: [@card.loan, @card] do |f| %><%= f.t
 <%= form_with model: [:admin, @lone.loan, @lone] do |f| %><%= f.text_field :tag1 %><% end %>
 <%= form_with model: [@lone.loan, Card.new] do |f| %><%= f.text_field :tag1 %><% end %>
 <%= form_with model: [Paper.find(9)], scope: :paper do |f| %><%= f.text_field :name %><% end %>
+<%= form_with model: [:admin, Paper.find(9)], scope: :paper do |f| %><%= f.text_field :name %><% end %>
+<%= form_with model: [@card.loan], scope: :custom do |f| %><%= f.text_field :name %><% end %>
+<%= form_with model: [:admin, @other], scope: :custom do |f| %><%= f.text_field :name %><% end %>
+<%= form_with model: [:admin, @sheet], scope: :paper do |f| %><%= f.text_field :name %><% end %>
 "##;
 
 const REQUESTS: &str = r##"require "test_helper"
@@ -141,6 +148,10 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
     ["/admin/cards/8", "patch", "card[tag1]", "l"],
     ["/cards", "", "card[tag1]", ""],
     ["/papers_maps/9", "patch", "paper[name]", "m"],
+    ["/admin/papers_maps/9", "patch", "paper[name]", "m"],
+    ["/loans/4", "patch", "custom[name]", "o"],
+    ["/admin/loans/4", "patch", "custom[name]", "o"],
+    ["/admin/papers_maps/9", "patch", "paper[name]", "m"],
   ]
 
   test "the forms" do
