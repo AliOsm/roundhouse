@@ -262,6 +262,44 @@ pub(super) fn emit_while(cond: &Expr, body: &Expr, until_form: bool) -> String {
     format!("while {cond_clause} {{\n{}\n}}", indent(&body_s, 1))
 }
 
+// Follow only expressions evaluated first and unconditionally. In
+// particular never lift a statement out of a branch or a loop body.
+pub(super) fn split_nil_test(e: &Expr) -> Option<(&[Expr], Expr)> {
+    let (prefix, value) = match &*e.node {
+        ExprNode::If { cond, .. } => split_nil_test(cond)?,
+        ExprNode::Assign { target: LValue::Var { .. }, value } => split_nil_test(value)?,
+        ExprNode::Send { recv: Some(r), method, args, .. } if method.as_str() == "!" && args.is_empty() =>
+            split_nil_test(r)?,
+        ExprNode::Send { recv: Some(r), method, args, .. } if super::is_nil_test(method.as_str(), args)
+            && r.ty.as_ref().is_some_and(|ty| super::util::is_option_ty(ty) && ty.contains_class_param()) =>
+        {
+            let exprs = match &*r.node {
+                ExprNode::Seq { exprs } => exprs.as_slice(),
+                ExprNode::Assign { .. } => std::slice::from_ref(r),
+                _ => return None,
+            };
+            let (last, prefix) = exprs.split_last()?;
+            if let ExprNode::Assign { target: LValue::Var { id, name }, .. } = &*last.node {
+                let mut read = Expr::new(last.span, ExprNode::Var { id: *id, name: name.clone() });
+                read.ty = last.ty.clone();
+                (exprs, read)
+            } else if !prefix.is_empty() {
+                (prefix, last.clone())
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let mut test = e.clone();
+    match &mut *test.node {
+        ExprNode::If { cond: child, .. } | ExprNode::Assign { value: child, .. }
+        | ExprNode::Send { recv: Some(child), .. } => *child = value,
+        _ => unreachable!(),
+    }
+    Some((prefix, test))
+}
+
 pub(super) fn emit_seq(exprs: &[Expr]) -> String {
     with_rebound_vars_scope(|| {
         // Rust statements are `;`-terminated; the last expression is
@@ -299,6 +337,15 @@ pub(super) fn emit_seq(exprs: &[Expr]) -> String {
                 continue;
             }
             let e = &exprs[i];
+            // A nil test evaluates its receiver unconditionally. Keep the
+            // receiver's leading assignments in the surrounding Ruby scope
+            // so later statements can still read the locals they introduce.
+            let expanded;
+            let e = if let Some((prefix, test)) = split_nil_test(e) {
+                for stmt in prefix { lines.push(format!("{};", emit_expr(stmt))); }
+                expanded = test;
+                &expanded
+            } else { e };
             // Trailing `nil` in a void-return Ruby method: drop. Lit::Nil
             // emits as `None` (Option::None constructor), which fails
             // E0308 in a function declared `-> ()`. Rust functions
@@ -469,20 +516,14 @@ pub(super) fn emit_bool_op(
             if let ExprNode::Send { recv: Some(r), method, args, .. } = &*left.node {
                 if method.as_str() == "[]"
                     && args.len() == 1
-                    && matches!(
-                        r.ty.as_ref().map(peel_nil),
-                        Some(crate::ty::Ty::Hash { .. })
-                    )
+                    && let Some(crate::ty::Ty::Hash { key, value }) = r.ty.as_ref().map(peel_nil)
                 {
-                    let key_s = emit_expr(&args[0]);
-                    // Hash<_, Untyped> recv → `.get(k).cloned()`
-                    // returns `Option<Value>`. Primitive default
-                    // literals need `Value::from(...)` to type-unify.
-                    let value_ty_untyped = matches!(
-                        r.ty.as_ref().map(peel_nil),
-                        Some(crate::ty::Ty::Hash { value, .. })
-                            if matches!(value.as_ref(), crate::ty::Ty::Untyped)
-                    );
+                    let key_s = if key.contains_class_param() || value.contains_class_param() {
+                        super::send::generic_hash_key(key, &args[0])
+                    } else {
+                        emit_expr(&args[0])
+                    };
+                    let value_ty_untyped = matches!(value.as_ref(), crate::ty::Ty::Untyped);
                     // String default literal -> `.to_string()` (defer
                     // to str_color if already annotated).
                     let default_s = if value_ty_untyped {
@@ -500,13 +541,16 @@ pub(super) fn emit_bool_op(
                     // Thread-local module-singleton slot (ViewHelpers
                     // @slots) — borrow in place instead of cloning the
                     // map snapshot out of the slot first.
-                    if let Some(get_s) = super::module_singleton_hash_get(r, &key_s) {
-                        return format!("{get_s}.unwrap_or({default_s})");
-                    }
-                    let recv_s = emit_expr(r);
-                    return format!(
-                        "{recv_s}.get({key_s}).cloned().unwrap_or({default_s})"
-                    );
+                    let get = super::module_singleton_hash_get(r, &key_s)
+                        .unwrap_or_else(|| format!("{}.get({key_s}).cloned()", emit_expr(r)));
+                    // Hash[K, T?] has two ways to miss: no entry or a stored nil.
+                    // Only the lookup adds an extra Option around the stored value.
+                    let generic = value.contains_class_param();
+                    let flatten = if generic && super::util::is_option_ty(value) { ".flatten()" } else { "" };
+                    let optional_default = right.ty.as_ref().is_some_and(super::util::is_option_ty)
+                        || matches!(&*right.node, ExprNode::Lit { value: Literal::Nil });
+                    let fallback = if generic && optional_default { "or" } else { "unwrap_or" };
+                    return format!("{get}{flatten}.{fallback}({default_s})");
                 }
             }
             // `Option<Untyped>` (Value) `||` literal — the default
@@ -598,7 +642,7 @@ fn emits_as_or_infix(e: &Expr) -> bool {
     !lhs_is_option && (lhs_is_bool || left.ty.is_none())
 }
 
-pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
+pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm], storage: Option<&crate::ty::Ty>) -> String {
     // `case scrutinee; when Pat; body; …; end` → Rust `match`. Used by
     // the model lowerer's `synth_index_read` / `synth_index_write`
     // (get_index / set_index), which dispatch on a Symbol-typed `name`
@@ -633,7 +677,7 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
         return crate::emit::diagnostics::report_unsupported(span, "rust", "Case", "");
     }
     let scrutinee_s = emit_expr(scrutinee);
-    let return_ty = current_return_ty();
+    let return_ty = storage.cloned().or_else(current_return_ty);
     let return_is_value = return_ty.as_ref().is_some_and(super::super::ty::rust_value_shaped);
     // Not the literal as the pattern: no literal has the type of a Value
     let held = match &*scrutinee.node {
@@ -642,7 +686,7 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
     };
     let on_value = held.as_ref().is_some_and(super::super::ty::rust_value_shaped)
         && scrutinee.ty.as_ref().is_some_and(super::super::ty::rust_value_shaped);
-    let answers_option = in_return_tail() && super::current_emit_ctx().is_some_and(|ctx| ctx.case_tail_option.get());
+    let answers_option = storage.is_none() && in_return_tail() && super::current_emit_ctx().is_some_and(|ctx| ctx.case_tail_option.get());
     let arm_strs: Vec<String> = arms
         .iter()
         .map(|arm| {
@@ -651,6 +695,14 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
                 .flatten()
                 .or_else(|| try_emit_case_pattern(&arm.pattern))
                 .expect("emit_case gated unsupported patterns above");
+            if matches!(storage, Some(crate::ty::Ty::Untyped)) {
+                let body = super::send::value_arm(&arm.body, &emit_expr);
+                return format!("        {pat_s} => {{ {body} }}");
+            }
+            if let Some(ty) = storage {
+                let body = with_declared_vars_scope(|| super::send::generic_value(&arm.body, ty));
+                return format!("        {pat_s} => {{ {body} }}");
+            }
             // Emit via `emit_expr_tail` so Ivar reads see
             // `IN_RETURN_TAIL=true` and add `.clone()` for non-Copy
             // fields. Without that, `Value::from(self.body)` below
@@ -678,7 +730,7 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
     }
     let default_arm = if return_is_value {
         "serde_json::Value::Null".to_string()
-    } else if answers_option {
+    } else if answers_option || storage.is_some_and(super::util::is_option_ty) {
         "None".to_string()
     } else {
         "()".to_string()

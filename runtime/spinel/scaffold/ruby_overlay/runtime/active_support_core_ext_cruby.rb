@@ -572,6 +572,11 @@ class Time
   rescue ArgumentError
     nil
   end
+
+  # For a call left on `Time`; `lower::time_calendar` moves the ones it reads.
+  def self.use_zone(time_zone, &block)
+    ActiveSupport.use_zone(time_zone, &block)
+  end
 end
 
 # Lightweight `I18n.backend` surface (`eager_load!`, `translations`) backed by

@@ -473,7 +473,7 @@ module Main
     # loop once res.start_websocket is set; none of the HTTP routing
     # below applies to the upgraded connection.
     if req.path == "/cable"
-      Cable.upgrade(req, res)
+      Cable.upgrade(req, res, request_obj)
       return
     end
 
@@ -725,6 +725,7 @@ module Main
     controller.request = request_obj
     controller.query_string = request_obj.query_string
     ActionController::Current.request = request_obj
+    Thread.current[:turbo_request_over] = false
     ActionController::Current.controller = controller
     controller.assign_http_session(request_obj.session)
     # Controller-level cookie access (`cookies[:k]` reads, `cookies[:k] = v`
@@ -894,6 +895,7 @@ module Main
     controller.request = request_obj
     controller.query_string = request_obj.query_string
     ActionController::Current.request = request_obj
+    Thread.current[:turbo_request_over] = false
     ActionController::Current.controller = controller
     controller.assign_http_session(request_obj.session)
     controller.cookies = ActionController::CookieJar.new(req.cookies)

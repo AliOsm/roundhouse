@@ -298,6 +298,7 @@ mod tests {
             shares_attributes_with_clones: false,
             imported_by_gem: false,
             commit_callbacks_reversed: false,
+            suppressed_broadcasts: Vec::new(),
             singleton_coders: Vec::new(),
             sti_subclass_names: Vec::new(),
             mixin_sends: Vec::new(),

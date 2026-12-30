@@ -207,6 +207,13 @@ pub(super) fn try_recv_typed_method(
                     ));
                 }
                 if !is_builtin_container_class(cls) {
+                    // Let the ordinary typed send substitute the receiver's
+                    // parameters before rendering a user-defined index call.
+                    if !matches!(&*r.node, ExprNode::Const { .. })
+                        && super::registered_receiver(r, method, args).is_some()
+                    {
+                        return None;
+                    }
                     return Some(format!(
                         "{}.get_index({})",
                         emit_expr(r),
@@ -237,10 +244,7 @@ pub(super) fn try_recv_typed_method(
                         ".expect(\"missing required hash key\")"
                     }
                 } else { "" };
-                // String parameters are already &str, but fields are owned.
-                // Borrow the underlying str for either spelling.
-                let arg = emit_expr(&args[0]);
-                let borrowed = if key.is_stringish() { format!("&*({arg})") } else { format!("&{arg}") };
+                let borrowed = super::generic_hash_key(key, &args[0]);
                 return Some(format!("{}.get({borrowed}).cloned(){missing}", emit_expr(r)));
             }
             if map_holds_json_value(recv_ty) {
@@ -415,6 +419,13 @@ pub(super) fn try_recv_typed_method(
                 // with Value::from when its Ty isn't already
                 // serde_json::Value-shaped.
                 if !is_builtin_container_class(cls) {
+                    // A declared []= needs ordinary parameter substitution
+                    // and a mutable receiver, just like a named writer.
+                    if !matches!(&*r.node, ExprNode::Const { .. })
+                        && super::registered_receiver(r, method, args).is_some()
+                    {
+                        return None;
+                    }
                     let rhs = emit_expr(&args[1]);
                     let coerced_rhs = coerce_to_value(&args[1], &rhs);
                     return Some(format!(
@@ -593,7 +604,9 @@ pub(super) fn try_recv_typed_method(
             && matches!(r.ty.as_ref().map(peel_nil), Some(crate::ty::Ty::Hash { .. }))
         {
             // Not the key by value: HashMap#get takes a borrow, and a computed String key is owned
-            let key_s = if args[0].ty.as_ref().is_some_and(|t| matches!(peel_nil(t), crate::ty::Ty::Str | crate::ty::Ty::Sym))
+            let key_s = if matches!(r.ty.as_ref().map(peel_nil), Some(crate::ty::Ty::Hash { key, .. }) if key.contains_class_param()) {
+                format!("&{}", emit_expr(&args[0]))
+            } else if args[0].ty.as_ref().is_some_and(|t| matches!(peel_nil(t), crate::ty::Ty::Str | crate::ty::Ty::Sym))
                 && !matches!(&*args[0].node, ExprNode::Lit { .. })
             {
                 format!("&*({})", emit_expr(&args[0]))
@@ -618,7 +631,8 @@ pub(super) fn try_recv_typed_method(
             }
             let recv_s = emit_expr(r);
             if default_is_nil {
-                return Some(format!("{recv_s}.get({key_s}).cloned()"));
+                let flatten = if map_holds_option(r.ty.as_ref().map(peel_nil)) { ".flatten()" } else { "" };
+                return Some(format!("{recv_s}.get({key_s}).cloned(){flatten}"));
             }
             // Coerce the default against the receiver's value Ty so a
             // `{}` Hash literal default against `HashMap<String, Value>`

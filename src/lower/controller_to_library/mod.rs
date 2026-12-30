@@ -24,7 +24,7 @@
 //! top by transforming each action's `body` Expr before it's hung off
 //! the synthesized `MethodDef`.
 
-mod broadcasts;
+pub(crate) mod broadcasts;
 mod inertia;
 mod process_action;
 pub mod params;
@@ -668,6 +668,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
                 &mut method.body,
                 views_module_name(controller).as_deref(),
                 &partials,
+                models.first().map_or(&[], |m| m.suppressed_broadcasts.as_slice()),
             );
             let refined_across_methods = refined_result_methods.contains(&method.name);
             if let Some(schema) = schema {

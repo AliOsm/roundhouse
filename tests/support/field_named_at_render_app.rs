@@ -9,6 +9,7 @@ pub fn app() -> Overlay {
         .write("db/schema.rb", SCHEMA)
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/models/loan.rb", "class Loan < ApplicationRecord\nend\n")
+        .write("app/models/card.rb", "class Card < ApplicationRecord\nend\n")
         .write("app/models/shelf.rb", "Shelf = Struct.new(:id, :name)\n")
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("app/controllers/loans_controller.rb", CONTROLLER)
@@ -26,12 +27,46 @@ const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
     t.boolean "reader2_late"
     t.string "desk"
   end
+
+  create_table "cards" do |t|
+    t.string "tag1"
+    t.string "tag2"
+    t.string "tag3"
+    t.string "tag4"
+    t.string "tag5"
+    t.string "tag6"
+    t.string "tag7"
+    t.string "tag8"
+    t.string "tag9"
+    t.string "tag10"
+    t.string "tag11"
+    t.string "tag12"
+    t.string "tag13"
+    t.string "tag14"
+    t.string "tag15"
+    t.string "tag16"
+    t.string "tag17"
+    t.string "tag18"
+    t.string "tag19"
+    t.string "tag20"
+    t.string "tag21"
+    t.string "tag22"
+    t.string "tag23"
+    t.string "tag24"
+    t.string "tag25"
+    t.string "tag26"
+    t.string "tag27"
+    t.string "tag28"
+    t.string "tag29"
+    t.string "tag30"
+  end
 end
 "##;
 
 const CONTROLLER: &str = r##"class LoansController < ApplicationController
   def new
     @loan = Loan.new(reader1_id: 2, reader2_late: true)
+    @card = Card.new(tag1: "x", tag30: "a&b")
     @shelves = [Shelf.new(1, "a<b"), Shelf.new(2, "c")]
   end
 end
@@ -62,6 +97,14 @@ pub const PAGE: &str = r##"<%= form_with(model: @loan, url: "/loans") do |form| 
 <p><%= form.label :desk, nil %></p>
 <p><%= form.label named, nil %></p>
 <% end %>
+<%= form_with(model: @card, url: "/cards") do |form| %>
+<% [1, 30].each do |i| %>
+<p><%= form.text_field "tag#{i}", class: "t" %></p>
+<p><%= form.text_area "tag#{i}" %></p>
+<p><%= form.hidden_field "tag#{i}" %></p>
+<p><%= form.select "tag#{i}", ["x", "a&b"] %></p>
+<% end %>
+<% end %>
 "##;
 
 const REQUESTS: &str = r##"require "test_helper"
@@ -72,7 +115,7 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
   test "each field is the column its name works out to" do
     get "/loans/new"
     assert_response :success
-    assert_equal sorted(<<~HTML), sorted(response.body.scan(/<p>.*?<\/p>/).join("\n") + "\n")
+    assert_equal sorted(<<~HTML), sorted(response.body.scan(/<p>.*?<\/p>/m).join("\n") + "\n")
 WANT    HTML
   end
 end
@@ -109,4 +152,14 @@ const WANT: &str = r##"      <p><label for="loan_reader1_id">Reader 1</label></p
       <p><input value="v" type="text" name="loan[late]" id="loan_late" /></p>
       <p><label for="loan_desk">Desk</label></p>
       <p><label for="loan_reader1_id">Reader1</label></p>
+      <p><input class="t" type="text" value="x" name="card[tag1]" id="card_tag1" /></p>
+      <p><textarea name="card[tag1]" id="card_tag1">
+      x</textarea></p>
+      <p><input autocomplete="off" type="hidden" value="x" name="card[tag1]" id="card_tag1" /></p>
+      <p><select name="card[tag1]" id="card_tag1"><option selected="selected" value="x">x</option><option value="a&amp;b">a&amp;b</option></select></p>
+      <p><input class="t" type="text" value="a&amp;b" name="card[tag30]" id="card_tag30" /></p>
+      <p><textarea name="card[tag30]" id="card_tag30">
+      a&amp;b</textarea></p>
+      <p><input autocomplete="off" type="hidden" value="a&amp;b" name="card[tag30]" id="card_tag30" /></p>
+      <p><select name="card[tag30]" id="card_tag30"><option value="x">x</option><option selected="selected" value="a&amp;b">a&amp;b</option></select></p>
 "##;

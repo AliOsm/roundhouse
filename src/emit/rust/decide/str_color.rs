@@ -286,8 +286,13 @@ fn register_hand_written_runtime(_reg: &mut CallableRegistry) {
 pub fn color_classes(classes: &mut [LibraryClass], registry: &CallableRegistry) -> usize {
     let mut annotated = 0;
     for class in classes.iter_mut() {
+        let generic = class.class_params().is_some();
         for method in class.methods_mut() {
-            annotated += color_method(method, registry);
+            annotated += if generic {
+                color_generic_method(method, registry, Default::default())
+            } else {
+                color_method(method, registry)
+            };
         }
     }
     annotated
@@ -304,19 +309,30 @@ pub fn color_classes(classes: &mut [LibraryClass], registry: &CallableRegistry) 
 /// literals (`def name; "x"; end` shape) the same as an explicit
 /// `Return { value: lit }`.
 pub fn color_method(method: &mut MethodDef, registry: &CallableRegistry) -> usize {
-    color_method_with_owned_locals(method, registry, Default::default())
+    let ret = registry.sig_for_method(&method.name).and_then(|s| s.return_str_color);
+    color_body(method, registry, Default::default(), ret)
 }
 
-/// A mutable local shadowing a borrowed parameter needs the same
-/// ownership on its initializer and every subsequent assignment arm.
-pub(in crate::emit::rust) fn color_method_with_owned_locals(
+/// A generic class may declare both #value -> T and .value -> String.
+/// The name-only registry cannot distinguish those two contracts.
+pub(in crate::emit::rust) fn color_generic_method(
     method: &mut MethodDef,
     registry: &CallableRegistry,
     owned_init_vars: crate::det::HashSet<Symbol>,
 ) -> usize {
-    let return_color = registry
-        .sig_for_method(&method.name)
-        .and_then(|s| s.return_str_color);
+    let ret = match method.signature.as_ref() {
+        Some(Ty::Fn(sig)) => color_for_return_ty(&sig.ret),
+        _ => registry.sig_for_method(&method.name).and_then(|s| s.return_str_color),
+    };
+    color_body(method, registry, owned_init_vars, ret)
+}
+
+fn color_body(
+    method: &mut MethodDef,
+    registry: &CallableRegistry,
+    owned_init_vars: crate::det::HashSet<Symbol>,
+    return_color: Option<StrColor>,
+) -> usize {
     let mut ctx = WalkCtx {
         registry,
         return_color,

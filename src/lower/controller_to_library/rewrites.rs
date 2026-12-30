@@ -84,7 +84,7 @@ fn bare_partial_module<'a>(
 /// record position fell to `nil` and the emit called
 /// `Views::…Rooms.direct(nil)`, which renders an empty row instead of
 /// failing. `locals:` still wins when it names the record.
-pub(super) fn partial_view_call_with_record(
+pub(crate) fn partial_view_call_with_record(
     partial: &str,
     locals: &[(Symbol, Expr)],
     record_override: Option<&Expr>,

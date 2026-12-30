@@ -101,6 +101,7 @@ use render::{
     extract_partial_render_sites, is_layout_view_name, is_partial_view_name,
 };
 pub(crate) use body::{never_falsy, union_of};
+pub(crate) use body::is_bigdecimal;
 pub(crate) use body::rebound_names;
 pub use preload::{missing_preload_report, PreloadCoverage};
 
@@ -606,6 +607,9 @@ impl Analyzer {
                         .or_insert_with(|| array_of_self.clone());
                 }
                 cls.class_methods
+                    .entry(Symbol::from("build"))
+                    .or_insert_with(|| Ty::Class { id: model.name.clone(), args: vec![].into() });
+                cls.class_methods
                     .entry(Symbol::from("in_batches"))
                     .or_insert_with(|| relation_of_self.clone());
                 for proj in ["pluck", "pick"] {
@@ -1076,12 +1080,31 @@ impl Analyzer {
                 ("broadcast_replace_to", Ty::Nil),
                 ("broadcast_update_to", Ty::Nil),
                 ("broadcast_remove_to", Ty::Nil),
+                // Only the Ruby family's trees answer the rest; `lower::broadcast_calls` reports them for another.
+                ("broadcast_before_to", Ty::Nil), ("broadcast_after_to", Ty::Nil),
+                ("broadcast_action_to", Ty::Nil), ("broadcast_action_later_to", Ty::Nil),
+                ("broadcast_render_to", Ty::Nil), ("broadcast_render_later_to", Ty::Nil),
+                ("broadcast_refresh_to", Ty::Nil), ("broadcast_refresh_later_to", Ty::Nil),
+                ("broadcast_append_later_to", Ty::Nil), ("broadcast_prepend_later_to", Ty::Nil),
+                ("broadcast_replace_later_to", Ty::Nil), ("broadcast_update_later_to", Ty::Nil),
+                ("broadcast_append", Ty::Nil), ("broadcast_append_later", Ty::Nil),
+                ("broadcast_prepend", Ty::Nil), ("broadcast_prepend_later", Ty::Nil),
+                ("broadcast_replace", Ty::Nil), ("broadcast_replace_later", Ty::Nil),
+                ("broadcast_update", Ty::Nil), ("broadcast_update_later", Ty::Nil),
+                ("broadcast_action", Ty::Nil), ("broadcast_action_later", Ty::Nil),
+                ("broadcast_render", Ty::Nil), ("broadcast_render_later", Ty::Nil),
+                ("broadcast_refresh", Ty::Nil), ("broadcast_refresh_later", Ty::Nil),
+                ("broadcast_remove", Ty::Nil),
             ] {
                 // Not over an included module's or parent's own definition, as the catalog's seeds above.
                 if inherited(name) {
                     continue;
                 }
                 cls.instance_methods.entry(Symbol::from(name)).or_insert(ty);
+            }
+            // The block's value, which nothing here types.
+            for (name, ty) in [("suppressing_turbo_broadcasts", Ty::Untyped), ("suppressed_turbo_broadcasts?", Ty::Bool)] {
+                cls.class_methods.entry(Symbol::from(name)).or_insert(ty);
             }
             // Not the catalog's `Str`: a key that is not a literal reads whatever its column holds.
             for name in ["read_attribute", "write_attribute"] {
@@ -1380,6 +1403,7 @@ impl Analyzer {
         // see `registry::library`.
         let catalog_classes: HashSet<ClassId> = classes.keys().cloned().collect();
         registry::library::register(&mut classes, app, &route_helper_names);
+        registry::stdlib::register_config_for(&mut classes, app);
         for (class, readers) in crate::ingest::method_missing_readers() {
             let Some(cls) = classes.get_mut(&ClassId(Symbol::from(*class))) else { continue };
             for (name, held) in readers.iter() {
@@ -2612,6 +2636,7 @@ impl Analyzer {
                 lexical_self: None,
                 ivar_bindings: HashMap::default(),
                 local_bindings,
+                tuple_flow: Default::default(),
                 class_objects: Default::default(),
                 query_class_objects: Default::default(),
                 call_site_params: Default::default(),
@@ -2760,10 +2785,7 @@ impl Analyzer {
         let declared = |owner: &ClassId, method: &crate::dialect::MethodDef| -> Option<Ty> {
             let sig = declared_sigs.get(owner)?.get(&method.name)?;
             let sig = resolve_bare_indifferent_ty(sig, owner.0.as_str(), &self.classes);
-            let Ty::Fn(fn_ty) = &sig else { return None };
-            let FnTy { params, .. } = &**fn_ty;
-            (params.len() == method.params.len() && params.iter().zip(&method.params).all(|(d, p)| d.kind == p.ty_kind()))
-                .then_some(sig)
+            method.accepts_rbs_parameters(&sig).then_some(sig)
         };
         // Not left to the model lowering, which types only a method's return: an author's `sig/` declaration of a model method names its parameters too.
         for model in &mut app.models {
@@ -2792,7 +2814,11 @@ impl Analyzer {
                     crate::dialect::MethodReceiver::Class => &ci.class_methods,
                 });
                 // Not the call sites' types over an author's `sig/` declaration: a method no site reaches would read `untyped` where the author wrote the type.
-                if let Some(sig) = declared(&owner, method) {
+                // A rejected singleton must not pick up its namesake's
+                // instance-only declaration from the shared lookup slot.
+                let instance_only = method.receiver == crate::dialect::MethodReceiver::Class
+                    && app.rbs_instance_methods.get(&owner).is_some_and(|names| names.contains_key(&method.name));
+                if !instance_only && let Some(sig) = declared(&owner, method) {
                     method.signature = Some(sig);
                     continue;
                 }
@@ -3100,6 +3126,7 @@ impl Analyzer {
                     lexical_self: None,
                     ivar_bindings: HashMap::default(),
                     local_bindings: HashMap::default(),
+                    tuple_flow: Default::default(),
                     class_objects: Default::default(),
                     query_class_objects: Default::default(),
                     call_site_params: Default::default(),
@@ -3416,6 +3443,7 @@ impl Analyzer {
                 lexical_self: None,
                 ivar_bindings: class_ivars.clone(),
                 local_bindings: HashMap::default(),
+                tuple_flow: Default::default(),
                 class_objects: Default::default(),
                 query_class_objects: Default::default(),
                 call_site_params: Default::default(),
@@ -3436,6 +3464,7 @@ impl Analyzer {
                 lexical_self: None,
                 ivar_bindings: class_ivars.clone(),
                 local_bindings: HashMap::default(),
+                tuple_flow: Default::default(),
                 class_objects: Default::default(),
                 query_class_objects: Default::default(),
                 call_site_params: Default::default(),
@@ -3471,7 +3500,7 @@ impl Analyzer {
             // `@x = …` sets, and its class methods.
             // A model's body is in run order.
             let statements = model.body.iter().filter_map(|item| match item {
-                ModelBodyItem::Unknown { expr, .. } => Some((expr, crate::lower::model_to_library::writes_class_ivar(expr))),
+                ModelBodyItem::Unknown { expr, .. } => Some((expr, crate::lower::model_to_library::touches_class_ivar(expr))),
                 _ => None,
             });
             let constants = model.body.iter().filter_map(|item| match item {
@@ -3510,6 +3539,7 @@ impl Analyzer {
                     lexical_self: None,
                     ivar_bindings: reseeded,
                     local_bindings: HashMap::default(),
+                    tuple_flow: Default::default(),
                     class_objects: Default::default(),
                     query_class_objects: Default::default(),
                     call_site_params: Default::default(),
@@ -3566,6 +3596,7 @@ impl Analyzer {
                 lexical_self: None,
                 ivar_bindings: HashMap::default(),
                 local_bindings: HashMap::default(),
+                tuple_flow: Default::default(),
                 class_objects: Default::default(),
                 query_class_objects: Default::default(),
                 call_site_params: Default::default(),
@@ -3590,6 +3621,7 @@ impl Analyzer {
                 lexical_self: None,
                 ivar_bindings: HashMap::default(),
                 local_bindings: HashMap::default(),
+                tuple_flow: Default::default(),
                 class_objects: Default::default(),
                 query_class_objects: Default::default(),
                 call_site_params: Default::default(),
@@ -4210,6 +4242,7 @@ impl Analyzer {
                             lexical_self: None,
                             ivar_bindings: seed,
                             local_bindings: HashMap::default(),
+                            tuple_flow: Default::default(),
                             class_objects: Default::default(),
                             query_class_objects: Default::default(),
                             call_site_params: Default::default(),
@@ -4909,6 +4942,7 @@ impl Analyzer {
                         lexical_self: None,
                         ivar_bindings: seed,
                         local_bindings: HashMap::default(),
+                        tuple_flow: Default::default(),
                         class_objects: Default::default(),
                         query_class_objects: Default::default(),
                         call_site_params: Default::default(),
@@ -4983,6 +5017,7 @@ impl Analyzer {
                         lexical_self: None,
                         ivar_bindings: seed,
                         local_bindings: HashMap::default(),
+                        tuple_flow: Default::default(),
                         class_objects: Default::default(),
                         query_class_objects: Default::default(),
                         call_site_params: Default::default(),
@@ -5233,6 +5268,7 @@ impl Analyzer {
                 lexical_self: None,
                 ivar_bindings: HashMap::default(),
                 local_bindings: HashMap::default(),
+                tuple_flow: Default::default(),
                 class_objects: Default::default(),
                 query_class_objects: Default::default(),
                 call_site_params: Default::default(),
@@ -5285,6 +5321,25 @@ impl Analyzer {
             let mut flow_ivars = class_state::instance_writes(lc.methods(), app.pins_unresolved_params);
             let owner = class_state::Owner { name: lc_name.0.as_str(), constants: lc.constants().map(|(name, _)| name).collect() };
             let class_side_flow = class_state::class_bindings(&owner, lc.methods(), lc.ran.expressions(), superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
+            // A statement of the body reads what the ones above it wrote (`@h = {}`, then `@h[:a] = 1`).
+            if retype && lc.ran.has_variables() {
+                let constants: Vec<Symbol> = lc.constants().map(|(name, _)| name.clone()).collect();
+                let owner_of_body = class_state::Owner { name: lc_name.0.as_str(), constants: constants.iter().collect() };
+                let body_ctx = Ctx {
+                    class_side: true,
+                    self_ty: Some(Ty::Class { id: lc.name.clone(), args: vec![].into() }),
+                    ..class_ctx.clone()
+                };
+                // Only what ran by then: a read above the first write is not of the written type.
+                let methods: Vec<MethodDef> = lc.methods().cloned().collect();
+                let mut ran: Vec<Expr> = Vec::new();
+                for initializer in lc.ran.variables_mut() {
+                    let above = ran.iter().map(|e| (e, true));
+                    let ivar_bindings = class_state::class_bindings(&owner_of_body, &methods, above, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
+                    self.body_typer().analyze_expr(initializer, &Ctx { ivar_bindings, ..body_ctx.clone() });
+                    ran.push(initializer.clone());
+                }
+            }
             if mailer_names.contains(&lc_name) {
                 let mut pending: Vec<ClassId> = lc.cloned_includes();
                 let mut seen: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
@@ -5409,6 +5464,7 @@ impl Analyzer {
                     lexical_self: None,
                     ivar_bindings: reseeded,
                     local_bindings: HashMap::default(),
+                    tuple_flow: Default::default(),
                     class_objects: Default::default(),
                     query_class_objects: Default::default(),
                     call_site_params: Default::default(),
@@ -11342,8 +11398,9 @@ pub(crate) fn class_object_arg_ty(arg: &Expr, ty: Ty) -> Ty {
     if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*arg.node
         && method.as_str() == "class"
         && args.is_empty()
-        && r.decisions & crate::expr::CLASS_OBJECT_VALUE == 0
-        && matches!(&ty, Ty::Class { id, args } if args.is_empty() && !matches!(id.0.as_str(), "Class" | "Module"))
+        // An overridden `class` returns the declared value, which can be an instance.
+        && r.decisions & (crate::expr::CLASS_OBJECT_VALUE | crate::expr::RESOLVED_OPERATOR_RECEIVER) == 0
+        && matches!(&ty, Ty::Class { id, .. } if !matches!(id.0.as_str(), "Class" | "Module"))
     {
         return Ty::Class { id: ClassId(Symbol::from("Class")), args: vec![ty].into() };
     }

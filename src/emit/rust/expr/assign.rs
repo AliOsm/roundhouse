@@ -368,7 +368,9 @@ fn some_wrap_for_assign(name: &str, value: &Expr, rhs: &str) -> String {
     let Some(declared) = local_var_ty(name) else {
         return rhs.to_string();
     };
-    if !is_option_ty(&declared) {
+    if !is_option_ty(&declared)
+        || (declared.contains_class_param() && matches!(&*value.node, ExprNode::Lit { value: crate::expr::Literal::Nil }))
+    {
         return rhs.to_string();
     }
     let rhs_is_option = value

@@ -284,6 +284,7 @@ pub struct ViewLowerCtx<'a> {
     model_lineage: std::rc::Rc<crate::det::HashMap<String, Vec<String>>>,
     slug_models: std::rc::Rc<crate::det::HashSet<String>>,
     sti_route_stems: std::rc::Rc<crate::det::HashMap<String, Vec<String>>>,
+    sti_named_by_row: std::rc::Rc<crate::det::HashMap<String, Vec<(String, String)>>>,
     bool_readers: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     int_readers: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     scalar_columns: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
@@ -420,6 +421,7 @@ impl<'a> ViewLowerCtx<'a> {
             ),
             model_lineage: std::rc::Rc::new(model_lineage(app)),
             sti_route_stems: std::rc::Rc::new(crate::lower::tag_builder::sti_route_stems(app)),
+            sti_named_by_row: std::rc::Rc::new(crate::lower::tag_builder::sti_named_by_row(app)),
             slug_models: std::rc::Rc::new(
                 app.models
                     .iter()
@@ -1206,7 +1208,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         });
         sig_params.push(TyParam {
             name: record.name.clone(),
-            ty: declared_local_ty(view, sl[0].name.as_str(), &known_models, lx.app).into(),
+            ty: if view.any_record { Ty::Untyped } else { declared_local_ty(view, sl[0].name.as_str(), &known_models, lx.app) }.into(),
             kind: ParamKind::Required,
         });
         for iv in &closure {
@@ -1409,6 +1411,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         model_lineage: lx.model_lineage.clone(),
         slug_models: lx.slug_models.clone(),
         sti_route_stems: lx.sti_route_stems.clone(),
+        sti_named_by_row: lx.sti_named_by_row.clone(),
         bool_readers: lx.bool_readers.clone(),
         int_readers: lx.int_readers.clone(),
         scalar_columns: lx.scalar_columns.clone(),
@@ -3650,7 +3653,7 @@ fn partial_form_bindings_and_conflicts(
                 }
             }
         }
-        if let ExprNode::Send { recv: Some(_), method, block: Some(block), .. } = &*e.node
+        if let ExprNode::Send { recv, method, block: Some(block), .. } = &*e.node
             && method.as_str() == "fields_for"
             && let ExprNode::Lambda { params, extra_params, body, .. } = &*block.node
             && extra_params.is_empty()
@@ -3665,6 +3668,8 @@ fn partial_form_bindings_and_conflicts(
                 options: Vec::new(),
                 nested: true,
             };
+            // A form's `namespace:` is its builder's, and no other's.
+            let id_prefix = if recv.is_some() { id_prefix } else { "" };
             render_edges(body, own_dir, param.as_str(), &HashSet::default(), id_prefix, &nested, stems, out);
             if param.as_str() == form_param {
                 return;
@@ -3697,6 +3702,12 @@ fn partial_form_bindings_and_conflicts(
         overrides: &crate::det::HashMap<String, crate::det::HashSet<String>>,
         out: &mut Vec<(ViewKey, PartialFormBinding)>,
     ) {
+        // `fields_for "loan[cards][0]", card do |f|` outside a form: `render_edges` binds it as it does a form's own.
+        if matches!(&*e.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if method.as_str() == "fields_for") {
+            let outside = FormScope { model_name: None, model_class: None, scoped: false, recordless: true, builder: None, options: Vec::new(), nested: false };
+            render_edges(e, own_dir, "", &HashSet::default(), "", &outside, stems, out);
+            return;
+        }
         if let ExprNode::Send { recv: None, method, args, block: Some(block), .. } = &*e.node {
             if method.as_str() == "form_with" {
                 if let ExprNode::Lambda { extra_params, params, body, .. } = &*block.node {
@@ -3808,6 +3819,22 @@ fn partial_form_bindings_and_conflicts(
             if poisoned.contains(&key) {
                 continue;
             }
+            let mut binding = binding;
+            // One caller may know the record's class where another does not: the same partial, over the same fields.
+            if let Some(existing) = out.get(&key)
+                && binding.name_local.is_some()
+                && (existing.model_class.is_none() || binding.model_class.is_none())
+                && existing.model_class != binding.model_class
+            {
+                let known = existing.model_class.clone().or(binding.model_class.clone());
+                let had = existing.model_class.is_some();
+                binding.model_class = known.clone();
+                let as_known = PartialFormBinding { model_class: known, ..existing.clone() };
+                // Taken again below with the class, for the partials it hands the builder on to.
+                if !had && as_known == binding {
+                    out.remove(&key);
+                }
+            }
             match out.get(&key) {
                 Some(existing) if *existing != binding => {
                     poisoned.insert(key.clone());
@@ -3845,6 +3872,11 @@ fn partial_form_bindings_and_conflicts(
         pending = next;
     }
     (out, poisoned)
+}
+
+pub(crate) fn view_key(v: &View, stems: &PartialStems) -> ViewKey {
+    let (dir, base) = split_view_name(v.name.as_str());
+    stems.key(&camelize_path(&snake_case(dir)), base)
 }
 
 pub(crate) fn render_locals_keys(
@@ -3908,6 +3940,7 @@ pub(crate) fn render_locals_keys(
 
     fn record_partial_hash_locals(
         entries: &[(Expr, Expr)],
+        about: Option<&str>,
         allow_layout: bool,
         only_referenced: bool,
         own_dir: Option<&str>,
@@ -3918,7 +3951,7 @@ pub(crate) fn render_locals_keys(
         acc: &mut crate::det::HashMap<(String, String), std::collections::BTreeSet<String>>,
     ) {
         let mut partial: Option<String> = None;
-        let mut keys: Vec<String> = Vec::new();
+        let mut keys: Vec<String> = about.map(str::to_string).into_iter().collect();
         for (k, v) in entries {
             let key = match &*k.node {
                 ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
@@ -3990,6 +4023,8 @@ pub(crate) fn render_locals_keys(
         existing: &crate::det::HashSet<(String, String)>,
         partial_reads: &crate::det::HashMap<(String, String), crate::det::HashSet<String>>,
         stems: &PartialStems,
+        // The model whose body this is, which a broadcast with no receiver is about.
+        owner: Option<&str>,
         acc: &mut crate::det::HashMap<(String, String), std::collections::BTreeSet<String>>,
     ) {
         // `render turbo_stream: turbo_stream.update("flash", partial:
@@ -4015,11 +4050,26 @@ pub(crate) fn render_locals_keys(
             let is_broadcast = is_turbo_broadcast_render(method.as_str());
             let is_receiver_render = recv.is_some()
                 && matches!(method.as_str(), "render" | "render_to_string");
+            // turbo-rails gives a broadcast's partial the record under its model's name, whatever `locals:` says.
+            let about = is_broadcast.then(|| match recv {
+                None => owner,
+                Some(r) if matches!(&*r.node, ExprNode::SelfRef) => owner,
+                Some(r) => match (r.ty.as_ref().map(crate::ty::Ty::peel_nilable), &*r.node) {
+                    (Some(crate::ty::Ty::Class { id, .. }), _) => Some(id.0.as_str()),
+                    // No type tells its class, so by its name, as `broadcast_calls::records` asks it.
+                    (_, ExprNode::Var { name, .. } | ExprNode::Ivar { name }) if crate::lower::broadcast_calls::records::untyped(r) => {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                },
+            });
+            let about = about.flatten().map(|name| snake_case(crate::naming::demodulize(name)));
             if is_turbo_builder || is_broadcast || is_receiver_render {
                 for a in args.iter() {
                     if let ExprNode::Hash { entries, .. } = &*a.node {
                         record_partial_hash_locals(
                             entries,
+                            about.as_deref(),
                             is_receiver_render,
                             !is_turbo_builder,
                             own_dir,
@@ -4144,7 +4194,7 @@ pub(crate) fn render_locals_keys(
                 }
             }
         }
-        e.node.for_each_child(&mut |c| scan(c, own_dir, lookup_dirs, existing, partial_reads, stems, acc));
+        e.node.for_each_child(&mut |c| scan(c, own_dir, lookup_dirs, existing, partial_reads, stems, owner, acc));
     }
 
     let stems = PartialStems::of(views);
@@ -4169,7 +4219,7 @@ pub(crate) fn render_locals_keys(
         let (dir, _) = split_view_name(v.name.as_str());
         let own = (!dir.is_empty()).then_some(dir);
         let dirs: Vec<String> = own.map(str::to_string).into_iter().collect();
-        scan(&v.body, own, &dirs, &existing, &partial_reads, &stems, &mut acc);
+        scan(&v.body, own, &dirs, &existing, &partial_reads, &stems, None, &mut acc);
     }
     // A controller's BARE partial name in a turbo_stream builder is looked
     // up in its own view directory, then each ancestor's, as Rails does.
@@ -4191,26 +4241,31 @@ pub(crate) fn render_locals_keys(
                 .filter(|_| hops < 8);
         }
         for a in c.actions() {
-            scan(&a.body, None, &dirs, &existing, &partial_reads, &stems, &mut acc);
+            scan(&a.body, None, &dirs, &existing, &partial_reads, &stems, None, &mut acc);
         }
         for m in c.class_methods() {
-            scan(&m.body, None, &dirs, &existing, &partial_reads, &stems, &mut acc);
+            scan(&m.body, None, &dirs, &existing, &partial_reads, &stems, None, &mut acc);
         }
     }
     for lc in library_classes {
+        let outer = lc.name.0.as_str().split("::").next().unwrap_or_default();
+        let owner = models.iter().map(|m| m.name.0.as_str()).find(|m| lc.is_module && *m == outer);
         for m in lc.methods() {
-            scan(&m.body, None, &[], &existing, &partial_reads, &stems, &mut acc);
+            scan(&m.body, None, &[], &existing, &partial_reads, &stems, owner, &mut acc);
         }
     }
     for m in models {
         for method in m.methods() {
-            scan(&method.body, None, &[], &existing, &partial_reads, &stems, &mut acc);
+            scan(&method.body, None, &[], &existing, &partial_reads, &stems, Some(m.name.0.as_str()), &mut acc);
         }
         for item in &m.body {
             if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item {
-                scan(expr, None, &[], &existing, &partial_reads, &stems, &mut acc);
+                scan(expr, None, &[], &existing, &partial_reads, &stems, Some(m.name.0.as_str()), &mut acc);
             }
         }
+    }
+    for v in views.iter().filter(|v| !v.broadcast_locals.is_empty()) {
+        acc.entry(view_key(v, &stems)).or_default().extend(v.broadcast_locals.iter().cloned());
     }
     // A form-builder local is NOT interface: the bound partial inlines
     // every `f.*` call at compile time, so neither the nil-default
@@ -6675,8 +6730,8 @@ fn declared_local_ty(
     // The name is a convention; a render site handing a String is a
     // fact, and it wins over that convention. lobsters' `helpers/
     // _link_post` names its URL local `link` — which is also a model.
-    if let Some(crate::ty::Ty::Str) = at_render {
-        return crate::ty::Ty::Str;
+    if let Some(ty) = at_render.as_ref().filter(|t| matches!(t, crate::ty::Ty::Str) || holds_no_record(t)) {
+        return ty.clone();
     }
     if !matches!(by_name, crate::ty::Ty::Untyped) {
         return by_name;
@@ -6707,25 +6762,53 @@ fn closure_ivar_ty(view: &View, name: &str, known_models: &[String], lx: &ViewLo
         .filter(|t| !mentions_relation(t));
     // Mirror `declared_local_ty`: a controller assigning a scalar (String,
     // Integer, etc.) to an ivar whose name happens to match a model
-    // (`@tag = Card.normalize_tag(...)` when a `Tag` model also exists)
+    // (`@tag = Card.normalize_tag(...)` when a `Tag` model also exists),
+    // or a Hash or a list of either (`@cards = loans.map { |l| { n: l.name } }`),
     // is a fact that wins over the name-based convention guess.
-    if let Some(ref ty) = from_controller {
-        if matches!(
-            ty.peel_nilable(),
-            crate::ty::Ty::Str
-                | crate::ty::Ty::Int
-                | crate::ty::Ty::Float
-                | crate::ty::Ty::Bool
-                | crate::ty::Ty::Sym
-        ) {
-            return ty.clone();
-        }
+    if let Some(ty) = from_controller.as_ref().filter(|t| is_scalar(t.peel_nilable()) || holds_no_record(t)) {
+        return ty.clone();
     }
     let by_name = ivar_ty(name, known_models);
     if !matches!(by_name, crate::ty::Ty::Untyped) {
         return by_name;
     }
     from_controller.unwrap_or(by_name)
+}
+
+/// What the controller left in an ivar of a template, where that is a Hash or a list no model's record is in.
+pub(crate) fn ivar_without_records(app: &App, view: &Symbol, name: &str) -> Option<crate::ty::Ty> {
+    let ty = app.view_ivar_types.get(view)?.get(&Symbol::from(name))?;
+    (holds_no_record(ty) && !mentions_relation(ty)).then(|| ty.clone())
+}
+
+fn is_scalar(ty: &crate::ty::Ty) -> bool {
+    use crate::ty::Ty;
+    matches!(ty, Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Sym)
+}
+
+/// A Hash, or a list whose elements are known and are no records: `@cards` named for a model, and holding none.
+fn holds_no_record(ty: &crate::ty::Ty) -> bool {
+    use crate::ty::Ty;
+    // Not decided by an element left untyped, which the name may still tell.
+    fn plain(ty: &Ty) -> bool {
+        match ty {
+            Ty::Hash { .. } => true,
+            Ty::Array { elem } => plain(elem),
+            Ty::Tuple { elems } => !elems.is_empty() && elems.iter().all(plain),
+            Ty::Union { variants } => variants.iter().any(|v| plain(v)) && variants.iter().all(|v| matches!(v, Ty::Nil) || plain(v)),
+            ty => is_scalar(ty),
+        }
+    }
+    match ty.peel_nilable() {
+        Ty::Hash { .. } => true,
+        Ty::Array { elem } => plain(elem),
+        // `[]` on one path, and the list on another.
+        Ty::Union { variants } => {
+            let empty = |v: &Ty| matches!(v, Ty::Array { elem } if matches!(&**elem, Ty::Var { .. }));
+            variants.iter().any(holds_no_record) && variants.iter().all(|v| matches!(v, Ty::Nil) || empty(v) || holds_no_record(v))
+        }
+        _ => false,
+    }
 }
 
 /// Does this type mention an unspecialized `Relation`? Such a type is
@@ -6866,6 +6949,9 @@ pub(crate) fn partial_record_ty(
     use crate::ty::Ty;
     let by_dir = record_arg_ty(dir, is_layout, known_models);
     let Ty::Class { id: dir_model, .. } = &by_dir else { return by_dir };
+    if app.views.iter().any(|v| v.name == *view && v.any_record) {
+        return Ty::Untyped;
+    }
     // Not where the local is named for that model too: the render sites' types hold only the last site's.
     if ivar_ty(arg, known_models) == by_dir {
         return by_dir;
@@ -8265,6 +8351,8 @@ pub(super) struct ViewCtx {
     pub(super) slug_models: std::rc::Rc<crate::det::HashSet<String>>,
     /// STI base → subclass route stems (`tag_builder::sti_route_stems`).
     pub(super) sti_route_stems: std::rc::Rc<crate::det::HashMap<String, Vec<String>>>,
+    /// The STI bases whose forms are named by the row (`tag_builder::sti_named_by_row`).
+    pub(super) sti_named_by_row: std::rc::Rc<crate::det::HashMap<String, Vec<(String, String)>>>,
     /// Per-model bool-reader names (`bool_reader_names`): Boolean
     /// columns + bool typed_store attrs. `f.check_box` grounds its
     /// checked state through these (typed ternary instead of the
@@ -9485,6 +9573,7 @@ fn nested_record_classes(app: &App) -> crate::det::HashMap<(String, String), Str
                     if !readers.insert(association.name()) { continue; }
                     let target = match association {
                         Association::HasOne { target, .. }
+                        | Association::HasMany { target, .. }
                         | Association::BelongsTo { target, polymorphic: false, .. }
                             if definitions.contains_key(target) => Some(target),
                         _ => None,
