@@ -173,6 +173,8 @@ pub enum ViewHelperKind<'a> {
     /// `javascript_importmap_tags "application", importmap: M.importmap`:
     /// an engine's own import map (`App::engine_importmaps`).
     EngineImportmapTags { entry: &'a Expr, module: String },
+    /// A call `lower::importmap_tags` settled: the `ViewHelpers` method, and its arguments as they are.
+    SettledImportmap { method: &'static str, args: &'a [Expr] },
     /// `<%= turbo_stream_from "channel" %>` and the multi-streamable
     /// form campfire writes (`turbo_stream_from room, :messages`). The
     /// stream NAME is spelled by `lower::broadcasts::stream_name`,
@@ -976,6 +978,10 @@ pub fn classify_view_helper<'a>(
         ("turbo_refresh_method_tag" | "turbo_refresh_scroll_tag", _) => turbo_refresh_tag_form(method, args)
             .ok()
             .map(|(name, content)| ViewHelperKind::TurboRefreshTag { name, content }),
+        _ if crate::lower::importmap_tags::SETTLED.contains(&method) => {
+            let method = crate::lower::importmap_tags::SETTLED.iter().find(|m| **m == method)?.trim_start_matches('_');
+            Some(ViewHelperKind::SettledImportmap { method, args })
+        }
         ("javascript_importmap_tags", 0) => {
             Some(ViewHelperKind::JavascriptImportmapTags { entry: None })
         }

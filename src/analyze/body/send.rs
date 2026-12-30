@@ -4749,8 +4749,16 @@ fn date_constructor(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
         }
         Some(actual) => actual == expected || matches!(expected, Ty::Union { variants } if variants.contains(actual)),
     };
+    // How many a splat gives is not known, so its elements have to fit each place it may reach.
+    let splat = args.iter().position(|a| matches!(&*a.node, ExprNode::Splat { .. })).unwrap_or(args.len());
+    let spread = |a: &crate::expr::Expr| match (&*a.node, a.ty.as_ref()) {
+        (ExprNode::Splat { .. }, Some(Ty::Array { elem })) => Some((**elem).clone()),
+        (ExprNode::Splat { .. }, _) => None,
+        (_, ty) => ty.cloned(),
+    };
     Some(if args.len() <= expected.len()
-        && args.iter().zip(&expected).all(|(a, t)| accepts(a.ty.as_ref(), t)) {
+        && args[..splat].iter().zip(&expected).all(|(a, t)| accepts(a.ty.as_ref(), t))
+        && args[splat..].iter().map(spread).all(|a| expected[splat..].iter().all(|t| accepts(a.as_ref(), t))) {
         Ty::Date
     } else {
         unknown()

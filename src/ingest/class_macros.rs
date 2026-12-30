@@ -3573,13 +3573,20 @@ fn call_syntax_kept(call: &Expr, sources: &[SourceFile]) -> bool {
     struct Erased(bool);
     impl<'pr> ruby_prism::Visit<'pr> for Erased {
         fn visit_branch_node_enter(&mut self, node: ruby_prism::Node<'pr>) {
-            self.0 |= node.as_splat_node().is_some() || node.as_assoc_splat_node().is_some() || node.as_block_argument_node().is_some();
+            let block = node.as_block_argument_node().is_some_and(|b| b.expression().is_none_or(|e| e.as_symbol_node().is_none()));
+            self.0 |= node.as_splat_node().is_some() || node.as_assoc_splat_node().is_some() || block;
         }
         // Not the literal block's body: the IR keeps a splat there as written (`Alternative.new(*words)`).
         fn visit_block_node(&mut self, _: &ruby_prism::BlockNode<'pr>) {}
     }
+    // `&:to_s` of a call among the arguments is that call's and stays in the IR; the macro's own does not.
+    let root = parsed.node();
+    let own = root.as_program_node().and_then(|p| p.statements().body().iter().next()).and_then(|n| n.as_call_node()).and_then(|c| c.block());
+    if own.is_some_and(|b| b.as_block_argument_node().is_some()) {
+        return false;
+    }
     let mut erased = Erased(false);
-    ruby_prism::Visit::visit(&mut erased, &parsed.node());
+    ruby_prism::Visit::visit(&mut erased, &root);
     !erased.0
 }
 

@@ -108,6 +108,7 @@ pub(crate) fn apply_config_reader_lowering_for(app: &mut App, target: crate::bui
     super::for_each_test_body(app, &mut |e| {
         rewrite(e, &lifted);
         rewrite_cable_tree(e);
+        super::fused::walk_postorder(e, &mut |e| super::symbolize_keys::rewrite_node_with_options(e, key_guard, preserve_native_keys, custom_as_json));
     });
     for view in &mut app.views {
         rewrite_fused(&mut view.body, &lifted, true, key_guard, preserve_native_keys, custom_as_json);
@@ -150,8 +151,7 @@ fn rewrite_fused(
     // After `config_reader`: a lifted group reader is the receiver
     // `symbolize_keys` keys on, and that receiver does not exist until
     // this walk peels the `config` chain. Post-order on the parent
-    // (`hash.symbolize_keys`) sees the rewritten, typed child. Tests
-    // never ran `symbolize_keys`, so they stay on `rewrite` above.
+    // (`hash.symbolize_keys`) sees the rewritten, typed child.
     super::symbolize_keys::rewrite_node_with_options(expr, key_guard, preserve_native_keys, custom_as_json);
 }
 

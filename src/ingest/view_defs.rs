@@ -71,9 +71,17 @@ pub(super) fn assigned(e: &Expr, out: &mut HashSet<Symbol>) {
             out.extend(extra_params.iter().map(|p| p.name.clone()));
         }
         ExprNode::BeginRescue { rescues, .. } => out.extend(rescues.iter().filter_map(|r| r.binding.clone())),
+        ExprNode::CaseMatch { arms, .. } => arms.iter().for_each(|arm| bound(&arm.pattern, out)),
+        ExprNode::MatchPredicate { pattern, .. } | ExprNode::MatchRequired { pattern, .. } => bound(pattern, out),
         _ => {}
     }
     e.node.for_each_child(&mut |c| assigned(c, out));
+}
+
+fn bound(pattern: &crate::expr::MatchPattern, out: &mut HashSet<Symbol>) {
+    let mut names = Vec::new();
+    pattern.bound_names(&mut names);
+    out.extend(names);
 }
 
 fn local(target: &LValue, out: &mut HashSet<Symbol>) {

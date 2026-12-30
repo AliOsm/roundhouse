@@ -241,6 +241,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found
     } else {
         let mut found = crate::ingest::each_validator::refuse(app, target.as_str());
+        found.extend(crate::ingest::message_translations::drop_computed_keys(app, target.as_str()));
         found.extend(crate::ingest::has_many_hold::dropped_callbacks(app, false));
         found.extend(crate::ingest::sitemap_config::refuse(app, target.as_str()));
         found.extend(crate::lower::serialize::refuse_coded(app, target.as_str()));
@@ -271,6 +272,10 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         refused.extend(crate::lower::ruby_family_url_helpers::refuse(app, target.as_str()));
         // Not beside `copy_down`: the passes since then may still give a module a method.
         refused.extend(crate::ingest::module_methods::copy_into_models(app, target.as_str()));
+    }
+    // Not before that copy: `reject_if:` may name a method it gives the model, and the declaration then reads as one that runs.
+    if !target.lowers_nested_attributes() {
+        refused.extend(crate::ingest::nested_attributes::refuse(app, target.as_str()));
     }
     refused.extend(analyze_and_lower_with_target(app, target));
     if strict {

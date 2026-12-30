@@ -5233,9 +5233,38 @@ module ActiveRecord
     # record carrying the relation's equality conditions, as Rails builds
     # it (`Domain.where(domain: name).first_or_initialize` is a Domain
     # named `name`; lobsters saves it with the story that names it).
-    def first_or_initialize
+    def first_or_initialize(attributes = {}, &block)
       record = first
-      record.nil? ? @model.new(scope_attributes) : record
+      return record if !record.nil?
+      made = new_in_scope(attributes)
+      yield made if block_given?
+      made
+    end
+
+    # Rails' `first_or_create(attributes)`: `first || create(attributes, &block)`.
+    def first_or_create(attributes = {}, &block)
+      record = first
+      return record if !record.nil?
+      refuse_unsaved_owner
+      created = new_in_scope(attributes)
+      yield created if block_given?
+      save_in_list(created, false)
+      created
+    end
+
+    def first_or_create!(attributes = {}, &block)
+      record = first
+      return record if !record.nil?
+      refuse_unsaved_owner
+      created = new_in_scope(attributes)
+      yield created if block_given?
+      save_in_list(created, true)
+      created
+    end
+
+    # A new record of the relation's: a given value wins over its scope's.
+    def new_in_scope(attributes)
+      @model.new(scope_attributes.merge(attributes))
     end
 
     # Rails' `find_or_create_by` — the first row matching `conditions`,
@@ -5257,7 +5286,7 @@ module ActiveRecord
       record = find_by(lookup_conditions(conditions, lookup_keys))
       return record if !record.nil?
       refuse_unsaved_owner
-      created = @model.new(scope_attributes.merge(conditions))
+      created = new_in_scope(conditions)
       # Rails' `create(attributes, &block)`: the new record handed to the block before it is saved.
       yield created if block_given?
       save_in_list(created, false)
@@ -5266,14 +5295,14 @@ module ActiveRecord
 
     def create(conditions = {})
       refuse_unsaved_owner
-      created = @model.new(scope_attributes.merge(conditions))
+      created = new_in_scope(conditions)
       save_in_list(created, false)
       created
     end
 
     def create!(conditions = {})
       refuse_unsaved_owner
-      created = @model.new(scope_attributes.merge(conditions))
+      created = new_in_scope(conditions)
       save_in_list(created, true)
       created
     end
@@ -5285,7 +5314,7 @@ module ActiveRecord
       record = find_by(lookup_conditions(conditions, lookup_keys))
       return record if !record.nil?
       refuse_unsaved_owner
-      created = @model.new(scope_attributes.merge(conditions))
+      created = new_in_scope(conditions)
       # Rails' `create(attributes, &block)`: the new record handed to the block before it is saved.
       yield created if block_given?
       save_in_list(created, true)
@@ -5298,7 +5327,7 @@ module ActiveRecord
     def find_or_initialize_by(conditions, lookup_keys = {}, &block)
       record = find_by(lookup_conditions(conditions, lookup_keys))
       return record if !record.nil?
-      built = @model.new(scope_attributes.merge(conditions))
+      built = new_in_scope(conditions)
       yield built if block_given?
       add_in_list(built)
     end
@@ -5313,7 +5342,7 @@ module ActiveRecord
     end
 
     def build(conditions)
-      @model.new(scope_attributes.merge(conditions))
+      new_in_scope(conditions)
     end
 
     # ---- SQL composition --------------------------------------------
