@@ -1,4 +1,4 @@
-//! A template's call of a helper nothing defines was emitted as written, with no word of it: the page raised NoMethodError as
+//! A template's call of a helper nothing defines was emitted as written, with no word of it: the page raised NameError as
 //! it rendered, as it does on Rails.
 
 use super::emit_and_run::{Overlay, empty_app};
