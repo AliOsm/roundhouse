@@ -2,6 +2,7 @@
 //! Job 8.1.4's for the same jobs.
 
 use super::emit_and_run;
+use roundhouse::project::BuildTarget;
 
 const TRAIL: &str = r##"class Trail
   LOG = [""]
@@ -64,12 +65,18 @@ end
 "##;
 
 const CAUSE: &str = r##"class CauseJob < ActiveJob::Base
-  rescue_from(KeyError) { |e| Trail.add("cause #{e.message}") }
+  module Errors; end
+  rescue_from("Errors::Inner") { |e| Trail.add("cause #{e.message}") }
   def perform
-    raise KeyError, "inner"
-  rescue KeyError
+    raise ::Errors::Inner, "inner"
+  rescue ::Errors::Inner
     raise ArgumentError, "outer"
   end
+end
+"##;
+
+const ERRORS: &str = r##"module Errors
+  class Inner < StandardError; end
 end
 "##;
 
@@ -162,10 +169,34 @@ fn a_job_rescues_what_its_handlers_name() {
         .write("app/jobs/concerns/noted.rb", NOTED)
         .write("app/jobs/plain_job.rb", PLAIN)
         .write("app/jobs/pick_job.rb", PICK)
+        .write("app/models/errors.rb", ERRORS)
         .write("app/jobs/cause_job.rb", CAUSE)
         .write("app/jobs/drop_job.rb", DROP)
         .write("app/jobs/again_job.rb", AGAIN)
         .write("test/models/job_rescue_test.rb", TEST)
         .run_test("test/models/job_rescue_test.rb")
         .assert_passes();
+}
+
+#[test]
+fn sidekiq_refuses_what_it_does_not_push() {
+    let app = emit_and_run::real_blog()
+        .write("app/models/trail.rb", TRAIL)
+        .write("app/jobs/application_job.rb", "class ApplicationJob < ActiveJob::Base\nend\n")
+        .write(
+            "app/jobs/plain_job.rb",
+            "class PlainJob < ApplicationJob\n  rescue_from(KeyError) { Trail.add(\"k\") }\n  def perform\n    retry_job(wait: 60) if executions < 2\n  end\nend\n",
+        )
+        .write("app/models/kick.rb", "class Kick\n  def self.go = PlainJob.perform_later\nend\n")
+        .edit("config/environments/production.rb", "  config.active_job.queue_adapter = :solid_queue\n", "  config.active_job.queue_adapter = :sidekiq\n");
+    let refused: Vec<String> = app
+        .emit_with_app(BuildTarget::Ruby)
+        .2
+        .into_iter()
+        .filter(|d| format!("{:?}", d.severity) == "Error")
+        .map(|d| d.message)
+        .collect();
+    for name in ["`rescue_from` isn't supported", "`retry_job` does not"] {
+        assert!(refused.iter().any(|m| m.contains(name)), "{name}: {refused:?}");
+    }
 }

@@ -579,12 +579,13 @@ module ActiveJob
       when Module
         error.is_a?(spec)
       when String
-        named = begin
-          const_get(spec)
+        # Not the job's own constant alone: a module of its own may hide the one the name starts with.
+        [self, Object].any? do |scope|
+          named = scope.const_get(spec)
+          named.is_a?(Module) && error.is_a?(named)
         rescue NameError
-          nil
+          false
         end
-        named.is_a?(Module) && error.is_a?(named)
       else
         false
       end
