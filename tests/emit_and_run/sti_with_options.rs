@@ -12,6 +12,7 @@ fn a_block_it_does_not_unroll_is_reported() {
     for block in [
         "with_options optional: true do\n    belongs_to :paper\n    validates :title\n  end",
         "with_options length: { maximum: 5 } do\n    validates :title, length: { minimum: 2 }\n  end",
+        "def self.validate(*)\n  end\n\n  with_options on: :create do\n    validate :tidy\n  end",
         "with_options LIMITS do\n    validates :title\n  end",
         "with_options presence: true do\n    validates :title\n    before_save :tidy\n  end",
     ] {
