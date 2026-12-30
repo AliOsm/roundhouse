@@ -36,14 +36,6 @@ mod layout_by_action;
 mod route_params_app;
 #[path = "spinel_toolchain/route_params.rs"]
 mod route_params;
-#[path = "support/paginate_array_app.rs"]
-mod paginate_array_app;
-#[path = "spinel_toolchain/paginate_array.rs"]
-mod paginate_array;
-#[path = "support/paginate_helper_app.rs"]
-mod paginate_helper_app;
-#[path = "spinel_toolchain/paginate_helper.rs"]
-mod paginate_helper;
 #[path = "support/macro_argument_block_app.rs"]
 mod macro_argument_block_app;
 #[path = "spinel_toolchain/macro_argument_block.rs"]
@@ -1177,6 +1169,10 @@ mod view_captured_local;
 mod view_captured_local_app;
 #[path = "spinel_toolchain/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
+#[path = "support/paginate_array_app.rs"]
+mod paginate_array_app;
+#[path = "spinel_toolchain/paginate_array.rs"]
+mod paginate_array;
 #[path = "support/sti_with_options_app.rs"]
 mod sti_with_options_app;
 #[path = "spinel_toolchain/sti_with_options.rs"]
@@ -2060,6 +2056,10 @@ mod response_status;
 mod view_begin_rescue_app;
 #[path = "spinel_toolchain/view_begin_rescue.rs"]
 mod view_begin_rescue;
+#[path = "support/paginate_helper_app.rs"]
+mod paginate_helper_app;
+#[path = "spinel_toolchain/paginate_helper.rs"]
+mod paginate_helper;
 #[path = "support/date_input_app.rs"]
 mod date_input_app;
 #[path = "spinel_toolchain/date_input.rs"]

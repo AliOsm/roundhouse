@@ -37,14 +37,6 @@ mod child_form_model;
 mod route_params_app;
 #[path = "emit_and_run/route_params.rs"]
 mod route_params;
-#[path = "support/paginate_array_app.rs"]
-mod paginate_array_app;
-#[path = "emit_and_run/paginate_array.rs"]
-mod paginate_array;
-#[path = "support/paginate_helper_app.rs"]
-mod paginate_helper_app;
-#[path = "emit_and_run/paginate_helper.rs"]
-mod paginate_helper;
 #[path = "support/macro_argument_block_app.rs"]
 mod macro_argument_block_app;
 #[path = "emit_and_run/macro_argument_block.rs"]
@@ -24264,6 +24256,10 @@ mod classvar_block_initializers;
 mod schema_conditions;
 #[path = "emit_and_run/conditional_model_declaration.rs"]
 mod conditional_model_declaration;
+#[path = "support/paginate_array_app.rs"]
+mod paginate_array_app;
+#[path = "emit_and_run/paginate_array.rs"]
+mod paginate_array;
 #[path = "emit_and_run/concern_class_settings.rs"]
 mod concern_class_settings;
 #[path = "emit_and_run/load_time_constants.rs"]
@@ -24963,6 +24959,10 @@ mod json_changed_in_place;
 mod json_update_columns_app;
 #[path = "emit_and_run/json_update_columns.rs"]
 mod json_update_columns;
+#[path = "support/paginate_helper_app.rs"]
+mod paginate_helper_app;
+#[path = "emit_and_run/paginate_helper.rs"]
+mod paginate_helper;
 #[path = "support/extension_gem_package_app.rs"]
 mod extension_gem_package_app;
 #[path = "support/faker_shape_gem.rs"]
