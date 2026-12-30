@@ -123,6 +123,14 @@ fn declaration(expr: &Expr) -> Option<(Vec<Symbol>, Options)> {
     (!names.is_empty()).then_some((names, options))
 }
 
+/// The associations a subclass's declaration names, when it can stand in the model above it (`sti_validations`): not with
+/// a method's name, which the model may not have.
+pub(super) fn moved_names(expr: &Expr) -> Option<Vec<Symbol>> {
+    let (names, options) = declaration(expr)?;
+    let own = matches!(options.reject_if, Some(RejectIf::Method(..))) || options.limit.is_some_and(|limit| matches!(&*limit.node, ExprNode::Send { .. }));
+    (!own).then_some(names)
+}
+
 /// Whether `e` calls a method without a receiver, or reads `self` or an instance variable, or sets one (the class body's, moved into an instance method).
 pub(super) fn reads_implicit_self(e: &Expr) -> bool {
     let sets = |target: &crate::expr::LValue| matches!(target, crate::expr::LValue::Ivar { .. });
@@ -172,8 +180,6 @@ struct Target {
     /// `allow_destroy: true`: a truthy `_destroy` marks the record.
     allow_destroy: bool,
     reject_if: Option<RejectIf>,
-    /// The declaring model, for `RecordNotFound`'s message.
-    owner: String,
     /// `as:`: the target's `<as>_type` column and the value Rails writes
     /// there, the owner's `polymorphic_name`.
     polymorphic_type: Option<(String, String)>,
@@ -327,7 +333,6 @@ fn targets(
                 inverse,
                 allow_destroy: options.allow_destroy,
                 reject_if: resolved_reject_if.clone(),
-                owner: model.name.0.as_str().to_string(),
                 polymorphic_type,
                 replace,
                 limit: if kind == Kind::HasMany { options.limit.clone() } else { None },
@@ -398,7 +403,7 @@ pub(crate) fn autosave_source(name: &str, class: &str, human: &str, skip_inverse
 /// has_many/has_one ones after it, with their foreign key, belongs_to
 /// ones before it, the parent carrying the id.
 fn source(target: &Target) -> String {
-    let Target { update_only, name, class, foreign_key, kind, inverse, allow_destroy, owner, reject_if, polymorphic_type, replace, limit } = target;
+    let Target { update_only, name, class, foreign_key, kind, inverse, allow_destroy, reject_if, polymorphic_type, replace, limit } = target;
     let ivar = format!("@__nested_{name}");
     let doomed = format!("@__nested_{name}_destroy");
     let replaced = format!("@__nested_{name}_replaced");
@@ -410,7 +415,7 @@ fn source(target: &Target) -> String {
         "false"
     };
     let not_found = format!(
-        "raise ActiveRecord::RecordNotFound, \"Couldn't find {class} with ID=#{{id}} for {owner} with ID=#{{self.id}}\""
+        "raise ActiveRecord::RecordNotFound, \"Couldn't find {class} with ID=#{{id}} for #{{self.class.name}} with ID=#{{self.id}}\""
     );
     // Rejection reads the whole entry, `id` included, before it is split;
     // a marked entry is never rejected.

@@ -121,7 +121,7 @@ pub(crate) use send::HashEnumerator;
 pub(crate) use send::is_bigdecimal;
 mod active_storage;
 mod buffered_stdlib;
-pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE, is_param_value};
+pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE, is_param_value, is_request_row};
 pub(crate) use send::{creates_rows, indexed_pluck, string_answers};
 #[cfg(test)]
 pub(crate) use send::counted_first_last;
@@ -1419,6 +1419,7 @@ impl<'a> BodyTyper<'a> {
             }
             _ => ty,
         };
+        let ty = send::kept_list_find(expr, self.list_find_of_a_class(expr, ty, ctx));
         expr.ty = Some(ty.clone());
         expr.decisions &= !crate::expr::CLASS_OBJECT_VALUE;
         if self.is_class_object(expr, ctx) || self.each_branch_is_class_object(expr, ctx) {
@@ -3594,6 +3595,17 @@ impl<'a> BodyTyper<'a> {
                     }
                     _ => recv_ty,
                 };
+                let recv_ty = match recv.as_mut() {
+                    Some(r) => match self.found_by_a_sent_list(r, method, ctx) {
+                        Some(list) => {
+                            r.ty = Some(list.clone());
+                            crate::expr::ExprCold::update(&mut r.cold, |c| c.finds_a_list = true);
+                            Some(list)
+                        }
+                        None => recv_ty,
+                    },
+                    None => recv_ty,
+                };
                 // `t("term.js").to_json`: the Hash a key naming a node of Strings answers, written as JSON, which `lower::i18n_translate` folds to its text.
                 if method.as_str() == "to_json" && args.is_empty() && block.is_none()
                     && let Some(r) = recv.as_mut()
@@ -4427,7 +4439,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 if block.is_none()
                     && let Some(r) = recv.as_ref()
-                    && let Some(rel) = self.association_scope_relation(r, method, &dispatched)
+                    && let Some(rel) = self.association_scope_relation(r, method, &dispatched, ctx)
                 {
                     dispatched = rel;
                 }
@@ -4828,6 +4840,13 @@ impl<'a> BodyTyper<'a> {
                     && matches!(recv_ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Errors")
                     && block.is_none()
                     && crate::lower::errors_index::of_kind_grounds(args)
+                {
+                    return Ty::Bool;
+                }
+                if method.as_str() == "match?"
+                    && block.is_none()
+                    && matches!(recv_ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Error")
+                    && recv.as_ref().is_some_and(|r| crate::lower::errors_index::match_grounds(r, args))
                 {
                     return Ty::Bool;
                 }

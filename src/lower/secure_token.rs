@@ -146,19 +146,17 @@ pub(crate) fn push_secure_token_methods(
         fold_into_or_push(methods, model, "before_create", guarded);
 
         // `regenerate_<attr>` — Rails defines it alongside the
-        // callback. No corpus call site today; emitted anyway because
-        // claiming the declaration silences its unsupported warning,
-        // and a silenced warning plus a missing method is exactly the
-        // silent gap this pass exists to end.
+        // callback, as an `update!`, which answers true.
         let mut body_stmts = vec![assign_token(span, &decl)];
         body_stmts.push(send(span, None, "save!", vec![]));
+        body_stmts.push(Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }));
         push_synth_instance_method(
             methods,
             model,
             Symbol::from(format!("regenerate_{}", decl.attr.as_str())),
             Vec::<Param>::new(),
             Expr::new(span, ExprNode::Seq { exprs: body_stmts }),
-            Some(fn_sig(vec![], Ty::Class { id: model.name.clone(), args: vec![].into() })),
+            Some(fn_sig(vec![], Ty::Bool)),
             AccessorKind::Method,
             true,
         );

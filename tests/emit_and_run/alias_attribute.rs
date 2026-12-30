@@ -241,8 +241,57 @@ fn an_alias_on_an_unknown_receiver_is_an_error() {
     assert!(matches!(errors.as_slice(), [e] if e.contains("alias_attribute not supported")), "{errors:#?}");
 }
 
-/// An indexer by a String key on such a receiver stays reported: a strict target's `[]` and every target's `[]=`
-/// dispatch on the Symbol, so the String would match no column.
+/// A read by a String key on such a receiver is a Hash's key as written, or the alias as a record answers it, on the Ruby
+/// family (ActiveRecord 8.1.4.1 answers the same). A strict target's `[]` dispatches on the Symbol, so it is reported there.
+#[test]
+fn a_string_key_read_on_an_unknown_receiver_answers_as_rails_on_the_ruby_family() {
+    let app = || {
+        widgets("class Widget < ApplicationRecord\n  alias_attribute :name, :title\n\n  def self.read(row)\n    row[\"name\"]\n  end\nend\n")
+            .write("app/models/concerns/title_reader.rb", "module TitleReader\n  extend ActiveSupport::Concern\n\n  def nm\n    self[\"name\"]\n  end\nend\n")
+            .edit("app/models/widget.rb", "  alias_attribute :name, :title\n", "  alias_attribute :name, :title\n  include TitleReader\n")
+    };
+    let errors = app().check_errors();
+    assert!(errors.is_empty(), "{errors:#?}");
+    app()
+        .run_ruby(
+            r##"Widget.create!(title: "b")
+w = Widget.first
+got = [Widget.read(w), Widget.read({ "name" => "h", "title" => "t" }), Widget.read({ "title" => "t" }), w.nm]
+raise "reads: #{got.inspect}" unless got == ["b", "h", nil, "b"]
+part = Widget.select(:id).first
+raised = begin
+  Widget.read(part)
+rescue ActiveModel::MissingAttributeError => e
+  e.message
+end
+raise "left out: #{raised.inspect}" unless raised == "missing attribute 'title' for Widget"
+part[:name] = "z"
+raise "written: #{Widget.read(part).inspect}" unless Widget.read(part) == "z"
+"##,
+        )
+        .assert_passes();
+    let (_, errors) = app().emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.iter().any(|e| e.contains("read by a String")), "{errors:#?}");
+}
+
+/// Such a read in a template no request reaches is a warning on a strict target too, as its other errors are.
+#[test]
+fn a_string_key_read_in_an_unreached_template_stops_no_strict_target() {
+    let overlay = || {
+        super::emit_and_run::real_blog()
+            .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  alias_attribute :name, :title\n")
+            .write("app/views/articles/orphan.html.erb", "<p><%= @row[\"name\"] %></p>\n")
+    };
+    let (_, errors) = overlay().emit(BuildTarget::Rust);
+    assert!(!errors.iter().any(|e| e.contains("read by a String")), "{errors:#?}");
+    let (_, errors) = overlay()
+        .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  get \"orphan\", to: \"articles#orphan\"\n")
+        .emit(BuildTarget::Rust);
+    assert!(errors.iter().any(|e| e.contains("read by a String")), "a routed template keeps the error: {errors:#?}");
+}
+
+/// A write by a String key on such a receiver stays reported: every target's `[]=` dispatches on the Symbol, so the
+/// String would match no column.
 #[test]
 fn a_string_keyed_indexer_on_an_unknown_receiver_is_an_error() {
     let errors = widgets("class Widget < ApplicationRecord\n  alias_attribute :name, :title\n  include TitleWriter\nend\n")

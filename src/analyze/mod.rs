@@ -66,7 +66,7 @@ mod ivar_set;
 pub(crate) use ivar_set::controller_name_of;
 mod effects;
 pub(crate) mod diagnostics;
-pub(crate) use diagnostics::{datetime_local_time_reads, has_errors, reparsed_bound};
+pub(crate) use diagnostics::{datetime_local_time_reads, has_errors, reparsed_bound, warn_in_unreached_views};
 pub mod open_classes;
 pub(crate) mod forwarding;
 mod private_calls;
@@ -94,7 +94,7 @@ pub use diagnostics::{diagnose, diagnose_helper_modules, diagnose_with_coverage,
 pub use forwarding::dedup_keyword_refusals;
 
 pub use body::{stamp_expected_on_empty_return_tail, BodyTyper, ClassInfo, ConstScope, Ctx};
-pub(crate) use body::{PARAM_VALUE, is_param_value};
+pub(crate) use body::{PARAM_VALUE, is_param_value, is_request_row};
 use render::{
     collect_action_render_partials, collect_action_render_views, collect_content_partial_literals,
     collect_dynamic_render_ivars, content_partial_view_name,
@@ -755,6 +755,9 @@ impl Analyzer {
             // `has_secure_password` generates `password=`/
             // `password_confirmation=` writers + `authenticate`.
             register_has_secure_password(&model.body, &mut cls.instance_methods, &mut cls.class_methods, &self_ty);
+            for decl in crate::lower::secure_token::secure_token_decls(&model.body) {
+                cls.instance_methods.entry(Symbol::from(format!("regenerate_{}", decl.attr))).or_insert(Ty::Bool);
+            }
             // `generates_token_for :purpose` — the token round-trip
             // Rails 7.1 added (the guide's unsubscribe link).
             register_generates_token_for(model, &mut cls.instance_methods, &mut cls.class_methods, &self_ty);
@@ -2019,6 +2022,9 @@ impl Analyzer {
                     // it can't lower reports on its own line.
                     let known = crate::ingest::util::is_view_helper_marker_include(&segs)
                         || segs == ["ActiveModel", "Attributes"]
+                        || crate::ingest::util::is_serialization_marker_include(&segs)
+                        // Its one method is the class's when extended; included, it defines a method no form object calls.
+                        || segs == ["ActiveModel", "Callbacks"]
                         || in_every_record(&segs.join("::"))
                         || self.classes.contains_key(&id)
                         || body::RUBY_TOP_LEVEL.contains(&name.as_str());

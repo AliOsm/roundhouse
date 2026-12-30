@@ -2113,7 +2113,13 @@ pub fn diagnose_with_coverage(app: &App) -> (Vec<Diagnostic>, PreloadCoverage) {
     }
     let mut seen = crate::det::HashSet::default();
     out.retain(|d| seen.insert((d.span.file, d.span.start, d.code(), d.message.clone())));
-    // A template no request reaches (`ingest::unreachable_views`): its errors stay visible, as warnings.
+    warn_in_unreached_views(app, &mut out);
+    super::attribution::explain_excluded_constants(&mut out, app);
+    (out, coverage)
+}
+
+/// A template no request reaches (`ingest::unreachable_views`): its errors stay visible, as warnings.
+pub(crate) fn warn_in_unreached_views(app: &App, out: &mut [Diagnostic]) {
     if !app.unreachable_views.is_empty() {
         let files: crate::det::HashSet<crate::span::FileId> = app
             .views
@@ -2121,14 +2127,12 @@ pub fn diagnose_with_coverage(app: &App) -> (Vec<Diagnostic>, PreloadCoverage) {
             .filter(|v| app.unreachable_views.contains(&v.name))
             .flat_map(|v| std::iter::once(v.body.span.file).chain(v.variant_files()))
             .collect();
-        for d in &mut out {
+        for d in out {
             if d.severity == crate::diagnostic::Severity::Error && files.contains(&d.span.file) {
                 d.severity = crate::diagnostic::Severity::Warning;
             }
         }
     }
-    super::attribution::explain_excluded_constants(&mut out, app);
-    (out, coverage)
 }
 
 /// One warning per class that defines methods under computed names: the
