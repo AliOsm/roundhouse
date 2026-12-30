@@ -5984,7 +5984,7 @@ fn bigdecimal_method(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> 
         ("+" | "-" | "*" | "/" | "%" | "modulo" | "remainder", [a]) if numeric(a) => bigdecimal(),
         // Not a Float power of a negative number, which raises.
         ("**" | "power", [n]) if int(n) => bigdecimal(),
-        ("divmod", [a]) if numeric(a) => Ty::Array { elem: std::sync::Arc::new(bigdecimal()) },
+        ("divmod", [a]) if numeric(a) => Ty::Tuple { elems: vec![Ty::Int, bigdecimal()].into() },
         ("<" | ">" | "<=" | ">=" | "==" | "!=", [a]) if numeric(a) => Ty::Bool,
         ("<=>", [a]) if numeric(a) => Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() },
         ("-@" | "+@" | "abs" | "to_d" | "frac" | "fix", []) => bigdecimal(),

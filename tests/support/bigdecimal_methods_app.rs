@@ -54,6 +54,12 @@ const LOAN: &str = r##"class Loan < ApplicationRecord
     (BigDecimal(amount) - share).to_s("F")
   end
 
+  def self.shelves(text)
+    full, over = BigDecimal(text).divmod(2)
+    pair = BigDecimal(text).divmod(2)
+    [full / 4, over.to_s("F"), pair.first / 4, pair[1].to_s("F")]
+  end
+
   def self.checks(text)
     number = BigDecimal(text)
     [number.finite?, number.nan?, number.nonzero?.nil?]
@@ -75,6 +81,7 @@ class LoanTest < ActiveSupport::TestCase
     assert_equal ["1,234,567.891", "1.234.567.891", "$1,234,567.89", "1234567.9", "1234568%"], Loan.formatted("1234567.891")
     assert_equal ["-1,200.0", "-1.200.0", "-$1,200.00", "-1200.0", "-1200%"], Loan.formatted("-1200")
     assert_equal ["7.5", "none"], [Loan.left("10", 4), Loan.left("10", 0)]
+    assert_equal [1, "1.5", 1, "1.5"], Loan.shelves("11.5")
     assert_equal [[true, false, true], [true, false, false]], [Loan.checks("0"), Loan.checks("1.5")]
   end
 end
