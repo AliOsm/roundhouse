@@ -855,6 +855,8 @@ impl<'a> Body<'a> {
             })
             || (joins && self.app_helper(&Symbol::from("safe_join")).is_none());
         if marks {
+            // The labels in it, which the tag's own walk stops short of.
+            shown.node.for_each_child_mut(&mut |c| self.tags(c));
             self.flow(shown, false);
             text_or_markup(shown, &|e| self.kind(e));
             self.escape(shown);
