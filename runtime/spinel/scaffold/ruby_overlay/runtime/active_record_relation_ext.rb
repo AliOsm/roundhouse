@@ -3634,21 +3634,178 @@ module ActiveRecord
 
   if defined?(::PgConn) && !defined?(::RoundhousePgPreventWritesGuard)
     module ::RoundhousePgPreventWritesGuard
-      LEADING_TRIVIA = /\A(?:\s|--[^\n]*(?:\n|\z)|\/\*.*?\*\/)+/m
       TXN_VERB = /\A(?:BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT|SAVEPOINT|RELEASE|SET\s+(?:LOCAL\s+|SESSION\s+)?(?:TRANSACTION|CONSTRAINTS))\b/i
-      WRITE_VERB = /\A(?:INSERT|UPDATE|DELETE|MERGE|REPLACE|TRUNCATE|CREATE|DROP|ALTER|GRANT|REVOKE|VACUUM|REINDEX|CLUSTER|REFRESH|COMMENT|LOCK|CALL|DO|COPY\b.*\bFROM)\b/im
-      NOT_SQL_WORDS = /'(?:''|[^'])*'|"(?:""|[^"])*"|--[^\n]*|\/\*.*?\*\//m
+      COMMIT_VERB = /\A(?:COMMIT|END)\b/i
+      WRITE_VERB = /\A(?:INSERT|UPDATE|DELETE|MERGE|REPLACE|TRUNCATE|CREATE|DROP|ALTER|GRANT|REVOKE|VACUUM|REINDEX|CLUSTER|REFRESH|COMMENT|LOCK|CALL|DO)\b/i
+
+      @non_txn_write_epoch = 0
+      @write_epoch_lock = Mutex.new
+
+      def self.non_txn_write_epoch
+        @write_epoch_lock.synchronize { @non_txn_write_epoch }
+      end
+
+      def self.bump_non_txn_write_epoch!
+        @write_epoch_lock.synchronize { @non_txn_write_epoch += 1 }
+      end
+
+      def self.pg_ident_start?(b)
+        (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+      end
+
+      def self.pg_ident_cont?(b)
+        pg_ident_start?(b) || (b >= 48 && b <= 57)
+      end
+
+      def self.skip_pg_dollar_quote(bytes, i)
+        len = bytes.bytesize
+        return nil unless bytes.getbyte(i) == 36
+        j = i + 1
+        if j < len && bytes.getbyte(j) == 36
+          tag_end = j + 1
+        elsif j < len && pg_ident_start?(bytes.getbyte(j))
+          j += 1
+          j += 1 while j < len && pg_ident_cont?(bytes.getbyte(j))
+          return nil unless j < len && bytes.getbyte(j) == 36
+          tag_end = j + 1
+        else
+          return nil
+        end
+        tag = bytes.byteslice(i, tag_end - i)
+        close_pos = bytes.index(tag, tag_end)
+        close_pos ? close_pos + tag.bytesize : len
+      end
+
+      def self.skip_pg_block_comment(bytes, i)
+        len = bytes.bytesize
+        depth = 1
+        i += 2
+        while i < len && depth > 0
+          b = bytes.getbyte(i)
+          if b == 47 && i + 1 < len && bytes.getbyte(i + 1) == 42
+            depth += 1
+            i += 2
+          elsif b == 42 && i + 1 < len && bytes.getbyte(i + 1) == 47
+            depth -= 1
+            i += 2
+          else
+            i += 1
+          end
+        end
+        i
+      end
+
+      def self.strip_pg_leading_trivia(sql)
+        bytes = sql.to_s.b
+        len = bytes.bytesize
+        i = 0
+        while i < len
+          b = bytes.getbyte(i)
+          if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 11
+            i += 1
+          elsif b == 45 && i + 1 < len && bytes.getbyte(i + 1) == 45
+            nl = bytes.index("\n", i + 2)
+            i = nl ? nl + 1 : len
+          elsif b == 47 && i + 1 < len && bytes.getbyte(i + 1) == 42
+            i = skip_pg_block_comment(bytes, i)
+          else
+            break
+          end
+        end
+        i == 0 ? bytes : bytes.byteslice(i, len - i)
+      end
+
+      def self.strip_pg_literals_and_comments(bytes)
+        len = bytes.bytesize
+        out = String.new(capacity: len, encoding: Encoding::ASCII_8BIT)
+        i = 0
+        prev_ident = false
+        while i < len
+          b = bytes.getbyte(i)
+          if b == 45 && i + 1 < len && bytes.getbyte(i + 1) == 45
+            nl = bytes.index("\n", i + 2)
+            i = nl ? nl + 1 : len
+            out << " "
+            prev_ident = false
+          elsif b == 47 && i + 1 < len && bytes.getbyte(i + 1) == 42
+            i = skip_pg_block_comment(bytes, i)
+            out << " "
+            prev_ident = false
+          elsif !prev_ident && (b == 69 || b == 101) && i + 1 < len && bytes.getbyte(i + 1) == 39
+            i += 2
+            while i < len
+              c = bytes.getbyte(i)
+              if c == 92
+                i += 2
+              elsif c == 39
+                if i + 1 < len && bytes.getbyte(i + 1) == 39
+                  i += 2
+                else
+                  i += 1
+                  break
+                end
+              else
+                i += 1
+              end
+            end
+            out << " "
+            prev_ident = false
+          elsif b == 39
+            i += 1
+            while i < len
+              if bytes.getbyte(i) == 39
+                if i + 1 < len && bytes.getbyte(i + 1) == 39
+                  i += 2
+                else
+                  i += 1
+                  break
+                end
+              else
+                i += 1
+              end
+            end
+            out << " "
+            prev_ident = false
+          elsif b == 34
+            i += 1
+            while i < len
+              if bytes.getbyte(i) == 34
+                if i + 1 < len && bytes.getbyte(i + 1) == 34
+                  i += 2
+                else
+                  i += 1
+                  break
+                end
+              else
+                i += 1
+              end
+            end
+            out << " "
+            prev_ident = false
+          elsif b == 36 && (after = skip_pg_dollar_quote(bytes, i))
+            i = after
+            out << " "
+            prev_ident = false
+          else
+            out << b
+            prev_ident = pg_ident_cont?(b) || b == 36
+            i += 1
+          end
+        end
+        out
+      end
 
       def self.write_sql?(sql)
-        return false if sql.is_a?(String) && sql.start_with?("SELECT ")
-        raw = sql.to_s
-        raw = raw.b unless raw.valid_encoding?
-        s = raw.sub(LEADING_TRIVIA, "")
+        return false if sql.is_a?(String) && sql.start_with?("SELECT ") && !sql.include?(";")
+        s = strip_pg_leading_trivia(sql)
         return false if s.empty? || s.match?(TXN_VERB)
         return true if s.match?(WRITE_VERB)
+        if s.match?(/\ACOPY\b/i)
+          return strip_pg_literals_and_comments(s).match?(/\ACOPY\b.*\bFROM\b/im)
+        end
         return false unless s.match?(/\AWITH\b/i)
         depth = 0
-        s.gsub(NOT_SQL_WORDS, " ").scan(/[()]|[[:alnum:]_$]+/) do |tok|
+        strip_pg_literals_and_comments(s).scan(/[()]|[[:alnum:]_$]+/) do |tok|
           if tok == "("
             depth += 1
           elsif tok == ")"
@@ -3661,6 +3818,18 @@ module ActiveRecord
         false
       end
 
+      def self.note_committed_write!(sql, conn)
+        return unless conn.status == PG::PQTRANS_IDLE
+        if sql.is_a?(String) && sql.start_with?("SELECT ", "ROLLBACK", "BEGIN", "SAVEPOINT", "RELEASE", "SET ") && !sql.include?(";")
+          return
+        end
+        s = strip_pg_leading_trivia(sql)
+        return if s.empty?
+        if s.match?(COMMIT_VERB) || write_sql?(s)
+          bump_non_txn_write_epoch!
+        end
+      end
+
       def self.check!(sql)
         if ActiveRecord::Base.current_preventing_writes && write_sql?(sql)
           raise ActiveRecord::ReadOnlyError, "Write query attempted while in readonly mode: #{sql}"
@@ -3669,15 +3838,24 @@ module ActiveRecord
 
       def simple(sql)
         ::RoundhousePgPreventWritesGuard.check!(sql)
-        super
+        res = super
+        ::RoundhousePgPreventWritesGuard.note_committed_write!(sql, self)
+        res
       end
 
       def run(st)
         ::RoundhousePgPreventWritesGuard.check!(st.sql) if st.respond_to?(:sql)
-        super
+        res = super
+        ::RoundhousePgPreventWritesGuard.note_committed_write!(st.sql, self) if st.respond_to?(:sql)
+        res
       end
     end
     ::PgConn.prepend(::RoundhousePgPreventWritesGuard)
+    if defined?(::Db) && !::Db.respond_to?(:_non_txn_write_epoch)
+      ::Db.define_singleton_method(:_non_txn_write_epoch) do
+        ::RoundhousePgPreventWritesGuard.non_txn_write_epoch
+      end
+    end
   end
   class Connection
     ForeignKeyDefinition = Struct.new(:from_table, :to_table, :column, :primary_key, :on_delete, :on_update) unless const_defined?(:ForeignKeyDefinition)

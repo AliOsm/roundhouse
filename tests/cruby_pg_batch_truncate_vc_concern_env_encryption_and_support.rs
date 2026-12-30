@@ -381,6 +381,24 @@ fn cruby_postgresql_batched_truncate_and_transactional_fixture_reuse() {
                   blocked_ar = true
                 end
                 raise "expected AR write blocked" unless blocked_ar
+                # Nested PG block comments and dollar-quoted / E'...' string literals
+                ActiveRecord::Base.connection.select_value("/* outer /* nested */ UPDATE widgets */ SELECT 1")
+                ActiveRecord::Base.connection.select_value("WITH x AS (SELECT $msg$Press ) UPDATE ( to continue$msg$ AS message) SELECT * FROM x")
+                ActiveRecord::Base.connection.select_value("WITH x AS (SELECT E'foo\\' ) UPDATE (' AS msg) SELECT * FROM x")
+                blocked_nested = false
+                begin
+                  Db.exec("/* outer /* nested */ SELECT 1 */ UPDATE widgets SET name = 'blocked'")
+                rescue ActiveRecord::ReadOnlyError
+                  blocked_nested = true
+                end
+                raise "expected nested comment before write blocked" unless blocked_nested
+                blocked_escape = false
+                begin
+                  Db.exec("WITH x AS (SELECT E'foo\\\\' ) UPDATE widgets SET name = 'blocked'")
+                rescue ActiveRecord::ReadOnlyError
+                  blocked_escape = true
+                end
+                raise "expected E-string closing quote before CTE write blocked" unless blocked_escape
               end
               raise "expected restored false" if ActiveRecord::Base.current_preventing_writes
               ActiveRecord::Base.connected_to(role: :reading) do
@@ -407,5 +425,232 @@ fn cruby_postgresql_batched_truncate_and_transactional_fixture_reuse() {
         "pg prevent_writes probe failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&probe.stdout),
         String::from_utf8_lossy(&probe.stderr)
+    );
+
+    // Worker thread writing via Rails.application.executor.wrap (separate leased
+    // connection outside the test transaction) must dirty fixtures so the next
+    // transactional test starts from the seeded fixture state.
+    let worker_app = emit_and_run::empty_app()
+        .write("config/database.yml", PG_DATABASE_YML)
+        .write("db/structure.sql", PG_STRUCTURE)
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write("app/models/widget.rb", "class Widget < ApplicationRecord\nend\n")
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("test/fixtures/widgets.yml", "one:\n  name: seed-widget\n")
+        .write(
+            "test/test_helper.rb",
+            "require_relative \"../config/environment\"\nrequire \"rails/test_help\"\n",
+        )
+        .write(
+            "test/models/worker_write_txn_test.rb",
+            r#"require "test_helper"
+
+class WorkerWriteTxnTest < ActiveSupport::TestCase
+  test "01 worker writes via executor lease outside test transaction" do
+    assert_equal 1, Widget.count
+    t = Thread.new do
+      Rails.application.executor.wrap do
+        Widget.create!(name: "from-worker")
+      end
+    end
+    t.join
+  end
+
+  test "02 next transactional test sees clean seeded state after worker write" do
+    assert_equal 1, Widget.count
+    assert_equal "seed-widget", Widget.first.name
+  end
+end
+"#,
+        );
+    let (worker_emitted, worker_errors) = worker_app.emit(BuildTarget::Ruby);
+    assert!(worker_errors.is_empty(), "unexpected worker emit errors: {worker_errors:#?}");
+    let worker_out = Command::new("ruby")
+        .arg("test/models/worker_write_txn_test.rb")
+        .current_dir(&worker_emitted)
+        .env("DATABASE_URL", &pg.url)
+        .output()
+        .expect("run worker txn test");
+    assert!(
+        worker_out.status.success(),
+        "worker txn isolation failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&worker_out.stdout),
+        String::from_utf8_lossy(&worker_out.stderr)
+    );
+}
+
+#[test]
+fn cruby_wave2_include_precedence_env_guard_and_fallback_runner_hooks() {
+    let app = emit_and_run::empty_app()
+        .write("db/schema.rb", SQLITE_SCHEMA)
+        .write(
+            "config/environments/test.rb",
+            r#"Rails.application.configure do
+  next unless ENV["ENABLE_TEST_ENCRYPTION"] == "1"
+  config.active_record.encryption.primary_key = ENV.fetch("UNSET_REQUIRED_ENC_KEY")
+end
+"#,
+        )
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write("app/models/widget.rb", "class Widget < ApplicationRecord\nend\n")
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write(
+            "test/support/include_precedence_helpers.rb",
+            r#"module DirectFirstHelper
+  def direct_order_val
+    "first"
+  end
+end
+
+module DirectLastHelper
+  def direct_order_val
+    "last"
+  end
+end
+
+module MultiArgFirstHelper
+  def multi_arg_val
+    "arg-first"
+  end
+end
+
+module MultiArgSecondHelper
+  def multi_arg_val
+    "arg-second"
+  end
+end
+
+module IntegrationArgFirstHelper
+  def integration_arg_val
+    "int-first"
+  end
+end
+
+module IntegrationArgSecondHelper
+  def integration_arg_val
+    "int-second"
+  end
+end
+
+ActiveSupport::TestCase.include(DirectFirstHelper)
+ActiveSupport::TestCase.include(DirectLastHelper)
+ActiveSupport::TestCase.include(DirectFirstHelper)
+ActiveSupport::TestCase.include(MultiArgFirstHelper, MultiArgSecondHelper)
+ActionDispatch::IntegrationTest.include(IntegrationArgFirstHelper, IntegrationArgSecondHelper)
+"#,
+        )
+        .write(
+            "test/test_helper.rb",
+            "require_relative \"../config/environment\"\nrequire \"rails/test_help\"\nDir[Rails.root.join(\"test/support/**/*.rb\")].sort.each { |f| require f }\n",
+        )
+        .write(
+            "test/controllers/include_precedence_controller_test.rb",
+            r#"require "test_helper"
+
+class IncludePrecedenceControllerTest < ActionDispatch::IntegrationTest
+  test "direct includes follow Ruby MRO for multi-statement, re-include, and multi-arg calls" do
+    assert_equal "last", direct_order_val
+    assert_equal "arg-first", multi_arg_val
+    assert_equal "int-first", integration_arg_val
+  end
+end
+"#,
+        );
+
+    let (emitted, errors) = app.emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "unexpected emit errors: {errors:#?}");
+
+    // Runs without setting ENABLE_TEST_ENCRYPTION / UNSET_REQUIRED_ENC_KEY:
+    // proves the `next unless` guard prevented lifting the guarded ENV.fetch.
+    let out = Command::new("ruby")
+        .arg("test/controllers/include_precedence_controller_test.rb")
+        .current_dir(&emitted)
+        .output()
+        .expect("run include precedence test");
+    assert!(
+        out.status.success(),
+        "include precedence / env guard test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Fallback runner: `run` hook raising TestSkipped before `super` must skip
+    // without aborting subsequent classes, and `run` omitting `super` must fail
+    // with "test body did not run".
+    let skip_probe = Command::new("ruby")
+        .args([
+            "-Itest",
+            "-e",
+            r#"
+              require "test_helper"
+              class SkipInRunHookTest < ActiveSupport::TestCase
+                def run
+                  skip "not configured"
+                  super
+                end
+                def test_a
+                  raise "should not execute"
+                end
+              end
+              class AfterSkipHookTest < ActiveSupport::TestCase
+                def test_still_runs
+                  raise "mismatch" unless 1 + 1 == 2
+                end
+              end
+            "#,
+        ])
+        .current_dir(&emitted)
+        .output()
+        .expect("run fallback skip hook probe");
+    let skip_stdout = String::from_utf8_lossy(&skip_probe.stdout);
+    assert!(
+        skip_probe.status.success()
+            && skip_stdout.contains("SKIP SkipInRunHookTest#test_a: not configured")
+            && skip_stdout.contains("AfterSkipHookTest: 1 tests passed"),
+        "fallback skip-in-run hook failed:\nstdout:\n{}\nstderr:\n{}",
+        skip_stdout,
+        String::from_utf8_lossy(&skip_probe.stderr)
+    );
+
+    let unrun_probe = Command::new("ruby")
+        .args([
+            "-Itest",
+            "-e",
+            r#"
+              require "test_helper"
+              class OmittedSuperRunHookTest < ActiveSupport::TestCase
+                def run
+                  # intentionally omits super
+                end
+                def test_never_called
+                  assert true
+                end
+              end
+            "#,
+        ])
+        .current_dir(&emitted)
+        .output()
+        .expect("run fallback omitted super probe");
+    let unrun_stdout = String::from_utf8_lossy(&unrun_probe.stdout);
+    assert!(
+        !unrun_probe.status.success()
+            && unrun_stdout.contains("FAIL OmittedSuperRunHookTest#test_never_called: test body did not run"),
+        "fallback omitted-super detection failed:\nstdout:\n{}\nstderr:\n{}",
+        unrun_stdout,
+        String::from_utf8_lossy(&unrun_probe.stderr)
     );
 }

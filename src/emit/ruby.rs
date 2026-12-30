@@ -2887,6 +2887,7 @@ fn render_autorun_shim(
             writeln!(s, "__did_fail = false").unwrap();
             if transactional {
                 writeln!(s, "__ran_txn = false").unwrap();
+                writeln!(s, "__write_epoch_before = nil").unwrap();
             }
             let wrap_query_cache = transactional && executor_around_test_case;
             writeln!(s, "__run_one = -> {{").unwrap();
@@ -2973,6 +2974,9 @@ fn render_autorun_shim(
                     writeln!(s, "  end").unwrap();
                 }
             }
+            if transactional {
+                writeln!(s, "  __write_epoch_before = Db._non_txn_write_epoch if defined?(Db) && Db.respond_to?(:_non_txn_write_epoch)").unwrap();
+            }
             writeln!(s, "  if __t.respond_to?(:__rh_run_with)").unwrap();
             writeln!(s, "    __t.__rh_run_with(&__run_one)").unwrap();
             writeln!(s, "  else").unwrap();
@@ -3007,7 +3011,7 @@ fn render_autorun_shim(
             writeln!(s, "  end").unwrap();
             if transactional {
                 writeln!(s, "ensure").unwrap();
-                writeln!(s, "  if !__ran_txn || !__t.class.use_transactional_tests || (__t.respond_to?(:run) && defined?(TestBase) && __t.method(:run).owner != TestBase) || (defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?)").unwrap();
+                writeln!(s, "  if !__ran_txn || !__t.class.use_transactional_tests || (__t.respond_to?(:run) && defined?(TestBase) && __t.method(:run).owner != TestBase) || (!__write_epoch_before.nil? && defined?(Db) && Db.respond_to?(:_non_txn_write_epoch) && Db._non_txn_write_epoch != __write_epoch_before) || (defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?)").unwrap();
                 writeln!(s, "    __fixtures_dirty = true").unwrap();
                 writeln!(s, "  end").unwrap();
             }

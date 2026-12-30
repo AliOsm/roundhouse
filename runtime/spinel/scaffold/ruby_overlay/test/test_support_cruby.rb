@@ -2752,25 +2752,30 @@ if defined?(TestBase)
             failed = 0
             skipped = 0
             methods.each do |m|
-              if fixtures_dirty && defined?(SchemaSetup)
-                SchemaSetup.reset!
-                fixtures_dirty = false
-              elsif defined?(FixtureLoader) && FixtureLoader.respond_to?(:clear_caches!)
-                FixtureLoader.clear_caches!
-              end
               inst = klass.new
               inst.name = m.to_s if inst.respond_to?(:name=)
               use_txn = klass.respond_to?(:use_transactional_tests) && klass.use_transactional_tests
               custom_run = inst.respond_to?(:run) && defined?(TestBase) && inst.method(:run).owner != TestBase
+              ran_body = false
+              did_skip = false
+              did_fail = false
+              ok = true
+              ran_txn = false
+              write_epoch_before = nil
               run_one = -> do
+                ran_body = true
                 ran = -> do
                   begin
                     inst.setup
                     inst.public_send(m)
                   rescue TestSkipped => e
+                    ok = false
+                    did_skip = true
                     skipped += 1
                     puts "SKIP #{klass}##{m}: #{e.message}"
                   rescue Exception => e
+                    ok = false
+                    did_fail = true
                     failed += 1
                     puts "FAIL #{klass}##{m}: #{e.message}"
                     frame = (e.backtrace && e.backtrace[0]) ? e.backtrace[0].delete_prefix(Dir.pwd + "/") : "?"
@@ -2779,12 +2784,18 @@ if defined?(TestBase)
                     begin
                       inst.teardown
                     rescue Exception => te
-                      failed += 1
-                      puts "FAIL #{klass}##{m} (teardown): #{te.message}"
+                      if !did_fail
+                        skipped -= 1 if did_skip
+                        ok = false
+                        did_fail = true
+                        failed += 1
+                        puts "FAIL #{klass}##{m} (teardown): #{te.message}"
+                      end
                     end
                   end
                 end
                 if use_txn && defined?(ActiveRecord::Base)
+                  ran_txn = true
                   ActiveRecord::Base.transaction(joinable: false) do
                     ran.call
                     raise ActiveRecord::Rollback
@@ -2794,13 +2805,43 @@ if defined?(TestBase)
                 end
               end
               begin
+                if fixtures_dirty && defined?(SchemaSetup)
+                  SchemaSetup.reset!
+                  fixtures_dirty = false
+                elsif defined?(FixtureLoader) && FixtureLoader.respond_to?(:clear_caches!)
+                  FixtureLoader.clear_caches!
+                end
+                write_epoch_before = Db._non_txn_write_epoch if defined?(Db) && Db.respond_to?(:_non_txn_write_epoch)
                 if inst.respond_to?(:__rh_run_with)
                   inst.__rh_run_with(&run_one)
                 else
                   run_one.call
                 end
+                if !ran_body && ok
+                  ok = false
+                  did_fail = true
+                  failed += 1
+                  puts "FAIL #{klass}##{m}: test body did not run"
+                end
+              rescue TestSkipped => e
+                if !did_skip && !did_fail
+                  ok = false
+                  did_skip = true
+                  skipped += 1
+                  puts "SKIP #{klass}##{m}: #{e.message}"
+                end
+              rescue Exception => e
+                if !did_fail
+                  skipped -= 1 if did_skip
+                  ok = false
+                  did_fail = true
+                  failed += 1
+                  puts "FAIL #{klass}##{m}: #{e.message}"
+                  frame = (e.backtrace && e.backtrace[0]) ? e.backtrace[0].delete_prefix(Dir.pwd + "/") : "?"
+                  puts "  at #{e.class} #{frame}"
+                end
               ensure
-                if !use_txn || custom_run || (defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?)
+                if !use_txn || !ran_txn || custom_run || (!write_epoch_before.nil? && defined?(Db) && Db.respond_to?(:_non_txn_write_epoch) && Db._non_txn_write_epoch != write_epoch_before) || (defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?)
                   fixtures_dirty = true
                 end
               end

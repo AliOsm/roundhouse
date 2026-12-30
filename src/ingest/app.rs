@@ -23380,16 +23380,14 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
     }
 
     let wanted_seeds = test_case_wide_includes(vfs, dir)?;
-    let mut direct_base_seeds: Vec<(String, Symbol)> = Vec::new();
+    let mut direct_base_calls: Vec<(String, Vec<Symbol>)> = Vec::new();
     let mut all_classes: Vec<LibraryClass> = Vec::new();
     for entry in helper_files {
         let Some(source) = read_or_ledger(vfs, &entry)? else { continue };
         let file_str = entry.display().to_string();
-        for (base, mod_name) in direct_test_base_includes(&source, &file_str) {
-            if base != "ActiveSupport::TestCase"
-                && !direct_base_seeds.iter().any(|(b, m)| b == &base && m == &mod_name)
-            {
-                direct_base_seeds.push((base, mod_name));
+        for (base, args) in direct_test_base_includes(&source, &file_str) {
+            if base != "ActiveSupport::TestCase" && !args.is_empty() {
+                direct_base_calls.push((base, args));
             }
         }
         let Some(classes) = unwrap_or_record(ingest_library_classes(&source, &file_str))? else {
@@ -23398,7 +23396,7 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
         all_classes.extend(classes);
     }
 
-    if wanted_seeds.is_empty() && direct_base_seeds.is_empty() {
+    if wanted_seeds.is_empty() && direct_base_calls.is_empty() {
         return Ok(SharedTestHelpers {
             modules: Vec::new(),
             base_scoped: Vec::new(),
@@ -23409,21 +23407,21 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
     let wanted = expand_wanted_ruby_order(&wanted_seeds, &all_classes);
 
     let mut base_scoped: Vec<(String, LibraryClass)> = Vec::new();
-    if !direct_base_seeds.is_empty() {
+    if !direct_base_calls.is_empty() {
         let mut bases_seen: Vec<String> = Vec::new();
-        for (base, _) in &direct_base_seeds {
+        for (base, _) in &direct_base_calls {
             if !bases_seen.contains(base) {
                 bases_seen.push(base.clone());
             }
         }
         for base in bases_seen {
-            // Later `Base.include(M)` statements win in Ruby, so reverse seed order.
-            let seeds: Vec<Symbol> = direct_base_seeds
+            let calls: Vec<Vec<Symbol>> = direct_base_calls
                 .iter()
-                .rev()
                 .filter(|(b, _)| b == &base)
-                .map(|(_, m)| m.clone())
+                .map(|(_, args)| args.clone())
                 .collect();
+            let mut seeds: Vec<Symbol> = Vec::new();
+            apply_ruby_include_calls(&calls, &mut seeds);
             for mod_name in expand_wanted_ruby_order(&seeds, &all_classes) {
                 for lc in all_classes
                     .iter()
@@ -23973,11 +23971,27 @@ fn carry_included_test_helpers(
     tm.inner_classes = final_order;
 }
 
+/// Simulate Ruby's `Target.include(*args)` across a sequence of `include`
+/// statements in source order, yielding seed precedence (highest first):
+/// - A later `include` statement takes precedence over an earlier one.
+/// - Within one `include(A, B)` call, `A` takes precedence over `B` (Ruby
+///   inserts arguments right-to-left).
+/// - A module already included keeps its original position.
+fn apply_ruby_include_calls(calls: &[Vec<Symbol>], out: &mut Vec<Symbol>) {
+    for args in calls {
+        for m in args.iter().rev() {
+            if !out.contains(m) {
+                out.insert(0, m.clone());
+            }
+        }
+    }
+}
+
 /// Direct reopen-free includes at the foot of a `test/support/*.rb` file,
-/// preserving the receiver Rails test base:
-///   ActiveSupport::TestCase.include(MyHelpers)
+/// preserving the receiver Rails test base and per-statement argument groups:
+///   ActiveSupport::TestCase.include(MyHelpers, ExtraHelpers)
 ///   ActionDispatch::IntegrationTest.include(MyIntegrationHelpers)
-fn direct_test_base_includes(source: &[u8], file: &str) -> Vec<(String, Symbol)> {
+fn direct_test_base_includes(source: &[u8], file: &str) -> Vec<(String, Vec<Symbol>)> {
     let result = super::prism::parse(source, file);
     let root = result.node();
     let stmts = root
@@ -23997,13 +24011,14 @@ fn direct_test_base_includes(source: &[u8], file: &str) -> Vec<(String, Symbol)>
         if !RAILS_TEST_BASES.iter().any(|(base, _)| *base == recv) {
             continue;
         }
+        let mut args = Vec::new();
         for arg in call.arguments().into_iter().flat_map(|a| a.arguments().iter()) {
             if arg.as_constant_read_node().is_some() || arg.as_constant_path_node().is_some() {
-                out.push((
-                    recv.to_string(),
-                    Symbol::from(text(arg.location()).trim_start_matches("::")),
-                ));
+                args.push(Symbol::from(text(arg.location()).trim_start_matches("::")));
             }
+        }
+        if !args.is_empty() {
+            out.push((recv.to_string(), args));
         }
     }
     out
@@ -24024,12 +24039,13 @@ fn on_load_test_includes(source: &[u8], file: &str) -> Vec<Symbol> {
         .unwrap_or_default();
     let src = String::from_utf8_lossy(source).into_owned();
     let text = |loc: ruby_prism::Location<'_>| src[loc.start_offset()..loc.end_offset()].to_string();
+    let direct_calls: Vec<Vec<Symbol>> = direct_test_base_includes(source, file)
+        .into_iter()
+        .filter(|(base, _)| base == "ActiveSupport::TestCase")
+        .map(|(_, args)| args)
+        .collect();
     let mut out = Vec::new();
-    for (base, mod_name) in direct_test_base_includes(source, file) {
-        if base == "ActiveSupport::TestCase" && !out.contains(&mod_name) {
-            out.push(mod_name);
-        }
-    }
+    apply_ruby_include_calls(&direct_calls, &mut out);
     for stmt in stmts {
         let Some(call) = stmt.as_call_node() else { continue };
         let call_name = super::util::constant_id_str(&call.name());
@@ -24055,7 +24071,10 @@ fn on_load_test_includes(source: &[u8], file: &str) -> Vec<Symbol> {
             }
             for arg in inc.arguments().into_iter().flat_map(|a| a.arguments().iter()) {
                 if arg.as_constant_read_node().is_some() || arg.as_constant_path_node().is_some() {
-                    out.push(Symbol::from(text(arg.location()).trim_start_matches("::")));
+                    let sym = Symbol::from(text(arg.location()).trim_start_matches("::"));
+                    if !out.contains(&sym) {
+                        out.push(sym);
+                    }
                 }
             }
         }

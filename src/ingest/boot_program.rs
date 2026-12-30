@@ -88,6 +88,9 @@ pub(super) fn build<V: Vfs + ?Sized>(
         let Some(prog) = parsed.node().as_program_node() else { continue };
         let mut env_exprs: Vec<Expr> = Vec::new();
         for stmt in prog.statements().body().iter() {
+            if has_early_block_exit(&stmt) {
+                break;
+            }
             let Some(call) = stmt.as_call_node() else { continue };
             if call.name().as_slice() != b"configure" || call.arguments().is_some() {
                 continue;
@@ -111,6 +114,12 @@ pub(super) fn build<V: Vfs + ?Sized>(
             }
             let Some(body) = block.body().and_then(|b| b.as_statements_node()) else { continue };
             for inner in body.body().iter() {
+                // Stop lifting later statements in this `configure` block once an
+                // earlier statement can exit the block (`next`, `break`, `return`,
+                // `redo`) so guarded settings are never executed unconditionally.
+                if has_early_block_exit(&inner) {
+                    break;
+                }
                 let (read, _) = super::prism::scope(|| {
                     super::survey::without_recording(|| super::expr::ingest_expr(&inner, &rel))
                 });
@@ -679,6 +688,64 @@ fn references_active_record_model(
         }
     }
     let mut finder = Finder { model_names, found: false };
+    ruby_prism::Visit::visit(&mut finder, node);
+    finder.found
+}
+
+/// True when `node` contains a control-flow jump (`next`, `break`, `redo`, or
+/// `return`) that exits the enclosing block/file rather than a nested block,
+/// loop, lambda, or method body.
+fn has_early_block_exit(node: &ruby_prism::Node<'_>) -> bool {
+    struct Finder {
+        found: bool,
+        nested_block_or_loop: usize,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Finder {
+        fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) {}
+        fn visit_class_node(&mut self, _: &ruby_prism::ClassNode<'pr>) {}
+        fn visit_module_node(&mut self, _: &ruby_prism::ModuleNode<'pr>) {}
+        fn visit_singleton_class_node(&mut self, _: &ruby_prism::SingletonClassNode<'pr>) {}
+        fn visit_lambda_node(&mut self, _: &ruby_prism::LambdaNode<'pr>) {}
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            self.nested_block_or_loop += 1;
+            ruby_prism::visit_block_node(self, node);
+            self.nested_block_or_loop -= 1;
+        }
+        fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
+            self.nested_block_or_loop += 1;
+            ruby_prism::visit_while_node(self, node);
+            self.nested_block_or_loop -= 1;
+        }
+        fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
+            self.nested_block_or_loop += 1;
+            ruby_prism::visit_until_node(self, node);
+            self.nested_block_or_loop -= 1;
+        }
+        fn visit_for_node(&mut self, node: &ruby_prism::ForNode<'pr>) {
+            self.nested_block_or_loop += 1;
+            ruby_prism::visit_for_node(self, node);
+            self.nested_block_or_loop -= 1;
+        }
+        fn visit_return_node(&mut self, _: &ruby_prism::ReturnNode<'pr>) {
+            self.found = true;
+        }
+        fn visit_next_node(&mut self, _: &ruby_prism::NextNode<'pr>) {
+            if self.nested_block_or_loop == 0 {
+                self.found = true;
+            }
+        }
+        fn visit_break_node(&mut self, _: &ruby_prism::BreakNode<'pr>) {
+            if self.nested_block_or_loop == 0 {
+                self.found = true;
+            }
+        }
+        fn visit_redo_node(&mut self, _: &ruby_prism::RedoNode<'pr>) {
+            if self.nested_block_or_loop == 0 {
+                self.found = true;
+            }
+        }
+    }
+    let mut finder = Finder { found: false, nested_block_or_loop: 0 };
     ruby_prism::Visit::visit(&mut finder, node);
     finder.found
 }
