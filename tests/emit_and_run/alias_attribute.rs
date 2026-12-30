@@ -274,6 +274,22 @@ raise "written: #{Widget.read(part).inspect}" unless Widget.read(part) == "z"
     assert!(errors.iter().any(|e| e.contains("read by a String")), "{errors:#?}");
 }
 
+/// Such a read in a template no request reaches is a warning on a strict target too, as its other errors are.
+#[test]
+fn a_string_key_read_in_an_unreached_template_stops_no_strict_target() {
+    let overlay = || {
+        super::emit_and_run::real_blog()
+            .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  alias_attribute :name, :title\n")
+            .write("app/views/articles/orphan.html.erb", "<p><%= @row[\"name\"] %></p>\n")
+    };
+    let (_, errors) = overlay().emit(BuildTarget::Rust);
+    assert!(!errors.iter().any(|e| e.contains("read by a String")), "{errors:#?}");
+    let (_, errors) = overlay()
+        .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  get \"orphan\", to: \"articles#orphan\"\n")
+        .emit(BuildTarget::Rust);
+    assert!(errors.iter().any(|e| e.contains("read by a String")), "a routed template keeps the error: {errors:#?}");
+}
+
 /// A write by a String key on such a receiver stays reported: every target's `[]=` dispatches on the Symbol, so the
 /// String would match no column.
 #[test]

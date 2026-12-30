@@ -239,11 +239,13 @@ pub(crate) fn unresolved(app: &App) -> Vec<Diagnostic> {
 /// record's `[]` answers them there alone, and most are a Hash's.
 pub(crate) fn refuse_string_reads(app: &App, target: &str) -> Vec<Diagnostic> {
     let target = Symbol::from(target);
-    sites(app)
+    let mut out: Vec<_> = sites(app)
         .into_iter()
         .filter(|(_, why)| *why == STRING_READ)
         .map(|(span, why)| Diagnostic::unsupported(span, Some(target.clone()), "alias_attribute", why))
-        .collect()
+        .collect();
+    crate::analyze::warn_in_unreached_views(app, &mut out);
+    out
 }
 
 const STRING_READ: &str = "an attribute alias read by a String on a receiver whose model isn't known: a record's `[]` takes a String on the Ruby family alone";
