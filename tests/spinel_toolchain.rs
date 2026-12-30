@@ -44,6 +44,14 @@ mod paginate_array;
 mod paginate_helper_app;
 #[path = "spinel_toolchain/paginate_helper.rs"]
 mod paginate_helper;
+#[path = "support/macro_argument_block_app.rs"]
+mod macro_argument_block_app;
+#[path = "spinel_toolchain/macro_argument_block.rs"]
+mod macro_argument_block;
+#[path = "support/marked_labels_app.rs"]
+mod marked_labels_app;
+#[path = "spinel_toolchain/marked_labels.rs"]
+mod marked_labels;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "spinel_toolchain/relation_argument_forms.rs"]
@@ -419,6 +427,10 @@ mod closure_tree_app;
 mod closure_tree;
 #[path = "spinel_toolchain/prepended_form.rs"]
 mod prepended_form;
+#[path = "support/date_from_parts_app.rs"]
+mod date_from_parts_app;
+#[path = "spinel_toolchain/date_from_parts.rs"]
+mod date_from_parts;
 #[path = "support/local_object_defs_app.rs"]
 mod local_object_defs_app;
 #[path = "spinel_toolchain/local_object_defs.rs"]

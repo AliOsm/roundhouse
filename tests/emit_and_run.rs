@@ -45,6 +45,14 @@ mod paginate_array;
 mod paginate_helper_app;
 #[path = "emit_and_run/paginate_helper.rs"]
 mod paginate_helper;
+#[path = "support/macro_argument_block_app.rs"]
+mod macro_argument_block_app;
+#[path = "emit_and_run/macro_argument_block.rs"]
+mod macro_argument_block;
+#[path = "support/marked_labels_app.rs"]
+mod marked_labels_app;
+#[path = "emit_and_run/marked_labels.rs"]
+mod marked_labels;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "emit_and_run/relation_argument_forms.rs"]
@@ -208,6 +216,10 @@ mod view_defs;
 mod prepended_form_app;
 #[path = "emit_and_run/prepended_form.rs"]
 mod prepended_form;
+#[path = "support/date_from_parts_app.rs"]
+mod date_from_parts_app;
+#[path = "emit_and_run/date_from_parts.rs"]
+mod date_from_parts;
 #[path = "support/local_object_defs_app.rs"]
 mod local_object_defs_app;
 #[path = "emit_and_run/local_object_defs.rs"]
