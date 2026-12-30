@@ -2,7 +2,8 @@
 //! (active_support/delegation.rb, `generate_method_missing`). A `Data.define` block's is read in `data_factory`.
 
 use crate::app::App;
-use crate::dialect::{LibraryClass, MethodReceiver};
+use crate::build_target::BuildTarget;
+use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
 use crate::expr::{Expr, ExprNode, Literal};
 
 pub(super) fn expand(app: &mut App) {
@@ -32,8 +33,27 @@ pub(super) fn expand(app: &mut App) {
             method.name_span = crate::span::Span { file: span.file, start: span.start, end: span.start };
             method
         }));
-        lc.retain_calls(|call| !is_declaration(call));
     }
+}
+
+/// Ruby and JRuby run the two methods. Any other target drops them again, and reports the declaration it does not carry.
+pub(crate) fn settle(app: &mut App, target: BuildTarget) {
+    let runs = matches!(target, BuildTarget::Ruby | BuildTarget::Jruby);
+    for lc in app.library_classes.iter_mut().filter(|lc| lc.calls().any(is_declaration)) {
+        if !lc.methods().any(written_here) {
+            continue;
+        }
+        if runs {
+            lc.retain_calls(|call| !is_declaration(call));
+        } else {
+            // Not left to Spinel, where `public_send` on whatever is held took its analysis from minutes to over 25.
+            lc.retain_methods(|m| !written_here(m));
+        }
+    }
+}
+
+fn written_here(m: &MethodDef) -> bool {
+    m.receiver == MethodReceiver::Instance && matches!(m.name.as_str(), "method_missing" | "respond_to_missing?") && m.name_span.start == m.name_span.end
 }
 
 fn is_declaration(call: &Expr) -> bool {

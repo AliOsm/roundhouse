@@ -14,6 +14,8 @@ runs:
       with:
         targets: wasm32-wasip1
     - uses: Swatinem/rust-cache@v2
+      # Not for the check: it saved 13 to 20 s of a 100 s check for 169 MB of a cache store that is at its 10 GB limit, where another job's cache is evicted for it.
+      if: inputs.check != 'true'
       with:
         workspaces: wasm
     - name: Find the image's libclang for bindgen

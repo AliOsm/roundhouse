@@ -18735,6 +18735,8 @@ fn replayed_class_body_calls_in<'a>(lc: &'a LibraryClass, app: &App, classes: Cl
                         method.as_str(),
                         "discard_on"
                             | "retry_on"
+                            | "rescue_from"
+                            | "after_discard"
                             | "limits_concurrency"
                             // The generated methods name the queue themselves, but a job with a callback is enqueued without them.
                             | "queue_as"

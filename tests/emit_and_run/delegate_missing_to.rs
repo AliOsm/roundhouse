@@ -2,6 +2,7 @@
 //! Active Support 8.1.4's for the same classes.
 
 use super::emit_and_run;
+use roundhouse::project::BuildTarget;
 
 const PLAIN: &str = r##"class ApplicationDecorator
   delegate_missing_to :@object
@@ -109,25 +110,14 @@ fn a_class_answers_what_it_delegates_the_missing_to() {
     assert!(run.stdout.contains("ok"), "{}", run.stdout);
 }
 
-const NATIVE: &str = r##"class Desk
-  def self.title = ArticleDecorator.wrap(Article.new(title: "t", body: "a body")).title
-  def self.shout = ArticleDecorator.wrap(Article.new(title: "t", body: "a body")).shout
-  def self.tool = ApplicationDecorator.new(Tool.new).run(1)
-  def self.unit = ApplicationDecorator.new(Tool.new).run(2, unit: "m")
-  def self.series = "#{Series.new([3, 1, 2]).last} #{Series.new([3, 1, 2]).size}"
-end
-"##;
-
 #[test]
-#[ignore = "requires the Spinel toolchain"]
-fn a_class_answers_what_it_delegates_the_missing_to_natively() {
-    let run = emit_and_run::real_blog()
-        .write("app/decorators/application_decorator.rb", PLAIN)
-        .write("app/decorators/article_decorator.rb", ARTICLE)
-        .write("app/models/series.rb", SERIES)
-        .write("app/models/tool.rb", TOOL)
-        .write("app/models/desk.rb", NATIVE)
-        .run_spinel("puts [Desk.title, Desk.shout, Desk.tool, Desk.unit, Desk.series].join(\"|\")\n");
-    run.assert_passes();
-    assert!(run.stdout.contains("t|T|1cm|2m|2 3"), "{}", run.stdout);
+fn only_ruby_and_jruby_carry_it() {
+    let app = || emit_and_run::real_blog().write("app/models/series.rb", SERIES);
+    for (target, carried) in [(BuildTarget::Ruby, true), (BuildTarget::Jruby, true), (BuildTarget::Spinel, false)] {
+        let (tree, _) = app().emit(target);
+        let series = std::fs::read_to_string(tree.join("app/models/series.rb")).expect("series.rb");
+        assert_eq!(series.contains("def method_missing"), carried, "{target:?}: {series}");
+        let dropped = app().emit_warnings(target).iter().any(|d| d.message.contains("`delegate_missing_to` in the body of `Series`"));
+        assert_eq!(dropped, !carried, "{target:?}");
+    }
 }

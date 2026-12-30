@@ -1307,7 +1307,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     if !target.has_runtime_relation() {
         diags.extend(as_json_poro::rooted_resources(app, target));
     }
-    as_json_poro::apply_as_json_synthesis(app, registry);
+    as_json_poro::apply_as_json_synthesis(app, registry, target.has_runtime_relation());
     if !target.has_runtime_relation() {
         diags.extend(as_json_poro::encoded_resources(app, target));
     }
@@ -1336,6 +1336,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("current_set");
     diags.extend(mailer_class_side::apply_mailer_class_side(app));
     ran!("mailer_class_side");
+    crate::ingest::delegate_missing::settle(app, target);
     diags.extend(mailer_templates::apply_mailer_templates_for(app, target));
     ran!("mailer_templates");
     // Not on CRuby and JRuby, which replay the declarations, nor on a strict target, which refuses a job object.

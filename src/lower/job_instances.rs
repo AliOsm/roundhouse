@@ -48,10 +48,10 @@ fn each_body<'a>(app: &'a App, f: &mut impl FnMut(Option<&crate::ident::ClassId>
     }
 }
 
-fn enqueue_sends(app: &App, jobs: &BTreeSet<String>) -> Vec<Span> {
-    fn walk(e: &Expr, in_job: bool, app_defines: bool, jobs: &BTreeSet<String>, out: &mut Vec<Span>) {
+fn job_sends(app: &App, jobs: &BTreeSet<String>, name: &str) -> Vec<Span> {
+    fn walk(e: &Expr, name: &str, in_job: bool, app_defines: bool, jobs: &BTreeSet<String>, out: &mut Vec<Span>) {
         if let ExprNode::Send { recv, method, .. } = &*e.node
-            && method.as_str() == "enqueue"
+            && method.as_str() == name
         {
             let hit = match recv {
                 Some(r) if !matches!(&*r.node, ExprNode::SelfRef) => match &r.ty {
@@ -65,15 +65,15 @@ fn enqueue_sends(app: &App, jobs: &BTreeSet<String>) -> Vec<Span> {
                 out.push(e.span);
             }
         }
-        e.node.for_each_child(&mut |c| walk(c, in_job, app_defines, jobs, out));
+        e.node.for_each_child(&mut |c| walk(c, name, in_job, app_defines, jobs, out));
     }
-    let defines = |m: &MethodDef| m.name.as_str() == "enqueue";
+    let defines = |m: &MethodDef| m.name.as_str() == name;
     let app_defines = app.library_classes.iter().any(|lc| lc.methods().any(defines))
         || app.models.iter().any(|m| m.methods().any(defines));
     let mut out = Vec::new();
     each_body(app, &mut |owner, body| {
         let in_job = owner.is_some_and(|o| jobs.contains(o.0.as_str()));
-        walk(body, in_job, app_defines, jobs, &mut out);
+        walk(body, name, in_job, app_defines, jobs, &mut out);
     });
     out
 }
@@ -81,24 +81,25 @@ fn enqueue_sends(app: &App, jobs: &BTreeSet<String>) -> Vec<Span> {
 pub(super) fn enqueued(app: &App, jobs: &BTreeSet<String>) -> bool {
     !jobs.is_empty()
         && (app.library_classes.iter().any(|lc| jobs.contains(lc.name.0.as_str()) && runs_callbacks(lc))
-            || !enqueue_sends(app, jobs).is_empty())
+            || !job_sends(app, jobs, "enqueue").is_empty())
 }
 
 pub(super) fn sidekiq_refusals(app: &App, jobs: &BTreeSet<String>) -> Vec<Diagnostic> {
-    let mut spans = enqueue_sends(app, jobs);
-    spans.sort_by_key(|s| (s.file.0, s.start, s.end));
-    spans.dedup();
-    spans
-        .into_iter()
-        .map(|span| {
+    let mut out = Vec::new();
+    for (name, construct) in [("enqueue", "ActiveJob::Base#enqueue"), ("retry_job", "ActiveJob::Base#retry_job")] {
+        let mut spans = job_sends(app, jobs, name);
+        spans.sort_by_key(|s| (s.file.0, s.start, s.end));
+        spans.dedup();
+        out.extend(spans.into_iter().map(|span| {
             Diagnostic::unsupported(
                 span,
                 None,
-                "ActiveJob::Base#enqueue",
-                "under queue_adapter :sidekiq only the class's `perform_later` pushes a job to Redis; a job object's `enqueue` does not",
+                construct,
+                format!("under queue_adapter :sidekiq only the class's `perform_later` pushes a job to Redis; a job object's `{name}` does not"),
             )
-        })
-        .collect()
+        }));
+    }
+    out
 }
 
 fn own_initialize(app: &App, job: &str) -> bool {
