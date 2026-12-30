@@ -139,6 +139,19 @@ pub(super) fn apply(app: &mut App) -> Vec<Diagnostic> {
     for model in &app.models {
         let owner = records.models.get(model.name.0.as_str());
         model.methods().for_each(|m| records.report(&m.body, owner, &mut left));
+        // A declaration's, which nothing on Spinel answers where it was not written out.
+        for method in model.methods().filter(|m| m.name.as_str().starts_with(super::declared::PREFIX)) {
+            if let ExprNode::Send { recv: None, method: called, .. } = &*method.body.node
+                && Call::named(called.as_str()).is_some()
+            {
+                left.push(Diagnostic::unsupported(
+                    method.body.span,
+                    Some(Symbol::from("spinel")),
+                    "broadcast",
+                    format!("this declaration of `{}` broadcasts to or renders what is not known until it runs", model.name.0.as_str()),
+                ));
+            }
+        }
     }
     for class in &app.library_classes {
         let owner = records.models.get(class.name.0.as_str());
@@ -357,6 +370,9 @@ impl<'a> Records<'a> {
         let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return None };
         let call = Call::named(method.as_str())?;
         let span = e.span;
+        if let Some(sent) = self.where_a_stream_is_named(e, &call, owner) {
+            return Some(sent);
+        }
         if let Some(recv) = recv
             && !self.own.contains(method)
             && let Some(model) = self.named_after(recv)
@@ -416,7 +432,7 @@ impl<'a> Records<'a> {
         }
         let positional = flat(positional);
         // turbo-rails' `broadcast_render_later_to` alone names its stream with the blank parts in it.
-        if call.later && call.action == "render" && positional.iter().any(blank) {
+        if call.later && call.action == "render" && positional.iter().any(|s| blank(s) || self.may_be_nil(s)) {
             return None;
         }
         // Blank parts are left out of the name, and a broadcast to nothing but those is none.
@@ -427,7 +443,7 @@ impl<'a> Records<'a> {
             return Some(nothing);
         }
         let stream = if call.to {
-            stream_name(&positional.iter().map(|s| self.streamable(s, owner)).collect::<Option<Vec<_>>>()?)
+            self.stream(&positional, owner)?
         } else {
             stream_name(&[named(model, &record)?])
         };
@@ -568,7 +584,8 @@ impl<'a> Records<'a> {
         let span = e.span;
         let (positional, mut options) = options(args)?;
         let mut take = |name: &str| options.iter().position(|(k, _)| k.as_str() == name).map(|i| options.remove(i).1);
-        let html = match (take("partial"), take("html"), take("locals")) {
+        // `content:` is `html:` as it is given, which a call has one of.
+        let html = match (take("partial"), take("html").or_else(|| take("content")), take("locals")) {
             (Some(partial), None, locals) => {
                 let ExprNode::Lit { value: Literal::Str { value: path } } = &*partial.node else { return None };
                 Some(self.view(path, locals_of(locals)?, call.action == "render", span)?)
@@ -580,7 +597,11 @@ impl<'a> Records<'a> {
             (None, None, None) if call.action == "remove" => None,
             _ => return None,
         };
-        let stream = stream_name(&flat(positional).iter().map(|s| self.streamable(s, None)).collect::<Option<Vec<_>>>().filter(|s| !s.is_empty())?);
+        let positional = flat(positional);
+        if positional.is_empty() {
+            return None;
+        }
+        let stream = self.stream(&positional, None)?;
         let mut written = if call.action == "render" {
             if !options.is_empty() {
                 return None;
@@ -597,7 +618,7 @@ impl<'a> Records<'a> {
                 (Some(target), None) => match literal(&target) {
                     Some(id) => lit_str(&crate::lower::view_to_library::html_escape_fold(&id), span),
                     None if matches!(&*target.node, ExprNode::StringInterp { .. }) || matches!(target.ty, Some(Ty::Str)) => escaped(target, span),
-                    None => return None,
+                    None => self.element(&target, span)?,
                 },
                 (None, Some(targets)) => {
                     attributes.push_str(&format!(" targets=\"{}\"", crate::lower::view_to_library::html_escape_fold(&literal(&targets)?)));
@@ -694,12 +715,95 @@ impl<'a> Records<'a> {
         Some(escaped(text(value)?, span))
     }
 
+    /// The element a record names, or a record and a prefix: not one that may be nil, for which turbo-rails writes no target.
+    fn element(&self, target: &Expr, span: Span) -> Option<Expr> {
+        let (of, prefix) = match &*target.node {
+            ExprNode::Array { elements, .. } => match elements.as_slice() {
+                [of] => (of, None),
+                [of, prefix] => (of, Some(literal(prefix)?)),
+                _ => return None,
+            },
+            _ => (target, None),
+        };
+        // One of no known type, by the model it is named after: another answers no id of an element, and Ruby raises.
+        let model = self.model_of(of).filter(|_| matches!(of.ty, Some(Ty::Class { .. }))).or_else(|| self.named_after(of).filter(|m| !m.rowless))?;
+        // A key may be text of the app's users.
+        Some(escaped(element_id(model, of, prefix.as_deref(), span)?, span))
+    }
+
     fn named_record<'m>(&'m self, e: &Expr, model: &'m Kind<'a>, record: &Expr) -> Option<&'m Kind<'a>> {
         if matches!((&*e.node, &*record.node), (ExprNode::SelfRef, ExprNode::SelfRef)) {
             return Some(model);
         }
         // Not one that may be nil: turbo-rails writes no target for it.
         self.model_of(e).filter(|_| matches!(e.ty, Some(Ty::Class { .. })))
+    }
+
+    /// A call whose one streamable may be blank (`broadcast_append_to article` with no article, or a column's text), for which
+    /// turbo-rails sends nothing.
+    fn where_a_stream_is_named(&self, e: &Expr, call: &Call, owner: Option<&Kind>) -> Option<Expr> {
+        let ExprNode::Send { recv, args, .. } = &*e.node else { return None };
+        if !call.to || call.later && call.action == "render" || !recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) {
+            return None;
+        }
+        let (positional, _) = options(args)?;
+        let [only] = flat(positional).try_into().ok()?;
+        let only: Expr = only;
+        let span = only.span;
+        let (missing, sure) = if self.may_be_nil(&only) {
+            let Some(class) = only.ty.as_ref().map(|t| t.peel_nilable().clone()) else { return None };
+            (read(&only, "nil?"), Expr { ty: Some(class), ..only })
+        } else if matches!(&*only.node, ExprNode::Send { .. } | ExprNode::Ivar { .. }) && matches!(only.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Str)) {
+            let text = Expr { ty: Some(Ty::Str), ..Expr::new(span, ExprNode::StringInterp { parts: vec![InterpPart::Expr { expr: only.clone() }] }) };
+            let bare = Expr { ty: Some(Ty::Str), ..read(&text, "strip") };
+            (read(&bare, "empty?"), Expr { ty: Some(Ty::Str), ..Expr::new(span, ExprNode::Cast { value: only, target_ty: Ty::Str }) })
+        } else {
+            return None;
+        };
+        let mut named = e.clone();
+        if let ExprNode::Send { args, .. } = &mut *named.node {
+            args.splice(..positional.len(), [sure]);
+        }
+        let sent = self.call(&named, owner)?;
+        let cond = Expr { ty: Some(Ty::Bool), ..missing };
+        let nothing = Expr { ty: Some(Ty::Nil), ..Expr::new(e.span, ExprNode::Lit { value: Literal::Nil }) };
+        Some(Expr { ty: Some(Ty::Nil), ..Expr::new(e.span, ExprNode::If { cond, then_branch: nothing, else_branch: sent }) })
+    }
+
+    /// A record of the owner's that a `belongs_to` may not have.
+    fn may_be_nil(&self, e: &Expr) -> bool {
+        matches!(&*e.node, ExprNode::Send { recv: Some(r), args, block: None, .. } if args.is_empty() && matches!(&*r.node, ExprNode::SelfRef))
+            && matches!(e.ty, Some(Ty::Union { .. }))
+            && self.model_of(e).is_some_and(|m| !m.rowless)
+    }
+
+    /// The stream's name. turbo-rails leaves a blank part out, with its `:`, so one that may be nil brings its own.
+    fn stream(&self, parts: &[Expr], owner: Option<&Kind>) -> Option<Expr> {
+        let may_be_nil = |e: &Expr| self.may_be_nil(e);
+        let Some(sure) = parts.iter().position(|e| !may_be_nil(e)).filter(|_| parts.iter().any(may_be_nil)) else {
+            return Some(stream_name(&parts.iter().map(|s| self.streamable(s, owner)).collect::<Option<Vec<_>>>()?));
+        };
+        let mut name = Vec::new();
+        let colon = || InterpPart::Text { value: ":".to_string() };
+        for (i, part) in parts.iter().enumerate() {
+            let before = i < sure;
+            if !may_be_nil(part) {
+                if i > sure {
+                    name.push(colon());
+                }
+                name.push(InterpPart::Expr { expr: stream_name(&[self.streamable(part, owner)?]) });
+                continue;
+            }
+            let id = InterpPart::Expr { expr: read(part, "to_gid_param") };
+            let text = if before { vec![id, colon()] } else { vec![colon(), id] };
+            let mut cond = read(part, "nil?");
+            cond.ty = Some(Ty::Bool);
+            let named = Expr { ty: Some(Ty::Str), ..Expr::new(part.span, ExprNode::StringInterp { parts: text }) };
+            let mut either = Expr::new(part.span, ExprNode::If { cond, then_branch: lit_str("", part.span), else_branch: named });
+            either.ty = Some(Ty::Str);
+            name.push(InterpPart::Expr { expr: either });
+        }
+        Some(Expr { ty: Some(Ty::Str), ..Expr::new(parts[0].span, ExprNode::StringInterp { parts: name }) })
     }
 
     fn streamable(&self, e: &Expr, owner: Option<&Kind>) -> Option<Streamable> {
@@ -726,6 +830,8 @@ impl<'a> Records<'a> {
             return Some(Streamable::Record { record: e.clone() });
         }
         match &*e.node {
+            // Text `where_a_stream_is_named` asks about first.
+            ExprNode::Cast { target_ty: Ty::Str, .. } => Some(Streamable::Text { value: e.clone() }),
             // Text of its own, so never blank.
             ExprNode::StringInterp { parts } if parts.iter().any(|p| matches!(p, InterpPart::Text { value } if !value.trim().is_empty())) => {
                 Some(Streamable::Text { value: e.clone() })

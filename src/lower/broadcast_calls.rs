@@ -25,6 +25,7 @@
 //! that model — the lexical nesting IS the ownership, which
 //! the Rubydex-resolved includes already rely on.
 
+mod declared;
 pub(crate) mod records;
 pub(crate) mod suppress;
 
@@ -41,6 +42,9 @@ use super::model_to_library::broadcasts::{
 pub(crate) fn apply_broadcast_calls_lowering(app: &mut App, target: BuildTarget) -> Vec<crate::diagnostic::Diagnostic> {
     // Not CRuby or JRuby: the overlay's `Turbo::Broadcastable` answers every form there.
     let family = matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Roda | BuildTarget::Spinel);
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        declared::expand(app);
+    }
     if family {
         suppress::apply(app, target);
     }

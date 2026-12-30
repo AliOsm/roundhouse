@@ -67,7 +67,8 @@ pub(super) struct TurboStreamPartial<'a> {
 /// Parse a Turbo 8 stream `method:` option (`:morph` / `:replace`, Symbol or
 /// String literal), allowed on `replace` and `update`.
 pub(super) fn turbo_stream_method_opt<'a>(action: &str, v: &'a Expr) -> Option<&'a str> {
-    if !matches!(action, "replace" | "update") {
+    // Not one whose own signature has no `method:`, which hands it on to the render.
+    if matches!(action, "append" | "prepend" | "before" | "after" | "remove") {
         return None;
     }
     let val = match &*v.node {
@@ -108,11 +109,19 @@ pub(super) fn turbo_stream_block_method<'a>(action: &str, args: &'a [Expr]) -> O
 /// dropping any of them would render the partial wrong.
 pub(super) fn turbo_stream_partial<'a>(
     recv: Option<&Expr>,
-    method: &str,
+    method: &'a str,
     args: &'a [Expr],
 ) -> Option<TurboStreamPartial<'a>> {
-    let renders = matches!(method, "append" | "prepend" | "replace" | "update" | "before" | "after");
-    if !renders || !is_turbo_stream_builder(recv) {
+    if !is_turbo_stream_builder(recv) {
+        return None;
+    }
+    let (method, _, args) = crate::lower::view::turbo_stream_action(method, args)?;
+    turbo_stream_partial_options(method, args)
+}
+
+/// [`turbo_stream_partial`] of a call whose action is already read.
+pub(super) fn turbo_stream_partial_options<'a>(method: &'a str, args: &'a [Expr]) -> Option<TurboStreamPartial<'a>> {
+    if method == "remove" {
         return None;
     }
     let [target, opts] = args else { return None };
@@ -166,6 +175,13 @@ pub(super) fn turbo_stream_target(target: &Expr, ctx: &ViewCtx) -> Expr {
         {
             value
         }
+        // A helper that answers escaped text (`truncate`), as `h` does.
+        ExprNode::Send { recv: Some(r), method, .. }
+            if method.as_str() == "html_escape"
+                && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "ViewHelpers")) =>
+        {
+            value
+        }
         _ => view_helpers_call("html_escape", vec![send(Some(value), "to_s", Vec::new(), None, false)]),
     }
 }
@@ -174,6 +190,22 @@ fn turbo_stream_target_value(target: &Expr, ctx: &ViewCtx) -> Expr {
     use crate::expr::Literal;
     match &*target.node {
         ExprNode::Lit { value: Literal::Sym { value } } => lit_str(value.as_str().to_string()),
+        ExprNode::Const { path } => {
+            let class = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+            match ctx.model_param_keys.get(&class).filter(|_| ctx.model_lineage.contains_key(&class)) {
+                Some(key) => lit_str(format!("new_{key}")),
+                None => rewrite_helpers_in_expr(target, ctx),
+            }
+        }
+        // `[record, :prefix]`, as `dom_id` takes the two.
+        ExprNode::Array { elements, .. }
+            if elements.len() <= 2 && elements.first().is_some_and(|e| {
+                is_model_typed(e, ctx) || !matches!(e.ty, Some(Ty::Str | Ty::Sym)) && bare_record_name(e).is_some_and(|n| ctx.model_singulars.contains(&n))
+            }) =>
+        {
+            view_helpers_call("dom_id", elements.iter().map(|e| rewrite_helpers_in_expr(e, ctx)).collect())
+        }
+        _ if is_model_typed(target, ctx) => view_helpers_call("dom_id", vec![rewrite_helpers_in_expr(target, ctx)]),
         ExprNode::Var { name, .. } | ExprNode::Ivar { name } => {
             let is_str = ctx.str_ivars.contains(name.as_str())
                 || matches!(
@@ -216,6 +248,46 @@ pub(super) fn turbo_stream_fragment_call(action: &str, target: Expr, html: Expr)
     )
 }
 
+/// The element's `target`, or `targets` where `all`: a selector as written, and `#` before a record's id.
+pub(super) fn turbo_stream_named(target: &Expr, all: bool, ctx: &ViewCtx) -> Expr {
+    let value = turbo_stream_target(target, ctx);
+    // Not the text a `dom_id(…)` of the call's own answers, which is the selector as written.
+    let called = matches!(&*target.node, ExprNode::Send { method, .. } if method.as_str() == "dom_id");
+    let record = match &*turbo_stream_target_value(target, ctx).node {
+        ExprNode::Send { method, .. } => method.as_str() == "dom_id" && !called,
+        _ => matches!(&*target.node, ExprNode::Const { .. }),
+    };
+    if !(all && record) {
+        return value;
+    }
+    string_interp(vec![InterpPart::Text { value: "#".to_string() }, InterpPart::Expr { expr: in_an_attribute(value) }])
+}
+
+/// Text for an attribute: a record's key may be its users' own.
+fn in_an_attribute(value: Expr) -> Expr {
+    let settled = match &*value.node {
+        ExprNode::Lit { .. } => true,
+        ExprNode::Send { method, .. } => method.as_str() == "html_escape",
+        _ => false,
+    };
+    if settled { value } else { view_helpers_call("html_escape", vec![value]) }
+}
+
+/// The element with its content: a selector's is written here, as no target's `Broadcasts` takes one.
+pub(super) fn turbo_stream_element(action: &str, all: bool, target: Expr, html: Expr, turbo_method: Option<&str>) -> Expr {
+    if !all {
+        return turbo_stream_fragment_with_method_call(action, target, html, turbo_method);
+    }
+    let method = turbo_method.map(|m| format!(" method=\"{m}\"")).unwrap_or_default();
+    string_interp(vec![
+        InterpPart::Text { value: format!("<turbo-stream{method} action=\"{action}\" targets=\"") },
+        InterpPart::Expr { expr: target },
+        InterpPart::Text { value: "\"><template>".to_string() },
+        InterpPart::Expr { expr: html },
+        InterpPart::Text { value: "</template></turbo-stream>".to_string() },
+    ])
+}
+
 pub(super) fn turbo_stream_fragment_with_method_call(
     action: &str,
     target: Expr,
@@ -255,10 +327,9 @@ pub(super) fn emit_turbo_stream_fragment(
 
     let emit_call = |action: &str, target_expr: Expr, html_expr: Expr| -> Expr {
         if ts.targets_attr {
-            let escaped_targets = view_helpers_call("html_escape", vec![send(Some(target_expr), "to_s", Vec::new(), None, false)]);
             let mut parts = vec![
                 InterpPart::Text { value: format!("<turbo-stream action=\"{action}\" targets=\"") },
-                InterpPart::Expr { expr: escaped_targets },
+                InterpPart::Expr { expr: target_expr },
             ];
             if ts.content.is_some() {
                 parts.push(InterpPart::Text { value: "\"><template>".to_string() });
@@ -273,11 +344,7 @@ pub(super) fn emit_turbo_stream_fragment(
         }
     };
 
-    let target = if ts.targets_attr {
-        rewrite_helpers_in_expr(ts.target, ctx)
-    } else {
-        turbo_stream_target(ts.target, ctx)
-    };
+    let target = turbo_stream_named(ts.target, ts.targets_attr, ctx);
 
     let html = match ts.content {
         None => lit_str(String::new()),
@@ -326,6 +393,10 @@ pub(super) fn emit_turbo_stream_fragment(
                     }
                 }
             }
+            // Its partial is one this pass cannot name; its `to_s` would be `#<Message>`.
+            if is_model_typed(content, ctx) {
+                return None;
+            }
             send(Some(rewrite_helpers_in_expr(content, ctx)), "to_s", Vec::new(), None, false)
         }
     };
@@ -355,7 +426,15 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
     use ViewHelperKind::*;
     match kind {
         TurboStreamFrom { streamables } => {
+            if let Some(refused) = blank_streamables(streamables) {
+                return Some(refused);
+            }
             let (name, channel) = view_stream_from(streamables, ctx)?;
+            if let Some(ExprNode::Hash { entries, .. }) = streamables.last().map(|a| &*a.node)
+                && (entries.len() != 1 || channel_option(streamables.last()?).is_none())
+            {
+                return Some(stream_source(name, entries, ctx));
+            }
             Some(view_helpers_call("turbo_stream_from", vec![name, channel]))
         }
         // `attrs` is a Hash literal whose VALUES can themselves be a
@@ -857,6 +936,53 @@ fn view_stream_from(streamables: &[Expr], ctx: &ViewCtx) -> Option<(Expr, Expr)>
     Some((name, str_lit(channel)))
 }
 
+/// `turbo_stream_from nil` and its like, which Rails refuses. One that is blank only as it runs is not asked.
+fn blank_streamables(streamables: &[Expr]) -> Option<Expr> {
+    let blank = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Nil } | ExprNode::Hash { .. } => true,
+        ExprNode::Lit { value: Literal::Str { value } } => value.trim().is_empty(),
+        _ => false,
+    };
+    streamables.iter().all(blank).then(|| {
+        let error = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ArgumentError")] });
+        send(None, "raise", vec![error, lit_str("streamables can't be blank".to_string())], None, true)
+    })
+}
+
+/// The source element with attributes of the call's own, in the order Rails' merge leaves them: the caller's as written, with
+/// `channel` among them, then the name.
+fn stream_source(name: Expr, entries: &[(Expr, Expr)], ctx: &ViewCtx) -> Expr {
+    let default = || lit_str("Turbo::StreamsChannel".to_string());
+    let mut parts = vec![InterpPart::Text { value: "<turbo-cable-stream-source".to_string() }];
+    let mut named = false;
+    for (k, v) in entries {
+        if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "channel") {
+            named = true;
+            let hash = Expr::new(v.span, ExprNode::Hash { entries: vec![(k.clone(), v.clone())], kwargs: true });
+            let channel = channel_option(&hash).map(lit_str).unwrap_or_else(|| {
+                let given = rewrite_helpers_in_expr(v, ctx);
+                let read = send(Some(given.clone()), "to_s", Vec::new(), None, false);
+                let cond = send(Some(given), "nil?", Vec::new(), None, false);
+                Expr::new(v.span, ExprNode::If { cond, then_branch: default(), else_branch: read })
+            });
+            parts.extend(super::turbo_frames::rendered_attr("channel", channel));
+        } else if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value: name } } if name.as_str() == "signed-stream-name")
+            || matches!(&*k.node, ExprNode::Lit { value: Literal::Str { value } } if value == "signed-stream-name")
+        {
+            // The name's own replaces it.
+        } else {
+            append_attr_parts(&mut parts, &[(k.clone(), rewrite_helpers_in_expr(v, ctx))]);
+        }
+    }
+    if !named {
+        parts.extend(super::turbo_frames::rendered_attr("channel", default()));
+    }
+    parts.push(InterpPart::Text { value: " signed-stream-name=\"".to_string() });
+    parts.push(InterpPart::Expr { expr: view_helpers_call("signed_stream_name", vec![name]) });
+    parts.push(InterpPart::Text { value: "\"></turbo-cable-stream-source>".to_string() });
+    string_interp(parts)
+}
+
 /// `channel:` out of a trailing options hash, as a String.
 ///
 /// Rails accepts a String or a class name (`channel: RoomChannel`) and
@@ -1000,7 +1126,7 @@ fn view_stream_name(streamables: &[Expr], ctx: &ViewCtx) -> Option<Expr> {
 
 /// Whether the analyzer typed `e` as one of the app's models (a nilable
 /// one included: a record's GlobalID is what it contributes either way).
-fn is_model_typed(e: &Expr, ctx: &ViewCtx) -> bool {
+pub(super) fn is_model_typed(e: &Expr, ctx: &ViewCtx) -> bool {
     match e.ty.as_ref().map(Ty::peel_nilable) {
         Some(Ty::Class { id, .. }) => ctx.model_lineage.get(id.0.as_str()).is_some_and(|l| !l.is_empty()),
         _ => false,
@@ -1533,6 +1659,33 @@ fn typed_record_path(ctx: &ViewCtx, model: &str, record: &Expr) -> Option<Expr> 
     let param = if ctx.slug_models.contains(&singular) { "to_param" } else { "id" };
     let member = send(Some(record.clone()), param, Vec::new(), None, false);
     Some(super::member_path_call(ctx, &helper, member))
+}
+
+pub(super) fn record_url(record: &Expr, ctx: &ViewCtx) -> Option<Expr> {
+    if let ExprNode::Send { recv: Some(class), method, .. } = &*record.node
+        && method.as_str() == "new"
+        && let ExprNode::Const { path } = &*class.node
+    {
+        // One with no row has no page of its own: its collection's.
+        let name = path.iter().map(|s| snake_case(s.as_str())).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("_");
+        let helper = format!("{}_path", crate::naming::pluralize_snake(&name));
+        return (ctx.route_helper_arity.get(helper.as_str()) == Some(&0)).then(|| route_helpers_call(&helper, Vec::new()));
+    }
+    let by_type = match record.ty.as_ref().map(Ty::peel_nilable) {
+        Some(Ty::Class { id, .. }) => typed_record_path(ctx, id.0.as_str(), record),
+        _ => None,
+    };
+    let member = by_type.or_else(|| emit_url_arg(record, ctx, true))?;
+    let Some(Ty::Class { id, .. }) = record.ty.as_ref().map(Ty::peel_nilable) else { return Some(member) };
+    let collection = format!("{}_path", crate::naming::pluralize_snake(&snake_case(id.0.as_str()).replace("::", "_")));
+    // Not one a call answers, which would be made again to be asked.
+    if ctx.route_helper_arity.get(collection.as_str()) != Some(&0) || bare_record_name(record).is_none() {
+        return Some(member);
+    }
+    let mut saved = send(Some(record.clone()), "persisted?", Vec::new(), None, false);
+    saved.ty = Some(Ty::Bool);
+    let either = ExprNode::If { cond: saved, then_branch: member, else_branch: route_helpers_call(&collection, Vec::new()) };
+    Some(Expr { ty: Some(Ty::Str), ..Expr::new(record.span, either) })
 }
 
 /// Translate the URL-position argument (`link_to text, URL, opts`)

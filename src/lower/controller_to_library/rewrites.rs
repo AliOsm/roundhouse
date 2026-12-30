@@ -5553,6 +5553,10 @@ fn turbo_stream_render_body(
         return Err("the value is not a `turbo_stream.<action>(…)` builder call; markup built by \
                     app code (a responder, a helper) is not lowered");
     };
+    // One `lower::view_calls` gave a partial of its own.
+    if matches!(&*recv.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str()).eq(["Views", "StreamCalls"])) {
+        return Ok(value.clone());
+    }
     let is_builder = match &*recv.node {
         ExprNode::Send { recv: None, method, args, block: None, .. } => {
             method.as_str() == "turbo_stream" && args.is_empty()

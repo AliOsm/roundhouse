@@ -699,10 +699,30 @@ mod partial_named_name;
 mod named_segments_contract;
 #[path = "emit_and_run/named_segments.rs"]
 mod named_segments;
+#[path = "support/controller_turbo_streams.rs"]
+mod controller_turbo_streams_contract;
+#[path = "emit_and_run/controller_turbo_streams.rs"]
+mod controller_turbo_streams;
+#[path = "support/turbo_counts.rs"]
+mod turbo_counts_contract;
+#[path = "emit_and_run/turbo_counts.rs"]
+mod turbo_counts;
+#[path = "support/view_test_calls.rs"]
+mod view_test_calls_contract;
+#[path = "emit_and_run/view_test_calls.rs"]
+mod view_test_calls;
+#[path = "support/turbo_view_helpers.rs"]
+mod turbo_view_helpers_contract;
+#[path = "emit_and_run/turbo_view_helpers.rs"]
+mod turbo_view_helpers;
 #[path = "support/turbo_target_escape.rs"]
 mod turbo_target_escape_contract;
 #[path = "emit_and_run/turbo_target_escape.rs"]
 mod turbo_target_escape;
+#[path = "support/broadcasts_declared.rs"]
+mod broadcasts_declared_contract;
+#[path = "emit_and_run/broadcasts_declared.rs"]
+mod broadcasts_declared;
 #[path = "support/turbo_forms.rs"]
 mod turbo_forms_contract;
 #[path = "emit_and_run/turbo_forms.rs"]
