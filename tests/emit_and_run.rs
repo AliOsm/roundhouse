@@ -23062,6 +23062,10 @@ mod solid_queue_surface;
 mod included_block_attribute_writes;
 #[path = "support/included_block_app.rs"]
 mod included_block_app;
+#[path = "support/accessor_without_default_app.rs"]
+mod accessor_without_default_app;
+#[path = "emit_and_run/accessor_without_default.rs"]
+mod accessor_without_default;
 #[path = "emit_and_run/included_block_statements.rs"]
 mod included_block_statements;
 #[path = "emit_and_run/concern_call_order.rs"]
@@ -24843,6 +24847,10 @@ mod key_named_validator_listed;
 mod presence_reads_delegated_column;
 #[path = "emit_and_run/sti_subclass_validators_listed.rs"]
 mod sti_subclass_validators_listed;
+#[path = "support/sti_with_options_app.rs"]
+mod sti_with_options_app;
+#[path = "emit_and_run/sti_with_options.rs"]
+mod sti_with_options;
 #[path = "emit_and_run/validates_on_context_constant.rs"]
 mod validates_on_context_constant;
 #[path = "emit_and_run/validates_with_built_once_listed.rs"]

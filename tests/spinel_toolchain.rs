@@ -121,6 +121,10 @@ mod haml_class_shortcut_merge;
 mod haml_class_shortcut_merge_native;
 #[path = "support/included_block_app.rs"]
 mod included_block_app;
+#[path = "support/accessor_without_default_app.rs"]
+mod accessor_without_default_app;
+#[path = "spinel_toolchain/accessor_without_default.rs"]
+mod accessor_without_default;
 #[path = "spinel_toolchain/included_block_statements.rs"]
 mod included_block_statements;
 #[path = "spinel_toolchain/lobsters_zero.rs"]
@@ -1109,6 +1113,10 @@ mod view_captured_local;
 mod view_captured_local_app;
 #[path = "spinel_toolchain/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
+#[path = "support/sti_with_options_app.rs"]
+mod sti_with_options_app;
+#[path = "spinel_toolchain/sti_with_options.rs"]
+mod sti_with_options;
 #[path = "support/sti_subclass_associations_app.rs"]
 mod sti_subclass_associations_app;
 #[path = "spinel_toolchain/stdlib_singleton.rs"]
