@@ -5,23 +5,29 @@
 //! put into it before then is saved. The emitted writer dumps it at once, and only the object its reader answers is
 //! written back.
 //!
-//! Only an empty Hash or Array: one with Symbol keys reads them as Strings once cast. Only where the value is used. A
-//! receiver that may answer another record the second time (`Lamp.first`, an ivar a writer sets) is held in a local.
+//! Only a Hash or Array that is read back as it was given, so none with a Symbol, which is a String once cast. Only where
+//! the value is used. A receiver that may answer another record the second time (`Lamp.first`, an ivar a writer sets) is
+//! held in a local.
 
 use crate::app::App;
 use crate::det::{HashMap, HashSet};
-use crate::expr::{BoolOpKind, BoolOpSurface, Expr, ExprNode, LValue, OpAssignOp};
+use crate::expr::{BoolOpKind, BoolOpSurface, Expr, ExprNode, LValue, Literal, OpAssignOp};
 use crate::ident::{ClassId, Symbol, VarId};
 use crate::ty::Ty;
 
 pub(crate) fn apply(app: &mut App) {
     let mut columns: HashSet<Symbol> = HashSet::default();
+    let mut texts: HashSet<Symbol> = HashSet::default();
     let mut others: HashMap<ClassId, HashSet<Symbol>> = HashMap::default();
     for model in &app.models {
         let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
         for column in &table.columns {
-            if super::column_slot::ColumnSlot::classify(column, model).is_json() {
+            let slot = super::column_slot::ColumnSlot::classify(column, model);
+            if slot.is_json() {
                 columns.insert(column.name.clone());
+                if slot.is_hstore() {
+                    texts.insert(column.name.clone());
+                }
             } else if !super::model_to_library::associations::model_defines_instance_method(model, &column.name) {
                 others.entry(model.name.clone()).or_default().insert(column.name.clone());
             }
@@ -36,7 +42,7 @@ pub(crate) fn apply(app: &mut App) {
     };
     let readers = app.library_classes.iter().map(reads).collect();
     let parents = app.library_classes.iter().filter_map(|c| Some((c.name.clone(), c.parent.clone()?)));
-    let mut pass = Pass { columns, others, readers, parents: parents.collect(), locals: HashSet::default() };
+    let mut pass = Pass { columns, texts, others, readers, parents: parents.collect(), locals: HashSet::default() };
     super::for_each_owned_hook_body(app, &mut |owner, body| pass.body(body, owner));
     for view in &mut app.views {
         pass.body(&mut view.body, None);
@@ -46,6 +52,8 @@ pub(crate) fn apply(app: &mut App) {
 
 struct Pass {
     columns: HashSet<Symbol>,
+    /// Those a hstore column has, whose values are read back as Strings.
+    texts: HashSet<Symbol>,
     /// A model's columns that hold no decoded value, read by the reader every column has.
     others: HashMap<ClassId, HashSet<Symbol>>,
     /// The readers of those names a class that is no such model (a subclass of one) defines.
@@ -84,7 +92,7 @@ impl Pass {
     /// class is a model whose own column of that name is of another type, and may answer a String.
     fn takes(&self, e: &Expr, owner: Option<&ClassId>) -> bool {
         let ExprNode::OpAssign { target: LValue::Attr { recv, name }, op: OpAssignOp::OrOr, value } = &*e.node else { return false };
-        if !empty_collection(value) || !self.columns.contains(name) {
+        if !self.columns.contains(name) || !read_back_as_given(value, self.texts.contains(name)) {
             return false;
         }
         // Its type first: in the block of an `instance_eval` it is not the body's owner.
@@ -166,10 +174,30 @@ fn classes(ty: &Ty) -> Vec<&ClassId> {
     }
 }
 
-fn empty_collection(value: &Expr) -> bool {
+/// A Hash or Array literal whose keys are Strings and whose values the column's cast leaves as they are.
+fn read_back_as_given(value: &Expr, texts: bool) -> bool {
+    let kept = |value: &Expr| match &*value.node {
+        ExprNode::Lit { value: Literal::Str { .. } | Literal::Nil } => true,
+        ExprNode::Lit { value: Literal::Int { .. } | Literal::Float { .. } | Literal::Bool { .. } } => !texts,
+        ExprNode::Lit { .. } => false,
+        ExprNode::Hash { .. } | ExprNode::Array { .. } => !texts && read_back_as_given(value, false),
+        // One of a type not known here is read back too: that the value is saved comes before what it is cast to.
+        _ => value.ty.as_ref().is_none_or(|ty| kept_type(ty, texts)),
+    };
     match &*value.node {
-        ExprNode::Hash { entries, .. } => entries.is_empty(),
-        ExprNode::Array { elements, .. } => elements.is_empty(),
+        ExprNode::Hash { entries, .. } => {
+            entries.iter().all(|(key, value)| matches!(&*key.node, ExprNode::Lit { value: Literal::Str { .. } }) && kept(value))
+        }
+        ExprNode::Array { elements, .. } => elements.iter().all(kept),
+        _ => false,
+    }
+}
+
+fn kept_type(ty: &Ty, texts: bool) -> bool {
+    match ty {
+        Ty::Union { variants } => variants.iter().all(|ty| kept_type(ty, texts)),
+        Ty::Int | Ty::Float | Ty::Bool => !texts,
+        Ty::Str | Ty::Nil | Ty::Untyped | Ty::Var { .. } => true,
         _ => false,
     }
 }

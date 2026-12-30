@@ -20855,7 +20855,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
             // Not an app's method of such a name: `self.score = text.to_i` there casts by hand.
             if !checked.is_empty()
                 && m.name_span.is_synthetic()
-                && (m.name.as_str() == "assign_attribute"
+                && (matches!(m.name.as_str(), "assign_attribute" | "_assign_mass_attribute" | "update" | "update!")
                     || m.name.as_str().starts_with("from_params")
                     || (m.name.as_str().starts_with("from_") && m.name.as_str().ends_with("_params"))
                     || m.name.as_str().starts_with("update_from_")
@@ -21046,6 +21046,8 @@ fn unwrap_numericality_cast(rhs: &Expr) -> Option<Expr> {
         {
             Some(args[0].clone())
         }
+        // `update`'s, of the untyped value it was given.
+        ExprNode::Cast { value, .. } => Some(value.clone()),
         _ => None,
     }
 }

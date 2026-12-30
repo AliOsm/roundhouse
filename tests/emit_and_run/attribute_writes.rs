@@ -8,6 +8,26 @@ use super::emit_and_run::{Overlay, empty_app};
 
 const COLUMNS: &str = "    t.integer \"room_id\"\n    t.string \"name\"\n    t.string \"nick\"\n    t.string \"type\"\n    t.decimal \"price\", precision: 8, scale: 2\n    t.datetime \"seen_at\"\n    t.json \"prefs\"\n    t.text \"notes\"\n    t.text \"tags\"\n    t.text \"marks\"\n    t.json \"extra\"\n";
 
+const BADGE_COLUMNS: &str = "    t.string \"name\"\n    t.string \"token\"\n    t.string \"code\"\n    t.integer \"kind\", default: 0\n    t.integer \"score\"\n    t.json \"extra\"\n    t.integer \"room_id\"\n";
+
+const PINNED: &str = "class Pinned < ApplicationRecord\n  self.abstract_class = true\n  belongs_to :room, optional: true\nend\n";
+
+/// A default computed for each record, and an association of its abstract class.
+const BADGE: &str = r#"class Badge < Pinned
+  enum :kind, { plain: 0, gold: 1 }
+  attribute :token, :string, default: -> { Badge.fresh }
+  attribute :code, :string, default: -> { " AB " }
+  normalizes :code, with: ->(value) { value.strip.downcase }
+  validates :score, numericality: true, allow_nil: true
+
+  def self.fresh = Room.create!(title: "fresh").title
+
+  def both=(value)
+    self.name = value
+  end
+end
+"#;
+
 const LAMP: &str = r#"class Lamp < ApplicationRecord
   belongs_to :room, optional: true
   store_accessor :prefs, :color, :level
@@ -15,6 +35,8 @@ const LAMP: &str = r#"class Lamp < ApplicationRecord
   serialize :tags, type: Array, coder: YAML
   serialize :marks, coder: BlankCoder
   attr_accessor :memo
+  before_save { throw :abort if name == "halt" }
+  validates :name, exclusion: { in: ["refused"] }
 
   def nick=(value)
     super(value.to_s.upcase)
@@ -58,6 +80,21 @@ const LAMP: &str = r#"class Lamp < ApplicationRecord
   def fill_extra
     (self.extra ||= {}).class.name
   end
+
+  # Not an empty Hash, and read back as it was given.
+  def self.filled_with(count)
+    lamp = Lamp.new(name: "with")
+    (lamp.prefs ||= { "z" => 0, "in" => { "on" => true }, "n" => count })["k"] = "v"
+    lamp.save!
+    Lamp.find(lamp.id).prefs
+  end
+
+  # With a Symbol it is not: Rails has the Hash itself here.
+  def self.symbol_kept
+    (Lamp.new.prefs ||= { z: 0 })[:z]
+  end
+
+  def name!(value) = update_attribute!(:name, value)
 
   def self.filled_desk
     desk = DeskLamp.new(name: "desk")
@@ -137,6 +174,24 @@ const SHADE: &str = r#"class Shade
 end
 "#;
 
+/// The table of badges once more: an inherited association's own writer, and a scope of the same key.
+const TOKEN: &str = r#"class Token < Pinned
+  self.table_name = "badges"
+  default_scope { where(room_id: Token.home) }
+
+  def self.home = 7
+
+  def room=(value)
+    super
+    self.name = value.title
+  end
+
+  def both=(value)
+    self.name = value
+  end
+end
+"#;
+
 const ROOM: &str = r#"class Room < ApplicationRecord
   has_many :lamps
   has_one :spot, class_name: "Lamp"
@@ -190,6 +245,21 @@ check "in turn, last", lamp.name, "y"
 lamp.update(prefs: { "k" => 2 }, color: "red")
 check "a Hash last", Lamp.find(lamp.id).prefs, { "k" => 2 }
 
+made = Lamp.new(memo: "a", both: "c")
+check "new in turn", [made.name, made.memo], ["c", "c"]
+made = Lamp.new(both: "c", name: "a", nick: "n")
+check "new in turn, last", [made.name, made.memo, made.nick], ["a", "c", "N"]
+check "new, a Hash after", Lamp.new(color: "red", prefs: { "k" => 2 }).prefs, { "k" => 2 }
+check "created in turn", Lamp.find(Lamp.create!(name: "x", both: "y").id).name, "y"
+made = Lamp.create!(name: "priced")
+check "update_attribute!", [made.name!("refused"), Lamp.find(made.id).name], [true, "refused"]
+halted = begin
+  made.name!("halt")
+rescue ActiveRecord::RecordNotSaved
+  :refused
+end
+check "halted", halted, :refused
+
 room = Room.create!(title: "r")
 child = Lamp.create!(room_id: room.id, name: "c", prefs: { "k" => 1 })
 room.update!(lamps_attributes: [{ id: child.id, color: "blue", nick: "xyz" }])
@@ -218,6 +288,8 @@ check "filled over a value", Lamp.filled(Lamp.create!(name: "b", prefs: { "k" =>
 Lamp.create!(name: "first")
 check "a record read twice", Lamp.first_filled, { "k" => "v" }
 check "a subclass's record", Lamp.filled_desk, { "k" => "v" }
+check "filled with values", Lamp.filled_with(2), { "z" => 0, "in" => { "on" => true }, "n" => 2, "k" => "v" }
+check "a Symbol key", Lamp.symbol_kept, 0
 Lamp.create!(name: "own")
 check "a local of the same name", Lamp.beside_own_local, "mine"
 check "a writer that keeps it as nil", Lamp.new.fill_extra, "Hash"
@@ -229,6 +301,11 @@ check "no model", Shade.new.fill, "Hash"
 check "no model's own reader", Shade.new.note, { "k" => "v" }
 check "a class's attribute", Shade.tag, [1]
 check "an empty value stored as NULL", Lamp.new.mark, "Hash"
+badge = Badge.new(token: "x", kind: :gold, extra: { "a" => 1 }, room: room, both: "b")
+check "a default not computed", [badge.token, badge.kind, badge.extra, badge.name, Room.where(title: "fresh").count], ["x", "gold", { "a" => 1 }, "b", 0]
+check "an abstract class's association", [badge.room_id, Badge.new(room_id: nil, room: room).room_id, Badge.new(room: room, room_id: nil).room_id, Badge.new(room_id: 1, room: nil).room_id], [room.id, room.id, nil, nil]
+check "a default normalized", Badge.new.code, "ab"
+check "a default computed", [Badge.new.token, Badge.new.kind], ["fresh", "plain"]
 room.hang(%w[p q])
 check "built", Lamp.where(name: %w[p q]).order(:name).map(&:prefs), [{ "k" => "p" }, { "k" => "q" }]
 "##;
@@ -251,6 +328,28 @@ desk.update_attribute(:price, 1r / 4)
 raise "price: #{Lamp.find(desk.id).price}" unless Lamp.find(desk.id).price == 0.25
 desk.assign_attributes(sized: { "w" => 1 }, name: "wide")
 raise "a Hash last: #{desk.sized}" unless desk.sized == "wide 1"
+made = Lamp.new("both" => "c", "name" => 999, price: "1.5", room: room)
+check "new, cast", [made.name, made.memo, made.price, made.room.title], ["999", "c", 1.5, "r"]
+made = DeskLamp.new(arm: "long", nick: "n", name: "wide", sized: { "w" => 1 })
+check "new in a scope", Lamp.create_with(prefs: { "k" => 1 }).new(color: "red").prefs, { "k" => 1, "color" => "red" }
+badge = Badge.new(score: "abc")
+check "new, no number", [badge.valid?, Badge.new(score: "7").valid?, Badge.new(score: "7").score], [false, true, 7]
+badge = Badge.new
+badge.assign_attributes(score: "abc")
+check "assigned, no number", badge.valid?, false
+badge = Badge.create!(name: "n", score: 1)
+check "updated, no number", [badge.update(score: "abc"), Badge.find(badge.id).score], [false, 1]
+check "updated", [badge.update(score: "7"), Badge.find(badge.id).score, badge.update(score: nil), Badge.find(badge.id).score], [true, 7, true, nil]
+shared = { "k" => 1 }
+check "new, a Hash last", [Lamp.new(prefs: shared, color: "red").prefs, Lamp.new("prefs" => shared, "color" => "red").prefs], [shared, shared]
+check "new in a scope, by name", Lamp.create_with(prefs: shared).new("color" => "red").prefs, { "k" => 1, "color" => "red" }
+check "new in a scope, a Hash last", Lamp.create_with(prefs: shared, name: "s").new(prefs: { "k" => 2 }, color: "red").prefs, { "k" => 2 }
+check "new over a scope", [Lamp.where(name: "s").new(both: "c", name: "x").name, Lamp.create_with(both: "s").new(name: "x", both: "c").name], ["x", "c"]
+check "new after a scope", [Lamp.new(prefs: shared, color: "red").prefs, shared], [{ "k" => 1 }, { "k" => 1 }]
+check "a subclass's writer of a column", [TallLamp.new(room_id: 1).room_id, TallLamp.new.room_id], [2, nil]
+check "a writer of an inherited association", [Token.new(room: room).name, Token.new(room: room, name: "n").name, Token.new.room_id], ["r", "n", 7]
+check "an inherited association over a scope", Token.new(room: room).room_id, room.id
+check "new of a subclass", [made.nick, made.sized, made.type], ["N", "wide 1", "DeskLamp"]
 [nil, []].each do |given|
   desk.update(given)
   raise "updated with #{given.inspect}"
@@ -268,6 +367,9 @@ end
 "##;
 
 const DESK_LAMP: &str = "class DeskLamp < Lamp\n  attr_accessor :name_raw\n  attr_reader :sized\n\n  def sized=(value)\n    @sized = \"#{name} #{value[\"w\"]}\"\n  end\n\n  def arm=(value)\n    self.nick = value\n  end\nend\n";
+
+/// A writer that takes no nil, on a record that is only built.
+const TALL_LAMP: &str = "class TallLamp < Lamp\n  def room_id=(value)\n    super(value + 1)\n  end\nend\n";
 
 /// Methods of Room that answer a Hash for a text column, which Spinel types as a String.
 const NOTES: &str = r#"  # A text column read through the json one.
@@ -314,12 +416,14 @@ fn app() -> Overlay {
     empty_app()
         .write(
             "db/schema.rb",
-            &format!("ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"lamps\", force: :cascade do |t|\n{COLUMNS}  end\n\n  create_table \"rooms\", force: :cascade do |t|\n    t.string \"title\"\n    t.string \"type\"\n    t.text \"prefs\"\n    t.text \"notes\"\n    t.json \"settings\"\n  end\nend\n"),
+            &format!("ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"lamps\", force: :cascade do |t|\n{COLUMNS}  end\n\n  create_table \"rooms\", force: :cascade do |t|\n    t.string \"title\"\n    t.string \"type\"\n    t.text \"prefs\"\n    t.text \"notes\"\n    t.json \"settings\"\n  end\n\n  create_table \"badges\", force: :cascade do |t|\n{BADGE_COLUMNS}  end\nend\n"),
         )
         .write("app/models/application_record.rb", BASE)
         .write("app/models/blank_coder.rb", CODER)
         .write("app/models/shade.rb", SHADE)
         .write("app/models/lamp.rb", LAMP)
+        .write("app/models/pinned.rb", PINNED)
+        .write("app/models/badge.rb", BADGE)
         .write("app/models/desk_lamp.rb", DESK_LAMP)
         .write("app/models/room.rb", ROOM)
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
@@ -329,6 +433,8 @@ fn app() -> Overlay {
 fn an_attribute_write_goes_through_the_records_writer() {
     app()
         .write("app/models/attic.rb", ATTIC)
+        .write("app/models/tall_lamp.rb", TALL_LAMP)
+        .write("app/models/token.rb", TOKEN)
         .write("app/models/room.rb", &room_with_notes())
         .run_ruby(&format!("{WRITES}{SUBCLASS}")).assert_passes();
 }
@@ -374,9 +480,11 @@ ActiveRecord::Schema.verbose = false
 ActiveRecord::Schema.define do
   create_table(:lamps) do |t|
 {COLUMNS}  end
+  create_table(:badges) do |t|
+{BADGE_COLUMNS}  end
   create_table(:rooms) {{ |t| t.string :title; t.string :type; t.text :prefs; t.text :notes; t.json :settings }}
 end
-{BASE}{CODER}{SHADE}{LAMP}{DESK_LAMP}{room}{ATTIC}{WRITES}{SUBCLASS}"#
+{BASE}{CODER}{SHADE}{LAMP}{DESK_LAMP}{PINNED}{BADGE}{TALL_LAMP}{TOKEN}{room}{ATTIC}{WRITES}{SUBCLASS}"#
     );
     let Some(out) = prerequisite::output_of(std::process::Command::new("ruby").args(["-e", &script])) else {
         return;

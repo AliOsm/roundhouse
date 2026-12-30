@@ -40,7 +40,7 @@ const ATTR_METHODS: &[&str] = &[
     "first_or_initialize", "where", "not", "rewhere", "find_by", "find_by!",
     "find_or_create_by", "find_or_create_by!", "find_or_initialize_by",
     "create_or_find_by", "create_or_find_by!",
-    "exists?", "update", "update!", "update_all", "update_attribute",
+    "exists?", "update", "update!", "update_all", "update_attribute", "update_attribute!",
     "update_columns", "assign_attributes", "where_scope",
     // `user_params.merge(role: :administrator)` — campfire builds the
     // attribute hash and hands it straight to `User.new`.

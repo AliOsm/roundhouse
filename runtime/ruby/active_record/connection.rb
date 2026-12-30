@@ -862,6 +862,12 @@ module ActiveRecord
       nil
     end
 
+    # Each name `new` was given, in turn.
+    def _each_attribute_given(attrs)
+      attrs.each { |name, _value| yield name }
+      nil
+    end
+
     # Each name `update` was given, those of a Hash value last, as Rails assigns them.
     def _each_attribute_in_turn(attrs)
       attrs.each { |name, value| yield name unless value.is_a?(Hash) }
@@ -3000,6 +3006,13 @@ module ActiveRecord
     def update_attribute(name, value)
       _assign_mass_attribute(name.to_s, value)
       save_after_validation
+    end
+
+    # `update_attribute`, raising where a callback halts the save.
+    def update_attribute!(name, value)
+      _assign_mass_attribute(name.to_s, value)
+      save_after_validation!
+      true
     end
 
     # Rails' `save` runs inside a transaction (`with_transaction_

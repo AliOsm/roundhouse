@@ -406,6 +406,21 @@ module ActiveRecord
       attributes
     end
 
+    # A Hash value last, as Rails assigns it, but not one of the relation the record is built in: Rails assigns that first.
+    def _each_attribute_given(attrs)
+      given = _attributes_given(attrs)
+      last = nil
+      given.each do |name, value|
+        if value.is_a?(Hash) && !ActiveRecord::Relation::SCOPE_HASHES.key?(value)
+          (last ||= []) << name.to_sym
+        else
+          yield name.to_sym
+        end
+      end
+      last&.each { |name| yield name }
+      nil
+    end
+
     # A permitted `<Resource>Params` keeps the names as Strings.
     def _each_attribute_in_turn(attrs)
       given = _attributes_given(attrs)
