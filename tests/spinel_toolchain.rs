@@ -1982,6 +1982,10 @@ mod rescue_from_env_guard;
 mod url_options_hash_local_app;
 #[path = "spinel_toolchain/url_options_hash_local.rs"]
 mod url_options_hash_local;
+#[path = "support/validates_associated_app.rs"]
+mod validates_associated_app;
+#[path = "spinel_toolchain/validates_associated.rs"]
+mod validates_associated;
 #[path = "support/formless_collection_select_app.rs"]
 mod formless_collection_select_app;
 #[path = "spinel_toolchain/formless_collection_select.rs"]
