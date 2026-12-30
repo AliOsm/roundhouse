@@ -385,6 +385,18 @@ fn shape_of(list: &Expr) -> Option<Shape> {
         })
 }
 
+/// An element that reads the same where the form runs: a Symbol, a named read, or readers called on one (`@card.loan`).
+fn read_again(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { .. } } | ExprNode::Ivar { .. } => true,
+        // Not one that makes a record: the form would make a second.
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. } => {
+            args.is_empty() && !method.as_str().ends_with('!') && !matches!(method.as_str(), "new" | "build" | "create" | "dup" | "clone") && read_again(recv)
+        }
+        _ => local_read(e).is_some(),
+    }
+}
+
 /// A list's elements, or the record itself when the render passed it bare.
 fn list_elements(list: &Expr) -> Vec<Expr> {
     match &*list.node {
@@ -823,7 +835,7 @@ fn list_assignments(
         } => {
             let entry = out.entry(name.clone()).or_insert_with(|| Some(Vec::new()));
             match (&*value.node, in_block, entry.as_mut()) {
-                (ExprNode::Array { .. }, false, Some(lists)) if shape_of(value).is_some() => {
+                (ExprNode::Array { elements, .. }, false, Some(lists)) if shape_of(value).is_some() || elements.iter().all(read_again) => {
                     lists.push(value.clone())
                 }
                 _ => *entry = None,

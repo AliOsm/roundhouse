@@ -2102,7 +2102,17 @@ fn classify_form_with_components(
     // .persisted?`, `[:mod, tag].id`, and (with the namespaced view
     // dir) a literal slash in the helper name — three refusals from
     // one hole, found on the lobsters mod forms.
-    if let Some((record, record_singular, scope_prefix)) = scoped_record_form(&model) {
+    let scoped = scoped_record_form(&model);
+    // Not left to the plain record below: it would ask the list itself for `persisted?` and `id`.
+    if scoped.is_none() && matches!(&*model.node, ExprNode::Array { .. }) {
+        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+            model.span,
+            None,
+            "form record list",
+            "a form whose record is a list with an element of no known model: each names a segment of the form's URL",
+        ));
+    }
+    if let Some((record, record_singular, scope_prefix)) = scoped {
         let record_plural = crate::naming::pluralize_snake(&record_singular);
         let member_name = format!("{scope_prefix}_{record_singular}_path");
         let collection_name = format!(
@@ -2575,11 +2585,22 @@ fn nested_resource_form(
                 parts.push(singular.clone());
                 parents.push((element.clone(), singular));
             }
+            // `@card.loan`: its model names the segment, never the method (`loan.owner` holding a Reader is `reader`).
+            _ if matches!(element.ty.as_ref().map(|t| t.peel_nilable()), Some(crate::ty::Ty::Class { .. })) => {
+                let singular = parent_model_key(element, "", ctx);
+                parts.push(singular.clone());
+                parents.push((element.clone(), singular));
+            }
             _ => return None,
         }
     }
-    // Scope symbols alone are `scoped_record_form`'s.
-    if parents.is_empty() {
+    // Scope symbols alone are `scoped_record_form`'s, where the record is a name.
+    let named = match &*child.node {
+        ExprNode::Var { .. } | ExprNode::Ivar { .. } => true,
+        ExprNode::Send { recv: None, args, block: None, .. } => args.is_empty(),
+        _ => false,
+    };
+    if parents.is_empty() && named {
         return None;
     }
     let prefix_name = parts.join("_");

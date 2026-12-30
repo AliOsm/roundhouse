@@ -9,6 +9,10 @@
 mod formless_builder_handed_app;
 #[path = "emit_and_run/formless_builder_handed.rs"]
 mod formless_builder_handed;
+#[path = "support/association_in_form_list_app.rs"]
+mod association_in_form_list_app;
+#[path = "emit_and_run/association_in_form_list.rs"]
+mod association_in_form_list;
 #[path = "support/formless_fields_for_app.rs"]
 mod formless_fields_for_app;
 #[path = "emit_and_run/formless_fields_for.rs"]
