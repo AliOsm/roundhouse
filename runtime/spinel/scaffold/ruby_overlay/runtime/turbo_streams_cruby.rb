@@ -272,17 +272,24 @@ module Turbo
 
     def run
       loop do
-        left = @lock.synchronize { @due - Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+        work = nil
+        left = @lock.synchronize do
+          rest = @due - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          work, @work = @work, nil unless rest.positive?
+          rest
+        end
         if left.positive?
           sleep(left)
           next
         end
-        work = @lock.synchronize { @work.tap { @work = nil } }
-        work&.call
+        begin
+          work&.call
+        rescue StandardError => e
+          Rails.logger.error("Turbo refresh not sent: #{e.class}: #{e.message}")
+        end
+        # Not the thread's end alone: work given while the last was sent has no other thread.
         return if @lock.synchronize { @work.nil? && (@timer = nil; true) }
       end
-    rescue StandardError => e
-      Rails.logger.error("Turbo refresh not sent: #{e.class}: #{e.message}")
     end
   end
 
@@ -331,7 +338,11 @@ module Turbo
     end
 
     def debounce
-      @debouncer.debounce { yield.tap { @thread[@key] = nil } }
+      @debouncer.debounce do
+        yield
+      ensure
+        @thread[@key] = nil
+      end
     end
 
     def wait = @debouncer.wait
@@ -351,7 +362,9 @@ module Turbo
       end
 
       def refresh_debouncer_for(*streamables, request_id: nil)
-        ThreadDebouncer.for("turbo-refresh-debouncer-#{Turbo::Streams::StreamName.stream_name_from([*streamables, request_id])}")
+        # Without the parts the name leaves out, and apart from the request's: "a:b" may end a stream's own.
+        parts = streamables.flatten.reject { |part| part.nil? || part == false || (part.is_a?(String) && part.strip.empty?) }
+        ThreadDebouncer.for("turbo-refresh-debouncer-#{Turbo::Streams::StreamName.stream_name_from(parts)}\0#{request_id}")
       end
     end
   end

@@ -96,6 +96,9 @@ impl Forms {
         };
         let named = |e: &Expr, name: &str| matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name);
         let mut take = |name: &str| entries.iter().position(|(k, _)| named(k, name)).map(|i| entries.remove(i).1);
+        if take("allow_inferred_rendering").is_some() {
+            return None;
+        }
         let (target, content) = match positional {
             [target] => (target, None),
             [target, content] => (target, Some(content)),

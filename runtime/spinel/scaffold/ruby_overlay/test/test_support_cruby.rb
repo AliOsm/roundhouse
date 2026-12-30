@@ -584,7 +584,7 @@ class TestBase
 
   # A route helper a test names as it runs (`send("edit_#{name}_url")`); one it names itself is written out.
   def method_missing(name, *args, **options, &block)
-    path = name.to_s.delete_suffix("_url").delete_suffix("_path") + "_path"
+    path = name.to_s.sub(/_(url|path)\z/, "_path")
     return super unless name.end_with?("_url", "_path") && RouteHelpers.respond_to?(path)
     path = options.empty? ? RouteHelpers.public_send(path, *args) : RouteHelpers.public_send(path, *args, **options)
     name.end_with?("_url") ? ActionView::ViewHelpers.url_for_path(path) : path
@@ -592,7 +592,7 @@ class TestBase
 
   def respond_to_missing?(name, include_private = false)
     name = name.to_s
-    (name.end_with?("_url", "_path") && RouteHelpers.respond_to?(name.delete_suffix("_url").delete_suffix("_path") + "_path")) || super
+    (name.end_with?("_url", "_path") && RouteHelpers.respond_to?(name.sub(/_url\z/, "_path"))) || super
   end
 
   private
