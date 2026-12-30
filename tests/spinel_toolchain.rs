@@ -56,10 +56,6 @@ mod formless_builder_handed;
 mod numbered_fields_for_app;
 #[path = "spinel_toolchain/numbered_fields_for.rs"]
 mod numbered_fields_for;
-#[path = "support/bigdecimal_methods_app.rs"]
-mod bigdecimal_methods_app;
-#[path = "spinel_toolchain/bigdecimal_methods.rs"]
-mod bigdecimal_methods;
 #[path = "support/formless_fields_for_app.rs"]
 mod formless_fields_for_app;
 #[path = "spinel_toolchain/formless_fields_for.rs"]
@@ -769,6 +765,10 @@ mod after_commit_on_list;
 mod after_commit_on_list_app;
 #[path = "spinel_toolchain/decimal_scale.rs"]
 mod decimal_scale;
+#[path = "support/bigdecimal_methods_app.rs"]
+mod bigdecimal_methods_app;
+#[path = "spinel_toolchain/bigdecimal_methods.rs"]
+mod bigdecimal_methods;
 #[path = "support/decimal_scale_app.rs"]
 mod decimal_scale_app;
 #[path = "spinel_toolchain/attributes_writer.rs"]

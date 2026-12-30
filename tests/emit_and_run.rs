@@ -13,10 +13,6 @@ mod formless_builder_handed;
 mod numbered_fields_for_app;
 #[path = "emit_and_run/numbered_fields_for.rs"]
 mod numbered_fields_for;
-#[path = "support/bigdecimal_methods_app.rs"]
-mod bigdecimal_methods_app;
-#[path = "emit_and_run/bigdecimal_methods.rs"]
-mod bigdecimal_methods;
 #[path = "support/formless_fields_for_app.rs"]
 mod formless_fields_for_app;
 #[path = "emit_and_run/formless_fields_for.rs"]
@@ -22737,6 +22733,10 @@ mod url_helpers_include;
 mod length_is_in_within;
 #[path = "emit_and_run/bigdecimal_clamp.rs"]
 mod bigdecimal_clamp;
+#[path = "support/bigdecimal_methods_app.rs"]
+mod bigdecimal_methods_app;
+#[path = "emit_and_run/bigdecimal_methods.rs"]
+mod bigdecimal_methods;
 #[path = "emit_and_run/partial_binop.rs"]
 mod partial_binop;
 #[path = "emit_and_run/union_block_params.rs"]
