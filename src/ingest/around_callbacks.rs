@@ -130,6 +130,7 @@ fn exits_method(model: &Model, exits: &[(u8, Symbol)]) -> MethodDef {
     let mut exprs: Vec<Expr> = exits.iter().map(|(_, name)| call(name.as_str(), None)).collect();
     // A parent's, of another write.
     exprs.push(call("", Some(vec![])));
+    exprs.push(Expr::new(span, ExprNode::Lit { value: Literal::Nil }));
     method.name = Symbol::from("_around_exits");
     method.body = Expr::new(span, ExprNode::Seq { exprs });
     method.visibility = crate::dialect::MethodVisibility::Public;
