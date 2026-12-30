@@ -579,7 +579,12 @@ module ActiveJob
       when Module
         error.is_a?(spec)
       when String
-        error.class.ancestors.any? { |a| a.name == spec }
+        named = begin
+          const_get(spec)
+        rescue NameError
+          nil
+        end
+        named.is_a?(Module) && error.is_a?(named)
       else
         false
       end
@@ -1043,6 +1048,15 @@ module ActiveJob
         enqueued_ok = true
       end
       enqueued_ok ? self : false
+    end
+
+    def retry_job(options = {})
+      placed = [@scheduled_at, @queue_name, @priority, @executions]
+      # Not the count so far, as Rails writes it: the try that takes the payload here does not add its own.
+      @executions = executions.to_i + 1
+      enqueue(options.slice(:wait, :wait_until, :queue, :priority))
+    ensure
+      @scheduled_at, @queue_name, @priority, @executions = placed
     end
 
     private

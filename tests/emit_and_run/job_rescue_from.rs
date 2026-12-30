@@ -89,6 +89,17 @@ const DROP: &str = r##"class DropJob < ActiveJob::Base
 end
 "##;
 
+const AGAIN: &str = r##"class AgainJob < ActiveJob::Base
+  class Error < StandardError; end
+  queue_as :low
+  rescue_from("Error") { |e| executions < 3 ? retry_job(wait: 5, queue: :slow) : Trail.add("over #{queue_name} #{e.message}") }
+  def perform(n)
+    Trail.add("try #{executions} #{n}")
+    raise Error, "e"
+  end
+end
+"##;
+
 const TEST: &str = r##"require "test_helper"
 
 class JobRescueTest < ActiveJob::TestCase
@@ -112,6 +123,11 @@ class JobRescueTest < ActiveJob::TestCase
   test "a queued job" do
     perform_enqueued_jobs { PickJob.perform_later("arg") }
     assert_equal ["handle ArgumentError arg"], Trail.take
+  end
+
+  test "a handler that queues the job again" do
+    perform_enqueued_jobs { AgainJob.perform_later(7) }
+    assert_equal ["try 1 7", "try 2 7", "try 3 7", "over slow e"], Trail.take
   end
 
   test "the error behind the one raised" do
@@ -146,6 +162,7 @@ fn a_job_rescues_what_its_handlers_name() {
         .write("app/jobs/pick_job.rb", PICK)
         .write("app/jobs/cause_job.rb", CAUSE)
         .write("app/jobs/drop_job.rb", DROP)
+        .write("app/jobs/again_job.rb", AGAIN)
         .write("test/models/job_rescue_test.rb", TEST)
         .run_test("test/models/job_rescue_test.rb")
         .assert_passes();
