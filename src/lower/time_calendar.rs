@@ -85,8 +85,11 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
             return;
         }
     }
-    if let ExprNode::Send { recv: Some(r), method, .. } = &mut *expr.node {
+    if let ExprNode::Send { recv: Some(r), method, args, .. } = &mut *expr.node {
         if is_time_const(r) && method.as_str() == "use_zone" {
+            for zone in args {
+                *zone = zone_name_arg(zone);
+            }
             *r = Expr::new(r.span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] });
             return;
         }

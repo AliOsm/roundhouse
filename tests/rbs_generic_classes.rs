@@ -2931,6 +2931,20 @@ fn rust_checks_nullable_generic_constructor_and_keyword_arguments() {
 }
 
 #[test]
+fn generic_factory_cannot_pass_a_class_ivar_to_new() {
+    let classes = parse_library_with_rbs(
+        b"class Slot\n def initialize(x); @x=x; end\n def self.load; self.new(@saved); end\nend",
+        "class Slot[T]\n @x: T\n self.@saved: String\n def initialize: (T x) -> void\n def self.load: () -> Slot[String]\nend",
+        "slot.rb",
+    ).unwrap();
+    assert!(rust::emit_library_classes(&classes).unwrap_err().contains("Slot.load uses a class instance variable"));
+    let (_, diagnostics) = roundhouse::emit::diagnostics::scope(|| {
+        kotlin::emit_library_class_result(&classes[0]).unwrap()
+    });
+    assert!(format!("{diagnostics:?}").contains("generic class storage"));
+}
+
+#[test]
 fn generic_class_storage_never_aliases_an_instance_field() {
     let classes = parse_library_with_rbs(
         b"class Slot\n def initialize(x); @x=x; end\n def self.save(x); @x=x; end\n def self.last; @x; end\nend",

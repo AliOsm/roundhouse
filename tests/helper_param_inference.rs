@@ -34,6 +34,8 @@ fn helper_app(view_body: Expr) -> App {
         body: view_body,
         strict_locals: None,
         analysis_only: false,
+        broadcast_locals: Vec::new(),
+        any_record: false,
         jbuilder: false,
     });
     app

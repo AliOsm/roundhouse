@@ -176,6 +176,18 @@ pub(crate) fn expand(app: &mut App, target: &str) -> Vec<crate::diagnostic::Diag
     diagnostics
 }
 
+/// Whether [`expand`] takes `expr`, a statement of `model`'s body.
+pub(crate) fn expands(app: &App, model: &crate::dialect::Model, expr: &crate::expr::Expr) -> bool {
+    if !validates_call(expr) {
+        return false;
+    }
+    let Some(call) = app.each_validator_calls.iter().find(|c| c.model == model.name && c.span == expr.span) else { return false };
+    generated_source(call, "check", &mut 0).is_some_and(|src| {
+        src.is_empty()
+            || super::validates_with::ingest_source_with_constants(&src, &model.name, &super::validates_with::constants_at(&app.sources, call.span)).is_some()
+    })
+}
+
 /// A target without the expansion: every kept call's keys are dropped and
 /// reported for `target`, and its built-in rules run.
 pub(crate) fn refuse(app: &mut App, target: &str) -> Vec<crate::diagnostic::Diagnostic> {

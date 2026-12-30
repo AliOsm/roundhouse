@@ -137,6 +137,11 @@ if defined?(ActionController::CookieJar)
           assigns = h[:assigns] || assigns
         elsif source.nil? && target.nil? && (args.first.is_a?(Symbol) || args.first.is_a?(String))
           target = args.first.to_s
+        elsif source.nil? && target.nil? && args.first.respond_to?(:to_partial_path)
+          record = args.first
+          target = record.to_partial_path
+          is_partial = true
+          locals = { target.split("/").last.to_sym => record }.merge(locals)
         end
         if source.nil? && !target.nil? && defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:render_view_dynamic)
           view_path = target.to_s
@@ -165,6 +170,8 @@ if defined?(ActionController::CookieJar)
           assigns.each { |k, v| ctrl.instance_variable_set(:"@#{k}", v) } if assigns.is_a?(Hash)
           prev_ctrl = ActionController::Current.controller if defined?(ActionController::Current)
           prev_req = ActionController::Current.request if defined?(ActionController::Current)
+          prev_over = Thread.current[:turbo_request_over]
+          Thread.current[:turbo_request_over] = false
           begin
             if defined?(ActionController::Current)
               ActionController::Current.controller = ctrl
@@ -181,6 +188,7 @@ if defined?(ActionController::CookieJar)
               ActionController::Current.controller = prev_ctrl
               ActionController::Current.request = prev_req
             end
+            Thread.current[:turbo_request_over] = prev_over
           end
         end
         return "" if source.nil?
@@ -335,6 +343,8 @@ if defined?(ActionController::CookieJar)
           ctrl.request = req
           prev_ctrl = ActionController::Current.controller if defined?(ActionController::Current)
           prev_req = ActionController::Current.request if defined?(ActionController::Current)
+          prev_over = Thread.current[:turbo_request_over]
+          Thread.current[:turbo_request_over] = false
           begin
             if defined?(ActionController::Current)
               ActionController::Current.controller = ctrl
@@ -359,6 +369,7 @@ if defined?(ActionController::CookieJar)
               ActionController::Current.controller = prev_ctrl
               ActionController::Current.request = prev_req
             end
+            Thread.current[:turbo_request_over] = prev_over
           end
           hdrs = { "Content-Type" => ctrl.content_type.to_s }
           if ctrl.respond_to?(:headers) && ctrl.headers.respond_to?(:size)
@@ -412,54 +423,7 @@ if defined?(ActionController::CookieJar)
   end
 end
 
-# Rails / turbo-rails `Turbo.with_request_id` and `request-id` attribute on
-# refresh broadcasts, plus `broadcast.action_cable` instrumentation on CRuby.
-module Turbo
-  def self.current_request_id
-    Thread.current[:__rh_turbo_request_id]
-  end
-
-  def self.current_request_id=(request_id)
-    Thread.current[:__rh_turbo_request_id] = request_id
-  end
-
-  def self.with_request_id(request_id)
-    previous = current_request_id
-    self.current_request_id = request_id
-    yield
-  ensure
-    self.current_request_id = previous
-  end
-
-  if defined?(Turbo::StreamsChannel)
-    class StreamsChannel
-      def self.broadcast_refresh_to(*streamables, **attributes)
-        parts = streamables.flatten.reject do |streamable|
-          streamable.nil? || streamable == false || (streamable.is_a?(String) && streamable.strip.empty?)
-        end
-        return nil if parts.empty?
-        attrs = attributes.dup
-        rid = attrs.delete(:request_id) || attrs.delete("request_id") || Turbo.current_request_id
-        attr_str = +""
-        attr_str << " request-id=\"#{ActionView::ViewHelpers.html_escape(rid.to_s)}\"" if rid && !rid.to_s.empty?
-        attrs.each do |k, v|
-          next if v.nil?
-          attr_name = k.to_s.tr("_", "-")
-          next if attr_name.downcase == "action"
-          attr_str << ActionView::ViewHelpers.tag_attr(attr_name, v)
-        end
-        Broadcasts.record(
-          action: :refresh,
-          stream: Turbo::Streams::StreamName.stream_name_from(parts),
-          target: "",
-          html: "",
-          attributes: attr_str
-        )
-      end
-    end
-  end
-end
-
+# `broadcast.action_cable` instrumentation on CRuby.
 if defined?(Broadcasts)
   module RhBroadcastActionCableInstrumentation
     def record(action:, stream:, target:, html:, attributes: "")

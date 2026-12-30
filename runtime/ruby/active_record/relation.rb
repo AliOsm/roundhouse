@@ -2138,6 +2138,7 @@ module ActiveRecord
     # for `"table".` eager-load references so `IN (SELECT "components"."id" ...)`
     # does not trigger a spurious outer `LEFT OUTER JOIN "components"`.
     def strip_select_subqueries(sql)
+      return sql unless sql.include?("(")
       out = +""
       i = 0
       n = sql.length

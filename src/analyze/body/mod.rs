@@ -118,6 +118,7 @@ mod pagy;
 mod association_relation;
 mod send;
 pub(crate) use send::HashEnumerator;
+pub(crate) use send::is_bigdecimal;
 mod active_storage;
 mod buffered_stdlib;
 pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE, is_param_value};
@@ -3709,11 +3710,8 @@ impl<'a> BodyTyper<'a> {
                         if !params.chains(method, i) {
                             continue;
                         }
-                        match self.relation_argument(a, ctx) {
-                            Some(Ok(rel)) => {
-                                a.ty = Some(rel);
-                                a.decisions |= crate::expr::RELATION_ARGUMENT;
-                            }
+                        match self.mark_relation_argument(a, ctx) {
+                            Some(Ok(rel)) => a.ty = Some(rel),
                             Some(Err(())) => a.set_diagnostic(Some(crate::diagnostic::DiagnosticKind::Unsupported {
                                 target: None,
                                 construct: Symbol::from("records passed as a relation"),
@@ -4213,6 +4211,15 @@ impl<'a> BodyTyper<'a> {
                 ) {
                     return t;
                 }
+                // `ApplicationController.render(…)`, the class's own renderer, answers the text: the table's `render` is an
+                // action's, which writes the response and answers nothing.
+                if method.as_str() == "render"
+                    && !args.is_empty()
+                    && matches!(recv.as_ref().map(|r| &*r.node), Some(ExprNode::Const { path }) if path.last().is_some_and(|s| s.as_str().ends_with("Controller")))
+                    && !self.defines_class_method(recv_ty.as_ref(), "render")
+                {
+                    return Ty::Str;
+                }
                 // `async_count` answers a Promise of that same count.
                 if let Some(t) = self.async_count_ty(
                     recv.as_ref(),
@@ -4595,10 +4602,11 @@ impl<'a> BodyTyper<'a> {
                 {
                     return ty;
                 }
-                // Not a Float argument: CRuby's `BigDecimal(Float)` needs a precision and spinel's package has none.
+                // Not a Float argument: CRuby's `BigDecimal(Float)` needs a precision, and raises. Any other answers a
+                // BigDecimal or raises, whatever it is, but for `exception: false`.
                 if recv.is_none() && method.as_str() == "BigDecimal" && args.len() == 1 && block.is_none()
                     && matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
-                    && matches!(args[0].ty.as_ref(), Some(Ty::Str | Ty::Int))
+                    && !matches!(args[0].ty.as_ref(), Some(Ty::Float)) && !matches!(&*args[0].node, ExprNode::Hash { .. })
                     && !self.app_defines(ctx.self_ty.as_ref(), method)
                 {
                     return send::bigdecimal();

@@ -63,6 +63,28 @@ require_relative "action_cable"
 require_relative "broadcasts"
 
 module Turbo
+  # The namespace of `ingest::turbo_native`'s pages.
+  module Native
+  end
+
+  # What a class includes: on Spinel its calls are written out (`lower::broadcast_calls::records`), so it holds none.
+  module Broadcastable
+    # The switch is a class's own: a subclass's records and every other class's are sent.
+    def self.suppressing(class_name)
+      before = Thread.current[:turbo_suppressed] || []
+      Thread.current[:turbo_suppressed] = before + [class_name]
+      yield
+    ensure
+      Thread.current[:turbo_suppressed] = before
+    end
+
+    def self.suppressed?(class_name)
+      quiet = Thread.current[:turbo_suppressed]
+      return false if quiet.nil?
+      quiet.include?(class_name)
+    end
+  end
+
   module Streams
     module StreamName
       # turbo-rails' `signed_stream_verifier` is an ordinary
@@ -211,6 +233,40 @@ module Turbo
 
   SIGNED_STREAM_VERIFIER = SignedStreamVerifier.new
 
+  # The id the browser gave the request being served, so that it skips the refresh its own change causes: turbo-rails'
+  # `Turbo::RequestIdTracking`, read where it is asked for instead of set around every action.
+  def self.current_request_id
+    serving = served_request
+    # One given for this request, which may be nil for a refresh that names none; an earlier request's is not this one's.
+    return Thread.current[:turbo_request_id] if Thread.current[:turbo_request_id_in] == serving_key(serving)
+    return nil if serving.nil?
+    serving.headers["X-Turbo-Request-Id"]
+  end
+
+  def self.current_request_id=(request_id)
+    Thread.current[:turbo_request_id] = request_id
+    Thread.current[:turbo_request_id_in] = serving_key(served_request)
+  end
+
+  def self.with_request_id(request_id)
+    before = Thread.current[:turbo_request_id]
+    before_in = Thread.current[:turbo_request_id_in].to_s
+    self.current_request_id = request_id
+    yield
+  ensure
+    Thread.current[:turbo_request_id] = before
+    Thread.current[:turbo_request_id_in] = before_in
+  end
+
+  # nil in a test's own code, between its requests: `Current` still holds the last.
+  def self.served_request
+    Thread.current[:turbo_request_over] == true ? nil : ActionController::Current.request
+  end
+
+  def self.serving_key(request)
+    request.nil? ? "none" : "request #{request.object_id}"
+  end
+
   def self.signed_stream_verifier
     SIGNED_STREAM_VERIFIER
   end
@@ -324,17 +380,9 @@ module Turbo
     # calls this directly (an auction house's `Broadcasts.refresh(*s)`),
     # so the name is built here, by the one runtime spelling.
     #
-    # NOT YET: the `request-id` attribute. turbo-rails stamps the refresh
-    # with the id of the request that caused it (`Turbo.current_request
-    # _id`, from the `X-Turbo-Request-Id` header), so the browser that
-    # made the change skips the refresh it already has. Without it that
-    # browser refetches its page once more; every other subscriber sees
-    # exactly what Rails sends.
-    #
     # `**attributes` is turbo-rails' signature, and it is here so a
     # caller's `request_id:` (or any attribute) binds to it rather than
-    # landing in `streamables` as a Hash and renaming the stream. The
-    # attributes are not yet written onto the element, the gap above.
+    # landing in `streamables` as a Hash and renaming the stream.
     def self._rh_turbo_attributes_html(attrs)
       return "" if attrs.nil?
       return attrs if attrs.is_a?(String)
@@ -357,7 +405,8 @@ module Turbo
       if target.is_a?(String) || target.is_a?(Symbol)
         target.to_s
       elsif defined?(ActionView::RecordIdentifier) && ActionView::RecordIdentifier.respond_to?(:dom_id)
-        dom = ActionView::RecordIdentifier.dom_id(target)
+        # `[record, :prefix]`, as `dom_id` takes the two.
+        dom = target.is_a?(Array) ? ActionView::RecordIdentifier.dom_id(target[0], target[1]) : ActionView::RecordIdentifier.dom_id(target)
         selector ? "##{dom}" : dom
       elsif target.respond_to?(:id)
         base = target.class.name.to_s.split("::").last.gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase
@@ -378,10 +427,6 @@ module Turbo
         else
           Thread.current[:view_broadcast_rendering] = true
         end
-        if respond_to?(:_rh_render_turbo_stream_partial, true)
-          rendered = _rh_render_turbo_stream_partial(partial, locals || {})
-          return rendered.to_s unless rendered.nil?
-        end
         if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:render_view_dynamic)
           rendered = ActionView::ViewHelpers.render_view_dynamic(partial: partial, locals: locals || {}, **rendering)
           return rendered.to_s unless rendered.nil?
@@ -401,11 +446,17 @@ module Turbo
         streamable.nil? || streamable == false || (streamable.is_a?(String) && streamable.strip.empty?)
       end
       return nil if parts.empty?
-      attr_str = _rh_turbo_attributes_html(attributes)
+      # `request_id:` or "request-id", as a tag's attribute may be spelled.
+      request_id = Turbo.current_request_id
+      attributes.each { |key, value| request_id = value if key.to_s.tr("-", "_").downcase == "request_id" }
+      named = request_id.nil? || request_id == false || request_id.to_s.delete("\u00A0").strip.empty? ? "" : %( request-id="#{ActionView::ViewHelpers.html_escape(request_id.to_s)}")
+      attr_str = named + ActionView::ViewHelpers.render_attrs(attributes.reject { |key, _| ["request_id", "action"].include?(key.to_s.tr("-", "_").downcase) })
       Broadcasts.record(action: :refresh, stream: Turbo::Streams::StreamName.stream_name_from(parts), target: "", html: "", attributes: attr_str)
     end
 
     def self.broadcast_refresh_later_to(*streamables, **attributes)
+      # Not as the job runs, where no request is being served.
+      attributes = { request_id: Turbo.current_request_id }.merge(attributes) unless attributes.keys.any? { |key| key.to_s.tr("-", "_") == "request_id" }
       if defined?(ActiveJob) && ActiveJob.enqueue_only
         ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
         ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> { broadcast_refresh_to(*streamables, **attributes) })
@@ -447,8 +498,8 @@ module Turbo
 
     def self.broadcast_action_later_to(*streamables, action:, target: nil, targets: nil, content: nil, html: nil, partial: nil, locals: {}, attributes: "", **rendering)
       if defined?(ActiveJob) && ActiveJob.enqueue_only
-        ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
-        ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> {
+        ActiveJob.record_performed("Turbo::Streams::ActionBroadcastJob")
+        ActiveJob.hold_at("Turbo::Streams::ActionBroadcastJob", 0.0, -> {
           broadcast_action_to(*streamables, action: action, target: target, targets: targets, content: content, html: html, partial: partial, locals: locals, attributes: attributes, **rendering)
         })
         nil
@@ -478,13 +529,58 @@ module Turbo
 
     def self.broadcast_render_later_to(*streamables, **rendering)
       if defined?(ActiveJob) && ActiveJob.enqueue_only
-        ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
-        ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> { broadcast_render_to(*streamables, **rendering) })
+        ActiveJob.record_performed("Turbo::Streams::BroadcastJob")
+        ActiveJob.hold_at("Turbo::Streams::BroadcastJob", 0.0, -> { broadcast_render_to(*streamables, **rendering) })
         nil
       else
         broadcast_render_to(*streamables, **rendering)
       end
     end
+    
+    def self.broadcast_replace_later_to(*streamables, **rendering)
+      broadcast_action_later_to(*streamables, action: :replace, **rendering)
+    end
+
+    def self.broadcast_update_later_to(*streamables, **rendering)
+      broadcast_action_later_to(*streamables, action: :update, **rendering)
+    end
+
+    def self.broadcast_append_later_to(*streamables, **rendering)
+      broadcast_action_later_to(*streamables, action: :append, **rendering)
+    end
+
+    def self.broadcast_prepend_later_to(*streamables, **rendering)
+      broadcast_action_later_to(*streamables, action: :prepend, **rendering)
+    end
+
+    # Markup as it is, not a `<turbo-stream>` made of it.
+    def self.broadcast_stream_to(*streamables, content:)
+      broadcast_render_to(*streamables, content: content)
+    end
+
+    # turbo-rails holds a stream's refreshes for half a second and sends one. Each goes out as it is asked for here, so there
+    # is none to wait for; a page that gets several loads once more than it would.
+    class SentAtOnce
+      def wait
+        nil
+      end
+    end
+
+    def self.refresh_debouncer_for(*streamables, request_id: nil)
+      SentAtOnce.new
+    end
+
+    # What a record's `broadcast_*_later` call does, written out by `lower::broadcast_calls::records`.
+    def self._rh_later(job, work)
+      if defined?(ActiveJob) && ActiveJob.enqueue_only
+        ActiveJob.record_performed(job)
+        ActiveJob.hold_at(job, 0.0, work)
+      else
+        work.call
+      end
+      nil
+    end
+
     def self.broadcast_append_to(stream, target:, html:, attributes: "")
       Broadcasts.record(action: :append, stream: stream, target: target, html: html, attributes: attributes)
     end

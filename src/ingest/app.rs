@@ -3214,6 +3214,7 @@ end
             }
             app.routes = routes;
             synthesize_rails_health_controller(&mut app);
+            super::turbo_native::expand_controllers(&mut app);
         }
     }
 
@@ -4323,7 +4324,7 @@ end
         app.concern_class_side_spans.insert(span);
     }
     // After the definers: a hook the macro runs reads what they define (Validatable's `email_regexp`).
-    super::configured_superclass::expand_model_mixin_macros(vfs, dir, &path_gems, &mut app);
+    super::configured_superclass::expand_model_mixin_macros(vfs, dir, &path_gems, &mut app, &sources);
     // Before the concern splices: they read `library_classes`, and this
     // turns `Current`'s metaprogrammed surface into real methods first.
     super::current_attributes::lower_current_attributes(&mut app);
@@ -4609,6 +4610,7 @@ end
     // After the splice: a concern's `included do` may add one.
     super::controller_etag::expand(&mut app);
     super::rescue_from_lists::expand(&mut app);
+    super::delegate_missing::expand(&mut app);
     // After the splice and the macros: a concern's action, or one a macro synthesizes, gates its permit too.
     super::conditional_permit::apply(&mut app);
     // The same idea one base over: `const` / `prop` under a class
@@ -4682,6 +4684,7 @@ end
     record_mixin_sends(&mut app);
     // Not at model ingest: the `select` naming a model's aliases can sit in another model, class, controller or view.
     super::select_aliases::stamp(&mut app);
+    super::turbo_native::expand_views(&mut app);
     super::helper_method_delegates::drop_declared(&mut app);
     super::partial_name_locals::expand(&mut app);
     super::formless_fields::stamp(&mut app);
@@ -4788,6 +4791,7 @@ end
     super::controller_delegates::expand(&mut app);
     super::prepended_module::splice(&mut app);
     super::active_model_super::rewrite(&mut app);
+    super::active_model_conversion::expand(&mut app);
     super::queue_adapter_reader::synthesize(&mut app);
     super::container_specialize::specialize(&mut app);
     super::unreachable_views::mark(&mut app);
@@ -4804,6 +4808,7 @@ end
     app.included_hoist_conflicts = super::library_class::included_hoist_conflicts(&app.library_classes);
     // Here, once later passes stop giving modules methods: a concern's `to_param` before analysis types it on the model.
     splice_concern_to_param_into_includers(&mut app);
+    super::sorbet_generic_application::rewrite(&mut app);
     super::job_class_lookup::rewrite(&mut app);
     super::recurring_task_api::expand(&mut app, vfs, dir);
     super::uncalled_definers::mark(&mut app);
@@ -22620,6 +22625,76 @@ const RAILS_TEST_BASES: &[(&str, &str)] = &[
     ("ActiveSupport::TestCase", ""),
 ];
 
+/// A module `test/test_helper.rb` defines and a reopened base includes, as one more opening of that base: its instance
+/// methods, and a forwarder for each name it delegates.
+fn as_test_base(module: &LibraryClass, base: &crate::ident::ClassId) -> Option<LibraryClass> {
+    let mut methods: Vec<crate::dialect::MethodDef> =
+        module.methods().filter(|m| m.receiver == MethodReceiver::Instance).cloned().collect();
+    for call in module.calls() {
+        methods.extend(delegated_test_helpers(call));
+    }
+    for m in &mut methods {
+        if m.params.iter().any(|p| p.from_kwrest || p.rest) {
+            restore_source_keywords(&mut m.params);
+        }
+        m.enclosing_class = Some(base.0.clone());
+    }
+    (!methods.is_empty()).then(|| LibraryClass::new(base.clone()).with_methods(methods))
+}
+
+/// The top-level modules of `test/test_helper.rb` that hold no `def`.
+fn undefining_modules(source: &[u8], file: &str, known: &[LibraryClass]) -> Vec<LibraryClass> {
+    let parsed = super::prism::parse_silent(source);
+    let root = parsed.node();
+    let Some(program) = root.as_program_node() else { return Vec::new() };
+    let mark = super::prism::mark();
+    let read = program
+        .statements()
+        .body()
+        .iter()
+        .filter_map(|statement| {
+            let module = statement.as_module_node()?;
+            super::library_class::library_class_from_module_node_with_scope(&module, &[], file).ok()
+        })
+        .filter(|lc| !known.iter().any(|k| k.name == lc.name))
+        .collect();
+    // What the read reports, the ingest of the file reports.
+    super::prism::rewind(mark);
+    read
+}
+
+/// `delegate :render, to: ApplicationController`: the tests that call it are not read yet, so each name takes whatever it is
+/// given. Nothing for a call with another option, which stays reported where it is written.
+fn delegated_test_helpers(call: &crate::expr::Expr) -> Vec<crate::dialect::MethodDef> {
+    use crate::expr::{ExprNode, Literal};
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { return Vec::new() };
+    let Some((options, names)) = args.split_last().filter(|_| method.as_str() == "delegate") else { return Vec::new() };
+    let ExprNode::Hash { entries, .. } = &*options.node else { return Vec::new() };
+    let [(key, to)] = entries.as_slice() else { return Vec::new() };
+    let symbol = |e: &crate::expr::Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        _ => None,
+    };
+    let target = match &*to.node {
+        ExprNode::Const { path } => path.iter().map(|part| part.as_str()).collect::<Vec<_>>().join("::"),
+        _ => match symbol(to) {
+            Some(name) => name,
+            None => return Vec::new(),
+        },
+    };
+    let names: Option<Vec<String>> = names.iter().map(symbol).collect();
+    let plain = |name: &String| name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
+    let Some(names) = names.filter(|names| symbol(key).as_deref() == Some("to") && names.iter().all(plain)) else { return Vec::new() };
+    let body: String = names
+        .iter()
+        .map(|name| format!("  def {name}(*args, **options, &block)\n    {target}.{name}(*args, **options, &block)\n  end\n"))
+        .collect();
+    let source = format!("module TestBaseDelegates\n{body}end\n");
+    ingest_library_classes(source.as_bytes(), "<test helper delegate>")
+        .map(|classes| classes.into_iter().flat_map(|lc| lc.into_methods()).collect())
+        .unwrap_or_default()
+}
+
 struct ReopenedTestBases {
     bases: Vec<LibraryClass>,
     /// Nested classes/structs declared inside a reopened Rails test base
@@ -22646,8 +22721,18 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
     };
     let mut reopened: Vec<LibraryClass> = Vec::new();
     let mut nested: Vec<(String, LibraryClass)> = Vec::new();
+    let mut modules: Vec<LibraryClass> = classes.iter().filter(|lc| lc.is_module).cloned().collect();
+    // Not among the classes: a module that only delegates defines nothing, and the library ingest passes it over.
+    modules.extend(undefining_modules(&source, &helper_rb.display().to_string(), &modules));
     for mut lc in classes {
         let name = lc.name.0.as_str().trim_start_matches("::").to_string();
+        if !lc.is_module && lc.parent.is_none() && RAILS_TEST_BASES.iter().any(|(base, _)| *base == name.as_str()) {
+            // Ahead of the class: its own `def` of a name wins over an included module's.
+            for include in lc.includes() {
+                let included = include.0.as_str().trim_start_matches("::");
+                reopened.extend(modules.iter().filter(|m| m.name.0.as_str().trim_start_matches("::") == included).filter_map(|m| as_test_base(m, &lc.name)));
+            }
+        }
         if !lc.is_module
             && lc.parent.is_none()
             && RAILS_TEST_BASES.iter().any(|(base, _)| *base == name.as_str())
