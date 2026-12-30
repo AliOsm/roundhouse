@@ -1792,7 +1792,7 @@ fn emit_ensure_only(body: &Expr, ensure: &Expr) -> String {
     format!("{{\n{}\n}}", lines.join("\n"))
 }
 
-fn collect_var_reads(e: &Expr, out: &mut crate::det::HashSet<String>) {
+pub(super) fn collect_var_reads(e: &Expr, out: &mut crate::det::HashSet<String>) {
     if let ExprNode::Var { name, .. } = &*e.node {
         out.insert(name.as_str().to_string());
     }

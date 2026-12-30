@@ -288,12 +288,35 @@ end
         let classes = parse_library_with_rbs(source.as_bytes(), rbs, "sample.rb").unwrap();
         rust::emit_library_classes(&classes)
     };
-    for body in ["replace", "|n| relay", "visit; @values = [9]"] {
+    for body in [
+        "replace", "|n| relay", "visit; @values = [9]",
+        "visit; cb = -> { @values = [9]; nil }; cb.call",
+        "visit; cb = -> { replace }; other = cb; other.call",
+    ] {
         let err = emit(body).expect_err(body);
         assert!(err.contains("reassigning @values during @values.each"), "{body}: {err}");
     }
-    let mut rs = emit("visit").unwrap();
-    rs.push_str("fn main() { let s = Sample::new(vec![1, 2]); assert_eq!(s.count, 3); }");
+    for body in ["visit", "visit; unused = -> { @values = [9]; nil }", "unused = -> { replace }; visit"] {
+        let mut rs = emit(body).unwrap();
+        rs.push_str("fn main() { let s = Sample::new(vec![1, 2]); assert_eq!(s.count, 3); assert_eq!(s.values, [1, 2, 9]); }");
+        compile_and_run(&rs);
+    }
+}
+
+#[test]
+fn indexed_assignment_keeps_the_receiver_when_only_the_index_reads_self() {
+    let rbs = "class Sample\n @index: Integer\n def initialize: (Integer index) -> void\n def update: () -> void\nend";
+    let emit = |body: &str| {
+        let source = format!("class Sample\n def initialize(index); @index = index; end\n def update; {body}; nil; end\nend");
+        let classes = parse_library_with_rbs(source.as_bytes(), rbs, "sample.rb").unwrap();
+        rust::emit_library_classes(&classes).unwrap()
+    };
+    // Compound array writes still lack a usize conversion. Pin the receiver
+    // independently and execute the same index read on a supported hash write.
+    let rs = emit("values = [0]; values.push(0); values[@index] += 1");
+    assert!(rs.contains("pub fn update(&self)"), "{rs}");
+    let mut rs = emit("values = {0 => 1}; values[@index] = 9");
+    rs.push_str("fn main() { Sample::new(0).update(); }");
     compile_and_run(&rs);
 }
 

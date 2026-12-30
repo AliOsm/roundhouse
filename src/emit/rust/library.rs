@@ -1151,8 +1151,18 @@ fn constructor_helpers(
             let ExprNode::Ivar { name } = &*r.node else { continue };
             if method.as_str() != "each" || !matches!(r.ty, Some(Ty::Array { .. })) { continue; }
             let mut seen = HashSet::default();
-            let mut body = vec![block];
-            while let Some(e) = body.pop() {
+            // The result of each's block is discarded. A local lambda only
+            // creates a closure here. Keep checking it if it can be used,
+            // including through an alias or the assignment's result.
+            let mut body = vec![(block, block, true)];
+            while let Some((scope, e, discarded)) = body.pop() {
+                if discarded && let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node
+                    && matches!(&*value.node, ExprNode::Lambda { .. })
+                {
+                    let mut reads = HashSet::default();
+                    super::expr::collect_var_reads(scope, &mut reads);
+                    if !reads.contains(name.as_str()) { continue; }
+                }
                 let writes = |target: &LValue| match target {
                     LValue::Ivar { name: field } => field == name,
                     LValue::Attr { recv, name: field } => field == name && matches!(&*recv.node, ExprNode::SelfRef),
@@ -1164,7 +1174,7 @@ fn constructor_helpers(
                     ExprNode::Send { recv, method, .. }
                         if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) => {
                         if seen.insert(method) && let Some(callee) = methods.get(method.as_str()) {
-                            body.push(&callee.body);
+                            body.push((&callee.body, &callee.body, false));
                         }
                         method.as_str().strip_suffix('=') == Some(name.as_str())
                     }
@@ -1173,7 +1183,21 @@ fn constructor_helpers(
                 if replaces {
                     return Err(format!("{}#initialize: reassigning @{name} during @{name}.each is unsupported", class.name.0));
                 }
-                e.node.for_each_child(&mut |c| body.push(c));
+                match &*e.node {
+                    ExprNode::Seq { exprs } => {
+                        for (i, child) in exprs.iter().enumerate() {
+                            body.push((scope, child, discarded || i + 1 < exprs.len()));
+                        }
+                    }
+                    ExprNode::If { cond, then_branch, else_branch } if discarded => {
+                        body.extend([(scope, cond, false), (scope, then_branch, true), (scope, else_branch, true)]);
+                    }
+                    ExprNode::Lambda { body: inner, .. } if std::ptr::eq(e, block) => {
+                        e.node.for_each_child(&mut |c| body.push((scope, c, std::ptr::eq(c, inner))));
+                    }
+                    ExprNode::Lambda { .. } if discarded => continue,
+                    _ => e.node.for_each_child(&mut |c| body.push((scope, c, false))),
+                }
             }
         }
         let mut name = "__rh_initialize".to_string();
@@ -1191,15 +1215,10 @@ fn method_reads_self(body: &Expr) -> bool {
     fn walk(e: &Expr) -> bool {
         match &*e.node {
             ExprNode::SelfRef | ExprNode::Ivar { .. } => true,
-            ExprNode::Assign { target, value } | ExprNode::OpAssign { target, value, .. } => {
-                if matches!(target, LValue::Ivar { .. }) {
-                    return true;
-                }
-                if let LValue::Attr { recv, .. } | LValue::Index { recv, .. } = target {
-                    if walk(recv) { return true; }
-                }
-                walk(value)
-            }
+            // Other targets use for_each_child below, including both the
+            // receiver and the index of an indexed assignment.
+            ExprNode::Assign { target: LValue::Ivar { .. }, .. }
+            | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. } => true,
             ExprNode::Seq { exprs } => exprs.iter().any(walk),
             ExprNode::If { cond, then_branch, else_branch } => {
                 walk(cond) || walk(then_branch) || walk(else_branch)
