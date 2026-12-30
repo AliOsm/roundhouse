@@ -22805,6 +22805,10 @@ mod spin_test_missing_file;
 mod importmap_nonce_app;
 #[path = "emit_and_run/importmap_nonce.rs"]
 mod importmap_nonce;
+#[path = "support/importmap_preloads_app.rs"]
+mod importmap_preloads_app;
+#[path = "emit_and_run/importmap_preloads.rs"]
+mod importmap_preloads;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]

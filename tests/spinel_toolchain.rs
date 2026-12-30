@@ -255,6 +255,10 @@ mod scopeless_form_fields;
 mod importmap_nonce_app;
 #[path = "spinel_toolchain/importmap_nonce.rs"]
 mod importmap_nonce;
+#[path = "support/importmap_preloads_app.rs"]
+mod importmap_preloads_app;
+#[path = "spinel_toolchain/importmap_preloads.rs"]
+mod importmap_preloads;
 #[path = "support/command_argument_parens_app.rs"]
 mod command_argument_parens_app;
 #[path = "spinel_toolchain/command_argument_parens.rs"]
