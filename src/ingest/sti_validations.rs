@@ -13,6 +13,8 @@
 //! (`app.validates_with_guards`); one with its own `if:` / `unless:`, or
 //! a declaration ingest can't hold, stays as it was: dropped and reported.
 //!
+//! A `with_options` whose every call is a validation goes there as the validations it stands for.
+//!
 //! A `belongs_to` goes there too, and the subclass inherits its reader and
 //! writer. What it asks of a record is guarded: the parent has to exist for
 //! a `Feature` only, as the presence validation Rails makes of it. One the
@@ -36,7 +38,7 @@ use crate::ingest::prism_api::PrismLocation;
 
 use super::util::{class_name_path, constant_id_str, find_all_classes_with_scope, flatten_statements};
 
-const DECLARATIONS: &[&str] = &["validate", "validates", "validates_with", "belongs_to", "has_many", "has_one", "scope"];
+const DECLARATIONS: &[&str] = &["validate", "validates", "validates_with", "with_options", "belongs_to", "has_many", "has_one", "scope"];
 
 /// One class's declarations: ingested, guarded, and the source offsets
 /// of the calls they came from.
@@ -106,6 +108,10 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
             let Some(got) = got.filter(|got: &Vec<ModelBodyItem>| !got.is_empty() && got.iter().all(is_declaration)) else {
                 continue;
             };
+            // An association or a scope is read from its own call, as below.
+            if method == "with_options" && !got.iter().all(|item| matches!(item, ModelBodyItem::Validation { .. })) {
+                continue;
+            }
             if let [ModelBodyItem::Scope { scope, .. }] = got.as_slice() {
                 if !names_any(&scope.body, &own) && !scope.params.iter().any(|p| p.default.as_ref().is_some_and(|d| names_any(d, &own))) {
                     scopes.extend(got.into_iter().map(|item| (item, (start as u32, end as u32))));
