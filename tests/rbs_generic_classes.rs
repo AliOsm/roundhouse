@@ -3316,44 +3316,58 @@ end"#,
 
 #[test]
 fn generic_body_dispatches_through_the_bound_without_erasing_the_parameter() {
+    use roundhouse::expr::ExprNode;
     let classes = parse_library_with_rbs(
         br#"
 class Entry
   def self.key; "class"; end
-  def key
-    42
-  end
+  def key; 42; end
+  def self.only; "class"; end
+  def value; @value; end
+  def with_key; yield "text"; end
 end
 class Index
-  def key_for(item)
-    item.key
-  end
-  def copy(item)
-    item.dup
-  end
+  def key_for(item); item.key; end
+  def copy(item); item.dup; end
+  def missing(item); item.only; end
+  def reflective(item); item.send(:only); end
+  def value(item); item.value; end
+  def optional(item); item.try(:value); end
+  def block(item); item.with_key { |k| k }; end
 end
 "#,
         r#"
-class Entry
+class Entry[A]
+  @value: A
   def self.key: () -> String
   def key: () -> Integer
+  def self.only: () -> String
+  def value: () -> A
+  def with_key: () { (String) -> String } -> String
 end
 class Index[T < Entry]
   def key_for: (T item) -> Integer
   def copy: (T item) -> T
+  def missing: (T item) -> untyped
+  def reflective: (T item) -> untyped
+  def value: (T item) -> untyped
+  def optional: (T item) -> untyped
+  def block: (T item) -> String
 end
 "#,
         "index.rb",
-    )
-    .unwrap();
-    let index = classes
-        .iter()
-        .find(|c| c.name.0.as_str() == "Index")
-        .unwrap();
-    for (name, expected) in [("key_for", "Integer"), ("copy", "T")] {
-        let method = index.methods().find(|m| m.name.as_str() == name).unwrap();
-        assert_eq!(print_ty(method.body.ty.as_ref().unwrap()), expected);
+    ).unwrap();
+    let index = classes.iter().find(|c| c.name.0.as_str() == "Index").unwrap();
+    let body = |name: &str| &index.methods().find(|m| m.name.as_str() == name).unwrap().body;
+    for (name, expected) in [
+        ("key_for", "Integer"), ("copy", "T"), ("missing", "untyped"),
+        ("reflective", "untyped"), ("value", "untyped"), ("optional", "untyped?"),
+    ] {
+        assert_eq!(print_ty(body(name).ty.as_ref().unwrap()), expected, "{name}");
     }
+    let ExprNode::Send { block: Some(block), .. } = &*body("block").node else { panic!() };
+    let ExprNode::Lambda { body, .. } = &*block.node else { panic!() };
+    assert_eq!(body.ty, Some(Ty::Str));
 }
 
 #[test]
@@ -3422,24 +3436,36 @@ fn bounded_parameters_use_the_same_instance_types_as_concrete_rbs_signatures() {
         br#"
 class Entry
   def dup; "copy"; end
+  def freeze; "frozen"; end
+  def itself; "itself"; end
+  def tap; "tap"; end
 end
 module Catalog
   class Lookup
     def copy(item); item.dup; end
     def parity(n); n.even?; end
     def lower(s); s.downcase; end
+    def frozen(item); item.freeze; end
+    def identity(item); item.itself; end
+    def tapped(item); item.tap { |x| x }; end
   end
 end
 "#,
         r#"
 class Entry
   def dup: () -> String
+  def freeze: () -> String
+  def itself: () -> String
+  def tap: () { (Entry) -> untyped } -> String
 end
 module Catalog
   class Lookup[T < ::Entry, N < Integer, S < String]
     def copy: (T item) -> String
     def parity: (N n) -> bool
     def lower: (S s) -> String
+    def frozen: (T item) -> String
+    def identity: (T item) -> String
+    def tapped: (T item) -> String
   end
 end
 "#,
@@ -3448,7 +3474,9 @@ end
     let lookup = classes.iter().find(|c| c.name.0.as_str() == "Catalog::Lookup").unwrap();
     assert_eq!(lookup.method_at(0).body.ty, Some(Ty::Str));
     assert_eq!(lookup.method_at(1).body.ty, Some(Ty::Bool));
-    assert_eq!(lookup.method_at(2).body.ty, Some(Ty::Str));
+    for method in lookup.methods().skip(2) {
+        assert_eq!(method.body.ty, Some(Ty::Str), "{}", method.name.as_str());
+    }
 }
 
 #[test]
@@ -3496,8 +3524,24 @@ fn backends_without_class_generics_keep_bounded_signatures_gradual() {
     use roundhouse::emit::{crystal, csharp, diagnostics, go, python, swift};
     let emit_all = |decl: &str| {
         let classes = parse_library_with_rbs(
-            b"class Holder; def identity(item); item; end; def other(x); x; end; end",
-            &format!("class Holder[{decl}]\n  def identity: (T item) -> T\n  def other: (U x) -> U\nend\n"),
+            br##"class Holder
+  attr_accessor :name
+  def identity(item); item; end
+  def other(x); x; end
+  def text(item); "val=#{item}"; end
+  def stub; nil; end
+  def set_name(item); self.name = item; nil; end
+end"##,
+            &format!("class Holder[{decl}]
+  @name: String?
+  def name: () -> String?
+  def name=: (String? x) -> String?
+  def identity: (T item) -> T
+  def other: (U x) -> U
+  def text: (T item) -> String
+  def stub: () -> T
+  def set_name: (T item) -> void
+end"),
             "holder.rb",
         ).unwrap();
         let class = &classes[0];
@@ -3514,5 +3558,28 @@ fn backends_without_class_generics_keep_bounded_signatures_gradual() {
     // Compound bounds still take the original untyped path for both parameters.
     let gradual = emit_all("T < Array[String], U");
     assert!(gradual[0].contains("Identity(item interface{}) interface{}"));
+    assert!(gradual[1].contains("ruby_to_s(item)"));
+    assert!(gradual[3].contains("Convert.ToString(item)"));
+    assert!(gradual[4].contains("return nil"));
     assert_eq!(emit_all("T < String, U"), gradual);
+}
+
+#[test]
+fn rust_bounded_to_s_requires_only_the_converted_parameter() {
+    let classes = parse_library_with_rbs(
+        b"class Label; def text(item, other); item.to_s; end; end",
+        "class Label[T < String, U < Object]\n  def text: (T item, U other) -> String\nend",
+        "label.rb",
+    ).unwrap();
+    let mut rs = rust::emit_library_classes(&classes).unwrap();
+    rs.push_str(r#"
+fn main() {
+    let label = Label::<String, ()>::default();
+    assert_eq!(label.text("abc".into(), ()), "abc");
+}
+"#);
+    let dir = scratch::dir("bounded-string");
+    std::fs::write(dir.join("main.rs"), rs).unwrap();
+    run(Command::new("rustc").current_dir(&dir).args(["--edition=2021", "main.rs", "-o", "probe"]));
+    run(&mut Command::new(dir.join("probe")));
 }

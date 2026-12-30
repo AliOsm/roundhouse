@@ -1301,7 +1301,9 @@ impl<'a> BodyTyper<'a> {
         method: &Symbol,
         class_object_receiver: bool,
     ) -> Option<Vec<Ty>> {
-        let recv_ty = recv_ty?;
+        let original = recv_ty?;
+        let bound = original.nominal_bound().map(|id| crate::rbs::map_class_instance(id.0.as_str(), Vec::new()));
+        let recv_ty = bound.as_ref().unwrap_or(original);
         if !class_object_receiver && let Some(view) = self.enumerable_view(Some(recv_ty), method) {
             return self.block_params_for(Some(&view), method, false);
         }
@@ -1343,10 +1345,10 @@ impl<'a> BodyTyper<'a> {
         // `then` yields the fulfilled value, which no signature names, so
         // its parameters stay unbound.
         if matches!(method.as_str(), "then" | "yield_self" | "tap") {
-            if self.owns_operator(Some(recv_ty), method, class_object_receiver) {
-                return None;
+            if !self.owns_operator(Some(recv_ty), method, class_object_receiver) {
+                return Some(vec![original.clone()]);
             }
-            return Some(vec![recv_ty.clone()]);
+            if bound.is_none() { return None; }
         }
         // The batch iterators run on a model's rows, from the class
         // (`Post.find_each`), a relation or a has_many reader. Each yields
@@ -1525,7 +1527,8 @@ impl<'a> BodyTyper<'a> {
                         };
                         let return_seed = |ty: &Ty| !matches!(ty, Ty::Fn(_));
                         let has_block = |ty: &Ty| matches!(ty, Ty::Fn(fn_ty) if fn_ty.block.is_some());
-                        let sig = match (preferred.get(method), other.get(method)) {
+                        let fallback = other.get(method).filter(|_| bound.is_none());
+                        let sig = match (preferred.get(method), fallback) {
                             (Some(s), _) if has_block(s) => Some(s),
                             (pref, Some(s))
                                 if has_block(s) && pref.map_or(true, return_seed) =>
@@ -1540,7 +1543,7 @@ impl<'a> BodyTyper<'a> {
                             // (`{ (instance) -> void }`); substitute
                             // against the class the walk started from,
                             // as dispatch does.
-                            let self_ty = recv_ty;
+                            let self_ty = original;
                             return match sig {
                                 // A block that yields SEVERAL values
                                 // names them in its own `Ty::Fn`
@@ -2302,10 +2305,9 @@ impl<'a> BodyTyper<'a> {
         let original_receiver = recv_ty;
         let bound;
         let (recv_ty, instance_receiver, bounded_self) =
-            if let Some(param @ Ty::TypeParam { binder, index }) = recv_ty
-                && let Some(Some(id)) = binder.upper_bounds.get(*index)
+            if let Some(param) = recv_ty && let Some(id) = param.nominal_bound()
             {
-                if matches!(method.as_str(), "dup" | "clone" | "itself" | "freeze")
+                if matches!(method.as_str(), "dup" | "clone" | "itself" | "freeze" | "tap")
                     && !self.defines_instance_method(id, method)
                 {
                     return param.clone();
@@ -2589,7 +2591,9 @@ impl<'a> BodyTyper<'a> {
                     let mut depth = 0;
                     while let Some(cid) = cur {
                         let Some(cls) = self.classes().get(&cid) else { break };
-                        if let Some(ty) = cls.instance_methods.get(m).or_else(|| cls.class_methods.get(m)) {
+                        if let Some(ty) = cls.instance_methods.get(m)
+                            .or_else(|| cls.class_methods.get(m).filter(|_| bounded_self.is_none()))
+                        {
                             // Same substitution as dispatch, against the
                             // receiver's class: `try(:instance)` on a
                             // subclass answers the subclass.
@@ -2634,7 +2638,7 @@ impl<'a> BodyTyper<'a> {
         // the constant registry. With a known receiver, hand it back; with
         // none, fall through to `unknown()` like any other receiver-less
         // call.
-        if matches!(method.as_str(), "freeze" | "itself") {
+        if bounded_self.is_none() && matches!(method.as_str(), "freeze" | "itself") {
             if let Some(ty) = original_receiver {
                 return ty.clone();
             }
@@ -2646,7 +2650,7 @@ impl<'a> BodyTyper<'a> {
         // `create!(…).tap { |room| … }` — the campfire idiom — into
         // the gradual escape). No-receiver falls through like the
         // pair above.
-        if method.as_str() == "tap" {
+        if bounded_self.is_none() && method.as_str() == "tap" {
             if let Some(ty) = original_receiver {
                 return ty.clone();
             }
@@ -2806,8 +2810,9 @@ impl<'a> BodyTyper<'a> {
         // Universal Ruby methods — available on every object regardless
         // of receiver type. Resolved first so `nil?`, `is_a?`, etc.
         // don't fall through to per-type method tables that would miss.
-        // Not a class's own `presence`, whose declaration says what it answers.
+        // Unoverridden identity methods on a bound already returned T above.
         if !(method.as_str() == "presence" && self.owns_operator(recv_ty, method, !instance_receiver))
+            && !(bounded_self.is_some() && matches!(method.as_str(), "tap" | "itself"))
             && let Some(ty) = universal_method(method)
         {
             return ty;
@@ -3114,7 +3119,7 @@ impl<'a> BodyTyper<'a> {
                     return crate::analyze::instantiate_return_kind(kind, id);
                 }
                 // Class-side defs stay a fallback: a value typed as an instance may still be a class object (`@klass = Post`).
-                let instance_side = instance_receiver && self.defines_instance_method(id, method);
+                let instance_side = bounded_self.is_some() || instance_receiver && self.defines_instance_method(id, method);
                 // A Kernel-named singleton in an ancestor precedes the instance
                 // fallback too; a class object cannot call the child's instance method.
                 let kernel_class_side = !instance_receiver
