@@ -947,6 +947,8 @@ def native_coverage(path):
             "sqlite_adapter.rb",
         }:
             owned_tests.add("date_columns_spinel")
+        if name == "sqlite_adapter.rb":
+            owned_tests.add("row_from_raw_hash_spinel")
         if name in {
             "active_record_date_serialization.rb",
             "active_record_serialization.rb",
