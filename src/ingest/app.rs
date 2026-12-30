@@ -14385,7 +14385,8 @@ pub(super) fn ingest_importmap_of<V: Vfs + ?Sized>(
         }
         let mut files: Vec<PathBuf> = Vec::new();
         collect_js_tree(vfs, &root, &mut files)?;
-        files.sort();
+        // Not `sort()`, which compares by component: of `foo.js` and `foo/index.js`, both `foo`, the later one is served.
+        files.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
         for path in files {
             let Some(rel) = path.strip_prefix(&root).ok().and_then(|p| p.to_str()) else { continue };
             let stem = rel.rsplit_once('.').map_or(rel, |(stem, _)| stem);
@@ -14400,6 +14401,11 @@ pub(super) fn ingest_importmap_of<V: Vfs + ?Sized>(
     Ok(Importmap { pins })
 }
 
+fn names_algorithm(line: &str) -> bool {
+    let line = line.trim();
+    line.contains("integrity_hash_algorithm") && !line.starts_with('#') && !line.ends_with("= nil")
+}
+
 /// Whether `enable_integrity!` changes nothing: Propshaft answers no hash until the app names an algorithm, and no pin gives its own.
 fn writes_no_integrity<V: Vfs + ?Sized>(vfs: &V, app_dir: &Path, source: &str) -> bool {
     let config = app_dir.join("config");
@@ -14410,13 +14416,14 @@ fn writes_no_integrity<V: Vfs + ?Sized>(vfs: &V, app_dir: &Path, source: &str) -
         .collect::<Vec<_>>();
     vfs.read_to_string(&app_dir.join("Gemfile.lock")).is_ok_and(|lock| crate::gems::Lockfile::parse(&lock).has("propshaft"))
         && !source.contains("sha256-") && !source.contains("sha384-") && !source.contains("sha512-")
-        && !files.iter().any(|f| vfs.read_to_string(f).is_ok_and(|text| text.contains("integrity_hash_algorithm")))
+        && !files.iter().any(|f| vfs.read_to_string(f).is_ok_and(|text| text.lines().any(names_algorithm)))
 }
 
 /// `path_to_asset`, before the digest: a URL and a path from the root are their own.
 fn asset_path(path: &str) -> String {
     let scheme = path.to_ascii_lowercase();
-    let whole = path.contains("://") || path.starts_with('/') || scheme.starts_with("data:") || scheme.starts_with("cid:");
+    let url = scheme.split_once("://").is_some_and(|(s, _)| !s.is_empty() && s.bytes().all(|b| b == b'-' || b.is_ascii_lowercase()));
+    let whole = url || path.starts_with('/') || scheme.starts_with("data:") || scheme.starts_with("cid:");
     if whole { path.to_string() } else { format!("/assets/{path}") }
 }
 
