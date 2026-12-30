@@ -27,6 +27,11 @@
 //! not `instance_exec`ed, so its `self` is the class the declaration sits in: a body with a receiverless call (which
 //! that `self` would answer, not the record) or one that reads `self`, an ivar or `super` is left the reported gap, as is any block the generated method cannot hold
 //! (`next`, `break`, `redo`, `yield`, a numbered or `it` parameter), and every declaration on strict targets.
+//!
+//! `validates_associated :books` goes the same way, a method for each association the model itself declares: every record
+//! there is asked `valid?`, those marked for destruction aside, and one that is not adds `:invalid` to the owner. That is
+//! Rails' `AssociatedValidator`, beside the check a `has_many` already makes of its new records, so an owner may hold the
+//! error twice, as in Rails.
 
 use crate::app::App;
 use crate::dialect::ModelBodyItem;
@@ -40,10 +45,11 @@ pub(crate) fn expand(app: &mut App) -> Vec<crate::diagnostic::Diagnostic> {
     let mut counter = 0usize;
     for model in &mut app.models {
         let owner = crate::naming::underscore_words(model.name.0.as_str());
+        let associations = associations(model);
         let mut body = Vec::with_capacity(model.body.len());
         for item in std::mem::take(&mut model.body) {
             let expanded = match &item {
-                ModelBodyItem::Unknown { expr, .. } => expansion(&sources, &model.name, &owner, expr, &mut counter),
+                ModelBodyItem::Unknown { expr, .. } => expansion(&sources, &model.name, &owner, &associations, expr, &mut counter),
                 _ => None,
             };
             match expanded {
@@ -67,11 +73,12 @@ fn expansion(
     sources: &[crate::span::SourceFile],
     model: &crate::ident::ClassId,
     owner: &str,
+    associations: &Associations,
     expr: &crate::expr::Expr,
     counter: &mut usize,
 ) -> Option<(Vec<ModelBodyItem>, Vec<crate::diagnostic::Diagnostic>)> {
-    let ExprNode::Send { recv: None, method, block: Some(_), .. } = &*expr.node else { return None };
-    if !matches!(method.as_str(), "validate" | "validates_each") {
+    let ExprNode::Send { recv: None, method, block, .. } = &*expr.node else { return None };
+    if !matches!((method.as_str(), block), ("validate" | "validates_each", Some(_)) | ("validates_associated", None)) {
         return None;
     }
     let emitted;
@@ -82,7 +89,11 @@ fn expansion(
             emitted.as_str()
         }
     };
-    let src = generated_source(text, owner, counter)?;
+    let src = if method.as_str() == "validates_associated" {
+        associated_source(text, owner, associations, counter)?
+    } else {
+        generated_source(text, owner, counter)?
+    };
     super::validates_with::ingest_source_with_constants(&src, model, &super::validates_with::constants_at(sources, expr.span))
 }
 
@@ -90,7 +101,7 @@ fn expansion(
 /// them ([`refuse`]).
 pub(crate) fn expands(app: &App, model: &crate::dialect::Model, expr: &crate::expr::Expr) -> bool {
     let owner = crate::naming::underscore_words(model.name.0.as_str());
-    expansion(&app.sources, &model.name, &owner, expr, &mut 0).is_some()
+    expansion(&app.sources, &model.name, &owner, &associations(model), expr, &mut 0).is_some()
 }
 
 /// One error per declaration [`expand`] would take, on a target that does not expand it: nothing else reports it there.
@@ -105,7 +116,11 @@ pub(crate) fn refuse(app: &App, target: &str) -> Vec<crate::diagnostic::Diagnost
                     expr.span,
                     Some(crate::ident::Symbol::from(target)),
                     method.as_str(),
-                    format!("the block of `{}` in `{}` runs only on the Ruby family, so it would be dropped from the output", method.as_str(), model.name.0.as_str()),
+                    if method.as_str() == "validates_associated" {
+                        format!("`validates_associated` in `{}` runs only on the Ruby family, so it would be dropped from the output", model.name.0.as_str())
+                    } else {
+                        format!("the block of `{}` in `{}` runs only on the Ruby family, so it would be dropped from the output", method.as_str(), model.name.0.as_str())
+                    },
                 ));
             }
         }
@@ -116,6 +131,74 @@ pub(crate) fn refuse(app: &App, target: &str) -> Vec<crate::diagnostic::Diagnost
 fn source_text(sources: &[crate::span::SourceFile], span: crate::span::Span) -> Option<&str> {
     let file = sources.get((span.file.0 as usize).checked_sub(1)?)?;
     file.text.get(span.start as usize..span.end as usize)
+}
+
+/// Each association a model declares itself, and whether it holds many records. Not a `through:` one or a
+/// `has_and_belongs_to_many`, which are left reported.
+type Associations = Vec<(String, bool)>;
+
+fn associations(model: &crate::dialect::Model) -> Associations {
+    use crate::dialect::Association;
+    model.associations().filter_map(|assoc| match assoc {
+        Association::BelongsTo { name, .. } => Some((name.as_str().to_string(), false)),
+        Association::HasOne { name, through: None, .. } => Some((name.as_str().to_string(), false)),
+        Association::HasMany { name, through: None, .. } => Some((name.as_str().to_string(), true)),
+        _ => None,
+    }).collect()
+}
+
+fn associated_source(text: &str, owner: &str, associations: &Associations, counter: &mut usize) -> Option<String> {
+    let result = ruby_prism::parse(text.as_bytes());
+    if result.errors().count() > 0 {
+        return None;
+    }
+    let root = result.node();
+    let call = root.as_program_node()?.statements().body().iter().next()?.as_call_node()?;
+    let slice = |loc: ruby_prism::Location<'_>| -> Option<String> { text.get(loc.start_offset()..loc.end_offset()).map(str::to_string) };
+    let mut names = Vec::new();
+    let mut conditions = Vec::new();
+    let mut message = String::new();
+    for arg in call.arguments()?.arguments().iter() {
+        if let Some(sym) = arg.as_symbol_node() {
+            let name = String::from_utf8_lossy(sym.unescaped()).into_owned();
+            names.push(associations.iter().find(|(own, _)| *own == name)?);
+            continue;
+        }
+        for el in arg.as_keyword_hash_node()?.elements().iter() {
+            let pair = el.as_assoc_node()?;
+            match pair.key().as_symbol_node()?.unescaped() {
+                b"if" | b"unless" | b"on" => conditions.push(slice(pair.location())?),
+                b"message" if pair.value().as_string_node().is_some() || pair.value().as_symbol_node().is_some() => {
+                    message = format!(", {}", slice(pair.location())?);
+                }
+                _ => return None,
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let mut out = String::from("class GeneratedValidateBlock\n");
+    for (name, many) in names {
+        *counter += 1;
+        let method = format!("__validates_associated_{owner}_{counter}");
+        // Each is asked even after one has failed, as its own errors are what a form shows.
+        let ask = "failed = true unless record.marked_for_destruction? || record.valid?(context)";
+        let walk = if *many {
+            // Kept in the owner: read again, an association not loaded answers other records, without these errors.
+            format!("    _preload_{name}(self.{name}.to_a) unless new_record? || {name}_loaded?\n    self.{name}.each do |record|\n      {ask}\n    end\n")
+        } else {
+            format!("    record = self.{name}\n    unless record.nil?\n      {ask}\n    end\n")
+        };
+        let validate = std::iter::once(format!(":{method}")).chain(conditions.iter().cloned()).collect::<Vec<_>>().join(", ");
+        // `:create` and `:update` are the owner's own: Rails hands on only a context the app named.
+        out.push_str(&format!(
+            "  def {method}\n    context = validation_context\n    context = nil if context == :create || context == :update\n    failed = false\n{walk}    \
+             errors.add(:{name}, :invalid{message}) if failed\n  end\n\n  validate {validate}\n\n"
+        ));
+    }
+    out.push_str("end\n");
+    Some(out)
 }
 
 /// The model source for one declaration's text, or None for a shape it does not take.
