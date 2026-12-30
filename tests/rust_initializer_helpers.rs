@@ -202,6 +202,63 @@ fn main() {
 }
 
 #[test]
+fn receiver_initializer_discards_results_but_keeps_effects_and_callback_values() {
+    let rbs = r#"
+class Sample[T]
+  @owner: T
+  @label: String
+  @values: Array[Integer]
+  @count: Integer
+  def initialize: (T owner, Array[Integer] values, String label, bool flag) -> void
+  def bump: () -> Integer
+end
+"#;
+    // Run each shape as the actual tail of initialize, with both branch outcomes.
+    for (tail, yes, no) in [
+        ("return [@values]", 1, 1),
+        ("[[x = bump], {y: (y = bump)}]; @count = x + y", 5, 5),
+        ("return [[@values, bump], {x: @values, y: bump}]", 3, 3),
+        ("if flag; @values; else; bump; end", 1, 2),
+        ("case @count; when 1; bump; end", 2, 2),
+        ("@count = flag ? 7 : 9", 7, 9),
+        (r#"callback = -> { return "a" if flag; "b" }; bump if callback.call == "a""#, 2, 1),
+        (r#"callback = -> { return label if flag; "b" }; bump if callback.call == "a""#, 2, 1),
+        (r#"callback = -> { return "b" if flag; label }; bump if callback.call == "a""#, 1, 2),
+        (r#"callback = -> { return "b" if flag; @label }; bump if callback.call == "a""#, 1, 2),
+        ("@values.each { |n| if flag; @values; else; bump; end }", 1, 4),
+        ("__rh_index = 7; @values.each { |n| __rh_index = n }; @count = __rh_index", 2, 2),
+        ("@values.each { |n| bump; return if flag && n > 0 }; bump", 3, 5),
+        ("@values.each { |n| next if n == 0; bump }", 3, 3),
+    ] {
+        let source = format!(r#"
+class Sample
+  def initialize(owner, values, label, flag)
+    @owner = owner
+    @label = label
+    @values = values
+    @count = 0
+    bump
+    {tail}
+  end
+  def bump; @count += 1; @count; end
+end
+"#);
+        let classes = parse_library_with_rbs(source.as_bytes(), rbs, "sample.rb").unwrap();
+        let mut rs = rust::emit_library_classes(&classes).unwrap();
+        rs.push_str(&format!(r#"
+fn main() {{
+    for (flag, expected) in [(true, {yes}), (false, {no})] {{
+        let sample = Sample::new(42, vec![0, 1, 2], "a", flag);
+        assert_eq!(sample.values, vec![0, 1, 2]);
+        assert_eq!(sample.count, expected);
+    }}
+}}
+"#));
+        compile_and_run(&rs);
+    }
+}
+
+#[test]
 fn parameter_rebindings_do_not_hide_initial_field_stores() {
     let source = br#"
 class Counter

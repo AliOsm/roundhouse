@@ -815,7 +815,40 @@ pub(super) fn emit_expr(e: &Expr) -> String {
 /// `Seq`'s last expression, `Return`'s value, `If`'s branches when
 /// the `If` itself is in tail position).
 pub(super) fn emit_expr_tail(e: &Expr) -> String {
+    if discarded_initializer_tail() {
+        match &*e.node {
+            ExprNode::Ivar { .. } | ExprNode::Var { .. } | ExprNode::Lit { .. } => return "()".into(),
+            // No aggregate escapes initialize. Evaluate its children in Ruby
+            // order without moving fields into a temporary Vec or HashMap.
+            ExprNode::Array { .. } | ExprNode::Hash { .. } => {
+                let mut statements = Vec::new();
+                e.node.for_each_child(&mut |child| {
+                    let text = emit_expr_tail(child);
+                    if text != "()" {
+                        statements.push(text);
+                    }
+                });
+                // A local introduced in an element remains visible after
+                // the literal. Do not introduce a Rust block around it.
+                return if statements.is_empty() { "()".into() } else { statements.join("; ") };
+            }
+            _ => {}
+        }
+    }
+    // String coloring doesn't propagate an owned expectation into lambdas.
+    // A literal or captured parameter may be borrowed on either exit path.
+    if in_return_tail() && matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Var { .. })
+        && current_emit_ctx().is_some_and(|ctx| ctx.initializer_scope.get() == Some(InitializerScope::Lambda))
+        && current_return_ty().is_some_and(|ty| ty.is_stringish())
+        && e.ty.as_ref().is_some_and(|ty| ty.is_stringish()) && !has_str_coercion(e)
+    {
+        return format!("{}.to_string()", emit_send_recv(e));
+    }
     apply_str_coercion(emit_expr_inner(e), e)
+}
+
+fn discarded_initializer_tail() -> bool {
+    in_return_tail() && current_emit_ctx().is_some_and(|ctx| ctx.initializer_scope.get() == Some(InitializerScope::Method))
 }
 
 /// Wrap `raw` with the str-coercion shape stamped by the decide
@@ -859,12 +892,22 @@ fn with_native_loop<R>(active: bool, f: impl FnOnce() -> R) -> R {
     result
 }
 
+// Like initialize itself, a loop discards its body's value on each
+// iteration. A predicate or a strict lambda still consumes its result.
+fn emit_iteration_body(body: &Expr) -> String {
+    if current_emit_ctx().is_some_and(|ctx| ctx.initializer_scope.get() == Some(InitializerScope::Method)) {
+        with_return_tail(true, || emit_expr_tail(body))
+    } else {
+        emit_expr(body)
+    }
+}
+
 fn emit_loop_body(body: &Expr, param: Option<&str>) -> String {
     with_native_loop(true, || with_declared_vars_scope(|| {
         if let Some(name) = param {
             declare_var(name.to_owned());
         }
-        emit_expr(body)
+        emit_iteration_body(body)
     }))
 }
 
@@ -1107,7 +1150,13 @@ fn emit_expr_inner(e: &Expr) -> String {
                 ctx.initializer_scope.set(Some(InitializerScope::Intercepted(owner)));
             }
             let block_body = |body: &Expr| {
-                if block.as_ref().is_some_and(is_strict_lambda) { emit_lambda_body(body) } else { emit_expr(body) }
+                if block.as_ref().is_some_and(is_strict_lambda) {
+                    emit_lambda_body(body)
+                } else if each.is_some() {
+                    emit_iteration_body(body)
+                } else {
+                    emit_expr(body)
+                }
             };
             if let Some(r) = each {
                 let block_lambda: Option<(&[crate::ident::Symbol], &Expr, bool)> =
@@ -1236,6 +1285,26 @@ fn emit_expr_inner(e: &Expr) -> String {
                             collect_var_assign_counts(body, &mut assignments);
                             let mutable = if param.is_some() && assignments.contains_key(p) { "mut " } else { "" };
                             let name = util::escape_rust_keyword(p);
+                            if initializer_field_loop(r) {
+                                // Borrow only for the current read. A helper can take
+                                // &mut self, and the next iteration sees the live array.
+                                let mut index = "__rh_index".to_string();
+                                let mut reads = crate::det::HashSet::default();
+                                collect_var_reads(body, &mut reads);
+                                while index == p || reads.contains(&index) || assignments.contains_key(&index) {
+                                    index.push('_');
+                                }
+                                let test = if param.is_some() {
+                                    format!("let Some({mutable}{name}) = {recv_s}.get({index}).copied()")
+                                } else {
+                                    format!("{index} < {recv_s}.len()")
+                                };
+                                let body = emit_loop_body(body, param);
+                                return format!(
+                                    "{{ let mut {index} = 0; while {test} {{\n    {index} += 1;\n{};\n}} }}",
+                                    indent(&body, 1)
+                                );
+                            }
                             let body = emit_loop_body(body, param);
                             let iter = match r.ty.as_ref() {
                                 Some(crate::ty::Ty::Array { elem }) if is_copy_ty(elem) => "iter().copied()",
@@ -1746,6 +1815,12 @@ fn each_storage(r: &Expr) -> (bool, Option<crate::ty::Ty>) {
     (field.as_ref().or(r.ty.as_ref()).is_some_and(optional), declared)
 }
 
+fn initializer_field_loop(recv: &Expr) -> bool {
+    matches!(&*recv.node, ExprNode::Ivar { .. })
+        && current_emit_ctx().is_some_and(|ctx| matches!(ctx.initializer_scope.get(),
+            Some(InitializerScope::Method | InitializerScope::Lambda)))
+}
+
 // Only a native loop lets a Ruby block return from the enclosing method.
 // Keep the initializer check and the choice of iterator in agreement.
 fn native_each_loop(e: &Expr, optional: bool, declared: Option<&crate::ty::Ty>) -> bool {
@@ -1758,7 +1833,8 @@ fn native_each_loop(e: &Expr, optional: bool, declared: Option<&crate::ty::Ty>) 
     method.as_str() == "each" && args.is_empty() && !optional && declared.is_none()
         && matches!(r.ty.as_ref(), Some(crate::ty::Ty::Array { elem }) if is_copy_ty(elem) || borrow)
         && (params.len() == 1 || unused)
-        && !is_strict_lambda(block) && (contains_jump(body) || contains_each_return(body))
+        && !is_strict_lambda(block)
+        && (initializer_field_loop(r) || contains_jump(body) || contains_each_return(body))
 }
 
 // A local's storage is known only after emitting its assignment. Check
@@ -1785,7 +1861,7 @@ fn emit_lambda_body(body: &Expr) -> String {
     // result type, even inside a unit initializer or another callback.
     let bare = has_return(body, |v| matches!(&*v.node, ExprNode::Lit { value: crate::expr::Literal::Nil }));
     let ret = if bare { Some(crate::ty::Ty::Nil) } else { body.ty.clone() };
-    let code = with_current_return_ty(ret, || emit_expr(body));
+    let code = with_current_return_ty(ret, || with_return_tail(true, || emit_expr_tail(body)));
     if ctx.initializer_scope.get() == Some(InitializerScope::Lambda) {
         ctx.initializer_scope.set(Some(owner));
     }
