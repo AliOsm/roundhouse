@@ -1380,6 +1380,10 @@ mod format_allow_nil_blank;
 mod format_value_to_s;
 #[path = "emit_and_run/validates_acceptance.rs"]
 mod validates_acceptance;
+#[path = "support/validates_associated_app.rs"]
+mod validates_associated_app;
+#[path = "emit_and_run/validates_associated.rs"]
+mod validates_associated;
 #[path = "emit_and_run/validates_of_confirmation.rs"]
 mod validates_of_confirmation;
 #[path = "emit_and_run/respond_to_fold.rs"]
