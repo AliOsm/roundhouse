@@ -489,6 +489,10 @@ mod collection_writes;
 mod sti_belongs_to_app;
 #[path = "spinel_toolchain/sti_belongs_to.rs"]
 mod sti_belongs_to;
+#[path = "support/sti_field_names_app.rs"]
+mod sti_field_names_app;
+#[path = "spinel_toolchain/sti_field_names.rs"]
+mod sti_field_names;
 #[path = "support/message_translations_app.rs"]
 mod message_translations_app;
 #[path = "spinel_toolchain/message_translations.rs"]
