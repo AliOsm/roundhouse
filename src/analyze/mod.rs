@@ -1333,6 +1333,9 @@ impl Analyzer {
         if crate::ingest::lockbox::used(app) {
             registry::ar::register_lockbox(&mut classes);
         }
+        if crate::lower::kaminari::locked(app) {
+            registry::ar::register_kaminari(&mut classes);
+        }
         if crate::lower::activerecord_import::locked(app) {
             registry::ar::register_activerecord_import(&mut classes);
         }

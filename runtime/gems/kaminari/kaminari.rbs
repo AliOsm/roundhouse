@@ -1,0 +1,35 @@
+module Kaminari
+  class ZeroPerPageOperation < ZeroDivisionError
+  end
+
+  def self.paginate_array: (Array[untyped] array, ?limit: (Integer | String | nil), ?offset: (Integer | String | nil), ?total_count: Integer?) -> Kaminari::PaginatableArray
+
+  class PaginatableArray
+    include Enumerable
+
+    def page: (?(Integer | String | nil) num) -> Kaminari::PaginatableArray
+    def limit: ((Integer | String | nil) num) -> Kaminari::PaginatableArray
+    def offset: ((Integer | String | nil) num) -> Kaminari::PaginatableArray
+    def per: ((Integer | String | nil) num) -> Kaminari::PaginatableArray
+    def limit_value: () -> Integer
+    def offset_value: () -> Integer
+    def total_count: () -> Integer
+    def total_pages: () -> Integer
+    def current_page: () -> Integer
+    def next_page: () -> Integer?
+    def prev_page: () -> Integer?
+    def first_page?: () -> bool
+    def last_page?: () -> bool
+    def out_of_range?: () -> bool
+    def each: () { (untyped) -> void } -> Array[untyped]
+    def to_a: () -> Array[untyped]
+    def to_ary: () -> Array[untyped]
+    def as_json: (?untyped options) -> Array[untyped]
+    def size: () -> Integer
+    def length: () -> Integer
+    def empty?: () -> bool
+    def last: () -> untyped
+    def []: (Integer index) -> untyped
+    def ==: (untyped other) -> bool
+  end
+end

@@ -36,6 +36,10 @@ mod layout_by_action;
 mod route_params_app;
 #[path = "spinel_toolchain/route_params.rs"]
 mod route_params;
+#[path = "support/paginate_array_app.rs"]
+mod paginate_array_app;
+#[path = "spinel_toolchain/paginate_array.rs"]
+mod paginate_array;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "spinel_toolchain/relation_argument_forms.rs"]

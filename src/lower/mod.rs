@@ -27,6 +27,7 @@ pub mod association_new;
 pub mod blank;
 pub mod respond_to;
 pub mod broadcast_calls;
+pub(crate) mod kaminari;
 pub mod module_mixins;
 pub mod broadcasts;
 pub mod chain;
