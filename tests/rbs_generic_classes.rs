@@ -3674,6 +3674,45 @@ class Peers
   def optional(a, b); a == b; end
   def forwarded(cmp, a, b); cmp.same(a, b); end
 end
+class Selection
+  def choose(a, b, flag)
+    x = flag ? a[0] : a[1]
+    y = flag ? b[0] : b[1]
+    x == y
+  end
+  def previous(a, b, items)
+    a = items[a == b ? 0 : 1]
+    a == items[0]
+  end
+  def replace(a, b, items, flag)
+    a = items[0] if flag
+    a == b
+  end
+  def optional(a, b, items, flag)
+    if flag; a = items[0]; else; a = items[1]; end
+    a != b
+  end
+  def reset(a, items, flag)
+    a = items[0]
+    a = items[1] if flag
+    items[1] == a
+  end
+  def stored(value); value; end
+  def from_call(value, items, flag)
+    x = flag ? stored(value) : items[0]
+    x == items[1]
+  end
+  def change(a, items, others, flag)
+    a = items[0]
+    a = others[0] if flag
+    a == others[0]
+  end
+  def mixed(a, b, left, right, flag)
+    x = flag ? left : a[0]
+    y = flag ? right : b[0]
+    x == y
+  end
+end
 class Copied
   def same(a, b); x = a; y = b; x == y; end
   def different(a, b); x = a; x != b; end
@@ -3729,6 +3768,17 @@ class Peers[A < String, B, C < String, D < Object, E < String, F < String, G < S
   def unlike: (C a, D b) -> bool
   def optional: (Array[E?] a, Array[F?] b) -> bool
   def forwarded: (Mixed[Array[G?], Array[H?]] cmp, Array[G?] a, Array[H?] b) -> bool
+end
+class Selection[L < String, R < String, A < String, B < String, U < String, V < String, X < String, Y < String, M < String, N < String]
+  def choose: (Array[L] a, Array[R] b, bool flag) -> bool
+  def previous: (A? a, B? b, Array[A] items) -> bool
+  def replace: (U? a, V? b, Array[U] items, bool flag) -> bool
+  def optional: (X? a, Y? b, Array[X?] items, bool flag) -> bool
+  def reset: (A? a, Array[A] items, bool flag) -> bool
+  def stored: (A value) -> A
+  def from_call: (A value, Array[A] items, bool flag) -> bool
+  def change: (A? a, Array[A] items, Array[A?] others, bool flag) -> bool
+  def mixed: (Array[M] a, Array[N] b, M left, N right, bool flag) -> bool
 end
 class Copied[L < String, R < String, A < String, B < String, X < String, Y < String, U < String, V < String]
   def same: (L? a, R? b) -> bool
@@ -3800,6 +3850,22 @@ fn main() {
     assert!(peers.optional(vec![None, Some("a".into())], vec![None, Some("a".into())]));
     assert!(!peers.optional(vec![None], vec![Some("a".into())]));
     assert!(peers.forwarded(Mixed::default(), vec![None], vec![None]));
+    let selection = Selection::<Left, Right, String, String, String, String, String, String, Left, Right>::default();
+    assert!(selection.choose(vec![Left(1), Left(2)], vec![Right(1), Right(3)], true));
+    assert!(!selection.choose(vec![Left(1), Left(2)], vec![Right(1), Right(3)], false));
+    assert!(selection.previous(None, None, vec!["a".into(), "b".into()]));
+    assert!(!selection.previous(None, Some("b".into()), vec!["a".into(), "b".into()]));
+    assert!(selection.replace(None, Some("x".into()), vec!["x".into()], true));
+    assert!(!selection.replace(None, Some("x".into()), vec![], false));
+    assert!(!selection.optional(Some("x".into()), None, vec![None, Some("x".into())], true));
+    assert!(selection.optional(None, None, vec![None, Some("x".into())], false));
+    assert!(selection.reset(None, vec!["a".into(), "b".into()], true));
+    assert!(!selection.reset(None, vec!["a".into(), "b".into()], false));
+    assert!(selection.mixed(vec![], vec![], Left(1), Right(1), true));
+    assert!(selection.from_call("b".into(), vec!["a".into(), "b".into()], true));
+    assert!(!selection.from_call("b".into(), vec!["a".into(), "b".into()], false));
+    assert!(selection.change(None, vec!["a".into()], vec![None], true));
+    assert!(!selection.change(None, vec!["a".into()], vec![None], false));
     let copied = Copied::<String, String, String, String, String, String, String, String>::default();
     assert_eq!(copied.shadow(vec![None, Some("a".into())], None, vec!["x".into()]), vec![true, false]);
     assert!(copied.same(None, None));

@@ -622,7 +622,7 @@ pub(crate) struct JsonBounds {
     pub decode: ParamSet,
     pub to_string_params: ParamSet,
     pub display: ParamSet,
-    // PartialEq is directional. Equal indices represent ordinary T: PartialEq.
+    // PartialEq is directional. Equal indices can compare either T or Option<T>.
     pub(super) equality: crate::det::HashSet<(crate::ident::ClassId, usize, usize, Equality)>,
     pub classes: crate::det::HashSet<crate::ident::ClassId>,
 }
@@ -659,7 +659,10 @@ impl JsonBounds {
     // Only classes declaring a nominal bound introduce new requirements. A caller
     // forwarding those requirements may itself have unbounded parameters.
     fn require_equality(&mut self, lhs: &Ty, rhs: &Ty, forwarded: Option<Equality>) {
-        if lhs == rhs {
+        // Preserve the exact predicate for Option<T> even on self-comparison.
+        // Another method can also require Option<T>: PartialEq<Option<U>>,
+        // in which case rustc cannot infer the former from T: PartialEq.
+        if lhs == rhs && !matches!(lhs.peel_nilable(), Ty::TypeParam { .. }) {
             super::ty::visit_rendered(lhs, &mut |ty| {
                 if let Ty::TypeParam { binder, index } = ty
                     && (forwarded.is_some() || binder.upper_bounds.iter().any(Option::is_some))
@@ -767,7 +770,7 @@ pub(super) fn generic_bounds<'a>(
     enum Position { Tail, Inferred, Contextual }
     fn collect_types<'a>(
         e: &'a Expr, types: &mut Vec<&'a Ty>, ret: Option<&Ty>, position: Position,
-        indexed: &mut crate::det::HashMap<&'a str, bool>,
+        indexed: &mut crate::det::HashMap<&'a str, Ty>,
         defaults: &mut ParamSet, json: &mut JsonBounds, methods: &super::GlobalMethodsMap,
     ) {
         let tail = matches!(position, Position::Tail);
@@ -786,27 +789,17 @@ pub(super) fn generic_bounds<'a>(
         }
         // Rust indexing omits the out-of-bounds nil arm. Only remove that
         // arm for actual index reads and locals initialized from them.
-        let from_index = |value: &Expr| match &*value.node {
-            ExprNode::Var { name, .. } => indexed.get(name.as_str()) == Some(&true),
-            _ => super::expr::is_array_index_read(value),
-        };
+        let storage = |value: &Expr| super::expr::indexed_storage(value, &|name| indexed.get(name).cloned());
         // A nullable conversion formats the contained value. A direct
         // interpolation uses Rust's Display, which also supplies ToString.
         let bounded = |value: &Expr| value.ty.as_ref().and_then(super::expr::util::bounded_class_param);
         match &*e.node {
-            ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
-                let read = from_index(value);
-                // As in emit_assign, the first binding fixes the Rust storage.
-                indexed.entry(name.as_str()).or_insert(read);
-            }
             ExprNode::Send { recv: Some(recv), method, args, .. } => match method.as_str() {
                 "to_s" => json.to_string_params.extend(bounded(recv)),
                 "==" | "!=" if args.len() == 1 && !super::expr::is_nil_test(method.as_str(), args) => {
-                    let operand = |value: &'a Expr| {
-                        let ty = value.ty.as_ref()?;
-                        Some(if from_index(value) { ty.peel_nilable() } else { ty })
-                    };
-                    if let (Some(lhs), Some(rhs)) = (operand(recv), operand(&args[0])) {
+                    let lhs = storage(recv);
+                    let rhs = storage(&args[0]);
+                    if let (Some(lhs), Some(rhs)) = (lhs.as_ref().or(recv.ty.as_ref()), rhs.as_ref().or(args[0].ty.as_ref())) {
                         json.require_equality(lhs, rhs, None);
                     }
                 }
@@ -896,6 +889,14 @@ pub(super) fn generic_bounds<'a>(
                 collect_types(c, types, ret, child, indexed, defaults, json, methods);
             }
         });
+        // The RHS reads the old binding and may introduce its own locals.
+        // As in emit_assign, only the first write fixes Rust storage.
+        if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node
+            && let Some(ty) = super::expr::indexed_storage(value, &|key| indexed.get(key).cloned())
+                .or_else(|| value.ty.as_ref().filter(|ty| ty.contains_class_param()).cloned())
+        {
+            indexed.entry(name.as_str()).or_insert(ty);
+        }
     }
     let mut defaults = ParamSet::default();
     let mut json = JsonBounds::default();
@@ -916,7 +917,14 @@ pub(super) fn generic_bounds<'a>(
                 types.extend(method.signature.as_ref());
             }
             let ret = super::method::effective_return_ty(method);
-            collect_types(&method.body, &mut types, ret.as_ref(), Position::Tail, &mut Default::default(), &mut defaults, &mut json, methods);
+            // The seeded local already owns the parameter's storage before any branch writes.
+            let mut indexed = crate::det::HashMap::default();
+            if class.class_params().is_some() {
+                for (param, _, ty) in LibraryClass::parameter_seeds(method) {
+                    indexed.insert(param.name.as_str(), ty.clone());
+                }
+            }
+            collect_types(&method.body, &mut types, ret.as_ref(), Position::Tail, &mut indexed, &mut defaults, &mut json, methods);
         }
         (*class, types)
     }).collect();

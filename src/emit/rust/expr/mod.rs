@@ -122,6 +122,32 @@ pub(super) fn mark_local_var_ty(name: &str, ty: crate::ty::Ty) {
     ctx.local_var_types.borrow_mut().insert(name.to_string(), ty);
 }
 
+/// Rust indexing returns the stored element without Ruby's extra nil
+/// for a missing index. Follow aliases and branches with matching storage.
+pub(super) fn indexed_storage(
+    e: &Expr, local: &impl Fn(&str) -> Option<crate::ty::Ty>,
+) -> Option<crate::ty::Ty> {
+    let ty = e.ty.as_ref()?;
+    match &*e.node {
+        ExprNode::Var { name, .. } => local(name.as_str())
+            .filter(|t| t == ty || is_option_of(ty, t))
+            .or_else(|| util::bounded_class_param(ty).map(|_| ty.clone())),
+        ExprNode::Seq { exprs } => indexed_storage(exprs.last()?, local),
+        ExprNode::If { then_branch, else_branch, .. } => {
+            let t = indexed_storage(then_branch, local)?;
+            (indexed_storage(else_branch, local)? == t).then_some(t)
+        }
+        ExprNode::Case { arms, .. } => {
+            let (first, rest) = arms.split_first()?;
+            let t = indexed_storage(&first.body, local)?;
+            rest.iter().all(|arm| indexed_storage(&arm.body, local).as_ref() == Some(&t)).then_some(t)
+        }
+        _ if is_array_index_read(e) => Some(ty.peel_nilable().clone()),
+        // A typed call in the other arm already has its declared result.
+        _ => util::bounded_class_param(ty).map(|_| ty.clone()),
+    }
+}
+
 /// Lookup a Var's declared type. Returns the function param's declared
 /// Ty if present, else the most recent local assignment's RHS ty
 /// recorded by the Seq emit. Used by the narrowing-aware Var read so

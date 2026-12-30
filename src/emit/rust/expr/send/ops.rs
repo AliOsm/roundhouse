@@ -199,6 +199,20 @@ pub(super) fn try_binary_operator(
     // value, and nil never equals a string literal, not even `""`, so
     // both sides compare as `Option<&str>`.
     if matches!(method, "==" | "!=") {
+        // A conditional update keeps the parameter's Option binding even
+        // after an unconditional reset from the same array. Borrow both
+        // operands so equality does not consume either binding.
+        let stored = |e: &Expr| super::super::indexed_storage(e, &super::super::local_var_ty);
+        if r.ty.as_ref().and_then(super::super::util::bounded_class_param).is_some()
+            && let (Some(left), Some(right)) = (stored(r), stored(&args[0]))
+        {
+            if super::super::util::is_option_of(&left, &right) {
+                return Some(format!("({}).as_ref() {method} Some(&({}))", emit_expr(r), emit_expr(&args[0])));
+            }
+            if super::super::util::is_option_of(&right, &left) {
+                return Some(format!("Some(&({})) {method} ({}).as_ref()", emit_expr(r), emit_expr(&args[0])));
+            }
+        }
         let is_str_lit = |e: &Expr| {
             matches!(&*e.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } })
         };
