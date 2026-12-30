@@ -59,13 +59,12 @@ fn current_page_answers_as_rails_does() {
         .assert_passes();
 }
 
-/// The `url_for` options form and `check_parameters:`/`method:` are not
-/// modeled.
+/// The `url_for` options form and `method:` are not modeled.
 #[test]
 fn a_current_page_form_rails_answers_through_url_for_is_refused() {
     for call in [
         "current_page?(controller: \"articles\", action: \"index\")",
-        "current_page?(articles_path, check_parameters: true)",
+        "current_page?(articles_path, method: :post)",
     ] {
         let errors = emit_and_run::real_blog()
             .edit("app/views/articles/index.html.erb", "<%= turbo_stream_from \"articles\" %>\n", &format!("<%= turbo_stream_from \"articles\" %>\n<%= {call} %>\n"))
@@ -141,15 +140,9 @@ fn a_current_page_with_a_splat_is_refused() {
     assert!(errors.iter().any(|e| e.contains("current_page? not supported")), "{errors:?}");
 }
 
-/// Only views are rewritten: a helper module's `current_page?` is refused
-/// (its `ActionView::ViewHelpers` call wouldn't resolve there), and a plain
-/// class's own `current_page?` is its own, neither rewritten nor refused.
+/// A plain class's own `current_page?` is its own, neither rewritten nor refused.
 #[test]
-fn only_views_are_rewritten() {
-    let helper = emit_and_run::real_blog()
-        .write("app/helpers/nav_helper.rb", "module NavHelper\n  def on_articles?\n    current_page?(\"/articles\")\n  end\nend\n")
-        .check_errors();
-    assert!(helper.iter().any(|e| e.contains("current_page? not supported")), "{helper:?}");
+fn a_plain_classes_own_is_left_alone() {
     let (emitted, errors) = emit_and_run::real_blog()
         .write("app/models/pager.rb", "class Pager\n  def current_page?(path)\n    path == \"/\"\n  end\n\n  def home?\n    current_page?(\"/\")\n  end\nend\n")
         .edit("app/views/articles/index.html.erb", "<%= turbo_stream_from \"articles\" %>\n", "<%= turbo_stream_from \"articles\" %>\n<p id=\"pager\"><%= Pager.new.home? %></p>\n")

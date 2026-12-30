@@ -431,6 +431,10 @@ mod model_markup;
 mod data_attribute_app;
 #[path = "spinel_toolchain/data_attribute_values.rs"]
 mod data_attribute_values;
+#[path = "support/current_page_in_helper_app.rs"]
+mod current_page_in_helper_app;
+#[path = "spinel_toolchain/current_page_in_helper.rs"]
+mod current_page_in_helper;
 #[path = "support/helper_escaping_app.rs"]
 mod helper_escaping_app;
 #[path = "spinel_toolchain/helper_escaping.rs"]
@@ -485,6 +489,10 @@ mod collection_writes;
 mod sti_belongs_to_app;
 #[path = "spinel_toolchain/sti_belongs_to.rs"]
 mod sti_belongs_to;
+#[path = "support/sti_field_names_app.rs"]
+mod sti_field_names_app;
+#[path = "spinel_toolchain/sti_field_names.rs"]
+mod sti_field_names;
 #[path = "support/message_translations_app.rs"]
 mod message_translations_app;
 #[path = "spinel_toolchain/message_translations.rs"]
@@ -1926,6 +1934,10 @@ mod attribute_api_attribute_names;
 mod delegate_block_app;
 #[path = "spinel_toolchain/delegate_block.rs"]
 mod delegate_block;
+#[path = "support/delegate_over_ignored_column_app.rs"]
+mod delegate_over_ignored_column_app;
+#[path = "spinel_toolchain/delegate_over_ignored_column.rs"]
+mod delegate_over_ignored_column;
 #[path = "support/as_json_only_list_app.rs"]
 mod as_json_only_list_app;
 #[path = "spinel_toolchain/as_json_only_list.rs"]
@@ -2189,6 +2201,10 @@ mod undecided_owner_query;
 mod untyped_return_app;
 #[path = "spinel_toolchain/untyped_return.rs"]
 mod untyped_return;
+#[path = "support/untyped_test_helper_app.rs"]
+mod untyped_test_helper_app;
+#[path = "spinel_toolchain/untyped_test_helper.rs"]
+mod untyped_test_helper;
 #[path = "support/action_rendered_partial_app.rs"]
 mod action_rendered_partial_app;
 #[path = "spinel_toolchain/action_rendered_partial.rs"]

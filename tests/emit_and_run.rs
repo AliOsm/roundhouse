@@ -239,6 +239,10 @@ mod record_time_iso8601_app;
 mod view_request;
 #[path = "emit_and_run/current_page.rs"]
 mod current_page;
+#[path = "support/current_page_in_helper_app.rs"]
+mod current_page_in_helper_app;
+#[path = "emit_and_run/current_page_in_helper.rs"]
+mod current_page_in_helper;
 #[path = "emit_and_run/strict_json_render_escape.rs"]
 mod strict_json_render_escape;
 #[path = "emit_and_run/stylesheet_helper.rs"]
@@ -934,6 +938,8 @@ mod class_configuration;
 mod class_body_calls_contract;
 #[path = "emit_and_run/class_body_calls.rs"]
 mod class_body_calls;
+#[path = "emit_and_run/class_body_state.rs"]
+mod class_body_state;
 #[path = "support/dry_initializer.rs"]
 mod dry_initializer;
 #[path = "support/runtime_block_signature.rs"]
@@ -23094,6 +23100,12 @@ mod solid_queue_worker;
 mod recurring_task_api;
 #[path = "emit_and_run/job_instance_enqueue.rs"]
 mod job_instance_enqueue;
+#[path = "emit_and_run/delegate_missing_to.rs"]
+mod delegate_missing_to;
+#[path = "support/delegate_over_ignored_column_app.rs"]
+mod delegate_over_ignored_column_app;
+#[path = "emit_and_run/delegate_over_ignored_column.rs"]
+mod delegate_over_ignored_column;
 #[path = "emit_and_run/job_rescue_from.rs"]
 mod job_rescue_from;
 #[path = "emit_and_run/enqueue_callback_abort.rs"]
@@ -24553,6 +24565,10 @@ mod select_without_text_key;
 mod self_join_nested_hop;
 #[path = "emit_and_run/sti_custom_inheritance_column.rs"]
 mod sti_custom_inheritance_column;
+#[path = "support/sti_field_names_app.rs"]
+mod sti_field_names_app;
+#[path = "emit_and_run/sti_field_names.rs"]
+mod sti_field_names;
 #[path = "emit_and_run/where_bound_sql_literal.rs"]
 mod where_bound_sql_literal;
 
@@ -25796,6 +25812,10 @@ mod undecided_owner_query;
 mod untyped_return_app;
 #[path = "emit_and_run/untyped_return.rs"]
 mod untyped_return;
+#[path = "support/untyped_test_helper_app.rs"]
+mod untyped_test_helper_app;
+#[path = "emit_and_run/untyped_test_helper.rs"]
+mod untyped_test_helper;
 #[path = "support/action_rendered_partial_app.rs"]
 mod action_rendered_partial_app;
 #[path = "emit_and_run/action_rendered_partial.rs"]
