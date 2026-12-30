@@ -55,10 +55,12 @@ pub(crate) fn lower_model_delegates(app: &mut crate::App) {
             .iter()
             .filter(|model| delegated_models.contains(&model.name))
             .map(|model| {
+                // Not an ignored column's: `delegate` is what answers its name since it moved to another table.
+                let read = crate::lower::model_to_library::schema_without_ignored(model, &app.models, &app.schema);
                 let names = crate::lower::model_to_library::method_names(
                     model,
                     &app.models,
-                    &app.schema,
+                    read.as_ref().unwrap_or(&app.schema),
                     &params_specs,
                 );
                 (model.name.clone(), names)
@@ -102,6 +104,7 @@ pub(crate) fn lower_model_delegates(app: &mut crate::App) {
             .iter()
             .filter_map(|target| {
                 let model = models_by_name.get(target)?;
+                let read = crate::lower::model_to_library::schema_without_ignored(model, &app.models, &app.schema);
                 Some((
                     target.clone(),
                     model_zero_argument_surface(
@@ -109,7 +112,7 @@ pub(crate) fn lower_model_delegates(app: &mut crate::App) {
                         &app.models,
                         &models_by_name,
                         &concerns_by_name,
-                        &app.schema,
+                        read.as_ref().unwrap_or(&app.schema),
                         &params_specs,
                         &mut method_cache,
                     ),

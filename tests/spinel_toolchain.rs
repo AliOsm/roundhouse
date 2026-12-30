@@ -1922,6 +1922,10 @@ mod attribute_api_attribute_names;
 mod delegate_block_app;
 #[path = "spinel_toolchain/delegate_block.rs"]
 mod delegate_block;
+#[path = "support/delegate_over_ignored_column_app.rs"]
+mod delegate_over_ignored_column_app;
+#[path = "spinel_toolchain/delegate_over_ignored_column.rs"]
+mod delegate_over_ignored_column;
 #[path = "support/as_json_only_list_app.rs"]
 mod as_json_only_list_app;
 #[path = "spinel_toolchain/as_json_only_list.rs"]

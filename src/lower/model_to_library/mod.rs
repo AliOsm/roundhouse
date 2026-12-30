@@ -482,6 +482,19 @@ pub(crate) fn lower_models_inner(
     )
 }
 
+/// The schema as this model reads it, without the columns it ignores; None where it ignores none.
+pub(crate) fn schema_without_ignored(model: &Model, models: &[Model], schema: &Schema) -> Option<Schema> {
+    let ignored = ignored_column_names(model, models);
+    if ignored.is_empty() {
+        return None;
+    }
+    let mut filtered = schema.clone();
+    if let Some(table) = filtered.tables.get_mut(&model.table.0) {
+        table.columns.retain(|c| !ignored.contains(c.name.as_str()));
+    }
+    Some(filtered)
+}
+
 /// Column names this model (or an ancestor model) hides via
 /// `self.ignored_columns = [...]`, `self.ignored_columns += [...]`, or
 /// `self.ignored_columns << ...`. Walked from ancestor down to `model` so a
