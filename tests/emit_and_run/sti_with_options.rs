@@ -6,11 +6,12 @@ fn a_subclass_keeps_the_validations_under_with_options() {
     app().run_test(TEST).assert_passes();
 }
 
-/// One that is not all validations, and one whose options are not read.
+/// One that is not all validations, one whose options are not read, and one that merges two hashes.
 #[test]
 fn a_block_it_does_not_unroll_is_reported() {
     for block in [
         "with_options optional: true do\n    belongs_to :paper\n    validates :title\n  end",
+        "with_options length: { maximum: 5 } do\n    validates :title, length: { minimum: 2 }\n  end",
         "with_options LIMITS do\n    validates :title\n  end",
         "with_options presence: true do\n    validates :title\n    before_save :tidy\n  end",
     ] {

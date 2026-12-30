@@ -39,7 +39,7 @@ const MAP_PAPER: &str = r##"class MapPaper < Paper
     validates :shelf
     with_options presence: true do
       validates :author
-      validates :title, length: { maximum: 8 }
+      validates :title
     end
   end
 
@@ -75,9 +75,9 @@ class PaperTest < ActiveSupport::TestCase
 
   test "the options reach each call, and a call's own win" do
     assert_equal ["Author can't be blank"], errors_of(MapPaper.new(title: "Atlas"))
-    assert_equal ["Shelf is too long (maximum is 5 characters)", "Author is too long (maximum is 5 characters)", "Title is too long (maximum is 8 characters)"],
+    assert_equal ["Shelf is too long (maximum is 5 characters)", "Author is too long (maximum is 5 characters)", "Title is too long (maximum is 5 characters)"],
       errors_of(MapPaper.new(title: "Long title", author: "Annabel", shelf: "third floor"))
-    assert_equal [], errors_of(MapPaper.new(title: "12345678", author: "Ann"))
+    assert_equal [], errors_of(MapPaper.new(title: "12345", author: "Ann"))
   end
 
   test "a condition and a context" do
