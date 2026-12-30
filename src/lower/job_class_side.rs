@@ -19,10 +19,12 @@
 //! family), a `perform` with keywords gets a wrapper with its own
 //! parameter list that forwards each keyword by name
 //! (`new.perform(article, count: count)`); elsewhere it stays unwrapped
-//! on the residue ledger. A `**rest` keyword, a block,
-//! `...` forwarding or a keyword default that isn't a literal stays
-//! unwrapped on the residue ledger, and each call to the missing
-//! entry point is an error.
+//! on the residue ledger. A keyword default that isn't a literal
+//! (`date: Date.current`) is `perform`'s to work out as the job runs, so
+//! the wrapper notes that the keyword was left out, and the job runs
+//! without it. A `**rest` keyword, a block, `...` forwarding or more than
+//! [`LEFT_OUT`] such defaults stays unwrapped on the residue ledger, and
+//! each call to the missing entry point is an error.
 //!
 //! Structural pass on `app.library_classes` (where `app/jobs/*.rb`
 //! ingest); runs on the post-analyze hook so every target's tree
@@ -35,6 +37,43 @@ use crate::diagnostic::Diagnostic;
 use crate::expr::{Expr, ExprNode};
 use crate::ident::Symbol;
 use crate::ty::{FnTy, Ty};
+
+/// The defaults a wrapper leaves to `perform`, each of which doubles the calls written for it.
+const LEFT_OUT: usize = 3;
+
+/// `call`, or for a keyword left out the same call without it: `if date_left then new.perform(id: id) else …`.
+fn without_left_out(call: Expr, left: &[(Symbol, Symbol)]) -> Expr {
+    let Some(((keyword, flag), rest)) = left.split_first() else { return call };
+    let mut fewer = call.clone();
+    if let ExprNode::Send { args, .. } = &mut *fewer.node
+        && let Some(ExprNode::Hash { entries, .. }) = args.last_mut().map(|last| &mut *last.node)
+    {
+        entries.retain(|(key, _)| !matches!(&*key.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value == keyword));
+        if entries.is_empty() {
+            args.pop();
+        }
+    }
+    let (span, ty) = (call.span, call.ty.clone());
+    let mut cond = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: flag.clone() });
+    cond.ty = Some(Ty::Bool);
+    let mut either = Expr::new(span, ExprNode::If { cond, then_branch: without_left_out(fewer, rest), else_branch: without_left_out(call, rest) });
+    either.ty = ty;
+    either
+}
+
+/// `(date_left = true; nil)`: what a keyword left out is in the wrapper.
+fn noted_left_out(flag: &Symbol, span: crate::span::Span) -> Expr {
+    let mut yes = Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Bool { value: true } });
+    yes.ty = Some(Ty::Bool);
+    let target = crate::expr::LValue::Var { id: crate::ident::VarId(0), name: flag.clone() };
+    let mut note = Expr::new(span, ExprNode::Assign { target, value: yes });
+    note.ty = Some(Ty::Bool);
+    let mut nil = Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil });
+    nil.ty = Some(Ty::Nil);
+    let mut both = Expr::new(span, ExprNode::Seq { exprs: vec![note, nil] });
+    both.ty = Some(Ty::Nil);
+    both
+}
 
 /// A value that reads the same wherever and whenever it is evaluated: a literal, or an Array or Hash of them.
 fn is_literal_value(e: &Expr) -> bool {
@@ -392,9 +431,16 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
         // of literals, a fresh one per call either way), which reads the
         // same wherever and whenever it is evaluated. `label: Time.now`
         // or `label: default_label` would be evaluated at the wrong time
-        // or not resolve at all.
-        if perform.params.iter().any(|p| p.keyword && p.default.as_ref().is_some_and(|d| !is_literal_value(d))) {
-            diags.push(residue(&perform, "a keyword default that isn't a literal is evaluated by perform, not the wrapper"));
+        // or not resolve at all, so that one stays `perform`'s.
+        let names: Vec<&str> = perform.params.iter().map(|p| p.name.as_str()).collect();
+        let left: Vec<(Symbol, Symbol)> = perform
+            .params
+            .iter()
+            .filter(|p| p.keyword && p.default.as_ref().is_some_and(|d| !is_literal_value(d)))
+            .map(|p| (p.name.clone(), Symbol::from(super::job_payload::fresh_name(&format!("{}_left", p.name), &names).as_str())))
+            .collect();
+        if left.len() > LEFT_OUT {
+            diags.push(residue(&perform, "too many keyword defaults that aren't literals, each evaluated by perform and not the wrapper"));
             refused.insert(own_name, missing);
             continue;
         }
@@ -477,6 +523,7 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
                 },
             );
             body.ty = ret_ty.clone();
+            let body = without_left_out(body, &left);
             // `perform_later` LOGS before dispatching. Rails' test
             // helpers count enqueues, and the inline adapter has no
             // queue to count — so the log is the seam that answers
@@ -698,6 +745,20 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
                 let FnTy { params, block, effects, .. } = &**fn_ty;
                 w.signature = Some(Ty::Fn(Box::new(FnTy { params: params.clone(), block: block.clone(), ret: std::sync::Arc::new(answer), effects: effects.clone() })));
             }
+            for (keyword, flag) in &left {
+                if let Some(param) = w.params.iter_mut().find(|p| p.name == *keyword) {
+                    param.default = Some(noted_left_out(flag, span));
+                }
+                if let Some(Ty::Fn(fn_ty)) = &mut w.signature {
+                    let mut params = fn_ty.params.to_vec();
+                    if let Some(param) = params.iter_mut().find(|p| p.name == *keyword)
+                        && !matches!(&*param.ty, Ty::Untyped | Ty::Var { .. })
+                    {
+                        param.ty = Ty::Union { variants: vec![(*param.ty).clone(), Ty::Nil].into() }.into();
+                    }
+                    fn_ty.params = params.into();
+                }
+            }
             wrappers.push(w);
         }
 
@@ -731,7 +792,8 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
             ));
         }
 
-        if wrappers.iter().any(|w| w.name.as_str() == "perform_later") {
+        // A payload has no way to say a keyword was left out: that job is queued as its Proc.
+        if left.is_empty() && wrappers.iter().any(|w| w.name.as_str() == "perform_later") {
             payload_jobs.insert(lc.name.0.as_str().to_string());
         }
         // `perform_later_with(at, queue, args)`, for a job a `set(...)`
