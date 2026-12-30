@@ -5200,11 +5200,11 @@ fn target_files_inner(
         }
         None => app,
     };
-    let with_view_test_calls;
-    let app = match crate::lower::view_test_calls::lower_for_target(app, target) {
+    let with_view_calls;
+    let app = match crate::lower::view_calls::lower_for_target(app, target) {
         Some(lowered) => {
-            with_view_test_calls = lowered;
-            &with_view_test_calls
+            with_view_calls = lowered;
+            &with_view_calls
         }
         None => app,
     };

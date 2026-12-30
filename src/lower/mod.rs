@@ -192,7 +192,7 @@ pub mod nested_def;
 pub mod param_rebind;
 pub mod to_sgid;
 pub mod cable_test_case;
-pub mod view_test_calls;
+pub mod view_calls;
 pub mod view_test_case;
 pub mod controller_test_case;
 pub mod current_set;

@@ -1,0 +1,330 @@
+//! turbo-rails' helpers called outside a template: bare in an `ActionView::TestCase` (`turbo_frame_tag(record) { … }`), and as
+//! what a controller renders (`render turbo_stream: turbo_stream.update("list", "…")`). A template's call is written out as
+//! markup where it stands, so here each becomes a partial of its own, which the test or the action calls: Spinel has no helper
+//! to call, and the overlay's answers fewer forms than a template's.
+
+use crate::App;
+use crate::build_target::BuildTarget;
+use crate::dialect::{ControllerBodyItem, Param, TestModule, View};
+use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::ident::{Symbol, VarId};
+use crate::span::Span;
+use crate::ty::Ty;
+
+const TESTS: &str = "test_calls";
+const STREAMS: &str = "stream_calls";
+const HELPERS: [&str; 2] = ["turbo_frame_tag", "turbo_stream_from"];
+
+pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
+    let called = |tm: &TestModule| in_view_test(tm) && bodies(tm).any(contains_call);
+    if !matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return None;
+    }
+    let rendering = app.controllers.iter().flat_map(|c| &c.body).any(|item| body_of(item).is_some_and(renders_stream));
+    if !rendering && !app.test_modules.iter().any(called) {
+        return None;
+    }
+    let mut lowered = app.clone();
+    let forms = crate::lower::turbo_stream_forms::Forms::of(app, target);
+    let mut modules = std::mem::take(&mut lowered.test_modules);
+    let mut count = 0;
+    for tm in modules.iter_mut().filter(|tm| called(tm)) {
+        let own: Vec<Symbol> = tm.helpers.iter().map(|m| m.name.clone()).collect();
+        let constants: Vec<Symbol> =
+            tm.constants.iter().map(|(n, _)| n.clone()).chain(tm.inner_classes.iter().map(|c| c.name.0.clone())).collect();
+        let host = Host { dir: TESTS, own: &own, constants: &constants, views: None };
+        let mut place = |body: &mut Expr| extract(body, &host, &forms, &mut lowered, &mut count);
+        tm.setup.iter_mut().for_each(&mut place);
+        tm.tests.iter_mut().for_each(|t| place(&mut t.body));
+        tm.helpers.iter_mut().for_each(|m| place(&mut m.body));
+    }
+    lowered.test_modules = modules;
+    let mut controllers = std::mem::take(&mut lowered.controllers);
+    count = 0;
+    for at in 0..controllers.len() {
+        if !controllers[at].body.iter().any(|item| body_of(item).is_some_and(renders_stream)) {
+            continue;
+        }
+        let (mut own, dirs) = lineage(&app.controllers, at);
+        // A concern's method is the controller's too, and no template's.
+        let modules = app.library_classes.iter().filter(|lc| lc.is_module && !app.helper_modules.contains(&lc.name));
+        own.extend(modules.flat_map(|lc| lc.methods()).map(|m| m.name.clone()).filter(|name| !app.helper_method_index.contains_key(name)));
+        let host = Host { dir: STREAMS, own: &own, constants: &[], views: Some(&dirs) };
+        for item in &mut controllers[at].body {
+            let body = match item {
+                ControllerBodyItem::Action { action, .. } => &mut action.body,
+                ControllerBodyItem::Unknown { expr, .. } => expr,
+                _ => continue,
+            };
+            each_stream_value(body, &mut |value| {
+                let stream = |e: &mut Expr| {
+                    if matches!(&*e.node, ExprNode::Send { recv: Some(r), .. } if crate::lower::turbo_stream_forms::is_builder(r)) && !written_by_controllers(e) {
+                        extract(e, &host, &forms, &mut lowered, &mut count);
+                    }
+                };
+                match &mut *value.node {
+                    ExprNode::Array { elements, .. } => elements.iter_mut().for_each(stream),
+                    _ => std::iter::once(value).for_each(stream),
+                }
+            });
+        }
+    }
+    lowered.controllers = controllers;
+    Some(lowered)
+}
+
+fn body_of(item: &ControllerBodyItem) -> Option<&Expr> {
+    match item {
+        ControllerBodyItem::Action { action, .. } => Some(&action.body),
+        ControllerBodyItem::Unknown { expr, .. } => Some(expr),
+        _ => None,
+    }
+}
+
+fn renders_stream(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Send { recv: Some(r), .. } if crate::lower::turbo_stream_forms::is_builder(r)) && !written_by_controllers(e);
+    e.node.for_each_child(&mut |c| found = found || renders_stream(c));
+    found
+}
+
+/// The value of each `render turbo_stream: …`.
+fn each_stream_value(e: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
+    if let ExprNode::Send { recv: None, method, args, .. } = &mut *e.node
+        && method.as_str() == "render"
+        && let Some(ExprNode::Hash { entries, .. }) = args.last_mut().map(|a| &mut *a.node)
+    {
+        for (k, v) in entries {
+            if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "turbo_stream") {
+                f(v);
+            }
+        }
+    }
+    e.node.for_each_child_mut(&mut |c| each_stream_value(c, f));
+}
+
+/// A form `controller_to_library` writes out itself.
+fn written_by_controllers(e: &Expr) -> bool {
+    let ExprNode::Send { method, args, block: None, .. } = &*e.node else { return false };
+    let Some((target, rest)) = args.split_first() else { return false };
+    let named = match &*target.node {
+        ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } } | ExprNode::StringInterp { .. } => true,
+        ExprNode::Send { method, args, .. } => method.as_str() == "dom_id" && (1..=2).contains(&args.len()),
+        _ => false,
+    };
+    named
+        && match (method.as_str(), rest) {
+            ("remove", []) => true,
+            ("append" | "prepend" | "replace" | "update" | "before" | "after", [options]) => match &*options.node {
+                ExprNode::Hash { entries, .. } => {
+                    let key = |k: &Expr, name: &str| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name);
+                    entries.iter().any(|(k, _)| key(k, "partial")) && entries.iter().all(|(k, _)| key(k, "partial") || key(k, "locals") || key(k, "method"))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+}
+
+/// Every method the controller at `at` answers of the app's, and the view directories a bare partial of it is looked for in.
+fn lineage(controllers: &[crate::dialect::Controller], at: usize) -> (Vec<Symbol>, Vec<String>) {
+    let (mut own, mut dirs, mut next) = (Vec::new(), Vec::new(), Some(&controllers[at]));
+    while let Some(controller) = next {
+        let dir = crate::naming::underscore(controller.name.0.as_str().trim_end_matches("Controller"));
+        if dirs.contains(&dir) {
+            break;
+        }
+        dirs.push(dir);
+        own.extend(controller.actions().map(|a| a.name.clone()));
+        next = controller.parent.as_ref().and_then(|p| controllers.iter().find(|c| &c.name == p));
+    }
+    (own, dirs)
+}
+
+struct Host<'a> {
+    dir: &'static str,
+    own: &'a [Symbol],
+    constants: &'a [Symbol],
+    /// A controller's view directories, nearest first: a partial it names bare is found in them.
+    views: Option<&'a [String]>,
+}
+
+/// The call as a template would write it: `helpers.dom_id(…)` bare, and a partial by its directory.
+fn as_in_a_template(e: &mut Expr, dirs: &[String], app: &App, refused: &mut bool) {
+    if let ExprNode::Send { recv, .. } = &mut *e.node
+        && recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Send { recv: None, method, args, block: None, .. } if matches!(method.as_str(), "helpers" | "view_context") && args.is_empty()))
+    {
+        *recv = None;
+    }
+    if let ExprNode::Hash { entries, .. } = &mut *e.node {
+        for (k, v) in entries {
+            if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "partial" | "layout"))
+                && let ExprNode::Lit { value: Literal::Str { value } } = &mut *v.node
+                && !value.contains('/')
+            {
+                let found = dirs.iter().map(|dir| format!("{dir}/_{value}")).find(|path| app.views.iter().any(|v| v.name.as_str() == path));
+                match found {
+                    Some(path) => *value = path.replacen("/_", "/", 1),
+                    None => *refused = true,
+                }
+            }
+        }
+    }
+    e.node.for_each_child_mut(&mut |c| as_in_a_template(c, dirs, app, refused));
+}
+
+fn in_view_test(tm: &TestModule) -> bool {
+    tm.parent.as_ref().is_some_and(|p| p.0.as_str().trim_start_matches("::") == "ActionView::TestCase")
+}
+
+fn bodies(tm: &TestModule) -> impl Iterator<Item = &Expr> {
+    tm.setup.iter().chain(tm.tests.iter().map(|t| &t.body)).chain(tm.helpers.iter().map(|m| &m.body))
+}
+
+fn is_call(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Send { recv: None, method, .. } => HELPERS.contains(&method.as_str()),
+        ExprNode::Send { recv: Some(r), .. } => crate::lower::turbo_stream_forms::is_builder(r),
+        _ => false,
+    }
+}
+
+/// `channel: RoomChannel` as Rails writes it, the class's name: the test's own class is no constant of a template.
+fn channel_by_name(call: &mut Expr) {
+    let ExprNode::Send { method, args, .. } = &mut *call.node else { return };
+    if method.as_str() != "turbo_stream_from" {
+        return;
+    }
+    let Some(ExprNode::Hash { entries, .. }) = args.last_mut().map(|a| &mut *a.node) else { return };
+    for (k, v) in entries {
+        if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "channel")
+            && let ExprNode::Const { path } = &*v.node
+        {
+            let name = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+            *v.node = ExprNode::Lit { value: Literal::Str { value: name } };
+        }
+    }
+}
+
+fn contains_call(e: &Expr) -> bool {
+    let mut found = is_call(e);
+    e.node.for_each_child(&mut |c| found = found || contains_call(c));
+    found
+}
+
+fn extract(e: &mut Expr, host: &Host, forms: &crate::lower::turbo_stream_forms::Forms, app: &mut App, count: &mut usize) {
+    if !is_call(e) {
+        e.node.for_each_child_mut(&mut |c| extract(c, host, forms, app, count));
+        return;
+    }
+    let span = e.span;
+    let mut call = e.clone();
+    channel_by_name(&mut call);
+    let mut given = Given { own: host.own, constants: host.constants, values: Vec::new(), refused: false };
+    if let Some(dirs) = host.views {
+        as_in_a_template(&mut call, dirs, app, &mut given.refused);
+    }
+    given.take(&mut call, &mut Vec::new());
+    if given.refused || matches!(&*call.node, ExprNode::Send { method, .. } if host.own.contains(method)) {
+        return;
+    }
+    let stem = format!("call_{count}");
+    let name = Symbol::from(format!("{}/_{stem}", host.dir));
+    let subject = Symbol::from("subject");
+    let keywords = given.values.iter().map(|(name, _)| Param::keyword(Symbol::from(name.as_str()), None));
+    let mut view = View {
+        name: name.clone(),
+        format: Symbol::from("html"),
+        locals: crate::ty::Row::default(),
+        body: crate::lower::turbo_stream_forms::appended(call, span),
+        strict_locals: Some(std::iter::once(Param::keyword(subject, None)).chain(keywords).collect()),
+        analysis_only: false,
+        broadcast_locals: Vec::new(),
+        any_record: false,
+        jbuilder: false,
+    };
+    forms.rewrite_view(&mut view);
+    let types = given.values.iter().filter_map(|(name, value)| Some((Symbol::from(name.as_str()), value.ty.clone()?))).collect();
+    app.partial_local_types.insert(name.clone(), types);
+    app.views.push(view);
+    // Left in the test where the template would not answer it either: in the app's tree it would refuse every build.
+    let (written, _) = crate::emit::diagnostics::scope(|| crate::lower::lower_view_to_library_class(app.views.last().expect("just pushed"), app));
+    if written.methods().any(|m| contains_call(&m.body)) {
+        app.views.pop();
+        app.partial_local_types.remove(&name);
+        return;
+    }
+    *count += 1;
+    let mut args = vec![Expr::new(span, ExprNode::Lit { value: Literal::Nil })];
+    if !given.values.is_empty() {
+        let entries = given.values.into_iter().map(|(name, value)| {
+            (Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } }), value)
+        });
+        args.push(Expr::new(span, ExprNode::Hash { entries: entries.collect(), kwargs: true }));
+    }
+    let module = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Views"), Symbol::from(crate::naming::camelize(host.dir))] });
+    e.node = Box::new(ExprNode::Send { recv: Some(module), method: Symbol::from(stem), args, block: None, parenthesized: true });
+    e.ty = Some(Ty::Str);
+}
+
+/// What the call reads of its test, each of which its partial takes as a local.
+struct Given<'a> {
+    own: &'a [Symbol],
+    constants: &'a [Symbol],
+    /// In the order Ruby would read them.
+    values: Vec<(String, Expr)>,
+    refused: bool,
+}
+
+impl Given<'_> {
+    fn take(&mut self, e: &mut Expr, bound: &mut Vec<Symbol>) {
+        let (name, held) = match &*e.node {
+            ExprNode::Var { name, .. } if !bound.contains(name) => (name.as_str().to_string(), e.clone()),
+            ExprNode::Ivar { name } => (format!("held_{}", name.as_str()), e.clone()),
+            // Each call its own: it may answer another value the next time.
+            ExprNode::Send { recv: None, method, block: None, .. } if self.own.contains(method) => {
+                self.refused = self.refused || reads_any(e, bound);
+                (format!("own_{}_{}", method.as_str().trim_end_matches(['?', '!']), self.values.len()), e.clone())
+            }
+            ExprNode::Send { recv: None, method, .. } if self.own.contains(method) => {
+                self.refused = true;
+                return;
+            }
+            ExprNode::Const { path } if path.first().is_some_and(|s| self.constants.contains(s)) => {
+                self.refused = true;
+                return;
+            }
+            // Its value would not reach the test.
+            ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. }
+                if !bound.contains(name) =>
+            {
+                self.refused = true;
+                return;
+            }
+            ExprNode::Assign { target: LValue::Ivar { .. }, .. } | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. } | ExprNode::SelfRef => {
+                self.refused = true;
+                return;
+            }
+            ExprNode::Lambda { params, extra_params, block_locals, .. } => {
+                let before = bound.len();
+                bound.extend(params.iter().cloned().chain(extra_params.iter().map(|p| p.name.clone())).chain(block_locals.iter().cloned()));
+                e.node.for_each_child_mut(&mut |c| self.take(c, bound));
+                bound.truncate(before);
+                return;
+            }
+            _ => {
+                e.node.for_each_child_mut(&mut |c| self.take(c, bound));
+                return;
+            }
+        };
+        *e.node = ExprNode::Var { id: VarId(0), name: Symbol::from(name.as_str()) };
+        if !self.values.iter().any(|(n, _)| *n == name) {
+            self.values.push((name, held));
+        }
+    }
+}
+
+fn reads_any(e: &Expr, bound: &[Symbol]) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Var { name, .. } if bound.contains(name));
+    e.node.for_each_child(&mut |c| found = found || reads_any(c, bound));
+    found
+}

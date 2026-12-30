@@ -699,6 +699,10 @@ mod partial_named_name;
 mod named_segments_contract;
 #[path = "emit_and_run/named_segments.rs"]
 mod named_segments;
+#[path = "support/controller_turbo_streams.rs"]
+mod controller_turbo_streams_contract;
+#[path = "emit_and_run/controller_turbo_streams.rs"]
+mod controller_turbo_streams;
 #[path = "support/view_test_calls.rs"]
 mod view_test_calls_contract;
 #[path = "emit_and_run/view_test_calls.rs"]
