@@ -1417,7 +1417,7 @@ impl<'a> BodyTyper<'a> {
             }
             _ => ty,
         };
-        let ty = send::kept_list_find(expr, ty);
+        let ty = send::kept_list_find(expr, self.list_find_of_a_class(expr, ty, ctx));
         expr.ty = Some(ty.clone());
         expr.decisions &= !crate::expr::CLASS_OBJECT_VALUE;
         if self.is_class_object(expr, ctx) || self.each_branch_is_class_object(expr, ctx) {

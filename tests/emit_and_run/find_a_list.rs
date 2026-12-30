@@ -13,12 +13,23 @@ fn one_record_is_no_list() {
         ("class Book < ApplicationRecord\n  def self.find(key)\n    find_by!(title: key)\n  end\nend\n", "Book.find(params[:ids]).each { |book| book }"),
         ("class Book < ApplicationRecord\nend\n", "Book.find(1).each { |book| book }"),
         ("class Book < ApplicationRecord\nend\n", "Book.find(*params[:ids]).each { |book| book }"),
+        ("class Book < ApplicationRecord\nend\n", "ids = [1]; Book.find(*ids).each { |book| book }"),
+        ("class Book < ApplicationRecord\n  def beside(id)\n    self.class.find([id]).each { |book| book }\n  end\nend\n", "head :ok"),
         ("class Book < ApplicationRecord\nend\n", "Shelf.find(1).books.find(*params[:ids]).each { |book| book }"),
     ] {
         let controller = format!("class BooksController < ApplicationController\n  def index\n    {call}\n    head :ok\n  end\n\n  def show\n    head :ok\n  end\nend\n");
         let (_emitted, errors) = app().write("app/models/book.rb", model).write("app/controllers/books_controller.rb", &controller).emit(BuildTarget::Ruby);
         assert!(errors.iter().any(|e| e.contains("each")), "{call}: {errors:?}");
     }
+}
+
+/// The test passes on Rails 8.1.4.
+#[test]
+fn a_record_s_method_missing_answers_for_one_id() {
+    let model = "class Book < ApplicationRecord\n  def method_missing(name, *args)\n    name == :map ? \"mapped #{title}\" : super\n  end\n\n  def respond_to_missing?(name, all = false)\n    name == :map || super\n  end\nend\n";
+    let controller = "class BooksController < ApplicationController\n  def index\n    head :ok\n  end\n\n  def show\n    render plain: Book.find(params[:id]).map\n  end\nend\n";
+    let test = "require \"test_helper\"\n\nclass BooksControllerTest < ActionDispatch::IntegrationTest\n  test \"one id\" do\n    get \"/books/#{Book.create!(title: \"a\").id}\"\n    assert_equal \"mapped a\", response.body\n  end\nend\n";
+    app().write("app/models/book.rb", model).write("app/controllers/books_controller.rb", controller).write(TEST, test).run_test(TEST).assert_passes();
 }
 
 /// The test passes on Rails 8.1.4.

@@ -180,6 +180,29 @@ impl<'a> BodyTyper<'a> {
         })
     }
 
+    /// `Book.find(ids)`, on a receiver `lower::scope_chain` can ask as a relation: not `self.class`, nor a class held in a
+    /// variable, whose finder takes one id.
+    pub(super) fn list_find_of_a_class(&self, expr: &crate::expr::Expr, ty: Ty, ctx: &Ctx) -> Ty {
+        let ExprNode::Send { recv, method, args, block: None, .. } = &*expr.node else { return ty };
+        let Ty::Class { id, .. } = &ty else { return ty };
+        let on_class = match recv.as_ref().map(|r| &*r.node) {
+            None | Some(ExprNode::SelfRef) => ctx.class_side && matches!(ctx.self_ty.as_ref(), Some(Ty::Class { id: own, .. }) if own == id),
+            Some(ExprNode::Const { .. }) => matches!(recv.as_ref().and_then(|r| r.ty.as_ref()), Some(Ty::Class { id: own, .. }) if own == id),
+            _ => false,
+        };
+        if on_class
+            && method.as_str() == "find"
+            && array_find(method, args, None)
+            && !matches!(&*args[0].node, ExprNode::Splat { .. })
+            && !self.one_composite_key(id, args)
+            && super::ClassInfo::active_record_class(self.classes(), id)
+            && !super::ClassInfo::source_class_method(self.classes(), id, method)
+        {
+            return Ty::Array { elem: std::sync::Arc::new(ty) };
+        }
+        ty
+    }
+
     /// `Book.find(params[:ids])` where the call made on it is a list's and no record's: the request sent a list.
     pub(super) fn found_by_a_sent_list(&self, found: &crate::expr::Expr, asked: &Symbol, ctx: &Ctx) -> Option<Ty> {
         let ExprNode::Send { recv, method, args, block: None, .. } = &*found.node else { return None };
@@ -204,6 +227,7 @@ impl<'a> BodyTyper<'a> {
             && super::ClassInfo::active_record_class(self.classes(), id)
             && !super::ClassInfo::source_class_method(self.classes(), id, method)
             && !self.declares_instance_method(id, asked)
+            && !self.declares_instance_method(id, &Symbol::from("method_missing"))
             && !self.reads_generated(id, asked)
             && !composite())
         .then(|| Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: id.clone(), args: vec![].into() }) })
@@ -3074,17 +3098,6 @@ impl<'a> BodyTyper<'a> {
                         .classes()
                         .get(id)
                         .is_some_and(|c| c.class_methods.contains_key(method))
-                {
-                    return Ty::Array {
-                        elem: std::sync::Arc::new(Ty::Class { id: id.clone(), args: vec![].into() }),
-                    };
-                }
-                // `Book.find(ids)`, which `lower::scope_chain` asks of a relation.
-                if !instance_receiver
-                    && array_find(method, call_args, block_ret)
-                    && !self.one_composite_key(id, call_args)
-                    && super::ClassInfo::active_record_class(self.classes(), id)
-                    && !super::ClassInfo::source_class_method(self.classes(), id, method)
                 {
                     return Ty::Array {
                         elem: std::sync::Arc::new(Ty::Class { id: id.clone(), args: vec![].into() }),
