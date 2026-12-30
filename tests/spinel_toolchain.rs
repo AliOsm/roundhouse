@@ -2073,6 +2073,10 @@ mod temporal_bounds;
 mod base_helpers_app;
 #[path = "spinel_toolchain/base_helpers.rs"]
 mod base_helpers;
+#[path = "support/before_commit_app.rs"]
+mod before_commit_app;
+#[path = "spinel_toolchain/before_commit.rs"]
+mod before_commit;
 #[path = "support/literal_hash_labels_app.rs"]
 mod literal_hash_labels_app;
 #[path = "spinel_toolchain/literal_hash_labels.rs"]

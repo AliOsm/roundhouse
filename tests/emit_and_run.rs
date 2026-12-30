@@ -1202,6 +1202,10 @@ mod inline_filter_guard;
 mod concern_guarded_filter;
 #[path = "emit_and_run/before_action_return.rs"]
 mod before_action_return;
+#[path = "support/before_commit_app.rs"]
+mod before_commit_app;
+#[path = "emit_and_run/before_commit.rs"]
+mod before_commit;
 #[path = "emit_and_run/sti_global_id.rs"]
 mod sti_global_id;
 #[path = "emit_and_run/sti_has_many.rs"]
