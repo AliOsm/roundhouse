@@ -319,8 +319,8 @@ module Turbo
       def debouncer_class = @debouncer_class || Debouncer
 
       def for(key, delay: Debouncer::DEFAULT_DELAY)
-        # In a Hash of the thread's, and not under a name of its own each: a thread's names are Symbols, which CRuby keeps.
-        LOCK.synchronize { (Thread.current[:turbo_debouncers] ||= {})[key] ||= new(key, Thread.current, delay: delay) }
+        # In one Hash of the thread, whose names are Symbols CRuby keeps. An app's test may clear every name of `turbo-…`, as turbo-rails' own does.
+        LOCK.synchronize { (Thread.current[:"turbo-refresh-debouncers"] ||= {})[key] ||= new(key, Thread.current, delay: delay) }
       end
 
       def with(debouncer_class:)
@@ -345,9 +345,9 @@ module Turbo
         yield
       ensure
         LOCK.synchronize do
-          held = @thread[:turbo_debouncers]
+          held = @thread[:"turbo-refresh-debouncers"]
           held&.delete(@key)
-          @thread[:turbo_debouncers] = nil if held&.empty?
+          @thread[:"turbo-refresh-debouncers"] = nil if held&.empty?
         end
       end
     end
