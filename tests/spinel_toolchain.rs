@@ -407,6 +407,10 @@ mod local_object_defs;
 mod form_choice_fields_app;
 #[path = "spinel_toolchain/form_choice_fields.rs"]
 mod form_choice_fields;
+#[path = "support/association_in_form_list_app.rs"]
+mod association_in_form_list_app;
+#[path = "spinel_toolchain/association_in_form_list.rs"]
+mod association_in_form_list;
 #[path = "support/temporal_fields_app.rs"]
 mod temporal_fields_app;
 #[path = "spinel_toolchain/temporal_fields.rs"]

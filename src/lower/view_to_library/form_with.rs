@@ -2078,7 +2078,7 @@ fn classify_form_with_components(
         });
         return Some(FormWithComponents {
             model: nested_model,
-            model_name: nested_name,
+            model_name: scope.clone().unwrap_or(nested_name),
             // Not the nested route when `url:` is given: Rails' form_with takes the url first. A `nil` is `url ||=`'s
             // fallback; a Hash `url:` keeps the nested route, which `route_helperize` does not resolve (the plain form's gap).
             action: match &url_expr {
@@ -2102,7 +2102,17 @@ fn classify_form_with_components(
     // .persisted?`, `[:mod, tag].id`, and (with the namespaced view
     // dir) a literal slash in the helper name — three refusals from
     // one hole, found on the lobsters mod forms.
-    if let Some((record, record_singular, scope_prefix)) = scoped_record_form(&model) {
+    let scoped = scoped_record_form(&model, ctx);
+    // Not left to the plain record below: it would ask the list itself for `persisted?` and `id`.
+    if scoped.is_none() && matches!(&*model.node, ExprNode::Array { .. }) {
+        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+            model.span,
+            None,
+            "form record list",
+            "a form whose record is a list with an element of no known model: each names a segment of the form's URL",
+        ));
+    }
+    if let Some((record, record_singular, scope_prefix)) = scoped {
         let record_plural = crate::naming::pluralize_snake(&record_singular);
         let member_name = format!("{scope_prefix}_{record_singular}_path");
         let collection_name = format!(
@@ -2116,7 +2126,7 @@ fn classify_form_with_components(
         } else {
             send(Some(record.clone()), "id", Vec::new(), None, false)
         };
-        let member_path = super::member_path_call(ctx, &member_name, member_arg);
+        let member_path = super::member_path_call(ctx, &member_name, member_arg.clone());
         let collection_path =
             send(Some(route_helpers()), &collection_name, Vec::new(), None, false);
         let has_member = ctx.route_helper_names.is_empty()
@@ -2135,6 +2145,7 @@ fn classify_form_with_components(
                 },
             ),
         };
+        let action = sti_action(ctx, &record, &record_singular, &persisted, &member_arg, action, (&format!("{scope_prefix}_"), &[]));
         let method = method_expr.clone().unwrap_or_else(|| {
             Expr::new(
                 Span::synthetic(),
@@ -2147,7 +2158,7 @@ fn classify_form_with_components(
         });
         return Some(FormWithComponents {
             model: record,
-            model_name: record_singular,
+            model_name: scope.clone().unwrap_or(record_singular),
             action,
             method,
             opts_entries,
@@ -2321,7 +2332,7 @@ fn classify_form_with_components(
             },
         ),
     };
-    let action = sti_action(ctx, &model, &singular, &persisted, &member_arg, action);
+    let action = sti_action(ctx, &model, &singular, &persisted, &member_arg, action, ("", &[]));
     // An explicit `method:` wins (Rails honors it verbatim); otherwise
     // the resource convention — PATCH for a persisted record, POST for a
     // new one. Feeds both the `<form>`'s `_method` override and
@@ -2354,13 +2365,21 @@ fn classify_form_with_components(
 /// subclass takes its routes directly; one typed as an STI base asks
 /// `dom_prefix` at run time, one arm per subclass the routes declare,
 /// the base action last (as `tag_builder` does for `link_to [:edit, @room]`).
-fn sti_action(ctx: &ViewCtx, record: &Expr, singular: &str, persisted: &Expr, member_arg: &Expr, base: Expr) -> Expr {
+/// `under` is what a list names ahead of the record: the start of the helper's name, and the parents' keys.
+fn sti_action(ctx: &ViewCtx, record: &Expr, singular: &str, persisted: &Expr, member_arg: &Expr, base: Expr, under: (&str, &[Expr])) -> Expr {
+    let (prefix, keys) = under;
     let has = |n: &str| ctx.route_helper_names.contains(n);
     let arm = |stem: &str| {
-        let member_name = format!("{stem}_path");
-        let collection_name = format!("{}_path", crate::lower::routes::collection_name(stem, &crate::naming::pluralize_snake(stem)));
-        let member = has(&member_name).then(|| super::member_path_call(ctx, &member_name, member_arg.clone()));
-        let collection = has(&collection_name).then(|| super::route_helpers_call(&collection_name, Vec::new()));
+        let member_name = format!("{prefix}{stem}_path");
+        let collection_name = format!("{prefix}{}_path", crate::lower::routes::collection_name(stem, &crate::naming::pluralize_snake(stem)));
+        let member = has(&member_name).then(|| {
+            if keys.is_empty() {
+                super::member_path_call(ctx, &member_name, member_arg.clone())
+            } else {
+                super::route_helpers_call(&member_name, keys.iter().cloned().chain([member_arg.clone()]).collect())
+            }
+        });
+        let collection = has(&collection_name).then(|| super::route_helpers_call(&collection_name, keys.to_vec()));
         match (member, collection) {
             (Some(m), Some(c)) => Some(Expr::new(Span::synthetic(), ExprNode::If { cond: persisted.clone(), then_branch: m, else_branch: c })),
             (m, c) => m.or(c),
@@ -2512,7 +2531,7 @@ pub(super) fn strip_yield_local_prefix(mut name: &str) -> &str {
 /// the underscore-joined symbol chain (`[:mod, :admin]` → "mod_admin").
 /// The record must be a bare local/ivar so its singular can be read
 /// from the name; anything else returns None and falls through.
-fn scoped_record_form(model: &Expr) -> Option<(Expr, String, String)> {
+fn scoped_record_form(model: &Expr, ctx: &ViewCtx) -> Option<(Expr, String, String)> {
     let ExprNode::Array { elements, .. } = &*model.node else {
         return None;
     };
@@ -2527,6 +2546,9 @@ fn scoped_record_form(model: &Expr) -> Option<(Expr, String, String)> {
         };
         prefix_parts.push(value.as_str().to_string());
     }
+    if crate::ingest::form_record_lists::held(record) {
+        return None;
+    }
     let record_name = match &*record.node {
         ExprNode::Var { name, .. } | ExprNode::Ivar { name } => name.as_str().to_string(),
         ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
@@ -2534,7 +2556,12 @@ fn scoped_record_form(model: &Expr) -> Option<(Expr, String, String)> {
         }
         _ => return None,
     };
-    let record_singular = singularize(&snake_case(strip_yield_local_prefix(&record_name)));
+    // By its model: `@other` holding a Loan routes as `loan`.
+    let record_singular = if is_known_model_record(record, ctx) {
+        parent_model_key(record, &record_name, ctx)
+    } else {
+        singularize(&snake_case(strip_yield_local_prefix(&record_name)))
+    };
     Some((record.clone(), record_singular, prefix_parts.join("_")))
 }
 
@@ -2552,42 +2579,51 @@ fn nested_resource_form(
     let ExprNode::Array { elements, .. } = &*model.node else {
         return None;
     };
-    if elements.len() < 2 {
+    // A held element is named by its model alone, where any other local's name may tell it.
+    let held = crate::ingest::form_record_lists::held;
+    if elements.len() < 2 && !elements.iter().any(held) || elements.iter().any(|e| held(e) && !is_known_model_record(e, ctx)) {
         return None;
     }
     let (child, prefix) = elements.split_last()?;
     // Rails' `polymorphic_path` reads every element ahead of the record: a scope symbol (`:admin`) names a route
     // segment and takes no argument, a parent record (`article`) names one and takes its key. Not the first element
     // alone: `[:admin, article, comment]` and `[project, task, note]` route through all of them.
-    let mut parts: Vec<String> = Vec::new();
-    let mut parents: Vec<(Expr, String)> = Vec::new();
+    let mut segments: Vec<Segment> = Vec::new();
     for element in prefix {
         match &*element.node {
-            ExprNode::Lit { value: Literal::Sym { value } } => parts.push(value.as_str().to_string()),
+            ExprNode::Lit { value: Literal::Sym { value } } => segments.push(Segment { name: value.as_str().to_string(), record: None }),
             // An ivar would have been pre-rewritten to a local.
             ExprNode::Var { name, .. } => {
                 let singular = parent_model_key(element, name.as_str(), ctx);
-                parts.push(singular.clone());
-                parents.push((element.clone(), singular));
+                segments.push(Segment { name: singular, record: Some(element.clone()) });
             }
             ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
                 let singular = parent_model_key(element, method.as_str(), ctx);
-                parts.push(singular.clone());
-                parents.push((element.clone(), singular));
+                segments.push(Segment { name: singular, record: Some(element.clone()) });
+            }
+            // `@card.loan`: its model names the segment, never the method (`loan.owner` holding a Reader is `reader`).
+            _ if matches!(element.ty.as_ref().map(|t| t.peel_nilable()), Some(crate::ty::Ty::Class { .. })) => {
+                let singular = parent_model_key(element, "", ctx);
+                segments.push(Segment { name: singular, record: Some(element.clone()) });
             }
             _ => return None,
         }
     }
-    // Scope symbols alone are `scoped_record_form`'s.
-    if parents.is_empty() {
+    // Scope symbols alone are `scoped_record_form`'s, where the record is a name.
+    let named = match &*child.node {
+        ExprNode::Var { .. } => !held(child),
+        ExprNode::Ivar { .. } => true,
+        ExprNode::Send { recv: None, args, block: None, .. } => args.is_empty(),
+        _ => false,
+    };
+    if segments.iter().all(|segment| segment.record.is_none()) && named {
         return None;
     }
-    let prefix_name = parts.join("_");
 
     // `Class.new(...)`, by definition not persisted: the nested collection path with method :post.
     let constructed = match &*child.node {
         ExprNode::Send { recv: Some(child_recv), method, .. } if method.as_str() == "new" => match &*child_recv.node {
-            ExprNode::Const { path } => Some(path.last()?.as_str().to_string()),
+            ExprNode::Const { path } => Some(path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::")),
             _ => None,
         },
         _ => None,
@@ -2595,41 +2631,72 @@ fn nested_resource_form(
     // A record of a known model (`comment`): the member path once persisted, as Rails' `polymorphic_path` picks.
     let typed = match child.ty.as_ref().map(|t| t.peel_nilable()) {
         Some(crate::ty::Ty::Class { id, .. }) if constructed.is_none() && !matches!(&*child.node, ExprNode::Send { method, .. } if method.as_str() == "new") => {
-            Some(id.0.as_str().rsplit("::").next()?.to_string())
+            Some(id.0.as_str().to_string())
         }
         _ => None,
     };
     let class_name = constructed.clone().or(typed)?;
-    let class_name = class_name.as_str();
-    let child_singular = snake_case(class_name);
+    let child_singular = ctx.model_param_keys.get(&class_name).cloned().unwrap_or_else(|| crate::naming::model_param_key(&class_name));
     let child_plural = crate::naming::pluralize_snake(&child_singular);
     let child_collection = crate::lower::routes::collection_name(&child_singular, &child_plural);
 
     let key = |e: Expr, singular: &str| send(Some(e), if ctx.slug_models.contains(singular) { "to_param" } else { "id" }, Vec::new(), None, false);
-    let parent_keys: Vec<Expr> = parents.iter().map(|(e, singular)| key(e.clone(), singular)).collect();
-    // RouteHelpers.<prefix>_<child collection>_path(parent.id, ...)
-    let collection_name = format!("{prefix_name}_{child_collection}_path");
-    let action = send(Some(route_helpers()), &collection_name, parent_keys.clone(), None, true);
-
-    if constructed.is_some() {
-        return Some((child.clone(), child_singular, action, None));
-    }
     // Not the child again: the form binds it to `record` first, and a `comments.build` read three times builds three.
-    let read = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(record) });
+    let mut read = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(record) });
+    read.ty = child.ty.clone();
     let persisted = send(Some(read.clone()), "persisted?", Vec::new(), None, false);
-    let member_name = format!("{prefix_name}_{child_singular}_path");
-    let mut member_args = parent_keys;
-    member_args.push(key(read, &child_singular));
-    let member = send(Some(route_helpers()), &member_name, member_args, None, true);
-    // Only the arms the route table defines, as the plain record's form does.
-    let has_member = ctx.route_helper_names.is_empty() || ctx.route_helper_names.contains(&member_name);
-    let has_collection = ctx.route_helper_names.is_empty() || ctx.route_helper_names.contains(&collection_name);
-    let action = match (has_member, has_collection) {
-        (true, false) => member,
-        (false, true) => action,
-        _ => Expr::new(Span::synthetic(), ExprNode::If { cond: persisted.clone(), then_branch: member, else_branch: action }),
+    let has = |name: &str| ctx.route_helper_names.contains(name);
+    // RouteHelpers.<prefix>_<child>_path(parent.id, …, record.id) once persisted, else <prefix>_<children>_path(parent.id, …).
+    let action_under = |kept: &[Segment]| -> (Expr, bool) {
+        let prefix: String = kept.iter().map(|segment| format!("{}_", segment.name)).collect();
+        let keys: Vec<Expr> = kept.iter().filter_map(|segment| Some(key(segment.record.clone()?, &segment.name))).collect();
+        let (collection_name, member_name) = (format!("{prefix}{child_collection}_path"), format!("{prefix}{child_singular}_path"));
+        let collection = send(Some(route_helpers()), &collection_name, keys.clone(), None, true);
+        if constructed.is_some() {
+            return (collection, has(&collection_name));
+        }
+        let record_key = key(read.clone(), &child_singular);
+        let member = send(Some(route_helpers()), &member_name, keys.iter().cloned().chain([record_key.clone()]).collect(), None, true);
+        // Only the arms the route table defines, as the plain record's form does.
+        let action = match (has(&member_name), has(&collection_name)) {
+            (true, false) => member,
+            (false, true) => collection,
+            _ => Expr::new(Span::synthetic(), ExprNode::If { cond: persisted.clone(), then_branch: member, else_branch: collection }),
+        };
+        // The record's own class picks its route.
+        let action = sti_action(ctx, &read, &child_singular, &persisted, &record_key, action, (&prefix, &keys));
+        (action, has(&member_name) || has(&collection_name))
     };
-    Some((child.clone(), child_singular, action, Some(persisted)))
+    let action = without_nil_parents(&segments, Vec::new(), &action_under).0;
+    let persisted = constructed.is_none().then_some(persisted);
+    Some((child.clone(), child_singular, action, persisted))
+}
+
+/// What one element ahead of the record adds to the route: a scope's name, or a parent's and its key.
+#[derive(Clone)]
+struct Segment {
+    name: String,
+    record: Option<Expr>,
+}
+
+/// The action under `rest`, with a route of its own for each parent that is nil: Rails drops a nil from the list before
+/// it names the route.
+fn without_nil_parents(rest: &[Segment], kept: Vec<Segment>, action_under: &dyn Fn(&[Segment]) -> (Expr, bool)) -> (Expr, bool) {
+    let Some((next, rest)) = rest.split_first() else { return action_under(&kept) };
+    let mut with = kept.clone();
+    with.push(next.clone());
+    let present = without_nil_parents(rest, with, action_under);
+    let nilable = next.record.as_ref().filter(|parent| {
+        matches!(parent.ty.as_ref(), Some(crate::ty::Ty::Union { variants }) if variants.iter().any(|v| matches!(v, crate::ty::Ty::Nil)))
+    });
+    let Some(parent) = nilable else { return present };
+    // Not where the shorter route does not exist: Rails raises there, and so does the nil's key.
+    let absent = without_nil_parents(rest, kept, action_under);
+    if !absent.1 {
+        return present;
+    }
+    let cond = send(Some(parent.clone()), "nil?", Vec::new(), None, false);
+    (Expr::new(Span::synthetic(), ExprNode::If { cond, then_branch: absent.0, else_branch: present.0 }), true)
 }
 
 /// A parent record's route segment and `slug_models` key: its model's, not its local's spelling (`parent_article`
