@@ -119,7 +119,14 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
                     .iter()
                     .find(|(own, _)| *own == name)
                     .filter(|_| theme.is_none());
-                let Some(view) = template.and_then(|(_, source)| gem_template(&file, source))
+                let beside = app
+                    .views
+                    .iter()
+                    .find(|v| v.name.as_str().starts_with(&format!("{file}.")))
+                    .and_then(|v| super::sources::path_of(v.body.span.file))
+                    .and_then(|path| path.rsplit_once('/').map(|(folder, _)| folder.to_string()));
+                let Some(view) =
+                    template.and_then(|(_, source)| gem_template(&file, source, beside))
                 else {
                     return false;
                 };
@@ -195,12 +202,17 @@ fn folder(theme: Option<&str>) -> String {
     }
 }
 
-fn gem_template(file: &str, source: &str) -> Option<View> {
+/// `beside`: the folder of the app's template for one locale, which Rails looks for ahead of the gem's by locale alone.
+fn gem_template(file: &str, source: &str, beside: Option<String>) -> Option<View> {
     let path = format!("{file}.html.erb");
+    let shown = match beside {
+        Some(folder) => format!("{folder}/{}", path.rsplit('/').next().unwrap_or(&path)),
+        None => format!("app/views/{path}"),
+    };
     super::view::ingest_template(
         source,
         Path::new(&path),
-        &format!("app/views/{path}"),
+        &shown,
         super::view::ViewEngine::Erb.compile_fn(),
     )
     .ok()
