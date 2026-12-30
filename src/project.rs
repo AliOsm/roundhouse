@@ -22309,10 +22309,7 @@ mod tests {
                    "/assets/actiontext.js",
                    "/assets/nowhere.js"]
                 .iter()
-                .map(|p| crate::app::ImportmapPin {
-                    name: p.to_string(),
-                    path: p.to_string(),
-                })
+                .map(|p| crate::app::ImportmapPin::new(*p, *p))
                 .collect(),
         });
         let mut files = vec![
@@ -22362,7 +22359,7 @@ mod tests {
         app.importmap = Some(crate::app::Importmap {
             pins: ["/assets/application-bfcdf840.js", "/assets/controllers/index-ee64e1f1.js", "/assets/stray-0123abcd.js"]
                 .iter()
-                .map(|p| crate::app::ImportmapPin { name: p.to_string(), path: p.to_string() })
+                .map(|p| crate::app::ImportmapPin::new(*p, *p))
                 .collect(),
         });
         // application's compiled bytes differ from its source (a rewritten RAILS_ASSET_URL); index's do not.
