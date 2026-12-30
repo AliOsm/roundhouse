@@ -1402,7 +1402,7 @@ module ActiveRecord
       loaded = @records
       return self if loaded.nil?
       # The database answers no record that the list holds unsaved.
-      if eager_rows_loaded? || loaded.any? { |record| record.new_record? }
+      if eager_rows_loaded? || any_unsaved?(loaded)
         unload_records
         return self
       end
@@ -2603,6 +2603,10 @@ module ActiveRecord
       waiting = held.select { |record| record.new_record? && !(rows.nil? || rows.any? { |row| row.equal?(record) }) }
       @records = rows_with(rows, waiting) unless rows.nil? || waiting.empty?
       self
+    end
+
+    def any_unsaved?(rows)
+      rows.any? { |record| record.new_record? }
     end
 
     # The rows in hand and then those added to the list, in an array of its own.

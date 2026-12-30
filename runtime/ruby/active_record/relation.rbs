@@ -353,6 +353,7 @@ module ActiveRecord
     def _merged_with_held: (Base owner, Array[Base]? held) -> (Relation | Array[Base])
     @whole_list: Relation?
     def _with_held: (Array[Base]? held) -> Relation
+    def any_unsaved?: (Array[Base] rows) -> bool
     def rows_with: (Array[Base] rows, Array[Base] added) -> Array[Base]
     def waiting_records: () -> Array[Base]
     def rows_in_hand: () -> Array[Base]?
