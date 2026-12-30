@@ -563,6 +563,7 @@ fn ar_instance_ty(kind: crate::catalog::ReturnKind) -> Option<Ty> {
         ReturnKind::Int => Some(Ty::Int),
         ReturnKind::IntOrNil => Some(Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
         ReturnKind::Bool => Some(Ty::Bool),
+        ReturnKind::BoolOrNil => Some(Ty::Union { variants: vec![Ty::Bool, Ty::Nil].into() }),
         ReturnKind::Str => Some(Ty::Str),
         ReturnKind::StrOrNil => Some(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
         ReturnKind::HashStrUntyped => {
