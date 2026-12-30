@@ -1420,6 +1420,8 @@ mod concern_included_constants;
 mod validates_rule_on;
 #[path = "emit_and_run/validates_presence_allow_nil.rs"]
 mod validates_presence_allow_nil;
+#[path = "emit_and_run/validates_proc_messages.rs"]
+mod validates_proc_messages;
 #[path = "emit_and_run/validates_custom_message.rs"]
 mod validates_custom_message;
 #[path = "emit_and_run/presence_rails_blank.rs"]
@@ -22809,6 +22811,10 @@ mod spin_test_missing_file;
 mod importmap_nonce_app;
 #[path = "emit_and_run/importmap_nonce.rs"]
 mod importmap_nonce;
+#[path = "support/importmap_preloads_app.rs"]
+mod importmap_preloads_app;
+#[path = "emit_and_run/importmap_preloads.rs"]
+mod importmap_preloads;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]
