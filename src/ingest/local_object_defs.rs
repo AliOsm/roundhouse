@@ -6,7 +6,8 @@
 //! Taken only where the lambda answers as the method does. The site stays the `nested def` refusal otherwise:
 //! - the `def` is in a branch or a block, or its object is not a local assigned before it, or the local is assigned again;
 //! - the name is called on anything but that local, anywhere in the program: the object may have been passed there. Another
-//!   local whose own `def` of the name comes ahead of the call is not asked for this one's;
+//!   local whose own `def` of the name comes ahead of the call is not asked for this one's, if its object was made there
+//!   (`{}`, `given.dup`) and so is no other local's;
 //! - the name is one Ruby calls by itself (`to_s`, `each`), or is written as a symbol or a text, or the object is sent a
 //!   name worked out as it runs;
 //! - the body reads instance variables, which are the object's, runs a block on another object (`instance_eval`), or calls a
@@ -69,7 +70,8 @@ struct NotBare {
     kernel: HashSet<Symbol>,
 }
 
-/// `def object.name`, and the end of the body it stands in, where `object` stays the one it was defined on.
+/// `def object.name`, and the end of the body it stands in, where `object` stays the one it was defined on: an object
+/// made there, or the `def` may be one more of the object asked about.
 struct OwnDef {
     at: Span,
     to: u32,
@@ -85,6 +87,7 @@ fn own_defs(body: &Expr, sources: &[SourceFile], out: &mut Vec<OwnDef>) {
             && let Some(object) = object_of(e.span, sources)
             && last.span.file == e.span.file
             && !exprs[at..].iter().any(|e| assigns(e, &object))
+            && exprs[..at].iter().rfind(|e| assigns(e, &object)).is_some_and(makes_new)
         {
             out.push(OwnDef { at: e.span, to: last.span.end, object, name: method.name.clone() });
         }
@@ -170,6 +173,16 @@ fn object_of(span: Span, sources: &[SourceFile]) -> Option<Symbol> {
     let (object, _) = text.strip_prefix("def")?.trim_start().split_once('.')?;
     let local = object.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && object.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     (local && object != "self").then(|| Symbol::from(object))
+}
+
+/// `left = {}`, `left = given.dup`.
+fn makes_new(e: &Expr) -> bool {
+    let ExprNode::Assign { target: LValue::Var { .. }, value } = &*e.node else { return false };
+    match &*value.node {
+        ExprNode::Hash { .. } | ExprNode::Array { .. } => true,
+        ExprNode::Send { recv: Some(_), method, args, block: None, .. } => matches!(method.as_str(), "dup" | "clone") && args.is_empty(),
+        _ => false,
+    }
 }
 
 fn assigns(e: &Expr, local: &Symbol) -> bool {

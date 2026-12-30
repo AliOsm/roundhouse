@@ -62,6 +62,11 @@ fn one_asked_beside_another_objects_own_is_reported() {
         "def self.of(thing)\n    mine = {}\n    def mine.weigh = 2\n    [mine.weigh, thing.weigh]\n  end",
         "def self.of(thing)\n    mine = {}\n    def mine.weigh = 2\n    mine = thing\n    mine.weigh\n  end",
         "def self.of(thing)\n    mine = {}\n    def mine.weigh = 2\n    [thing].map { |mine| mine.weigh }\n  end",
+        "def self.of(thing)\n    mine = {}\n    def mine.weigh = 2\n    thing => mine\n    mine.weigh\n  end",
+        "def self.of(thing)\n    mine = {}\n    def mine.weigh = 2\n    case thing\n    in mine then mine.weigh\n    end\n  end",
+        // The object itself: its second `def` answers from then on.
+        "def self.of(thing)\n    mine = thing\n    def mine.weigh = 2\n    mine.weigh\n  end",
+        "def self.of(thing)\n    mine = {}\n    mine = thing if thing\n    def mine.weigh = 2\n    mine.weigh\n  end",
     ] {
         let (_tree, app, errors) = app()
             .write("app/models/scales.rb", &format!("class Scales\n  {other}\nend\n"))
