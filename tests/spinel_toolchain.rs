@@ -121,6 +121,10 @@ mod haml_class_shortcut_merge;
 mod haml_class_shortcut_merge_native;
 #[path = "support/included_block_app.rs"]
 mod included_block_app;
+#[path = "support/accessor_without_default_app.rs"]
+mod accessor_without_default_app;
+#[path = "spinel_toolchain/accessor_without_default.rs"]
+mod accessor_without_default;
 #[path = "spinel_toolchain/included_block_statements.rs"]
 mod included_block_statements;
 #[path = "spinel_toolchain/lobsters_zero.rs"]
