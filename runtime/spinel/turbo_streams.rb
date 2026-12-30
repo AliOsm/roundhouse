@@ -558,6 +558,18 @@ module Turbo
       broadcast_render_to(*streamables, content: content)
     end
 
+    # turbo-rails holds a stream's refreshes for half a second and sends one. Each goes out as it is asked for here, so there
+    # is none to wait for; a page that gets several loads once more than it would.
+    class SentAtOnce
+      def wait
+        nil
+      end
+    end
+
+    def self.refresh_debouncer_for(*streamables, request_id: nil)
+      SentAtOnce.new
+    end
+
     # What a record's `broadcast_*_later` call does, written out by `lower::broadcast_calls::records`.
     def self._rh_later(job, work)
       if defined?(ActiveJob) && ActiveJob.enqueue_only

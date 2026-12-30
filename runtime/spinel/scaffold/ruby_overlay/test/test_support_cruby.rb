@@ -812,6 +812,10 @@ class TestBase
       dom_node.at_css(*args)
     end
 
+    def at(*args)
+      dom_node.at(*args)
+    end
+
     def css(*args)
       dom_node.css(*args)
     end

@@ -75,6 +75,8 @@ struct Records<'a> {
     partials: Partials,
     /// The partials with a Turbo Stream template and no HTML one.
     streams: crate::det::HashSet<(String, String)>,
+    /// The HTML templates that read nothing of a controller's, by the path a render names.
+    alone: HashMap<String, (String, Symbol)>,
     /// Every method the app defines: a call of one of these names on a receiver of no known type may be the app's own.
     own: crate::det::HashSet<Symbol>,
 }
@@ -89,7 +91,7 @@ pub(super) fn apply(app: &mut App) -> Vec<Diagnostic> {
     let owners: Vec<Model> = app.models.clone();
     let classes: Vec<LibraryClass> = app.library_classes.iter().filter(|c| broadcastable(c)).cloned().collect();
     let partials = crate::lower::view_to_library::partial_call_contracts(&app.views, &app.controllers, &app.library_classes, &app.models);
-    let records = Records { models: classes.iter().map(|c| (c.name.0.as_str(), Kind::of_class(c))).chain(owners.iter().map(|m| (m.name.0.as_str(), Kind::of_model(m)))).collect(), partials, streams: stream_partials(app), own: own_methods(app) };
+    let records = Records { models: classes.iter().map(|c| (c.name.0.as_str(), Kind::of_class(c))).chain(owners.iter().map(|m| (m.name.0.as_str(), Kind::of_model(m)))).collect(), partials, streams: stream_partials(app), own: own_methods(app), alone: templates_alone(app) };
     for model in &mut app.models {
         let owner = records.models.get(model.name.0.as_str());
         for item in &mut model.body {
@@ -196,6 +198,24 @@ fn keep_locals(app: &mut App, before: &HashMap<(String, String), Vec<String>>, a
         let Some(names) = before.get(&key) else { continue };
         view.broadcast_locals = names.iter().filter(|n| after.get(&key).is_none_or(|left| !left.contains(n))).cloned().collect();
     }
+}
+
+fn templates_alone(app: &App) -> HashMap<String, (String, Symbol)> {
+    fn reads_ivar(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Ivar { .. });
+        e.node.for_each_child(&mut |c| found = found || reads_ivar(c));
+        found
+    }
+    app.views
+        .iter()
+        .filter(|v| v.format.as_str() == "html" && !v.jbuilder && !reads_ivar(&v.body))
+        .filter_map(|v| {
+            let (dir, base) = v.name.as_str().rsplit_once('/')?;
+            let stem = base.split('.').next()?;
+            let method = crate::lower::view::view_method_name(stem);
+            (!stem.starts_with('_')).then(|| (format!("{dir}/{stem}"), (crate::naming::camelize_path(&snake_case(dir)), method)))
+        })
+        .collect()
 }
 
 fn own_methods(app: &App) -> crate::det::HashSet<Symbol> {
@@ -565,10 +585,21 @@ impl<'a> Records<'a> {
     /// `ApplicationController.render(record)`: the record's own partial.
     fn rendered(&self, e: &Expr) -> Option<Expr> {
         let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node else { return None };
-        let ([record], "render") = (args.as_slice(), method.as_str()) else { return None };
-        if !matches!(&*recv.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str().ends_with("Controller"))) {
+        if method.as_str() != "render" || !matches!(&*recv.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str().ends_with("Controller"))) {
             return None;
         }
+        if let [template, options] = args.as_slice()
+            && let ExprNode::Lit { value: Literal::Str { value: path } } = &*template.node
+            && let ExprNode::Hash { entries, .. } = &*options.node
+            && matches!(entries.as_slice(), [(k, v)] if key(k).is_some_and(|k| k.as_str() == "layout") && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } }))
+        {
+            let (module, method) = self.alone.get(path.as_str())?;
+            let views = std::iter::once("Views").chain(module.split("::")).map(Symbol::from).collect();
+            let mut page = send(Expr::new(e.span, ExprNode::Const { path: views }), method.as_str(), Vec::new(), e.span);
+            page.ty = Some(Ty::Str);
+            return Some(shared::wrap_broadcast_render(page));
+        }
+        let [record] = args.as_slice() else { return None };
         if let ExprNode::Hash { entries, .. } = &*record.node {
             let mut options = entries.iter().map(|(k, v)| Some((key(k)?, v.clone()))).collect::<Option<Vec<_>>>()?;
             let mut take = |name: &str| options.iter().position(|(k, _)| k.as_str() == name).map(|i| options.remove(i).1);

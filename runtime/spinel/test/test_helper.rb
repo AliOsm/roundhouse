@@ -1771,6 +1771,40 @@ class TestBase
   # is what Nokogiri's `element["name"]` answers. `Broadcasts.
   # render_fragment` writes `action` always and `target` for every
   # action but `refresh`.
+  class StreamTemplate
+    def initialize(html)
+      @html = html
+    end
+
+    def inner_html
+      @html
+    end
+
+    # The start tags at the top of the markup, each as it is written.
+    def element_children
+      found = []
+      depth = 0
+      at = 0
+      while (lt = @html.index("<", at))
+        close = @html.index(">", lt)
+        break if close.nil?
+        tag = @html[lt, close - lt + 1].to_s
+        at = close + 1
+        next if tag.start_with?("<!")
+        if tag.start_with?("</")
+          depth -= 1
+        else
+          found << tag if depth == 0
+          name = tag[1, tag.length].to_s.split(/[ >\/]/).first.to_s.downcase
+          depth += 1 unless tag.end_with?("/>") || VOID.include?(name)
+        end
+      end
+      found
+    end
+
+    VOID = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]
+  end
+
   class TurboStreamElement
     def initialize(action, target, html = "")
       @action = action
@@ -1807,6 +1841,12 @@ class TestBase
         end
       end
       into
+    end
+
+    # `at("template")`, the one element of its own a stream holds: nil for an action that renders none.
+    def at(name)
+      return nil if name != "template" || @action == "remove" || @action == "refresh"
+      StreamTemplate.new(@html)
     end
 
     # The elements whose content an HTML parser reads as text.
