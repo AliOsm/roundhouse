@@ -55,6 +55,7 @@ end
 const TOOL: &str = r##"class Tool
   def run(size, unit: "cm", &block) = "#{size}#{unit}#{block ? block.call : nil}"
   def bare(*args, **opts) = [args, opts]
+  def _dump(_level) = "t"
 
   private
 
@@ -88,7 +89,7 @@ tool = ApplicationDecorator.new(Tool.new)
 want.([tool.run(1), tool.run(2, unit: "m") { "!" }], ["1cm", "2m!"])
 want.([tool.bare, tool.bare(1, a: 2), tool.bare({ b: 1 })], [[[], {}], [[1], { a: 2 }], [[{ b: 1 }], {}]])
 raised.(NoMethodError) { tool.hidden }
-want.([tool.respond_to?(:hidden), tool.respond_to?(:hidden, true)], [false, false])
+want.([tool.respond_to?(:hidden), tool.respond_to?(:hidden, true), tool.respond_to?(:_dump)], [false, false, false])
 
 want.(MaybeHeld.new(nil).title, nil)
 want.(MaybeHeld.new(Tool.new).run(4), "4cm")

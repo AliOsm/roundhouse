@@ -24,7 +24,7 @@ pub(super) fn expand(app: &mut App) {
         };
         // Not `(method, ...)`: keywords are named apart, so that an empty set of them is not an argument.
         let source = format!(
-            "class Holder\n  def respond_to_missing?(name, include_private = false)\n    {target}.respond_to?(name) || super\n  end\n\n  \
+            "class Holder\n  def respond_to_missing?(name, include_private = false)\n    return false if name == :marshal_dump || name == :_dump\n    {target}.respond_to?(name) || super\n  end\n\n  \
              def method_missing(method, *args, **options, &block)\n    __target = {target}\n    if __target.nil? && !nil.respond_to?(method)\n      {nil_target}\n    \
              elsif __target.respond_to?(method)\n      __target.public_send(method, *args, **options, &block)\n    else\n      super\n    end\n  end\nend\n"
         );
