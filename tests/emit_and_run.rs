@@ -13,6 +13,10 @@ mod formless_builder_handed;
 mod named_for_a_model_app;
 #[path = "emit_and_run/named_for_a_model.rs"]
 mod named_for_a_model;
+#[path = "support/numbered_fields_for_app.rs"]
+mod numbered_fields_for_app;
+#[path = "emit_and_run/numbered_fields_for.rs"]
+mod numbered_fields_for;
 #[path = "support/formless_fields_for_app.rs"]
 mod formless_fields_for_app;
 #[path = "emit_and_run/formless_fields_for.rs"]
