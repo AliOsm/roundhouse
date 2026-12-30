@@ -1755,15 +1755,21 @@ class TestBase
     elements
   end
 
-  def assert_turbo_stream_broadcasts(streamables, count: 1, &block)
+  # With no `count:`, one or more. -1 and not nil: Spinel types `count` as the Integer every other call gives.
+  def assert_turbo_stream_broadcasts(streamables, count: -1, &block)
     actual = capture_turbo_stream_broadcasts(streamables, &block).length
+    name = turbo_stream_name(streamables).inspect
+    if count < 0
+      raise("Expected at least one broadcast on #{name}, but there were none") if actual == 0
+      return
+    end
     return if actual == count
-    raise("assert_turbo_stream_broadcasts failed: expected #{count} " \
-          "broadcast(s) to #{turbo_stream_name(streamables).inspect}, got #{actual}")
+    raise("Expected #{count} Turbo Stream #{count == 1 ? "broadcast" : "broadcasts"} on #{name}, but there were #{actual}")
   end
 
   def assert_no_turbo_stream_broadcasts(streamables, &block)
-    assert_turbo_stream_broadcasts(streamables, count: 0, &block)
+    actual = capture_turbo_stream_broadcasts(streamables, &block).length
+    raise("Expected no broadcasts on #{turbo_stream_name(streamables).inspect}, but there were #{actual}") unless actual == 0
   end
 
   # One broadcast as the `<turbo-stream>` element it went out as: the

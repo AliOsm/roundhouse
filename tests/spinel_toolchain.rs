@@ -645,6 +645,22 @@ mod partial_named_name;
 mod named_segments_contract;
 #[path = "spinel_toolchain/named_segments.rs"]
 mod named_segments;
+#[path = "support/controller_turbo_streams.rs"]
+mod controller_turbo_streams_contract;
+#[path = "spinel_toolchain/controller_turbo_streams.rs"]
+mod controller_turbo_streams;
+#[path = "support/turbo_counts.rs"]
+mod turbo_counts_contract;
+#[path = "spinel_toolchain/turbo_counts.rs"]
+mod turbo_counts;
+#[path = "support/view_test_calls.rs"]
+mod view_test_calls_contract;
+#[path = "spinel_toolchain/view_test_calls.rs"]
+mod view_test_calls;
+#[path = "support/turbo_view_helpers.rs"]
+mod turbo_view_helpers_contract;
+#[path = "spinel_toolchain/turbo_view_helpers.rs"]
+mod turbo_view_helpers;
 #[path = "support/turbo_target_escape.rs"]
 mod turbo_target_escape_contract;
 #[path = "spinel_toolchain/turbo_target_escape.rs"]
@@ -653,6 +669,10 @@ mod turbo_target_escape;
 mod test_creates_contract;
 #[path = "spinel_toolchain/test_creates.rs"]
 mod test_creates;
+#[path = "support/broadcasts_declared.rs"]
+mod broadcasts_declared_contract;
+#[path = "spinel_toolchain/broadcasts_declared.rs"]
+mod broadcasts_declared;
 #[path = "support/turbo_forms.rs"]
 mod turbo_forms_contract;
 #[path = "spinel_toolchain/turbo_forms.rs"]
@@ -2077,6 +2097,10 @@ mod temporal_bounds;
 mod base_helpers_app;
 #[path = "spinel_toolchain/base_helpers.rs"]
 mod base_helpers;
+#[path = "support/before_commit_app.rs"]
+mod before_commit_app;
+#[path = "spinel_toolchain/before_commit.rs"]
+mod before_commit;
 #[path = "support/literal_hash_labels_app.rs"]
 mod literal_hash_labels_app;
 #[path = "spinel_toolchain/literal_hash_labels.rs"]

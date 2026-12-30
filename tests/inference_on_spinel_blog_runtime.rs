@@ -923,7 +923,10 @@ fn untyped_subexpressions_baseline() {
     // Together: 1994.
     // Together: 2072.
     // Together: 2074.
-    const CEILING: usize = 2074;
+    // Measured 2094 with `_run_before_commits_from` (active_record/connection.rb), +36: the blog has no `before_commit`, and the
+    // enlisted records it walks are unseeded here; connection.rbs types it for the RBS-paired gate.
+    // Together with what an `attr_readonly` column's writer asks (+6, connection.rb): 2100.
+    const CEILING: usize = 2100;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

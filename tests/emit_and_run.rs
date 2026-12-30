@@ -699,6 +699,22 @@ mod partial_named_name;
 mod named_segments_contract;
 #[path = "emit_and_run/named_segments.rs"]
 mod named_segments;
+#[path = "support/controller_turbo_streams.rs"]
+mod controller_turbo_streams_contract;
+#[path = "emit_and_run/controller_turbo_streams.rs"]
+mod controller_turbo_streams;
+#[path = "support/turbo_counts.rs"]
+mod turbo_counts_contract;
+#[path = "emit_and_run/turbo_counts.rs"]
+mod turbo_counts;
+#[path = "support/view_test_calls.rs"]
+mod view_test_calls_contract;
+#[path = "emit_and_run/view_test_calls.rs"]
+mod view_test_calls;
+#[path = "support/turbo_view_helpers.rs"]
+mod turbo_view_helpers_contract;
+#[path = "emit_and_run/turbo_view_helpers.rs"]
+mod turbo_view_helpers;
 #[path = "support/turbo_target_escape.rs"]
 mod turbo_target_escape_contract;
 #[path = "emit_and_run/turbo_target_escape.rs"]
@@ -707,6 +723,10 @@ mod turbo_target_escape;
 mod test_creates_contract;
 #[path = "emit_and_run/test_creates.rs"]
 mod test_creates;
+#[path = "support/broadcasts_declared.rs"]
+mod broadcasts_declared_contract;
+#[path = "emit_and_run/broadcasts_declared.rs"]
+mod broadcasts_declared;
 #[path = "support/turbo_forms.rs"]
 mod turbo_forms_contract;
 #[path = "emit_and_run/turbo_forms.rs"]
@@ -1206,6 +1226,10 @@ mod inline_filter_guard;
 mod concern_guarded_filter;
 #[path = "emit_and_run/before_action_return.rs"]
 mod before_action_return;
+#[path = "support/before_commit_app.rs"]
+mod before_commit_app;
+#[path = "emit_and_run/before_commit.rs"]
+mod before_commit;
 #[path = "emit_and_run/sti_global_id.rs"]
 mod sti_global_id;
 #[path = "emit_and_run/sti_has_many.rs"]
