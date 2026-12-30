@@ -23062,6 +23062,10 @@ mod solid_queue_surface;
 mod included_block_attribute_writes;
 #[path = "support/included_block_app.rs"]
 mod included_block_app;
+#[path = "support/accessor_without_default_app.rs"]
+mod accessor_without_default_app;
+#[path = "emit_and_run/accessor_without_default.rs"]
+mod accessor_without_default;
 #[path = "emit_and_run/included_block_statements.rs"]
 mod included_block_statements;
 #[path = "emit_and_run/concern_call_order.rs"]
