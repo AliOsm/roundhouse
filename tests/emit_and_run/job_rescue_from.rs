@@ -142,11 +142,13 @@ class JobRescueTest < ActiveJob::TestCase
     assert_equal ["run", "one DropJob u", "two u"], Trail.take
     DropJob.perform_now("type")
     assert_equal ["run", "rescued t"], Trail.take
+    raised = ""
     begin
       perform_enqueued_jobs { DropJob.perform_later("arg") }
     rescue Exception => e
-      assert_includes e.message, "a"
+      raised = "#{e.class} #{e.message}"
     end
+    assert_includes raised, "ArgumentError"
     assert_equal ["run", "run", "one DropJob a", "two a"], Trail.take
   end
 end
