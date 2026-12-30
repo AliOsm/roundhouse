@@ -3656,3 +3656,74 @@ fn main() {
     run(Command::new("rustc").current_dir(&dir).args(["--edition=2021", "main.rs", "-o", "probe"]));
     run(&mut Command::new(dir.join("probe")));
 }
+
+#[test]
+fn rust_bounded_comparisons_and_indexed_interpolation_use_rendered_types() {
+    let classes = parse_library_with_rbs(
+        br##"
+class Cmp
+  def same(a, b); a == b; end
+end
+class Checks
+  def arrays(a, b); a == b; end
+  def element(items, b); items[0] == b; end
+  def forwarded(cmp, a, b); cmp.same(a, b); end
+  def mixed(a, b); a == b; end
+  def different(a, b); a != b; end
+  def indexed(items); "x=#{items[0]}"; end
+  def saved(items); item = items[0]; "x=#{item}"; end
+  def nullable(items); "x=#{items[0]}"; end
+  def saved_nullable(items); item = items[0]; "x=#{item}"; end
+  def unused(item); item; end
+end
+"##,
+        r#"
+class Cmp[V < Object]
+  def same: (V a, V b) -> bool
+end
+class Checks[A < Object, B < Object, L < String, R < String, T < String, U < Object, V < Object, W < String]
+  def arrays: (Array[A] a, Array[A] b) -> bool
+  def element: (Array[V] items, V b) -> bool
+  def forwarded: (Cmp[Array[B]] cmp, Array[B] a, Array[B] b) -> bool
+  def mixed: (L a, R b) -> bool
+  def different: (L a, R b) -> bool
+  def indexed: (Array[T] items) -> String
+  def saved: (Array[T] items) -> String
+  def nullable: (Array[W?] items) -> String
+  def saved_nullable: (Array[W?] items) -> String
+  def unused: (U item) -> U
+end
+"#,
+        "checks.rb",
+    ).unwrap();
+    let mut rs = rust::emit_library_classes(&classes).unwrap();
+    rs.push_str(r#"
+#[derive(Clone, Default)]
+struct Left(i64);
+#[derive(Clone, Default)]
+struct Right(i64);
+impl PartialEq<Right> for Left {
+    fn eq(&self, rhs: &Right) -> bool { self.0 == rhs.0 }
+}
+#[derive(Clone, Default)]
+struct Opaque;
+fn main() {
+    let checks = Checks::<i64, i64, Left, Right, String, Opaque, i64, String>::default();
+    assert!(checks.arrays(vec![1], vec![1]));
+    assert!(checks.element(vec![1], 1));
+    assert!(!checks.forwarded(Cmp::default(), vec![1], vec![2]));
+    // Neither operand supports self-comparison or the reverse direction.
+    assert!(checks.mixed(Left(1), Right(1)));
+    assert!(checks.different(Left(1), Right(2)));
+    assert_eq!(checks.indexed(vec!["ok".into()]), "x=ok");
+    assert_eq!(checks.saved(vec!["ok".into()]), "x=ok");
+    assert_eq!(checks.nullable(vec![None]), "x=");
+    assert_eq!(checks.saved_nullable(vec![Some("ok".into())]), "x=ok");
+    checks.unused(Opaque);
+}
+"#);
+    let dir = scratch::dir("bounded-comparisons");
+    std::fs::write(dir.join("main.rs"), rs).unwrap();
+    run(Command::new("rustc").current_dir(&dir).args(["--edition=2021", "main.rs", "-o", "probe"]));
+    run(&mut Command::new(dir.join("probe")));
+}

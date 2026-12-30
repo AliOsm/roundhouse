@@ -299,8 +299,14 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                 let param = (class.name.clone(), i);
                 if ctx.generic_hash_keys.contains(&param) { bound.push_str(" + Eq + std::hash::Hash"); }
                 if ctx.generic_hash_defaults.contains(&param) { bound.push_str(" + Default"); }
-                if ctx.generic_json.equality.contains(&param) && !ctx.generic_hash_keys.contains(&param) {
-                    bound.push_str(" + PartialEq");
+                for (j, rhs) in names.iter().enumerate() {
+                    if ctx.generic_json.equality.contains(&(class.name.clone(), i, j)) {
+                        if i != j {
+                            write!(bound, " + PartialEq<{rhs}>").unwrap();
+                        } else if !ctx.generic_hash_keys.contains(&param) {
+                            bound.push_str(" + PartialEq");
+                        }
+                    }
                 }
                 if ctx.generic_json.display.contains(&param) {
                     bound.push_str(" + std::fmt::Display");
@@ -604,7 +610,8 @@ pub(crate) struct JsonBounds {
     pub decode: ParamSet,
     pub to_string_params: ParamSet,
     pub display: ParamSet,
-    pub equality: ParamSet,
+    // PartialEq is directional. Equal indices represent ordinary T: PartialEq.
+    pub equality: crate::det::HashSet<(crate::ident::ClassId, usize, usize)>,
     pub classes: crate::det::HashSet<crate::ident::ClassId>,
 }
 
@@ -634,6 +641,27 @@ impl JsonBounds {
     fn require_to_string(&mut self, ty: &Ty) {
         if let Ty::TypeParam { binder, index } = ty {
             self.to_string_params.insert((binder.owner.clone(), *index));
+        }
+    }
+
+    // Only nominally bounded uses introduce new requirements. A caller
+    // forwarding those requirements may itself have unbounded parameters.
+    fn require_equality(&mut self, lhs: &Ty, rhs: &Ty, forwarded: bool) {
+        // An indexed T and a plain T compare as peers even when the
+        // analysis includes nil for an out-of-bounds index.
+        if lhs.peel_nilable() == rhs.peel_nilable() {
+            super::ty::visit_rendered(lhs, &mut |ty| {
+                if let Ty::TypeParam { binder, index } = ty
+                    && (forwarded || ty.nominal_bound().is_some())
+                {
+                    self.equality.insert((binder.owner.clone(), *index, *index));
+                }
+            });
+        } else if let (Ty::TypeParam { binder: left, index: i }, Ty::TypeParam { binder: right, index: j }) = (lhs, rhs)
+            && left.owner == right.owner
+            && (forwarded || (lhs.nominal_bound().is_some() && lhs.nominal_bound() == rhs.nominal_bound()))
+        {
+            self.equality.insert((left.owner.clone(), *i, *j));
         }
     }
 
@@ -738,17 +766,14 @@ pub(super) fn generic_bounds<'a>(
         }
         // A nullable conversion formats the contained value. A direct
         // interpolation uses Rust's Display, which also supplies ToString.
-        let bounded = |value: &Expr| {
-            let ty = value.ty.as_ref()?.peel_nilable();
-            let Ty::TypeParam { binder, index } = ty else { return None };
-            ty.nominal_bound().map(|_| (binder.owner.clone(), *index))
-        };
+        let bounded = |value: &Expr| value.ty.as_ref().and_then(super::expr::util::bounded_string_param);
         match &*e.node {
             ExprNode::Send { recv: Some(recv), method, args, .. } => match method.as_str() {
                 "to_s" => json.to_string_params.extend(bounded(recv)),
                 "==" | "!=" if args.len() == 1 && !super::expr::is_nil_test(method.as_str(), args) => {
-                    json.equality.extend(bounded(recv));
-                    json.equality.extend(bounded(&args[0]));
+                    if let (Some(lhs), Some(rhs)) = (&recv.ty, &args[0].ty) {
+                        json.require_equality(lhs, rhs, false);
+                    }
                 }
                 _ => {}
             },
@@ -876,10 +901,15 @@ pub(super) fn generic_bounds<'a>(
                                 if json.params.contains(&(id.clone(), i)) { json.require(arg); }
                                 if json.decode.contains(&(id.clone(), i)) { json.require_decode(arg); }
                                 if json.to_string_params.contains(&(id.clone(), i)) { json.require_to_string(arg); }
-                                if let Ty::TypeParam { binder, index } = arg {
-                                    let key = (binder.owner.clone(), *index);
-                                    if json.display.contains(&(id.clone(), i)) { json.display.insert(key.clone()); }
-                                    if json.equality.contains(&(id.clone(), i)) { json.equality.insert(key); }
+                                if let Ty::TypeParam { binder, index } = arg
+                                    && json.display.contains(&(id.clone(), i))
+                                {
+                                    json.display.insert((binder.owner.clone(), *index));
+                                }
+                                for (j, rhs) in args.iter().enumerate() {
+                                    if json.equality.contains(&(id.clone(), i, j)) {
+                                        json.require_equality(arg, rhs, true);
+                                    }
                                 }
                             }
                         }

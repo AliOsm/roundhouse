@@ -487,8 +487,19 @@ pub(super) fn string_interp_fmt_and_args(parts: &[InterpPart]) -> (String, Vec<S
                     _ if expr_recv_is_value(expr) => {
                         args.push(format!("({arg}).ruby_to_s()"));
                     }
-                    Some(ty) if super::util::is_option_ty(ty) && ty.peel_nilable().nominal_bound().is_some() => {
-                        args.push(format!("({arg}).as_ref().map(|v| v.to_string()).unwrap_or_default()"));
+                    Some(ty) if super::util::is_option_ty(ty) && super::util::bounded_string_param(ty).is_some() => {
+                        let optional = match &*expr.node {
+                            ExprNode::Send { recv: Some(array), method, .. } if method.as_str() == "[]" =>
+                                super::send::array_element_is_optional(array),
+                            ExprNode::Var { name, .. } => super::var_decl_ty(name.as_str()).as_ref().map(super::util::is_option_ty),
+                            ExprNode::Ivar { name } => super::ivar_field_ty(name.as_str()).as_ref().map(super::util::is_option_ty),
+                            _ => None,
+                        };
+                        if optional == Some(false) {
+                            args.push(format!("({arg}).to_string()"));
+                        } else {
+                            args.push(format!("({arg}).as_ref().map(|v| v.to_string()).unwrap_or_default()"));
+                        }
                     }
                     // Not every optional: one the typer calls nilable may be held as the bare value.
                     Some(ty) if super::util::is_option_ty(ty) && is_held_as_option(expr) => {
