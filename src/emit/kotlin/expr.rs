@@ -2716,7 +2716,7 @@ fn emit_send(
         let unpack = |params: &[crate::ident::Symbol]| recv_hash || (recv_rows && params.len() > 1);
         // Not `forEach`: the JVM backend's inliner crashes on a loop nested in a large inlined lambda, and `next` needs a loop to continue
         if method == "each"
-            && args_s.is_empty()
+            && args.is_empty()
             && let (Some(r), ExprNode::Lambda { params, body, .. }) = (recv, &*b.node)
             && ((recv_arr && (params.len() == 1 || (recv_rows && params.len() > 1))) || (recv_hash && params.len() == 2))
         {

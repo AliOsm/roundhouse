@@ -415,11 +415,11 @@ fn needs_function_tail_some_wrap(body: &crate::expr::Expr, return_ty: Option<&Ty
             return false;
         }
     }
-    let tail_is_option = matches!(
-        tail.ty.as_ref(),
+    let value_is_option = matches!(
+        value.ty.as_ref(),
         Some(Ty::Union { variants }) if variants.iter().any(|v| matches!(v, Ty::Nil))
-    ) || matches!(tail.ty.as_ref(), Some(Ty::Nil) | Some(Ty::Bottom));
-    tail.ty.is_some() && !tail_is_option
+    ) || matches!(value.ty.as_ref(), Some(Ty::Nil) | Some(Ty::Bottom));
+    value.ty.is_some() && !value_is_option
 }
 
 fn case_tail_option(body: &crate::expr::Expr, return_ty: Option<&Ty>) -> bool {

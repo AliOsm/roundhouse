@@ -371,12 +371,56 @@ fn rust_untyped_class_writers_require_serialization_only_for_the_forwarded_param
 
     // The writer's result is the original Option<T>, never Option<Option<T>>.
     let classes = parse_library_with_rbs(
-        b"class Sender\n def initialize(x);@x=x;end\n def self.value=(x);x;end\n def forward;Sender.value=@x;end\nend",
-        "class Sender[T]\n @x: T?\n def initialize: (T? x) -> void\n def self.value=: (untyped x) -> untyped\n def forward: () -> T?\nend",
+        br#"
+class Sender
+  def initialize(x); @x = x; end
+  def self.value=(x); x; end
+  def self.[]=(i, x); x; end
+  def forward; Sender.value = @x; end
+  def indexed(x); Sender[0] = x; end
+end
+"#,
+        r#"
+class Sender[T]
+  @x: T?
+  def initialize: (T? x) -> void
+  def self.value=: (untyped x) -> untyped
+  def self.[]=: (Integer i, untyped x) -> untyped
+  def forward: () -> T?
+  def indexed: (T? x) -> T?
+end
+"#,
         "sender.rb",
     ).unwrap();
     let code = rust::emit_library_classes(&classes).unwrap();
     assert!(code.contains("Sender::set_value(") && !code.contains(".map(Some)"), "{code}");
+    assert!(code.contains("Sender::set_index(") && !code.contains("Some(match"), "{code}");
+}
+
+#[test]
+fn rust_generic_union_hash_tests_follow_the_lookup_representation() {
+    let classes = parse_library_with_rbs(
+        br#"
+class Store
+  def initialize(data); @data = data; end
+  def missing(key); @data[key].nil?; end
+  def present(key); @data[key] != nil; end
+  def absent(key); @data.fetch(key, nil).nil?; end
+end
+"#,
+        r#"
+class Store[K,V]
+  @data: Hash[K,V | Integer]
+  def initialize: (Hash[K,V | Integer] data) -> void
+  def missing: (K key) -> bool
+  def present: (K key) -> bool
+  def absent: (K key) -> bool
+end
+"#, "store.rb",
+    ).unwrap();
+    let code = rust::emit_library_classes(&classes).unwrap();
+    assert_eq!(code.matches(".unwrap_or(serde_json::Value::Null).is_null()").count(), 2, "{code}");
+    assert!(code.contains(".get(&key).cloned().is_none()"), "{code}");
 }
 
 #[test]

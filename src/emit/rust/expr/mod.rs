@@ -1056,6 +1056,14 @@ fn emit_expr_inner(e: &Expr) -> String {
                 // lookup also adds an Option for a missing key, even if
                 // the value itself is a non-nullable collection.
                 let optional = |ty: &crate::Ty| util::is_option_ty(ty) && ty.contains_class_param();
+                // [] materializes a missing JSON entry as Value::Null.
+                // fetch(key, nil) keeps the Option returned by get instead.
+                if matches!(&*r.node, ExprNode::Send { method, .. } if method.as_str() == "[]")
+                    && nullable_lookup_value(r).is_some_and(|v| v.contains_class_param() && super::ty::rust_value_shaped(v))
+                {
+                    let negation = if method.as_str() == "!=" { "!" } else { "" };
+                    return format!("{negation}{}.is_null()", emit_expr(r));
+                }
                 let test_option = match &*r.node {
                     ExprNode::Var { name, .. } => !is_rebound_var(name.as_str())
                         && local_var_ty(name.as_str()).or_else(|| param_ty(name.as_str())).as_ref().is_some_and(optional),

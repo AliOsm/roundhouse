@@ -176,6 +176,10 @@ class Grid
   def initialize(rows, groups); @rows = rows; @groups = groups; end
   def put(rows, groups); @rows = rows; @groups = groups; end
 end
+class Runner
+  def each(x); yield x; end
+  def run(flag); each(if flag; tmp = 42; tmp; else; 0; end) { |n| n }; end
+end
 class Writes
   def nested(grid, row); grid.put([row], {"k" => row}); end
   def fresh(grid); grid.put([[42]], {"k" => [42]}); end
@@ -267,6 +271,10 @@ class Grid[T]
   @groups: Hash[String, Array[T]]
   def initialize: (Array[Array[T]] rows, Hash[String, Array[T]] groups) -> void
   def put: (Array[Array[T]] rows, Hash[String, Array[T]] groups) -> void
+end
+class Runner
+  def each: (Integer x) { (Integer) -> Integer } -> Integer
+  def run: (bool flag) -> Integer
 end
 class Writes
   def nested: (Grid grid, Array[Integer] row) -> void
@@ -364,6 +372,7 @@ fun main() {
     val receiver = Standalone(0L)
     Standalone("x").forward(receiver)
     check(receiver.item == 42L)
+    check(Runner().run(true) == 42L && Runner().run(false) == 0L)
     val writes = Writes()
     val reader = Store(1L, mutableListOf(1L), mutableMapOf("a" to 1L))
     check(writes.rows(reader) === reader.rows())
