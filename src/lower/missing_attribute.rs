@@ -63,7 +63,9 @@ const UNLOADED_IVAR: &str = "__unloaded_columns";
 
 pub fn apply(lcs: &mut [LibraryClass], app: &App) {
     for model in &app.models {
-        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        // An ignored column is no attribute: a method of its name (a `delegate`, since it moved to another table) reads none.
+        let read = crate::lower::model_to_library::schema_without_ignored(model, &app.models, &app.schema);
+        let Some(table) = read.as_ref().unwrap_or(&app.schema).tables.get(&model.table.0) else { continue };
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else { continue };
         let primary_key = model.primary_key.clone().unwrap_or_else(|| Symbol::from("id"));
         for col in table.columns.iter().filter(|c| c.name != primary_key) {
@@ -278,7 +280,7 @@ fn loaded_serializable_hash(body: &mut Expr) {
 }
 
 /// `body` with `stmt` run first, its value still the body's.
-fn prepend(body: &mut Expr, stmt: Expr) {
+pub(super) fn prepend(body: &mut Expr, stmt: Expr) {
     match &mut *body.node {
         ExprNode::Seq { exprs } => exprs.insert(0, stmt),
         _ => {

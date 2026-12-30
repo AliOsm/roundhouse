@@ -143,12 +143,11 @@ puts "inner passed"
     assert!(run.stdout.contains("inner passed"), "{}", run.stdout);
 }
 
-/// Only lists of Symbols and named reads are written in place: `[:admin, Article.new]`, whose record the form
-/// lowering does not read from a list, and a partial list aliased then changed, stay reported.
+/// A list changed after it was made, in the view or under another name in a partial, stays reported, and so does one a
+/// computed render name may hand over.
 #[test]
 fn lists_the_lowering_cannot_read_stay_reported() {
     for (view, partial) in [
-        ("<% route = [:admin, Article.new] %><%= form_with(model: route) do |f| %><%= f.text_field :title %><% end %>\n", None),
         (
             "<%= render \"list_form\", model: [:admin, @article] %>\n",
             Some("<% m = model %><% m.shift %><%= form_with(model: model) do |f| %><%= f.text_field :title %><% end %>\n"),

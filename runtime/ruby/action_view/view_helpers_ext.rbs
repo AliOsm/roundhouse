@@ -3,6 +3,7 @@ module ActionView
   module ViewHelpers
     type number_option_value = String | Integer | Float | Rational | Symbol | bool | Regexp | nil | Hash[Symbol, String | Hash[Symbol, String]]
     def self.content_security_policy_nonce: () -> String?
+    def self.current_page?: (untyped path, ?check_parameters: bool) -> bool
     def self.html_escape_once: (String? s) -> String
     def self.escape_once: (String? html) -> String
     def self.cdata_section: (String? content) -> String

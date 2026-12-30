@@ -327,6 +327,9 @@ pub struct App {
     /// Empty when the app ships no `sig/` directory.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub rbs_signatures: HashMap<ClassId, HashMap<Symbol, Ty>>,
+    /// Declared instance storage for supported generic classes.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub rbs_generic_ivars: crate::rbs::IvarTable,
     /// How the `sig/` sidecars and inline signatures behind
     /// `rbs_signatures` spelled each class name (`crate::rbs::Spellings`).
     /// Provenance only: the Ruby RBS writer reads it to keep a declared
@@ -1533,19 +1536,21 @@ impl App {
     /// on a model or form/library class: Rails derives the param key from the
     /// explicit name literal (`"Loop"` -> `"loop"`) rather than the class name.
     fn explicit_model_name(&self, name: &str) -> Option<&str> {
-        for model in &self.models {
-            if model.name.0.as_str() == name {
-                if let Some(lit) = explicit_model_name_of_methods(model.methods()) {
-                    return Some(lit);
-                }
+        let mut at = Some(name);
+        // Inherited too, from an abstract parent. Bounded: a class written as its own ancestor would never end.
+        for _ in 0..64 {
+            let class = at?;
+            // Each opening of it: a class written in two places is two here.
+            let models = || self.models.iter().filter(|m| m.name.0.as_str() == class);
+            let openings = || self.library_classes.iter().filter(|lc| lc.name.0.as_str() == class);
+            let own = models().find_map(|m| explicit_model_name_of_methods(m.methods()))
+                .or_else(|| openings().find_map(|lc| explicit_model_name_of_methods(lc.methods())));
+            // One this cannot read answers for the classes below it as well.
+            let answers = |m: &crate::dialect::MethodDef| m.name.as_str() == "model_name" && m.receiver == crate::dialect::MethodReceiver::Class;
+            if own.is_some() || models().any(|m| m.methods().any(answers)) || openings().any(|lc| lc.methods().any(answers)) {
+                return own;
             }
-        }
-        for lc in &self.library_classes {
-            if lc.name.0.as_str() == name {
-                if let Some(lit) = explicit_model_name_of_methods(lc.methods()) {
-                    return Some(lit);
-                }
-            }
+            at = models().find_map(|m| m.parent.as_ref()).or_else(|| openings().find_map(|lc| lc.parent.as_ref())).map(|parent| parent.0.as_str());
         }
         None
     }
@@ -1860,6 +1865,7 @@ impl App {
             vite_manifest: None,
             stylesheets: Vec::new(),
             rbs_signatures: HashMap::default(),
+            rbs_generic_ivars: HashMap::default(),
             rbs_spellings: HashMap::default(),
             rbs_instance_methods: HashMap::default(),
             rbs_includes: HashMap::default(),

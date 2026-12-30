@@ -2122,6 +2122,35 @@ pub(crate) fn sti_route_stems(app: &crate::App) -> crate::det::HashMap<String, V
         .collect()
 }
 
+/// The STI bases whose rows name a form's fields by their own class: each subclass's `dom_prefix` with its `param_key`,
+/// which spells an acronym or an isolated namespace otherwise. Not a base whose family answers `model_name` itself, as
+/// `def self.model_name = Room.model_name` does to keep them all `room`.
+pub(crate) fn sti_named_by_row(app: &crate::App) -> crate::det::HashMap<String, Vec<(String, String)>> {
+    let named = |m: &crate::dialect::MethodDef| m.name.as_str() == "model_name";
+    // A module of the app's with one may reach any of them.
+    if app.library_classes.iter().any(|lc| lc.is_module && lc.methods().any(named)) {
+        return Default::default();
+    }
+    let own_name = |class: &crate::ident::ClassId| {
+        app.models.iter().any(|m| m.name == *class && m.methods().any(named))
+            || app.library_classes.iter().any(|lc| lc.name == *class && lc.methods().any(named))
+    };
+    let parent = |class: &crate::ident::ClassId| {
+        app.models.iter().find(|m| m.name == *class).and_then(|m| m.parent.clone())
+            .or_else(|| app.library_classes.iter().find(|lc| lc.name == *class).and_then(|lc| lc.parent.clone()))
+    };
+    // Bounded: a class written as its own ancestor would never end.
+    let inherits_name = |class: &crate::ident::ClassId| std::iter::successors(Some(class.clone()), |c| parent(c)).take(64).any(|c| own_name(&c));
+    app.models
+        .iter()
+        .filter(|m| !m.sti_subclass_names.is_empty() && !inherits_name(&m.name) && !m.sti_subclass_names.iter().any(own_name))
+        .map(|m| {
+            let rows = m.sti_subclass_names.iter().map(|sub| (class_route_stem(sub.0.as_str()), app.model_param_key(sub.0.as_str())));
+            (m.name.0.as_str().to_string(), rows.collect())
+        })
+        .collect()
+}
+
 /// `Rooms::Open` → `rooms_open`, the stem of its route helpers.
 pub(crate) fn class_route_stem(class: &str) -> String {
     class.split("::").map(crate::naming::snake_case).collect::<Vec<_>>().join("_")

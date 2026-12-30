@@ -46,10 +46,12 @@ fn many_app() -> emit_and_run::Overlay {
             r#"class Doc < ApplicationRecord
   has_many_attached :uploads
 
+  def attach_named(name) = uploads.attach(io: StringIO.new("bytes"), filename: name, content_type: "text/plain")
+
   def self.attach_two
     doc = create!(name: "many")
-    doc.uploads.attach("one-bytes", "a.png", "image/png")
-    doc.uploads.attach("two-bytes", "b.png", "image/png")
+    doc.uploads.attach(io: StringIO.new("one-bytes"), filename: "a.png", content_type: "image/png")
+    doc.uploads.attach(io: StringIO.new("two-bytes"), filename: "b.png", content_type: "image/png")
     doc
   end
 
@@ -88,6 +90,77 @@ raise "literal filename #{one.uploads.attachments.last.filename}" unless one.upl
 
 puts "has_many_attached passed"
 "##
+        )
+        .assert_passes();
+}
+
+/// A receiver the compiler could not type (a factory's record in a spec)
+/// keeps Rails' own argument, which the call site did not ground.
+#[test]
+fn an_untyped_receiver_attaches_what_rails_does() {
+    many_app()
+        .write(
+            "app/models/memo.rb",
+            "class Memo < ApplicationRecord\n  self.table_name = \"docs\"\n  has_one_attached :file\n\n  def attach_named(name) = file.attach(io: StringIO.new(\"bytes\"), filename: name, content_type: \"text/plain\")\nend\n",
+        )
+        .run_ruby(
+            r##"
+require "stringio"
+names = ->(doc) { doc.uploads.attachments.map { |a| a.filename.to_s } }
+memo = Memo.create!(name: "one")
+memo.file.attach(io: StringIO.new("image bytes"), filename: "a.png", content_type: "image/png")
+raise "hash" unless memo.file.attached? && memo.file.filename.to_s == "a.png" && memo.file.download == "image bytes"
+text = Memo.create!(name: "text")
+text.file.attach("text", "b.txt", "text/plain")
+raise "grounded" unless text.file.filename.to_s == "b.txt"
+blob = text.file.blob
+other = Memo.create!(name: "other")
+other.file.attach(blob)
+raise "blob" unless other.file.filename.to_s == "b.txt"
+third = Memo.create!(name: "third")
+third.file.attach(blob.signed_id)
+raise "signed id" unless third.file.filename.to_s == "b.txt"
+
+doc = Doc.create!(name: "many")
+doc.uploads.attach(io: StringIO.new("c"), filename: "c.txt")
+doc.uploads.attach([{ io: StringIO.new("d"), filename: "d.txt" }, blob])
+raise names.(doc).inspect unless names.(doc) == ["c.txt", "d.txt", "b.txt"]
+ids = Doc.create!(name: "ids")
+ids.uploads.attach(*doc.uploads.attachments.map { |a| a.blob.signed_id })
+raise names.(ids).inspect unless names.(ids) == ["c.txt", "d.txt", "b.txt"]
+
+# As Rails 8.1 answers each of these.
+c, d, b = doc.uploads.attachments.map { |a| a.blob.signed_id }
+raised = ->(error, &attach) do
+  attach.call
+  raise "attached"
+rescue error
+  true
+end
+stale = Doc.create!(name: "stale")
+raised.(ActiveSupport::MessageVerifier::InvalidSignature) { stale.uploads.attach(c, "stale", d) }
+raised.(ActiveSupport::MessageVerifier::InvalidSignature) { stale.uploads.attach("bytes", nil, "text/plain") }
+raised.(ActiveSupport::MessageVerifier::InvalidSignature) { stale.uploads.attach("bytes", b, "text/plain") }
+raise "attached some" unless names.(stale) == []
+stale.uploads.attach(c, nil, d)
+raise names.(stale).inspect unless names.(stale) == ["c.txt", "d.txt"]
+unread = Memo.create!(name: "unread")
+raised.(ActiveSupport::MessageVerifier::InvalidSignature) { unread.file.attach("stale") }
+raised.(ArgumentError) { unread.file.attach(5) }
+unread.file.attach(nil)
+raise "attached nothing" if unread.file.attached?
+
+# The compiled call names its bytes, whatever the file name is.
+{ "a nil name" => nil, "a signed id" => b }.each do |label, filename|
+  one = Memo.create!(name: label)
+  one.attach_named(filename)
+  many = Doc.create!(name: label)
+  many.attach_named(filename)
+  [one.file, many.uploads.attachments[0]].each do |file|
+    raise "#{label}: #{file&.filename}" unless file && file.filename.to_s == filename.to_s && file.blob.download == "bytes"
+  end
+end
+"##,
         )
         .assert_passes();
 }

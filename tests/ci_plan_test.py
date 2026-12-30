@@ -284,7 +284,7 @@ class Routing(unittest.TestCase):
 
     def test_general_analysis_and_lowering_retain_base(self):
         plan = ci.select(["src/analyze/call.rs", "src/lower/rails.rs"])
-        self.assertEqual(plan["jobs"], ci.BASE)
+        self.assertEqual(plan["jobs"], [*ci.BASE, "wasm-check"])
         self.assertEqual(plan["archives"], [])
         self.assertNotIn("compare", plan["jobs"])
         self.assertNotIn("browser-smoke-typescript", plan["jobs"])
@@ -1140,7 +1140,8 @@ class Routing(unittest.TestCase):
                 self.assertEqual(
                     self.extras(plan),
                     set(ci.CORE) | {"spinel-framework"}
-                    | ({"compare-jruby"} if path in ci.JRUBY_BIND_INPUTS else set()),
+                    | ({"compare-jruby"} if path in ci.JRUBY_BIND_INPUTS else set())
+                    | ({"wasm-check"} if path.startswith("src/") else set()),
                 )
         # Generated-read ensure/finalize lives in the Ruby emitter.
         # Native core already runs for this path; the bind cleanup suite
@@ -1170,6 +1171,7 @@ class Routing(unittest.TestCase):
                 "stmt_stats",
                 "db_sqlite_concurrency",
                 "spinel_db_contract",
+                "row_from_raw_hash_spinel",
             ],
         )
         for path in [
@@ -1444,6 +1446,12 @@ class Routing(unittest.TestCase):
                 self.assertTrue(set(ci.CORE).issubset(plan["jobs"]))
         self.assertIn("spinel_net_http_start", ci.select(["runtime/spinel/net_http.rb"])["spinel_tests"])
 
+    def test_the_sqlite_adapter_selects_the_test_that_reads_how_its_rows_are_typed(self):
+        plan = ci.select(["runtime/spinel/sqlite_adapter.rb"])
+        self.assertIn("row_from_raw_hash_spinel", plan["spinel_tests"])
+        self.assertIn("spinel-framework", plan["jobs"])
+        self.assertNotIn("row_from_raw_hash_spinel", ci.select(["runtime/spinel/db.rb"])["spinel_tests"])
+
     def test_sqlite_date_quote_inputs_select_the_native_regression(self):
         for path in [
             "runtime/spinel/sqlite_adapter.rb",
@@ -1532,6 +1540,7 @@ class Routing(unittest.TestCase):
                 "stmt_stats",
                 "db_sqlite_concurrency",
                 "spinel_db_contract",
+                "row_from_raw_hash_spinel",
             ],
             "runtime/spinel/active_support_time_parsing.rb": [
                 "spinel_db_lease", *ci.PARAM_BIND_TESTS, "spinel_stmt_cache_lru", "stmt_stats",
@@ -1635,6 +1644,7 @@ class Routing(unittest.TestCase):
                 "stmt_stats",
                 "db_sqlite_concurrency",
                 "spinel_db_contract",
+                "row_from_raw_hash_spinel",
             ],
         )
 
@@ -1656,7 +1666,8 @@ class Routing(unittest.TestCase):
         ]:
             with self.subTest(path=path):
                 plan = ci.select([path])
-                self.assertEqual(plan["jobs"], ci.BASE)
+                compiler = path.startswith("src/") or path == "Cargo.toml"
+                self.assertEqual(plan["jobs"], [*ci.BASE, "wasm-check"] if compiler else ci.BASE)
                 self.assertEqual(plan["smoke"], [])
                 self.assertEqual(plan["extra_compare"], [])
                 self.assertFalse(plan["wasm"])
@@ -1689,16 +1700,35 @@ class Routing(unittest.TestCase):
             self.assertTrue(plan["extras_advisory"])
         self.assertEqual(
             ci.select(["src/project.rs"], project_scope="unknown")["jobs"],
-            [*ci.BASE, "spinel-build", "spinel-framework", "spinel-toolchain", "spinel-compare"],
+            [*ci.BASE, "wasm-check", "spinel-build", "spinel-framework", "spinel-toolchain", "spinel-compare"],
         )
         self.assertEqual(
             ci.select(["src/project.rs"], project_scope="unknown")["smoke"],
             [],
         )
 
+    def test_a_change_to_the_compiler_checks_that_it_still_builds_for_wasm(self):
+        for path in ["src/lower/broadcast_calls.rs", "src/lib.rs", "Cargo.toml", "Cargo.lock", "build.rs", ".github/actions/build-wasm/action.yml"]:
+            with self.subTest(path=path):
+                plan = ci.select([path])
+                self.assertIn("wasm-check", plan["required"])
+                self.assertNotIn("build-wasm", plan["jobs"])
+                self.assertFalse(plan["wasm"])
+                self.assertIn(f"{path}: the browser compiler must still compile", plan["reasons"])
+        # The release build answers the same and more: never both.
+        for paths, options in [(["src/lib.rs", "wasm/src/lib.rs"], {}), (["src/lib.rs", "site/index.html"], {}), (["src/lib.rs"], {"full": True})]:
+            with self.subTest(paths=paths, options=options):
+                plan = ci.select(paths, **options)
+                self.assertIn("build-wasm", plan["jobs"])
+                self.assertNotIn("wasm-check", plan["jobs"])
+        # What no Rust of the compiler reads cannot break its build for wasm.
+        for path in ["runtime/ruby/rails.rb", "tests/real_blog.rs", "docs/ci/README.md", "scripts/ci-plan.py", ".github/workflows/ci.yml"]:
+            with self.subTest(path=path):
+                self.assertNotIn("wasm-check", ci.select([path])["jobs"])
+
     def test_cli_binary_does_not_expand_to_full(self):
         plan = ci.select(["src/bin/roundhouse.rs"])
-        self.assertEqual(plan["jobs"], ci.BASE)
+        self.assertEqual(plan["jobs"], [*ci.BASE, "wasm-check"])
         self.assertEqual(plan["extra_compare"], [])
         interpreted = ci.select(
             ["src/project.rs", "src/bin/roundhouse.rs"],
@@ -2683,7 +2713,7 @@ class MergeTree(unittest.TestCase):
             paths, scope = ci.changed_inputs(event, "pull_request", sha)
             self.assertIsNone(scope)
             self.assertEqual(paths, ["src/analyze/call.rs"])
-            self.assertEqual(ci.select(paths)["jobs"], ci.BASE)
+            self.assertEqual(ci.select(paths)["jobs"], [*ci.BASE, "wasm-check"])
             stale = {"pull_request": {"base": {"sha": head}, "head": {"sha": head}}}
             paths, scope = ci.changed_inputs(stale, "pull_request", sha)
             self.assertEqual(paths, ["src/analyze/call.rs"])
@@ -2761,7 +2791,7 @@ class ProjectScope(unittest.TestCase):
         )
         self.assertEqual(
             ci.select(["src/project.rs"], project_scope=None)["jobs"],
-            [*ci.BASE, "spinel-build", "spinel-framework", "spinel-toolchain", "spinel-compare"],
+            [*ci.BASE, "wasm-check", "spinel-build", "spinel-framework", "spinel-toolchain", "spinel-compare"],
         )
 
     def test_builder_text_inside_strings_or_comments_is_not_a_rust_item(self):

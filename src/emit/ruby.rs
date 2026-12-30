@@ -307,6 +307,7 @@ fn materialize_models_with_param_binds(
 }
 
 pub fn emit_lowered_models(app: &App) -> Vec<EmittedFile> {
+    let _indexes = library::install_lookup_indexes(app);
     let (lcs, params_specs) = lowered_model_lcs(app);
     emit_model_classes(&lcs, app, &params_specs)
 }
@@ -578,6 +579,7 @@ pub(crate) fn apply_model_lowering(mut lcs: &mut Vec<LibraryClass>, app: &App) {
     // A partial `select`'s left-out column raises from its generated
     // reader. After every pass that rewrites a reader body by its shape.
     crate::lower::missing_attribute::apply(&mut lcs, app);
+    crate::lower::readonly_attributes::apply(&mut lcs, app);
     // A has_many cache is made on first read rather than at construction,
     // and the constructor's `attrs = {}` default is one shared frozen Hash
     // (`lower::lazy_model_state`) — nine Arrays and a Hash per hydrated

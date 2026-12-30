@@ -320,6 +320,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("broadcast_action_to", Ty::Nil), ("broadcast_action_later_to", Ty::Nil),
         ("broadcast_render_to", Ty::Nil), ("broadcast_render_later_to", Ty::Nil),
     ], &[]);
+    // The id of the request being served (runtime/spinel/turbo_streams.rb), nil outside one.
+    register_stdlib_class(classes, "Turbo", &[
+        ("current_request_id", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+        ("current_request_id=", Ty::Untyped), ("with_request_id", Ty::Untyped),
+    ], &[]);
     // turbo-rails' helper modules, which a component includes (maybe's ApplicationComponent); the runtime defines
     // them empty, as a template's `turbo_frame_tag` is lowered where it is written.
     register_stdlib_class(classes, "Turbo::FramesHelper", &[], &[]);
@@ -498,6 +503,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         "Turbo::Streams::StreamName",
         "Turbo::Streams::StreamName::ClassMethods",
         "Turbo::Streams::ActionHelper",
+        "Turbo::Broadcastable",
         "ActiveModel::Validations::Callbacks",
         "ActionView::Helpers::SanitizeHelper",
     ] {
@@ -1434,6 +1440,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActiveRecord::RecordNotDestroyed", Some(("record", Ty::Untyped))),
         ("ActiveRecord::StaleObjectError", Some(("record", Ty::Untyped))),
         ("ActiveRecord::ReadOnlyRecord", None),
+        ("ActiveRecord::ReadonlyAttributeError", None),
         ("ActiveRecord::DeleteRestrictionError", None),
         ("ActiveRecord::IrreversibleMigration", None),
         ("ActiveRecord::ConnectionNotEstablished", None),

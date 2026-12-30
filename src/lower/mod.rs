@@ -167,6 +167,7 @@ mod framework_named_actions;
 pub mod dirty_predicate_kwargs;
 pub mod job_test_only;
 pub mod test_cookie_jar;
+mod mutable_attributes;
 mod record_class_calls;
 pub mod sti_scope;
 pub mod composite_key;
@@ -283,6 +284,7 @@ pub mod view_instrumentation;
 pub mod tag_block_passing;
 pub mod lazy_model_state;
 pub mod missing_attribute;
+pub mod readonly_attributes;
 pub mod ractor_shareable;
 pub(crate) mod eager_load;
 pub mod view_to_library;
@@ -407,6 +409,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("link_method_option", &["bool_fold"]),
     ("html_attribute_keys", &["bool_fold"]),
     ("record_class_calls", &["bool_fold"]),
+    ("mutable_attributes", &["bool_fold"]),
     ("association_new", &["bool_fold"]),
     // Before every `errors` rewrite, which match an `errors` send as the receiver.
     ("errors_safe_nav", &["bool_fold"]),
@@ -1023,6 +1026,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         record_class_calls::apply(app);
     }
     ran!("record_class_calls");
+    if target.has_runtime_relation() {
+        mutable_attributes::apply(app);
+    }
+    ran!("mutable_attributes");
     association_new::apply_association_new_lowering(app);
     ran!("association_new");
     errors_safe_nav::apply_errors_safe_nav_lowering(app);
@@ -1301,7 +1308,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     if !target.has_runtime_relation() {
         diags.extend(as_json_poro::rooted_resources(app, target));
     }
-    as_json_poro::apply_as_json_synthesis(app, registry);
+    as_json_poro::apply_as_json_synthesis(app, registry, target.has_runtime_relation());
     if !target.has_runtime_relation() {
         diags.extend(as_json_poro::encoded_resources(app, target));
     }
@@ -1330,6 +1337,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("current_set");
     diags.extend(mailer_class_side::apply_mailer_class_side(app));
     ran!("mailer_class_side");
+    crate::ingest::delegate_missing::settle(app, target);
     diags.extend(mailer_templates::apply_mailer_templates_for(app, target));
     ran!("mailer_templates");
     // Not on CRuby and JRuby, which replay the declarations, nor on a strict target, which refuses a job object.
@@ -1368,7 +1376,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("helper_kwargs");
     view_to_library::form_wrapper::preserve_argument_owners(app, registry);
     ran!("form_wrapper_owners");
-    broadcast_calls::apply_broadcast_calls_lowering(app);
+    diags.extend(broadcast_calls::apply_broadcast_calls_lowering(app, target));
     ran!("broadcast_calls");
     diags.extend(crate::timings::phase("post-analyze: relation_residue", || {
         relation_residue::apply_relation_residue_ledger(app, registry)

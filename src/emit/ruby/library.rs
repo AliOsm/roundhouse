@@ -4835,6 +4835,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             lc.edit_methods(|methods| crate::lower::attached::push_preload_scope_methods(methods, model));
             lc.edit_methods(|methods| crate::lower::attachable::push_attachable_sgid(methods, model, &attachable));
             lc.edit_methods(|methods| crate::lower::broadcasts::push_to_gid_param(methods, model));
+            lc.edit_methods(|methods| methods.extend(crate::lower::model_to_library::dom_key_text(model, methods)));
             lc.edit_methods(|methods| crate::lower::job_payload::push_model_to_gid_uri(methods, model));
         }
     }
@@ -8961,6 +8962,7 @@ fn is_framework_view_helper(name: &str) -> bool {
             // reference to the vanished symbol. Same hole and same
             // answer as `polymorphic_url` above.
             | "form_with"
+            | "current_page?"
             | "content_tag"
             | "time_ago_in_words"
             | "distance_of_time_in_words"
@@ -16275,11 +16277,7 @@ fn emit_library_class_decl_inner(
     let body_file = model_file.or_else(|| lc.ran.variables().find_map(|init| {
         (!init.span.is_synthetic()
             && !in_block(&init.span)
-            && matches!(
-                &*init.node,
-                ExprNode::Assign { target: LValue::Ivar { .. }, .. }
-                    | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. }
-            ))
+            && crate::lower::model_to_library::touches_class_ivar(init))
         .then_some(init.span.file)
     })).or_else(|| replayed_in_place.iter().find(|call| !in_block(&call.span)).map(|call| call.span.file))
         // Only a Concern's block runs statements here: the file is the `include`'s.
@@ -18318,6 +18316,8 @@ struct NameIndex {
     /// How each declared signature spelled its class names
     /// (`app.rbs_spellings`), by `Owner#method`, for `rbs::type_name`.
     written: HashMap<String, crate::rbs::Spellings>,
+    /// Application classes whose generated sidecar has no type parameters.
+    erased_parameters: crate::det::HashSet<String>,
     /// `route_helpers_of` this app, built at the first ask.
     route_helpers: std::cell::OnceCell<std::rc::Rc<RouteHelpers>>,
     /// `core_changes_of` this app, read at the first ask.
@@ -18370,6 +18370,7 @@ impl NameIndex {
             children_by_parent: std::cell::OnceCell::new(),
             data_factories_by_span: std::cell::OnceCell::new(),
             written: declared_spellings(app),
+            erased_parameters: erased_parameters(app),
             source_ptr: classes.as_ptr() as usize,
             source_len: classes.len(),
         };
@@ -18754,6 +18755,8 @@ fn replayed_class_body_calls_in<'a>(lc: &'a LibraryClass, app: &App, classes: Cl
                         method.as_str(),
                         "discard_on"
                             | "retry_on"
+                            | "rescue_from"
+                            | "after_discard"
                             | "limits_concurrency"
                             // The generated methods name the queue themselves, but a job with a callback is enqueued without them.
                             | "queue_as"
@@ -19622,6 +19625,19 @@ fn declared_spellings(app: &App) -> HashMap<String, crate::rbs::Spellings> {
 /// spelled its class names, from the installed index.
 pub(super) fn written_names(owner: &str, method: &str) -> Option<crate::rbs::Spellings> {
     NAME_INDEX.with(|slot| slot.borrow().as_ref().and_then(|(_, index)| index.written.get(&format!("{owner}#{method}")).cloned()))
+}
+
+fn erased_parameters(app: &App) -> crate::det::HashSet<String> {
+    app.library_classes.iter()
+        .filter(|lc| crate::lower::model_to_library::emits_generic_class(app, lc))
+        .map(|lc| lc.name.0.as_str().to_owned())
+        .collect()
+}
+
+pub(super) fn erases_parameters(path: &str) -> bool {
+    NAME_INDEX.with(|slot| slot.borrow().as_ref().is_some_and(|(_, index)| {
+        index.erased_parameters.contains(path)
+    }))
 }
 
 /// For an RBS sidecar: whether `path` is a model, controller or library
@@ -24105,14 +24121,9 @@ fn contains_super(expr: &Expr) -> bool {
 }
 
 /// A class-body write a source-ordered body places where the source has it:
-/// a written `@ivar` or `@@cvar` assignment, not a synthesized seed.
+/// a written statement that touches an `@ivar` or `@@cvar`, not a synthesized seed.
 fn source_ordered_initializer(init: &Expr) -> bool {
-    !init.span.is_synthetic()
-        && match &*init.node {
-            ExprNode::Assign { target: LValue::Ivar { .. }, .. } | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. } => true,
-            ExprNode::Assign { target: LValue::Var { name, .. }, .. } => name.as_str().starts_with("@@"),
-            _ => false,
-        }
+    !init.span.is_synthetic() && crate::lower::model_to_library::touches_class_state(init, true)
 }
 
 #[cfg(test)]

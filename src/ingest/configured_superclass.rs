@@ -524,6 +524,12 @@ struct Eval<'a> {
     omitted: Vec<String>,
     /// The statements of a block `class_eval`d on the subject (Devise's Validatable's `validates_*`): the model's own body, after its includes.
     class_body: Vec<Expr>,
+    /// The variables read since it was last cleared (`fold_class_reads`), without their `@`s.
+    read: HashSet<String>,
+    /// A method was asked of an object that can change in place.
+    asked_mutable: bool,
+    /// The program's files, to ask what may write a value after boot.
+    sources: &'a [crate::span::SourceFile],
     index: std::rc::Rc<EvalIndex<'a>>,
 }
 
@@ -569,7 +575,7 @@ impl<'a> Eval<'a> {
             .flat_map(|m| index.by_class.get(m.0.as_str()).into_iter().flatten())
             .flat_map(|&ci| app.library_classes[ci].methods().map(|d| d.name.as_str().to_string()))
             .collect();
-        Eval { classes: &app.library_classes, concern_items: &app.concern_model_items, class_side_spans: &app.concern_class_side_spans, models: &app.models, macro_names, known, heap: Vec::new(), class_ivars: HashMap::default(), unsure: HashMap::default(), written: HashMap::default(), tick: 0, depth: 0, subject: None, inherited_side: Vec::new(), calls: Vec::new(), drawn: Vec::new(), cvars: HashMap::default(), router: RouterState::default(), facts: super::gem_hooks::Facts::of(app), consts: HashMap::default(), evaled: HashMap::default(), singleton_attrs: Vec::new(), passed_over: false, mixed_in: Vec::new(), ancestors: HashMap::default(), hooked: HashSet::default(), side_calls: Vec::new(), helper_methods: Vec::new(), evaled_by: HashSet::default(), omitted: Vec::new(), class_body: Vec::new(), index }
+        Eval { classes: &app.library_classes, concern_items: &app.concern_model_items, class_side_spans: &app.concern_class_side_spans, models: &app.models, macro_names, known, heap: Vec::new(), class_ivars: HashMap::default(), unsure: HashMap::default(), written: HashMap::default(), tick: 0, depth: 0, subject: None, inherited_side: Vec::new(), calls: Vec::new(), drawn: Vec::new(), cvars: HashMap::default(), router: RouterState::default(), facts: super::gem_hooks::Facts::of(app), consts: HashMap::default(), evaled: HashMap::default(), singleton_attrs: Vec::new(), passed_over: false, mixed_in: Vec::new(), ancestors: HashMap::default(), hooked: HashSet::default(), side_calls: Vec::new(), helper_methods: Vec::new(), evaled_by: HashSet::default(), omitted: Vec::new(), class_body: Vec::new(), read: HashSet::default(), asked_mutable: false, sources: &[], index }
     }
 
     fn classes_named(&self, name: &str) -> impl DoubleEndedIterator<Item = &'a LibraryClass> + '_ {
@@ -740,9 +746,24 @@ impl<'a> Eval<'a> {
                     let Val::Class(target) = self.cvars.get(&("Devise".to_string(), cvar))? else {
                         return None;
                     };
+                    // Not a setter that only warns: devise's `Responder` defines `self.error_status=(*)` so for a `responders` without the setting,
+                    // in the `else` of a `respond_to?` not settled yet. Neither arm's setter writes Devise's own.
+                    let only_warns = |def: &MethodDef| {
+                        let body = match &*def.body.node {
+                            ExprNode::Seq { exprs } if exprs.len() == 1 => &exprs[0],
+                            _ => &def.body,
+                        };
+                        matches!(&*body.node, ExprNode::Send { recv: None, method, args, block: None, .. }
+                            if method.as_str() == "warn" && args.iter().all(|a| match &*a.node {
+                                ExprNode::Lit { .. } => true,
+                                ExprNode::StringInterp { parts } => parts.iter().all(|p| matches!(p, crate::expr::InterpPart::Text { .. })),
+                                _ => false,
+                            }))
+                            && self.lookup_in(target, "warn", MethodReceiver::Class, &mut HashSet::default()).is_none()
+                    };
                     if target == "Devise"
                         || self.answers_missing(target)
-                        || self.lookup_in(target, setter, MethodReceiver::Class, &mut HashSet::default()).is_some()
+                        || self.lookup_in(target, setter, MethodReceiver::Class, &mut HashSet::default()).is_some_and(|(def, _)| !only_warns(&def))
                     {
                         return None;
                     }
@@ -824,6 +845,7 @@ impl<'a> Eval<'a> {
         if matches!(this, Val::Router) && name == "scope" && self.drawn.len() > 1 {
             return Err("`@scope` read inside a routing block it records".into());
         }
+        self.read.insert(name.trim_start_matches('@').to_string());
         let Some(h) = Self::holder(this) else { return Ok(()) };
         let last_unsure = self.unsure.get(&h).into_iter().flatten().filter(|(p, _)| glob(p, &name)).map(|(_, t)| *t).max();
         let written = self.written.get(&(h, name.clone())).copied().unwrap_or(0);
@@ -1216,6 +1238,7 @@ impl<'a> Eval<'a> {
 
     /// A call whose receiver and arguments are values; `recv` is the receiver as written, when an in-place change writes back through it.
     fn dispatch(&mut self, recv: Option<&Expr>, this: Val, method: &str, mut argv: Vec<Val>, blk: Option<Val>, frame: &mut Frame) -> Res<Val> {
+        self.asked_mutable |= matches!(this, Val::Array(_) | Val::Hash(_) | Val::Str(_) | Val::Obj(_));
         if let Val::Merger { target, options } = &this {
             match argv.last_mut() {
                 Some(Val::Hash(last)) => *last = deep_merge(options, last),
@@ -1906,6 +1929,10 @@ impl<'a> Eval<'a> {
             ("to_sym", Val::Str(s) | Val::Sym(s), []) => Ok(Val::Sym(s.clone())),
             ("nil?", _, []) => Ok(Val::Bool(matches!(this, Val::Nil))),
             ("!", _, []) => Ok(Val::Bool(!this.truthy()?)),
+            ("min" | "max", Val::Range(lo, hi, exclusive), []) => {
+                let last = if *exclusive { hi.saturating_sub(1) } else { *hi };
+                Ok(if last < *lo || (*exclusive && lo == hi) { Val::Nil } else { Val::Int(if method == "min" { *lo } else { last }) })
+            }
             ("first", Val::Array(items), []) => Ok(items.first().cloned().unwrap_or(Val::Nil)),
             ("name", Val::Class(c), []) => Ok(Val::Str(c.clone())),
             ("is_a?" | "kind_of?", _, [Val::Class(c)]) => {
@@ -2805,18 +2832,25 @@ impl<'a> Eval<'a> {
     }
 
     /// A declaration's option that reads the class (`with: email_regexp`), as the value it reads when the block runs:
-    /// Rails reads it once, there, and the declaration keeps that value.
+    /// Rails reads it once, there, and the declaration keeps that value. A length bound's block (Devise 5's
+    /// `minimum: proc { password_length.min }`) Rails calls at each validation: its value, where nothing changes it after boot.
     fn fold_class_reads(&mut self, statement: &mut Expr, class: &str) {
         let ExprNode::Send { args, .. } = &mut *statement.node else { return };
         let Some(ExprNode::Hash { entries, .. }) = args.last_mut().map(|a| &mut *a.node) else { return };
-        for (_, value) in entries.iter_mut() {
-            if !matches!(&*value.node, ExprNode::Send { recv: None, args, block: None, .. } if args.is_empty()) {
+        for (key, value) in entries.iter_mut() {
+            let bound = matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "minimum" | "maximum" | "is"))
+                && match &*value.node {
+                    ExprNode::Lambda { .. } => true,
+                    ExprNode::Send { recv: None, method, args, block: Some(_), .. } => args.is_empty() && matches!(method.as_str(), "proc" | "lambda"),
+                    _ => false,
+                };
+            if !bound && !matches!(&*value.node, ExprNode::Send { recv: None, args, block: None, .. } if args.is_empty()) {
                 continue;
             }
             // Not kept: a mattr reader's first read records its default, which would read as a write of the call's own.
             let kept = (self.cvars.clone(), self.written.clone(), self.unsure.clone(), self.evaled.clone(), self.singleton_attrs.clone(), self.mixed_in.clone(), self.passed_over);
             let mut frame = Frame { this: Val::Class(class.to_string()), locals: HashMap::default(), block: None, scope: Some(class.to_string()) };
-            let read = self.value(value, &mut frame);
+            let read = if bound { self.settled_bound(value, &mut frame) } else { self.value(value, &mut frame) };
             (self.cvars, self.written, self.unsure, self.evaled, self.singleton_attrs, self.mixed_in, self.passed_over) = kept;
             let Ok(read) = read else { continue };
             if !matches!(read, Val::Regex(..) | Val::Range(..) | Val::Int(_) | Val::Str(_) | Val::Sym(_) | Val::Bool(_)) {
@@ -2826,6 +2860,50 @@ impl<'a> Eval<'a> {
                 *value = written;
             }
         }
+    }
+
+    /// What a length bound's block answers at every validation.
+    fn settled_bound(&mut self, block: &Expr, frame: &mut Frame) -> Res<Val> {
+        let block = self.value(block, frame)?;
+        // Not one that takes the record.
+        if !matches!(&block, Val::Proc { params, rest: None, .. } if params.is_empty()) {
+            return Err("a bound asked of the record".into());
+        }
+        self.read.clear();
+        self.asked_mutable = false;
+        self.passed_over = false;
+        let bound = self.call_proc(&block, Vec::new(), frame)?;
+        if self.passed_over || !matches!(bound, Val::Int(_)) {
+            return Err("a bound that is not one Integer".into());
+        }
+        // `RANGES.first`: an element replaced in place is a change no write of a name shows.
+        if self.asked_mutable {
+            return Err("a bound read out of an object that may change in place".into());
+        }
+        let changed = |name: &String| {
+            let (ivar, cvar) = (Symbol::from(name.as_str()), format!("@@{name}"));
+            let writes = |target: &LValue| match target {
+                LValue::Ivar { name } => *name == ivar,
+                LValue::Var { name, .. } => name.as_str() == cvar,
+                _ => false,
+            };
+            let assigns = |m: &MethodDef| {
+                let mut hit = false;
+                visit(&m.body, &mut |e| hit |= match &*e.node {
+                    ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => writes(target),
+                    ExprNode::MultiAssign { targets, .. } => targets.iter().any(writes),
+                    _ => false,
+                });
+                // Not the setter itself: only a call of it writes.
+                hit && m.name.as_str().strip_suffix('=') != Some(name.as_str())
+            };
+            self.classes.iter().flat_map(|c| c.methods()).chain(self.models.iter().flat_map(|m| m.methods())).any(assigns)
+                || self.sources.iter().any(|s| sets_after_boot(s, name))
+        };
+        if self.read.iter().any(changed) {
+            return Err("a bound the program changes after boot".into());
+        }
+        Ok(bound)
     }
 
     fn set_ivar(&mut self, this: &Val, name: &str, v: Val) -> Res<()> {
@@ -3728,6 +3806,152 @@ fn val_kind(v: &Val) -> &'static str {
     }
 }
 
+/// Whether `source` calls the setter of `name` in any spelling, or names it for a reflective write (`send(:name=, v)`,
+/// `class_variable_set(:@@name, v)`). Not an initializer's own statement (`config.password_length = 8..72`, there or in a
+/// `setup` block): it ran before a bound is read. What it registers for later (a block, a method) did not.
+fn sets_after_boot(source: &crate::span::SourceFile, name: &str) -> bool {
+    use ruby_prism::Visit;
+    struct Setters<'a> {
+        name: &'a str,
+        booting: bool,
+        /// Inside a block or a lambda. A method's own variable writes are read off its definition.
+        in_block: bool,
+        found: bool,
+    }
+    impl Setters<'_> {
+        fn later(&mut self, visit: impl FnOnce(&mut Self)) {
+            let was = std::mem::replace(&mut self.booting, false);
+            visit(self);
+            self.booting = was;
+        }
+        fn block(&mut self, visit: impl FnOnce(&mut Self)) {
+            let was = std::mem::replace(&mut self.in_block, true);
+            self.later(visit);
+            self.in_block = was;
+        }
+        fn variable(&mut self, name: &[u8]) {
+            if self.in_block {
+                self.named(name);
+            }
+        }
+        fn attribute(&mut self, read: &[u8]) {
+            self.found |= !self.booting && read == self.name.as_bytes();
+        }
+        fn named(&mut self, text: &[u8]) {
+            let bare = text.strip_suffix(b"=").or_else(|| text.strip_prefix(b"@@")).or_else(|| text.strip_prefix(b"@"));
+            self.found |= !self.booting && bare == Some(self.name.as_bytes());
+        }
+    }
+    impl<'pr> Visit<'pr> for Setters<'_> {
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if let Some(read) = node.name().as_slice().strip_suffix(b"=") {
+                self.attribute(read);
+            }
+            // A name put together as it runs may be this one. Not an object's own (`instance_variable_set("@#{scope}", v)` in a controller).
+            let on_class = || node.receiver().is_some_and(|r| r.as_constant_read_node().is_some() || r.as_constant_path_node().is_some());
+            if node.name().as_slice() == b"class_variable_set" || (node.name().as_slice() == b"instance_variable_set" && on_class()) {
+                let first = node.arguments().and_then(|a| a.arguments().iter().next());
+                self.found |= !self.booting && first.is_none_or(|a| a.as_symbol_node().is_none() && a.as_string_node().is_none());
+            }
+            if matches!(node.name().as_slice(), b"setup" | b"configure") {
+                return ruby_prism::visit_call_node(self, node);
+            }
+            if let Some(receiver) = node.receiver() {
+                self.visit(&receiver);
+            }
+            if let Some(arguments) = node.arguments() {
+                self.visit_arguments_node(&arguments);
+            }
+            if let Some(block) = node.block() {
+                self.block(|s| s.visit(&block));
+            }
+        }
+        fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
+            self.attribute(node.name().as_slice().strip_suffix(b"=").unwrap_or_default());
+            ruby_prism::visit_call_target_node(self, node);
+        }
+        fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+            self.attribute(node.read_name().as_slice());
+            ruby_prism::visit_call_or_write_node(self, node);
+        }
+        fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+            self.attribute(node.read_name().as_slice());
+            ruby_prism::visit_call_and_write_node(self, node);
+        }
+        fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+            self.attribute(node.read_name().as_slice());
+            ruby_prism::visit_call_operator_write_node(self, node);
+        }
+        fn visit_symbol_node(&mut self, node: &ruby_prism::SymbolNode<'pr>) {
+            self.named(node.unescaped());
+        }
+        fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
+            self.named(node.unescaped());
+        }
+        fn visit_class_variable_write_node(&mut self, node: &ruby_prism::ClassVariableWriteNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_class_variable_write_node(self, node);
+        }
+        fn visit_class_variable_or_write_node(&mut self, node: &ruby_prism::ClassVariableOrWriteNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_class_variable_or_write_node(self, node);
+        }
+        fn visit_class_variable_and_write_node(&mut self, node: &ruby_prism::ClassVariableAndWriteNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_class_variable_and_write_node(self, node);
+        }
+        fn visit_class_variable_operator_write_node(&mut self, node: &ruby_prism::ClassVariableOperatorWriteNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_class_variable_operator_write_node(self, node);
+        }
+        fn visit_class_variable_target_node(&mut self, node: &ruby_prism::ClassVariableTargetNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_class_variable_target_node(self, node);
+        }
+        fn visit_instance_variable_write_node(&mut self, node: &ruby_prism::InstanceVariableWriteNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_instance_variable_write_node(self, node);
+        }
+        fn visit_instance_variable_or_write_node(&mut self, node: &ruby_prism::InstanceVariableOrWriteNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_instance_variable_or_write_node(self, node);
+        }
+        fn visit_instance_variable_and_write_node(&mut self, node: &ruby_prism::InstanceVariableAndWriteNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_instance_variable_and_write_node(self, node);
+        }
+        fn visit_instance_variable_operator_write_node(&mut self, node: &ruby_prism::InstanceVariableOperatorWriteNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_instance_variable_operator_write_node(self, node);
+        }
+        fn visit_instance_variable_target_node(&mut self, node: &ruby_prism::InstanceVariableTargetNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_instance_variable_target_node(self, node);
+        }
+        fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+            self.later(|s| ruby_prism::visit_def_node(s, node));
+        }
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            self.block(|s| ruby_prism::visit_lambda_node(s, node));
+        }
+    }
+    if !source.text.contains(name) && !source.text.contains("class_variable_set") {
+        return false;
+    }
+    // A template is not Ruby to parse: any assignment through the name counts, a comparison with it at worst.
+    if [".erb", ".haml", ".slim"].iter().any(|ext| source.path.ends_with(ext)) {
+        return source.text.contains("_variable_set")
+            || source.text.match_indices(name).any(|(at, _)| {
+                let after = source.text[at + name.len()..].trim_start();
+                source.text[..at].ends_with(['.', ':', '"', '\''])
+                    && (after.trim_start_matches(|c: char| "|&+-*/%<>^".contains(c)).starts_with('=') || after.starts_with(','))
+            });
+    }
+    let mut setters = Setters { name, in_block: false, booting: source.path.contains("config/initializers/"), found: false };
+    setters.visit(&ruby_prism::parse(source.text.as_bytes()).node());
+    setters.found
+}
+
 /// The routes a gem's routing method draws (`use_doorkeeper do … end`), run with the mapper as the
 /// recording `Router` after the initializers that call on `root` have run.
 /// `enclosing` is the scope the call stands in (`path`, `module`, `as`, as Rails accumulates them), `None` inside a resource.
@@ -4054,7 +4278,7 @@ pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::S
 /// runs it as the class body loads; here it runs once, and the modules it includes take the call's
 /// place as the model's own `include`s, so the concern splice gives the model what they carry. A
 /// call that passed a statement over, or did anything but mix in, stays as it was.
-pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, gem_dirs: &[std::path::PathBuf], app: &mut App) {
+pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, gem_dirs: &[std::path::PathBuf], app: &mut App, sources: &[crate::span::SourceFile]) {
     let macros: Vec<(String, MethodDef)> = app
         .load_hook_extended_macros
         .iter()
@@ -4085,6 +4309,7 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
     let shared_index = std::rc::Rc::new(EvalIndex::new(app));
     for root in roots {
         let mut eval = Eval::with_index(app, std::rc::Rc::clone(&shared_index));
+        eval.sources = sources;
         eval.ancestors = ancestors.clone();
         let replayed = eval.replay(&initializers, &root).is_ok();
         // Not what the replayed initializers mixed in or hooked: only the models' own doings are checked and written.

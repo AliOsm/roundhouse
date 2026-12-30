@@ -419,6 +419,8 @@ impl Line {
                 for job_macro in [
                     "discard_on",
                     "retry_on",
+                    "rescue_from",
+                    "after_discard",
                     "limits_concurrency",
                     "before_enqueue",
                     "after_enqueue",

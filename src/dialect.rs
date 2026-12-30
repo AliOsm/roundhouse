@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::effect::EffectSet;
-use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol, TableRef};
 use crate::span::Span;
 use crate::ty::{FnTy, Row, Ty};
@@ -157,6 +157,10 @@ pub struct Model {
     /// before 7.1, or it sets `active_record.run_after_transaction_callbacks_in_order_defined = false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub commit_callbacks_reversed: bool,
+    /// The classes the app keeps quiet with `suppressing_turbo_broadcasts`, stamped after analysis by
+    /// `lower::broadcast_calls::suppress`; the lowering of a broadcast asks before it sends for one of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressed_broadcasts: Vec<ClassId>,
 
     /// `serialize … coder: Const` paths that resolve to a program class with its own `load` and `dump` (stamped by
     /// `lower::serialize::stamp_singleton_coders` at the end of ingest). Only these are claimed as coder classes.
@@ -1422,6 +1426,12 @@ pub struct LibraryClass {
     /// methods. See [`ConditionalDefinitions`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditional_definitions: Vec<ConditionalDefinitions>,
+    /// True when the class body itself says `extend T::Generic`, i.e. the
+    /// class is a Sorbet generic and `Foo[Bar]` on it applies type
+    /// arguments rather than indexing. `T::Sig` / `T::Helpers` don't set it,
+    /// and a module never does, so `Mod[X]` on one stays a `[]` send.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_sorbet_generic: bool,
 }
 
 impl LibraryClass {
@@ -1439,6 +1449,7 @@ impl LibraryClass {
             unopened_name_segments: Vec::new(),
             origin: None,
             conditional_definitions: Vec::new(),
+            is_sorbet_generic: false,
         }
     }
 
@@ -1785,23 +1796,13 @@ impl LibraryClass {
         }).map(|call| call.span)
     }
 
-    /// Direct source `@ivar` / compound `@ivar` writes — the shapes that
+    /// Source statements that touch an `@ivar` (`touches_class_ivar`), which
     /// need source-ordered emission. Synthetic `mattr_*` / `cattr_*` `@@`
     /// seeds and other framework initialization stay on the partitioned
     /// path.
     pub fn has_source_ivar_initializers(&self) -> bool {
         self.ran.variables().any(|expr| {
-            !expr.span.is_synthetic()
-                && matches!(
-                    &*expr.node,
-                    ExprNode::Assign {
-                        target: LValue::Ivar { .. },
-                        ..
-                    } | ExprNode::OpAssign {
-                        target: LValue::Ivar { .. },
-                        ..
-                    }
-                )
+            !expr.span.is_synthetic() && crate::lower::model_to_library::touches_class_ivar(expr)
         })
     }
 }
@@ -2997,6 +2998,14 @@ pub struct View {
     /// `check`, the LSP and the MCP keep them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub analysis_only: bool,
+    /// The locals a broadcast gave this partial by a call that `broadcast_calls::records` has since written out: the
+    /// partial's parameters are read off the calls, and that one no longer names it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broadcast_locals: Vec<String>,
+    /// A broadcast hands this partial something that is no record under its record's name (`locals: { message: "hello" }`), so
+    /// the parameter is not the model's alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any_record: bool,
     /// A `.jbuilder` template: its body is `json.*` DSL Ruby, lowered by
     /// `jbuilder_to_library`, not `_buf` text. Format alone can't say so
     /// any more — a `.json.erb` (campfire's PWA manifest) is json-format

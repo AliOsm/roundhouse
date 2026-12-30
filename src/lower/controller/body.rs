@@ -66,12 +66,11 @@ impl ActionFormats<'static> {
 ///
 /// `json_any` preserves `format.json` branches of ANY shape — inline
 /// `render json: <expr>` normalizes downstream to an
-/// `ActionController::JsonRender.encode` body render, and JsonRender
-/// is a CRuby-overlay module (`respond_to?`-dispatching, heterogeneous
-/// containers) that the AOT compile cannot type. CRuby/JRuby only.
-/// With it off, the pre-existing narrow rule still admits the simple
-/// `render :sym` json arms, which route to an emitted `<sym>_json`
-/// view and need no encoder.
+/// `ActionController::JsonRender.encode` body render. CRuby/JRuby only.
+/// With it off, the narrow rule still admits the simple `render :sym`
+/// json arms, which route to an emitted `<sym>_json` view and need no
+/// encoder, and a text `lower::as_json_poro` already wrote: a model's
+/// records go through JsonRender there on the spinel tree too.
 ///
 /// `rss` preserves `format.rss` branches under a `request_format ==
 /// :rss` arm (lobsters' /rss feed). Everything such an arm reaches is

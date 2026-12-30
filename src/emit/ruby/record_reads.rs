@@ -1896,7 +1896,13 @@ fn build_direct_hydration_plan(
 /// The instance methods that fill a record from the cells of one row.
 fn row_readers(lc: &LibraryClass, plan: &DirectHydrationPlan) -> Vec<MethodDef> {
     // 1. Instance method: `_hydrate_from_row_cols(row)`
-    let mut cols_src = String::from("def _hydrate_from_row_cols(row)\n  @persisted = true\n  @destroyed = false\n");
+    // Not marked saved ahead of a writer: an `attr_readonly` column's raises for a saved record.
+    let writes = plan.columns.iter().any(|col| matches!(col.write, ColumnWrite::SetterCall(_)));
+    let mut cols_src = String::from("def _hydrate_from_row_cols(row)\n");
+    if !writes {
+        cols_src.push_str("  @persisted = true\n");
+    }
+    cols_src.push_str("  @destroyed = false\n");
     for col in &plan.columns {
         match &col.write {
             ColumnWrite::DirectIvar(ivar) if plan.cow_lazy_dirty => match col.read_kind {
@@ -1946,6 +1952,9 @@ fn row_readers(lc: &LibraryClass, plan: &DirectHydrationPlan) -> Vec<MethodDef> 
                 cols_src.push_str(&format!("  __v = row[{}]\n  self.{}({})\n", col.idx, setter.as_str(), decoded));
             }
         }
+    }
+    if writes {
+        cols_src.push_str("  @persisted = true\n");
     }
     cols_src.push_str("  self\nend\n");
 

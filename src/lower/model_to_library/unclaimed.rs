@@ -159,6 +159,10 @@ fn calls(
         if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0 {
             continue;
         }
+        // Kernel's own call around the class's state runs there too (`loop do @l << 1 … end`).
+        if super::touches_class_ivar(expr) && plain_call_without_macros(expr) {
+            continue;
+        }
         // Class-scope constants — claimed by analyze::extract_const_assignments.
         if matches!(&*expr.node, ExprNode::Assign { target: LValue::Const { .. }, .. }) {
             continue;
@@ -462,6 +466,28 @@ fn calls(
     out
 }
 
+/// A receiverless or `self.` call in `PLAIN_CALLS` whose block and arguments
+/// make no call that could be a macro of the class.
+fn plain_call_without_macros(statement: &crate::expr::Expr) -> bool {
+    use crate::expr::Expr;
+    fn on_class(e: &Expr) -> Option<&str> {
+        match &*e.node {
+            ExprNode::Send { recv, method, .. } if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) => {
+                Some(method.as_str())
+            }
+            _ => None,
+        }
+    }
+    fn macro_inside(e: &Expr) -> bool {
+        let mut found = false;
+        e.node.for_each_child(&mut |child| {
+            found = found || on_class(child).is_some_and(|m| !super::PLAIN_CALLS.contains(&m)) || macro_inside(child);
+        });
+        found
+    }
+    on_class(statement).is_some_and(|m| super::PLAIN_CALLS.contains(&m)) && !macro_inside(statement)
+}
+
 /// One error per unclaimed statement of every model.
 pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
     use crate::diagnostic::Severity;
@@ -469,10 +495,13 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
     let resolver = app.const_resolver.for_sources(&app.sources);
     for model in &app.models {
         let mut unclaimed = calls(model, &app.schema, Some((&resolver, &app.extensions)));
-        // The ruby family runs these as methods; every other target refuses them itself (`validate_block::refuse`).
+        // The ruby family runs these as methods; every other target refuses them itself (each module's `refuse`).
         unclaimed.retain(|call| {
             !model.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
-                if expr.span == call.span && crate::ingest::validate_block::expands(app, model, expr)))
+                if expr.span == call.span
+                    && (crate::ingest::validate_block::expands(app, model, expr)
+                        || crate::ingest::validates_with::expands(app, model, expr)
+                        || crate::ingest::each_validator::expands(app, model, expr))))
         });
         // The same for a type declared over a column (`project::report_attribute_column_types`).
         if unclaimed.iter().any(|call| call.name == "attribute") {
@@ -581,6 +610,7 @@ mod tests {
             shares_attributes_with_clones: false,
             imported_by_gem: false,
             commit_callbacks_reversed: false,
+            suppressed_broadcasts: Vec::new(),
             singleton_coders: Vec::new(),
             sti_subclass_names: Vec::new(),
             i18n: Default::default(),

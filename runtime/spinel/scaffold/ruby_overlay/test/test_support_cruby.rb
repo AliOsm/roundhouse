@@ -28,6 +28,34 @@ class TestBase
       mod.const_set(constant, old_value)
     end
   end
+
+  # RSpec's `stub_const("Owner::NAME", value)` (`ingest::spec` gives it
+  # this name): in place until the example ends, and defined for it where
+  # the constant, or a module on the way to it, is not.
+  def stub_const_until_teardown(path, value)
+    owner = Object
+    *modules, constant = path.delete_prefix("::").split("::")
+    modules.each do |name|
+      __replace_const(owner, name, Module.new) unless owner.const_defined?(name, owner.equal?(Object))
+      owner = owner.const_get(name)
+    end
+    __replace_const(owner, constant, value)
+    value
+  end
+
+  def __replace_const(owner, name, value)
+    defined = owner.const_defined?(name, false)
+    (@__replaced_consts ||= []) << [owner, name, defined, defined ? owner.send(:remove_const, name) : nil]
+    owner.const_set(name, value)
+  end
+
+  def __restore_consts
+    while (entry = @__replaced_consts&.pop)
+      owner, name, defined, value = entry
+      owner.send(:remove_const, name) if owner.const_defined?(name, false)
+      owner.const_set(name, value) if defined
+    end
+  end
 end
 
 # Rails-dom-testing's `css_select`: the elements of the last response
@@ -240,6 +268,14 @@ class TestBase
   include RoundhouseSelectorAssertions
 end
 
+# turbo-rails' module of the Turbo stream assertions, which every test case has here: a test class may be named under it.
+module Turbo
+  module Broadcastable
+    module TestHelper
+    end
+  end
+end
+
 # ActionCable::TestHelper#assert_broadcast_on: some broadcast to
 # `stream` — during the block, or so far in this test without one —
 # carries `data`, compared as Rails compares it, after a JSON round
@@ -263,7 +299,11 @@ module ActionCable
         [:text, value]
       end
       want = wire.(data)
-      payloads = entries.map { |entry| entry[:payload] }.compact
+      # A Turbo action is logged as its parts, not as a payload.
+      payloads = entries.map do |entry|
+        next entry[:payload] if entry[:action] == :message
+        Broadcasts.render_fragment(action: entry[:action], target: entry[:target], html: entry[:html], attributes: entry[:attributes].to_s)
+      end.compact
       return if payloads.any? { |payload| wire.(payload) == want }
       raise "assert_broadcast_on failed: no broadcast to #{stream.inspect} carried #{want.last.inspect}; " \
             "got #{payloads.inspect}"
@@ -550,6 +590,7 @@ module RoundhouseAfterTeardown
   def teardown
     super
   ensure
+    __restore_consts
     ActiveJob::PERFORMED_CRUBY.clear if defined?(ActiveJob::PERFORMED_CRUBY)
     @html_document = nil
     @__select_root = nil
@@ -769,6 +810,10 @@ class TestBase
 
     def at_css(*args)
       dom_node.at_css(*args)
+    end
+
+    def at(*args)
+      dom_node.at(*args)
     end
 
     def css(*args)
@@ -1949,6 +1994,9 @@ end
 if defined?(ActionView::TestCase)
   module ActionView
     class TestCase
+      # Every view helper is the test case's own method in Rails.
+      include ActionView::ViewDynamicDispatch
+
       alias_method :__rh_shared_view_setup, :setup unless method_defined?(:__rh_shared_view_setup)
 
       def setup

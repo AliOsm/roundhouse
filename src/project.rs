@@ -1268,6 +1268,11 @@ fn report_unemitted_library_classes(app: &App, target: BuildTarget) {
         if lc.is_module || lc.origin.is_some() || !is_plain_ruby_class(app, lc) {
             continue;
         }
+        if matches!(target, BuildTarget::Rust | BuildTarget::Kotlin)
+            && crate::lower::model_to_library::emits_generic_class(app, lc)
+        {
+            continue;
+        }
         let span = lc
             .methods().next()
             .map(|m| m.name_span)
@@ -1526,6 +1531,11 @@ fn reject_model_name_collisions(app: &App, target: BuildTarget) -> Result<(), St
         }
         for spec in crate::lower::controller_to_library::params::collect_specs(&app.controllers).iter() {
             names.push((spec.class_id.0.as_str().to_string(), spec.span, "the params class".to_string()));
+        }
+    }
+    if rust {
+        for class in app.library_classes.iter().filter(|c| crate::lower::model_to_library::emits_generic_class(app, c)) {
+            names.push((class.name.0.as_str().to_string(), class.parent_span, "the generic class".to_string()));
         }
     }
     // Only where they are written: elsewhere the class is refused already (`report_unemitted_library_classes`).
@@ -2242,6 +2252,10 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
     if own(&|text| text.contains("OrderedOptions")) || app.config_for_options {
         requires.push_str("require_relative \"runtime/ordered_options_spinel\"\n");
         sigs.push("ordered_options_spinel");
+    }
+    if own(&|text| text.contains("Turbo::Streams::ActionHelper")) {
+        requires.push_str("require_relative \"runtime/turbo_action_helper_spinel\"\n");
+        sigs.push("turbo_action_helper_spinel");
     }
     if own(&|text| text.contains("Gzip.decompress") || text.contains("Gzip.compress") || text.contains("ActiveSupport::Gzip")) {
         requires.push_str("require_relative \"runtime/active_support_gzip_spinel\"\n");
@@ -3659,6 +3673,12 @@ fn report_native_ruby_syntax(app: &App, target: BuildTarget) {
                     && matches!(&*operand.node, ExprNode::Send { recv: Some(r), method, args, block: None, .. }
                         if method.as_str() == "const_get" && !matches!(&*r.node, ExprNode::Const { .. })
                             && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Lit { value: crate::expr::Literal::Sym { .. } }))) => None,
+            // `defined?(@@x)`: Spinel answers whether a line that has run set it, up the hierarchy too, as CRuby does.
+            // While the program loads, only the one ingest writes, which guards the nil a `mattr_accessor` with no
+            // `default:` starts with (`mattr_nil_seed`): the emitted body can move one the app wrote past a write of `@@x`.
+            ExprNode::Defined { operand }
+                if target == BuildTarget::Spinel && (!load_time || operand.span.is_synthetic())
+                    && matches!(&*operand.node, ExprNode::Var { name, .. } if name.as_str().starts_with("@@")) => None,
             ExprNode::Defined { .. } => Some("runtime defined? query"),
             // A `define_method` block's `&block`, kept by ingest: only the Ruby emitter (Spinel's and Roda's too) binds it.
             ExprNode::Lambda { block_param: Some(_), .. } if !matches!(target, BuildTarget::Spinel | BuildTarget::Roda) => {
@@ -3874,6 +3894,29 @@ fn report_flash_types(app: &App, target: BuildTarget) {
                 expr.span, target.as_str(), "add_flash_types",
                 "only the Ruby targets' flash holds a key other than notice and alert",
             );
+        }
+    }
+}
+
+/// The modules of turbo-rails whose methods only the Ruby family's trees carry (runtime/turbo_action_helper.rb and
+/// turbo_broadcastable.rb of the overlay), included by a class that is no record.
+const FAMILY_TURBO_MODULES: [&str; 2] = ["Turbo::Streams::ActionHelper", "Turbo::Broadcastable"];
+
+fn report_family_only_includes(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Roda | BuildTarget::Spinel) {
+        return;
+    }
+    for class in &app.library_classes {
+        for include in class.include_entries() {
+            let module = include.module.0.as_str().trim_start_matches("::");
+            if FAMILY_TURBO_MODULES.contains(&module) {
+                crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+                    include.span,
+                    Some(crate::ident::Symbol::from(target.as_str())),
+                    "include",
+                    format!("`{}` includes `{module}`, whose methods only the Ruby family's trees carry", class.name.0.as_str()),
+                ));
+            }
         }
     }
 }
@@ -5169,6 +5212,14 @@ fn target_files_inner(
         }
         None => app,
     };
+    let with_escaped_targets;
+    let app = match crate::lower::controller_to_library::broadcasts::lower_for_target(app, target) {
+        Some(lowered) => {
+            with_escaped_targets = lowered;
+            &with_escaped_targets
+        }
+        None => app,
+    };
     let with_iso8601;
     let app = match crate::lower::time_iso8601::lower_for_target(app, target) {
         Some((lowered, refused)) => {
@@ -5337,6 +5388,7 @@ fn target_files_inner(
     report_native_ruby_syntax(app, target);
     report_self_bindings(app, target);
     report_ruby_only_sends(app, target);
+    report_family_only_includes(app, target);
     report_reader_overrides(app, target);
     report_untranslated_spaceship(app, target);
     report_core_calls(app, target);
@@ -5457,7 +5509,7 @@ fn target_files_inner(
             }
         }
         let model_class_ivars = app.models.iter().any(|m| {
-            m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. } if crate::lower::model_to_library::writes_class_ivar(expr)))
+            m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. } if crate::lower::model_to_library::touches_class_ivar(expr)))
         });
         if model_class_ivars || app.library_classes.iter().any(|lc| lc.ran.has_variables()) {
             return Err(format!("class-instance-variable initialization is not supported ({})", target.as_str()));
@@ -6504,6 +6556,120 @@ module MochaBridge
       arg = Object.const_get(arg)
     end
     arg.nil? ? public_send(name) : public_send(name, arg)
+  end
+
+  # rspec-mocks' `expect(object).to have_received(meth)`: whether the calls the object's stubs of `meth` have answered
+  # so far, those `with(...)` admits, are `bound` (:exactly, :at_least, :at_most) `count`. Mocha keeps every
+  # invocation, but only its error messages read them. As in rspec, a message nothing stubs, or one an
+  # `expect(...).to receive` watches, fails either way round.
+  def self.received(object, meth, bound, count, args = nil)
+    expectations = (Mocha::Mock === object ? object : object.mocha).__expectations__.to_a.select { |e| e.matches_method?(meth) }
+    failed!("#{object.mocha_inspect} expected to have received #{meth}, but that method has not been stubbed on it") if expectations.empty?
+    cardinalities = expectations.map { |e| e.instance_variable_get(:@cardinality) }
+    if cardinalities.any?(&:needs_verifying?)
+      failed!("#{object.mocha_inspect} expected to have received #{meth}, but that method has been mocked instead of stubbed")
+    end
+    failed!("at_least(0) is no check of `have_received` (rspec refuses it)") if bound == :at_least && count == 0
+    calls = cardinalities.flat_map { |c| c.instance_variable_get(:@invocations) }.map(&:arguments)
+    if args && (parameters = original_parameters(object, meth)).any? { |_, name| name == :__rel }
+      calls = calls.map { |call| written_arguments(call, parameters, meth) }
+    end
+    seen = args ? calls.count { |call| arguments_match?(args, call) } : calls.length
+    met = { exactly: seen == count, at_least: seen >= count, at_most: seen <= count }.fetch(bound)
+    return if met
+    wanted = " with (#{args.map(&:mocha_inspect).join(", ")})" if args
+    got = calls.map { |call| "\n  (#{call.map(&:mocha_inspect).join(", ")})" }.join
+    failed!("expected #{object.mocha_inspect}.#{meth} to have been received#{wanted} #{bound} #{count} time(s), got #{seen}; calls:#{got}")
+  end
+
+  # The parameters of the method a stub hides, [] for one the object never had.
+  def self.original_parameters(object, meth)
+    method = Object.instance_method(:method).bind_call(object, meth)
+    method = method.super_method while method && Mocha::StubbedMethod::PrependedModule === method.owner
+    method ? method.parameters : []
+  rescue NameError
+    []
+  end
+
+  # A recorded call without the `__rel` the lowering passes a model class method a relation reaches, which the app's
+  # call does not have (`lower::scope_chain::thread_rel`): a keyword after a rest parameter, else a positional ahead of
+  # any keywords.
+  def self.written_arguments(call, parameters, meth)
+    at = parameters.index { |_, name| name == :__rel }
+    if parameters[at].first == :key
+      return call unless Hash === call.last && call.last.key?(:__rel)
+      keywords = call.last.reject { |key, _| key == :__rel }
+      return call[0...-1] + (keywords.empty? ? [] : [keywords])
+    end
+    return call if call.length <= at || (Hash === call[at] && Hash.ruby2_keywords_hash?(call[at]))
+    # The lowering fills the optional parameters the call left out, and the record does not tell which.
+    if parameters.first(at).any? { |kind, _| kind == :opt }
+      failed!("`have_received(:#{meth}).with` cannot read a call through a relation of a method with optional parameters")
+    end
+    call[0...at] + call[(at + 1)..]
+  end
+
+  def self.failed!(message)
+    raise Mocha::ExpectationErrorFactory.build(message, caller)
+  end
+
+  # rspec's ArgumentListMatcher#args_match?
+  def self.arguments_match?(expected, actual)
+    if (at = expected.index { |e| Argument === e && e.name == :any_args })
+      rest = expected.length - at - 1
+      return false if actual.length < at + rest
+      expected = expected.first(at) + [argument(:anything)] * (actual.length - at - rest) + expected.last(rest)
+    end
+    return false if expected.length != actual.length
+    expected.zip(actual).all? { |e, a| value_matches?(e, a) }
+  end
+
+  # rspec's FuzzyMatcher.values_match?
+  def self.value_matches?(expected, actual)
+    failed!("a Mocha parameter matcher is not one `have_received` compares with") if expected.class.name.to_s.start_with?("Mocha::ParameterMatchers")
+    if Hash === actual && Hash === expected
+      return expected.size == actual.size && expected.all? { |k, v| actual.key?(k) && value_matches?(v, actual[k]) }
+    elsif !(Hash === actual) && Array === expected && Enumerable === actual && !(Struct === actual)
+      actual = actual.to_a
+      return expected.length == actual.length && expected.zip(actual).all? { |e, a| value_matches?(e, a) }
+    end
+    return true if expected == actual
+    met = expected === actual
+    failed!("rspec's versions compare a Range `have_received` argument differently") if met && Range === expected
+    met
+  rescue ArgumentError
+    false
+  end
+
+  # An argument matcher of rspec's, compared with `===`.
+  class Argument
+    attr_reader :name
+
+    def initialize(name, operand)
+      @name = name
+      @operand = operand
+    end
+
+    def ===(actual)
+      case @name
+      when :anything then true
+      when :instance_of then actual.instance_of?(@operand)
+      when :kind_of then actual.kind_of?(@operand)
+      when :a_string_including then actual.respond_to?(:include?) && actual.include?(@operand)
+      when :a_string_matching
+        @operand == actual || @operand === actual || (actual.respond_to?(:match) && !actual.match(@operand).nil?)
+      when :hash_including
+        actual.respond_to?(:key?) && @operand.all? { |k, v| actual.key?(k) && MochaBridge.value_matches?(v, actual[k]) }
+      end
+    end
+
+    def mocha_inspect
+      @operand.nil? ? @name.to_s : "#{@name}(#{@operand.mocha_inspect})"
+    end
+  end
+
+  def self.argument(name, operand = nil)
+    Argument.new(name, operand)
   end
 end
 "##;

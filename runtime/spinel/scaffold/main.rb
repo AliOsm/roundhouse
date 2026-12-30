@@ -725,6 +725,7 @@ module Main
     controller.request = request_obj
     controller.query_string = request_obj.query_string
     ActionController::Current.request = request_obj
+    Thread.current[:turbo_request_over] = false
     ActionController::Current.controller = controller
     controller.assign_http_session(request_obj.session)
     # Controller-level cookie access (`cookies[:k]` reads, `cookies[:k] = v`
@@ -894,6 +895,7 @@ module Main
     controller.request = request_obj
     controller.query_string = request_obj.query_string
     ActionController::Current.request = request_obj
+    Thread.current[:turbo_request_over] = false
     ActionController::Current.controller = controller
     controller.assign_http_session(request_obj.session)
     controller.cookies = ActionController::CookieJar.new(req.cookies)

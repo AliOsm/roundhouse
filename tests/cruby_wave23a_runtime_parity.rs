@@ -135,16 +135,20 @@ class ProbesControllerTest < ActionDispatch::IntegrationTest
     art = Article.create!(title: "Vivo", body: "Corpo suficientemente longo para validação.")
     Broadcasts.reset_log!
     Turbo::StreamsChannel.broadcast_render_later_to("loop:page", partial: "articles/signal", locals: { article: art })
+    assert_equal 0, Broadcasts.log.length
+    perform_enqueued_jobs do
+      Turbo::StreamsChannel.broadcast_render_later_to("loop:page", partial: "articles/signal", locals: { article: art })
+    end
     assert_equal 1, Broadcasts.log.length
-    assert_equal :replace, Broadcasts.log.first[:action]
-    assert_includes Broadcasts.log.first[:html], "Vivo"
+    assert_equal %(<turbo-stream action="replace" target="signal_article_#{art.id}"><template><span>Vivo</span></template></turbo-stream>\n), Broadcasts.log.first[:payload]
 
     Broadcasts.reset_log!
     Article.suppressing_turbo_broadcasts do
       Turbo::StreamsChannel.broadcast_render_later_to("loop:page", partial: "articles/signal", locals: { article: art })
       Turbo::StreamsChannel.broadcast_replace_to("loop:page", target: "x", html: "y")
     end
-    assert_equal 0, Broadcasts.log.length
+    # The switch is a model's: turbo-rails' channel sends what it is given.
+    assert_equal ["x"], Broadcasts.log.map { |sent| sent[:target] }
 
     seen = []
     Turbo::StreamsChannel.stub(:broadcast_refresh_later_to, ->(*streams, **) { seen << streams }) do

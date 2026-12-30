@@ -99,6 +99,7 @@ fn tiny_blog_round_trips() {
         shares_attributes_with_clones: false,
         imported_by_gem: false,
         commit_callbacks_reversed: false,
+        suppressed_broadcasts: Vec::new(),
         singleton_coders: Vec::new(),
         sti_subclass_names: Vec::new(),
         mixin_sends: Vec::new(),
@@ -265,6 +266,8 @@ fn tiny_blog_round_trips() {
         vite_manifest: None,
         stylesheets: vec![],
         rbs_signatures: roundhouse::det::HashMap::default(),
+        rbs_generic_ivars: roundhouse::rbs::parse_app_ivars("class Bag[T]\n  @items: Array[T]\nend")
+            .expect("parse generic ivar"),
         gem_lock: None,
         loaded_frameworks: None,
         assume_ssl_envs: Vec::new(),

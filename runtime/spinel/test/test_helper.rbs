@@ -265,6 +265,7 @@ class TestBase
   def travel: (untyped duration) ?{ () -> void } -> void
   def freeze_time: () ?{ () -> void } -> void
   def stub_const: (untyped mod, Symbol constant, untyped value) ?{ () -> void } -> void
+  def stub_const_until_teardown: (String path, untyped value) -> void
   def travel_back: () -> void
 
   # `assert_difference -> { Model.count }, +1 do … end`. The expression
