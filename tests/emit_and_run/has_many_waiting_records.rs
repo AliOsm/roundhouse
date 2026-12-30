@@ -63,6 +63,19 @@ raise "a block, on a list whose scope is SQL: #{got.inspect}" unless got == [1, 
 puts "probe passed"
 "##;
 
+/// The Ruby target's again: on Spinel a list of the target's own rows that has a scope shows its rows alone, as it did.
+const SCOPED_AND_KEYED: &str = r##"Probe.clean
+got = Shelf.keyed_scoped_new
+raise "a scoped one's, of a new owner: #{got.inspect}" unless got == [["a", "a"], 2, true, 0]
+puts "probe passed"
+"##;
+
+/// A new owner whose `primary_key:` column is set reads its list from the table, and what it was given comes after the rows.
+#[test]
+fn a_new_owner_s_scoped_list_shows_what_it_was_given() {
+    passes(app().run_ruby(SCOPED_AND_KEYED));
+}
+
 /// `build([{ … }, { … }])` on a scoped list and on one `through:` a join.
 #[test]
 fn several_records_are_built_at_once() {

@@ -265,6 +265,7 @@ end
   has_many :books
   has_many :red_books, -> { where(color: "red") }, class_name: "Book"
   has_many :labels, primary_key: :code, foreign_key: :shelf_code
+  has_many :a_labels, -> { where(text: "a") }, class_name: "Label", primary_key: :code, foreign_key: :shelf_code
   has_many :sorted_books, -> { order(:title) }, class_name: "Book"
   has_many :told_books, -> { where("color = 'red'") }, class_name: "Book"
   has_many :noted_books, -> { where(color: "red") }, class_name: "Book", before_add: :note_book
@@ -402,6 +403,15 @@ end
     size = shelf.books.size
     shelf.save!
     [size, Book.order(:id).map { |book| [book.title.to_s, book.color.to_s, book.shelf_id == shelf.id] }]
+  end
+
+  # A new shelf with its code set, given a label saved before.
+  def self.keyed_scoped_new
+    shelf = Shelf.new(code: 99)
+    shelf.a_labels << Label.create!(text: "a")
+    shelf.a_labels.build
+    before = shelf.a_labels.map { |one| one.text.to_s }
+    [before, shelf.a_labels.destroy_all.size, shelf.save, Label.count]
   end
 end
 "##)

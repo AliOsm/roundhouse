@@ -100,6 +100,17 @@ end
     label_titles
   end
 
+  # Labels already saved.
+  def adopt(how, *titles)
+    given = titles.map { |title| Label.create!(title: title) }
+    if how == "="
+      self.labels = given
+    else
+      given.each { |label| labels << label }
+    end
+    [label_titles, label_counts]
+  end
+
   def clear_notices
     notices.clear
     notices.map(&:title)
@@ -464,6 +475,15 @@ raise "a new shelf's, cleared: #{got.inspect}" unless got == [4, [], [nil] * 4 +
 shelf = Shelf.new(code: "new")
 got = [shelf.relabel("other"), Label.order(:id).map(&:shelf_code)]
 raise "a new shelf's, replaced: #{got.inspect}" unless got == [["other"], [nil] * 7]
+Probe.clean
+got = ["<<", "="].map do |how|
+  shelf = Shelf.new(code: how)
+  [shelf.adopt(how, "a", "b"), shelf.save, Label.where(shelf_code: how).map(&:title)]
+end
+raise "a new shelf's, saved before: #{got.inspect}" unless got == [[[%w[a b], [2, 2, false, true]], true, %w[a b]]] * 2
+shelf = Shelf.new(code: "gone")
+got = [shelf.adopt("<<", "c").first, shelf.destroy_labels, shelf.save, Label.where(title: "c").count]
+raise "a new shelf's, saved before and destroyed: #{got.inspect}" unless got == [["c"], 1, true, 0]
 puts "probe passed"
 "##;
 

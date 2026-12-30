@@ -4055,8 +4055,10 @@ module ActiveRecord
     # with a record the association already held (one created or built
     # through it) standing in for its row, and the held records the query
     # did not answer and that are not persisted (unsaved or destroyed
-    # ones, as Rails' `memory.reject(&:persisted?)`) after them. The held
-    # object is kept —
+    # ones, as Rails' `memory.reject(&:persisted?)`) after them. An owner
+    # not saved yet, whose `primary_key:` column finds rows, has given no
+    # row its key: every record it holds and the query did not answer is
+    # one it was given since. The held object is kept —
     # it is what the target answers — and takes the row's value of every
     # attribute it has not changed, keeping the changes it has.
     def _merge_target(rows, held)
@@ -4072,7 +4074,8 @@ module ActiveRecord
           merged << found
         end
       end
-      held.each { |h| merged << h unless h.persisted? }
+      held = _left_out(held, merged) if new_record?
+      held.each { |h| merged << h if new_record? || !h.persisted? }
       merged
     end
 

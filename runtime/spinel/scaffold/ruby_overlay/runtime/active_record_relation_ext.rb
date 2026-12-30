@@ -4051,8 +4051,7 @@ module ActiveRecord
     def load_records
       rows = super
       if @__assoc_root && @__assoc_owner && @__assoc_name &&
-         @limit.nil? && @offset.nil? &&
-         !(@__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?)
+         @limit.nil? && @offset.nil?
         held_iv = :"@__held_#{@__assoc_name}"
         if @__assoc_owner.instance_variable_defined?(held_iv)
           held = @__assoc_owner.instance_variable_get(held_iv)
@@ -4061,6 +4060,8 @@ module ActiveRecord
             @records = rows
           end
         end
+        # A new owner's list reads rows by a `primary_key:` column that is set, and is read again after its save.
+        return rows if @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?
         preload_m = :"_preload_#{@__assoc_name}"
         if @__assoc_owner.respond_to?(preload_m)
           saved = if @__assoc_owner.instance_variable_defined?(:@__rh_assoc_relations)
