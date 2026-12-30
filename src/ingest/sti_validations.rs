@@ -105,6 +105,7 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
                     && let Some(names) = super::nested_attributes::moved_names(expr)
                     && !names_any(expr, &own)
                     && !saves_ahead(&stmts, start)
+                    && !answers_the_save(&stmts, start)
                 {
                     nested.push((item.clone(), names, (start as u32, end as u32)));
                 }
@@ -388,6 +389,18 @@ fn saves_ahead(stmts: &[ruby_prism::Node<'_>], at: usize) -> bool {
     })
 }
 
+/// Whether what stands after `at` may run between this one's save and the model's `after_save`, where the moved one saves.
+fn answers_the_save(stmts: &[ruby_prism::Node<'_>], at: usize) -> bool {
+    stmts.iter().filter(|stmt| stmt.location().start_offset() > at).filter_map(|stmt| stmt.as_call_node()).any(|call| {
+        let name = constant_id_str(&call.name());
+        matches!(name, "include" | "extend" | "prepend") || runs_before_after_save(name)
+    })
+}
+
+fn runs_before_after_save(callback: &str) -> bool {
+    matches!(callback, "set_callback" | "after_create" | "after_update" | "around_create" | "around_update" | "around_save")
+}
+
 /// Whether `class` has `ancestor` above it.
 fn descends(app: &App, class: &ClassId, ancestor: &ClassId) -> bool {
     let mut at = class.0.to_string();
@@ -487,7 +500,17 @@ pub(super) fn apply(
         // Rails' generated writer of the subclass stands below one the model writes; moved, the two would be one method.
         let written = |name: &Symbol| app.models[*i].methods().any(|m| m.name.as_str() == format!("{name}_attributes="));
         let moved = |name: &Symbol| h.items.iter().any(|item| matches!(item, ModelBodyItem::Association { assoc: assoc @ (Association::HasMany { .. } | Association::HasOne { .. }), .. } if assoc.name() == name));
-        let keep: Vec<bool> = h.nested.iter().map(|(_, names, _)| names.iter().all(|name| moved(name) && !written(name))).collect();
+        // One of a class between the two, or of a module, would be found ahead of the moved one.
+        let written_between = |name: &Symbol| {
+            let writer = format!("{name}_attributes=");
+            app.library_classes.iter().any(|lc| (lc.is_module || descends(app, &h.class, &lc.name)) && lc.methods().any(|m| m.name.as_str() == writer))
+        };
+        // A callback of a class under it, as one after the call in its own body.
+        let below = app.library_classes.iter().any(|lc| {
+            descends(app, &lc.name, &h.class)
+                && lc.calls().any(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if runs_before_after_save(method.as_str())))
+        });
+        let keep: Vec<bool> = h.nested.iter().map(|(_, names, _)| !below && names.iter().all(|name| moved(name) && !written(name) && !written_between(name))).collect();
         let mut keep = keep.into_iter();
         h.nested.retain(|_| keep.next().unwrap_or(false));
     }
@@ -516,13 +539,15 @@ pub(super) fn apply(
                 });
             }
         }
+        // In its place among the subclass's own: errors are told in that order.
+        for (item, _, call) in h.nested {
+            let at = h.items.iter().position(|other| other.span().start > item.span().start).unwrap_or(h.items.len());
+            h.items.insert(at, item);
+            h.calls.push(call);
+        }
         app.models[i].body.extend(h.items);
         for (scope, call) in h.scopes {
             app.models[i].body.push(scope);
-            h.calls.push(call);
-        }
-        for (item, _, call) in h.nested {
-            app.models[i].body.push(item);
             h.calls.push(call);
         }
         for key in h.guards {

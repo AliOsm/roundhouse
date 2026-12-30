@@ -11,7 +11,7 @@ pub fn app() -> Overlay {
         .write("app/models/note_paper.rb", NOTE)
         .write("app/models/map_paper.rb", MAP)
         .write("app/models/mark.rb", "class Mark < ApplicationRecord\n  belongs_to :paper\n  validates :text, presence: true\nend\n")
-        .write("app/models/fold.rb", "class Fold < ApplicationRecord\n  belongs_to :paper\nend\n")
+        .write("app/models/fold.rb", "class Fold < ApplicationRecord\n  belongs_to :paper\n  validates :side, length: { maximum: 6 }\nend\n")
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("app/controllers/papers_controller.rb", "class PapersController < ApplicationController\n  def index\n    render plain: \"papers\"\n  end\nend\n")
         .write(TEST, ANSWERS)
@@ -57,6 +57,7 @@ end
 const MAP: &str = r##"class MapPaper < Paper
   has_many :folds, class_name: "Fold", foreign_key: "paper_id", dependent: :destroy, inverse_of: :paper
   accepts_nested_attributes_for :folds, reject_if: :all_blank
+  validates :name, length: { maximum: 8 }
 end
 "##;
 
@@ -99,6 +100,12 @@ class PaperTest < ActiveSupport::TestCase
     assert_not note.save
     assert_equal ["Marks text can't be blank"], note.errors.full_messages
     assert_equal 0, Paper.count
+  end
+
+  test "errors are told in the order they are declared" do
+    map = MapPaper.new(name: "coastlines", folds_attributes: [{ side: "leftmost" }])
+    assert_not map.valid?
+    assert_equal ["Folds side is too long (maximum is 6 characters)", "Name is too long (maximum is 8 characters)"], map.errors.full_messages
   end
 
   test "the papers above and beside it are as they were" do

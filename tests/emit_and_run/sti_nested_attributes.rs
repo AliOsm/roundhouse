@@ -28,6 +28,12 @@ fn one_the_model_cannot_stand_for_is_reported() {
         ),
         ("accepts_nested_attributes_for :marks".to_string(), ""),
         (
+            format!(
+                "{many}\n  accepts_nested_attributes_for :folds\n  after_create :tag_folds\n\n  def tag_folds\n    Fold.where(paper_id: id).update_all(side: \"tagged\")\n  end"
+            ),
+            "",
+        ),
+        (
             format!("{many}\n  accepts_nested_attributes_for :folds"),
             own,
         ),
@@ -48,6 +54,44 @@ fn one_the_model_cannot_stand_for_is_reported() {
                 .iter()
                 .any(|e| e.contains("accepts_nested_attributes_for") && e.contains("MapPaper")),
             "{body}: {errors:?}"
+        );
+    }
+}
+
+/// A class between the two answers the writer first, and one under it may run a callback in between.
+#[test]
+fn one_beside_other_subclasses_is_reported() {
+    let many = "has_many :folds, class_name: \"Fold\", foreign_key: \"paper_id\", inverse_of: :paper\n  accepts_nested_attributes_for :folds";
+    for (above, below) in [
+        (
+            "  def folds_attributes=(given)\n    self.name = given.to_s\n  end\n",
+            "",
+        ),
+        (
+            "",
+            "  after_create :tag_folds\n\n  def tag_folds\n    Fold.where(paper_id: id).update_all(side: \"tagged\")\n  end\n",
+        ),
+    ] {
+        let (_emitted, errors) = app()
+            .write("app/models/note_paper.rb", "class NotePaper < Paper\nend\n")
+            .write(
+                "app/models/large_paper.rb",
+                &format!("class LargePaper < Paper\n{above}end\n"),
+            )
+            .write(
+                "app/models/map_paper.rb",
+                &format!("class MapPaper < LargePaper\n  {many}\nend\n"),
+            )
+            .write(
+                "app/models/sea_map_paper.rb",
+                &format!("class SeaMapPaper < MapPaper\n{below}end\n"),
+            )
+            .emit(BuildTarget::Ruby);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("accepts_nested_attributes_for") && e.contains("MapPaper")),
+            "{above}{below}: {errors:?}"
         );
     }
 }
