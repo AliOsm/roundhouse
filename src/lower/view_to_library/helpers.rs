@@ -148,10 +148,20 @@ pub(super) fn turbo_stream_partial<'a>(
 /// Escaped here: `Broadcasts.turbo_stream_fragment` writes it into the tag as given, and it may be the request's.
 pub(super) fn turbo_stream_target(target: &Expr, ctx: &ViewCtx) -> Expr {
     let value = turbo_stream_target_value(target, ctx);
+    // `h(…)` is html_safe, which Rails' tag helper leaves as it is.
+    if matches!(&*target.node, ExprNode::Send { recv: None, method, args, .. } if matches!(method.as_str(), "h" | "html_escape") && args.len() == 1) {
+        return value;
+    }
+    let plain = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => super::html_escape_fold(value.as_str()) == value.as_str(),
+        ExprNode::Lit { value: Literal::Str { value } } => super::html_escape_fold(value) == *value,
+        _ => false,
+    };
     match &*value.node {
         ExprNode::Lit { value: Literal::Str { value } } => lit_str(super::html_escape_fold(value)),
-        ExprNode::Send { recv: Some(r), method, .. }
+        ExprNode::Send { recv: Some(r), method, args, .. }
             if method.as_str() == "dom_id"
+                && args.iter().skip(1).all(plain)
                 && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "ViewHelpers")) =>
         {
             value

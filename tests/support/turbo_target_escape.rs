@@ -9,7 +9,7 @@ pub fn overlay() -> emit_and_run::Overlay {
         .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  resources :slots, only: %i[index create]\n")
         .write(
             "app/controllers/slots_controller.rb",
-            "class SlotsController < ApplicationController\n  def index\n  end\n\n  def create\n    Article.first.broadcast_append_to \"slots\", target: \"slot_#{params[:slot]}\", html: \"x\"\n    head :ok\n  end\nend\n",
+            "class SlotsController < ApplicationController\n  def index\n  end\n\n  def create\n    Article.first.broadcast_append_to \"slots\", target: \"slot_#{params[:slot]}\", html: \"x\"\n    Turbo::StreamsChannel.broadcast_remove_to \"channel\", target: \"slot_#{params[:slot]}\"\n    head :ok\n  end\nend\n",
         )
         .write("app/views/slots/_row.html.erb", "<b>row</b>\n")
         .write(
@@ -19,6 +19,8 @@ pub fn overlay() -> emit_and_run::Overlay {
 <%= turbo_stream.replace "s_#{params[:slot]}", partial: "slots/row" %>
 <%= turbo_stream.remove params[:slot] %>
 <%= turbo_stream.remove "a&b" %>
+<%= turbo_stream.remove h(params[:slot]) %>
+<%= turbo_stream.remove dom_id(Article.new, params[:slot]) %>
 "##,
         )
         .write(
@@ -38,6 +40,8 @@ class SlotsControllerTest < ActionDispatch::IntegrationTest
     assert_includes response.body, %(<turbo-stream action="replace" target="s_#{SAFE}"><template><b>row</b>\n</template></turbo-stream>)
     assert_includes response.body, %(<turbo-stream action="remove" target="#{SAFE}"></turbo-stream>)
     assert_includes response.body, %(<turbo-stream action="remove" target="a&amp;b"></turbo-stream>)
+    assert_equal 2, response.body.scan(%(action="remove" target="#{SAFE}")).length
+    assert_includes response.body, %(<turbo-stream action="remove" target="#{SAFE}_article"></turbo-stream>)
     assert_not_includes response.body, "<script>"
   end
 
@@ -45,6 +49,7 @@ class SlotsControllerTest < ActionDispatch::IntegrationTest
     post slots_url, params: { slot: GIVEN }
     assert_equal [%(<turbo-stream action="append" target="slot_#{SAFE}"><template>x</template></turbo-stream>)],
       broadcasts("slots").map { |text| JSON.parse(text) }
+    assert_equal [%(<turbo-stream action="remove" target="slot_#{SAFE}"></turbo-stream>)], broadcasts("channel").map { |text| JSON.parse(text) }
   end
 end
 "##,
