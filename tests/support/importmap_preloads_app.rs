@@ -15,6 +15,9 @@ pin "application", to: "https://x.dev/app.js?a=1&b=2"
 pin "editor", to: "https://x.dev/editor.js", preload: "admin"
 pin "chart", to: "https://x.dev/chart.js", preload: ["admin", "report"]
 pin "never", to: "https://x.dev/never.js", preload: false
+pin "again", to: "https://x.dev/chart.js", preload: "report"
+pin "sym", to: "/sym.js", preload: :admin
+pin 'q"u', to: "data:text/javascript,1", preload: false
 "##,
         )
         .write("app/javascript/widgets/index.js", "export {}\n")
@@ -28,6 +31,8 @@ pin "never", to: "https://x.dev/never.js", preload: false
 [inline]<%= javascript_inline_importmap_tag %>
 [preload]<%= javascript_importmap_module_preload_tags entry_point: ["admin", "report"] %>
 [modules]<%= javascript_import_module_tag "application", "editor" %>
+[given]<%= javascript_inline_importmap_tag "{}" %>
+[once]<% names = ["admin", "report"] %><%= javascript_importmap_tags names.shift.to_s %>
 [paths]<%= javascript_module_preload_tag "/a.js", "/b.js?x=1&y=2" %>
 [end]
 "##,
@@ -49,7 +54,7 @@ class ImportPagesControllerTest < ActionDispatch::IntegrationTest
   test "each entry point preloads its own pins" do
     get "/import_pages", params: { entry: "report" }
     map = part("inline", "preload")
-    assert_equal ["application", "editor", "chart", "never", "widgets", "widgets/special_index"], map.scan(/^    "([^"]+)": /).flatten
+    assert_equal ["application", "editor", "chart", "never", "again", "sym", "q\\\"u", "widgets", "widgets/special_index"], map.scan(/^    "(.+?)": /).flatten
     assert_includes map, %("application": "https://x.dev/app.js?a=1&b=2")
     assert map.start_with?(%(<script type="importmap" data-turbo-track="reload">{))
     assert_equal [map, APP, %(<script type="module">import "application"</script>)].join("\n"), part("default", "admin")
@@ -61,7 +66,10 @@ class ImportPagesControllerTest < ActionDispatch::IntegrationTest
     get "/import_pages", params: { entry: "other" }
     assert_equal [part("inline", "preload"), APP, %(<script type="module">import "other"</script>)].join("\n"), part("chosen", "inline")
     assert_equal [APP, EDITOR, CHART].join("\n"), part("preload", "modules")
-    assert_equal %(<script type="module">import "application"\nimport "editor"</script>), part("modules", "paths")
+    assert_equal %(<script type="module">import "application"\nimport "editor"</script>), part("modules", "given")
+    assert_equal %(<script type="importmap" data-turbo-track="reload">{}</script>), part("given", "once")
+    assert_equal part("admin", "chosen"), part("once", "paths")
+    assert_includes part("inline", "preload"), %("q\\"u": "data:text/javascript,1")
     assert_equal %(<link rel="modulepreload" href="/a.js">\n<link rel="modulepreload" href="/b.js?x=1&amp;y=2">), part("paths", "end")
   end
 end

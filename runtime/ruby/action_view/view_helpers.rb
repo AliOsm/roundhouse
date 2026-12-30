@@ -1555,14 +1555,18 @@ module ActionView
       parts.join("\n")
     end
 
-    # Where the import map says which pins an entry point preloads (`preload: false`, `preload: "admin"`): the paths are the caller's.
-    def self.importmap_tags(pins, preloads, entry)
-      importmap_inline_tag(pins) + "\n" + importmap_preload_tags(preloads) + "\n" + importmap_module_tag([entry])
+    # The import map's tags where the call or the map asks for more than `javascript_importmap_tags` above writes: the JSON,
+    # the paths to preload and the `import` lines are the caller's.
+    def self.importmap_tags(json, preloads, imports)
+      importmap_json_tag(json) + "\n" + importmap_preload_tags(preloads) + "\n" + importmap_module_tag(imports)
     end
 
-    def self.importmap_inline_tag(pins)
-      import_lines = pins.map { |p| "    \"#{p[:name]}\": \"#{p[:path]}\"" }.join(",\n")
-      json = "{\n  \"imports\": {\n" + import_lines + "\n  }\n}"
+    # `named` holds the entry points each path is preloaded for, one to a line, and "" for all of them.
+    def self.importmap_tags_for(json, paths, named, entry)
+      importmap_json_tag(json) + "\n" + importmap_preload_tags_for(paths, named, entry) + "\n" + importmap_module_tag(%(import "#{entry}"))
+    end
+
+    def self.importmap_json_tag(json)
       %(<script type="importmap" data-turbo-track="reload") + importmap_nonce_attr + ">" + json + %(</script>)
     end
 
@@ -1571,8 +1575,19 @@ module ActionView
       paths.map { |path| %(<link rel="modulepreload" href="#{attr_escape(path)}") + attr + ">" }.join("\n")
     end
 
-    def self.importmap_module_tag(names)
-      imports = names.map { |name| %(import "#{name}") }.join("\n")
+    def self.importmap_preload_tags_for(paths, named, entry)
+      chosen = []
+      i = 0
+      paths.each do |path|
+        names = named[i]
+        wanted = names == "" || "\n#{names}\n".include?("\n#{entry}\n")
+        chosen << path if wanted && !chosen.include?(path)
+        i += 1
+      end
+      importmap_preload_tags(chosen)
+    end
+
+    def self.importmap_module_tag(imports)
       %(<script type="module") + importmap_nonce_attr + ">" + imports + %(</script>)
     end
 

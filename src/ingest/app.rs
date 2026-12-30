@@ -14279,11 +14279,9 @@ pub(super) fn ingest_importmap_of<V: Vfs + ?Sized>(
             let stem = rel.rsplit_once('.').map_or(rel, |(stem, _)| stem);
             // `index.js` names its directory; `special_index.js` is a module of its own.
             let stem = if stem == "index" { "" } else { stem.strip_suffix("/index").unwrap_or(stem) };
-            let name = [under.as_deref().unwrap_or(""), stem].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
+            // An empty `under:` is kept, where an empty `to:` is not.
+            let name = [under.as_deref(), Some(stem).filter(|s| !s.is_empty())].into_iter().flatten().collect::<Vec<_>>().join("/");
             let logical = [to.as_deref().or(under.as_deref()).unwrap_or(""), rel].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
-            if name.is_empty() {
-                continue;
-            }
             put(&mut pins, ImportmapPin { name, path: asset_path(&logical), preload: preload.clone(), of_a_directory: true });
         }
     }
@@ -14305,7 +14303,9 @@ fn writes_no_integrity<V: Vfs + ?Sized>(vfs: &V, app_dir: &Path, source: &str) -
 
 /// `path_to_asset`, before the digest: a URL and a path from the root are their own.
 fn asset_path(path: &str) -> String {
-    if path.contains("://") || path.starts_with('/') { path.to_string() } else { format!("/assets/{path}") }
+    let scheme = path.to_ascii_lowercase();
+    let whole = path.contains("://") || path.starts_with('/') || scheme.starts_with("data:") || scheme.starts_with("cid:");
+    if whole { path.to_string() } else { format!("/assets/{path}") }
 }
 
 struct PinOptions {
@@ -14323,7 +14323,7 @@ fn pin_options(rest: &[Node<'_>]) -> Option<PinOptions> {
         let pair = element.as_assoc_node()?;
         let key = String::from_utf8_lossy(pair.key().as_symbol_node()?.unescaped()).into_owned();
         let value = pair.value();
-        let text = |node: &Node<'_>| string_literal_value(node).or_else(|| node.as_symbol_node().map(|s| String::from_utf8_lossy(s.unescaped()).into_owned()));
+        let text = |node: &Node<'_>| string_literal_value(node).or_else(|| node.as_symbol_node().map(|s| format!(":{}", String::from_utf8_lossy(s.unescaped()))));
         match key.as_str() {
             "to" if value.as_nil_node().is_none() => options.to = Some(string_literal_value(&value)?),
             "under" if value.as_nil_node().is_none() => options.under = Some(string_literal_value(&value)?),
@@ -19222,19 +19222,15 @@ pub(super) fn importmap_json_method(pins: &[crate::app::ImportmapPin]) -> Option
     if pins.is_empty() {
         return None;
     }
-    let mut json = String::from("{\n  \"imports\": {\n");
-    for (i, pin) in pins.iter().enumerate() {
-        if i > 0 {
-            json.push_str(",\n");
-        }
-        json.push_str("    \"");
-        json.push_str(&json_escape(&pin.name));
-        json.push_str("\": \"");
-        json.push_str(&json_escape(&pin.path));
-        json.push('"');
+    Some(format!("def importmap_json\n  {:?}\nend\n", importmap_json(pins)))
+}
+
+pub(crate) fn importmap_json(pins: &[crate::app::ImportmapPin]) -> String {
+    if pins.is_empty() {
+        return "{\n  \"imports\": {}\n}".to_string();
     }
-    json.push_str("\n  }\n}");
-    Some(format!("def importmap_json\n  {json:?}\nend\n"))
+    let lines: Vec<String> = pins.iter().map(|p| format!("    \"{}\": \"{}\"", json_escape(&p.name), json_escape(&p.path))).collect();
+    format!("{{\n  \"imports\": {{\n{}\n  }}\n}}", lines.join(",\n"))
 }
 
 fn json_escape(s: &str) -> String {

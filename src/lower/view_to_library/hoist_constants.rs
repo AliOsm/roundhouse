@@ -56,8 +56,10 @@ const HOISTABLE_TAG_HELPERS: &[&str] = &[
     "javascript_include_tag",
     "javascript_importmap_tags",
     "importmap_tags",
-    "importmap_inline_tag",
+    "importmap_tags_for",
+    "importmap_json_tag",
     "importmap_preload_tags",
+    "importmap_preload_tags_for",
     "importmap_module_tag",
 ];
 

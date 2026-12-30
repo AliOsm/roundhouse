@@ -1209,7 +1209,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("turbo_stream_forms");
     turbo_assertions::apply(app, target);
     ran!("turbo_assertions");
-    importmap_tags::apply(app);
+    diags.extend(importmap_tags::apply(app));
     ran!("importmap_tags");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));
     ran!("tag_builder");

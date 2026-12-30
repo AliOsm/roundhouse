@@ -1459,7 +1459,7 @@ pub enum Preload {
     #[default]
     Always,
     Never,
-    /// On a page of one of these entry points.
+    /// On a page of one of these entry points; a Symbol keeps its colon, as it matches no String.
     For(Vec<String>),
 }
 
