@@ -711,6 +711,10 @@ mod turbo_view_helpers;
 mod turbo_target_escape_contract;
 #[path = "emit_and_run/turbo_target_escape.rs"]
 mod turbo_target_escape;
+#[path = "support/broadcasts_declared.rs"]
+mod broadcasts_declared_contract;
+#[path = "emit_and_run/broadcasts_declared.rs"]
+mod broadcasts_declared;
 #[path = "support/turbo_forms.rs"]
 mod turbo_forms_contract;
 #[path = "emit_and_run/turbo_forms.rs"]

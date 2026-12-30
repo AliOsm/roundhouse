@@ -427,7 +427,7 @@ impl<'a> Records<'a> {
             return Some(nothing);
         }
         let stream = if call.to {
-            stream_name(&positional.iter().map(|s| self.streamable(s, owner)).collect::<Option<Vec<_>>>()?)
+            self.stream(&positional, owner)?
         } else {
             stream_name(&[named(model, &record)?])
         };
@@ -580,7 +580,11 @@ impl<'a> Records<'a> {
             (None, None, None) if call.action == "remove" => None,
             _ => return None,
         };
-        let stream = stream_name(&flat(positional).iter().map(|s| self.streamable(s, None)).collect::<Option<Vec<_>>>().filter(|s| !s.is_empty())?);
+        let positional = flat(positional);
+        if positional.is_empty() {
+            return None;
+        }
+        let stream = self.stream(&positional, None)?;
         let mut written = if call.action == "render" {
             if !options.is_empty() {
                 return None;
@@ -700,6 +704,39 @@ impl<'a> Records<'a> {
         }
         // Not one that may be nil: turbo-rails writes no target for it.
         self.model_of(e).filter(|_| matches!(e.ty, Some(Ty::Class { .. })))
+    }
+
+    /// The stream's name. turbo-rails leaves a blank part out, with its `:`, so one that may be nil brings its own.
+    fn stream(&self, parts: &[Expr], owner: Option<&Kind>) -> Option<Expr> {
+        let may_be_nil = |e: &Expr| {
+            matches!(&*e.node, ExprNode::Send { recv: Some(r), args, block: None, .. } if args.is_empty() && matches!(&*r.node, ExprNode::SelfRef))
+                && matches!(e.ty, Some(Ty::Union { .. }))
+                && self.model_of(e).is_some_and(|m| !m.rowless)
+        };
+        let Some(sure) = parts.iter().position(|e| !may_be_nil(e)).filter(|_| parts.iter().any(may_be_nil)) else {
+            return Some(stream_name(&parts.iter().map(|s| self.streamable(s, owner)).collect::<Option<Vec<_>>>()?));
+        };
+        let mut name = Vec::new();
+        let colon = || InterpPart::Text { value: ":".to_string() };
+        for (i, part) in parts.iter().enumerate() {
+            let before = i < sure;
+            if !may_be_nil(part) {
+                if i > sure {
+                    name.push(colon());
+                }
+                name.push(InterpPart::Expr { expr: stream_name(&[self.streamable(part, owner)?]) });
+                continue;
+            }
+            let id = InterpPart::Expr { expr: read(part, "to_gid_param") };
+            let text = if before { vec![id, colon()] } else { vec![colon(), id] };
+            let mut cond = read(part, "nil?");
+            cond.ty = Some(Ty::Bool);
+            let named = Expr { ty: Some(Ty::Str), ..Expr::new(part.span, ExprNode::StringInterp { parts: text }) };
+            let mut either = Expr::new(part.span, ExprNode::If { cond, then_branch: lit_str("", part.span), else_branch: named });
+            either.ty = Some(Ty::Str);
+            name.push(InterpPart::Expr { expr: either });
+        }
+        Some(Expr { ty: Some(Ty::Str), ..Expr::new(parts[0].span, ExprNode::StringInterp { parts: name }) })
     }
 
     fn streamable(&self, e: &Expr, owner: Option<&Kind>) -> Option<Streamable> {

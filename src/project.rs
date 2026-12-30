@@ -2237,6 +2237,10 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
     for (alias, method) in crate::lower::string_core_ext::STRING_ALIASES {
         requires.push_str(&format!("  alias_method :{alias}, :{method}\n"));
     }
+    // A call the lowering left on a receiver not known to be a String alone: a column that may be null, a view's, a test's.
+    if own(&|text| text.replace("Inflector.parameterize", "").contains(".parameterize")) {
+        requires.push_str("  def parameterize(separator: \"-\", preserve_case: false)\n    Inflector.parameterize_with(self, separator.to_s, preserve_case)\n  end\n");
+    }
     requires.push_str("end\n");
     let mut sigs = Vec::new();
     if own(&|text| text.contains("OrderedOptions")) || app.config_for_options {
