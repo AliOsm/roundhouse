@@ -2,7 +2,7 @@
 //! kin ask and `lower::readonly_attributes` reads to guard the columns' writers.
 //!
 //! Left as written, and reported: a name that is no column of the model's table, one in a subclass of another model (whose
-//! writers are the parent's), and any under a `config.load_defaults` before 7.1 or beside the setting that brings its
+//! writers are the parent's), a model with a `readonly_attributes` of its own, and any under a `config.load_defaults` before 7.1 or beside the setting that brings its
 //! rule back, where Rails takes the assignment and leaves the column out of the UPDATE.
 
 use crate::dialect::{AccessorKind, MethodDef, MethodReceiver, MethodVisibility, Model, ModelBodyItem};
@@ -23,6 +23,9 @@ pub(super) fn lower_attr_readonly(app: &mut crate::App, vfs: &dyn crate::vfs::Vf
             continue;
         }
         let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        if model.methods().any(|m| m.name.as_str() == LIST) {
+            continue;
+        }
         let mut names: Vec<Symbol> = Vec::new();
         let mut at = None;
         model.body.retain(|item| {
@@ -92,7 +95,8 @@ fn raises_on_assign(vfs: &dyn crate::vfs::Vfs, dir: &std::path::Path) -> bool {
     for folder in ["config/initializers", "config/environments"] {
         files.extend(super::app::read_rb_files(vfs, &dir.join(folder)).unwrap_or_default());
     }
-    let mut raises = true;
+    // Rails' own default is false: `load_defaults` turns it on. An app with no `config/application.rb` runs as 8.1's.
+    let mut raises = !vfs.exists(&files[0]);
     for (index, file) in files.iter().enumerate() {
         let Ok(source) = vfs.read(file) else { continue };
         let source = String::from_utf8_lossy(&source).into_owned();

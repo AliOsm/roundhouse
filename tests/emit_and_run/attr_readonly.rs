@@ -13,6 +13,9 @@ fn what_it_does_not_keep_is_reported() {
     assert!(reported(&errors), "{errors:?}");
     let (_emitted, errors) = app().write("app/models/reader.rb", "class Reader < ApplicationRecord\n  attr_readonly :age\nend\n").emit(BuildTarget::Ruby);
     assert!(reported(&errors), "{errors:?}");
+    let own = "class Reader < ApplicationRecord\n  attr_readonly :name\n\n  def self.readonly_attributes\n    []\n  end\nend\n";
+    let (_emitted, errors) = app().write("app/models/reader.rb", own).emit(BuildTarget::Ruby);
+    assert!(reported(&errors), "{errors:?}");
     let old = "ActiveRecord.raise_on_assign_to_attr_readonly = false\n";
     let (_emitted, errors) = app().write("config/initializers/readonly.rb", old).emit(BuildTarget::Ruby);
     assert!(reported(&errors), "{errors:?}");

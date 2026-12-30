@@ -846,7 +846,7 @@ module ActiveRecord
 
     # What the writer of an `attr_readonly` column starts with (`lower::readonly_attributes`).
     def _assigned_readonly(name)
-      raise ReadonlyAttributeError.new(name) unless new_record?
+      raise ReadonlyAttributeError.new(name) unless new_record? || @__taking_row == true
       nil
     end
 
@@ -4024,10 +4024,13 @@ module ActiveRecord
     # that this record has not changed, written through the column
     # indexer, as Rails' `_write_attribute(name, record[name])` writes it.
     def _take_unchanged_attributes(row)
+      # The row's values, which an `attr_readonly` column takes as well.
+      @__taking_row = true if _readonly_attributes?
       row.attributes.each do |name, value|
         next if attribute_changed?(name)
         self[name.to_sym] = value
       end
+      @__taking_row = false if _readonly_attributes?
       self
     end
 
@@ -4048,6 +4051,8 @@ module ActiveRecord
       return only unless only.nil?
       return attributes.keys if _dirty_baseline.nil?
       columns = changes_to_save.keys
+      # `record["alias"] = value` gets past the guard on an `attr_readonly` column in Rails too, and the UPDATE leaves it out.
+      columns -= self.class.readonly_attributes if _readonly_attributes?
       wrote = @__unloaded_writes
       return columns if wrote.nil?
       wrote.each { |name| columns.push(name) unless columns.include?(name) }

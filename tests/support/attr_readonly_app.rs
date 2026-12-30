@@ -27,6 +27,9 @@ const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
     t.string "shelf"
     t.integer "reader_id"
     t.integer "renewals"
+    t.integer "status"
+    t.string "holder_type"
+    t.integer "holder_id"
   end
 end
 "##;
@@ -34,8 +37,13 @@ end
 const LOAN: &str = r##"class Loan < ApplicationRecord
   attr_readonly :pages, "shelf"
   attr_readonly :reader_id
+  attr_readonly :status, :holder_type
 
   belongs_to :reader, optional: true
+  belongs_to :holder, polymorphic: true, optional: true
+
+  enum :status, { waiting: 0, lent: 1 }
+  alias_attribute :length, :pages
 
   before_create { self.pages ||= 10 }
 
@@ -46,6 +54,8 @@ end
 "##;
 
 const READER: &str = r##"class Reader < ApplicationRecord
+  has_many :loans
+  has_many :held, as: :holder, class_name: "Loan"
 end
 "##;
 
@@ -92,6 +102,28 @@ class LoanTest < ActiveSupport::TestCase
     assert_equal ["Ann", @reader.id], [@loan.reader.name, @loan.reader_id]
   end
 
+  test "an enum, an alias and a polymorphic type" do
+    @loan.name = "still free"
+    refused("status") { @loan.status = :lent }
+    refused("status") { @loan.lent! }
+    refused("pages") { @loan.length = 11 }
+    key = ["length", "name"].first
+    refused("holder_type") { @loan.holder = @reader }
+    assert_equal [nil, 10, nil], [@loan.status, @loan.length, @loan.holder_type]
+    @loan.reload
+    @loan[key] = 11
+    @loan.name = "b"
+    assert @loan.save
+    assert_equal [10, "b"], [@loan.reload.pages, @loan.name]
+  end
+
+  test "one its owner made, then loaded" do
+    made = @reader.loans.create!(name: "made", pages: 7)
+    assert_equal ["a", "made"], @reader.loans.to_a.map { |loan| loan.name }.sort
+    assert_equal 7, made.pages
+    refused("pages") { made.pages = 8 }
+  end
+
   test "a write past the callbacks" do
     error = assert_raises(ActiveRecord::ActiveRecordError) { @loan.update_column(:pages, 11) }
     assert_equal "pages is marked as readonly", error.message
@@ -117,7 +149,7 @@ class LoanTest < ActiveSupport::TestCase
   end
 
   test "what a model lists" do
-    assert_equal ["pages", "shelf", "reader_id"], Loan.readonly_attributes
+    assert_equal ["pages", "shelf", "reader_id", "status", "holder_type"], Loan.readonly_attributes
     assert_equal [], Reader.readonly_attributes
     assert Loan.readonly_attribute?("pages")
     assert_not Loan.readonly_attribute?("name")

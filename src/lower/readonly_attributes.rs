@@ -23,11 +23,14 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
                     let name = Symbol::from(name);
                     lc.methods().position(|m| m.receiver == MethodReceiver::Instance && m.name == name)
                 };
-                let writer = at(format!("_write_{column}_raw")).or_else(|| at(format!("{column}=")));
+                let (raw, public) = (at(format!("_write_{column}_raw")), at(format!("{column}=")));
+                // An enum has both, and its `status=` does not go through the other.
+                let own = family.iter().any(|other| other.methods().any(|m| m.name.as_str() == format!("{column}=")));
+                let writer = if own { raw.or(public) } else { public.or(raw) };
                 let mut writers: Vec<usize> = writer.into_iter().collect();
                 for assoc in family.iter().flat_map(|other| other.associations()) {
-                    let Association::BelongsTo { name, foreign_key, .. } = assoc else { continue };
-                    if (foreign_key == column || format!("{name}_type") == column.as_str())
+                    let Association::BelongsTo { name, foreign_key, polymorphic, foreign_type, .. } = assoc else { continue };
+                    if (foreign_key == column || *polymorphic && foreign_type.as_ref().map_or_else(|| format!("{name}_type"), |kind| kind.as_str().to_string()) == column.as_str())
                         && let Some(found) = at(format!("{name}="))
                         && !writers.contains(&found)
                     {
@@ -39,6 +42,7 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
                 }
             }
             let Some(index) = lc.methods_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "[]=") else { continue };
+            // Not the arm of an alias: Rails asks by the name it was given, and leaves the column out of the UPDATE.
             for arms in cases(&mut index.body) {
                 for arm in arms {
                     let name = match &arm.pattern {
