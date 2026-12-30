@@ -2673,6 +2673,7 @@ end
 if defined?(::Warden)
   module ::Warden
     module Test
+      remove_const(:WardenHelpers) if autoload?(:WardenHelpers)
       module WardenHelpers
         def asset_paths
           @asset_paths ||= [%r{\A/assets/}]
@@ -2695,6 +2696,7 @@ if defined?(::Warden)
         end
       end unless const_defined?(:WardenHelpers, false)
 
+      remove_const(:Helpers) if autoload?(:Helpers)
       module Helpers
         def self.included(_base)
           ::Warden.test_mode! if ::Warden.respond_to?(:test_mode!)
@@ -2751,7 +2753,20 @@ end
 if defined?(::Devise)
   module ::Devise
     module Test
+      # Devise registers `autoload :IntegrationHelpers`, making `const_defined?`
+      # true without loading it; its real `included` hook calls class-level
+      # `setup`/`teardown` macros that `TestBase` does not provide. Replace both
+      # pending autoloads and already-loaded non-shim modules with a
+      # `TestBase`-compatible helper backed by `Warden::Test::Helpers`.
+      if autoload?(:IntegrationHelpers) ||
+         (const_defined?(:IntegrationHelpers, false) &&
+          !(const_get(:IntegrationHelpers, false).is_a?(Module) &&
+            const_get(:IntegrationHelpers, false).const_defined?(:RH_CRUBY_SHIM, false)))
+        remove_const(:IntegrationHelpers)
+      end
+
       module IntegrationHelpers
+        RH_CRUBY_SHIM = true
         include ::Warden::Test::Helpers if defined?(::Warden::Test::Helpers)
 
         def setup

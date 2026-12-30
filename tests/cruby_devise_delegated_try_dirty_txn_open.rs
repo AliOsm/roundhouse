@@ -296,4 +296,35 @@ fn cruby_devise_test_integration_helpers_wiring() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+
+    // Regression: pending `autoload :IntegrationHelpers` on Devise::Test (as in Devise 4.9.x)
+    // must be replaced by the TestBase-compatible shim instead of loading the real helper
+    // whose included hook invokes class-level `setup`/`teardown` macros. Also verify
+    // `_note_hydrated` stays owned by ActiveRecord::Base so direct hydration is preserved.
+    let probe = Command::new("ruby")
+        .args([
+            "-Itest",
+            "-e",
+            r#"
+              module ::Devise
+                module Test
+                  autoload :IntegrationHelpers, "/nonexistent/devise/test/integration_helpers"
+                end
+              end
+              require "test_helper"
+              raise "expected IntegrationHelpers shim" unless Devise::Test::IntegrationHelpers.const_defined?(:RH_CRUBY_SHIM, false)
+              owner = ActiveRecord::Base.instance_method(:_note_hydrated).owner
+              raise "expected _note_hydrated owner ActiveRecord::Base, got #{owner}" unless owner == ActiveRecord::Base
+              puts "AUTOLOAD_AND_HYDRATION_OK"
+            "#,
+        ])
+        .current_dir(&emitted)
+        .output()
+        .expect("run autoload and hydration probe");
+    assert!(
+        probe.status.success() && String::from_utf8_lossy(&probe.stdout).contains("AUTOLOAD_AND_HYDRATION_OK"),
+        "autoload / hydration probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&probe.stdout),
+        String::from_utf8_lossy(&probe.stderr)
+    );
 }

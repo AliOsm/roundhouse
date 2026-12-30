@@ -1259,6 +1259,7 @@ module ActiveRecord
     def _clear_lazy_dirty
       @__rh_raw_row = nil
       @__rh_raw_cols = nil
+      @__rh_from_user = nil
       nil
     end
 
@@ -2513,11 +2514,6 @@ module ActiveRecord
         end
       end
       nil
-    end
-
-    def _note_hydrated
-      @__rh_from_user = nil
-      super
     end
 
     def _note_reloaded
