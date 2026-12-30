@@ -129,7 +129,8 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
                 }
             }
             if let [ModelBodyItem::Association { assoc: assoc @ Association::BelongsTo { .. }, .. }] = got.as_slice() {
-                if !belongs_plainly(&call) {
+                // Nor where the call, or the check it leaves, is a method of the class's own.
+                if !belongs_plainly(&call) || own.iter().any(|name| matches!(name.as_str(), "belongs_to" | "validates" | "validate")) {
                     continue;
                 }
                 // `message: :required`, as Rails' builder writes it.
@@ -320,12 +321,23 @@ fn read_whole(call: &ruby_prism::CallNode<'_>, scope: Option<&Expr>) -> bool {
         })
 }
 
-/// Whether a `belongs_to` has none but the options its model holds: `dependent:` and `autosave:` would be dropped.
+/// Whether a `belongs_to` has none but the options its model holds, each a value the parser reads: `dependent:` would be
+/// dropped, and `foreign_key: KEY` would fall back to the default.
 fn belongs_plainly(call: &ruby_prism::CallNode<'_>) -> bool {
+    use super::util::{bool_value, string_value, symbol_value};
     let args: Vec<_> = call.arguments().map(|args| args.arguments().iter().collect()).unwrap_or_default();
-    args.iter().filter_map(|arg| arg.as_keyword_hash_node()).flat_map(|hash| hash.elements().iter().collect::<Vec<_>>()).all(|el| {
-        let key = el.as_assoc_node().and_then(|option| super::util::symbol_value(&option.key()));
-        matches!(key.as_deref(), Some("class_name" | "foreign_key" | "primary_key" | "optional" | "required" | "inverse_of"))
+    args.iter().skip(1).all(|arg| match arg.as_keyword_hash_node() {
+        None => arg.as_lambda_node().is_some(),
+        Some(hash) => hash.elements().iter().all(|el| {
+            let Some(option) = el.as_assoc_node() else { return false };
+            let value = option.value();
+            match symbol_value(&option.key()).as_deref() {
+                Some("class_name") => string_value(&value).is_some(),
+                Some("foreign_key" | "primary_key" | "inverse_of") => symbol_value(&value).or_else(|| string_value(&value)).is_some(),
+                Some("optional" | "required") => bool_value(&value).is_some(),
+                _ => false,
+            }
+        }),
     })
 }
 
@@ -608,9 +620,9 @@ fn keep_repeated(app: &App, placed: &mut [(usize, usize, Harvested)], required_b
             ) => name == again && foreign_key == key && class_of(&model.name, target) == class_of(&h.class, to),
             // Its key follows the class that declares it, unless the other side names it.
             (
-                Association::HasMany { name, target, foreign_key, as_interface: Some(side), scope: None, through: None, primary_key: None, dependent, extension, callbacks, .. },
-                Association::HasMany { name: again, target: to, foreign_key: key, as_interface: Some(other), scope: None, primary_key: None, dependent: then, .. },
-            ) => name == again && side == other && foreign_key == key && dependent == then && extension.is_empty() && callbacks.is_empty() && class_of(&model.name, target) == class_of(&h.class, to),
+                Association::HasMany { name, target, foreign_key, as_interface: Some(side), scope: None, through: None, primary_key: None, dependent, inverse_of, extension, callbacks, .. },
+                Association::HasMany { name: again, target: to, foreign_key: key, as_interface: Some(other), scope: None, primary_key: None, dependent: then, inverse_of: back, .. },
+            ) => name == again && side == other && foreign_key == key && dependent == then && inverse_of == back && extension.is_empty() && callbacks.is_empty() && class_of(&model.name, target) == class_of(&h.class, to),
             _ => false,
         });
         let mut items = Vec::new();
