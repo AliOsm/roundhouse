@@ -28,6 +28,34 @@ class TestBase
       mod.const_set(constant, old_value)
     end
   end
+
+  # RSpec's `stub_const("Owner::NAME", value)` (`ingest::spec` gives it
+  # this name): in place until the example ends, and defined for it where
+  # the constant, or a module on the way to it, is not.
+  def stub_const_until_teardown(path, value)
+    owner = Object
+    *modules, constant = path.delete_prefix("::").split("::")
+    modules.each do |name|
+      __replace_const(owner, name, Module.new) unless owner.const_defined?(name, owner.equal?(Object))
+      owner = owner.const_get(name)
+    end
+    __replace_const(owner, constant, value)
+    value
+  end
+
+  def __replace_const(owner, name, value)
+    defined = owner.const_defined?(name, false)
+    (@__replaced_consts ||= []) << [owner, name, defined, defined ? owner.send(:remove_const, name) : nil]
+    owner.const_set(name, value)
+  end
+
+  def __restore_consts
+    while (entry = @__replaced_consts&.pop)
+      owner, name, defined, value = entry
+      owner.send(:remove_const, name) if owner.const_defined?(name, false)
+      owner.const_set(name, value) if defined
+    end
+  end
 end
 
 # Rails-dom-testing's `css_select`: the elements of the last response
@@ -562,6 +590,7 @@ module RoundhouseAfterTeardown
   def teardown
     super
   ensure
+    __restore_consts
     ActiveJob::PERFORMED_CRUBY.clear if defined?(ActiveJob::PERFORMED_CRUBY)
     @html_document = nil
     @__select_root = nil

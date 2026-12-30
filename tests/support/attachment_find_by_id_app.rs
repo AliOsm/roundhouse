@@ -35,7 +35,7 @@ const WIDGET: &str = r##"class Widget < ApplicationRecord
 
   def self.with_photos(names)
     widget = create!(name: names.join)
-    names.each { |name| widget.photos.attach(name, "#{name}.png", "image/png") }
+    names.each { |name| widget.photos.attach(io: StringIO.new(name), filename: "#{name}.png", content_type: "image/png") }
     widget
   end
 

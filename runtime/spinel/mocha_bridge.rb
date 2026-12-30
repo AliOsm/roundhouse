@@ -29,4 +29,14 @@ module MochaBridge
   def self.matcher(name, arg = nil)
     raise NotImplementedError, "mocha: the #{name} parameter matcher is not served on this target"
   end
+
+  # rspec-mocks' `have_received`: this target's slots keep no arguments.
+  def self.received(object, meth, bound, count, args = nil)
+    raise NotImplementedError, "rspec: have_received(:#{meth}) is not served on this target"
+  end
+
+  # An argument matcher inside `have_received(...).with(...)`.
+  def self.argument(name, operand = nil)
+    raise NotImplementedError, "rspec: the #{name} argument matcher is not served on this target"
+  end
 end

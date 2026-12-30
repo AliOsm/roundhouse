@@ -91,7 +91,7 @@ article = Article.create!(title: "Markdown with upload")
 article.body = "# A chapter"
 article.save!
 markdown = article.reload.body
-markdown.uploads.attach("chapter-bytes", "chapter.md", "text/markdown")
+markdown.uploads.attach_blob(ActiveStorage::Blob.create_and_upload!("chapter-bytes", "chapter.md", "text/markdown"))
 
 reloaded = ActionText::Markdown.find(markdown.id)
 raise "markdown content lost: #{reloaded.content.inspect}" unless reloaded.content == "# A chapter"

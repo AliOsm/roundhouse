@@ -98,7 +98,7 @@ fn reuse_when_same_record(cached: Expr) -> Expr {
 /// diagnostic keeps naming the declaration so the variant gap stays
 /// visible.
 /// `x.attach(io: F, filename: N, content_type: C)` →
-/// `x.attach(F.read, N, C)`.
+/// `x.attach_blob(ActiveStorage::Blob.create_and_upload!(F.read, N, C))`.
 ///
 /// Ground the io at the CALL SITE, the same way `signed_id(expires_in:)`
 /// and the controller's `expires_in` are grounded. The runtime's
@@ -319,6 +319,18 @@ fn grounded_io_call(
     );
     let initial_ct = content_type.unwrap_or_else(|| syn(ExprNode::Lit { value: Literal::Nil }, Ty::Nil));
     let ret_ty = if method == "create_and_upload!" { blob_class_ty() } else { Ty::Nil };
+    let send = |recv: Expr, method: &str, args: Vec<Expr>, ty: Ty| {
+        syn(ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true }, ty)
+    };
+    let upload = vec![data, fn_var(), ct_var()];
+    // Not `recv.attach(data, filename, content_type)`: to Rails, three arguments are three attachables.
+    let call = if method == "attach" {
+        let blob = syn(ExprNode::Const { path: vec![Symbol::from("ActiveStorage"), Symbol::from("Blob")] }, blob_class_ty());
+        let blob = send(blob, "create_and_upload!", upload, blob_class_ty());
+        send(recv, "attach_blob", vec![blob], ret_ty)
+    } else {
+        send(recv, method, upload, ret_ty)
+    };
     ExprNode::Seq {
         exprs: vec![
             syn(
@@ -368,16 +380,7 @@ fn grounded_io_call(
                 },
                 Ty::Nil,
             ),
-            syn(
-                ExprNode::Send {
-                    recv: Some(recv),
-                    method: Symbol::from(method),
-                    args: vec![data, fn_var(), ct_var()],
-                    block: None,
-                    parenthesized: true,
-                },
-                ret_ty,
-            ),
+            call,
         ],
     }
 }
