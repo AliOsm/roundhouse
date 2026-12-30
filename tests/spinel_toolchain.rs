@@ -431,6 +431,10 @@ mod model_markup;
 mod data_attribute_app;
 #[path = "spinel_toolchain/data_attribute_values.rs"]
 mod data_attribute_values;
+#[path = "support/current_page_in_helper_app.rs"]
+mod current_page_in_helper_app;
+#[path = "spinel_toolchain/current_page_in_helper.rs"]
+mod current_page_in_helper;
 #[path = "support/helper_escaping_app.rs"]
 mod helper_escaping_app;
 #[path = "spinel_toolchain/helper_escaping.rs"]
@@ -2189,6 +2193,10 @@ mod undecided_owner_query;
 mod untyped_return_app;
 #[path = "spinel_toolchain/untyped_return.rs"]
 mod untyped_return;
+#[path = "support/untyped_test_helper_app.rs"]
+mod untyped_test_helper_app;
+#[path = "spinel_toolchain/untyped_test_helper.rs"]
+mod untyped_test_helper;
 #[path = "support/action_rendered_partial_app.rs"]
 mod action_rendered_partial_app;
 #[path = "spinel_toolchain/action_rendered_partial.rs"]
