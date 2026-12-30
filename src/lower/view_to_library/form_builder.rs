@@ -3931,7 +3931,6 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
         return refuse("an option (`index:`, `builder:` and the like) is not modeled");
     }
     let Some(first) = args.first() else { return refuse("it needs the name of its fields") };
-    // `"cards[]"` is numbered by the record, and an empty name leaves the fields theirs alone.
     let ends = match &*first.node {
         ExprNode::StringInterp { parts } => parts.last().and_then(|part| match part {
             InterpPart::Text { value } => Some(value.clone()),
@@ -3939,9 +3938,11 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
         }),
         _ => field_symbol(Some(first)).map(|name| name.as_str().to_string()),
     };
-    if ends.is_some_and(|end| end.ends_with("[]") || end.ends_with("[]]") || end.is_empty()) {
-        return refuse("an empty name, or one that ends in `[]`, is not modeled");
+    if ends.as_deref() == Some("") {
+        return refuse("an empty name is not modeled");
     }
+    // `"cards[]"` is numbered by the record: `cards[7][tag1]`.
+    let numbered = ends.and_then(|end| ["[]]", "[]"].into_iter().find(|suffix| end.ends_with(suffix)));
     let class_of = |e: &Expr| match e.ty.as_ref().map(|ty| ty.peel_nilable()) {
         Some(crate::ty::Ty::Class { id, .. }) => Some(id.0.as_str().to_string()),
         _ => None,
@@ -3951,7 +3952,7 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
     let mark = format!("{FORMLESS_NAME_MARK}{seq}");
     // The name written out, the one the page works out, or the record's own.
     // A name with what an attribute must escape goes the way of one worked out, which is escaped.
-    let plain = field_symbol(Some(first)).filter(|name| !name.as_str().contains(['&', '<', '>', '"', '\'']));
+    let plain = field_symbol(Some(first)).filter(|name| numbered.is_none() && !name.as_str().contains(['&', '<', '>', '"', '\'']));
     let (model_name, worked_out, record) = match (plain, args.get(1)) {
         (Some(name), record) => (name.as_str().to_string(), None, record),
         (None, None) if class_of(first).is_some() => {
@@ -3985,6 +3986,15 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
     let form_param = param.as_str().to_string();
     // Numbered: a `fields_for` inside this one may name its builder the same.
     let record_var = Symbol::from(format!("{form_param}_record{seq}"));
+    // The fields' name, where it is not the builder's: `f.object_name` and `f.field_id` keep the one given.
+    let fields_name = if numbered.is_some() { format!("{mark}own[name]") } else { model_name.clone() };
+    if numbered.is_some() {
+        let mut handed = body.clone();
+        raise_where_handed(&mut handed, &form_param);
+        if handed != *body {
+            return refuse("a builder named by a name that ends in `[]` is handed to a partial, which has one name for its fields and its builder");
+        }
+    }
     let method_var = Symbol::from(format!("{form_param}_method{seq}"));
     let written = |body: &Expr, recordless: bool| {
         let mut inner = ctx.with_locals([form_param.clone(), record_var.as_str().to_string()]);
@@ -3992,7 +4002,7 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
             overridden: Default::default(),
             builder: None,
             form_param: form_param.clone(),
-            model_name: model_name.clone(),
+            model_name: fields_name.clone(),
             model_class: record.and_then(|record| super::form_with::form_model_class(record, "", ctx)),
             record_var: record_var.clone(),
             form_method_var: method_var.clone(),
@@ -4056,18 +4066,60 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
             mark_text(statement, &format!("{mark}[name]"), &var(&given), &var(&attr));
             mark_text(statement, &format!("{mark}_name"), &var(&id), &var(&id));
         }
+        let (own, own_attr, own_id, number) =
+            (format!("rh_formless_own_{seq}"), format!("rh_formless_own_attr_{seq}"), format!("rh_formless_own_id_{seq}"), format!("rh_formless_number_{seq}"));
+        if numbered.is_some() {
+            for statement in &mut fields {
+                mark_text(statement, &format!("{mark}own[name]"), &var(&own), &var(&own_attr));
+                mark_text(statement, &format!("{mark}own_name"), &var(&own_id), &var(&own_id));
+            }
+        }
         // The name, the record, then what is made of the name: the record's expression may write to it.
         out.insert(0, assign(&given, send(Some(grounded(&name)), "to_s", vec![], None, false)));
-        // Not written as if it named fields: what Rails makes of these two is not modeled.
-        let or = |left: Expr, right: Expr| Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left, right });
-        let ends = |with: &str| send(Some(var(&given)), "end_with?", vec![lit_str(with.to_string())], None, true);
-        let unnamed = or(or(send(Some(var(&given)), "empty?", vec![], None, false), ends("[]")), ends("[]]"));
-        let error = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ArgumentError")] });
-        out.push(Expr::new(Span::synthetic(), ExprNode::If {
-            cond: unnamed,
-            then_branch: send(None, "raise", vec![error, lit_str("fields_for outside a form: an empty name, or one that ends in `[]`, is not supported".to_string())], None, true),
-            else_branch: super::nil_lit(),
-        }));
+        if let Some(suffix) = numbered {
+            // `Tags::Base`: the name less its `[]`, and the record's `to_param`, which a new one has none of.
+            let text = |parts: Vec<InterpPart>| string_interp(parts);
+            let read = |name: &str| InterpPart::Expr { expr: var(name) };
+            let lit = |value: &str| InterpPart::Text { value: value.to_string() };
+            let base = send(Some(var(&given)), "delete_suffix", vec![lit_str(suffix.to_string())], None, true);
+            let base = if suffix == "[]]" { text(vec![InterpPart::Expr { expr: base }, lit("]")]) } else { base };
+            let param = send(Some(send(Some(var(record_var.as_str())), "to_param", vec![], None, false)), "to_s", vec![], None, false);
+            let param = if there {
+                param
+            } else {
+                Expr::new(Span::synthetic(), ExprNode::If {
+                    cond: send(Some(var(record_var.as_str())), "nil?", vec![], None, false),
+                    // As `FormBuilder.new` does: there is nothing to number by.
+                    then_branch: send(None, "raise", vec![
+                        Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ArgumentError")] }),
+                        lit_str("object[] naming but object param and @object var don't exist or don't respond to to_param: nil".to_string()),
+                    ], None, true),
+                    else_branch: param,
+                })
+            };
+            out.push(assign(&own, base));
+            out.push(assign(&number, param));
+            // Not the id of the whole name: a record without a number leaves its place in it, `cards__tag1`.
+            let escaped = |name: &str| view_helpers_call("html_escape", vec![var(name)]);
+            out.push(assign(&own_id, text(vec![
+                InterpPart::Expr { expr: view_helpers_call("object_name_id", vec![var(&own)]) },
+                lit("_"),
+                InterpPart::Expr { expr: escaped(&number) },
+            ])));
+            out.push(assign(&own, text(vec![read(&own), lit("["), read(&number), lit("]")])));
+            out.push(assign(&own_attr, escaped(&own)));
+        } else {
+            // Not written as if it named fields: what Rails makes of these two is not modeled.
+            let or = |left: Expr, right: Expr| Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left, right });
+            let ends = |with: &str| send(Some(var(&given)), "end_with?", vec![lit_str(with.to_string())], None, true);
+            let unnamed = or(or(send(Some(var(&given)), "empty?", vec![], None, false), ends("[]")), ends("[]]"));
+            let error = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ArgumentError")] });
+            out.push(Expr::new(Span::synthetic(), ExprNode::If {
+                cond: unnamed,
+                then_branch: send(None, "raise", vec![error, lit_str("fields_for outside a form: an empty name, or one that ends in `[]`, is not supported".to_string())], None, true),
+                else_branch: super::nil_lit(),
+            }));
+        }
         out.push(assign(&attr, view_helpers_call("html_escape", vec![var(&given)])));
         out.push(assign(&id, view_helpers_call("object_name_id", vec![var(&given)])));
     }
@@ -4309,7 +4361,7 @@ fn raise_where_handed(e: &mut Expr, param: &str) {
     }
     if matches!(&*e.node, ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "render"
         && hands_names(e)
-        && args.iter().any(|a| mentions_var(a, &name)))
+        && args.iter().any(|a| holds_builder(a, param)))
     {
         let error = Expr::new(e.span, ExprNode::Const { path: vec![Symbol::from("ArgumentError")] });
         let why = lit_str("fields_for outside a form: its builder is handed to a partial, which needs a record and got nil".to_string());
@@ -4319,21 +4371,22 @@ fn raise_where_handed(e: &mut Expr, param: &str) {
     e.node.for_each_child_mut(&mut |c| raise_where_handed(c, param));
 }
 
+/// `cf: cf`, or `locals: { cf: cf }`: the builder itself, not `cf.object`.
+fn holds_builder(e: &Expr, param: &str) -> bool {
+    match &*e.node {
+        ExprNode::Var { name, .. } => name.as_str() == param,
+        ExprNode::Hash { entries, .. } => entries.iter().any(|(_, v)| holds_builder(v, param)),
+        _ => false,
+    }
+}
+
 /// Whether a block hands its builder to a `render` (`render "poll_fields", f: poll_form`).
 fn hands_to_render(body: &Expr, param: &str) -> bool {
     let mut found = false;
     fn walk(e: &Expr, param: &str, found: &mut bool) {
-        // `locals: { cf: cf }` as well as `cf: cf`.
-        fn holds(e: &Expr, param: &str) -> bool {
-            match &*e.node {
-                ExprNode::Var { name, .. } => name.as_str() == param,
-                ExprNode::Hash { entries, .. } => entries.iter().any(|(_, v)| holds(v, param)),
-                _ => false,
-            }
-        }
         if let ExprNode::Send { recv: None, method, args, .. } = &*e.node
             && method.as_str() == "render"
-            && args.iter().any(|a| holds(a, param))
+            && args.iter().any(|a| holds_builder(a, param))
             // One that hands the names is bound without the object.
             && !hands_names(e)
         {
