@@ -52,6 +52,10 @@ mod child_form_model;
 mod formless_builder_handed_app;
 #[path = "spinel_toolchain/formless_builder_handed.rs"]
 mod formless_builder_handed;
+#[path = "support/named_for_a_model_app.rs"]
+mod named_for_a_model_app;
+#[path = "spinel_toolchain/named_for_a_model.rs"]
+mod named_for_a_model;
 #[path = "support/formless_fields_for_app.rs"]
 mod formless_fields_for_app;
 #[path = "spinel_toolchain/formless_fields_for.rs"]
