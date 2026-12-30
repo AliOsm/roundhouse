@@ -6727,8 +6727,8 @@ fn declared_local_ty(
     // The name is a convention; a render site handing a String is a
     // fact, and it wins over that convention. lobsters' `helpers/
     // _link_post` names its URL local `link` — which is also a model.
-    if let Some(crate::ty::Ty::Str) = at_render {
-        return crate::ty::Ty::Str;
+    if let Some(ty) = at_render.as_ref().filter(|t| matches!(t, crate::ty::Ty::Str) || holds_no_record(t)) {
+        return ty.clone();
     }
     if !matches!(by_name, crate::ty::Ty::Untyped) {
         return by_name;
@@ -6759,25 +6759,53 @@ fn closure_ivar_ty(view: &View, name: &str, known_models: &[String], lx: &ViewLo
         .filter(|t| !mentions_relation(t));
     // Mirror `declared_local_ty`: a controller assigning a scalar (String,
     // Integer, etc.) to an ivar whose name happens to match a model
-    // (`@tag = Card.normalize_tag(...)` when a `Tag` model also exists)
+    // (`@tag = Card.normalize_tag(...)` when a `Tag` model also exists),
+    // or a Hash or a list of either (`@cards = loans.map { |l| { n: l.name } }`),
     // is a fact that wins over the name-based convention guess.
-    if let Some(ref ty) = from_controller {
-        if matches!(
-            ty.peel_nilable(),
-            crate::ty::Ty::Str
-                | crate::ty::Ty::Int
-                | crate::ty::Ty::Float
-                | crate::ty::Ty::Bool
-                | crate::ty::Ty::Sym
-        ) {
-            return ty.clone();
-        }
+    if let Some(ty) = from_controller.as_ref().filter(|t| is_scalar(t.peel_nilable()) || holds_no_record(t)) {
+        return ty.clone();
     }
     let by_name = ivar_ty(name, known_models);
     if !matches!(by_name, crate::ty::Ty::Untyped) {
         return by_name;
     }
     from_controller.unwrap_or(by_name)
+}
+
+/// What the controller left in an ivar of a template, where that is a Hash or a list no model's record is in.
+pub(crate) fn ivar_without_records(app: &App, view: &Symbol, name: &str) -> Option<crate::ty::Ty> {
+    let ty = app.view_ivar_types.get(view)?.get(&Symbol::from(name))?;
+    (holds_no_record(ty) && !mentions_relation(ty)).then(|| ty.clone())
+}
+
+fn is_scalar(ty: &crate::ty::Ty) -> bool {
+    use crate::ty::Ty;
+    matches!(ty, Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Sym)
+}
+
+/// A Hash, or a list whose elements are known and are no records: `@cards` named for a model, and holding none.
+fn holds_no_record(ty: &crate::ty::Ty) -> bool {
+    use crate::ty::Ty;
+    // Not decided by an element left untyped, which the name may still tell.
+    fn plain(ty: &Ty) -> bool {
+        match ty {
+            Ty::Hash { .. } => true,
+            Ty::Array { elem } => plain(elem),
+            Ty::Tuple { elems } => !elems.is_empty() && elems.iter().all(plain),
+            Ty::Union { variants } => variants.iter().any(|v| plain(v)) && variants.iter().all(|v| matches!(v, Ty::Nil) || plain(v)),
+            ty => is_scalar(ty),
+        }
+    }
+    match ty.peel_nilable() {
+        Ty::Hash { .. } => true,
+        Ty::Array { elem } => plain(elem),
+        // `[]` on one path, and the list on another.
+        Ty::Union { variants } => {
+            let empty = |v: &Ty| matches!(v, Ty::Array { elem } if matches!(&**elem, Ty::Var { .. }));
+            variants.iter().any(holds_no_record) && variants.iter().all(|v| matches!(v, Ty::Nil) || empty(v) || holds_no_record(v))
+        }
+        _ => false,
+    }
 }
 
 /// Does this type mention an unspecialized `Relation`? Such a type is

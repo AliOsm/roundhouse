@@ -29,7 +29,9 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     };
     let Some(number) = r.ty.as_ref().and_then(number_of) else { return };
     let r = &if r.ty.as_ref() == Some(number) { r.clone() } else { or_no_method_error(r, number, method) };
-    if let Some(helper) = number_helper_format(method, args) {
+    // `number_delimited` takes an Integer or a Float.
+    let decimal = crate::analyze::is_bigdecimal(number).then(|| delimited_to_fs_opts(method, args)).flatten();
+    if let Some(helper) = decimal.map(|_| "number_to_delimited").or_else(|| number_helper_format(method, args)) {
         let mut call_args = vec![r.clone()];
         call_args.extend(args[1..].iter().cloned());
         let path = vec![Symbol::from("ActiveSupport"), Symbol::from("NumberHelper")];
@@ -80,8 +82,10 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
 pub(crate) fn number_of(ty: &Ty) -> Option<&Ty> {
     match ty {
         Ty::Int | Ty::Float => Some(ty),
+        ty if crate::analyze::is_bigdecimal(ty) => Some(ty),
         Ty::Union { variants } => match variants.iter().filter(|v| !matches!(v, Ty::Nil)).collect::<Vec<_>>()[..] {
             [one @ (Ty::Int | Ty::Float)] => Some(one),
+            [one] if crate::analyze::is_bigdecimal(one) => Some(one),
             _ => None,
         },
         _ => None,

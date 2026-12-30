@@ -9,6 +9,10 @@
 mod formless_builder_handed_app;
 #[path = "emit_and_run/formless_builder_handed.rs"]
 mod formless_builder_handed;
+#[path = "support/named_for_a_model_app.rs"]
+mod named_for_a_model_app;
+#[path = "emit_and_run/named_for_a_model.rs"]
+mod named_for_a_model;
 #[path = "support/record_in_json_arm_app.rs"]
 mod record_in_json_arm_app;
 #[path = "emit_and_run/record_in_json_arm.rs"]
@@ -22741,6 +22745,10 @@ mod url_helpers_include;
 mod length_is_in_within;
 #[path = "emit_and_run/bigdecimal_clamp.rs"]
 mod bigdecimal_clamp;
+#[path = "support/bigdecimal_methods_app.rs"]
+mod bigdecimal_methods_app;
+#[path = "emit_and_run/bigdecimal_methods.rs"]
+mod bigdecimal_methods;
 #[path = "emit_and_run/partial_binop.rs"]
 mod partial_binop;
 #[path = "emit_and_run/union_block_params.rs"]
