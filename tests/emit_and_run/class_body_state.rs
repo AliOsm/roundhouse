@@ -119,7 +119,7 @@ fn a_state_statement_that_cannot_run_is_an_error() {
     for (body, why) in [
         ("  def self.one = 1\n  @@n = nil\n  @@n ||= one\n", "class-variable initializer with a non-literal value"),
         ("  class << self\n    @l = []\n  end\n", "it changes the singleton class's own state"),
-        ("  k = :a\n  @h = {}\n  @h[k] = 1\n", "it reads a local of the class body"),
+        ("  k = :a\n  @h = {}\n  @h[k] = 1\n", "it shares a local with a statement of the class body"),
     ] {
         let (_emitted, errors) =
             real_blog().write("app/services/gauge.rb", &format!("class Gauge\n{body}end\n")).emit(BuildTarget::Ruby);
@@ -133,7 +133,7 @@ fn a_model_statement_reading_a_body_local_is_an_error() {
     let (_emitted, errors) = real_blog()
         .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  k = :a\n  @h = { k => 1 }\n")
         .emit(BuildTarget::Ruby);
-    assert!(errors.iter().any(|e| e.contains("it reads a local of the class body")), "{errors:#?}");
+    assert!(errors.iter().any(|e| e.contains("it shares a local with a statement of the class body")), "{errors:#?}");
 }
 
 /// Which statements run is decided twice: from the syntax for a plain class
@@ -245,12 +245,44 @@ fn a_statement_reading_a_local_bound_outside_it_is_an_error() {
     }
 }
 
+/// Locals only statements that run name, as written, are Ruby's own affair.
+#[test]
+fn statements_that_run_may_name_the_same_locals() {
+    const SHAPES: &[(&str, &str)] = &[
+        ("for x in [1]\n  @probe << x\nend\nfor x in [2]\n  @probe << x\nend", "[1, 2]"),
+        ("@probe << (t = 1\n  t + 1)\n@probe << (t = 5\n  t + 1)", "[2, 6]"),
+        ("@probe << 1 if (m = 1)\n@probe << 2 if (m = 2)", "[1, 2]"),
+        ("@probe << (key = 1)\n@probe << key", "[1, 1]"),
+        ("@probe << (key ||= 1)", "[1]"),
+    ];
+    let checks: String = SHAPES
+        .iter()
+        .enumerate()
+        .map(|(i, (_, want))| {
+            format!("[PlainShape{i}, ModelShape{i}].each {{ |c| raise \"#{{c}}: #{{c.seen.inspect}}\" unless c.seen == {want} }}\n")
+        })
+        .collect();
+    with_shapes(SHAPES).run_ruby(&format!("{checks}puts \"ran\"\n")).assert_passes();
+}
+
+/// A block's own `x` is not the `x` a constant is built from.
+#[test]
+fn a_block_parameter_is_not_the_constants_local() {
+    real_blog()
+        .write("app/services/gauge.rb", "class Gauge\n  x = :unused\n  X = x\n  @l = []\n  [1].each { |x| @l << x }\n  def self.seen = [X, @l]\nend\n")
+        .run_ruby("raise Gauge.seen.inspect unless Gauge.seen == [:unused, [1]]\nputs \"ran\"\n")
+        .assert_passes();
+}
+
 /// Refusals only a plain class can raise.
 #[test]
 fn a_statement_that_would_read_the_wrong_value_is_an_error() {
     for (body, why) in [
         // A constant replays its locals' writes, so a state statement cannot also own one.
-        ("  x = 1\n  x = (@a = 2)\n  SNAP = x\n", "a local of the class body that a constant is built from"),
+        ("  x = 1\n  x, @a = 2, 3\n  SNAP = x\n", "it shares a local"),
+        // The branch that does not run must still find what the body set above.
+        ("  key = 1\n  @flag = false\n  @l = []\n  if @flag\n    key = 2\n  else\n    @l << key\n  end\n", "it shares a local"),
+        ("  x = 1\n  x = (@a = 2)\n  SNAP = x\n", "it shares a local"),
         // A read above the first write is `nil`, not of the type written below it.
         ("  @seen = @x.respond_to?(:to_ary) ? 1 : 2\n  @x = []\n", "@x has no known type"),
     ] {

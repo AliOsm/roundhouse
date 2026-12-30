@@ -341,6 +341,7 @@ fn ingest_registered_model(
                 }
             }
         }
+        let unkept = super::library_class::unkept_locals(walk.iter().map(|item| &item.node));
         for item in walk {
             // The statement's own file: the model's, or the initializer a
             // spliced hook block was written in.
@@ -621,9 +622,8 @@ fn ingest_registered_model(
                 CLASSIFYING_MODEL_BODY.with(|c| c.set(was));
                 items
             };
-            // A statement run for its state runs without the body's locals.
-            if super::library_class::runs_for_state(stmt) && super::library_class::reads_outer_local(stmt) {
-                super::library_class::refuse_state_statement(stmt, file, super::library_class::READS_OUTER_LOCAL);
+            if super::library_class::runs_for_state(stmt) && super::library_class::shares_an_unkept_local(stmt, &unkept) {
+                super::library_class::refuse_state_statement(stmt, file, super::library_class::SHARES_A_LOCAL);
             }
             let items = match classified {
                 Ok(items) => items,

@@ -3698,24 +3698,19 @@ pub(super) fn runs_for_state(stmt: &ruby_prism::Node<'_>) -> bool {
     found.0 || refers_to_class_variable(stmt)
 }
 
-/// Whether `stmt` reads a local of the class body that it has not itself
-/// assigned by then, which it therefore cannot do when run on its own. Prism's
-/// `depth` says whose a local is, so a block's own parameter is not one.
-pub(super) fn reads_outer_local(stmt: &ruby_prism::Node<'_>) -> bool {
+/// The locals of the class body `stmt` names. Prism's `depth` says whose a
+/// local is, so a block's own parameter is not one.
+fn body_locals_named(stmt: &ruby_prism::Node<'_>) -> HashSet<Vec<u8>> {
     #[derive(Default)]
     struct Locals {
         /// Blocks and lambdas entered: a local of this depth is the class body's.
         nesting: u32,
-        assigned: HashSet<Vec<u8>>,
-        outer: bool,
+        named: HashSet<Vec<u8>>,
     }
     impl Locals {
-        fn read(&mut self, name: &[u8], depth: u32) {
-            self.outer |= depth == self.nesting && !self.assigned.contains(name);
-        }
-        fn assign(&mut self, name: &[u8], depth: u32) {
+        fn name(&mut self, name: &[u8], depth: u32) {
             if depth == self.nesting {
-                self.assigned.insert(name.to_vec());
+                self.named.insert(name.to_vec());
             }
         }
     }
@@ -3735,38 +3730,43 @@ pub(super) fn reads_outer_local(stmt: &ruby_prism::Node<'_>) -> bool {
             self.nesting -= 1;
         }
         fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
-            self.read(node.name().as_slice(), node.depth());
+            self.name(node.name().as_slice(), node.depth());
         }
         fn visit_local_variable_target_node(&mut self, node: &ruby_prism::LocalVariableTargetNode<'pr>) {
-            self.assign(node.name().as_slice(), node.depth());
+            self.name(node.name().as_slice(), node.depth());
         }
-        // A write's value is read before the local is assigned.
         fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            self.name(node.name().as_slice(), node.depth());
             ruby_prism::visit_local_variable_write_node(self, node);
-            self.assign(node.name().as_slice(), node.depth());
-        }
-        fn visit_multi_write_node(&mut self, node: &ruby_prism::MultiWriteNode<'pr>) {
-            self.visit(&node.value());
-            for target in node.lefts().iter().chain(node.rest()).chain(node.rights().iter()) {
-                self.visit(&target);
-            }
         }
         fn visit_local_variable_operator_write_node(&mut self, node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>) {
-            self.read(node.name().as_slice(), node.depth());
+            self.name(node.name().as_slice(), node.depth());
             ruby_prism::visit_local_variable_operator_write_node(self, node);
         }
         fn visit_local_variable_and_write_node(&mut self, node: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
-            self.read(node.name().as_slice(), node.depth());
+            self.name(node.name().as_slice(), node.depth());
             ruby_prism::visit_local_variable_and_write_node(self, node);
         }
         fn visit_local_variable_or_write_node(&mut self, node: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
-            self.read(node.name().as_slice(), node.depth());
+            self.name(node.name().as_slice(), node.depth());
             ruby_prism::visit_local_variable_or_write_node(self, node);
         }
     }
     let mut locals = Locals::default();
     ruby_prism::Visit::visit(&mut locals, stmt);
-    locals.outer
+    locals.named
+}
+
+/// The locals named by the statements of a body that are not run as written:
+/// those dropped, or replayed to build a constant.
+pub(super) fn unkept_locals<'a, 'pr: 'a>(statements: impl IntoIterator<Item = &'a ruby_prism::Node<'pr>>) -> HashSet<Vec<u8>> {
+    statements.into_iter().filter(|s| !runs_for_state(s)).flat_map(body_locals_named).collect()
+}
+
+/// Whether a state statement shares a local with a statement the emitted class
+/// does not run as written, so that it cannot be run without it.
+pub(super) fn shares_an_unkept_local(stmt: &ruby_prism::Node<'_>, unkept: &HashSet<Vec<u8>>) -> bool {
+    !unkept.is_empty() && !body_locals_named(stmt).is_disjoint(unkept)
 }
 
 /// Reports a state statement that cannot run where it stands.
@@ -3779,7 +3779,8 @@ pub(super) fn refuse_state_statement(stmt: &ruby_prism::Node<'_>, file: &str, wh
     ));
 }
 
-pub(super) const READS_OUTER_LOCAL: &str = "it reads a local of the class body, which the emitted class does not have";
+pub(super) const SHARES_A_LOCAL: &str =
+    "it shares a local with a statement of the class body that the emitted class does not run as written";
 
 /// Keeps a statement [`runs_for_state`] picks, or reports why it cannot run
 /// where it stands. It is never dropped without one of the two.
@@ -3787,7 +3788,7 @@ fn take_state_statement(
     stmt: &ruby_prism::Node<'_>,
     file: &str,
     mode: DeclBodyMode,
-    const_locals: &[String],
+    unkept: &HashSet<Vec<u8>>,
     out: &mut DeclBody,
 ) -> IngestResult<bool> {
     if !runs_for_state(stmt) {
@@ -3798,13 +3799,8 @@ fn take_state_statement(
         refuse("it changes the singleton class's own state, which the emitted class does not run");
         return Ok(true);
     }
-    // Its constants replay those locals' writes, which this one would be left out of.
-    if reads_local(stmt, const_locals) {
-        refuse("it assigns or reads a local of the class body that a constant is built from");
-        return Ok(true);
-    }
-    if reads_outer_local(stmt) {
-        refuse(READS_OUTER_LOCAL);
+    if shares_an_unkept_local(stmt, unkept) {
+        refuse(SHARES_A_LOCAL);
         return Ok(true);
     }
     let write = match ingest_expr(stmt, file) {
@@ -4943,6 +4939,7 @@ fn walk_decl_body_hosted<'pr>(
     // A module mixed in before `X = … unless defined?(X)` may hold `X` already.
     let mut mixed_in = false;
     let const_locals = constant_body_locals(&statements);
+    let unkept = unkept_locals(&statements);
     // `extend self` closing the body (auto_html's `TagHelper`) reaches the defs above it: Ruby looks a singleton method up when it is called.
     // Those defs keep their instance form (the module may be included as well) and gain a class-method copy; the defs
     // below the line took the class-method form alone before this and still do.
@@ -5046,7 +5043,7 @@ fn walk_decl_body_hosted<'pr>(
         if statement.as_if_node().is_some() || statement.as_unless_node().is_some() {
             Visibility::reject_conditional_declaration(&statement, file)?;
             reject_conditional_accessor(&statement, file)?;
-            take_state_statement(&statement, file, mode, &const_locals, &mut out)?;
+            take_state_statement(&statement, file, mode, &unkept, &mut out)?;
             continue;
         }
         let definition = visibility::definition(&statement).map(|d| d.as_node());
@@ -5183,7 +5180,7 @@ fn walk_decl_body_hosted<'pr>(
         }
         // Whatever else names the class's state: `@x = 1`, `@l << 1`,
         // `@@n += 1`, `3.times { @l << 1 }`.
-        if take_state_statement(&stmt, file, mode, &const_locals, &mut out)? {
+        if take_state_statement(&stmt, file, mode, &unkept, &mut out)? {
             continue;
         }
         // `self.strict ||= :on`: a compound write through a class-side
