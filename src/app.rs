@@ -1533,19 +1533,20 @@ impl App {
     /// on a model or form/library class: Rails derives the param key from the
     /// explicit name literal (`"Loop"` -> `"loop"`) rather than the class name.
     fn explicit_model_name(&self, name: &str) -> Option<&str> {
-        for model in &self.models {
-            if model.name.0.as_str() == name {
-                if let Some(lit) = explicit_model_name_of_methods(model.methods()) {
-                    return Some(lit);
-                }
+        let mut at = Some(name);
+        // Inherited too, from an abstract parent. Bounded: a class written as its own ancestor would never end.
+        for _ in 0..64 {
+            let class = at?;
+            let model = self.models.iter().find(|m| m.name.0.as_str() == class);
+            let library = self.library_classes.iter().find(|lc| lc.name.0.as_str() == class);
+            let own = model.and_then(|m| explicit_model_name_of_methods(m.methods()))
+                .or_else(|| library.and_then(|lc| explicit_model_name_of_methods(lc.methods())));
+            // One this cannot read answers for the classes below it as well.
+            let answers = |m: &crate::dialect::MethodDef| m.name.as_str() == "model_name" && m.receiver == crate::dialect::MethodReceiver::Class;
+            if own.is_some() || model.is_some_and(|m| m.methods().any(answers)) || library.is_some_and(|lc| lc.methods().any(answers)) {
+                return own;
             }
-        }
-        for lc in &self.library_classes {
-            if lc.name.0.as_str() == name {
-                if let Some(lit) = explicit_model_name_of_methods(lc.methods()) {
-                    return Some(lit);
-                }
-            }
+            at = model.and_then(|m| m.parent.as_ref()).or_else(|| library.and_then(|lc| lc.parent.as_ref())).map(|parent| parent.0.as_str());
         }
         None
     }

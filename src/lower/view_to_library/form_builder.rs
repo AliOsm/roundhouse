@@ -3909,6 +3909,22 @@ fn mentions_var(e: &Expr, name: &Symbol) -> bool {
     found
 }
 
+/// The mark of a name its row tells, with the base's name in it, which translations are looked up by.
+pub(super) fn row_mark(seq: usize, base: &str) -> String {
+    format!("{FORMLESS_NAME_MARK}{seq}rowof{base}rowend")
+}
+
+/// A form's name as its translations know it: `paper` for a mark of [`row_mark`]'s.
+fn translated_name(model_name: &str) -> std::borrow::Cow<'_, str> {
+    let base = || {
+        let start = model_name.find(FORMLESS_NAME_MARK)?;
+        let (_, base) = model_name[start..].split_once("rowof")?;
+        let (base, rest) = base.split_once("rowend[name]")?;
+        Some(format!("{}{base}{rest}", &model_name[..start]))
+    };
+    base().map_or(model_name.into(), Into::into)
+}
+
 /// What stands for the name of a `fields_for` of its own that the page works out, followed by its number and `[name]`, or
 /// `_name` in an `id`.
 pub(super) const FORMLESS_NAME_MARK: &str = "rhformlessmark";
@@ -5395,18 +5411,18 @@ fn emit_label(
             let named = format!("{field}.{value}");
             let text = match binding.metadata_class(ctx) {
                 Some(class) => {
-                    let text = ctx.i18n.label_for(class, &binding.model_name, &named);
+                    let text = ctx.i18n.label_for(class, &translated_name(&binding.model_name), &named);
                     if text == crate::i18n::humanize(&named.replace('.', "_")) { crate::i18n::humanize(value.rsplit('.').next().unwrap_or(&value)) } else { text }
                 }
                 None => {
-                    let text = ctx.i18n.label(&binding.model_name, &named);
-                    if text == crate::i18n::humanize(&named) { ctx.i18n.label(&binding.model_name, field) } else { text }
+                    let text = ctx.i18n.label(&translated_name(&binding.model_name), &named);
+                    if text == crate::i18n::humanize(&named) { ctx.i18n.label(&translated_name(&binding.model_name), field) } else { text }
                 }
             };
             parts.push(InterpPart::Text { value: html_escape_static(&text) });
         }
         None => parts.push(InterpPart::Text {
-            value: html_escape_static(&binding.metadata_class(ctx).map(|class| ctx.i18n.label_for(class, &binding.model_name, field_sym.as_str())).unwrap_or_else(|| ctx.i18n.label(&binding.model_name, field_sym.as_str()))),
+            value: html_escape_static(&binding.metadata_class(ctx).map(|class| ctx.i18n.label_for(class, &translated_name(&binding.model_name), field_sym.as_str())).unwrap_or_else(|| ctx.i18n.label(&translated_name(&binding.model_name), field_sym.as_str()))),
         }),
     }
     parts.push(InterpPart::Text { value: "</label>".to_string() });
@@ -6230,10 +6246,10 @@ fn emit_submit_input(label_expr: Expr, opts: &[(Expr, Expr)], ctx: &ViewCtx) -> 
 /// new/edit distinction renders correctly at runtime.
 fn default_submit_text(binding: &FormBuilderBinding, ctx: &ViewCtx) -> Expr {
     if binding.model_name.is_empty() || binding.recordless {
-        return lit_str(ctx.i18n.submit(&binding.model_name, "submit"));
+        return lit_str(ctx.i18n.submit(&translated_name(&binding.model_name), "submit"));
     }
-    let update_text = lit_str(binding.metadata_class(ctx).map(|class| ctx.i18n.submit_for(class, &binding.model_name, "update")).unwrap_or_else(|| ctx.i18n.submit(&binding.model_name, "update")));
-    let create_text = lit_str(binding.metadata_class(ctx).map(|class| ctx.i18n.submit_for(class, &binding.model_name, "create")).unwrap_or_else(|| ctx.i18n.submit(&binding.model_name, "create")));
+    let update_text = lit_str(binding.metadata_class(ctx).map(|class| ctx.i18n.submit_for(class, &translated_name(&binding.model_name), "update")).unwrap_or_else(|| ctx.i18n.submit(&translated_name(&binding.model_name), "update")));
+    let create_text = lit_str(binding.metadata_class(ctx).map(|class| ctx.i18n.submit_for(class, &translated_name(&binding.model_name), "create")).unwrap_or_else(|| ctx.i18n.submit(&translated_name(&binding.model_name), "create")));
     let method_var_read = Expr::new(
         Span::synthetic(),
         ExprNode::Var {

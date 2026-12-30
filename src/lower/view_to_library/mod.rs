@@ -284,7 +284,7 @@ pub struct ViewLowerCtx<'a> {
     model_lineage: std::rc::Rc<crate::det::HashMap<String, Vec<String>>>,
     slug_models: std::rc::Rc<crate::det::HashSet<String>>,
     sti_route_stems: std::rc::Rc<crate::det::HashMap<String, Vec<String>>>,
-    sti_named_by_row: std::rc::Rc<crate::det::HashSet<String>>,
+    sti_named_by_row: std::rc::Rc<crate::det::HashMap<String, Vec<(String, String)>>>,
     bool_readers: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     int_readers: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     scalar_columns: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
@@ -8352,7 +8352,7 @@ pub(super) struct ViewCtx {
     /// STI base → subclass route stems (`tag_builder::sti_route_stems`).
     pub(super) sti_route_stems: std::rc::Rc<crate::det::HashMap<String, Vec<String>>>,
     /// The STI bases whose forms are named by the row (`tag_builder::sti_named_by_row`).
-    pub(super) sti_named_by_row: std::rc::Rc<crate::det::HashSet<String>>,
+    pub(super) sti_named_by_row: std::rc::Rc<crate::det::HashMap<String, Vec<(String, String)>>>,
     /// Per-model bool-reader names (`bool_reader_names`): Boolean
     /// columns + bool typed_store attrs. `f.check_box` grounds its
     /// checked state through these (typed ternary instead of the
