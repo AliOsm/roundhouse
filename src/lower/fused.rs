@@ -688,7 +688,6 @@ fn rewrite_test_node(e: &mut Expr, [skip_exclude, skip_in, skip_including]: [boo
     super::array_ordinal::rewrite_node(e);
     super::number_to_fs::rewrite_node(e);
     super::string_core_ext::rewrite_fused_node(e);
-    super::presence_in::rewrite_node(e);
     super::boolean_cast::rewrite_node(e);
     super::values_at_splat::rewrite_node(e);
     if !skip_exclude {

@@ -34,7 +34,6 @@ pub(crate) fn apply(app: &mut App) {
         return;
     }
     super::for_each_hook_body(app, &mut |body| rewrite(body, &helpers));
-    super::for_each_test_body(app, &mut |body| rewrite(body, &helpers));
     for view in &mut app.views {
         rewrite(&mut view.body, &helpers);
     }
