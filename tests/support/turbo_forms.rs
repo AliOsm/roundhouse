@@ -41,6 +41,11 @@ pub fn overlay() -> emit_and_run::Overlay {
     Turbo::StreamsChannel.broadcast_update_to "e", target: "t", html: "k", attributes: { "hidden" => false, "async" => true }
   end
 
+  def self.of_a_record_named(article)
+    Turbo::StreamsChannel.broadcast_remove_to "r", target: article
+    Turbo::StreamsChannel.broadcast_append_to "r", target: [article, :part], content: ""
+  end
+
   def self.of_two_formats
     Turbo::StreamsChannel.broadcast_update_to "f", target: "t", partial: "pages/two", locals: { zzz: "z" }
     Turbo::StreamsChannel.broadcast_render_to "f", partial: "pages/two", locals: { aaa: "a" }
@@ -124,6 +129,14 @@ class FormsTest < ActionCable::Channel::TestCase
       %(<turbo-stream action="replace" target="slot&quot; data-injected=&quot;yes"><template>ok</template></turbo-stream>),
       %(<turbo-stream async="async" action="update" target="t"><template>k</template></turbo-stream>)
     ], sent("e")
+  end
+
+  test "a record for a target" do
+    article = articles(:one)
+    Forms.of_a_record_named(article)
+    Turbo::StreamsChannel.broadcast_remove_to "r", target: article
+    removed = %(<turbo-stream action="remove" target="article_#{article.id}"></turbo-stream>)
+    assert_equal [removed, %(<turbo-stream action="append" target="part_article_#{article.id}"><template></template></turbo-stream>), removed], sent("r")
   end
 
   test "two formats of a partial that read different locals" do

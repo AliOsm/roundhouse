@@ -77,6 +77,34 @@ pub(crate) fn names_a_record(e: &Expr, models: &crate::det::HashSet<String>) -> 
         .unwrap_or(false)
 }
 
+/// `args` with a model class spelled as the id Rails gives it (`Article` → `"new_article"`, `Article, :edit` →
+/// `"edit_article"`), and a lone Array's pieces as ids of their own, which `join("_")` flattens to.
+pub(crate) fn settled_ids(args: &[Expr], class_key: &dyn Fn(&str) -> Option<String>) -> Vec<Expr> {
+    let (ids, _) = split_args(args);
+    let options = args[ids.len()..].iter().cloned();
+    if let [first, rest @ ..] = ids
+        && rest.len() <= 1
+        && let ExprNode::Const { path } = &*first.node
+        && let Some(key) = class_key(&path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::"))
+        && let Some(prefix) = rest.first().map_or(Some("new".to_string()), literal_id_piece)
+    {
+        return std::iter::once(lit_str(format!("{prefix}_{key}"))).chain(options).collect();
+    }
+    if let [only] = ids
+        && let ExprNode::Array { elements, .. } = &*only.node
+        && !elements.is_empty()
+        && elements.iter().all(|e| text_piece(e))
+    {
+        return elements.iter().cloned().chain(options).collect();
+    }
+    args.to_vec()
+}
+
+/// A piece `join` writes as its text, whatever it holds.
+fn text_piece(e: &Expr) -> bool {
+    literal_id_piece(e).is_some() || matches!(&*e.node, ExprNode::StringInterp { .. }) || matches!(e.ty, Some(crate::ty::Ty::Str | crate::ty::Ty::Sym | crate::ty::Ty::Int))
+}
+
 /// The open tag `<turbo-frame …>` for a recognized `turbo_frame_tag`
 /// call, or `None` when the argument shape is one we cannot spell (see
 /// [`frame_id`]). Callers append the content and [`FRAME_CLOSE`].
@@ -137,9 +165,8 @@ fn split_args(args: &[Expr]) -> (&[Expr], Vec<(Expr, Expr)>) {
 ///     dom_id(room, :involvement)` spelling, where the caller already
 ///     did the dom_id.
 ///
-/// A mixed list of non-literals declines rather than guessing: a join
-/// over runtime values would need a runtime helper, and no corpus app
-/// writes one.
+/// A list with a piece of no known type declines rather than guessing:
+/// Rails asks the first whether it is a record.
 fn frame_id(ids: &[Expr], is_record: &dyn Fn(&Expr) -> bool) -> Option<Expr> {
     match ids {
         [] => None,
@@ -155,6 +182,16 @@ fn frame_id(ids: &[Expr], is_record: &dyn Fn(&Expr) -> bool) -> Option<Expr> {
                 // attribute needs is `rendered_attr`'s to apply, not
                 // ours to apply twice.
                 None if ids.len() == 1 => Some(ids[0].clone()),
+                None if ids.iter().all(text_piece) => {
+                    let mut parts = Vec::new();
+                    for (i, id) in ids.iter().enumerate() {
+                        if i > 0 {
+                            parts.push(InterpPart::Text { value: "_".to_string() });
+                        }
+                        parts.push(InterpPart::Expr { expr: id.clone() });
+                    }
+                    Some(super::attr_parts::string_interp(parts))
+                }
                 None => None,
             }
         }
@@ -167,6 +204,7 @@ fn literal_id_piece(e: &Expr) -> Option<String> {
     match &*e.node {
         ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
         ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+        ExprNode::Lit { value: Literal::Int { value } } => Some(value.to_string()),
         _ => None,
     }
 }
@@ -209,7 +247,7 @@ fn compacted_attr(key: &str, value: Expr) -> Vec<InterpPart> {
 /// the surrounding text — the id is a literal at most call sites
 /// (`turbo_frame_tag :user_sidebar`), and `id="#{"user_sidebar"}"` is
 /// the same bytes through a needless interpolation.
-fn rendered_attr(key: &str, value: Expr) -> Vec<InterpPart> {
+pub(super) fn rendered_attr(key: &str, value: Expr) -> Vec<InterpPart> {
     if let ExprNode::Lit { value: Literal::Str { value } } = &*value.node {
         return vec![InterpPart::Text {
             value: format!(" {key}=\"{}\"", super::html_escape_fold(value)),

@@ -366,7 +366,7 @@ fn str_expr(value: &str) -> Expr {
     e
 }
 
-fn lambda_value(model: &Model, lambda: &Expr) -> Result<Expr, String> {
+pub(crate) fn lambda_value(model: &Model, lambda: &Expr) -> Result<Expr, String> {
     let ExprNode::Lambda { params, extra_params, rest_param, body, .. } = &*lambda.node else { unreachable!() };
     let ([param], true, None) = (params.as_slice(), extra_params.is_empty(), rest_param) else {
         return Err("its lambda does not take the record alone".to_string());
