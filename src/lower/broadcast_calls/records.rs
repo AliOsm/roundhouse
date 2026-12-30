@@ -502,18 +502,7 @@ impl<'a> Records<'a> {
         if !options.is_empty() {
             return None;
         }
-        let direct = matches!(action.as_str(), "replace" | "update" | "append" | "prepend" | "remove");
-        let mut entries = vec![("stream", stream), ("target", target)];
-        if !direct {
-            entries.insert(0, ("action", Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(action.as_str()) } })));
-        }
-        if action != "remove" || !direct {
-            entries.push(("html", html));
-        }
-        if !attributes.is_empty() {
-            entries.push(("attributes", lit_str(&attributes, span)));
-        }
-        Some(broadcasts(if direct { action.as_str() } else { "record" }, entries, span))
+        Some(sent(&action, stream, target, (action != "remove" || call.action == "action").then_some(html), &attributes, span))
     }
 
     /// The partial the call names, or the record's own, given the record under its model's name as turbo-rails gives it.
@@ -545,8 +534,8 @@ impl<'a> Records<'a> {
         self.view(&path, given, stream, span)
     }
 
-    /// `Turbo::StreamsChannel.broadcast_replace_to "s", target: "t", partial: "a/b", locals: { … }`: the partial a call names
-    /// is one to compile in. A call that names none is the runtime's to answer.
+    /// `Turbo::StreamsChannel.broadcast_replace_to "s", target: "t", partial: "a/b", locals: { … }`: a partial a call names is
+    /// one to compile in, and its streams and attributes are the call's to spell. One read only as it runs is the runtime's.
     fn channel(&self, e: &Expr) -> Option<Expr> {
         let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node else { return None };
         let ExprNode::Const { path } = &*recv.node else { return None };
@@ -557,16 +546,24 @@ impl<'a> Records<'a> {
         let span = e.span;
         let (positional, mut options) = options(args)?;
         let mut take = |name: &str| options.iter().position(|(k, _)| k.as_str() == name).map(|i| options.remove(i).1);
-        let (partial, locals) = (take("partial")?, take("locals"));
-        let ExprNode::Lit { value: Literal::Str { value: path } } = &*partial.node else { return None };
-        let given = locals_of(locals)?;
-        let html = self.view(path, given, call.action == "render", span)?;
+        let html = match (take("partial"), take("html"), take("locals")) {
+            (Some(partial), None, locals) => {
+                let ExprNode::Lit { value: Literal::Str { value: path } } = &*partial.node else { return None };
+                Some(self.view(path, locals_of(locals)?, call.action == "render", span)?)
+            }
+            (None, Some(html), None) => Some(match text(html.clone()) {
+                Some(known) => known,
+                None => Expr { ty: Some(Ty::Str), ..read(&html, "to_s") },
+            }),
+            (None, None, None) if call.action == "remove" => None,
+            _ => return None,
+        };
         let stream = stream_name(&flat(positional).iter().map(|s| self.streamable(s, None)).collect::<Option<Vec<_>>>().filter(|s| !s.is_empty())?);
         let mut written = if call.action == "render" {
             if !options.is_empty() {
                 return None;
             }
-            broadcasts("broadcast_raw", vec![("stream", stream), ("html", html)], span)
+            broadcasts("broadcast_raw", vec![("stream", stream), ("html", html?)], span)
         } else {
             let action = match take("action") {
                 Some(name) if call.action == "action" => literal(&name)?,
@@ -575,18 +572,21 @@ impl<'a> Records<'a> {
             };
             let mut attributes = take("attributes").map_or(Some(String::new()), |a| shared::element_attributes(&a, span))?;
             let target = match (take("target"), take("targets")) {
-                (Some(target), None) => lit_str(&crate::lower::view_to_library::html_escape_fold(&literal(&target)?), span),
+                (Some(target), None) => match literal(&target) {
+                    Some(id) => lit_str(&crate::lower::view_to_library::html_escape_fold(&id), span),
+                    None if matches!(&*target.node, ExprNode::StringInterp { .. }) || matches!(target.ty, Some(Ty::Str)) => target,
+                    None => return None,
+                },
                 (None, Some(targets)) => {
                     attributes.push_str(&format!(" targets=\"{}\"", crate::lower::view_to_library::html_escape_fold(&literal(&targets)?)));
                     lit_str("", span)
                 }
                 _ => return None,
             };
-            if !options.is_empty() || action == "remove" {
+            if !options.is_empty() {
                 return None;
             }
-            let name = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(action.as_str()) } });
-            broadcasts("record", vec![("action", name), ("stream", stream), ("target", target), ("html", html), ("attributes", lit_str(&attributes, span))], span)
+            sent(&action, stream, target, html, &attributes, span)
         };
         if !call.later {
             return Some(written);
@@ -695,6 +695,10 @@ impl<'a> Records<'a> {
         if let Some(Ty::Class { .. }) = &e.ty
             && let Some(model) = self.model_of(e)
         {
+            return named(model, e);
+        }
+        // One of no known type, by the model it is named after: another's answers no `to_gid_param`, and Ruby raises.
+        if let Some(model) = self.named_after(e).filter(|m| !m.rowless) {
             return named(model, e);
         }
         if let (ExprNode::Send { recv: None, method, args, block: None, .. }, Some(owner)) = (&*e.node, owner)
@@ -853,6 +857,24 @@ fn lit_str(value: &str, span: Span) -> Expr {
     let mut e = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: value.to_string() } });
     e.ty = Some(Ty::Str);
     e
+}
+
+/// The `Broadcasts` call that sends one action: by its own method where it has one, which a test's mock of the channel counts.
+fn sent(action: &str, stream: Expr, target: Expr, html: Option<Expr>, attributes: &str, span: Span) -> Expr {
+    let direct = matches!(action, "replace" | "update" | "append" | "prepend" | "remove");
+    let mut entries = vec![("stream", stream), ("target", target)];
+    if !direct {
+        entries.insert(0, ("action", Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(action) } })));
+    }
+    match html {
+        _ if action == "remove" => {}
+        Some(html) => entries.push(("html", html)),
+        None => entries.push(("html", lit_str("", span))),
+    }
+    if !attributes.is_empty() {
+        entries.push(("attributes", lit_str(attributes, span)));
+    }
+    broadcasts(if direct { action } else { "record" }, entries, span)
 }
 
 fn locals_of(locals: Option<Expr>) -> Option<Vec<(Symbol, Expr)>> {

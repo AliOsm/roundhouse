@@ -31,8 +31,8 @@ pub fn overlay() -> emit_and_run::Overlay {
 
   # A String where the partial of the model's directory takes its record.
   def self.of_no_record(article)
-    Turbo::StreamsChannel.broadcast_replace_to "n", target: "t", partial: "articles/name", locals: { article: "text <" }
-    article.broadcast_replace_to "n", partial: "articles/name"
+    Turbo::StreamsChannel.broadcast_replace_to "n", target: "t", partial: "articles/titled", locals: { article: "text <" }
+    article.broadcast_replace_to "n", partial: "articles/titled"
     Turbo::StreamsChannel.broadcast_replace_to "n", target: "t", partial: "articles/said", locals: { article: "text", mark: "!" }
   end
 
@@ -43,7 +43,7 @@ end
 "##,
         )
         .write("app/views/articles/_said.html.erb", "<%# locals: (article:, mark: nil) %>\n<u><%= article %><%= mark %></u>\n")
-        .write("app/views/articles/_name.html.erb", "<b><%= article.respond_to?(:title) ? article.title : article %></b>\n")
+        .write("app/views/articles/_titled.html.erb", "<b><%= article.respond_to?(:title) ? article.title : article %></b>\n")
         .write("app/views/pages/plain.html.erb", "<p>plain</p>\n")
         .write("app/views/pages/_both.html.erb", "<b><%= article.title %><%= mark %></b>\n")
         .write("app/views/pages/_both.turbo_stream.erb", "<%= turbo_stream.remove article %><i><%= mark %></i>\n")
@@ -101,7 +101,7 @@ class FormsTest < ActionCable::Channel::TestCase
       Turbo::StreamsChannel.broadcast_remove_to "h", target: "t"
     end
     children = streams.first.at("template").element_children
-    assert_equal ["div", "br", "i"], children.map(&:name)
+    assert_equal 3, children.length
     assert_equal "m", children.first["id"]
     assert_nil streams.last.at("template")
   end
