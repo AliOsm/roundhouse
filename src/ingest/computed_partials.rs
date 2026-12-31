@@ -203,6 +203,11 @@ fn rewrite(
         *exprs = out;
         return;
     }
+    // The one statement of a block's or a branch's body.
+    if let Some(exprs) = dispatched(e, dir, partials, helpers, local_ctx) {
+        *e.node = ExprNode::Seq { exprs };
+        return;
+    }
     e.node.for_each_child_mut(&mut |c| rewrite(c, dir, partials, helpers, local_ctx));
 }
 
