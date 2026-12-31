@@ -97,10 +97,16 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
             .iter()
             .any(|lc| lc.is_module && lc.methods().any(|m| m.name.as_str() == name && m.receiver == crate::dialect::MethodReceiver::Instance))
     };
+    // A route called `next_page` has a helper of the same name.
+    let routed: BTreeSet<String> = crate::lower::routes::flatten_routes(app)
+        .into_iter()
+        .filter(|r| r.named)
+        .flat_map(|r| [format!("{}_path", r.as_name), format!("{}_url", r.as_name)])
+        .collect();
     let links: BTreeSet<&str> = LINKS
         .iter()
         .map(|(name, _)| *name)
-        .filter(|name| app.views.iter().any(|v| names(&v.body, name)) && !own(name))
+        .filter(|name| app.views.iter().any(|v| names(&v.body, name)) && !own(name) && !routed.contains(*name))
         .collect();
     let paged = templated(app) && !own("paginate");
     if !paged && links.is_empty() {
@@ -402,7 +408,6 @@ fn link(e: &Expr, links: &BTreeSet<&str>) -> Option<(&'static str, Link)> {
     let ExprNode::Send { recv: None, method, args, .. } = &*e.node else {
         return None;
     };
-    // `loans_next_page_path` is another name, and a route may be called `next_page`: its helper is given no list.
     LINKS.iter().find(|(name, _)| *name == method.as_str() && links.contains(name) && !args.is_empty()).copied()
 }
 
