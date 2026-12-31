@@ -124,13 +124,13 @@ fn a_concerns_call_that_the_includer_would_answer_differently_is_an_error() {
 /// The same for an Active Record model.
 #[test]
 fn an_active_record_model_runs_what_a_plain_class_runs() {
-    let gauge = "class Gauge < ApplicationRecord\n  self.table_name = \"articles\"\n  include Hosted\n  CACHE = {}\n  CACHE[:a] = 1\n  LIST = []\n  [1, 2].each { |x| LIST << x }\n  Registry.add(self)\n  def self.seen = [CACHE, LIST]\nend\n";
+    let gauge = "class Gauge < ApplicationRecord\n  self.table_name = \"articles\"\n  include Hosted\n  CACHE = {}\n  CACHE[:a] = 1\n  LIST = []\n  [1, 2].each { |x| LIST << x }\n  Registry.add(self)\n  @enabled = true\n  Registry.add(self) if @enabled\n  def self.seen = [CACHE, LIST]\nend\n";
     overlay()
         .write("app/models/concerns/hosted.rb", HOSTED)
         .write("app/models/gauge.rb", gauge)
         .run_ruby(
             r##"Gauge.seen == [{ a: 1 }, [1, 2]] || raise(Gauge.seen.inspect)
-Registry.all == ["Gauge", "Gauge"] || raise(Registry.all.inspect)
+Registry.all == ["Gauge", "Gauge", "Gauge"] || raise(Registry.all.inspect)
 puts "ran"
 "##,
         )
@@ -139,7 +139,7 @@ puts "ran"
 
 #[test]
 fn an_active_record_model_reports_what_it_cannot_run() {
-    for body in ["  Registry.all << name\n", "  Registry.name_of = name\n", "  @@n = 1\n", "  Registry.add(self.class) if true\n  Registry.missing(self)\n"] {
+    for body in ["  Registry.all << name\n", "  Registry.name_of = name\n", "  @@n = 1\n", "  Registry.add(self.class) if true\n", "  Registry.missing(self)\n"] {
         let gauge = format!("class Gauge < ApplicationRecord\n  self.table_name = \"articles\"\n{body}end\n");
         let (_emitted, app, errors) = overlay().write("app/models/gauge.rb", &gauge).emit_with_app(BuildTarget::Ruby);
         let errors: Vec<String> = errors.iter().map(|d| d.render(&app.sources)).collect();

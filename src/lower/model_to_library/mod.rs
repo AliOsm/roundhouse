@@ -2319,6 +2319,10 @@ pub(crate) fn reaches_outside(expr: &Expr) -> bool {
         e.node.for_each_child(&mut |child| found = found || walk(child));
         found
     }
+    // Ahead of the shapes below: a statement naming an `@ivar` runs whole, its condition with it.
+    if touches_class_ivar(expr) {
+        return false;
+    }
     match &*expr.node {
         // A condition only reads: what its branches do decides, each as a statement of its own.
         ExprNode::If { then_branch, else_branch, .. } => reaches_outside(then_branch) || reaches_outside(else_branch),
@@ -2327,7 +2331,7 @@ pub(crate) fn reaches_outside(expr: &Expr) -> bool {
         // The class's own macros, and a constant's value, have their own rules.
         ExprNode::Send { recv, .. } if on_self(recv.as_ref()) => false,
         ExprNode::Assign { target: LValue::Const { .. }, .. } => false,
-        _ => !touches_class_ivar(expr) && walk(expr),
+        _ => walk(expr),
     }
 }
 
