@@ -337,7 +337,9 @@ impl<'pr> Visit<'pr> for Reader<'_> {
         let name = text_of(&node.name());
         let given = name.strip_prefix("jb_local").map(|n| n.trim_start_matches(|c: char| c.is_ascii_digit())).and_then(|n| n.strip_prefix('_'));
         let bare = node.value().as_call_node().filter(|call| call.receiver().is_none() && call.is_variable_call());
-        if !bare.is_some_and(|call| given == Some(&text_of(&call.name()))) {
+        // `class_` is given as `class`, and a name already taken is numbered.
+        let numbered = |rest: &str| rest.chars().all(|c| c == '_' || c.is_ascii_digit());
+        if !bare.is_some_and(|call| given.and_then(|n| n.strip_prefix(text_of(&call.name()).as_str())).is_some_and(numbered)) {
             ruby_prism::visit_local_variable_write_node(self, node);
         }
     }
