@@ -1,6 +1,6 @@
 //! active_hash's classes of rows (`ingest::active_hash`).
 
-use super::active_hash_app::{TEST, app};
+use super::active_hash_app::{LOCK, TEST, app};
 
 #[test]
 fn rows_answer_as_the_gems_do() {
@@ -32,26 +32,33 @@ fn a_class_not_read_is_reported() {
             "class Genre < ActiveYaml::Base\n  use_multiple_files\n  set_filenames \"a\", \"b\"\nend\n",
         ),
     ] {
-        let errors = app()
-            .write("app/models/genre.rb", class)
-            .write("db/rows/genres.yml", "- id: 1\n  days: <%= 1 + 1 %>\n")
-            .write(
-                "app/models/report.rb",
-                "class Report\n  def self.names = Genre.all.map { |genre| genre.id }\nend\n",
-            )
-            .check_errors();
+        let tree = [
+            ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+            ("Gemfile.lock", LOCK),
+            ("app/models/genre.rb", class),
+            ("db/rows/genres.yml", "- id: 1\n  days: <%= 1 + 1 %>\n"),
+        ];
+        let tree = tree
+            .iter()
+            .map(|(path, text)| (path.into(), text.as_bytes().to_vec()))
+            .collect();
+        let refused = match roundhouse::ingest::ingest_app_from_tree(tree) {
+            Ok(_) => "nothing".into(),
+            Err(e) => e.to_string(),
+        };
         assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("active_hash's `Genre` not read")),
-            "{why}: {errors:#?}"
+            refused.contains("active_hash's `Genre` not read"),
+            "{why}: {refused}"
         );
     }
 }
 
 #[test]
 fn a_method_the_rows_lack_is_reported() {
-    for call in ["Genre.create(id: 9)", "Genre.delete_all"] {
+    for (method, call) in [
+        ("create", "Genre.create(id: 9)"),
+        ("delete_all", "Genre.delete_all"),
+    ] {
         let errors = app()
             .write(
                 "app/models/report.rb",
@@ -59,7 +66,9 @@ fn a_method_the_rows_lack_is_reported() {
             )
             .check_errors();
         assert!(
-            errors.iter().any(|e| e.contains("report.rb")),
+            errors
+                .iter()
+                .any(|e| e.contains(&format!("no known method `{method}` on Genre"))),
             "{call}: {errors:#?}"
         );
     }
