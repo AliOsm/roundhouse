@@ -1294,6 +1294,7 @@ mod tests {
             array_stored: false,
             unset_until_assigned: false,
             collated: false,
+            serial: false,
         }
     }
 

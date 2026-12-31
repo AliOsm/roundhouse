@@ -431,6 +431,19 @@ module ActionView
     end unless method_defined?(:vc_requested_details)
   end
 
+  if const_defined?(:OutputBuffer, false)
+    class OutputBuffer
+      def with_buffer(buf = nil)
+        new_buffer = buf || +""
+        old_buffer, @raw_buffer = @raw_buffer, new_buffer
+        yield
+        new_buffer
+      ensure
+        @raw_buffer = old_buffer
+      end
+    end
+  end
+
   class Base
     def output_buffer
       @output_buffer ||= ActiveSupport::SafeBuffer.new
