@@ -141,20 +141,36 @@ pub(crate) fn frame_open_parts(
 }
 
 /// The attributes of `turbo_frame_tag "x", **attrs`, whose names only the page knows: `**attrs.merge(id: "x")`, as
-/// turbo-rails hands its own tag builder. None for a call that names them all.
+/// turbo-rails hands its own tag builder. A `src` or `target` stays where it is written, where turbo-rails has them last.
 ///
-/// `args`: as rewritten for the page, which leaves the splat's value alone in its place. A `src` or `target` stays where
-/// it is written, where turbo-rails has them last.
-pub(crate) fn splatted_attributes(args: &[Expr], is_record: &dyn Fn(&Expr) -> bool) -> Option<Expr> {
-    let (last, ids) = args.split_last()?;
-    if ids.iter().any(|id| matches!(&*id.node, ExprNode::Splat { .. } | ExprNode::Hash { .. })) {
+/// None where the ids and the attributes may act on one another, the merge reading the attributes first, and where a value
+/// may be a record, whose `src:` is its url.
+pub(crate) fn splatted_attributes(ids: &[Expr], last: &Expr, is_record: &dyn Fn(&Expr) -> bool) -> Option<Expr> {
+    let read = |e: &Expr| matches!(&*e.node, ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Lit { .. });
+    let last = match &*last.node {
+        ExprNode::KeywordSplat { value } => value,
+        _ => last,
+    };
+    if !read(last) && !ids.iter().all(read) || holds_a_record(last.ty.as_ref()) || ids.iter().any(|id| matches!(&*id.node, ExprNode::Splat { .. } | ExprNode::Hash { .. })) {
         return None;
     }
     let new = |node| Expr::new(last.span, node);
     let key = new(ExprNode::Lit { value: Literal::Sym { value: crate::ident::Symbol::from("id") } });
-    let id = new(ExprNode::Hash { entries: vec![(key, frame_id(ids, is_record)?)], kwargs: false });
+    let id = new(ExprNode::Hash { entries: vec![(key, lit_str_coerce(frame_id(ids, is_record)?))], kwargs: false });
     let merged = new(ExprNode::Send { recv: Some(last.clone()), method: "merge".into(), args: vec![id], block: None, parenthesized: true });
     Some(new(ExprNode::KeywordSplat { value: merged }))
+}
+
+fn holds_a_record(attributes: Option<&crate::ty::Ty>) -> bool {
+    use crate::ty::Ty;
+    fn record(ty: &Ty) -> bool {
+        match ty {
+            Ty::Class { id, .. } => !matches!(id.0.as_str(), "Time" | "Date" | "BigDecimal"),
+            Ty::Union { variants } => variants.iter().any(record),
+            _ => false,
+        }
+    }
+    matches!(attributes, Some(Ty::Hash { value, .. }) if record(value))
 }
 
 /// Split the call Rails' way: a trailing Hash literal is the options,

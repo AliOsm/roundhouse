@@ -40,6 +40,7 @@ fn a_call_nothing_answers_is_reported_however_it_is_written() {
         "<%= raw gild(@book) %>",
         "<% n = gild(@book) %><%= n %>",
         "<%= [1].map { |x| gild(x) }.join %>",
+        "<% jb_local_title = gild %><%= jb_local_title %>",
     ] {
         for target in [BuildTarget::Ruby, BuildTarget::Spinel] {
             assert_eq!(errors(view, target).len(), 1, "{view} on {target:?}");
@@ -82,4 +83,17 @@ fn the_direct_uploads_urls_are_answered() {
         .write("test/controllers/books_controller_test.rb", test)
         .run_test("test/controllers/books_controller_test.rb")
         .assert_passes();
+}
+
+/// A splatted frame that would come out without its attributes, or with another id than turbo-rails gives it.
+#[test]
+fn a_frame_not_written_as_turbo_rails_does_is_reported() {
+    for view in [
+        "<% a = { class: \"c\" } %><% f = turbo_frame_tag(\"x\", **a) %><%= f %>",
+        "<% s = [1] %><%= turbo_frame_tag bound(@book), **s.to_h { |n| [:lang, n.to_s] } %>",
+        "<% a = { src: @book } %><%= turbo_frame_tag \"x\", **a %>",
+    ] {
+        let errors = app(view).emit(BuildTarget::Ruby).1;
+        assert_eq!(errors.iter().filter(|e| e.contains("the view calls `turbo_frame_tag`")).count(), 1, "{view}: {errors:?}");
+    }
 }

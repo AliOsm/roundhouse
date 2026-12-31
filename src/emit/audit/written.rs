@@ -334,8 +334,10 @@ impl<'pr> Visit<'pr> for Reader<'_> {
 
     /// `jb_local0_title = title`: written to raise as Rails does where no key given as the page renders names the local.
     fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
-        let bare = node.value().as_call_node().is_some_and(|call| call.receiver().is_none() && call.is_variable_call());
-        if !(bare && text_of(&node.name()).starts_with("jb_local")) {
+        let name = text_of(&node.name());
+        let given = name.strip_prefix("jb_local").map(|n| n.trim_start_matches(|c: char| c.is_ascii_digit())).and_then(|n| n.strip_prefix('_'));
+        let bare = node.value().as_call_node().filter(|call| call.receiver().is_none() && call.is_variable_call());
+        if !bare.is_some_and(|call| given == Some(&text_of(&call.name()))) {
             ruby_prism::visit_local_variable_write_node(self, node);
         }
     }

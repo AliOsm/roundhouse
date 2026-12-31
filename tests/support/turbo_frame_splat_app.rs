@@ -42,6 +42,10 @@ const INDEX: &str = r##"<% a = { class: "c", id: "no", data: { turbo_action: "ad
 <%= turbo_frame_tag "x", :y, **a %>
 <%= turbo_frame_tag @shelf, :card, title: "t", **@attrs do %>z<% end %>
 <%= turbo_frame_tag "plain", class: "c" do %>p<% end %>
+<% none = nil %><%= turbo_frame_tag none, **a %>
+<%= turbo_frame_tag ["p", "q"], **a %>
+<%= turbo_frame_tag Shelf, **a %>
+<%= turbo_frame_tag Shelf, :edit, **a %>
 "##;
 
 const ANSWERS: &str = r##"require "test_helper"
@@ -54,7 +58,11 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       '<turbo-frame class="c" id="x" data-turbo-action="advance"><b>&lt;i&gt;</b></turbo-frame>',
       '<turbo-frame class="c" id="x_y" data-turbo-action="advance"></turbo-frame>',
       %(<turbo-frame title="t" class="wide" id="card_shelf_#{Shelf.first.id}">z</turbo-frame>),
-      '<turbo-frame class="c" id="plain">p</turbo-frame>'
+      '<turbo-frame class="c" id="plain">p</turbo-frame>',
+      '<turbo-frame class="c" id="" data-turbo-action="advance"></turbo-frame>',
+      '<turbo-frame class="c" id="p_q" data-turbo-action="advance"></turbo-frame>',
+      '<turbo-frame class="c" id="new_shelf" data-turbo-action="advance"></turbo-frame>',
+      '<turbo-frame class="c" id="edit_shelf" data-turbo-action="advance"></turbo-frame>'
     ], frames
   end
 end

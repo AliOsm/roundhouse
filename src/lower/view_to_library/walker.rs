@@ -1606,9 +1606,8 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     // the `turbo_frame_tag` call itself unresolved.
     if let ExprNode::Send { recv: None, method, args: sa, block, .. } = &*inner.node {
         if method.as_str() == "turbo_frame_tag" && !ctx.is_local("turbo_frame_tag") {
-            // `**attrs` comes here as `attrs`; no frame's id is a Hash.
-            if sa.last().is_some_and(|a| matches!(&*a.node, ExprNode::KeywordSplat { .. }) || !matches!(&*a.node, ExprNode::Hash { .. }) && matches!(a.ty, Some(crate::ty::Ty::Hash { .. })))
-                && let Some(attributes) = super::turbo_frames::splatted_attributes(&frame_args(sa, ctx), &|e| frame_record(e, ctx))
+            if let Some((splat, ids)) = sa.split_last().filter(|(last, _)| splatted_into_a_frame(last))
+                && let Some(attributes) = super::turbo_frames::splatted_attributes(&frame_args(ids, ctx), splat, &|e| frame_record(e, ctx))
             {
                 let builder = Expr::new(inner.span, ExprNode::Send { recv: None, method: Symbol::from("tag"), args: Vec::new(), block: None, parenthesized: false });
                 let node = ExprNode::Send { recv: Some(builder), method: Symbol::from("turbo_frame"), args: vec![attributes], block: block.clone(), parenthesized: true };
@@ -2275,6 +2274,11 @@ fn emit_turbo_frame_tag(args: &[Expr], block: Option<&Expr>, ctx: &ViewCtx) -> O
     Some(out)
 }
 
+/// `**attrs`, which comes here as `attrs`; no frame's id is a Hash.
+fn splatted_into_a_frame(last: &Expr) -> bool {
+    matches!(&*last.node, ExprNode::KeywordSplat { .. }) || !matches!(&*last.node, ExprNode::Hash { .. }) && matches!(last.ty, Some(crate::ty::Ty::Hash { .. }))
+}
+
 /// Value-position lowering of `turbo_frame_tag(...) [do ... end]` returning
 /// `(preamble_statements, raw_markup_expr)` so assignment statements can emit
 /// flat capture statements before assigning the local, and nested expression
@@ -2284,6 +2288,9 @@ fn emit_turbo_frame_tag_value(e: &Expr, ctx: &ViewCtx) -> Option<(Vec<Expr>, Exp
         return None;
     };
     if method.as_str() != "turbo_frame_tag" || ctx.is_local("turbo_frame_tag") {
+        return None;
+    }
+    if args.last().is_some_and(splatted_into_a_frame) {
         return None;
     }
     let rewritten_args = frame_args(args, ctx);
