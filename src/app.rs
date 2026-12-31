@@ -1544,6 +1544,18 @@ impl App {
         self.included_blocks.get(class).is_some_and(|blocks| blocks.iter().any(|b| b.part.contains(span)))
     }
 
+    /// The classes of the `X = Struct.new(…)` constants the models' bodies keep.
+    pub fn struct_constants_kept(&self) -> crate::det::HashSet<ClassId> {
+        let structs: crate::det::HashSet<&ClassId> = self.library_classes.iter()
+            .filter(|c| matches!(c.origin, Some(crate::dialect::LibraryClassOrigin::StructConstant { .. })))
+            .map(|c| &c.name)
+            .collect();
+        self.models.iter()
+            .flat_map(|model| model.body.iter().filter_map(move |item| model.constant_as_class(item)))
+            .filter(|id| structs.contains(id))
+            .collect()
+    }
+
     /// Each of the app's classes and its superclass, a leading `::`
     /// dropped. A subclass of a model with no table of its own is a
     /// library class (chatwoot's `SuperAdmin < User`, campfire's
