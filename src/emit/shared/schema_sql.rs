@@ -286,7 +286,7 @@ pub fn render_schema_statements_for(schema: &Schema, dialect: Dialect) -> Result
             // `change_column_null(..., true)`), drop the implicit constraint
             // while keeping the sequence default.
             for col in &table.columns {
-                if col.serial && col.nullable && !col.primary_key {
+                if col.serial && !col.refuses_null() && !col.primary_key {
                     out.push(format!(
                         "ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL",
                         dialect.ident(table.name.as_str()),

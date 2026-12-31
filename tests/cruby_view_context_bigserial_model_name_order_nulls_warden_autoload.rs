@@ -113,6 +113,42 @@ end
     assert!(mig_pg.contains("\"seq_kept\" bigserial NOT NULL"), "{mig_pg}");
     assert!(mig_pg.contains("\"seq_cleared\" bigint NOT NULL DEFAULT 5"), "{mig_pg}");
     assert!(mig_pg.contains("ALTER TABLE \"tickets\" ALTER COLUMN \"seq_nullable\" DROP NOT NULL"), "{mig_pg}");
+    assert!(!mig_pg.contains("ALTER TABLE \"tickets\" ALTER COLUMN \"seq_kept\" DROP NOT NULL"), "{mig_pg}");
+
+    // Ruby-family session preparation marks NOT NULL columns without a literal
+    // default as `nullable = true, nil_until_saved = true` (`refuses_null() == true`).
+    // PostgreSQL DDL must keep `NOT NULL` for those serial columns while still
+    // emitting `DROP NOT NULL` for explicitly nullable serial columns.
+    let mut prepared = migrated.clone();
+    if let Some(tbl) = prepared.tables.get_mut(&roundhouse::ident::Symbol::from("tickets")) {
+        for col in &mut tbl.columns {
+            if col.name.as_str() == "seq_kept" {
+                col.nullable = true;
+                col.nil_until_saved = true;
+            }
+        }
+    }
+    let prepared_pg = render_schema_statements_for(&prepared, Dialect::Postgres).expect("prepared pg").join("\n");
+    assert!(!prepared_pg.contains("ALTER TABLE \"tickets\" ALTER COLUMN \"seq_kept\" DROP NOT NULL"), "{prepared_pg}");
+    assert!(prepared_pg.contains("ALTER TABLE \"tickets\" ALTER COLUMN \"seq_nullable\" DROP NOT NULL"), "{prepared_pg}");
+
+    // structure.sql: an explicit literal DEFAULT clears `serial` while keeping
+    // `NOT NULL`, whereas a `nextval(...)` default preserves `serial`.
+    let struct_sql = br#"
+CREATE TABLE public.orders (
+    id bigserial NOT NULL PRIMARY KEY,
+    lit_seq serial DEFAULT '7'::integer NOT NULL,
+    next_seq serial DEFAULT nextval('public.orders_next_seq_seq'::regclass) NOT NULL,
+    alt_seq serial NOT NULL
+);
+ALTER TABLE ONLY public.orders ALTER COLUMN alt_seq SET DEFAULT '9'::integer;
+"#;
+    let parsed_struct = roundhouse::ingest::structure_sql::ingest_structure_sql(struct_sql, "db/structure.sql")
+        .expect("structure.sql ingest");
+    let struct_pg = render_schema_statements_for(&parsed_struct, Dialect::Postgres).expect("struct pg").join("\n");
+    assert!(struct_pg.contains("\"lit_seq\" integer NOT NULL DEFAULT 7"), "{struct_pg}");
+    assert!(struct_pg.contains("\"next_seq\" serial NOT NULL"), "{struct_pg}");
+    assert!(struct_pg.contains("\"alt_seq\" integer NOT NULL DEFAULT 9"), "{struct_pg}");
 }
 
 #[test]
@@ -123,6 +159,7 @@ fn cruby_view_context_bigserial_model_name_order_nulls_arel_lower_and_notificati
             r#"Rails.application.routes.draw do
   get "/dashboard", to: "dashboards#show", as: :dashboard
   get "/guarded", to: "dashboards#guarded"
+  get "/secret", to: "secrets#show"
 end
 "#,
         )
@@ -205,6 +242,29 @@ end
   def guarded
     throw(:warden, scope: :user)
   end
+
+  private
+
+  def secret_banner
+    "leaked-private"
+  end
+end
+"##,
+        )
+        .write(
+            "app/controllers/secrets_controller.rb",
+            r##"class SecretsController < ApplicationController
+  helper_method :secret_banner
+
+  def show
+    render plain: view_context.secret_banner
+  end
+
+  private
+
+  def secret_banner
+    "secret:#{NavigationHelper.current_nav_key}"
+  end
 end
 "##,
         )
@@ -222,6 +282,26 @@ class DashboardsControllerTest < ActionDispatch::IntegrationTest
     assert_equal true, vc.respond_to?(:current_nav_key)
     assert_equal true, vc.respond_to?(:current_badge)
     assert_equal "badge-ok", vc.current_badge
+    assert_equal false, vc.respond_to?(:secret_banner)
+
+    # SecretsController declares helper_method :secret_banner and binds Current.controller for nested helpers.
+    other = DashboardsController.new
+    other.assign_action_name("other")
+    other.request = ActionDispatch::Request.for({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/other" }, {})
+    ActionController::Current.controller = other
+    ActionController::Current.request = other.request
+    begin
+      sc = SecretsController.new
+      sc.assign_action_name("show")
+      sc.request = ActionDispatch::Request.for({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/secret" }, {})
+      assert_equal true, sc.view_context.respond_to?(:secret_banner)
+      assert_equal "secret:nav:secrets:show:/secret", sc.view_context.secret_banner
+      assert_equal true, ActionController::Current.controller.equal?(other)
+      assert_equal "/other", ActionController::Current.request.path
+    ensure
+      ActionController::Current.controller = nil
+      ActionController::Current.request = nil
+    end
 
     # View context binds its own controller & request even when Current.controller holds another.
     ctrl_a = DashboardsController.new
@@ -314,11 +394,16 @@ class DashboardsControllerTest < ActionDispatch::IntegrationTest
     assert_equal %w[xyz AbC DEF], ordered_first
     rel = Catalog::Item.all
     assert_equal "items.priority DESC NULLS LAST", rel.qualify_order_term("priority DESC NULLS LAST", "items")
+    assert_equal "items.priority DESC NULLS LAST", rel.send(:qualified_order, "priority DESC NULLS LAST")
     assert_raises(ArgumentError) { Catalog::Item.order("items.priority DESC NULLS BOGUS").to_a }
 
-    # Arel::Attribute#lower
+    # Arel::Attribute#lower + NamedFunction#asc / #desc
     matched = Catalog::Item.where(Catalog::Item.arel_table[:code].lower.eq("abc")).pluck(:code)
     assert_equal %w[AbC], matched
+    ci_asc = Catalog::Item.order(Catalog::Item.arel_table[:code].lower.asc).pluck(:code)
+    assert_equal %w[AbC DEF xyz], ci_asc
+    ci_desc = Catalog::Item.order(Catalog::Item.arel_table[:code].lower.desc).pluck(:code)
+    assert_equal %w[xyz DEF AbC], ci_desc
 
     # ActiveSupport::Notifications::Subscriber#notify accepts non-Proc callables.
     events = []

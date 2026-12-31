@@ -932,6 +932,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
 
     let quoted = Ty::Class { id: ClassId(Symbol::from("Arel::Nodes::Quoted")), args: vec![].into() };
     let case_node = Ty::Class { id: ClassId(Symbol::from("Arel::Nodes::Case")), args: vec![].into() };
+    let asc_node = Ty::Class { id: ClassId(Symbol::from("Arel::Nodes::Ascending")), args: vec![].into() };
+    let desc_node = Ty::Class { id: ClassId(Symbol::from("Arel::Nodes::Descending")), args: vec![].into() };
     let pred_and_alias: Vec<(&str, Ty)> = vec![
         ("eq", arel_node.clone()),
         ("not_eq", arel_node.clone()),
@@ -943,6 +945,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("not_in", arel_node.clone()),
         ("matches", arel_node.clone()),
         ("as", sql_literal.clone()),
+        ("asc", asc_node),
+        ("desc", desc_node),
         ("to_s", Ty::Str),
         ("to_sql", Ty::Str),
     ];

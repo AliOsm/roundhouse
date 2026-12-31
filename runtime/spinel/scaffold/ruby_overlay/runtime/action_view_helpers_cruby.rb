@@ -1593,7 +1593,20 @@ module ActionController
         owners = ActionController::Base.rh_helper_method_owners
         method_owners.each { |k, v| owners[k.to_s] = v if v }
       end
-      if controller_methods.is_a?(Array)
+      if controller_methods.is_a?(Hash)
+        cm = ActionController::Base.rh_controller_helper_methods
+        controller_methods.each do |m, declarers|
+          next unless m
+          key = m.to_s
+          list = declarers.is_a?(Array) ? declarers.compact : []
+          existing = cm[key]
+          if existing.is_a?(Array)
+            list.each { |d| existing << d unless existing.include?(d) }
+          else
+            cm[key] = list.empty? ? true : list
+          end
+        end
+      elsif controller_methods.is_a?(Array)
         cm = ActionController::Base.rh_controller_helper_methods
         controller_methods.each { |m| cm[m.to_s] = true if m }
       end
@@ -1856,15 +1869,31 @@ if defined?(ActionView::Base)
 
       def respond_to_missing?(name, include_private = false)
         key = name.to_s
-        return true if @controller && ActionController::Base.rh_controller_helper_methods.key?(key) && @controller.respond_to?(name, true)
+        return true if _rh_controller_helper_allowed?(name)
         owner = ActionController::Base.rh_helper_method_owners[key]
         return true if owner && owner.respond_to?(name)
         return true if ActionController::Base.rh_helper_modules.any? { |mod| mod.respond_to?(name) }
-        return true if @controller && @controller.respond_to?(name)
+        return true if @controller && !ActionController::Base.rh_controller_helper_methods.key?(key) && @controller.respond_to?(name)
         return true if ActionView::ViewHelpers.respond_to?(name)
         _rh_ensure_route_helpers
         return true if defined?(RouteHelpers) && RouteHelpers.respond_to?(name)
         super
+      end
+
+      def _rh_controller_helper_allowed?(name)
+        return false unless @controller && @controller.respond_to?(name, true)
+        declarers = ActionController::Base.rh_controller_helper_methods[name.to_s]
+        return false unless declarers
+        return true if declarers == true
+        declarers.any? do |entry|
+          if entry.is_a?(String)
+            @controller.class.ancestors.any? { |a| a.name == entry }
+          elsif entry.is_a?(Module)
+            @controller.is_a?(entry)
+          else
+            false
+          end
+        end
       end
 
       def _rh_ensure_route_helpers
@@ -1877,8 +1906,8 @@ if defined?(ActionView::Base)
 
       def _rh_dispatch_view_helper(name, args, kwargs, block)
         key = name.to_s
-        if @controller && ActionController::Base.rh_controller_helper_methods.key?(key) && @controller.respond_to?(name, true)
-          return kwargs.empty? ? @controller.send(name, *args, &block) : @controller.send(name, *args, **kwargs, &block)
+        if _rh_controller_helper_allowed?(name)
+          return _rh_with_current_controller { kwargs.empty? ? @controller.send(name, *args, &block) : @controller.send(name, *args, **kwargs, &block) }
         end
         owner = ActionController::Base.rh_helper_method_owners[key]
         if owner && owner.respond_to?(name)
@@ -1889,8 +1918,8 @@ if defined?(ActionView::Base)
             return _rh_with_current_controller { kwargs.empty? ? mod.public_send(name, *args, &block) : mod.public_send(name, *args, **kwargs, &block) }
           end
         end
-        if @controller && @controller.respond_to?(name)
-          return kwargs.empty? ? @controller.public_send(name, *args, &block) : @controller.public_send(name, *args, **kwargs, &block)
+        if @controller && !ActionController::Base.rh_controller_helper_methods.key?(key) && @controller.respond_to?(name)
+          return _rh_with_current_controller { kwargs.empty? ? @controller.public_send(name, *args, &block) : @controller.public_send(name, *args, **kwargs, &block) }
         end
         if ActionView::ViewHelpers.respond_to?(name)
           return _rh_with_current_controller { kwargs.empty? ? ActionView::ViewHelpers.public_send(name, *args, &block) : ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block) }
@@ -1919,7 +1948,7 @@ if defined?(ActionView::Base)
           yield
         end
       end
-      private :_rh_ensure_route_helpers, :_rh_dispatch_view_helper, :_rh_with_current_controller
+      private :_rh_controller_helper_allowed?, :_rh_ensure_route_helpers, :_rh_dispatch_view_helper, :_rh_with_current_controller
 
       @_rh_form_with_observed = false
 

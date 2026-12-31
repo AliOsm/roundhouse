@@ -441,6 +441,14 @@ module Arel
       def not
         Not.new(self)
       end
+
+      def asc
+        Ascending.new(self)
+      end
+
+      def desc
+        Descending.new(self)
+      end
     end
 
     class SqlLiteral

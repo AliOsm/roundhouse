@@ -12104,19 +12104,25 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         .collect::<std::collections::BTreeMap<_, _>>()
         .into_iter()
         .collect();
-    let controller_helper_methods: Vec<String> = app
-        .view_visible_controller_methods
-        .iter()
-        .map(|m| m.as_str().to_string())
-        .chain(
-            app.helper_method_index
-                .iter()
-                .filter(|(_, owner)| app.controllers.iter().any(|c| &c.name == *owner))
-                .map(|(method, _)| method.as_str().to_string()),
-        )
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let mut controller_helper_methods: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for (method, declarers) in &app.helper_method_declarers {
+        let entry = controller_helper_methods.entry(method.as_str().to_string()).or_default();
+        for declarer in declarers {
+            entry.insert(declarer.0.as_str().to_string());
+        }
+    }
+    for (method, owner) in &app.helper_method_index {
+        if app.controllers.iter().any(|c| &c.name == owner) {
+            controller_helper_methods
+                .entry(method.as_str().to_string())
+                .or_default()
+                .insert(owner.0.as_str().to_string());
+        }
+    }
+    for method in &app.view_visible_controller_methods {
+        controller_helper_methods.entry(method.as_str().to_string()).or_default();
+    }
     if !helper_consts.is_empty() || !helper_method_owners.is_empty() || !controller_helper_methods.is_empty() {
         body.push_str(
             "\nif defined?(ActionController::Base) && ActionController::Base.respond_to?(:register_helpers)\n  ActionController::Base.register_helpers(*[\n",
@@ -12128,11 +12134,19 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         for (method, owner) in &helper_method_owners {
             writeln!(body, "    {method:?} => ({owner} if defined?({owner})),").unwrap();
         }
-        body.push_str("  }, controller_methods: [\n");
-        for method in &controller_helper_methods {
-            writeln!(body, "    {method:?},").unwrap();
+        body.push_str("  }, controller_methods: {\n");
+        for (method, declarers) in &controller_helper_methods {
+            if declarers.is_empty() {
+                writeln!(body, "    {method:?} => [],").unwrap();
+            } else {
+                let items: Vec<String> = declarers
+                    .iter()
+                    .map(|d| format!("{d:?}"))
+                    .collect();
+                writeln!(body, "    {method:?} => [{}],", items.join(", ")).unwrap();
+            }
         }
-        body.push_str("  ])\nend\n");
+        body.push_str("  })\nend\n");
     }
 
     if let Some((_, content)) = files.iter_mut().find(|(p, _)| p == "app/models.rb") {

@@ -3927,10 +3927,14 @@ module ActiveRecord
 
     # An ORDER BY term on one of this table's columns, qualified by the table as Rails writes `order(:id)`; any other as given.
     def qualified_order(term)
-      words = term.strip.split(/\s+/)
-      col = order_column(term)
-      return term if col.nil? || words[0].to_s.include?(".") || !@model.schema_columns.include?(col.to_sym)
-      words.length == 2 ? "#{@table}.#{col} #{words[1]}" : "#{@table}.#{col}"
+      raw = term.to_s
+      words = raw.strip.split(/\s+/)
+      return raw if words.length == 0 || words.length > 4
+      first = words[0].to_s
+      return raw if first.include?(".")
+      col = first.start_with?("\"") && first.end_with?("\"") && first.length >= 2 ? first[1, first.length - 2].to_s : first
+      return raw unless col.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) && @model.schema_columns.include?(col.to_sym)
+      qualify_order_term(words.join(" "), @table)
     end
 
     # `sum(:col)` / `sum("<sql expr>")` — SQL SUM over the relation, as
