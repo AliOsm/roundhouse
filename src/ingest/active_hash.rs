@@ -3,8 +3,8 @@
 //!
 //! # Boundary
 //!
-//! * The rows are known as the app is read: `self.data =` of an array of hashes with literal keys, `add`/`create` in the
-//!   class's body, or a file without ERB. A class that writes them otherwise, or that is given a field no name can be, is
+//! * The rows are known as the app is read: `self.data =` of an array of hashes with literal keys, a `map` of a written
+//!   range or list into them, `add`/`create` in the class's body, or a file without ERB. A class that writes them otherwise, or that is given a field no name can be, is
 //!   left as it stands, so what it is asked stays reported.
 //! * `find` takes one id. `find_by_a_and_b` is there where the app calls it.
 //! * Not generated: `insert`, `create`, `delete_all` and `reload` at run time.
@@ -53,6 +53,8 @@ struct Decl {
     cuts: Vec<Range<usize>>,
     fields: Vec<(String, Option<String>)>,
     rows: Option<Vec<Vec<(String, String)>>>,
+    /// How many of the rows `data=` gave, which `data` answers: `add` gives it none.
+    assigned: usize,
     /// How often the gem declares the rows' keys as fields: as it takes them, and as `enum_accessor` takes them again.
     taken: usize,
     scopes: Vec<(String, String, String)>,
@@ -136,15 +138,25 @@ pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(
     for root in ["test", "spec"] {
         super::module_factory::collect_rb(vfs, &dir.join(root), &mut callers);
     }
-    let callers = callers
+    let callers: Vec<_> = callers
         .iter()
-        .map(|(_, bytes)| String::from_utf8_lossy(bytes));
+        .map(|(_, bytes)| String::from_utf8_lossy(bytes))
+        .collect();
     let finders = combined(
         files
             .iter()
             .map(|(_, text)| text.as_str().into())
-            .chain(callers),
+            .chain(callers.iter().cloned()),
     );
+    // Generated only where the app names them.
+    let asks = |of: &str| {
+        files
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .chain(callers.iter().map(|text| &**text))
+            .any(|text| text.contains(of))
+    };
+    let attributes = asks("attributes");
     let mut edits: Vec<Vec<(Range<usize>, String)>> = vec![Vec::new(); files.len()];
     let mut held: BTreeMap<&str, usize> = BTreeMap::new();
     for (i, class) in classes.iter().enumerate() {
@@ -178,7 +190,17 @@ pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(
             }
             None if is_parent => Ok(String::new()),
             None => with_rows(vfs, dir, class, *source, chain, &classes)
-                .and_then(|decl| generated(&class.name, &decl, &finders)),
+                .and_then(|decl| {
+                    let last = class.name.rsplit("::").next().unwrap_or(&class.name);
+                    let asked = Asked {
+                        attributes,
+                        // A file's rows are not there for `data` until something else has read them.
+                        data: matches!(source, Source::Class)
+                            && (asks(&format!("{last}.data"))
+                                || files[class.file].1.contains("data.")),
+                    };
+                    generated(&class.name, &decl, &finders, &asked)
+                }),
         };
         let text = match text {
             Ok(text) => text,
@@ -466,8 +488,203 @@ fn source_in<'a>(node: &Node<'_>, start: usize, text: &'a str) -> &'a str {
         .unwrap_or("\n")
 }
 
+/// The rows of a list as it is written: hashes, a list among them (`*[…]`), and `(1..5).map { |n| { id: n } }`, whose
+/// values are written out with each `n`.
+fn listed_rows(list: &Node<'_>, text: &str, out: &mut Vec<Vec<(String, String)>>) -> Option<()> {
+    if let Some(array) = list.as_array_node() {
+        for element in array.elements().iter() {
+            match element.as_splat_node() {
+                Some(splat) => listed_rows(&splat.expression()?, text, out)?,
+                None => out.push(pairs(&element, text)?),
+            }
+        }
+        return Some(());
+    }
+    if let Some(inner) = alone(list) {
+        return listed_rows(&inner, text, out);
+    }
+    let call = list.as_call_node()?;
+    if !matches!(call.name().as_slice(), b"map" | b"collect") || call.arguments().is_some() {
+        return None;
+    }
+    let block = call.block()?.as_block_node()?;
+    let params = block
+        .parameters()?
+        .as_block_parameters_node()?
+        .parameters()?;
+    let required: Vec<Node<'_>> = params.requireds().iter().collect();
+    let [param] = &required[..] else { return None };
+    let param = param.as_required_parameter_node()?;
+    let name = super::util::constant_id_str(&param.name()).to_string();
+    // A second local of the block is one the rows cannot be written without.
+    if block.locals().iter().count() != 1 {
+        return None;
+    }
+    let body: Vec<Node<'_>> = block.body()?.as_statements_node()?.body().iter().collect();
+    let [row] = &body[..] else { return None };
+    let from = call.receiver()?;
+    let from = alone(&from).unwrap_or(from);
+    let values: Vec<String> = if let Some(range) = from.as_range_node() {
+        let (first, last) = (
+            folded(&range.left()?, text)?.number()?,
+            folded(&range.right()?, text)?.number()?,
+        );
+        let last = last - i64::from(range.is_exclude_end());
+        if last.checked_sub(first)? > 1000 {
+            return None;
+        }
+        (first..=last).map(|n| n.to_string()).collect()
+    } else {
+        from.as_array_node()?
+            .elements()
+            .iter()
+            .map(|e| Some(folded(&e, text)?.written()))
+            .collect::<Option<_>>()?
+    };
+    for value in values {
+        out.push(pairs_with(row, text, Some((&name, &value)))?);
+    }
+    Some(())
+}
+
+/// What a pair of parentheses holds.
+fn alone<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
+    let body = node.as_parentheses_node()?.body()?.as_statements_node()?;
+    let mut inside = body.body().iter();
+    let only = inside.next()?;
+    inside.next().is_none().then_some(only)
+}
+
+/// A number or a text worked out as the rows are read, as an id has to be.
+enum Folded {
+    Number(i64),
+    Text(String),
+}
+
+impl Folded {
+    fn number(self) -> Option<i64> {
+        match self {
+            Folded::Number(n) => Some(n),
+            Folded::Text(_) => None,
+        }
+    }
+
+    fn written(&self) -> String {
+        match self {
+            Folded::Number(n) => n.to_string(),
+            Folded::Text(text) => ruby_text(text),
+        }
+    }
+}
+
+fn folded(node: &Node<'_>, text: &str) -> Option<Folded> {
+    if let Some(inner) = alone(node) {
+        return folded(&inner, text);
+    }
+    if node.as_integer_node().is_some() {
+        return source(node, text).parse().ok().map(Folded::Number);
+    }
+    if let Some(string) = node.as_string_node() {
+        let value = String::from_utf8(string.unescaped().to_vec()).ok()?;
+        return Some(Folded::Text(value));
+    }
+    if let Some(string) = node.as_interpolated_string_node() {
+        let mut out = String::new();
+        for part in string.parts().iter() {
+            let part = match part.as_embedded_statements_node() {
+                Some(embedded) => {
+                    let mut inside = embedded.statements()?.body().iter();
+                    let only = inside.next()?;
+                    if inside.next().is_some() {
+                        return None;
+                    }
+                    folded(&only, text)?
+                }
+                None => folded(&part, text)?,
+            };
+            match part {
+                Folded::Number(n) => out.push_str(&n.to_string()),
+                Folded::Text(text) => out.push_str(&text),
+            }
+        }
+        return Some(Folded::Text(out));
+    }
+    let call = node.as_call_node()?;
+    let left = folded(&call.receiver()?, text)?.number()?;
+    let args: Vec<Node<'_>> = call.arguments()?.arguments().iter().collect();
+    let [right] = &args[..] else { return None };
+    let right = folded(right, text)?.number()?;
+    let value = match call.name().as_slice() {
+        b"+" => left.checked_add(right)?,
+        b"-" => left.checked_sub(right)?,
+        b"*" => left.checked_mul(right)?,
+        _ => return None,
+    };
+    Some(Folded::Number(value))
+}
+
+/// The expression's text with `name` read as `value`. None where a block in it may take the name.
+fn with_value(node: &Node<'_>, text: &str, name: &str, value: &str) -> Option<String> {
+    struct Reads<'a> {
+        name: &'a str,
+        at: Vec<Range<usize>>,
+        whole: bool,
+    }
+    impl<'pr> Visit<'pr> for Reads<'_> {
+        fn visit_block_node(&mut self, _: &ruby_prism::BlockNode<'pr>) {
+            self.whole = false;
+        }
+        fn visit_lambda_node(&mut self, _: &ruby_prism::LambdaNode<'pr>) {
+            self.whole = false;
+        }
+        fn visit_local_variable_read_node(
+            &mut self,
+            node: &ruby_prism::LocalVariableReadNode<'pr>,
+        ) {
+            if super::util::constant_id_str(&node.name()) == self.name {
+                self.at
+                    .push(node.location().start_offset()..node.location().end_offset());
+            }
+        }
+    }
+    let mut reads = Reads {
+        name,
+        at: Vec::new(),
+        whole: true,
+    };
+    reads.visit(node);
+    if !reads.whole {
+        return None;
+    }
+    let start = node.location().start_offset();
+    let mut out = source(node, text).to_string();
+    for at in reads.at.into_iter().rev() {
+        out.replace_range(at.start - start..at.end - start, &format!("({value})"));
+    }
+    let parsed = ruby_prism::parse(out.as_bytes());
+    let program = parsed.node();
+    let only = program
+        .as_program_node()?
+        .statements()
+        .body()
+        .iter()
+        .next()?;
+    match folded(&only, &out) {
+        Some(folded) => Some(folded.written()),
+        None => one_line(&only, &out, &[]),
+    }
+}
+
 /// A hash's pairs, each under a literal key a method can be named by.
 fn pairs(node: &Node<'_>, text: &str) -> Option<Vec<(String, String)>> {
+    pairs_with(node, text, None)
+}
+
+fn pairs_with(
+    node: &Node<'_>,
+    text: &str,
+    local: Option<(&str, &str)>,
+) -> Option<Vec<(String, String)>> {
     let elements = match (node.as_hash_node(), node.as_keyword_hash_node()) {
         (Some(hash), _) => hash.elements(),
         (_, Some(hash)) => hash.elements(),
@@ -482,7 +699,11 @@ fn pairs(node: &Node<'_>, text: &str) -> Option<Vec<(String, String)>> {
             return None;
         }
         out.retain(|(known, _)| *known != key);
-        out.push((key, one_line(&pair.value(), text, &[])?));
+        let value = match local {
+            Some((name, value)) => with_value(&pair.value(), text, name, value)?,
+            None => one_line(&pair.value(), text, &[])?,
+        };
+        out.push((key, value));
     }
     Some(out)
 }
@@ -599,13 +820,9 @@ impl Decl {
         let named = &args[..args.len() - usize::from(options.is_some())];
         match method {
             "data=" => {
-                let rows = args
-                    .first()?
-                    .as_array_node()?
-                    .elements()
-                    .iter()
-                    .map(|row| pairs(&row, text))
-                    .collect::<Option<Vec<_>>>()?;
+                let mut rows = Vec::new();
+                listed_rows(args.first()?, text, &mut rows)?;
+                self.assigned = rows.len();
                 self.rows = Some(rows);
                 self.taken += 1;
             }
@@ -1016,10 +1233,17 @@ fn replace(
     }
 }
 
+/// What the app reads of the rows as Hashes.
+struct Asked {
+    attributes: bool,
+    data: bool,
+}
+
 fn generated(
     name: &str,
     decl: &Decl,
     finders: &[(String, bool, Vec<String>, bool)],
+    asked_for: &Asked,
 ) -> Result<String, String> {
     let mut fields: Vec<(String, Option<String>)> = decl.fields.clone();
     // The gem names a field each time it is declared.
@@ -1046,6 +1270,10 @@ fn generated(
     if !fields.iter().all(|(name, _)| is_field(name)) {
         return Err("a field has a name no method can be called by".into());
     }
+    // Whether a row leaves out a field with no default, a key its hash has not.
+    let keyed = fields.iter().any(|(name, default)| {
+        default.is_none() && !(rows.iter()).all(|row| row.iter().any(|(key, _)| key == name))
+    });
     let mut out = String::new();
     let mut method = |name: &str, params: &str, body: &str| {
         if !decl.defined.iter().any(|known| known == name) {
@@ -1100,7 +1328,16 @@ fn generated(
         method(&format!("{field}?"), "", &format!("{field}.present?"));
     }
     for field in names() {
-        method(&format!("{field}="), "value", &format!("@{field} = value"));
+        let held = if keyed && asked_for.attributes {
+            format!("_held(:{field})\n")
+        } else {
+            String::new()
+        };
+        method(
+            &format!("{field}="),
+            "value",
+            &format!("{held}@{field} = value"),
+        );
         if field != "id" {
             method(
                 &format!("self.find_by_{field}"),
@@ -1190,15 +1427,7 @@ fn generated(
                 .join(", ")
         ),
     );
-    // Not where a row leaves one out: its hash has no such key.
-    let given = |field: &str| {
-        rows.iter()
-            .all(|row| row.iter().any(|(key, _)| key == field))
-    };
-    if fields
-        .iter()
-        .all(|(name, default)| default.is_some() || given(name))
-    {
+    if !keyed {
         method(
             "attributes",
             "",
@@ -1211,15 +1440,45 @@ fn generated(
             ),
         );
     }
+    let pairs = |row: &[(String, String)]| {
+        row.iter()
+            .map(|(key, value)| format!("{key}: {value}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let written = rows.iter().map(|row| {
-        format!(
-            "new({})",
-            row.iter()
-                .map(|(key, value)| format!("{key}: {value}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
+        if !keyed || !asked_for.attributes {
+            return format!("new({})", pairs(row));
+        }
+        // The gem merges what a row was given over the defaults.
+        let defaults = fields.iter().filter(|(_, default)| default.is_some());
+        let mut held: Vec<&str> = defaults.map(|(name, _)| name.as_str()).collect();
+        for (key, _) in row {
+            if !held.contains(&key.as_str()) {
+                held.push(key);
+            }
+        }
+        let held: Vec<String> = held.iter().map(|key| format!(":{key}")).collect();
+        format!("new({})._holding([{}])", pairs(row), held.join(", "))
     });
+    if keyed && asked_for.attributes {
+        method("_holding", "keys", "@_keys = keys\nself");
+        method("_held", "key", "@_keys = @_keys | [key] unless @_keys.nil?");
+        method(
+            "attributes",
+            "",
+            "raise NotImplementedError, \"the attributes of a row made as the app runs\" if @_keys.nil?\nheld = {}\n@_keys.each { |key| held[key] = read_attribute(key) }\nheld",
+        );
+    }
+    if asked_for.data {
+        let given = rows.iter().take(decl.assigned);
+        let given: Vec<String> = given.map(|row| format!("{{ {} }}", pairs(row))).collect();
+        method(
+            "self.data",
+            "",
+            &format!("@_data ||= [{}]", given.join(", ")),
+        );
+    }
     method(
         "self.rows",
         "",
