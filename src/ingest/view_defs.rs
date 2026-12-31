@@ -39,7 +39,7 @@ pub(super) fn lower(app: &mut App) {
         }
         let mut locals = HashSet::default();
         assigned(&view.body, &mut locals);
-        locals.extend(view.strict_locals.iter().flatten().map(|p| p.name.clone()));
+        locals.extend(view.strict_local_names().cloned());
         let mut lowered = view.body.clone();
         if let Some(names) = defs_as_lambdas(&mut lowered, &locals, &own)
             && calls_stand(&view.body, &names)

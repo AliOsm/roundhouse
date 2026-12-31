@@ -274,7 +274,11 @@ fn choose(app: &App, members: &[Member], implicit: Option<&[String]>) -> Result<
         u
     };
     let strict = &views[members[used[0]].index].strict_locals;
-    if used.iter().any(|&i| views[members[i].index].strict_locals != *strict) {
+    let kwrest = &views[members[used[0]].index].strict_kwrest;
+    if used.iter().any(|&i| {
+        views[members[i].index].strict_locals != *strict
+            || views[members[i].index].strict_kwrest != *kwrest
+    }) {
         return Err("their `locals:` headers differ".into());
     }
     // The default locale is first; its template answers any other.

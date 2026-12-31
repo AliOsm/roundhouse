@@ -235,6 +235,14 @@ pub enum ViewHelperKind<'a> {
     ButtonTo { text: &'a Expr, target: &'a Expr, opts: Option<&'a Expr> },
 }
 
+/// Locals passed to a block-form partial render (`render layout: "…"[, locals: …] do`
+/// or `render "…"[, locals] do`).
+#[derive(Clone, Copy, Debug)]
+pub enum LayoutLocals<'a> {
+    Literal(&'a [(Expr, Expr)]),
+    Dynamic(&'a Expr),
+}
+
 /// A recognized `render ...` call inside an ERB view body. Each
 /// variant captures the IR shape; emitters pick naming, iteration
 /// syntax, and decide whether a Var/Ivar name resolves to a known
@@ -292,6 +300,10 @@ pub enum RenderPartial<'a> {
         /// An explicit `object:`, which Rails binds under the partial's
         /// `as:` name whatever `locals:` holds.
         object: Option<&'a Expr>,
+        /// Explicit `as:` override (`as: :item` or `as: "item"`), used when
+        /// `object:` is present to bind the object under `as_name` rather than
+        /// the partial's base name.
+        as_name: Option<&'a str>,
     },
     /// `render "lists/more", **more` (or `render "lists/more", a: 1, **more`) —
     /// a named partial whose locals arrive as a runtime Hash / keyword splat.
@@ -350,7 +362,7 @@ pub enum RenderPartial<'a> {
     /// and passes that as the record.
     LayoutBlock {
         layout: &'a str,
-        locals: Option<&'a [(Expr, Expr)]>,
+        locals: Option<LayoutLocals<'a>>,
         block: &'a Expr,
     },
     /// `render template: "stories/show"` — a full ACTION VIEW rendered
@@ -396,7 +408,13 @@ pub fn classify_render_partial<'a>(
             let locals = match &args[1..] {
                 [] => None,
                 [h] => match &*h.node {
-                    ExprNode::Hash { entries, .. } => Some(entries.as_slice()),
+                    ExprNode::Hash { entries, .. } => Some(LayoutLocals::Literal(entries.as_slice())),
+                    ExprNode::KeywordSplat { value } => Some(LayoutLocals::Dynamic(value)),
+                    _ if (h.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0)
+                        || matches!(&*h.node, ExprNode::Send { method, .. } if method.as_str() == "merge") =>
+                    {
+                        Some(LayoutLocals::Dynamic(h))
+                    }
                     _ => return None,
                 },
                 _ => return None,
@@ -488,6 +506,7 @@ pub fn classify_render_partial<'a>(
                 arg: None,
                 locals: None,
                 object: None,
+                as_name: None,
             }),
             // Explicit kwarg form: `render partial: "x/y", collection: c,
             // as: :item` / `render partial: "x/y", item: rec`.
@@ -519,6 +538,7 @@ pub fn classify_render_partial<'a>(
                             arg,
                             locals: Some(entries),
                             object: None,
+                            as_name: None,
                         });
                     }
                     ExprNode::KeywordSplat { value } => {
@@ -663,9 +683,11 @@ fn classify_render_layout<'a>(
     block: &'a Expr,
 ) -> Option<RenderPartial<'a>> {
     let mut layout: Option<&str> = None;
-    let mut locals: Option<&[(Expr, Expr)]> = None;
+    let mut locals: Option<LayoutLocals<'a>> = None;
     for (k, v) in entries {
-        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { continue };
+        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
+            return None;
+        };
         match key.as_str() {
             "layout" => {
                 let ExprNode::Lit { value: Literal::Str { value } } = &*v.node else {
@@ -676,11 +698,15 @@ fn classify_render_layout<'a>(
                 layout = Some(value.as_str());
             }
             "locals" => {
-                if let ExprNode::Hash { entries: le, .. } = &*v.node {
-                    locals = Some(le);
-                }
+                locals = Some(match &*v.node {
+                    ExprNode::Hash { entries: le, .. } => LayoutLocals::Literal(le.as_slice()),
+                    _ => LayoutLocals::Dynamic(v),
+                });
             }
-            _ => {}
+            // Which formats the layout partial is looked up in, not a local
+            // (`render_formats_option`).
+            "formats" => {}
+            _ => return None,
         }
     }
     Some(RenderPartial::LayoutBlock { layout: layout?, locals, block })
@@ -706,6 +732,7 @@ fn classify_render_kwargs(entries: &[(Expr, Expr)]) -> Option<RenderPartial<'_>>
     let mut object: Option<&Expr> = None;
     let mut first_local: Option<&Expr> = None;
     let mut locals_entries: Option<&[(Expr, Expr)]> = None;
+    let mut locals_dynamic: Option<&Expr> = None;
     let mut cached = false;
     let mut cached_key: Option<&Expr> = None;
     for (k, v) in entries {
@@ -749,12 +776,17 @@ fn classify_render_kwargs(entries: &[(Expr, Expr)]) -> Option<RenderPartial<'_>>
                 _ => {}
             },
             // An explicit `locals: {…}` hash — keep the entries so the
-            // emitter can bind record + extra locals by name.
+            // emitter can bind record + extra locals by name. A dynamic or
+            // splatted `locals:` expression (`{ a: 1, **attrs }` / hash var)
+            // routes to `NamedSplat` when there is no collection/object.
             Some("locals") => {
                 if let ExprNode::Hash { entries, .. } = &*v.node {
                     locals_entries = Some(entries);
-                } else if first_local.is_none() {
-                    first_local = Some(v);
+                } else {
+                    locals_dynamic = Some(v);
+                    if first_local.is_none() {
+                        first_local = Some(v);
+                    }
                 }
             }
             // A bare `name: rec` local — pass the value through as the
@@ -793,12 +825,15 @@ fn classify_render_kwargs(entries: &[(Expr, Expr)]) -> Option<RenderPartial<'_>>
             cached,
             cached_key,
         })
+    } else if let (Some(hash), None) = (locals_dynamic, object) {
+        Some(RenderPartial::NamedSplat { partial, hash })
     } else {
         Some(RenderPartial::Named {
             partial,
             arg: first_local,
             locals: locals_entries,
             object,
+            as_name,
         })
     }
 }
