@@ -8,6 +8,8 @@ Set `ROUNDHOUSE_REQUIRE_PREREQUISITES=1` to require Ruby and the sqlite3 command
 | Imported `Source[T]` with a typed read, no methods, metadata only, a field or a singleton method | Identical Rust that compiles and runs with the host's `Source<T>` |
 | Reopened class or local class repeated in the contract | Preserve the original type parameters |
 | Conflicting arities or a generic short name shared by different classes | Reject the import before emitting Rust |
+| External `Source[out T]`, `Source[in T]`, `Source[T = String]` or `Source[T < Array[String]]` | Reject the import and name the class |
+| Local class with erased type parameters repeated in the contract | Keep the same Rust as local emission |
 | Recording adapter | No query before the first read |
 | SQLite with normal and reversed unordered scans | Same statements as Ruby, same rows, cache retains the order it loaded |
 
@@ -26,6 +28,15 @@ query construction and caching.
 rows = ActiveRecord::Relation.new(Article, false)
 rows.where("id = ?", 7).where("rank >= ? AND rank < ?", -1, 1).first
 ```
+
+## Known limitations
+
+External Rust classes can declare invariant parameters such as `Source[T]`
+and simple upper bounds such as `ModelDescriptor[M < Base]`. The emitter
+rejects variance, default type arguments and complex bounds on imports
+because dropping the arguments would produce invalid Rust. Reopening the
+class cannot remove this restriction. Locally emitted classes keep their
+existing type erasure behavior.
 
 The example explicitly selects methods and folds branches for this fixture.
 It assumes a plain model with no STI, default scope, associations or custom

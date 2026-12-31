@@ -32,6 +32,7 @@ pub fn emit_library_classes(classes: &[crate::dialect::LibraryClass]) -> Result<
 
 /// Include generic types provided by the embedding Rust program in the
 /// library's type registry. Their method bodies live outside this unit.
+/// External classes require invariant parameters with at most a simple nominal upper bound.
 pub fn emit_library_classes_with_imports(
     classes: &[crate::dialect::LibraryClass],
     imports: &str,
@@ -47,12 +48,16 @@ pub fn emit_library_classes_with_imports(
         // otherwise they can silently acquire another class's type arguments.
         let mut occupied: crate::det::HashSet<_> = classes.iter()
             .map(|c| c.name.0.as_str().rsplit("::").next().unwrap().to_owned()).collect();
-        for (owner, arity) in crate::rbs::import_arities(imports)? {
+        for (owner, import) in crate::rbs::import_arities(imports)? {
+            let arity = import.arity;
             if let Some(local) = classes.iter().find(|c| c.name == owner) {
                 if arity > 0 && local.class_params().map_or(0, |p| p.names.len()) != arity {
                     return Err(format!("conflicting generic arities for {}", owner.0.as_str()));
                 }
                 continue;
+            }
+            if import.unsupported_params {
+                return Err(format!("unsupported type parameters for generic import {}", owner.0.as_str()));
             }
             let name = owner.0.as_str().rsplit("::").next().unwrap();
             let fresh = occupied.insert(name.to_owned());

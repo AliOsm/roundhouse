@@ -39,6 +39,7 @@ end
     // Every declaration must produce the same Rust we compile and run below.
     for declaration in [
         "class Source[T]\nend\n",
+        "class Source[T < Base]\nend\n",
         "class Source[T]\n  def size: () -> Integer\nend\n",
         "class Source[T]\n  @value: T\nend\n",
         "class Source[T]\n  def self.size: () -> Integer\nend\n",
@@ -108,4 +109,39 @@ fn imported_classes_must_have_unambiguous_rust_names_and_arities() {
     );
     let conflict = format!("{generic}class Source[K, V]\nend\n");
     assert_eq!(emit(&conflict).unwrap_err(), "conflicting generic arities for Source");
+}
+
+#[test]
+fn unsupported_external_parameters_are_not_plain_imports() {
+    let source = b"class Shelf\n  def initialize(source); @source = source; end\nend";
+    let rbs = "class Shelf[T]\n  def initialize: (Source[T] source) -> void\nend\n";
+    for params in ["out T", "in T", "T = String", "T < Array[String]"] {
+        let imports = format!("class Source[{params}]\nend\n");
+        let classes = parse_library_with_rbs(source, &format!("{imports}{rbs}"), "shelf.rb").unwrap();
+        assert_eq!(
+            rust::emit_library_classes_with_imports(&classes, &imports).unwrap_err(),
+            "unsupported type parameters for generic import Source",
+            "{imports}"
+        );
+    }
+
+    let unsupported = "class Store::Source[out T]\nend\n";
+    let reopened = "class Store::Source[T]\nend\n";
+    for imports in [format!("{unsupported}{reopened}"), format!("{reopened}{unsupported}")] {
+        assert_eq!(
+            rust::emit_library_classes_with_imports(&[], &imports).unwrap_err(),
+            "unsupported type parameters for generic import Store::Source",
+            "{imports}"
+        );
+    }
+}
+
+#[test]
+fn repeating_an_erased_local_class_in_the_contract_keeps_it_erased() {
+    let source = b"class Wrapper\n  def initialize(item); @item = item; end\nend";
+    let rbs = "class Wrapper[out T]\n  def initialize: (T item) -> void\nend\n";
+    let classes = parse_library_with_rbs(source, rbs, "wrapper.rb").unwrap();
+    let local = rust::emit_library_classes(&classes).unwrap();
+    assert!(local.contains("pub struct Wrapper {"), "{local}");
+    assert_eq!(rust::emit_library_classes_with_imports(&classes, rbs).unwrap(), local);
 }

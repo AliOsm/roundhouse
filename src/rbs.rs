@@ -231,7 +231,7 @@ pub(crate) struct Sidecar<'a> {
     singletons: MethodTable,
     declarations: crate::det::HashMap<MethodKey, Declarations>,
     generic_classes: crate::det::HashSet<ClassId>,
-    import_arities: Option<&'a mut crate::det::HashMap<ClassId, usize>>,
+    import_arities: Option<&'a mut crate::det::HashMap<ClassId, ImportArity>>,
     receivers: Option<&'a mut LibraryReceivers>,
 }
 
@@ -284,9 +284,15 @@ pub(crate) fn parse_sidecar<'a>(
     Ok(out)
 }
 
+#[derive(Default)]
+pub(crate) struct ImportArity {
+    pub(crate) arity: usize,
+    pub(crate) unsupported_params: bool,
+}
+
 /// A host class can be generic even when none of its methods mention its parameters.
 /// Keep plain classes too so emitters can detect ambiguous short names.
-pub(crate) fn import_arities(source: &str) -> Result<crate::det::HashMap<ClassId, usize>, String> {
+pub(crate) fn import_arities(source: &str) -> Result<crate::det::HashMap<ClassId, ImportArity>, String> {
     let mut arities = crate::det::HashMap::default();
     let mut out = Sidecar { import_arities: Some(&mut arities), ..Sidecar::default() };
     read_sidecar(source, None, &mut out)?;
@@ -566,13 +572,15 @@ fn walk_decl(
             let name = declared_path(parent, &class.name());
             let binder = class_binder(class, &name);
             if let Some(arities) = &mut out.import_arities {
-                let arity = arities.entry(ClassId(Symbol::new(&name))).or_default();
-                // Reopenings may omit the parameters of an earlier declaration.
+                let import = arities.entry(ClassId(Symbol::new(&name))).or_default();
+                // Reopenings may omit parameters, but cannot undo an unsupported declaration.
                 if let Some(params) = &binder {
-                    if *arity != 0 && *arity != params.names.len() {
+                    if import.arity != 0 && import.arity != params.names.len() {
                         return Err(format!("conflicting generic arities for {name}"));
                     }
-                    *arity = params.names.len();
+                    import.arity = params.names.len();
+                } else if class.type_params().iter().next().is_some() {
+                    import.unsupported_params = true;
                 }
             }
             collect_class_methods(binder, class.members().iter(), &name, nesting_matches && !class.name().namespace().absolute() && !declared_name(&class.name()).contains("::"), aliases, side, out)?;
