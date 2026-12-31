@@ -813,7 +813,7 @@ impl<'a> Body<'a> {
                 // Not after the branch's own value, which is the `if`'s where that is read.
                 match exprs.pop() {
                     Some(last) if !mentions(&last, name) => exprs.extend([escape, last]),
-                    Some(last) if !matches!(&*last.node, ExprNode::Assign { .. } | ExprNode::OpAssign { .. }) => {
+                    Some(last) if !matches!(&*last.node, ExprNode::Assign { .. } | ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. }) => {
                         let value = Symbol::from("__branch_value");
                         let var = |ty: &Option<Ty>| Expr { ty: ty.clone(), ..Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: value.clone() }) };
                         let shown = var(&last.ty);
@@ -1307,6 +1307,7 @@ fn mentions(e: &Expr, name: &Symbol) -> bool {
     let here = match &*e.node {
         ExprNode::Var { name: read, .. } => read == name,
         ExprNode::Assign { target: LValue::Var { name: set, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name: set, .. }, .. } => set == name,
+        ExprNode::MultiAssign { targets, .. } => targets.iter().any(|target| matches!(target, LValue::Var { name: set, .. } if set == name)),
         _ => false,
     };
     let mut found = here;

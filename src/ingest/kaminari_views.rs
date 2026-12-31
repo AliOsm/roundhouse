@@ -71,6 +71,7 @@ struct Theme {
     extra: BTreeSet<String>,
     /// They ask which of them a call gave.
     asks: bool,
+    asks_for_the_gems: bool,
 }
 
 pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
@@ -86,7 +87,7 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
     if app
         .library_classes
         .iter()
-        .any(|lc| lc.is_module && lc.methods().any(|m| m.name == own))
+        .any(|lc| lc.is_module && lc.methods().any(|m| m.name == own && m.receiver == crate::dialect::MethodReceiver::Instance))
     {
         return;
     }
@@ -166,6 +167,7 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
             })
         }) {
             given.asks |= asks_what_is_given(&view.body);
+            given.asks_for_the_gems |= asks_for_the_gems(&view.body);
             write_template(&mut view.body, &folder, &given.extra);
         }
         true
@@ -401,6 +403,34 @@ fn asks_what_is_given(e: &Expr) -> bool {
     found
 }
 
+/// Whether it asks for one of the gem's own locals, which come from the paginator, or for all of them.
+fn asks_for_the_gems(e: &Expr) -> bool {
+    let assigns = |e: &Expr| matches!(&*e.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "local_assigns");
+    if let ExprNode::Send { recv: Some(recv), args, .. } = &*e.node
+        && assigns(recv)
+        && let Some(name) = args.first().and_then(literal)
+        && !matches!(name.as_str(), "current_page" | "total_pages" | "per_page" | "remote")
+    {
+        return args.iter().any(asks_for_the_gems);
+    }
+    let mut found = assigns(e);
+    e.node.for_each_child(&mut |c| found = found || asks_for_the_gems(c));
+    found
+}
+
+fn changes(e: &Expr) -> bool {
+    let mut found = match &*e.node {
+        ExprNode::Assign { .. } | ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. } => true,
+        ExprNode::Send { recv: Some(_), method, .. } => {
+            let name = method.as_str();
+            name.ends_with('!') || matches!(name, "shift" | "pop" | "next" | "delete" | "delete_at" | "push" | "unshift" | "append" | "prepend" | "<<")
+        }
+        _ => false,
+    };
+    e.node.for_each_child(&mut |c| found = found || changes(c));
+    found
+}
+
 /// Reads twice as once: the page asks it for three numbers.
 fn plain(e: &Expr) -> bool {
     match &*e.node {
@@ -421,7 +451,8 @@ impl Call {
             return None;
         };
         let (scope, options) = args.split_first()?;
-        if !plain(scope) {
+        // One that changes something is written more than once, and among the others in the paginator's order.
+        if !plain(scope) || args.iter().any(changes) {
             return None;
         }
         let mut read = BTreeMap::new();
@@ -496,6 +527,10 @@ impl Call {
         // A param given to every link, too: `params: { reader_id: 2 }` changes the path of `/readers/:reader_id/loans`.
         if let Some(ExprNode::Hash { entries, .. }) = read.get("params").map(|params| &*params.node) {
             in_path.extend(entries.iter().filter_map(|(key, _)| literal(key)));
+        }
+        let by_another_name = read.contains_key("param_name") && named.is_none();
+        if by_another_name && config.in_paths.values().any(|routed| config.shown.may_be_by(&config.folder, routed)) {
+            return None;
         }
         if in_path.iter().any(|name| {
             config
@@ -628,7 +663,7 @@ fn code(source: &str, given: &[&Expr], span: Span) -> Expr {
 fn write_calls(e: &mut Expr, themes: &BTreeMap<Option<String>, Theme>, config: &Config) {
     if is_call(e)
         && let Some(call) = Call::read(e, config)
-        && let Some(Theme { extra, asks }) = themes.get(&call.theme)
+        && let Some(Theme { extra, asks, asks_for_the_gems: false }) = themes.get(&call.theme)
         // One not given is nil in the templates, which is not the same to `local_assigns.key?(:label)`.
         && (!asks || extra.iter().all(|key| call.options.get(key).is_some_and(|value| !matches!(&*value.node, ExprNode::If { .. }))))
         && let ExprNode::Send { args, .. } = &*e.node
@@ -641,7 +676,7 @@ fn write_calls(e: &mut Expr, themes: &BTreeMap<Option<String>, Theme>, config: &
                     ExprNode::Lit {
                         value: Literal::Nil
                     }
-                ) =>
+                ) || matches!(&*value.node, ExprNode::Lit { value: Literal::Bool { value: false } }) && !matches!(default, "nil" | "false") =>
             {
                 default.to_string()
             }

@@ -12,6 +12,7 @@ pub fn app() -> Overlay {
         .write("app/models/shelf.rb", "class Shelf < ApplicationRecord\nend\n")
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("app/controllers/shelves_controller.rb", "class ShelvesController < ApplicationController\n  def index\n    @back = \"/back?a=1&b=2\"\n  end\nend\n")
+        .write("app/helpers/shelves_helper.rb", HELPER)
         .write("app/views/shelves/index.html.erb", INDEX)
         .write(TEST, ANSWERS)
 }
@@ -31,6 +32,19 @@ const INDEX: &str = r##"<p>a<%= link_to "&laquo; <b>".html_safe, params[:url], r
 <p>m<%= link_to((params[:on] ? ((f = -> { "<b>s</b>".html_safe }); "<b>on</b>".html_safe) : "off".html_safe), "/") %><% f = -> { params[:name] } %><%= params[:on] ? f.call : "<i>x</i>".html_safe %></p>
 <p>n<% kept = "old" %><%= link_to(params[:on] ? (kept = "<b>on</b>".html_safe) : "off", "/") %></p>
 <p>o<% kept = "<old>" %><%= link_to(params[:on] ? (kept = "<b>on</b>".html_safe) : kept, "/") %></p>
+<p>p<%= marked(params[:on], params[:name]) %></p>
+"##;
+
+const HELPER: &str = r##"module ShelvesHelper
+  def marked(on, name)
+    if on
+      label = "<b>on</b>".html_safe
+    else
+      label, _rest = [name, "x"]
+    end
+    content_tag(:i, label)
+  end
+end
 "##;
 
 const ANSWERS: &str = r##"require "test_helper"
@@ -57,7 +71,8 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       'l<a href="/a">&uarr;</a>',
       'm<a href="/"><b>on</b></a>&lt;n&gt;',
       'n<a href="/"><b>on</b></a>',
-      'o<a href="/"><b>on</b></a>'
+      'o<a href="/"><b>on</b></a>',
+      'p<i><b>on</b></i>'
     ], shown
   end
 
@@ -78,7 +93,8 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       'l&ndash;',
       'm<a href="/">off</a><i>x</i>',
       'n<a href="/">off</a>',
-      'o<a href="/">&lt;old&gt;</a>'
+      'o<a href="/">&lt;old&gt;</a>',
+      'p<i>&lt;n&gt;</i>'
     ], shown
   end
 end

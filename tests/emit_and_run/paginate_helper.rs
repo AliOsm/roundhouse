@@ -104,6 +104,8 @@ fn a_call_whose_links_or_templates_are_not_known_here_is_reported() {
         "paginate @shelves, class: \"compact\"",
         "paginate @shelves, \"data-x\": 1",
         "paginate Shelf.order(:id).page(params[:page])",
+        "paginate [@shelves].shift",
+        "paginate @shelves, left: (n = [1, 2]).shift, window: n.shift",
     ] {
         refused(app().write(
             "app/views/shelves/index.html.erb",
@@ -139,7 +141,7 @@ fn a_route_with_the_page_in_its_path_is_reported_where_another_controller_shows_
     refused(readers("  include ListsShelves\n\n  def index\n    @shelves = Shelf.page(params[:page])\n    listed\n  end\n")
         .write("app/controllers/concerns/lists_shelves.rb", "module ListsShelves\n  extend ActiveSupport::Concern\n\n  def listed\n    render template: \"shelves/index\"\n  end\nend\n"));
     refused(readers("  def index\n    @shelves = Shelf.page(params[:page])\n    render template: params[:template]\n  end\n"));
-    refused(with_page_in_a_path_of("readers").write("app/views/shelves/_shelf.html.erb", "<%= paginate shelf.near.page(1) %>\n"));
+    refused(with_page_in_a_path_of("readers").write("app/views/shelves/_shelf.html.erb", "<% near = shelf.near.page(1) %><%= paginate near %>\n"));
 }
 
 /// A param every link is given changes the path of a route that has it there.
