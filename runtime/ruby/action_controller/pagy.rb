@@ -9,9 +9,10 @@
 # byte for byte across all three behavioral boundaries (`43.6.2`, `43.7.1`,
 # `43.8.8` — see `tests/pagy_oracle/`).
 #
-# Ruby-family + Spinel only, like pagination.rb beside it: `project.rs` ships
-# this file only when the app's Gemfile.lock locks a Pagy 43 release, and
-# appends `Pagy.default_limit = ...` (from `Pagy::OPTIONS[:limit]`),
+# Ruby-family and Spinel runtime (typed via `pagy.rbs`; strict non-Ruby targets
+# ledger `pagy` as unsupported): `project.rs` ships this file only when the
+# app's Gemfile.lock locks a Pagy 43 release, and appends
+# `Pagy.default_limit = ...` (from `Pagy::OPTIONS[:limit]`),
 # `Pagy.clamp_offset = true` (`>= 43.7.1`), and `Pagy.floor_countless_page = true`
 # (`>= 43.8.4`). `Pagy::Method` is an empty marker so `include Pagy::Method`
 # resolves; `ActionController::Base#pagy` provides the implementation.
@@ -19,7 +20,8 @@
 # WHAT IS MODELED
 #
 # - `pagy(collection, **opts)` and `pagy(:offset, collection, **opts)` on an
-#   `ActiveRecord::Relation` or an `Array` (`collection.instance_of?(Array)`),
+#   `ActiveRecord::Relation` (including `has_many` proxies coerced via
+#   `Pagy.coerce_collection`) or an `Array` (`collection.instance_of?(Array)`),
 #   with `limit:`, `page:`, and `count_over:` (on grouped relations without
 #   `limit`/`offset`/`distinct`).
 # - `pagy(:countless, relation, **opts)` on an `ActiveRecord::Relation` (zero
@@ -32,10 +34,11 @@
 #   `series_nav` (7 slots, default `pagy` style, English) and `info_tag` with
 #   no arguments (`Pagy::Countless` emits `page=N+LAST` links and `"Page X of Y"`
 #   / `"No items found"`).
-# - Guarded integer parsing (`Pagy.parse_int`) and `Pagy.countless_fetch_limit`
-#   never feed overflowing strings/floats or NaN/±Infinity to native `to_i` and
-#   never wrap `limit + 1` on Spinel; CRuby/JRuby reopens the overflow hooks in
-#   `runtime/pagy_cruby.rb` for exact Bignum / `FloatDomainError` parity.
+# - Guarded integer parsing (`Pagy.parse_int`), `Pagy.safe_offset`, and
+#   `Pagy.countless_fetch_limit` never feed overflowing strings/floats or
+#   NaN/±Infinity to native `to_i` and never wrap offsets or `limit + 1` on
+#   Spinel; CRuby/JRuby reopens those hooks in `runtime/pagy_cruby.rb` for
+#   exact Bignum / `FloatDomainError` / `CollectionProxy` parity.
 #
 # WHAT IS NOT, and how each is refused
 #
@@ -95,21 +98,35 @@ class Pagy
     @floor_countless_page = enabled
   end
 
-  # Overflow hooks: Spinel raises `RangeError` cleanly (never feeding
-  # overflowing values to native `to_i` or wrapping `limit + 1` to negative
-  # SQLite LIMITs); `runtime/pagy_cruby.rb` reopens these on CRuby/JRuby for
-  # arbitrary-precision Bignum / `FloatDomainError` parity with the gem.
+  # Overflow and collection coercion hooks: Spinel raises `RangeError` cleanly
+  # (never feeding overflowing values to native `to_i` or wrapping offsets /
+  # `limit + 1` to negative SQLite values), saturates negative integer-string
+  # overflow to MIN_INT64, and keeps collections as-is; `runtime/pagy_cruby.rb`
+  # reopens these on CRuby/JRuby for exact Bignum / `FloatDomainError` /
+  # `CollectionProxy` parity with the gem.
   def self.parse_overflow_int(_text)
     raise RangeError, "pagy: integer out of 64-bit range"
+  end
+
+  def self.parse_negative_overflow_int(_text)
+    -9223372036854775807 - 1
   end
 
   def self.parse_overflow_float(_val)
     raise RangeError, "pagy: integer out of 64-bit range"
   end
 
+  def self.safe_offset_overflow(_limit, _steps)
+    raise RangeError, "pagy offset exceeds 64-bit signed integer range"
+  end
+
   def self.countless_fetch_limit(limit)
     raise RangeError, "pagy: limit + 1 exceeds 64-bit integer range" if limit >= MAX_OFFSET
     limit + 1
+  end
+
+  def self.coerce_collection(collection)
+    collection
   end
 
   def self.exceeds_digits(digits, bound)
@@ -152,7 +169,9 @@ class Pagy
       b = text.getbyte(i).to_i
       if b >= 48 && b <= 57
         digits << b.chr unless digits.empty? && b == 48
-        return parse_overflow_int(text) if digits.bytesize > 19
+        if digits.bytesize > 19
+          return negative ? parse_negative_overflow_int(text) : parse_overflow_int(text)
+        end
         found = true
         i += 1
       elsif b == 95 && found && i + 1 < n
@@ -166,7 +185,9 @@ class Pagy
     return 0 unless found
     return 0 if digits.empty?
     bound = negative ? MIN_INT64_DIGITS : MAX_INT64_DIGITS
-    return parse_overflow_int(text) if exceeds_digits(digits, bound)
+    if exceeds_digits(digits, bound)
+      return negative ? parse_negative_overflow_int(text) : parse_overflow_int(text)
+    end
     signed = negative ? "-" + digits : digits
     signed.to_i
   end
@@ -193,10 +214,42 @@ class Pagy
   def self.safe_offset(limit, page)
     steps = page - 1
     return 0 if steps <= 0
-    if clamp_offset
-      return MAX_OFFSET if steps > MAX_OFFSET / limit
+    if steps > MAX_OFFSET / limit
+      return MAX_OFFSET if clamp_offset
+      return safe_offset_overflow(limit, steps)
     end
     limit * steps
+  end
+
+  # Page numbers with -1 for a gap: the gem's `series` for 7 slots,
+  # `compact` unset, e.g. `[1, -1, 7, 8, 9, 10, 11, -1, 36]`.
+  def self.compute_series_items(current, last_page)
+    items = []
+    if SERIES_SLOTS >= last_page
+      n = 1
+      while n <= last_page
+        items << n
+        n += 1
+      end
+    else
+      half = (SERIES_SLOTS - 1) / 2
+      start = current - half
+      if current <= half
+        start = 1
+      elsif current > last_page - SERIES_SLOTS + half
+        start = last_page - SERIES_SLOTS + 1
+      end
+      n = 0
+      while n < SERIES_SLOTS
+        items << start + n
+        n += 1
+      end
+      items[0] = 1
+      items[1] = -1 unless items[1] == 2
+      items[SERIES_SLOTS - 2] = -1 unless items[SERIES_SLOTS - 2] == last_page - 1
+      items[SERIES_SLOTS - 1] = last_page
+    end
+    items
   end
 
   # The fields are computed through LOCALS and stored once, and the
@@ -322,38 +375,8 @@ class Pagy
     %(<nav class="pagy series-nav" aria-label="#{label}">#{html}</nav>)
   end
 
-  # Page numbers with -1 for a gap: the gem's `series` for 7 slots,
-  # `compact` unset, e.g. `[1, -1, 7, 8, 9, 10, 11, -1, 36]` (the current
-  # page is among the numbers; series_nav marks it).
   def series_items
-    last_page = last
-    current = page
-    items = []
-    if SERIES_SLOTS >= last_page
-      n = 1
-      while n <= last_page
-        items << n
-        n += 1
-      end
-    else
-      half = (SERIES_SLOTS - 1) / 2
-      start = current - half
-      if current <= half
-        start = 1
-      elsif current > last_page - SERIES_SLOTS + half
-        start = last_page - SERIES_SLOTS + 1
-      end
-      n = 0
-      while n < SERIES_SLOTS
-        items << start + n
-        n += 1
-      end
-      items[0] = 1
-      items[1] = -1 unless items[1] == 2
-      items[SERIES_SLOTS - 2] = -1 unless items[SERIES_SLOTS - 2] == last_page - 1
-      items[SERIES_SLOTS - 1] = last_page
-    end
-    items
+    Pagy.compute_series_items(page, last)
   end
 
   def previous_tag
@@ -596,14 +619,14 @@ class Pagy
     Countless.new(page, limit, known_last, path, query)
   end
 
-  # Offset pagination without any COUNT query (`pagy(:countless, scope)`).
-  class Countless < Pagy
+  # Standalone class (not `< Pagy`) so `count -> Integer?` does not widen
+  # `Pagy#count -> Integer` under static override checking on Spinel.
+  class Countless
     def initialize(page, limit, known_last, path, query)
       raise OptionError, "expected :limit >= 1; got #{limit}" if limit < 1
       raise OptionError, "expected :page >= 1; got #{page}" if page < 1
       @page = page
       @limit = limit
-      @count = 0
       @has_count = false
       @known_last = known_last
       @offset = Pagy.safe_offset(limit, page)
@@ -629,7 +652,6 @@ class Pagy
       known = @known_last
       if fetched_size == 0 && current == 1
         @has_count = true
-        @count = 0
       end
       unless fetched_size > 0 || current == 1
         @in_page = 0
@@ -664,12 +686,28 @@ class Pagy
       @limit
     end
 
+    def count
+      @has_count ? 0 : nil
+    end
+
     def offset
       @offset
     end
 
     def last
       @last
+    end
+
+    def pages
+      last
+    end
+
+    def from
+      @from
+    end
+
+    def to
+      @to
     end
 
     def previous
@@ -680,13 +718,46 @@ class Pagy
       @next
     end
 
-    def count
-      @has_count ? 0 : nil
+    def in_page
+      @in_page
     end
 
     def info_tag
       return %(<span class="pagy info">No items found</span>) if @has_count
       %(<span class="pagy info">Page #{page} of #{last}</span>)
+    end
+
+    def series_nav
+      html = +""
+      html << previous_tag
+      series_items.each do |item|
+        if item == -1
+          html << %(<a role="separator" aria-disabled="true">&hellip;</a>)
+        elsif item == page
+          html << %(<a role="link" aria-disabled="true" aria-current="page">#{item}</a>)
+        else
+          html << anchor(item, item.to_s, "")
+        end
+      end
+      html << next_tag
+      label = last == 1 ? "Page" : "Pages"
+      %(<nav class="pagy series-nav" aria-label="#{label}">#{html}</nav>)
+    end
+
+    def series_items
+      Pagy.compute_series_items(page, last)
+    end
+
+    def previous_tag
+      target = previous
+      return %(<a role="link" aria-disabled="true" aria-label="Previous">&lt;</a>) if target.nil?
+      anchor(target, "&lt;", "Previous")
+    end
+
+    def next_tag
+      target = self.next
+      return %(<a role="link" aria-disabled="true" aria-label="Next">&gt;</a>) if target.nil?
+      anchor(target, "&gt;", "Next")
     end
 
     def anchor(target, text, aria_label)
@@ -707,22 +778,19 @@ module ActionController
     # `def pagy(*args, **vars)`, `def pagy(*, **)`, `def pagy(...)`) forwards
     # trailing kwargs into the final hash slot.
     def pagy(first, second = nil, third = nil)
-      paginator_kind = :offset
-      collection = first
-      raw_options = second
       if first.is_a?(Symbol)
-        paginator_kind = first
-        collection = second
-        raw_options = third
+        pagy_dispatch(first, second, third)
+      else
+        pagy_dispatch(:offset, first, second)
       end
+    end
+
+    def pagy_dispatch(paginator_kind, raw_collection, raw_options)
       options = raw_options.is_a?(Hash) ? raw_options : nil
-      path = request_path.split("?", 2)[0].to_s
-      query = query_string
+      collection = Pagy.coerce_collection(raw_collection)
       current = request
-      unless current.nil?
-        path = current.script_name + current.path
-        query = current.query_string
-      end
+      path = current.nil? ? request_path.split("?", 2)[0].to_s : current.script_name + current.path
+      query = current.nil? ? query_string : current.query_string
       if paginator_kind == :countless
         raise ArgumentError, "pagy: :countless requires an ActiveRecord::Relation" unless collection.is_a?(ActiveRecord::Relation)
         paginator = Pagy.build_countless(options, path, query)

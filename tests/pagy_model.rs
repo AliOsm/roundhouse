@@ -519,7 +519,7 @@ fn pagy43_and_pagy9_initializer_and_boot_file_options_diagnostics() {
     assert!(errs.is_empty(), "{errs:?}");
 
     // Every unmodeled/invalid initializer form on Pagy 43 produces a hard Error.
-    let bad_inits: [(&str, &str); 10] = [
+    let bad_inits: [(&str, &str); 12] = [
         ("Pagy::DEFAULT[:limit] = 10\n", "FrozenError"),
         ("require \"pagy/extras/overflow\"\n", "LoadError"),
         ("Pagy::OPTIONS.store(:limit, 10)\n", "Pagy::OPTIONS.store"),
@@ -530,6 +530,8 @@ fn pagy43_and_pagy9_initializer_and_boot_file_options_diagnostics() {
         ("Pagy::OPTIONS[:limit] = 10 if Rails.env.production?\n", "Pagy::OPTIONS[:limit]"),
         ("if ENV[\"PAGY_LIMIT\"]\n  Pagy::OPTIONS[:limit] = 10\nend\n", "Pagy::OPTIONS[:limit]"),
         ("Rails.application.config.to_prepare do\n  Pagy::OPTIONS[:limit] = 10\nend\n", "Pagy::OPTIONS[:limit]"),
+        ("return if Rails.env.test?\nPagy::OPTIONS[:limit] = 10\n", "Pagy::OPTIONS[:limit]"),
+        ("return if Rails.env.test?\nPagy::OPTIONS.freeze\n", "Pagy::OPTIONS.freeze"),
     ];
     for (init_src, want) in bad_inits {
         let errs = errors(tree(
@@ -558,6 +560,11 @@ fn pagy43_and_pagy9_initializer_and_boot_file_options_diagnostics() {
             "config/application.rb",
             "application.rb",
             vec![("config/application.rb", "module Demo\n  class Application < Rails::Application\n    Pagy::OPTIONS[:limit] = 7\n  end\nend\n")],
+        ),
+        (
+            "config/environment.rb",
+            "environment.rb",
+            vec![("config/environment.rb", "Rails.application.initialize!\nPagy::OPTIONS[:limit] = 7\n")],
         ),
         (
             "engine initializer",
@@ -801,15 +808,31 @@ fn shared_runtime_guards_64bit_overflow_and_countless_fetch_limit() {
       assert_eq(Pagy.parse_int(true), nil, "bool returns nil")
 
       assert_range_error("i64 max + 1") { Pagy.parse_int("9223372036854775808") }
-      assert_range_error("i64 min - 1") { Pagy.parse_int("-9223372036854775809") }
       assert_range_error("20-digit bignum") { Pagy.parse_int("99999999999999999999") }
+      assert_eq(Pagy.parse_int("-9223372036854775809"), -9223372036854775808, "negative overflow saturates to i64 min")
+      assert_eq(Pagy.parse_int("-99999999999999999999"), -9223372036854775808, "20-digit negative saturates to i64 min")
+      assert_eq(Pagy.page_param("page=-99999999999999999999"), 1, "negative overflow page param floors to 1")
+      c_neg = Pagy.build_countless(nil, "/articles", "page=2+-99999999999999999999")
+      assert_eq([c_neg.page, c_neg.last], [2, 1], "negative overflow known_last ignored")
+
       assert_range_error("float 1e20") { Pagy.parse_int(1e20) }
       assert_range_error("float NaN") { Pagy.parse_int(Float::NAN) }
       assert_range_error("float +Inf") { Pagy.parse_int(Float::INFINITY) }
       assert_range_error("float -Inf") { Pagy.parse_int(-Float::INFINITY) }
 
+      Pagy.clamp_offset = false
+      assert_range_error("unclamped safe_offset overflow") { Pagy.safe_offset(2, Pagy::MAX_OFFSET) }
+      Pagy.clamp_offset = true
+      assert_eq(Pagy.safe_offset(2, Pagy::MAX_OFFSET), Pagy::MAX_OFFSET, "clamped safe_offset")
+
       assert_eq(Pagy.countless_fetch_limit(20), 21, "fetch limit 20")
       assert_range_error("fetch limit MAX_OFFSET") { Pagy.countless_fetch_limit(Pagy::MAX_OFFSET) }
+
+      # After loading CRuby overlay, unclamped safe_offset and negative overflow keep exact Bignums.
+      require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/pagy_cruby"
+      Pagy.clamp_offset = false
+      assert_eq(Pagy.safe_offset(2, 99999999999999999999), 199999999999999999996, "cruby unclamped safe_offset bignum")
+      assert_eq(Pagy.parse_int("-99999999999999999999"), -99999999999999999999, "cruby negative overflow bignum")
       puts "PASS"
     "##;
     let out = std::process::Command::new("ruby")
@@ -821,5 +844,147 @@ fn shared_runtime_guards_64bit_overflow_and_countless_fetch_limit() {
         "shared pagy.rb overflow guard test failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn bare_array_limit_and_page_are_refused_while_params_reads_are_accepted() {
+    for ok in [
+        "@pagy, @articles = pagy(Article.order(:id), page: params[:page], limit: params[:limit])",
+        "@pagy, @articles = pagy(:countless, Article.order(:id), page: params[:page], limit: params[:limit])",
+    ] {
+        let errs = errors(with_controller(Some(LOCK), ok));
+        assert!(errs.is_empty(), "{ok}: {errs:?}");
+    }
+    for (bad, opt) in [
+        ("@pagy, @articles = pagy(Article.order(:id), limit: [10])", "`limit:`"),
+        ("@pagy, @articles = pagy(Article.order(:id), page: [1])", "`page:`"),
+        ("@pagy, @articles = pagy(:countless, Article.order(:id), page: [1])", "`page:`"),
+        ("p = params[:x] ? [1] : nil\n    @pagy, @articles = pagy(Article.order(:id), page: p)", "`page:`"),
+    ] {
+        let errs = errors(with_controller(Some(LOCK), bad));
+        assert!(
+            errs.iter().any(|e| e.contains("pagy") && e.contains(opt)),
+            "{bad}: wanted refusal for {opt}, got {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn wrapper_allowlist_combines_stacked_ancestors_and_descendant_overrides() {
+    let bounds_concern = |header: &str| {
+        format!(
+            "module Pagination\n  extend ActiveSupport::Concern\n\n  module BoundsCheck\n    def pagy({header})\n      pagy, records = super\n      raise ActiveRecord::RecordNotFound if pagy.page > pagy.last\n      [pagy, records]\n    end\n  end\n\n  included do\n    include Pagy::Method\n    prepend BoundsCheck\n  end\nend\n"
+        )
+    };
+
+    // 1. Stacked wrappers: ApplicationController has `(collection, **vars)` AND
+    // ArticlesController defines `(*args, **vars)`. Most restrictive (`ImplicitOnly`)
+    // wins: explicit `:offset` / `:countless` are refused, implicit is accepted.
+    let sub_forwarding = |call: &str| {
+        format!(
+            "class ArticlesController < ApplicationController\n  def index\n    {call}\n  end\n\n  private\n\n  def pagy(*args, **vars)\n    pagy, records = super\n    [pagy, records]\n  end\nend\n"
+        )
+    };
+    for (call, expect_ok) in [
+        ("@pagy, @articles = pagy(Article.order(:id), limit: 3)", true),
+        ("@pagy, @articles = pagy(:offset, Article.order(:id), limit: 3)", false),
+        ("@pagy, @articles = pagy(:countless, Article.order(:id), limit: 3)", false),
+    ] {
+        let errs = errors(tree(
+            Some(LOCK),
+            &[
+                ("app/controllers/concerns/pagination.rb", &bounds_concern("collection, **vars")),
+                ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  include Pagination\nend\n"),
+                ("app/controllers/articles_controller.rb", &sub_forwarding(call)),
+            ],
+        ));
+        if expect_ok {
+            assert!(errs.is_empty(), "stacked implicit {call}: {errs:?}");
+        } else {
+            assert!(
+                errs.iter().any(|e| e.contains("wrapper takes `(collection, **vars)`")),
+                "stacked explicit {call} should be refused: {errs:?}"
+            );
+        }
+    }
+
+    // 2. Positive stacked case: both ApplicationController and ArticlesController are `Forwarding`.
+    for call in [
+        "@pagy, @articles = pagy(Article.order(:id), limit: 3)",
+        "@pagy, @articles = pagy(:offset, Article.order(:id), limit: 3)",
+        "@pagy, @articles = pagy(:countless, Article.order(:id), limit: 3)",
+    ] {
+        let errs = errors(tree(
+            Some(LOCK),
+            &[
+                ("app/controllers/concerns/pagination.rb", &bounds_concern("*args, **vars")),
+                ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  include Pagination\nend\n"),
+                ("app/controllers/articles_controller.rb", &sub_forwarding(call)),
+            ],
+        ));
+        assert!(errs.is_empty(), "stacked both forwarding {call}: {errs:?}");
+    }
+
+    // 3. Descendant override: helper on ApplicationController calls `pagy(:countless, ...)`
+    // while subclass ArticlesController defines `def pagy(collection, **vars)` -> refused!
+    let helper_concern = "module SearchHelper\n  extend ActiveSupport::Concern\n\n  private\n\n  def paginate_scope(scope)\n    pagy(:countless, scope, limit: 3)\n  end\nend\n";
+    let errs_desc = errors(tree(
+        Some(LOCK),
+        &[
+            ("app/controllers/concerns/search_helper.rb", helper_concern),
+            ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  include SearchHelper\nend\n"),
+            (
+                "app/controllers/articles_controller.rb",
+                "class ArticlesController < ApplicationController\n  def index\n    @pagy, @articles = paginate_scope(Article.order(:id))\n  end\n\n  private\n\n  def pagy(collection, **vars)\n    pagy, records = super\n    [pagy, records]\n  end\nend\n",
+            ),
+        ],
+    ));
+    assert!(
+        errs_desc.iter().any(|e| e.contains("wrapper takes `(collection, **vars)`")),
+        "descendant ImplicitOnly wrapper should refuse ancestor :countless call: {errs_desc:?}"
+    );
+}
+
+#[test]
+fn spinel_emit_and_rbs_signature_are_valid() {
+    use roundhouse::project::{target_files, BuildTarget};
+    let lock = lock_version("43.8.8");
+    let (path, src) = articles_controller("@pagy, @articles = pagy(:countless, Article.order(:id), limit: 3)");
+    let mut app = ingest_app_from_tree(tree(
+        Some(&lock),
+        &[
+            (path, src.as_str()),
+            ("config/initializers/pagy.rb", "Pagy::OPTIONS[:limit] = 10\nPagy::OPTIONS.freeze\n"),
+        ],
+    ))
+    .expect("ingest");
+    roundhouse::session::analyze_and_lower(&mut app);
+    let files = target_files(&app, std::path::Path::new("."), BuildTarget::Spinel).expect("spinel target files");
+    let pagy_rb = &files
+        .iter()
+        .find(|(p, _)| p == "runtime/action_controller/pagy.rb")
+        .expect("pagy.rb emitted for Spinel")
+        .1;
+    assert!(pagy_rb.contains("Pagy.default_limit = 10"));
+    assert!(pagy_rb.contains("Pagy.clamp_offset = true"));
+    assert!(pagy_rb.contains("Pagy.floor_countless_page = true"));
+    let check_rb = std::process::Command::new("ruby")
+        .args(["-c", "-e", pagy_rb])
+        .output()
+        .expect("ruby -c");
+    assert!(
+        check_rb.status.success(),
+        "emitted Spinel pagy.rb failed `ruby -c`:\n{}",
+        String::from_utf8_lossy(&check_rb.stderr)
+    );
+    let check_rbs = std::process::Command::new("ruby")
+        .args(["-rrbs", "-e", r#"RBS::Parser.parse_signature(File.read("runtime/ruby/action_controller/pagy.rbs"))"#])
+        .output()
+        .expect("ruby -rrbs");
+    assert!(
+        check_rbs.status.success(),
+        "pagy.rbs failed RBS::Parser.parse_signature:\n{}",
+        String::from_utf8_lossy(&check_rbs.stderr)
     );
 }

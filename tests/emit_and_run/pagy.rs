@@ -684,3 +684,142 @@ puts "PASS"
         )
         .assert_passes();
 }
+
+/// `has_many` association readers return `UnloadedCollectionProxy` (when unloaded)
+/// or `CollectionProxy < Array` (when loaded/preloaded) on CRuby. `Pagy.coerce_collection`
+/// unwraps both via `#_relation` so both implicit `pagy(article.comments, ...)` and
+/// explicit `pagy(:offset, article.comments, ...)` paginate via SQL cleanly.
+#[test]
+fn has_many_unloaded_and_loaded_proxies_paginate_via_sql() {
+    for (label, controller_setup) in [
+        (
+            "unloaded_implicit",
+            "@pagy, @page_comments = pagy(@article.comments, limit: 2)",
+        ),
+        (
+            "unloaded_explicit",
+            "@pagy, @page_comments = pagy(:offset, @article.comments, limit: 2)",
+        ),
+        (
+            "loaded_implicit",
+            "@article.comments.to_a\n    @pagy, @page_comments = pagy(@article.comments, limit: 2)",
+        ),
+        (
+            "preloaded_explicit",
+            "preloaded = Article.includes(:comments).find(@article.id)\n    @pagy, @page_comments = pagy(:offset, preloaded.comments, limit: 2)",
+        ),
+    ] {
+        let run = emit_and_run::real_blog()
+            .edit(
+                "Gemfile.lock",
+                "    debug (1.11.1)\n",
+                "    pagy (43.8.8)\n      json\n      yaml\n    debug (1.11.1)\n",
+            )
+            .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  pagy (~> 43.0)\n")
+            .edit(
+                "app/controllers/articles_controller.rb",
+                "  def show\n  end\n",
+                &format!("  def show\n    {controller_setup}\n  end\n"),
+            )
+            .edit(
+                "app/views/articles/show.html.erb",
+                "<hr class=\"my-8\">\n",
+                "<hr class=\"my-8\">\n<div id=\"page\"><%= @page_comments.map(&:commenter).join(\",\") %>|<%= @pagy.count %>|<%= @pagy.pages %>|<%= @pagy.page %></div>\n",
+            )
+            .run_ruby(&format!(
+                r##"
+Comment.delete_all
+Article.delete_all
+a = Article.create!(title: "One", body: "body number one is long enough")
+b = Article.create!(title: "Two", body: "body number two is long enough")
+5.times {{ |i| Comment.create!(article_id: a.id, commenter: "c#{{i + 1}}", body: "x") }}
+2.times {{ |i| Comment.create!(article_id: b.id, commenter: "other#{{i + 1}}", body: "x") }}
+fetch_page = ->(q) do
+  status, _h, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/articles/#{{a.id}}", "QUERY_STRING" => q, "rack.input" => StringIO.new(""))
+  raise "{label} q=#{{q.inspect}}: status #{{status}}" unless status == 200
+  body.join[%r{{<div id="page">(.*?)</div>}}m, 1]
+end
+raise "{label} p1: #{{fetch_page.("").inspect}}" unless fetch_page.("") == "c1,c2|5|3|1"
+raise "{label} p2: #{{fetch_page.("page=2").inspect}}" unless fetch_page.("page=2") == "c3,c4|5|3|2"
+raise "{label} p3: #{{fetch_page.("page=3").inspect}}" unless fetch_page.("page=3") == "c5|5|3|3"
+raise "{label} p4: #{{fetch_page.("page=4").inspect}}" unless fetch_page.("page=4") == "|5|3|4"
+puts "PASS {label}"
+"##
+            ));
+        run.assert_passes();
+    }
+}
+
+/// Spinel-compatible paginator assertions (matching `pagy9::the_paginator_on_spinel`):
+/// verifies `Pagy`, `Pagy::Countless`, `Pagy.default_limit`, `Pagy.clamp_offset`,
+/// `Pagy.floor_countless_page`, `series_nav`, `info_tag`, and `Pagy::OptionError`.
+const SPINEL_ASSERTIONS: &str = r##"
+def expect(label, got, want)
+  raise "#{label}: got #{got.inspect}, want #{want.inspect}" unless got == want
+end
+
+expect("clamp_offset", Pagy.clamp_offset, true)
+expect("floor_countless_page", Pagy.floor_countless_page, true)
+expect("default_limit", Pagy.default_limit, 10)
+
+p = Pagy.new(7, 2, 2, "/articles", "sort=top&page=2")
+expect("offset state", [p.page, p.limit, p.count, p.last, p.offset, p.from, p.to, p.previous, p.next], [2, 2, 7, 4, 2, 3, 4, 1, 3])
+expect("offset info", p.info_tag, %(<span class="pagy info">Displaying items 3-4 of 7 in total</span>))
+expect("offset nav", p.series_nav.include?("sort=top&amp;page=3"), true)
+
+p_oor = Pagy.new(7, 5, 2, "/articles", "page=5")
+expect("offset oor clamped", [p_oor.offset, p_oor.from, p_oor.to, p_oor.previous, p_oor.next], [7, 0, 0, 4, nil])
+
+c = Pagy.build_countless({ limit: 2 }, "/articles", "page=2+5")
+c.finalize(3)
+expect("countless state", [c.page, c.limit, c.count, c.last, c.offset, c.from, c.to, c.previous, c.next], [2, 2, nil, 5, 2, 3, 4, 1, 3])
+expect("countless info", c.info_tag, %(<span class="pagy info">Page 2 of 5</span>))
+expect("countless nav", c.series_nav.include?("page=3+5"), true)
+
+c_empty = Pagy.build_countless({ limit: 2 }, "/articles", "")
+c_empty.finalize(0)
+expect("countless empty count", c_empty.count, 0)
+expect("countless empty info", c_empty.info_tag, %(<span class="pagy info">No items found</span>))
+
+c_floor = Pagy.build_countless({ limit: 2 }, "/articles", "page=abc")
+expect("countless floored page", c_floor.page, 1)
+
+expect("resolve omitted limit", Pagy.resolve_limit(nil), 10)
+expect("resolve explicit nil limit", Pagy.resolve_limit({ limit: nil }), 20)
+
+raised = false
+begin
+  Pagy.resolve_limit({ limit: 0 })
+rescue Pagy::OptionError
+  raised = true
+end
+expect("option error on limit 0", raised, true)
+puts "pagy43 spinel passed"
+"##;
+
+#[test]
+fn the_paginator_on_native_ruby() {
+    let run = app_v43(
+        "43.8.8",
+        "pagy(:countless, scope, limit: 2)",
+        Some("Pagy::OPTIONS[:limit] = 10\nPagy::OPTIONS.freeze\n"),
+        None,
+    )
+    .run_ruby(SPINEL_ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("pagy43 spinel passed"), "{}", run.stdout);
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn the_paginator_on_spinel() {
+    let run = app_v43(
+        "43.8.8",
+        "pagy(:countless, scope, limit: 2)",
+        Some("Pagy::OPTIONS[:limit] = 10\nPagy::OPTIONS.freeze\n"),
+        None,
+    )
+    .run_spinel(SPINEL_ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("pagy43 spinel passed"), "{}", run.stdout);
+}

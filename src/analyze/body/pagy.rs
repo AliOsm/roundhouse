@@ -116,7 +116,20 @@ impl<'a> BodyTyper<'a> {
         }
     }
 
+    fn is_param_value_class(id: &ClassId) -> bool {
+        matches!(
+            id.0.as_str(),
+            "ActionController::Parameters" | "ActionDispatch::Http::UploadedFile"
+        ) || Ty::Class { id: id.clone(), args: vec![].into() } == send::param_value_ty()
+    }
+
     fn pagy43_int_option_ty(ty: Option<&Ty>) -> bool {
+        Self::pagy43_int_option_ty_inner(ty, false)
+    }
+
+    /// Admit numeric/string/nil/bool values and `params[...]` union reads,
+    /// while refusing bare statically known `Array` literals/expressions.
+    fn pagy43_int_option_ty_inner(ty: Option<&Ty>, in_param_union: bool) -> bool {
         match ty {
             None
             | Some(Ty::Untyped)
@@ -125,15 +138,18 @@ impl<'a> BodyTyper<'a> {
             | Some(Ty::Float)
             | Some(Ty::Str)
             | Some(Ty::Nil)
-            | Some(Ty::Bool)
-            | Some(Ty::Array { .. }) => true,
-            Some(Ty::Union { variants }) => variants.iter().all(|v| Self::pagy43_int_option_ty(Some(v))),
-            Some(Ty::Class { id, .. }) => {
-                matches!(
-                    id.0.as_str(),
-                    "ActionController::Parameters" | "ActionDispatch::Http::UploadedFile"
-                ) || Ty::Class { id: id.clone(), args: vec![].into() } == send::param_value_ty()
+            | Some(Ty::Bool) => true,
+            Some(Ty::Array { .. }) => in_param_union,
+            Some(Ty::Union { variants }) => {
+                let has_param_marker = in_param_union
+                    || variants.iter().any(|v| {
+                        matches!(v, Ty::Class { id, .. } if Self::is_param_value_class(id))
+                    });
+                variants
+                    .iter()
+                    .all(|v| Self::pagy43_int_option_ty_inner(Some(v), has_param_marker))
             }
+            Some(Ty::Class { id, .. }) => Self::is_param_value_class(id),
             Some(_) => false,
         }
     }
@@ -211,25 +227,49 @@ impl<'a> BodyTyper<'a> {
         }
         let Some(Ty::Class { id: self_id, .. }) = &ctx.self_ty else { return None };
         // Only inside a controller: some class up the chain carries the
-        // registry's `pagy` (registry/controllers). Record the nearest
-        // app-defined wrapper on the way up to enforce the wrapper allowlist.
+        // registry's `pagy` (registry/controllers). Combine EVERY app-defined
+        // `pagy` wrapper across `self_id`, all of its ancestors up to
+        // `ActionController::Base`, and all of its descendants (most
+        // restrictive wins: `Unsupported` > `ImplicitOnly` > `Forwarding`).
         let mut current = Some(self_id);
         let mut in_controller = false;
         let mut wrapper: Option<crate::analyze::PagyWrapperKind> = None;
+        let combine = |acc: &mut Option<crate::analyze::PagyWrapperKind>,
+                       next: crate::analyze::PagyWrapperKind| {
+            *acc = Some(match *acc {
+                Some(prev) => prev.combine(next),
+                None => next,
+            });
+        };
         for _ in 0..32 {
             let Some(cid) = current else { break };
-            if wrapper.is_none() {
-                wrapper = self.pagy_wrappers.and_then(|m| m.get(cid)).copied();
+            if let Some(&kind) = self.pagy_wrappers.and_then(|m| m.get(cid)) {
+                combine(&mut wrapper, kind);
             }
             let Some(cls) = self.classes().get(cid) else { break };
             if cls.class_methods.contains_key(&Symbol::from("pagy")) {
                 in_controller = true;
-                break;
             }
             current = cls.parent.as_ref();
         }
         if !in_controller {
             return None;
+        }
+        if let Some(wrappers) = self.pagy_wrappers {
+            for (cid, &kind) in wrappers {
+                if cid == self_id {
+                    continue;
+                }
+                let mut anc = self.classes().get(cid).and_then(|c| c.parent.as_ref());
+                for _ in 0..32 {
+                    let Some(parent_id) = anc else { break };
+                    if parent_id == self_id {
+                        combine(&mut wrapper, kind);
+                        break;
+                    }
+                    anc = self.classes().get(parent_id).and_then(|c| c.parent.as_ref());
+                }
+            }
         }
 
         let refuse = |detail: String, refusal: &mut Option<crate::diagnostic::DiagnosticKind>| {

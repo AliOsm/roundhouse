@@ -135,6 +135,18 @@ pub(crate) enum PagyWrapperKind {
     Unsupported,
 }
 
+impl PagyWrapperKind {
+    /// Combine two wrapper constraints across an inheritance chain; the more
+    /// restrictive constraint wins (`Unsupported` > `ImplicitOnly` > `Forwarding`).
+    pub(crate) fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unsupported, _) | (_, Self::Unsupported) => Self::Unsupported,
+            (Self::ImplicitOnly, _) | (_, Self::ImplicitOnly) => Self::ImplicitOnly,
+            (Self::Forwarding, Self::Forwarding) => Self::Forwarding,
+        }
+    }
+}
+
 fn classify_pagy_wrapper(action: &crate::dialect::Action) -> PagyWrapperKind {
     use crate::dialect::AnonymousFormal;
     if !action.opt_params.is_empty()

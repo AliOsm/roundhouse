@@ -1,9 +1,9 @@
 # frozen_string_literal: true
 # Extended oracle generator for Pagy 43 across all 3 behavioral boundaries:
 #   - 43.6.2 (clamp_offset=false, floor_countless_page=false):
-#       ruby -I /tmp/pr2review_dl/pagy4362/pagy-43.6.2/lib tests/pagy_oracle/oracle_extended.rb > tests/pagy_oracle/cases_43_6_2_extra.jsonl
+#       ruby -e 'gem "pagy", "= 43.6.2"; load "tests/pagy_oracle/oracle_extended.rb"' > tests/pagy_oracle/cases_43_6_2_extra.jsonl
 #   - 43.7.1 (clamp_offset=true, floor_countless_page=false):
-#       ruby -I /tmp/pr2review_dl/versions/pagy-43.7.1/lib tests/pagy_oracle/oracle_extended.rb > tests/pagy_oracle/cases_43_7_1.jsonl
+#       ruby -e 'gem "pagy", "= 43.7.1"; load "tests/pagy_oracle/oracle_extended.rb"' > tests/pagy_oracle/cases_43_7_1.jsonl
 #   - 43.8.8 (clamp_offset=true, floor_countless_page=true):
 #       ruby -e 'gem "pagy", "= 43.8.8"; load "tests/pagy_oracle/oracle_extended.rb"' > tests/pagy_oracle/cases_43_8_8.jsonl
 #

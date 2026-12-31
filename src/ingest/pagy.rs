@@ -401,10 +401,12 @@ pub(super) fn load_settings<V: crate::vfs::Vfs + ?Sized>(
             }
         }
     }
-    let app_rb = dir.join("config/application.rb");
-    if let Ok(bytes) = vfs.read(&app_rb) {
-        let file = app_rb.display().to_string();
-        read_boot_file_options(&bytes, &file, "config/application.rb", &mut state);
+    for rel in ["config/application.rb", "config/environment.rb"] {
+        let path = dir.join(rel);
+        if let Ok(bytes) = vfs.read(&path) {
+            let file = path.display().to_string();
+            read_boot_file_options(&bytes, &file, rel, &mut state);
+        }
     }
     for engine_dir in path_gems {
         if !super::app::declares_rails_engine(vfs, &engine_dir.join("lib")) {
@@ -608,6 +610,28 @@ fn read_boot_file_options(source: &[u8], file: &str, rel_label: &str, state: &mu
     ruby_prism::Visit::visit_program_node(&mut visitor, &program);
 }
 
+/// Whether `node` contains a `return` that exits the enclosing initializer file
+/// (skipping nested `def`, `class`, `module`, singleton-class, and lambda bodies,
+/// whose `return` exits only themselves).
+fn contains_top_level_return(node: &ruby_prism::Node<'_>) -> bool {
+    struct ReturnFinder {
+        found: bool,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for ReturnFinder {
+        fn visit_return_node(&mut self, _node: &ruby_prism::ReturnNode<'pr>) {
+            self.found = true;
+        }
+        fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {}
+        fn visit_class_node(&mut self, _node: &ruby_prism::ClassNode<'pr>) {}
+        fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {}
+        fn visit_singleton_class_node(&mut self, _node: &ruby_prism::SingletonClassNode<'pr>) {}
+        fn visit_lambda_node(&mut self, _node: &ruby_prism::LambdaNode<'pr>) {}
+    }
+    let mut finder = ReturnFinder { found: false };
+    ruby_prism::Visit::visit(&mut finder, node);
+    finder.found
+}
+
 pub(super) fn read_settings(source: &[u8], file: &str, state: &mut Settings) {
     let text = String::from_utf8_lossy(source);
     if !text.contains("agy") {
@@ -670,8 +694,11 @@ pub(super) fn read_settings(source: &[u8], file: &str, state: &mut Settings) {
     }
     // 2. Pagy 43 whole-AST `Pagy::OPTIONS` scan.
     if text.contains("OPTIONS") {
+        let mut seen_early_return = false;
         for stmt in program.statements().body().iter() {
-            if let Some(limit) = top_level_options_limit(&stmt) {
+            if !seen_early_return
+                && let Some(limit) = top_level_options_limit(&stmt)
+            {
                 state.recognized = true;
                 state.options_writes.push((span(&stmt), "`Pagy::OPTIONS[:limit] =`".into()));
                 if state.options_frozen {
@@ -679,7 +706,7 @@ pub(super) fn read_settings(source: &[u8], file: &str, state: &mut Settings) {
                 } else {
                     state.options_limit = Some(limit);
                 }
-            } else if is_top_level_options_freeze(&stmt) {
+            } else if !seen_early_return && is_top_level_options_freeze(&stmt) {
                 state.recognized = true;
                 state.options_writes.push((span(&stmt), "`Pagy::OPTIONS.freeze`".into()));
                 state.options_frozen = true;
@@ -690,6 +717,9 @@ pub(super) fn read_settings(source: &[u8], file: &str, state: &mut Settings) {
                     state,
                 };
                 ruby_prism::Visit::visit(&mut visitor, &stmt);
+            }
+            if contains_top_level_return(&stmt) {
+                seen_early_return = true;
             }
         }
     }
