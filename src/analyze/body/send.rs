@@ -6092,7 +6092,7 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         | "squish" | "remove" | "indent" | "strip_heredoc"
         | "html_safe" | "to_query" | "to_param" | "to" => Ty::Str,
         "at" | "from" => Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() },
-        "constantize" | "safe_constantize" => unknown(),
+        "constantize" | "safe_constantize" => Ty::Untyped,
         // JSON encoding is provided by the Ruby runtime; the other
         // ActiveSupport conversions need their own shared implementations.
         "to_json" => Ty::Str,
