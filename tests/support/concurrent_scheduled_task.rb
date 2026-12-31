@@ -16,15 +16,20 @@ end
 def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
 seen = Queue.new
+gate = Queue.new
 one = Concurrent::SingleThreadExecutor.new
+one.post { gate.pop }
 slow = Concurrent::ScheduledTask.execute(0.3, executor: one) { seen.push("slow"); :slow }
 quick = Concurrent::ScheduledTask.execute(0.1, executor: one) { seen.push("quick"); :quick }
 expect "execute answers the task", [slow.is_a?(Concurrent::ScheduledTask), slow.pending?, slow.complete?], [true, true, false]
-expect "two delays", [seen.pop, seen.pop], ["quick", "slow"]
+gate.push(1)
+expect "two tasks", [seen.pop, seen.pop].sort, ["quick", "slow"]
 expect "values", [slow.value(5), quick.value(5)], [:slow, :quick]
 expect "states", [slow.fulfilled?, slow.rejected?, slow.complete?, slow.pending?], [true, false, true, false]
-started = now
-expect "waits its delay", Concurrent::ScheduledTask.execute(0.2, executor: one) { now - started >= 0.2 }.value(5), true
+[0.2, 0.05].each do |delay|
+  started = now
+  expect "waits its delay", Concurrent::ScheduledTask.execute(delay, executor: one) { now - started >= delay }.value(5), true
+end
 
 bad = Concurrent::ScheduledTask.execute(0.05, executor: one) { raise "boom" }
 after = Concurrent::ScheduledTask.execute(0.1, executor: one) { "after" }
@@ -48,7 +53,6 @@ expect "no such executor", refusal { Concurrent::ScheduledTask.execute(1, execut
 
 expect "no executor", Concurrent::ScheduledTask.execute(0.02) { :own }.value(5), :own
 expect "nil for the executor", Concurrent::ScheduledTask.execute(0.02, executor: nil) { :own }.value(5), :own
-gate = Queue.new
 2.times { Concurrent::ScheduledTask.execute(0.02) { seen.push("in"); gate.pop; seen.push("out") } }
 expect "without one, both run together", [seen.pop, seen.pop], ["in", "in"]
 2.times { gate.push(1) }
@@ -70,9 +74,15 @@ lazy = Concurrent::ScheduledTask.new(0.02, executor: one) { :lazy }
 expect "new does not start it", [lazy.unscheduled?, lazy.pending?, lazy.complete?, lazy.initial_delay], [true, false, false, 0.02]
 expect "execute does", [lazy.execute.equal?(lazy), lazy.value(5), lazy.execute.equal?(lazy)], [true, :lazy, true]
 
-gone = Concurrent::ScheduledTask.execute(0.1, executor: one) { seen.push("cancelled") }
+gone = Concurrent::ScheduledTask.execute(60, executor: one) { seen.push("cancelled") }
+expect "a longer delay does not hold it up", Concurrent::ScheduledTask.execute(0.02, executor: one) { :short }.value(5), :short
 expect "cancel", [gone.cancel, gone.rejected?, gone.value(5), gone.cancel], [true, true, nil, false]
 expect "its reason", gone.reason.is_a?(Concurrent::CancelledOperationError), true
+one.post { gate.pop }
+soon = Concurrent::ScheduledTask.execute(0.1, executor: one) { seen.push("cancelled") }
+soon.cancel
+gate.push(1)
+expect "cancelled before it ran", [soon.rejected?, soon.value(5)], [true, nil]
 expect "a cancelled task does not run", Concurrent::ScheduledTask.execute(0.2, executor: one) { seen.empty? }.value(5), true
 expect "cancel after the end", [lazy.cancel, lazy.value(5)], [false, :lazy]
 busy = Concurrent::ScheduledTask.execute(0.02, executor: one) { seen.push("busy"); gate.pop }
