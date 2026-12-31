@@ -6393,6 +6393,24 @@ impl Analyzer {
         ctx.super_method = Some((class_id.clone(), method.name.clone(), ctx.class_side));
         if ctx.instance_body {
             self.action_names.bind(&mut ctx.ivar_bindings, class_id, &method.name);
+            // Seed `@view_context` for `Turbo::Streams::TagBuilder` instance
+            // methods and modules whose sole includer is `Turbo::Streams::TagBuilder`
+            // (so `ctx.self_ty` is `Turbo::Streams::TagBuilder`). A module also
+            // included into a class other than `TagBuilder` keeps itself as its
+            // lookup owner (`module_self_types` / `sole_includer_of_modules`),
+            // so bare `action(...)` and `@view_context.*` calls fail honestly.
+            if matches!(
+                ctx.self_ty.as_ref(),
+                Some(Ty::Class { id, .. })
+                    if id.0.as_str() == crate::ingest::load_hooks::TURBO_STREAMS_TAG_BUILDER_CLASS
+            ) {
+                ctx.ivar_bindings
+                    .entry(Symbol::from("view_context"))
+                    .or_insert_with(|| Ty::Class {
+                        id: ClassId(Symbol::from("Turbo::Streams::ViewContext")),
+                        args: vec![].into(),
+                    });
+            }
         }
         // A Module hook's implicit self mixes in while the includer's body loads; an explicit existing class is still a live change
         ctx.building_self = ctx.class_side

@@ -4073,6 +4073,89 @@ fn report_family_only_includes(app: &App, target: BuildTarget) {
     }
 }
 
+/// Custom `Turbo::Streams::TagBuilder` actions registered via
+/// `ActiveSupport.on_load(:turbo_streams_tag_builder)` run on the CRuby/JRuby
+/// overlay only. Refuse both the reopens and any view/controller calls on every
+/// other target (evaluated outside `view_calls`'s diagnostic-discarding scope).
+fn report_turbo_streams_tag_builder(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby) {
+        return;
+    }
+    let tb_name = crate::ingest::load_hooks::TURBO_STREAMS_TAG_BUILDER_CLASS;
+    for lc in app.library_classes.iter().filter(|c| c.name.0.as_str() == tb_name) {
+        let span = lc
+            .methods()
+            .next()
+            .map(|m| m.name_span)
+            .or_else(|| lc.include_spans().next().copied())
+            .unwrap_or(lc.parent_span);
+        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+            span,
+            Some(crate::ident::Symbol::from(target.as_str())),
+            "ActiveSupport.on_load(:turbo_streams_tag_builder)",
+            format!(
+                "custom `{tb_name}` extensions via `ActiveSupport.on_load(:turbo_streams_tag_builder)` \
+                 are only supported on the CRuby and JRuby targets"
+            ),
+        ));
+    }
+    let custom = crate::lower::turbo_stream_forms::custom_turbo_stream_actions(&app.library_classes);
+    if custom.is_empty() {
+        return;
+    }
+    fn walk_calls(
+        expr: &crate::expr::Expr,
+        custom: &crate::det::HashSet<String>,
+        target: BuildTarget,
+    ) {
+        if let crate::expr::ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node
+            && custom.contains(method.as_str())
+        {
+            let is_tb = crate::lower::turbo_stream_forms::is_builder(recv)
+                || matches!(&*recv.node, crate::expr::ExprNode::Var { name, .. } if name.as_str() == "turbo_stream")
+                || matches!(
+                    &recv.ty,
+                    Some(crate::ty::Ty::Class { id, .. })
+                        if id.0.as_str() == crate::ingest::load_hooks::TURBO_STREAMS_TAG_BUILDER_CLASS
+                );
+            if is_tb {
+                crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+                    expr.span,
+                    Some(crate::ident::Symbol::from(target.as_str())),
+                    "turbo_stream custom action",
+                    format!(
+                        "`turbo_stream.{}` is a custom `Turbo::Streams::TagBuilder` action, \
+                         which is only supported on the CRuby and JRuby targets",
+                        method.as_str()
+                    ),
+                ));
+            }
+        }
+        expr.node.for_each_child(&mut |child| walk_calls(child, custom, target));
+    }
+    for controller in &app.controllers {
+        for action in controller.actions() {
+            walk_calls(&action.body, &custom, target);
+        }
+        for method in controller.class_methods() {
+            walk_calls(&method.body, &custom, target);
+        }
+    }
+    for view in &app.views {
+        walk_calls(&view.body, &custom, target);
+    }
+    for model in &app.models {
+        for method in model.methods() {
+            walk_calls(&method.body, &custom, target);
+        }
+    }
+    for lc in app.library_classes.iter().filter(|c| c.name.0.as_str() != tb_name) {
+        for method in lc.methods() {
+            walk_calls(&method.body, &custom, target);
+        }
+    }
+}
+
 fn report_ruby_only_sends(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby
         | BuildTarget::Spinel | BuildTarget::Roda) {
@@ -5560,6 +5643,7 @@ fn target_files_inner(
     report_self_bindings(app, target);
     report_ruby_only_sends(app, target);
     report_family_only_includes(app, target);
+    report_turbo_streams_tag_builder(app, target);
     report_reader_overrides(app, target);
     report_untranslated_spaceship(app, target);
     report_core_calls(app, target);

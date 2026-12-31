@@ -1598,6 +1598,28 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 }
             }
         }
+        // Custom `ActiveSupport.on_load(:turbo_streams_tag_builder)` action:
+        // lower to `Turbo::Streams::TagBuilder.new(Turbo::Streams::ViewContext.new(
+        // ActionController::Current.controller, prefixes: [...])).<method>(*args, &block)`.
+        if super::helpers::is_turbo_stream_builder(recv.as_ref())
+            && ctx.custom_turbo_stream_actions.contains(method.as_str())
+        {
+            let call = emit_custom_turbo_stream_call(method, sa, block.as_ref(), inner.span, ctx);
+            // Real templates (`*.turbo_stream.erb`, `*.html.erb`) escape `<%= ... %>`
+            // output unless it is `html_safe?` (matching Rails ERB, where a custom
+            // action returning a plain String like `"<script>x</script>"` or
+            // `[a, b].join` is escaped while `turbo_stream_action_tag`'s `SafeString`
+            // passes through unescaped — `SafeString#to_s` returns `self`).
+            // Compiler-synthesized `view_calls` wrappers (controller `render turbo_stream:`
+            // and `ActionView::TestCase` helper calls) stay raw, matching `turbo-rails`'s
+            // `:turbo_stream` renderer (`engine.rb:81-84`).
+            let out = if ctx.synthetic_view_call {
+                call
+            } else {
+                view_helpers_call("html_escape", vec![coerce_to_s(call)])
+            };
+            return vec![accumulator_append_call(out, ctx)];
+        }
         // Recognized the builder but not this spelling. Left in
         // source shape, where `turbo_stream` resolves to nothing, so say
         // so rather than emitting a call that silently won't run.
@@ -2208,6 +2230,179 @@ fn turbo_stream_collection_fragment(
 
 fn frame_record(e: &Expr, ctx: &ViewCtx) -> bool {
     !matches!(e.ty, Some(crate::ty::Ty::Str | crate::ty::Ty::Sym | crate::ty::Ty::Int)) && super::turbo_frames::names_a_record(e, &ctx.model_singulars) || super::helpers::is_model_typed(e, ctx)
+}
+
+/// Lower a custom `ActiveSupport.on_load(:turbo_streams_tag_builder)` call
+/// (`turbo_stream.<custom>(*args, &block)`) in a view template to:
+///
+///   Turbo::Streams::TagBuilder.new(
+///     Turbo::Streams::ViewContext.new(
+///       ActionController::Current.controller,
+///       prefixes: [...]
+///     )
+///   ).<custom>(*rewritten_args, &capture_block)
+fn emit_custom_turbo_stream_call(
+    method: &Symbol,
+    sa: &[Expr],
+    block: Option<&Expr>,
+    span: Span,
+    ctx: &ViewCtx,
+) -> Expr {
+    let rewritten_args: Vec<Expr> = sa.iter().map(|a| rewrite_helpers_in_expr(a, ctx)).collect();
+    let lowered_block = block.map(|blk| match &*blk.node {
+        ExprNode::Lambda {
+            params,
+            extra_params,
+            rest_param,
+            block_param,
+            block_locals,
+            body,
+            block_style,
+        } => {
+            let seq_id = ctx.temp_seq.get();
+            ctx.temp_seq.set(seq_id + 1);
+            let cap = if seq_id == 0 {
+                "_ts_cap".to_string()
+            } else {
+                format!("_ts_cap_{seq_id}")
+            };
+            let bound = params
+                .iter()
+                .chain(extra_params.iter().map(|p| &p.name))
+                .chain(rest_param.iter())
+                .chain(block_param.iter())
+                .chain(block_locals.iter())
+                .map(|p| p.as_str().to_string());
+            let cap_ctx = ViewCtx {
+                accumulator: cap.clone(),
+                in_kept_block: true,
+                ..ctx.with_locals(bound)
+            };
+            let mut body_stmts = vec![assign_accumulator_string_new(&cap)];
+            body_stmts.extend(walk_block_content(body, &cap_ctx));
+            body_stmts.push(send(
+                Some(accumulator_result_ref(&cap)),
+                "html_safe",
+                Vec::new(),
+                None,
+                false,
+            ));
+            Expr::new(
+                blk.span,
+                ExprNode::Lambda {
+                    params: params.clone(),
+                    extra_params: extra_params.clone(),
+                    rest_param: rest_param.clone(),
+                    block_param: block_param.clone(),
+                    block_locals: block_locals.clone(),
+                    body: seq(body_stmts),
+                    block_style: *block_style,
+                },
+            )
+        }
+        _ => rewrite_helpers_in_expr(blk, ctx),
+    });
+
+    let current_ctrl = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                span,
+                ExprNode::Const {
+                    path: vec![Symbol::from("ActionController"), Symbol::from("Current")],
+                },
+            )),
+            method: Symbol::from("controller"),
+            args: Vec::new(),
+            block: None,
+            parenthesized: false,
+        },
+    );
+
+    let prefixes: Vec<&str> = if !ctx.lookup_prefixes.is_empty() {
+        ctx.lookup_prefixes.iter().map(String::as_str).collect()
+    } else if !ctx.resource_dir.is_empty() && !ctx.synthetic_view_call {
+        vec![ctx.resource_dir.as_str()]
+    } else {
+        Vec::new()
+    };
+
+    let mut vc_args = vec![current_ctrl];
+    if !prefixes.is_empty() {
+        let prefix_elems = prefixes
+            .into_iter()
+            .map(|p| Expr::new(span, ExprNode::Lit { value: Literal::Str { value: p.to_string() } }))
+            .collect();
+        vc_args.push(Expr::new(
+            span,
+            ExprNode::Hash {
+                entries: vec![(
+                    Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("prefixes") } }),
+                    Expr::new(
+                        span,
+                        ExprNode::Array {
+                            elements: prefix_elems,
+                            style: crate::expr::ArrayStyle::Brackets,
+                        },
+                    ),
+                )],
+                kwargs: true,
+            },
+        ));
+    }
+
+    let vc_new = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                span,
+                ExprNode::Const {
+                    path: vec![
+                        Symbol::from("Turbo"),
+                        Symbol::from("Streams"),
+                        Symbol::from("ViewContext"),
+                    ],
+                },
+            )),
+            method: Symbol::from("new"),
+            args: vc_args,
+            block: None,
+            parenthesized: true,
+        },
+    );
+
+    let tb_new = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                span,
+                ExprNode::Const {
+                    path: vec![
+                        Symbol::from("Turbo"),
+                        Symbol::from("Streams"),
+                        Symbol::from("TagBuilder"),
+                    ],
+                },
+            )),
+            method: Symbol::from("new"),
+            args: vec![vc_new],
+            block: None,
+            parenthesized: true,
+        },
+    );
+
+    let mut call = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(tb_new),
+            method: method.clone(),
+            args: rewritten_args,
+            block: lowered_block,
+            parenthesized: true,
+        },
+    );
+    call.ty = Some(crate::ty::Ty::Str);
+    call
 }
 
 /// What a captured block writes: a template's own buffer, or what a block of Ruby (`{ tag.p "x" }`) answers.
@@ -2845,6 +3040,14 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
         let mut built = seq(out);
         built.inherit_span(e.span);
         return built;
+    }
+    // Custom `ActiveSupport.on_load(:turbo_streams_tag_builder)` action in
+    // expression position (e.g. `<% tag = turbo_stream.toast(...) %>`).
+    if let ExprNode::Send { recv, method, args, block, .. } = &*e.node
+        && super::helpers::is_turbo_stream_builder(recv.as_ref())
+        && ctx.custom_turbo_stream_actions.contains(method.as_str())
+    {
+        return emit_custom_turbo_stream_call(method, args, block.as_ref(), e.span, ctx);
     }
     // `render "partial", ...` in expression / block-return position (e.g.
     // `<%= RequestTiming.span(:header_view) { render "shared/foo", ... } %>`):
@@ -3877,6 +4080,8 @@ mod tests {
             nested_assigned_locals: Vec::new(),
             arg_name: String::new(),
             resource_dir: String::new(),
+            synthetic_view_call: false,
+            lookup_prefixes: Vec::new(),
             accumulator: "io".to_string(),
             form_records: Vec::new(),
             nullable_locals: Default::default(),
@@ -3901,6 +4106,7 @@ mod tests {
             route_helper_names: Default::default(),
             app_helper_names: Default::default(),
             view_context_helpers: Default::default(),
+            custom_turbo_stream_actions: Default::default(),
             direct_route_helpers: Default::default(),
             i18n: Default::default(),
             route_helper_arity: Default::default(),

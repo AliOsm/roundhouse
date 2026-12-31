@@ -179,6 +179,7 @@ pub fn ingest_template(
         broadcast_locals: Vec::new(),
         any_record: false,
         jbuilder: false,
+        synthetic_view_call: false,
         format: Symbol::from(format),
         locals: Row::closed(),
         body,

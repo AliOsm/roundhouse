@@ -127,6 +127,7 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<(App, Vec<Diag
                 broadcast_locals: Vec::new(),
                 any_record: false,
                 jbuilder: false,
+                synthetic_view_call: false,
             });
             lowered.helper_views.insert(view.clone(), method);
         }
