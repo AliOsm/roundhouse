@@ -6699,7 +6699,7 @@ pub(super) fn is_module_protocol(method: &Symbol) -> bool {
 }
 
 /// The Module protocol names that only read a class, which a strict emit has no class object to answer.
-pub(super) fn is_module_query(method: &Symbol) -> bool {
+pub(crate) fn is_module_query(method: &Symbol) -> bool {
     matches!(method.as_str(),
         "const_defined?" | "const_get" | "constants" | "method_defined?" | "public_method_defined?"
         | "private_method_defined?" | "instance_method" | "public_instance_method" | "instance_methods"

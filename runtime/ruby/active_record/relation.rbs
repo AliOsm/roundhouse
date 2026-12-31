@@ -142,6 +142,8 @@ module ActiveRecord
     @inverse_name: Symbol?
     @list_target: Array[Base]?
     @list_seeds: Hash[Symbol, untyped]
+    @owner_key: Symbol?
+    @owner_type: Symbol?
     @reordering: bool
     # Rails NullRelation — `none` / empty IN. Kept across spawn/chain.
     @null: bool
@@ -343,7 +345,7 @@ module ActiveRecord
     # array. Same over-claim as `map`/`collect` below.
     def preloaded: (untyped records, bool loaded) -> Relation
     def take_rows: (Array[Base] rows) -> Relation
-    def _null_without: (Symbol key) -> Relation
+    def _null_without: (Symbol key, ?Symbol? type) -> Relation
     def refuse_unsaved_owner: () -> void
     def list_owner: () -> Base?
     def list_name: () -> Symbol?
@@ -458,7 +460,6 @@ module ActiveRecord
     def first_rows: (Integer count) -> Array[Base]
     def key_model: () -> Base
     def key_table: () -> String
-    def unordered?: () -> bool
     def key_sql: () -> String
     def key_order: (String direction) -> String
     def key_condition: (untyped key) -> String
@@ -592,6 +593,7 @@ module ActiveRecord
     def first_or_create: (?Hash[Symbol, untyped] attributes) ?{ (Base) -> void } -> Base
     def first_or_create!: (?Hash[Symbol, untyped] attributes) ?{ (Base) -> void } -> Base
     def new_in_scope: (Hash[Symbol, untyped] attributes) -> Base
+    def keep_owner: (Base made, Symbol? key) -> nil
     def find_or_create_by: (Hash[Symbol, untyped] conditions, ?Hash[Symbol, Symbol] lookup_keys) ?{ (Base) -> void } -> Base
     def create: (?Hash[Symbol, untyped] conditions) -> Base
     def create!: (?Hash[Symbol, untyped] conditions) -> Base

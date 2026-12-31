@@ -446,6 +446,11 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         RenderAttrs { attrs } => {
             Some(view_helpers_call("render_attrs", vec![rewrite_helpers_in_expr(attrs, ctx)]))
         }
+        HamlAttrs { attrs } => Some(view_helpers_call("haml_attrs", vec![rewrite_helpers_in_expr(attrs, ctx)])),
+        HamlObject { args } => Some(view_helpers_call("haml_object", args.iter().map(|a| rewrite_helpers_in_expr(a, ctx)).collect())),
+        HamlMerge { first, rest } => {
+            Some(view_helpers_call("haml_merge", vec![rewrite_helpers_in_expr(first, ctx), rewrite_helpers_in_expr(rest, ctx)]))
+        }
         HamlClass { static_classes, value } => Some(view_helpers_call(
             "haml_class",
             vec![rewrite_helpers_in_expr(static_classes, ctx), rewrite_helpers_in_expr(value, ctx)],

@@ -1280,6 +1280,7 @@ fn classify_hydration_setter(lc: &LibraryClass, setter: &Symbol, read_kind: Read
         }
         while let Some((last, rest)) = slice.split_last() {
             if matches!(&*last.node, ExprNode::Lit { value: Literal::Nil })
+                || matches!(&*last.node, ExprNode::Var { name, .. } if *name == param.name)
                 || is_fresh_instance_noop_ivar_reset(last)
             {
                 slice = rest;
@@ -2332,7 +2333,7 @@ fn dedup_update_methods(lc: &mut LibraryClass) {
     let (prefix, save_call, save_bang_call, self_ref_tail) = {
         let ExprNode::Seq { exprs: u_exprs } = &*lc.method_at(upd_idx).body.node else { return };
         let ExprNode::Seq { exprs: b_exprs } = &*lc.method_at(bang_idx).body.node else { return };
-        if u_exprs.len() < 4 || b_exprs.len() != u_exprs.len() + 1 {
+        if u_exprs.len() < 3 || b_exprs.len() != u_exprs.len() + 1 {
             return;
         }
         let u_last = &u_exprs[u_exprs.len() - 1];

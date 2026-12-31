@@ -252,6 +252,9 @@ module ActiveRecord
       # association's name (`_inversed_from`); nil for any other relation.
       @inverse_owner = nil
       @inverse_name = nil
+      # The columns that have the owner's id and, for `as:`, its class.
+      @owner_key = nil
+      @owner_type = nil
       # The owner's own rows of it, when they were loaded, and what the list gives each of its records.
       @list_target = nil
       @list_seeds = @scope_attributes
@@ -2620,7 +2623,9 @@ module ActiveRecord
     # NULL. The key is read off this relation, not off the owner again: an owner
     # that is a call (`Cart.create!.items`) runs once. A key `where` did not
     # record says nothing of the owner.
-    def _null_without(key)
+    def _null_without(key, type = nil)
+      @owner_key = key
+      @owner_type = type
       return self unless @scope_attributes.fetch(key, true).nil?
       @unsaved_owner = true
       none!
@@ -3458,10 +3463,7 @@ module ActiveRecord
       rows.length == 0 ? nil : rows[0]
     end
 
-    # `take` — a row with no ordering imposed. Rails leaves the order
-    # to the database; SQLite hands back the lowest rowid, which is the
-    # row `first` orders to, so one query shape serves both. Rails'
-    # `take` puts its own limit in place of the relation's.
+    # `take` leaves the order to the database and replaces the relation's limit.
     def take
       loaded = @records
       return row_at(loaded, 0) unless loaded.nil?
@@ -3605,7 +3607,7 @@ module ActiveRecord
     # when it has no order of its own.
     def ordered_spawn
       rel = unloaded_spawn
-      rel.order_sql!(key_order("ASC")) if @orders.empty?
+      rel.order_sql!(key_order("ASC")) if @orders.empty? && !@model.primary_key.nil?
       rel
     end
 
@@ -3618,17 +3620,13 @@ module ActiveRecord
       @table
     end
 
-    def unordered?
-      @orders.empty?
-    end
-
     # The key as SQL. `composite_key.rb` answers these for a key of several columns.
     def key_sql
       "#{@table}.#{@model.primary_key}"
     end
 
     def key_order(direction)
-      "#{key_sql} #{direction}"
+      "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(@model.primary_key)} #{direction}"
     end
 
     # The rows of a key or of several, as `where(primary_key => key)` writes them.
@@ -3680,9 +3678,10 @@ module ActiveRecord
       "#{key_sql} AS #{key_names_sql}"
     end
 
-    # The first row where the database has the rows in the order of their key.
+    # A scan can follow an index in a different order from the primary key.
+    # Apply the implicit order only to this read, leaving the caller's relation alone.
     def first_row
-      one_row
+      ordered_spawn.one_row
     end
 
     # `rows[index]`. A helper, as `loaded_tail` is, so the loaded rows
@@ -3707,11 +3706,6 @@ module ActiveRecord
     # receiver keeps `Array#first(n)` — lobsters' `split.first(words * 2)`
     # must not be rewritten.
     #
-    # Also a TERMINAL, so the borrowed `@limit` is restored — as
-    # `first` and `pick` already do — and the one-page load is not
-    # left memoized. Otherwise a relation that is paged and then
-    # counted carries the page size into the count.
-    #
     # Loaded: the head of the rows in hand. A smaller `limit` the chain
     # already has stays (`limit(1).first(2)` is one record), and a count or
     # a limit below one asks for nothing: `LIMIT -1` would be every row.
@@ -3728,12 +3722,9 @@ module ActiveRecord
     end
 
     def first_rows(count)
-      prior = @limit
-      @limit = count
-      rows = to_a
-      @limit = prior
-      unload_records
-      rows
+      rel = ordered_spawn
+      rel.limit!(count)
+      rel.to_a
     end
 
     # Last n in relation order (Rails does not reverse the page).
@@ -5297,9 +5288,24 @@ module ActiveRecord
       created
     end
 
-    # A new record of the relation's: a given value wins over its scope's.
+    # A new record of the relation's: a given value wins over its scope's. In an owner's list no computed default waits,
+    # as Rails' `build_record` reads what the record changes.
     def new_in_scope(attributes)
-      @model.new(scope_attributes.merge(attributes))
+      made = @model.new(scope_attributes.merge(attributes))
+      unless list_owner.nil?
+        keep_owner(made, @owner_key)
+        keep_owner(made, @owner_type)
+        made._take_late_defaults
+      end
+      made
+    end
+
+    # The list's owner stands over whatever was given, as Rails assigns it once more (`Association#initialize_attributes`).
+    def keep_owner(made, key)
+      return nil if key.nil?
+      value = scope_attributes.fetch(key, nil)
+      made[key] = value unless value.nil? || made[key] == value
+      nil
     end
 
     # Rails' `find_or_create_by` — the first row matching `conditions`,
@@ -5377,7 +5383,10 @@ module ActiveRecord
     end
 
     def build(conditions)
-      new_in_scope(conditions)
+      built = new_in_scope(conditions)
+      # As in a list: an association's `build` comes here too.
+      built._take_late_defaults
+      built
     end
 
     # ---- SQL composition --------------------------------------------

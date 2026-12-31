@@ -123,6 +123,11 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub attribute_defaults: IndexMap<Symbol, crate::expr::Expr>,
 
+    /// The columns a subclass gives a default that is not a literal (`lower::sti_subclass_callbacks`): run at the first
+    /// read, which is the model's own method (`lower::model_to_library::late_defaults`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub subclass_late_defaults: std::collections::BTreeSet<Symbol>,
+
     /// The association a subclass declares with a `dependent:` (`ingest::sti_validations`), and the test its records pass:
     /// the model has it for all, but another's row of the same number is not the record's to destroy.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
@@ -1442,6 +1447,10 @@ pub struct LibraryClass {
     /// and a module never does, so `Mod[X]` on one stays a `[]` send.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_sorbet_generic: bool,
+    /// True when the class or module included an `ActionView::Helpers::*`
+    /// marker module that ingest drops from `includes`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub includes_view_helpers: bool,
 }
 
 impl LibraryClass {
@@ -1460,6 +1469,7 @@ impl LibraryClass {
             origin: None,
             conditional_definitions: Vec::new(),
             is_sorbet_generic: false,
+            includes_view_helpers: false,
         }
     }
 

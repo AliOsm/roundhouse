@@ -271,6 +271,10 @@ mod importmap_preloads;
 mod importmap_map_app;
 #[path = "spinel_toolchain/importmap_map.rs"]
 mod importmap_map;
+#[path = "support/asset_host_app.rs"]
+mod asset_host_app;
+#[path = "spinel_toolchain/asset_host.rs"]
+mod asset_host;
 #[path = "support/command_argument_parens_app.rs"]
 mod command_argument_parens_app;
 #[path = "spinel_toolchain/command_argument_parens.rs"]
@@ -2104,6 +2108,10 @@ mod view_begin_rescue;
 mod paginate_helper_app;
 #[path = "spinel_toolchain/paginate_helper.rs"]
 mod paginate_helper;
+#[path = "support/page_links_app.rs"]
+mod page_links_app;
+#[path = "spinel_toolchain/page_links.rs"]
+mod page_links;
 #[path = "support/date_select_app.rs"]
 mod date_select_app;
 #[path = "spinel_toolchain/date_select.rs"]
@@ -2285,6 +2293,10 @@ mod attribute_column_type;
 mod temporal_column_default_app;
 #[path = "spinel_toolchain/temporal_column_default.rs"]
 mod temporal_column_default;
+#[path = "support/haml_forms_app.rs"]
+mod haml_forms_app;
+#[path = "spinel_toolchain/haml_forms.rs"]
+mod haml_forms;
 #[path = "support/haml_attributes_app.rs"]
 mod haml_attributes_app;
 #[path = "spinel_toolchain/haml_attributes.rs"]

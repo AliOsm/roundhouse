@@ -457,6 +457,10 @@ mod hstore_fixtures;
 mod hstore_records;
 #[path = "emit_and_run/attribute_writes.rs"]
 mod attribute_writes;
+#[path = "emit_and_run/late_defaults.rs"]
+mod late_defaults;
+#[path = "emit_and_run/text_writer_given_value.rs"]
+mod text_writer_given_value;
 #[path = "emit_and_run/store_accessor.rs"]
 mod store_accessor;
 #[path = "emit_and_run/rspec_specs.rs"]
@@ -1486,6 +1490,8 @@ mod cross_class_constants;
 mod regex_literal_hash_guard;
 #[path = "emit_and_run/stdlib_values.rs"]
 mod stdlib_values;
+#[path = "emit_and_run/process_wnohang.rs"]
+mod process_wnohang;
 #[path = "emit_and_run/numericality_allow_nil_blank.rs"]
 mod numericality_allow_nil_blank;
 #[path = "emit_and_run/stdlib_email_regexp.rs"]
@@ -22832,6 +22838,10 @@ mod importmap_preloads;
 mod importmap_map_app;
 #[path = "emit_and_run/importmap_map.rs"]
 mod importmap_map;
+#[path = "support/asset_host_app.rs"]
+mod asset_host_app;
+#[path = "emit_and_run/asset_host.rs"]
+mod asset_host;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]
@@ -23013,6 +23023,8 @@ mod computed_class_constants;
 mod guarded_absent_constant;
 #[path = "emit_and_run/concurrent_map_default.rs"]
 mod concurrent_map_default;
+#[path = "emit_and_run/concurrent_executors.rs"]
+mod concurrent_executors;
 #[path = "emit_and_run/time_subclass_constructor.rs"]
 mod time_subclass_constructor;
 #[path = "emit_and_run/included_instance_eval_extend.rs"]
@@ -24743,6 +24755,8 @@ mod deprecation_assertions;
 mod enqueued_jobs_with;
 #[path = "emit_and_run/execution_context_per_test.rs"]
 mod execution_context_per_test;
+#[path = "emit_and_run/setup_block_next_and_condition.rs"]
+mod setup_block_next_and_condition;
 #[path = "emit_and_run/included_setup_block_self.rs"]
 mod included_setup_block_self;
 #[path = "emit_and_run/private_lifecycle_hooks.rs"]
@@ -24994,6 +25008,10 @@ mod json_update_columns;
 mod paginate_helper_app;
 #[path = "emit_and_run/paginate_helper.rs"]
 mod paginate_helper;
+#[path = "support/page_links_app.rs"]
+mod page_links_app;
+#[path = "emit_and_run/page_links.rs"]
+mod page_links;
 #[path = "support/date_select_app.rs"]
 mod date_select_app;
 #[path = "emit_and_run/date_select.rs"]
@@ -25889,6 +25907,10 @@ mod attribute_column_type;
 mod temporal_column_default_app;
 #[path = "emit_and_run/temporal_column_default.rs"]
 mod temporal_column_default;
+#[path = "support/haml_forms_app.rs"]
+mod haml_forms_app;
+#[path = "emit_and_run/haml_forms.rs"]
+mod haml_forms;
 #[path = "support/haml_attributes_app.rs"]
 mod haml_attributes_app;
 #[path = "emit_and_run/haml_attributes.rs"]

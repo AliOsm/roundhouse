@@ -710,6 +710,7 @@ fn ingest_registered_model(
         enum_defaults,
         enum_validated,
         attribute_defaults: IndexMap::new(),
+        subclass_late_defaults: Default::default(),
         class_attr_defaults,
         lexical_shadows: {
             let mut shadows = enum_constants.shadowed_bare_names(&enum_owners, crate::lower::serialize::SHADOWABLE);
@@ -2060,6 +2061,7 @@ pub(super) fn expand_class_body_dsl(
         call,
         file,
         leading_comments,
+        class_consts,
         resolve_constant,
     )? {
         Some(items) => return Ok(Some(ClassBodyExpansion::DelegatedType(items))),
@@ -5365,7 +5367,7 @@ impl ClassConsts {
         None
     }
 
-    fn enum_load_labels(&self, node: &Node<'_>) -> Option<Vec<String>> {
+    pub(super) fn enum_load_labels(&self, node: &Node<'_>) -> Option<Vec<String>> {
         let consumer_offset = node.location().start_offset();
         let can_use_load = match self.first_non_declarative_offset {
             None => true,
@@ -7048,7 +7050,7 @@ fn parse_callback(
 /// record. Anything else (a lambda with two parameters) is unmodeled and declines.
 /// `option` is `if` or `unless`, which an array of conditions asks for: Rails
 /// runs the callback when every `if` holds and no `unless` does.
-fn condition_option(option: &str, value: &ruby_prism::Node<'_>, file: &str) -> Option<Expr> {
+pub(super) fn condition_option(option: &str, value: &ruby_prism::Node<'_>, file: &str) -> Option<Expr> {
     let Some(array) = value.as_array_node() else { return callback_condition(value, file) };
     let mut conditions = Vec::new();
     for element in array.elements().iter() {
@@ -7394,7 +7396,7 @@ fn simple_condition_body_with<'pr>(
     if v.bad { None } else { Some(only) }
 }
 
-fn negate_condition(cond: Expr) -> Expr {
+pub(super) fn negate_condition(cond: Expr) -> Expr {
     Expr::new(
         Span::synthetic(),
         ExprNode::Send {
@@ -7407,7 +7409,7 @@ fn negate_condition(cond: Expr) -> Expr {
     )
 }
 
-fn and_condition(left: Expr, right: Expr) -> Expr {
+pub(super) fn and_condition(left: Expr, right: Expr) -> Expr {
     join_conditions(crate::expr::BoolOpKind::And, left, right)
 }
 
