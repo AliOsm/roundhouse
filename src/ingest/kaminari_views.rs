@@ -451,8 +451,8 @@ impl Call {
             return None;
         };
         let (scope, options) = args.split_first()?;
-        // The page asks it for three numbers.
-        if !plain(scope) || changes(scope) {
+        // One that changes something is written more than once, and among the others in the paginator's order.
+        if !plain(scope) || args.iter().any(changes) {
             return None;
         }
         let mut read = BTreeMap::new();
@@ -460,11 +460,6 @@ impl Call {
             [] => {}
             [options] => entries(options, &mut read)?,
             _ => return None,
-        }
-        // The paginator takes them in an order of its own.
-        let read_here = |e: &&Expr| !matches!(&*e.node, ExprNode::Lit { .. });
-        if read.values().any(changes) && read.values().filter(read_here).count() > 1 {
-            return None;
         }
         if [
             "views_prefix",

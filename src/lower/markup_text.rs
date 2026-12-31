@@ -341,6 +341,9 @@ struct Body<'a> {
     lambdas: HashMap<Symbol, Kind>,
     /// Locals handed to `safe_join`: Arrays whose elements are escaped as they go in.
     joined: HashSet<Symbol>,
+    /// Locals a kept lambda assigns, whenever it is called, that hold markup too: whether each value can be escaped as
+    /// it is assigned.
+    rewritten: HashMap<Symbol, bool>,
     /// What each `return` answers.
     returned: Kind,
     /// Whether the helper answers markup, so each value it returns is made so.
@@ -485,6 +488,7 @@ impl<'a> Body<'a> {
             vars: HashMap::default(),
             lambdas: HashMap::default(),
             joined: HashSet::default(),
+            rewritten: HashMap::default(),
             returned: Kind::Empty,
             markup: false,
             host: Host::Helper,
@@ -520,7 +524,27 @@ impl<'a> Body<'a> {
         for p in &method.params {
             body.joined.remove(&p.name);
         }
+        let mut kept = HashSet::default();
+        assigned_by_kept_lambdas(&method.body, false, &mut kept);
+        for name in kept {
+            let (mut plain, mut markup) = (!method.params.iter().any(|p| p.name == name), false);
+            body.assignments(&method.body, &name, &mut plain, &mut markup);
+            if markup {
+                body.rewritten.insert(name, plain);
+            }
+        }
         body
+    }
+
+    fn assignments(&self, e: &Expr, name: &Symbol, plain: &mut bool, markup: &mut bool) {
+        let var = |target: &LValue| matches!(target, LValue::Var { name: set, .. } if set == name);
+        match &*e.node {
+            ExprNode::Assign { target, value } if var(target) => *markup |= matches!(self.kind(value), Kind::Markup | Kind::Mixed),
+            ExprNode::OpAssign { target, .. } if var(target) => *plain = false,
+            ExprNode::MultiAssign { targets, .. } if targets.iter().any(var) => *plain = false,
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| self.assignments(c, name, plain, markup));
     }
 
     /// Escape text where the body joins it to markup, and answer what the body returns.
@@ -688,7 +712,10 @@ impl<'a> Body<'a> {
                     if self.joined.contains(&name) {
                         self.escape_elements(value);
                     }
-                    let kind = self.kind(value);
+                    if self.rewritten.get(&name) == Some(&true) {
+                        self.escape(value);
+                    }
+                    let kind = if self.rewritten.get(&name) == Some(&true) { Kind::Markup } else { self.kind(value) };
                     if let ExprNode::Lambda { body, .. } = &*value.node {
                         let kind = if self.outside_helpers() { Kind::Text } else { self.kind(body) };
                         self.lambdas.insert(name.clone(), kind);
@@ -792,7 +819,7 @@ impl<'a> Body<'a> {
             let joined = a.clone().join(b.clone());
             // The value of a tail branch is the method's: nothing reads the local after it.
             // Nor outside a helper, where a local is one thing throughout (`settle`).
-            if joined == Kind::Mixed && !tail && !self.outside_helpers() && (a == Kind::Markup) != (b == Kind::Markup) {
+            if joined == Kind::Mixed && self.rewritten.get(name) != Some(&false) && !tail && !self.outside_helpers() && (a == Kind::Markup) != (b == Kind::Markup) {
                 let text_side = if a == Kind::Markup { &mut *else_branch } else { &mut *then_branch };
                 if leaves(text_side) {
                     self.vars.insert(name.clone(), if a == Kind::Markup { a } else { b });
@@ -835,6 +862,7 @@ impl<'a> Body<'a> {
             return settled.get(name).cloned().unwrap_or(Kind::Text);
         }
         match self.vars.get(name) {
+            Some(Kind::Markup) if self.rewritten.get(name) == Some(&false) => Kind::Mixed,
             Some(kind) => kind.clone(),
             None => match self.params.iter().position(|p| p == name) {
                 Some(at) => Kind::Given(vec![at]),
@@ -1301,6 +1329,29 @@ fn assigned_locals(e: &Expr, out: &mut Vec<Symbol>) {
         out.push(name.clone());
     }
     e.node.for_each_child(&mut |c| assigned_locals(c, out));
+}
+
+/// The locals a lambda that is kept assigns (`rewrite = -> { label = name }`). A block runs where it is written.
+fn assigned_by_kept_lambdas(e: &Expr, within: bool, out: &mut HashSet<Symbol>) {
+    match &*e.node {
+        ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } if within => {
+            out.insert(name.clone());
+        }
+        ExprNode::MultiAssign { targets, .. } if within => {
+            out.extend(targets.iter().filter_map(|t| if let LValue::Var { name, .. } = t { Some(name.clone()) } else { None }));
+        }
+        ExprNode::Send { recv, method, args, block: Some(block), .. } => {
+            let keeps = matches!(method.as_str(), "lambda" | "proc" | "new");
+            recv.iter().chain(args).for_each(|c| assigned_by_kept_lambdas(c, within, out));
+            if let ExprNode::Lambda { body, .. } = &*block.node {
+                return assigned_by_kept_lambdas(body, within || keeps, out);
+            }
+            return assigned_by_kept_lambdas(block, within, out);
+        }
+        ExprNode::Lambda { body, .. } => return assigned_by_kept_lambdas(body, true, out),
+        _ => {}
+    }
+    e.node.for_each_child(&mut |c| assigned_by_kept_lambdas(c, within, out));
 }
 
 fn mentions(e: &Expr, name: &Symbol) -> bool {

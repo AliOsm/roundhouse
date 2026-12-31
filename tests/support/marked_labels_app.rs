@@ -33,6 +33,8 @@ const INDEX: &str = r##"<p>a<%= link_to "&laquo; <b>".html_safe, params[:url], r
 <p>n<% kept = "old" %><%= link_to(params[:on] ? (kept = "<b>on</b>".html_safe) : "off", "/") %></p>
 <p>o<% kept = "<old>" %><%= link_to(params[:on] ? (kept = "<b>on</b>".html_safe) : kept, "/") %></p>
 <p>p<%= marked(params[:on], params[:name]) %></p>
+<p>q<%= rewritten(params[:on], params[:name]) %></p>
+<p>r<%= rewritten_after(params[:on], params[:name]) %></p>
 "##;
 
 const HELPER: &str = r##"module ShelvesHelper
@@ -43,6 +45,24 @@ const HELPER: &str = r##"module ShelvesHelper
       label, _rest = [name, "x"]
     end
     content_tag(:i, label)
+  end
+
+  def rewritten(on, name)
+    label = name
+    rewrite = -> { label = name }
+    if on
+      label = "<b>on</b>".html_safe
+    else
+      rewrite.call
+    end
+    content_tag(:i, label)
+  end
+
+  def rewritten_after(on, name)
+    label = "<b>on</b>".html_safe
+    rewrite = -> { label = name }
+    rewrite.call unless on
+    label
   end
 end
 "##;
@@ -72,7 +92,9 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       'm<a href="/"><b>on</b></a>&lt;n&gt;',
       'n<a href="/"><b>on</b></a>',
       'o<a href="/"><b>on</b></a>',
-      'p<i><b>on</b></i>'
+      'p<i><b>on</b></i>',
+      'q<i><b>on</b></i>',
+      'r<b>on</b>'
     ], shown
   end
 
@@ -94,7 +116,9 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       'm<a href="/">off</a><i>x</i>',
       'n<a href="/">off</a>',
       'o<a href="/">&lt;old&gt;</a>',
-      'p<i>&lt;n&gt;</i>'
+      'p<i>&lt;n&gt;</i>',
+      'q<i>&lt;n&gt;</i>',
+      'r&lt;n&gt;'
     ], shown
   end
 end

@@ -75,7 +75,8 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
 end
 "##;
     app()
-        .write("app/views/shelves/list.html.erb", "<% widths = [2, 9] %><%= paginate @names, theme: \"gaps\", window: 1, left: widths.shift %><%= paginate @names, theme: \"near\" %>\n")
+        .write("app/helpers/shelves_helper.rb", "module ShelvesHelper\n  def next_width\n    @widths = [9, 2] if @widths.nil?\n    @widths.pop\n  end\nend\n")
+        .write("app/views/shelves/list.html.erb", "<%= paginate @names, theme: \"gaps\", window: 1, left: next_width %><%= paginate @names, theme: \"near\" %>\n")
         .write("app/views/kaminari/gaps/_paginator.html.erb", "<%= paginator.render do %><u><% each_page do |page| %><% if page.display_tag? %><%= page_tag page %><% elsif !page.was_truncated? %><%= gap_tag %><% end %><% end %></u><% end %>\n")
         .write("app/views/kaminari/gaps/_page.html.erb", "<%= page %>:<%= page.was_truncated? %>\n")
         .write("app/views/kaminari/gaps/_gap.html.erb", "-\n")
