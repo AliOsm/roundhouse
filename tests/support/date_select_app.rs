@@ -73,6 +73,7 @@ const INDEX: &str = r##"<p><%= select_date @at, start_year: 2025, end_year: 2026
 <p><%= select_date(@day, { discard_day: true, start_year: 2026, end_year: 2026 }, { class: "m" }) %></p>
 <p><%= select_date @at, prefix: "from", order: [:day, :month, :year], start_year: 2025, end_year: 2025 %></p>
 <p><%= select_date(@at, start_year: 2025, end_year: 2025) + "&" %></p>
+<p><%= link_to("a", "/loans") + "<&>" %></p>
 <p><%= select_date Date.new(10000, 1, 1), start_year: 10000, end_year: 10001 %></p>
 "##;
 
@@ -152,7 +153,8 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
     ]], found[1]
     assert_equal %w[from_day from_month from_year], found[2][1].map { |select| select.split.first }
     assert_equal ["%%%&amp;", 3], [found[3][0], found[3][1].size]
-    assert_equal "date_year date[year] 10000 selected=\"selected\":10000 10001:10001 2 #{chosen(10000)}", found[4][1][0]
+    assert_equal "date_year date[year] 10000 selected=\"selected\":10000 10001:10001 2 #{chosen(10000)}", found[5][1][0]
+    assert_equal '<a href="/loans">a</a>&lt;&amp;&gt;', found[4][0]
     assert_equal "date_month date[month] class=\"m\" 1:January 12:December 12 #{chosen(3, "March")}", rows("/loans?day=1")[1][1][1]
   end
 

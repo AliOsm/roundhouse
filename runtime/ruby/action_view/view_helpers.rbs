@@ -331,6 +331,9 @@ module ActionView
     def self.time_select_options: (String name, String id, Integer part, Integer selected, Integer count, String attrs) -> String
     def self.date_select_html: (String name, String id, bool positional, String layout, String value, String missing, String today, Integer first_year, Integer last_year, String months, bool two_digits, bool blank, String prompts, String separator, String attrs, String hidden_attrs) -> String
     def self.year_options: (Integer first, Integer last, Integer selected) -> String
+    def self.date_select_first: (bool blank, String prompts, Integer part) -> String
+    def self.month_options: (Array[String] labels, Integer selected) -> String
+    def self.day_options: (bool two_digits, Integer selected) -> String
     def self.select_option: (Integer value, Integer selected, String text) -> String
     def self.datetime_local_value_attr: (String | Integer | Float | bool | nil value) -> String
     def self.hex_digits?: (String s) -> bool
