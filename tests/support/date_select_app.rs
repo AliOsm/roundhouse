@@ -45,14 +45,17 @@ const CONTROLLER: &str = r##"class LoansController < ApplicationController
   end
 
   def create
-    given = params.require(:loan).permit(:due, :back)
     loan = case params[:cut]
-    when "slice" then Loan.create!(given.slice(:back))
-    when "except" then Loan.create!(given.except(:due))
-    else Loan.create!(given)
+    when "slice" then Loan.create!(loan_params.slice(:back))
+    when "except" then Loan.create!(loan_params.except(:due))
+    else Loan.create!(loan_params)
     end
     render plain: "#{loan.due}|#{loan.back}"
   end
+
+  private
+
+  def loan_params = params.require(:loan).permit(:due, :back)
 end
 "##;
 
