@@ -12691,7 +12691,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "OpenSSL::X509::Certificate" | "OpenSSL::PKey::RSA" | "OpenSSL::SSL::SSLSocket" | "OpenSSL::SSL::SSLContext"
         | "OpenSSL::ASN1" | "OpenSSL::ASN1::ASN1Data" | "OpenSSL::BN" | "BigDecimal"
         // `runtime/spinel/concurrent.rb` on spinel, the gem on the ruby family.
-        | "Concurrent::SingleThreadExecutor"
+        | "Concurrent::SingleThreadExecutor" | "Concurrent::ScheduledTask"
         // `runtime/ruby/ipaddr.rb` ships to spinel only; no strict runtime list carries it.
         | "IPAddr" | "IPAddr::InvalidAddressError"
         | "JSON::GeneratorError"

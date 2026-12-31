@@ -1131,6 +1131,24 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("wait", concurrent_ivar),
         ("value", Ty::Untyped),
         ("value!", Ty::Untyped),
+        ("reason", Ty::Untyped),
+    ]);
+    // An IVar, without the `set` and `fail` the gem keeps protected on it.
+    let scheduled_task = Ty::Class { id: ClassId(Symbol::from("Concurrent::ScheduledTask")), args: vec![].into() };
+    register_stdlib_class(classes, "Concurrent::ScheduledTask", &[("execute", scheduled_task.clone())], &[
+        ("execute", scheduled_task.clone()),
+        ("cancel", Ty::Bool),
+        ("initial_delay", Ty::Float),
+        ("unscheduled?", Ty::Bool),
+        ("pending?", Ty::Bool),
+        ("processing?", Ty::Bool),
+        ("complete?", Ty::Bool),
+        ("fulfilled?", Ty::Bool),
+        ("rejected?", Ty::Bool),
+        ("wait", scheduled_task),
+        ("value", Ty::Untyped),
+        ("value!", Ty::Untyped),
+        ("reason", Ty::Untyped),
     ]);
     // `Net::HTTP` — a real client on BOTH lanes: CRuby's own stdlib, and
     // spinel's `packages/net` (HTTPS included, since the openssl package

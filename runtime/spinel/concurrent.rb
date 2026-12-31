@@ -19,7 +19,8 @@
 #
 # ONLY THE SURFACE THE APP AND ITS SUITE REACH IS PORTED — `post`,
 # `shutdown`, `kill`, `wait_for_termination`, `completed_task_count`
-# and the size readers — plus `SingleThreadExecutor`, `CyclicBarrier#wait` for the
+# and the size readers — plus `SingleThreadExecutor`, `ScheduledTask`
+# without its rescheduling, `CyclicBarrier#wait` for the
 # race-condition test, and `Map`'s `[]` / `[]=` / `compute_if_absent` /
 # `clear` / `keys` / `each_pair` and its default block (Mutex+Hash; not the gem's lock-free table). The gem's tuning
 # knobs (`idletime`, `min_threads` pre-spawn) are accepted where a caller passes them and
@@ -47,6 +48,9 @@
 #   (matz/spinel#4462). Callers' blocks are theirs to write.
 module Concurrent
   class RejectedExecutionError < StandardError
+  end
+
+  class CancelledOperationError < StandardError
   end
 
   class ThreadPoolExecutor
@@ -370,7 +374,7 @@ module Concurrent
 
     def complete?
       done = false
-      @lock.synchronize { done = @state != :pending }
+      @lock.synchronize { done = settled? }
       done
     end
 
@@ -409,7 +413,7 @@ module Concurrent
     def wait(timeout = nil)
       deadline = timeout.nil? ? nil : Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout.to_f
       @lock.synchronize do
-        while @state == :pending
+        until settled?
           if deadline.nil?
             @cv.wait(@lock)
           else
@@ -439,6 +443,137 @@ module Concurrent
       end
       raise err if state == :rejected && !err.nil?
       val
+    end
+
+    def reason
+      err = nil
+      @lock.synchronize { err = @reason }
+      err
+    end
+
+    private
+
+    def settled?
+      @state == :fulfilled || @state == :rejected
+    end
+  end
+
+  # A thread waits for each task, where the gem keeps one timer thread and a queue: a green thread costs little.
+  class ScheduledTask < IVar
+    # Not `new(delay, &task)`: spinel refuses a caller's block that reads a local once `new` passes it on.
+    def self.execute(delay, options = {}, &task)
+      new(delay, options, task).execute
+    end
+
+    def initialize(delay, options = {}, held = nil, &block)
+      task = block || held
+      raise ArgumentError, "no block given" if task.nil?
+      raise ArgumentError, "seconds must be greater than zero" if delay.to_f < 0.0
+      options.each_key { |name| raise ArgumentError, "unknown keyword: #{name.inspect}" unless name == :executor }
+      executor = options[:executor]
+      raise ArgumentError, "executor not recognized by '#{executor}'" unless executor.nil? || executor.is_a?(ThreadPoolExecutor)
+      super()
+      @state = :unscheduled
+      @delay = delay.to_f
+      @executor = executor
+      @task = task
+    end
+
+    def initial_delay
+      @delay
+    end
+
+    def unscheduled?
+      in_state?(:unscheduled)
+    end
+
+    def pending?
+      in_state?(:pending)
+    end
+
+    def processing?
+      in_state?(:processing)
+    end
+
+    def execute
+      return self unless move(:unscheduled, :pending)
+      # The gem's timer hands a task this near to the executor in the caller's thread.
+      if @delay <= 0.01
+        hand_over
+      else
+        Thread.new do
+          wait(@delay)
+          begin
+            hand_over if pending?
+          rescue RejectedExecutionError
+            nil
+          end
+        end
+      end
+      self
+    end
+
+    def cancel
+      cancelled = false
+      @lock.synchronize do
+        if @state == :pending || @state == :unscheduled
+          @state = :rejected
+          @reason = CancelledOperationError.new
+          @cv.broadcast
+          cancelled = true
+        end
+        nil
+      end
+      cancelled
+    end
+
+    private :set, :fail
+
+    private
+
+    def in_state?(state)
+      here = false
+      @lock.synchronize { here = @state == state }
+      here
+    end
+
+    def move(from, to)
+      moved = false
+      @lock.synchronize do
+        if @state == from
+          @state = to
+          moved = true
+        end
+        nil
+      end
+      moved
+    end
+
+    def hand_over
+      if @executor.nil?
+        Thread.new { run }
+      else
+        @executor.post { run }
+      end
+      nil
+    end
+
+    def run
+      return unless move(:pending, :processing)
+      value = nil
+      reason = nil
+      begin
+        value = @task.call
+      rescue Exception => e
+        reason = e
+      end
+      @lock.synchronize do
+        @value = value
+        @reason = reason
+        @state = reason.nil? ? :fulfilled : :rejected
+        @cv.broadcast
+      end
+      nil
     end
   end
 end
