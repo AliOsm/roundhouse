@@ -115,6 +115,17 @@ class IPAddr
     @octets.length == 16
   end
 
+  def family
+    ipv4? ? 2 : 10
+  end
+
+  def native
+    return self unless ipv4_mapped?
+    v4 = "#{@octets[12]}.#{@octets[13]}.#{@octets[14]}.#{@octets[15]}"
+    return IPAddr.new("#{v4}/#{@prefix - 96}") if @prefix >= 96 && @prefix < 128
+    IPAddr.new(v4)
+  end
+
   # `::ffff:a.b.c.d` — an IPv4 address carried in an IPv6 one. The
   # stdlib answers every predicate below about the embedded address, so
   # the tests here reduce to the v4 ones on the last four octets.

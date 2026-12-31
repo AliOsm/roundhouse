@@ -394,8 +394,7 @@ fn calls(
                         (Some(ty), Some(col))
                             if !model.enums.contains_key(attr)
                                 && !super::markers::attribute_matches_column(ty.as_str(), col)
-                                && !(crate::lower::encrypts::encrypted_columns(model).contains(attr)
-                                    && crate::lower::column_slot::EncryptedCast::from_symbol(ty.as_str()).is_some()) =>
+                                && !crate::lower::column_slot::ColumnSlot::classify(col, model).has_encrypted_cast() =>
                         {
                             out.push(Unclaimed {
                                 span: expr.span,

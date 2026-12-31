@@ -45,6 +45,7 @@ ActiveRecord::Schema[8.0].define(version: 2026_01_01_000001) do
     t.string "kind"
     t.text "score"
     t.text "flag"
+    t.text "happened_at"
     t.text "payload"
     t.timestamps
   end
@@ -95,8 +96,10 @@ class Record < ApplicationRecord
 
   attribute :score, :decimal
   attribute :flag, :boolean
+  attribute :happened_at, :datetime
   encrypts :score
   encrypts :flag
+  encrypts :happened_at
 
   serialize :payload, coder: PayloadCoder, type: Hash
   encrypts :payload
@@ -106,14 +109,18 @@ class Record < ApplicationRecord
   end
 
   def self.ip_allowed?(cidr, ip)
-    IPAddr.new(cidr).include?(IPAddr.new(ip))
+    range = IPAddr.new(cidr)
+    address = IPAddr.new(ip).native
+    range.family == address.family && range.include?(address)
   end
 
   def self.union_ids_for(ids)
     t = arel_table
-    part1 = where(Arel::Nodes::In.new(t[:id], ids)).select(Arel::Nodes::As.new(Arel::Nodes.build_quoted(1), Arel.sql("bucket")), :id).arel
+    cond = Arel::Nodes::In.new(t[:id], ids).and(t[:id].gt(0))
+    part1 = where(cond).select(Arel::Nodes::As.new(Arel::Nodes.build_quoted(1), Arel.sql("bucket")), :id).arel
     part2 = where(Arel::Nodes::NotIn.new(t[:id], [-1])).select(Arel::Nodes::As.new(Arel::Nodes.build_quoted(2), Arel.sql("bucket")), :id).arel
-    union = Arel::Nodes::UnionAll.new(part1, part2)
+    part3 = where(cond).select(Arel::Nodes::As.new(Arel::Nodes.build_quoted(3), Arel.sql("bucket")), :id).arel
+    union = Arel::Nodes::UnionAll.new(Arel::Nodes::UnionAll.new(part1, part2), part3)
     aliased = Arel::Table.new(:u)
     query = Arel::SelectManager.new
       .from(Arel::Nodes::TableAlias.new(Arel::Nodes::Grouping.new(union), "u"))
@@ -192,16 +199,19 @@ class RecordTest < ActiveSupport::TestCase
   end
 
   test "encrypts composes with attribute :decimal and :boolean and lazy dirty baselines" do
-    rec = Record.new(kind: "alpha", score: "9.75", flag: "true")
+    t0 = Time.utc(2026, 1, 2, 12, 30, 0)
+    rec = Record.new(kind: "alpha", score: "9.75", flag: "true", happened_at: t0)
     assert_equal true, rec.score.finite?
     assert_equal 9.8, rec.score.round(1)
     assert_equal true, rec.flag
+    assert_equal t0.to_i, rec.happened_at.to_i
     rec.save!
 
     reloaded = Record.find(rec.id)
     assert_equal 9.75, reloaded.score
     assert_equal true, reloaded.score.finite?
     assert_equal true, reloaded.flag
+    assert_equal t0.to_i, reloaded.happened_at.to_i
     assert_equal false, reloaded.changed?
 
     reloaded.score = "12.5"
@@ -251,10 +261,13 @@ class RecordTest < ActiveSupport::TestCase
 
   test "IPAddr#include?, ActiveRecord::Base#to_param, ActiveModel::Name, ActionView::Base#output_buffer, and Arel nodes" do
     assert_equal true, Record.ip_allowed?("10.0.0.0/8", "10.1.2.3")
+    assert_equal true, Record.ip_allowed?("10.0.0.0/8", "::ffff:10.1.2.3")
     assert_equal false, Record.ip_allowed?("10.0.0.0/8", "192.168.1.1")
 
     item = StandaloneItem.new(name: "x")
     assert_nil item.to_param
+    unsaved_with_id = StandaloneItem.new(id: 7, name: "y")
+    assert_equal "7", unsaved_with_id.to_param
     item.save!
     assert_equal item.id.to_s, item.to_param
 
@@ -264,7 +277,13 @@ class RecordTest < ActiveSupport::TestCase
     assert_equal "Billing::Invoice", am.name
     assert_equal "invoice", am.param_key
     assert_equal "invoices", am.route_key
+    assert_equal "invoice", am.singular_route_key
     assert_equal :billing_invoice, am.i18n_key.to_s.tr("/", "_").to_sym
+
+    uncountable = ActiveModel::Name.new(StandaloneItem, nil, "Sheep")
+    assert_equal "sheep_index", uncountable.route_key
+    plural_model = ActiveModel::Name.new(StandaloneItem, nil, "People")
+    assert_equal "person", plural_model.singular_route_key
 
     view = ActionView::Base.new
     assert_equal "", view.output_buffer.to_s
@@ -275,7 +294,14 @@ class RecordTest < ActiveSupport::TestCase
     r1 = Record.create!(kind: "alpha")
     r2 = Record.create!(kind: "beta")
     rows = Record.union_ids_for([r1.id])
-    assert_equal [[1, r1.id], [2, r1.id], [2, r2.id]], rows
+    assert_equal [[1, r1.id], [2, r1.id], [2, r2.id], [3, r1.id]], rows
+
+    # Offset-only SelectManager and builder clauses on Relation#arel.
+    t = Record.arel_table
+    skipped = Arel::SelectManager.new(t).project(t[:id]).order(t[:id]).skip(1)
+    assert_equal [[r2.id]], Record.connection.select_rows(skipped)
+    filtered = Record.all.arel.where(Arel::Nodes::In.new(Arel.sql("id"), [r2.id])).project(Arel.sql("id"))
+    assert_equal [[r2.id]], Record.connection.select_rows(filtered)
   end
 end
 "#,

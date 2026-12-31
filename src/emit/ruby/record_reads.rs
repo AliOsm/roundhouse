@@ -340,7 +340,14 @@ fn rewrite_json_loads_to_raw_baselines(e: &mut Expr) -> bool {
         && path[0].as_str() == "ActiveSupport"
         && matches!(
             method.as_str(),
-            "cast_decimal" | "cast_integer" | "cast_float" | "cast_boolean" | "cast_date" | "cast_datetime"
+            "cast_decimal"
+                | "cast_integer"
+                | "cast_float"
+                | "cast_boolean"
+                | "cast_date"
+                | "cast_datetime"
+                | "parse_db_date"
+                | "parse_db_time"
         )
         && args.len() == 1
         && let Some([raw, det, support_unencrypted]) = extract_encryption_decrypt_args(&args[0])

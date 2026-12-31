@@ -17,6 +17,15 @@ module Arel
     Nodes::SqlLiteral.new("*")
   end
 
+  def self._quote_ident(name)
+    s = name.to_s
+    if defined?(ActiveRecord) && ActiveRecord.respond_to?(:adapter) && ActiveRecord.adapter.respond_to?(:quote_column_name)
+      ActiveRecord.adapter.quote_column_name(s)
+    else
+      %("#{s.gsub('"', '""')}")
+    end
+  end
+
   class Table
     # Rails' `Arel::Table#[]` dynamic alias for `attribute(name)` (e.g.
     # `model.arel_table[col].sum` or `arel_table[Arel.star]`).
@@ -24,8 +33,12 @@ module Arel
       attribute(name.to_s)
     end
 
+    def attribute(column)
+      Attribute.new("#{Arel._quote_ident(@name)}.#{column}")
+    end
+
     def to_sql
-      @name.to_s
+      Arel._quote_ident(@name)
     end
 
     def to_s
@@ -97,13 +110,23 @@ module Arel
       self
     end
 
+    def _has_builder_clauses?
+      !@from.nil? || !@projections.empty? || !@wheres.empty? || !@groups.empty? ||
+        !@havings.empty? || !@orders.empty? || @distinct || !@limit.nil? || !@offset.nil?
+    end
+
     def to_sql
-      return ActiveRecord::Relation.inline_sql(@sql) unless @sql.nil?
+      if !@sql.nil? && !_has_builder_clauses?
+        return ActiveRecord::Relation.inline_sql(@sql)
+      end
       cols = @projections.empty? ? "*" : @projections.map { |p| p.respond_to?(:to_sql) ? p.to_sql : p.to_s }.join(", ")
       sql = @distinct ? +"SELECT DISTINCT #{cols}" : +"SELECT #{cols}"
-      unless @from.nil?
+      if !@from.nil?
         from_sql = @from.respond_to?(:to_sql) ? @from.to_sql : @from.to_s
         sql << " FROM #{from_sql}"
+      elsif !@sql.nil?
+        base_sql = ActiveRecord::Relation.inline_sql(@sql)
+        sql << " FROM (#{base_sql}) AS __rh_arel_base"
       end
       unless @wheres.empty?
         sql << " WHERE " << @wheres.map { |w| w.respond_to?(:to_sql) ? w.to_sql : w.to_s }.join(" AND ")
@@ -117,7 +140,12 @@ module Arel
       unless @orders.empty?
         sql << " ORDER BY " << @orders.map { |o| o.respond_to?(:to_sql) ? o.to_sql : o.to_s }.join(", ")
       end
-      sql << " LIMIT #{@limit}" unless @limit.nil?
+      if !@limit.nil?
+        sql << " LIMIT #{@limit}"
+      elsif !@offset.nil?
+        # SQLite requires LIMIT with OFFSET and PostgreSQL rejects LIMIT -1.
+        sql << " LIMIT 9223372036854775807"
+      end
       sql << " OFFSET #{@offset}" unless @offset.nil?
       sql
     end
@@ -506,10 +534,19 @@ module Arel
         @right = right
       end
 
+      def _flat_operands
+        l = @left.is_a?(Union) ? @left._flat_operands : [@left]
+        r = @right.is_a?(Union) ? @right._flat_operands : [@right]
+        l + r
+      end
+
+      def _render_operand(op)
+        sql = op.respond_to?(:to_sql) ? op.to_sql : op.to_s
+        op.is_a?(UnionAll) ? "SELECT * FROM (#{sql}) AS __rh_u" : sql
+      end
+
       def to_sql
-        l = @left.respond_to?(:to_sql) ? @left.to_sql : @left.to_s
-        r = @right.respond_to?(:to_sql) ? @right.to_sql : @right.to_s
-        "(#{l} UNION #{r})"
+        _flat_operands.map { |op| _render_operand(op) }.join(" UNION ")
       end
 
       def to_s
@@ -525,10 +562,19 @@ module Arel
         @right = right
       end
 
+      def _flat_operands
+        l = @left.is_a?(UnionAll) ? @left._flat_operands : [@left]
+        r = @right.is_a?(UnionAll) ? @right._flat_operands : [@right]
+        l + r
+      end
+
+      def _render_operand(op)
+        sql = op.respond_to?(:to_sql) ? op.to_sql : op.to_s
+        op.is_a?(Union) ? "SELECT * FROM (#{sql}) AS __rh_ua" : sql
+      end
+
       def to_sql
-        l = @left.respond_to?(:to_sql) ? @left.to_sql : @left.to_s
-        r = @right.respond_to?(:to_sql) ? @right.to_sql : @right.to_s
-        "(#{l} UNION ALL #{r})"
+        _flat_operands.map { |op| _render_operand(op) }.join(" UNION ALL ")
       end
 
       def to_s
@@ -545,7 +591,7 @@ module Arel
       end
 
       def [](column)
-        Arel::Attribute.new("#{@name}.#{column}")
+        Arel::Attribute.new("#{Arel._quote_ident(@name)}.#{column}")
       end
 
       def attribute(column)
@@ -554,7 +600,7 @@ module Arel
 
       def to_sql
         rel = @relation.respond_to?(:to_sql) ? @relation.to_sql : @relation.to_s
-        "#{rel} #{@name}"
+        "#{rel} #{Arel._quote_ident(@name)}"
       end
 
       def to_s

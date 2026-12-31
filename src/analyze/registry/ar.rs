@@ -956,8 +956,6 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_node(classes, "Arel::Nodes::Quoted", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
     register_node(classes, "Arel::Nodes::Not", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
     register_node(classes, "Arel::Nodes::As", &[], &pred_and_alias);
-    register_node(classes, "Arel::Nodes::In", &[], &pred_and_alias);
-    register_node(classes, "Arel::Nodes::NotIn", &[], &pred_and_alias);
     register_node(classes, "Arel::Nodes::Union", &[], &pred_and_alias);
     register_node(classes, "Arel::Nodes::UnionAll", &[], &pred_and_alias);
     register_node(
@@ -1000,6 +998,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         predicate_methods.push((comb, arel_node.clone()));
     }
     register_node(classes, "Arel::Nodes::Predicate", &[], &predicate_methods);
+    register_node(classes, "Arel::Nodes::In", &[], &predicate_methods);
+    register_node(classes, "Arel::Nodes::NotIn", &[], &predicate_methods);
     let mut grouping_methods = pred_and_alias.clone();
     grouping_methods.push(("expr", Ty::Untyped));
     register_node(classes, "Arel::Nodes::Grouping", &[], &grouping_methods);

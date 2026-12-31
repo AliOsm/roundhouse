@@ -37,8 +37,8 @@ module ActiveModel
           _shared_initialize(resolved_name, human, element, singular, plural, i18n_key)
           @klass = klass
           @param_key = rel_singular
-          @route_key = rel_plural
-          @singular_route_key = rel_singular
+          @route_key = plural == singular ? "#{rel_plural}_index" : rel_plural
+          @singular_route_key = ActiveSupport::Inflector.singularize(rel_plural)
           @collection = ActiveSupport.tableize(resolved_name)
         else
           raise ArgumentError, "wrong number of arguments (given #{args.length}, expected 1..3 or 6)"
@@ -68,9 +68,9 @@ module ActiveRecord
   class Base
     # Safe CRuby fallback for models inheriting directly from ActiveRecord::Base
     # without a synthesized `to_param` (synthesized ApplicationRecord/model
-    # overrides still take precedence via normal Ruby inheritance).
+    # overrides still take precedence via normal Ruby inheritance). Follows
+    # Base's `id&.to_s` contract rather than gating on `persisted?`.
     def to_param
-      return nil unless persisted?
       val = respond_to?(:id) ? id : nil
       val.nil? ? nil : val.to_s
     end

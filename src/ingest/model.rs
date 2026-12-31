@@ -4484,11 +4484,57 @@ fn is_pure_constant_init(node: &Node<'_>) -> bool {
     false
 }
 
+fn is_deferred_callable(node: &Node<'_>) -> bool {
+    if let Some(inner) = single_parenthesized(node) {
+        return is_deferred_callable(&inner);
+    }
+    if node.as_lambda_node().is_some() {
+        return true;
+    }
+    if let Some(call) = node.as_call_node()
+        && call.receiver().is_none()
+        && call.arguments().is_none()
+        && call.block().is_some()
+        && matches!(constant_id_str(&call.name()), "lambda" | "proc")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_pure_macro_arg(node: &Node<'_>) -> bool {
+    if is_pure_constant_init(node) || is_deferred_callable(node) {
+        return true;
+    }
+    if let Some(kh) = node.as_keyword_hash_node() {
+        return kh.elements().iter().all(|el| {
+            if let Some(assoc) = el.as_assoc_node() {
+                is_pure_macro_arg(&assoc.key()) && is_pure_macro_arg(&assoc.value())
+            } else {
+                false
+            }
+        });
+    }
+    if let Some(h) = node.as_hash_node() {
+        return h.elements().iter().all(|el| {
+            if let Some(assoc) = el.as_assoc_node() {
+                is_pure_macro_arg(&assoc.key()) && is_pure_macro_arg(&assoc.value())
+            } else {
+                false
+            }
+        });
+    }
+    if let Some(arr) = node.as_array_node() {
+        return arr.elements().iter().all(|el| is_pure_macro_arg(&el));
+    }
+    false
+}
+
 /// Start offset of the first top-level statement in `stmts` (including
-/// executable statements inside `class << self` or non-pure constant
-/// initializers) that is not a standard declarative Rails/Ruby class-body
-/// macro, and could therefore invoke a method that mutates a class constant's
-/// inner elements while the class body loads.
+/// executable statements inside `class << self`, nested class/module bodies,
+/// or non-pure constant initializers) that is not a standard declarative
+/// Rails/Ruby class-body macro, and could therefore invoke a method that
+/// mutates a class constant's inner elements while the class body loads.
 fn first_non_declarative_offset(stmts: &[Node<'_>]) -> Option<usize> {
     const DECLARATIVE_MACROS: &[&str] = &[
         "include", "extend", "prepend",
@@ -4499,7 +4545,6 @@ fn first_non_declarative_offset(stmts: &[Node<'_>]) -> Option<usize> {
         "belongs_to", "has_many", "has_one", "has_and_belongs_to_many",
         "has_one_attached", "has_many_attached", "has_rich_text",
         "has_secure_password", "has_secure_token",
-        "delegated_type", "audited", "aasm", "devise", "friendly_id", "acts_as_tenant",
         "enum", "attribute", "normalizes", "serialize", "store", "store_accessor", "encrypts",
         "validates", "validate", "validates_presence_of", "validates_uniqueness_of",
         "validates_length_of", "validates_format_of", "validates_inclusion_of",
@@ -4514,6 +4559,9 @@ fn first_non_declarative_offset(stmts: &[Node<'_>]) -> Option<usize> {
         "broadcasts", "broadcasts_to", "broadcasts_refreshes", "broadcasts_refreshes_to",
         "public", "protected", "private", "private_constant", "public_constant",
         "private_class_method", "public_class_method",
+    ];
+    const PURE_ARG_DECLARATIVE_MACROS: &[&str] = &[
+        "delegated_type", "audited", "aasm", "devise", "friendly_id", "acts_as_tenant",
     ];
     for stmt in stmts {
         if let Some(cw) = stmt.as_constant_write_node() {
@@ -4531,22 +4579,44 @@ fn first_non_declarative_offset(stmts: &[Node<'_>]) -> Option<usize> {
             }
             continue;
         }
-        if stmt.as_def_node().is_some()
-            || stmt.as_class_node().is_some()
-            || stmt.as_module_node().is_some()
-            || stmt.as_alias_method_node().is_some()
-        {
+        if let Some(cls) = stmt.as_class_node() {
+            if let Some(body) = cls.body().and_then(|b| b.as_statements_node()) {
+                let inner: Vec<Node<'_>> = body.body().iter().collect();
+                if first_non_declarative_offset(&inner).is_some() {
+                    return Some(stmt.location().start_offset());
+                }
+            }
+            continue;
+        }
+        if let Some(mod_node) = stmt.as_module_node() {
+            if let Some(body) = mod_node.body().and_then(|b| b.as_statements_node()) {
+                let inner: Vec<Node<'_>> = body.body().iter().collect();
+                if first_non_declarative_offset(&inner).is_some() {
+                    return Some(stmt.location().start_offset());
+                }
+            }
+            continue;
+        }
+        if stmt.as_def_node().is_some() || stmt.as_alias_method_node().is_some() {
             continue;
         }
         if let Some(call) = stmt.as_call_node() {
+            let name = constant_id_str(&call.name());
+            if call.receiver().is_none() && DECLARATIVE_MACROS.contains(&name) {
+                continue;
+            }
             if call.receiver().is_none()
-                && DECLARATIVE_MACROS.contains(&constant_id_str(&call.name()).as_ref())
+                && PURE_ARG_DECLARATIVE_MACROS.contains(&name)
+                && call.block().is_none()
+                && call
+                    .arguments()
+                    .is_none_or(|a| a.arguments().iter().all(|arg| is_pure_macro_arg(&arg)))
             {
                 continue;
             }
             if call.receiver().is_some_and(|r| r.as_self_node().is_some())
                 && matches!(
-                    constant_id_str(&call.name()).as_ref(),
+                    name,
                     "table_name=" | "primary_key=" | "inheritance_column=" | "ignored_columns=" | "ignored_columns" | "abstract_class=" | "strict_loading_by_default="
                 )
             {

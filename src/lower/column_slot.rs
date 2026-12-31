@@ -128,11 +128,8 @@ impl EncryptedCast {
         super::model_to_library::markers::attribute_api_decls(&model.body)
             .into_iter()
             .rev()
-            .find_map(|(name, ty)| {
-                (name == *col)
-                    .then(|| ty.and_then(|t| Self::from_symbol(t.as_str())))
-                    .flatten()
-            })
+            .find_map(|(name, ty)| (name == *col).then_some(ty).flatten())
+            .and_then(|t| Self::from_symbol(t.as_str()))
     }
 
     pub(crate) fn ty(self) -> Ty {
@@ -156,9 +153,26 @@ impl EncryptedCast {
         }
     }
 
+    /// UTC-aware reader helper matching [`Self::serialize_for_encrypt`]:
+    /// `format_db_time` / `format_db_date` serialize UTC text without an offset,
+    /// so reads decode via `parse_db_time` / `parse_db_date` to preserve the
+    /// stored instant across non-UTC host time zones.
+    fn read_method(self) -> &'static str {
+        match self {
+            Self::Date => "parse_db_date",
+            Self::DateTime => "parse_db_time",
+            _ => self.cast_method(),
+        }
+    }
+
     pub(crate) fn cast_expr(self, span: Span, value: Expr) -> Expr {
         let ret = Ty::Union { variants: vec![self.ty(), Ty::Nil].into() };
         active_support(span, self.cast_method(), vec![value], ret)
+    }
+
+    pub(crate) fn read_cast_expr(self, span: Span, value: Expr) -> Expr {
+        let ret = Ty::Union { variants: vec![self.ty(), Ty::Nil].into() };
+        active_support(span, self.read_method(), vec![value], ret)
     }
 
     pub(crate) fn serialize_for_encrypt(self, span: Span, value: Expr) -> Expr {
@@ -523,7 +537,7 @@ impl<'a> ColumnSlot<'a> {
             slot_ty,
         );
         match self.encrypted_cast {
-            Some(cast) => cast.cast_expr(Span::synthetic(), decrypted),
+            Some(cast) => cast.read_cast_expr(Span::synthetic(), decrypted),
             None => decrypted,
         }
     }
