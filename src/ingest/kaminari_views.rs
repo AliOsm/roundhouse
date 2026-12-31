@@ -778,6 +778,14 @@ fn links_known(read: &BTreeMap<String, Expr>, config: &Config) -> bool {
     true
 }
 
+/// `fallbacks = false` and its like turn the backend off.
+fn no_fallbacks(line: &str) -> bool {
+    line.split_once("fallbacks").is_some_and(|(_, value)| {
+        let value = value.split('#').next().unwrap_or_default();
+        matches!(value.trim_start_matches([' ', '=']).trim(), "false" | "nil" | "[]")
+    })
+}
+
 fn plural_by_locale<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
     let mut texts: Vec<String> = vfs.read_to_string(&dir.join("config/application.rb")).into_iter().collect();
     for folder in ["config/environments", "config/initializers"] {
@@ -785,7 +793,7 @@ fn plural_by_locale<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
             texts.extend(vfs.read_to_string(&file));
         }
     }
-    let lines: Vec<&str> = texts.iter().flat_map(|text| text.lines()).map(str::trim).filter(|line| !line.starts_with('#')).collect();
+    let lines: Vec<&str> = texts.iter().flat_map(|text| text.lines()).map(str::trim).filter(|line| !line.starts_with('#') && !no_fallbacks(line)).collect();
     let mentions = |what: &str| lines.iter().any(|line| line.contains(what));
     let defaults: Vec<&str> = lines.iter().filter_map(|line| line.split_once("default_locale").map(|(_, value)| value)).collect();
     let not_english = |value: &&str| value.trim_start_matches([' ', '=', ':', '"', '\'']).chars().next().is_some_and(char::is_alphabetic) && !value.contains(":en") && !value.contains("\"en") && !value.contains("'en");

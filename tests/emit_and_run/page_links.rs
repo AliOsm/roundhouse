@@ -103,6 +103,8 @@ fn a_caption_s_name_is_plural_by_the_locale() {
     page().write("config/application.rb", &application("config.i18n.default_locale = :fr")).write(TEST, test).run_test(TEST).assert_passes();
     let (_emitted, errors) = page().write("config/application.rb", &application("config.i18n.fallbacks = true")).write(TEST, "").emit(BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("page_entries_info")), "{errors:#?}");
+    let (_emitted, errors) = page().write("config/application.rb", &application("config.i18n.fallbacks = false")).write(TEST, "").emit(BuildTarget::Ruby);
+    assert!(!errors.iter().any(|e| e.contains("page_entries_info")), "{errors:#?}");
 }
 
 #[test]
