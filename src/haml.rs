@@ -1056,7 +1056,11 @@ impl ElementHead {
             _ if find_top_level_pair(body, name).is_some() => return,
             _ => {}
         }
-        *body = format!("{name:?}: {value}{}{body}", if body.is_empty() { "" } else { ", " });
+        // Not a bare pair before a Hash read whole, which Ruby takes after no keyword.
+        *body = match groups(body).first() {
+            Some(first) if first.pair.is_none() => format!("{{ {name:?}: {value} }}, {body}"),
+            _ => format!("{name:?}: {value}{}{body}", if body.is_empty() { "" } else { ", " }),
+        };
     }
 }
 
