@@ -4805,12 +4805,17 @@ fn emit_date_select(args: &[Expr], binding: &FormBuilderBinding, ctx: &ViewCtx) 
     vec![accumulator_append_call(call, ctx)]
 }
 
+fn namespaced_id(namespace: &Expr, binding: &FormBuilderBinding, field: &str) -> Expr {
+    let namespace = send(Some(namespace.clone()), "to_s", vec![], None, false);
+    view_helpers_call("namespaced_id", vec![namespace, lit_str(super::field_id("", &binding.model_name, field))])
+}
+
 /// A field's id as a value, under a namespace known only at render too.
 fn field_id_value(binding: &FormBuilderBinding, field: &str) -> Expr {
     match &binding.id_prefix_expr {
         Some(namespace) => view_helpers_call(
             "html_escape",
-            vec![view_helpers_call("form_field_id", vec![namespace.clone(), lit_str(binding.model_name.clone()), lit_str(field.to_string())])],
+            vec![namespaced_id(namespace, binding, field)],
         ),
         None => lit_str(super::field_id(&binding.id_prefix, &binding.model_name, field)),
     }
@@ -5353,14 +5358,7 @@ fn push_id_prefix_open(
         parts.push(InterpPart::Expr {
             expr: view_helpers_call(
                 "html_escape",
-                vec![view_helpers_call(
-                    "form_field_id",
-                    vec![
-                        ns_expr.clone(),
-                        lit_str(binding.model_name.clone()),
-                        lit_str(field.to_string()),
-                    ],
-                )],
+                vec![namespaced_id(ns_expr, binding, field)],
             ),
         });
     } else {

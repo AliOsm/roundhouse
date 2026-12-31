@@ -66,6 +66,7 @@ const NEW: &str = r##"<%= form_with model: @loan, url: "/loans" do |f| %>
 <% end %>
 <%= form_with model: @loan, url: "/loans", namespace: @space do |f| %>
 <p><%= f.date_select :due, start_year: 2026, end_year: 2026 %></p>
+<p><%= f.text_field :id %></p>
 <% end %>
 "##;
 
@@ -131,6 +132,7 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
     assert_equal ["loan_back_1i loan[back(1i)] : 2026:2026 #{2026 - years + 2} ", "loan_back_2i loan[back(2i)] : 12:December 13 ", "loan_back_3i loan[back(3i)] : 31:31 32 "], found[10][1]
     assert_equal %w[desk_loan_due_1i desk_loan_due_2i desk_loan_due_3i], found[11][1].map { |select| select.split.first }
     assert_equal "shelf_loan_due_1i", rows("/loans/new?space=shelf&first=2025")[11][1][0].split.first
+    assert_includes response.body, '<p><input type="text" name="loan[id]" id="shelf_loan_id" /></p>'
     assert_equal "loan_back_1i loan[back(1i)] : 2026:2026 3 ", rows("/loans/new?first=2025")[10][1][0]
   end
 

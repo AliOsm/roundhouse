@@ -1932,6 +1932,11 @@ module ActionView
       sanitize_id_byte(b)
     end
 
+    # An id under a form's `namespace:` known only at render, "" for none.
+    def self.namespaced_id(namespace, id)
+      namespace == "" ? id : "#{namespace}_#{id}"
+    end
+
     def self.object_name_id(name)
       id = object_name_part(name)
       id.end_with?("_") ? id[0, id.length - 1].to_s : id
