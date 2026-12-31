@@ -501,7 +501,11 @@ fn added_paths<V: Vfs + ?Sized>(vfs: &V, dir: &Path, files: &[PathBuf]) -> Inges
 
         fn visit_call_operator_write_node(&mut self, write: &ruby_prism::CallOperatorWriteNode<'pr>) {
             if constant_id_str(&write.read_name()) == "paths" && write.receiver().is_some_and(|r| is_config_assets(&r)) {
-                self.take(std::iter::once(write.value()));
+                if constant_id_str(&write.binary_operator()) == "+" {
+                    self.take(std::iter::once(write.value()));
+                } else {
+                    self.unread = true;
+                }
             }
             ruby_prism::visit_call_operator_write_node(self, write);
         }
@@ -536,6 +540,17 @@ fn is_config_assets(node: &Node<'_>) -> bool {
     })
 }
 
+/// `Rails.root`, or the `root` an application's own body answers; not an engine's.
+fn is_app_root(node: &Node<'_>) -> bool {
+    node.as_call_node().is_some_and(|root| {
+        constant_id_str(&root.name()) == "root"
+            && root.receiver().is_none_or(|owner| {
+                super::util::constant_path_of(&owner).is_some_and(|path| path == ["Rails"])
+                    || owner.as_call_node().is_some_and(|config| constant_id_str(&config.name()) == "config" && config.receiver().is_none())
+            })
+    })
+}
+
 /// `"app/components"`, `Rails.root.join("app", "components")`, either in a lone interpolation or with `.to_s`.
 fn path_of(node: &Node<'_>) -> Option<Folder> {
     if let Some(text) = string_value(node) {
@@ -552,7 +567,7 @@ fn path_of(node: &Node<'_>) -> Option<Folder> {
     let receiver = call.receiver()?;
     match constant_id_str(&call.name()) {
         "to_s" if call.arguments().is_none() => path_of(&receiver),
-        "join" if receiver.as_call_node().is_some_and(|root| constant_id_str(&root.name()) == "root") => {
+        "join" if is_app_root(&receiver) => {
             let parts: Option<Vec<String>> = call.arguments()?.arguments().iter().map(|a| string_value(&a)).collect();
             Some(Folder { dir: parts?.join("/").trim_end_matches('/').to_string(), whole: true })
         }
@@ -596,7 +611,13 @@ fn hash_pins<V: Vfs + ?Sized>(
     assets: &BTreeMap<String, Vec<u8>>,
     paths: &BTreeMap<String, String>,
 ) -> IngestResult<()> {
-    let algorithm = integrity_algorithm(vfs, dir)?;
+    let algorithm = match integrity_algorithm(vfs, dir) {
+        Ok(algorithm) => algorithm,
+        Err(error) => {
+            super::survey::continue_or_fail(error)?;
+            None
+        }
+    };
     for pin in pins.iter_mut().filter(|p| p.integrity == Integrity::OfAsset) {
         pin.integrity = Integrity::None;
         let (Some(algorithm), Some(logical)) = (algorithm.as_deref(), pin.path.strip_prefix("/assets/")) else { continue };
@@ -712,7 +733,8 @@ pub(super) fn ingest<V: Vfs + ?Sized>(
         }
         digest_pins(&mut map.pins, &paths);
         map.files = script_files(vfs, dir)?;
-        let algorithm = integrity_algorithm(vfs, dir)?;
+        // Not reported here: only a map that enables integrity reads it, and `hash_pins` reports for the app's own.
+        let algorithm = integrity_algorithm(vfs, dir).unwrap_or_default();
         map.assets = assets
             .iter()
             .map(|(logical, bytes)| (logical.clone(), algorithm.as_deref().map(|a| integrity(a, &compile(logical, bytes, &paths)))))

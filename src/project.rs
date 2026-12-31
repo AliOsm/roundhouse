@@ -7800,6 +7800,7 @@ fn ruby_family_runtime_files(
     apply_controller_dispatch(&mut files, app, true);
     apply_ruby_family_controller_autoloads(&mut files, app);
     apply_cruby_test_support(&mut files);
+    apply_minitest_mock(&mut files, app.gem_lock.as_ref());
     apply_route_table_root(&mut files, app);
     rack_mounts::apply(&mut files, app, true)?;
     apply_cable_strip(&mut files, app)?;
@@ -12217,6 +12218,21 @@ fn apply_cruby_test_support(files: &mut [(String, String)]) {
     }
 }
 
+/// `require "minitest/mock"`, which a test file names itself and the emitted one does not carry. The ruby tree's alone: Spinel refuses
+/// a file it cannot load, and with it every test beside the one that mocks.
+fn apply_minitest_mock(files: &mut Vec<(String, String)>, lock: Option<&crate::gems::Lockfile>) {
+    let mocks = |(path, text): &(String, String)| path.starts_with("test/") && path.ends_with("_test.rb") && text.contains("Minitest::Mock");
+    if !files.iter().any(mocks) {
+        return;
+    }
+    if let Some((_, helper)) = files.iter_mut().find(|(p, _)| p == "test/test_helper.rb") {
+        insert_require_line(helper, "require \"minitest/mock\"");
+    }
+    // Minitest 6 gave it a gem of its own.
+    let bundled = lock.and_then(|l| l.version_of("minitest")).is_some_and(|v| v.starts_with("5."));
+    declare_test_gems(files, &[if bundled { "minitest" } else { "minitest-mock" }]);
+}
+
 /// Rails-dom-testing's `css_select` for a spinel tree that carries the
 /// real Nokogiri (spinel-nokogiri): the elements of the last response
 /// matching `selector`, as Nokogiri nodes, parsed the way the CRuby
@@ -12348,12 +12364,12 @@ fn apply_controller_dispatch(files: &mut [(String, String)], app: &App, lazy_req
     }
     // Both trees: the test helper's `assert_recognizes` reads it too.
     apply_controller_paths(files, &flat);
-    if arms.is_empty() {
-        return;
-    }
-    let generated = format!(
-        "  def self.instantiate_controller(sym)\n    case sym\n{arms}    else ActiveStorage::Routes.instantiate_controller(sym)\n    end\n  end"
-    );
+    // Not left as it is: the table held is the blog's, and names controllers an app without a route does not have.
+    let generated = if arms.is_empty() {
+        "  def self.instantiate_controller(sym)\n    ActiveStorage::Routes.instantiate_controller(sym)\n  end".to_string()
+    } else {
+        format!("  def self.instantiate_controller(sym)\n    case sym\n{arms}    else ActiveStorage::Routes.instantiate_controller(sym)\n    end\n  end")
+    };
 
     // The test harness dispatches controller tests through its own copy
     // of the same table, hard-coded to the blog. campfire's spliced
@@ -12368,9 +12384,11 @@ fn apply_controller_dispatch(files: &mut [(String, String)], app: &App, lazy_req
         .replace("app/controllers/", "../app/controllers/")
         .replace("runtime/rails_pwa_controller", "../runtime/rails_pwa_controller")
         .replace("    when ", "                 when ");
-    let generated_test_case = format!(
-        "    controller = case matched.controller\n{test_arms}                 else ActiveStorage::Routes.instantiate_controller(matched.controller)\n                 end"
-    );
+    let generated_test_case = if arms.is_empty() {
+        "    controller = ActiveStorage::Routes.instantiate_controller(matched.controller)".to_string()
+    } else {
+        format!("    controller = case matched.controller\n{test_arms}                 else ActiveStorage::Routes.instantiate_controller(matched.controller)\n                 end")
+    };
 
     for (path, content) in files.iter_mut() {
         if path.ends_with("main.rb") && content.contains(HARDCODED) {
@@ -22726,6 +22744,23 @@ mod tests {
         let ruby = &files.iter().find(|(path, _)| path == "config/application.rb").unwrap().1;
         assert!(ruby.contains(&format!("/assets/{digested}")));
         assert!(!ruby.contains("be38fee9"));
+    }
+
+    /// A gem's dummy app, or an app of models alone: with no route, the tables held the blog's controllers, and Spinel, which
+    /// resolves every require as it builds, refused each of its tests.
+    #[test]
+    fn an_app_without_a_route_names_no_controller_of_the_blogs() {
+        for main in ["runtime/spinel/scaffold/main.rb", "runtime/spinel/scaffold/ruby_overlay/main.rb"] {
+            let read = |path: &str| crate::runtime_files::read_to_string(path).unwrap();
+            let mut files =
+                vec![("main.rb".to_string(), read(main)), ("test/test_helper.rb".to_string(), read("runtime/spinel/test/test_helper.rb"))];
+            apply_controller_dispatch(&mut files, &App::new(), false);
+            for (path, text) in &files {
+                let code: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+                assert!(!code.iter().any(|l| l.contains("ArticlesController") || l.contains("articles_controller")), "{main}: {path}");
+                assert!(ruby_prism::parse(text.as_bytes()).errors().next().is_none(), "{main}: {path} does not parse");
+            }
+        }
     }
 
     /// Both dispatchers reset the app's `CurrentAttributes` subclass.
