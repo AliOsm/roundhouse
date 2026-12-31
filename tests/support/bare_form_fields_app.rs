@@ -67,6 +67,7 @@ const PAGE: &str = r##"<p><%= text_field :book, :title %></p>
 <p><%= content_tag(:u) { text_field(:other, :title) } %></p>
 <p><% kept = text_field(:book, :kind) %><%= kept %>!<%= kept %></p>
 <p><%= params[:other] ? text_field(:other, :title) : "none" %></p>
+<p><%= fields_for "", @book do |f| %><%= f.label :title %><%= f.text_field :title %><%= f.check_box :lent %><%= f.radio_button :kind, "new" %><% end %></p>
 <%= render "line", at: 3, group: "query" %>
 "##;
 
@@ -123,6 +124,7 @@ class BooksControllerTest < ActionDispatch::IntegrationTest
     '<u><input type="text" name="other[title]" id="other_title" /></u>',
     '<input type="text" value="new" name="book[kind]" id="book_kind" />!<input type="text" value="new" name="book[kind]" id="book_kind" />',
     'none',
+    '<label for="title">Title</label><input type="text" value="a&lt;b" name="title" id="title" /><input name="lent" type="hidden" value="0" /><input type="checkbox" value="1" checked="checked" name="lent" id="lent" /><input type="radio" value="new" checked="checked" name="kind" id="kind_new" />',
     '<input value="3" type="text" name="query[3][note]" id="query_3_note" />',
     '<label for="query_3_x_note">N</label><input type="text" name="query[x][note]" id="query_x_note" />'
   ]
