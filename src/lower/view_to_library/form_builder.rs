@@ -6681,15 +6681,22 @@ fn emit_field_named_at_render(field: &Expr, texted: bool, binding: &FormBuilderB
     let columns = (!binding.recordless).then(|| binding.metadata_class(ctx)).flatten().and_then(|class| ctx.column_names.get(class));
     let mut names: Vec<&String> = columns.into_iter().flatten().filter(|column| may_be(field, column)).collect();
     names.sort();
-    // Where every column's field is the marked one but for the name, one field reads whichever it is: `record[name]`.
-    let one = marked.and(names.first()).and_then(|first| {
-        let written = write(mark(), &marked_as(first, binding.metadata_class(ctx)?, ctx));
-        let text = format!("{written:?}");
-        (!written.iter().any(calls_marked)
-            && names.iter().all(|name| format!("{:?}", write(super::lit_sym(Symbol::from(name.as_str())), ctx)) == text.replace(FIELD_NAME_MARK, name)))
-        .then_some(written)
-    });
-    if names.is_empty() || one.is_none() && names.len() > MOST {
+    // The columns whose field is one marked field but for the name: one branch reads whichever of them it is, `record[name]`.
+    let mut kinds: Vec<(Vec<&String>, Option<Vec<Expr>>, String)> = Vec::new();
+    for name in &names {
+        let own = marked.is_some().then(|| format!("{:?}", write(super::lit_sym(Symbol::from(name.as_str())), ctx)));
+        if let Some(own) = &own
+            && let Some((alike, ..)) = kinds.iter_mut().find(|(_, written, text)| written.is_some() && text.replace(FIELD_NAME_MARK, name) == *own)
+        {
+            alike.push(name);
+            continue;
+        }
+        let written = own.as_ref().zip(binding.metadata_class(ctx)).map(|(_, class)| write(mark(), &marked_as(name, class, ctx)));
+        let text = written.as_ref().map(|w| format!("{w:?}")).unwrap_or_default();
+        let shared = written.filter(|w| !w.iter().any(calls_marked) && own.is_some_and(|own| text.replace(FIELD_NAME_MARK, name) == own));
+        kinds.push((vec![name], shared, text));
+    }
+    if names.is_empty() || kinds.len() > MOST {
         let why = if names.is_empty() { "no column of the form's model is known to have it" } else { "too many of the model's columns could have it" };
         crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
             field.span,
@@ -6706,27 +6713,18 @@ fn emit_field_named_at_render(field: &Expr, texted: bool, binding: &FormBuilderB
     ]);
     let error = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("NoMethodError")] });
     let raised = send(None, "raise", vec![error, unknown], None, true);
-    if let Some(written) = one {
-        let columns = names.iter().map(|name| lit_str(name.to_string())).collect();
-        let columns = Expr::new(Span::synthetic(), ExprNode::Array { elements: columns, style: Default::default() });
-        let known = Expr::new(
-            Span::synthetic(),
-            ExprNode::If {
-                cond: send(Some(columns), "include?", vec![var()], None, true),
-                then_branch: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: named(written) }),
-                else_branch: raised,
-            },
-        );
-        return vec![bind, known];
-    }
-    let chosen = names.iter().rev().fold(raised, |rest, name| {
+    let chosen = kinds.into_iter().rev().fold(raised, |rest, (alike, written, _)| {
+        let (cond, body) = match (alike.as_slice(), written) {
+            ([name], _) => (send(Some(var()), "==", vec![lit_str(name.to_string())], None, false), write(super::lit_sym(Symbol::from(name.as_str())), ctx)),
+            (names, written) => {
+                let columns = names.iter().map(|name| lit_str(name.to_string())).collect();
+                let columns = Expr::new(Span::synthetic(), ExprNode::Array { elements: columns, style: Default::default() });
+                (send(Some(columns), "include?", vec![var()], None, true), named(written.unwrap_or_default()))
+            }
+        };
         Expr::new(
             Span::synthetic(),
-            ExprNode::If {
-                cond: send(Some(var()), "==", vec![lit_str(name.to_string())], None, false),
-                then_branch: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: write(super::lit_sym(Symbol::from(name.as_str())), ctx) }),
-                else_branch: rest,
-            },
+            ExprNode::If { cond, then_branch: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: body }), else_branch: rest },
         )
     });
     vec![bind, chosen]

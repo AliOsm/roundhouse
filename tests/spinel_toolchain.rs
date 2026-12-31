@@ -251,6 +251,10 @@ mod aasm;
 mod route_redirect_location_app;
 #[path = "spinel_toolchain/route_redirect_location.rs"]
 mod route_redirect_location;
+#[path = "support/field_of_many_columns_app.rs"]
+mod field_of_many_columns_app;
+#[path = "spinel_toolchain/field_of_many_columns.rs"]
+mod field_of_many_columns;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "spinel_toolchain/nested_record_form.rs"]

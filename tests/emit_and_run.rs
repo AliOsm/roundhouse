@@ -25465,6 +25465,10 @@ mod class_variable_beside_class_attribute;
 mod route_files_contract;
 #[path = "emit_and_run/route_files.rs"]
 mod route_files;
+#[path = "support/field_of_many_columns_app.rs"]
+mod field_of_many_columns_app;
+#[path = "emit_and_run/field_of_many_columns.rs"]
+mod field_of_many_columns;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "emit_and_run/marked_for_destruction.rs"]
