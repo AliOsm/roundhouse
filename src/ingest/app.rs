@@ -11032,12 +11032,28 @@ fn qualify_model_class_method_ar_calls(app: &mut App, resolver: &crate::analyze:
         let qualify = |expr: &mut Expr| {
             fn walk(
                 expr: &mut Expr,
-                recv: &Expr,
+                model_recv: Option<&Expr>,
                 owner: &crate::ident::ClassId,
                 classes: &crate::det::HashMap<crate::ident::ClassId, crate::analyze::ClassInfo>,
                 resolver: &crate::analyze::ConstResolver,
             ) {
-                expr.node.for_each_child_mut(&mut |c| walk(c, recv, owner, classes, resolver));
+                // The receiver and arguments still run on the caller. Inside
+                // the block, leave implicit calls to the analyzer, which can
+                // resolve the new self (including a receiver held in a local).
+                // Explicit model constants still need finder normalization.
+                if let ExprNode::Send { recv: Some(target), method, args, block: Some(block), .. } = &mut *expr.node
+                    && crate::lower::scope_chain::rebinds_self(method.as_str())
+                    && !matches!(&*target.node, ExprNode::SelfRef)
+                    && matches!(&*block.node, ExprNode::Lambda { .. })
+                {
+                    walk(target, model_recv, owner, classes, resolver);
+                    for arg in args {
+                        walk(arg, model_recv, owner, classes, resolver);
+                    }
+                    walk(block, None, owner, classes, resolver);
+                    return;
+                }
+                expr.node.for_each_child_mut(&mut |c| walk(c, model_recv, owner, classes, resolver));
                 // Do this before query classification: a dynamic finder
                 // must consume the caller's threaded relation too.
                 // Only class-object syntax is proven at ingest. Chained
@@ -11051,9 +11067,15 @@ fn qualify_model_class_method_ar_calls(app: &mut App, resolver: &crate::analyze:
                                 _ => false,
                             }));
                 let class_receiver = finder_send && match &mut *expr.node {
+                    ExprNode::Send { recv: slot @ None, .. } if model_recv.is_none() => {
+                        // Later finder normalization needs a typed receiver.
+                        // Let analysis type self in the block's own context.
+                        *slot = Some(Expr::new(expr.span, ExprNode::SelfRef));
+                        false
+                    }
                     ExprNode::Send { recv: None, .. } => true,
                     ExprNode::Send { recv: Some(r), .. } => match &*r.node {
-                        ExprNode::SelfRef => true,
+                        ExprNode::SelfRef => model_recv.is_some(),
                         ExprNode::Const { path } => {
                             // Constant spelling alone is not ownership:
                             // Category inside Forum can name Forum::Category.
@@ -11071,6 +11093,7 @@ fn qualify_model_class_method_ar_calls(app: &mut App, resolver: &crate::analyze:
                 if class_receiver {
                     crate::lower::arel::normalize_dynamic_finder_send(expr, classes, Some(owner), true);
                 }
+                let Some(recv) = model_recv else { return };
                 let ExprNode::Send { recv: r @ None, method, .. } = &mut *expr.node else {
                     return;
                 };
@@ -11086,7 +11109,7 @@ fn qualify_model_class_method_ar_calls(app: &mut App, resolver: &crate::analyze:
                 }
                 *r = Some(qualified);
             }
-            walk(expr, &recv, &model.name, &classes, resolver);
+            walk(expr, Some(&recv), &model.name, &classes, resolver);
         };
         for item in &mut model.body {
             let ModelBodyItem::Method { method, .. } = item else { continue };
