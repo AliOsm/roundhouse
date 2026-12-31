@@ -3795,8 +3795,16 @@ impl<'a> BodyTyper<'a> {
                 }
                 if id.0.as_str() == "Turbo::Streams::TagBuilder"
                     && matches!(
-                        method.as_str().strip_suffix("_all").unwrap_or(method.as_str()),
-                        "remove" | "replace" | "before" | "after" | "update" | "append" | "prepend" | "action" | "refresh"
+                        method.as_str(),
+                        "remove" | "remove_all"
+                            | "replace" | "replace_all"
+                            | "before" | "before_all"
+                            | "after" | "after_all"
+                            | "update" | "update_all"
+                            | "append" | "append_all"
+                            | "prepend" | "prepend_all"
+                            | "action" | "action_all"
+                            | "refresh"
                     )
                 {
                     return Ty::Str;

@@ -1928,18 +1928,48 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
         regexp_call_refusal(expr, out);
         expr.node.for_each_child(&mut |child| collect_constants(child, out));
     }
+    // `Turbo::Streams::TagBuilder` reopens and every module (both app modules
+    // and source-gem modules) directly or transitively included into
+    // `Turbo::Streams::TagBuilder` are checked strictly like `after_initialize`
+    // (`diagnose_expr` + `unchecked_strict_calls`) so unmodeled `@view_context.*`
+    // or bare `tag.*` / typo calls never slip past the lenient library policy.
+    // Note: a module included into a class other than `TagBuilder` keeps itself
+    // as its lookup owner (`analyze/mod.rs` `module_self_types` / `sole_includer`),
+    // so bare `action(...)` calls fail honestly under this strict check.
+    let tag_builder_strict = crate::lower::turbo_stream_forms::tag_builder_strict_classes(app);
     // Declaration DSL arguments are handled by the class-body ledger;
     // this pass covers executable support methods and initializers.
     for class in app.library_classes.iter().chain(app.rails_application.iter()) {
+        let strict_tag_builder = tag_builder_strict.contains(&class.name);
         for method in class.methods() {
             if class.name.0.as_str() == crate::ingest::puma_boot::CLASS {
                 diagnose_expr_in(&method.body, &mut out, false);
                 unchecked_boot_calls(&method.body, method.name_span, &mut out);
+            } else if strict_tag_builder {
+                diagnose_expr(&method.body, &mut out);
+                unchecked_strict_calls(
+                    &method.body,
+                    "Turbo::Streams::TagBuilder method call",
+                    "so nothing checks that the emitted program answers it",
+                    &mut out,
+                );
             } else {
                 collect_constants(&method.body, &mut out);
             }
             for param in &method.params {
-                if let Some(default) = &param.default { collect_constants(default, &mut out); }
+                if let Some(default) = &param.default {
+                    if strict_tag_builder {
+                        diagnose_expr(default, &mut out);
+                        unchecked_strict_calls(
+                            default,
+                            "Turbo::Streams::TagBuilder method call",
+                            "so nothing checks that the emitted program answers it",
+                            &mut out,
+                        );
+                    } else {
+                        collect_constants(default, &mut out);
+                    }
+                }
             }
         }
         for (_, value) in class.constants() { collect_constants(value, &mut out); }
@@ -2078,6 +2108,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(crate::ingest::delayed_job::refusals(app));
     out.extend(crate::ingest::audited::refusals(app));
     out.extend(app.gem_middleware_refusals.iter().cloned());
+    out.extend(app.turbo_streams_tag_builder_refusals.iter().cloned());
     out.extend(app.mail_hooks.refusals.iter().cloned());
     out.extend(app.included_hoist_conflicts.iter().cloned());
     out.extend(app.superclass_refusals.iter().cloned());
@@ -2409,6 +2440,15 @@ pub(crate) fn route_protocol_urls(app: &App) -> Vec<Diagnostic> {
 /// carried only when every call resolves and this is an error. One report
 /// per chain: `a.b.c` on an untyped `a` names `b`, the first unchecked link.
 fn unchecked_callback_calls(expr: &Expr, out: &mut Vec<Diagnostic>) {
+    unchecked_strict_calls(
+        expr,
+        "after_initialize callback call",
+        "so nothing checks that the emitted program answers it at boot",
+        out,
+    );
+}
+
+fn unchecked_strict_calls(expr: &Expr, construct: &str, tail: &str, out: &mut Vec<Diagnostic>) {
     fn unchecked(expr: &Expr) -> bool {
         match &*expr.node {
             ExprNode::Send { recv: Some(r), .. } => {
@@ -2433,12 +2473,12 @@ fn unchecked_callback_calls(expr: &Expr, out: &mut Vec<Diagnostic>) {
             out.push(Diagnostic::unsupported(
                 expr.span,
                 None,
-                "after_initialize callback call",
-                format!("`{}`: {why}, so nothing checks that the emitted program answers it at boot", method.as_str()),
+                construct,
+                format!("`{}`: {why}, {tail}", method.as_str()),
             ));
         }
     }
-    expr.node.for_each_child(&mut |child| unchecked_callback_calls(child, out));
+    expr.node.for_each_child(&mut |child| unchecked_strict_calls(child, construct, tail, out));
 }
 
 /// A type is "unknown" if it's `None` or `Ty::Var(n)` (a placeholder the
