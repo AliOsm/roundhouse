@@ -9,11 +9,16 @@
 //! written in `update` raised too on a model with a `belongs_to`; a helper
 //! that ends in `reverse_merge` still has to reach a finder as a Hash.
 //!
-//! Every answer below is what Rails 8.1.4 gives for the same controller, but
-//! those of `a_value_written_over_the_parts_of_a_date_select_is_kept`.
+//! The same app runs under Rails too, and has to give the same answers, but
+//! for those `a_value_written_over_the_parts_of_a_date_select_is_kept` names.
 
 #[path = "support/emit_and_run.rs"]
 mod emit_and_run;
+#[path = "support/prerequisite.rs"]
+mod prerequisite;
+
+/// What every action is sent.
+const SENT: &str = "note[title]=T&note[user_id]=99&note[ip]=6.6&note[due(1i)]=2024&note[due(2i)]=5&note[due(3i)]=6";
 
 const SCHEMA: &str = r#"ActiveRecord::Schema[8.1].define(version: 1) do
   create_table "notes", force: :cascade do |t|
@@ -130,9 +135,7 @@ const CONTROLLER: &str = r##"class NotesController < ApplicationController
 end
 "##;
 
-/// Each action, and what it answers to
-/// `note[title]=T&note[user_id]=99&note[ip]=6.6` and a date select's
-/// `note[due(1i)]=2024&note[due(2i)]=5&note[due(3i)]=6`.
+/// Each action, and what it answers to `SENT`.
 const ANSWERS: &[(&str, &str)] = &[
     ("two", r#"["T", nil, 7, "1.1"]"#),
     ("expected", r#"["T", nil, 7, "1.1"]"#),
@@ -159,38 +162,57 @@ const ANSWERS: &[(&str, &str)] = &[
 ];
 
 fn answers_as_rails(another: &str, answers: &[(&str, &str)]) {
-    let mut routes = String::from("Rails.application.routes.draw do\n");
-    let mut probe = String::from(
+    answers_as_rails_but(another, answers, &[]);
+}
+
+/// `differ`: what Rails answers where the emitted app gives another answer.
+fn answers_as_rails_but(another: &str, answers: &[(&str, &str)], differ: &[(&str, &str)]) {
+    let answers: Vec<(&str, &str)> = ANSWERS.iter().chain(answers).copied().collect();
+    let app = |verb: &str| {
+        let routes: String = answers.iter().map(|(action, _)| format!("  {verb} \"/{action}\", to: \"notes#{action}\"\n")).collect();
+        emit_and_run::empty_app()
+            .write("db/schema.rb", SCHEMA)
+            .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+            .write("app/models/user.rb", "class User < ApplicationRecord\nend\n")
+            .write("app/models/note.rb", "class Note < ApplicationRecord\n  belongs_to :user, optional: true\nend\n")
+            .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::API\nend\n")
+            .write("app/controllers/notes_controller.rb", &CONTROLLER.replace("  # ANOTHER ACTION\n", another))
+            .write("config/routes.rb", &format!("Rails.application.routes.draw do\n{routes}end\n"))
+    };
+    let mut probe = format!(
         r##"
 def post(path)
-  body = "note[title]=T&note[user_id]=99&note[ip]=6.6&note[due(1i)]=2024&note[due(2i)]=5&note[due(3i)]=6"
-  env = { "REQUEST_METHOD" => "POST", "PATH_INFO" => path, "QUERY_STRING" => "", "CONTENT_TYPE" => "application/x-www-form-urlencoded", "CONTENT_LENGTH" => body.bytesize.to_s, "rack.input" => StringIO.new(body) }
+  body = "{SENT}"
+  env = {{ "REQUEST_METHOD" => "POST", "PATH_INFO" => path, "QUERY_STRING" => "", "CONTENT_TYPE" => "application/x-www-form-urlencoded", "CONTENT_LENGTH" => body.bytesize.to_s, "rack.input" => StringIO.new(body) }}
   _status, _headers, out = Main.run_rack(env)
   text = +""
-  out.each { |part| text << part }
+  out.each {{ |part| text << part }}
   text
 rescue StandardError => e
-  "#{e.class}: #{e.message}"
+  "#{{e.class}}: #{{e.message}}"
 end
 bad = []
-"##,
+"##
     );
-    for (action, want) in ANSWERS.iter().chain(answers) {
-        routes.push_str(&format!("  post \"/{action}\", to: \"notes#{action}\"\n"));
+    for (action, want) in &answers {
         probe.push_str(&format!("got = post(\"/{action}\")\nbad << \"{action}: #{{got}}\" unless got == %q({want})\n"));
     }
-    routes.push_str("end\n");
     probe.push_str("raise bad.join(\"\\n\") unless bad.empty?\nputs \"ALL OK\"\n");
-    emit_and_run::empty_app()
-        .write("db/schema.rb", SCHEMA)
-        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
-        .write("app/models/user.rb", "class User < ApplicationRecord\nend\n")
-        .write("app/models/note.rb", "class Note < ApplicationRecord\n  belongs_to :user, optional: true\nend\n")
-        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::API\nend\n")
-        .write("app/controllers/notes_controller.rb", &CONTROLLER.replace("  # ANOTHER ACTION\n", another))
-        .write("config/routes.rb", &routes)
-        .run_ruby(&probe)
-        .assert_passes();
+    app("post").run_ruby(&probe).assert_passes();
+
+    let paths: Vec<String> = answers.iter().map(|(action, _)| format!("/{action}")).collect();
+    let requests: Vec<(&str, &str)> = paths.iter().map(|path| (path.as_str(), SENT)).collect();
+    // `GET`, as the Rails side takes a path and a query.
+    let Some(given) = app("get").requests_under_rails(&[], "", &requests) else {
+        return prerequisite::missing("chained merges: Rails is not installed");
+    };
+    for (name, rails) in differ {
+        assert!(answers.iter().any(|(action, emitted)| action == name && emitted != rails), "{name} does not differ");
+    }
+    for ((action, emitted), given) in answers.iter().zip(&given) {
+        let want = differ.iter().find(|(name, _)| name == action).map_or(*emitted, |(_, rails)| *rails);
+        assert_eq!(*given, serde_json::json!([200, want]), "{action} under Rails");
+    }
 }
 
 #[test]
@@ -281,7 +303,7 @@ fn every_value_is_evaluated_and_assigned_where_the_params_are_asked_for_a_key() 
 /// are still parts.
 #[test]
 fn a_value_written_over_the_parts_of_a_date_select_is_kept() {
-    answers_as_rails(
+    answers_as_rails_but(
         r#"  def written_text
     given = params.require(:note).permit(:title, :due)
     given[:due] = JSON.parse('["2030-01-02"]')[0]
@@ -353,12 +375,20 @@ fn a_value_written_over_the_parts_of_a_date_select_is_kept() {
             ("merged_date", "2030-01-02"),
             ("merged_text", "2030-01-02"),
         ],
+        &[
+            ("written_text", "2024-05-06"),
+            ("written_date", "2024-05-06"),
+            ("written_or_kept", "2024-05-06"),
+            ("written_on_condition", "false"),
+            ("merged_date", "2024-05-06"),
+            ("merged_text", "2024-05-06"),
+        ],
     );
 }
 
 /// On Spinel only a String counts as sent, so `update!` skipped a number merged
 /// over a permitted key. A date written over the parts of a
-/// date select is kept there too.
+/// date select is kept there too, where Rails takes the parts.
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn a_number_and_a_date_the_server_gives_are_assigned_on_spinel() {
