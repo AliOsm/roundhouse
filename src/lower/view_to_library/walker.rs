@@ -1589,10 +1589,10 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             // action returning a plain String like `"<script>x</script>"` or
             // `[a, b].join` is escaped while `turbo_stream_action_tag`'s `SafeString`
             // passes through unescaped — `SafeString#to_s` returns `self`).
-            // Controller `render turbo_stream:` (`stream_calls`) and test helpers
-            // (`test_calls`) stay raw, matching `turbo-rails`'s `:turbo_stream`
-            // renderer (`engine.rb:81-84`).
-            let out = if ctx.resource_dir == "stream_calls" || ctx.resource_dir == "test_calls" {
+            // Compiler-synthesized `view_calls` wrappers (controller `render turbo_stream:`
+            // and `ActionView::TestCase` helper calls) stay raw, matching `turbo-rails`'s
+            // `:turbo_stream` renderer (`engine.rb:81-84`).
+            let out = if ctx.synthetic_view_call {
                 call
             } else {
                 view_helpers_call("html_escape", vec![coerce_to_s(call)])
@@ -2300,10 +2300,7 @@ fn emit_custom_turbo_stream_call(
 
     let prefixes: Vec<&str> = if !ctx.lookup_prefixes.is_empty() {
         ctx.lookup_prefixes.iter().map(String::as_str).collect()
-    } else if !ctx.resource_dir.is_empty()
-        && ctx.resource_dir != "stream_calls"
-        && ctx.resource_dir != "test_calls"
-    {
+    } else if !ctx.resource_dir.is_empty() && !ctx.synthetic_view_call {
         vec![ctx.resource_dir.as_str()]
     } else {
         Vec::new()
@@ -3953,6 +3950,7 @@ mod tests {
             nested_assigned_locals: Vec::new(),
             arg_name: String::new(),
             resource_dir: String::new(),
+            synthetic_view_call: false,
             lookup_prefixes: Vec::new(),
             accumulator: "io".to_string(),
             form_records: Vec::new(),

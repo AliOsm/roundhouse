@@ -1402,6 +1402,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         // action views don't yield, so an empty name is fine for them.
         arg_name: if is_action_view { String::new() } else { arg_name.clone() },
         resource_dir: dir.to_string(),
+        synthetic_view_call: view.synthetic_view_call,
         lookup_prefixes: app.view_lookup_prefixes.get(&view.name).cloned().unwrap_or_default(),
         accumulator,
         form_records: Vec::new(),
@@ -8328,6 +8329,10 @@ pub(super) struct ViewCtx {
     pub(super) nested_assigned_locals: Vec<String>,
     pub(super) arg_name: String,
     pub(super) resource_dir: String,
+    /// True only for compiler-synthesized views from `lower::view_calls`
+    /// (`View::synthetic_view_call`). Real app templates — even in a folder
+    /// named `stream_calls/` or `test_calls/` — stay `false`.
+    pub(super) synthetic_view_call: bool,
     /// Controller lookup prefixes attached to synthetic views (`lower::view_calls`),
     /// passed through to `Turbo::Streams::ViewContext.new(..., prefixes: ...)`.
     pub(super) lookup_prefixes: Vec<String>,

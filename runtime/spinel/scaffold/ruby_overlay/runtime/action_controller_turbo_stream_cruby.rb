@@ -221,14 +221,14 @@ module Turbo
         )
       end
 
+      # Runtime controller lookup prefixes (`controller_path` + ancestor chain
+      # up to `ActionController::Base`, nearest subclass first — matching Rails'
+      # `ActionController::Base._prefixes`) come FIRST so an inherited action
+      # invoked on a child controller resolves the child's partial overrides
+      # ahead of the parent's. Static `prefixes` (from template lowering or
+      # standalone `ViewContext.new(nil, prefixes: ...)`) follow as fallback.
       def compute_prefixes(controller, prefixes)
         list = []
-        unless prefixes.nil?
-          Array(prefixes).each do |p|
-            s = p.to_s.sub(%r{\A/+}, "").sub(%r{/+\z}, "")
-            list << s unless s.empty? || list.include?(s)
-          end
-        end
         if controller
           if controller.respond_to?(:controller_path)
             cp = controller.controller_path.to_s.sub(%r{\A/+}, "").sub(%r{/+\z}, "")
@@ -246,6 +246,12 @@ module Turbo
               .map { |seg| seg.gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').tr("-", "_").downcase }
               .join("/")
             list << path unless path.empty? || list.include?(path)
+          end
+        end
+        unless prefixes.nil?
+          Array(prefixes).each do |p|
+            s = p.to_s.sub(%r{\A/+}, "").sub(%r{/+\z}, "")
+            list << s unless s.empty? || list.include?(s)
           end
         end
         list

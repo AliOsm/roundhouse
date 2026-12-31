@@ -4,6 +4,9 @@
 //! (including `content = false` with `target.respond_to?(:render_in)`), and
 //! byte-for-byte parity against live `turbo-rails 2.0.23`.
 
+#[path = "../support/prerequisite.rs"]
+mod prerequisite;
+
 use super::emit_and_run;
 
 const CUSTOM_ACTIONS_INITIALIZER: &str = r#"ActiveSupport.on_load :turbo_streams_tag_builder do
@@ -531,10 +534,10 @@ end
 
     // Direct live turbo-rails 2.0.23 oracle comparison for `replace("row", "<i>y</i>")`,
     // extra kwargs next to `partial:`, and `content = false` + `target.render_in`.
-    let oracle = emit_and_run::ruby()
-        .args([
-            "-e",
-            r##"
+    let mut cmd = emit_and_run::ruby();
+    cmd.args([
+        "-e",
+        r##"
 begin
   require "active_support/all"
   require "action_dispatch"
@@ -542,9 +545,9 @@ begin
   require "action_view/testing/resolvers"
   Mime::Type.register "text/vnd.turbo-stream.html", :turbo_stream unless Mime[:turbo_stream]
   spec = Gem::Specification.find_by_name("turbo-rails")
-rescue Gem::LoadError, LoadError
-  puts "SKIP"
-  exit 0
+rescue Gem::LoadError, LoadError => e
+  puts "SKIP: #{e.message}"
+  exit 77
 end
 module Turbo; module Streams; end; def self.current_request_id; nil; end; end
 $LOAD_PATH.unshift(File.join(spec.full_gem_path, "app/helpers"))
@@ -615,13 +618,198 @@ raise wrong.inspect unless wrong.empty?
 end
 puts "OK"
 "##,
-        ])
-        .output()
-        .expect("run live turbo-rails oracle");
+    ]);
+    let Some(oracle) = prerequisite::output_of(&mut cmd) else {
+        return;
+    };
+    let stdout = String::from_utf8_lossy(&oracle.stdout);
+    let stderr = String::from_utf8_lossy(&oracle.stderr);
+    if oracle.status.code() == Some(77) || stdout.trim_start().starts_with("SKIP") {
+        prerequisite::missing("turbo-rails gem (live oracle)");
+        return;
+    }
     assert!(
-        oracle.status.success(),
-        "live turbo-rails oracle failed: {}\n{}",
-        String::from_utf8_lossy(&oracle.stdout),
-        String::from_utf8_lossy(&oracle.stderr)
+        oracle.status.success() && stdout.trim() == "OK",
+        "live turbo-rails oracle failed (status={:?}): stdout={stdout}\nstderr={stderr}",
+        oracle.status
     );
+}
+
+#[test]
+fn real_stream_calls_folder_keeps_escaping_and_lookup_prefix() {
+    emit_and_run::real_blog()
+        .write(
+            "config/initializers/turbo_streams.rb",
+            r#"ActiveSupport.on_load(:turbo_streams_tag_builder) do
+  def raw_script
+    "<script>x</script>"
+  end
+
+  def badge_tag(target, **rendering)
+    template = render_template(target, **rendering)
+    turbo_stream_action_tag(:badge_tag, target: target, template: template)
+  end
+end
+"#,
+        )
+        .edit(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n",
+            r#"Rails.application.routes.draw do
+  get "/stream_calls", to: "stream_calls#index"
+  get "/stream_calls/controller_raw", to: "stream_calls#controller_raw"
+"#,
+        )
+        .write(
+            "app/controllers/stream_calls_controller.rb",
+            r#"class StreamCallsController < ApplicationController
+  def index
+  end
+
+  def controller_raw
+    render turbo_stream: turbo_stream.raw_script
+  end
+end
+"#,
+        )
+        .write(
+            "app/views/stream_calls/_badge.html.erb",
+            "<span class=\"sc-badge\">STREAM_CALLS_BADGE</span>",
+        )
+        .write(
+            "app/views/stream_calls/index.turbo_stream.erb",
+            r#"<%= turbo_stream.raw_script %>
+<%= turbo_stream.badge_tag("slot", partial: "badge") %>
+"#,
+        )
+        .write(
+            "test/controllers/stream_calls_controller_test.rb",
+            r##"require "test_helper"
+
+class StreamCallsControllerTest < ActionDispatch::IntegrationTest
+  test "real app/views/stream_calls template escapes unsafe output and keeps stream_calls lookup prefix" do
+    get "/stream_calls", as: :turbo_stream
+    assert_equal "text/vnd.turbo-stream.html", response.media_type
+    assert_includes response.body, "&lt;script&gt;x&lt;/script&gt;"
+    refute_includes response.body, "<script>x</script>"
+    assert_includes response.body, %(<turbo-stream action="badge_tag" target="slot"><template><span class="sc-badge">STREAM_CALLS_BADGE</span></template></turbo-stream>)
+  end
+
+  test "synthesized controller stream_call in same app still passes raw output through" do
+    get "/stream_calls/controller_raw", as: :turbo_stream
+    assert_equal "text/vnd.turbo-stream.html", response.media_type
+    assert_equal "<script>x</script>", response.body
+  end
+end
+"##,
+        )
+        .run_test("test/controllers/stream_calls_controller_test.rb")
+        .assert_passes();
+}
+
+#[test]
+fn inherited_controller_action_uses_child_partial_overrides() {
+    emit_and_run::real_blog()
+        .write(
+            "config/initializers/turbo_streams.rb",
+            r#"ActiveSupport.on_load(:turbo_streams_tag_builder) do
+  def body_row(target)
+    html = @view_context.render(partial: "row")
+    turbo_stream_action_tag(:body_row, target: target, template: html)
+  end
+
+  def custom_card(target, **rendering)
+    template = render_template(target, **rendering)
+    turbo_stream_action_tag(:custom_card, target: target, template: template)
+  end
+end
+"#,
+        )
+        .edit(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n",
+            r#"Rails.application.routes.draw do
+  get "/parent/show_stream", to: "parent#show_stream"
+  get "/child/show_stream", to: "child#show_stream"
+  get "/child/only_child_stream", to: "child#only_child_stream"
+  namespace :admin do
+    get "/child/show_stream", to: "child#show_stream"
+  end
+"#,
+        )
+        .write(
+            "app/controllers/parent_controller.rb",
+            r#"class ParentController < ApplicationController
+  def show_stream
+    render turbo_stream: [
+      turbo_stream.body_row("from_body"),
+      turbo_stream.custom_card("from_kwarg", partial: "row"),
+      turbo_stream.custom_card("from_shared", partial: "shared_parent")
+    ]
+  end
+
+  def only_child_stream
+    render turbo_stream: turbo_stream.custom_card("child_only", partial: "only_child")
+  end
+end
+"#,
+        )
+        .write(
+            "app/controllers/child_controller.rb",
+            r#"class ChildController < ParentController
+end
+"#,
+        )
+        .write(
+            "app/controllers/admin/child_controller.rb",
+            r#"module Admin
+  class ChildController < ::ParentController
+  end
+end
+"#,
+        )
+        .write("app/views/parent/_row.html.erb", "PARENT_ROW")
+        .write("app/views/parent/_shared_parent.html.erb", "SHARED_PARENT")
+        .write("app/views/child/_row.html.erb", "CHILD_ROW")
+        .write("app/views/child/_only_child.html.erb", "ONLY_CHILD_PARTIAL")
+        .write("app/views/admin/child/_row.html.erb", "ADMIN_CHILD_ROW")
+        .write(
+            "test/controllers/inherited_stream_controller_test.rb",
+            r##"require "test_helper"
+
+class InheritedStreamControllerTest < ActionDispatch::IntegrationTest
+  test "ParentController renders parent partials" do
+    get "/parent/show_stream", as: :turbo_stream
+    assert_equal "text/vnd.turbo-stream.html", response.media_type
+    assert_includes response.body, %(<turbo-stream action="body_row" target="from_body"><template>PARENT_ROW</template></turbo-stream>)
+    assert_includes response.body, %(<turbo-stream action="custom_card" target="from_kwarg"><template>PARENT_ROW</template></turbo-stream>)
+    assert_includes response.body, %(<turbo-stream action="custom_card" target="from_shared"><template>SHARED_PARENT</template></turbo-stream>)
+  end
+
+  test "ChildController inheriting ParentController action picks child partials and falls back to parent" do
+    get "/child/show_stream", as: :turbo_stream
+    assert_equal "text/vnd.turbo-stream.html", response.media_type
+    assert_includes response.body, %(<turbo-stream action="body_row" target="from_body"><template>CHILD_ROW</template></turbo-stream>)
+    assert_includes response.body, %(<turbo-stream action="custom_card" target="from_kwarg"><template>CHILD_ROW</template></turbo-stream>)
+    assert_includes response.body, %(<turbo-stream action="custom_card" target="from_shared"><template>SHARED_PARENT</template></turbo-stream>)
+  end
+
+  test "ChildController inheriting ParentController action resolves child-only bare partial" do
+    get "/child/only_child_stream", as: :turbo_stream
+    assert_equal "text/vnd.turbo-stream.html", response.media_type
+    assert_equal %(<turbo-stream action="custom_card" target="child_only"><template>ONLY_CHILD_PARTIAL</template></turbo-stream>), response.body
+  end
+
+  test "Admin::ChildController inheriting ParentController action picks admin/child partial and falls back to parent" do
+    get "/admin/child/show_stream", as: :turbo_stream
+    assert_equal "text/vnd.turbo-stream.html", response.media_type
+    assert_includes response.body, %(<turbo-stream action="body_row" target="from_body"><template>ADMIN_CHILD_ROW</template></turbo-stream>)
+    assert_includes response.body, %(<turbo-stream action="custom_card" target="from_kwarg"><template>ADMIN_CHILD_ROW</template></turbo-stream>)
+    assert_includes response.body, %(<turbo-stream action="custom_card" target="from_shared"><template>SHARED_PARENT</template></turbo-stream>)
+  end
+end
+"##,
+        )
+        .run_test("test/controllers/inherited_stream_controller_test.rb")
+        .assert_passes();
 }

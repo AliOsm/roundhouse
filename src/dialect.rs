@@ -3032,6 +3032,14 @@ pub struct View {
     /// TEXT and goes through the view walker like any other template.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub jbuilder: bool,
+    /// Synthesized by `lower::view_calls` (`stream_calls/_call_*` for controller
+    /// `render turbo_stream:` calls, `test_calls/_call_*` for `ActionView::TestCase`
+    /// helper calls). Real app templates — even if an app has a directory named
+    /// `app/views/stream_calls/` or `app/views/test_calls/` — keep this `false`
+    /// so template HTML-escaping and directory lookup prefixes are never keyed
+    /// off a folder name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synthetic_view_call: bool,
 }
 
 impl View {

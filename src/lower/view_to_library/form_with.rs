@@ -3353,6 +3353,7 @@ mod tests {
             nested_assigned_locals: Vec::new(),
             arg_name: String::new(),
             resource_dir: String::new(),
+            synthetic_view_call: false,
             lookup_prefixes: Vec::new(),
             view_name: String::new(),
             accumulator: "io".to_string(),
