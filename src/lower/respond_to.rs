@@ -617,6 +617,12 @@ mod tests {
         assert!(below(&surface, &id("Shop::Item"), &id("Snapshot"), &mut Default::default()));
         assert!(!below(&surface, &id("Mail::Letter"), &id("Snapshot"), &mut Default::default()));
         assert!(!below(&surface, &id("Shop::Item"), &id("Mail::Root"), &mut Default::default()));
+        // `class Shop::Config < Config`: its own name is one its parent's may mean.
+        let mut info = ClassInfo::default();
+        info.parent = Some(id("Config"));
+        registry.insert(id("Shop::Config"), info);
+        let surface = Surface { registry: &registry, model_parents: HashMap::default() };
+        assert!(!below(&surface, &id("Shop::Config"), &id("Snapshot"), &mut Default::default()));
     }
 
     #[test]
