@@ -14,14 +14,19 @@ const PROBE: &str = r##"class Probe < ApplicationRecord
   validates :title, length: { maximum: 5 }, format: { without: /!/, message: "shouts" }, strict: TooLong
   validates :body, exclusion: { in: ["nope"] }, strict: false
   validates_format_of :body, without: /\?/, strict: true, if: -> { title == "ask" }
+
+  # `errors` is a plain Array on Spinel, and the script below is not lowered.
+  def problems
+    errors.full_messages
+  end
 end
 "##;
 
 const ASSERTIONS: &str = r##"def outcome(title, body)
   probe = Probe.new(title: title, body: body)
-  [probe.valid?, probe.errors.full_messages]
+  [probe.valid?, probe.problems]
 rescue StandardError => e
-  [e.class.name, e.message, probe.errors.full_messages]
+  [e.class.name, e.message, probe.problems]
 end
 
 {
