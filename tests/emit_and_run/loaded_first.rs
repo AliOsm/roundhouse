@@ -24,6 +24,8 @@ raise "limits" unless rows.limit(1).first(2).map(&:id) == [1] && rows.limit(0).f
 raise "explicit" unless rows.order(:score).first.id == 2
 raise "leaked order" unless rows.to_sql == before
 raise "take" unless rows.take.id == 3
+raise "class take" unless Story.take.id == 3 && Story.take!.id == 3
+raise "class first" unless Story.first.id == 1 && Story.first!.id == 1
 raise "find_by" unless rows.find_by("score > ?", 0).id == 3 && Story.find_by("score > 0").id == 3
 raise "keyword" unless Story.find_by!(score: [20, 30]).id == 3
 raise "hash" unless rows.find_by({score: [20, 30]}).id == 3
