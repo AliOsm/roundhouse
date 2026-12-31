@@ -599,7 +599,7 @@ module Params
   # the model refuses (raises) for any other column type, and every
   # other shape is `multiparameter_unsupported`.
   def self.scalar_provided(sub, key)
-    Params.provided(sub, key) || Params.nil_sent(sub, key) || Params.multiparameter_cast(sub, key) != ""
+    Params.provided(sub, key) || Params.nil_sent(sub, key) || Params.multiparameter_cast(sub, key) != "" || Params.multiparameter_blank(sub, key)
   end
 
   # A JSON null, or `?key` with no `=`: a scalar Rails' `permit` keeps.
@@ -665,11 +665,17 @@ module Params
       next if names.length == 0
       out << key
       next unless Params.multiparameter_cast(sub, key) == ""
-      blank = true
-      names.each { |name| blank = false if !Params.provided(sub, name) || Params.str(sub, name, "") != "" }
-      out << (blank ? key + "()" : key + "(!)")
+      out << (Params.multiparameter_blank(sub, key) ? key + "()" : key + "(!)")
     end
     out
+  end
+
+  # Whether every part sent for `key` is blank, which Rails assigns as nil.
+  def self.multiparameter_blank(sub, key)
+    names = Params.multiparameter_names(sub, key)
+    blank = names.length > 0
+    names.each { |name| blank = false if !Params.provided(sub, name) || Params.str(sub, name, "") != "" }
+    blank
   end
 
   # `unsupported`, but for the blank parts of one of `temporal`, the
