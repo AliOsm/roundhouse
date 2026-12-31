@@ -2620,8 +2620,14 @@ pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         ("html_safe", 0) => Some((*r).clone()),
         ("+", 1) => {
             let left = safe_buffer_value(r, ctx)?;
-            let right = safe_buffer_value(&args[0], ctx)
-                .unwrap_or_else(|| view_helpers_call("html_escape", vec![coerce_to_s(args[0].clone())]));
+            let right = safe_buffer_value(&args[0], ctx).unwrap_or_else(|| {
+                let escaped = view_helpers_call("html_escape", vec![coerce_to_s(args[0].clone())]);
+                match &*escaped.node {
+                    // Not the folded text alone: a buffer's `+` would escape its `&amp;` again.
+                    ExprNode::Lit { value: Literal::Str { value } } if value.contains('&') => view_helpers_call("raw", vec![escaped]),
+                    _ => escaped,
+                }
+            });
             let mut sum = Expr::new(
                 e.span,
                 ExprNode::Send {
@@ -3006,6 +3012,7 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                             | ViewHelperKind::LinkToIf { .. }
                             | ViewHelperKind::ButtonTo { .. }
                             | ViewHelperKind::ContentTag { .. }
+                            | ViewHelperKind::SelectDate { .. }
                     ) {
                         let mut safe = view_helpers_call("raw", vec![call]);
                         safe.inherit_span(e.span);

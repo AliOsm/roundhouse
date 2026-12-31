@@ -2128,6 +2128,10 @@ mod paginate_helper;
 mod page_links_app;
 #[path = "spinel_toolchain/page_links.rs"]
 mod page_links;
+#[path = "support/date_select_app.rs"]
+mod date_select_app;
+#[path = "spinel_toolchain/date_select.rs"]
+mod date_select;
 #[path = "support/date_input_app.rs"]
 mod date_input_app;
 #[path = "spinel_toolchain/date_input.rs"]

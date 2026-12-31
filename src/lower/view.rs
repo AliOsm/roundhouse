@@ -199,6 +199,8 @@ pub enum ViewHelperKind<'a> {
     /// `haml_id(static, value)`: the `#id` shortcut's (`#g{ id: k }`).
     HamlId { static_id: &'a Expr, value: &'a Expr },
     /// `<%= pluralize(count, "word" [, "words"]) %>`.
+    /// `select_date(@day, options, html_options)`, of the forms `lower::date_select` reads.
+    SelectDate { args: &'a [Expr] },
     Pluralize { count: &'a Expr, word: &'a Expr, plural: Option<&'a Expr> },
     /// `<%= truncate(text [, opts]) %>`.
     Truncate { text: &'a Expr, opts: Option<&'a Expr> },
@@ -1007,6 +1009,7 @@ pub fn classify_view_helper<'a>(
         ("csrf_meta_tags" | "csrf_meta_tag", 0) => Some(ViewHelperKind::CsrfMetaTags),
         ("form_authenticity_token", 0) => Some(ViewHelperKind::FormAuthenticityToken),
         ("csp_meta_tag", 0) => Some(ViewHelperKind::CspMetaTag),
+        ("select_date", _) => Some(ViewHelperKind::SelectDate { args }),
         ("turbo_refresh_method_tag" | "turbo_refresh_scroll_tag", _) => turbo_refresh_tag_form(method, args)
             .ok()
             .map(|(name, content)| ViewHelperKind::TurboRefreshTag { name, content }),
@@ -1231,6 +1234,8 @@ pub enum FormBuilderMethod {
     /// `time_select`: `Tags::TimeSelect`, the date as three hidden fields, then the hour and minute selects
     /// (`ViewHelpers.time_select_html`). The forms it lowers are `time_select_refusal`'s.
     TimeSelect,
+    /// `date_select`: `Tags::DateSelect`, over `ViewHelpers.date_select_html` (`lower::date_select`).
+    DateSelect,
     FileField,
     RichTextArea,
     /// `form.fields_for :settings, obj do |nested| … end` — Rails'
@@ -1523,6 +1528,7 @@ pub fn classify_form_builder_method(method: &str) -> Option<FormBuilderMethod> {
         "week_field" => Some(FormBuilderMethod::WeekField),
         "time_field" => Some(FormBuilderMethod::TimeField),
         "time_select" => Some(FormBuilderMethod::TimeSelect),
+        "date_select" => Some(FormBuilderMethod::DateSelect),
         // The INPUT TAG only. Receiving the upload is Active Storage,
         // which is deferred by design — but rendering `<input
         // type="file">` needs none of it, and without this the call
@@ -1821,6 +1827,7 @@ impl FormBuilderMethod {
                 | FormBuilderMethod::WeekField
                 | FormBuilderMethod::TimeField
                 | FormBuilderMethod::TimeSelect
+                | FormBuilderMethod::DateSelect
                 | FormBuilderMethod::FileField
         )
     }

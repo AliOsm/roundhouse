@@ -7533,6 +7533,31 @@ fn multiparameter_guard(
         )
     };
     let mut cond = read(multiparameter_unsupported_field(), Ty::Bool);
+    let temporal: Vec<Expr> = fields
+        .iter()
+        .filter(|f| {
+            use crate::schema::ColumnType;
+            table.is_some_and(|t| t.columns.iter().any(|c| c.name == **f && matches!(c.col_type, ColumnType::Date | ColumnType::DateTime | ColumnType::Time | ColumnType::Clock)))
+        })
+        .map(|f| with_ty(lit_str(f.as_str().to_string()), Ty::Str))
+        .collect();
+    if !temporal.is_empty() {
+        let strs = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+        let named = with_ty(Expr::new(Span::synthetic(), ExprNode::Array { elements: temporal, style: Default::default() }), strs.clone());
+        cond = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Params")] })),
+                    method: Symbol::from("multiparameter_refused"),
+                    args: vec![read(multiparameter_fields_field(), strs), cond, named],
+                    block: None,
+                    parenthesized: true,
+                },
+            ),
+            Ty::Bool,
+        );
+    }
     let uncastable: Vec<Expr> = fields
         .iter()
         .filter(|f| !castable(f))

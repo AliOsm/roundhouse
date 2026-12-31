@@ -9458,7 +9458,7 @@ pub(crate) fn is_view_helper_markup(method: &str) -> bool {
         method,
         "auto_link" | "sanitize" | "sanitize_with" | "sanitize_allowing" | "sanitize_action_text_content" | "simple_format"
             | "highlight" | "strip_tags" | "csrf_meta_tags" | "csp_meta_tag" | "javascript_importmap_tags"
-            | "turbo_stream_from" | "tag" | "tag_html" | "content_tag_pre" | "time_select_html" | "image_tag_around"
+            | "turbo_stream_from" | "tag" | "tag_html" | "content_tag_pre" | "time_select_html" | "date_select_html" | "image_tag_around"
             | "button_to_html" | "render_yield" | "get_yield" | "get_slot" | "html_escape" | "escape_once" | "cdata_section"
     )
 }

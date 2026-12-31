@@ -2704,6 +2704,10 @@ pub(crate) fn insert_framework_stubs(
         fn_sig(vec![(Symbol::from("name"), Ty::Str)], Ty::Str),
     );
     vh.class_methods.insert(
+        Symbol::from("namespaced_id"),
+        fn_sig(vec![(Symbol::from("namespace"), Ty::Str), (Symbol::from("id"), Ty::Str)], Ty::Str),
+    );
+    vh.class_methods.insert(
         Symbol::from("object_name_id"),
         fn_sig(vec![(Symbol::from("name"), Ty::Str)], Ty::Str),
     );

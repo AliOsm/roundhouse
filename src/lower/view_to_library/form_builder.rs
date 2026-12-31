@@ -266,6 +266,7 @@ pub(super) fn emit_form_builder_inline(
         FormBuilderMethod::TimeField => emit_temporal_field("time", positional.first().copied(), opts.as_slice(), binding, ctx),
         // Not `split_args`'s merge: the options and the html options are two Hashes, and only the second is markup.
         FormBuilderMethod::TimeSelect => emit_time_select(args, binding, ctx),
+        FormBuilderMethod::DateSelect => emit_date_select(args, binding, ctx),
     };
     // A collection select is a select to Rails' `field_error_proc` too.
     let wrap_kind = if matches!(kind, FormBuilderMethod::CollectionSelect | FormBuilderMethod::GroupedCollectionSelect) { FormBuilderMethod::Select } else { kind };
@@ -4770,7 +4771,7 @@ fn emit_time_select(args: &[Expr], binding: &FormBuilderBinding, ctx: &ViewCtx) 
     });
     let hidden_attrs = lit_str(if disabled { " disabled=\"disabled\"".to_string() } else { String::new() });
     let name = format!("{}[{field}", binding.model_name);
-    let id = super::field_id(&binding.id_prefix, &binding.model_name, &field);
+    let id = field_id_value(binding, &field);
     let now = send(
         Some(send(Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Time")] })), "current", Vec::new(), None, false)),
         "strftime",
@@ -4792,9 +4793,94 @@ fn emit_time_select(args: &[Expr], binding: &FormBuilderBinding, ctx: &ViewCtx) 
         .unwrap_or_else(|| " : ".to_string());
     let call = view_helpers_call(
         "time_select_html",
-        vec![lit_str(name), lit_str(id), value, now, default_of("hour"), default_of("minute"), attrs, hidden_attrs, lit_str(separator)],
+        vec![lit_str(name), id, value, now, default_of("hour"), default_of("minute"), attrs, hidden_attrs, lit_str(separator)],
     );
     vec![accumulator_append_call(call, ctx)]
+}
+
+/// `form.date_select :due, { start_year: 2020 }, { class: "x" }` as Rails' `Tags::DateSelect` renders it. A nil value shows
+/// today, unless the call has a blank or a prompt to show.
+fn emit_date_select(args: &[Expr], binding: &FormBuilderBinding, ctx: &ViewCtx) -> Vec<Expr> {
+    let (Some(field), Ok(read)) = (field_symbol(args.first()), crate::lower::date_select::read(args.get(1), args.get(2), true, ctx.i18n.catalog())) else {
+        return vec![accumulator_append_call(lit_str(String::new()), ctx)];
+    };
+    let name = format!("{}[{field}", binding.model_name);
+    let id = field_id_value(binding, field.as_str());
+    let value = send(Some(field_value_read(binding, field, ctx)), "to_s", vec![], None, false);
+    let missing = if read.blank || !read.prompts.is_empty() { lit_str(String::new()) } else { today_text("current") };
+    let call = date_select_call(&read, name, id, true, value, missing);
+    vec![accumulator_append_call(call, ctx)]
+}
+
+fn namespaced_id(namespace: &Expr, binding: &FormBuilderBinding, field: &str) -> Expr {
+    let namespace = send(Some(namespace.clone()), "to_s", vec![], None, false);
+    view_helpers_call("namespaced_id", vec![namespace, lit_str(super::field_id("", &binding.model_name, field))])
+}
+
+/// A field's id as a value, under a namespace known only at render too.
+fn field_id_value(binding: &FormBuilderBinding, field: &str) -> Expr {
+    match &binding.id_prefix_expr {
+        Some(namespace) => view_helpers_call(
+            "html_escape",
+            vec![namespaced_id(namespace, binding, field)],
+        ),
+        None => lit_str(super::field_id(&binding.id_prefix, &binding.model_name, field)),
+    }
+}
+
+/// The day now by `clock`: `current` is the app's zone's, `now` the machine's.
+fn today_text(clock: &str) -> Expr {
+    let today = send(Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Time")] })), clock, Vec::new(), None, false);
+    send(Some(today), "strftime", vec![lit_str("%Y-%m-%d".to_string())], None, true)
+}
+
+/// `select_date(@day, options, html_options)`, whose parts are `date[year]` and its like.
+pub(super) fn select_date(args: &[Expr], ctx: &ViewCtx) -> Option<Expr> {
+    let read = crate::lower::date_select::read(args.get(1), args.get(2), false, ctx.i18n.catalog()).ok()?;
+    let value = match args.first() {
+        Some(date) => send(Some(date.clone()), "to_s", vec![], None, false),
+        None => today_text("current"),
+    };
+    Some(date_select_call(&read, read.prefix.clone(), lit_str(read.prefix.clone()), false, value, lit_str(String::new())))
+}
+
+fn date_select_call(read: &crate::lower::date_select::DateSelect, name: String, id: Expr, positional: bool, value: Expr, missing: Expr) -> Expr {
+    let mut attrs = Vec::new();
+    append_attr_parts(&mut attrs, &read.html);
+    let attrs = if attrs.is_empty() { lit_str(String::new()) } else { string_interp(attrs) };
+    let hidden_attrs = lit_str(if read.disabled { " disabled=\"disabled\"".to_string() } else { String::new() });
+    let lit = |value: Literal| Expr::new(Span::synthetic(), ExprNode::Lit { value });
+    let year = |given: &Option<Expr>| match given {
+        None => lit(Literal::Int { value: crate::lower::date_select::NO_YEAR }),
+        Some(given) if matches!(&*given.node, ExprNode::Lit { .. }) || given.ty == Some(crate::ty::Ty::Int) => given.clone(),
+        // Not alone: a bound that is nil as the page renders is the default range's.
+        Some(given) => Expr::new(
+            Span::synthetic(),
+            ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left: given.clone(), right: lit(Literal::Int { value: crate::lower::date_select::NO_YEAR }) },
+        ),
+    };
+    view_helpers_call(
+        "date_select_html",
+        vec![
+            lit_str(name),
+            id,
+            lit(Literal::Bool { value: positional }),
+            lit_str(read.layout.clone()),
+            value,
+            missing,
+            // Not the app's zone: Rails counts the years from `Date.today`.
+            today_text("now"),
+            year(&read.first_year),
+            year(&read.last_year),
+            lit_str(read.months.clone()),
+            lit(Literal::Bool { value: read.two_digits }),
+            lit(Literal::Bool { value: read.blank }),
+            lit_str(read.prompts.clone()),
+            lit_str(read.separator.clone()),
+            attrs,
+            hidden_attrs,
+        ],
+    )
 }
 
 /// `<expr>.to_s` — the coercion the escape helpers expect.
@@ -5280,14 +5366,7 @@ fn push_id_prefix_open(
         parts.push(InterpPart::Expr {
             expr: view_helpers_call(
                 "html_escape",
-                vec![view_helpers_call(
-                    "form_field_id",
-                    vec![
-                        ns_expr.clone(),
-                        lit_str(binding.model_name.clone()),
-                        lit_str(field.to_string()),
-                    ],
-                )],
+                vec![namespaced_id(ns_expr, binding, field)],
             ),
         });
     } else {
@@ -6450,7 +6529,8 @@ fn dynamic_form_field_method(kind: FormBuilderMethod) -> Option<&'static str> {
         | FormBuilderMethod::CollectionSelect
         | FormBuilderMethod::GroupedCollectionSelect
         | FormBuilderMethod::CollectionCheckBoxes
-        | FormBuilderMethod::TimeSelect => None,
+        | FormBuilderMethod::TimeSelect
+        | FormBuilderMethod::DateSelect => None,
     }
 }
 

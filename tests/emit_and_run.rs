@@ -25032,6 +25032,10 @@ mod paginate_helper;
 mod page_links_app;
 #[path = "emit_and_run/page_links.rs"]
 mod page_links;
+#[path = "support/date_select_app.rs"]
+mod date_select_app;
+#[path = "emit_and_run/date_select.rs"]
+mod date_select;
 #[path = "support/extension_gem_package_app.rs"]
 mod extension_gem_package_app;
 #[path = "support/faker_shape_gem.rs"]
