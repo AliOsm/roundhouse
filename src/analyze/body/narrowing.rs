@@ -150,6 +150,14 @@ pub(super) fn extract_narrowing_with(cond: &Expr, probe: &Probe) -> Option<Narro
                     let ty = const_to_ty(arg).or_else(|| self_class_arg(arg).filter(|_| probe.class_side))?;
                     Some(NarrowPred::IsA(key, ty))
                 }
+                // Nothing in the other branch: a subclass of the class answers false here.
+                ("==" | "!=", [arg]) if class_read(target).is_some() => {
+                    let is = vec![NarrowPred::IsA(var_key(class_read(target)?)?, const_to_ty(arg)?)];
+                    Some(match method.as_str() {
+                        "==" => NarrowPred::Compound { if_true: is, if_false: Vec::new() },
+                        _ => NarrowPred::Compound { if_true: Vec::new(), if_false: is },
+                    })
+                }
                 // `if x.attr`: a bare read of a stable member is a truthiness
                 // guard like `if x`. (Any other send with a receiver says
                 // nothing: `var_key` only answers for a member read.)
@@ -211,6 +219,14 @@ impl NarrowPred {
             NarrowPred::Compound { if_true, if_false } => (if_true, if_false),
             leaf => (vec![leaf.clone()], vec![negate_pred(leaf)]),
         }
+    }
+}
+
+/// `x` of `x.class`.
+fn class_read(e: &Expr) -> Option<&Expr> {
+    match &*e.node {
+        ExprNode::Send { recv: Some(object), method, args, block: None, .. } if method.as_str() == "class" && args.is_empty() => Some(object),
+        _ => None,
     }
 }
 

@@ -25465,6 +25465,10 @@ mod class_variable_beside_class_attribute;
 mod route_files_contract;
 #[path = "emit_and_run/route_files.rs"]
 mod route_files;
+#[path = "support/class_comparison_app.rs"]
+mod class_comparison_app;
+#[path = "emit_and_run/class_comparison.rs"]
+mod class_comparison;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "emit_and_run/marked_for_destruction.rs"]
