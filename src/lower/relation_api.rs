@@ -7,6 +7,13 @@ use crate::{
     rbs::annotated_instance_methods,
 };
 
+mod flow;
+
+fn relation_ty(model: &ClassId) -> Ty {
+    let row = Ty::Class { id: model.clone(), args: vec![].into() };
+    Ty::Class { id: ClassId(OWNER.into()), args: vec![row].into() }
+}
+
 const OWNER: &str = "ActiveRecord::Relation";
 const PUBLIC: &str = "roundhouse:public";
 const CALL: &str = "roundhouse:call";
@@ -32,6 +39,7 @@ pub struct RelationApi(Vec<Entry>);
 pub struct BoundCall<'a> {
     /// Receiver before the empty marker send in a dotted call.
     pub receiver: &'a Expr,
+    marker: Option<&'a Symbol>,
     /// Original Ruby method and its public spelling, e.g. not and where_not.
     pub message: &'a Symbol,
     pub name: &'a Symbol,
@@ -52,7 +60,9 @@ fn map_type(ty: &Ty) -> bool {
 }
 
 fn literal_map(arg: &Expr) -> bool {
-    let N::Hash { entries, .. } = &*arg.node else { return false };
+    let N::Hash { entries, .. } = &*arg.node else {
+        return false;
+    };
     !entries.is_empty()
         && entries.iter().all(|(key, _)| {
             matches!(&*key.node, N::Lit { value: Literal::Str { .. } | Literal::Sym { .. } })
@@ -160,10 +170,10 @@ impl RelationApi {
         } else {
             recv
         };
-        let row = Ty::Class { id: model.clone(), args: vec![].into() };
-        let relation = Ty::Class { id: ClassId(OWNER.into()), args: vec![row].into() };
+        let relation = relation_ty(model);
         Some(BoundCall {
             receiver,
+            marker: entry.marker.as_ref(),
             message: &entry.message,
             name: &entry.name,
             form,

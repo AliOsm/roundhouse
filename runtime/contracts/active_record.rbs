@@ -29,6 +29,8 @@ module ActiveRecord
     %a{roundhouse:public where.not map}
     def not: (?(Hash[String | Symbol, untyped] | String | nil) condition, *untyped args) -> Relation[M]
     %a{roundhouse:public}
+    def all: () -> Relation[M]
+    %a{roundhouse:public}
     def to_a: () -> Array[M]
     %a{roundhouse:public}
     def first: () -> M?
