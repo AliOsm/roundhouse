@@ -474,6 +474,13 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
             Some(view_helpers_call("html_escape", vec![pluralized]))
         }
         // Rails' `escape_javascript` answers an html-safe String only for an html-safe text; `<%= %>` escapes the rest.
+        // Each branch is html-safe or not by itself.
+        EscapeJavascript { text } if matches!(&*text.node, ExprNode::If { .. }) => {
+            let ExprNode::If { cond, then_branch, else_branch } = &*text.node else { unreachable!() };
+            let js = |text: &Expr| emit_view_helper_call(&EscapeJavascript { text }, ctx);
+            let node = ExprNode::If { cond: rewrite_helpers_in_expr(cond, ctx), then_branch: js(then_branch)?, else_branch: js(else_branch)? };
+            Some(Expr { ty: Some(crate::ty::Ty::Str), ..Expr::new(text.span, node) })
+        }
         EscapeJavascript { text } => {
             // A receiverless helper (`content_tag`, `link_to`, `raw`) answers markup Rails marks html-safe.
             // Not every helper: one answering plain text (`dom_id`, `pluralize`) is unsafe in Rails and escaped by `<%= %>`.

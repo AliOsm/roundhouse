@@ -1205,6 +1205,10 @@ mod paginate_array;
 mod turbo_frame_splat_app;
 #[path = "spinel_toolchain/turbo_frame_splat.rs"]
 mod turbo_frame_splat;
+#[path = "support/render_value_app.rs"]
+mod render_value_app;
+#[path = "spinel_toolchain/render_value.rs"]
+mod render_value;
 #[path = "support/sti_with_options_app.rs"]
 mod sti_with_options_app;
 #[path = "spinel_toolchain/sti_with_options.rs"]

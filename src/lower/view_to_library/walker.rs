@@ -2538,6 +2538,12 @@ pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
     if let Some(slot) = slot_value(e, &|other| safe_buffer_value(other, ctx)) {
         return Some(slot);
     }
+    // A render of several records, written apart (`rendered_apart`).
+    if let ExprNode::Seq { exprs } = &*e.node {
+        let (last, before) = exprs.split_last()?;
+        let last = safe_buffer_value(last, ctx)?;
+        return Some(Expr { ty: last.ty.clone(), node: Box::new(ExprNode::Seq { exprs: before.iter().cloned().chain([last]).collect() }), ..e.clone() });
+    }
     let ExprNode::Send { recv: Some(r), method, args, block: None, parenthesized } = &*e.node else {
         return None;
     };
@@ -2683,6 +2689,30 @@ fn expr_writes_erb_buf(e: &Expr) -> bool {
     }
     scan(e, &mut found);
     found
+}
+
+/// `j render(@book)`, `raw(render @books)`: a render that is a value, not the page's own output.
+fn rendered_apart(rp: &crate::lower::view::RenderPartial<'_>, span: crate::span::Span, ctx: &ViewCtx) -> Option<Expr> {
+    let cap = format!("__rh_cap_{}", span.start);
+    let render = super::partial::emit_render_partial(rp, &ViewCtx { accumulator: cap.clone(), ..ctx.inlined() })?;
+    let appended = match &*render.node {
+        ExprNode::Send { recv: Some(to), method, args, .. }
+            if method.as_str() == "<<" && matches!(&*to.node, ExprNode::Var { name, .. } if name.as_str() == cap) =>
+        {
+            args.first().cloned()
+        }
+        _ => None,
+    };
+    let mut shown = match appended {
+        Some(call) => view_helpers_call("raw", vec![call]),
+        None => {
+            let mut safe = view_helpers_call("raw", vec![accumulator_result_ref(&cap)]);
+            safe.inherit_span(span);
+            seq(vec![assign_accumulator_string_new(&cap), render, safe])
+        }
+    };
+    shown.inherit_span(span);
+    Some(shown)
 }
 
 pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
@@ -2841,10 +2871,14 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
             if method.as_str() == "render" && !ctx.is_local("render") {
                 let is_local = |n: &str| ctx.is_local(n);
                 let is_options_ivar = |n: &str| ctx.is_options_ivar(n);
-                if let Some(crate::lower::view::RenderPartial::Named { partial, arg, locals, object }) =
-                    classify_render_partial(None, method.as_str(), args, None, &is_local, &is_options_ivar)
+                let classified = classify_render_partial(None, method.as_str(), args, None, &is_local, &is_options_ivar);
+                let render_ctx = ctx.for_render(args);
+                if let Some(rp) = classified.as_ref().filter(|rp| !matches!(rp, crate::lower::view::RenderPartial::Named { .. }))
+                    && let Some(shown) = rendered_apart(rp, e.span, &render_ctx)
                 {
-                    let render_ctx = ctx.for_render(args);
+                    return shown;
+                }
+                if let Some(crate::lower::view::RenderPartial::Named { partial, arg, locals, object }) = classified {
                     if let Some(call) = super::partial::named_partial_object_call(partial, arg, locals, object, &render_ctx) {
                         // Rails' `render` returns an html-safe SafeBuffer so
                         // callers that pass the fragment through a local or

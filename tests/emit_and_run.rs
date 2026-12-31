@@ -17998,6 +17998,10 @@ mod errors_by_name;
 mod turbo_frame_splat_app;
 #[path = "emit_and_run/turbo_frame_splat.rs"]
 mod turbo_frame_splat;
+#[path = "support/render_value_app.rs"]
+mod render_value_app;
+#[path = "emit_and_run/render_value.rs"]
+mod render_value;
 #[path = "emit_and_run/undefined_view_helper.rs"]
 mod undefined_view_helper;
 #[path = "emit_and_run/helper_escaping.rs"]
