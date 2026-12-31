@@ -391,7 +391,12 @@ fn calls(
                     match (decl.ty, column) {
                         // Over a column of another type, the column's cast, reader and storage are kept
                         // (`markers::attribute_matches_column`).
-                        (Some(ty), Some(col)) if !model.enums.contains_key(attr) && !super::markers::attribute_matches_column(ty.as_str(), col) => {
+                        (Some(ty), Some(col))
+                            if !model.enums.contains_key(attr)
+                                && !super::markers::attribute_matches_column(ty.as_str(), col)
+                                && !(crate::lower::encrypts::encrypted_columns(model).contains(attr)
+                                    && crate::lower::column_slot::EncryptedCast::from_symbol(ty.as_str()).is_some()) =>
+                        {
                             out.push(Unclaimed {
                                 span: expr.span,
                                 name: name.to_string(),

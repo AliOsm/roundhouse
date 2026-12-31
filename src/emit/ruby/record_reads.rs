@@ -334,6 +334,37 @@ fn rewrite_json_loads_to_raw_baselines(e: &mut Expr) -> bool {
         }
         return true;
     }
+    if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node
+        && let ExprNode::Const { path } = &*recv.node
+        && path.len() == 1
+        && path[0].as_str() == "ActiveSupport"
+        && matches!(
+            method.as_str(),
+            "cast_decimal" | "cast_integer" | "cast_float" | "cast_boolean" | "cast_date" | "cast_datetime"
+        )
+        && args.len() == 1
+        && let Some([raw, det, support_unencrypted]) = extract_encryption_decrypt_args(&args[0])
+    {
+        let span = e.span;
+        let cast_sym = method.clone();
+        let recv = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("RoundhouseJsonColumn")] });
+        *e = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(recv),
+                method: Symbol::from("raw_encrypted_baseline"),
+                args: vec![
+                    raw,
+                    det,
+                    support_unencrypted,
+                    Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: cast_sym } }),
+                ],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        return true;
+    }
     if let Some([raw, det, support_unencrypted]) = extract_encryption_decrypt_args(e) {
         let span = e.span;
         let recv = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("RoundhouseJsonColumn")] });

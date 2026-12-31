@@ -7742,6 +7742,7 @@ fn ruby_family_runtime_files(
     // base's eagerly-rewritten one at dedupe) and strips routes.rb's eager
     // controller-require header.
     apply_controller_dispatch(&mut files, app, true);
+    apply_ruby_family_controller_autoloads(&mut files, app);
     apply_cruby_test_support(&mut files);
     apply_route_table_root(&mut files, app);
     rack_mounts::apply(&mut files, app, true)?;
@@ -11816,6 +11817,79 @@ fn apply_cruby_lazy_row_autoloads(files: &mut Vec<(String, String)>, app: &App) 
     let mut out = kept_lines.join("\n");
     out.push('\n');
     *models_rb = out;
+}
+
+/// Register Ruby `autoload` declarations in `boot.rb` for every emitted
+/// controller when `routes.rb` loads controllers lazily (CRuby/JRuby).
+/// Mirrors Rails Zeitwerk so cross-controller constant references (such as
+/// `is_a?(Admin::UsersController)` in `ApplicationController` or class
+/// methods called from services/tests) resolve on demand without eagerly
+/// requiring every controller at boot.
+fn apply_ruby_family_controller_autoloads(files: &mut Vec<(String, String)>, app: &App) {
+    use std::fmt::Write;
+
+    let existing_paths: crate::det::HashSet<String> = files.iter().map(|(p, _)| p.clone()).collect();
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut seen: crate::det::HashSet<String> = crate::det::HashSet::default();
+    for controller in &app.controllers {
+        let class_name = controller.name.0.as_str();
+        if class_name.is_empty() || !seen.insert(class_name.to_string()) {
+            continue;
+        }
+        let stem = crate::naming::underscore(class_name);
+        let rel_path = format!("app/controllers/{stem}.rb");
+        if existing_paths.contains(&rel_path) {
+            entries.push((class_name.to_string(), rel_path));
+        }
+    }
+    if entries.is_empty() {
+        return;
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else {
+        return;
+    };
+    let mut block = String::from(
+        "\n# Lazy autoloads for emitted controllers (mirrors Zeitwerk when routes.rb does not eagerly require them).\n[\n",
+    );
+    for (class_name, rel_path) in &entries {
+        writeln!(block, "  [{class_name:?}, {rel_path:?}],").unwrap();
+    }
+    block.push_str(
+        "].each do |__rh_ctl_name, __rh_ctl_path|\n\
+           __rh_parts = __rh_ctl_name.split(\"::\")\n\
+           __rh_leaf = __rh_parts.pop.to_sym\n\
+           __rh_ns = Object\n\
+           __rh_ok = true\n\
+           __rh_parts.each do |__rh_seg|\n\
+             __rh_sym = __rh_seg.to_sym\n\
+             if __rh_ns.autoload?(__rh_sym)\n\
+               __rh_ok = false\n\
+               break\n\
+             elsif __rh_ns.const_defined?(__rh_sym, false)\n\
+               __rh_ns = __rh_ns.const_get(__rh_sym, false)\n\
+               unless __rh_ns.is_a?(::Module)\n\
+                 __rh_ok = false\n\
+                 break\n\
+               end\n\
+             else\n\
+               __rh_ns = __rh_ns.const_set(__rh_sym, ::Module.new)\n\
+             end\n\
+           end\n\
+           next unless __rh_ok\n\
+           unless __rh_ns.const_defined?(__rh_leaf, false) || __rh_ns.autoload?(__rh_leaf)\n\
+             __rh_ns.autoload(__rh_leaf, File.expand_path(__rh_ctl_path, __dir__))\n\
+           end\n\
+         end\n",
+    );
+    const ANCHOR: &str = "require_relative \"app/models\"\n";
+    if let Some(pos) = boot.find(ANCHOR) {
+        let insert_at = pos + ANCHOR.len();
+        boot.insert_str(insert_at, &block);
+    } else {
+        boot.push_str(&block);
+    }
 }
 
 fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {

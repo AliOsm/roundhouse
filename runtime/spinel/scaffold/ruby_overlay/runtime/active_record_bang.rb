@@ -13,10 +13,67 @@ require_relative "turbo_broadcastable"
 module ActiveModel
   class ForbiddenAttributesError < StandardError
   end unless const_defined?(:ForbiddenAttributesError, false)
+
+  if const_defined?(:Name, false)
+    class Name
+      alias_method :_shared_initialize, :initialize unless method_defined?(:_shared_initialize)
+
+      def initialize(*args)
+        if args.length == 6
+          _shared_initialize(*args)
+        elsif args.length >= 1 && args.length <= 3
+          klass, namespace, name = args
+          resolved_name = (name || (klass.respond_to?(:name) ? klass.name : klass.to_s)).to_s
+          ns_prefix = namespace && namespace.respond_to?(:name) && namespace.name ? "#{namespace.name}::" : nil
+          relative = ns_prefix && resolved_name.start_with?(ns_prefix) ? resolved_name.delete_prefix(ns_prefix) : resolved_name
+          demod = resolved_name.include?("::") ? resolved_name.split("::").last : resolved_name
+          element = ActiveSupport::Inflector.underscore(demod)
+          singular = ActiveSupport::Inflector.underscore(resolved_name).tr("/", "_")
+          plural = ActiveSupport::Inflector.pluralize(singular)
+          rel_singular = ActiveSupport::Inflector.underscore(relative).tr("/", "_")
+          rel_plural = ActiveSupport::Inflector.pluralize(rel_singular)
+          i18n_key = ActiveSupport::Inflector.underscore(resolved_name).to_sym
+          human = ActiveSupport.humanize(element)
+          _shared_initialize(resolved_name, human, element, singular, plural, i18n_key)
+          @klass = klass
+          @param_key = rel_singular
+          @route_key = rel_plural
+          @singular_route_key = rel_singular
+          @collection = ActiveSupport.tableize(resolved_name)
+        else
+          raise ArgumentError, "wrong number of arguments (given #{args.length}, expected 1..3 or 6)"
+        end
+      end
+
+      def param_key
+        @param_key || @singular
+      end
+
+      def route_key
+        @route_key || @plural
+      end
+
+      def singular_route_key
+        @singular_route_key || @singular
+      end
+
+      def collection
+        @collection || ActiveSupport.tableize(@name)
+      end
+    end
+  end
 end
 
 module ActiveRecord
   class Base
+    # Safe CRuby fallback for models inheriting directly from ActiveRecord::Base
+    # without a synthesized `to_param` (synthesized ApplicationRecord/model
+    # overrides still take precedence via normal Ruby inheritance).
+    def to_param
+      return nil unless persisted?
+      val = respond_to?(:id) ? id : nil
+      val.nil? ? nil : val.to_s
+    end
     EMPTY_SCHEMA_SYMBOLS = [].freeze
     EMPTY_SCHEMA_HASH = {}.freeze
     RH_BATCH_PEERS_MAX = 512
@@ -4498,11 +4555,12 @@ module RoundhouseJsonColumn
       when :load_coded
         RoundhouseJsonColumn.load_coded(@coder, @raw)
       when :decrypt
-        begin
+        plain = begin
           ActiveRecord::Encryption.decrypt_column(@raw, @deterministic, @support_unencrypted)
         rescue ActiveRecord::Encryption::Errors::Base
-          @raw
+          return @raw
         end
+        @json_mode ? ActiveSupport.public_send(@json_mode, plain) : plain
       when :decrypt_json
         plain = begin
           ActiveRecord::Encryption.decrypt_column(@raw, @deterministic, @support_unencrypted)
@@ -4548,9 +4606,9 @@ module RoundhouseJsonColumn
     RawBaseline.new(raw, :load_coded, coder)
   end
 
-  def self.raw_encrypted_baseline(raw, deterministic, support_unencrypted)
+  def self.raw_encrypted_baseline(raw, deterministic, support_unencrypted, cast_method = nil)
     return nil if raw.nil?
-    RawBaseline.new(raw, :decrypt, nil, deterministic, support_unencrypted)
+    RawBaseline.new(raw, :decrypt, nil, deterministic, support_unencrypted, cast_method)
   end
 
   def self.raw_encrypted_json_baseline(raw, deterministic, support_unencrypted, json_mode, coder = nil)

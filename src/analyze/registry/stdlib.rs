@@ -884,6 +884,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         state.is_module = true;
         state.class_methods.insert(Symbol::from("[]"), Ty::Untyped);
         state.class_methods.insert(Symbol::from("[]="), Ty::Untyped);
+        state.class_methods.insert(Symbol::from("delete"), Ty::Untyped);
+        state.class_methods.insert(Symbol::from("key?"), Ty::Bool);
+        state.class_methods.insert(Symbol::from("clear"), Ty::Nil);
         state.class_methods.insert(Symbol::from("state"), Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) });
     }
     {
@@ -1054,6 +1057,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     }
     register_stdlib_class(classes, "IPAddr", &[], &[
         ("ipv4?", Ty::Bool), ("ipv6?", Ty::Bool), ("ipv4_mapped?", Ty::Bool),
+        ("include?", Ty::Bool),
         ("loopback?", Ty::Bool), ("private?", Ty::Bool), ("link_local?", Ty::Bool),
         ("to_s", Ty::Str),
         ("octets", Ty::Array { elem: std::sync::Arc::new(Ty::Int) }),

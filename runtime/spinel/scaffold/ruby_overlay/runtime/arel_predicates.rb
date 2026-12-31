@@ -23,15 +23,111 @@ module Arel
     def [](name)
       attribute(name.to_s)
     end
+
+    def to_sql
+      @name.to_s
+    end
+
+    def to_s
+      to_sql
+    end
   end
 
   class SelectManager
+    def initialize(source = nil)
+      if source.is_a?(String)
+        @sql = source
+        @from = nil
+      else
+        @sql = nil
+        @from = source
+      end
+      @projections = []
+      @wheres = []
+      @groups = []
+      @havings = []
+      @orders = []
+      @distinct = false
+      @limit = nil
+      @offset = nil
+    end
+
+    def from(source)
+      @from = source
+      self
+    end
+
+    def project(*exprs)
+      @projections.concat(exprs.flatten)
+      self
+    end
+
+    def where(expr)
+      @wheres << expr
+      self
+    end
+
+    def group(*exprs)
+      @groups.concat(exprs.flatten)
+      self
+    end
+
+    def having(expr)
+      @havings << expr
+      self
+    end
+
+    def order(*exprs)
+      @orders.concat(exprs.flatten)
+      self
+    end
+
+    def distinct(val = true)
+      @distinct = val ? true : false
+      self
+    end
+
+    def take(limit)
+      @limit = limit
+      self
+    end
+
+    def skip(offset)
+      @offset = offset
+      self
+    end
+
+    def to_sql
+      return ActiveRecord::Relation.inline_sql(@sql) unless @sql.nil?
+      cols = @projections.empty? ? "*" : @projections.map { |p| p.respond_to?(:to_sql) ? p.to_sql : p.to_s }.join(", ")
+      sql = @distinct ? +"SELECT DISTINCT #{cols}" : +"SELECT #{cols}"
+      unless @from.nil?
+        from_sql = @from.respond_to?(:to_sql) ? @from.to_sql : @from.to_s
+        sql << " FROM #{from_sql}"
+      end
+      unless @wheres.empty?
+        sql << " WHERE " << @wheres.map { |w| w.respond_to?(:to_sql) ? w.to_sql : w.to_s }.join(" AND ")
+      end
+      unless @groups.empty?
+        sql << " GROUP BY " << @groups.map { |g| g.respond_to?(:to_sql) ? g.to_sql : g.to_s }.join(", ")
+      end
+      unless @havings.empty?
+        sql << " HAVING " << @havings.map { |h| h.respond_to?(:to_sql) ? h.to_sql : h.to_s }.join(" AND ")
+      end
+      unless @orders.empty?
+        sql << " ORDER BY " << @orders.map { |o| o.respond_to?(:to_sql) ? o.to_sql : o.to_s }.join(", ")
+      end
+      sql << " LIMIT #{@limit}" unless @limit.nil?
+      sql << " OFFSET #{@offset}" unless @offset.nil?
+      sql
+    end
+
     def to_s
       to_sql
     end
 
     def exists
-      Nodes::Predicate.new("EXISTS (#{@sql})")
+      Nodes::Predicate.new("EXISTS (#{to_sql})")
     end
 
     def as(alias_name)
@@ -340,6 +436,125 @@ module Arel
         inner = @distinct ? "DISTINCT #{args}" : args
         sql = "#{@name}(#{inner})"
         @alias_name ? "#{sql} AS #{@alias_name}" : sql
+      end
+
+      def to_s
+        to_sql
+      end
+    end
+
+    class As < Node
+      attr_reader :left, :right
+
+      def initialize(left, right)
+        @left = left
+        @right = right
+      end
+
+      def to_sql
+        l = @left.respond_to?(:to_sql) ? @left.to_sql : @left.to_s
+        r = @right.respond_to?(:to_sql) ? @right.to_sql : @right.to_s
+        "#{l} AS #{r}"
+      end
+
+      def to_s
+        to_sql
+      end
+    end
+
+    class In < Predicate
+      attr_reader :left, :right
+
+      def initialize(left, right)
+        @left = left
+        @right = right
+        l = left.respond_to?(:to_sql) ? left.to_sql : left.to_s
+        sql = if right.is_a?(Array)
+          right.empty? ? "1=0" : "#{l} IN (#{right.map { |v| Nodes.embed(v) }.join(", ")})"
+        elsif right.respond_to?(:to_sql)
+          "#{l} IN (#{right.to_sql})"
+        else
+          "#{l} IN (#{Nodes.embed(right)})"
+        end
+        super(sql)
+      end
+    end
+
+    class NotIn < Predicate
+      attr_reader :left, :right
+
+      def initialize(left, right)
+        @left = left
+        @right = right
+        l = left.respond_to?(:to_sql) ? left.to_sql : left.to_s
+        sql = if right.is_a?(Array)
+          right.empty? ? "1=1" : "#{l} NOT IN (#{right.map { |v| Nodes.embed(v) }.join(", ")})"
+        elsif right.respond_to?(:to_sql)
+          "#{l} NOT IN (#{right.to_sql})"
+        else
+          "#{l} NOT IN (#{Nodes.embed(right)})"
+        end
+        super(sql)
+      end
+    end
+
+    class Union < Node
+      attr_reader :left, :right
+
+      def initialize(left, right)
+        @left = left
+        @right = right
+      end
+
+      def to_sql
+        l = @left.respond_to?(:to_sql) ? @left.to_sql : @left.to_s
+        r = @right.respond_to?(:to_sql) ? @right.to_sql : @right.to_s
+        "(#{l} UNION #{r})"
+      end
+
+      def to_s
+        to_sql
+      end
+    end
+
+    class UnionAll < Node
+      attr_reader :left, :right
+
+      def initialize(left, right)
+        @left = left
+        @right = right
+      end
+
+      def to_sql
+        l = @left.respond_to?(:to_sql) ? @left.to_sql : @left.to_s
+        r = @right.respond_to?(:to_sql) ? @right.to_sql : @right.to_s
+        "(#{l} UNION ALL #{r})"
+      end
+
+      def to_s
+        to_sql
+      end
+    end
+
+    class TableAlias < Node
+      attr_reader :relation, :name
+
+      def initialize(relation, name)
+        @relation = relation
+        @name = name.to_s
+      end
+
+      def [](column)
+        Arel::Attribute.new("#{@name}.#{column}")
+      end
+
+      def attribute(column)
+        self[column]
+      end
+
+      def to_sql
+        rel = @relation.respond_to?(:to_sql) ? @relation.to_sql : @relation.to_s
+        "#{rel} #{@name}"
       end
 
       def to_s
