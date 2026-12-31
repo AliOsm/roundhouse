@@ -801,8 +801,44 @@ module ActiveRecord
     # objects (`attribute` Symbol, `type`, `message`, `full_message`) while `to_a`/`full_messages` stay Strings.
     class ErrorMessages < Array
       class ErrorEntry
-        def initialize(detail)
-          @detail = detail
+        def initialize(detail_or_base, attribute = :__rh_unset, type = :invalid, **options)
+          if attribute.equal?(:__rh_unset) && detail_or_base.respond_to?(:full_message) && detail_or_base.respond_to?(:attribute)
+            @detail = detail_or_base
+            @base = nil
+            @options = options
+          else
+            @base = detail_or_base
+            @options = options
+            attr_str = attribute.to_s
+            msg = if options.key?(:message)
+              m = options[:message]
+              if m.respond_to?(:call)
+                ar = m.arity
+                ar == 0 ? m.call.to_s : (ar == 1 ? m.call(detail_or_base).to_s : m.call(detail_or_base, options).to_s)
+              else
+                m.to_s
+              end
+            elsif type.is_a?(Symbol)
+              ErrorMessages::DEFAULT_ERROR_MESSAGES[type] || type.to_s.tr("_", " ")
+            else
+              type.to_s
+            end
+            full = if attr_str == "base"
+              msg
+            else
+              human = if detail_or_base.class.respond_to?(:human_attribute_name)
+                detail_or_base.class.human_attribute_name(attr_str)
+              else
+                ActiveSupport.humanize(attr_str.tr(".", "_"))
+              end
+              "#{human} #{msg}"
+            end
+            @detail = ActiveRecord::ErrorDetail.new(attr_str, type.to_s, msg, full, type.is_a?(Symbol), options.empty?)
+          end
+        end
+
+        def base
+          @base
         end
 
         def attribute
@@ -823,7 +859,7 @@ module ActiveRecord
         end
 
         def options
-          {}
+          @options || {}
         end
 
         def details
@@ -866,9 +902,10 @@ module ActiveRecord
         end
       end
 
-      def initialize(record, messages = [])
+      def initialize(record, messages = [], record_backed: false)
         super(messages)
         @record = record
+        @_record_backed = record_backed
       end
 
       def [](*args)
@@ -1189,22 +1226,23 @@ module ActiveRecord
 
       def initialize_copy(source)
         super
-        @_plain_error_details = @_plain_error_details.dup if defined?(@_plain_error_details) && @_plain_error_details
+        @_record_backed = false
+        @_plain_error_details = source.send(:_error_details).dup
       end
 
       private
 
       def _error_details
-        @record.respond_to?(:error_details) ? @record.error_details : (@_plain_error_details ||= [])
+        (@_record_backed && @record.respond_to?(:error_details)) ? @record.error_details : (@_plain_error_details ||= [])
       end
 
       def _error_messages_for(attr)
-        return @record.error_messages_for(attr) if @record.respond_to?(:error_messages_for)
+        return @record.error_messages_for(attr) if @_record_backed && @record.respond_to?(:error_messages_for)
         _error_details.select { |e| e.attribute == attr }.map(&:message)
       end
 
       def _error_full_messages_for(attr)
-        return @record.error_full_messages_for(attr) if @record.respond_to?(:error_full_messages_for)
+        return @record.error_full_messages_for(attr) if @_record_backed && @record.respond_to?(:error_full_messages_for)
         _error_details.select { |e| e.attribute == attr }.map(&:full_message)
       end
 
@@ -1405,8 +1443,8 @@ module ActiveRecord
 
     def errors
       e = @errors
-      return @errors = ErrorMessages.new(self, NO_ERROR_MESSAGES) if e.nil?
-      @errors = ErrorMessages.new(self, e) if e.instance_of?(Array)
+      return @errors = ErrorMessages.new(self, NO_ERROR_MESSAGES, record_backed: true) if e.nil?
+      @errors = ErrorMessages.new(self, e, record_backed: true) if e.instance_of?(Array)
       @errors
     end
 
@@ -5270,17 +5308,15 @@ if defined?(ActiveModel::EachValidator)
     end
 
     module Validations
-      if const_defined?(:PresenceValidator, false)
-        class PresenceValidator
-          def validate_each(record, attribute, value)
-            if value.blank?
-              opts = @options.is_a?(Hash) ? @options : {}
-              record.errors.add(attribute, :blank, **opts)
-            end
-            nil
+      class PresenceValidator < EachValidator
+        def validate_each(record, attribute, value)
+          if value.blank?
+            opts = @options.is_a?(Hash) ? @options : {}
+            record.errors.add(attribute, :blank, **opts)
           end
+          nil
         end
-      end
+      end unless const_defined?(:PresenceValidator, false)
     end
   end
 end

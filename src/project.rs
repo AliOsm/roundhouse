@@ -12912,10 +12912,12 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
 fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'static str> {
     // Spinel recognizes GeneratorError only as a literal rescue name.
     if target == "spinel" {
-        // The Arel ordering and predicate nodes live on the CRuby overlay (`arel_predicates.rb`).
+        // The Arel ordering and predicate nodes live on the CRuby overlay (`arel_predicates.rb`),
+        // and `PresenceValidator` lives on the Ruby/JRuby overlay (`active_record_bang.rb`).
         if matches!(
             name,
             "ActiveSupport::ConfigurationFile"
+                | "ActiveModel::Validations::PresenceValidator"
                 | "Arel::Nodes::Ordering"
                 | "Arel::Nodes::Ascending"
                 | "Arel::Nodes::Descending"

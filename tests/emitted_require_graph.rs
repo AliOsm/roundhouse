@@ -376,8 +376,17 @@ end
             continue;
         }
         if target == BuildTarget::Spinel {
-            assert_eq!(gaps.len(), 6, "{gaps:?}");
-            for name in ["ActiveSupport::ConfigurationFile", "Arel::Nodes::Ordering", "Arel::Nodes::Ascending", "Arel::Nodes::Descending", "Arel::Nodes::Predicate", "Arel::Nodes::Grouping"] {
+            let expected = [
+                "ActiveSupport::ConfigurationFile",
+                "ActiveModel::Validations::PresenceValidator",
+                "Arel::Nodes::Ordering",
+                "Arel::Nodes::Ascending",
+                "Arel::Nodes::Descending",
+                "Arel::Nodes::Predicate",
+                "Arel::Nodes::Grouping",
+            ];
+            assert_eq!(gaps.len(), expected.len(), "{gaps:?}");
+            for name in expected {
                 assert!(gaps.iter().any(|g| g.message.contains(name)), "{name}: {gaps:?}");
             }
             continue;

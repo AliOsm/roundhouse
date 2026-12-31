@@ -787,8 +787,9 @@ end
     );
 
     // 4. Optional-arg message proc (`->(record = nil)`), 1-arg non-lambda `proc { |record| ... }`,
-    //    `errors.dup; copy.clear` detaching plain-owner details, and `extend` / `prepend`
-    //    (including shadowed `Admin::Labels` vs global `Labels`) ViewComponent `t` overrides.
+    //    `errors.dup; copy.clear` detaching details, independent `ActiveModel::Errors.new(record)`,
+    //    public `ActiveModel::Error.new(record, :title, :blank)`, and `extend` / `prepend`
+    //    (including shadowed `Admin::LabelsMixin` vs global `LabelsMixin`) ViewComponent `t` overrides.
     let run = emit_and_run::real_blog()
         .write("config/locales/en.yml", "en:\n  shared:\n    saving: \"Saving...\"\n")
         .write("app/lib/view_component/base.rb", vc_base)
@@ -808,6 +809,10 @@ end
             "app/components/extended_component.rb",
             "class ExtendedComponent < ViewComponent::Base\n  extend LabelsMixin\n  def self.label\n    t(\"shared.saving\")\n  end\nend\n",
         )
+        .write(
+            "app/components/class_missing_key_component.rb",
+            "class ClassMissingKeyComponent < ViewComponent::Base\n  def self.missing_label\n    t(\"shared.not_defined\")\n  end\nend\n",
+        )
         .run_ruby(
             r##"
 owner = Struct.new(:name).new("Ada")
@@ -819,12 +824,171 @@ raise "non-lambda 1-arg proc failed: #{errors[:title].inspect}" unless errors[:t
 copy = errors.dup
 copy.clear
 raise "dup leaked clear to original: #{errors[:name].inspect}" unless errors[:name] == ["missing"]
+
+article = Article.new(title: "ok", body: "text")
+article.errors.add(:title, "already broken")
+independent = ActiveModel::Errors.new(article)
+raise "independent errors leaked record errors: #{independent[:title].inspect}" unless independent.empty? && independent[:title] == []
+independent.add(:body, "separate")
+independent.clear
+raise "clearing independent errors mutated record errors: #{article.errors[:title].inspect}" unless article.errors[:title] == ["already broken"]
+
+err = ActiveModel::Error.new(article, :title, :blank)
+raise "public Error base mismatch" unless err.base.equal?(article)
+raise "public Error fields mismatch: #{[err.attribute, err.type, err.message, err.full_message].inspect}" unless err.attribute == :title && err.type == :blank && err.message == "can't be blank" && err.full_message == "Title can't be blank"
+
 raise "prepend t bypassed: #{PrependedComponent.new.label.inspect}" unless PrependedComponent.new.label == "custom_from_mixin"
 raise "shadowed prepend t bypassed: #{Admin::ShadowPrependedComponent.new.label.inspect}" unless Admin::ShadowPrependedComponent.new.label == "custom_from_mixin"
 raise "extend t bypassed: #{ExtendedComponent.label.inspect}" unless ExtendedComponent.label == "custom_from_mixin"
+raise "class-side missing key unexpected: #{ClassMissingKeyComponent.missing_label.inspect}" unless ClassMissingKeyComponent.missing_label.include?("shared.not_defined")
 puts "round3_guards_ok"
 "##,
         );
     run.assert_passes();
     assert!(run.stdout.contains("round3_guards_ok"), "{}", run.stdout);
+
+    // 5. Intermediate chained calls (`child.name.split.install_factory`) stay conservative.
+    let (_, chained_errors) = emit_and_run::real_blog()
+        .write(
+            "app/lib/array_factory_hook.rb",
+            r#"class Array
+  def install_factory
+    Object.const_get(first).define_singleton_method(:new) { |*a| a }
+  end
+end
+class ChainHookBase
+  def self.inherited(child)
+    child.name.split.install_factory
+    super
+  end
+end
+class ChainHookChild < ChainHookBase
+  def initialize(label:)
+    @label = label
+  end
+end
+class ChainHookCaller
+  def self.make
+    ChainHookChild.new(label: "x")
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        chained_errors.iter().any(|e| e.contains("constructor keyword arguments")),
+        "expected child.name.split.install_factory to refuse keyword constructor, got: {chained_errors:#?}"
+    );
+
+    // 6. Indirect scalar class mutation (`String.send(:include, Factory)`) stays conservative.
+    let (_, indirect_scalar_errors) = emit_and_run::real_blog()
+        .write(
+            "app/lib/indirect_scalar_hook.rb",
+            r#"module ScalarFactoryMod
+  def install_factory
+    Object.const_get(self).define_singleton_method(:new) { |*a| a }
+  end
+end
+class ScalarInstaller
+  def self.install
+    String.send(:include, ScalarFactoryMod)
+  end
+end
+class IndirectScalarBase
+  def self.inherited(child)
+    child.name.install_factory
+    super
+  end
+end
+class IndirectScalarChild < IndirectScalarBase
+  def initialize(label:)
+    @label = label
+  end
+end
+class IndirectScalarCaller
+  def self.make
+    IndirectScalarChild.new(label: "x")
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        indirect_scalar_errors.iter().any(|e| e.contains("constructor keyword arguments")),
+        "expected String.send(:include, ...) to refuse keyword constructor, got: {indirect_scalar_errors:#?}"
+    );
+
+    // 7. Instance-side component `t("shared.not_defined")` without default/locale entry stays unsupported
+    //    so ActionView's missing-translation span is not silently replaced with I18n's plain string.
+    let (_, missing_instance_t_errors) = emit_and_run::real_blog()
+        .write("config/locales/en.yml", "en:\n  shared:\n    saving: \"Saving...\"\n")
+        .write("app/lib/view_component/base.rb", vc_base)
+        .write(
+            "app/components/missing_key_component.rb",
+            "class MissingKeyComponent < ViewComponent::Base\n  def label\n    t(\"shared.not_defined\")\n  end\nend\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        missing_instance_t_errors.iter().any(|e| e.contains("component's translation")),
+        "expected absent instance-side component translation key to stay unsupported, got: {missing_instance_t_errors:#?}"
+    );
+
+    // 8. On Spinel, `ActiveModel::Validations::PresenceValidator` (direct `validates_with`,
+    //    subclassing, direct instantiation) and `validates_with` on a custom `EachValidator`
+    //    without its own `validate` are reported as unsupported rather than silently passing.
+    let (_, spinel_presence_direct) = emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord",
+            "class Article < ApplicationRecord\n  validates_with ActiveModel::Validations::PresenceValidator, attributes: [:title]",
+        )
+        .emit(BuildTarget::Spinel);
+    assert!(
+        spinel_presence_direct.iter().any(|e| e.contains("PresenceValidator")),
+        "expected Spinel to report PresenceValidator validates_with as unsupported, got: {spinel_presence_direct:#?}"
+    );
+
+    let (_, spinel_presence_sub) = emit_and_run::real_blog()
+        .write(
+            "app/validators/filled_validator.rb",
+            "class FilledValidator < ActiveModel::Validations::PresenceValidator\nend\n",
+        )
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord",
+            "class Article < ApplicationRecord\n  validates_with FilledValidator, attributes: [:title]",
+        )
+        .emit(BuildTarget::Spinel);
+    assert!(
+        spinel_presence_sub.iter().any(|e| e.contains("PresenceValidator") || e.contains("EachValidator")),
+        "expected Spinel to report PresenceValidator subclass as unsupported, got: {spinel_presence_sub:#?}"
+    );
+
+    let (_, spinel_presence_block) = emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord",
+            "class Article < ApplicationRecord\n  validate { ActiveModel::Validations::PresenceValidator.new(attributes: [:title]).validate(self) }",
+        )
+        .emit(BuildTarget::Spinel);
+    assert!(
+        spinel_presence_block.iter().any(|e| e.contains("PresenceValidator")),
+        "expected Spinel to report direct PresenceValidator instantiation as unsupported, got: {spinel_presence_block:#?}"
+    );
+
+    let (_, spinel_custom_each) = emit_and_run::real_blog()
+        .write(
+            "app/validators/custom_each_validator.rb",
+            "class CustomEachValidator < ActiveModel::EachValidator\n  def validate_each(record, attribute, value)\n    record.errors.add(attribute, :blank) if value.blank?\n  end\nend\n",
+        )
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord",
+            "class Article < ApplicationRecord\n  validates_with CustomEachValidator, attributes: [:title]",
+        )
+        .emit(BuildTarget::Spinel);
+    assert!(
+        spinel_custom_each.iter().any(|e| e.contains("EachValidator")),
+        "expected Spinel to report validates_with on custom EachValidator without validate as unsupported, got: {spinel_custom_each:#?}"
+    );
 }

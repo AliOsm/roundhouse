@@ -56,9 +56,4 @@ module ActiveModel
       @model
     end
   end
-
-  module Validations
-    class PresenceValidator < EachValidator
-    end
-  end
 end

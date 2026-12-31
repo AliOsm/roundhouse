@@ -940,9 +940,12 @@ pub(super) fn scan_constructor_mutations(
         }
         match &*receiver.node {
             ExprNode::Var { name, .. } => name == callback_receiver,
+            // Only the direct scalar query (`child.name.<m>`) is guaranteed to
+            // receive a scalar value; intermediate calls (`child.name.split.<m>`)
+            // may change the receiver type and must stay conservative.
             ExprNode::Send {
                 recv: Some(recv), ..
-            } => receiver_uses_callback(recv, callback_receiver, context, allow_scalar_exemption),
+            } => receiver_uses_callback(recv, callback_receiver, context, false),
             _ => false,
         }
     }

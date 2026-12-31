@@ -59,43 +59,29 @@ pub(super) fn scalar_lookup_changing_methods(
         }
     }
     if !dynamic_scalar {
-        let mut touches_scalar = false;
-        fn scan_expr(e: &Expr, is_scalar: &impl Fn(&str) -> bool, hit: &mut bool) {
-            if *hit {
-                return;
-            }
-            if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
-                && matches!(
-                    method.as_str(),
-                    "define_method"
-                        | "include"
-                        | "prepend"
-                        | "class_eval"
-                        | "module_eval"
-                        | "class_exec"
-                        | "module_exec"
-                        | "alias_method"
-                )
-                && spelling(r).is_some_and(|n| is_scalar(&n))
-            {
-                *hit = true;
-                return;
-            }
-            e.node.for_each_child(&mut |c| scan_expr(c, is_scalar, hit));
+        let mut touches_scalar = super::classes(app).any(|class| {
+            class.constants().any(|(_, value)| {
+                acts_on_classes(value, SCALAR_RESULT_CLASSES)
+                    || spelling(value).is_some_and(|name| is_scalar(&name))
+            })
+        });
+        crate::lower::for_each_owned_hook_body_ref(app, &mut |_, body| {
+            touches_scalar = touches_scalar || acts_on_classes(body, SCALAR_RESULT_CLASSES);
+        });
+        fn in_program_scalar(items: &[crate::app::ProgramItem]) -> bool {
+            items.iter().any(|item| match item {
+                crate::app::ProgramItem::Statement(expr) => acts_on_classes(expr, SCALAR_RESULT_CLASSES),
+                crate::app::ProgramItem::Branch { condition, then_items, else_items, .. } => {
+                    acts_on_classes(condition, SCALAR_RESULT_CLASSES)
+                        || in_program_scalar(then_items)
+                        || in_program_scalar(else_items)
+                }
+                _ => false,
+            })
         }
-        for class in super::classes(app) {
-            for call in class.calls() {
-                scan_expr(call, &is_scalar, &mut touches_scalar);
-            }
-            for method in class.methods() {
-                scan_expr(&method.body, &is_scalar, &mut touches_scalar);
-            }
-        }
-        for model in &app.models {
-            for method in model.methods() {
-                scan_expr(&method.body, &is_scalar, &mut touches_scalar);
-            }
-        }
+        touches_scalar = touches_scalar
+            || app.boot_program.iter().any(|e| acts_on_classes(e, SCALAR_RESULT_CLASSES))
+            || app.file_programs.iter().any(|p| in_program_scalar(&p.items));
         if touches_scalar {
             dynamic_scalar = true;
         }
@@ -219,7 +205,11 @@ fn core_answers(app: &App, index: &SourceContractIndex<'_>, context: &Constructo
 /// `Class.include(Names)`, `Object.class_eval { … }`, `Module.send(:alias_method, …)`, `&Class.method(:include)`, or another
 /// name for such a class. Not any call: `Kernel.warn` and `Object.const_get` change nothing of the class.
 fn acts_on_core(expr: &Expr) -> bool {
-    let core = |expr: &Expr| spelling(expr).is_some_and(|name| CLASS_ANCESTORS.contains(&name.trim_start_matches("::")));
+    acts_on_classes(expr, CLASS_ANCESTORS)
+}
+
+fn acts_on_classes(expr: &Expr, targets: &[&str]) -> bool {
+    let matches_target = |expr: &Expr| spelling(expr).is_some_and(|name| targets.contains(&name.trim_start_matches("::")));
     let changes = |method: &str| {
         lookup_primitive(method)
             || method.starts_with("attr")
@@ -230,13 +220,13 @@ fn acts_on_core(expr: &Expr) -> bool {
             )
     };
     let here = match &*expr.node {
-        ExprNode::Send { recv: Some(recv), method, .. } => core(recv) && changes(method.as_str()),
-        ExprNode::MethodRef { recv: Some(recv), name } => core(recv) && changes(name.as_str()),
-        ExprNode::Assign { value, .. } => core(value),
+        ExprNode::Send { recv: Some(recv), method, .. } => matches_target(recv) && changes(method.as_str()),
+        ExprNode::MethodRef { recv: Some(recv), name } => matches_target(recv) && changes(name.as_str()),
+        ExprNode::Assign { value, .. } => matches_target(value),
         _ => false,
     };
     let mut found = here;
-    expr.node.for_each_child(&mut |child| found = found || acts_on_core(child));
+    expr.node.for_each_child(&mut |child| found = found || acts_on_classes(child, targets));
     found
 }
 

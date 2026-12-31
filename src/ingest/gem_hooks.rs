@@ -1561,12 +1561,13 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
                 let singleton_blocked = descendant_translation_overrides(app, class, crate::dialect::MethodReceiver::Class, &children_by_parent);
                 for lc in app.library_classes.iter_mut().filter(|c| &c.name == class) {
                     for m in lc.methods_mut() {
-                        let (answered, blocked) = if m.receiver == crate::dialect::MethodReceiver::Class {
+                        let is_instance = m.receiver != crate::dialect::MethodReceiver::Class;
+                        let (answered, blocked) = if !is_instance {
                             (&singleton, &singleton_blocked)
                         } else {
                             (&instance, &instance_blocked)
                         };
-                        lower_or_report_component_translations(&mut m.body, answered, blocked, has_sidecar);
+                        lower_or_report_component_translations(&mut m.body, answered, blocked, has_sidecar, is_instance, &app.i18n);
                     }
                 }
             }
@@ -1604,7 +1605,7 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
             let (compiled, map) = crate::erb::compile_erb_mapped(&source);
             let Ok(mut body) = super::expr::ingest_ruby_program(&compiled, &template) else { continue };
             crate::erb::translate_spans(&mut body, &map);
-            lower_or_report_component_translations(&mut body, &answered_here, &blocked_here, has_sidecar);
+            lower_or_report_component_translations(&mut body, &answered_here, &blocked_here, has_sidecar, true, &app.i18n);
             // Not its own file's: one outside the app's `app/components` (a gem's) was not registered before the index.
             if late {
                 synthetic_constants(&mut body);
@@ -1955,11 +1956,71 @@ fn is_html_translation_key(key: &str) -> bool {
         .is_some_and(|prefix| prefix.chars().last().is_none_or(|c| !c.is_alphanumeric()))
 }
 
+/// For an instance-side component `t`/`translate`, ViewComponent delegates to
+/// ActionView's `TranslationHelper`, whose missing-key output is a
+/// `<span class="translation_missing">` rather than `I18n.t`'s plain string.
+/// Only rewrite to `I18n.t` when missing-key rendering cannot fire: a literal
+/// String `default:` is given, `raise: true` is set, or the key exists in
+/// every loaded locale without dynamic `scope:`/`locale:`/`count:` modifiers.
+fn instance_translation_cannot_miss(args: &[Expr], i18n: &crate::i18n::Catalog) -> bool {
+    let Some(first) = args.first() else { return false };
+    let key = match &*first.node {
+        ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value.as_str(),
+        ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str(),
+        _ => return false,
+    };
+    let mut has_string_default = false;
+    let mut has_raise = false;
+    let mut has_lookup_modifier = false;
+    for arg in &args[1..] {
+        if let ExprNode::Hash { entries, .. } = &*arg.node {
+            for (k, v) in entries {
+                let kname = match &*k.node {
+                    ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str(),
+                    ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value.as_str(),
+                    _ => return false,
+                };
+                match kname {
+                    "default" => {
+                        if matches!(&*v.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } }) {
+                            has_string_default = true;
+                        } else if let ExprNode::Array { elements, .. } = &*v.node
+                            && elements.iter().any(|e| matches!(&*e.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } }))
+                        {
+                            has_string_default = true;
+                        }
+                    }
+                    "raise" => {
+                        if matches!(&*v.node, ExprNode::Lit { value: crate::expr::Literal::Bool { value: true } }) {
+                            has_raise = true;
+                        }
+                    }
+                    "scope" | "locale" | "count" => has_lookup_modifier = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if has_string_default || has_raise {
+        return true;
+    }
+    if has_lookup_modifier {
+        return false;
+    }
+    let locales = i18n.locales();
+    !locales.is_empty()
+        && locales
+            .iter()
+            .all(|loc| i18n.catalog_for(loc).is_some_and(|cat| cat.lookup(key).is_some()))
+}
+
 fn lower_or_report_component_translations(
     body: &mut Expr,
     answered: &[&str],
     descendant_overrides: &[&str],
     has_sidecar_locales: bool,
+    is_instance: bool,
+    i18n: &crate::i18n::Catalog,
 ) {
     let span = body.span;
     if let ExprNode::Send { recv, method, args, .. } = &mut *body.node
@@ -1971,6 +2032,7 @@ fn lower_or_report_component_translations(
         if !has_sidecar_locales
             && !descendant_overrides.contains(&method.as_str())
             && plain_global_translation_key(args)
+            && (!is_instance || instance_translation_cannot_miss(args, i18n))
         {
             *recv = Some(Expr::new(
                 crate::span::Span::synthetic(),
@@ -1986,7 +2048,7 @@ fn lower_or_report_component_translations(
         }
     }
     body.node
-        .for_each_child_mut(&mut |c| lower_or_report_component_translations(c, answered, descendant_overrides, has_sidecar_locales));
+        .for_each_child_mut(&mut |c| lower_or_report_component_translations(c, answered, descendant_overrides, has_sidecar_locales, is_instance, i18n));
 }
 
 fn unsupported_component_macro(call: &ruby_prism::CallNode<'_>) -> Option<&'static str> {
