@@ -536,6 +536,9 @@ pub struct App {
     /// keeps the in-process queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_adapter: Option<String>,
+    /// `Jbuilder.key_format camelize: :lower` and its like in an initializer, as the statements a template would write them with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jbuilder_defaults: Vec<Expr>,
     /// The Redis the app's `Sidekiq.configure_client` block names
     /// (`config.redis = { url: …, password: …, db: …, timeout: … }`),
     /// read at ingest from `config/initializers`. It is the only source
@@ -1985,6 +1988,7 @@ impl App {
             enqueues_job_instances: false,
             native_plans: Vec::new(),
             queue_adapter: None,
+            jbuilder_defaults: Vec::new(),
             sidekiq_redis: SidekiqRedisConfig::default(),
             sidekiq_worker: SidekiqWorkerDefaults::default(),
             cable_redis: None,

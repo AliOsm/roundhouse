@@ -92,6 +92,9 @@ mod late_value;
 mod record_partial;
 mod record_value;
 mod tree;
+pub(crate) mod built;
+
+pub(crate) use record_partial::model_partial_path;
 
 use late_value::Late;
 use record_partial::Unresolved;
@@ -400,6 +403,7 @@ fn build_library_class(
         partials: partials.clone(),
         partial_key,
         template: format!("{dir}/{base}"),
+        defaults: std::rc::Rc::new(app.jbuilder_defaults.clone()),
         record_sites: std::rc::Rc::new(record_partial::record_sites(&view.body, &app.models)),
         arg_model: arg_model.clone(),
         item_models: Default::default(),
@@ -408,11 +412,14 @@ fn build_library_class(
         record_shapes: std::rc::Rc::new(RecordShapes::build(app)),
     };
 
+    if ruby_family {
+        late_root_cache(&mut rewritten);
+    }
     let mut body_stmts: Vec<Expr> = Vec::new();
     body_stmts.push(assign_accumulator_string_new(&ctx.accumulator));
     let recorded = crate::ingest::survey::mark();
     let written = walk_template(&rewritten, &ctx);
-    let needed = tree::needed(&rewritten, &ctx);
+    let needed = !ctx.defaults.is_empty() || tree::needed(&rewritten, &ctx);
     let refused = crate::ingest::survey::mark();
     let built = if ruby_family && (needed || written.iter().any(refuses)) { tree::walk(&rewritten, &ctx) } else { None };
     match built {
@@ -423,6 +430,10 @@ fn build_library_class(
         None => {
             // What the builder could not take is the gap the text has recorded.
             crate::ingest::survey::rewind(refused);
+            // The text knows nothing of the settings the app makes for every template.
+            if !ctx.defaults.is_empty() {
+                body_stmts.push(refuse_builder(view.body.span));
+            }
             // Not left to the text alone: it would write a setting as a key.
             if let Some(span) = needed.then(|| tree::set_wrong(&rewritten, !ruby_family)).flatten() {
                 body_stmts.push(refuse_builder(span));
@@ -435,6 +446,9 @@ fn build_library_class(
     body_stmts.push(result);
 
     let mut body = seq(body_stmts);
+    // Templates are lowered as they are emitted, after the lowerings' reports are taken: a site left as a raise is reported here,
+    // and not where it was made, which may be a text the builder has since replaced.
+    report_refusals(&body, view.body.span);
     // File-grain catch-all: whatever the walk-level stamps didn't reach
     // (`io = String.new`, the `{`/`}` wrappers, the trailing `io`)
     // attributes to the template as a whole — same convention as the
@@ -674,8 +688,10 @@ fn type_method_body_solo(method: &mut MethodDef) {
 
 // ── walker ───────────────────────────────────────────────────────────
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Ctx {
+    /// The settings the app makes for every template (`App::jbuilder_defaults`).
+    defaults: std::rc::Rc<Vec<Expr>>,
     /// Source directory of the template — `articles` for
     /// `articles/_article.json.jbuilder`. Used by partial resolution
     /// when `json.partial! "post"` (no slash) needs the current dir.
@@ -952,7 +968,8 @@ fn walk_cached_template(body: &Expr, ctx: &Ctx) -> Option<Vec<Expr>> {
     let ExprNode::Send { recv: Some(recv), method, args, block: Some(block), .. } = &*only.node else {
         return None;
     };
-    if method.as_str() != "cache!" || !is_json_receiver(recv) {
+    let root = method.as_str() == "cache_root!";
+    if !(method.as_str() == "cache!" || root) || !is_json_receiver(recv) {
         return None;
     }
     let [key] = args.as_slice() else { return None };
@@ -994,7 +1011,7 @@ fn walk_cached_template(body: &Expr, ctx: &Ctx) -> Option<Vec<Expr>> {
             send(
                 Some(helpers()),
                 "jbuilder_cache_key",
-                vec![lit_str(ctx.template.clone()), key.clone()],
+                vec![lit_str(ctx.template.clone()), if root { root_key(key) } else { key.clone() }],
                 None,
                 true,
             ),
@@ -1064,13 +1081,19 @@ fn cache_block_body(stmt: &Expr) -> Option<&Expr> {
     };
     // `cache_if!` too: its condition only says whether the block's JSON is kept, unless reading it does something.
     let conditional = method.as_str() == "cache_if!" && args.first().is_some_and(only_reads);
-    if !(method.as_str() == "cache!" || conditional) || !is_json_receiver(recv) {
+    if !(matches!(method.as_str(), "cache!" | "cache_root!") || conditional) || !is_json_receiver(recv) {
         return None;
     }
     let ExprNode::Lambda { body, .. } = &*block.node else {
         return None;
     };
     Some(body)
+}
+
+/// `[:root, key]`, which keeps `cache_root!` apart from a `cache!` of the same key.
+fn root_key(key: &Expr) -> Expr {
+    let root = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Sym { value: Symbol::from("root") } });
+    Expr::new(Span::synthetic(), ExprNode::Array { elements: vec![root, key.clone()], style: crate::expr::ArrayStyle::Brackets })
 }
 
 fn emit_object(raw_stmts: &[&Expr], ctx: &Ctx) -> Vec<Expr> {
@@ -1288,6 +1311,28 @@ fn emit_merged_partial(call: Expr, ctx: &Ctx, out: &mut Vec<Expr>, sep: Sep) -> 
         },
     ));
     if sep == Sep::After { Sep::After } else { Sep::Unknown }
+}
+
+fn report_refusals(e: &Expr, template: Span) {
+    if let Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, detail, .. }) = e.diagnostic() {
+        let span = if e.span.is_synthetic() { template } else { e.span };
+        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(span, None, construct.clone(), detail.clone()));
+    }
+    e.node.for_each_child(&mut |c| report_refusals(c, template));
+}
+
+/// `json.cache_root!` after the template has set something raises where the controller caches, and is its block where it does not.
+fn late_root_cache(body: &mut Expr) {
+    let ExprNode::Seq { exprs } = &mut *body.node else { return };
+    let root = |e: &Expr| matches!(&*e.node, ExprNode::Send { recv: Some(recv), method, block: Some(_), .. } if method.as_str() == "cache_root!" && is_json_receiver(recv));
+    let Some(at) = exprs.iter().position(root) else { return };
+    if !exprs[..at].iter().any(mentions_json) {
+        return;
+    }
+    let message = lit_str("cache_root! can't be used after JSON structures have been defined".to_string());
+    let caching = send(Some(const_path(&[Symbol::from("ActionView"), Symbol::from("ViewHelpers")])), "jbuilder_caching?", Vec::new(), None, true);
+    let raise = ExprNode::If { cond: caching, then_branch: send(None, "raise", vec![message], None, true), else_branch: seq(Vec::new()) };
+    exprs.insert(at, Expr::new(Span::synthetic(), raise));
 }
 
 /// A statement the lowering cannot write, carrying the report: the
@@ -3979,7 +4024,7 @@ fn record_value_or_refusal(value: Expr, record: Option<&RecordValue>, span: Span
     vec![bind, branch]
 }
 
-fn is_json_receiver(recv: &Expr) -> bool {
+pub(crate) fn is_json_receiver(recv: &Expr) -> bool {
     matches!(
         &*recv.node,
         ExprNode::Send {
@@ -4299,6 +4344,48 @@ fn emit_array_partial(
     locals: &[(Symbol, Expr)],
     ctx: &Ctx,
 ) -> Vec<Expr> {
+    // A collection of no known type can be nil, for which jbuilder writes `[]`.
+    let known = ctx.span_types.get(&collection.span).or(collection.ty.as_ref()).is_some_and(is_collection_ty);
+    if known || !matches!(&*collection.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }) {
+        return emit_present_array_partial(collection, partial_path, item_var, locals, ctx);
+    }
+    vec![Expr::new(
+        Span::synthetic(),
+        ExprNode::If {
+            cond: send(Some(collection.clone()), "nil?", Vec::new(), None, false),
+            then_branch: io_append_lit(&ctx.accumulator, "[]"),
+            else_branch: seq(emit_present_array_partial(collection, partial_path, item_var, locals, ctx)),
+        },
+    )]
+}
+
+/// An element's JSON read from the fragment cache, as `cached: true` keeps it by the element and `cached: ->(x) { … }` by the answer.
+fn cached_element(cached: Option<&Expr>, partial_path: &str, item: &Symbol, rendered: Expr) -> Expr {
+    let Some(cached) = cached else { return rendered };
+    let key = match &*cached.node {
+        ExprNode::Lit { .. } => var_ref(item.clone()),
+        _ => send(Some(cached.clone()), "call", vec![var_ref(item.clone())], None, true),
+    };
+    let block = ExprNode::Lambda {
+        extra_params: Vec::new(),
+        rest_param: None,
+        params: Vec::new(),
+        block_param: None,
+        block_locals: Vec::new(),
+        body: rendered,
+        block_style: crate::expr::BlockStyle::Brace,
+    };
+    let helpers = const_path(&[Symbol::from("ActionView"), Symbol::from("ViewHelpers")]);
+    send(Some(helpers), "jbuilder_cached", vec![lit_str(partial_path.to_string()), key], Some(Expr::new(Span::synthetic(), block)), true)
+}
+
+fn emit_present_array_partial(
+    collection: &Expr,
+    partial_path: &str,
+    item_var: &Symbol,
+    locals: &[(Symbol, Expr)],
+    ctx: &Ctx,
+) -> Vec<Expr> {
     // io << "["
     // io << collection.map { |item_var| Views::<Module>.<p>_json(item_var) }.join(",")
     // io << "]"
@@ -4313,7 +4400,8 @@ fn emit_array_partial(
 
     let mut all = vec![(item_var.clone(), var_ref(item_var.clone()))];
     all.extend(locals.iter().cloned());
-    let partial_call = partial_call(partial_path, all, ctx);
+    let cached = locals.iter().find(|(name, _)| name.as_str() == super::jbuilder_forms::CACHED).map(|(_, value)| value);
+    let partial_call = cached_element(cached, partial_path, item_var, partial_call(partial_path, all, ctx));
 
     let block = Expr::new(
         Span::synthetic(),
@@ -4912,6 +5000,7 @@ fn partial_call_with(
     n: usize,
     ctx: &Ctx,
 ) -> (Vec<Expr>, Expr) {
+    let locals: Vec<(Symbol, Expr)> = locals.into_iter().filter(|(name, _)| name.as_str() != super::jbuilder_forms::CACHED).collect();
     let (mod_path, method) = partial_target(partial_path, &ctx.resource_dir, &ctx.partials.stems);
     let key = partial_key(&mod_path, &method);
     let mut bind: Vec<Expr> = Vec::new();

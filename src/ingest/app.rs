@@ -4173,6 +4173,7 @@ end
         ));
     }
     super::propshaft::ingest(vfs, dir, &mut app)?;
+    app.jbuilder_defaults = super::jbuilder_defaults::read(vfs, dir)?;
     // The after_initialize callbacks (read before the source snapshot):
     // applied once every library class exists, so a reopen finds its module.
     super::after_initialize::apply(&mut app, callbacks)?;

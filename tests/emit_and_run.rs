@@ -22838,6 +22838,10 @@ mod importmap_map;
 mod asset_host_app;
 #[path = "emit_and_run/asset_host.rs"]
 mod asset_host;
+#[path = "support/jbuilder_forms_app.rs"]
+mod jbuilder_forms_app;
+#[path = "emit_and_run/jbuilder_forms.rs"]
+mod jbuilder_forms;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]

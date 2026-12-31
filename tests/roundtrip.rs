@@ -297,6 +297,7 @@ fn tiny_blog_round_trips() {
         enqueues_job_instances: false,
         native_plans: Vec::new(),
         queue_adapter: None,
+        jbuilder_defaults: Vec::new(),
         sidekiq_redis: Default::default(),
         sidekiq_worker: Default::default(),
         cable_redis: None,

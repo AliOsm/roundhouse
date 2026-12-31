@@ -59,6 +59,15 @@ class Jbuilder
     ActiveSupport::JSON.encode(attributes!)
   end
 
+  # A builder is a value of another's, or of a controller's `render json:`.
+  def as_json(_options = nil)
+    attributes!
+  end
+
+  def to_json(*)
+    target!
+  end
+
   # Each a proc from the key to the key.
   def key_format!(formats)
     @formatter = KeyFormatter.new(formats)
@@ -129,6 +138,15 @@ class Jbuilder
       put(key, current.is_a?(Hash) ? deep_merged(current, item) : item)
     end
     @attributes
+  end
+
+  # The same of a partial that has formatted its keys itself.
+  def merge_formatted!(text)
+    formatter = @formatter
+    @formatter = nil
+    merge_json!(text)
+  ensure
+    @formatter = formatter
   end
 
   def self.collection?(value)

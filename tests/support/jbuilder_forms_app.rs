@@ -1,0 +1,123 @@
+//! jbuilder beyond a template's own statements: the settings an app makes for every template, a builder its Ruby makes, a cache, and an
+//! object that is no record handed to `partial!`. The expected JSON is jbuilder 2.15.1's on Rails 8.1. Shared by
+//! `emit_and_run::jbuilder_forms` (ruby) and `spinel_toolchain::jbuilder_forms` (the Spinel lane).
+
+use super::emit_and_run;
+
+pub const TEST: &str = "test/controllers/builders_controller_test.rb";
+
+fn base() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/member.rb",
+            r##"class Member
+  include ActiveModel::Conversion
+  attr_reader :name, :first_age
+
+  def initialize(name, age)
+    @name = name
+    @first_age = age
+  end
+
+  def to_builder
+    Jbuilder.new do |member|
+      member.(self, :name, :first_age)
+    end
+  end
+
+  def self.report
+    Jbuilder.encode do |json|
+      json.first_name "A"
+      json.last_name nil
+      json.list_of [1, 2] do |n|
+        json.the_number n
+      end
+    end
+  end
+
+  def self.stepwise
+    j = Jbuilder.new
+    j.first_name "A"
+    j.nested_part { j.inner_key 1 }
+    j.target!
+  end
+end
+"##,
+        )
+        .write("app/controllers/builders_controller.rb", "class BuildersController < ApplicationController\n  def show\n    @member = Member.new(\"A\", 3)\n    @none = nil\n  end\n\n  def late\n  end\n\n  def cached\n    @title = params[:title].to_s\n  end\nend\n")
+        .write("app/views/members/_member.json.jbuilder", "json.extract! member, :name\njson.is_marked local_assigns.fetch(:marked, false)\n")
+        .write(
+            "app/views/builders/show.json.jbuilder",
+            r##"json.first_name "A"
+json.last_name nil
+json.nested_part do
+  json.inner_key 1
+end
+json.raw_hash({ some_key: 1 })
+json.built_member @member.to_builder
+json.the_member do
+  json.partial! @member, marked: true
+end
+json.no_members do
+  json.array! @none, partial: "members/member", as: :member
+end
+"##,
+        )
+        .write("app/views/builders/cached.json.jbuilder", "json.cache_root! \"builders\" do\n  json.title @title\nend\n")
+        .write("app/views/builders/late.json.jbuilder", "json.title \"t\"\njson.cache_root! \"late\" do\n  json.title \"u\"\nend\n")
+        .edit(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n",
+            "Rails.application.routes.draw do\n  get \"/builders/show\", to: \"builders#show\", defaults: { format: :json }\n  get \"/builders/late\", to: \"builders#late\", defaults: { format: :json }\n  get \"/builders/cached\", to: \"builders#cached\", defaults: { format: :json }\n",
+        )
+}
+
+pub fn app() -> emit_and_run::Overlay {
+    base().write(
+        TEST,
+        r##"require "test_helper"
+
+class BuildersControllerTest < ActionDispatch::IntegrationTest
+  test "a template" do
+    get "/builders/show"
+    assert_equal '{"first_name":"A","last_name":null,"nested_part":{"inner_key":1},"raw_hash":{"some_key":1},"built_member":{"name":"A","first_age":3},"the_member":{"name":"A","is_marked":true},"no_members":[]}', response.body
+  end
+
+  test "a builder made in Ruby" do
+    assert_equal '{"first_name":"A","last_name":null,"list_of":[{"the_number":1},{"the_number":2}]}', Member.report
+    assert_equal '{"first_name":"A","nested_part":{"inner_key":1}}', Member.stepwise
+    assert_equal '{"name":"B","first_age":4}', Member.new("B", 4).to_builder.target!
+  end
+
+  test "cache_root! where the controller does not cache" do
+    get "/builders/cached", params: { title: "a" }
+    assert_equal '{"title":"a"}', response.body
+    get "/builders/late"
+    assert_equal '{"title":"u"}', response.body
+  end
+end
+"##,
+    )
+}
+
+pub fn formatted_app() -> emit_and_run::Overlay {
+    base()
+        .write("config/initializers/jbuilder.rb", "Jbuilder.key_format camelize: :lower\nJbuilder.ignore_nil\n")
+        .write(
+            TEST,
+            r##"require "test_helper"
+
+class BuildersControllerTest < ActionDispatch::IntegrationTest
+  test "the app's settings reach every template" do
+    get "/builders/show"
+    assert_equal '{"firstName":"A","nestedPart":{"innerKey":1},"rawHash":{"some_key":1},"builtMember":{"name":"A","firstAge":3},"theMember":{"name":"A","isMarked":true},"noMembers":[]}', response.body
+  end
+
+  test "and every builder made in Ruby" do
+    assert_equal '{"firstName":"A","listOf":[{"theNumber":1},{"theNumber":2}]}', Member.report
+    assert_equal '{"firstName":"A","nestedPart":{"innerKey":1}}', Member.stepwise
+  end
+end
+"##,
+        )
+}
