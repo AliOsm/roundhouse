@@ -16,11 +16,17 @@ pub fn app() -> Overlay {
         .write("app/views/shelves/_book.html.erb", BOOK)
         .write("app/views/shelves/_word.html.erb", WORD)
         .write("app/views/books/_book.html.erb", "<s><%= book_counter %><%= book.title %></s>\n")
+        .write("app/views/pages/_page.html.erb", "<%# locals: (page:, page_counter:) %>\n<s><%= page_counter %><%= page.title %></s>\n")
+        .write("app/views/shelves/_strip.html.erb", "<%# locals: (strip:, strip_counter: nil, mark: \"-\") %>\n<q><%= strip_counter.inspect %><%= mark %><%= strip %></q>\n")
+        .write("app/models/page.rb", "class Page < ApplicationRecord\nend\n")
         .write(TEST, ANSWERS)
 }
 
 const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
   create_table "books" do |t|
+    t.string "title"
+  end
+  create_table "pages" do |t|
     t.string "title"
   end
 end
@@ -30,6 +36,7 @@ const CONTROLLER: &str = r##"class ShelvesController < ApplicationController
   def index
     @books = Book.order(:title)
     @recent = Book.order(:title)
+    @pages = Page.order(:title)
   end
 end
 "##;
@@ -43,6 +50,8 @@ const INDEX: &str = r##"<div><%= render partial: "book", collection: @books, loc
 <div><%= content_tag(:u, render(partial: "word", collection: [], as: :item) || "none") %></div>
 <div><%= content_tag(:u, render(partial: "word", collection: ["d"], as: :item) || "none") %></div>
 <div><%= content_tag(:u, render(partial: "word", collection: [], as: :item) || "<none>") %></div>
+<div><%= render @pages %>!<%= render partial: "pages/page", collection: @pages %></div>
+<div><%= render partial: "strip", collection: ["a", "b"] %><%= render partial: "shelves/strip", collection: ["c"], locals: { mark: "+" } %><%= render "strip", strip: "d" %></div>
 <div><%= render partial: "books/book", collection: @books %>!<%= render @books %>!<%= render(@books) || "no books" %>!<%= render @recent %></div>
 "##;
 
@@ -59,6 +68,8 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
   test "each element knows its place" do
     Book.create!(title: "Emma")
     Book.create!(title: "Dune")
+    Page.create!(title: "Oak")
+    Page.create!(title: "Ash")
     get "/shelves"
     assert_equal ["<p>#1 Dune</p><p>#2 Emma last</p>", '<i class="e">a</i><i class="o">&lt;b&gt;</i>', '<u><i class="e">c</i></u>'] + WORDS, shown
   end
@@ -75,6 +86,8 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
     "<u>none</u>",
     '<u><i class="e">d</i></u>',
     "<u>&lt;none&gt;</u>",
+    "<s>0Ash</s><s>1Oak</s>!<s>0Ash</s><s>1Oak</s>",
+    "<q>0-a</q><q>1-b</q><q>0+c</q><q>nil-d</q>",
     "<s>0Dune</s><s>1Emma</s>!<s>0Dune</s><s>1Emma</s>!<s>0Dune</s><s>1Emma</s>!<s>0Dune</s><s>1Emma</s>"
   ]
 end

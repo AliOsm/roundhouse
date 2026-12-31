@@ -8,9 +8,12 @@ use crate::ident::Symbol;
 
 pub(super) fn rewrite(app: &mut App) {
     let mut readers: HashMap<String, HashSet<Symbol>> = HashMap::default();
-    for view in app.views.iter().filter(|v| v.strict_locals.is_none()) {
+    for view in &app.views {
         let mut names = HashSet::default();
-        counters(&view.body, &mut names);
+        match &view.strict_locals {
+            Some(declared) => names.extend(declared.iter().map(|p| p.name.clone()).filter(|name| name.as_str().ends_with("_counter"))),
+            None => counters(&view.body, &mut names),
+        }
         if !names.is_empty() {
             readers.entry(view.name.as_str().to_string()).or_default().extend(names);
         }

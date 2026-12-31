@@ -36,6 +36,8 @@ fn write(e: &mut Expr, assigned: &HashSet<Symbol>, own: &HashSet<Symbol>) {
     let ExprNode::Send { recv: None, method, args, block, .. } = &mut *e.node else { return };
     // `collection_select` has a pass of its own, and a button or a `fields_for` takes no object's name.
     if own.contains(method)
+        // The app's own would answer the call written here.
+        || own.iter().any(|name| name.as_str() == "fields_for")
         || matches!(method.as_str(), "submit" | "button" | "fields_for" | "collection_select")
         || crate::lower::view::classify_form_builder_method(method.as_str()).is_none()
         || args.len() < 2
