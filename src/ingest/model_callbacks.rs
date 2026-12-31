@@ -461,14 +461,21 @@ fn rewrite_run_callbacks(app: &mut crate::App, runners: &HashMap<ClassId, HashSe
         .filter(|m| crate::analyze::model_mixins(m).iter().any(|id| own_runner.contains(id)))
         .map(|m| m.name.clone())
         .collect();
+    let mixed = !mixing.is_empty();
     own_runner.extend(mixing);
-    // An app's own `def run_callbacks` may be what another receiver answers.
-    let own = app
+    let in_gem = |span: crate::span::Span| super::sources::path_of(span.file).is_some_and(|path| super::absence_guards::is_source_gem_path(&path));
+    // An app's own `def run_callbacks` may be what another receiver answers. A gem's may only in the gem's code, unless a
+    // model takes it: no other class of a gem has Rails' chains to run by these names.
+    let defined: Vec<bool> = app
         .library_classes
         .iter()
         .flat_map(|c| c.methods())
         .chain(app.models.iter().flat_map(|m| m.methods()))
-        .any(|m| m.name.as_str() == "run_callbacks");
+        .filter(|m| named(m))
+        .map(|m| in_gem(m.name_span))
+        .collect();
+    let own = mixed || defined.contains(&false);
+    let gems = defined.contains(&true);
     crate::lower::for_each_owned_hook_body(app, &mut |owner, e| {
         // Its own `run_callbacks`, or an ancestor's, is what `self` answers.
         let mut cur = owner.cloned();
@@ -493,7 +500,7 @@ fn rewrite_run_callbacks(app: &mut crate::App, runners: &HashMap<ClassId, HashSe
             }
             false
         };
-        rewrite(e, !own, &has_runner);
+        rewrite(e, !own && !(gems && in_gem(e.span)), &has_runner);
     });
 }
 
