@@ -1608,13 +1608,24 @@ module ActiveRecord
     def reverse_one_order_term(term)
       t = term.strip
       upper = t.upcase
-      if upper.end_with?(" DESC")
+      nulls = nil
+      if upper.end_with?(" NULLS FIRST")
+        nulls = " NULLS LAST"
+        t = t[0, t.length - 12].strip
+        upper = t.upcase
+      elsif upper.end_with?(" NULLS LAST")
+        nulls = " NULLS FIRST"
+        t = t[0, t.length - 11].strip
+        upper = t.upcase
+      end
+      reversed = if upper.end_with?(" DESC")
         "#{t[0, t.length - 5]} ASC"
       elsif upper.end_with?(" ASC")
         "#{t[0, t.length - 4]} DESC"
       else
         "#{t} DESC"
       end
+      nulls ? "#{reversed}#{nulls}" : reversed
     end
 
     # SQLite's ordering of two attribute values: NULL sorts first, then
@@ -2445,7 +2456,7 @@ module ActiveRecord
     # is an expression rather than a column, is kept as written.
     def qualify_order_term(term, table)
       words = term.split(" ")
-      return term if words.length == 0 || words.length > 2
+      return term if words.length == 0 || words.length > 4
       col = words[0]
       qualified = ""
       if col.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
@@ -2455,7 +2466,26 @@ module ActiveRecord
       else
         return term
       end
-      words.length == 2 ? "#{qualified} #{words[1]}" : qualified
+      return qualified if words.length == 1
+      idx = 1
+      tail = []
+      if idx < words.length
+        dir = words[idx].upcase
+        if dir == "ASC" || dir == "DESC"
+          tail << words[idx]
+          idx += 1
+        end
+      end
+      if idx + 1 < words.length && words[idx].upcase == "NULLS"
+        pos = words[idx + 1].upcase
+        if pos == "FIRST" || pos == "LAST"
+          tail << words[idx]
+          tail << words[idx + 1]
+          idx += 2
+        end
+      end
+      return term unless idx == words.length
+      "#{qualified} #{tail.join(' ')}"
     end
 
     def where_clauses

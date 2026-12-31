@@ -280,6 +280,21 @@ pub fn render_schema_statements_for(schema: &Schema, dialect: Dialect) -> Result
             pg_defaults,
             hstore_schema(schema),
         )?);
+        if dialect == Dialect::Postgres {
+            // PostgreSQL `serial`/`bigserial` implies `NOT NULL`; when a serial
+            // column was explicitly declared nullable (via `null: true` or
+            // `change_column_null(..., true)`), drop the implicit constraint
+            // while keeping the sequence default.
+            for col in &table.columns {
+                if col.serial && col.nullable && !col.primary_key {
+                    out.push(format!(
+                        "ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL",
+                        dialect.ident(table.name.as_str()),
+                        dialect.ident(col.name.as_str()),
+                    ));
+                }
+            }
+        }
     }
     // After every table: a view's query reads them, and an earlier view.
     // What a view may read: not one a table stands in for, whose rows are none and would be counted as if they were its.

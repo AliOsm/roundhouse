@@ -454,7 +454,7 @@ fn parse_column_def(
     Ok(Some(Column {
         name: Symbol::from(col_name),
         col_type,
-        nullable,
+        nullable: nullable && !serial,
         default,
         default_expression: None,
         legacy_default_persistence: false,

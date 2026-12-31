@@ -3189,16 +3189,44 @@ module RequestDispatch
       [@__response.status, @__response.headers, [@__response.body.to_s]]
     end
     return @__response if @__routed && !@__response.nil?
-    # A middleware answered before the routes (a throttle's 429): its Rack response is the test's.
+    # A middleware answered before the routes (a throttle's 429 or a caught throw(:warden)):
+    # its Rack response is the test's, including any Set-Cookie writes it emitted.
     status, answer_headers, chunks = answered
     text = +""
     chunks.each { |chunk| text << chunk.to_s }
+    pending_cookies = {}
+    answer_headers.each do |k, v|
+      next unless k.to_s.downcase == "set-cookie"
+      cookie_lines = v.is_a?(Array) ? v : v.to_s.split("\n")
+      cookie_lines.each do |line|
+        parts = line.to_s.split(";")
+        pair = parts[0].to_s
+        eq = pair.index("=")
+        next if eq.nil?
+        cname = pair[0, eq].strip
+        cval = pair[(eq + 1)..-1].to_s.strip
+        next if cname.empty?
+        expired = cval.empty?
+        pi = 1
+        while !expired && pi < parts.length
+          expired = true if parts[pi].strip.downcase == "max-age=0"
+          pi += 1
+        end
+        pending_cookies[cname] = expired ? "" : CgiIo.url_decode(cval)
+      end
+    end
+    unless pending_cookies.empty?
+      carried = @__cookies.nil? ? {} : @__cookies.to_h
+      @__cookies = ActionController::CookieJar.new(accept_cookies(carried, pending_cookies))
+    end
+    response_cookies = ActionController::CookieJar.new(pending_cookies)
+    pending_cookies.each { |k, v| response_cookies.delete(k) if v == "" }
     @__response = ActionResponse.new(
       status: status.to_i,
       body: text,
       location: answer_headers["Location"] || answer_headers["location"],
       flash: ActionDispatch::Flash.new,
-      cookies: ActionController::CookieJar.new({}),
+      cookies: response_cookies,
       content_type: (answer_headers["Content-Type"] || answer_headers["content-type"] || "text/html").to_s,
       headers: answer_headers,
     )

@@ -8415,22 +8415,24 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
                     .strip_prefix("require_relative \"")
                     .and_then(|l| l.strip_suffix('"'))
                     .map(|r| normalize_source(&format!("{dir}/{r}")));
-                let programs_for_target: Vec<String> = target
-                    .as_deref()
-                    .map(&through_chain)
-                    .unwrap_or_default()
+                let chain: Vec<String> = target.as_deref().map(&through_chain).unwrap_or_default();
+                // A target whose most specific program is this file's own program keeps its
+                // require_relative so that file still loads; ancestor programs are required first.
+                let keeps_line = chain.is_empty() || chain.last() == own.as_ref();
+                let programs_for_target: Vec<String> = chain
                     .into_iter()
                     .filter(|program| own.as_ref() != Some(program))
                     .collect();
-                if programs_for_target.is_empty() {
-                    lines.push(line.to_string());
-                } else {
+                if !keeps_line || !programs_for_target.is_empty() {
                     changed = true;
-                    for program in programs_for_target {
-                        if emitted_gem_requires.insert(program.clone()) {
-                            lines.push(format!("RoundhouseAutoload.require_gem_file({program:?})"));
-                        }
+                }
+                for program in programs_for_target {
+                    if emitted_gem_requires.insert(program.clone()) {
+                        lines.push(format!("RoundhouseAutoload.require_gem_file({program:?})"));
                     }
+                }
+                if keeps_line {
+                    lines.push(line.to_string());
                 }
             }
             if changed {

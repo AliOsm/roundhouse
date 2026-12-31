@@ -68,6 +68,54 @@ end
         sqlite_ddl.contains("protocol INTEGER NOT NULL"),
         "expected INTEGER in SQLite DDL:\n{sqlite_ddl}"
     );
+
+    // Migration folds on serial columns:
+    // - `change_column` type-only preserves `serial`
+    // - `change_column_default` clears `serial`
+    // - `change_column_null(..., true)` keeps `serial` and emits `DROP NOT NULL`
+    let mig_dir = std::env::temp_dir().join("rh-wave6-serial-mig-test");
+    let _ = std::fs::remove_dir_all(&mig_dir);
+    std::fs::create_dir_all(mig_dir.join("db/migrate")).unwrap();
+    std::fs::write(
+        mig_dir.join("db/migrate/20260101000001_create_tickets.rb"),
+        r#"class CreateTickets < ActiveRecord::Migration[8.0]
+  def change
+    create_table :tickets do |t|
+      t.serial :seq_kept
+      t.bigserial :seq_cleared, null: false
+      t.bigserial :seq_nullable, null: false
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        mig_dir.join("db/migrate/20260101000002_alter_tickets.rb"),
+        r#"class AlterTickets < ActiveRecord::Migration[8.0]
+  def change
+    change_column :tickets, :seq_kept, :bigint
+    change_column_default :tickets, :seq_cleared, 5
+    change_column_null :tickets, :seq_nullable, true
+  end
+end
+"#,
+    )
+    .unwrap();
+    let migrated = roundhouse::ingest::schema::ingest_migrations(&mig_dir.join("db/migrate"))
+        .expect("ingest migrations");
+    let mtable = migrated.tables.get(&roundhouse::ident::Symbol::from("tickets")).expect("tickets");
+    let kept = mtable.columns.iter().find(|c| c.name.as_str() == "seq_kept").unwrap();
+    let cleared = mtable.columns.iter().find(|c| c.name.as_str() == "seq_cleared").unwrap();
+    let nulled = mtable.columns.iter().find(|c| c.name.as_str() == "seq_nullable").unwrap();
+    assert!(kept.serial && kept.col_type == roundhouse::schema::ColumnType::BigInt && !kept.nullable);
+    assert!(!cleared.serial && cleared.default.as_deref() == Some("5"));
+    assert!(nulled.serial && nulled.nullable);
+    let mig_pg = render_schema_statements_for(&migrated, Dialect::Postgres).expect("mig pg").join("\n");
+    assert!(mig_pg.contains("\"seq_kept\" bigserial NOT NULL"), "{mig_pg}");
+    assert!(mig_pg.contains("\"seq_cleared\" bigint NOT NULL DEFAULT 5"), "{mig_pg}");
+    assert!(mig_pg.contains("ALTER TABLE \"tickets\" ALTER COLUMN \"seq_nullable\" DROP NOT NULL"), "{mig_pg}");
+    let _ = std::fs::remove_dir_all(&mig_dir);
 }
 
 #[test]
@@ -99,9 +147,7 @@ end
   primary_abstract_class
 
   def self.model_name
-    short = name.demodulize
-    key = short.underscore
-    @model_name ||= ActiveModel::Name.new(short, short, key, key, key.pluralize, key)
+    @model_name ||= ActiveModel::Name.new(self, nil, name.demodulize)
   end
 end
 "#,
@@ -133,7 +179,7 @@ end
             "app/helpers/navigation_helper.rb",
             r##"module NavigationHelper
   def current_nav_key
-    "nav:#{controller_path}:#{action_name}"
+    "nav:#{controller_path}:#{action_name}:#{request&.path}"
   end
 end
 "##,
@@ -173,12 +219,30 @@ class DashboardsControllerTest < ActionDispatch::IntegrationTest
   test "view_context delegates app helpers, private helper_methods, and route helpers" do
     get "/dashboard"
     assert_response :success
-    assert_equal "nav:dashboards:show|badge-ok|/dashboard|true", response.body
+    assert_equal "nav:dashboards:show:/dashboard|badge-ok|/dashboard|true", response.body
 
     vc = DashboardsController.new.view_context
     assert_equal true, vc.respond_to?(:current_nav_key)
     assert_equal true, vc.respond_to?(:current_badge)
     assert_equal "badge-ok", vc.current_badge
+
+    # View context binds its own controller & request even when Current.controller holds another.
+    ctrl_a = DashboardsController.new
+    ctrl_a.assign_action_name("alpha")
+    ctrl_a.request = ActionController::Request.new(path: "/alpha")
+    ctrl_b = DashboardsController.new
+    ctrl_b.assign_action_name("beta")
+    ctrl_b.request = ActionController::Request.new(path: "/beta")
+    ActionController::Current.controller = ctrl_a
+    ActionController::Current.request = ctrl_a.request
+    begin
+      assert_equal "nav:dashboards:beta:/beta", ctrl_b.view_context.current_nav_key
+      assert_equal ctrl_a, ActionController::Current.controller
+      assert_equal "/alpha", ActionController::Current.request.path
+    ensure
+      ActionController::Current.controller = nil
+      ActionController::Current.request = nil
+    end
 
     buf = vc.output_buffer
     buf << "outer"
@@ -193,12 +257,22 @@ class DashboardsControllerTest < ActionDispatch::IntegrationTest
     assert_equal false, ActionView::Base.annotate_rendered_view_with_filenames
   end
 
-  test "middleware throw inside controller returns Rack response instead of nil" do
+  test "middleware throw inside controller returns Rack response and updates cookies" do
+    seen_cookies = []
     warden_catcher = lambda do |env, &inner|
+      seen_cookies << env["HTTP_COOKIE"]
       caught = catch(:warden) do
         return inner.call(env)
       end
-      [302, { "Location" => "/sign_in", "Content-Type" => "text/plain" }, ["redirected:#{caught[:scope]}"]]
+      [
+        302,
+        {
+          "Location" => "/sign_in",
+          "Content-Type" => "text/plain",
+          "Set-Cookie" => "mw_flash=need_login; path=/",
+        },
+        ["redirected:#{caught[:scope]}"],
+      ]
     end
     GemMiddleware.stub(:around, warden_catcher) do
       get "/guarded"
@@ -206,6 +280,10 @@ class DashboardsControllerTest < ActionDispatch::IntegrationTest
       assert_equal true, response.redirect?
       assert_equal "/sign_in", response.location
       assert_equal "redirected:user", response.body
+      assert_equal "need_login", response.cookies["mw_flash"]
+
+      get "/guarded"
+      assert_equal true, seen_cookies.last.to_s.include?("mw_flash=need_login")
     end
   end
 
@@ -226,11 +304,17 @@ class DashboardsControllerTest < ActionDispatch::IntegrationTest
     third = Catalog::Item.create!(code: "DEF", priority: 5)
     assert_equal 3, third.protocol
 
-    # order_string supports NULLS LAST / NULLS FIRST and still rejects bogus suffixes.
+    # order_string supports NULLS LAST / NULLS FIRST, reverse_order / last,
+    # qualify_order_term, and still rejects bogus suffixes.
     ordered = Catalog::Item.order("items.priority DESC NULLS LAST").pluck(:code)
     assert_equal %w[DEF AbC xyz], ordered
+    reversed = Catalog::Item.order("items.priority DESC NULLS LAST").reverse_order.pluck(:code)
+    assert_equal %w[xyz AbC DEF], reversed
+    assert_equal "xyz", Catalog::Item.order("items.priority DESC NULLS LAST").last.code
     ordered_first = Catalog::Item.order("items.priority ASC NULLS FIRST").pluck(:code)
     assert_equal %w[xyz AbC DEF], ordered_first
+    rel = Catalog::Item.all
+    assert_equal "items.priority DESC NULLS LAST", rel.qualify_order_term("priority DESC NULLS LAST", "items")
     assert_raises(ArgumentError) { Catalog::Item.order("items.priority DESC NULLS BOGUS").to_a }
 
     # Arel::Attribute#lower

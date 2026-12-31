@@ -819,6 +819,7 @@ fn apply_table_verb(
                             if col.name.as_str() == c {
                                 col.default = default_for(col);
                                 col.default_expression = expression.clone();
+                                col.serial = false;
                             }
                         }
                         validate_generated_migration_candidate(&candidate, verb, file, dialect)?;
@@ -830,6 +831,7 @@ fn apply_table_verb(
                         if col.name.as_str() == c {
                             col.default = default_for(col);
                             col.default_expression = expression.clone();
+                            col.serial = false;
                             updated = true;
                         }
                     }
@@ -1373,6 +1375,12 @@ fn fold_column(
                 if !opts.default_given {
                     col.default = existing.default.clone();
                     col.default_expression = existing.default_expression.clone();
+                    if existing.serial
+                        && matches!(col.col_type, ColumnType::Integer | ColumnType::BigInt)
+                        && !col.array
+                    {
+                        col.serial = true;
+                    }
                 }
                 col.primary_key = existing.primary_key;
             }
@@ -3815,10 +3823,13 @@ fn column_with_type(
     } else {
         None
     };
+    let is_serial = matches!(type_name, "serial" | "bigserial") && !opts.array;
     Ok(Column {
         name: Symbol::from(col_name),
         col_type,
-        nullable: opts.nullable.unwrap_or(true),
+        // PostgreSQL `serial` / `bigserial` columns are NOT NULL by default unless
+        // `null: true` (or a later `change_column_null(..., true)`) explicitly opts in.
+        nullable: opts.nullable.unwrap_or(!is_serial),
         // An array column's literal default (`[]`, `[0]`, `["a"]`) is kept
         // as JSON when each element is of the column's kind; a target that
         // stores the Array reads it (`Column::stored_default`).
@@ -3845,7 +3856,7 @@ fn column_with_type(
         array_stored: false,
         unset_until_assigned: false,
         collated: opts.collated,
-        serial: matches!(type_name, "serial" | "bigserial"),
+        serial: is_serial,
     })
 }
 

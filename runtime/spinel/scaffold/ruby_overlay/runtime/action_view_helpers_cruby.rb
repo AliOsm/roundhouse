@@ -1903,12 +1903,17 @@ if defined?(ActionView::Base)
       end
 
       def _rh_with_current_controller
-        if @controller && defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller) && ActionController::Current.controller.nil?
+        if @controller && defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller)
+          prev_controller = ActionController::Current.controller
+          has_req = ActionController::Current.respond_to?(:request) && @controller.respond_to?(:request)
+          prev_request = has_req ? ActionController::Current.request : nil
           ActionController::Current.controller = @controller
+          ActionController::Current.request = @controller.request if has_req
           begin
             yield
           ensure
-            ActionController::Current.controller = nil
+            ActionController::Current.controller = prev_controller
+            ActionController::Current.request = prev_request if has_req
           end
         else
           yield
