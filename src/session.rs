@@ -272,7 +272,6 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     let strict = !ruby_family && !matches!(target, crate::build_target::BuildTarget::Blog | crate::build_target::BuildTarget::Futamura);
     if strict {
         refused.extend(crate::lower::ruby_family_url_helpers::refuse(app, target.as_str()));
-        refused.extend(crate::lower::haml_attributes::refuse(app, target.as_str()));
         // Not beside `copy_down`: the passes since then may still give a module a method.
         refused.extend(crate::ingest::module_methods::copy_into_models(app, target.as_str()));
     }
@@ -282,6 +281,8 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     }
     refused.extend(analyze_and_lower_with_target(app, target));
     if strict {
+        // Not before the analysis: whether a local is a list is its type.
+        refused.extend(crate::lower::haml_attributes::refuse(app, target.as_str()));
         crate::ingest::module_methods::drop_included(app);
         refused.extend(crate::lower::route_slugs::refuse_nilable(app, target));
     }

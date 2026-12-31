@@ -2697,7 +2697,9 @@ module ActionView
       first.merge(rest)
     end
 
-    def self.haml_attr(name, v)
+    def self.haml_attr(given, v)
+      name = haml_attr_name(given)
+      return "" if name == ""
       return haml_boolean_attr?(name) ? "" : " #{name}=\"\"" if v.nil?
       if haml_boolean_attr?(name)
         return "" if v.is_a?(FalseClass)
@@ -2705,6 +2707,14 @@ module ActionView
       end
       return " #{name}=\"\"" if v.is_a?(FalseClass) && (name == "class" || name == "id")
       " #{name}=\"#{attr_escape(v.to_s)}\""
+    end
+
+    # Not as haml writes it where the name would end early: a key is data too, and could open another attribute.
+    def self.haml_attr_name(name)
+      return name unless name.include?(" ") || name.include?(">") || name.include?("\"") || name.include?("'") ||
+                         name.include?("<") || name.include?("/") || name.include?("=") || name.include?("\n") ||
+                         name.include?("\t") || name.include?("\r") || name.include?("\f")
+      xml_name_escape(name)
     end
 
     # Haml's own list, which isn't Rails': `download` is there, `nomodule` isn't.

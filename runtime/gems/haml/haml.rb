@@ -34,7 +34,7 @@ module ActionView
         elsif name == "id" && merged.key?(name)
           merged[name] = haml_id(haml_list(merged[name]).join("_"), v)
         elsif (name == "data" || name == "aria") && v.is_a?(Hash) && merged[name].is_a?(Hash)
-          merged[name] = haml_texts(merged[name]).merge(haml_texts(v))
+          merged[name] = haml_nested_merge(merged[name], v)
         else
           merged[name] = v
         end
@@ -42,16 +42,29 @@ module ActionView
       merged
     end
 
-    def self.haml_texts(attrs)
-      attrs.to_h { |k, v| [k.to_s, v] }
+    # Haml keeps these four as lists inside `data:` too, so an id there is written `[1, 2]`, and one alone `[1]`.
+    def self.haml_nested_merge(first, rest)
+      merged = {}
+      [first, rest].each do |attrs|
+        attrs.each do |k, v|
+          name = k.to_s
+          kept = name == "id" || name == "class" || name == "data" || name == "aria"
+          merged[name] = kept ? (merged[name] || []) + [v] : v
+        end
+      end
+      merged
     end
 
     # `%li[loan, :late]`.
     def self.haml_object(object, prefix = nil)
       return {} unless object
-      name = object.class.to_s.gsub("::", "_").gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase
+      name = object.respond_to?(:haml_object_ref) ? object.haml_object_ref.to_s : haml_underscore(object.class.to_s)
       name = "#{prefix}_#{name}" if prefix
       { "class" => name, "id" => "#{name}_#{object.id || "new"}" }
+    end
+
+    def self.haml_underscore(name)
+      name.gsub("::", "_").gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase
     end
 
     # `{ id: 1, "id" => 2 }`, one name to haml.
@@ -84,6 +97,7 @@ module ActionView
     def self.haml_nested(name, attrs)
       out = {}
       attrs.each do |k, v|
+        next if v.equal?(attrs)
         inner = k.nil? ? name : "#{name}-#{k.to_s.tr("_", "-")}"
         if v.is_a?(Hash)
           out.merge!(haml_nested(inner, v))

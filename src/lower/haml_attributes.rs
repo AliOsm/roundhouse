@@ -18,7 +18,7 @@ pub(crate) fn refuse(app: &App, target: &str) -> Vec<Diagnostic> {
         let taken_apart = match name {
             "haml_attrs" => entries(&args[0]).any(|(key, value)| match entries(value).next() {
                 Some(_) => !matches!(key, Some("data" | "aria")) || entries(value).any(|(_, v)| is_list(v) || is_hash(v)),
-                None => is_list(value) || is_hash(value),
+                None => is_list(value) || is_hash(value) && !matches!((key, &*value.node), (Some("data" | "aria"), ExprNode::Hash { .. })),
             }),
             "haml_object" => true,
             "haml_merge" => entries(&args[0]).any(|(key, _)| matches!(key, Some("class" | "id"))) || !matches!(&*args[0].node, ExprNode::Hash { .. }),

@@ -625,15 +625,23 @@ impl Compiler {
         match name {
             "javascript" => self.written_over(&within("<script>", "</script>"), (at, end)),
             "css" => self.written_over(&within("<style>", "</style>"), (at, end)),
-            "plain" if !text.contains("#{") => self.plain(text, (at, end)),
+            "plain" if matches!(interpolations(text).as_slice(), [((_, plain), None)] if plain == text) => self.plain(text, (at, end)),
             "plain" => self.written_over(&format!("{text}\n"), (at, end)),
             "cdata" => {
                 let text = text.replace('\n', "\n    ");
                 self.written_over(&format!("<![CDATA[\n    {text}\n]]>"), (at, end))
             }
-            "escaped" if !text.contains("#{") => {
-                let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;");
-                self.text_mapped(&text, at, end);
+            "escaped" => {
+                for (before, read) in interpolations(text) {
+                    let text = before.1.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;");
+                    if !text.is_empty() {
+                        self.plain(&text, (at, end));
+                    }
+                    // Not the value itself: haml escapes the whole text, what is `html_safe` in it too.
+                    if let Some((_, read)) = read.filter(|(_, read)| !read.trim().is_empty()) {
+                        self.expression(&format!("\"#{{{read}}}\""), false, (at, end));
+                    }
+                }
             }
             _ => unsupported(format!("haml filter not supported: :{name}")),
         }
@@ -848,167 +856,69 @@ fn plain_literal(text: &str) -> String {
     ruby_string_literal(&text.replace("#{", "#\0{").replace("#@", "#\0@").replace("#$", "#\0$")).replace("#\0", "\\#")
 }
 
+/// One of the arguments a `{…}` hands haml.
+struct Group {
+    range: (usize, usize),
+    /// A pair's, or a `**given`'s, which has neither.
+    pair: Option<(Option<PairKey>, Option<(usize, usize)>)>,
+}
+
+struct PairKey {
+    name: String,
+    value_is_hash: bool,
+}
+
+/// `body` read as the arguments of a call, which is what haml makes of it.
+fn groups(body: &str) -> Vec<Group> {
+    let source = format!("_({body}\n)");
+    let result = ruby_prism::parse(source.as_bytes());
+    let range = |l: ruby_prism::Location<'_>| (l.start_offset() - 2, l.end_offset() - 2);
+    let program = result.node();
+    let statement = program.as_program_node().and_then(|p| p.statements().body().iter().next());
+    let Some(arguments) = statement.and_then(|s| s.as_call_node()).and_then(|c| c.arguments()) else { return Vec::new() };
+    let mut out = Vec::new();
+    for argument in arguments.arguments().iter() {
+        let Some(pairs) = argument.as_keyword_hash_node() else {
+            out.push(Group { range: range(argument.location()), pair: None });
+            continue;
+        };
+        for element in pairs.elements().iter() {
+            let whole = range(element.location());
+            let pair = element.as_assoc_node().map(|pair| {
+                let key = pair.key();
+                let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+                let name = key.as_symbol_node().map(|k| text(k.unescaped())).or_else(|| key.as_string_node().map(|k| text(k.unescaped())));
+                let value = pair.value();
+                // `id:` alone.
+                let at = if value.as_implicit_node().is_some() { (whole.1, whole.1) } else { range(value.location()) };
+                (name.map(|name| PairKey { name, value_is_hash: value.as_hash_node().is_some() }), Some(at))
+            });
+            out.push(Group { range: whole, pair: Some(pair.unwrap_or((None, None))) });
+        }
+    }
+    out
+}
+
 /// The Hashes a `{…}` or `(…)` holds where one of them isn't written out (`@given, title: "t"`), else `None`.
 fn hashes(body: &str) -> Option<Vec<String>> {
     let mut out: Vec<(bool, String)> = Vec::new();
-    for (start, end) in top_level_group_ranges(body) {
-        let group = body[start..end].trim();
-        if group.is_empty() {
-            continue;
-        }
-        let pair = group.starts_with("**") || find_top_level_separator(group).is_some();
+    for Group { range, pair } in groups(body) {
+        let group = &body[range.0..range.1];
         match out.last_mut() {
-            Some((true, pairs)) if pair => pairs.push_str(&format!(", {group}")),
-            _ => out.push((pair, group.to_string())),
+            Some((true, pairs)) if pair.is_some() => pairs.push_str(&format!(", {group}")),
+            _ => out.push((pair.is_some(), group.to_string())),
         }
     }
     let given = out.iter().any(|(pair, _)| !pair);
     given.then(|| out.into_iter().map(|(pair, group)| if pair { format!("{{ {group} }}") } else { group }).collect())
 }
 
-/// Split `s` on top-level commas (depth 0, outside string literals),
-/// respecting nesting of `()`/`[]`/`{}`. Shared by the `{…}` body's own
-/// pair split and an Array literal's element split.
-fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let bytes = s.as_bytes();
-    let mut depth = 0i32;
-    let mut quote: Option<u8> = None;
-    let mut start = 0usize;
-    let mut parts = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' => quote = Some(b),
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth -= 1,
-            b',' if depth == 0 => {
-                parts.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    parts.push(&s[start..]);
-    parts
-}
-
-/// Byte offset, within `group`, of the first top-level `key`/`value`
-/// separator (`=>` or a shorthand `key:` colon) — same colon rule as
-/// `hashes`. Returns `(sep_start, sep_end)`. `None` for a
-/// group with no separator at all (a bare `**opts` spread, not a pair).
-fn find_top_level_separator(group: &str) -> Option<(usize, usize)> {
-    let bytes = group.as_bytes();
-    let mut depth = 0i32;
-    let mut quote: Option<u8> = None;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' => quote = Some(b),
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth -= 1,
-            b'=' if depth == 0 && bytes.get(i + 1) == Some(&b'>') => return Some((i, i + 2)),
-            b':' if depth == 0 => {
-                let prev = if i > 0 { bytes[i - 1] } else { b' ' };
-                let next = bytes.get(i + 1).copied().unwrap_or(b' ');
-                // Not the `:` of `on ? a : b`.
-                if !matches!(prev, b':' | b' ') && next == b' ' {
-                    return Some((i, i + 1));
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Trim ASCII whitespace off `body[start..end]`, returning adjusted
-/// byte offsets (so a caller keeps mapping into the original body text
-/// rather than a copy).
-fn trim_range(body: &str, mut start: usize, mut end: usize) -> (usize, usize) {
-    let bytes = body.as_bytes();
-    while start < end && bytes[start].is_ascii_whitespace() {
-        start += 1;
-    }
-    while end > start && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    (start, end)
-}
-
-/// A hash-literal key, normalized to the name it binds — `class` for
-/// `class:`, `:class`, `'class'` and `"class"` alike (Symbol vs String
-/// keys render the same attribute name downstream), `None` for anything
-/// else (a computed key, an empty key, `::Const`, …).
-fn normalize_hash_key(key_text: &str) -> Option<String> {
-    let t = key_text.trim();
-    if let Some(rest) = t.strip_prefix(':') {
-        if rest.starts_with(':') {
-            return None;
-        }
-        return Some(rest.trim().to_string());
-    }
-    if t.len() >= 2 {
-        let bytes = t.as_bytes();
-        let quoted = (bytes[0] == b'\'' && bytes[t.len() - 1] == b'\'')
-            || (bytes[0] == b'"' && bytes[t.len() - 1] == b'"');
-        if quoted {
-            return Some(t[1..t.len() - 1].to_string());
-        }
-    }
-    if !t.is_empty() && t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
-        return Some(t.to_string());
-    }
-    None
-}
-
-/// Find the top-level pair of `name` in a `{…}` hash-literal body, for `class` any
-/// of `class:`, `:class =>`, `'class' =>`, `"class" =>`. Scans top-level
-/// COMMA groups first, then each group's own key/value separator, so a
-/// prior key's NESTED hash (`data: { class: … }`) sits at depth 1 inside
-/// ITS OWN group and is never visited as a group of its own, and
-/// `subclass:` normalizes to `"subclass"` (its colon is the first
-/// separator for THAT pair's whole key), not `"class"`. Returns the
-/// trimmed byte range of the pair's VALUE.
+/// Where the value of the pair of `name` is, however its key is written.
 fn find_top_level_pair(body: &str, name: &str) -> Option<(usize, usize)> {
-    for (start, end) in top_level_group_ranges(body) {
-        let group = &body[start..end];
-        let Some((sep_start, sep_end)) = find_top_level_separator(group) else {
-            // No separator in this group at all (a bare `**opts` spread,
-            // not a `key: value` pair) — keep scanning the other groups.
-            continue;
-        };
-        let key = &group[..sep_start];
-        if normalize_hash_key(key).as_deref() == Some(name) {
-            return Some(trim_range(body, start + sep_end, end));
-        }
-    }
-    None
+    groups(body).into_iter().find_map(|group| match group.pair {
+        Some((Some(key), value)) if key.name == name => value,
+        _ => None,
+    })
 }
 
 /// The pairs in the order Haml writes and evaluates them, by name, a literal `data:` / `aria:` Hash's too. `None` where
@@ -1017,24 +927,11 @@ fn sorted_pairs(body: &str, nested: bool) -> Option<String> {
     let mut pairs = Vec::new();
     let mut reordered = false;
     let (mut effects, mut reads, mut assigns) = (0, false, false);
-    for (start, end) in top_level_group_ranges(body) {
-        let group = body[start..end].trim();
-        if group.is_empty() {
-            continue;
-        }
-        let (at, value_at) = find_top_level_separator(group)?;
-        let key = group[..at].trim();
-        let quoted = key.starts_with([':', '\'', '"']);
-        if key.contains("#{") || (!quoted && group[at..value_at].contains("=>")) {
-            return None;
-        }
+    for Group { range, pair } in groups(body) {
+        let (key, value_at) = pair.and_then(|(key, value)| key.zip(value))?;
         // Not dasherized at the top level, where Haml writes the name as given.
-        let name = normalize_hash_key(key).map(|n| match key.strip_prefix(':').and_then(normalize_hash_key) {
-            // Its own quotes alone: `:"'z'"` is named `'z'`.
-            Some(name) if n.starts_with(['"', '\'']) => name,
-            _ => n,
-        }).map(|n| if nested { n.replace('_', "-") } else { n })?;
-        let value = group[value_at..].trim();
+        let name = if nested { key.name.replace('_', "-") } else { key.name };
+        let value = &body[value_at.0..value_at.1];
         // Haml leaves a Hash with a bare `a:` in it to run time, in its source order.
         if value.is_empty() {
             return None;
@@ -1042,13 +939,11 @@ fn sorted_pairs(body: &str, nested: bool) -> Option<String> {
         effects += usize::from(!is_plain_read(value));
         reads |= value.starts_with(|c: char| c == '@' || c.is_alphabetic() || c == '_') && !matches!(value, "true" | "false" | "nil");
         assigns |= value.contains('=') || value.contains("<<");
-        let inner = matches!(name.as_str(), "data" | "aria")
-            .then(|| value.strip_prefix('{')?.strip_suffix('}'))
-            .flatten()
-            .filter(|_| !nested && bracket_spans_whole(value))
-            .and_then(|inner| sorted_pairs(inner, true));
+        let inner = (matches!(name.as_str(), "data" | "aria") && !nested && key.value_is_hash)
+            .then(|| sorted_pairs(&value[1..value.len() - 1], true))
+            .flatten();
         reordered |= inner.is_some();
-        let text = inner.map_or_else(|| group.to_string(), |inner| format!("{} {{ {inner} }}", &group[..value_at]));
+        let text = inner.map_or_else(|| body[range.0..range.1].to_string(), |inner| format!("{}{{ {inner} }}", &body[range.0..value_at.0]));
         pairs.push((name, text));
     }
     // Not a nested Hash whose values may act on one another: Haml evaluates that one as written, and sorts what it renders.
@@ -1069,65 +964,29 @@ fn is_plain_read(value: &str) -> bool {
     name.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
-fn top_level_group_ranges(body: &str) -> Vec<(usize, usize)> {
-    split_top_level_commas(body)
-        .into_iter()
-        .scan(0usize, |pos, part| {
-            let start = *pos;
-            let end = start + part.len();
-            *pos = end + 1; // + the comma `split_top_level_commas` consumed
-            Some((start, end))
-        })
-        .collect()
-}
-
-/// Does `s` (already trimmed) consist of exactly ONE bracketed group —
-/// i.e. the first `[` only returns to depth 0 at `s`'s last byte, not
-/// partway through (`[1] + [2]` is two groups, not one Array literal)?
-fn bracket_spans_whole(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut depth = 0i32;
-    let mut quote: Option<u8> = None;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' => quote = Some(b),
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => {
-                depth -= 1;
-                if depth == 0 && i != bytes.len() - 1 {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    depth == 0
-}
-
 /// The elements of a list written out, each of which Haml leaves out where it doesn't hold. `None` where they aren't known here.
 fn list_elements(value: &str) -> Option<Vec<String>> {
-    let value = value.trim();
-    if let Some(words) = value.strip_prefix("%w").or_else(|| value.strip_prefix("%i")) {
-        let words = words.strip_prefix(['[', '(', '{', '<'])?.strip_suffix([']', ')', '}', '>'])?;
-        return (!words.contains(['\\', '[', ']', '(', ')'])).then(|| words.split_whitespace().map(|w| format!("{w:?}")).collect());
-    }
-    let inner = value.strip_prefix('[')?.strip_suffix(']').filter(|_| bracket_spans_whole(value))?;
-    let elements: Vec<String> = split_top_level_commas(inner).into_iter().map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect();
-    (!elements.iter().any(|e| e.starts_with('*'))).then_some(elements)
+    let result = ruby_prism::parse(value.as_bytes());
+    let program = result.node();
+    let statements = program.as_program_node()?.statements();
+    let mut body = statements.body().iter();
+    let list = body.next().filter(|_| body.next().is_none())?;
+    let list = list.as_array_node()?;
+    let bracketed = list.opening_loc()?.as_slice() == b"[";
+    let element = |node: ruby_prism::Node<'_>| {
+        if bracketed {
+            return node.as_splat_node().is_none().then(|| value[node.location().start_offset()..node.location().end_offset()].to_string());
+        }
+        let word = node.as_string_node().map(|w| w.unescaped().to_vec()).or_else(|| node.as_symbol_node().map(|w| w.unescaped().to_vec()))?;
+        Some(plain_literal(&String::from_utf8(word).ok()?))
+    };
+    list.elements().iter().map(element).collect()
+}
+
+fn is_list(code: &str) -> bool {
+    let result = ruby_prism::parse(code.as_bytes());
+    let program = result.node();
+    result.errors().next().is_none() && program.as_program_node().and_then(|p| p.statements().body().iter().next()).is_some_and(|s| s.as_array_node().is_some())
 }
 
 /// Replace `body[range.0..range.1]` with `replacement`.
@@ -1257,7 +1116,7 @@ fn parse_element_head(content: &str) -> ElementHead {
             }
             Some(b'[') if !object => {
                 object = true;
-                let end = content[pos..].match_indices(']').map(|(n, _)| pos + n + 1).find(|end| bracket_spans_whole(&content[pos..*end]));
+                let end = content[pos..].match_indices(']').map(|(n, _)| pos + n + 1).find(|end| is_list(&content[pos..*end]));
                 let Some(end) = end else {
                     unsupported("haml object reference that doesn't close");
                     break;

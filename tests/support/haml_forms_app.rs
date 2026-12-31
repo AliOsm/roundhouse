@@ -35,6 +35,9 @@ const CONTROLLER: &str = r##"class LoansController < ApplicationController
     @tag = "<i>"
     @loans = [1, 2]
     @loan = Loan.new
+    @who = "<w>"
+    @first = { data: { id: 1 } }
+    @rest = { data: { id: 2, x_y: 3 } }
   end
 end
 "##;
@@ -143,6 +146,16 @@ three' }
 %i{ { a: 1 }, title: @n }
 %i{ @n > 1 ? { b: 2 } : { c: 3 } }
 %i.d[@loan]
+%h1 v
+%p{ title: %q|a,b| }
+%p{title:"x",lang:"y"}
+%p{ class: %w[col-#{7}] }
+%p{ data: {}, aria: {} }
+%p{ @first, @rest }
+:plain
+  hello #@who &
+:escaped
+  A & #@who #{@who}
 "##;
 
 const ANSWERS: &str = r##"require "test_helper"
@@ -173,7 +186,8 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
       "r</h1>\n<pre>&quot;a\\n  b\\n&quot;</pre>\n",
       "s</h1>\n<a href=\"x\" title=\"y\">\# not one</a>\n<i lang=\"d \# e\" title=\"a\n\# b\nc\"></i>\n",
       "t</h1>\n<p class=\"\"></p>\n",
-      "u</h1>\n<i a=\"1\" title=\"3\"></i>\n<i b=\"2\"></i>\n<i class=\"d loan\" id=\"loan_new\"></i>\n"
+      "u</h1>\n<i a=\"1\" title=\"3\"></i>\n<i b=\"2\"></i>\n<i class=\"d loan\" id=\"loan_new\"></i>\n",
+      "v</h1>\n<p title=\"a,b\"></p>\n<p lang=\"y\" title=\"x\"></p>\n<p class=\"col-\#{7}\"></p>\n<p></p>\n<p data-id=\"[1, 2]\" data-x-y=\"3\"></p>\nhello <w> &\n\nA &amp; &lt;w&gt; &lt;w&gt;\n"
     ], forms
   end
 end
