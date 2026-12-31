@@ -8,7 +8,8 @@ module ActiveRecord
   class ModelDescriptor[M < Base]
     def table_name: () -> String
     def _table_sql: () -> String
-    def primary_key: () -> String
+    # Generated models can override the default id with a composite key or no key.
+    def primary_key: () -> (String | Array[String] | nil)
     def schema_columns: () -> Array[Symbol]
     def instantiate: (Hash[String, untyped] _row) -> M
     def _columns_sql: () -> String

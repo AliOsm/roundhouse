@@ -219,6 +219,10 @@ fn descriptor_matches_the_model_class_hooks() {
         assert_eq!(typed.params, raw.params, "{name}");
         assert_eq!(typed.block, raw.block, "{name}");
         match name {
+            "primary_key" => {
+                assert_eq!(print_ty(&raw.ret), "String");
+                assert_eq!(print_ty(&typed.ret), "String | Array[String] | nil");
+            }
             "instantiate" => {
                 assert_eq!(print_ty(&raw.ret), "ActiveRecord::Base");
                 let Ty::TypeParam { binder, index: 0 } = typed.ret.as_ref() else { panic!("{name}") };
