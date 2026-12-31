@@ -162,7 +162,7 @@ fn boot_rb_activates_locked_rack_version_before_eager_requires() {
         .expect("expected platform-stripped addressable pin in boot.rb");
     assert!(
         boot.contains("Gem::RequestSet.new")
-            && boot.contains("Gem::UnsatisfiableDependencyError")
+            && boot.contains("Gem::DependencyError")
             && boot.contains("Gem::Requirement::BadRequirementError"),
         "expected RequestSet atomic dependency check in boot.rb:\n{boot}"
     );
@@ -203,14 +203,39 @@ Dir.mktmpdir do |dir|
   end
   make_gem.call("shareddep", "1.0.0")
   make_gem.call("shareddep", "2.0.0")
+  make_gem.call("shareddep", "3.0.0")
   make_gem.call("alpha", "1.0.0", [["shareddep", "= 1.0.0"], ["missingdep", "= 1.0.0"]])
   make_gem.call("alpha", "2.0.0", [["shareddep", "= 2.0.0"]])
+  make_gem.call("zeta", "1.0.0", [["shareddep", ">= 1.0.0"]])
+  make_gem.call("zeta", "2.0.0", [["shareddep", ">= 1.0.0"]])
+  make_gem.call("conflict", "1.0.0", [["shareddep", "= 1.0.0"]])
+  make_gem.call("conflict", "1.5.0", [["shareddep", "= 2.0.0"]])
+  make_gem.call("conflict", "2.0.0", [["shareddep", "= 2.0.0"]])
+  make_gem.call("predep", "2.0.0.pre")
+  make_gem.call("predep", "3.0.0")
+  make_gem.call("preuser", "1.0.0", [["predep", ">= 1.0.0"]])
+  make_gem.call("preuser", "2.0.0", [["predep", ">= 1.0.0"]])
   Gem.use_paths(dir, [dir])
 {helper_src}
   _rh_activate_gem.call("alpha", "1.0.0", "1")
   raise "leaked shareddep!" if Gem.loaded_specs.key?("shareddep")
   require "alpha"
   raise "expected alpha 2.0.0, got #{{$loaded_alpha.inspect}}" unless $loaded_alpha == "2.0.0"
+  # Now shareddep 2.0.0 is already loaded; pinning zeta 1.0.0 (shareddep >= 1.0) must resolve
+  # against the loaded shareddep 2.0.0 rather than skipping to zeta 2.0.0.
+  _rh_activate_gem.call("zeta", "1.0.0", "1")
+  require "zeta"
+  raise "expected zeta 1.0.0 with loaded shareddep 2.0.0, got #{{$loaded_zeta.inspect}}" unless $loaded_zeta == "1.0.0"
+  # Pinning conflict 1.0.0 (shareddep = 1.0.0) must fail against loaded shareddep 2.0.0
+  # and fall through cleanly to ~> 1.0 (conflict 1.5.0), NOT leave conflict unpinned to load 2.0.0.
+  _rh_activate_gem.call("conflict", "1.0.0", "1")
+  require "conflict"
+  raise "expected conflict 1.5.0 fallback, got #{{$loaded_conflict.inspect}}" unless $loaded_conflict == "1.5.0"
+  # Preloaded prerelease dependency (predep 2.0.0.pre) must match >= 1.0.0 via matches_spec?.
+  gem "predep", "= 2.0.0.pre"
+  _rh_activate_gem.call("preuser", "1.0.0", "1")
+  require "preuser"
+  raise "expected preuser 1.0.0 with loaded predep 2.0.0.pre, got #{{$loaded_preuser.inspect}}" unless $loaded_preuser == "1.0.0"
   puts "atomic_pin_ok"
 end
 "##

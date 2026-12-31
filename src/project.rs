@@ -17569,14 +17569,24 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
                 requires.push_str(
                     r#"require "rubygems/resolver"
 _rh_activate_gem = lambda do |name, ver, major|
+  return if Gem.loaded_specs.key?(name)
+  set = Gem::Resolver::CurrentSet.new
+  def set.find_all(req)
+    if (loaded = Gem.loaded_specs[req.name])
+      spec = Gem::Resolver::InstalledSpecification.new(self, loaded)
+      req.matches_spec?(spec) ? [spec] : []
+    else
+      super
+    end
+  end
   ["= #{ver}", *(major ? ["~> #{major}.0"] : [])].each do |req|
     rs = Gem::RequestSet.new(Gem::Dependency.new(name, req))
     rs.remote = false
-    specs = rs.resolve(Gem::Resolver::CurrentSet.new)
+    specs = rs.resolve(set)
     next if specs.any? { |s| (loaded = Gem.loaded_specs[s.name]) && loaded.version != s.version }
     gem name, req
     break
-  rescue Gem::LoadError, Gem::UnsatisfiableDependencyError, Gem::Requirement::BadRequirementError
+  rescue Gem::LoadError, Gem::DependencyError, Gem::Requirement::BadRequirementError
     next
   end
 end
