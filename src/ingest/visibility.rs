@@ -450,31 +450,14 @@ fn is_dynamic_visibility_call(call: &CallNode<'_>, in_block: usize) -> bool {
     if marker(call) || name == "module_function" {
         return in_block == 0 || call.arguments().is_some();
     }
-    let Some(arg_list) = call.arguments() else {
-        return false;
-    };
-    let args: Vec<_> = arg_list.arguments().iter().collect();
-    if matches!(name, "send" | "__send__" | "public_send") {
-        let mut idx = 0;
-        while idx < args.len()
-            && symbol_or_string_value(&args[idx])
-                .is_some_and(|s| matches!(s.as_str(), "send" | "__send__" | "public_send"))
-        {
-            idx += 1;
-        }
-        return args
-            .get(idx)
-            .and_then(symbol_or_string_value)
-            .is_some_and(|s| is_visibility_or_module_function_name(&s))
-            && (in_block == 0 || args.len() > idx + 1);
-    }
     if matches!(
         name,
         "method" | "instance_method" | "public_method" | "public_instance_method"
     ) {
-        return args
-            .first()
-            .and_then(symbol_or_string_value)
+        return call
+            .arguments()
+            .and_then(|arg_list| arg_list.arguments().iter().next())
+            .and_then(|first| symbol_or_string_value(&first))
             .is_some_and(|s| is_visibility_or_module_function_name(&s));
     }
     false

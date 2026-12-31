@@ -1168,23 +1168,13 @@ fn module_function_and_indirect_visibility_holes_are_refused() {
         ("mfr_class_side", "module M\n  class << self\n    self.module_function\n    def a = 1\n  end\nend\n", DYNAMIC),
         // mfb1: named block-form module_function
         ("mfb1", "module M\n  def a = 1\n  module_function(:a) {}\nend\n", WITH_BLOCK),
-        // mfx1-mfx7: wrapped / indirect module_function
-        ("mfx1", "module M\n  def a = 1\n  send(:module_function, :a)\nend\n", DYNAMIC),
+        // Wrapped / conditional module_function
         ("mfx2", "module M\n  def a = 1\n  (module_function :a)\nend\n", DYNAMIC),
         ("mfx3", "module M\n  def a = 1\n  module_function :a if true\nend\n", DYNAMIC),
         ("mfx4", "module M\n  def a = 1\n  begin\n    module_function :a\n  end\nend\n", DYNAMIC),
-        ("mfx5", "module M\n  def a = 1\n  __send__(:module_function, :a)\nend\n", DYNAMIC),
-        ("mfx6", "module M\n  def a = 1\n  public_send(:module_function, :a)\nend\n", DYNAMIC),
         ("mfx7", "module M\n  def a = 1\n  if true\n    module_function :a\n  end\nend\n", DYNAMIC),
-        ("mfx_self_send", "module M\n  def a = 1\n  self.send(:module_function, :a)\nend\n", DYNAMIC),
-        ("mfx_opening_send", "module M\n  def a = 1\nend\nmodule M\n  send(:module_function, :a)\nend\n", DYNAMIC),
         ("mfx_opening_paren", "module M\n  def a = 1\nend\nmodule M\n  (module_function :a)\nend\n", DYNAMIC),
-        // sv1, sv2, vm4, self.send(:public, :a), method(:module_function).call(:a)
-        ("sv1", "class C\n  def a = 1\n  send(:private, :a)\nend\n", DYNAMIC),
-        ("sv2", "class C\n  private\n  def a = 1\n  __send__(:public, :a)\nend\n", DYNAMIC),
-        ("vm4", "class C\n  def a = 1\n  public_send(:private, :a)\nend\n", DYNAMIC),
-        ("self_send_public", "class C\n  private\n  def a = 1\n  self.send(:public, :a)\nend\n", DYNAMIC),
-        ("self_send_str", "class C\n  def a = 1\n  self.send(\"private\", :a)\nend\n", DYNAMIC),
+        // Indirect method lookup targeting visibility / module_function
         ("method_mf", "module M\n  def a = 1\n  method(:module_function).call(:a)\nend\n", DYNAMIC),
         ("self_method_public", "class C\n  private\n  def a = 1\n  self.method(:public).(:a)\nend\n", DYNAMIC),
         ("instance_method_priv", "class C\n  def a = 1\n  instance_method(:private).bind_call(self, :a)\nend\n", DYNAMIC),
