@@ -100,4 +100,52 @@ module RoundhouseJsonColumn
     return value if value.nil? || value.is_a?(Hash)
     raise ActiveRecord::SerializationTypeMismatch, "can't #{action}: was supposed to be a Hash, but was a #{value.class}. -- #{value.inspect}"
   end
+
+  class TypedArrayCoder
+    def initialize(coder)
+      @coder = coder
+    end
+
+    def load(raw)
+      return [] if raw.nil?
+      RoundhouseJsonColumn.checked_array(@coder.load(raw), "load") || []
+    end
+
+    def dump(value)
+      return nil if value.nil?
+      @coder.dump(RoundhouseJsonColumn.checked_array(value, "dump"))
+    end
+
+    def forces_equality?(value)
+      value.is_a?(Array)
+    end
+  end
+
+  class TypedHashCoder
+    def initialize(coder)
+      @coder = coder
+    end
+
+    def load(raw)
+      return {} if raw.nil?
+      RoundhouseJsonColumn.checked_hash(@coder.load(raw), "load") || {}
+    end
+
+    def dump(value)
+      return nil if value.nil?
+      @coder.dump(RoundhouseJsonColumn.checked_hash(value, "dump"))
+    end
+
+    def forces_equality?(value)
+      value.is_a?(Hash)
+    end
+  end
+
+  def self.array_coder(coder)
+    TypedArrayCoder.new(coder)
+  end
+
+  def self.hash_coder(coder)
+    TypedHashCoder.new(coder)
+  end
 end

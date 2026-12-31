@@ -396,6 +396,12 @@ fn calls(
         // warns, as other arities do.
         if recv.is_none() && name == "attribute" {
             if let ExprNode::Send { args, .. } = &*expr.node {
+                if let Some((attr, _)) = crate::lower::column_slot::EncryptedCast::parse_encrypted_attribute_args(args)
+                    && let Some(col) = schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name == attr))
+                    && crate::lower::column_slot::ColumnSlot::classify(col, model).has_encrypted_cast()
+                {
+                    continue;
+                }
                 if let Some(decl) = super::markers::attribute_api_decl(args)
                     && !(super::markers::has_app_options(decl.options)
                         && schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name)))
@@ -406,7 +412,11 @@ fn calls(
                     match (decl.ty, column) {
                         // Over a column of another type, the column's cast, reader and storage are kept
                         // (`markers::attribute_matches_column`).
-                        (Some(ty), Some(col)) if !model.enums.contains_key(attr) && !super::markers::attribute_matches_column(ty.as_str(), col) => {
+                        (Some(ty), Some(col))
+                            if !model.enums.contains_key(attr)
+                                && !super::markers::attribute_matches_column(ty.as_str(), col)
+                                && !crate::lower::column_slot::ColumnSlot::classify(col, model).has_encrypted_cast() =>
+                        {
                             out.push(Unclaimed {
                                 span: expr.span,
                                 name: name.to_string(),
