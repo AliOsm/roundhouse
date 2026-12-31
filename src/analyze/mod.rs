@@ -4960,40 +4960,74 @@ impl Analyzer {
         // only names the includer lacks are filled from the concern.
         if !app.concern_spliced_actions.is_empty() {
             let _typing_concerns = crate::timings::begin("typing: concern splice");
-            let origins = app.concern_spliced_actions.clone();
+            let origins = &app.concern_spliced_actions;
+            let mut predicates_by_name: HashMap<&Symbol, Vec<&Expr>> = HashMap::default();
+            for ((_, name), (_, body)) in &self.predicate_bodies {
+                predicates_by_name.entry(name).or_default().push(body);
+            }
             // Each controller's actions type against the registry alone, so the controllers are typed side by side.
             parallel::map(&mut app.controllers, |controller| {
                 let Some(by_method) = origins.get(&controller.name) else { return };
                 if dirty.is_some_and(|d| !d.contains(&controller.name)) {
                     return;
                 }
-                let own_env = controller_ivar_env.get(&controller.name).cloned()
-                    .unwrap_or_default();
+                let empty_env = HashMap::default();
+                let own_env = controller_ivar_env.get(&controller.name).unwrap_or(&empty_env);
                 let self_ty = Ty::Class { id: controller.name.clone(), args: vec![].into() };
                 let ctrl_name = controller.name.clone();
+                // First pass (read-only): find only the concern-spliced actions
+                // that actually receive a pseudo-key or a newly-filled plain
+                // ivar that the action's body or defaults touch. Controllers
+                // where no action qualifies skip building `class_constants`
+                // and cloning environments altogether.
+                let mut pending: Vec<(usize, &ClassId, Vec<(&Symbol, &Ty)>)> = Vec::new();
+                for (idx, action) in controller.actions().enumerate() {
+                    let Some(module) = by_method.get(&action.name) else { continue };
+                    let Some(from_concern) = concern_ivar_env.get(module) else { continue };
+                    let mut newly_filled: Vec<(&Symbol, &Ty)> = Vec::new();
+                    let mut has_pseudo_key = false;
+                    for (k, v) in from_concern {
+                        // The includer's own answer wins; the concern only
+                        // fills what that environment has nothing to say
+                        // about. An `is_open` arm is nothing to say.
+                        if own_env.get(k).is_none_or(|t| t.is_open()) {
+                            if action_names::is_pseudo_key(k) {
+                                has_pseudo_key = true;
+                            }
+                            newly_filled.push((k, v));
+                        }
+                    }
+                    if newly_filled.is_empty() {
+                        continue;
+                    }
+                    if has_pseudo_key
+                        || action_touches_any_ivar(action, &newly_filled, &predicates_by_name)
+                    {
+                        pending.push((idx, module, newly_filled));
+                    }
+                }
+                if pending.is_empty() {
+                    return;
+                }
                 // The same constants Phase B typed this controller's
                 // bodies with. Passing an empty map here would make the
                 // re-type LOSE a constant binding Phase B had already
                 // established — this pass must only ever add.
                 let class_constants =
                     global_constants.with_own(extract_controller_const_assignments(&controller.body));
-                for action in controller.actions_mut() {
-                    let Some(module) = by_method.get(&action.name) else { continue };
-                    let Some(from_concern) = concern_ivar_env.get(module) else { continue };
-                    let mut seed = own_env.clone();
-                    let mut filled = false;
-                    for (k, v) in from_concern {
-                        // The includer's own answer wins; the concern only
-                        // fills what that environment has nothing to say
-                        // about. An `is_open` arm is nothing to say.
-                        let vacant = seed.get(k).is_none_or(|t| t.is_open());
-                        if vacant {
-                            seed.insert(k.clone(), v.clone());
-                            filled = true;
-                        }
+                let mut cursor = 0usize;
+                for (idx, action) in controller.actions_mut().enumerate() {
+                    if cursor >= pending.len() {
+                        break;
                     }
-                    if !filled {
+                    if pending[cursor].0 != idx {
                         continue;
+                    }
+                    let (_, module, ref newly_filled) = pending[cursor];
+                    cursor += 1;
+                    let mut seed = own_env.clone();
+                    for &(k, v) in newly_filled {
+                        seed.insert(k.clone(), v.clone());
                     }
                     let base_ctx = Ctx {
                         self_ty: Some(self_ty.clone()),
@@ -5010,10 +5044,7 @@ impl Analyzer {
                         in_view: false, class_side: false, claimed_macro_template: false, instance_body: false, method_body: false, building_self: false, live_class_locals: Default::default(), has_many_locals: Default::default(), super_method: None, helper_body: false,
                         view_name: None,
                     };
-                    let origin = app
-                        .concern_spliced_actions
-                        .get(&ctrl_name)
-                        .and_then(|m| m.get(&action.name));
+                    let origin = Some(module);
                     let mut inner_ctx = self.seed_action_params(
                         &base_ctx,
                         &ctrl_name,
@@ -15899,6 +15930,72 @@ mod rbs_ingestion_tests {
             .classes
             .contains_key(&ClassId(Symbol::from("ActiveModel::Errors"))));
     }
+}
+
+/// Whether `action`'s body, parameter defaults, or any transitively expanded
+/// `predicate_bodies` helper they call read or write any ivar named in
+/// `candidates`. Used by Phase B′ (`typing: concern splice`) to skip re-typing
+/// concern-spliced actions when none of the newly-filled plain ivars from
+/// `concern_ivar_env` can influence typing.
+fn action_touches_any_ivar(
+    action: &crate::dialect::Action,
+    candidates: &[(&Symbol, &Ty)],
+    predicates_by_name: &HashMap<&Symbol, Vec<&Expr>>,
+) -> bool {
+    fn matches_any(name: &Symbol, candidates: &[(&Symbol, &Ty)]) -> bool {
+        candidates.iter().any(|(k, _)| *k == name)
+    }
+    fn expr_touches<'a>(
+        expr: &'a crate::expr::Expr,
+        candidates: &[(&Symbol, &Ty)],
+        predicates_by_name: &HashMap<&'a Symbol, Vec<&'a Expr>>,
+        visited_predicates: &mut HashSet<&'a Symbol>,
+    ) -> bool {
+        use crate::expr::{ExprNode, LValue};
+        let direct = match &*expr.node {
+            ExprNode::Ivar { name } => matches_any(name, candidates),
+            ExprNode::Assign { target: LValue::Ivar { name }, .. }
+            | ExprNode::OpAssign { target: LValue::Ivar { name }, .. } => matches_any(name, candidates),
+            ExprNode::MultiAssign { targets, .. } => targets
+                .iter()
+                .any(|t| matches!(t, LValue::Ivar { name } if matches_any(name, candidates))),
+            ExprNode::Defined { operand } => {
+                expr_touches(operand, candidates, predicates_by_name, visited_predicates)
+            }
+            ExprNode::Send { method, .. } => {
+                if let Some((key, bodies)) = predicates_by_name.get_key_value(method)
+                    && visited_predicates.insert(*key)
+                {
+                    bodies.iter().any(|body| {
+                        expr_touches(body, candidates, predicates_by_name, visited_predicates)
+                    })
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if direct {
+            return true;
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |child| {
+            if !found && expr_touches(child, candidates, predicates_by_name, visited_predicates) {
+                found = true;
+            }
+        });
+        found
+    }
+    let mut visited_predicates: HashSet<&Symbol> = HashSet::default();
+    expr_touches(&action.body, candidates, predicates_by_name, &mut visited_predicates)
+        || action.opt_params.iter().any(|(_, default)| {
+            expr_touches(default, candidates, predicates_by_name, &mut visited_predicates)
+        })
+        || action.kw_params.iter().any(|(_, default)| {
+            default.as_ref().is_some_and(|d| {
+                expr_touches(d, candidates, predicates_by_name, &mut visited_predicates)
+            })
+        })
 }
 
 /// module → the union of every INCLUDING controller's ivar environment,

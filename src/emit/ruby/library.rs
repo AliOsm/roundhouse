@@ -489,6 +489,14 @@ pub(super) fn emit_library_class_decls_for_target(app: &App, cruby: bool) -> Vec
         });
         lms
     };
+    let mut data_blocks_by_owner: HashMap<PathBuf, Vec<&LibraryClass>> = HashMap::default();
+    for block in &data_blocks {
+        let owner = file_owner(block.name.0.as_str(), app, classes);
+        data_blocks_by_owner
+            .entry(super::class_paths::class_rb(&owner))
+            .or_default()
+            .push(*block);
+    }
     let files = super::par_render::map(app, classes, &roots, |(lc, kids)| {
         let lc: &LibraryClass = lc;
         // `underscore`, not `snake_case`: a namespaced reopen
@@ -498,12 +506,14 @@ pub(super) fn emit_library_class_decls_for_target(app: &App, cruby: bool) -> Vec
         // Makefile's dependency list.
         let out_path = super::class_paths::class_rb(lc.name.0.as_str());
         let mut files = if kids.is_empty() {
-            emit_library_class_pair_in(lc, app, classes, &lowered_models, &factories, out_path)
+            emit_library_class_pair_in(lc, app, classes, &lowered_models, &factories, out_path.clone())
         } else {
-            emit_library_class_with_nested(lc, kids, app, classes, &lowered_models, &factories, out_path)
+            emit_library_class_with_nested(lc, kids, app, classes, &lowered_models, &factories, out_path.clone())
         };
-        for block in &data_blocks {
-            splice_data_block(&mut files, block, app, classes, &lowered_models, &factories);
+        if let Some(blocks) = data_blocks_by_owner.get(&out_path) {
+            for block in blocks {
+                splice_data_block(&mut files, block, app, classes, &lowered_models, &factories);
+            }
         }
         files
     })
@@ -2940,6 +2950,9 @@ fn splice_data_block(
     let owner = file_owner(name, app, classes);
     let owner_rb_path = super::class_paths::class_rb(&owner);
     let owner_rbs_path = super::class_paths::class_rbs(&owner);
+    if !files.iter().any(|file| file.path == owner_rb_path || file.path == owner_rbs_path) {
+        return;
+    }
     let depth = name.split("::").count();
     let last = name.rsplit("::").next().unwrap_or(name);
     let indent = "  ".repeat(depth - 1);
