@@ -10741,8 +10741,8 @@ fn rewrite_helper_calls(
                 {
                     Some(a2[0].clone())
                 }
-                // `x.html_safe`, which a String on Spinel does not answer.
-                ExprNode::Send { recv: Some(marked), method: m2, args: a2, block: None, .. } if m2.as_str() == "html_safe" && a2.is_empty() => Some(marked.clone()),
+                // `x.html_safe`, which a String on Spinel does not answer. Not the one argument of a link, its address.
+                ExprNode::Send { recv: Some(marked), method: m2, args: a2, block: None, .. } if args.len() > 1 && m2.as_str() == "html_safe" && a2.is_empty() => Some(marked.clone()),
                 _ => None,
             };
             if let Some(inner) = raw_inner {
