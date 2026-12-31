@@ -143,7 +143,7 @@ class DateMathProbe
     Date.new(2026, 5, 10) - other
   end
 
-  def self.cast_all(raw_date, raw_dt, raw_dec, raw_float, ts)
+  def self.cast_all(raw_date, raw_dt, raw_dec, raw_float, ts, custom_num)
     kind = case ts
            when ActiveSupport::TimeWithZone, Time
              "time"
@@ -165,7 +165,11 @@ class DateMathProbe
       kind,
       CustomSuffixType.new.deserialize("hi"),
       ActiveModel::Type::Decimal.new(scale: 2).cast("12.345"),
-      ActiveModel::Type.lookup(:decimal, scale: 2).cast("12.345")
+      ActiveModel::Type.lookup(:decimal, scale: 2).cast("12.345"),
+      ActiveModel::Type::Integer.new.cast(custom_num),
+      ActiveModel::Type::Float.new.cast(custom_num),
+      ActiveModel::Type::Date.new.cast(42) - 1,
+      ActiveModel::Type::Date.new.cast(raw_date) - 1
     ]
   end
 end
@@ -235,8 +239,10 @@ raise "typed Date - Date failed: #{typed_diff.inspect}" unless typed_diff == 7
 typed_shifted = DateMathProbe.typed_date_sub(2)
 raise "typed Date - Integer failed: #{typed_shifted.inspect}" unless typed_shifted == Date.new(2026, 5, 8)
 
-# 2. ActiveModel::Type::* (including Value#deserialize subclass dispatch & Decimal scale) and ActiveSupport::TimeWithZone.
-d, dt, dec, flt, str, i, raw, looked, ar_d, kind, custom_deser, scaled_dec, looked_scaled = DateMathProbe.cast_all("2026-05-01", "2026-05-01T12:00:00Z", "12.5", "3.25", Time.utc(2026, 5, 1))
+# 2. ActiveModel::Type::* (including Value#deserialize subclass dispatch, Decimal scale,
+#    custom to_i/to_f objects, and pass-through Date cast arithmetic) and ActiveSupport::TimeWithZone.
+custom_num = Struct.new(:n) { def to_i; n; end; def to_f; n + 0.5; end }.new(17)
+d, dt, dec, flt, str, i, raw, looked, ar_d, kind, custom_deser, scaled_dec, looked_scaled, custom_i, custom_f, date_int_sub, date_str_sub = DateMathProbe.cast_all("2026-05-01", "2026-05-01T12:00:00Z", "12.5", "3.25", Time.utc(2026, 5, 1), custom_num)
 raise "Date cast failed: #{d.inspect}" unless d == Date.new(2026, 5, 1)
 raise "DateTime cast failed: #{dt.inspect}" unless dt.is_a?(Time)
 raise "Decimal cast failed: #{dec.inspect}" unless dec == 12.5
@@ -250,6 +256,10 @@ raise "TimeWithZone case failed: #{kind.inspect}" unless kind == "time"
 raise "Value#deserialize override failed: #{custom_deser.inspect}" unless custom_deser == "hi!"
 raise "Decimal(scale: 2) failed: #{scaled_dec.inspect}" unless scaled_dec == BigDecimal("12.35")
 raise "lookup(:decimal, scale: 2) failed: #{looked_scaled.inspect}" unless looked_scaled == BigDecimal("12.35")
+raise "custom to_i failed: #{custom_i.inspect}" unless custom_i == 17
+raise "custom to_f failed: #{custom_f.inspect}" unless custom_f == 17.5
+raise "Date cast(42) - 1 failed: #{date_int_sub.inspect}" unless date_int_sub == 41
+raise "Date cast(str) - 1 failed: #{date_str_sub.inspect}" unless date_str_sub == Date.new(2026, 4, 30)
 
 # 3. ActiveRecord::Relation#where / find_by / find_sole_by / where.not with Array SQL conditions.
 Article.create!(title: "Alpha", body: "first article body")
@@ -288,7 +298,7 @@ status2, _headers2, body2 = Main.run_rack({
   "rack.input" => StringIO.new("")
 })
 html2 = body2.each.to_a.join
-raise "other_probe status=#{status2} body=#{html2.inspect}" unless status2 == 200 && html2.include?("Ada|allowed:other|prep_ok|GET|world|world|other_probes|") && !html2.include?("ctl_san:")
+raise "other_probe status=#{status2} body=#{html2.inspect}" unless status2 == 200 && html2.include?("Ada|allowed:other|prep_ok|GET|world|world|other_probes|&lt;b&gt;ok&lt;/b&gt;") && !html2.include?("ctl_san:")
 
 puts "wave10a_ok"
 "##,
@@ -404,7 +414,27 @@ end
         "expected Spinel to report ActiveModel::Type::Date unsupported, got: {spinel_errors:#?}"
     );
 
-    // A user-defined lexical `ActiveSupport::TimeWithZone` must not be folded away.
+    // Separate empty `when` clauses must keep the unresolved constant error.
+    let (_, empty_split_errors) = emit_and_run::real_blog()
+        .write(
+            "app/lib/twz_empty_split_probe.rb",
+            r#"class TwzEmptySplitProbe
+  def self.check(x)
+    case x
+    when ActiveSupport::TimeWithZone
+    when Time
+    end
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        empty_split_errors.iter().any(|e| e.contains("ActiveSupport::TimeWithZone")),
+        "expected separate empty `when ActiveSupport::TimeWithZone` clause to report an error, got: {empty_split_errors:#?}"
+    );
+
+    // A user-defined lexical `ActiveSupport::TimeWithZone` (class OR value constant) must not be folded away.
     let run = emit_and_run::real_blog()
         .write(
             "app/lib/custom_twz_probe.rb",
@@ -425,6 +455,23 @@ end
     end
   end
 end
+
+module ValueTwzSpace
+  module ActiveSupport
+    TimeWithZone = 7
+  end
+
+  class Matcher
+    def self.classify(val)
+      case val
+      when ActiveSupport::TimeWithZone, Time
+        "matched"
+      else
+        "other"
+      end
+    end
+  end
+end
 "#,
         )
         .run_ruby(
@@ -432,6 +479,8 @@ end
 raise "custom class lost" unless CustomTwzSpace::Matcher.classify(CustomTwzSpace::ActiveSupport::TimeWithZone.new) == "matched"
 raise "Time lost" unless CustomTwzSpace::Matcher.classify(Time.utc(2026, 5, 1)) == "matched"
 raise "other failed" unless CustomTwzSpace::Matcher.classify("nope") == "other"
+raise "value constant lost" unless ValueTwzSpace::Matcher.classify(7) == "matched"
+raise "value other failed" unless ValueTwzSpace::Matcher.classify(8) == "other"
 puts "custom_twz_ok"
 "#,
         );

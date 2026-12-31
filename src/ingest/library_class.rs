@@ -8934,6 +8934,12 @@ pub fn ingest_helper_method_names_by_module(source: &[u8]) -> Vec<(ClassId, Vec<
             self.visit_declaration(node.constant_path(), node.body(), false);
         }
 
+        fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+            self.lists_stack.push(HashMap::default());
+            ruby_prism::visit_def_node(self, node);
+            self.lists_stack.pop();
+        }
+
         fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
             if let Some(lists) = self.lists_stack.last_mut() {
                 let name = constant_id_str(&node.name()).to_string();

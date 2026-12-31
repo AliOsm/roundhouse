@@ -486,7 +486,11 @@ impl Exposing {
             let entry = includes.entry(last(&lc.name)).or_default();
             entry.extend(lc.includes().map(last));
             for call in lc.calls() {
-                entry.extend(included_names(call).iter().map(last));
+                if let ExprNode::Send { recv: None, method, .. } = &*call.node
+                    && matches!(method.as_str(), "include" | "prepend")
+                {
+                    entry.extend(included_names(call).iter().map(last));
+                }
             }
         }
         for (module, items) in &app.concern_model_items {

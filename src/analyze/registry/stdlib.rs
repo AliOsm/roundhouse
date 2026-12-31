@@ -1669,8 +1669,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     }
     for name in ["ActiveModel::Type::Date", "ActiveRecord::Type::Date"] {
         register_stdlib_class(classes, name, &[], &[
-            ("cast", Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() }),
-            ("deserialize", Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() }),
+            ("cast", Ty::Untyped),
+            ("deserialize", Ty::Untyped),
         ]);
     }
     for name in ["ActiveModel::Type::DateTime", "ActiveRecord::Type::DateTime"] {

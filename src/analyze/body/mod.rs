@@ -10549,6 +10549,10 @@ impl BodyTyper<'_> {
             }
             matches!(expr.ty.as_ref(), Some(Ty::Var { .. }))
                 || (expr.decisions & crate::expr::RESOLVED_CLASS_REF == 0
+                    && matches!(
+                        expr.ty.as_ref(),
+                        Some(Ty::Class { id, args }) if args.is_empty() && id.0.as_str() == "ActiveSupport::TimeWithZone"
+                    )
                     && !self.classes().contains_key(&ClassId(Symbol::from("ActiveSupport::TimeWithZone"))))
         };
         let is_ruby_time = |arm: &crate::expr::Arm| -> bool {
