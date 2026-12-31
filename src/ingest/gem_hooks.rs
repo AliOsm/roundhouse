@@ -1521,9 +1521,15 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
     }
     let files: Vec<(String, Vec<crate::ident::ClassId>)> = app.library_class_files.iter().filter(|(path, _)| path.starts_with("app/components/") || path.contains("/app/components/")).cloned().collect();
     let mut class_to_file: crate::det::HashMap<crate::ident::ClassId, String> = Default::default();
-    for (path, names) in &files {
+    for (path, names) in files.iter().chain(app.library_class_files.iter()) {
         for class in names {
             class_to_file.entry(class.clone()).or_insert_with(|| path.clone());
+        }
+    }
+    let mut children_by_parent: crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> = Default::default();
+    for lc in &app.library_classes {
+        if let Some(parent) = &lc.parent {
+            children_by_parent.entry(parent.clone()).or_default().push(lc.name.clone());
         }
     }
     let mut sidecar_cache: crate::det::HashMap<String, bool> = Default::default();
@@ -1531,7 +1537,8 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
         let Some(file_stem) = path.strip_suffix(".rb") else { continue };
         let file_leaf = file_stem.rsplit_once('/').map_or(file_stem, |(_, n)| n);
         for class in &names {
-            let has_sidecar = component_lineage_has_sidecar_locales(app, vfs, class, &class_to_file, &mut sidecar_cache);
+            let has_sidecar = component_lineage_has_sidecar_locales(app, vfs, class, &class_to_file, &mut sidecar_cache)
+                || component_descendants_have_sidecar_locales(vfs, class, &children_by_parent, &class_to_file, &mut sidecar_cache);
             if renders_as_component(app, class) {
                 // Base.inherited's `child.include Rails.application.routes.url_helpers unless child < url_helpers`, which a
                 // tree's ancestry fixes as it builds (Spinel's): a component under another already has them.
@@ -1550,10 +1557,16 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
                 view_component_slots(app, vfs, &path, class, is_v4);
                 let instance = translations_answered(app, class, crate::dialect::MethodReceiver::Instance);
                 let singleton = translations_answered(app, class, crate::dialect::MethodReceiver::Class);
+                let instance_blocked = descendant_translation_overrides(app, class, crate::dialect::MethodReceiver::Instance, &children_by_parent);
+                let singleton_blocked = descendant_translation_overrides(app, class, crate::dialect::MethodReceiver::Class, &children_by_parent);
                 for lc in app.library_classes.iter_mut().filter(|c| &c.name == class) {
                     for m in lc.methods_mut() {
-                        let answered = if m.receiver == crate::dialect::MethodReceiver::Class { &singleton } else { &instance };
-                        lower_or_report_component_translations(&mut m.body, answered, has_sidecar);
+                        let (answered, blocked) = if m.receiver == crate::dialect::MethodReceiver::Class {
+                            (&singleton, &singleton_blocked)
+                        } else {
+                            (&instance, &instance_blocked)
+                        };
+                        lower_or_report_component_translations(&mut m.body, answered, blocked, has_sidecar);
                     }
                 }
             }
@@ -1582,6 +1595,7 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
                 continue;
             }
             let answered_here = translations_answered(app, class, crate::dialect::MethodReceiver::Instance);
+            let blocked_here = descendant_translation_overrides(app, class, crate::dialect::MethodReceiver::Instance, &children_by_parent);
             let Some(lc) = app.library_classes.iter_mut().find(|c| &c.name == class) else { continue };
             if lc.methods().any(|m| m.name.as_str() == "call" && m.receiver == crate::dialect::MethodReceiver::Instance) {
                 continue;
@@ -1590,7 +1604,7 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
             let (compiled, map) = crate::erb::compile_erb_mapped(&source);
             let Ok(mut body) = super::expr::ingest_ruby_program(&compiled, &template) else { continue };
             crate::erb::translate_spans(&mut body, &map);
-            lower_or_report_component_translations(&mut body, &answered_here, has_sidecar);
+            lower_or_report_component_translations(&mut body, &answered_here, &blocked_here, has_sidecar);
             // Not its own file's: one outside the app's `app/components` (a gem's) was not registered before the index.
             if late {
                 synthetic_constants(&mut body);
@@ -1729,6 +1743,83 @@ fn component_lineage_has_sidecar_locales<V: crate::vfs::Vfs + ?Sized>(
     false
 }
 
+/// Whether any strict descendant of `class` has a sidecar locale file.
+fn component_descendants_have_sidecar_locales<V: crate::vfs::Vfs + ?Sized>(
+    vfs: &V,
+    class: &crate::ident::ClassId,
+    children_by_parent: &crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>>,
+    class_to_file: &crate::det::HashMap<crate::ident::ClassId, String>,
+    cache: &mut crate::det::HashMap<String, bool>,
+) -> bool {
+    let mut seen: crate::det::HashSet<crate::ident::ClassId> = Default::default();
+    let mut queue: Vec<crate::ident::ClassId> = children_by_parent.get(class).cloned().unwrap_or_default();
+    while let Some(name) = queue.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        if let Some(path) = class_to_file.get(&name)
+            && let Some(file_stem) = path.strip_suffix(".rb")
+        {
+            let file_leaf = file_stem.rsplit_once('/').map_or(file_stem, |(_, n)| n);
+            let class_leaf = crate::naming::underscore(name.0.as_str().rsplit("::").next().unwrap_or(name.0.as_str()));
+            let stem = if class_leaf == file_leaf { file_stem.to_string() } else { format!("{file_stem}/{class_leaf}") };
+            if stem_has_sidecar_locales(vfs, &stem, cache) {
+                return true;
+            }
+        }
+        if let Some(kids) = children_by_parent.get(&name) {
+            queue.extend(kids.iter().cloned());
+        }
+    }
+    false
+}
+
+/// Which of `t` / `translate` any strict descendant of `class` defines on
+/// `receiver`'s side (so rewriting the parent's body to `I18n.t` would bypass
+/// the descendant's override).
+fn descendant_translation_overrides(
+    app: &App,
+    class: &crate::ident::ClassId,
+    receiver: crate::dialect::MethodReceiver,
+    children_by_parent: &crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>>,
+) -> Vec<&'static str> {
+    let mut overridden = Vec::new();
+    let mut seen: crate::det::HashSet<crate::ident::ClassId> = Default::default();
+    let mut queue: Vec<crate::ident::ClassId> = children_by_parent.get(class).cloned().unwrap_or_default();
+    while let Some(name) = queue.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        for c in app.library_classes.iter().filter(|c| c.name == name) {
+            for method in ["t", "translate"] {
+                if c.methods().any(|m| m.receiver == receiver && m.name.as_str() == method)
+                    && !overridden.contains(&method)
+                {
+                    overridden.push(method);
+                }
+            }
+            // Also check modules included by the descendant.
+            if receiver == crate::dialect::MethodReceiver::Instance {
+                for inc in c.includes() {
+                    for m_cls in app.library_classes.iter().filter(|mc| &mc.name == inc) {
+                        for method in ["t", "translate"] {
+                            if m_cls.methods().any(|m| m.receiver == receiver && m.name.as_str() == method)
+                                && !overridden.contains(&method)
+                            {
+                                overridden.push(method);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(kids) = children_by_parent.get(&name) {
+            queue.extend(kids.iter().cloned());
+        }
+    }
+    overridden
+}
+
 /// A non-relative, non-HTML literal translation key (`"shared.saving"`,
 /// `:cancel`) that bypasses sidecar scoping and HTML-escaping when no sidecar
 /// locale files exist, matching `ViewComponent::Translatable#translate`'s
@@ -1740,14 +1831,22 @@ fn plain_global_translation_key(args: &[Expr]) -> bool {
         ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str(),
         _ => return false,
     };
-    !key.is_empty()
-        && !key.starts_with('.')
-        && !key.ends_with("_html")
-        && !key.ends_with(".html")
-        && key != "html"
+    !key.is_empty() && !key.starts_with('.') && !is_html_translation_key(key)
 }
 
-fn lower_or_report_component_translations(body: &mut Expr, answered: &[&str], has_sidecar_locales: bool) {
+/// `ViewComponent::Translatable::HTML_SAFE_TRANSLATION_KEY`, `/(?:_|\b)html\z/`:
+/// `html` at the end of the key, preceded by `_`, a non-word character, or start of string.
+fn is_html_translation_key(key: &str) -> bool {
+    key.strip_suffix("html")
+        .is_some_and(|prefix| prefix.chars().last().is_none_or(|c| !c.is_alphanumeric()))
+}
+
+fn lower_or_report_component_translations(
+    body: &mut Expr,
+    answered: &[&str],
+    descendant_overrides: &[&str],
+    has_sidecar_locales: bool,
+) {
     let span = body.span;
     if let ExprNode::Send { recv, method, args, .. } = &mut *body.node
         && recv.is_none()
@@ -1755,7 +1854,10 @@ fn lower_or_report_component_translations(body: &mut Expr, answered: &[&str], ha
         && !answered.contains(&method.as_str())
         && !span.is_synthetic()
     {
-        if !has_sidecar_locales && plain_global_translation_key(args) {
+        if !has_sidecar_locales
+            && !descendant_overrides.contains(&method.as_str())
+            && plain_global_translation_key(args)
+        {
             *recv = Some(Expr::new(
                 crate::span::Span::synthetic(),
                 ExprNode::Const { path: vec![crate::ident::Symbol::from("I18n")] },
@@ -1769,7 +1871,8 @@ fn lower_or_report_component_translations(body: &mut Expr, answered: &[&str], ha
             ));
         }
     }
-    body.node.for_each_child_mut(&mut |c| lower_or_report_component_translations(c, answered, has_sidecar_locales));
+    body.node
+        .for_each_child_mut(&mut |c| lower_or_report_component_translations(c, answered, descendant_overrides, has_sidecar_locales));
 }
 
 fn unsupported_component_macro(call: &ruby_prism::CallNode<'_>) -> Option<&'static str> {

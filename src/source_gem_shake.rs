@@ -46,7 +46,7 @@ const IMPLICIT: &[&str] = &[
     "process_action", "initialize", "initialize_copy", "initialize_dup", "initialize_clone", "to_s", "to_str", "to_a", "to_ary",
     "to_h", "to_hash", "to_proc", "to_sym", "to_i", "to_int", "to_f", "inspect", "hash", "eql?", "==", "===",
     "<=>", "each", "call", "coerce", "method_missing", "respond_to_missing?", "inherited", "included",
-    "extended", "prepended", "method_added", "freeze", "dup", "clone", "validate", "validate_each",
+    "extended", "prepended", "method_added", "freeze", "dup", "clone",
 ];
 
 /// A call by a name built at run time; the prefix and the suffix the name has follow, split by `\u{1}`.
@@ -218,7 +218,7 @@ impl UnreachedGemCode {
                 let kept = class_reached
                     && m.body.decisions & crate::expr::UNCALLED_DEFINER == 0
                     && (matches!(m.kind, AccessorKind::AttributeReader | AccessorKind::AttributeWriter)
-                        || IMPLICIT.contains(&m.name.as_str())
+                        || gems.is_implicit_for(owner, m)
                         || reached.methods.contains(&(owner.to_string(), m.receiver == MethodReceiver::Class, m.name.to_string())));
                 if !kept && !m.body.span.is_synthetic() {
                     unreached.push(m.body.span);
@@ -412,6 +412,45 @@ fn next_definition(lineage: &[String], module: &str, defines: impl Fn(&str) -> b
 }
 
 impl<'a> Gems<'a> {
+    fn is_validator_class(&self, class: &str) -> bool {
+        let mut cur = class.trim_start_matches("::").to_string();
+        for _ in 0..32 {
+            let parent = self
+                .entries
+                .get(cur.as_str())
+                .and_then(|es| es.iter().find_map(|c| c.parent.as_ref().map(|p| p.0.as_str().to_string())))
+                .or_else(|| self.app_classes.get(cur.as_str()).and_then(|(p, _)| p.clone()));
+            let Some(next) = parent else { return false };
+            let trimmed = next.trim_start_matches("::");
+            if matches!(trimmed, "ActiveModel::Validator" | "ActiveModel::EachValidator") {
+                return true;
+            }
+            let resolved = if !next.starts_with("::")
+                && !self.entries.contains_key(trimmed)
+                && !self.app_classes.contains_key(trimmed)
+                && let Some((ns, _)) = cur.rsplit_once("::")
+            {
+                let nested = format!("{ns}::{trimmed}");
+                if self.entries.contains_key(nested.as_str()) || self.app_classes.contains_key(nested.as_str()) {
+                    nested
+                } else {
+                    trimmed.to_string()
+                }
+            } else {
+                trimmed.to_string()
+            };
+            cur = resolved;
+        }
+        false
+    }
+
+    fn is_implicit_for(&self, owner: &str, m: &crate::dialect::MethodDef) -> bool {
+        IMPLICIT.contains(&m.name.as_str())
+            || (m.receiver == MethodReceiver::Instance
+                && matches!(m.name.as_str(), "validate" | "validate_each")
+                && self.is_validator_class(owner))
+    }
+
     fn is_module(&self, name: &str) -> bool {
         self.entries.get(name).is_some_and(|e| e.iter().any(|c| c.is_module))
     }
@@ -1172,7 +1211,7 @@ impl<'a> Gems<'a> {
     fn class_body(&self, c: &str) -> (Vec<MethodKey>, Vec<Call>, Vec<Const>) {
         let mut implicit = Vec::new();
         for entry in self.entries.get(c).into_iter().flatten() {
-            for m in entry.methods().filter(|m| IMPLICIT.contains(&m.name.as_str())) {
+            for m in entry.methods().filter(|m| self.is_implicit_for(c, m)) {
                 implicit.push((c.to_string(), m.receiver == MethodReceiver::Class, m.name.to_string()));
             }
         }
@@ -1271,7 +1310,7 @@ impl<'a> Gems<'a> {
                     return false;
                 }
                 matches!(m.kind, AccessorKind::AttributeReader | AccessorKind::AttributeWriter)
-                    || IMPLICIT.contains(&m.name.as_str())
+                    || self.is_implicit_for(&owner, m)
                     || reached.methods.contains(&(owner.clone(), m.receiver == MethodReceiver::Class, m.name.to_string()))
             });
             let kept: HashSet<(bool, String)> =
@@ -2337,7 +2376,7 @@ mod tests {
             for c in live_classes.clone() {
                 if gem_names.contains(&c) && scanned_bodies.insert(c.clone()) {
                     for entry in entries.get(&c).into_iter().flatten() {
-                        for m in entry.methods().filter(|m| IMPLICIT.contains(&m.name.as_str())) {
+                        for m in entry.methods().filter(|m| gems.is_implicit_for(&c, m)) {
                             live_methods.insert((c.clone(), m.receiver == MethodReceiver::Class, m.name.to_string()));
                         }
                     }

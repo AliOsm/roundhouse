@@ -873,17 +873,17 @@ module ActiveRecord
 
       def [](*args)
         key = args.first
-        args.size == 1 && (key.is_a?(Symbol) || key.is_a?(String)) ? @record.error_messages_for(key.to_s) : super
+        args.size == 1 && (key.is_a?(Symbol) || key.is_a?(String)) ? _error_messages_for(key.to_s) : super
       end
 
       def clear
-        @record.error_details.clear
+        _error_details.clear
         super
         self
       end
 
       def messages
-        ActiveSupport.errors_messages(@record.error_details)
+        ActiveSupport.errors_messages(_error_details)
       end
 
       def full_messages
@@ -974,22 +974,22 @@ module ActiveRecord
       end
 
       def attribute_names
-        @record.error_details.map { |d| d.attribute.to_sym }.uniq
+        _error_details.map { |d| d.attribute.to_sym }.uniq
       end
       def objects
-        @record.error_details
+        _error_details
       end
 
       def where(attribute, type = nil, **_options)
         attr = attribute.to_s
         if type.nil?
-          @record.error_details.select { |e| e.attribute == attr }
+          _error_details.select { |e| e.attribute == attr }
         elsif type.is_a?(Symbol)
           kind = type.to_s
-          @record.error_details.select { |e| e.attribute == attr && e.symbolic && e.kind == kind }
+          _error_details.select { |e| e.attribute == attr && e.symbolic && e.kind == kind }
         else
           kind = type.to_s
-          @record.error_details.select { |e| e.attribute == attr && !e.symbolic && e.kind == kind }
+          _error_details.select { |e| e.attribute == attr && !e.symbolic && e.kind == kind }
         end
       end
 
@@ -997,7 +997,7 @@ module ActiveRecord
         if type.is_a?(Symbol)
           where(attribute, type).any?
         else
-          @record.error_messages_for(attribute.to_s).include?(type.to_s)
+          _error_messages_for(attribute.to_s).include?(type.to_s)
         end
       end
 
@@ -1010,20 +1010,20 @@ module ActiveRecord
             matches.any?
           end
         else
-          @record.error_messages_for(attribute.to_s).include?(type.to_s)
+          _error_messages_for(attribute.to_s).include?(type.to_s)
         end
       end
 
       def delete(attribute, type = nil)
         attr = attribute.to_s
         removed = []
-        @record.error_details.reject! do |e|
+        _error_details.reject! do |e|
           match = e.attribute == attr && (type.nil? || (e.symbolic == type.is_a?(Symbol) && e.kind == type.to_s))
           removed << e.message if match
           match
         end
         if !removed.empty?
-          replace(@record.error_details.map(&:full_message))
+          replace(_error_details.map(&:full_message))
           removed
         else
           nil
@@ -1031,11 +1031,11 @@ module ActiveRecord
       end
 
       def full_messages_for(attribute)
-        @record.error_full_messages_for(attribute.to_s)
+        _error_full_messages_for(attribute.to_s)
       end
 
       def messages_for(attribute)
-        @record.error_messages_for(attribute.to_s)
+        _error_messages_for(attribute.to_s)
       end
 
       def include?(attribute)
@@ -1050,7 +1050,7 @@ module ActiveRecord
 
       def to_hash(full_messages = false)
         out = {}
-        @record.error_details.each do |e|
+        _error_details.each do |e|
           (out[e.attribute.to_sym] ||= []) << (full_messages ? e.full_message : e.message)
         end
         out
@@ -1058,7 +1058,7 @@ module ActiveRecord
 
       def details
         out = {}
-        @record.error_details.each do |e|
+        _error_details.each do |e|
           (out[e.attribute.to_sym] ||= []) << { error: _detail_type(e) }
         end
         out
@@ -1139,6 +1139,20 @@ module ActiveRecord
 
       private
 
+      def _error_details
+        @record.respond_to?(:error_details) ? @record.error_details : (@_plain_error_details ||= [])
+      end
+
+      def _error_messages_for(attr)
+        return @record.error_messages_for(attr) if @record.respond_to?(:error_messages_for)
+        _error_details.select { |e| e.attribute == attr }.map(&:message)
+      end
+
+      def _error_full_messages_for(attr)
+        return @record.error_full_messages_for(attr) if @record.respond_to?(:error_full_messages_for)
+        _error_details.select { |e| e.attribute == attr }.map(&:full_message)
+      end
+
       def _append_error_detail(attribute, type, msg, optionless)
         attr = attribute.to_s
         symbolic = type.is_a?(Symbol)
@@ -1152,7 +1166,7 @@ module ActiveRecord
         end
         self << full
         detail = ActiveRecord::ErrorDetail.new(attr, kind, msg, full, symbolic, optionless)
-        @record.error_details << detail
+        _error_details << detail
         detail
       end
 
@@ -1174,7 +1188,7 @@ module ActiveRecord
       end
 
       def _error_entries
-        details = @record.error_details
+        details = _error_details
         entries = details.map { |d| ErrorEntry.new(d) }
         if length > details.length
           seen = Hash.new(0)
@@ -5177,6 +5191,10 @@ end
 if defined?(ActiveModel::EachValidator)
   module ActiveModel
     class EachValidator
+      def prepare_value_for_validation(value, _record, _attribute)
+        value
+      end
+
       def validate(record)
         @attributes.each do |attribute|
           value = if record.respond_to?(:read_attribute_for_validation)
@@ -5185,7 +5203,22 @@ if defined?(ActiveModel::EachValidator)
             record.public_send(attribute)
           end
           next if (value.nil? && @options[:allow_nil]) || (value.blank? && @options[:allow_blank])
+          value = prepare_value_for_validation(value, record, attribute)
           validate_each(record, attribute, value)
+        end
+      end
+    end
+
+    module Validations
+      if const_defined?(:PresenceValidator, false)
+        class PresenceValidator
+          def validate_each(record, attribute, value)
+            if value.blank?
+              opts = @options.is_a?(Hash) ? @options : {}
+              record.errors.add(attribute, :blank, **opts)
+            end
+            nil
+          end
         end
       end
     end

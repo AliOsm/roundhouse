@@ -894,15 +894,35 @@ pub(super) fn scan_constructor_mutations(
     callback_receiver: Option<&Symbol>,
     class_method: Option<&MethodDef>,
 ) -> ConstructorMutationScan {
+    fn contains_var(expr: &Expr, target: &Symbol) -> bool {
+        if matches!(&*expr.node, ExprNode::Var { name, .. } if name == target) {
+            return true;
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |child| found |= contains_var(child, target));
+        found
+    }
+    fn is_class_resolving_method(method: &Symbol) -> bool {
+        matches!(method.as_str(), "constantize" | "safe_constantize" | "const_get")
+    }
     fn receiver_uses_callback(
         receiver: &Expr,
         callback_receiver: &Symbol,
         context: &ConstructorMutationContext<'_>,
     ) -> bool {
+        // Class-returning conversions (`child.name.constantize`,
+        // `Object.const_get(child.name)`) recover the class object itself from a
+        // scalar read, so they must remain treated as using the callback class.
+        if let ExprNode::Send { method, .. } = &*receiver.node
+            && is_class_resolving_method(method)
+            && contains_var(receiver, callback_receiver)
+        {
+            return true;
+        }
         // A proven zero-arg built-in `Module`/`Kernel` scalar read (`child.name`,
         // `child.to_s`, `child.inspect`, `child.object_id`) evaluates to a
-        // String/nil/Integer, so chaining a method on it (`child.name.underscore`)
-        // never dispatches on `child` itself.
+        // String/nil/Integer, so chaining a scalar method on it
+        // (`child.name.underscore`) never dispatches on `child` itself.
         if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*receiver.node
             && args.is_empty()
             && matches!(&*recv.node, ExprNode::Var { name, .. } if name == callback_receiver)
@@ -945,6 +965,15 @@ pub(super) fn scan_constructor_mutations(
         context: &ConstructorMutationContext<'_>,
     ) -> bool {
         if matches!(&*expr.node, ExprNode::Var { name, .. } if name == callback_receiver) {
+            return true;
+        }
+        // Class-returning conversions (`child.name.constantize`,
+        // `Object.const_get(child.name)`) recover the class object from a
+        // scalar read, so passing them as an argument still passes the class.
+        if let ExprNode::Send { method, .. } = &*expr.node
+            && is_class_resolving_method(method)
+            && contains_var(expr, callback_receiver)
+        {
             return true;
         }
         // A proven zero-arg built-in `Module`/`Kernel` scalar read (`child.name`,

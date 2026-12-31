@@ -85,13 +85,13 @@ puts "inherited_scalar_ok"
     run.assert_passes();
     assert!(run.stdout.contains("inherited_scalar_ok"), "{}", run.stdout);
 
-    // Adversarial negative: overriding `self.name` on the family or `Object` (or dynamically
-    // defining `name` on `BaseWidget`) must refuse when `child.name` is chained into a
-    // lookup-changing method (`underscore`) or passed into a method on `self`.
+    // Adversarial negative: overriding `self.name` on the family or `Object`, dynamically
+    // defining `name`, or recovering the class via `constantize` / `const_get` must refuse.
     for extra in [
         "class ShadowWidget < BaseWidget\n  def self.name\n    self\n  end\nend\n",
         "class Object\n  def name\n    self\n  end\nend\n",
         "class Installer\n  def self.wire\n    BaseWidget.define_singleton_method(:name) { self }\n  end\nend\n",
+        "class ReopenBase < BaseWidget\n  def self.inherited(child)\n    child.name.constantize.define_singleton_method(:new) { |*a| a }\n    super\n  end\nend\nclass ReopenSub < ReopenBase\n  def initialize(label:)\n    @label = label\n  end\nend\nclass ReopenCaller\n  def self.make\n    ReopenSub.new(label: \"x\")\n  end\nend\n",
     ] {
         let (_, errors) = emit_and_run::real_blog()
             .write("app/lib/base_widget.rb", base)
@@ -126,10 +126,22 @@ end
 "#,
         )
         .write(
+            "app/lib/sandbox/active_support/time_with_zone.rb",
+            "module Sandbox\n  module ActiveSupport\n    class TimeWithZone\n      def label\n        \"scoped_twz\"\n      end\n    end\n  end\nend\n",
+        )
+        .write(
+            "app/lib/sandbox/reader.rb",
+            "module Sandbox\n  class Reader\n    def initialize(val)\n      @val = val #: ActiveSupport::TimeWithZone\n    end\n    def label\n      @val.label\n    end\n  end\nend\n",
+        )
+        .write(
             "app/validators/non_blank_code_validator.rb",
             r#"class NonBlankCodeValidator < ActiveModel::EachValidator
+  def prepare_value_for_validation(value, _record, _attribute)
+    value.is_a?(String) ? value.downcase : value
+  end
+
   def validate_each(record, attribute, value)
-    record.errors.add(attribute, :invalid) if value.to_s.strip.empty?
+    record.errors.add(attribute, :invalid) unless value == "ok"
   end
 end
 "#,
@@ -137,27 +149,43 @@ end
         .edit(
             "app/models/article.rb",
             "class Article < ApplicationRecord\n",
-            "class Article < ApplicationRecord\n  validates_with NonBlankCodeValidator, attributes: [:title]\n",
+            "class Article < ApplicationRecord\n  validates_with NonBlankCodeValidator, attributes: [:title]\n  validates_with ActiveModel::Validations::PresenceValidator, attributes: [:body], message: \"must be given\"\n",
         )
         .run_ruby(
             r#"
 t = ActiveRecord::Type::DateTime.new.cast("2026-05-01T12:00:00Z")
 raise "DateTime cast failed: #{t.inspect}" unless t.is_a?(Time)
+d = ActiveRecord::Type::DateTime.new.cast(Date.new(2026, 5, 1))
+raise "DateTime cast(Date) should return Time, got #{d.class}" unless d.is_a?(Time)
+n = ActiveRecord::Type::DateTime.new.cast(7)
+raise "DateTime cast(7) should return nil, got #{n.inspect}" unless n.nil?
 box = DeadlineBox.new(t)
 raise "DeadlineBox iso failed: #{box.iso.inspect}" unless box.iso.start_with?("2026-05-01T12:00:00")
+scoped = Sandbox::Reader.new(Sandbox::ActiveSupport::TimeWithZone.new)
+raise "Lexical TimeWithZone failed: #{scoped.label}" unless scoped.label == "scoped_twz"
 
 raise "Arel False failed" unless Arel::Nodes::False.new.to_sql == "FALSE"
 raise "Arel True failed" unless Arel::Nodes::True.new.to_sql == "TRUE"
 raise "ActionDispatch::ParamError not StandardError" unless ActionDispatch::ParamError < StandardError
 raise "PresenceValidator not EachValidator" unless ActiveModel::Validations::PresenceValidator < ActiveModel::EachValidator
 
-a = Article.new(title: "   ", body: "hello world body")
-raise "EachValidator#validate did not reject blank title" if a.valid?
+a = Article.new(title: "BAD", body: "   ")
+raise "Validators did not reject invalid article" if a.valid?
+raise "PresenceValidator did not record :blank with option: #{a.errors.full_messages}" unless a.errors.of_kind?(:body, :blank) && a.errors[:body].include?("must be given")
 raise "ActiveModel::Errors constant mismatch" unless a.errors.is_a?(ActiveModel::Errors)
 raise "ActiveModel::Error constant mismatch" unless a.errors.first.is_a?(ActiveModel::Error)
 
-b = Article.new(title: "Valid", body: "hello world body")
+# Uppercase "OK" passes because prepare_value_for_validation downcases it before validate_each.
+b = Article.new(title: "OK", body: "present body")
 raise "EachValidator#validate rejected valid title: #{b.errors.full_messages}" unless b.valid?
+
+# Plain owner without error_details works with ActiveModel::Errors.new(self).
+plain = Object.new
+errs = ActiveModel::Errors.new(plain)
+errs.add(:name, :blank)
+raise "Plain owner messages failed: #{errs.messages.inspect}" unless errs.messages[:name] == ["can't be blank"]
+errs.clear
+raise "Plain owner clear failed: #{errs.messages.inspect}" unless errs.empty? && errs.messages.empty?
 
 puts "wave8_constants_ok"
 "#,
@@ -291,6 +319,57 @@ puts "vc_global_t_ok"
     assert!(
         sidecar_errors.iter().any(|e| e.contains("component's translation")),
         "expected sidecar locale warning: {sidecar_errors:#?}"
+    );
+
+    // Non-app/components base sidecar, -html / /html keys, and descendant `t` overrides must NOT lower to I18n.
+    let (_, lib_sidecar_errors) = emit_and_run::real_blog()
+        .write("config/locales/en.yml", locales)
+        .write("app/lib/view_component/base.rb", vc_base)
+        .write("app/lib/shared_base_component.en.yml", "en:\n  title: \"Lib\"\n")
+        .write(
+            "app/lib/shared_base_component.rb",
+            "class SharedBaseComponent < ViewComponent::Base\nend\n",
+        )
+        .write(
+            "app/components/child_of_lib_component.rb",
+            "class ChildOfLibComponent < SharedBaseComponent\n  def label\n    t(\"shared.saving\")\n  end\nend\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        lib_sidecar_errors.iter().any(|e| e.contains("component's translation")),
+        "expected non-app/components ancestor sidecar warning: {lib_sidecar_errors:#?}"
+    );
+
+    for html_key in ["shared-html", "shared/html", "shared_html", "html"] {
+        let (_, html_errors) = emit_and_run::real_blog()
+            .write("config/locales/en.yml", locales)
+            .write("app/lib/view_component/base.rb", vc_base)
+            .write(
+                "app/components/html_key_component.rb",
+                &format!("class HtmlKeyComponent < ViewComponent::Base\n  def label\n    t({html_key:?})\n  end\nend\n"),
+            )
+            .emit(BuildTarget::Ruby);
+        assert!(
+            html_errors.iter().any(|e| e.contains("component's translation")),
+            "expected html key warning for {html_key:?}: {html_errors:#?}"
+        );
+    }
+
+    let (_, override_errors) = emit_and_run::real_blog()
+        .write("config/locales/en.yml", locales)
+        .write("app/lib/view_component/base.rb", vc_base)
+        .write(
+            "app/components/parent_t_component.rb",
+            "class ParentTComponent < ViewComponent::Base\n  def label\n    t(\"shared.saving\")\n  end\nend\n",
+        )
+        .write(
+            "app/components/child_t_component.rb",
+            "class ChildTComponent < ParentTComponent\n  def t(_key)\n    \"child override\"\n  end\nend\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        override_errors.iter().any(|e| e.contains("component's translation")),
+        "expected descendant t override to block parent lowering: {override_errors:#?}"
     );
 }
 
