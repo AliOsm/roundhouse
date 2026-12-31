@@ -31,6 +31,14 @@ impl RelationApi {
         Ok(method)
     }
 
+    /// Prepare a controller action without treating implicit sends such as
+    /// params as model forwards. Keep rendering and request lowering separate.
+    pub fn lower_action(&self, app: &App, source: &Expr) -> Result<Expr, Symbol> {
+        let mut body = source.clone();
+        Flow { api: self, app, root: None }.visit(&mut body)?;
+        Ok(body)
+    }
+
     /// Keep a named scope as a call so its receiver and arguments run once.
     pub fn lower_scope(&self, app: &App, model: &Model, source: &Scope) -> Result<Scope, Symbol> {
         let mut scope = source.clone();

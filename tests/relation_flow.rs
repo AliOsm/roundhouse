@@ -15,6 +15,10 @@ fn api() -> RelationApi {
 }
 
 fn analyze(article: &str, service: &str) -> App {
+    analyze_with_action(article, service, "")
+}
+
+fn analyze_with_action(article: &str, service: &str, action: &str) -> App {
     let source = format!("class Article < ApplicationRecord\n{article}\nend");
     let files = [
         (
@@ -32,6 +36,7 @@ fn analyze(article: &str, service: &str) -> App {
         ),
         ("app/models/article.rb", &source),
         ("app/models/article_filter.rb", service),
+        ("app/controllers/articles_controller.rb", action),
     ];
     let mut app = ingest_app_from_tree(
         files.into_iter().map(|(p, s)| (p.into(), s.as_bytes().to_vec())).collect(),
@@ -338,4 +343,42 @@ fn a_sequence_receiver_uses_its_last_value_without_repeating_the_assignment() {
     assert!(matches!(&*sequence.node,N::Seq{exprs} if exprs.len()==2));
     assert_eq!(print_ty(sequence.ty.as_ref().unwrap()), ROWS);
     assert_eq!(lower("unsupported").unwrap_err().as_str(), "order");
+}
+
+#[test]
+fn controller_filters_keep_the_request_and_the_lazy_receiver() {
+    let app = analyze_with_action(
+        "",
+        "",
+        r#"
+      class ArticlesController < ActionController::Base
+        def index
+          category = params[:category]
+          rows = Article.where(lol: true)
+          rows = rows.where.not(group_id: category) if category
+          @article = rows.first
+        end
+      end
+    "#,
+    );
+    let source = &app
+        .controllers
+        .iter()
+        .flat_map(|c| c.actions())
+        .find(|a| a.name.as_str() == "index")
+        .unwrap()
+        .body;
+    let original = source.clone();
+    let prepared = api().lower_action(&app, source).unwrap();
+    let N::Seq { exprs } = &*prepared.node else { panic!() };
+    let N::Seq { exprs: before } = &*original.node else { panic!() };
+    assert_eq!(exprs[0], before[0]);
+    let N::If { then_branch, .. } = &*exprs[2].node else { panic!() };
+    let N::Assign { value, .. } = &*then_branch.node else { panic!() };
+    let refined = send(value, "where_not", ROWS);
+    assert_eq!(print_ty(refined.ty.as_ref().unwrap()), ROWS);
+    let N::Assign { value, .. } = &*exprs[3].node else { panic!() };
+    let rows = send(value, "first", "Article?");
+    assert_eq!(print_ty(rows.ty.as_ref().unwrap()), ROWS);
+    assert_eq!(source, &original);
 }
