@@ -98,6 +98,9 @@ pub struct ParamsSpec {
     /// off `<Model>.create(<helper>)`, so nothing has to be threaded
     /// from the pass that decided it.
     pub wants_to_attrs: bool,
+    /// The fields that are a date, datetime or time column of the resource's model, with
+    /// `Params.multiparameter_temporal`'s kind: the attribute Hash holds what a select's parts make.
+    pub temporal_fields: BTreeMap<Symbol, &'static str>,
     /// Some call site reads `<helper>.as_json` — synthesize `as_json`,
     /// Rails' `Parameters#as_json`: the permitted values, String-keyed
     /// (the class's `to_h`). Demand-gated like `wants_to_attrs`.
@@ -205,7 +208,7 @@ pub struct NestedKey {
 /// `Accounts::BotsController` mass-assign `password`.
 #[derive(Clone, Debug, Default)]
 pub struct ParamsSpecs {
-    specs: Vec<ParamsSpec>,
+    pub(super) specs: Vec<ParamsSpec>,
     /// Resources a model is named after (with a table), so the model
     /// lowering gives it the typed `update_from_<x>` variants. `None`
     /// until `typed_update::mark_model_resources` is told the models: a
@@ -1481,6 +1484,7 @@ pub fn specs_from_lists(lists: &[(Symbol, Vec<Symbol>)]) -> ParamsSpecs {
                 wants_create: false,
                 wants_create_bang: false,
                 wants_to_attrs: false,
+                temporal_fields: Default::default(),
                 wants_as_json: false,
                 wants_merge: false,
                 lookup_methods: Default::default(),
@@ -1549,6 +1553,7 @@ fn record(
                 wants_create: false,
                 wants_create_bang: false,
                 wants_to_attrs: false,
+                temporal_fields: Default::default(),
                 wants_as_json: false,
                 wants_merge: false,
                 lookup_methods: Default::default(),
@@ -3688,6 +3693,16 @@ pub(super) fn synth_to_attrs(spec: &ParamsSpec) -> MethodDef {
             Expr::new(Span::synthetic(), ExprNode::Ivar { name: slot_name(field) }),
             if spec.nested_fields.contains_key(field) { Ty::Untyped } else { sent_scalar_ty(spec) },
         );
+        let value = match spec.temporal_fields.get(field) {
+            Some(kind) if merged_only_ty(spec, field).is_none() => {
+                let this = with_ty(
+                    Expr::new(Span::synthetic(), ExprNode::SelfRef),
+                    Ty::Class { id: owner.clone(), args: vec![].into() },
+                );
+                crate::lower::model_to_library::schema::multiparameter_temporal_read(kind, field, this, value)
+            }
+            _ => value,
+        };
         let write = Expr::new(
             Span::synthetic(),
             ExprNode::Send {
