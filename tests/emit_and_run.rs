@@ -25465,6 +25465,10 @@ mod class_variable_beside_class_attribute;
 mod route_files_contract;
 #[path = "emit_and_run/route_files.rs"]
 mod route_files;
+#[path = "support/written_partial_names_app.rs"]
+mod written_partial_names_app;
+#[path = "emit_and_run/written_partial_names.rs"]
+mod written_partial_names;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "emit_and_run/marked_for_destruction.rs"]

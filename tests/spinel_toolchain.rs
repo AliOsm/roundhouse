@@ -251,6 +251,10 @@ mod aasm;
 mod route_redirect_location_app;
 #[path = "spinel_toolchain/route_redirect_location.rs"]
 mod route_redirect_location;
+#[path = "support/written_partial_names_app.rs"]
+mod written_partial_names_app;
+#[path = "spinel_toolchain/written_partial_names.rs"]
+mod written_partial_names;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "spinel_toolchain/nested_record_form.rs"]
