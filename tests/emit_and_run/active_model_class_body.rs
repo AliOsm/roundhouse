@@ -62,6 +62,15 @@ puts "ran"
         .assert_passes();
 }
 
+/// A statement naming an `@ivar` of the class has its own path, which already runs it.
+#[test]
+fn a_call_that_reads_a_class_ivar_runs_once() {
+    overlay()
+        .write("app/models/host.rb", "class Host\n  include ActiveModel::Model\n  @value = Registry\n  Registry.add(@value)\n  @value.add(self)\nend\n")
+        .run_ruby("Host\nRegistry.all == [\"Registry\", \"Host\"] || raise(Registry.all.inspect)\nputs \"ran\"\n")
+        .assert_passes();
+}
+
 /// What a plain class would not run is reported; it used to be dropped.
 #[test]
 fn an_active_model_class_reports_what_it_cannot_run() {
@@ -73,6 +82,8 @@ fn an_active_model_class_reports_what_it_cannot_run() {
         "  Registry.missing(self)\n",
         "  key = :a\n  Registry.add(key)\n",
         "  CACHE = {}\n  key = :a\n  CACHE[key] = 1\n",
+        "  LIST = []\n  def self.bucket(key) = LIST\n  key = :a\n  bucket(key).push(1)\n",
+        "  CACHE = {}\n  CACHE[:a], CACHE[:b] = 1, 2\n",
         "  @@n = 1\n",
         "  if true\n    Registry.add(self)\n  end\n",
     ] {

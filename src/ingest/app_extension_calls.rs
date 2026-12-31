@@ -263,8 +263,11 @@ pub(super) fn mark(app: &mut App) {
                 if plain.contains(&model.name)
                     && (on_app_class.is_some() || reads_through_own(recv, &direct))
                     && block.is_none()
+                    && reads_no_local(recv)
                     && args.iter().all(reads_no_local)
                     && !expr.span.is_synthetic()
+                    // The class-ivar path carries such a statement already: marked here too, it would run twice.
+                    && !crate::lower::model_to_library::touches_class_ivar(expr)
                 {
                     expr.decisions |= crate::expr::REPLAYED_CLASS_BODY;
                     if let Some(name) = on_app_class {

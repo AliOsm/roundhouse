@@ -2298,14 +2298,18 @@ pub(crate) fn reaches_outside(expr: &Expr) -> bool {
             _ => false,
         }
     }
+    fn outside(target: &LValue) -> bool {
+        match target {
+            LValue::Attr { recv, .. } | LValue::Index { recv, .. } => !on_self(Some(recv)),
+            LValue::Var { name, .. } => name.as_str().starts_with("@@") || name.as_str().starts_with('$'),
+            _ => false,
+        }
+    }
     fn walk(e: &Expr) -> bool {
         match &*e.node {
             ExprNode::Send { recv: Some(r), .. } if !on_self(Some(r)) && !literal(r) => return true,
-            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => match target {
-                LValue::Attr { recv, .. } | LValue::Index { recv, .. } if !on_self(Some(recv)) => return true,
-                LValue::Var { name, .. } if name.as_str().starts_with("@@") || name.as_str().starts_with('$') => return true,
-                _ => {}
-            },
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } if outside(target) => return true,
+            ExprNode::MultiAssign { targets, .. } if targets.iter().any(outside) => return true,
             _ => {}
         }
         let mut found = false;
