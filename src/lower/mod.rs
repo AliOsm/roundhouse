@@ -42,6 +42,7 @@ pub mod model_associations;
 pub mod persistence;
 pub mod controller_to_library;
 pub mod fixture_to_library;
+pub(crate) mod asset_host;
 mod importmap_map;
 pub(crate) mod importmap_tags;
 pub mod importmap_to_library;

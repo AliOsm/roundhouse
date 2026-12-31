@@ -60,13 +60,14 @@ module ActionView
     def self.asset_url(source, skip_pipeline: false)
       return source if source.empty? || asset_url?(source)
       path = asset_path(skip_pipeline && !source.start_with?("/") ? "/#{source}" : source)
-      asset_url?(path) ? path : request_asset_url(path)
+      ActionController::Base.asset_host.nil? ? request_asset_url(path) : path
     end
 
     def self.image_url(source, skip_pipeline: false)
       return source if source.empty? || asset_url?(source)
       path = asset_path(skip_pipeline && !source.start_with?("/") ? "/images/#{source}" : source)
-      asset_url?(path) ? path : request_asset_url(path)
+      # Not by the path's look: an empty host answers `http:/a.png`.
+      ActionController::Base.asset_host.nil? ? request_asset_url(path) : path
     end
 
     class << self

@@ -22826,6 +22826,10 @@ mod importmap_preloads;
 mod importmap_map_app;
 #[path = "emit_and_run/importmap_map.rs"]
 mod importmap_map;
+#[path = "support/asset_host_app.rs"]
+mod asset_host_app;
+#[path = "emit_and_run/asset_host.rs"]
+mod asset_host;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]

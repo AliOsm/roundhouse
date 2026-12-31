@@ -1,0 +1,18 @@
+module Rails
+  class Application
+    def asset_host_setting: () -> String?
+  end
+end
+
+module ActionController
+  class Base
+    def self.asset_host: () -> String?
+    def self.asset_host=: (String? host) -> String?
+  end
+end
+
+module ActionView
+  module ViewHelpers
+    def self.on_asset_host: (String path) -> String
+  end
+end

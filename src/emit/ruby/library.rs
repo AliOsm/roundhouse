@@ -8172,7 +8172,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
     let request_nonces = app.rails_application.as_ref().is_some_and(|application| {
         application.methods().any(|m| m.name.as_str() == "content_security_policy_nonce_generator?")
     });
-    hoist_pure_helper_constants_with_nonces(lcs, request_nonces);
+    hoist_pure_helper_constants_with_nonces(lcs, request_nonces, crate::lower::asset_host::named(app));
 }
 
 /// Does this method use `self` as a value, in its body (answered
