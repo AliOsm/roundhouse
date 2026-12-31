@@ -1388,7 +1388,7 @@ mod tests {
 
     #[test]
     fn attributes_ruby_cannot_read_are_reported() {
-        for page in ["%p{ class: [ }", "%p{ class: [1 }", "%p{ a: }}"] {
+        for page in ["%p{ class: [ }", "%p{ class: [1 }", "%p{ a: 1 b: 2 }"] {
             let (ruby, _) = compile_haml_mapped(page);
             assert!(!ruby.contains("haml_attrs"), "{page}:\n{ruby}");
         }
