@@ -3708,19 +3708,19 @@ fn value_block_as_template(shown: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         *last.node = ExprNode::Seq { exprs: dropped.into_iter().chain([append]).collect() };
         return Some(out);
     }
-    let text = Expr::new(
-        span,
-        ExprNode::Send { recv: Some(content), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false },
-    );
-    let joined = Expr::new(
-        span,
-        ExprNode::Send { recv: Some(buf()), method: Symbol::from("+"), args: vec![text], block: None, parenthesized: false },
-    );
-    *last.node = ExprNode::Assign {
-        target: LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") },
-        value: joined,
-    };
+    *last = shown_value(content);
     Some(out)
+}
+
+/// `<%= value %>` as a template's statement.
+pub(super) fn shown_value(value: Expr) -> Expr {
+    let at = |node: ExprNode| Expr::new(value.span, node);
+    let send = |recv: Expr, method: &str, args: Vec<Expr>| {
+        at(ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: false })
+    };
+    let buf = at(ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") });
+    let text = send(value.clone(), "to_s", vec![]);
+    at(ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") }, value: send(buf, "+", vec![text]) })
 }
 
 /// Whether a helper's block is template markup: it writes the ERB buffer

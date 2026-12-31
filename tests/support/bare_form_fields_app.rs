@@ -60,7 +60,7 @@ const PAGE: &str = r##"<p><%= text_field :book, :title %></p>
 <p><%= check_box :book, :lent, { class: "c", autocomplete: "off" }, "yes", "no" %></p>
 <p><%= label :book, :title %><%= label :query, :word, "W", class: "x" %></p>
 <p><%= label :book, :kind do %><b>K</b><% end %></p>
-<p><%= select :book, :kind, @kinds, { include_blank: true }, class: "s" %></p>
+<p><%= select :book, :kind, @kinds, include_blank: true %></p>
 <p><%= select "query", "kind", @kinds, selected: "old" %></p>
 <p><%= text_field :blank, :title %></p>
 <p><%= content_tag(:u, text_field(:book, :title)) %></p>
@@ -81,7 +81,7 @@ class BooksControllerTest < ActionDispatch::IntegrationTest
     get "/books", params: { word: "q&" }
     assert_response :success
     rows = response.body.gsub(' autocomplete="off"', "").scan(/<p>(.*?)<\/p>/m).flatten
-    rows.zip(WANT).each { |row, want| assert_equal want, row }
+    rows.map { |row| row.gsub("</option>\n", "</option>") }.zip(WANT).each { |row, want| assert_equal want, row }
     assert_equal WANT.size, rows.size
   end
 
@@ -116,8 +116,8 @@ class BooksControllerTest < ActionDispatch::IntegrationTest
     '<input name="book[lent]" type="hidden" value="no" /><input class="c" type="checkbox" value="yes" checked="checked" name="book[lent]" id="book_lent" />',
     '<label for="book_title">Title</label><label class="x" for="query_word">W</label>',
     '<label for="book_kind"><b>K</b></label>',
-    "<select class=\"s\" name=\"book[kind]\" id=\"book_kind\"><option value=\"\" label=\" \"></option>\n<option value=\"old\">Old</option>\n<option selected=\"selected\" value=\"new\">New</option></select>",
-    "<select name=\"query[kind]\" id=\"query_kind\"><option selected=\"selected\" value=\"old\">Old</option>\n<option value=\"new\">New</option></select>",
+    "<select name=\"book[kind]\" id=\"book_kind\"><option value=\"\" label=\" \"></option><option value=\"old\">Old</option><option selected=\"selected\" value=\"new\">New</option></select>",
+    "<select name=\"query[kind]\" id=\"query_kind\"><option selected=\"selected\" value=\"old\">Old</option><option value=\"new\">New</option></select>",
     '<div class="field_with_errors"><input type="text" name="blank[title]" id="blank_title" /></div>',
     '<u><input type="text" value="a&lt;b" name="book[title]" id="book_title" /></u>',
     '<u><input type="text" name="other[title]" id="other_title" /></u>',

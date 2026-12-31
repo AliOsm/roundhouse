@@ -3,7 +3,7 @@
 
 use crate::app::App;
 use crate::det::HashSet;
-use crate::expr::{Expr, ExprNode, InterpPart, LValue, Literal};
+use crate::expr::{Expr, ExprNode, InterpPart, Literal};
 use crate::ident::{Symbol, VarId};
 
 const BUILDER: &str = "rh_bare_field";
@@ -61,14 +61,12 @@ fn write(e: &mut Expr, assigned: &HashSet<Symbol>, own: &HashSet<Symbol>) {
     let record = given
         .filter(|given| !matches!(&*given.node, ExprNode::Lit { value: Literal::Nil }))
         .or_else(|| plain.filter(|name| assigned.contains(name)).map(|name| at(ExprNode::Ivar { name })));
-    let var = |name: &str| at(ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
-    let send = |recv: Expr, method: &str, args: Vec<Expr>, block: Option<Expr>| {
-        at(ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block, parenthesized: true })
-    };
-    let field = send(var(BUILDER), method.as_str(), args[1..].to_vec(), block.take());
-    let body = at(ExprNode::Assign {
-        target: LValue::Var { id: VarId(0), name: Symbol::from("_buf") },
-        value: send(var("_buf"), "+", vec![send(field, "to_s", vec![], None)], None),
+    let field = at(ExprNode::Send {
+        recv: Some(at(ExprNode::Var { id: VarId(0), name: Symbol::from(BUILDER) })),
+        method: method.clone(),
+        args: args[1..].to_vec(),
+        block: block.take(),
+        parenthesized: true,
     });
     let block = at(ExprNode::Lambda {
         params: vec![Symbol::from(BUILDER)],
@@ -76,7 +74,7 @@ fn write(e: &mut Expr, assigned: &HashSet<Symbol>, own: &HashSet<Symbol>) {
         extra_params: vec![],
         block_param: None,
         block_locals: vec![],
-        body,
+        body: field,
         block_style: Default::default(),
     });
     *e = at(ExprNode::Send {

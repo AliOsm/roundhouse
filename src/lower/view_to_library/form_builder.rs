@@ -3940,6 +3940,10 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
         return refuse("it needs a block that takes the builder alone");
     };
     let [param] = params.as_slice() else { return refuse("it needs a block that takes the builder alone") };
+    // `{ |f| f.text_field :title }` answers its field, where a template's block writes it.
+    let answered = matches!(&*body.node, ExprNode::Send { recv: Some(on), .. } if matches!(&*on.node, ExprNode::Var { name, .. } if name == param))
+        .then(|| super::walker::shown_value(body.clone()));
+    let body = answered.as_ref().unwrap_or(body);
     if !extra_params.is_empty() || !block_locals.is_empty() {
         return refuse("it needs a block that takes the builder alone");
     }
