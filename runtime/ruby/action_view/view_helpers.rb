@@ -2223,7 +2223,7 @@ module ActionView
         shown_parts = shown_parts + part if "123".include?(part)
         n = "1a".include?(part) ? 1 : ("2b".include?(part) ? 2 : 3)
         held = n == 1 ? year : (n == 2 ? month : day)
-        rows = n == 1 ? years : (n == 2 ? month_rows : days)
+        rows = date_part_rows(n, years, month_rows, days)
         field = n == 1 ? "year" : (n == 2 ? "month" : "day")
         input_name = positional ? "#{shown}(#{n}i)]" : "#{shown}[#{field}]"
         input_id = positional ? "#{id}_#{n}i" : "#{id}_#{field}"
@@ -2237,12 +2237,18 @@ module ActionView
       out
     end
 
+    def self.date_part_rows(part, years, months, days)
+      return years if part == 1
+      part == 2 ? months : days
+    end
+
     def self.date_select_first(blank, prompts, part)
       out = blank ? %(<option value="" label=" "></option>\n) : ""
       return out if prompts == ""
       asked = prompts.split("|")
       # Not `asked[part - 1]` alone: empty prompts split into none.
-      out + %(<option value="">#{html_escape(asked.length < part ? "" : asked[part - 1].to_s)}</option>\n)
+      text = asked.length < part ? "" : asked[part - 1].to_s
+      out + %(<option value="">#{html_escape(text)}</option>\n)
     end
 
     def self.month_options(labels, selected)
@@ -2259,7 +2265,8 @@ module ActionView
       out = ""
       i = 1
       while i <= 31
-        out = out + select_option(i, selected, two_digits && i < 10 ? "0#{i}" : i.to_s)
+        text = two_digits && i < 10 ? "0#{i}" : i.to_s
+        out = out + select_option(i, selected, text)
         i += 1
       end
       out
