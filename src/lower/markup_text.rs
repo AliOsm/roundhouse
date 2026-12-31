@@ -849,12 +849,14 @@ impl<'a> Body<'a> {
         let marks = (picks
             && match self.kind(shown) {
                 Kind::Mixed => true,
-                // The walker writes an `if` whose every path is a tag itself, but not one an app helper answers.
-                Kind::Markup => chooses || self.calls_markup_helper(shown),
+                // The walker writes an `if` whose every path is a tag itself, but not one an app helper answers or one marked.
+                Kind::Markup => chooses || self.calls_markup_helper(shown) || marks_text(shown),
                 _ => false,
             })
             || (joins && self.app_helper(&Symbol::from("safe_join")).is_none());
         if marks {
+            // The labels in it, which the tag's own walk stops short of.
+            shown.node.for_each_child_mut(&mut |c| self.tags(c));
             self.flow(shown, false);
             text_or_markup(shown, &|e| self.kind(e));
             self.escape(shown);
@@ -866,6 +868,10 @@ impl<'a> Body<'a> {
                 ExprNode::Send { recv: None, method: Symbol::from("raw"), args: vec![inner], block: None, parenthesized: true },
             );
             shown.ty = Some(Ty::Str);
+            // Not as `flow` left them: a later assignment of the template's own is not followed, and may hold text.
+            let mut assigned = Vec::new();
+            assigned_locals(shown, &mut assigned);
+            self.vars.extend(assigned.into_iter().map(|name| (name, Kind::Text)));
         }
         marks
     }
@@ -884,6 +890,20 @@ impl<'a> Body<'a> {
             if self.mark_shown(shown) {
                 return;
             }
+        }
+        // A label or content picked between markup and text, as the tag above shows one.
+        // Not with a block, which `link_to_if` gives the label itself.
+        if let ExprNode::Send { recv: None, method, args, block: None, .. } = &mut *e.node
+            && let Some(at) = match method.as_str() {
+                "link_to" if args.len() > 1 => Some(0),
+                "link_to_if" | "link_to_unless" | "content_tag" => Some(1),
+                _ => None,
+            }
+            && self.app_helper(method).is_none()
+            && let Some(label) = args.get_mut(at)
+            && matches!(&*unwrapped(label).node, ExprNode::If { .. })
+        {
+            self.mark_shown(label);
         }
         // A tag helper's block that answers its content shows it as a tag would.
         if let ExprNode::Send { recv, method, block: Some(block), .. } = &mut *e.node
@@ -1262,6 +1282,19 @@ fn text_or_markup(e: &mut Expr, kind: &dyn Fn(&Expr) -> Kind) {
         left.node = Box::new(ExprNode::Send { recv: Some(helpers), method: Symbol::from("escaped_or_nil"), args: vec![text], block: None, parenthesized: true });
         left.ty = Some(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() });
     }
+}
+
+fn assigned_locals(e: &Expr, out: &mut Vec<Symbol>) {
+    if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } = &*e.node {
+        out.push(name.clone());
+    }
+    e.node.for_each_child(&mut |c| assigned_locals(c, out));
+}
+
+fn marks_text(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Send { recv: Some(_), method, args, .. } if method.as_str() == "html_safe" && args.is_empty());
+    e.node.for_each_child(&mut |c| found = found || marks_text(c));
+    found
 }
 
 /// `x.html_safe` as `raw(x)`: a String has no `html_safe` on Spinel.

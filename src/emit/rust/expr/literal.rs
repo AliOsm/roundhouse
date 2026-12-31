@@ -296,9 +296,9 @@ fn render_array(
 /// `{ ... }`. No type annotations on params — call-site inference
 /// handles the cases we hit; explicit types come later when generic
 /// Lambda usage forces them.
-pub(super) fn emit_closure(params: &[crate::ident::Symbol], body: &Expr) -> String {
+pub(super) fn emit_closure(params: &[crate::ident::Symbol], body: &Expr, strict: bool) -> String {
     let ps: Vec<String> = params.iter().map(|p| p.to_string()).collect();
-    let body_s = emit_expr(body);
+    let body_s = if strict { super::emit_lambda_body(body) } else { emit_expr(body) };
     if body_s.contains('\n') {
         format!("|{}| {{\n{}\n}}", ps.join(", "), indent(&body_s, 1))
     } else {
@@ -316,7 +316,7 @@ pub(super) fn emit_closure(params: &[crate::ident::Symbol], body: &Expr) -> Stri
 ///     param (see `render_block_param_placeholder` in method.rs).
 pub(super) fn attach_block(base: &str, block: &Expr) -> String {
     let closure = match &*block.node {
-        ExprNode::Lambda { params, body, .. } => emit_closure(params, body),
+        ExprNode::Lambda { params, body, .. } => emit_closure(params, body, super::is_strict_lambda(block)),
         ExprNode::Var { name, .. } => name.as_str().to_string(),
         _ => crate::emit::diagnostics::report_unsupported(block.span, "rust", block.node.kind_str(), "block argument"),
     };

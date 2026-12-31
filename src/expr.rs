@@ -192,6 +192,8 @@ pub const BODY_STATEMENT: u64 = 1 << 27;
 /// Ruby every Ruby-family tree runs, Spinel's too, so each writes it back
 /// where the source has it, among the constants it reads and writes.
 pub const CONSTANT_STATEMENT: u64 = 1 << 40;
+/// A class-body statement the emitted class runs where the source has it, however it was found.
+pub const RUNS_IN_CLASS_BODY: u64 = REPLAYED_CLASS_BODY | BODY_STATEMENT | CONSTANT_STATEMENT;
 
 /// On a body statement or a constant's value: the source wrote it inside
 /// the class's own `class << self`, where Ruby runs it with the singleton

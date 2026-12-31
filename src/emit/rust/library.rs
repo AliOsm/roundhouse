@@ -246,7 +246,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         })
         .map(|m| m.name.as_str().to_string())
         .collect();
-    let helpers = if binder.is_some() { constructor_helpers(class)? } else { Default::default() };
+    let (helpers, receiver_init) = constructor_helpers(class, &static_method_names)?;
 
     // `mutates_self` flag is filled by `analyze::mutates_self::propagate`
     // alongside the str_color pass in `emit/rust.rs`'s transform
@@ -405,12 +405,12 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                 MethodReceiver::Instance => {
                     let is_static = static_method_names.contains(m.name.as_str());
                     let mutates = mutating_methods.contains(m.name.as_str());
-                    let render = || emit_instance_method(m, mutates, is_static, None, marker.as_deref(), &ivars);
+                    let render = || emit_instance_method(m, mutates, is_static, None, marker.as_deref(), receiver_init.as_ref(), &ivars);
                     if !helpers.is_empty() && m.name.as_str() == "initialize" {
                         super::expr::with_constructor_helpers(helpers.clone(), render)?
                     } else if let Some(alias) = helpers.get(m.name.as_str()) {
                         let private = super::expr::with_constructor_helpers(helpers.clone(), || {
-                            emit_instance_method(m, false, true, Some(alias), marker.as_deref(), &ivars)
+                            emit_instance_method(m, false, true, Some(alias), marker.as_deref(), None, &ivars)
                         })?;
                         format!("{}\n{private}", render()?)
                     } else {
@@ -1205,7 +1205,11 @@ fn check_generic_nil_tests(class: &LibraryClass) -> Result<Vec<crate::ident::Sym
 /// A generic method needs its receiver for type inference at ordinary
 /// call sites. Before Self exists, use a private associated function for
 /// each stateless helper reachable from initialize, including sibling calls.
-fn constructor_helpers(class: &LibraryClass) -> Result<crate::det::HashMap<String, String>, String> {
+/// If a reachable helper uses state, all calls run on one seeded receiver.
+fn constructor_helpers(
+    class: &LibraryClass,
+    static_methods: &crate::det::HashSet<String>,
+) -> Result<(crate::det::HashMap<String, String>, Option<super::method::ReceiverInit>), String> {
     use crate::det::{HashMap, HashSet};
     fn collect(e: &Expr, queue: &mut Vec<String>) -> bool {
         match &*e.node {
@@ -1221,7 +1225,9 @@ fn constructor_helpers(class: &LibraryClass) -> Result<crate::det::HashMap<Strin
             }
             ExprNode::SelfRef | ExprNode::Ivar { .. } => true,
             _ => {
-                let mut stateful = matches!(&*e.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. });
+                let mut stateful = matches!(&*e.node,
+                    ExprNode::Assign { target: LValue::Ivar { .. }, .. }
+                    | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. });
                 e.node.for_each_child(&mut |c| stateful |= collect(c, queue));
                 stateful
             }
@@ -1232,22 +1238,99 @@ fn constructor_helpers(class: &LibraryClass) -> Result<crate::det::HashMap<Strin
         .filter(|m| m.receiver == MethodReceiver::Instance)
         .map(|m| (m.name.as_str(), m)).collect();
     let mut helpers = HashMap::default();
-    let Some(init) = methods.get("initialize") else { return Ok(helpers) };
+    let Some(init) = methods.get("initialize") else { return Ok((helpers, None)) };
     // Alias collisions happen after Ruby suffixes become Rust identifiers.
     let mut occupied: HashSet<_> = class.methods()
         .map(|m| super::expr::sanitize_ident(m.name.as_str())).collect();
     let mut queue = Vec::new();
+    // Generated model constructors have their own super call, writer
+    // routes and hydration hooks. Only analyze source initializers here.
+    if init.name_span.is_synthetic() {
+        return Ok((helpers, None));
+    }
+    let generic = class.class_params().is_some();
     collect(&init.body, &mut queue);
+    let mut stateful = None;
     while let Some(key) = queue.pop() {
         let Some(method) = methods.get(key.as_str()) else { continue };
         if helpers.contains_key(&key) { continue; }
-        if key == "initialize" || collect(&method.body, &mut queue) {
+        if static_methods.contains(&key) {
+            continue;
+        }
+        if key == "initialize" {
             return Err(format!("{}#initialize calls {key} before its instance is available", class.name.0.as_str()));
+        }
+        let reads_self = collect(&method.body, &mut queue);
+        if reads_self || !generic {
+            stateful.get_or_insert_with(|| key.clone());
         }
         let alias = super::expr::util::method_alias("__rh_constructor_", &key, &mut occupied);
         helpers.insert(key, alias);
     }
-    Ok(helpers)
+    if let Some(helper) = stateful {
+        // The indexed initializer loop rereads the field so in-place mutations
+        // stay visible. Ruby keeps the original array if the field is rebound.
+        let mut pending = vec![&init.body];
+        while let Some(expr) = pending.pop() {
+            expr.node.for_each_child(&mut |c| pending.push(c));
+            let ExprNode::Send { recv: Some(r), method, block: Some(block), .. } = &*expr.node else { continue };
+            let ExprNode::Ivar { name } = &*r.node else { continue };
+            if method.as_str() != "each" || !matches!(r.ty, Some(Ty::Array { .. })) { continue; }
+            let mut seen = HashSet::default();
+            // The result of each's block is discarded. A local lambda only
+            // creates a closure here. Keep checking it if it can be used,
+            // including through an alias or the assignment's result.
+            let mut body = vec![(block, block, true)];
+            while let Some((scope, e, discarded)) = body.pop() {
+                if discarded && let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node
+                    && matches!(&*value.node, ExprNode::Lambda { .. })
+                {
+                    let mut reads = HashSet::default();
+                    super::expr::collect_var_reads(scope, &mut reads);
+                    if !reads.contains(name.as_str()) { continue; }
+                }
+                let writes = |target: &LValue| match target {
+                    LValue::Ivar { name: field } => field == name,
+                    LValue::Attr { recv, name: field } => field == name && matches!(&*recv.node, ExprNode::SelfRef),
+                    _ => false,
+                };
+                let replaces = match &*e.node {
+                    ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => writes(target),
+                    ExprNode::MultiAssign { targets, .. } => targets.iter().any(writes),
+                    ExprNode::Send { recv, method, .. }
+                        if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) => {
+                        if seen.insert(method) && let Some(callee) = methods.get(method.as_str()) {
+                            body.push((&callee.body, &callee.body, false));
+                        }
+                        method.as_str().strip_suffix('=') == Some(name.as_str())
+                    }
+                    _ => false,
+                };
+                if replaces {
+                    return Err(format!("{}#initialize: reassigning @{name} during @{name}.each is unsupported", class.name.0));
+                }
+                match &*e.node {
+                    ExprNode::Seq { exprs } => {
+                        for (i, child) in exprs.iter().enumerate() {
+                            body.push((scope, child, discarded || i + 1 < exprs.len()));
+                        }
+                    }
+                    ExprNode::If { cond, then_branch, else_branch } if discarded => {
+                        body.extend([(scope, cond, false), (scope, then_branch, true), (scope, else_branch, true)]);
+                    }
+                    ExprNode::Lambda { body: inner, .. } if std::ptr::eq(e, block) => {
+                        e.node.for_each_child(&mut |c| body.push((scope, c, std::ptr::eq(c, inner))));
+                    }
+                    ExprNode::Lambda { .. } if discarded => continue,
+                    _ => e.node.for_each_child(&mut |c| body.push((scope, c, false))),
+                }
+            }
+        }
+        let mut name = "__rh_initialize".to_string();
+        while occupied.contains(&name) { name.push('_'); }
+        return Ok((HashMap::default(), Some(super::method::ReceiverInit { name, helper })));
+    }
+    Ok((helpers, None))
 }
 
 /// Static-method probe: returns `true` when the method body
@@ -1258,15 +1341,10 @@ fn method_reads_self(body: &Expr) -> bool {
     fn walk(e: &Expr) -> bool {
         match &*e.node {
             ExprNode::SelfRef | ExprNode::Ivar { .. } => true,
-            ExprNode::Assign { target, value } => {
-                if matches!(target, LValue::Ivar { .. }) {
-                    return true;
-                }
-                if let LValue::Attr { recv, .. } | LValue::Index { recv, .. } = target {
-                    if walk(recv) { return true; }
-                }
-                walk(value)
-            }
+            // Other targets use for_each_child below, including both the
+            // receiver and the index of an indexed assignment.
+            ExprNode::Assign { target: LValue::Ivar { .. }, .. }
+            | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. } => true,
             ExprNode::Seq { exprs } => exprs.iter().any(walk),
             ExprNode::If { cond, then_branch, else_branch } => {
                 walk(cond) || walk(then_branch) || walk(else_branch)

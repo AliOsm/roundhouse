@@ -30,6 +30,8 @@ module ActiveSupport
 
   def self.parse_db_time: (String? str) -> Time?
 
+  def self.parse_encrypted_db_time: (String? str) -> Time?
+
   def self.json_time: (String? str) -> String?
 
   def self.format_db_time: (untyped value) -> String?

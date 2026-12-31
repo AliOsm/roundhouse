@@ -2491,6 +2491,7 @@ fn synth_attr_writer(owner: &ClassId, col: &Column, model: &Model, raw_inputs: b
         None
     };
     let value_ty = if slot.is_json()
+        || slot.has_encrypted_cast()
         || json_assignment.is_some()
         || (raw_inputs && enum_setter_value(
             model,
@@ -6145,9 +6146,13 @@ fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: 
                 values_ty.clone(),
             )
         } else {
+            let query_val = match column_slot::EncryptedCast::of_column(model, &decl.column) {
+                Some(cast) => cast.serialize_for_encrypt(Span::synthetic(), with_ty(var_ref(value.clone()), Ty::Untyped)),
+                None => with_ty(var_ref(value.clone()), Ty::Untyped),
+            };
             column_slot::encrypt_query_values_call(
                 Span::synthetic(),
-                with_ty(var_ref(value.clone()), Ty::Untyped),
+                query_val,
                 decl.opts,
             )
         };
@@ -6174,7 +6179,7 @@ fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: 
                 ExprNode::Send {
                     recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("RoundhouseJsonColumn")] })),
                     method: Symbol::from("dump_coded"),
-                    args: vec![Expr::new(Span::synthetic(), ExprNode::Const { path: decl.coder.clone() }), with_ty(var_ref(value.clone()), Ty::Untyped)],
+                    args: vec![column_slot::coder_ref(decl), with_ty(var_ref(value.clone()), Ty::Untyped)],
                     block: None,
                     parenthesized: true,
                 },
@@ -6258,14 +6263,16 @@ fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: 
         block_param: None,
     });
     let forces = |decl: &crate::lower::serialize::CodedSerializeDecl| {
-        if !decl.coder.first().is_some_and(|s| s.as_str() == "RoundhouseJsonColumn") {
+        if !decl.coder.first().is_some_and(|s| s.as_str() == "RoundhouseJsonColumn")
+            && decl.object_class.is_none()
+        {
             return lit_bool(false);
         }
         with_ty(
             Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
-                    recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: decl.coder.clone() })),
+                    recv: Some(column_slot::coder_ref(decl)),
                     method: Symbol::from("forces_equality?"),
                     args: vec![with_ty(var_ref(value.clone()), Ty::Untyped)],
                     block: None,
