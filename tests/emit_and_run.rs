@@ -26091,6 +26091,8 @@ mod read_local_names;
 
 #[path = "emit_and_run/argument_packets.rs"]
 mod argument_packets;
+#[path = "emit_and_run/frozen_hash_int_subscripts.rs"]
+mod frozen_hash_int_subscripts;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
