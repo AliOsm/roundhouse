@@ -3954,9 +3954,6 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
         }),
         _ => field_symbol(Some(first)).map(|name| name.as_str().to_string()),
     };
-    if ends.as_deref() == Some("") {
-        return refuse("an empty name is not modeled");
-    }
     // `"cards[]"` is numbered by the record: `cards[7][tag1]`.
     let numbered = ends.and_then(|end| ["[]]", "[]"].into_iter().find(|suffix| end.ends_with(suffix)));
     let class_of = |e: &Expr| match e.ty.as_ref().map(|ty| ty.peel_nilable()) {
@@ -3990,7 +3987,13 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
         _ => field_symbol(Some(first)).is_some_and(|name| name.as_str().contains('[')),
     };
     let any_page_record = worked_out.is_some() && !bracketed && !(ctx.ivar_models.is_empty() && ctx.record_classes.is_empty());
-    if !there && (record.is_none() && worked_out.is_some() || any_page_record || ctx.ivar_models.contains_key(&model_name) || ctx.record_classes.contains_key(&model_name)) {
+    // Where the record is that variable, nil is what Rails finds there too.
+    let reads_it = record.is_some_and(|record| match &*record.node {
+        ExprNode::Ivar { name } => name.as_str() == model_name,
+        ExprNode::Var { name, .. } => ctx.reads_ivar(name.as_str(), &model_name),
+        _ => false,
+    });
+    if !there && !reads_it && (record.is_none() && worked_out.is_some() && !bracketed || any_page_record || ctx.ivar_models.contains_key(&model_name) || ctx.record_classes.contains_key(&model_name)) {
         return refuse("without a record it reads the page's variable of that name, which is not modeled");
     }
     let var = |name: &str| Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(name) });

@@ -697,8 +697,12 @@ fn unmodeled_object_renders(app: &App) -> Vec<Diagnostic> {
             && crate::lower::renderable::rendered_object(app, e).is_none()
             && !e.span.is_synthetic()
             && let Some(first) = args.first()
-            && matches!(&*first.node, ExprNode::Send { .. } | ExprNode::Const { .. })
-            && classify_render_partial(None, method.as_str(), args, None, &|_| true, &|_| false).is_none()
+            && match classify_render_partial(None, method.as_str(), args, None, &|_| true, &|_| false) {
+                None => matches!(&*first.node, ExprNode::Send { .. } | ExprNode::Const { .. }),
+                // Not a model's record: its class names no partial of its own.
+                Some(crate::lower::view::RenderPartial::TypedRecord { class, .. }) => !app.models.iter().any(|m| m.name.0.as_str() == class),
+                Some(_) => false,
+            }
         {
             let why = "Rails asks the object to render itself (`render_in(view_context)`), and this object is not known to answer it";
             out.push(Diagnostic::unsupported(e.span, None, "render of an object", why));

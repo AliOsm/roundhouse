@@ -9645,6 +9645,14 @@ impl ViewCtx {
         self.ivar_locals.iter().find(|(ivar, l)| l.as_str() == local && ivar.as_str() != local).map(|(ivar, _)| ivar.as_str())
     }
 
+    /// Whether the local `local` is what `@<ivar>` was threaded in as.
+    pub(super) fn reads_ivar(&self, local: &str, ivar: &str) -> bool {
+        match self.renamed_ivar(local) {
+            Some(read) => read == ivar,
+            None => local == ivar && self.ivar_params.iter().any(|x| x == local) && !self.assigned_locals.iter().any(|x| x == local),
+        }
+    }
+
     pub(super) fn is_local(&self, n: &str) -> bool {
         self.locals.iter().any(|x| x == n)
     }

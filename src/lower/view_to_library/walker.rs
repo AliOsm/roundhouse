@@ -1036,6 +1036,14 @@ fn is_capture(value: &Expr) -> bool {
             && matches!(&*block.node, ExprNode::Lambda { params, .. } if params.is_empty()))
 }
 
+/// A capture, a render of partials, or fields.
+fn is_markup(value: &Expr) -> bool {
+    let ExprNode::Send { recv: None, method, args, block, .. } = &*value.node else { return false };
+    is_capture(value)
+        || method.as_str() == "fields_for" && block.is_some()
+        || crate::lower::view::classify_render_partial(None, method.as_str(), args, block.as_ref(), &|_| true, &|_| false).is_some()
+}
+
 /// The locals of a view that only a `capture` is ever assigned to. Not one a block binds, or that anything else is written to:
 /// its text may be a request's.
 pub(super) fn captured_locals(body: &Expr) -> Vec<Symbol> {
@@ -1046,7 +1054,7 @@ pub(super) fn captured_locals(body: &Expr) -> Vec<Symbol> {
             }
         };
         match &*e.node {
-            ExprNode::Assign { target: LValue::Var { name, .. }, value } if is_capture(value) => held.push(name.clone()),
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } if is_markup(value) => held.push(name.clone()),
             ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => drop(target),
             ExprNode::MultiAssign { targets, .. } => targets.iter().for_each(drop),
             ExprNode::Lambda { params, .. } => other.extend(params.iter().cloned()),
@@ -2538,6 +2546,11 @@ pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
     if let Some(slot) = slot_value(e, &|other| safe_buffer_value(other, ctx)) {
         return Some(slot);
     }
+    if let ExprNode::Var { name, .. } = &*e.node
+        && ctx.captured_locals.contains(name)
+    {
+        return Some(view_helpers_call("raw", vec![e.clone()]));
+    }
     // A render of several records, written apart (`rendered_apart`).
     if let ExprNode::Seq { exprs } = &*e.node {
         let (last, before) = exprs.split_last()?;
@@ -2725,6 +2738,19 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
         let mut safe = view_helpers_call("raw", vec![emit_yield(args, ctx)]);
         safe.inherit_span(e.span);
         return safe;
+    }
+    // `content_tag(:div, text_field(:book, :title))`: the fields are a value (`ingest::bare_form_fields`).
+    if let ExprNode::Send { recv: None, method, args, block: Some(block), .. } = &*e.node
+        && method.as_str() == "fields_for"
+        && !ctx.app_helper_names.contains("fields_for")
+    {
+        let cap = format!("__rh_cap_{}", e.span.start);
+        let mut out = vec![assign_accumulator_string_new(&cap)];
+        out.extend(super::form_builder::emit_formless_fields_for(e.span, args, block, &ViewCtx { accumulator: cap.clone(), ..ctx.inlined() }));
+        out.push(view_helpers_call("raw", vec![accumulator_result_ref(&cap)]));
+        let mut built = seq(out);
+        built.inherit_span(e.span);
+        return built;
     }
     // `capture do ... end` in expression position (e.g.
     // `<% tools = if bar; capture do %>...<% end; end %>`): walk the ERB

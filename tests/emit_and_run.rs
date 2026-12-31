@@ -18002,6 +18002,10 @@ mod turbo_frame_splat;
 mod render_value_app;
 #[path = "emit_and_run/render_value.rs"]
 mod render_value;
+#[path = "support/bare_form_fields_app.rs"]
+mod bare_form_fields_app;
+#[path = "emit_and_run/bare_form_fields.rs"]
+mod bare_form_fields;
 #[path = "emit_and_run/undefined_view_helper.rs"]
 mod undefined_view_helper;
 #[path = "emit_and_run/helper_escaping.rs"]

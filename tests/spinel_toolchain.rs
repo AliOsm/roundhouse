@@ -1209,6 +1209,10 @@ mod turbo_frame_splat;
 mod render_value_app;
 #[path = "spinel_toolchain/render_value.rs"]
 mod render_value;
+#[path = "support/bare_form_fields_app.rs"]
+mod bare_form_fields_app;
+#[path = "spinel_toolchain/bare_form_fields.rs"]
+mod bare_form_fields;
 #[path = "support/sti_with_options_app.rs"]
 mod sti_with_options_app;
 #[path = "spinel_toolchain/sti_with_options.rs"]
