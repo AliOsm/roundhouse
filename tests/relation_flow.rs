@@ -503,3 +503,97 @@ fn eval_and_exec_rebind_only_the_block_and_preserve_explicit_constants() {
     send(body, "where_not", comments);
     assert_eq!(lower("unknown").unwrap_err().as_str(), "where");
 }
+
+#[test]
+fn application_eval_overrides_keep_the_lexical_model_on_the_correct_side() {
+    let app = analyze(
+        r#"
+      def self.via_instance; Runner.new.instance_exec { where("id = ?", 1) }; end
+      def self.via_class; Runner.class_eval { where("id = ?", 1) }; end
+      def self.builtin; Runner.instance_exec { where(id: 1) }; end
+    "#,
+        r#"
+      class Runner
+        def instance_exec; yield; end
+        def self.class_eval; yield; end
+      end
+    "#,
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    for name in ["via_instance", "via_class"] {
+        let prepared = lower(name).unwrap();
+        let N::Send { block: Some(block), .. } = &*prepared.body.node else { panic!() };
+        let N::Lambda { body, .. } = &*block.node else { panic!() };
+        let base = send(body, "where_sql", ROWS);
+        assert!(
+            matches!(&*base.node, N::Const { path } if *path == article(&app).name.const_path())
+        );
+    }
+    assert_eq!(lower("builtin").unwrap_err().as_str(), "where");
+}
+
+#[test]
+fn an_untyped_scope_default_respects_a_class_side_eval_override() {
+    let app = analyze(
+        r#"scope :active, ->(rows = Comment.class_eval { where("id = ?", 1) }) { rows }"#,
+        "class Comment < ApplicationRecord; def self.class_eval; yield; end; end",
+    );
+    let model = article(&app);
+    let scope = api().lower_scope(&app, model, model.scopes().next().unwrap()).unwrap();
+    let default = scope.params[0].default.as_ref().unwrap();
+    let N::Send { block: Some(block), .. } = &*default.node else { panic!() };
+    let N::Lambda { body, .. } = &*block.node else { panic!() };
+    let base = send(body, "where_sql", ROWS);
+    assert!(matches!(&*base.node, N::Const { path } if *path == model.name.const_path()));
+}
+
+#[test]
+fn rebound_queries_cannot_leave_locals_with_the_enclosing_model_type() {
+    let app = analyze(
+        r#"
+      def self.implicit; Comment.class_eval { rows = where(id: 1); rows.first }; end
+      def self.dotted; Comment.instance_exec { rows = self.where.not(id: 1); rows.first }; end
+      def self.conditional(flag); Comment.module_exec { rows = where(id: 1) if flag; rows }; end
+      def self.outside; rows = Comment.class_eval { where(id: 1) }; rows.first; end
+      def self.explicit; Comment.class_eval { id = 1; rows = Article.where(id: id); rows.first }; end
+      def self.ordinary; rows = where(id: 1); rows.first; end
+      def self.direct; Comment.instance_eval { id = 1; where(id: id).first }; end
+    "#,
+        "class Comment < ApplicationRecord; end",
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    for name in ["implicit", "dotted", "conditional", "outside"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "where", "{name}");
+    }
+    for (name, ty) in [("explicit", "Article?"), ("ordinary", "Article?"), ("direct", "Comment?")] {
+        assert_eq!(print_ty(lower(name).unwrap().body.ty.as_ref().unwrap()), ty, "{name}");
+    }
+}
+
+#[test]
+fn eval_and_exec_cannot_bypass_the_relation_contract() {
+    let app = analyze(
+        r#"
+      def direct; Article.all.instance_exec { 1 }; end
+      def nullable(flag); rows = flag ? Article.all : nil; rows.instance_eval { 1 }; end
+    "#,
+        "",
+    );
+    let api = api();
+    for (name, message) in [("direct", "instance_exec"), ("nullable", "instance_eval")] {
+        let source = method(&app, name);
+        if name == "nullable" {
+            let N::Seq { exprs } = &*source.body.node else { panic!() };
+            let N::Send { recv: Some(recv), .. } = &*exprs[1].node else { panic!() };
+            assert!(
+                matches!(&recv.ty, Some(Ty::Union { variants }) if variants.iter().any(|t| matches!(t, Ty::Relation { .. })))
+            );
+        }
+        assert_eq!(
+            api.lower_method(&app, &article(&app).name, source).unwrap_err().as_str(),
+            message
+        );
+    }
+}

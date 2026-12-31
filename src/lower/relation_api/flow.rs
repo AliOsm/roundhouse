@@ -3,12 +3,14 @@
 use super::{Form, OWNER, RelationApi, relation_ty};
 use crate::{
     App, ClassId, Symbol, Ty,
-    analyze::{ClassInfo, singleton_of, source_finder_classes},
+    analyze::{
+        ClassInfo, ConstResolver, singleton_of, source_finder_classes, source_instance_method,
+    },
     det::HashMap,
     dialect::{MethodDef, MethodReceiver, Model, Param, Scope},
     expr::{
         ArrayStyle, CLASS_OBJECT_VALUE, Expr, ExprNode as N, INDEXER_CLASS_QUERY_VALUE,
-        INDEXER_INSTANCE_VALUE, Literal,
+        INDEXER_INSTANCE_VALUE, LValue, Literal,
     },
     lower::typing::with_ty,
 };
@@ -29,7 +31,7 @@ impl RelationApi {
             MethodReceiver::Class => app.models.iter().find(|m| m.name == *owner),
             MethodReceiver::Instance => None,
         };
-        Flow::new(self, app).body(&mut method.params, &mut method.body, Root::Outer(root))?;
+        Flow::new(self, app).body(&mut method.params, &mut method.body, Root::outer(root))?;
         if let Some(sig) = &mut method.signature {
             materialize(sig);
         }
@@ -40,14 +42,14 @@ impl RelationApi {
     /// params as model forwards. Keep rendering and request lowering separate.
     pub fn lower_action(&self, app: &App, source: &Expr) -> Result<Expr, Symbol> {
         let mut body = source.clone();
-        Flow::new(self, app).visit(&mut body, Root::Outer(None))?;
+        Flow::new(self, app).visit(&mut body, Root::outer(None))?;
         Ok(body)
     }
 
     /// Keep a named scope as a call so its receiver and arguments run once.
     pub fn lower_scope(&self, app: &App, model: &Model, source: &Scope) -> Result<Scope, Symbol> {
         let mut scope = source.clone();
-        Flow::new(self, app).body(&mut scope.params, &mut scope.body, Root::Outer(Some(model)))?;
+        Flow::new(self, app).body(&mut scope.params, &mut scope.body, Root::outer(Some(model)))?;
         Ok(scope)
     }
 }
@@ -86,13 +88,20 @@ struct Flow<'a> {
     api: &'a RelationApi,
     app: &'a App,
     classes: HashMap<ClassId, ClassInfo>,
+    resolver: Arc<ConstResolver>,
 }
 
-// An unknown block receiver must never fall back to the enclosing model.
 #[derive(Clone, Copy)]
-enum Root<'a> {
-    Outer(Option<&'a Model>),
-    Rebound(Option<&'a Model>),
+struct Root<'a> {
+    model: Option<&'a Model>,
+    rebound: bool,
+    in_local: bool,
+}
+
+impl<'a> Root<'a> {
+    fn outer(model: Option<&'a Model>) -> Self {
+        Self { model, rebound: false, in_local: false }
+    }
 }
 
 // A sequence can carry its result type on just the final expression.
@@ -114,10 +123,16 @@ fn row_type(ty: &Ty) -> Option<&ClassId> {
     }
 }
 
+fn relation_receiver(ty: &Ty) -> bool {
+    row_type(ty).is_some()
+        || matches!(ty, Ty::Union { variants } if variants.iter().any(relation_receiver))
+}
+
 impl<'a> Flow<'a> {
     fn new(api: &'a RelationApi, app: &'a App) -> Self {
-        let classes = source_finder_classes(app, &app.const_resolver.for_sources(&app.sources));
-        Self { api, app, classes }
+        let resolver = app.const_resolver.for_sources(&app.sources);
+        let classes = source_finder_classes(app, &resolver);
+        Self { api, app, classes, resolver }
     }
 
     fn body(&self, params: &mut [Param], body: &mut Expr, root: Root<'_>) -> Result<(), Symbol> {
@@ -133,21 +148,38 @@ impl<'a> Flow<'a> {
 
     // A nominal Article type alone also describes an instance. Only trust
     // constants and class objects proven by the analyzer.
-    fn model(&self, recv: &Expr) -> Option<&Model> {
+    fn class_object(&self, recv: &Expr) -> Option<ClassId> {
         let ty = result_type(recv);
         if (recv.decisions & CLASS_OBJECT_VALUE != 0 || singleton_of(ty).is_some())
             && let Some(Ty::Class { id, .. }) = singleton_of(ty).or(ty)
         {
-            return self.app.models.iter().find(|m| m.name == *id);
+            return Some(id.clone());
         }
         // Scope defaults can reach us before the typer stamps constants.
-        // Match their path, never a value constant's nominal record type.
-        if let N::Const { path } = &*recv.node {
-            let path = path.iter().map(Symbol::as_str).collect::<Vec<_>>().join("::");
-            let name = path.trim_start_matches("::");
-            return self.app.models.iter().find(|m| m.name.0.as_str() == name);
+        // Prefer the source namespace to the spelling of a bare constant.
+        let N::Const { path } = &*recv.node else { return None };
+        if let Some(id) = self.resolver.namespace(recv.span, path) {
+            return Some(id.clone());
         }
-        None
+        let path = path.iter().map(Symbol::as_str).collect::<Vec<_>>().join("::");
+        let id = ClassId(path.trim_start_matches("::").into());
+        self.classes.contains_key(&id).then_some(id)
+    }
+
+    fn model(&self, recv: &Expr) -> Option<&Model> {
+        let id = self.class_object(recv)?;
+        self.app.models.iter().find(|m| m.name == id)
+    }
+
+    // A user-defined eval/exec can yield normally. Check ownership on
+    // the actual receiver side, including ordinary Ruby service classes.
+    fn overrides_eval(&self, recv: &Expr, method: &Symbol) -> bool {
+        if let Some(id) = self.class_object(recv) {
+            ClassInfo::source_class_method(&self.classes, &id, method)
+        } else {
+            matches!(result_type(recv), Some(Ty::Class { id, .. })
+                if source_instance_method(self.app, id, method.as_str()))
+        }
     }
 
     fn query(&self, method: &Symbol, ty: Option<&Ty>) -> bool {
@@ -162,18 +194,19 @@ impl<'a> Flow<'a> {
         };
         // Ingest already qualified some bare model calls with a synthetic
         // constant. Only that receiver follows a block's new self.
-        let inserted = matches!(root, Root::Rebound(_))
+        let inserted = root.rebound
             && recv
                 .as_ref()
                 .is_some_and(|r| r.span.is_synthetic() && matches!(&*r.node, N::Const { .. }));
         if (inserted || recv.as_ref().is_none_or(|r| matches!(&*r.node, N::SelfRef)))
             && self.query(method, e.ty.as_ref())
         {
-            let model = match root {
-                Root::Outer(None) => return Ok(()),
-                Root::Rebound(None) => return Err(method.clone()),
-                Root::Outer(Some(m)) | Root::Rebound(Some(m)) => m,
-            };
+            // The analyzer typed later reads of this local against the
+            // original self. Do not bind a new model under that stale type.
+            if root.rebound && (root.in_local || root.model.is_none()) {
+                return Err(method.clone());
+            }
+            let Some(model) = root.model else { return Ok(()) };
             if self.app_method(model, method) {
                 if inserted {
                     *recv = None;
@@ -206,22 +239,21 @@ impl<'a> Flow<'a> {
                         | "module_exec"
                 ) && matches!(&*block.node, N::Lambda { .. })
                 {
-                    // Only the block runs with the new self. An application
-                    // override is an ordinary call and retains lexical self.
-                    let model = self.model(recv);
-                    let inner = if matches!(&*recv.node, N::SelfRef)
-                        || model.is_some_and(|m| self.app_method(m, method))
-                    {
-                        root
+                    // A Relation still has to satisfy the blockless RBS
+                    // contract, even when it is one arm of a union.
+                    if result_type(recv).is_some_and(relation_receiver) {
+                        return Err(method.clone());
+                    }
+                    if matches!(&*recv.node, N::SelfRef) || self.overrides_eval(recv, method) {
+                        self.visit(block, root)?;
                     } else {
-                        Root::Rebound(model)
-                    };
-                    self.visit(block, inner)?;
-                    if let Root::Rebound(_) = inner
-                        && let N::Lambda { body, .. } = &*block.node
-                        && let Some(ty) = result_type(body)
-                    {
-                        e.ty = Some(ty.clone());
+                        let inner = Root { model: self.model(recv), rebound: true, ..root };
+                        self.visit(block, inner)?;
+                        if let N::Lambda { body, .. } = &*block.node
+                            && let Some(ty) = result_type(body)
+                        {
+                            e.ty = Some(ty.clone());
+                        }
                     }
                     if let Some(ty) = &mut e.ty {
                         materialize(ty);
@@ -232,6 +264,16 @@ impl<'a> Flow<'a> {
             }
             self.send(e)?;
         } else {
+            let local = match &*e.node {
+                N::Assign { target, .. } | N::OpAssign { target, .. } => {
+                    matches!(target, LValue::Var { .. })
+                }
+                N::MultiAssign { targets, .. } => {
+                    targets.iter().any(|t| matches!(t, LValue::Var { .. }))
+                }
+                _ => false,
+            };
+            let root = Root { in_local: root.in_local || local, ..root };
             let mut result = Ok(());
             e.node.for_each_child_mut(&mut |child| {
                 if result.is_ok() {
@@ -243,7 +285,7 @@ impl<'a> Flow<'a> {
         // A rebound block's analyzed sequence may still name the outer
         // model. Use the corrected last expression, as Ruby does.
         if let N::Seq { exprs } = &*e.node
-            && (e.ty.is_none() || matches!(root, Root::Rebound(_)))
+            && (e.ty.is_none() || root.rebound)
             && let Some(ty) = exprs.last().and_then(result_type)
         {
             e.ty = Some(ty.clone());
@@ -313,8 +355,7 @@ impl<'a> Flow<'a> {
         };
         let model = if let Some(id) = result_type(recv).and_then(row_type) {
             id
-        } else if matches!(result_type(recv), Some(Ty::Union { variants }) if variants.iter().any(|v| row_type(v).is_some()))
-        {
+        } else if result_type(recv).is_some_and(relation_receiver) {
             return Err(method.clone());
         } else if self.query(method, e.ty.as_ref())
             && let Some(model) = self.forward(recv, method)?
