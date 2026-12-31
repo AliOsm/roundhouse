@@ -1,0 +1,14 @@
+# A read on the model's own scalar columns. The application binder checks
+# each key and value against the schema before selecting this instance.
+module ActiveRecord
+  class Relation[M < Base]
+    def where: (Hash[String, Integer | String | bool | nil] condition, *Integer args) -> Relation[M]
+    def not: (Hash[String, Integer | String | bool | nil] condition, *Integer args) -> Relation[M]
+    def where_args!: (Hash[String, Integer | String | bool | nil] condition, Array[Integer] args) -> Relation[M]
+    def add_condition: (Hash[String, Integer | String | bool | nil] condition, Array[Integer] args, bool negate) -> bool
+    def hash_conditions: (Hash[String, Integer | String | bool | nil] hash) -> String
+    def column_predicate: (String col, (Integer | String | bool | nil) val) -> String
+    def value_predicate: (String col, String qcol, (Integer | String | bool | nil) val) -> String
+    def bound_text: ((Integer | String | bool | nil) value) -> String
+  end
+end
