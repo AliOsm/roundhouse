@@ -27,9 +27,11 @@ const NOTE: &str = r#"class Note < ApplicationRecord
 
   def self.given = GIVEN.dup.tap { GIVEN.clear }
 
+  attr_reader :answer
+
   def title=(value)
     GIVEN << value
-    super(value.is_a?(Array) ? value.join(",") : value)
+    @answer = super(value.is_a?(Array) ? value.join(",") : value)
   end
 
   def code=(value)
@@ -101,6 +103,8 @@ WAYS.each do |way, write|
 end
 
 note = Note.create!(title: "5", body: "b")
+check "what super answers", [5, true, nil, [1, 2]].map { |value| note.title = value; note.answer }, [5, true, nil, "1,2"]
+note.title = "5"
 Note.given
 note.title = 5
 check "the same text is no change", [note.changed?, note.changes], [false, {}]

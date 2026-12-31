@@ -20987,6 +20987,12 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                 cast_to_scale(value, *scale);
             }
             widen_cast_writer_signature(m);
+            // What the app's `super` answers: the value as it was given.
+            if handed_on.contains(&col) {
+                let given = sp_expr(ExprNode::Var { id: crate::ident::VarId(0), name: param.clone() });
+                let write = std::mem::replace(&mut m.body, sp_expr(ExprNode::Lit { value: Literal::Nil }));
+                m.body = sp_expr(ExprNode::Seq { exprs: vec![write, given] });
+            }
             cast_cols.insert(col.clone());
             if checked.contains(&col) {
                 let keep_raw = sp_expr(ExprNode::Assign {
