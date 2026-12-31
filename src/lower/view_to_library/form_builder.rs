@@ -2044,16 +2044,34 @@ fn helper_owned_selection(
 /// `options_for_select(list, selected: "a", disabled: ["b"])`. None for what Rails takes besides values, a lambda say.
 fn marked_options(entries: &[(Expr, Expr)], field_str: &str, norm_binds: &mut Vec<Expr>) -> Option<(Option<Expr>, bool)> {
     let (mut selected, mut disabled) = (None, None);
+    let mut given = Vec::new();
     for (key, value) in entries {
-        if matches!(&*value.node, ExprNode::Lambda { .. }) {
+        let called = matches!(&*value.node, ExprNode::Lambda { .. } | ExprNode::MethodRef { .. })
+            || matches!(&*value.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if matches!(method.as_str(), "lambda" | "proc"));
+        if called {
             return None;
         }
-        match str_or_sym_lit(key)?.as_str() {
-            "selected" => selected = Some(value.clone()),
-            "disabled" => disabled = Some(value.clone()),
+        let key = str_or_sym_lit(key)?;
+        // Not the expression itself, which the reads below ask for more than once.
+        let value = if matches!(&*value.node, ExprNode::Lit { .. }) {
+            value.clone()
+        } else {
+            let name = Symbol::from(format!("rh_{key}_given_{field_str}"));
+            let mut read = Expr::new(value.span, ExprNode::Var { id: VarId(0), name: name.clone() });
+            read.ty = value.ty.clone();
+            given.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign { target: crate::expr::LValue::Var { id: VarId(0), name }, value: value.clone() },
+            ));
+            read
+        };
+        match key.as_str() {
+            "selected" => selected = Some(value),
+            "disabled" => disabled = Some(value),
             _ => return None,
         }
     }
+    norm_binds.extend(given);
     let mut read = |value: Option<Expr>, name: String| match value {
         Some(value) => normalize_explicit_selected(value, &name, norm_binds),
         None => (None, false),
