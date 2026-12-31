@@ -44,7 +44,7 @@ fn base() -> emit_and_run::Overlay {
 end
 "##,
         )
-        .write("app/controllers/builders_controller.rb", "class BuildersController < ApplicationController\n  def show\n    @member = Member.new(\"A\", 3)\n    @none = nil\n  end\n\n  def late\n  end\n\n  def seen\n    @viewer = params[:viewer].to_s\n    @members = [Member.new(\"#{@viewer} on visit #{params[:visit]}\", 1)]\n  end\n\n  def cached\n    @title = params[:title].to_s\n  end\nend\n")
+        .write("app/controllers/builders_controller.rb", "class BuildersController < ApplicationController\n  def show\n    @member = Member.new(\"A\", 3)\n    @none = nil\n  end\n\n  def late\n  end\n\n  def seen\n    @viewer = params[:viewer].to_s\n    @members = [Member.new(\"#{@viewer} on visit #{params[:visit]}\", 1)]\n  end\n\n  def page\n    @member = Member.new(\"A\", 3)\n  end\n\n  def cached\n    @title = params[:title].to_s\n  end\nend\n")
         .write("app/views/members/_member.json.jbuilder", "json.extract! member, :name\njson.is_marked local_assigns.fetch(:marked, false)\n")
         .write(
             "app/views/builders/show.json.jbuilder",
@@ -64,12 +64,13 @@ end
 "##,
         )
         .write("app/views/builders/seen.json.jbuilder", "viewer = @viewer\njson.array! @members, partial: \"members/member\", as: :member, cached: ->(_member) { [\"member\", viewer] }\n")
+        .write("app/views/builders/page.html.erb", "<script>window.member = <%= raw(Jbuilder.encode { |json| json.first_name @member.name; json.last_name nil }) %>;</script>\n<p><%= @member.to_builder.target! %></p>\n")
         .write("app/views/builders/cached.json.jbuilder", "json.cache_root! \"builders\" do\n  json.title @title\nend\n")
         .write("app/views/builders/late.json.jbuilder", "json.title \"t\"\njson.cache_root! \"late\" do\n  json.title \"u\"\nend\n")
         .edit(
             "config/routes.rb",
             "Rails.application.routes.draw do\n",
-            "Rails.application.routes.draw do\n  get \"/builders/show\", to: \"builders#show\", defaults: { format: :json }\n  get \"/builders/late\", to: \"builders#late\", defaults: { format: :json }\n  get \"/builders/seen\", to: \"builders#seen\", defaults: { format: :json }\n  get \"/builders/cached\", to: \"builders#cached\", defaults: { format: :json }\n",
+            "Rails.application.routes.draw do\n  get \"/builders/show\", to: \"builders#show\", defaults: { format: :json }\n  get \"/builders/page\", to: \"builders#page\"\n  get \"/builders/late\", to: \"builders#late\", defaults: { format: :json }\n  get \"/builders/seen\", to: \"builders#seen\", defaults: { format: :json }\n  get \"/builders/cached\", to: \"builders#cached\", defaults: { format: :json }\n",
         )
 }
 
@@ -90,6 +91,12 @@ class BuildersControllerTest < ActionDispatch::IntegrationTest
     assert_equal '{"first_name":"A","last_name":null,"list_of":[{"the_number":1},{"the_number":2}]}', Member.report
     assert_equal '{"first_name":"A","nested_part":{"inner_key":1}}', Member.stepwise
     assert_equal '{"name":"B","first_age":4}', Member.new("B", 4).to_builder.target!
+  end
+
+  test "a page that embeds its JSON" do
+    get "/builders/page"
+    assert_includes response.body, '<script>window.member = {"first_name":"A","last_name":null};</script>'
+    assert_includes response.body, "<p>{&quot;name&quot;:&quot;A&quot;,&quot;first_age&quot;:3}</p>"
   end
 
   test "a cache keyed by a function tells its keys apart" do
@@ -115,7 +122,9 @@ end
 
 pub fn formatted_app() -> emit_and_run::Overlay {
     base()
-        .write("config/initializers/jbuilder.rb", "Jbuilder.key_format camelize: :lower\nJbuilder.ignore_nil\n")
+        .write("config/initializers/jbuilder.rb", "Jbuilder.ignore_nil\n")
+        // Where jbuilder's README writes it.
+        .write("config/environment.rb", "require_relative \"application\"\n\nRails.application.initialize!\n\nJbuilder.key_format camelize: :lower\n")
         .write(
             TEST,
             r##"require "test_helper"
@@ -131,6 +140,11 @@ class BuildersControllerTest < ActionDispatch::IntegrationTest
     assert_equal '{"title":""}', response.body
     get "/builders/seen", params: { viewer: "a", visit: 1 }
     assert_equal '[{"name":"a on visit 1","isMarked":false}]', response.body
+  end
+
+  test "and a page that embeds its JSON" do
+    get "/builders/page"
+    assert_includes response.body, '<script>window.member = {"firstName":"A"};</script>'
   end
 
   test "and every builder made in Ruby" do

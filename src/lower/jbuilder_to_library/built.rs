@@ -24,6 +24,8 @@ pub(crate) fn apply(app: &mut App, target: BuildTarget) -> Vec<Diagnostic> {
     };
     crate::lower::for_each_hook_body(app, &mut each);
     crate::lower::for_each_test_body(app, &mut each);
+    // A page that embeds its JSON.
+    app.views.iter_mut().filter(|v| !v.jbuilder).for_each(|v| each(&mut v.body));
     diags
 }
 
@@ -50,7 +52,7 @@ fn lower(body: &mut Expr, ctx: &Ctx, diags: &mut Vec<Diagnostic>) {
     }
     match held.as_slice() {
         [] => {}
-        [one] if one.as_str() == BUILDER || !names_local(body, BUILDER) => rename(body, one, &Symbol::from(BUILDER)),
+        [one] if one.as_str() == BUILDER || !(names_local(body, BUILDER) || read_under(body, one, BUILDER)) => rename(body, one, &Symbol::from(BUILDER)),
         _ => why = Some("more than one builder is held in a local here"),
     }
     // Another value the method calls `json` is no builder: only the builders' own blocks are rewritten then.
@@ -133,11 +135,13 @@ fn normalize(e: &mut Expr, ctx: &Ctx, why: &mut Option<&'static str>) {
     let inner = match block.take() {
         None => None,
         Some(block) => {
-            let ExprNode::Lambda { params, extra_params, rest_param: None, body, block_locals, .. } = &*block.node else {
+            // A `&->(json) { … }` keeps its own `return`, which a block written here would not.
+            let strict = matches!(block.hint(), Some(crate::expr::IrHint::StrictLambdaBlock));
+            let ExprNode::Lambda { params, extra_params, rest_param: None, block_param: None, body, block_locals, .. } = &*block.node else {
                 *why = Some("its block is not written out");
                 return;
             };
-            if params.len() > 1 || !extra_params.is_empty() {
+            if strict || params.len() > 1 || !extra_params.is_empty() {
                 *why = Some("its block does not take the builder alone");
                 return;
             }
