@@ -66,7 +66,7 @@ mod ivar_set;
 pub(crate) use ivar_set::controller_name_of;
 mod effects;
 pub(crate) mod diagnostics;
-pub(crate) use diagnostics::{datetime_local_time_reads, has_errors, reparsed_bound, warn_in_unreached_views};
+pub(crate) use diagnostics::{datetime_local_time_reads, has_errors, refuse_enum_grouped_calculations, reparsed_bound, warn_in_unreached_views};
 pub mod open_classes;
 pub(crate) mod forwarding;
 mod private_calls;

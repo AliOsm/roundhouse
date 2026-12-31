@@ -299,6 +299,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     if strict {
         crate::ingest::module_methods::drop_included(app);
         refused.extend(crate::lower::route_slugs::refuse_nilable(app, target));
+        refused.extend(crate::analyze::refuse_enum_grouped_calculations(app, target.as_str()));
     }
     refused
 }
