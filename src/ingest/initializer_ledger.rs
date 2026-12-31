@@ -1616,6 +1616,14 @@ pub fn ledger<V: Vfs + ?Sized>(
                     *verdict = Verdict::Consumed("Propshaft asset version");
                 }
             }
+            // Read with the assets, which report what they cannot read of them.
+            let read = |text: &str| ["config.assets.paths", "config.assets.integrity_hash_algorithm"].iter().any(|setting| text.contains(setting));
+            ledger.findings.retain(|f| !read(&f.statement));
+            for (head, verdict) in &mut ledger.verdicts {
+                if matches!(verdict, Verdict::Unconsumed) && read(head) {
+                    *verdict = Verdict::Consumed("Propshaft asset paths and integrity");
+                }
+            }
         }
     }
     for engine_dir in path_gems {

@@ -376,10 +376,7 @@ fn app_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, importmap: bool) -> IngestRe
             }
         }
     }
-    let configured = added_paths(vfs, dir, &[dir.join("config/application.rb")])?;
-    let initializers = dir.join("config/initializers");
-    let initializers = if vfs.is_dir(&initializers) { super::app::read_rb_files(vfs, &initializers)? } else { Vec::new() };
-    let initialized = added_paths(vfs, dir, &initializers)?;
+    let (configured, initialized) = every_added_path(vfs, dir)?;
     // A folder inside another on the list is not a root of its own (`LoadPath#dedup`, by the text of the path).
     let mut whole: Vec<&str> = if importmap { vec!["app/javascript", "vendor/javascript"] } else { Vec::new() };
     whole.extend(configured.iter().chain(&initialized).filter(|f| f.whole).map(|f| f.dir.as_str()));
@@ -417,6 +414,31 @@ fn app_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, importmap: bool) -> IngestRe
     let bare: Vec<String> = bare.iter().filter(|d| is_root(d, &bare)).map(|d| d.to_string()).collect();
     add_folders(vfs, dir, &bare, &mut assets)?;
     Ok(assets)
+}
+
+/// The folders `config/application.rb` adds, and the ones the initializers add.
+fn every_added_path<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<(Vec<Folder>, Vec<Folder>)> {
+    let configured = added_paths(vfs, dir, &[dir.join("config/application.rb")])?;
+    let initializers = dir.join("config/initializers");
+    let initializers = if vfs.is_dir(&initializers) { super::app::read_rb_files(vfs, &initializers)? } else { Vec::new() };
+    Ok((configured, added_paths(vfs, dir, &initializers)?))
+}
+
+/// The JavaScript under the folders assets are served from, by its path in the app, in the order `Dir[…].sort` gives.
+fn script_files<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Vec<String>> {
+    let (configured, initialized) = every_added_path(vfs, dir)?;
+    let mut folders = vec!["app/assets", "lib/assets", "vendor/assets", "app/javascript", "vendor/javascript"];
+    folders.extend(configured.iter().chain(&initialized).map(|f| f.dir.as_str()));
+    let mut files = Vec::new();
+    for root in folders.into_iter().map(|f| dir.join(f)).chain(super::engine_config::asset_dirs()) {
+        if vfs.is_dir(&root) {
+            super::app::collect_js_tree(vfs, &root, &mut files)?;
+        }
+    }
+    let mut files: Vec<String> = files.iter().filter_map(|f| Some(f.strip_prefix(dir).ok()?.to_str()?.to_string())).collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 /// One of `config.assets.paths`, `whole` where it is given from the app's root (`Rails.root.join`).
@@ -478,7 +500,11 @@ fn added_paths<V: Vfs + ?Sized>(vfs: &V, dir: &Path, files: &[PathBuf]) -> Inges
 
         fn visit_call_operator_write_node(&mut self, write: &ruby_prism::CallOperatorWriteNode<'pr>) {
             if constant_id_str(&write.read_name()) == "paths" && write.receiver().is_some_and(|r| is_config_assets(&r)) {
-                self.take(std::iter::once(write.value()));
+                if constant_id_str(&write.binary_operator()) == "+" {
+                    self.take(std::iter::once(write.value()));
+                } else {
+                    self.unread = true;
+                }
             }
             ruby_prism::visit_call_operator_write_node(self, write);
         }
@@ -513,6 +539,17 @@ fn is_config_assets(node: &Node<'_>) -> bool {
     })
 }
 
+/// `Rails.root`, or the `root` an application's own body answers; not an engine's.
+fn is_app_root(node: &Node<'_>) -> bool {
+    node.as_call_node().is_some_and(|root| {
+        constant_id_str(&root.name()) == "root"
+            && root.receiver().is_none_or(|owner| {
+                super::util::constant_path_of(&owner).is_some_and(|path| path == ["Rails"])
+                    || owner.as_call_node().is_some_and(|config| constant_id_str(&config.name()) == "config" && config.receiver().is_none())
+            })
+    })
+}
+
 /// `"app/components"`, `Rails.root.join("app", "components")`, either in a lone interpolation or with `.to_s`.
 fn path_of(node: &Node<'_>) -> Option<Folder> {
     if let Some(text) = string_value(node) {
@@ -529,7 +566,7 @@ fn path_of(node: &Node<'_>) -> Option<Folder> {
     let receiver = call.receiver()?;
     match constant_id_str(&call.name()) {
         "to_s" if call.arguments().is_none() => path_of(&receiver),
-        "join" if receiver.as_call_node().is_some_and(|root| constant_id_str(&root.name()) == "root") => {
+        "join" if is_app_root(&receiver) => {
             let parts: Option<Vec<String>> = call.arguments()?.arguments().iter().map(|a| string_value(&a)).collect();
             Some(Folder { dir: parts?.join("/").trim_end_matches('/').to_string(), whole: true })
         }
@@ -573,7 +610,13 @@ fn hash_pins<V: Vfs + ?Sized>(
     assets: &BTreeMap<String, Vec<u8>>,
     paths: &BTreeMap<String, String>,
 ) -> IngestResult<()> {
-    let algorithm = integrity_algorithm(vfs, dir)?;
+    let algorithm = match integrity_algorithm(vfs, dir) {
+        Ok(algorithm) => algorithm,
+        Err(error) => {
+            super::survey::continue_or_fail(error)?;
+            None
+        }
+    };
     for pin in pins.iter_mut().filter(|p| p.integrity == Integrity::OfAsset) {
         pin.integrity = Integrity::None;
         let (Some(algorithm), Some(logical)) = (algorithm.as_deref(), pin.path.strip_prefix("/assets/")) else { continue };
@@ -683,6 +726,19 @@ pub(super) fn ingest<V: Vfs + ?Sized>(
     let importmap = app.gem_lock.as_ref().is_some_and(|lock| lock.has("importmap-rails"));
     let assets = app_assets(vfs, dir, importmap)?;
     let paths = digested_paths(&assets, &version);
+    if importmap {
+        // Not reported here: only a map that enables integrity reads it, and `hash_pins` reports for the app's own.
+        let (algorithm, unread) = match integrity_algorithm(vfs, dir) {
+            Ok(algorithm) => (algorithm, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        let hash = |logical: &str, bytes: &[u8]| algorithm.as_deref().map(|a| integrity(a, &compile(logical, bytes, &paths)));
+        app.importmap_tables = crate::app::ImportmapTables {
+            files: script_files(vfs, dir)?,
+            assets: assets.iter().map(|(logical, bytes)| (logical.clone(), hash(logical, bytes))).collect(),
+            unread,
+        };
+    }
     if let Some(map) = app.importmap.as_mut() {
         if map.pins.iter().any(|p| p.integrity == Integrity::OfAsset) {
             hash_pins(vfs, dir, &mut map.pins, &assets, &paths)?;
