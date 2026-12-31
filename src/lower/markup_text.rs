@@ -810,7 +810,18 @@ impl<'a> Body<'a> {
                     ExprNode::Lit { value: Literal::Nil } => Vec::new(),
                     node => vec![Expr { node: Box::new(node), ..old }],
                 };
-                exprs.push(escape);
+                // Not after the branch's own value, which is the `if`'s where that is read.
+                match exprs.pop() {
+                    Some(last) if !mentions(&last, name) => exprs.extend([escape, last]),
+                    Some(last) if !matches!(&*last.node, ExprNode::Assign { .. } | ExprNode::OpAssign { .. }) => {
+                        let value = Symbol::from("__branch_value");
+                        let var = |ty: &Option<Ty>| Expr { ty: ty.clone(), ..Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: value.clone() }) };
+                        let shown = var(&last.ty);
+                        exprs.push(Expr::new(span, ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: value.clone() }, value: last }));
+                        exprs.extend([escape, shown]);
+                    }
+                    last => exprs.extend(last.into_iter().chain([escape])),
+                }
                 *text_side.node = ExprNode::Seq { exprs };
                 self.vars.insert(name.clone(), Kind::Markup);
             } else {
@@ -1290,6 +1301,17 @@ fn assigned_locals(e: &Expr, out: &mut Vec<Symbol>) {
         out.push(name.clone());
     }
     e.node.for_each_child(&mut |c| assigned_locals(c, out));
+}
+
+fn mentions(e: &Expr, name: &Symbol) -> bool {
+    let here = match &*e.node {
+        ExprNode::Var { name: read, .. } => read == name,
+        ExprNode::Assign { target: LValue::Var { name: set, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name: set, .. }, .. } => set == name,
+        _ => false,
+    };
+    let mut found = here;
+    e.node.for_each_child(&mut |child| found |= mentions(child, name));
+    found
 }
 
 fn marks_text(e: &Expr) -> bool {

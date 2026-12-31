@@ -30,6 +30,7 @@ const INDEX: &str = r##"<p>a<%= link_to "&laquo; <b>".html_safe, params[:url], r
 <p>l<%= params[:on] ? link_to((params[:url] ? "&uarr;".html_safe : params[:name]), "/a") : "&ndash;".html_safe %></p>
 <p>m<%= link_to((params[:on] ? ((f = -> { "<b>s</b>".html_safe }); "<b>on</b>".html_safe) : "off".html_safe), "/") %><% f = -> { params[:name] } %><%= params[:on] ? f.call : "<i>x</i>".html_safe %></p>
 <p>n<% kept = "old" %><%= link_to(params[:on] ? (kept = "<b>on</b>".html_safe) : "off", "/") %></p>
+<p>o<% kept = "<old>" %><%= link_to(params[:on] ? (kept = "<b>on</b>".html_safe) : kept, "/") %></p>
 "##;
 
 const ANSWERS: &str = r##"require "test_helper"
@@ -55,7 +56,8 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       'k<a href="/a">&uarr;</a>',
       'l<a href="/a">&uarr;</a>',
       'm<a href="/"><b>on</b></a>&lt;n&gt;',
-      'n<a href="/"><b>on</b></a>'
+      'n<a href="/"><b>on</b></a>',
+      'o<a href="/"><b>on</b></a>'
     ], shown
   end
 
@@ -75,7 +77,8 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       'k<a href="/b">&lt;n&gt;</a>',
       'l&ndash;',
       'm<a href="/">off</a><i>x</i>',
-      'n<a href="/">off</a>'
+      'n<a href="/">off</a>',
+      'o<a href="/">&lt;old&gt;</a>'
     ], shown
   end
 end
