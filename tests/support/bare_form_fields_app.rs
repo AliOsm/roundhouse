@@ -35,7 +35,6 @@ const CONTROLLER: &str = r##"class BooksController < ApplicationController
     @blank = Book.new
     @blank.valid?
     @other = params[:other] ? Book.new(title: "o") : nil
-    @kinds = [["Old", "old"], ["New", "new"]]
   end
 end
 "##;
@@ -60,8 +59,8 @@ const PAGE: &str = r##"<p><%= text_field :book, :title %></p>
 <p><%= check_box :book, :lent, { class: "c", autocomplete: "off" }, "yes", "no" %></p>
 <p><%= label :book, :title %><%= label :query, :word, "W", class: "x" %></p>
 <p><%= label :book, :kind do %><b>K</b><% end %></p>
-<p><%= select :book, :kind, @kinds, include_blank: true %></p>
-<p><%= select "query", "kind", @kinds, selected: "old" %></p>
+<p><%= select :book, :kind, [["Old", "old"], ["New", "new"]], include_blank: true %></p>
+<p><%= select "query", "kind", [["Old", "old"], ["New", "new"]], selected: "old" %></p>
 <p><%= text_field :blank, :title %></p>
 <p><%= content_tag(:u, text_field(:book, :title)) %></p>
 <p><%= content_tag(:u) { text_field(:other, :title) } %></p>
