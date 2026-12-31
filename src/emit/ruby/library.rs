@@ -15614,6 +15614,33 @@ fn emit_library_class_decl_with_nested(
     emit_library_class_decl_in(lc, app, &app.library_classes, &[], &[], out_path, synthesized_siblings, nested)
 }
 
+/// Whether `lc` is a table-backed or ActiveRecord::Base-inheriting model class
+/// (excluding tableless `ActiveModel::Model` form objects whose superclass chain
+/// terminates without `ActiveRecord::Base`).
+fn is_active_record_model<'a>(app: &'a App, lc: &LibraryClass) -> Option<&'a crate::dialect::Model> {
+    let model = app.models.iter().find(|m| m.name == lc.name)?;
+    let mut cur = lc.parent.as_ref().or(model.parent.as_ref());
+    let mut hops = 0usize;
+    while let Some(parent) = cur {
+        if parent.0.as_str() == "ActiveRecord::Base" {
+            return Some(model);
+        }
+        hops += 1;
+        if hops > 32 {
+            return None;
+        }
+        let next_lc = app.library_classes.iter().find(|c| &c.name == parent);
+        let next_model = app.models.iter().find(|m| &m.name == parent);
+        if next_lc.is_none() && next_model.is_none() {
+            return app.schema.tables.contains_key(&model.table.0).then_some(model);
+        }
+        cur = next_lc
+            .and_then(|c| c.parent.as_ref())
+            .or_else(|| next_model.and_then(|m| m.parent.as_ref()));
+    }
+    None
+}
+
 /// Render an indented method with named visibility directives that cannot leak
 /// to neighboring definitions. Explicitly public constructor/copy hooks need a
 /// directive too, because Ruby makes those instance methods private by default.
@@ -17340,20 +17367,26 @@ fn emit_library_class_decl_inner(
         if let Some(name) = m.replaced_name() {
             owned.get_or_insert_with(|| m.clone()).name = Symbol::from(name);
         }
-        // On CRuby/JRuby, record user-supplied values in synthesized model
+        // On CRuby/JRuby, record user-supplied values in synthesized ActiveRecord
         // column/attribute writers so `attribute_came_from_user?` tracks
         // same-value assignments (`record.title = record.title`) and
         // `read_attribute_before_type_cast` reflects subsequent direct writes
         // (including `nil` and raw input before encryption/casting) while
         // keeping writer ownership on the model class for direct hydration.
-        if app.native_object_extend
+        // Tableless ActiveModel forms are excluded (they do not inherit
+        // `ActiveRecord::Base`).
+        let ar_model = if app.native_object_extend { is_active_record_model(app, lc) } else { None };
+        let wrap_ar_init = ar_model.is_some()
+            && m.receiver == MethodReceiver::Instance
+            && m.name_span.is_synthetic()
+            && m.name.as_str() == "initialize";
+        if let Some(model) = ar_model
             && m.receiver == MethodReceiver::Instance
             && m.name_span.is_synthetic()
             && m.params.len() == 1
             && !m.params[0].rest
             && !m.params[0].from_keyword
             && !m.params[0].from_kwrest
-            && let Some(model) = app.models.iter().find(|model| model.name == lc.name)
             && let Some((col, is_raw_write_super)) = m
                 .name
                 .as_str()
@@ -17402,7 +17435,7 @@ fn emit_library_class_decl_inner(
                         recv: None,
                         method: Symbol::from("_rh_note_user_input"),
                         args: vec![
-                            Expr::new(span, ExprNode::Lit { value: Literal::Str { value: col.to_string() } }),
+                            Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(col) } }),
                             Expr::new(span, ExprNode::Var { name: param_name, id: crate::ident::VarId(0) }),
                         ],
                         block: None,
@@ -17412,14 +17445,13 @@ fn emit_library_class_decl_inner(
                 seq_exprs.push(Expr::new(span, ExprNode::Var { name: res_sym, id: crate::ident::VarId(0) }));
                 copy.body = Expr::new(span, ExprNode::Seq { exprs: seq_exprs });
             }
-        } else if app.native_object_extend
+        } else if ar_model.is_some()
             && m.receiver == MethodReceiver::Instance
             && m.name_span.is_synthetic()
             && m.name.as_str() == "[]="
             && m.params.len() == 2
             && !m.params[0].rest
             && !m.params[1].rest
-            && app.models.iter().any(|model| model.name == lc.name)
         {
             let copy = owned.get_or_insert_with(|| m.clone());
             let name_param = copy.params[0].name.clone();
@@ -17443,7 +17475,7 @@ fn emit_library_class_decl_inner(
                 span,
                 ExprNode::Send {
                     recv: None,
-                    method: Symbol::from("_rh_note_user_input"),
+                    method: Symbol::from("_rh_note_indexed_user_input"),
                     args: vec![
                         Expr::new(span, ExprNode::Var { name: name_param, id: crate::ident::VarId(0) }),
                         Expr::new(span, ExprNode::Var { name: val_param, id: crate::ident::VarId(0) }),
@@ -17455,7 +17487,34 @@ fn emit_library_class_decl_inner(
             seq_exprs.push(Expr::new(span, ExprNode::Var { name: res_sym, id: crate::ident::VarId(0) }));
             copy.body = Expr::new(span, ExprNode::Seq { exprs: seq_exprs });
         }
-        render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
+        if wrap_ar_init {
+            let rendered = super::emit_method(owned.as_ref().unwrap_or(m));
+            let lines: Vec<&str> = rendered.lines().collect();
+            if lines.len() >= 2 && lines.first().is_some_and(|l| l.starts_with("def ")) && lines.last() == Some(&"end") {
+                writeln!(s, "{body_pad}{}", lines[0]).unwrap();
+                writeln!(s, "{body_pad}  __rh_prev_init = ::Fiber[:__rh_in_init]").unwrap();
+                writeln!(s, "{body_pad}  ::Fiber[:__rh_in_init] = self").unwrap();
+                for line in &lines[1..lines.len() - 1] {
+                    if line.is_empty() {
+                        writeln!(s).unwrap();
+                    } else {
+                        writeln!(s, "{body_pad}{line}").unwrap();
+                    }
+                }
+                writeln!(s, "{body_pad}ensure").unwrap();
+                writeln!(s, "{body_pad}  ::Fiber[:__rh_in_init] = __rh_prev_init").unwrap();
+                writeln!(s, "{body_pad}end").unwrap();
+                if matches!(m.visibility, MethodVisibility::Public) {
+                    writeln!(s, "{body_pad}public :initialize").unwrap();
+                } else if matches!(m.visibility, MethodVisibility::Protected) {
+                    writeln!(s, "{body_pad}protected :initialize").unwrap();
+                }
+            } else {
+                render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
+            }
+        } else {
+            render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
+        }
         if super::record_reads::marks_as_written(lc, m) {
             writeln!(s, "{body_pad}alias_method :_attributes_as_written, :attributes").unwrap();
         }

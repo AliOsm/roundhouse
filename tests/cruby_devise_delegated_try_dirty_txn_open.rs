@@ -190,11 +190,15 @@ class EntryTest < ActiveSupport::TestCase
     fresh.title = nil
     assert_nil fresh.read_attribute_before_type_cast(:title)
 
-    # Regression: custom writer super(value.strip) is not overwritten by
+    # Regression: bare Entry.new does not mark columns as came_from_user?,
+    # custom writer super(value.strip) is not overwritten by
     # assign_attributes, alias_attribute resolves to the canonical column in
     # both directions, and invalid enum assignment raises without committing
     # bogus before_type_cast input.
     aliased = Entry.new
+    assert_equal false, aliased.attribute_came_from_user?(:title)
+    assert_equal false, aliased.public_send(:title_came_from_user?)
+    assert_equal false, aliased.secret_score_came_from_user?
     aliased.assign_attributes(title: "  first  ")
     assert_equal "first", aliased.read_attribute_before_type_cast(:title)
     assert_equal "first", aliased.read_attribute_before_type_cast(:caption)
@@ -213,6 +217,9 @@ class EntryTest < ActiveSupport::TestCase
     aliased[:title] = "third"
     assert_equal "third", aliased.public_send("title_before_type_cast")
     assert_equal "third", aliased.read_attribute_before_type_cast(:title)
+    aliased[:unknown_col] = "ignored"
+    assert_equal false, aliased.attribute_came_from_user?(:unknown_col)
+    assert_nil aliased.read_attribute_before_type_cast(:unknown_col)
     aliased.write_attribute(:title, "fourth")
     assert_equal "fourth", aliased.read_attribute_before_type_cast(:title)
 

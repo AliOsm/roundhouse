@@ -1132,9 +1132,12 @@ module ActiveRecord
       @persisted = false
       @destroyed = false
       if attrs.is_a?(Hash) && !attrs.empty? && !attrs.equal?(HYDRATE_ATTRS) && !attrs.equal?(EMPTY_ATTRS)
-        fu = {}
-        attrs.each { |k, v| fu[self.class._resolve_attribute_alias(k.to_s)] = v }
-        @__rh_from_user = fu
+        fu = nil
+        attrs.each do |k, v|
+          canon = self.class._resolve_attribute_alias(k.to_s)
+          (fu ||= {})[canon] = v if has_attribute?(canon.to_sym)
+        end
+        @__rh_from_user = fu if fu
       end
     end
 
@@ -1760,9 +1763,25 @@ module ActiveRecord
     end
 
     def _rh_note_user_input(key, value)
-      canon = self.class._resolve_attribute_alias(key.to_s)
+      if ::Fiber[:__rh_in_init].equal?(self)
+        return nil if @__rh_from_user.nil?
+        raw_key = key.is_a?(::Symbol) ? key.name : key.to_s
+        canon = self.class._resolve_attribute_alias(raw_key)
+        return nil unless @__rh_from_user.key?(canon)
+        @__rh_from_user[canon] = value
+        @__rh_noting_set[canon] = true if @__rh_noting_set
+        return nil
+      end
+      raw_key = key.is_a?(::Symbol) ? key.name : key.to_s
+      canon = self.class._resolve_attribute_alias(raw_key)
       (@__rh_from_user ||= {})[canon] = value
       @__rh_noting_set[canon] = true if @__rh_noting_set
+      nil
+    end
+
+    def _rh_note_indexed_user_input(key, value)
+      canon = self.class._resolve_attribute_alias(key.to_s)
+      _rh_note_user_input(canon, value) if has_attribute?(canon.to_sym)
       nil
     end
 
@@ -2510,6 +2529,7 @@ module ActiveRecord
     end
 
     def _assign_attributes_hash(attributes)
+      return super unless attributes.is_a?(Hash) && !attributes.empty?
       prev = @__rh_noting_set
       noted = {}
       @__rh_noting_set = noted
@@ -2518,12 +2538,10 @@ module ActiveRecord
       ensure
         @__rh_noting_set = prev
       end
-      if attributes.is_a?(Hash) && !attributes.empty?
-        fu = (@__rh_from_user ||= {})
-        attributes.each do |name, value|
-          canon = self.class._resolve_attribute_alias(name.to_s)
-          fu[canon] = value unless noted.key?(canon)
-        end
+      fu = (@__rh_from_user ||= {})
+      attributes.each do |name, value|
+        canon = self.class._resolve_attribute_alias(name.to_s)
+        fu[canon] = value if !noted.key?(canon) && has_attribute?(canon.to_sym)
       end
       res
     end
