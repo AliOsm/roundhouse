@@ -3928,6 +3928,7 @@ end
         false
     };
     let callbacks = super::after_initialize::read_all(vfs, dir, &app.library_class_files)?;
+    let tag_builder_included_namespaces = super::load_hooks::prepare_turbo_streams_tag_builder(&mut app);
     let sources = std::sync::Arc::new(super::sources::snapshot());
     let const_resolver =
         crate::analyze::ConstResolverTask::start(std::sync::Arc::clone(&sources));
@@ -4254,7 +4255,13 @@ end
         let name = c.name.0.as_str();
         name.split("::").next().unwrap_or(name).to_string()
     }));
+    callback_constants.extend(tag_builder_included_namespaces);
     let class_evals_taken = keep_initializer_defined(&mut app, dir, &sources, &gem_mounts, initializer_defined, &initializer_mixed_in, class_eval_openings, &callback_constants);
+    // After every library class (app/models, lib/, source gems, and
+    // initializer-defined modules) is in `app.library_classes`, check included
+    // modules for reserved `Turbo::Streams::TagBuilder` overrides and commit
+    // admitted reopens.
+    super::load_hooks::finalize_turbo_streams_tag_builder(&mut app);
     // `self.queue_adapter =` on ApplicationJob (see `App::queue_adapter`).
     apply_application_job_queue_adapter(&mut app);
     // Solid Queue's recurring tasks (`recurring_schedule`), started by the

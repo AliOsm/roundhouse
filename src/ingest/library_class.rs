@@ -4750,6 +4750,40 @@ pub(super) fn walk_decl_body<'pr>(
     walk_decl_body_with_visibility(body, owner, file, mode, &visibility)
 }
 
+/// Walk the Prism statement body of an `ActiveSupport.on_load(:turbo_streams_tag_builder)`
+/// block directly (without synthetic `class ... end` string wrapping) into a
+/// `Turbo::Streams::TagBuilder` reopen `LibraryClass`.
+pub(super) fn walk_tag_builder_block(
+    body: Option<ruby_prism::Node<'_>>,
+    file: &str,
+    span: Span,
+) -> IngestResult<LibraryClass> {
+    let owner = ClassId(Symbol::from(super::load_hooks::TURBO_STREAMS_TAG_BUILDER_CLASS));
+    let visibility = Visibility::resolve_library_carrying(body.as_ref(), file, None, Some(&owner))?;
+    let DeclBody {
+        includes,
+        mut ran,
+        methods,
+        constants,
+        unknown_calls,
+        class_body_calls: _,
+        class_attributes: _,
+        noted: _,
+        conditional_definitions,
+        is_sorbet_generic: _,
+        includes_view_helpers,
+    } = walk_decl_body_with_visibility(body, &owner, file, DeclBodyMode::Instance, &visibility)?;
+    ran.take_walked(constants, includes, unknown_calls);
+    Ok(LibraryClass {
+        parent_span: span,
+        ran,
+        conditional_definitions,
+        includes_view_helpers,
+        ..LibraryClass::new(owner)
+    }
+    .with_methods(methods))
+}
+
 /// A `class << self` an `included do` block may hoist: nothing in it but
 /// `def`s, visibility markers and `define_method` loops the decl walk
 /// unrolls (`define_method_loop`). Any other statement the walk would drop.

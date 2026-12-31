@@ -297,6 +297,7 @@ pub struct ViewLowerCtx<'a> {
     route_helper_names: std::rc::Rc<crate::det::HashSet<String>>,
     app_helper_names: std::rc::Rc<crate::det::HashSet<String>>,
     view_context_helpers: std::rc::Rc<crate::det::HashSet<String>>,
+    custom_turbo_stream_actions: std::rc::Rc<crate::det::HashSet<String>>,
     direct_route_helpers: std::rc::Rc<crate::det::HashSet<String>>,
     i18n: std::rc::Rc<crate::i18n::FormI18n>,
     /// Generated RouteHelpers function name -> how many REQUIRED
@@ -451,6 +452,9 @@ impl<'a> ViewLowerCtx<'a> {
                 app.helper_method_index.keys().map(|n| n.as_str().to_string()).collect(),
             ),
             view_context_helpers: std::rc::Rc::new(view_context_helpers(app)),
+            custom_turbo_stream_actions: std::rc::Rc::new(
+                crate::lower::turbo_stream_forms::custom_turbo_stream_actions(&app.library_classes),
+            ),
             direct_route_helpers: std::rc::Rc::new(
                 crate::lower::routes::direct_helper_names(app)
                     .into_iter()
@@ -1398,6 +1402,8 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         // action views don't yield, so an empty name is fine for them.
         arg_name: if is_action_view { String::new() } else { arg_name.clone() },
         resource_dir: dir.to_string(),
+        synthetic_view_call: view.synthetic_view_call,
+        lookup_prefixes: app.view_lookup_prefixes.get(&view.name).cloned().unwrap_or_default(),
         accumulator,
         form_records: Vec::new(),
         nullable_locals: nullable,
@@ -1422,6 +1428,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         route_helper_names: lx.route_helper_names.clone(),
         app_helper_names: lx.app_helper_names.clone(),
         view_context_helpers: lx.view_context_helpers.clone(),
+        custom_turbo_stream_actions: lx.custom_turbo_stream_actions.clone(),
         direct_route_helpers: lx.direct_route_helpers.clone(),
         i18n: lx.i18n.clone(),
         route_helper_arity: lx.route_helper_arity.clone(),
@@ -2804,6 +2811,38 @@ pub(crate) fn insert_framework_stubs(
     );
     tag_all_method(&mut av_base);
     classes.insert(ClassId(Symbol::from("ActionView::Base")), av_base);
+
+    // `Turbo::Streams::TagBuilder.new(Turbo::Streams::ViewContext.new(ActionController::Current.controller, ...))`
+    // emitted by view lowering for custom `on_load(:turbo_streams_tag_builder)` actions.
+    {
+        let ac_current = classes.entry(ClassId(Symbol::from("ActionController::Current"))).or_default();
+        ac_current
+            .class_methods
+            .entry(Symbol::from("controller"))
+            .or_insert_with(|| fn_sig(vec![], untyped.clone()));
+        ac_current
+            .class_method_kinds
+            .entry(Symbol::from("controller"))
+            .or_insert(AccessorKind::Method);
+
+        let vc_id = ClassId(Symbol::from("Turbo::Streams::ViewContext"));
+        let vc = classes.entry(vc_id.clone()).or_default();
+        vc.class_methods
+            .entry(Symbol::from("new"))
+            .or_insert_with(|| fn_sig(vec![], Ty::Class { id: vc_id.clone(), args: vec![].into() }));
+        vc.class_method_kinds
+            .entry(Symbol::from("new"))
+            .or_insert(AccessorKind::Method);
+
+        let tb_id = ClassId(Symbol::from("Turbo::Streams::TagBuilder"));
+        let tb = classes.entry(tb_id.clone()).or_default();
+        tb.class_methods
+            .entry(Symbol::from("new"))
+            .or_insert_with(|| fn_sig(vec![], Ty::Class { id: tb_id.clone(), args: vec![].into() }));
+        tb.class_method_kinds
+            .entry(Symbol::from("new"))
+            .or_insert(AccessorKind::Method);
+    }
 
     // RouteHelpers — every `_path` / `_url` helper returns String.
     // Catch-all: the typer's `Class { id }` lookup returns Untyped if
@@ -8300,6 +8339,13 @@ pub(super) struct ViewCtx {
     pub(super) nested_assigned_locals: Vec<String>,
     pub(super) arg_name: String,
     pub(super) resource_dir: String,
+    /// True only for compiler-synthesized views from `lower::view_calls`
+    /// (`View::synthetic_view_call`). Real app templates — even in a folder
+    /// named `stream_calls/` or `test_calls/` — stay `false`.
+    pub(super) synthetic_view_call: bool,
+    /// Controller lookup prefixes attached to synthetic views (`lower::view_calls`),
+    /// passed through to `Turbo::Streams::ViewContext.new(..., prefixes: ...)`.
+    pub(super) lookup_prefixes: Vec<String>,
     /// Name of the local that accumulates output via `<<`. The
     /// top-level method body uses `io`; inside `form_with do |form|
     /// … end` blocks (and other capture-style helpers) the inner
@@ -8416,6 +8462,9 @@ pub(super) struct ViewCtx {
     /// The methods a gem mixes into `ActionView::Base` (`on_load(:action_view) { include M }`), which a template calls
     /// on a view context at request time.
     pub(super) view_context_helpers: std::rc::Rc<crate::det::HashSet<String>>,
+    /// Custom actions contributed to `Turbo::Streams::TagBuilder` via
+    /// `ActiveSupport.on_load(:turbo_streams_tag_builder)`.
+    pub(super) custom_turbo_stream_actions: std::rc::Rc<crate::det::HashSet<String>>,
     /// The app's `direct` route helpers (`lower::routes::direct_helper_names`).
     /// Their bodies are the blocks the app wrote, which read what they're
     /// handed (campfire's `fresh_user_avatar` reads `user.updated_at`), so

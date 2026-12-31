@@ -42,5 +42,6 @@ pub fn ingest_jbuilder(source: &str, rel_path: &Path, file: &str) -> IngestResul
         broadcast_locals: Vec::new(),
         any_record: false,
         jbuilder: true,
+        synthetic_view_call: false,
     })
 }

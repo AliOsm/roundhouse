@@ -37,6 +37,7 @@ fn helper_app(view_body: Expr) -> App {
         broadcast_locals: Vec::new(),
         any_record: false,
         jbuilder: false,
+        synthetic_view_call: false,
     });
     app
 }
