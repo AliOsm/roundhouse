@@ -1404,7 +1404,7 @@ fn report_body_statements(app: &App, target: BuildTarget) {
             && (matches!(&*call.node, ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str().starts_with('$'))
                 || (!ruby_library_emit && (class_side_write(call) || crate::ingest::singleton_mixins::mixed_in(call).is_some())))
     };
-    // A library class's body, and a model's: only a plain Ruby one has statements marked so there.
+    // A library class's body, and a model's.
     let in_classes = app.library_classes.iter().flat_map(|lc| lc.calls().map(move |call| (&lc.name, call)));
     let in_models = app.models.iter().flat_map(|m| m.body.iter().filter_map(move |item| match item {
         crate::dialect::ModelBodyItem::Unknown { expr, .. } => Some((&m.name, expr)),
