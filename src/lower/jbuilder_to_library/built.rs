@@ -45,6 +45,9 @@ fn lower(body: &mut Expr, ctx: &Ctx, diags: &mut Vec<Diagnostic>) {
     let mut held = Vec::new();
     builder_locals(body, body, &mut held);
     held.dedup();
+    if held.iter().any(|name| times_assigned(body, name) > 1) {
+        why = Some("the local that holds it is assigned another value too");
+    }
     match held.as_slice() {
         [] => {}
         [one] if one.as_str() == BUILDER || !names_local(body, BUILDER) => rename(body, one, &Symbol::from(BUILDER)),
@@ -70,6 +73,16 @@ fn lower(body: &mut Expr, ctx: &Ctx, diags: &mut Vec<Diagnostic>) {
 }
 
 fn each_builder(e: &mut Expr, ctx: &Ctx) -> bool {
+    let empty = |e: &Expr| matches!(&*e.node, ExprNode::Send { recv: Some(recv), method, block: None, .. } if is_class(recv) && method.as_str() == "new");
+    // An empty builder that is read at once is `{}`; handed on, it is written to where its calls are not seen.
+    if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node
+        && empty(recv)
+    {
+        return args.is_empty() && matches!(method.as_str(), "target!" | "attributes!" | "to_json" | "as_json");
+    }
+    if empty(e) {
+        return false;
+    }
     if matches!(&*e.node, ExprNode::Send { recv: Some(recv), .. } if is_class(recv)) {
         return tree::rewrite(e, ctx).is_some();
     }
@@ -176,6 +189,12 @@ fn writes_to(e: &Expr, name: &Symbol) -> bool {
             && !matches!(method.as_str(), "target!" | "attributes!" | "to_json" | "as_json" | "nil?" | "is_a?"));
     e.node.for_each_child(&mut |c| found = found || writes_to(c, name));
     found
+}
+
+fn times_assigned(e: &Expr, name: &Symbol) -> usize {
+    let mut times = usize::from(matches!(&*e.node, ExprNode::Assign { target: LValue::Var { name: n, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name: n, .. }, .. } if n == name));
+    e.node.for_each_child(&mut |c| times += times_assigned(c, name));
+    times
 }
 
 fn names_local(e: &Expr, name: &str) -> bool {

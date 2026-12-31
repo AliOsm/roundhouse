@@ -229,7 +229,10 @@ module ActionView
     # namespace.
     def self.jbuilder_cache_key(template, key)
       controller = ActionView::ViewHelpers.fragment_controller
-      ActiveSupport::Cache.expand_cache_key(controller.combined_fragment_cache_key([ template, key ]), :jbuilder)
+      # The digest of the app's views where Rails has the template's own: what a deploy changed is not read back.
+      digest = ActionController::Base::VIEWS_DIGEST
+      name = digest.empty? ? template : "#{template}:#{digest}"
+      ActiveSupport::Cache.expand_cache_key(controller.combined_fragment_cache_key([ name, key ]), :jbuilder)
     end
 
     # One element of a collection rendered with `cached:`, by the partial and the element's own key.

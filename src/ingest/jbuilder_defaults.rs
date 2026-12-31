@@ -71,6 +71,10 @@ pub(super) fn read<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Vec<Exp
                 continue;
             }
             let arguments = call.arguments().map(|a| &source[a.location().start_offset()..a.location().end_offset()]).unwrap_or("");
+            // A formatter that makes builders would be put into the builders it makes.
+            if arguments.contains("Jbuilder") {
+                continue;
+            }
             let statement = format!("json.{name}({arguments})");
             out.push(ingest_ruby_program(&statement, "<jbuilder settings>")?);
             read += 1;

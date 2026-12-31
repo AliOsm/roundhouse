@@ -168,6 +168,16 @@ pub(super) fn rewrite(e: &mut Expr, ctx: &Ctx) -> Option<()> {
             }
         }
     }
+    // One a template makes starts with the app's settings too; a builder made in Ruby has been given them already.
+    if !ctx.template.is_empty()
+        && let ExprNode::Send { recv: Some(recv), block: Some(block), .. } = &mut *e.node
+        && matches!(&*recv.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Jbuilder")
+        && let ExprNode::Lambda { body, .. } = &mut *block.node
+    {
+        let mut settled: Vec<Expr> = ctx.defaults.iter().cloned().collect();
+        settled.push(body.clone());
+        *body = seq(settled);
+    }
     if is_json_receiver_call(e) && renders_partial(e) {
         *e = by_text(e, ctx)?;
         return Some(());
@@ -292,8 +302,8 @@ fn statement(name: &str, mut args: Vec<Expr>, block: Option<Expr>, ctx: &Ctx) ->
         ("cache!" | "cache_if!" | "cache_root!", _, Some(block)) if takes(&block, 0) => {
             let ExprNode::Lambda { body, .. } = *block.node else { return None };
             // The arguments first, as Ruby evaluates them whether or not anything is cached.
-            // Not an option or a key that only reads (`expires_in: 5.minutes`), which nothing here uses.
-            args.retain(|arg| !super::is_literal_value(arg) && !super::only_reads(arg));
+            // Nor options that only read (`expires_in: 5.minutes`), which nothing here uses.
+            args.retain(|arg| !super::is_literal_value(arg) && !(extract_hash(arg).is_some() && super::only_reads(arg)));
             for arg in &mut args {
                 // Not left as keywords, which stand only in a call.
                 if let ExprNode::Hash { kwargs, .. } = &mut *arg.node {

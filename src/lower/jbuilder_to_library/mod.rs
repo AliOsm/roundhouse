@@ -4430,7 +4430,10 @@ fn emit_present_array_partial(
 
     let mut all = vec![(item_var.clone(), var_ref(item_var.clone()))];
     all.extend(locals.iter().cloned());
-    let partial_call = cached_element(locals, partial_path, item_var, partial_call(partial_path, all, ctx));
+    // Not the name as written: `partial: "row"` is another template in another folder's page. As Rails' digest path spells it.
+    let (folder, base) = partial_path.rsplit_once('/').unwrap_or((ctx.resource_dir.as_str(), partial_path));
+    let identity = format!("{folder}/_{base}");
+    let partial_call = cached_element(locals, &identity, item_var, partial_call(partial_path, all, ctx));
 
     let block = Expr::new(
         Span::synthetic(),

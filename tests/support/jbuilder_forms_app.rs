@@ -44,7 +44,7 @@ fn base() -> emit_and_run::Overlay {
 end
 "##,
         )
-        .write("app/controllers/builders_controller.rb", "class BuildersController < ApplicationController\n  def show\n    @member = Member.new(\"A\", 3)\n    @none = nil\n  end\n\n  def late\n  end\n\n  def seen\n    @viewer = params[:viewer].to_s\n    @members = [Member.new(\"seen by #{@viewer}\", 1)]\n  end\n\n  def cached\n    @title = params[:title].to_s\n  end\nend\n")
+        .write("app/controllers/builders_controller.rb", "class BuildersController < ApplicationController\n  def show\n    @member = Member.new(\"A\", 3)\n    @none = nil\n  end\n\n  def late\n  end\n\n  def seen\n    @viewer = params[:viewer].to_s\n    @members = [Member.new(\"#{@viewer} on visit #{params[:visit]}\", 1)]\n  end\n\n  def cached\n    @title = params[:title].to_s\n  end\nend\n")
         .write("app/views/members/_member.json.jbuilder", "json.extract! member, :name\njson.is_marked local_assigns.fetch(:marked, false)\n")
         .write(
             "app/views/builders/show.json.jbuilder",
@@ -74,7 +74,9 @@ end
 }
 
 pub fn app() -> emit_and_run::Overlay {
-    base().write(
+    // Its own test environment caches, which the harness leaves to it.
+    let caching = "Rails.application.configure do\n  config.enable_reloading = false\n  config.eager_load = false\n  config.consider_all_requests_local = true\n  config.action_controller.perform_caching = true\n  config.cache_store = :memory_store\nend\n";
+    base().write("config/environments/test.rb", caching).write(
         TEST,
         r##"require "test_helper"
 
@@ -91,21 +93,20 @@ class BuildersControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "a cache keyed by a function tells its keys apart" do
-    ActionController::Base.perform_caching = true
-    Rails.cache.clear
-    %w[a b a].each do |viewer|
-      get "/builders/seen", params: { viewer: viewer }
-      assert_equal %([{"name":"seen by #{viewer}","is_marked":false}]), response.body
+    [["a", 1, "a on visit 1"], ["b", 2, "b on visit 2"], ["a", 3, "a on visit 1"]].each do |viewer, visit, name|
+      get "/builders/seen", params: { viewer: viewer, visit: visit }
+      assert_equal %([{"name":"#{name}","is_marked":false}]), response.body
     end
-  ensure
-    ActionController::Base.perform_caching = false
   end
 
   test "cache_root! where the controller does not cache" do
+    ActionController::Base.perform_caching = false
     get "/builders/cached", params: { title: "a" }
     assert_equal '{"title":"a"}', response.body
     get "/builders/late"
     assert_equal '{"title":"u"}', response.body
+  ensure
+    ActionController::Base.perform_caching = true
   end
 end
 "##,
@@ -128,8 +129,8 @@ class BuildersControllerTest < ActionDispatch::IntegrationTest
   test "and a cached template, cached or not" do
     get "/builders/cached", params: { title: nil }
     assert_equal '{"title":""}', response.body
-    get "/builders/seen", params: { viewer: "a" }
-    assert_equal '[{"name":"seen by a","isMarked":false}]', response.body
+    get "/builders/seen", params: { viewer: "a", visit: 1 }
+    assert_equal '[{"name":"a on visit 1","isMarked":false}]', response.body
   end
 
   test "and every builder made in Ruby" do
