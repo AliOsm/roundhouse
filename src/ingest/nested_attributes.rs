@@ -507,9 +507,10 @@ fn source(target: &Target) -> String {
     let destroy_marked = |clear: &str, destroy: &str| format!(
         "    if {name}_loaded?\n      __rh_target = {name}\n      if !__rh_target.nil? && __rh_target.marked_for_destruction?\n{clear}        {destroy}\n      end\n    end\n"
     );
+    // Not left cleared where a child's save raises: the rollback undoes the others' too, and the next save writes them all.
     let save = match kind {
         Kind::BelongsTo => format!(
-            "  def __nested_{name}_save\n    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      children.each do |child|\n        next if child.marked_for_destruction?\n        child.save!\n        self.{foreign_key} = child.id\n      end\n    end\n{destroy_target}    self.{foreign_key} = nil if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n  end\n\n  before_save :__nested_{name}_save\n\n  def __nested_{name}_destroy\n{destroy_doomed}  end\n\n  after_save :__nested_{name}_destroy\n\n  def __nested_{name}_given\n    !{ivar}.nil? && {ivar}.any? {{ |record| !record.marked_for_destruction? }}\n  end\n\n  def __nested_{name}_marked\n    return true if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n    return false unless {name}_loaded?\n    __rh_target = {name}\n    !__rh_target.nil? && __rh_target.marked_for_destruction?\n  end\n\n",
+            "  def __nested_{name}_save\n    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      begin\n        children.each do |child|\n          next if child.marked_for_destruction?\n          child.save!\n          self.{foreign_key} = child.id\n        end\n      rescue StandardError\n        {ivar} = children\n        raise\n      end\n    end\n{destroy_target}    self.{foreign_key} = nil if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n  end\n\n  before_save :__nested_{name}_save\n\n  def __nested_{name}_destroy\n{destroy_doomed}  end\n\n  after_save :__nested_{name}_destroy\n\n  def __nested_{name}_given\n    !{ivar}.nil? && {ivar}.any? {{ |record| !record.marked_for_destruction? }}\n  end\n\n  def __nested_{name}_marked\n    return true if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n    return false unless {name}_loaded?\n    __rh_target = {name}\n    !__rh_target.nil? && __rh_target.marked_for_destruction?\n  end\n\n",
             destroy_target = destroy_marked(&format!("        self.{foreign_key} = nil\n"), "throw :abort if __rh_target.persisted? && !__rh_target.destroy")
         ),
         Kind::HasMany | Kind::HasOne => {
@@ -542,7 +543,7 @@ fn source(target: &Target) -> String {
                 )
             };
             replace_old + &format!(
-                "  def __nested_{name}_save\n{given}    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      children.each do |child|\n        next if child.marked_for_destruction?\n        child.{foreign_key} = id\n{set_type}        child.save!\n      end\n    end\n{destroy_doomed}{reset}  end\n\n  after_save :__nested_{name}_save\n\n"
+                "  def __nested_{name}_save\n{given}    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      begin\n        children.each do |child|\n          next if child.marked_for_destruction?\n          child.{foreign_key} = id\n{set_type}          child.save!\n        end\n      rescue StandardError\n        {ivar} = children\n        raise\n      end\n    end\n{destroy_doomed}{reset}  end\n\n  after_save :__nested_{name}_save\n\n"
             )
         }
     };
@@ -550,7 +551,11 @@ fn source(target: &Target) -> String {
     let save = if *kind == Kind::HasMany {
         save
     } else {
-        save.replacen(&format!("  def __nested_{name}_save\n"), &format!("  def __nested_{name}_save\n    {built} = nil\n"), 1)
+        save.replacen(&format!("  def __nested_{name}_save\n"), &format!("  def __nested_{name}_save\n    __rh_built = {built}\n    {built} = nil\n"), 1).replacen(
+            &format!("        {ivar} = children\n"),
+            &format!("        {ivar} = children\n        {built} = __rh_built\n"),
+            1,
+        )
     };
     // The lambda's body replaces this placeholder's once ingested
     // (`expand`).
