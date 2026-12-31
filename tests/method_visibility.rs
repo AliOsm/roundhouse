@@ -722,25 +722,43 @@ fn inline_visibility_attr_accessors_preserve_lexical_defaults_and_overrides() {
     assert_eq!(visibility(&m, "w=", Class), Protected);
     assert_eq!(visibility(&m, "b", Class), Public);
 
-    // Edge case 20: exact `ApplicationQuery` shape.
+    // Edge case 20: idiomatic `ApplicationQuery` + subclass shape using
+    // forwarding endless methods, default `self.class.model.all`, and
+    // `private attr_reader :relation`.
     let query_src = r#"class ApplicationQuery
   class << self
-    def resolve(*args, **kwargs)
-      new.resolve(*args, **kwargs)
-    end
+    def resolve(...) = new.resolve(...)
+    def model = name.deconstantize.constantize
   end
 
-  def initialize(relation = nil)
+  def initialize(relation = self.class.model.all)
     @relation = relation
   end
 
   private attr_reader :relation
 end
+
+class RecentArticlesQuery < ApplicationQuery
+  def resolve(limit = 10)
+    relation.limit(limit)
+  end
+end
 "#;
-    let m = methods(query_src, false);
-    assert_eq!(visibility(&m, "resolve", Class), Public);
-    assert_eq!(visibility(&m, "initialize", Instance), Private);
-    assert_eq!(visibility(&m, "relation", Instance), Private);
+    let query_classes =
+        ingest_library_classes(query_src.as_bytes(), "application_query.rb").expect("ApplicationQuery ingest");
+    let base_query = query_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "ApplicationQuery")
+        .expect("ApplicationQuery");
+    assert_eq!(visibility(base_query.methods(), "resolve", Class), Public);
+    assert_eq!(visibility(base_query.methods(), "model", Class), Public);
+    assert_eq!(visibility(base_query.methods(), "initialize", Instance), Private);
+    assert_eq!(visibility(base_query.methods(), "relation", Instance), Private);
+    let sub_query = query_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "RecentArticlesQuery")
+        .expect("RecentArticlesQuery");
+    assert_eq!(visibility(sub_query.methods(), "resolve", Instance), Public);
 }
 
 #[test]
@@ -792,6 +810,18 @@ fn inline_visibility_attr_accessors_in_modules_concerns_structs_conditionals_and
     .expect("smb1 bare 0-arg self.module_function must stay supported");
     assert_eq!(visibility(smb1[0].methods(), "a", Class), Public);
     assert_eq!(visibility(smb1[0].methods(), "a", Instance), Private);
+
+    // Bare 0-arg `module_function {}` and `self.module_function {}` ignore their
+    // block in Ruby and keep enabling `module_function` mode.
+    for bare_block_src in [
+        "module BareMfBlock\n  module_function {}\n  def a = 1\nend\n",
+        "module SelfBareMfBlock\n  self.module_function {}\n  def a = 1\nend\n",
+    ] {
+        let classes = ingest_library_classes(bare_block_src.as_bytes(), "bare_mf_block.rb")
+            .expect(bare_block_src);
+        assert_eq!(visibility(classes[0].methods(), "a", Class), Public, "{bare_block_src}");
+        assert_eq!(visibility(classes[0].methods(), "a", Instance), Private, "{bare_block_src}");
+    }
 
     // Edge case 12: `extend self; private attr_reader :x` keeps Private on both copies.
     let ext = ingest_library_classes(
@@ -887,15 +917,29 @@ fn inline_visibility_attr_accessors_in_modules_concerns_structs_conditionals_and
     );
     assert_eq!(visibility(&model_retargeted, "memo", Instance), Private);
 
-    for bad_model in [
-        "class Thing < ApplicationRecord\n  private attr_writer :a\nend\n",
-        "class Thing < ApplicationRecord\n  private attr_accessor :tier\nend\n",
-        "class Thing < ApplicationRecord\n  attribute :secret, :string\n  private attr_reader :secret\nend\n",
-        "class Thing < ApplicationRecord\n  if cond\n    private attr_reader :a\n  end\nend\n",
+    for (bad_model, expected) in [
+        (
+            "class Thing < ApplicationRecord\n  private attr_writer :a\nend\n",
+            "visibility of model accessors or aliases requires a local MethodDef",
+        ),
+        (
+            "class Thing < ApplicationRecord\n  private attr_accessor :tier\nend\n",
+            "visibility of model accessors or aliases requires a local MethodDef",
+        ),
+        (
+            "class Thing < ApplicationRecord\n  attribute :secret, :string\n  private attr_reader :secret\nend\n",
+            "visibility of model accessors or aliases requires a local MethodDef",
+        ),
+        (
+            "class Thing < ApplicationRecord\n  if cond\n    private attr_reader :a\n  end\nend\n",
+            "conditional or dynamic visibility declarations are not modeled",
+        ),
     ] {
+        let err = ingest_model(bad_model.as_bytes(), "thing.rb", &Schema::default(), &Default::default())
+            .unwrap_err();
         assert!(
-            ingest_model(bad_model.as_bytes(), "thing.rb", &Schema::default(), &Default::default()).is_err(),
-            "model must refuse: {bad_model}"
+            err.to_string().contains(expected),
+            "model must refuse with `{expected}`:\n{bad_model}\ngot: {err}"
         );
     }
     let schema = ingest_schema(
@@ -903,15 +947,18 @@ fn inline_visibility_attr_accessors_in_modules_concerns_structs_conditionals_and
         "db/schema.rb",
     )
     .unwrap();
+    let col_err = ingest_model(
+        b"class Thing < ApplicationRecord\n  private attr_reader :title\nend\n",
+        "thing.rb",
+        &schema,
+        &Default::default(),
+    )
+    .unwrap_err();
     assert!(
-        ingest_model(
-            b"class Thing < ApplicationRecord\n  private attr_reader :title\nend\n",
-            "thing.rb",
-            &schema,
-            &Default::default(),
-        )
-        .is_err(),
-        "model must refuse private attr_reader over a DB column"
+        col_err
+            .to_string()
+            .contains("visibility of model accessors or aliases requires a local MethodDef"),
+        "model must refuse private attr_reader over a DB column: {col_err}"
     );
 
     // Spliced load hook in model refuses `private attr_reader :a`.
@@ -943,13 +990,16 @@ fn inline_visibility_attr_accessors_in_modules_concerns_structs_conditionals_and
     let s = struct_ok.iter().find(|c| c.name.0.as_str() == "Box::S").expect("Box::S");
     assert_eq!(visibility(s.methods(), "y", Instance), Private);
 
+    let struct_overlap_err = ingest_library_classes(
+        b"class Box\n  S = Struct.new(:x) do\n    private attr_reader :x\n  end\nend\n",
+        "box.rb",
+    )
+    .unwrap_err();
     assert!(
-        ingest_library_classes(
-            b"class Box\n  S = Struct.new(:x) do\n    private attr_reader :x\n  end\nend\n",
-            "box.rb",
-        )
-        .is_err(),
-        "in-class Struct.new member overlap with private attr_reader must be refused"
+        struct_overlap_err
+            .to_string()
+            .contains("conditional or dynamic visibility declarations are not modeled"),
+        "in-class Struct.new member overlap with private attr_reader must be refused: {struct_overlap_err}"
     );
 
     // Edge case 19: conditional inline `private attr_reader` in library class vs modifier/mixed refusal.
@@ -964,9 +1014,11 @@ fn inline_visibility_attr_accessors_in_modules_concerns_structs_conditionals_and
         "class Box\n  private attr_reader :a if cond\nend\n",
         "class Box\n  if cond\n    puts 1\n    private attr_reader :a\n  end\nend\n",
     ] {
+        let err = ingest_library_classes(bad_cond.as_bytes(), "box.rb").unwrap_err();
         assert!(
-            ingest_library_classes(bad_cond.as_bytes(), "box.rb").is_err(),
-            "must refuse: {bad_cond}"
+            err.to_string()
+                .contains("conditional or dynamic visibility declarations are not modeled"),
+            "must refuse {bad_cond}: {err}"
         );
     }
 }
@@ -1033,9 +1085,11 @@ fn inline_visibility_attr_accessor_refusals_across_all_surfaces() {
         "class Box\n  Pt = Data.define(:x) do\n    private attr_reader :y\n  end\nend\n",
         "class Box\n  Pt = Data.define(:x) do\n    class << self\n      private attr_reader :y\n    end\n  end\nend\n",
     ] {
+        let err = ingest_library_classes(bad_data.as_bytes(), "pt.rb").unwrap_err();
         assert!(
-            ingest_library_classes(bad_data.as_bytes(), "pt.rb").is_err(),
-            "Data.define must refuse: {bad_data}"
+            err.to_string()
+                .contains("Data visibility macro `private` requires a built-in static declaration with literal symbols"),
+            "Data.define must refuse: {bad_data}\ngot: {err}"
         );
     }
 
@@ -1054,9 +1108,11 @@ fn inline_visibility_attr_accessor_refusals_across_all_surfaces() {
         "class Box\n  private cattr_reader(:a)\nend\n",
         "class Box\n  private mattr_reader(:a)\nend\n",
     ] {
+        let err = ingest_library_classes(bad.as_bytes(), "box.rb").unwrap_err();
         assert!(
-            ingest_library_classes(bad.as_bytes(), "box.rb").is_err(),
-            "must refuse invalid form: {bad}"
+            err.to_string()
+                .contains("visibility method names must be literal symbols or strings"),
+            "must refuse invalid form: {bad}\ngot: {err}"
         );
     }
 
@@ -1078,60 +1134,81 @@ fn inline_visibility_attr_accessor_refusals_across_all_surfaces() {
 
 #[test]
 fn module_function_and_indirect_visibility_holes_are_refused() {
-    for (tag, source) in [
+    const NON_DEF: &str = "module_function on non-def declaration";
+    const SAME_BODY: &str = "requires a same-body def";
+    const LITERAL_SYMS: &str = "module_function method names must be literal symbols";
+    const WITH_BLOCK: &str = "module_function with a block is not modeled";
+    const DYNAMIC: &str = "conditional or dynamic visibility declarations are not modeled";
+
+    for (tag, source, expected) in [
         // mfa1-mfa3: non-def targets (inline attr, bare attr, alias_method, keyword alias)
-        ("mfa1", "module M\n  private attr_reader :a\n  module_function :a\nend\n"),
-        ("mfa2", "module M\n  attr_reader :a\n  module_function :a\nend\n"),
-        ("mfa3_alias_method", "module M\n  def a = 1\n  alias_method :b, :a\n  module_function :b\nend\n"),
-        ("mfa3_alias_kw", "module M\n  def a = 1\n  alias b a\n  module_function :b\nend\n"),
-        ("mfa3_attr_alias", "module M\n  private attr_reader :a\n  alias_method :b, :a\n  module_function :b\nend\n"),
+        ("mfa1", "module M\n  private attr_reader :a\n  module_function :a\nend\n", NON_DEF),
+        ("mfa2", "module M\n  attr_reader :a\n  module_function :a\nend\n", NON_DEF),
+        ("mfa3_alias_method", "module M\n  def a = 1\n  alias_method :b, :a\n  module_function :b\nend\n", NON_DEF),
+        ("mfa3_alias_kw", "module M\n  def a = 1\n  alias b a\n  module_function :b\nend\n", NON_DEF),
+        ("mfa3_attr_alias", "module M\n  private attr_reader :a\n  alias_method :b, :a\n  module_function :b\nend\n", NON_DEF),
         // mfc1-mfc2: conditional accessors / defs
-        ("mfc1", "module M\n  if RUBY_VERSION >= \"3.0\"\n    attr_reader :a\n  end\n  module_function :a\nend\n"),
-        ("mfc2", "module M\n  if RUBY_VERSION >= \"3.0\"\n    private attr_reader :a\n  end\n  module_function :a\nend\n"),
-        ("mfc_def", "module M\n  if RUBY_VERSION >= \"3.0\"\n    def a = 1\n  end\n  module_function :a\nend\n"),
+        ("mfc1", "module M\n  if RUBY_VERSION >= \"3.0\"\n    attr_reader :a\n  end\n  module_function :a\nend\n", NON_DEF),
+        ("mfc2", "module M\n  if RUBY_VERSION >= \"3.0\"\n    private attr_reader :a\n  end\n  module_function :a\nend\n", NON_DEF),
+        ("mfc_def", "module M\n  if RUBY_VERSION >= \"3.0\"\n    def a = 1\n  end\n  module_function :a\nend\n", NON_DEF),
         // mfo1-mfo2: cross-opening module_function :a
-        ("mfo1", "module M\n  def a = 1\nend\nmodule M\n  module_function :a\nend\n"),
-        ("mfo2", "module M\n  attr_reader :a\nend\nmodule M\n  module_function :a\nend\n"),
+        ("mfo1", "module M\n  def a = 1\nend\nmodule M\n  module_function :a\nend\n", SAME_BODY),
+        ("mfo2", "module M\n  attr_reader :a\nend\nmodule M\n  module_function :a\nend\n", SAME_BODY),
         // mff1: forward reference
-        ("mff1", "module M\n  module_function :a\n  def a = 1\nend\n"),
+        ("mff1", "module M\n  module_function :a\n  def a = 1\nend\n", SAME_BODY),
         // mfs1, mfs2, mfs4: non-Symbol module_function arguments
-        ("mfs1", "module M\n  def a = 1\n  module_function \"a\"\nend\n"),
-        ("mfs2", "module M\n  def a = 1\n  module_function(*NAMES)\nend\n"),
-        ("mfs4", "module M\n  def a = 1\n  module_function(a)\nend\n"),
-        ("mfs_array", "module M\n  def a = 1\n  module_function([:a])\nend\n"),
+        ("mfs1", "module M\n  def a = 1\n  module_function \"a\"\nend\n", LITERAL_SYMS),
+        ("mfs2", "module M\n  def a = 1\n  module_function(*NAMES)\nend\n", LITERAL_SYMS),
+        ("mfs4", "module M\n  def a = 1\n  module_function(a)\nend\n", LITERAL_SYMS),
+        ("mfs_array", "module M\n  def a = 1\n  module_function([:a])\nend\n", LITERAL_SYMS),
         // mfr1-mfr3: receiver-qualified self.module_function :a
-        ("mfr1", "module M\n  def a = 1\n  self.module_function :a\nend\n"),
-        ("mfr2", "module M\n  attr_reader :a\n  self.module_function :a\nend\n"),
-        ("mfr3", "module M\n  def a = 1\nend\nmodule M\n  self.module_function :a\nend\n"),
-        ("mfr_class_side", "module M\n  class << self\n    self.module_function\n    def a = 1\n  end\nend\n"),
-        // mfb1: block-form module_function
-        ("mfb1", "module M\n  def a = 1\n  module_function(:a) {}\nend\n"),
-        ("mfb1_bare", "module M\n  module_function {}\n  def a = 1\nend\n"),
+        ("mfr1", "module M\n  def a = 1\n  self.module_function :a\nend\n", DYNAMIC),
+        ("mfr2", "module M\n  attr_reader :a\n  self.module_function :a\nend\n", DYNAMIC),
+        ("mfr3", "module M\n  def a = 1\nend\nmodule M\n  self.module_function :a\nend\n", DYNAMIC),
+        ("mfr_class_side", "module M\n  class << self\n    self.module_function\n    def a = 1\n  end\nend\n", DYNAMIC),
+        // mfb1: named block-form module_function
+        ("mfb1", "module M\n  def a = 1\n  module_function(:a) {}\nend\n", WITH_BLOCK),
         // mfx1-mfx7: wrapped / indirect module_function
-        ("mfx1", "module M\n  def a = 1\n  send(:module_function, :a)\nend\n"),
-        ("mfx2", "module M\n  def a = 1\n  (module_function :a)\nend\n"),
-        ("mfx3", "module M\n  def a = 1\n  module_function :a if true\nend\n"),
-        ("mfx4", "module M\n  def a = 1\n  begin\n    module_function :a\n  end\nend\n"),
-        ("mfx5", "module M\n  def a = 1\n  __send__(:module_function, :a)\nend\n"),
-        ("mfx6", "module M\n  def a = 1\n  public_send(:module_function, :a)\nend\n"),
-        ("mfx7", "module M\n  def a = 1\n  if true\n    module_function :a\n  end\nend\n"),
-        ("mfx_self_send", "module M\n  def a = 1\n  self.send(:module_function, :a)\nend\n"),
-        ("mfx_opening_send", "module M\n  def a = 1\nend\nmodule M\n  send(:module_function, :a)\nend\n"),
-        ("mfx_opening_paren", "module M\n  def a = 1\nend\nmodule M\n  (module_function :a)\nend\n"),
+        ("mfx1", "module M\n  def a = 1\n  send(:module_function, :a)\nend\n", DYNAMIC),
+        ("mfx2", "module M\n  def a = 1\n  (module_function :a)\nend\n", DYNAMIC),
+        ("mfx3", "module M\n  def a = 1\n  module_function :a if true\nend\n", DYNAMIC),
+        ("mfx4", "module M\n  def a = 1\n  begin\n    module_function :a\n  end\nend\n", DYNAMIC),
+        ("mfx5", "module M\n  def a = 1\n  __send__(:module_function, :a)\nend\n", DYNAMIC),
+        ("mfx6", "module M\n  def a = 1\n  public_send(:module_function, :a)\nend\n", DYNAMIC),
+        ("mfx7", "module M\n  def a = 1\n  if true\n    module_function :a\n  end\nend\n", DYNAMIC),
+        ("mfx_self_send", "module M\n  def a = 1\n  self.send(:module_function, :a)\nend\n", DYNAMIC),
+        ("mfx_opening_send", "module M\n  def a = 1\nend\nmodule M\n  send(:module_function, :a)\nend\n", DYNAMIC),
+        ("mfx_opening_paren", "module M\n  def a = 1\nend\nmodule M\n  (module_function :a)\nend\n", DYNAMIC),
         // sv1, sv2, vm4, self.send(:public, :a), method(:module_function).call(:a)
-        ("sv1", "class C\n  def a = 1\n  send(:private, :a)\nend\n"),
-        ("sv2", "class C\n  private\n  def a = 1\n  __send__(:public, :a)\nend\n"),
-        ("vm4", "class C\n  def a = 1\n  public_send(:private, :a)\nend\n"),
-        ("self_send_public", "class C\n  private\n  def a = 1\n  self.send(:public, :a)\nend\n"),
-        ("self_send_str", "class C\n  def a = 1\n  self.send(\"private\", :a)\nend\n"),
-        ("method_mf", "module M\n  def a = 1\n  method(:module_function).call(:a)\nend\n"),
-        ("self_method_public", "class C\n  private\n  def a = 1\n  self.method(:public).(:a)\nend\n"),
-        ("instance_method_priv", "class C\n  def a = 1\n  instance_method(:private).bind_call(self, :a)\nend\n"),
-        ("method_mf_opening", "module M\n  def a = 1\nend\nmodule M\n  method(:module_function).call(:a)\nend\n"),
+        ("sv1", "class C\n  def a = 1\n  send(:private, :a)\nend\n", DYNAMIC),
+        ("sv2", "class C\n  private\n  def a = 1\n  __send__(:public, :a)\nend\n", DYNAMIC),
+        ("vm4", "class C\n  def a = 1\n  public_send(:private, :a)\nend\n", DYNAMIC),
+        ("self_send_public", "class C\n  private\n  def a = 1\n  self.send(:public, :a)\nend\n", DYNAMIC),
+        ("self_send_str", "class C\n  def a = 1\n  self.send(\"private\", :a)\nend\n", DYNAMIC),
+        ("method_mf", "module M\n  def a = 1\n  method(:module_function).call(:a)\nend\n", DYNAMIC),
+        ("self_method_public", "class C\n  private\n  def a = 1\n  self.method(:public).(:a)\nend\n", DYNAMIC),
+        ("instance_method_priv", "class C\n  def a = 1\n  instance_method(:private).bind_call(self, :a)\nend\n", DYNAMIC),
+        ("method_mf_opening", "module M\n  def a = 1\nend\nmodule M\n  method(:module_function).call(:a)\nend\n", DYNAMIC),
     ] {
+        let err = ingest_library_classes(source.as_bytes(), "probe.rb").unwrap_err();
         assert!(
-            ingest_library_classes(source.as_bytes(), "probe.rb").is_err(),
-            "{tag}: expected refusal for:\n{source}"
+            err.to_string().contains(expected),
+            "{tag}: expected `{expected}` for:\n{source}\ngot: {err}"
         );
     }
+
+    // ext1: conditional bare visibility marker inside a DSL extension block
+    // (`has_many :comments do; if true; private; end; def newest = first; end`)
+    // must remain refused in both model and library walks.
+    let ext1 = "class Post < ApplicationRecord\n  has_many :comments do\n    if true\n      private\n    end\n    def newest = first\n  end\nend\n";
+    let model_err = ingest_model(ext1.as_bytes(), "post.rb", &Schema::default(), &Default::default()).unwrap_err();
+    assert!(
+        model_err.to_string().contains(DYNAMIC),
+        "ext1 (model): expected `{DYNAMIC}`, got: {model_err}"
+    );
+    let lib_err = ingest_library_classes(ext1.as_bytes(), "post.rb").unwrap_err();
+    assert!(
+        lib_err.to_string().contains(DYNAMIC),
+        "ext1 (library): expected `{DYNAMIC}`, got: {lib_err}"
+    );
 }

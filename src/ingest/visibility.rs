@@ -545,7 +545,7 @@ pub(super) fn has_dynamic_or_named_module_function(stmt: &Node<'_>) -> bool {
             return false;
         }
         if super::util::on_self(&call) && constant_id_str(&call.name()) == "module_function" {
-            return call.arguments().is_some() || call.block().is_some();
+            return call.arguments().is_some();
         }
         if call.receiver().is_some() && !super::util::on_self(&call) && call.block().is_some() {
             return false;
@@ -1568,7 +1568,7 @@ impl Visibility {
                     body.is_some_and(|body| {
                         super::util::flatten_statements(body).iter().any(|stmt| {
                             stmt.as_call_node()
-                                .is_some_and(|c| is_dynamic_visibility_call(&c, self.in_block))
+                                .is_some_and(|c| is_dynamic_visibility_call(&c, 0))
                         })
                     })
                 };
@@ -1926,7 +1926,6 @@ impl Visibility {
                     && super::util::on_self(&call)
                     && name == "module_function"
                     && call.arguments().is_none()
-                    && call.block().is_none()
                 {
                     module_function = true;
                     continue;
@@ -1937,16 +1936,16 @@ impl Visibility {
                 continue;
             }
             if !class_side && name == "module_function" {
+                let Some(args) = call.arguments() else {
+                    module_function = true;
+                    continue;
+                };
                 if call.block().is_some() {
                     return Err(Self::unsupported(
                         file,
                         "module_function with a block is not modeled",
                     ));
                 }
-                let Some(args) = call.arguments() else {
-                    module_function = true;
-                    continue;
-                };
                 // `module_function :a, :b` copies already-defined same-body
                 // `def` instance methods onto the class side. Record those
                 // names so a following `private_class_method :a` addresses the
