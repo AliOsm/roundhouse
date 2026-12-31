@@ -20,7 +20,11 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
     if !matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
         return None;
     }
-    let rendering = app.controllers.iter().flat_map(|c| &c.body).any(|item| body_of(item).is_some_and(renders_stream));
+    let custom_actions = crate::lower::turbo_stream_forms::custom_turbo_stream_actions(&app.library_classes);
+    let allow_custom = matches!(target, BuildTarget::Ruby | BuildTarget::Jruby);
+    let rendering = app.controllers.iter().flat_map(|c| &c.body).any(|item| {
+        body_of(item).is_some_and(|e| renders_stream(e, &custom_actions, allow_custom))
+    });
     if !rendering && !app.test_modules.iter().any(called) {
         return None;
     }
@@ -32,7 +36,7 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
         let own: Vec<Symbol> = tm.helpers.iter().map(|m| &m.name).chain(tm.included_module_methods()).cloned().collect();
         let constants: Vec<Symbol> =
             tm.constants.iter().map(|(n, _)| n.clone()).chain(tm.inner_classes.iter().map(|c| c.name.0.clone())).collect();
-        let host = Host { dir: TESTS, own: &own, constants: &constants, views: None };
+        let host = Host { dir: TESTS, own: &own, constants: &constants, views: None, custom_actions: None };
         let mut place = |body: &mut Expr| extract(body, &host, &forms, &mut lowered, &mut count);
         tm.setup.iter_mut().for_each(&mut place);
         tm.tests.iter_mut().for_each(|t| place(&mut t.body));
@@ -42,14 +46,26 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
     let mut controllers = std::mem::take(&mut lowered.controllers);
     count = 0;
     for at in 0..controllers.len() {
-        if !controllers[at].body.iter().any(|item| body_of(item).is_some_and(renders_stream)) {
+        if !controllers[at]
+            .body
+            .iter()
+            .any(|item| body_of(item).is_some_and(|e| renders_stream(e, &custom_actions, allow_custom)))
+        {
             continue;
         }
         let (mut own, dirs) = lineage(&app.controllers, at);
+        // `render_to_string` is a controller method (absent from lowered views), so hoist it into the controller call.
+        own.push(Symbol::from("render_to_string"));
         // A concern's method is the controller's too, and no template's.
         let modules = app.library_classes.iter().filter(|lc| lc.is_module && !app.helper_modules.contains(&lc.name));
         own.extend(modules.flat_map(|lc| lc.methods()).map(|m| m.name.clone()).filter(|name| name.as_str() != "render" && !app.helper_method_index.contains_key(name)));
-        let host = Host { dir: STREAMS, own: &own, constants: &[], views: Some(&dirs) };
+        let host = Host {
+            dir: STREAMS,
+            own: &own,
+            constants: &[],
+            views: Some(&dirs),
+            custom_actions: allow_custom.then_some(&custom_actions),
+        };
         for item in &mut controllers[at].body {
             let body = match item {
                 ControllerBodyItem::Action { action, .. } => &mut action.body,
@@ -58,7 +74,11 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
             };
             each_stream_value(body, &mut |value| {
                 let stream = |e: &mut Expr| {
-                    if matches!(&*e.node, ExprNode::Send { recv: Some(r), .. } if crate::lower::turbo_stream_forms::is_builder(r)) && !written_by_controllers(e) {
+                    if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
+                        && crate::lower::turbo_stream_forms::is_builder(r)
+                        && !written_by_controllers(e)
+                        && (allow_custom || !custom_actions.contains(method.as_str()))
+                    {
                         extract(e, &host, &forms, &mut lowered, &mut count);
                     }
                 };
@@ -81,9 +101,14 @@ fn body_of(item: &ControllerBodyItem) -> Option<&Expr> {
     }
 }
 
-fn renders_stream(e: &Expr) -> bool {
-    let mut found = matches!(&*e.node, ExprNode::Send { recv: Some(r), .. } if crate::lower::turbo_stream_forms::is_builder(r)) && !written_by_controllers(e);
-    e.node.for_each_child(&mut |c| found = found || renders_stream(c));
+fn renders_stream(e: &Expr, custom_actions: &crate::det::HashSet<String>, allow_custom: bool) -> bool {
+    let mut found = matches!(
+        &*e.node,
+        ExprNode::Send { recv: Some(r), method, .. }
+            if crate::lower::turbo_stream_forms::is_builder(r)
+                && (allow_custom || !custom_actions.contains(method.as_str()))
+    ) && !written_by_controllers(e);
+    e.node.for_each_child(&mut |c| found = found || renders_stream(c, custom_actions, allow_custom));
     found
 }
 
@@ -146,16 +171,27 @@ struct Host<'a> {
     constants: &'a [Symbol],
     /// A controller's view directories, nearest first: a partial it names bare is found in them.
     views: Option<&'a [String]>,
+    /// Custom `Turbo::Streams::TagBuilder` actions lowered on this target; their
+    /// bare `partial:` / `layout:` kwargs stay unresolved here so `ViewContext`
+    /// resolves them against the live runtime controller's prefixes (supporting
+    /// child controllers that inherit a parent action and override a partial).
+    custom_actions: Option<&'a crate::det::HashSet<String>>,
 }
 
 /// The call as a template would write it: `helpers.dom_id(…)` bare, and a partial by its directory.
-fn as_in_a_template(e: &mut Expr, dirs: &[String], app: &App, refused: &mut bool) {
+/// `rewrite_partials` applies only to `e` itself (never propagated to children) so a custom
+/// Turbo Stream action's own kwargs Hash keeps bare `partial:` / `layout:` for runtime
+/// `ViewContext` lookup while nested calls inside its argument values (such as
+/// `render_to_string(partial: "bare")`) still qualify against the controller's `dirs`.
+fn as_in_a_template(e: &mut Expr, dirs: &[String], app: &App, refused: &mut bool, rewrite_partials: bool) {
     if let ExprNode::Send { recv, .. } = &mut *e.node
         && recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Send { recv: None, method, args, block: None, .. } if matches!(method.as_str(), "helpers" | "view_context") && args.is_empty()))
     {
         *recv = None;
     }
-    if let ExprNode::Hash { entries, .. } = &mut *e.node {
+    if rewrite_partials
+        && let ExprNode::Hash { entries, .. } = &mut *e.node
+    {
         for (k, v) in entries {
             if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "partial" | "layout"))
                 && let ExprNode::Lit { value: Literal::Str { value } } = &mut *v.node
@@ -169,7 +205,7 @@ fn as_in_a_template(e: &mut Expr, dirs: &[String], app: &App, refused: &mut bool
             }
         }
     }
-    e.node.for_each_child_mut(&mut |c| as_in_a_template(c, dirs, app, refused));
+    e.node.for_each_child_mut(&mut |c| as_in_a_template(c, dirs, app, refused, true));
 }
 
 fn in_view_test(tm: &TestModule) -> bool {
@@ -221,7 +257,34 @@ fn extract(e: &mut Expr, host: &Host, forms: &crate::lower::turbo_stream_forms::
     channel_by_name(&mut call);
     let mut given = Given { own: host.own, constants: host.constants, values: Vec::new(), refused: false, always: true, taken: names_in(e) };
     if let Some(dirs) = host.views {
-        as_in_a_template(&mut call, dirs, app, &mut given.refused);
+        let is_custom = host.custom_actions.is_some_and(|custom| {
+            matches!(
+                &*call.node,
+                ExprNode::Send { recv: Some(r), method, .. }
+                    if crate::lower::turbo_stream_forms::is_builder(r)
+                        && custom.contains(method.as_str())
+            )
+        });
+        if is_custom {
+            // Custom actions dispatch at runtime through `ViewContext#render`,
+            // which resolves bare `partial:` / `layout:` kwargs dynamically
+            // using the live controller's prefixes. Keep those kwargs bare
+            // while still stripping `helpers.` / `view_context.` receivers and
+            // qualifying partials inside any template-lowered block body.
+            if let ExprNode::Send { recv, args, block, .. } = &mut *call.node {
+                if let Some(r) = recv {
+                    as_in_a_template(r, dirs, app, &mut given.refused, true);
+                }
+                for a in args {
+                    as_in_a_template(a, dirs, app, &mut given.refused, false);
+                }
+                if let Some(b) = block {
+                    as_in_a_template(b, dirs, app, &mut given.refused, true);
+                }
+            }
+        } else {
+            as_in_a_template(&mut call, dirs, app, &mut given.refused, true);
+        }
     }
     given.take(&mut call, &mut Vec::new());
     if given.refused || matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if host.own.contains(method)) {
@@ -241,16 +304,23 @@ fn extract(e: &mut Expr, host: &Host, forms: &crate::lower::turbo_stream_forms::
         broadcast_locals: Vec::new(),
         any_record: false,
         jbuilder: false,
+        synthetic_view_call: true,
     };
     forms.rewrite_view(&mut view);
     let types = given.values.iter().filter_map(|(name, value)| Some((Symbol::from(name.as_str()), value.ty.clone()?))).collect();
     app.partial_local_types.insert(name.clone(), types);
+    if let Some(dirs) = host.views
+        && !dirs.is_empty()
+    {
+        app.view_lookup_prefixes.insert(name.clone(), dirs.to_vec());
+    }
     app.views.push(view);
     // Left in the test where the template would not answer it either: in the app's tree it would refuse every build.
     let (written, _) = crate::emit::diagnostics::scope(|| crate::lower::lower_view_to_library_class(app.views.last().expect("just pushed"), app));
     if written.methods().any(|m| contains_call(&m.body)) {
         app.views.pop();
         app.partial_local_types.remove(&name);
+        app.view_lookup_prefixes.remove(&name);
         return;
     }
     *count += 1;

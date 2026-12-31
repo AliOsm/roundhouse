@@ -17,5 +17,10 @@ module ActiveRecord
       def cast: (untyped value) -> Integer?
       def deserialize: (untyped value) -> Integer?
     end
+
+    class DateTime
+      def cast: (untyped value) -> Time?
+      def deserialize: (untyped value) -> Time?
+    end
   end
 end

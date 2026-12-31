@@ -3877,7 +3877,6 @@ end
     app.vite_manifest = super::vite::read_manifest(vfs, dir);
     let vite_digest = app.vite_manifest.as_ref().map(|m| m.digest.clone());
     app.inertia = super::inertia::load_inertia_config(vfs, dir, vite_digest.as_deref())?;
-    app.pagy = super::pagy::load_settings(vfs, dir)?;
 
     // An engine's initializers run at boot as the host's do, and the boot
     // program takes their top-level constant writes
@@ -3897,6 +3896,10 @@ end
             }
         }
     }
+
+    // After engine initializers are registered so any diagnostic span points
+    // to a registered file, and before `sources::snapshot()` below.
+    app.pagy = super::pagy::load_settings(vfs, dir, &path_gems)?;
 
     // A component's sidecar template, whose `call` view_component_templates compiles after the drain.
     for template in component_templates(vfs, &dir.join("app/components")) {
@@ -3925,6 +3928,7 @@ end
         false
     };
     let callbacks = super::after_initialize::read_all(vfs, dir, &app.library_class_files)?;
+    let tag_builder_included_namespaces = super::load_hooks::prepare_turbo_streams_tag_builder(&mut app);
     let sources = std::sync::Arc::new(super::sources::snapshot());
     let const_resolver =
         crate::analyze::ConstResolverTask::start(std::sync::Arc::clone(&sources));
@@ -4251,7 +4255,13 @@ end
         let name = c.name.0.as_str();
         name.split("::").next().unwrap_or(name).to_string()
     }));
+    callback_constants.extend(tag_builder_included_namespaces);
     let class_evals_taken = keep_initializer_defined(&mut app, dir, &sources, &gem_mounts, initializer_defined, &initializer_mixed_in, class_eval_openings, &callback_constants);
+    // After every library class (app/models, lib/, source gems, and
+    // initializer-defined modules) is in `app.library_classes`, check included
+    // modules for reserved `Turbo::Streams::TagBuilder` overrides and commit
+    // admitted reopens.
+    super::load_hooks::finalize_turbo_streams_tag_builder(&mut app);
     // `self.queue_adapter =` on ApplicationJob (see `App::queue_adapter`).
     apply_application_job_queue_adapter(&mut app);
     // Solid Queue's recurring tasks (`recurring_schedule`), started by the
@@ -4581,6 +4591,7 @@ end
     // The blocks of what an `on_load` hook or another class's body included since.
     super::included_blocks::carry(&mut app, &sources, &const_resolver.for_sources(&sources), &mut carried_blocks);
     class_methods_includes(&mut app, &mut concern_class_method_spans);
+    inline_model_variant_dim_constants(&mut app);
     splice_concerns_into_models(&mut app, &concern_class_method_spans, &hook_include_hops);
     splice_concern_class_methods_into_includers(&mut app, &concern_class_method_spans);
     // After both splices: a concern's `included do self.table_name = compute_…` and the class method it calls are the model's now.
@@ -4677,6 +4688,8 @@ end
     super::impersonates::lower_impersonates(&mut app);
     super::inertia::lower_inertia(&mut app);
     super::vite::lower_vite_tags(&mut app);
+    super::rendered_builder::rewrite(&mut app);
+    super::collection_counters::rewrite(&mut app);
     super::form_record_lists::specialize_view_locals(&mut app);
     super::form_record_lists::specialize(&mut app);
     super::view_defs::lower(&mut app);
@@ -4816,6 +4829,7 @@ end
     super::helper_method_delegates::drop_declared(&mut app);
     super::partial_name_locals::expand(&mut app);
     super::formless_fields::stamp(&mut app);
+    super::bare_form_fields::rewrite(&mut app);
     gap_uniqueness_on_polymorphic_attribute(&mut app);
     // After every model and library class: a custom `validates` key is
     // kept only when it names an app `EachValidator`.
@@ -6041,6 +6055,9 @@ fn splice_concerns_into_models_named(
         })
         .filter(|(_, consts)| !consts.is_empty())
         .collect();
+    // All literal 2-element positive-integer dimension constants across
+    // concerns/modules/models, for `inline_variant_dim_constants`.
+    let (variant_dim_consts, variant_dim_namespaces) = collect_variant_dim_constants(app);
 
     let dependencies = concern_dependencies(app, carriers);
     let facts = super::gem_hooks::Facts::of(app);
@@ -6356,6 +6373,7 @@ fn splice_concerns_into_models_named(
                     for item in plain {
                         let mut item = rehome_default_fk(item, id, &model_name);
                         if let ModelBodyItem::Unknown { expr, .. } = &mut item {
+                            inline_variant_dim_constants(expr, id, &variant_dim_consts, &variant_dim_namespaces);
                             qualify_carried_constants(expr, id.0.as_str(), &defined);
                             if let Some(consts) = literals.get(id) {
                                 inline_concern_literals(expr, consts);
@@ -6490,6 +6508,8 @@ fn splice_concerns_into_models_named(
                     facts: &super::gem_hooks::Facts,
                     defined: &crate::det::HashSet<String>,
                     literals: &crate::det::HashMap<crate::ident::ClassId, Vec<(crate::ident::Symbol, crate::expr::Expr)>>,
+                    variant_dim_consts: &VariantDimConstMap,
+                    variant_dim_namespaces: &crate::det::HashSet<String>,
                     spliced: &mut crate::det::HashSet<crate::ident::ClassId>,
                     run_order: &mut Vec<crate::ident::ClassId>,
                     concern_seeded: &mut crate::det::HashSet<crate::ident::Symbol>,
@@ -6516,6 +6536,8 @@ fn splice_concerns_into_models_named(
                                 facts,
                                 defined,
                                 literals,
+                                variant_dim_consts,
+                                variant_dim_namespaces,
                                 spliced,
                                 run_order,
                                 concern_seeded,
@@ -6613,6 +6635,7 @@ fn splice_concerns_into_models_named(
                     for (pos, raw_item) in ordered.iter().enumerate() {
                         let mut item = rehome_default_fk(raw_item, id, model_name);
                         if let ModelBodyItem::Unknown { expr, .. } = &mut item {
+                            inline_variant_dim_constants(expr, id, variant_dim_consts, variant_dim_namespaces);
                             qualify_carried_constants(expr, id.0.as_str(), defined);
                             if let Some(consts) = literals.get(id) {
                                 inline_concern_literals(expr, consts);
@@ -6739,6 +6762,8 @@ fn splice_concerns_into_models_named(
                                 facts,
                                 defined,
                                 literals,
+                                variant_dim_consts,
+                                variant_dim_namespaces,
                                 spliced,
                                 run_order,
                                 concern_seeded,
@@ -6783,6 +6808,8 @@ fn splice_concerns_into_models_named(
                                 facts,
                                 defined,
                                 literals,
+                                variant_dim_consts,
+                                variant_dim_namespaces,
                                 spliced,
                                 run_order,
                                 concern_seeded,
@@ -6809,6 +6836,8 @@ fn splice_concerns_into_models_named(
                         &facts,
                         &defined,
                         &literals,
+                        &variant_dim_consts,
+                        &variant_dim_namespaces,
                         &mut spliced,
                         &mut run_order,
                         &mut concern_seeded,
@@ -7034,6 +7063,219 @@ fn inline_concern_literals(
     if let ExprNode::Send { recv: None, args, .. } = &mut *expr.node {
         for arg in args.iter_mut() {
             inline(arg, consts);
+        }
+    }
+}
+
+type VariantDimConstMap =
+    crate::det::HashMap<crate::ident::ClassId, crate::det::HashMap<crate::ident::Symbol, (i64, i64)>>;
+
+/// Unwraps any trailing `.freeze` calls and extracts a 2-element positive
+/// integer literal array (`[1280, 720].freeze` -> `Some((1280, 720))`).
+fn literal_dim_pair(mut expr: &crate::expr::Expr) -> Option<(i64, i64)> {
+    use crate::expr::{ExprNode, Literal};
+    loop {
+        match &*expr.node {
+            ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+                if method.as_str() == "freeze" && args.is_empty() =>
+            {
+                expr = inner;
+            }
+            _ => break,
+        }
+    }
+    let ExprNode::Array { elements, .. } = &*expr.node else { return None };
+    if elements.len() != 2 {
+        return None;
+    }
+    let (
+        ExprNode::Lit { value: Literal::Int { value: w } },
+        ExprNode::Lit { value: Literal::Int { value: h } },
+    ) = (&*elements[0].node, &*elements[1].node)
+    else {
+        return None;
+    };
+    (*w > 0 && *h > 0).then_some((*w, *h))
+}
+
+/// Collects each class/module/model's own 2-int literal dimension constants,
+/// plus the set of all known class/module/model names for ambiguity checks.
+fn collect_variant_dim_constants(app: &App) -> (VariantDimConstMap, crate::det::HashSet<String>) {
+    use crate::dialect::ModelBodyItem;
+    use crate::expr::{ExprNode, LValue};
+
+    let mut consts: VariantDimConstMap = Default::default();
+    let mut namespaces: crate::det::HashSet<String> = Default::default();
+
+    for class in &app.library_classes {
+        namespaces.insert(class.name.0.as_str().to_string());
+        let entry = consts.entry(class.name.clone()).or_default();
+        for (name, value) in class.constants() {
+            if let Some(pair) = literal_dim_pair(value) {
+                entry.insert(name.clone(), pair);
+            } else {
+                entry.remove(name);
+            }
+        }
+    }
+    for model in &app.models {
+        namespaces.insert(model.name.0.as_str().to_string());
+        let entry = consts.entry(model.name.clone()).or_default();
+        for item in &model.body {
+            let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            if let ExprNode::Assign { target: LValue::Const { path }, value } = &*expr.node
+                && let [name] = path.as_slice()
+            {
+                if let Some(pair) = literal_dim_pair(value) {
+                    entry.insert(name.clone(), pair);
+                } else {
+                    entry.remove(name);
+                }
+            }
+        }
+    }
+    consts.retain(|_, map| !map.is_empty());
+    (consts, namespaces)
+}
+
+/// Resolves a constant standing as a variant resize dimension value:
+/// - Bare `CONST` (`path.len() == 1`): checks ONLY `owner`'s own constants.
+/// - Rooted `::A::B::CONST`: exact lookup on `A::B`.
+/// - Relative qualified `A::CONST`: exact lookup on `A` when Rubydex resolved
+///   it (`RESOLVED_MIXIN`), or when `A` does not ambiguously match >1 namespace
+///   suffix in the app.
+fn resolve_variant_dim_const(
+    owner: &crate::ident::ClassId,
+    path: &[crate::ident::Symbol],
+    decisions: u64,
+    dim_consts: &VariantDimConstMap,
+    namespaces: &crate::det::HashSet<String>,
+) -> Option<(i64, i64)> {
+    if path.is_empty() {
+        return None;
+    }
+    if path.len() == 1 {
+        return dim_consts.get(owner)?.get(&path[0]).copied();
+    }
+    if path[0].as_str().is_empty() {
+        if path.len() < 3 {
+            return None;
+        }
+        let ns = path[1..path.len() - 1]
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join("::");
+        let name = &path[path.len() - 1];
+        return dim_consts
+            .get(&crate::ident::ClassId(crate::ident::Symbol::from(ns.as_str())))?
+            .get(name)
+            .copied();
+    }
+    let ns = path[..path.len() - 1]
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join("::");
+    let name = &path[path.len() - 1];
+    if decisions & crate::expr::RESOLVED_MIXIN == 0 {
+        let suffix = format!("::{ns}");
+        let matches = namespaces
+            .iter()
+            .filter(|cand| cand.as_str() == ns || cand.ends_with(&suffix))
+            .count();
+        if matches > 1 {
+            return None;
+        }
+    }
+    dim_consts
+        .get(&crate::ident::ClassId(crate::ident::Symbol::from(ns.as_str())))?
+        .get(name)
+        .copied()
+}
+
+/// Replaces resolved dimension constants inside a `has_one_attached` block's
+/// `attachable.variant` resize options with literal `[w, h]` arrays in-place,
+/// so `claims()`, `unclaimed_calls()`, `attached_variations()`, and
+/// `variations_ruby_source()` all read the exact same resolved AST.
+fn inline_variant_dim_constants(
+    expr: &mut crate::expr::Expr,
+    owner: &crate::ident::ClassId,
+    dim_consts: &VariantDimConstMap,
+    namespaces: &crate::det::HashSet<String>,
+) {
+    use crate::expr::{Expr, ExprNode, Literal};
+    let ExprNode::Send { recv: None, method, block: Some(block), .. } = &mut *expr.node else { return };
+    if method.as_str() != "has_one_attached" {
+        return;
+    }
+    let ExprNode::Lambda { extra_params, params, body, .. } = &mut *block.node else { return };
+    if !extra_params.is_empty() || params.len() != 1 {
+        return;
+    }
+    let attachable = params[0].clone();
+    let inline_stmt = |stmt: &mut Expr| {
+        let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *stmt.node else { return };
+        let ExprNode::Var { name, .. } = &*recv.node else { return };
+        if *name != attachable || method.as_str() != "variant" || args.len() != 2 {
+            return;
+        }
+        let ExprNode::Hash { entries, .. } = &mut *args[1].node else { return };
+        for (k, v) in entries.iter_mut() {
+            let is_resize = matches!(
+                &*k.node,
+                ExprNode::Lit { value: Literal::Sym { value } }
+                    if matches!(value.as_str(), "resize_to_limit" | "resize_to_fit" | "resize_to_fill")
+            );
+            if !is_resize {
+                continue;
+            }
+            let resolved = match &*v.node {
+                ExprNode::Const { path } => {
+                    resolve_variant_dim_const(owner, path, v.decisions, dim_consts, namespaces)
+                }
+                _ => None,
+            };
+            if let Some((w, h)) = resolved {
+                let span = v.span;
+                *v = Expr::new(
+                    span,
+                    ExprNode::Array {
+                        elements: vec![
+                            Expr::new(span, ExprNode::Lit { value: Literal::Int { value: w } }),
+                            Expr::new(span, ExprNode::Lit { value: Literal::Int { value: h } }),
+                        ],
+                        style: Default::default(),
+                    },
+                );
+            }
+        }
+    };
+    match &mut *body.node {
+        ExprNode::Seq { exprs } => {
+            for stmt in exprs.iter_mut() {
+                inline_stmt(stmt);
+            }
+        }
+        _ => inline_stmt(body),
+    }
+}
+
+/// Inline dimension constants in model-owned `has_one_attached` blocks
+/// (before concern splicing so a model's constants never resolve a concern's
+/// spliced block).
+fn inline_model_variant_dim_constants(app: &mut App) {
+    use crate::dialect::ModelBodyItem;
+    let (dim_consts, namespaces) = collect_variant_dim_constants(app);
+    if dim_consts.is_empty() {
+        return;
+    }
+    for model in &mut app.models {
+        let owner = model.name.clone();
+        for item in &mut model.body {
+            if let ModelBodyItem::Unknown { expr, .. } = item {
+                inline_variant_dim_constants(expr, &owner, &dim_consts, &namespaces);
+            }
         }
     }
 }
@@ -26111,5 +26353,42 @@ mod show_exceptions_tests {
         assert!(method.contains("ENV[\"RESCUE\"]"), "{method}");
         let method = read("  mode = :rescuable\n  config.action_dispatch.show_exceptions = mode\n").unwrap();
         assert!(method.contains("mode = :rescuable"), "{method}");
+    }
+}
+
+#[cfg(test)]
+mod variant_dim_const_tests {
+    use super::{VariantDimConstMap, resolve_variant_dim_const};
+    use crate::ident::{ClassId, Symbol};
+
+    #[test]
+    fn refuses_ambiguous_unresolved_relative_qualified_paths() {
+        let mut consts: VariantDimConstMap = Default::default();
+        consts
+            .entry(ClassId(Symbol::from("Sizes")))
+            .or_default()
+            .insert(Symbol::from("THUMB"), (111, 222));
+        consts
+            .entry(ClassId(Symbol::from("Media::Sizes")))
+            .or_default()
+            .insert(Symbol::from("THUMB"), (320, 180));
+        let mut namespaces = crate::det::HashSet::default();
+        namespaces.insert("Sizes".to_string());
+        namespaces.insert("Media::Sizes".to_string());
+        let owner = ClassId(Symbol::from("Channel"));
+
+        // Unresolved relative `Sizes::THUMB` matches both `Sizes` and `Media::Sizes` -> refused!
+        let rel = [Symbol::from("Sizes"), Symbol::from("THUMB")];
+        assert_eq!(resolve_variant_dim_const(&owner, &rel, 0, &consts, &namespaces), None);
+
+        // Once Rubydex canonicalizes & marks RESOLVED_MIXIN, exact lookup succeeds.
+        assert_eq!(
+            resolve_variant_dim_const(&owner, &rel, crate::expr::RESOLVED_MIXIN, &consts, &namespaces),
+            Some((111, 222))
+        );
+
+        // Explicitly rooted `::Sizes::THUMB` always resolves unambiguously.
+        let rooted = [Symbol::from(""), Symbol::from("Sizes"), Symbol::from("THUMB")];
+        assert_eq!(resolve_variant_dim_const(&owner, &rooted, 0, &consts, &namespaces), Some((111, 222)));
     }
 }

@@ -156,6 +156,9 @@ require_relative "runtime/action_dispatch"
 # A path or capture with nothing to decode copied in one step.
 require_relative "runtime/router_decode_cruby"
 require_relative "runtime/action_controller"
+# Pagy 43 CRuby/JRuby parity for arbitrary-precision String/Float parsing and
+# `:countless` `limit + 1` (guarded so non-pagy and pagy 9 apps stay untouched).
+require_relative "runtime/pagy_cruby"
 # A URL's host found with String#index, not a substring per position.
 require_relative "runtime/substring_search_cruby"
 # Replace the portable character walk only after loading the shared policy.

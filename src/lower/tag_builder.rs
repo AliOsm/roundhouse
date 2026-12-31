@@ -140,7 +140,16 @@ pub fn apply_tag_builder_lowering(
     // method counts: a class body's bare call reaches it.
     let mut owns_stylesheet = classes_owning(app, registry, "stylesheet_link_tag", true);
     owns_stylesheet.retain(|c| !app.helper_modules.contains(c));
+    // `Turbo::Streams::TagBuilder` does NOT include `ActionView::Helpers::TagHelper`,
+    // so bare `tag.*` / `content_tag` / `stylesheet_link_tag` inside it or its
+    // included modules must stay unlowered and fail strict checking rather than
+    // being silently rewritten to `ActionView::ViewHelpers`.
+    let turbo_tag_builder_classes =
+        crate::lower::turbo_stream_forms::tag_builder_strict_classes(app);
     super::for_each_owned_hook_body(app, &mut |owner, body| {
+        if owner.is_some_and(|c| turbo_tag_builder_classes.contains(c)) {
+            return;
+        }
         let own_tag = owner.is_some_and(|c| owns_tag.contains(c));
         let own_stylesheet = owner.is_some_and(|c| owns_stylesheet.contains(c));
         // Not where the app's helpers define it: a helper module's bare call reaches theirs through the helper index.

@@ -298,6 +298,41 @@ fn each_validator(app: &App, name: &str) -> bool {
     false
 }
 
+/// The app's `EachValidator` classes whose errors come from `validate_each` alone: no class or module above one
+/// has a `validate` or a `prepare_value_for_validation`.
+pub(super) fn by_validate_each(app: &App) -> Vec<String> {
+    fn alters(app: &App, name: &str, seen: &mut Vec<String>) -> bool {
+        let name = name.trim_start_matches("::");
+        if seen.iter().any(|s| s == name) {
+            return false;
+        }
+        seen.push(name.to_string());
+        app.library_classes.iter().filter(|c| c.name.0.as_str() == name).any(|c| {
+            c.methods().any(|m| matches!(m.name.as_str(), "validate" | "prepare_value_for_validation"))
+                || c.includes().any(|i| alters(app, i.0.as_str(), seen))
+                || c.parent.as_ref().is_some_and(|p| alters(app, p.0.as_str(), seen))
+        })
+    }
+    app.library_classes
+        .iter()
+        .map(|c| c.name.0.as_str())
+        .filter(|name| each_validator(app, name) && !alters(app, name, &mut Vec::new()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// [`generated_source`] of a call written for `class`, under the key `__with`.
+pub(super) fn source_of(text: &str, class: &str, owner: &str, counter: &mut usize) -> Option<String> {
+    let call = EachValidatorCall {
+        model: crate::ident::ClassId(crate::ident::Symbol::from("")),
+        span: Span::synthetic(),
+        text: text.to_string(),
+        keys: vec![("__with".to_string(), class.to_string())],
+        kept: Vec::new(),
+    };
+    generated_source(&call, owner, counter)
+}
+
 /// A `validates` call as the expansion reads it.
 struct Shape {
     attrs: Vec<String>,

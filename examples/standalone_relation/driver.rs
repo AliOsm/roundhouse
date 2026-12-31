@@ -19,6 +19,9 @@ pub struct ModelDescriptor<M> {
     read: Option<Rc<dyn Fn(String) -> Vec<M>>>,
 }
 impl<M> ModelDescriptor<M> {
+    fn primary_key(&self) -> String {
+        "id".into()
+    }
     fn _table_sql(&self) -> String {
         "entries".into()
     }
@@ -82,7 +85,7 @@ fn main() {
     assert_eq!(statements.borrow().len(), 1);
     assert_eq!(
         statements.borrow()[0],
-        r#"SELECT id, title, subtitle, published, rank FROM "entries" WHERE (id = 7) AND (rank >= -1 AND rank < 1) LIMIT 1"#
+        r#"SELECT id, title, subtitle, published, rank FROM "entries" WHERE (id = 7) AND (rank >= -1 AND rank < 1) ORDER BY "entries"."id" ASC LIMIT 1"#
     );
     if !live {
         return;
@@ -93,10 +96,9 @@ fn main() {
     assert_eq!(missing.first(), None);
     assert_eq!(statements.borrow().len(), 3);
     let mut all = root.r#where("id >= ?", vec![7]);
-    // Without ORDER BY the limited read and the full read may see different first rows.
-    let first = all.first().unwrap();
+    assert_eq!(all.first(), Some(expected.clone()));
     let mut loaded = all.to_a();
-    assert!(loaded.contains(&first));
+    assert!(!statements.borrow().last().unwrap().contains("ORDER BY"));
     let cached = loaded.clone();
     loaded.sort_by_key(|row| row.0);
     assert_eq!(loaded, [expected, Article(8, "post".into(), Some("sub".into()), true, 2)]);
