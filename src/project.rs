@@ -16221,8 +16221,18 @@ fn apply_pagy_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(),
         if let Some(mode) = app.pagy.overflow.as_deref() {
             src.push_str(&format!("\nPagy.overflow = :{mode}\n"));
         }
-        if let Some(limit) = app.pagy.limit {
+        if let Some(limit) = app.pagy.default_limit {
             src.push_str(&format!("\nPagy.default_limit = {limit}\n"));
+        }
+    } else if locked && !before_43 && let Some((_, src)) = files.iter_mut().find(|(p, _)| p == "runtime/action_controller/pagy.rb") {
+        if let Some(limit) = app.pagy.options_limit {
+            src.push_str(&format!("\nPagy.default_limit = {limit}\n"));
+        }
+        if crate::ingest::pagy_clamp_offset(app) {
+            src.push_str("\nPagy.clamp_offset = true\n");
+        }
+        if crate::ingest::pagy_floor_countless_page(app) {
+            src.push_str("\nPagy.floor_countless_page = true\n");
         }
     }
     Ok(())

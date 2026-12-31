@@ -115,16 +115,17 @@ fn without_the_gem_in_the_lock_nothing_is_modeled() {
 }
 
 #[test]
-fn what_the_gem_offers_beyond_the_offset_paginator_is_refused() {
-    let cases: [(&str, &str); 8] = [
-        ("@pagy, @articles = pagy(:countless, Article.order(:id))", "an explicit paginator argument"),
-        ("@pagy, @articles = pagy(:keyset, Article.order(:id))", "an explicit paginator argument"),
-        ("@pagy, @articles = pagy(:offset, Article.order(:id))", "an explicit paginator argument"),
-        ("@pagy, @articles = pagy(Article.order(:id), page: 2)", "option `page:` is not modeled"),
+fn what_the_gem_offers_beyond_the_modeled_surface_is_refused() {
+    let cases: [(&str, &str); 9] = [
+        ("@pagy, @articles = pagy(:keyset, Article.order(:id))", "paginator `:keyset` is not modeled"),
+        ("@pagy, @articles = pagy(:searchkick, Article.order(:id))", "paginator `:searchkick` is not modeled"),
         ("@pagy, @articles = pagy(Article.order(:id), limit: 5, max_limit: 50)", "option `max_limit:` is not modeled"),
-        ("n = params[:per].to_i\n    @pagy, @articles = pagy(Article.order(:id), limit: n)", "`limit:` must be a literal Integer of at least 1"),
         ("@pagy, @articles = pagy(Article.order(:id), limit: 0)", "`limit:` must be a literal Integer of at least 1"),
-        ("@pagy, @articles = pagy([1, 2, 3])", "must be an ActiveRecord scope"),
+        ("@pagy, @articles = pagy(Article.order(:id), limit: -2)", "`limit:` must be a literal Integer of at least 1"),
+        ("@pagy, @articles = pagy(:countless, Article.all.to_a)", "paginating an Array with `:countless` is not modeled"),
+        ("@pagy, @articles = pagy(:countless, Article.order(:id), count_over: true)", "option `count_over:` is not modeled on `:countless`"),
+        ("@pagy, @articles = pagy(Article.order(:id), { limit: 3 })", "keyword arguments, not a positional Hash literal"),
+        ("@pagy, @articles = pagy(123)", "must be an ActiveRecord scope or an Array"),
     ];
     for (body, want) in cases {
         let errs = errors(with_controller(Some(LOCK), body));
@@ -316,17 +317,33 @@ fn raw_output_tags_do_not_escape() {
     assert!(!compiled.contains("raw((yield))") && !compiled.contains("raw((render"), "{compiled}");
 }
 
-/// The runtime slices with `offset` / `limit`, which a Ruby Array lacks, and
-/// pagy 43 paginates an Array only through `pagy(:offset, array)`: a known
-/// Array is refused at analysis, where a Relation chain is not.
+/// Pagy 43's offset paginator natively paginates both ActiveRecord Relations
+/// and Arrays (via `pagy(array)` and `pagy(:offset, array)`), while `:countless`
+/// stays restricted to Relations.
 #[test]
-fn a_known_array_is_refused_where_a_relation_chain_is_not() {
-    for body in ["@pagy, @articles = pagy(Article.all.to_a)", "@pagy, @articles = pagy([Article.first])"] {
+fn offset_accepts_arrays_and_relations_while_countless_refuses_arrays() {
+    for body in [
+        "@pagy, @articles = pagy(Article.all.to_a)",
+        "@pagy, @articles = pagy(:offset, Article.all.to_a, limit: 3, page: 2)",
+        "@pagy, @articles = pagy([Article.first!])",
+        "@pagy, @articles = pagy(Article.where(title: \"x\").order(:id).limit(3))",
+        "@pagy, @articles = pagy(:offset, Article.order(:id), limit: 3, count_over: true)",
+        "@pagy, @articles = pagy(:countless, Article.order(:id))",
+        "n = params[:per].to_i\n    @pagy, @articles = pagy(:countless, Article.order(:id), limit: n, page: params[:page])",
+    ] {
         let errs = errors(with_controller(Some(LOCK), body));
-        assert!(errs.iter().any(|e| e.contains("pagy not supported") && e.contains("Array")), "{body}: {errs:?}");
+        assert!(errs.is_empty(), "{body}: {errs:?}");
     }
-    let errs = errors(with_controller(Some(LOCK), "@pagy, @articles = pagy(Article.where(title: \"x\").order(:id).limit(3))"));
-    assert!(errs.is_empty(), "{errs:?}");
+    for body in [
+        "@pagy, @articles = pagy(:countless, Article.all.to_a)",
+        "@pagy, @articles = pagy(:countless, [Article.first!])",
+    ] {
+        let errs = errors(with_controller(Some(LOCK), body));
+        assert!(
+            errs.iter().any(|e| e.contains("pagy") && e.contains("Array")),
+            "{body}: {errs:?}"
+        );
+    }
 }
 
 /// Only a complete bare `yield` / `render` is left unwrapped; anything
@@ -447,4 +464,362 @@ fn a_return_of_exactly_the_pair_is_accepted_and_any_other_exit_refused() {
     let bad_acc: Vec<_> = accepted.iter().filter(|b| wrapper_is_refused(&mk(b))).collect();
     let bad_ref: Vec<_> = refused.iter().filter(|b| !wrapper_is_refused(&mk(b))).collect();
     assert!(bad_acc.is_empty() && bad_ref.is_empty(), "wrongly refused: {bad_acc:?}\nwrongly accepted: {bad_ref:?}");
+}
+
+fn lock_version(version: &str) -> String {
+    format!(
+        "GEM\n  remote: https://rubygems.org/\n  specs:\n    pagy ({version})\n      json\n      yaml\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  pagy\n"
+    )
+}
+
+#[test]
+fn version_range_gate_accepts_modeled_and_refuses_others() {
+    for ok in ["43.6.2", "43.6.3", "43.7.0", "43.7.1", "43.8.3", "43.8.4", "43.8.8", "43.8.13"] {
+        let lock = lock_version(ok);
+        let errs = errors(with_controller(Some(&lock), "@pagy, @articles = pagy(Article.order(:id))"));
+        assert!(errs.is_empty(), "pagy {ok} should be accepted: {errs:?}");
+    }
+    for bad in ["8.6.3", "10.0.0", "42.9.9", "43.0.0", "43.6.1", "43.8.14", "43.8.17", "43.9.0", "44.0.0"] {
+        let lock = lock_version(bad);
+        let errs = errors(with_controller(Some(&lock), "@pagy, @articles = pagy(Article.order(:id))"));
+        assert!(
+            errs.iter().any(|e| e.contains(&format!("pagy {bad} is not modeled"))),
+            "pagy {bad} should be refused: {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn pagy43_and_pagy9_initializer_and_boot_file_options_diagnostics() {
+    let lock43 = lock_version("43.8.8");
+    let lock9 = lock_version("9.3.5");
+    let (ctrl_path, ctrl_src) = articles_controller("@pagy, @articles = pagy(Article.order(:id))");
+
+    // Valid Pagy 43 initializer: Pagy::OPTIONS[:limit] = <int >= 1> + .freeze (last write wins).
+    let files = tree(
+        Some(&lock43),
+        &[
+            (ctrl_path, ctrl_src.as_str()),
+            (
+                "config/initializers/pagy.rb",
+                "Pagy::OPTIONS[:limit] = 10\nPagy::OPTIONS[:limit] = 15\nPagy::OPTIONS.freeze\n",
+            ),
+        ],
+    );
+    let mut app = ingest_app_from_tree(files).expect("ingest");
+    assert_eq!(app.pagy.options_limit, Some(15));
+    assert!(app.pagy.options_frozen);
+    let lower = roundhouse::session::analyze_and_lower(&mut app);
+    let errs: Vec<String> = diagnose(&app)
+        .into_iter()
+        .chain(lower)
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert!(errs.is_empty(), "{errs:?}");
+
+    // Every unmodeled/invalid initializer form on Pagy 43 produces a hard Error.
+    let bad_inits: [(&str, &str); 10] = [
+        ("Pagy::DEFAULT[:limit] = 10\n", "FrozenError"),
+        ("require \"pagy/extras/overflow\"\n", "LoadError"),
+        ("Pagy::OPTIONS.store(:limit, 10)\n", "Pagy::OPTIONS.store"),
+        ("Pagy::OPTIONS.merge!(limit: 10)\n", "Pagy::OPTIONS.merge!"),
+        ("Pagy::OPTIONS[:slots] = 5\n", "Pagy::OPTIONS[:slots]"),
+        ("Pagy::OPTIONS[:limit] = 0\n", "Pagy::OPTIONS[:limit]"),
+        ("Pagy::OPTIONS[:limit] = 10\nPagy::OPTIONS.freeze\nPagy::OPTIONS[:limit] = 20\n", "after `Pagy::OPTIONS.freeze`"),
+        ("Pagy::OPTIONS[:limit] = 10 if Rails.env.production?\n", "Pagy::OPTIONS[:limit]"),
+        ("if ENV[\"PAGY_LIMIT\"]\n  Pagy::OPTIONS[:limit] = 10\nend\n", "Pagy::OPTIONS[:limit]"),
+        ("Rails.application.config.to_prepare do\n  Pagy::OPTIONS[:limit] = 10\nend\n", "Pagy::OPTIONS[:limit]"),
+    ];
+    for (init_src, want) in bad_inits {
+        let errs = errors(tree(
+            Some(&lock43),
+            &[(ctrl_path, ctrl_src.as_str()), ("config/initializers/pagy.rb", init_src)],
+        ));
+        assert!(
+            errs.iter().any(|e| e.contains("pagy") && e.contains(want)),
+            "pagy 43 init {init_src:?}: wanted {want:?}, got {errs:?}"
+        );
+    }
+
+    // Boot files outside host `config/initializers/`: environments, application.rb, and engine initializers
+    // MUST error on BOTH Pagy 43 AND Pagy 9 (Pagy 9 defines no Pagy::OPTIONS -> NameError).
+    let engine_lock43 = "PATH\n  remote: engines/billing\n  specs:\n    billing (0.1.0)\n\n\
+        GEM\n  remote: https://rubygems.org/\n  specs:\n    pagy (43.8.8)\n\nDEPENDENCIES\n  pagy\n  billing!\n";
+    let engine_lock9 = "PATH\n  remote: engines/billing\n  specs:\n    billing (0.1.0)\n\n\
+        GEM\n  remote: https://rubygems.org/\n  specs:\n    pagy (9.3.5)\n\nDEPENDENCIES\n  pagy\n  billing!\n";
+    let boot_cases: Vec<(&str, &str, Vec<(&str, &str)>)> = vec![
+        (
+            "config/environments/production.rb",
+            "production.rb",
+            vec![("config/environments/production.rb", "Rails.application.configure do\n  Pagy::OPTIONS[:limit] = 7\nend\n")],
+        ),
+        (
+            "config/application.rb",
+            "application.rb",
+            vec![("config/application.rb", "module Demo\n  class Application < Rails::Application\n    Pagy::OPTIONS[:limit] = 7\n  end\nend\n")],
+        ),
+        (
+            "engine initializer",
+            "engines/billing/config/initializers/pagy.rb",
+            vec![
+                ("engines/billing/lib/billing/engine.rb", "module Billing\n  class Engine < ::Rails::Engine\n  end\nend\n"),
+                ("engines/billing/config/initializers/pagy.rb", "Pagy::OPTIONS[:limit] = 7\n"),
+            ],
+        ),
+    ];
+    for (label, want_loc, extra_files) in boot_cases {
+        // Pagy 43
+        let mut f43 = vec![(ctrl_path, ctrl_src.as_str())];
+        f43.extend(extra_files.iter().copied());
+        let l43 = if label == "engine initializer" { engine_lock43 } else { lock43.as_str() };
+        let errs43 = errors(tree(Some(l43), &f43));
+        assert!(
+            errs43.iter().any(|e| e.contains("Pagy::OPTIONS") && e.contains(want_loc)),
+            "pagy 43 {label}: got {errs43:?}"
+        );
+        // Pagy 9 (Opus condition #1: NameError at boot on Pagy 9 too!)
+        let mut f9 = vec![
+            ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  include Pagy::Backend\nend\n"),
+            ("app/views/articles/index.html.erb", "<%= @pagy.page %>\n"),
+            (ctrl_path, ctrl_src.as_str()),
+        ];
+        f9.extend(extra_files.iter().copied());
+        let l9 = if label == "engine initializer" { engine_lock9 } else { lock9.as_str() };
+        let errs9 = errors(tree(Some(l9), &f9));
+        assert!(
+            errs9.iter().any(|e| e.contains("Pagy::OPTIONS") && e.contains("NameError")),
+            "pagy 9 {label}: got {errs9:?}"
+        );
+    }
+    // Also host initializer `Pagy::OPTIONS` on Pagy 9 -> NameError diagnostic.
+    let errs9_init = errors(tree(
+        Some(&lock9),
+        &[
+            ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  include Pagy::Backend\nend\n"),
+            ("app/views/articles/index.html.erb", "<%= @pagy.page %>\n"),
+            (ctrl_path, ctrl_src.as_str()),
+            ("config/initializers/pagy.rb", "Pagy::OPTIONS[:limit] = 10\n"),
+        ],
+    ));
+    assert!(
+        errs9_init.iter().any(|e| e.contains("Pagy::OPTIONS") && e.contains("NameError")),
+        "pagy 9 host init: {errs9_init:?}"
+    );
+}
+
+#[test]
+fn items_warning_reflects_configured_options_limit() {
+    let lock = lock_version("43.8.8");
+    let (ctrl_path, ctrl_src) = articles_controller("@pagy, @articles = pagy(Article.order(:id), items: 50)");
+    let files = tree(
+        Some(&lock),
+        &[
+            (ctrl_path, ctrl_src.as_str()),
+            ("config/initializers/pagy.rb", "Pagy::OPTIONS[:limit] = 10\nPagy::OPTIONS.freeze\n"),
+        ],
+    );
+    let mut app = ingest_app_from_tree(files).expect("ingest");
+    let lower = roundhouse::session::analyze_and_lower(&mut app);
+    let all: Vec<_> = diagnose(&app).into_iter().chain(lower).collect();
+    assert!(!all.iter().any(|d| d.severity == Severity::Error), "{all:?}");
+    assert!(
+        all.iter().any(|d| d.severity == Severity::Warning
+            && d.message.contains("pagy(..., items:)")
+            && d.message.contains("page size stays 10")),
+        "{all:?}"
+    );
+}
+
+#[test]
+fn pagy_countless_object_enforces_same_argument_refusal_as_pagy() {
+    let call = "@pagy, @articles = pagy(:countless, Article.order(:id))";
+    for view_line in ["<%== @pagy.series_nav(id: \"nav\") %>", "<%== @pagy.info_tag(item_name: \"posts\") %>"] {
+        let view = format!("{VIEW}{view_line}\n");
+        let (path, src) = articles_controller(call);
+        let errs = errors(tree(
+            Some(LOCK),
+            &[(path, src.as_str()), ("app/views/articles/index.html.erb", view.as_str())],
+        ));
+        assert!(
+            errs.iter().any(|e| e.contains("pagy") && e.contains("takes no arguments here")),
+            "{view_line}: {errs:?}"
+        );
+    }
+    let view = format!("{VIEW}<%= @pagy.page_url(:next) %>\n");
+    let (path, src) = articles_controller(call);
+    let errs = errors(tree(
+        Some(LOCK),
+        &[(path, src.as_str()), ("app/views/articles/index.html.erb", view.as_str())],
+    ));
+    assert!(
+        errs.iter().any(|e| e.contains("no known method `page_url` on Pagy::Countless")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn wrapper_allowlist_for_implicit_and_explicit_calls() {
+    let run_with_wrapper = |header: &str, call: &str| -> Vec<String> {
+        let concern = format!(
+            "module Pagination\n  extend ActiveSupport::Concern\n\n  module BoundsCheck\n    def pagy({header})\n      pagy, records = super\n      raise ActiveRecord::RecordNotFound if pagy.page > pagy.last\n      [pagy, records]\n    end\n  end\n\n  included do\n    include Pagy::Method\n    prepend BoundsCheck\n  end\nend\n"
+        );
+        let (path, src) = articles_controller(call);
+        errors(tree(
+            Some(LOCK),
+            &[
+                (path, src.as_str()),
+                ("app/controllers/concerns/pagination.rb", concern.as_str()),
+                (
+                    "app/controllers/application_controller.rb",
+                    "class ApplicationController < ActionController::Base\n  include Pagination\nend\n",
+                ),
+            ],
+        ))
+    };
+
+    let implicit = "@pagy, @articles = pagy(Article.order(:id), limit: 3)";
+    let explicit_offset = "@pagy, @articles = pagy(:offset, Article.order(:id), limit: 3)";
+    let explicit_countless = "@pagy, @articles = pagy(:countless, Article.order(:id), limit: 3)";
+
+    // Forwarding wrappers accepted for BOTH implicit and explicit calls.
+    for header in ["*args, **vars", "*, **", "..."] {
+        for call in [implicit, explicit_offset, explicit_countless] {
+            let errs = run_with_wrapper(header, call);
+            assert!(errs.is_empty(), "wrapper ({header}) with {call}: {errs:?}");
+        }
+    }
+
+    // `(collection, **vars)` accepted for implicit ONLY, refused for explicit.
+    assert!(run_with_wrapper("collection, **vars", implicit).is_empty());
+    for call in [explicit_offset, explicit_countless] {
+        let errs = run_with_wrapper("collection, **vars", call);
+        assert!(
+            errs.iter().any(|e| e.contains("wrapper takes `(collection, **vars)`")),
+            "(collection, **vars) with {call}: {errs:?}"
+        );
+    }
+
+    // Every other wrapper signature refused for BOTH implicit and explicit calls.
+    for header in [
+        "paginator = :offset, collection, **vars",
+        "collection, options = {}",
+        "collection, extra = nil, **vars",
+        "collection, page:, **vars",
+        "*args",
+        "first, *rest",
+    ] {
+        for call in [implicit, explicit_offset] {
+            let errs = run_with_wrapper(header, call);
+            assert!(
+                errs.iter().any(|e| e.contains("wrapper signature is not modeled")),
+                "wrapper ({header}) with {call} should be refused: {errs:?}"
+            );
+        }
+    }
+
+    // Explicit-argument `super(args.last, **vars)` refused at ingest (`passes_through` requires strict zsuper).
+    assert!(wrapper_is_refused(
+        "def pagy(*args, **vars)\n      pagy, records = super(args.last, **vars)\n      [pagy, records]\n    end"
+    ));
+}
+
+#[test]
+fn keyword_splats_and_forwarding_remain_honestly_refused() {
+    let cases = [
+        (
+            "KeywordSplat",
+            "class ArticlesController < ApplicationController\n  def index\n    @pagy, @articles = paginate_with(Article.order(:id), limit: 5)\n  end\n  private\n  def paginate_with(scope, **opts)\n    pagy(:offset, scope, **opts)\n  end\nend\n",
+        ),
+        (
+            "ForwardKeywords",
+            "class ArticlesController < ApplicationController\n  def index\n    @pagy, @articles = paginate_with(Article.order(:id), limit: 5)\n  end\n  private\n  def paginate_with(scope, **)\n    pagy(:offset, scope, **)\n  end\nend\n",
+        ),
+        (
+            "ForwardKeywordsWithPairs",
+            "class ArticlesController < ApplicationController\n  def index\n    @pagy, @articles = paginate_with(Article.order(:id), page: 2)\n  end\n  private\n  def paginate_with(scope, **)\n    pagy(:offset, scope, limit: 5, **)\n  end\nend\n",
+        ),
+    ];
+    for (label, ctrl) in cases {
+        let errs = errors(tree(Some(LOCK), &[("app/controllers/articles_controller.rb", ctrl)]));
+        assert!(
+            errs.iter().any(|e| e.contains("pagy") && e.contains("keyword splat")),
+            "{label}: expected keyword splat refusal, got {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn strict_target_ledgers_explicit_and_countless_pagy() {
+    use roundhouse::project::{target_files, BuildTarget};
+    for body in [
+        "@pagy, @articles = pagy(:offset, Article.order(:id), limit: 3)",
+        "@pagy, @articles = pagy(:countless, Article.order(:id), limit: 3)",
+    ] {
+        let mut app = ingest_app_from_tree(with_controller(Some(LOCK), body)).expect("ingest");
+        roundhouse::session::analyze_and_lower(&mut app);
+        for target in [BuildTarget::Python, BuildTarget::Typescript, BuildTarget::Go] {
+            let (files, diags) = roundhouse::emit::diagnostics::scope(|| {
+                target_files(&app, std::path::Path::new("."), target)
+            });
+            files.expect("target files");
+            assert!(
+                diags.iter().any(|d| d.severity == Severity::Error
+                    && matches!(&d.kind, roundhouse::diagnostic::DiagnosticKind::Unsupported { construct, .. } if construct.as_str() == "pagy")),
+                "{body} on {target:?}: {diags:?}"
+            );
+        }
+    }
+}
+
+/// Directly exercise the shared (non-CRuby-overlaid) `runtime/ruby/action_controller/pagy.rb`
+/// 64-bit integer overflow guards and `countless_fetch_limit` so Spinel safety is pinned
+/// independently of `pagy_cruby.rb`.
+#[test]
+fn shared_runtime_guards_64bit_overflow_and_countless_fetch_limit() {
+    let script = r##"
+      require_relative "runtime/ruby/action_controller/pagy"
+      def assert_eq(got, want, label)
+        raise "#{label}: got #{got.inspect}, want #{want.inspect}" unless got == want
+      end
+      def assert_range_error(label)
+        begin
+          yield
+          raise "#{label}: expected RangeError, did not raise"
+        rescue RangeError
+        end
+      end
+
+      assert_eq(Pagy.parse_int(42), 42, "int")
+      assert_eq(Pagy.parse_int(3.9), 3, "float")
+      assert_eq(Pagy.parse_int("9223372036854775807"), 9223372036854775807, "i64 max")
+      assert_eq(Pagy.parse_int("-9223372036854775808"), -9223372036854775808, "i64 min")
+      assert_eq(Pagy.parse_int("00000000000000000000005"), 5, "leading zeros")
+      assert_eq(Pagy.parse_int("1_0"), 10, "single underscore")
+      assert_eq(Pagy.parse_int("1__0"), 1, "double underscore")
+      assert_eq(Pagy.parse_int("abc"), 0, "non-numeric")
+      assert_eq(Pagy.parse_int(true), nil, "bool returns nil")
+
+      assert_range_error("i64 max + 1") { Pagy.parse_int("9223372036854775808") }
+      assert_range_error("i64 min - 1") { Pagy.parse_int("-9223372036854775809") }
+      assert_range_error("20-digit bignum") { Pagy.parse_int("99999999999999999999") }
+      assert_range_error("float 1e20") { Pagy.parse_int(1e20) }
+      assert_range_error("float NaN") { Pagy.parse_int(Float::NAN) }
+      assert_range_error("float +Inf") { Pagy.parse_int(Float::INFINITY) }
+      assert_range_error("float -Inf") { Pagy.parse_int(-Float::INFINITY) }
+
+      assert_eq(Pagy.countless_fetch_limit(20), 21, "fetch limit 20")
+      assert_range_error("fetch limit MAX_OFFSET") { Pagy.countless_fetch_limit(Pagy::MAX_OFFSET) }
+      puts "PASS"
+    "##;
+    let out = std::process::Command::new("ruby")
+        .args(["-e", script])
+        .output()
+        .expect("spawn ruby");
+    assert!(
+        out.status.success(),
+        "shared pagy.rb overflow guard test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
 }

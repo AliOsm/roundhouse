@@ -291,6 +291,9 @@ pub use concern_accessors::{
 pub use puma_boot::preserve_config as preserve_puma_config;
 pub use pagy::locked_before_43 as pagy_locked_before_43;
 pub use pagy::locked_major as pagy_locked_major;
+pub use pagy::locked_version_supported as pagy_locked_version_supported;
+pub use pagy::clamp_offset as pagy_clamp_offset;
+pub use pagy::floor_countless_page as pagy_floor_countless_page;
 
 /// The construct an ActiveRecord class outside app/models is reported
 /// under (`app::report_unmodelled_records`): the CLI keys its per-target

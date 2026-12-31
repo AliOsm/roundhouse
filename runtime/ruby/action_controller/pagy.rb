@@ -1,52 +1,55 @@
 # frozen_string_literal: true
-# The `pagy` gem (43.6.2 -- the version EngineeredAt's Gemfile.lock pins):
-# `Pagy::Method#pagy` and the offset paginator it returns.
+# The `pagy` gem (43.6.2–43.8.13): `Pagy::Method#pagy`, the `:offset`
+# paginator (`Pagy`), and the `:countless` paginator (`Pagy::Countless`).
 #
-# The gem hands a controller `pagy(scope, limit: n)`, which answers
-# `[pagy, records]`; the view reads the `pagy` object (`@pagy.last`,
-# `@pagy.page`, `@pagy.count`) and renders `@pagy.series_nav` /
-# `@pagy.info_tag`. This file is that surface for the OFFSET paginator,
-# nothing more, and its markup is the gem's, byte for byte (the oracle is
-# work/_scratch/pagy-oracle/oracle.rb: the same calls on the real gem).
+# The gem hands a controller `pagy([:offset | :countless,] collection, **opts)`,
+# answering `[pagy, records]`; views read the `pagy` object (`@pagy.last`,
+# `@pagy.page`, `@pagy.count`, `@pagy.next`, ...) and render `@pagy.series_nav`
+# / `@pagy.info_tag`. Its markup and paginator state match the real gems
+# byte for byte across all three behavioral boundaries (`43.6.2`, `43.7.1`,
+# `43.8.8` — see `tests/pagy_oracle/`).
 #
-# Ruby-family only, like pagination.rb beside it (geared_pagination): the
-# file is a `Base` reopen that is not in any strict-target table, and
-# project.rs drops it unless the app's Gemfile.lock carries pagy. The
-# gem's `Pagy::Method` is a module an app includes; here `pagy` lives on
-# `Base` itself, because the include that matters sits inside a concern's
-# `included do` block (EngineeredAt's `Pagination`), which no target
-# replays. `Pagy::Method` is therefore an empty marker so that
-# `include Pagy::Method` resolves.
+# Ruby-family + Spinel only, like pagination.rb beside it: `project.rs` ships
+# this file only when the app's Gemfile.lock locks a Pagy 43 release, and
+# appends `Pagy.default_limit = ...` (from `Pagy::OPTIONS[:limit]`),
+# `Pagy.clamp_offset = true` (`>= 43.7.1`), and `Pagy.floor_countless_page = true`
+# (`>= 43.8.4`). `Pagy::Method` is an empty marker so `include Pagy::Method`
+# resolves; `ActionController::Base#pagy` provides the implementation.
 #
 # WHAT IS MODELED
 #
-# - `pagy(scope)` and `pagy(scope, limit: n)`; `page` from the query
-#   string's `page` key, floored at 1 exactly as `String#to_i` reads it
-#   (`2abc` is 2, `abc` and `-3` are 1); a page past the end is an EMPTY
-#   page with `previous` = last, as the gem answers it (the app's own
-#   404 is `Pagination::BoundsCheck`, prepended on top of this).
-# - the readers `page limit count offset last pages from to previous
-#   next`, `series_nav` (7 slots, the default `pagy` style, English) and
-#   `info_tag` with no arguments.
-# - links keep the request's path and every other query pair, in order,
-#   canonically re-encoded (`URI.encode_www_form_component`), with the
-#   `page` pair replaced in place or appended and the `limit` pair
-#   dropped, as `compose_page_url` does with `max_limit` unset.
+# - `pagy(collection, **opts)` and `pagy(:offset, collection, **opts)` on an
+#   `ActiveRecord::Relation` or an `Array` (`collection.instance_of?(Array)`),
+#   with `limit:`, `page:`, and `count_over:` (on grouped relations without
+#   `limit`/`offset`/`distinct`).
+# - `pagy(:countless, relation, **opts)` on an `ActiveRecord::Relation` (zero
+#   `COUNT(*)` query; fetches `limit + 1` rows and slices `[0, limit]`),
+#   returning `[Pagy::Countless, records]`.
+# - `Pagy::OPTIONS[:limit] = <int >= 1>` and `Pagy::OPTIONS.freeze` in
+#   `config/initializers/`: omitted `limit:` reads `Pagy.default_limit`, while
+#   explicit `limit: nil` / `false` / `""` resets to `Pagy::DEFAULT_LIMIT` (20).
+# - Readers `page limit count offset last pages from to previous next`,
+#   `series_nav` (7 slots, default `pagy` style, English) and `info_tag` with
+#   no arguments (`Pagy::Countless` emits `page=N+LAST` links and `"Page X of Y"`
+#   / `"No items found"`).
+# - Guarded integer parsing (`Pagy.parse_int`) and `Pagy.countless_fetch_limit`
+#   never feed overflowing strings/floats or NaN/±Infinity to native `to_i` and
+#   never wrap `limit + 1` on Spinel; CRuby/JRuby reopens the overflow hooks in
+#   `runtime/pagy_cruby.rb` for exact Bignum / `FloatDomainError` parity.
 #
 # WHAT IS NOT, and how each is refused
 #
-# - Options other than a literal `limit:`, a paginator other than the
-#   default offset one, and a non-relation collection: refused at
-#   analysis, with a diagnostic naming the option (analyze/body: pagy).
-# - Methods and arguments the object does not have here (`page_url`,
-#   `series_nav(id: ...)`, `info_tag(item_name: ...)`, `in`, `options`,
-#   `series_nav_js`, ...): no known method on Pagy, at analysis.
-# - Locale: the gem's `Pagy::I18n.locale` is "en" unless the app sets it;
-#   no other dictionary is carried.
-# - A query string the gem would parse into nested params (a key with
-#   `[` or `]`): raises NotImplementedError rather than rebuilding the
-#   link differently. A malformed `%` escape raises ArgumentError (Rack
-#   answers 400 for it).
+# - Other paginators (`:searchkick`, `:keyset`, `:calendar`, ...), other
+#   options (`count:`, `max_limit:`, `client_limit:`, `jsonapi:`, ...),
+#   keyword splats (`**options`), positional hash literals, and `:countless` on
+#   an `Array` or with `count_over:`: refused at analysis (`analyze/body/pagy`).
+# - Methods/arguments not modeled (`page_url`, `series_nav(id: ...)`,
+#   `info_tag(item_name: ...)`, `in`, `options`, `series_nav_js`, ...): refused
+#   at analysis for both `Pagy` and `Pagy::Countless`.
+# - `count_over: true` on a grouped relation that also has `limit`, `offset`,
+#   or `distinct`: raises `NotImplementedError`.
+# - Nested query keys (`[` / `]`): raises `NotImplementedError`. Malformed `%`
+#   escapes raise `ArgumentError` (Rack answers 400).
 
 # `Pagy::Method` for `include Pagy::Method`: see the header.
 class Pagy
@@ -59,6 +62,142 @@ class Pagy
 
   SERIES_SLOTS = 7
   HEX = "0123456789ABCDEF"
+  DEFAULT_LIMIT = 20
+  MAX_OFFSET = 9223372036854775807
+  MAX_INT64_DIGITS = "9223372036854775807"
+  MIN_INT64_DIGITS = "9223372036854775808"
+
+  @default_limit = 20
+  @clamp_offset = false
+  @floor_countless_page = false
+
+  def self.default_limit
+    @default_limit
+  end
+
+  def self.default_limit=(limit)
+    @default_limit = limit
+  end
+
+  def self.clamp_offset
+    @clamp_offset
+  end
+
+  def self.clamp_offset=(enabled)
+    @clamp_offset = enabled
+  end
+
+  def self.floor_countless_page
+    @floor_countless_page
+  end
+
+  def self.floor_countless_page=(enabled)
+    @floor_countless_page = enabled
+  end
+
+  # Overflow hooks: Spinel raises `RangeError` cleanly (never feeding
+  # overflowing values to native `to_i` or wrapping `limit + 1` to negative
+  # SQLite LIMITs); `runtime/pagy_cruby.rb` reopens these on CRuby/JRuby for
+  # arbitrary-precision Bignum / `FloatDomainError` parity with the gem.
+  def self.parse_overflow_int(_text)
+    raise RangeError, "pagy: integer out of 64-bit range"
+  end
+
+  def self.parse_overflow_float(_val)
+    raise RangeError, "pagy: integer out of 64-bit range"
+  end
+
+  def self.countless_fetch_limit(limit)
+    raise RangeError, "pagy: limit + 1 exceeds 64-bit integer range" if limit >= MAX_OFFSET
+    limit + 1
+  end
+
+  def self.exceeds_digits(digits, bound)
+    return true if digits.bytesize > bound.bytesize
+    return false if digits.bytesize < bound.bytesize
+    i = 0
+    n = digits.bytesize
+    while i < n
+      d = digits.getbyte(i).to_i
+      b = bound.getbyte(i).to_i
+      return true if d > b
+      return false if d < b
+      i += 1
+    end
+    false
+  end
+
+  # Ruby's `String#to_i` decimal-prefix parse, guarded against 64-bit overflow.
+  def self.parse_int_string(text)
+    n = text.bytesize
+    i = 0
+    while i < n
+      b = text.getbyte(i).to_i
+      break unless b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+      i += 1
+    end
+    negative = false
+    if i < n
+      b = text.getbyte(i).to_i
+      if b == 45
+        negative = true
+        i += 1
+      elsif b == 43
+        i += 1
+      end
+    end
+    digits = +""
+    found = false
+    while i < n
+      b = text.getbyte(i).to_i
+      if b >= 48 && b <= 57
+        digits << b.chr unless digits.empty? && b == 48
+        return parse_overflow_int(text) if digits.bytesize > 19
+        found = true
+        i += 1
+      elsif b == 95 && found && i + 1 < n
+        nxt = text.getbyte(i + 1).to_i
+        break unless nxt >= 48 && nxt <= 57
+        i += 1
+      else
+        break
+      end
+    end
+    return 0 unless found
+    return 0 if digits.empty?
+    bound = negative ? MIN_INT64_DIGITS : MAX_INT64_DIGITS
+    return parse_overflow_int(text) if exceeds_digits(digits, bound)
+    signed = negative ? "-" + digits : digits
+    signed.to_i
+  end
+
+  # Coerce an Integer, Float, or String to an Integer using guarded 64-bit
+  # checks; returns `nil` for types that do not respond to `to_i` (e.g. `true`,
+  # nested `ParamValue` arrays/hashes).
+  def self.parse_int(val)
+    if val.is_a?(Integer)
+      val
+    elsif val.is_a?(Float)
+      if val >= -9223372036854775808.0 && val < 9223372036854775808.0
+        val.to_i
+      else
+        parse_overflow_float(val)
+      end
+    elsif val.is_a?(String)
+      parse_int_string(val)
+    else
+      nil
+    end
+  end
+
+  def self.safe_offset(limit, page)
+    steps = page - 1
+    return 0 if steps <= 0
+    if clamp_offset
+      return MAX_OFFSET if steps > MAX_OFFSET / limit
+    end
+    limit * steps
+  end
 
   # The fields are computed through LOCALS and stored once, and the
   # derived methods read through the declared READERS, for the reason
@@ -67,24 +206,25 @@ class Pagy
   def initialize(count, page, limit, path, query)
     raise OptionError, "expected :limit >= 1; got #{limit}" if limit < 1
     raise OptionError, "expected :count >= 0; got #{count}" if count < 0
-    last_page = (count + limit - 1) / limit
-    last_page = 1 if last_page < 1
-    first_row = limit * (page - 1)
+    raise OptionError, "expected :page >= 1; got #{page}" if page < 1
+    last_page = count == 0 ? 1 : ((count - 1) / limit) + 1
+    first_row = Pagy.safe_offset(limit, page)
     from_row = 0
     to_row = 0
     in_page = 0
     before = nil
     after = nil
     if page <= last_page
-      from_row = first_row + 1
-      from_row = count if count < from_row
-      to_row = first_row + limit
-      to_row = count if count < to_row
-      in_page = to_row - from_row + 1
-      in_page = count if count < in_page
+      if count > 0
+        from_row = first_row + 1
+        remaining = count - first_row
+        to_row = limit < remaining ? first_row + limit : count
+        in_page = to_row - from_row + 1
+      end
       before = page - 1 unless page == 1
       after = page + 1 unless page == last_page
     else
+      first_row = count < MAX_OFFSET ? count : MAX_OFFSET if Pagy.clamp_offset
       before = last_page
     end
     @page = page
@@ -292,8 +432,8 @@ class Pagy
     out
   end
 
-  # The decoded text of a value, for `String#to_i` only: ASCII bytes as
-  # themselves, anything else as `?` (a non-digit either way).
+  # The decoded text of a value, for `String#to_i` and space splitting:
+  # ASCII bytes as themselves, anything else as `?` (a non-digit either way).
   def self.decoded_text(raw)
     out = +""
     i = 0
@@ -352,34 +492,230 @@ class Pagy
     [head, tail]
   end
 
-  # `Pagy::Request#resolve_page`: `params["page"].to_s.to_i`, at least 1.
-  def self.page_param(query)
-    value = nil
+  # Raw decoded value of the last `page` query pair (`nil` if absent or bare
+  # `page` without `=`, `""` for `page=`, decoded String otherwise).
+  def self.raw_page_param(query)
+    found = false
+    has_value = false
+    raw_value = ""
     query.split("&").each do |segment|
       next if segment.empty?
       eq = segment.index("=")
       raw_key = eq.nil? ? segment : segment[0, eq].to_s
       next unless canonical(raw_key) == "page"
-      value = eq.nil? ? "" : segment[eq + 1, segment.length].to_s
+      found = true
+      if eq.nil?
+        has_value = false
+        raw_value = ""
+      else
+        has_value = true
+        raw_value = segment[eq + 1, segment.length].to_s
+      end
     end
-    return 1 if value.nil?
-    n = decoded_text(value).to_i
+    return nil unless found && has_value
+    decoded_text(raw_value)
+  end
+
+  # `Pagy::Request#resolve_page(force_integer: true)`:
+  # `params["page"].to_s.to_i`, floored at 1.
+  def self.page_param(query)
+    raw = raw_page_param(query)
+    return 1 if raw.nil?
+    n = parse_int_string(raw)
     n < 1 ? 1 : n
+  end
+
+  # `Pagy::Method` + `Pagy::Request#resolve_limit`:
+  # omitted `:limit` uses `Pagy.default_limit` (`Pagy::OPTIONS[:limit]`, default
+  # 20); explicit `limit: nil` / `false` / `""` resets to `DEFAULT_LIMIT` (20).
+  def self.resolve_limit(options)
+    return default_limit if options.nil? || !options.key?(:limit)
+    raw = options[:limit]
+    return DEFAULT_LIMIT if raw.nil? || raw == false || raw == ""
+    val = parse_int(raw)
+    raise OptionError, "expected :limit >= 1; got #{raw.inspect}" if val.nil? || val < 1
+    val
+  end
+
+  # `Pagy::OffsetPaginator` + `Pagy#assign_options` / `assign_and_check`:
+  # `nil`/`false` falls back to query param; `""` becomes 1 (no query fallback);
+  # other values parse via `parse_int` and must be >= 1.
+  def self.resolve_offset_page(options, query)
+    raw = options.nil? ? nil : options[:page]
+    return page_param(query) if raw.nil? || raw == false
+    return 1 if raw == ""
+    val = parse_int(raw)
+    raise OptionError, "expected :page >= 1; got #{raw.inspect}" if val.nil? || val < 1
+    val
+  end
+
+  # `Pagy::CountlessPaginator`: builds a `Pagy::Countless` from options + query.
+  def self.build_countless(options, path, query)
+    limit = resolve_limit(options)
+    raw = options.nil? ? nil : options[:page]
+    page = 1
+    known_last = nil
+    if raw.nil? || raw == false
+      q = raw_page_param(query)
+      if !q.nil? && !q.empty?
+        parts = q.split
+        unless parts.empty?
+          raw_p = parse_int_string(parts[0].to_s)
+          if floor_countless_page
+            page = raw_p < 1 ? 1 : raw_p
+          else
+            raise OptionError, "expected :page >= 1; got #{raw_p}" if raw_p < 1
+            page = raw_p
+          end
+          if parts.length > 1
+            raw_l = parse_int_string(parts[1].to_s)
+            known_last = raw_l if raw_l > 0
+          end
+        end
+      end
+    elsif raw.is_a?(String)
+      parts = raw.split
+      unless parts.empty?
+        raw_p = parse_int_string(parts[0].to_s)
+        if floor_countless_page
+          page = raw_p < 1 ? 1 : raw_p
+        else
+          raise OptionError, "expected :page >= 1; got #{raw_p}" if raw_p < 1
+          page = raw_p
+        end
+        if parts.length > 1
+          raw_l = parse_int_string(parts[1].to_s)
+          known_last = raw_l if raw_l > 0
+        end
+      end
+    else
+      val = parse_int(raw)
+      raise OptionError, "expected :page >= 1; got #{raw.inspect}" if val.nil? || val < 1
+      page = val
+    end
+    Countless.new(page, limit, known_last, path, query)
+  end
+
+  # Offset pagination without any COUNT query (`pagy(:countless, scope)`).
+  class Countless < Pagy
+    def initialize(page, limit, known_last, path, query)
+      raise OptionError, "expected :limit >= 1; got #{limit}" if limit < 1
+      raise OptionError, "expected :page >= 1; got #{page}" if page < 1
+      @page = page
+      @limit = limit
+      @count = 0
+      @has_count = false
+      @known_last = known_last
+      @offset = Pagy.safe_offset(limit, page)
+      @last = known_last.nil? ? 1 : known_last
+      @from = 0
+      @to = 0
+      @in_page = 0
+      @previous = nil
+      @next = nil
+      split = Pagy.split_query(query)
+      head = split[0].join("&")
+      tail = split[1].join("&")
+      left = path + "?" + head + (head.empty? ? "" : "&") + "page="
+      right = tail.empty? ? "" : "&" + tail
+      @url_left = Pagy.escape_html(left)
+      @url_right = Pagy.escape_html(right)
+    end
+
+    def finalize(fetched_size)
+      current = page
+      lim = limit
+      off = offset
+      known = @known_last
+      if fetched_size == 0 && current == 1
+        @has_count = true
+        @count = 0
+      end
+      unless fetched_size > 0 || current == 1
+        @in_page = 0
+        @from = 0
+        @to = 0
+        target_last = current - 1
+        target_last = 1 if target_last < 1
+        @last = !known.nil? && known < target_last ? known : target_last
+        @previous = @last
+        @next = nil
+        return self
+      end
+      past = !known.nil? && current < known
+      more = fetched_size > lim
+      unless past && more
+        @last = more ? current + 1 : current
+      end
+      in_p = fetched_size < lim ? fetched_size : lim
+      @in_page = in_p
+      @from = in_p == 0 ? 0 : off + 1
+      @to = off + in_p
+      @previous = current == 1 ? nil : current - 1
+      @next = current == @last ? nil : current + 1
+      self
+    end
+
+    def page
+      @page
+    end
+
+    def limit
+      @limit
+    end
+
+    def offset
+      @offset
+    end
+
+    def last
+      @last
+    end
+
+    def previous
+      @previous
+    end
+
+    def next
+      @next
+    end
+
+    def count
+      @has_count ? 0 : nil
+    end
+
+    def info_tag
+      return %(<span class="pagy info">No items found</span>) if @has_count
+      %(<span class="pagy info">Page #{page} of #{last}</span>)
+    end
+
+    def anchor(target, text, aria_label)
+      rel = ""
+      rel = %( rel="prev") if target == previous
+      rel = %( rel="next") if target == self.next
+      aria = aria_label.empty? ? "" : %( aria-label="#{aria_label}")
+      %(<a href="#{@url_left}#{target}+#{last}#{@url_right}"#{rel}#{aria}>#{text}</a>)
+    end
   end
 end
 
 module ActionController
   class Base
-    # `Pagy::Method#pagy` for the offset paginator: `[pagy, records]`.
-    # `options` is a Hash, not keywords, so that a prepended wrapper's
-    # `super` (which forwards the hash it was handed positionally)
-    # reaches it the way a direct call does. Only `:limit` is read; the
-    # analysis refuses every other key before this runs.
-    def pagy(collection, options = {})
-      limit = options.fetch(:limit, 20)
-      # `request.path` (SCRIPT_NAME + PATH_INFO) and the raw query string,
-      # as the gem's Pagy::Request reads them. A dispatcher that built no
-      # request object still seeds `request_path` and `query_string`.
+    # `Pagy::Method#pagy` for `:offset` (default) and `:countless`:
+    # `[pagy, records]`. Uses positional optional parameters (not keywords) so
+    # that a prepended wrapper's zsuper (`def pagy(collection, **vars)`,
+    # `def pagy(*args, **vars)`, `def pagy(*, **)`, `def pagy(...)`) forwards
+    # trailing kwargs into the final hash slot.
+    def pagy(first, second = nil, third = nil)
+      paginator_kind = :offset
+      collection = first
+      raw_options = second
+      if first.is_a?(Symbol)
+        paginator_kind = first
+        collection = second
+        raw_options = third
+      end
+      options = raw_options.is_a?(Hash) ? raw_options : nil
       path = request_path.split("?", 2)[0].to_s
       query = query_string
       current = request
@@ -387,7 +723,26 @@ module ActionController
         path = current.script_name + current.path
         query = current.query_string
       end
-      page = Pagy.page_param(query)
+      if paginator_kind == :countless
+        raise ArgumentError, "pagy: :countless requires an ActiveRecord::Relation" unless collection.is_a?(ActiveRecord::Relation)
+        paginator = Pagy.build_countless(options, path, query)
+        fetched = collection.offset(paginator.offset).limit(Pagy.countless_fetch_limit(paginator.limit)).to_a
+        paginator.finalize(fetched.length)
+        return [paginator, fetched[0, paginator.limit] || []]
+      end
+      raise Pagy::OptionError, "unsupported paginator #{paginator_kind.inspect}" unless paginator_kind == :offset
+      limit = Pagy.resolve_limit(options)
+      page = Pagy.resolve_offset_page(options, query)
+      if collection.instance_of?(Array)
+        paginator = Pagy.new(collection.length, page, limit, path, query)
+        return [paginator, collection[paginator.offset, paginator.limit] || []]
+      end
+      raise ArgumentError, "pagy: collection must be an ActiveRecord::Relation or Array" unless collection.is_a?(ActiveRecord::Relation)
+      if !options.nil? && options[:count_over]
+        if !collection.group_clauses.empty? && (!collection.limit_value.nil? || !collection.offset_value.nil? || collection.distinct_value)
+          raise NotImplementedError, "pagy: count_over: true on a grouped relation with limit, offset, or distinct is not modeled"
+        end
+      end
       total = collection.count
       paginator = Pagy.new(total, page, limit, path, query)
       [paginator, collection.offset(paginator.offset).limit(paginator.limit)]

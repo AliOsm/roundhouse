@@ -12,6 +12,9 @@
 use super::emit_and_run;
 
 const CASES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/pagy_oracle/cases.jsonl");
+const CASES_43_6_2_EXTRA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/pagy_oracle/cases_43_6_2_extra.jsonl");
+const CASES_43_7_1: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/pagy_oracle/cases_43_7_1.jsonl");
+const CASES_43_8_8: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/pagy_oracle/cases_43_8_8.jsonl");
 
 /// EngineeredAt's `Pagination` concern, as written.
 const PAGINATION: &str = "module Pagination
@@ -265,5 +268,419 @@ raise "page 2 has #{titles(body).length} rows, want 5" unless titles(body).lengt
 puts "PASS"
 "##,
         ))
+        .assert_passes();
+}
+
+/// Real-blog with a configurable locked Pagy 43 version, controller body,
+/// optional initializer, and optional Pagination concern header.
+fn app_v43(
+    version: &str,
+    pagy_call: &str,
+    initializer: Option<&str>,
+    wrapper_header: Option<&str>,
+) -> emit_and_run::Overlay {
+    let mut overlay = emit_and_run::real_blog()
+        .edit(
+            "Gemfile.lock",
+            "    debug (1.11.1)\n",
+            &format!("    pagy ({version})\n      json\n      yaml\n    debug (1.11.1)\n"),
+        )
+        .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  pagy (~> 43.0)\n")
+        .edit(
+            "app/controllers/articles_controller.rb",
+            "@articles = Article.includes(:comments).order(created_at: :desc)",
+            &format!("scope = Article.order(:id)\n    @pagy, @articles = {pagy_call}"),
+        )
+        .edit(
+            "app/views/articles/index.html.erb",
+            "    <% end %>\n  </div>\n</div>",
+            "    <% end %>\n  </div>\n  <% if @pagy.last > 1 %>\n    <div id=\"nav\"><%== @pagy.series_nav %></div>\n  <% end %>\n  <div id=\"info\"><%== @pagy.info_tag %></div>\n</div>",
+        );
+    if let Some(init) = initializer {
+        overlay = overlay.write("config/initializers/pagy.rb", init);
+    }
+    if let Some(header) = wrapper_header {
+        let concern = format!(
+            "module Pagination\n  extend ActiveSupport::Concern\n\n  module BoundsCheck\n    def pagy({header})\n      pagy, records = super\n      raise ActiveRecord::RecordNotFound if pagy.page > pagy.last\n\n      [pagy, records]\n    end\n  end\n\n  included do\n    include Pagy::Method\n    prepend BoundsCheck\n\n    rescue_from Pagy::OptionError do\n      raise ActiveRecord::RecordNotFound\n    end\n  end\nend\n"
+        );
+        overlay = overlay
+            .write("app/controllers/concerns/pagination.rb", &concern)
+            .edit(
+                "app/controllers/application_controller.rb",
+                "class ApplicationController < ActionController::Base\n",
+                "class ApplicationController < ActionController::Base\n  include Pagination\n",
+            );
+    }
+    overlay
+}
+
+fn extended_oracle_script(cases_path: &str, expect_clamp: bool, expect_floor: bool) -> String {
+    format!(
+        r##"
+require "json"
+raise "clamp_offset mismatch: got #{{Pagy.clamp_offset.inspect}}" unless Pagy.clamp_offset == {expect_clamp}
+raise "floor_countless_page mismatch: got #{{Pagy.floor_countless_page.inspect}}" unless Pagy.floor_countless_page == {expect_floor}
+
+def decode_opt(v)
+  if v.is_a?(Hash) && v.key?("__special__")
+    case v["__special__"]
+    when "NaN" then Float::NAN
+    when "Infinity" then Float::INFINITY
+    when "-Infinity" then -Float::INFINITY
+    else raise "unknown special: #{{v.inspect}}"
+    end
+  else
+    v
+  end
+end
+
+def seed_articles(n)
+  Article.delete_all
+  n.times do |i|
+    Article.create!(title: "Post #{{i + 1}}", body: "body number #{{i + 1}} is long enough")
+  end
+end
+
+def seed_grouped
+  Article.delete_all
+  # 5 categories matching oracle_extended.rb: c0 (3), c1 (2), c2 (1 - filtered out), c3 (4), c4 (2)
+  cats = %w[c0 c1 c2 c3 c4 c0 c3 c1 c3 c0 c4 c3]
+  cats.each_with_index do |cat, idx|
+    Article.create!(title: cat, body: "body number #{{idx + 1}} is long enough")
+  end
+end
+
+CASES = File.readlines({cases_path:?}).map {{ |l| JSON.parse(l) }}
+checked = 0
+CASES.each_with_index do |c, idx|
+  Pagy.default_limit = c["options_limit"].nil? ? 20 : c["options_limit"]
+  ctrl = ActionController::Base.new
+  ctrl.request_path = c["path"]
+  ctrl.query_string = c["query"]
+  opts = {{}}
+  c["opts"].each {{ |k, v| opts[k.to_sym] = decode_opt(v) }}
+
+  collection = case c["collection"]
+  when "array"
+    (1..c["count"]).to_a
+  when "relation"
+    seed_articles(c["count"])
+    Article.order(:id)
+  when "grouped"
+    seed_grouped
+    Article.select("title, MAX(id) AS latest_id").group(:title).having("COUNT(*) >= 2").order("latest_id DESC")
+  else
+    raise "unknown collection #{{c["collection"]}}"
+  end
+
+  begin
+    pagy, records = case c["kind"]
+    when "implicit"
+      opts.empty? ? ctrl.pagy(collection) : ctrl.pagy(collection, opts)
+    when "offset"
+      opts.empty? ? ctrl.pagy(:offset, collection) : ctrl.pagy(:offset, collection, opts)
+    when "countless"
+      opts.empty? ? ctrl.pagy(:countless, collection) : ctrl.pagy(:countless, collection, opts)
+    else
+      raise "unknown kind #{{c["kind"]}}"
+    end
+    # Force SQL execution for lazy relations (e.g. MAX_OFFSET checks).
+    ids = case c["collection"]
+    when "array"
+      records
+    when "grouped"
+      records.to_a.map(&:title)
+    else
+      # Articles start at auto-increment id; normalize to 1..count indices matching oracle ids.
+      first_id = Article.order(:id).first&.id
+      records.to_a.map {{ |r| r.id - first_id + 1 }}
+    end
+  rescue StandardError => e
+    if c["error"]
+      raise "case ##{{idx}} (#{{c["kind"]}} #{{c["collection"]}} q=#{{c["query"].inspect}} opts=#{{c["opts"].inspect}}): raised #{{e.class.name}} (#{{e.message}}), want #{{c["error"]}}" unless e.class.name == c["error"]
+      checked += 1
+      next
+    end
+    raise "case ##{{idx}} (#{{c["kind"]}} #{{c["collection"]}} q=#{{c["query"].inspect}} opts=#{{c["opts"].inspect}}): unexpected #{{e.class.name}}: #{{e.message}}"
+  end
+
+  raise "case ##{{idx}}: expected error #{{c["error"]}}, but succeeded" if c["error"]
+
+  got = {{
+    "page" => pagy.page,
+    "limit" => pagy.limit,
+    "last" => pagy.last,
+    "total" => pagy.count,
+    "offset" => pagy.offset,
+    "from" => pagy.from,
+    "to" => pagy.to,
+    "previous" => pagy.previous,
+    "next" => pagy.next,
+    "ids" => ids,
+    "series_nav" => pagy.series_nav,
+    "info_tag" => pagy.info_tag,
+  }}
+  got.each do |key, value|
+    unless value == c[key]
+      raise "case ##{{idx}} (v#{{c["pagy_version"]}} #{{c["kind"]}} #{{c["collection"]}} count=#{{c["count"]}} q=#{{c["query"].inspect}} opt_lim=#{{c["options_limit"].inspect}} opts=#{{c["opts"].inspect}}): #{{key}}\n got #{{value.inspect}}\nwant #{{c[key].inspect}}"
+    end
+  end
+  checked += 1
+end
+raise "only #{{checked}} cases checked" unless checked == CASES.length && checked >= 140
+puts "PASS #{{checked}}"
+"##
+    )
+}
+
+/// Every case recorded directly from real pagy 43.6.2 (`clamp=false, floor=false`),
+/// 43.7.1 (`clamp=true, floor=false`), and 43.8.8 (`clamp=true, floor=true`):
+/// `:countless`, `:offset` on Array/Relation/grouped `count_over: true`,
+/// `Pagy::OPTIONS[:limit]`, Bignum/Float overflow, and exact error classes.
+#[test]
+fn extended_oracle_matrix_across_all_three_version_boundaries() {
+    for (version, cases_path, clamp, floor) in [
+        ("43.6.2", CASES_43_6_2_EXTRA, false, false),
+        ("43.7.1", CASES_43_7_1, true, false),
+        ("43.8.8", CASES_43_8_8, true, true),
+    ] {
+        app_v43(version, "pagy(scope, limit: 2)", None, None)
+            .run_ruby(&extended_oracle_script(cases_path, clamp, floor))
+            .assert_passes();
+    }
+}
+
+/// `Pagy::OPTIONS[:limit] = 10` + `Pagy::OPTIONS.freeze`: omitted `limit:`
+/// returns 10 rows per page; explicit `limit: nil` resets to the gem's
+/// `DEFAULT_LIMIT` (20), NOT 10.
+#[test]
+fn options_limit_applies_to_omitted_limit_while_explicit_limit_nil_uses_twenty() {
+    app_v43(
+        "43.8.8",
+        "pagy(scope)",
+        Some("Pagy::OPTIONS[:limit] = 10\nPagy::OPTIONS.freeze\n"),
+        Some("*args, **vars"),
+    )
+    .run_ruby(&script(
+        r##"
+seed(25)
+{ "" => 10, "page=2" => 10, "page=3" => 5 }.each do |q, want|
+  status, body = get("/articles", q)
+  raise "omitted limit #{q.inspect}: status #{status}, rows #{titles(body).length}" unless status == 200 && titles(body).length == want
+end
+status, = get("/articles", "page=4")
+raise "page=4 answered #{status}, want 404" unless status == 404
+
+# Explicit `limit: nil`, `limit: false`, `limit: ""` reset to 20 (DEFAULT_LIMIT).
+ctrl = ActionController::Base.new
+ctrl.request_path = "/articles"
+ctrl.query_string = ""
+[nil, false, ""].each do |lim|
+  p, recs = ctrl.pagy(Article.order(:id), { limit: lim })
+  raise "limit: #{lim.inspect}: got limit #{p.limit}, rows #{recs.to_a.length}" unless p.limit == 20 && recs.to_a.length == 20
+end
+puts "PASS"
+"##,
+    ))
+    .assert_passes();
+}
+
+/// `pagy(:countless, scope)` runs zero `COUNT(*)` SQL queries, renders
+/// `page=N+LAST` links and `"Page X of Y"` / `"No items found"`, and works
+/// cleanly with forwarding `BoundsCheck` wrappers (`*args, **vars`, `*, **`,
+/// and `...`).
+#[test]
+fn countless_skips_count_query_and_works_with_forwarding_wrappers() {
+    for header in ["*args, **vars", "*, **", "..."] {
+        app_v43("43.8.8", "pagy(:countless, scope, limit: 2)", None, Some(header))
+            .run_ruby(&script(
+                r##"
+seed(7)
+queries = []
+adapter = ActiveRecord.adapter
+orig = adapter.method(:select_rows)
+adapter.define_singleton_method(:select_rows) do |sql, *a, **kw|
+  queries << sql
+  orig.call(sql, *a, **kw)
+end
+
+begin
+  status, body = get("/articles", "")
+  raise "page 1 status #{status}" unless status == 200
+  raise "page 1 rows #{titles(body).inspect}" unless titles(body) == ["Post 1", "Post 2"]
+  raise "expected no COUNT query, saw: #{queries.inspect}" if queries.any? { |q| q.match?(/COUNT\s*\(/i) }
+  raise "page 1 nav #{div(body, "nav").inspect}" unless div(body, "nav").include?("page=2+2")
+  raise "page 1 info #{div(body, "info").inspect}" unless div(body, "info") == %(<span class="pagy info">Page 1 of 2</span>)
+
+  status, body = get("/articles", "page=4+4")
+  raise "page 4 status #{status}" unless status == 200
+  raise "page 4 rows #{titles(body).inspect}" unless titles(body) == ["Post 7"]
+
+  status, = get("/articles", "page=5")
+  raise "page 5 status #{status}, want 404" unless status == 404
+
+  Article.delete_all
+  status, body = get("/articles", "")
+  raise "empty status #{status}" unless status == 200
+  raise "empty info #{div(body, "info").inspect}" unless div(body, "info") == %(<span class="pagy info">No items found</span>)
+ensure
+  adapter.define_singleton_method(:select_rows) { |*a, **kw| orig.call(*a, **kw) }
+end
+puts "PASS"
+"##,
+            ))
+            .assert_passes();
+    }
+}
+
+/// `pagy(:offset, grouped, limit: 2, count_over: true)` with `HAVING` and
+/// aliased `ORDER BY` counts groups accurately; grouped relations combined
+/// with `.limit`, `.offset`, or `.distinct` honestly raise
+/// `NotImplementedError`.
+#[test]
+fn count_over_grouped_relation_and_refusal_guard() {
+    app_v43(
+        "43.8.8",
+        "pagy(:offset, scope, limit: 2, count_over: true)",
+        None,
+        None,
+    )
+    .run_ruby(
+        r##"
+Article.delete_all
+%w[c0 c1 c2 c3 c4 c0 c3 c1 c3 c0 c4 c3].each_with_index do |cat, idx|
+  Article.create!(title: cat, body: "body number #{idx + 1} is long enough")
+end
+
+ctrl = ActionController::Base.new
+ctrl.request_path = "/articles"
+ctrl.query_string = "page=1"
+grouped = Article.select("title, MAX(id) AS latest_id").group(:title).having("COUNT(*) >= 2").order("latest_id DESC")
+p1, r1 = ctrl.pagy(:offset, grouped, { limit: 2, count_over: true })
+raise "p1 count=#{p1.count} last=#{p1.last} titles=#{r1.to_a.map(&:title).inspect}" unless p1.count == 4 && p1.last == 2 && r1.to_a.map(&:title) == %w[c3 c4]
+
+ctrl.query_string = "page=2"
+p2, r2 = ctrl.pagy(:offset, grouped, { limit: 2, count_over: true })
+raise "p2 titles=#{r2.to_a.map(&:title).inspect}" unless p2.count == 4 && r2.to_a.map(&:title) == %w[c0 c1]
+
+# Grouped + limit / offset / distinct must raise NotImplementedError under count_over: true.
+[
+  ["limit", grouped.limit(3)],
+  ["offset", grouped.offset(1)],
+  ["distinct", Article.group(:title).distinct],
+].each do |label, bad_scope|
+  raised = false
+  begin
+    ctrl.pagy(:offset, bad_scope, { limit: 2, count_over: true })
+  rescue NotImplementedError
+    raised = true
+  end
+  raise "count_over on grouped+#{label} did not raise NotImplementedError" unless raised
+end
+puts "PASS"
+"##,
+    )
+    .assert_passes();
+}
+
+/// Array pagination with an expression `limit:` constant (`OPTIONS_PAGE_SIZE`),
+/// dynamic `page:` option, CRuby overlay parity (`1e20`, `FloatDomainError`,
+/// `MAX_OFFSET` on `:offset` vs `:countless`), and `Pagy::OptionError`
+/// rescued as 404. Also checks `pagy_cruby.rb` leaves non-pagy and pagy 9 apps
+/// untouched.
+#[test]
+fn array_pagination_expression_limit_option_error_and_overlay_guards() {
+    let overlay = emit_and_run::real_blog()
+        .edit(
+            "Gemfile.lock",
+            "    debug (1.11.1)\n",
+            "    pagy (43.8.8)\n      json\n      yaml\n    debug (1.11.1)\n",
+        )
+        .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  pagy (~> 43.0)\n")
+        .write(
+            "app/controllers/concerns/pagination.rb",
+            "module Pagination\n  extend ActiveSupport::Concern\n\n  included do\n    include Pagy::Method\n    rescue_from Pagy::OptionError do\n      head :not_found\n    end\n  end\nend\n",
+        )
+        .edit(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\n",
+            "class ApplicationController < ActionController::Base\n  include Pagination\n",
+        )
+        .edit(
+            "app/controllers/articles_controller.rb",
+            "class ArticlesController < ApplicationController\n",
+            "class ArticlesController < ApplicationController\n  OPTIONS_PAGE_SIZE = 3\n",
+        )
+        .edit(
+            "app/controllers/articles_controller.rb",
+            "@articles = Article.includes(:comments).order(created_at: :desc)",
+            "list = Article.order(:id).to_a\n    lim = params[:lim].present? ? params[:lim].to_i : OPTIONS_PAGE_SIZE\n    @pagy, @articles = pagy(:offset, list, limit: lim, page: params[:pg])",
+        )
+        .edit(
+            "app/views/articles/index.html.erb",
+            "    <% end %>\n  </div>\n</div>",
+            "    <% end %>\n  </div>\n  <div id=\"info\"><%== @pagy.info_tag %></div>\n</div>",
+        );
+
+    overlay
+        .run_ruby(&script(
+            r##"
+seed(7)
+status, body = get("/articles", "pg=2")
+raise "array page 2: #{status} #{titles(body).inspect}" unless status == 200 && titles(body) == ["Post 4", "Post 5", "Post 6"]
+
+status, body = get("/articles", "pg=9")
+raise "array out-of-range: #{status} #{titles(body).inspect}" unless status == 200 && titles(body) == []
+
+# Dynamic limit: 0 and page: "abc" raise Pagy::OptionError -> rescued as 404.
+%w[lim=0 pg=abc].each do |q|
+  status, = get("/articles", q)
+  raise "#{q}: status #{status}, want 404" unless status == 404
+end
+
+# CRuby overlay checks: 1e20, FloatDomainError, MAX_OFFSET :offset vs :countless.
+ctrl = ActionController::Base.new
+ctrl.request_path = "/items"
+ctrl.query_string = ""
+p_big, r_big = ctrl.pagy(:offset, (1..7).to_a, { limit: 2, page: 1e20 })
+raise "1e20 mismatch: page=#{p_big.page} offset=#{p_big.offset} r=#{r_big.inspect}" unless p_big.page == 100000000000000000000 && p_big.offset == 7 && r_big == []
+
+[Float::NAN, Float::INFINITY, -Float::INFINITY].each do |bad|
+  raised = false
+  begin
+    ctrl.pagy(:offset, (1..7).to_a, { limit: 2, page: bad })
+  rescue FloatDomainError
+    raised = true
+  end
+  raise "#{bad} did not raise FloatDomainError" unless raised
+end
+
+p_max, r_max = ctrl.pagy(:offset, Article.order(:id), { limit: 9223372036854775807 })
+raise "MAX_OFFSET :offset failed: #{p_max.limit} #{r_max.to_a.length}" unless p_max.limit == 9223372036854775807 && r_max.to_a.length == 7
+
+raised_si = false
+begin
+  ctrl.pagy(:countless, Article.order(:id), { limit: 9223372036854775807 })
+rescue ActiveRecord::StatementInvalid
+  raised_si = true
+end
+raise "MAX_OFFSET :countless did not raise ActiveRecord::StatementInvalid" unless raised_si
+puts "PASS"
+"##,
+        ))
+        .assert_passes();
+
+    // Non-pagy app: pagy_cruby.rb guard leaves `Pagy` completely undefined.
+    emit_and_run::real_blog()
+        .run_ruby(r#"raise "Pagy leaked into non-pagy app" if defined?(Pagy); puts "PASS""#)
+        .assert_passes();
+
+    // Pagy 9 app: pagy_cruby.rb guard leaves pagy 9 untouched (no `parse_overflow_int`).
+    emit_and_run::real_blog()
+        .edit("Gemfile.lock", "    debug (1.11.1)\n", "    pagy (9.3.5)\n    debug (1.11.1)\n")
+        .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  pagy\n")
+        .run_ruby(
+            r#"raise "pagy 9 missing Pagy" unless defined?(Pagy); raise "pagy_cruby leaked into pagy 9" if Pagy.respond_to?(:parse_overflow_int); puts "PASS""#,
+        )
         .assert_passes();
 }

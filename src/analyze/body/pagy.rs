@@ -1,40 +1,47 @@
-//! The pagy gem's `pagy(scope[, limit: n])`, typed at the call.
+//! The pagy gem's `pagy([:offset | :countless,] collection, **options)`,
+//! typed at the call.
 //!
-//! `@pagy, @records = pagy(scope)` answers `[Pagy, <scope>]`: the second
-//! element is the scope's own type, which a registry entry cannot say (it
-//! maps a name to one type, with no way to name "argument 0's"). So the
-//! call is typed here, from the argument, and only for the shape the
-//! runtime (runtime/ruby/action_controller/pagy.rb) models:
+//! `@pagy, @records = pagy(collection, ...)` answers `[Pagy, <collection>]`
+//! (or `[Pagy::Countless, Array[Model]]` for `:countless`): the second
+//! element depends on the collection argument's own type, which a static
+//! registry entry cannot express. So the call is typed here, from the
+//! arguments, for the shapes `runtime/ruby/action_controller/pagy.rb` models:
 //!
-//! * one ActiveRecord scope, typed as a Relation, or one the analysis
-//!   cannot type at all (gradual) -- not a known Array (`Model.to_a`, a
-//!   literal), which the gem paginates only through `pagy(:offset, array)`
-//!   and which has no `offset` / `limit` for this runtime to call;
-//! * optionally one trailing hash holding only `limit:`, a literal
-//!   Integer of at least 1 (a computed limit may be 0, which the gem
-//!   rejects with `Pagy::OptionError` and the app turns into a 404 in a
-//!   `rescue_from`; a literal cannot reach that), and
-//!   `items:`, which pagy 43 does not read at all (it was renamed
-//!   `limit:`), so the page size stays 20. The runtime ignores it the way
-//!   the gem does, and a warning says so: EngineeredAt's Madmin lists write
-//!   `items: 50` and get 20.
+//! * default (`:offset`) or explicit `:offset`: an ActiveRecord `Relation`,
+//!   an `Array` (natively supported by Pagy 43's `OffsetPaginator`), or a
+//!   gradual (`Untyped`) collection;
+//! * explicit `:countless`: an ActiveRecord `Relation` or gradual collection
+//!   (not a known `Array`, which raises `NoMethodError` in the gem), returning
+//!   `[Pagy::Countless, Array[Model]]` (or `Untyped` when gradual);
+//! * optional trailing keyword options (`kwargs: true`):
+//!   - `limit:`: an Integer, Float, String, nil, bool, or `ParamValue`
+//!     expression (literal `<= 0` stays refused at analysis; dynamic invalid
+//!     values raise `Pagy::OptionError` at runtime);
+//!   - `page:`: an Integer, Float, String, nil, bool, or `ParamValue`
+//!     expression;
+//!   - `count_over:` (`:offset` only): a Bool, nil, or gradual expression;
+//!   - `items:`: ignored as in pagy 43, emitting a warning that names the
+//!     active default page size (`Pagy::OPTIONS[:limit]` or 20).
 //!
-//! Anything else -- a paginator symbol (`pagy(:countless, ...)`), another
-//! option (`page:`, `count:`, `max_limit:`, `jsonapi:`, ...), a splat --
-//! is refused with a diagnostic that names it, and the call is still
-//! typed as if it ran so the refusal is the one error.
+//! Anything else — another paginator (`:searchkick`, `:keyset`, `:calendar`,
+//! ...), another option (`count:`, `max_limit:`, `client_limit:`, `jsonapi:`,
+//! ...), keyword splats (`**options`), positional hash literals (`{ limit: 3 }`),
+//! or an incompatible controller `pagy` wrapper — is refused with a diagnostic
+//! naming it, while still typing the call so the refusal is the one error.
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pagy43Paginator {
+    Offset,
+    Countless,
+}
+
 impl<'a> BodyTyper<'a> {
-    /// What `pagy` hands back as the records: the scope's own type when it
-    /// is a Relation (never an Array: the runtime calls `offset` / `limit`
-    /// on the scope, which an Array lacks), the
-    /// unique such type across the closed members of a union, and
-    /// `Untyped` when the analysis could not type the scope at all (a base
-    /// class it does not model, a method whose other return paths are
-    /// open) -- gradual, as everywhere else. `None` for a known type that
-    /// is not a scope, or a union of different scopes.
+    /// What `pagy` (v9 and v43 `:countless`) expects as a scope: a Relation,
+    /// the unique Relation across closed union variants, or `Untyped` when the
+    /// analysis could not type the scope at all (gradual). `None` for an Array
+    /// or any other known non-scope type.
     fn pagy_scope_ty(&self, ty: Option<&Ty>) -> Option<Ty> {
         match ty {
             None | Some(Ty::Untyped) | Some(Ty::Var { .. }) => Some(Ty::Untyped),
@@ -57,9 +64,92 @@ impl<'a> BodyTyper<'a> {
         }
     }
 
+    /// What Pagy 43 `:offset` (implicit or explicit) accepts as a collection:
+    /// a Relation, an Array, a compatible union of them (e.g. `Array[T] |
+    /// Array[Untyped]` from an early `return []`), or `Untyped` (gradual).
+    fn pagy_offset_collection_ty(&self, ty: Option<&Ty>) -> Option<Ty> {
+        match ty {
+            None | Some(Ty::Untyped) | Some(Ty::Var { .. }) => Some(Ty::Untyped),
+            Some(Ty::Relation { of }) => Some(Ty::Relation { of: of.clone() }),
+            Some(Ty::Array { elem }) => Some(Ty::Array { elem: elem.clone() }),
+            Some(Ty::Union { variants }) => {
+                let mut rel: Option<Ty> = None;
+                let mut arr_elems: Vec<Ty> = Vec::new();
+                let mut has_arr = false;
+                for variant in variants {
+                    match self.pagy_offset_collection_ty(Some(variant))? {
+                        Ty::Untyped => {}
+                        Ty::Relation { of } => {
+                            let r = Ty::Relation { of };
+                            match &rel {
+                                Some(prev) if *prev != r => return None,
+                                _ => rel = Some(r),
+                            }
+                        }
+                        Ty::Array { elem } => {
+                            has_arr = true;
+                            if !matches!(&*elem, Ty::Untyped | Ty::Var { .. })
+                                && !arr_elems.contains(&*elem)
+                            {
+                                arr_elems.push((*elem).clone());
+                            }
+                        }
+                        other => return Some(other),
+                    }
+                }
+                let arr = has_arr.then(|| {
+                    let elem = match arr_elems.len() {
+                        0 => Ty::Untyped,
+                        1 => arr_elems.pop().unwrap(),
+                        _ => Ty::Union { variants: arr_elems.into() },
+                    };
+                    Ty::Array { elem: std::sync::Arc::new(elem) }
+                });
+                match (rel, arr) {
+                    (Some(r), Some(a)) => Some(Ty::Union { variants: vec![r, a].into() }),
+                    (Some(r), None) => Some(r),
+                    (None, Some(a)) => Some(a),
+                    (None, None) => Some(Ty::Untyped),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn pagy43_int_option_ty(ty: Option<&Ty>) -> bool {
+        match ty {
+            None
+            | Some(Ty::Untyped)
+            | Some(Ty::Var { .. })
+            | Some(Ty::Int)
+            | Some(Ty::Float)
+            | Some(Ty::Str)
+            | Some(Ty::Nil)
+            | Some(Ty::Bool)
+            | Some(Ty::Array { .. }) => true,
+            Some(Ty::Union { variants }) => variants.iter().all(|v| Self::pagy43_int_option_ty(Some(v))),
+            Some(Ty::Class { id, .. }) => {
+                matches!(
+                    id.0.as_str(),
+                    "ActionController::Parameters" | "ActionDispatch::Http::UploadedFile"
+                ) || Ty::Class { id: id.clone(), args: vec![].into() } == send::param_value_ty()
+            }
+            Some(_) => false,
+        }
+    }
+
+    fn pagy43_bool_option_ty(ty: Option<&Ty>) -> bool {
+        match ty {
+            None | Some(Ty::Untyped) | Some(Ty::Var { .. }) | Some(Ty::Bool) | Some(Ty::Nil) => true,
+            Some(Ty::Union { variants }) => variants.iter().all(|v| Self::pagy43_bool_option_ty(Some(v))),
+            Some(_) => false,
+        }
+    }
+
     /// `@pagy.series_nav(id: "x")` and the like: the object's helpers take
     /// no arguments here, and an argument the runtime would ignore is an
-    /// approximation, so it is refused by name instead.
+    /// approximation, so it is refused by name instead. Walks superclasses
+    /// so `Pagy::Countless` inherits the exact same refusal parity as `Pagy`.
     pub(super) fn pagy_object_refusal(
         &self,
         recv_ty: Option<&Ty>,
@@ -75,16 +165,27 @@ impl<'a> BodyTyper<'a> {
                 detail: "`Pagy#vars` is modeled only as `vars[k]` for `count`, `limit`, `page`, `items`, `outset` or `size`".into(),
             });
         }
-        if id.0.as_str() != "Pagy" || args.is_empty() {
+        if !matches!(id.0.as_str(), "Pagy" | "Pagy::Countless") || args.is_empty() {
             return None;
         }
-        let known = self.classes().get(id).is_some_and(|c| c.instance_methods.contains_key(method));
-        // An unknown method is already "no known method on Pagy".
+        let mut known = false;
+        let mut cur = Some(id);
+        for _ in 0..8 {
+            let Some(cid) = cur else { break };
+            let Some(cls) = self.classes().get(cid) else { break };
+            if cls.instance_methods.contains_key(method) {
+                known = true;
+                break;
+            }
+            cur = cls.parent.as_ref();
+        }
+        // An unknown method is already "no known method on Pagy / Pagy::Countless".
         known.then(|| crate::diagnostic::DiagnosticKind::Unsupported {
             target: None,
             construct: Symbol::from("pagy"),
             detail: format!(
-                "`Pagy#{}` takes no arguments here (`id:`, `aria_label:`, `item_name:`, a style, ... are not modeled)",
+                "`{}#{}` takes no arguments here (`id:`, `aria_label:`, `item_name:`, a style, ... are not modeled)",
+                id.0.as_str(),
                 method.as_str()
             ),
         })
@@ -110,14 +211,16 @@ impl<'a> BodyTyper<'a> {
         }
         let Some(Ty::Class { id: self_id, .. }) = &ctx.self_ty else { return None };
         // Only inside a controller: some class up the chain carries the
-        // registry's `pagy` (registry/controllers). A `pagy` the app
-        // defines on the way is a wrapper around the gem's -- ingest
-        // (`ingest::pagy`) refuses any that does not hand back what
-        // `super` returned -- so the call is typed the same.
+        // registry's `pagy` (registry/controllers). Record the nearest
+        // app-defined wrapper on the way up to enforce the wrapper allowlist.
         let mut current = Some(self_id);
         let mut in_controller = false;
+        let mut wrapper: Option<crate::analyze::PagyWrapperKind> = None;
         for _ in 0..32 {
             let Some(cid) = current else { break };
+            if wrapper.is_none() {
+                wrapper = self.pagy_wrappers.and_then(|m| m.get(cid)).copied();
+            }
             let Some(cls) = self.classes().get(cid) else { break };
             if cls.class_methods.contains_key(&Symbol::from("pagy")) {
                 in_controller = true;
@@ -130,73 +233,190 @@ impl<'a> BodyTyper<'a> {
         }
 
         let refuse = |detail: String, refusal: &mut Option<crate::diagnostic::DiagnosticKind>| {
-            *refusal = Some(crate::diagnostic::DiagnosticKind::Unsupported {
-                target: None,
-                construct: Symbol::from("pagy"),
-                detail,
-            });
-        };
-        let scope_ty = args.first().and_then(|a| a.ty.as_ref());
-        let records = self.pagy_scope_ty(scope_ty);
-        let result = |records: Ty| Ty::Tuple {
-            elems: vec![Ty::Class { id: pagy_id.clone(), args: vec![].into() }, records].into(),
-        };
-        match args {
-            [] => {
-                refuse("`pagy` needs a collection".into(), refusal);
-                return Some(result(Ty::Untyped));
+            if refusal.is_none() {
+                *refusal = Some(crate::diagnostic::DiagnosticKind::Unsupported {
+                    target: None,
+                    construct: Symbol::from("pagy"),
+                    detail,
+                });
             }
-            [first, ..] if matches!(&*first.node, ExprNode::Lit { value: crate::expr::Literal::Sym { .. } }) => {
+        };
+        let countless_id = ClassId(Symbol::from("Pagy::Countless"));
+        let result_for = |kind: Pagy43Paginator, records: Ty| {
+            let cls = match kind {
+                Pagy43Paginator::Offset => pagy_id.clone(),
+                Pagy43Paginator::Countless => countless_id.clone(),
+            };
+            Ty::Tuple {
+                elems: vec![Ty::Class { id: cls, args: vec![].into() }, records].into(),
+            }
+        };
+
+        if args.is_empty() {
+            refuse("`pagy` needs a collection".into(), refusal);
+            return Some(result_for(Pagy43Paginator::Offset, Ty::Untyped));
+        }
+
+        let (explicit, paginator, rest) = match &*args[0].node {
+            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => {
+                let kind = match value.as_str() {
+                    "offset" => Pagy43Paginator::Offset,
+                    "countless" => Pagy43Paginator::Countless,
+                    other => {
+                        refuse(
+                            format!(
+                                "paginator `:{other}` is not modeled; supported paginators are `:offset` (or omitted) and `:countless`"
+                            ),
+                            refusal,
+                        );
+                        return Some(result_for(Pagy43Paginator::Offset, Ty::Untyped));
+                    }
+                };
+                (true, kind, &args[1..])
+            }
+            ExprNode::Splat { .. } | ExprNode::ForwardArgs => {
+                refuse("splat or forwarded positional arguments are not modeled in `pagy`".into(), refusal);
+                return Some(result_for(Pagy43Paginator::Offset, Ty::Untyped));
+            }
+            ExprNode::KeywordSplat { .. }
+            | ExprNode::ForwardKeywords
+            | ExprNode::ForwardKeywordsWithPairs { .. } => {
+                refuse("keyword splat (`**options`) is not modeled in `pagy`".into(), refusal);
+                return Some(result_for(Pagy43Paginator::Offset, Ty::Untyped));
+            }
+            _ if matches!(args[0].ty.as_ref(), Some(Ty::Sym)) => {
                 refuse(
-                    "an explicit paginator argument (`pagy(:offset, ...)`, `:countless`, `:keyset`, `:calendar`, ...) is not modeled; \
-                     call `pagy(scope)` for the default offset paginator"
-                        .into(),
+                    "a dynamic paginator Symbol is not modeled; pass a literal `:offset`, `:countless`, or omit it".into(),
                     refusal,
                 );
-                return Some(result(Ty::Untyped));
+                return Some(result_for(Pagy43Paginator::Offset, Ty::Untyped));
+            }
+            _ => (false, Pagy43Paginator::Offset, args),
+        };
+
+        match wrapper {
+            Some(crate::analyze::PagyWrapperKind::Unsupported) => {
+                refuse(
+                    "this controller's `pagy` wrapper signature is not modeled; supported wrapper signatures are `(collection, **vars)` (implicit calls only), `(*args, **vars)`, `(*, **)`, or `(...)`".into(),
+                    refusal,
+                );
+            }
+            Some(crate::analyze::PagyWrapperKind::ImplicitOnly) if explicit => {
+                refuse(
+                    "this controller's `pagy` wrapper takes `(collection, **vars)` and cannot forward an explicit paginator argument; use `(*args, **vars)`, `(*, **)`, or `(...)`".into(),
+                    refusal,
+                );
             }
             _ => {}
         }
-        if records.is_none() {
-            refuse(
-                format!(
-                    "the collection must be an ActiveRecord scope the analysis can type (got {}); \
-                     paginating an Array or an untyped value is not modeled",
-                    scope_ty.map_or("an untyped value".to_string(), |t| format!("{t:?}")),
-                ),
-                refusal,
-            );
+
+        let Some(collection_expr) = rest.first() else {
+            refuse("`pagy` needs a collection".into(), refusal);
+            return Some(result_for(paginator, Ty::Untyped));
+        };
+        if matches!(
+            &*collection_expr.node,
+            ExprNode::Splat { .. }
+                | ExprNode::ForwardArgs
+                | ExprNode::KeywordSplat { .. }
+                | ExprNode::ForwardKeywords
+                | ExprNode::ForwardKeywordsWithPairs { .. }
+        ) {
+            refuse("splat or forwarded arguments are not modeled in `pagy`".into(), refusal);
+            return Some(result_for(paginator, Ty::Untyped));
         }
+
+        let scope_ty = collection_expr.ty.as_ref();
+        let records = match paginator {
+            Pagy43Paginator::Offset => {
+                let rec = self.pagy_offset_collection_ty(scope_ty);
+                if rec.is_none() {
+                    refuse(
+                        format!(
+                            "the collection must be an ActiveRecord scope or an Array (got {})",
+                            scope_ty.map_or("an untyped value".to_string(), |t| format!("{t:?}")),
+                        ),
+                        refusal,
+                    );
+                }
+                rec.unwrap_or(Ty::Untyped)
+            }
+            Pagy43Paginator::Countless => match self.pagy_scope_ty(scope_ty) {
+                Some(Ty::Relation { of }) => Ty::Array {
+                    elem: std::sync::Arc::new(Ty::Class { id: of, args: vec![].into() }),
+                },
+                Some(Ty::Untyped) => Ty::Untyped,
+                _ => {
+                    refuse(
+                        format!(
+                            "the collection for `:countless` must be an ActiveRecord scope (got {}); paginating an Array with `:countless` is not modeled",
+                            scope_ty.map_or("an untyped value".to_string(), |t| format!("{t:?}")),
+                        ),
+                        refusal,
+                    );
+                    Ty::Untyped
+                }
+            },
+        };
+
         let mut ignored_items = false;
-        match &args[1..] {
+        match &rest[1..] {
             [] => {}
             [opts] => match &*opts.node {
-                ExprNode::Hash { entries, .. } => {
+                ExprNode::Hash { entries, kwargs: true } => {
                     for (k, v) in entries {
                         let key = match &*k.node {
                             ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str().to_string(),
                             _ => {
-                                refuse("only literal `limit:` is modeled; this option key is not a symbol".into(), refusal);
+                                refuse("an option key that is not a Symbol literal is not modeled".into(), refusal);
                                 break;
                             }
                         };
-                        if key == "items" {
-                            ignored_items = true;
-                            continue;
-                        }
-                        if key != "limit" {
-                            refuse(
-                                format!("option `{key}:` is not modeled (only a literal `limit:` is)"),
-                                refusal,
-                            );
-                            break;
-                        }
-                        match &*v.node {
-                            ExprNode::Lit { value: crate::expr::Literal::Int { value } } if *value >= 1 => {}
+                        match key.as_str() {
+                            "items" => {
+                                ignored_items = true;
+                            }
+                            "limit" => {
+                                if matches!(&*v.node, ExprNode::Lit { value: crate::expr::Literal::Int { value } } if *value <= 0) {
+                                    refuse(
+                                        "`limit:` must be a literal Integer of at least 1 (the gem raises Pagy::OptionError otherwise)".into(),
+                                        refusal,
+                                    );
+                                    break;
+                                }
+                                if !Self::pagy43_int_option_ty(v.ty.as_ref()) {
+                                    refuse(
+                                        format!("`limit:` must be an Integer, Float, String, nil, or boolean (got {:?})", v.ty),
+                                        refusal,
+                                    );
+                                    break;
+                                }
+                            }
+                            "page" => {
+                                if !Self::pagy43_int_option_ty(v.ty.as_ref()) {
+                                    refuse(
+                                        format!("`page:` must be an Integer, Float, String, nil, or boolean (got {:?})", v.ty),
+                                        refusal,
+                                    );
+                                    break;
+                                }
+                            }
+                            "count_over" => {
+                                if paginator == Pagy43Paginator::Countless {
+                                    refuse("option `count_over:` is not modeled on `:countless`".into(), refusal);
+                                    break;
+                                }
+                                if !Self::pagy43_bool_option_ty(v.ty.as_ref()) {
+                                    refuse(
+                                        format!("`count_over:` must be a boolean or nil (got {:?})", v.ty),
+                                        refusal,
+                                    );
+                                    break;
+                                }
+                            }
                             _ => {
                                 refuse(
-                                    "`limit:` must be a literal Integer of at least 1 (the gem raises Pagy::OptionError otherwise)"
-                                        .into(),
+                                    format!("option `{key}:` is not modeled (only `limit:`, `page:`, and `count_over:` are)"),
                                     refusal,
                                 );
                                 break;
@@ -204,7 +424,18 @@ impl<'a> BodyTyper<'a> {
                         }
                     }
                 }
-                _ => refuse("the options must be a literal hash of `limit:`".into(), refusal),
+                ExprNode::Hash { kwargs: false, .. } => {
+                    refuse("options must be passed as keyword arguments, not a positional Hash literal".into(), refusal);
+                }
+                ExprNode::KeywordSplat { .. }
+                | ExprNode::ForwardKeywords
+                | ExprNode::ForwardKeywordsWithPairs { .. } => {
+                    refuse("keyword splat (`**options`) is not modeled in `pagy`".into(), refusal);
+                }
+                ExprNode::Splat { .. } | ExprNode::ForwardArgs => {
+                    refuse("splat or forwarded arguments are not modeled in `pagy`".into(), refusal);
+                }
+                _ => refuse("the options must be keyword arguments (`limit:`, `page:`, `count_over:`)".into(), refusal),
             },
             _ => refuse("expected a collection and at most one options hash".into(), refusal),
         }
@@ -212,12 +443,13 @@ impl<'a> BodyTyper<'a> {
             *refusal = Some(crate::diagnostic::DiagnosticKind::LowerResidue {
                 pass: Symbol::from("pagy"),
                 construct: Symbol::from("pagy(..., items:)"),
-                reason: Symbol::from(
-                    "pagy 43 does not read `items:` (it is `limit:` now), so the page size stays 20",
-                ),
+                reason: Symbol::from(format!(
+                    "pagy 43 does not read `items:` (it is `limit:` now), so the page size stays {}",
+                    self.pagy_default_limit
+                )),
             });
         }
-        Some(result(records.unwrap_or(Ty::Untyped)))
+        Some(result_for(paginator, records))
     }
 
     fn includes_pagy_backend(&self, ctx: &Ctx) -> bool {

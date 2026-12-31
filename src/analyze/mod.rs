@@ -121,6 +121,49 @@ use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol};
 use crate::ty::{FnTy, ParamKind, Row, Ty};
 
+/// Classification of a controller's `def pagy` wrapper (own or concern-spliced)
+/// for Pagy 43's wrapper allowlist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PagyWrapperKind {
+    /// `(collection, **vars)` (1 required positional + `**kwrest`, no other
+    /// formals): allowed for implicit `pagy(scope, ...)` calls only.
+    ImplicitOnly,
+    /// `(*args, **vars)`, `(*, **)`, or `(...)`: allowed for both implicit and
+    /// explicit paginator calls.
+    Forwarding,
+    /// Any other wrapper signature: refused for both implicit and explicit calls.
+    Unsupported,
+}
+
+fn classify_pagy_wrapper(action: &crate::dialect::Action) -> PagyWrapperKind {
+    use crate::dialect::AnonymousFormal;
+    if !action.opt_params.is_empty()
+        || !action.kw_params.is_empty()
+        || action.block_param.is_some()
+    {
+        return PagyWrapperKind::Unsupported;
+    }
+    let has_kwrest = action.kwrest_param.is_some()
+        || action.anonymous_formal == Some(AnonymousFormal::KeywordRest);
+    if action.anonymous_formal == Some(AnonymousFormal::Forwarding) {
+        return if action.params.fields.is_empty()
+            && action.rest_param.is_none()
+            && action.kwrest_param.is_none()
+        {
+            PagyWrapperKind::Forwarding
+        } else {
+            PagyWrapperKind::Unsupported
+        };
+    }
+    if action.params.fields.is_empty() && action.rest_param.is_some() && has_kwrest {
+        return PagyWrapperKind::Forwarding;
+    }
+    if action.params.fields.len() == 1 && action.rest_param.is_none() && has_kwrest {
+        return PagyWrapperKind::ImplicitOnly;
+    }
+    PagyWrapperKind::Unsupported
+}
+
 pub struct Analyzer {
     classes: HashMap<ClassId, ClassInfo>,
     /// Module lookup owner and escaped `self` values; dispatch keeps its original context.
@@ -242,6 +285,11 @@ pub struct Analyzer {
     /// Whether any source class/module/model defines an explicit `def as_json`
     /// instance method (distinct from ActiveRecord's synthesized `as_json`).
     app_defines_as_json: bool,
+    /// Per-controller Pagy 43 `def pagy` wrapper classification (own or concern-spliced).
+    pagy_wrappers: HashMap<ClassId, PagyWrapperKind>,
+    /// Default page size from `Pagy::OPTIONS[:limit]` (20 when unset), for the
+    /// Pagy 43 `items:` warning message.
+    pagy_default_limit: i64,
     /// Registered Data factories that use the generated initializer, so
     /// `.new` call-site types do not manufacture a source `initialize`.
     data_factories_without_custom_initialize: HashSet<ClassId>,
@@ -1840,6 +1888,20 @@ impl Analyzer {
                         && !m.name_span.is_synthetic()
                 })
             }),
+            pagy_wrappers: if app.gem_lock.as_ref().is_some_and(|l| l.has("pagy"))
+                && !crate::ingest::pagy_locked_before_43(app)
+            {
+                app.controllers
+                    .iter()
+                    .filter_map(|c| {
+                        let action = c.actions().find(|a| a.name.as_str() == "pagy")?;
+                        Some((c.name.clone(), classify_pagy_wrapper(action)))
+                    })
+                    .collect()
+            } else {
+                HashMap::default()
+            },
+            pagy_default_limit: app.pagy.options_limit.unwrap_or(20),
             data_factories_without_custom_initialize,
             strict_descendants_index: None,
             view_seeds: None,
@@ -1909,7 +1971,7 @@ impl Analyzer {
         } else {
             typer
         };
-        let typer = typer.with_class_factories(&self.class_factories).with_class_object_readers(&self.class_object_readers).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_names_by_action(!self.action_names.is_empty()).with_ractor_lowered(self.ractor_lowered).with_native_object_extend(self.native_object_extend).with_app_defines_as_json(self.app_defines_as_json);
+        let typer = typer.with_class_factories(&self.class_factories).with_class_object_readers(&self.class_object_readers).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_names_by_action(!self.action_names.is_empty()).with_ractor_lowered(self.ractor_lowered).with_native_object_extend(self.native_object_extend).with_app_defines_as_json(self.app_defines_as_json).with_pagy(&self.pagy_wrappers, self.pagy_default_limit);
         if self.source_indexed { typer.with_const_resolver(self.const_resolver.clone()) } else { typer }
     }
 

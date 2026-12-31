@@ -1918,21 +1918,35 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     }
     out.extend(app.unknown_association_targets.iter().cloned());
     out.extend(app.missing_attribute_writers.iter().cloned());
-    // A pagy before 43's initializer settings pagy9.rb does not carry: the emitted app would paginate without them.
-    if let Some(major) = crate::ingest::pagy_locked_major(app).filter(|m| *m < 9)
-        && let Some(lock) = app.gem_lock.as_ref()
-    {
-        let version = lock.version_of("pagy").unwrap_or_default();
-        out.push(Diagnostic::unsupported(
-            crate::span::Span::synthetic(),
-            None,
-            "pagy",
-            format!("pagy {version} (major {major}) is not modeled: only 9 (runtime pagy9.rb) and 43 (pagy.rb) are"),
-        ));
-    }
-    if app.gem_lock.as_ref().is_some_and(|lock| lock.has("pagy")) && crate::ingest::pagy_locked_before_43(app) {
-        for (span, what) in &app.pagy.unmodeled {
-            out.push(Diagnostic::unsupported(*span, None, "pagy", format!("{what} is not modeled; the emitted app paginates without it")));
+    // Pagy version gate (9.x and 43.6.2–43.8.13) and version-aware initializer/boot diagnostics.
+    if let Some(lock) = app.gem_lock.as_ref().filter(|l| l.has("pagy")) {
+        if let Some(version) = lock.version_of("pagy")
+            && !crate::ingest::pagy_locked_version_supported(app)
+        {
+            out.push(Diagnostic::unsupported(
+                crate::span::Span::synthetic(),
+                None,
+                "pagy",
+                format!("pagy {version} is not modeled: supported versions are 9.x and 43.6.2–43.8.13"),
+            ));
+        }
+        if crate::ingest::pagy_locked_before_43(app) {
+            for (span, what) in &app.pagy.unmodeled_v9 {
+                out.push(Diagnostic::unsupported(*span, None, "pagy", format!("{what} is not modeled; the emitted app paginates without it")));
+            }
+            for (span, what) in &app.pagy.options_writes {
+                out.push(Diagnostic::unsupported(*span, None, "pagy", format!("{what}: `Pagy::OPTIONS` does not exist in pagy 9 (raises NameError at boot)")));
+            }
+        } else {
+            for (span, what) in &app.pagy.unmodeled_v43 {
+                out.push(Diagnostic::unsupported(*span, None, "pagy", format!("{what} is not modeled; the emitted app paginates without it")));
+            }
+            for (span, what) in &app.pagy.default_writes {
+                out.push(Diagnostic::unsupported(*span, None, "pagy", format!("{what}: `Pagy::DEFAULT` is frozen in pagy 43 and raises FrozenError at boot")));
+            }
+            for (span, what) in &app.pagy.extra_requires {
+                out.push(Diagnostic::unsupported(*span, None, "pagy", format!("{what}: `pagy/extras/*` does not exist in pagy 43 and raises LoadError at boot")));
+            }
         }
     }
     out.extend(crate::lower::activerecord_import::refusals(app));
