@@ -589,7 +589,11 @@ const PACKET: &str = r#"class Packet < Parcel
   end
 end
 "#;
-const LOOSE: &str = "class Loose < Crate\n  delegate_missing_to :name\n\n  def marshal_load(values)\n    raise \"not what wrote it\"\n  end\nend\n";
+/// Its one is not there as the module loads.
+const FOLDING: &str = "module Folding\n  if ENV[\"FOLDED\"] == \"yes\"\n    def marshal_dump = [code]\n  end\nend\n";
+/// No record, and with nothing to ask it.
+const BARE: &str = "class Bare < BasicObject\n  def marshal_dump = [1]\n\n  def marshal_load(values)\n    @values = values\n  end\n\n  def values = @values\nend\n";
+const LOOSE: &str = "class Loose < Crate\n  include Folding\n  delegate_missing_to :name\n\n  def marshal_load(values)\n    raise \"not what wrote it\"\n  end\nend\n";
 
 /// A record written by Marshal has its values, not the default still to be run. Not on Rails, whose Marshal takes no model
 /// that `normalizes` with a lambda.
@@ -599,6 +603,7 @@ check "marshalled", [lamp.code, Log.taken], ["c", ALL]
 bytes = Marshal.dump(Dumped.new)
 check "its concern's marshal_dump", [Marshal.load(bytes).code, Marshal.load(bytes).code, Log.taken], ["d0", "d0", ["dumped"]]
 twice = ->(record) { Marshal.dump(record).then { |text| [text, text] }.map { |text| Marshal.load(text).then { |made| made.read || made.code } }.uniq + Log.taken }
+check "no record", Marshal.load(Marshal.dump(Bare.new)).values, [1]
 check "its own respond_to?", [Crate, Loose].map { |model| model.new.respond_to?(:hooked) }, [true, true]
 check "its subclasses'", [Crate, Loose].map { |model| twice.(model.new) }, [["c0", "crate"]] * 2
 check "its subclasses' own", [Parcel, Packet].map { |model| twice.(model.new.tap { |made| made.hook = proc { 1 } }) }, [["_load c0", "crate"], ["marshal_load c0", "crate"]]
@@ -642,6 +647,8 @@ fn app() -> Overlay {
 fn a_computed_default_waits_for_the_first_read() {
     app()
         .write("app/models/concerns/packing.rb", PACKING)
+        .write("app/models/concerns/folding.rb", FOLDING)
+        .write("app/models/bare.rb", BARE)
         .write("app/models/dumped.rb", DUMPED)
         .write("app/models/crate.rb", CRATE)
         .write("app/models/parcel.rb", PARCEL)

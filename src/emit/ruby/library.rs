@@ -16964,7 +16964,6 @@ fn emit_library_class_decl_inner(
                             | "after_initialize"
                             | "after_touch"
                             | "reload"
-                            | "marshal_dump"
                     )
                 {
                     continue;
@@ -21324,29 +21323,21 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
 }
 
 /// `Marshal` writes a record's ivars, so a default not run yet runs first: each copy would run its own. The runtime's
-/// `respond_to_missing?` does it where the app has no `marshal_dump`; here is one that has.
+/// `respond_to_missing?` does it where the app has no `marshal_dump`; here is each it has, a concern's too.
 fn apply_marshal_of_late_defaults(lcs: &mut [LibraryClass], app: &App) {
-    let waiting = crate::lower::association_built::models_with_late_defaults(app);
-    if waiting.is_empty() || !super::expr::carries_body_statements() {
+    if !super::expr::carries_body_statements() || crate::lower::association_built::models_with_late_defaults(app).is_empty() {
         return;
     }
-    let methods = crate::analyze::SourceMethodIndex::new(app);
-    for lc in lcs.iter_mut().filter(|lc| waiting.contains(&lc.name) && methods.instance_method(&lc.name, "marshal_dump")) {
-        let class = lc.name.0.clone();
-        let source = "def marshal_dump\n  _take_late_defaults\n  super\nend\n";
-        let mut method = crate::runtime_src::parse_methods(source).expect("`marshal_dump` parses").remove(0);
-        let own = lc.methods_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "marshal_dump");
-        match own {
-            Some(own) => {
-                let ExprNode::Seq { exprs } = &mut *method.body.node else { continue };
-                exprs[1] = own.body.clone();
-                own.body = method.body;
-            }
-            None => {
-                method.enclosing_class = Some(class);
-                lc.add_method(method);
-            }
+    let source = "def marshal_dump\n  _take_late_defaults if ::ActiveRecord::Base === self\n  nil\nend\n";
+    let first = crate::runtime_src::parse_methods(source).expect("`marshal_dump` parses").remove(0).body;
+    for method in lcs.iter_mut().flat_map(|lc| lc.methods_mut()) {
+        if method.receiver != MethodReceiver::Instance || method.name.as_str() != "marshal_dump" {
+            continue;
         }
+        let mut body = first.clone();
+        let ExprNode::Seq { exprs } = &mut *body.node else { return };
+        exprs[1] = method.body.clone();
+        method.body = body;
     }
 }
 
