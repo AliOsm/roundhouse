@@ -247,6 +247,10 @@
     "Haml::Engine::engine options::format#test_0005_anonymous": {
       "kind": "out_of_scope",
       "reason": "rendered with `format`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::common attributes::compatibility#test_0010_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "a name with a space is escaped on purpose, as a key from the request could open another attribute"
     }
   },
   "test/haml/engine/doctype_test.rb": {

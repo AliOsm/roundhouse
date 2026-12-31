@@ -14,7 +14,7 @@ fn a_name_that_would_end_early_is_escaped() {
 class LoansControllerTest < ActionDispatch::IntegrationTest
   test "names" do
     get "/loans", params: { k: "x onmouseover=go() z>" }
-    assert_equal ["<p @click=\"a\" x_onmouseover_go____z_=\"v\"></p>", "<p data-x_onmouseover_go____z_=\"v\" :to.sync=\"b\"></p>"].sort_by(&:size),
+    assert_equal ["<p @click=\"a\" x_onmouseover_go___z_=\"v\"></p>", "<p :to.sync=\"b\" data-x_onmouseover_go___z_=\"v\"></p>"].sort_by(&:size),
                  response.body.scan(/<p.*<\/p>/).sort_by(&:size)
     assert_includes response.body, '<i class="kept_loan" id="kept_loan_new"></i>'
     assert_includes response.body, '<b data-a="1"></b>'
