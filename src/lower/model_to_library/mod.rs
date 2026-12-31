@@ -1991,7 +1991,7 @@ pub fn lower_model_to_library_class(model: &Model, schema: &Schema) -> LibraryCl
 /// observation. Typing and method selection remain the caller's job.
 fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>) -> LibraryClass {
     let unmatched_visibility = apply_inherited_visibility(model, &mut methods);
-    let mut unknown_calls = replayed_class_body(model);
+    let mut unknown_calls = run_class_body(model);
     unknown_calls.extend(unmatched_visibility);
     LibraryClass {
         parent: model.parent.clone(),
@@ -2210,13 +2210,14 @@ pub(crate) fn inherited_visibility(model: &Model) -> Vec<(bool, &str, crate::dia
     out
 }
 
-/// The class-body statements the Ruby family replays (`ingest::app_extension_calls`), in source order.
-fn replayed_class_body(model: &Model) -> Vec<Expr> {
+/// The class-body statements the emitted class runs where they stand (`ingest::app_extension_calls`,
+/// `ingest::body_statements`), in source order.
+fn run_class_body(model: &Model) -> Vec<Expr> {
     model
         .body
         .iter()
         .filter_map(|item| match item {
-            crate::dialect::ModelBodyItem::Unknown { expr, .. } if expr.decisions & crate::expr::REPLAYED_CLASS_BODY != 0 => Some(expr.clone()),
+            crate::dialect::ModelBodyItem::Unknown { expr, .. } if expr.decisions & crate::expr::RUNS_IN_CLASS_BODY != 0 => Some(expr.clone()),
             _ => None,
         })
         .collect()
@@ -2278,6 +2279,48 @@ pub(crate) fn touches_class_state(expr: &Expr, cvars: bool) -> bool {
         }
         ExprNode::Assign { target: LValue::Const { .. }, .. } => false,
         _ => mentions(expr, cvars),
+    }
+}
+
+/// Whether a class-body statement calls or writes something that outlives the body and is not the class's own
+/// macro surface: a call on another object (`Registry.add(self)`, `LIST << 1`), a write through one, or a write of a
+/// `@@x` or `$x`. An `@ivar` statement answers `false`: it has its own rule ([`touches_class_ivar`]).
+pub(crate) fn reaches_outside(expr: &Expr) -> bool {
+    use crate::expr::LValue;
+    fn on_self(recv: Option<&Expr>) -> bool {
+        recv.is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+    }
+    // A value built on the spot (`%w[a b].map`): nothing else holds it.
+    fn literal(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Lit { .. } | ExprNode::Array { .. } | ExprNode::Hash { .. } => true,
+            ExprNode::Send { recv: Some(r), .. } => literal(r),
+            _ => false,
+        }
+    }
+    fn outside(target: &LValue) -> bool {
+        match target {
+            LValue::Attr { recv, .. } | LValue::Index { recv, .. } => !on_self(Some(recv)),
+            LValue::Var { name, .. } => name.as_str().starts_with("@@") || name.as_str().starts_with('$'),
+            _ => false,
+        }
+    }
+    fn walk(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Send { recv: Some(r), .. } if !on_self(Some(r)) && !literal(r) => return true,
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } if outside(target) => return true,
+            ExprNode::MultiAssign { targets, .. } if targets.iter().any(outside) => return true,
+            _ => {}
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |child| found = found || walk(child));
+        found
+    }
+    match &*expr.node {
+        // The class's own macros, and a constant's value, have their own rules.
+        ExprNode::Send { recv, .. } if on_self(recv.as_ref()) => false,
+        ExprNode::Assign { target: LValue::Const { .. }, .. } => false,
+        _ => !touches_class_ivar(expr) && walk(expr),
     }
 }
 

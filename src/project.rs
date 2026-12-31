@@ -1404,21 +1404,25 @@ fn report_body_statements(app: &App, target: BuildTarget) {
             && (matches!(&*call.node, ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str().starts_with('$'))
                 || (!ruby_library_emit && (class_side_write(call) || crate::ingest::singleton_mixins::mixed_in(call).is_some())))
     };
-    for lc in &app.library_classes {
-        for call in lc.calls().filter(refused) {
-            let written = crate::emit::ruby::emit_expr(call);
-            emit::diagnostics::report_unsupported(
-                call.span,
-                target.as_str(),
-                "class body statement",
-                format!(
-                    "`{}` in the body of `{}` runs where it stands when the body loads; the {} emit has no class body that runs it so, and drops it",
-                    written.lines().next().unwrap_or_default().trim(),
-                    lc.name.0.as_str(),
-                    target.as_str()
-                ),
-            );
-        }
+    // A library class's body, and a model's: only a plain Ruby one has statements marked so there.
+    let in_classes = app.library_classes.iter().flat_map(|lc| lc.calls().map(move |call| (&lc.name, call)));
+    let in_models = app.models.iter().flat_map(|m| m.body.iter().filter_map(move |item| match item {
+        crate::dialect::ModelBodyItem::Unknown { expr, .. } => Some((&m.name, expr)),
+        _ => None,
+    }));
+    for (owner, call) in in_classes.chain(in_models).filter(|(_, call)| refused(call)) {
+        let written = crate::emit::ruby::emit_expr(call);
+        emit::diagnostics::report_unsupported(
+            call.span,
+            target.as_str(),
+            "class body statement",
+            format!(
+                "`{}` in the body of `{}` runs where it stands when the body loads; the {} emit has no class body that runs it so, and drops it",
+                written.lines().next().unwrap_or_default().trim(),
+                owner.0.as_str(),
+                target.as_str()
+            ),
+        );
     }
 }
 
