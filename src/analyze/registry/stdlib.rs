@@ -1110,9 +1110,16 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "Concurrent::Map", &[], &[
         ("[]", Ty::Untyped),
         ("[]=", Ty::Untyped),
+        ("key?", Ty::Bool),
+        ("fetch", Ty::Untyped),
+        ("compute", Ty::Untyped),
         ("compute_if_absent", Ty::Untyped),
+        ("put_if_absent", Ty::Untyped),
+        ("delete", Ty::Untyped),
         ("clear", concurrent_map.clone()),
         ("keys", Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }),
+        ("values", Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }),
+        ("each_value", concurrent_map.clone()),
         ("each_pair", concurrent_map),
     ]);
     register_stdlib_class(classes, "Concurrent::Semaphore", &[], &[

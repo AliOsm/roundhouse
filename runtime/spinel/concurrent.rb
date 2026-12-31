@@ -21,8 +21,8 @@
 # `shutdown`, `kill`, `wait_for_termination`, `completed_task_count`
 # and the size readers — plus `SingleThreadExecutor`, `ScheduledTask`
 # without its rescheduling, `CyclicBarrier#wait` for the
-# race-condition test, and `Map`'s `[]` / `[]=` / `compute_if_absent` /
-# `clear` / `keys` / `each_pair` and its default block (Mutex+Hash; not the gem's lock-free table). The gem's tuning
+# race-condition test, and `Map`'s readers, `compute`,
+# the `_if_absent` pair and `delete`, with its default block. The gem's tuning
 # knobs (`idletime`, `min_threads` pre-spawn) are accepted where a caller passes them and
 # do nothing: a worker here is a green thread parked on a Queue, which
 # costs nothing to keep.
@@ -212,43 +212,85 @@ module Concurrent
     end
   end
 
-  # Not the gem's lock-free table: one Mutex around a Hash makes each
-  # call atomic, and `compute_if_absent` runs its block under that lock,
-  # as the gem's MRI backend does.
+  # Not the gem's table: a Mutex around each touch of one Hash. The block
+  # of `compute` or `compute_if_absent` runs under the write lock alone,
+  # as in the gem's MRI backend: readers go on beside it, and it may read
+  # the map but not write it (ThreadError).
   class Map
+    MISSING = Object.new
+
     def initialize(&default)
       @hash = {}
       @lock = Mutex.new
+      @write_lock = Mutex.new
       @default = default
     end
 
     # Not inside the lock: the default block writes back through `[]=` (tzinfo's StringDeduper), and the Mutex is not reentrant.
     def [](key)
-      value = nil
-      found = false
-      @lock.synchronize do
-        found = @hash.key?(key)
-        value = @hash[key] if found
-      end
-      return value if found || @default.nil?
+      value = stored(key)
+      return value unless MISSING.equal?(value)
+      return nil if @default.nil?
       @default.call(self, key)
     end
 
     def []=(key, value)
-      @lock.synchronize { @hash[key] = value }
+      @write_lock.synchronize { store(key, value) }
       value
     end
 
+    def key?(key)
+      !MISSING.equal?(stored(key))
+    end
+
+    def fetch(key, default = MISSING)
+      value = stored(key)
+      return value unless MISSING.equal?(value)
+      return yield(key) if block_given?
+      raise KeyError, "key not found" if MISSING.equal?(default)
+      default
+    end
+
     def compute_if_absent(key)
-      value = nil
-      @lock.synchronize do
-        value = @hash.key?(key) ? @hash[key] : (@hash[key] = yield)
+      value = stored(key)
+      return value unless MISSING.equal?(value)
+      @write_lock.synchronize do
+        value = stored(key)
+        if MISSING.equal?(value)
+          value = yield
+          store(key, value)
+        end
       end
       value
     end
 
+    def put_if_absent(key, value)
+      added = false
+      present = compute_if_absent(key) do
+        added = true
+        value
+      end
+      added ? nil : present
+    end
+
+    def compute(key)
+      value = nil
+      @write_lock.synchronize do
+        previous = stored(key)
+        value = yield(MISSING.equal?(previous) ? nil : previous)
+        value.nil? ? remove(key) : store(key, value)
+      end
+      value
+    end
+
+    def delete(key)
+      value = nil
+      @write_lock.synchronize { value = remove(key) }
+      value
+    end
+
     def clear
-      @lock.synchronize { @hash.clear }
+      @write_lock.synchronize { @lock.synchronize { @hash.clear } }
       self
     end
 
@@ -258,12 +300,41 @@ module Concurrent
       keys
     end
 
+    def values
+      values = []
+      @lock.synchronize { values = @hash.values }
+      values
+    end
+
+    def each_value
+      values.each { |value| yield value }
+      self
+    end
+
     # Over a copy, not under the lock: the block may write the map (the gem's backend walks a copy too), and the Mutex is not reentrant.
     def each_pair
       pairs = []
       @lock.synchronize { pairs = @hash.to_a }
       pairs.each { |pair| yield pair[0], pair[1] }
       self
+    end
+
+    private
+
+    def stored(key)
+      value = MISSING
+      @lock.synchronize { value = @hash[key] if @hash.key?(key) }
+      value
+    end
+
+    def store(key, value)
+      @lock.synchronize { @hash[key] = value }
+    end
+
+    def remove(key)
+      value = nil
+      @lock.synchronize { value = @hash.delete(key) }
+      value
     end
   end
 
