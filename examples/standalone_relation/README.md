@@ -1,8 +1,11 @@
 # A standalone Ruby Relation in Rust
 
 Run `cargo test --test rust_library_imports --test rust_standalone_relation`.
-Run `cargo test --test rust_standalone_relation -- --ignored` for the Cargo-backed scalar hash example.
-Set `ROUNDHOUSE_REQUIRE_PREREQUISITES=1` to require Ruby and the sqlite3 command.
+Set `ROUNDHOUSE_REQUIRE_PREREQUISITES=1` to require Ruby and the sqlite3 command for that run.
+
+Run `cargo test --test rust_standalone_relation -- --ignored` for the Cargo-backed
+examples. The scalar hash example always requires the `sqlite3` command and a
+local Cargo cache with `serde_json` and its dependencies for offline builds.
 
 | Case | Expected result |
 | --- | --- |

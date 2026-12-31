@@ -948,6 +948,16 @@ fn item_passed_by_value(body: &Expr, param: &str) -> bool {
     {
         return true;
     }
+    // A captured Value is cloned inside a nested iterator. Match its owned
+    // representation on either side of equality (no Value == &Value impl).
+    if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*body.node
+        && matches!(method.as_str(), "==" | "!=")
+        && matches!(&*recv.node, ExprNode::Var { name, .. } if name.as_str() == param)
+        && recv.ty.as_ref().is_some_and(super::ty::rust_value_shaped)
+        && args.first().and_then(|arg| arg.ty.as_ref()).is_some_and(super::ty::rust_value_shaped)
+    {
+        return true;
+    }
     if let ExprNode::Send { recv, method, args, .. } = &*body.node
         // Hash#include? probes a borrowed key. Array#include? compares an owned item.
         && !(method.as_str() == "include?"

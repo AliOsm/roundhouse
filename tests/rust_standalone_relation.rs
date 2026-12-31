@@ -68,9 +68,16 @@ fn scalar_conditions_and_grouped_negation() {
 
 #[test]
 #[ignore = "builds a standalone Cargo project with serde_json"]
-fn hash_membership_borrows_a_key_even_when_the_block_also_stores_it() {
+fn hash_iteration_handles_borrowed_keys_owned_entries_and_nested_comparisons() {
     let source = br#"
 class Membership
+  def self.compare(source, other)
+    source.each { |k, left| other.each { |j, right| left == right } }
+    source.each { |k, left| other.each { |j, right| right == left } }
+    source.each { |k, left| other.each { |j, right| left != right } }
+    source.each { |k, left| other.each { |j, right| right != left } }
+    nil
+  end
   def self.probe(source, other)
     source.each { |key, value| other.include?(key) }
     nil
@@ -88,6 +95,7 @@ end
 "#;
     let rbs = r#"
 class Membership
+  def self.compare: (Hash[String, untyped] source, Hash[String, untyped] other) -> nil
   def self.probe: (Hash[String, untyped] source, Hash[String, untyped] other) -> nil
   def self.intersection: (Hash[String, untyped] source, Hash[String, untyped] other) -> Hash[String, untyped]
   def self.allowed: (Hash[String, untyped] source, Array[String] names) -> nil
@@ -101,6 +109,7 @@ fn main() {
     use std::collections::HashMap;
     let source = HashMap::from([("a".to_string(), json!(1)), ("b".to_string(), json!(2))]);
     let other = HashMap::from([("b".to_string(), json!(3))]);
+    Membership::compare(source.clone(), other.clone());
     Membership::probe(source.clone(), other.clone());
     Membership::allowed(source.clone(), vec!["a".to_string()]);
     assert_eq!(Membership::intersection(source, other), HashMap::from([("b".to_string(), json!(2))]));
