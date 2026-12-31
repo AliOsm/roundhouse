@@ -278,9 +278,9 @@ pub struct Analyzer {
     /// Per model and library class, the ivars its instance side and its class side write, and its parent
     /// ([`class_ivar_writes`]).
     class_ivar_writes: Option<ClassIvarWrites>,
-    /// The parameters of a private method every call of which passes a class object ([`class_object_params`]).
-    class_object_params: crate::det::HashSet<(ClassId, Symbol, usize)>,
-    /// Private zero-arg readers whose body returns a class object (`true` = non-nil, `false` = nilable).
+    /// The parameters of a method every call of which passes a class object ([`compute_class_object_provenance`]).
+    class_object_params: crate::det::HashSet<(ClassId, MethodReceiver, Symbol, usize)>,
+    /// Zero-arg readers whose body returns a class object (`true` = non-nil, `false` = nilable).
     class_object_readers: crate::det::HashMap<(ClassId, MethodReceiver, Symbol), bool>,
     /// Each class-owned unification work item's send sites and the
     /// targets it calls, as the last unification collected them. A
@@ -1984,8 +1984,9 @@ impl Analyzer {
         self.settle = oscillation::Settle::default();
         self.written_ivars = None;
         self.class_ivar_writes = class_ivar_writes(app);
-        self.class_object_readers = class_object_readers(app, &self.classes);
-        self.class_object_params = class_object_params(app, &self.classes, &self.class_object_readers);
+        let (readers, params) = compute_class_object_provenance(app, &self.classes);
+        self.class_object_readers = readers;
+        self.class_object_params = params;
         self.site_cache = Vec::new();
         self.sole_includers = app.sole_includer_of_modules();
         self.retyped_since_unify = None;
@@ -6331,7 +6332,7 @@ impl Analyzer {
         }
         // simple_form's `attempt_mapping(input_name, Object)` and `attempt_mapping(input_name, namespace.constantize)`.
         for (i, param) in method.params.iter().enumerate() {
-            if self.class_object_params.contains(&(class_id.clone(), method.name.clone(), i)) {
+            if self.class_object_params.contains(&(class_id.clone(), method.receiver, method.name.clone(), i)) {
                 ctx.query_class_objects.insert(param.name.clone());
             }
         }
@@ -9947,18 +9948,60 @@ impl ClassObjectOwnerFlags {
             class_owned: false,
             klass_owned: false,
         };
-        for m in app
-            .library_classes
-            .iter()
-            .flat_map(|c| c.methods())
-            .chain(app.models.iter().flat_map(|m| m.methods()))
-        {
-            match m.name.as_str() {
-                "constantize" => flags.constantize_owned = true,
-                "safe_constantize" => flags.safe_constantize_owned = true,
-                "class" => flags.class_owned = true,
-                "klass" => flags.klass_owned = true,
-                _ => {}
+        // Collect transitive modules included into root/String/Reflection classes so
+        // an unrelated gem method such as `OrmAdapter::Base#klass` does not disable
+        // `ActiveRecord::Reflection::AssociationReflection#klass` or `String#constantize`.
+        let mut includes_by_class: crate::det::HashMap<&str, Vec<&str>> = Default::default();
+        for lc in &app.library_classes {
+            let entry = includes_by_class.entry(lc.name.0.as_str()).or_default();
+            for inc in lc.includes() {
+                entry.push(inc.0.as_str().trim_start_matches("::"));
+            }
+        }
+        fn expand_mixins<'a>(
+            includes_by_class: &crate::det::HashMap<&'a str, Vec<&'a str>>,
+            seeds: &[&'a str],
+        ) -> crate::det::HashSet<&'a str> {
+            let mut set: crate::det::HashSet<&'a str> = seeds.iter().copied().collect();
+            let mut queue: Vec<&'a str> = seeds.to_vec();
+            while let Some(cur) = queue.pop() {
+                if let Some(incs) = includes_by_class.get(cur) {
+                    for &inc in incs {
+                        if set.insert(inc) {
+                            queue.push(inc);
+                        }
+                    }
+                }
+            }
+            set
+        }
+        let string_owners = expand_mixins(&includes_by_class, &["String", "Object", "Kernel", "BasicObject"]);
+        let mut refl_seeds: Vec<&str> = vec!["ActiveRecord::Relation", "Object", "Kernel", "BasicObject"];
+        for lc in &app.library_classes {
+            let name = lc.name.0.as_str();
+            if name.contains("Reflection") {
+                refl_seeds.push(name);
+            }
+        }
+        let reflection_owners = expand_mixins(&includes_by_class, &refl_seeds);
+
+        for lc in &app.library_classes {
+            let owner = lc.name.0.as_str();
+            for m in lc.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
+                match m.name.as_str() {
+                    "constantize" if string_owners.contains(owner) => flags.constantize_owned = true,
+                    "safe_constantize" if string_owners.contains(owner) => flags.safe_constantize_owned = true,
+                    "class" => flags.class_owned = true,
+                    "klass" if reflection_owners.contains(owner) => flags.klass_owned = true,
+                    _ => {}
+                }
+            }
+        }
+        for model in &app.models {
+            for m in model.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
+                if m.name.as_str() == "class" {
+                    flags.class_owned = true;
+                }
             }
         }
         flags
@@ -10002,7 +10045,7 @@ fn is_reflection_expr(e: &Expr, refl_locals: &crate::det::HashSet<Symbol>, flags
 }
 
 /// Collect all ivars written anywhere in `lc`'s methods of `receiver`, excluding
-/// the single memoizing `OpAssign` at `except_span`.
+/// the single memoizing `OpAssign` or `initialize` `Assign` at `except_span`.
 fn ivar_written_elsewhere(
     lc: &crate::dialect::LibraryClass,
     receiver: MethodReceiver,
@@ -10049,16 +10092,20 @@ fn ivar_written_elsewhere(
 
 /// Whether `expr` evaluates to a class object (`Some(true)` = non-nil,
 /// `Some(false)` = class object or `nil`, `None` = unproven).
+#[allow(clippy::too_many_arguments)]
 fn expr_class_provenance(
     expr: &Expr,
     classes: &crate::det::HashMap<ClassId, ClassInfo>,
     flags: ClassObjectOwnerFlags,
     locals: &crate::det::HashMap<Symbol, bool>,
     refl_locals: &crate::det::HashSet<Symbol>,
+    hash_readers: &crate::det::HashSet<(ClassId, MethodReceiver, Symbol)>,
+    current_owner: Option<(&ClassId, MethodReceiver)>,
     safe_memo_ivar: Option<&dyn Fn(&Symbol, crate::span::Span) -> bool>,
 ) -> Option<bool> {
     match &*expr.node {
         ExprNode::Lit { value: Literal::Nil } => Some(false),
+        ExprNode::SelfRef if current_owner.is_some_and(|(_, side)| side == MethodReceiver::Class) => Some(true),
         ExprNode::Const { path } => {
             let name = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
             // Not left to the registry, which seeds no class for Ruby's root ones.
@@ -10072,19 +10119,19 @@ fn expr_class_provenance(
             "safe_constantize" if !flags.safe_constantize_owned => Some(false),
             "class" if !flags.class_owned => Some(true),
             "klass" if is_reflection_expr(recv, refl_locals, flags) => Some(true),
-            "freeze" => expr_class_provenance(recv, classes, flags, locals, refl_locals, safe_memo_ivar),
+            "freeze" => expr_class_provenance(recv, classes, flags, locals, refl_locals, hash_readers, current_owner, safe_memo_ivar),
             _ => None,
         },
         ExprNode::OpAssign { target: LValue::Ivar { name }, op: crate::expr::OpAssignOp::OrOr, value } => {
             if safe_memo_ivar.is_some_and(|ok| ok(name, expr.span)) {
-                expr_class_provenance(value, classes, flags, locals, refl_locals, safe_memo_ivar)
+                expr_class_provenance(value, classes, flags, locals, refl_locals, hash_readers, current_owner, safe_memo_ivar)
             } else {
                 None
             }
         }
         ExprNode::If { then_branch, else_branch, .. } => {
-            let a = expr_class_provenance(then_branch, classes, flags, locals, refl_locals, safe_memo_ivar)?;
-            let b = expr_class_provenance(else_branch, classes, flags, locals, refl_locals, safe_memo_ivar)?;
+            let a = expr_class_provenance(then_branch, classes, flags, locals, refl_locals, hash_readers, current_owner, safe_memo_ivar)?;
+            let b = expr_class_provenance(else_branch, classes, flags, locals, refl_locals, hash_readers, current_owner, safe_memo_ivar)?;
             Some(a && b)
         }
         ExprNode::Seq { exprs } => {
@@ -10093,7 +10140,7 @@ fn expr_class_provenance(
             let mut last = None;
             for stmt in exprs {
                 if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*stmt.node {
-                    match expr_class_provenance(value, classes, flags, &inner, &inner_refl, safe_memo_ivar) {
+                    match expr_class_provenance(value, classes, flags, &inner, &inner_refl, hash_readers, current_owner, safe_memo_ivar) {
                         Some(non_nil) => {
                             inner.insert(name.clone(), non_nil);
                         }
@@ -10108,7 +10155,7 @@ fn expr_class_provenance(
                     }
                     last = inner.get(name).copied();
                 } else {
-                    last = expr_class_provenance(stmt, classes, flags, &inner, &inner_refl, safe_memo_ivar);
+                    last = expr_class_provenance(stmt, classes, flags, &inner, &inner_refl, hash_readers, current_owner, safe_memo_ivar);
                     // Conservatively drop locals mutated inside conditionals, loops, or blocks.
                     let mut written = crate::det::HashSet::default();
                     collect_written_locals(stmt, &mut written);
@@ -10123,12 +10170,12 @@ fn expr_class_provenance(
         ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
             if matches!(method.as_str(), "[]" | "fetch") && !args.is_empty() =>
         {
-            if !hash_values_class_provenance(recv, classes, flags, locals, refl_locals) {
+            if !hash_values_class_provenance(recv, classes, flags, locals, refl_locals, hash_readers, current_owner, None) {
                 return None;
             }
             if method.as_str() == "fetch" && args.len() >= 2 {
                 // Explicit default argument must also be class-valued or nil.
-                expr_class_provenance(&args[1], classes, flags, locals, refl_locals, safe_memo_ivar)?;
+                expr_class_provenance(&args[1], classes, flags, locals, refl_locals, hash_readers, current_owner, safe_memo_ivar)?;
             }
             Some(false)
         }
@@ -10136,38 +10183,46 @@ fn expr_class_provenance(
     }
 }
 
-/// Whether `expr` constructs a Hash whose values are proven class objects (or nil),
-/// e.g. a Hash literal of classes or `map.filter_map { |k, n| klass = n.safe_constantize; [k, klass] if klass }.to_h`.
+/// Whether `expr` constructs or reads a Hash whose values are proven class objects (or nil),
+/// e.g. a Hash literal of classes, `map.filter_map { |k, n| klass = n.safe_constantize; [k, klass] if klass }.to_h`,
+/// or a bare zero-arg private reader proven by `class_object_hash_readers`.
+#[allow(clippy::too_many_arguments)]
 fn hash_values_class_provenance(
     expr: &Expr,
     classes: &crate::det::HashMap<ClassId, ClassInfo>,
     flags: ClassObjectOwnerFlags,
     locals: &crate::det::HashMap<Symbol, bool>,
     refl_locals: &crate::det::HashSet<Symbol>,
+    hash_readers: &crate::det::HashSet<(ClassId, MethodReceiver, Symbol)>,
+    current_owner: Option<(&ClassId, MethodReceiver)>,
+    safe_memo_ivar: Option<&dyn Fn(&Symbol, crate::span::Span) -> bool>,
 ) -> bool {
     let pair_val_is_class = |body: &Expr, locals: &crate::det::HashMap<Symbol, bool>| -> bool {
+        #[allow(clippy::too_many_arguments)]
         fn check_pair(
             e: &Expr,
             classes: &crate::det::HashMap<ClassId, ClassInfo>,
             flags: ClassObjectOwnerFlags,
             locals: &crate::det::HashMap<Symbol, bool>,
             refl_locals: &crate::det::HashSet<Symbol>,
+            hash_readers: &crate::det::HashSet<(ClassId, MethodReceiver, Symbol)>,
+            current_owner: Option<(&ClassId, MethodReceiver)>,
         ) -> bool {
             match &*e.node {
                 ExprNode::Lit { value: Literal::Nil } => true,
                 ExprNode::Array { elements, .. } if elements.len() == 2 => {
-                    expr_class_provenance(&elements[1], classes, flags, locals, refl_locals, None).is_some()
+                    expr_class_provenance(&elements[1], classes, flags, locals, refl_locals, hash_readers, current_owner, None).is_some()
                 }
                 ExprNode::If { then_branch, else_branch, .. } => {
-                    check_pair(then_branch, classes, flags, locals, refl_locals)
-                        && check_pair(else_branch, classes, flags, locals, refl_locals)
+                    check_pair(then_branch, classes, flags, locals, refl_locals, hash_readers, current_owner)
+                        && check_pair(else_branch, classes, flags, locals, refl_locals, hash_readers, current_owner)
                 }
                 ExprNode::Seq { exprs } => {
                     let mut inner = locals.clone();
                     let mut last_ok = false;
                     for stmt in exprs {
                         if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*stmt.node {
-                            match expr_class_provenance(value, classes, flags, &inner, refl_locals, None) {
+                            match expr_class_provenance(value, classes, flags, &inner, refl_locals, hash_readers, current_owner, None) {
                                 Some(non_nil) => {
                                     inner.insert(name.clone(), non_nil);
                                 }
@@ -10177,7 +10232,7 @@ fn hash_values_class_provenance(
                             }
                             last_ok = false;
                         } else {
-                            last_ok = check_pair(stmt, classes, flags, &inner, refl_locals);
+                            last_ok = check_pair(stmt, classes, flags, &inner, refl_locals, hash_readers, current_owner);
                             let mut written = crate::det::HashSet::default();
                             collect_written_locals(stmt, &mut written);
                             for w in &written {
@@ -10190,16 +10245,23 @@ fn hash_values_class_provenance(
                 _ => false,
             }
         }
-        check_pair(body, classes, flags, locals, refl_locals)
+        check_pair(body, classes, flags, locals, refl_locals, hash_readers, current_owner)
     };
     match &*expr.node {
-        ExprNode::Hash { entries, .. } if !entries.is_empty() => entries
-            .iter()
-            .all(|(_, v)| expr_class_provenance(v, classes, flags, locals, refl_locals, None).is_some()),
+        ExprNode::Hash { entries, .. } if !entries.is_empty() => entries.iter().all(|(_, v)| {
+            expr_class_provenance(v, classes, flags, locals, refl_locals, hash_readers, current_owner, None).is_some()
+        }),
+        ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+            current_owner.is_some_and(|(cid, side)| hash_readers.contains(&(cid.clone(), side, method.clone())))
+        }
+        ExprNode::OpAssign { target: LValue::Ivar { name }, op: crate::expr::OpAssignOp::OrOr, value } => {
+            safe_memo_ivar.is_some_and(|ok| ok(name, expr.span))
+                && hash_values_class_provenance(value, classes, flags, locals, refl_locals, hash_readers, current_owner, safe_memo_ivar)
+        }
         ExprNode::Send { recv: Some(r), method, args, block: None, .. }
             if method.as_str() == "freeze" && args.is_empty() =>
         {
-            hash_values_class_provenance(r, classes, flags, locals, refl_locals)
+            hash_values_class_provenance(r, classes, flags, locals, refl_locals, hash_readers, current_owner, safe_memo_ivar)
         }
         ExprNode::Send { recv: Some(r), method, args, block: None, .. }
             if method.as_str() == "to_h" && args.is_empty() =>
@@ -10220,25 +10282,32 @@ fn hash_values_class_provenance(
         ExprNode::Send { recv: Some(_), method, args, block: Some(blk), .. }
             if method.as_str() == "transform_values" && args.is_empty() =>
         {
-            matches!(&*blk.node, ExprNode::Lambda { body, .. } if expr_class_provenance(body, classes, flags, locals, refl_locals, None).is_some())
+            matches!(
+                &*blk.node,
+                ExprNode::Lambda { body, .. }
+                    if expr_class_provenance(body, classes, flags, locals, refl_locals, hash_readers, current_owner, None).is_some()
+            )
         }
         _ => false,
     }
 }
 
-/// Check every explicit `return` inside `body` (skipping nested lambdas whose
-/// `return` may still exit the method, so conservatively reject any `return`
-/// inside a nested lambda). Returns `None` if any `return` is unproven.
+/// Check every explicit `return` inside `body`. Returns `None` if any `return` is unproven.
 fn explicit_returns_proven(
     body: &Expr,
     classes: &crate::det::HashMap<ClassId, ClassInfo>,
     flags: ClassObjectOwnerFlags,
+    hash_readers: &crate::det::HashSet<(ClassId, MethodReceiver, Symbol)>,
+    current_owner: Option<(&ClassId, MethodReceiver)>,
     safe_memo_ivar: &dyn Fn(&Symbol, crate::span::Span) -> bool,
 ) -> Option<bool> {
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         e: &Expr,
         classes: &crate::det::HashMap<ClassId, ClassInfo>,
         flags: ClassObjectOwnerFlags,
+        hash_readers: &crate::det::HashSet<(ClassId, MethodReceiver, Symbol)>,
+        current_owner: Option<(&ClassId, MethodReceiver)>,
         safe_memo_ivar: &dyn Fn(&Symbol, crate::span::Span) -> bool,
         all_non_nil: &mut bool,
     ) -> bool {
@@ -10246,7 +10315,7 @@ fn explicit_returns_proven(
         let empty_refl = crate::det::HashSet::default();
         match &*e.node {
             ExprNode::Return { value } => {
-                match expr_class_provenance(value, classes, flags, &empty, &empty_refl, Some(safe_memo_ivar)) {
+                match expr_class_provenance(value, classes, flags, &empty, &empty_refl, hash_readers, current_owner, Some(safe_memo_ivar)) {
                     Some(non_nil) => {
                         *all_non_nil = *all_non_nil && non_nil;
                         true
@@ -10257,61 +10326,103 @@ fn explicit_returns_proven(
             _ => {
                 let mut ok = true;
                 e.node.for_each_child(&mut |c| {
-                    ok = ok && walk(c, classes, flags, safe_memo_ivar, all_non_nil);
+                    ok = ok && walk(c, classes, flags, hash_readers, current_owner, safe_memo_ivar, all_non_nil);
                 });
                 ok
             }
         }
     }
     let mut all_non_nil = true;
-    walk(body, classes, flags, safe_memo_ivar, &mut all_non_nil).then_some(all_non_nil)
+    walk(body, classes, flags, hash_readers, current_owner, safe_memo_ivar, &mut all_non_nil).then_some(all_non_nil)
 }
 
-/// Private zero-arg methods whose body returns a proven class object (`true` = non-nil, `false` = nilable).
-fn class_object_readers(
+/// Private zero-arg methods whose body returns a Hash with proven class-object values.
+fn class_object_hash_readers(
     app: &App,
     classes: &crate::det::HashMap<ClassId, ClassInfo>,
-) -> crate::det::HashMap<(ClassId, MethodReceiver, Symbol), bool> {
+    flags: ClassObjectOwnerFlags,
+) -> crate::det::HashSet<(ClassId, MethodReceiver, Symbol)> {
     use crate::dialect::MethodVisibility;
-    let flags = ClassObjectOwnerFlags::from_app(app);
     let empty = crate::det::HashMap::default();
     let empty_refl = crate::det::HashSet::default();
-    let mut out = crate::det::HashMap::default();
+    let empty_hr = crate::det::HashSet::default();
+    let mut out = crate::det::HashSet::default();
     for lc in &app.library_classes {
         for m in lc.methods().filter(|m| m.visibility != MethodVisibility::Public && m.params.is_empty()) {
             let safe_memo = |ivar: &Symbol, span: crate::span::Span| !ivar_written_elsewhere(lc, m.receiver, ivar, span);
-            if let Some(tail_non_nil) = expr_class_provenance(&m.body, classes, flags, &empty, &empty_refl, Some(&safe_memo))
-                && let Some(ret_non_nil) = explicit_returns_proven(&m.body, classes, flags, &safe_memo)
-            {
-                out.insert((lc.name.clone(), m.receiver, m.name.clone()), tail_non_nil && ret_non_nil);
+            let mut explicit_ok = true;
+            fn check_returns(
+                e: &Expr,
+                classes: &crate::det::HashMap<ClassId, ClassInfo>,
+                flags: ClassObjectOwnerFlags,
+                safe_memo: &dyn Fn(&Symbol, crate::span::Span) -> bool,
+                ok: &mut bool,
+            ) {
+                if !*ok {
+                    return;
+                }
+                if let ExprNode::Return { value } = &*e.node {
+                    let empty = crate::det::HashMap::default();
+                    let empty_refl = crate::det::HashSet::default();
+                    let empty_hr = crate::det::HashSet::default();
+                    if !hash_values_class_provenance(value, classes, flags, &empty, &empty_refl, &empty_hr, None, Some(safe_memo)) {
+                        *ok = false;
+                    }
+                    return;
+                }
+                e.node.for_each_child(&mut |c| check_returns(c, classes, flags, safe_memo, ok));
+            }
+            if hash_values_class_provenance(&m.body, classes, flags, &empty, &empty_refl, &empty_hr, None, Some(&safe_memo)) {
+                check_returns(&m.body, classes, flags, &safe_memo, &mut explicit_ok);
+                if explicit_ok {
+                    out.insert((lc.name.clone(), m.receiver, m.name.clone()));
+                }
             }
         }
     }
     out
 }
 
-/// Whether `cond` tests that bare zero-arg reader `reader` is nil (if `negated`) or truthy (if `!negated`).
-fn cond_guards_reader(cond: &Expr, reader: &Symbol, negated: bool) -> bool {
+/// Whether `cond` tests that `is_target(expr)` is nil/falsy (if `negated`) or truthy/non-nil (if `!negated`).
+/// Handles boolean combinations (`a && b`, `a || b`) and safe-navigation assignments (`(__safe_nav = x) && ...`).
+fn cond_guards_target(cond: &Expr, is_target: &dyn Fn(&Expr) -> bool, negated: bool) -> bool {
+    if is_target(cond) {
+        return !negated;
+    }
     match &*cond.node {
-        ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
-            !negated && method == reader
-        }
+        ExprNode::Assign { value, .. } => cond_guards_target(value, is_target, negated),
         ExprNode::Send { recv: Some(r), method, args, block: None, .. } if args.is_empty() => {
             match method.as_str() {
-                "!" => cond_guards_reader(r, reader, !negated),
-                "nil?" => {
-                    negated
-                        && matches!(&*r.node, ExprNode::Send { recv: None, method: m, args, block: None, .. } if args.is_empty() && m == reader)
-                }
-                "present?" => {
-                    !negated
-                        && matches!(&*r.node, ExprNode::Send { recv: None, method: m, args, block: None, .. } if args.is_empty() && m == reader)
-                }
+                "!" => cond_guards_target(r, is_target, !negated),
+                "nil?" | "blank?" => negated && is_target(r),
+                "present?" => !negated && is_target(r),
                 _ => false,
             }
         }
+        ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, left, right, .. } if !negated => {
+            cond_guards_target(left, is_target, false) || cond_guards_target(right, is_target, false)
+        }
+        ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, left, right, .. } if negated => {
+            cond_guards_target(left, is_target, true) || cond_guards_target(right, is_target, true)
+        }
         _ => false,
     }
+}
+
+fn cond_guards_reader(cond: &Expr, reader: &Symbol, negated: bool) -> bool {
+    cond_guards_target(
+        cond,
+        &|e| matches!(&*e.node, ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() && method == reader),
+        negated,
+    )
+}
+
+fn cond_guards_local(cond: &Expr, local: &Symbol, negated: bool) -> bool {
+    cond_guards_target(
+        cond,
+        &|e| matches!(&*e.node, ExprNode::Var { name, .. } if name == local),
+        negated,
+    )
 }
 
 fn stmt_exits(e: &Expr) -> bool {
@@ -10323,48 +10434,450 @@ fn stmt_exits(e: &Expr) -> bool {
     }
 }
 
-/// passes a class object in: a constant naming a class, an object's `class`, or a name's `constantize`. Its body may ask the parameter
-/// a Module query (`at.const_get(mapping)`), as of a local assigned one.
-fn class_object_params(
+/// Visit every expression in the app (including models, library classes, controllers,
+/// views, tests, seeds, boot program, and file programs), yielding `(owner_class, receiver, expr)`.
+fn for_each_app_expr<'a>(app: &'a App, f: &mut impl FnMut(Option<(&'a ClassId, MethodReceiver)>, &'a Expr)) {
+    for lc in &app.library_classes {
+        for m in lc.methods() {
+            f(Some((&lc.name, m.receiver)), &m.body);
+            for p in &m.params {
+                if let Some(d) = &p.default {
+                    f(Some((&lc.name, m.receiver)), d);
+                }
+            }
+        }
+        for (_, v) in lc.constants() {
+            f(Some((&lc.name, MethodReceiver::Class)), v);
+        }
+        for e in lc.calls().chain(lc.ran.variables()) {
+            f(Some((&lc.name, MethodReceiver::Class)), e);
+        }
+    }
+    for model in &app.models {
+        for item in &model.body {
+            match item {
+                crate::dialect::ModelBodyItem::Method { method: m, .. } => {
+                    f(Some((&model.name, m.receiver)), &m.body);
+                }
+                crate::dialect::ModelBodyItem::Unknown { expr, .. } => {
+                    f(Some((&model.name, MethodReceiver::Class)), expr);
+                }
+                crate::dialect::ModelBodyItem::Scope { scope, .. } => {
+                    f(Some((&model.name, MethodReceiver::Class)), &scope.body);
+                }
+                _ => {}
+            }
+        }
+    }
+    for ctrl in &app.controllers {
+        for action in ctrl.actions() {
+            f(Some((&ctrl.name, MethodReceiver::Instance)), &action.body);
+            for (_, d) in &action.opt_params {
+                f(Some((&ctrl.name, MethodReceiver::Instance)), d);
+            }
+            for (_, d) in &action.kw_params {
+                if let Some(d) = d {
+                    f(Some((&ctrl.name, MethodReceiver::Instance)), d);
+                }
+            }
+        }
+        for m in ctrl.class_methods() {
+            f(Some((&ctrl.name, MethodReceiver::Class)), &m.body);
+        }
+    }
+    for view in &app.views {
+        f(None, &view.body);
+    }
+    for tm in &app.test_modules {
+        if let Some(s) = &tm.setup {
+            f(None, s);
+        }
+        for t in &tm.tests {
+            f(None, &t.body);
+        }
+        for h in &tm.helpers {
+            f(None, &h.body);
+        }
+        for (_, v) in &tm.constants {
+            f(None, v);
+        }
+        for e in &tm.top_level_loads {
+            f(None, e);
+        }
+        for ic in &tm.inner_classes {
+            for m in ic.methods() {
+                f(Some((&ic.name, m.receiver)), &m.body);
+            }
+            for (_, v) in ic.constants() {
+                f(Some((&ic.name, MethodReceiver::Class)), v);
+            }
+            for e in ic.calls().chain(ic.ran.variables()) {
+                f(Some((&ic.name, MethodReceiver::Class)), e);
+            }
+        }
+    }
+    if let Some(seeds) = &app.seeds {
+        f(None, seeds);
+    }
+    for e in &app.boot_program {
+        f(None, e);
+    }
+    for fp in &app.file_programs {
+        for item in &fp.items {
+            if let crate::app::ProgramItem::Statement(e) = item {
+                f(None, e);
+            }
+        }
+    }
+}
+
+/// Whole-app closed-world safety facts for non-module `LibraryClass`es:
+/// - `closed_classes`: classes with no subclasses, no escaping constant references,
+///   and no string/symbol literal naming their full class path (so `.new` cannot be
+///   reached dynamically).
+/// - `dynamic_methods`: method names called on any non-const receiver (other than
+///   `self` / `self.class`) or passed to `send`/`public_send`/`__send__`.
+struct ClosedWorldFacts {
+    closed_classes: crate::det::HashSet<ClassId>,
+    dynamic_methods: crate::det::HashSet<Symbol>,
+}
+
+fn const_path_string(path: &[Symbol]) -> String {
+    path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::")
+}
+
+fn const_matches_class(path: &[Symbol], class_name: &str, caller_class: Option<&ClassId>) -> bool {
+    let full = const_path_string(path);
+    if full == class_name {
+        return true;
+    }
+    if path.first().is_some_and(|s| s.as_str().is_empty()) {
+        return false;
+    }
+    if let Some(caller) = caller_class {
+        let mut prefix = caller.0.as_str();
+        loop {
+            if format!("{prefix}::{full}") == class_name {
+                return true;
+            }
+            let Some((parent, _)) = prefix.rsplit_once("::") else { break };
+            prefix = parent;
+        }
+    }
+    false
+}
+
+fn collect_closed_world_facts(app: &App) -> ClosedWorldFacts {
+    let mut has_subclass: crate::det::HashSet<String> = Default::default();
+    let mut record_parent = |parent: Option<&ClassId>| {
+        if let Some(p) = parent {
+            let trimmed = p.0.as_str().trim_start_matches("::");
+            has_subclass.insert(trimmed.to_string());
+            if let Some((_, leaf)) = trimmed.rsplit_once("::") {
+                has_subclass.insert(leaf.to_string());
+            }
+        }
+    };
+    for lc in &app.library_classes {
+        record_parent(lc.parent.as_ref());
+    }
+    for m in &app.models {
+        record_parent(m.parent.as_ref());
+    }
+    for c in &app.controllers {
+        record_parent(c.parent.as_ref());
+    }
+    for tm in &app.test_modules {
+        record_parent(tm.parent.as_ref());
+        for ic in &tm.inner_classes {
+            record_parent(ic.parent.as_ref());
+        }
+    }
+
+    let mut escaping_leaves: crate::det::HashSet<String> = Default::default();
+    let mut literal_names: crate::det::HashSet<String> = Default::default();
+    let mut dynamic_methods: crate::det::HashSet<Symbol> = Default::default();
+
+    fn walk_expr(
+        e: &Expr,
+        owner: Option<(&ClassId, MethodReceiver)>,
+        escaping_leaves: &mut crate::det::HashSet<String>,
+        literal_names: &mut crate::det::HashSet<String>,
+        dynamic_methods: &mut crate::det::HashSet<Symbol>,
+    ) {
+        match &*e.node {
+            ExprNode::Const { path } => {
+                if let Some(leaf) = path.last() {
+                    escaping_leaves.insert(leaf.as_str().to_string());
+                }
+            }
+            ExprNode::Lit { value: Literal::Str { value } } => {
+                if value.contains("::") || value.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    literal_names.insert(value.clone());
+                }
+            }
+            ExprNode::Lit { value: Literal::Sym { value } } => {
+                if value.as_str().contains("::") || value.as_str().starts_with(|c: char| c.is_ascii_uppercase()) {
+                    literal_names.insert(value.as_str().to_string());
+                }
+            }
+            ExprNode::Send { recv, method, args, block, .. } => {
+                // Record dynamic send targets (`send`, `public_send`, `__send__`, `method`, `public_method`).
+                if matches!(method.as_str(), "send" | "public_send" | "__send__" | "method" | "public_method") {
+                    match args.first().map(|a| &*a.node) {
+                        Some(ExprNode::Lit { value: Literal::Sym { value } }) => {
+                            dynamic_methods.insert(value.clone());
+                        }
+                        Some(ExprNode::Lit { value: Literal::Str { value } }) => {
+                            dynamic_methods.insert(Symbol::from(value.as_str()));
+                        }
+                        _ => {
+                            // Unresolved dynamic send on self / implicit receiver marks the enclosing class non-closed.
+                            let on_self = recv.is_none()
+                                || matches!(recv.as_ref().map(|r| &*r.node), Some(ExprNode::SelfRef));
+                            if on_self && let Some((cid, _)) = owner {
+                                let leaf = cid.0.as_str().rsplit("::").next().unwrap_or(cid.0.as_str());
+                                escaping_leaves.insert(leaf.to_string());
+                            }
+                        }
+                    }
+                }
+                // Check whether receiver is a known class target (`Const`, `SelfRef`, `self.class`, or implicit `None`).
+                let is_self_or_self_class = match recv.as_ref().map(|r| &*r.node) {
+                    None => true,
+                    Some(ExprNode::SelfRef) => owner.is_some_and(|(_, side)| side == MethodReceiver::Class),
+                    Some(ExprNode::Const { .. }) => true,
+                    Some(ExprNode::Send { recv: Some(r), method: m, args: a, block: None, .. })
+                        if a.is_empty() && m.as_str() == "class" && matches!(&*r.node, ExprNode::SelfRef) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                if !is_self_or_self_class {
+                    dynamic_methods.insert(method.clone());
+                }
+
+                // Walk receiver: a `Const` used strictly as receiver of an ordinary method call
+                // (not reflective/metaprogramming) does NOT escape as a first-class value.
+                let unsafe_recv_method = matches!(
+                    method.as_str(),
+                    "allocate"
+                        | "send"
+                        | "public_send"
+                        | "__send__"
+                        | "method"
+                        | "public_method"
+                        | "instance_method"
+                        | "singleton_method"
+                        | "define_singleton_method"
+                        | "class_eval"
+                        | "module_eval"
+                        | "instance_eval"
+                        | "const_get"
+                );
+                let is_comparison = matches!(
+                    method.as_str(),
+                    "==" | "!=" | "===" | "is_a?" | "kind_of?" | "<" | "<=" | ">" | ">="
+                );
+                if let Some(r) = recv {
+                    if matches!(&*r.node, ExprNode::Const { .. }) && !unsafe_recv_method {
+                        // Safe receiver position — does not escape.
+                    } else {
+                        walk_expr(r, owner, escaping_leaves, literal_names, dynamic_methods);
+                    }
+                }
+                for a in args {
+                    if is_comparison && matches!(&*a.node, ExprNode::Const { .. }) {
+                        continue;
+                    }
+                    walk_expr(a, owner, escaping_leaves, literal_names, dynamic_methods);
+                }
+                if let Some(b) = block {
+                    walk_expr(b, owner, escaping_leaves, literal_names, dynamic_methods);
+                }
+                return;
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| {
+            walk_expr(c, owner, escaping_leaves, literal_names, dynamic_methods);
+        });
+    }
+
+    for_each_app_expr(app, &mut |owner, e| {
+        walk_expr(e, owner, &mut escaping_leaves, &mut literal_names, &mut dynamic_methods);
+    });
+
+    let mut closed_classes = crate::det::HashSet::default();
+    for lc in &app.library_classes {
+        if lc.is_module {
+            continue;
+        }
+        let name = lc.name.0.as_str();
+        let leaf = name.rsplit("::").next().unwrap_or(name);
+        if has_subclass.contains(name)
+            || has_subclass.contains(leaf)
+            || escaping_leaves.contains(leaf)
+            || literal_names.contains(name)
+            || literal_names.contains(leaf)
+        {
+            continue;
+        }
+        closed_classes.insert(lc.name.clone());
+    }
+    ClosedWorldFacts { closed_classes, dynamic_methods }
+}
+
+/// Extract the ivar name if `m` is a zero-arg reader returning `@ivar` directly.
+fn simple_ivar_reader_name(m: &crate::dialect::MethodDef) -> Option<&Symbol> {
+    if !m.params.is_empty() {
+        return None;
+    }
+    match &*m.body.node {
+        ExprNode::Ivar { name } => Some(name),
+        ExprNode::Seq { exprs } if exprs.len() == 1 => match &*exprs[0].node {
+            ExprNode::Ivar { name } => Some(name),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Find `(ivar, assign_span)` if `initialize` unconditionally assigns `@ivar = param_name`
+/// before any write to `param_name`.
+fn initialize_assigned_ivar(init: &crate::dialect::MethodDef, param_name: &Symbol) -> Option<(Symbol, crate::span::Span)> {
+    let stmts: &[Expr] = match &*init.body.node {
+        ExprNode::Seq { exprs } => exprs.as_slice(),
+        _ => std::slice::from_ref(&init.body),
+    };
+    for stmt in stmts {
+        if let ExprNode::Assign { target: LValue::Ivar { name: ivar }, value } = &*stmt.node
+            && matches!(&*value.node, ExprNode::Var { name, .. } if name == param_name)
+        {
+            return Some((ivar.clone(), stmt.span));
+        }
+        // Bail out if the param is mutated or control may exit before the assignment.
+        let mut written = crate::det::HashSet::default();
+        collect_written_locals(stmt, &mut written);
+        if written.contains(param_name) || stmt_exits(stmt) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Compute both `class_object_readers` and `class_object_params` via a bounded
+/// fixed-point combining:
+/// 1. Private zero-arg class-object readers (including via `class_object_hash_readers`).
+/// 2. Private method parameters proven at every in-class call site.
+/// 3. Closed-world `.new(...)` -> `initialize` -> immutable `@ivar` -> `attr_reader`
+///    and closed-world public class-side methods whose every app-wide call site passes
+///    a proven non-nil class object.
+#[allow(clippy::type_complexity)]
+fn compute_class_object_provenance(
     app: &App,
     classes: &crate::det::HashMap<ClassId, ClassInfo>,
-    readers: &crate::det::HashMap<(ClassId, MethodReceiver, Symbol), bool>,
-) -> crate::det::HashSet<(ClassId, Symbol, usize)> {
+) -> (
+    crate::det::HashMap<(ClassId, MethodReceiver, Symbol), bool>,
+    crate::det::HashSet<(ClassId, MethodReceiver, Symbol, usize)>,
+) {
     use crate::dialect::MethodVisibility;
     let flags = ClassObjectOwnerFlags::from_app(app);
+    let hash_readers = class_object_hash_readers(app, classes, flags);
+    let closed_world = collect_closed_world_facts(app);
 
-    /// Walk `e` in execution order, tracking proven class-object locals,
-    /// association-reflection locals, and dominating nil-guarded class-object
-    /// readers, and record whether every call to `target` passes a proven class
-    /// object at each positional slot.
+    let mut readers: crate::det::HashMap<(ClassId, MethodReceiver, Symbol), bool> = Default::default();
+    let empty = crate::det::HashMap::default();
+    let empty_refl = crate::det::HashSet::default();
+    for lc in &app.library_classes {
+        for m in lc.methods().filter(|m| m.visibility != MethodVisibility::Public && m.params.is_empty()) {
+            let safe_memo = |ivar: &Symbol, span: crate::span::Span| !ivar_written_elsewhere(lc, m.receiver, ivar, span);
+            let owner = Some((&lc.name, m.receiver));
+            if let Some(tail_non_nil) =
+                expr_class_provenance(&m.body, classes, flags, &empty, &empty_refl, &hash_readers, owner, Some(&safe_memo))
+                && let Some(ret_non_nil) = explicit_returns_proven(&m.body, classes, flags, &hash_readers, owner, &safe_memo)
+            {
+                readers.insert((lc.name.clone(), m.receiver, m.name.clone()), tail_non_nil && ret_non_nil);
+            }
+        }
+    }
+
+    enum CallMatch<'a> {
+        /// Private call inside `class_id` on `receiver`: bare `target(...)`.
+        Private(&'a Symbol),
+        /// Whole-app closed-world call to `target_class.target_method(...)` (including `new` -> `initialize`).
+        ClosedWorldClassSide {
+            target_class: &'a ClassId,
+            target_method: &'a Symbol,
+        },
+    }
+
     struct SiteChecker<'a> {
         classes: &'a crate::det::HashMap<ClassId, ClassInfo>,
         readers: &'a crate::det::HashMap<(ClassId, MethodReceiver, Symbol), bool>,
-        class_id: &'a ClassId,
-        receiver: MethodReceiver,
+        hash_readers: &'a crate::det::HashSet<(ClassId, MethodReceiver, Symbol)>,
+        caller_owner: Option<(&'a ClassId, MethodReceiver)>,
         flags: ClassObjectOwnerFlags,
-        target: &'a Symbol,
-        calls: Vec<(Vec<bool>, bool)>, // (per-arg proven flags, has_splat_at_or_before)
+        matcher: CallMatch<'a>,
+        calls: Vec<(Vec<bool>, bool)>, // (per-arg proven non-nil flags, has_splat)
     }
 
     impl<'a> SiteChecker<'a> {
-        fn proves_arg(
+        fn arg_provenance(
             &self,
             arg: &Expr,
             locals: &crate::det::HashMap<Symbol, bool>,
             refl_locals: &crate::det::HashSet<Symbol>,
             guarded: &crate::det::HashSet<Symbol>,
-        ) -> bool {
-            if expr_class_provenance(arg, self.classes, self.flags, locals, refl_locals, None) == Some(true) {
-                return true;
+        ) -> Option<bool> {
+            if let Some(non_nil) = expr_class_provenance(
+                arg,
+                self.classes,
+                self.flags,
+                locals,
+                refl_locals,
+                self.hash_readers,
+                self.caller_owner,
+                None,
+            ) {
+                return Some(non_nil);
             }
-            if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*arg.node
+            if let Some((cid, side)) = self.caller_owner
+                && let ExprNode::Send { recv: None, method, args, block: None, .. } = &*arg.node
                 && args.is_empty()
-                && let Some(&non_nil) = self.readers.get(&(self.class_id.clone(), self.receiver, method.clone()))
+                && let Some(&non_nil) = self.readers.get(&(cid.clone(), side, method.clone()))
             {
-                return non_nil || guarded.contains(method);
+                return Some(non_nil || guarded.contains(method));
             }
-            false
+            None
+        }
+
+        fn matches_call(&self, recv: Option<&Expr>, method: &Symbol) -> bool {
+            match &self.matcher {
+                CallMatch::Private(target) => recv.is_none() && method == *target,
+                CallMatch::ClosedWorldClassSide { target_class, target_method } => {
+                    if method != *target_method {
+                        return false;
+                    }
+                    let same_class = self.caller_owner.is_some_and(|(cid, _)| cid == *target_class);
+                    match recv.map(|r| &*r.node) {
+                        None => same_class && self.caller_owner.is_some_and(|(_, side)| side == MethodReceiver::Class),
+                        Some(ExprNode::SelfRef) => {
+                            same_class && self.caller_owner.is_some_and(|(_, side)| side == MethodReceiver::Class)
+                        }
+                        Some(ExprNode::Send { recv: Some(r), method: m, args, block: None, .. })
+                            if args.is_empty() && m.as_str() == "class" && matches!(&*r.node, ExprNode::SelfRef) =>
+                        {
+                            same_class && self.caller_owner.is_some_and(|(_, side)| side == MethodReceiver::Instance)
+                        }
+                        Some(ExprNode::Const { path }) => {
+                            const_matches_class(path, target_class.0.as_str(), self.caller_owner.map(|(cid, _)| cid))
+                        }
+                        _ => false,
+                    }
+                }
+            }
         }
 
         fn visit(
@@ -10382,10 +10895,13 @@ fn class_object_params(
                 }
                 ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
                     self.visit(value, locals, refl_locals, guarded);
-                    if self.proves_arg(value, locals, refl_locals, guarded) {
-                        locals.insert(name.clone(), true);
-                    } else {
-                        locals.remove(name);
+                    match self.arg_provenance(value, locals, refl_locals, guarded) {
+                        Some(non_nil) => {
+                            locals.insert(name.clone(), non_nil);
+                        }
+                        None => {
+                            locals.remove(name);
+                        }
                     }
                     if is_reflection_expr(value, refl_locals, self.flags) {
                         refl_locals.insert(name.clone());
@@ -10409,19 +10925,33 @@ fn class_object_params(
                 }
                 ExprNode::If { cond, then_branch, else_branch } => {
                     self.visit(cond, locals, refl_locals, guarded);
+                    let mut written_in_cond = crate::det::HashSet::default();
+                    collect_written_locals(cond, &mut written_in_cond);
                     let mut then_locals = locals.clone();
                     let mut then_refl = refl_locals.clone();
                     let mut then_guarded = guarded.clone();
                     let mut else_locals = locals.clone();
                     let mut else_refl = refl_locals.clone();
                     let mut else_guarded = guarded.clone();
-                    for ((c, r, m), _) in self.readers {
-                        if c == self.class_id && *r == self.receiver {
-                            if cond_guards_reader(cond, m, false) {
-                                then_guarded.insert(m.clone());
+                    if let Some((cid, side)) = self.caller_owner {
+                        for ((c, r, m), _) in self.readers {
+                            if c == cid && *r == side {
+                                if cond_guards_reader(cond, m, false) {
+                                    then_guarded.insert(m.clone());
+                                }
+                                if cond_guards_reader(cond, m, true) {
+                                    else_guarded.insert(m.clone());
+                                }
                             }
-                            if cond_guards_reader(cond, m, true) {
-                                else_guarded.insert(m.clone());
+                        }
+                    }
+                    for (var, &non_nil) in locals.iter() {
+                        if !non_nil && !written_in_cond.contains(var) {
+                            if cond_guards_local(cond, var, false) {
+                                then_locals.insert(var.clone(), true);
+                            }
+                            if cond_guards_local(cond, var, true) {
+                                else_locals.insert(var.clone(), true);
                             }
                         }
                     }
@@ -10442,8 +10972,18 @@ fn class_object_params(
                         || matches!(&*then_branch.node, ExprNode::Seq { exprs } if exprs.is_empty());
                     if stmt_exits(then_branch) && else_empty {
                         *guarded = else_guarded;
+                        for (var, &non_nil) in &else_locals {
+                            if non_nil && !written.contains(var) && locals.contains_key(var) {
+                                locals.insert(var.clone(), true);
+                            }
+                        }
                     } else if stmt_exits(else_branch) && then_empty {
                         *guarded = then_guarded;
+                        for (var, &non_nil) in &then_locals {
+                            if non_nil && !written.contains(var) && locals.contains_key(var) {
+                                locals.insert(var.clone(), true);
+                            }
+                        }
                     }
                 }
                 ExprNode::Send { recv, method, args, block, .. } => {
@@ -10453,13 +10993,13 @@ fn class_object_params(
                     for a in args {
                         self.visit(a, locals, refl_locals, guarded);
                     }
-                    if recv.is_none() && method == self.target {
+                    if self.matches_call(recv.as_ref(), method) {
                         let has_splat = args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. }));
-                        let flags: Vec<bool> = args
+                        let arg_flags: Vec<bool> = args
                             .iter()
-                            .map(|a| self.proves_arg(a, locals, refl_locals, guarded))
+                            .map(|a| self.arg_provenance(a, locals, refl_locals, guarded) == Some(true))
                             .collect();
-                        self.calls.push((flags, has_splat));
+                        self.calls.push((arg_flags, has_splat));
                     }
                     if let Some(blk) = block {
                         let mut blk_locals = locals.clone();
@@ -10470,7 +11010,6 @@ fn class_object_params(
                                 blk_locals.remove(p);
                                 blk_refl.remove(p);
                             }
-                            // `x.reflect_on_all_associations(...).each/map/flat_map/filter_map { |assoc| ... }`
                             let is_refl_iter = recv.as_ref().is_some_and(|r| {
                                 matches!(&*r.node, ExprNode::Send { method: m, .. } if m.as_str() == "reflect_on_all_associations")
                             }) && matches!(
@@ -10510,28 +11049,56 @@ fn class_object_params(
         }
     }
 
-    let mut out = crate::det::HashSet::default();
-    for lc in &app.library_classes {
-        let priv_methods: Vec<_> = lc.methods().filter(|m| m.visibility != MethodVisibility::Public).collect();
-        if priv_methods.is_empty() {
-            continue;
+    // Pre-filter closed-world classes that actually participate in class-object flows
+    // (either have `initialize` + an ivar reader, or have a public class method with positional params
+    // whose class also has a Module-query or class-object helper) so large apps stay O(1) on cold classes.
+    fn body_has_module_query_or_priv_call(lc: &crate::dialect::LibraryClass) -> bool {
+        fn has_query(e: &Expr) -> bool {
+            if let ExprNode::Send { method, .. } = &*e.node
+                && crate::analyze::body::send::is_module_query(method)
+            {
+                return true;
+            }
+            let mut found = false;
+            e.node.for_each_child(&mut |c| found |= has_query(c));
+            found
         }
-        for _ in 0..8 {
-            let before = out.len();
+        lc.methods().any(|m| has_query(&m.body))
+    }
+
+    let closed_candidates: Vec<&crate::dialect::LibraryClass> = app
+        .library_classes
+        .iter()
+        .filter(|lc| closed_world.closed_classes.contains(&lc.name) && body_has_module_query_or_priv_call(lc))
+        .collect();
+
+    let mut out: crate::det::HashSet<(ClassId, MethodReceiver, Symbol, usize)> = Default::default();
+    let new_sym = Symbol::from("new");
+
+    for _ in 0..8 {
+        let before_params = out.len();
+        let before_readers = readers.len();
+
+        // (A) Private methods called within the same class.
+        for lc in &app.library_classes {
+            let priv_methods: Vec<_> = lc.methods().filter(|m| m.visibility != MethodVisibility::Public).collect();
+            if priv_methods.is_empty() {
+                continue;
+            }
             for m in &priv_methods {
                 let mut checker = SiteChecker {
                     classes,
-                    readers,
-                    class_id: &lc.name,
-                    receiver: m.receiver,
+                    readers: &readers,
+                    hash_readers: &hash_readers,
+                    caller_owner: Some((&lc.name, m.receiver)),
                     flags,
-                    target: &m.name,
+                    matcher: CallMatch::Private(&m.name),
                     calls: Vec::new(),
                 };
                 for caller in lc.methods().filter(|c| c.receiver == m.receiver) {
                     let mut locals: crate::det::HashMap<Symbol, bool> = crate::det::HashMap::default();
                     for (pi, cp) in caller.params.iter().enumerate() {
-                        if out.contains(&(lc.name.clone(), caller.name.clone(), pi)) {
+                        if out.contains(&(lc.name.clone(), caller.receiver, caller.name.clone(), pi)) {
                             locals.insert(cp.name.clone(), true);
                         }
                     }
@@ -10546,7 +11113,7 @@ fn class_object_params(
                     if param.keyword || param.rest || param.from_keyword {
                         continue;
                     }
-                    if out.contains(&(lc.name.clone(), m.name.clone(), i)) {
+                    if out.contains(&(lc.name.clone(), m.receiver, m.name.clone(), i)) {
                         continue;
                     }
                     if checker
@@ -10554,16 +11121,117 @@ fn class_object_params(
                         .iter()
                         .all(|(arg_flags, has_splat)| !has_splat && arg_flags.get(i).copied() == Some(true))
                     {
-                        out.insert((lc.name.clone(), m.name.clone(), i));
+                        out.insert((lc.name.clone(), m.receiver, m.name.clone(), i));
                     }
                 }
             }
-            if out.len() == before {
-                break;
+        }
+
+        // (B) Closed-world `.new(...)` -> `initialize` and closed-world public class-side methods.
+        for lc in &closed_candidates {
+            // B1. `initialize` via whole-app `lc.new(...)`
+            if let Some(init) = lc
+                .methods()
+                .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize" && !m.params.is_empty())
+            {
+                let mut calls = Vec::new();
+                for_each_app_expr(app, &mut |owner, e| {
+                    let mut checker = SiteChecker {
+                        classes,
+                        readers: &readers,
+                        hash_readers: &hash_readers,
+                        caller_owner: owner,
+                        flags,
+                        matcher: CallMatch::ClosedWorldClassSide {
+                            target_class: &lc.name,
+                            target_method: &new_sym,
+                        },
+                        calls: Vec::new(),
+                    };
+                    let mut locals = crate::det::HashMap::default();
+                    let mut refl_locals = crate::det::HashSet::default();
+                    let mut guarded = crate::det::HashSet::default();
+                    checker.visit(e, &mut locals, &mut refl_locals, &mut guarded);
+                    calls.extend(checker.calls);
+                });
+                if !calls.is_empty() {
+                    for (i, param) in init.params.iter().enumerate() {
+                        if param.keyword || param.rest || param.from_keyword {
+                            continue;
+                        }
+                        if calls
+                            .iter()
+                            .all(|(arg_flags, has_splat)| !has_splat && arg_flags.get(i).copied() == Some(true))
+                        {
+                            out.insert((lc.name.clone(), MethodReceiver::Instance, init.name.clone(), i));
+                            // Propagate immutable `@ivar = param` into zero-arg ivar readers on `lc`.
+                            if let Some((ivar, assign_span)) = initialize_assigned_ivar(init, &param.name)
+                                && !ivar_written_elsewhere(lc, MethodReceiver::Instance, &ivar, assign_span)
+                            {
+                                for reader in lc.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
+                                    if simple_ivar_reader_name(reader) == Some(&ivar) {
+                                        readers.insert((lc.name.clone(), MethodReceiver::Instance, reader.name.clone()), true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // B2. Public class-side methods whose name is never called dynamically on an unknown receiver.
+            for m in lc.methods().filter(|m| {
+                m.receiver == MethodReceiver::Class
+                    && m.visibility == MethodVisibility::Public
+                    && !m.params.is_empty()
+                    && !closed_world.dynamic_methods.contains(&m.name)
+            }) {
+                let mut calls = Vec::new();
+                for_each_app_expr(app, &mut |owner, e| {
+                    let mut checker = SiteChecker {
+                        classes,
+                        readers: &readers,
+                        hash_readers: &hash_readers,
+                        caller_owner: owner,
+                        flags,
+                        matcher: CallMatch::ClosedWorldClassSide {
+                            target_class: &lc.name,
+                            target_method: &m.name,
+                        },
+                        calls: Vec::new(),
+                    };
+                    let mut locals = crate::det::HashMap::default();
+                    let mut refl_locals = crate::det::HashSet::default();
+                    let mut guarded = crate::det::HashSet::default();
+                    checker.visit(e, &mut locals, &mut refl_locals, &mut guarded);
+                    calls.extend(checker.calls);
+                });
+                if calls.is_empty() {
+                    continue;
+                }
+                for (i, param) in m.params.iter().enumerate() {
+                    if param.keyword || param.rest || param.from_keyword {
+                        continue;
+                    }
+                    if out.contains(&(lc.name.clone(), MethodReceiver::Class, m.name.clone(), i)) {
+                        continue;
+                    }
+                    if calls
+                        .iter()
+                        .all(|(arg_flags, has_splat)| !has_splat && arg_flags.get(i).copied() == Some(true))
+                    {
+                        out.insert((lc.name.clone(), MethodReceiver::Class, m.name.clone(), i));
+                    }
+                }
             }
         }
+
+        if out.len() == before_params && readers.len() == before_readers {
+            break;
+        }
     }
-    out
+
+    (readers, out)
 }
 
 fn class_ivar_writes(app: &App) -> Option<ClassIvarWrites> {

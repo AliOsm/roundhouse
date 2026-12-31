@@ -116,7 +116,7 @@ use const_resolution::ResolvedConstant;
 mod narrowing;
 mod pagy;
 mod association_relation;
-mod send;
+pub(crate) mod send;
 pub(crate) use send::HashEnumerator;
 pub(crate) use send::is_bigdecimal;
 mod active_storage;
@@ -2384,6 +2384,9 @@ impl<'a> BodyTyper<'a> {
                     }
                     _ => {}
                 }
+            }
+            ExprNode::Assign { value, .. } => {
+                self.narrow_class_object_readers(value, then_branch, ctx);
             }
             ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, left, right, .. } if then_branch => {
                 self.narrow_class_object_readers(left, true, ctx);
