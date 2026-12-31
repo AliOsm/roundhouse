@@ -50,6 +50,10 @@ fn analyze_and_lower_with_target(app: &mut App, target: crate::build_target::Bui
 }
 
 fn analyze_and_lower_in_session(app: &mut App, target: crate::build_target::BuildTarget) -> Vec<Diagnostic> {
+    let ruby_family = matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel);
+    if !ruby_family {
+        drop_struct_constant_classes(app);
+    }
     if target == crate::build_target::BuildTarget::Spinel {
         crate::ingest::source_gem_autoload::answer_nil(app);
     } else {
@@ -87,6 +91,9 @@ fn analyze_and_lower_in_session(app: &mut App, target: crate::build_target::Buil
     let registry = if crate::memory_census::enabled() { analyzer.census_drop() } else { analyzer.into_class_registry() };
     #[cfg(not(feature = "memory-census"))]
     let registry = analyzer.into_class_registry();
+    if ruby_family {
+        drop_struct_constant_classes(app);
+    }
     // Not after the lowerings: they put the columns in the aliases' places.
     let mut diagnostics = if target.has_runtime_relation() { Vec::new() } else { crate::lower::alias_attribute_keys::refuse_string_reads(app, target.as_str()) };
     diagnostics.extend(crate::timings::phase("post-analyze lowerings", || {
@@ -97,6 +104,15 @@ fn analyze_and_lower_in_session(app: &mut App, target: crate::build_target::Buil
         crate::memory_census::census("after lowerings", app);
     }
     diagnostics
+}
+
+/// A model's `X = Struct.new(…)` is in the app as the model's constant and as a class. The Ruby family reads its types
+/// from the class and writes the constant. A strict target has no Struct, and refuses the constant.
+fn drop_struct_constant_classes(app: &mut App) {
+    let kept = app.struct_constants_kept();
+    app.library_classes.retain(|class| {
+        !kept.contains(&class.name) || !matches!(class.origin, Some(crate::dialect::LibraryClassOrigin::StructConstant { .. }))
+    });
 }
 
 /// Not a type's zero: a save that never assigned the column is refused by the DDL's NOT NULL, as in Rails.

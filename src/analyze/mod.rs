@@ -1515,6 +1515,7 @@ impl Analyzer {
             }
             false
         }
+        let structs_kept = app.struct_constants_kept();
         for name in by_name.keys() {
             let mut current: Option<&ClassId> = Some(*name);
             for _ in 0..32 {
@@ -1533,6 +1534,10 @@ impl Analyzer {
                         && class.methods().any(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance)
                 }) || has_included_initialize(defs, &by_name, &mut crate::det::HashSet::default())
                 {
+                    break;
+                }
+                // Ruby's own constructor takes keywords either way.
+                if structs_kept.contains(cur_id) {
                     break;
                 }
                 let struct_origin = defs.iter().find_map(|class| class.origin.as_ref());
@@ -2949,9 +2954,12 @@ impl Analyzer {
                 }
             }
         };
+        let structs_kept = app.struct_constants_kept();
         for model in &app.models {
             for item in &model.body {
-                if let ModelBodyItem::Unknown { expr, .. } = item {
+                if let ModelBodyItem::Unknown { expr, .. } = item
+                    && !model.constant_as_class(item).is_some_and(|id| structs_kept.contains(&id))
+                {
                     push_const(Ty::Class { id: model.name.clone(), args: vec![].into() }, expr);
                 }
             }
@@ -3384,6 +3392,7 @@ impl Analyzer {
         let _typing_models = crate::timings::begin("typing: models");
         let superclasses = class_state::superclasses(app);
         let module_writes = instance_variables_of_modules(app);
+        let structs_kept = app.struct_constants_kept();
         for model in &mut app.models {
             // A model the round did not move feeds nothing but the
             // registry, and the harvest at the top of the round already
@@ -3482,7 +3491,11 @@ impl Analyzer {
                 }
             }
             // Own constants layered over the global registry (own shadows).
-            let class_constants = global_constants.with_own(extract_const_assignments(&model.body));
+            let mut own_constants = extract_const_assignments(&model.body);
+            for id in model.body.iter().filter_map(|item| model.constant_as_class(item)).filter(|id| structs_kept.contains(id)) {
+                own_constants.remove(&Symbol::from(crate::naming::last_segment(id.0.as_str())));
+            }
+            let class_constants = global_constants.with_own(own_constants);
 
             let class_ctx = Ctx {
                 self_ty: Some(Ty::Class { id: model.name.clone(), args: vec![].into() }),
