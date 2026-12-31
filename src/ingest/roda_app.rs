@@ -235,6 +235,7 @@ pub fn ingest_roda_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestR
                         .map(|n| crate::dialect::Param::keyword(n.clone(), None))
                         .collect(),
                 );
+                view.header_strict_locals = locals.iter().cloned().collect();
             }
         }
     }

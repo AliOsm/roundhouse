@@ -77,12 +77,19 @@ fn needs(body: &Expr, hashes: &[Symbol], ctx: &Ctx) -> bool {
             return true;
         }
     }
-    if is_setting(body) || sets_a_key_again(body) {
+    if is_setting(body) || sets_a_key_again(body) || is_built(body) {
         return true;
     }
     let mut found = false;
     body.node.for_each_child(&mut |c| found = found || needs(c, hashes, ctx));
     found
+}
+
+/// A builder as a value (`json.author user.to_builder`), which as text would be its `inspect`.
+fn is_built(e: &Expr) -> bool {
+    matches!(&e.ty, Some(crate::ty::Ty::Class { id, .. }) if id.0.as_str() == "Jbuilder") && !is_json_receiver(e)
+        || matches!(&*e.node, ExprNode::Send { recv: Some(_), method, args, .. } if method.as_str() == "to_builder" && args.is_empty())
+        || matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "to_builder")
 }
 
 fn sets_a_key_again(body: &Expr) -> bool {
@@ -108,8 +115,14 @@ fn written_keys(stmt: &Expr, out: &mut Vec<String>) {
                 }
             }
         }
-        ExprNode::Send { recv: Some(recv), method, args, .. } if is_json_receiver(recv) => match method.as_str() {
+        ExprNode::Send { recv: Some(recv), method, args, block, .. } if is_json_receiver(recv) => match method.as_str() {
             "set!" => out.extend(args.first().and_then(literal_key)),
+            // A cache's block sets its keys in the object it stands in.
+            "cache!" | "cache_if!" | "cache_root!" => {
+                if let Some(ExprNode::Lambda { body, .. }) = block.as_ref().map(|b| &*b.node) {
+                    stmts_of(body).into_iter().for_each(|s| written_keys(s, out));
+                }
+            }
             name if name.ends_with('!') || name == "call" => {}
             name => out.push(name.to_string()),
         },
@@ -136,12 +149,17 @@ pub(super) fn walk(body: &Expr, ctx: &Ctx) -> Option<Vec<Expr>> {
     let new = send(Some(const_path(&[Symbol::from("Jbuilder")])), "new", Vec::new(), None, false);
     let start = Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name: builder.clone() }, value: new });
     let mut out = vec![start];
+    for setting in ctx.defaults.iter() {
+        let mut setting = setting.clone();
+        rewrite(&mut setting, ctx)?;
+        out.push(setting);
+    }
     out.extend(stmts_of(&body).into_iter().cloned());
     out.push(io_append_call(&ctx.accumulator, send(Some(var_ref(builder)), "target!", Vec::new(), None, false)));
     Some(out)
 }
 
-fn rewrite(e: &mut Expr, ctx: &Ctx) -> Option<()> {
+pub(super) fn rewrite(e: &mut Expr, ctx: &Ctx) -> Option<()> {
     // The builder a template makes itself: its block's `json` is that one.
     if let ExprNode::Send { recv: Some(recv), method, args, block: Some(block), .. } = &*e.node {
         if matches!(&*recv.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Jbuilder") {
@@ -149,6 +167,16 @@ fn rewrite(e: &mut Expr, ctx: &Ctx) -> Option<()> {
                 return None;
             }
         }
+    }
+    // One a template makes starts with the app's settings too; a builder made in Ruby has been given them already.
+    if !ctx.template.is_empty()
+        && let ExprNode::Send { recv: Some(recv), block: Some(block), .. } = &mut *e.node
+        && matches!(&*recv.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Jbuilder")
+        && let ExprNode::Lambda { body, .. } = &mut *block.node
+    {
+        let mut settled: Vec<Expr> = ctx.defaults.iter().cloned().collect();
+        settled.push(body.clone());
+        *body = seq(settled);
     }
     if is_json_receiver_call(e) && renders_partial(e) {
         *e = by_text(e, ctx)?;
@@ -183,6 +211,10 @@ fn rewrite(e: &mut Expr, ctx: &Ctx) -> Option<()> {
     let (name, mut args, mut block) = (method.as_str().to_string(), args.clone(), block.clone());
     for arg in &mut args {
         rewrite(arg, ctx)?;
+        // As the text's values are; a builder made in Ruby is in a body whose routes are settled already.
+        if !ctx.template.is_empty() {
+            *arg = super::rewrite_h_escape(&super::rewrite_route_helpers(arg, ctx));
+        }
     }
     if let Some(block) = &mut block {
         let ExprNode::Lambda { params, extra_params, rest_param: None, body, .. } = &mut *block.node else { return None };
@@ -218,7 +250,10 @@ fn by_text(stmt: &Expr, ctx: &Ctx) -> Option<Expr> {
     if out.iter().any(super::refuses) {
         return None;
     }
-    out.push(on("merge_json!", vec![var_ref(text)], None));
+    // Under the app's settings a partial has formatted its own keys; the key a partial's value is written at is this template's.
+    let formatted = !ctx.defaults.is_empty() && matches!(&*stmt.node, ExprNode::Send { method, .. } if method.as_str() == "partial!");
+    let merge = if formatted { "merge_formatted!" } else { "merge_json!" };
+    out.push(on(merge, vec![var_ref(text)], None));
     let mut out = seq(out);
     out.inherit_span(stmt.span);
     Some(out)
@@ -264,10 +299,11 @@ fn statement(name: &str, mut args: Vec<Expr>, block: Option<Expr>, ctx: &Ctx) ->
         // Not `record.attributes`: a column the model hides or casts is not in it as Rails has it.
         ("merge!", 1, None) if super::reads_attributes(&args[0]) => None,
         ("merge!", 1, None) => Some(on("merge!", args, None)),
-        ("cache!" | "cache_if!", _, Some(block)) if takes(&block, 0) => {
+        ("cache!" | "cache_if!" | "cache_root!", _, Some(block)) if takes(&block, 0) => {
             let ExprNode::Lambda { body, .. } = *block.node else { return None };
             // The arguments first, as Ruby evaluates them whether or not anything is cached.
-            args.retain(|arg| !super::is_literal_value(arg));
+            // Nor options that only read (`expires_in: 5.minutes`), which nothing here uses.
+            args.retain(|arg| !super::is_literal_value(arg) && !(extract_hash(arg).is_some() && super::only_reads(arg)));
             for arg in &mut args {
                 // Not left as keywords, which stand only in a call.
                 if let ExprNode::Hash { kwargs, .. } = &mut *arg.node {

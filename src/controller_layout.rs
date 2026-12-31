@@ -274,7 +274,15 @@ impl<'a> Layouts<'a> {
 
     /// Whether `action` is a public action of `class`, its own or inherited.
     pub fn is_action(&self, class: &str, action: &str) -> bool {
-        self.actions(class).contains(&action)
+        let mut current = Some(class);
+        for _ in 0..64 {
+            let Some(class) = current.and_then(|c| self.classes.get(c)) else { return false };
+            if let Some((_, public)) = class.methods.iter().find(|(own, _)| own.name.as_str() == action) {
+                return *public;
+            }
+            current = class.parent;
+        }
+        false
     }
 
     /// The render sites of every controller method.

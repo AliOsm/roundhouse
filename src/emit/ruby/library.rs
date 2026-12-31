@@ -4048,12 +4048,14 @@ fn rewrite_library_partial_render(
         .as_deref()
         .filter(|_| in_helper)
         .map(|n| Expr::new(span, ExprNode::Ivar { name: Symbol::from(n) }));
-    view_args.push(
+    view_args.push(if contract.record == crate::lower::view_to_library::SYNTH_KWREST_REC {
+        nil()
+    } else {
         locals_lookup(&contract.record)
             .or(record_ivar)
             .or_else(|| param_lookup(&contract.record))
-            .unwrap_or_else(nil),
-    );
+            .unwrap_or_else(nil)
+    });
     for n in &contract.closure {
         // Not the helper's same-named param: the partial's ivar is the rendering template's, which `rewrite_helper_ivars` reaches.
         let ivar = in_helper.then(|| Expr::new(span, ExprNode::Ivar { name: Symbol::from(n.as_str()) }));
@@ -4064,6 +4066,7 @@ fn rewrite_library_partial_render(
     view_args.extend(contract.extras_args(
         locals_lookup,
         param_lookup,
+        Some(&locals),
         caller_flash.as_ref(),
         nil,
         span,
@@ -4892,7 +4895,12 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     // and `Widget.where.not(...)` reaches Base.where with no argument.
     // Keep the whole-app gate consistent with the per-body gate below.
     let mut wants_model_chain = false;
-    crate::lower::for_each_hook_body_ref(app, &mut |body| {
+    // Not the hook bodies alone, which leave out the views: `render @shelf.books.order(:title)` may be the app's only chain.
+    let each_body = |visit: &mut dyn FnMut(&crate::expr::Expr)| {
+        crate::lower::for_each_hook_body_ref(app, &mut |body| visit(body));
+        app.views.iter().for_each(|view| visit(&view.body));
+    };
+    each_body(&mut |body| {
         wants_model_chain = wants_model_chain
             || crate::lower::scope_chain::mentions_model_chain_start(body, &models);
     });
@@ -4910,7 +4918,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     // why it never showed there).
     let mut wants_assoc_lookup = false;
     let mut wants_cardinality = false;
-    crate::lower::for_each_hook_body_ref(app, &mut |body| {
+    each_body(&mut |body| {
         wants_cardinality = wants_cardinality || crate::lower::scope_chain::mentions_assoc_cardinality(body, &assocs);
         wants_assoc_lookup = wants_assoc_lookup
             || crate::lower::scope_chain::mentions_assoc_lookup(body, &assocs)
@@ -9453,7 +9461,7 @@ pub(crate) fn is_view_helper_markup(method: &str) -> bool {
         method,
         "auto_link" | "sanitize" | "sanitize_with" | "sanitize_allowing" | "sanitize_action_text_content" | "simple_format"
             | "highlight" | "strip_tags" | "csrf_meta_tags" | "csp_meta_tag" | "javascript_importmap_tags"
-            | "turbo_stream_from" | "tag" | "tag_html" | "content_tag_pre" | "time_select_html" | "image_tag_around"
+            | "turbo_stream_from" | "tag" | "tag_html" | "content_tag_pre" | "time_select_html" | "date_select_html" | "image_tag_around"
             | "button_to_html" | "render_yield" | "get_yield" | "get_slot" | "html_escape" | "escape_once" | "cdata_section"
     )
 }
@@ -10887,7 +10895,7 @@ fn rewrite_helper_calls(
 /// cannot pick, which ingest reported.
 pub(crate) fn apply_layout_lowering(lcs: &mut [LibraryClass], app: &App, turbo_frame_layout: bool) {
     let layouts = crate::controller_layout::Layouts::new(&app.controllers, &app.views);
-    let closures = crate::lower::view_to_library::view_ivar_closures(&app.views, &app.controllers);
+    let reads = crate::lower::view_to_library::LayoutReads::of(app);
     for lc in lcs.iter_mut() {
         if !layouts.is_controller(lc.name.0.as_str()) {
             continue;
@@ -10900,7 +10908,7 @@ pub(crate) fn apply_layout_lowering(lcs: &mut [LibraryClass], app: &App, turbo_f
         for m in lc.methods_mut() {
             let site = LayoutSite { layouts: &layouts, class: class_name.0.as_str(), method: m.name.as_str(), turbo_frame_layout };
             let mut used_frame_vary = false;
-            rewrite_layout_wrap(&mut m.body, app, &closures, &site, &mut used_frame_vary);
+            rewrite_layout_wrap(&mut m.body, app, &reads, &site, &mut used_frame_vary);
             if used_frame_vary {
                 mark_conditional_get_frame_vary(&mut m.body, &site);
             }
@@ -10986,11 +10994,11 @@ struct LayoutSite<'s, 'a> {
 fn rewrite_layout_wrap(
     expr: &mut Expr,
     app: &App,
-    closures: &crate::det::HashMap<crate::lower::view_to_library::ViewKey, Vec<crate::ident::Symbol>>,
+    reads: &crate::lower::view_to_library::LayoutReads,
     site: &LayoutSite<'_, '_>,
     used_frame_vary: &mut bool,
 ) {
-    expr.node.for_each_child_mut(&mut |c| rewrite_layout_wrap(c, app, closures, site, used_frame_vary));
+    expr.node.for_each_child_mut(&mut |c| rewrite_layout_wrap(c, app, reads, site, used_frame_vary));
     let span = expr.span;
     if matches!(&*expr.node, ExprNode::Send { .. }) && expr.decisions & crate::expr::STRING_IN_LAYOUT != 0 {
         // The layout a `render` of the same view gets, without the response.
@@ -10999,7 +11007,7 @@ fn rewrite_layout_wrap(
         let view = std::mem::replace(expr, Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil }));
         let mut sent =
             Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from("render"), args: vec![view], block: None, parenthesized: true });
-        rewrite_layout_wrap(&mut sent, app, closures, site, used_frame_vary);
+        rewrite_layout_wrap(&mut sent, app, reads, site, used_frame_vary);
         if let ExprNode::Send { args, .. } = *sent.node {
             *expr = args.into_iter().next().expect("the view");
         }
@@ -11227,7 +11235,7 @@ fn rewrite_layout_wrap(
     let explicit_layout = layout_kwarg.is_some();
     let mut wrap = |layout: &crate::controller_layout::Layout, implicit: bool| match layout {
         crate::controller_layout::Layout::Template(name) => {
-            let call = crate::lower::view_to_library::layout_wrap_expr_with(app, closures, name.as_str(), inner.clone())?;
+            let call = crate::lower::view_to_library::layout_wrap_expr_with(app, reads, name.as_str(), inner.clone())?;
             if !explicit_layout && site.turbo_frame_layout && implicit {
                 *used_frame_vary = true;
                 // turbo-rails `Turbo::Frames::FrameRequest`: requests carrying
@@ -17526,8 +17534,8 @@ fn emit_library_class_decl_inner(
         {
             writeln!(s, "{body_pad}def errors").unwrap();
             writeln!(s, "{body_pad}  e = @errors").unwrap();
-            writeln!(s, "{body_pad}  return @errors = ActiveRecord::Base::ErrorMessages.new(self, ActiveRecord::Base::NO_ERROR_MESSAGES) if e.nil?").unwrap();
-            writeln!(s, "{body_pad}  @errors = ActiveRecord::Base::ErrorMessages.new(self, e) if e.instance_of?(Array)").unwrap();
+            writeln!(s, "{body_pad}  return @errors = ActiveRecord::Base::ErrorMessages.new(self, ActiveRecord::Base::NO_ERROR_MESSAGES, record_backed: true) if e.nil?").unwrap();
+            writeln!(s, "{body_pad}  @errors = ActiveRecord::Base::ErrorMessages.new(self, e, record_backed: true) if e.instance_of?(Array)").unwrap();
             writeln!(s, "{body_pad}  @errors").unwrap();
             writeln!(s, "{body_pad}end").unwrap();
             return;

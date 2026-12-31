@@ -199,6 +199,8 @@ pub enum ViewHelperKind<'a> {
     /// `haml_id(static, value)`: the `#id` shortcut's (`#g{ id: k }`).
     HamlId { static_id: &'a Expr, value: &'a Expr },
     /// `<%= pluralize(count, "word" [, "words"]) %>`.
+    /// `select_date(@day, options, html_options)`, of the forms `lower::date_select` reads.
+    SelectDate { args: &'a [Expr] },
     Pluralize { count: &'a Expr, word: &'a Expr, plural: Option<&'a Expr> },
     /// `<%= truncate(text [, opts]) %>`.
     Truncate { text: &'a Expr, opts: Option<&'a Expr> },
@@ -231,6 +233,14 @@ pub enum ViewHelperKind<'a> {
     LinkToIf { cond: &'a Expr, text: &'a Expr, url: &'a Expr, opts: Option<&'a Expr>, negate: bool },
     /// `<%= button_to text, target [, opts] %>`.
     ButtonTo { text: &'a Expr, target: &'a Expr, opts: Option<&'a Expr> },
+}
+
+/// Locals passed to a block-form partial render (`render layout: "…"[, locals: …] do`
+/// or `render "…"[, locals] do`).
+#[derive(Clone, Copy, Debug)]
+pub enum LayoutLocals<'a> {
+    Literal(&'a [(Expr, Expr)]),
+    Dynamic(&'a Expr),
 }
 
 /// A recognized `render ...` call inside an ERB view body. Each
@@ -290,6 +300,10 @@ pub enum RenderPartial<'a> {
         /// An explicit `object:`, which Rails binds under the partial's
         /// `as:` name whatever `locals:` holds.
         object: Option<&'a Expr>,
+        /// Explicit `as:` override (`as: :item` or `as: "item"`), used when
+        /// `object:` is present to bind the object under `as_name` rather than
+        /// the partial's base name.
+        as_name: Option<&'a str>,
     },
     /// `render "lists/more", **more` (or `render "lists/more", a: 1, **more`) —
     /// a named partial whose locals arrive as a runtime Hash / keyword splat.
@@ -348,7 +362,7 @@ pub enum RenderPartial<'a> {
     /// and passes that as the record.
     LayoutBlock {
         layout: &'a str,
-        locals: Option<&'a [(Expr, Expr)]>,
+        locals: Option<LayoutLocals<'a>>,
         block: &'a Expr,
     },
     /// `render template: "stories/show"` — a full ACTION VIEW rendered
@@ -358,6 +372,8 @@ pub enum RenderPartial<'a> {
     /// action view has no record arg), which the render-graph fold
     /// threads into the caller like any other edge.
     Template { name: &'a str },
+    /// `render @featured`, `render @book.shelf`: one record whose class, not the name it is read by, names the partial.
+    TypedRecord { record: &'a Expr, class: String, partial: String, locals: Option<&'a [(Expr, Expr)]> },
 }
 
 /// Recognize a `render ...` call inside an ERB view body. Returns
@@ -392,7 +408,13 @@ pub fn classify_render_partial<'a>(
             let locals = match &args[1..] {
                 [] => None,
                 [h] => match &*h.node {
-                    ExprNode::Hash { entries, .. } => Some(entries.as_slice()),
+                    ExprNode::Hash { entries, .. } => Some(LayoutLocals::Literal(entries.as_slice())),
+                    ExprNode::KeywordSplat { value } => Some(LayoutLocals::Dynamic(value)),
+                    _ if (h.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0)
+                        || matches!(&*h.node, ExprNode::Send { method, .. } if method.as_str() == "merge") =>
+                    {
+                        Some(LayoutLocals::Dynamic(h))
+                    }
                     _ => return None,
                 },
                 _ => return None,
@@ -418,6 +440,8 @@ pub fn classify_render_partial<'a>(
                         name: arg,
                         ivar: name.as_str(),
                     })
+                } else if let Some(typed) = render_by_class(arg, name.as_str()) {
+                    Some(typed)
                 } else if crate::naming::singularize(name.as_str()) == name.as_str() {
                     // A SINGULAR name renders one record. Rails decides
                     // this at runtime (`to_ary`); the name is what a
@@ -449,6 +473,16 @@ pub fn classify_render_partial<'a>(
             } if sub_args.is_empty()
                 && matches!(&*r.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }) =>
             {
+                // A singular reader's record is no `Association`, whatever names its partial.
+                // Not by the name alone: `series` may answer a list, whose elements may be of no one class.
+                let list = arg.ty.as_ref().is_some_and(|ty| matches!(ty, crate::ty::Ty::Array { .. } | crate::ty::Ty::Tuple { .. } | crate::ty::Ty::Relation { .. }));
+                let one = !list && crate::naming::singularize(m.as_str()) == m.as_str();
+                if let Some(typed) = render_by_class(arg, if one { "" } else { m.as_str() }) {
+                    return Some(typed);
+                }
+                if one {
+                    return Some(RenderPartial::Record { record: arg, name: m.as_str(), locals: None });
+                }
                 Some(RenderPartial::Association {
                     receiver: r,
                     method: m.as_str(),
@@ -472,6 +506,7 @@ pub fn classify_render_partial<'a>(
                 arg: None,
                 locals: None,
                 object: None,
+                as_name: None,
             }),
             // Explicit kwarg form: `render partial: "x/y", collection: c,
             // as: :item` / `render partial: "x/y", item: rec`.
@@ -482,18 +517,7 @@ pub fn classify_render_partial<'a>(
             // unclassified, the bare `render` reached the emit and called
             // a method no view module has. Only the analyzed type knows
             // the records' class here.
-            ExprNode::Send { .. } => {
-                let Some(crate::ty::Ty::Class { id, .. }) =
-                    arg.ty.as_ref().and_then(|ty| ty.collection_elem())
-                else {
-                    return None;
-                };
-                Some(RenderPartial::TypedCollection {
-                    collection: arg,
-                    partial: model_partial_path(id.0.as_str()),
-                    locals: None,
-                })
-            }
+            ExprNode::Send { .. } => render_by_class(arg, ""),
             _ => None,
         },
         [a, b] => {
@@ -514,6 +538,7 @@ pub fn classify_render_partial<'a>(
                             arg,
                             locals: Some(entries),
                             object: None,
+                            as_name: None,
                         });
                     }
                     ExprNode::KeywordSplat { value } => {
@@ -577,8 +602,32 @@ fn classify_object_render_locals<'a>(
         RenderPartial::TypedCollection { collection, partial, .. } => {
             Some(RenderPartial::TypedCollection { collection, partial, locals })
         }
+        RenderPartial::TypedRecord { record, class, partial, .. } => Some(RenderPartial::TypedRecord { record, class, partial, locals }),
         _ => None,
     }
+}
+
+/// `render @recent` of books: Rails asks each record for its partial. `None` where the class isn't known, or `name` names
+/// the same one.
+fn render_by_class<'a>(object: &'a Expr, name: &str) -> Option<RenderPartial<'a>> {
+    use crate::ty::Ty;
+    let ty = object.ty.as_ref()?;
+    if let Some(Ty::Class { id, .. }) = ty.collection_elem() {
+        let partial = model_partial_path(id.0.as_str());
+        return (partial != format!("{name}/{}", crate::naming::singularize(name)))
+            .then_some(RenderPartial::TypedCollection { collection: object, partial, locals: None });
+    }
+    let one = match ty {
+        Ty::Union { variants } => {
+            let mut held = variants.iter().filter(|v| !matches!(v, Ty::Nil));
+            held.next().filter(|_| held.next().is_none())?
+        }
+        one => one,
+    };
+    let Ty::Class { id, .. } = one else { return None };
+    let partial = model_partial_path(id.0.as_str());
+    (partial != format!("{}/{name}", crate::naming::pluralize_snake(name)))
+        .then(|| RenderPartial::TypedRecord { record: object, class: id.0.as_str().to_string(), partial, locals: None })
 }
 
 /// A literal `nil` or `false`.
@@ -634,9 +683,11 @@ fn classify_render_layout<'a>(
     block: &'a Expr,
 ) -> Option<RenderPartial<'a>> {
     let mut layout: Option<&str> = None;
-    let mut locals: Option<&[(Expr, Expr)]> = None;
+    let mut locals: Option<LayoutLocals<'a>> = None;
     for (k, v) in entries {
-        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { continue };
+        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
+            return None;
+        };
         match key.as_str() {
             "layout" => {
                 let ExprNode::Lit { value: Literal::Str { value } } = &*v.node else {
@@ -647,11 +698,15 @@ fn classify_render_layout<'a>(
                 layout = Some(value.as_str());
             }
             "locals" => {
-                if let ExprNode::Hash { entries: le, .. } = &*v.node {
-                    locals = Some(le);
-                }
+                locals = Some(match &*v.node {
+                    ExprNode::Hash { entries: le, .. } => LayoutLocals::Literal(le.as_slice()),
+                    _ => LayoutLocals::Dynamic(v),
+                });
             }
-            _ => {}
+            // Which formats the layout partial is looked up in, not a local
+            // (`render_formats_option`).
+            "formats" => {}
+            _ => return None,
         }
     }
     Some(RenderPartial::LayoutBlock { layout: layout?, locals, block })
@@ -677,6 +732,7 @@ fn classify_render_kwargs(entries: &[(Expr, Expr)]) -> Option<RenderPartial<'_>>
     let mut object: Option<&Expr> = None;
     let mut first_local: Option<&Expr> = None;
     let mut locals_entries: Option<&[(Expr, Expr)]> = None;
+    let mut locals_dynamic: Option<&Expr> = None;
     let mut cached = false;
     let mut cached_key: Option<&Expr> = None;
     for (k, v) in entries {
@@ -720,12 +776,17 @@ fn classify_render_kwargs(entries: &[(Expr, Expr)]) -> Option<RenderPartial<'_>>
                 _ => {}
             },
             // An explicit `locals: {…}` hash — keep the entries so the
-            // emitter can bind record + extra locals by name.
+            // emitter can bind record + extra locals by name. A dynamic or
+            // splatted `locals:` expression (`{ a: 1, **attrs }` / hash var)
+            // routes to `NamedSplat` when there is no collection/object.
             Some("locals") => {
                 if let ExprNode::Hash { entries, .. } = &*v.node {
                     locals_entries = Some(entries);
-                } else if first_local.is_none() {
-                    first_local = Some(v);
+                } else {
+                    locals_dynamic = Some(v);
+                    if first_local.is_none() {
+                        first_local = Some(v);
+                    }
                 }
             }
             // A bare `name: rec` local — pass the value through as the
@@ -764,12 +825,15 @@ fn classify_render_kwargs(entries: &[(Expr, Expr)]) -> Option<RenderPartial<'_>>
             cached,
             cached_key,
         })
+    } else if let (Some(hash), None) = (locals_dynamic, object) {
+        Some(RenderPartial::NamedSplat { partial, hash })
     } else {
         Some(RenderPartial::Named {
             partial,
             arg: first_local,
             locals: locals_entries,
             object,
+            as_name,
         })
     }
 }
@@ -980,6 +1044,7 @@ pub fn classify_view_helper<'a>(
         ("csrf_meta_tags" | "csrf_meta_tag", 0) => Some(ViewHelperKind::CsrfMetaTags),
         ("form_authenticity_token", 0) => Some(ViewHelperKind::FormAuthenticityToken),
         ("csp_meta_tag", 0) => Some(ViewHelperKind::CspMetaTag),
+        ("select_date", _) => Some(ViewHelperKind::SelectDate { args }),
         ("turbo_refresh_method_tag" | "turbo_refresh_scroll_tag", _) => turbo_refresh_tag_form(method, args)
             .ok()
             .map(|(name, content)| ViewHelperKind::TurboRefreshTag { name, content }),
@@ -1204,6 +1269,8 @@ pub enum FormBuilderMethod {
     /// `time_select`: `Tags::TimeSelect`, the date as three hidden fields, then the hour and minute selects
     /// (`ViewHelpers.time_select_html`). The forms it lowers are `time_select_refusal`'s.
     TimeSelect,
+    /// `date_select`: `Tags::DateSelect`, over `ViewHelpers.date_select_html` (`lower::date_select`).
+    DateSelect,
     FileField,
     RichTextArea,
     /// `form.fields_for :settings, obj do |nested| … end` — Rails'
@@ -1496,6 +1563,7 @@ pub fn classify_form_builder_method(method: &str) -> Option<FormBuilderMethod> {
         "week_field" => Some(FormBuilderMethod::WeekField),
         "time_field" => Some(FormBuilderMethod::TimeField),
         "time_select" => Some(FormBuilderMethod::TimeSelect),
+        "date_select" => Some(FormBuilderMethod::DateSelect),
         // The INPUT TAG only. Receiving the upload is Active Storage,
         // which is deferred by design — but rendering `<input
         // type="file">` needs none of it, and without this the call
@@ -1794,6 +1862,7 @@ impl FormBuilderMethod {
                 | FormBuilderMethod::WeekField
                 | FormBuilderMethod::TimeField
                 | FormBuilderMethod::TimeSelect
+                | FormBuilderMethod::DateSelect
                 | FormBuilderMethod::FileField
         )
     }

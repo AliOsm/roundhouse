@@ -84,6 +84,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("event_reporter", event_reporter.clone()), ("error_reporter", error_reporter.clone()),
         ("event_reporter=", event_reporter.clone()), ("error_reporter=", error_reporter.clone()),
         ("filter_parameters", untyped_arr()), ("filter_parameters=", untyped_arr()),
+        ("cast_datetime", Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }),
     ], &[]);
     register_stdlib_class(classes, "ActiveSupport::EventReporter", &[
         ("new", event_reporter.clone()),
@@ -1517,6 +1518,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActionController::InvalidAuthenticityToken", None),
         ("ActionController::InvalidCrossOriginRequest", None),
         ("ActionController::RoutingError", Some(("failures", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }))),
+        ("ActionDispatch::ParamError", None),
         ("AbstractController::ActionNotFound", None),
         ("ActionView::Template::Error", None),
         ("Regexp::TimeoutError", None),
@@ -1671,11 +1673,12 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("deserialize", Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() }),
         ]);
     }
-    register_stdlib_class(classes, "ActiveModel::Type::DateTime", &[], &[
-        ("cast", Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }),
-        ("deserialize", Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }),
-    ]);
-    register_stdlib_class(classes, "ActiveSupport::TimeWithZone", &[], &[]);
+    for name in ["ActiveModel::Type::DateTime", "ActiveRecord::Type::DateTime"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }),
+            ("deserialize", Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }),
+        ]);
+    }
     for name in ["ActiveModel::Type::Boolean", "ActiveRecord::Type::Boolean"] {
         register_stdlib_class(classes, name, &[], &[
             ("cast", Ty::Union { variants: vec![Ty::Bool, Ty::Nil].into() }),

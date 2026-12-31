@@ -276,7 +276,7 @@ const RECOGNIZERS: &[Recognizer] = &[
         reads: |p| super::gem_package_settings::extract(p.text.as_bytes(), PROBE).iter().any(|s| s.carried()),
     },
     Recognizer {
-        name: "pagy settings (Pagy::DEFAULT[:overflow] = for a pagy before 43)",
+        name: "pagy settings (Pagy::DEFAULT[:overflow]/[:limit] = for pagy 9; Pagy::OPTIONS[:limit] = / .freeze for pagy 43)",
         origins: INIT,
         levels: TOP_HOOK,
         reads: |p| {
@@ -392,6 +392,12 @@ const RECOGNIZERS: &[Recognizer] = &[
             let text = text.strip_prefix("Rails.application.").unwrap_or(text);
             text.starts_with("config.asset_host =") || text.starts_with("config.action_controller.asset_host =")
         },
+    },
+    Recognizer {
+        name: "jbuilder's settings (Jbuilder.key_format / ignore_nil / deep_format_keys)",
+        origins: INIT,
+        levels: TOP,
+        reads: |p| super::jbuilder_defaults::reads(p.text),
     },
     Recognizer {
         name: "forgery_protection_verification_strategy",

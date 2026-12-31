@@ -15,35 +15,143 @@ use super::constructor::{ConstructorMutationContext, changes_lookup, leaves_cons
 /// What every class answers with `Module`'s own method, which reads.
 const CLASS_READS: &[&str] = &["name", "to_s", "superclass", "ancestors", "instance_methods"];
 
+/// Subset of `CLASS_READS` (plus `inspect` / `object_id`) whose built-in
+/// `Module`/`Kernel` definitions always return a scalar (`String`/`nil`/`Integer`),
+/// never the class object itself. Passing the result of one to an outer call
+/// (`ActiveSupport.underscore(child.name)`) never hands over `child`.
+const CLASS_SCALAR_READS: &[&str] = &["name", "to_s", "inspect", "object_id"];
+
 /// What a class is an instance of.
 const CLASS_ANCESTORS: &[&str] = &["Class", "Module", "Object", "Kernel", "BasicObject"];
 
+/// Classes of scalar values returned by `CLASS_SCALAR_READS` (`String`, `nil`, `Integer`)
+/// and their shared ancestors.
+const SCALAR_RESULT_CLASSES: &[&str] = &["String", "Integer", "Numeric", "NilClass", "Object", "Kernel", "BasicObject"];
+
+/// Subset of `context.app_methods` (lookup-changing app methods) that could
+/// dispatch on a scalar result of `CLASS_SCALAR_READS` (`String`/`nil`/`Integer`).
+/// If any scalar/root class is dynamically opened with mixins or class-body calls
+/// (e.g. `String.define_method`, `String.include`), conservatively returns all of
+/// `context.app_methods`.
+pub(super) fn scalar_lookup_changing_methods(
+    app: &App,
+    context: &ConstructorMutationContext<'_>,
+) -> HashSet<Symbol> {
+    if context.app_methods.is_empty() {
+        return HashSet::default();
+    }
+    let is_scalar = |name: &str| SCALAR_RESULT_CLASSES.contains(&name.trim_start_matches("::"));
+    let mut dynamic_scalar = app.module_mixins.iter().any(|m| is_scalar(m.target.as_str()));
+    let mut out = HashSet::default();
+    for class in super::classes(app) {
+        if is_scalar(class.name.0.as_str()) {
+            if class.includes().next().is_some()
+                || class.has_calls()
+                || !class.conditional_definitions.is_empty()
+            {
+                dynamic_scalar = true;
+            }
+            for method in class.methods() {
+                if method.receiver == MethodReceiver::Instance && context.app_methods.contains(&method.name) {
+                    out.insert(method.name.clone());
+                }
+            }
+        }
+    }
+    if !dynamic_scalar {
+        let mut touches_scalar = super::classes(app).any(|class| {
+            class.constants().any(|(_, value)| {
+                acts_on_classes(value, SCALAR_RESULT_CLASSES)
+                    || spelling(value).is_some_and(|name| is_scalar(&name))
+            })
+        });
+        crate::lower::for_each_owned_hook_body_ref(app, &mut |_, body| {
+            touches_scalar = touches_scalar || acts_on_classes(body, SCALAR_RESULT_CLASSES);
+        });
+        fn in_program_scalar(items: &[crate::app::ProgramItem]) -> bool {
+            items.iter().any(|item| match item {
+                crate::app::ProgramItem::Statement(expr) => acts_on_classes(expr, SCALAR_RESULT_CLASSES),
+                crate::app::ProgramItem::Branch { condition, then_items, else_items, .. } => {
+                    acts_on_classes(condition, SCALAR_RESULT_CLASSES)
+                        || in_program_scalar(then_items)
+                        || in_program_scalar(else_items)
+                }
+                _ => false,
+            })
+        }
+        touches_scalar = touches_scalar
+            || app.boot_program.iter().any(|e| acts_on_classes(e, SCALAR_RESULT_CLASSES))
+            || app.file_programs.iter().any(|p| in_program_scalar(&p.items));
+        if touches_scalar {
+            dynamic_scalar = true;
+        }
+    }
+    if dynamic_scalar {
+        return context.app_methods.clone();
+    }
+    out
+}
+
+pub(super) struct ReceiverMethods {
+    /// Methods sent directly to `child` that leave constructor lookup alone.
+    pub(super) harmless: HashSet<Symbol>,
+    /// Zero-arg built-in scalar queries on `child` (`child.name`, etc.) that
+    /// are guaranteed to dispatch to `Module`/`Kernel` rather than any app
+    /// override and therefore never pass `child` itself into an enclosing call.
+    pub(super) scalar: HashSet<Symbol>,
+}
+
 /// Of the methods `hook` calls on its receiver, the ones the owner's family answers with definitions that all leave
-/// constructor lookup alone. Empty where that cannot be told.
+/// constructor lookup alone, plus proven built-in scalar queries. Empty where that cannot be told.
 pub(super) fn harmless_methods(
     app: &App,
     index: &SourceContractIndex<'_>,
     context: &ConstructorMutationContext<'_>,
     owner: &ClassId,
     hook: &MethodDef,
-) -> HashSet<Symbol> {
-    let (mut called, mut given_code) = (HashSet::default(), HashSet::default());
+) -> ReceiverMethods {
+    let (mut called, mut given_code, mut has_args_or_block) = (HashSet::default(), HashSet::default(), HashSet::default());
     if let Some(receiver) = hook.params.first().map(|param| &param.name) {
         // `child = Other`: what it is called on is no longer the new class.
         let (written, bound) = local_writes(hook, receiver);
         if !written.is_empty() || bound {
-            return called;
+            return ReceiverMethods { harmless: HashSet::default(), scalar: HashSet::default() };
         }
         for expr in hook.params.iter().filter_map(|param| param.default.as_ref()).chain([&hook.body]) {
-            called_on(expr, receiver, &mut called, &mut given_code);
+            called_on(expr, receiver, &mut called, &mut given_code, &mut has_args_or_block);
         }
     }
+    let scalar_candidates: HashSet<Symbol> = called
+        .iter()
+        .filter(|name| CLASS_SCALAR_READS.contains(&name.as_str()) && !has_args_or_block.contains(*name))
+        .cloned()
+        .collect();
     called.retain(|name| context.app_methods.contains(name) && !given_code.contains(name));
-    if called.is_empty() {
-        return called;
+    if called.is_empty() && scalar_candidates.is_empty() {
+        return ReceiverMethods { harmless: called, scalar: HashSet::default() };
     }
     let family = Family::of(index, owner);
-    let Some(extended) = family.extended_modules(app, index, context, &called) else { return HashSet::default() };
+    let mut query_names = called.clone();
+    query_names.extend(scalar_candidates.iter().cloned());
+    let Some(extended) = family.extended_modules(app, index, context, &query_names) else {
+        return ReceiverMethods { harmless: HashSet::default(), scalar: HashSet::default() };
+    };
+    let hook_given_class = given_the_class(app, hook);
+    let mut scalar = HashSet::default();
+    if hook_given_class {
+        for name in &scalar_candidates {
+            let overridden_in_family = super::methods(app).any(|(class, method)| {
+                method.name == *name
+                    && match method.receiver {
+                        MethodReceiver::Class => family.classes.contains(class) || family.modules.contains(class),
+                        MethodReceiver::Instance => extended.contains(class),
+                    }
+            });
+            if !overridden_in_family && core_answers(app, index, context, name) {
+                scalar.insert(name.clone());
+            }
+        }
+    }
     called.retain(|name| {
         let mut answered = false;
         let harmless = super::methods(app).filter(|(_, method)| method.name == *name).all(|(class, method)| {
@@ -57,9 +165,10 @@ pub(super) fn harmless_methods(
             !runs || (method.visibility == MethodVisibility::Public && !code.any(hands_over_self) && !changes_lookup(method, context))
         });
         // Ruby's own answers where the family defines none: another class's `name` is not what `child.name` runs.
-        harmless && (answered || (CLASS_READS.contains(&name.as_str()) && given_the_class(app, hook) && core_answers(app, index, context, name)))
+        harmless && (answered || (CLASS_READS.contains(&name.as_str()) && hook_given_class && core_answers(app, index, context, name)))
     });
-    called
+    called.extend(scalar.iter().cloned());
+    ReceiverMethods { harmless: called, scalar }
 }
 
 /// Whether `Module`'s own `name` is what a class answers with. Not once the app touches a class every class is an instance of,
@@ -96,7 +205,11 @@ fn core_answers(app: &App, index: &SourceContractIndex<'_>, context: &Constructo
 /// `Class.include(Names)`, `Object.class_eval { … }`, `Module.send(:alias_method, …)`, `&Class.method(:include)`, or another
 /// name for such a class. Not any call: `Kernel.warn` and `Object.const_get` change nothing of the class.
 fn acts_on_core(expr: &Expr) -> bool {
-    let core = |expr: &Expr| spelling(expr).is_some_and(|name| CLASS_ANCESTORS.contains(&name.trim_start_matches("::")));
+    acts_on_classes(expr, CLASS_ANCESTORS)
+}
+
+fn acts_on_classes(expr: &Expr, targets: &[&str]) -> bool {
+    let matches_target = |expr: &Expr| spelling(expr).is_some_and(|name| targets.contains(&name.trim_start_matches("::")));
     let changes = |method: &str| {
         lookup_primitive(method)
             || method.starts_with("attr")
@@ -107,13 +220,13 @@ fn acts_on_core(expr: &Expr) -> bool {
             )
     };
     let here = match &*expr.node {
-        ExprNode::Send { recv: Some(recv), method, .. } => core(recv) && changes(method.as_str()),
-        ExprNode::MethodRef { recv: Some(recv), name } => core(recv) && changes(name.as_str()),
-        ExprNode::Assign { value, .. } => core(value),
+        ExprNode::Send { recv: Some(recv), method, .. } => matches_target(recv) && changes(method.as_str()),
+        ExprNode::MethodRef { recv: Some(recv), name } => matches_target(recv) && changes(name.as_str()),
+        ExprNode::Assign { value, .. } => matches_target(value),
         _ => false,
     };
     let mut found = here;
-    expr.node.for_each_child(&mut |child| found = found || acts_on_core(child));
+    expr.node.for_each_child(&mut |child| found = found || acts_on_classes(child, targets));
     found
 }
 
@@ -145,16 +258,25 @@ fn given_the_class(app: &App, hook: &MethodDef) -> bool {
 
 /// The methods called by name on `receiver` itself, and those of them that some call may hand code to run: a block, or
 /// an argument that isn't a literal. What that code does to the receiver isn't in the method's own body.
-fn called_on(expr: &Expr, receiver: &Symbol, called: &mut HashSet<Symbol>, given_code: &mut HashSet<Symbol>) {
+fn called_on(
+    expr: &Expr,
+    receiver: &Symbol,
+    called: &mut HashSet<Symbol>,
+    given_code: &mut HashSet<Symbol>,
+    has_args_or_block: &mut HashSet<Symbol>,
+) {
     if let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node
         && matches!(&*recv.node, ExprNode::Var { name, .. } if name == receiver)
     {
         called.insert(method.clone());
+        if block.is_some() || !args.is_empty() {
+            has_args_or_block.insert(method.clone());
+        }
         if block.is_some() || !args.iter().all(|arg| matches!(&*arg.node, ExprNode::Lit { .. })) {
             given_code.insert(method.clone());
         }
     }
-    expr.node.for_each_child(&mut |child| called_on(child, receiver, called, given_code));
+    expr.node.for_each_child(&mut |child| called_on(child, receiver, called, given_code, has_args_or_block));
 }
 
 /// `self` used as anything but the receiver of a call: passed, stored, yielded or returned, so that code the body doesn't
