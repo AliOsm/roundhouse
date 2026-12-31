@@ -722,6 +722,14 @@ fn inherited_controller_action_uses_child_partial_overrides() {
     template = render_template(target, **rendering)
     turbo_stream_action_tag(:custom_card, target: target, template: template)
   end
+
+  def toast(message, type:)
+    @view_context.turbo_stream_action_tag(:toast, message: message, type: type)
+  end
+
+  def panel(target, body:)
+    turbo_stream_action_tag(:panel, target: target, template: body)
+  end
 end
 "#,
         )
@@ -730,8 +738,11 @@ end
             "Rails.application.routes.draw do\n",
             r#"Rails.application.routes.draw do
   get "/parent/show_stream", to: "parent#show_stream"
+  get "/parent/nested_render_arg", to: "parent#nested_render_arg"
+  get "/parent/inherited_tpl", to: "parent#inherited_tpl"
   get "/child/show_stream", to: "child#show_stream"
   get "/child/only_child_stream", to: "child#only_child_stream"
+  get "/child/inherited_tpl", to: "child#inherited_tpl"
   namespace :admin do
     get "/child/show_stream", to: "child#show_stream"
   end
@@ -750,6 +761,17 @@ end
 
   def only_child_stream
     render turbo_stream: turbo_stream.custom_card("child_only", partial: "only_child")
+  end
+
+  def nested_render_arg
+    render turbo_stream: [
+      turbo_stream.toast(helpers.render(partial: "toast_body"), type: :info),
+      turbo_stream.panel("p", body: view_context.render(partial: "toast_body")),
+      turbo_stream.toast(render_to_string(partial: "toast_body"), type: :success)
+    ]
+  end
+
+  def inherited_tpl
   end
 end
 "#,
@@ -770,6 +792,13 @@ end
         )
         .write("app/views/parent/_row.html.erb", "PARENT_ROW")
         .write("app/views/parent/_shared_parent.html.erb", "SHARED_PARENT")
+        .write("app/views/parent/_toast_body.html.erb", "PARENT_TOAST_BODY")
+        .write(
+            "app/views/parent/inherited_tpl.turbo_stream.erb",
+            r#"<%= turbo_stream.body_row("tpl_body") %>
+<%= turbo_stream.custom_card("tpl_kwarg", partial: "row") %>
+"#,
+        )
         .write("app/views/child/_row.html.erb", "CHILD_ROW")
         .write("app/views/child/_only_child.html.erb", "ONLY_CHILD_PARTIAL")
         .write("app/views/admin/child/_row.html.erb", "ADMIN_CHILD_ROW")
@@ -806,6 +835,26 @@ class InheritedStreamControllerTest < ActionDispatch::IntegrationTest
     assert_includes response.body, %(<turbo-stream action="body_row" target="from_body"><template>ADMIN_CHILD_ROW</template></turbo-stream>)
     assert_includes response.body, %(<turbo-stream action="custom_card" target="from_kwarg"><template>ADMIN_CHILD_ROW</template></turbo-stream>)
     assert_includes response.body, %(<turbo-stream action="custom_card" target="from_shared"><template>SHARED_PARENT</template></turbo-stream>)
+  end
+
+  test "nested render and render_to_string(partial: bare) inside custom action args qualify against controller" do
+    get "/parent/nested_render_arg", as: :turbo_stream
+    assert_equal "text/vnd.turbo-stream.html", response.media_type
+    assert_includes response.body, %(<turbo-stream message="PARENT_TOAST_BODY" type="info" action="toast"><template></template></turbo-stream>)
+    assert_includes response.body, %(<turbo-stream action="panel" target="p"><template>PARENT_TOAST_BODY</template></turbo-stream>)
+    assert_includes response.body, %(<turbo-stream message="PARENT_TOAST_BODY" type="success" action="toast"><template></template></turbo-stream>)
+  end
+
+  test "ChildController rendering inherited parent turbo_stream.erb template picks child partial overrides" do
+    get "/parent/inherited_tpl", as: :turbo_stream
+    assert_equal "text/vnd.turbo-stream.html", response.media_type
+    assert_includes response.body, %(<turbo-stream action="body_row" target="tpl_body"><template>PARENT_ROW</template></turbo-stream>)
+    assert_includes response.body, %(<turbo-stream action="custom_card" target="tpl_kwarg"><template>PARENT_ROW</template></turbo-stream>)
+
+    get "/child/inherited_tpl", as: :turbo_stream
+    assert_equal "text/vnd.turbo-stream.html", response.media_type
+    assert_includes response.body, %(<turbo-stream action="body_row" target="tpl_body"><template>CHILD_ROW</template></turbo-stream>)
+    assert_includes response.body, %(<turbo-stream action="custom_card" target="tpl_kwarg"><template>CHILD_ROW</template></turbo-stream>)
   end
 end
 "##,

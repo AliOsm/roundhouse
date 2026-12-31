@@ -54,6 +54,8 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
             continue;
         }
         let (mut own, dirs) = lineage(&app.controllers, at);
+        // `render_to_string` is a controller method (absent from lowered views), so hoist it into the controller call.
+        own.push(Symbol::from("render_to_string"));
         // A concern's method is the controller's too, and no template's.
         let modules = app.library_classes.iter().filter(|lc| lc.is_module && !app.helper_modules.contains(&lc.name));
         own.extend(modules.flat_map(|lc| lc.methods()).map(|m| m.name.clone()).filter(|name| name.as_str() != "render" && !app.helper_method_index.contains_key(name)));
@@ -177,6 +179,10 @@ struct Host<'a> {
 }
 
 /// The call as a template would write it: `helpers.dom_id(…)` bare, and a partial by its directory.
+/// `rewrite_partials` applies only to `e` itself (never propagated to children) so a custom
+/// Turbo Stream action's own kwargs Hash keeps bare `partial:` / `layout:` for runtime
+/// `ViewContext` lookup while nested calls inside its argument values (such as
+/// `render_to_string(partial: "bare")`) still qualify against the controller's `dirs`.
 fn as_in_a_template(e: &mut Expr, dirs: &[String], app: &App, refused: &mut bool, rewrite_partials: bool) {
     if let ExprNode::Send { recv, .. } = &mut *e.node
         && recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Send { recv: None, method, args, block: None, .. } if matches!(method.as_str(), "helpers" | "view_context") && args.is_empty()))
@@ -199,7 +205,7 @@ fn as_in_a_template(e: &mut Expr, dirs: &[String], app: &App, refused: &mut bool
             }
         }
     }
-    e.node.for_each_child_mut(&mut |c| as_in_a_template(c, dirs, app, refused, rewrite_partials));
+    e.node.for_each_child_mut(&mut |c| as_in_a_template(c, dirs, app, refused, true));
 }
 
 fn in_view_test(tm: &TestModule) -> bool {
