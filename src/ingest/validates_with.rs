@@ -18,6 +18,12 @@
 //! built on each validation rather than once per declaration, which only
 //! a validator keeping state between calls would notice, and its
 //! `options` hold the declaration's own keys without the conditions.
+//! On Spinel an `ActiveModel::EachValidator` with literal `attributes:`
+//! becomes its `validate_each` calls (`ingest::each_validator`), and
+//! Rails' own `PresenceValidator` the `validates …, presence:` it stands
+//! for: Rails' `validate` reads each attribute by a name Spinel cannot
+//! follow. Any other use of either is refused there.
+//!
 //! Several validator classes in one call, or a condition `validate`
 //! does not take (`on: :custom`), keep the declaration the reported gap,
 //! as do strict targets.
@@ -27,13 +33,30 @@ use crate::dialect::ModelBodyItem;
 use crate::expr::ExprNode;
 use crate::ingest::prism_api::PrismLocation;
 
+const PRESENCE: &str = "ActiveModel::Validations::PresenceValidator";
+
 /// Expand every reproducible `validates_with` in a model body, in place,
 /// and mark the runtime as defining `ActiveModel::Validator`.
-pub(crate) fn expand(app: &mut App) -> Vec<crate::diagnostic::Diagnostic> {
+pub(crate) fn expand(app: &mut App, target: crate::build_target::BuildTarget) -> Vec<crate::diagnostic::Diagnostic> {
     app.ports_active_model_validator = true;
     let mut diagnostics = Vec::new();
     let sources = app.sources.clone();
     let guards = app.validates_with_guards.clone();
+    let library_classes: Vec<(String, Option<String>, Vec<String>, bool)> = if target == crate::build_target::BuildTarget::Spinel {
+        app.library_classes
+            .iter()
+            .map(|c| {
+                let name = c.name.0.as_str().trim_start_matches("::").to_string();
+                let parent = c.parent.as_ref().map(|p| p.0.as_str().trim_start_matches("::").to_string());
+                let includes = c.includes().map(|i| i.0.as_str().trim_start_matches("::").to_string()).collect();
+                let has_validate = c.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "validate");
+                (name, parent, includes, has_validate)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let each = super::each_validator::by_validate_each(app);
     // One count for the app, not per model: a parent model's method must
     // not share a name with its subclass's, which would override it, and
     // owners can underscore alike (`Foo_Bar`, `Foo::Bar`). The owner in
@@ -43,6 +66,47 @@ pub(crate) fn expand(app: &mut App) -> Vec<crate::diagnostic::Diagnostic> {
         let owner = crate::naming::underscore_words(model.name.0.as_str());
         let mut body = Vec::with_capacity(model.body.len());
         for item in std::mem::take(&mut model.body) {
+            if target == crate::build_target::BuildTarget::Spinel
+                && let ModelBodyItem::Unknown { expr, .. } = &item
+                && let ExprNode::Send { recv: None, method, .. } = &*expr.node
+                && method.as_str() == "validates_with"
+                && let Some(text) = source_text(&sources, expr.span)
+                && let Some(class_name) = validator_class_name(text)
+            {
+                let trimmed = class_name.trim_start_matches("::");
+                let guard = guards.iter().find(|g| (g.file, g.start) == (expr.span.file.0, expr.span.start)).map(|g| format!("if: -> {{ is_a?({}) }}", g.class));
+                if let Some((items, warnings)) = each_source(text, &each, &format!("{owner}_with"), &mut counter, guard.as_deref())
+                    .and_then(|src| ingest_source_with_constants(&src, &model.name, &constants_at(&sources, expr.span)))
+                {
+                    diagnostics.extend(warnings.into_iter().map(|mut diagnostic| {
+                        diagnostic.span = expr.span;
+                        diagnostic
+                    }));
+                    body.extend(items);
+                    continue;
+                }
+                if trimmed == PRESENCE {
+                    diagnostics.push(crate::diagnostic::Diagnostic::unsupported(
+                        expr.span,
+                        Some(crate::ident::Symbol::from("spinel")),
+                        "ruby_family_runtime_constant",
+                        "ActiveModel::Validations::PresenceValidator is not available as a class/module value on spinel",
+                    ));
+                    continue;
+                }
+                if is_spinel_unimplemented_each_validator(trimmed, model.name.0.as_str(), &library_classes) {
+                    diagnostics.push(crate::diagnostic::Diagnostic::unsupported(
+                        expr.span,
+                        Some(crate::ident::Symbol::from("spinel")),
+                        "validates_with",
+                        format!(
+                            "`validates_with {class_name}` in `{}` uses an ActiveModel::EachValidator subclass without its own `validate`, which runs only on Ruby/JRuby",
+                            model.name.0.as_str()
+                        ),
+                    ));
+                    continue;
+                }
+            }
             let expanded = match &item {
                 ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
                     ExprNode::Send { recv: None, method, .. } if method.as_str() == "validates_with" => {
@@ -74,6 +138,116 @@ pub(crate) fn expand(app: &mut App) -> Vec<crate::diagnostic::Diagnostic> {
         model.body = body;
     }
     diagnostics
+}
+
+fn validator_class_name(call_text: &str) -> Option<String> {
+    let result = ruby_prism::parse(call_text.as_bytes());
+    let root = result.node();
+    let call = root.as_program_node()?.statements().body().iter().next()?.as_call_node()?;
+    let first = call.arguments()?.arguments().iter().next()?;
+    if first.as_constant_read_node().is_none() && first.as_constant_path_node().is_none() {
+        return None;
+    }
+    let loc = first.location();
+    call_text.get(loc.start_offset()..loc.end_offset()).map(str::to_string)
+}
+
+fn is_spinel_unimplemented_each_validator(
+    written: &str,
+    model_name: &str,
+    classes: &[(String, Option<String>, Vec<String>, bool)],
+) -> bool {
+    let mut candidates = Vec::new();
+    let mut scope = model_name;
+    while !scope.is_empty() {
+        candidates.push(format!("{scope}::{written}"));
+        scope = scope.rsplit_once("::").map_or("", |(prefix, _)| prefix);
+    }
+    candidates.push(written.to_string());
+    let Some(start) = candidates.into_iter().find(|cand| classes.iter().any(|(n, ..)| n == cand)) else {
+        return false;
+    };
+    let mut seen: crate::det::HashSet<String> = Default::default();
+    let mut cur = Some(start);
+    let mut reaches_each_validator = false;
+    let mut defines_validate = false;
+    while let Some(name) = cur {
+        if !seen.insert(name.clone()) {
+            break;
+        }
+        if matches!(name.as_str(), "ActiveModel::EachValidator" | "ActiveModel::Validations::PresenceValidator") {
+            reaches_each_validator = true;
+            break;
+        }
+        let matching: Vec<_> = classes.iter().filter(|(n, ..)| n == &name).collect();
+        if matching.iter().any(|(_, _, _, has_v)| *has_v) {
+            defines_validate = true;
+        }
+        let mut inc_queue: Vec<String> = matching.iter().flat_map(|(_, _, incs, _)| incs.iter().cloned()).collect();
+        let mut inc_seen: crate::det::HashSet<String> = Default::default();
+        while let Some(inc) = inc_queue.pop() {
+            if !inc_seen.insert(inc.clone()) {
+                continue;
+            }
+            for (_, _, sub_incs, has_v) in classes.iter().filter(|(n, ..)| n == &inc) {
+                if *has_v {
+                    defines_validate = true;
+                }
+                inc_queue.extend(sub_incs.iter().cloned());
+            }
+        }
+        cur = matching.iter().find_map(|(_, parent, ..)| parent.clone());
+    }
+    reaches_each_validator && !defines_validate
+}
+
+/// The source for a declaration with literal `attributes:` of `PresenceValidator` or one of `each`, or None.
+fn each_source(call_text: &str, each: &[String], owner: &str, counter: &mut usize, guard: Option<&str>) -> Option<String> {
+    let class = validator_class_name(call_text)?.trim_start_matches("::").to_string();
+    if class != PRESENCE && !each.contains(&class) {
+        return None;
+    }
+    let result = ruby_prism::parse(call_text.as_bytes());
+    let root = result.node();
+    let call = root.as_program_node()?.statements().body().iter().next()?.as_call_node()?;
+    let args: Vec<_> = call.arguments()?.arguments().iter().collect();
+    let [_, options] = args.as_slice() else { return None };
+    let mut attrs = Vec::new();
+    let (mut own, mut shared) = (Vec::new(), Vec::new());
+    for el in options.as_keyword_hash_node()?.elements().iter() {
+        let assoc = el.as_assoc_node()?;
+        let key = String::from_utf8_lossy(assoc.key().as_symbol_node()?.unescaped()).into_owned();
+        let text = String::from_utf8_lossy(assoc.location().as_slice()).into_owned();
+        match key.as_str() {
+            "attributes" => {
+                let value = assoc.value();
+                let names: Vec<ruby_prism::Node<'_>> = match value.as_array_node() {
+                    Some(array) => array.elements().iter().collect(),
+                    None => vec![value],
+                };
+                for name in &names {
+                    attrs.push(format!(":{}", super::util::symbol_or_string_value(name).filter(|n| super::each_validator::plain_reader(n))?));
+                }
+            }
+            "if" | "unless" | "on" | "allow_nil" | "allow_blank" | "strict" => shared.push(text),
+            // `validates …, presence:` has nowhere to put it.
+            "prepend" if class == PRESENCE => return None,
+            _ => own.push(text),
+        }
+    }
+    if attrs.is_empty() {
+        return None;
+    }
+    let attrs = attrs.join(", ");
+    if class == PRESENCE {
+        shared.extend(guard.map(str::to_string));
+        let rule = if own.is_empty() { "true".to_string() } else { format!("{{ {} }}", own.join(", ")) };
+        let options = std::iter::once(format!("presence: {rule}")).chain(shared).collect::<Vec<_>>().join(", ");
+        return Some(format!("class GeneratedValidatesWith\n  validates {attrs}, {options}\nend\n"));
+    }
+    own.extend(shared);
+    own.extend(guard.map(str::to_string));
+    super::each_validator::source_of(&format!("validates {attrs}, __with: {{ {} }}", own.join(", ")), &class, owner, counter)
 }
 
 fn is_declaration(expr: &crate::expr::Expr) -> bool {
