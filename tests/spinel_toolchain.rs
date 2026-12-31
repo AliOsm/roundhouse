@@ -1201,6 +1201,10 @@ mod sti_subclass_associations;
 mod paginate_array_app;
 #[path = "spinel_toolchain/paginate_array.rs"]
 mod paginate_array;
+#[path = "support/turbo_frame_splat_app.rs"]
+mod turbo_frame_splat_app;
+#[path = "spinel_toolchain/turbo_frame_splat.rs"]
+mod turbo_frame_splat;
 #[path = "support/sti_with_options_app.rs"]
 mod sti_with_options_app;
 #[path = "spinel_toolchain/sti_with_options.rs"]
