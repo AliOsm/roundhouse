@@ -272,6 +272,9 @@ pub(in crate::analyze) fn register_kaminari(classes: &mut HashMap<ClassId, Class
     if let Some(methods) = parsed.remove(&class("Kaminari")) {
         classes.entry(class("Kaminari")).or_default().class_methods.extend(methods);
     }
+    if let Some(methods) = parsed.remove(&class("Kaminari::Helpers")) {
+        classes.entry(class("Kaminari::Helpers")).or_default().class_methods.extend(methods);
+    }
     let page = classes.entry(class(crate::lower::kaminari::ARRAY)).or_default();
     if let Some(methods) = parsed.remove(&class(crate::lower::kaminari::ARRAY)) {
         page.instance_methods.extend(methods);
