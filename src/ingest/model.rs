@@ -710,6 +710,7 @@ fn ingest_registered_model(
         enum_defaults,
         enum_validated,
         attribute_defaults: IndexMap::new(),
+        subclass_late_defaults: Default::default(),
         class_attr_defaults,
         lexical_shadows: {
             let mut shadows = enum_constants.shadowed_bare_names(&enum_owners, crate::lower::serialize::SHADOWABLE);
@@ -4318,6 +4319,11 @@ pub(super) struct ClassConsts {
     /// that this class body also writes locally — used by [`Self::scalar_at`]
     /// when a declaration runs above the class's own later write.
     enclosing_scalars: crate::det::HashMap<String, Literal>,
+    /// Start offset of the first non-declarative top-level statement in this
+    /// class body (e.g. a non-pure constant initializer or executable macro).
+    /// Synchronous load-time constants written and consumed strictly before
+    /// this offset cannot observe mutations from method bodies invoked later.
+    first_non_declarative_offset: Option<usize>,
 }
 
 /// The operators [`ClassConsts::int_expr`] folds.
@@ -4479,12 +4485,58 @@ fn is_pure_constant_init(node: &Node<'_>) -> bool {
     false
 }
 
-/// Whether `stmts` contains a top-level call (including executable statements
-/// inside `class << self` or non-pure constant initializers) that is not a
-/// standard declarative Rails/Ruby class-body macro, and could therefore invoke
-/// a method that mutates a class constant's inner elements before an `enum`
-/// declaration runs.
-fn has_non_declarative_top_level_call(stmts: &[Node<'_>]) -> bool {
+fn is_deferred_callable(node: &Node<'_>) -> bool {
+    if let Some(inner) = single_parenthesized(node) {
+        return is_deferred_callable(&inner);
+    }
+    if node.as_lambda_node().is_some() {
+        return true;
+    }
+    if let Some(call) = node.as_call_node()
+        && call.receiver().is_none()
+        && call.arguments().is_none()
+        && call.block().is_some()
+        && matches!(constant_id_str(&call.name()), "lambda" | "proc")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_pure_macro_arg(node: &Node<'_>) -> bool {
+    if is_pure_constant_init(node) || is_deferred_callable(node) {
+        return true;
+    }
+    if let Some(kh) = node.as_keyword_hash_node() {
+        return kh.elements().iter().all(|el| {
+            if let Some(assoc) = el.as_assoc_node() {
+                is_pure_macro_arg(&assoc.key()) && is_pure_macro_arg(&assoc.value())
+            } else {
+                false
+            }
+        });
+    }
+    if let Some(h) = node.as_hash_node() {
+        return h.elements().iter().all(|el| {
+            if let Some(assoc) = el.as_assoc_node() {
+                is_pure_macro_arg(&assoc.key()) && is_pure_macro_arg(&assoc.value())
+            } else {
+                false
+            }
+        });
+    }
+    if let Some(arr) = node.as_array_node() {
+        return arr.elements().iter().all(|el| is_pure_macro_arg(&el));
+    }
+    false
+}
+
+/// Start offset of the first top-level statement in `stmts` (including
+/// executable statements inside `class << self`, nested class/module bodies,
+/// or non-pure constant initializers) that is not a standard declarative
+/// Rails/Ruby class-body macro, and could therefore invoke a method that
+/// mutates a class constant's inner elements while the class body loads.
+fn first_non_declarative_offset(stmts: &[Node<'_>]) -> Option<usize> {
     const DECLARATIVE_MACROS: &[&str] = &[
         "include", "extend", "prepend",
         "attr_reader", "attr_writer", "attr_accessor",
@@ -4509,38 +4561,77 @@ fn has_non_declarative_top_level_call(stmts: &[Node<'_>]) -> bool {
         "public", "protected", "private", "private_constant", "public_constant",
         "private_class_method", "public_class_method",
     ];
+    const PURE_ARG_DECLARATIVE_MACROS: &[&str] = &[
+        "delegated_type", "audited", "aasm", "devise", "friendly_id", "acts_as_tenant",
+    ];
     for stmt in stmts {
         if let Some(cw) = stmt.as_constant_write_node() {
             if !is_pure_constant_init(&cw.value()) {
-                return true;
+                return Some(stmt.location().start_offset());
             }
             continue;
         }
         if let Some(sc) = stmt.as_singleton_class_node() {
             if let Some(body) = sc.body().and_then(|b| b.as_statements_node()) {
                 let inner: Vec<Node<'_>> = body.body().iter().collect();
-                if has_non_declarative_top_level_call(&inner) {
-                    return true;
+                if first_non_declarative_offset(&inner).is_some() {
+                    return Some(stmt.location().start_offset());
                 }
             }
             continue;
         }
-        if stmt.as_def_node().is_some()
-            || stmt.as_class_node().is_some()
-            || stmt.as_module_node().is_some()
-            || stmt.as_alias_method_node().is_some()
-        {
+        if let Some(cls) = stmt.as_class_node() {
+            if let Some(body) = cls.body().and_then(|b| b.as_statements_node()) {
+                let inner: Vec<Node<'_>> = body.body().iter().collect();
+                if first_non_declarative_offset(&inner).is_some() {
+                    return Some(stmt.location().start_offset());
+                }
+            }
+            continue;
+        }
+        if let Some(mod_node) = stmt.as_module_node() {
+            if let Some(body) = mod_node.body().and_then(|b| b.as_statements_node()) {
+                let inner: Vec<Node<'_>> = body.body().iter().collect();
+                if first_non_declarative_offset(&inner).is_some() {
+                    return Some(stmt.location().start_offset());
+                }
+            }
+            continue;
+        }
+        if stmt.as_def_node().is_some() || stmt.as_alias_method_node().is_some() {
             continue;
         }
         if let Some(call) = stmt.as_call_node() {
+            let name = constant_id_str(&call.name());
             if call.receiver().is_none()
-                && DECLARATIVE_MACROS.contains(&constant_id_str(&call.name()).as_ref())
+                && DECLARATIVE_MACROS.contains(&name)
+                && call
+                    .arguments()
+                    .is_none_or(|a| a.arguments().iter().all(|arg| is_pure_macro_arg(&arg)))
+            {
+                if name == "with_options"
+                    && let Some(blk) = call.block().and_then(|b| b.as_block_node())
+                    && let Some(body) = blk.body().and_then(|b| b.as_statements_node())
+                {
+                    let inner: Vec<Node<'_>> = body.body().iter().collect();
+                    if first_non_declarative_offset(&inner).is_some() {
+                        return Some(stmt.location().start_offset());
+                    }
+                }
+                continue;
+            }
+            if call.receiver().is_none()
+                && PURE_ARG_DECLARATIVE_MACROS.contains(&name)
+                && call.block().is_none()
+                && call
+                    .arguments()
+                    .is_none_or(|a| a.arguments().iter().all(|arg| is_pure_macro_arg(&arg)))
             {
                 continue;
             }
             if call.receiver().is_some_and(|r| r.as_self_node().is_some())
                 && matches!(
-                    constant_id_str(&call.name()).as_ref(),
+                    name,
                     "table_name=" | "primary_key=" | "inheritance_column=" | "ignored_columns=" | "ignored_columns" | "abstract_class=" | "strict_loading_by_default="
                 )
             {
@@ -4553,9 +4644,9 @@ fn has_non_declarative_top_level_call(stmts: &[Node<'_>]) -> bool {
         {
             continue;
         }
-        return true;
+        return Some(stmt.location().start_offset());
     }
-    false
+    None
 }
 
 impl ClassConsts {
@@ -4575,22 +4666,34 @@ impl ClassConsts {
         // `NAME << x` leaves no value it could trust. Refusing beats a
         // wrong one: the validation stays the reported gap.
         let (tainted, keys_tainted) = ConstTaint::scan_keys(stmts, Default::default());
-        // For synchronous load-time `enum` folding, scan only class-body
-        // statements outside `def` / `class << self` bodies: a `.fetch` or
-        // `[]` inside a method cannot run before an `enum` declaration executes
-        // unless an unmodeled top-level call invokes it during class loading.
+        // For synchronous load-time `enum` / `delegated_type` folding, scan
+        // only class-body statements outside `def` / `class << self` bodies:
+        // a `.fetch` or `[]` inside a method cannot run before a declaration
+        // executes unless an unmodeled top-level call runs before it.
         let mut load_tainted = ConstTaint::scan_top_level(stmts);
         load_tainted.extend(keys_tainted.iter().cloned());
-        if has_non_declarative_top_level_call(stmts) {
-            load_tainted.extend(tainted.iter().cloned());
-        }
+        let first_non_decl = first_non_declarative_offset(stmts);
+        self.first_non_declarative_offset = match (self.first_non_declarative_offset, first_non_decl) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let mut post_exec_load_tainted = load_tainted.clone();
+        post_exec_load_tainted.extend(tainted.iter().cloned());
         self.tainted_names.extend(tainted.iter().cloned());
         for stmt in stmts {
-            self.collect_stmt_with_load_tainted(stmt, &tainted, &keys_tainted, &load_tainted, file);
+            let stmt_load_tainted = if self
+                .first_non_declarative_offset
+                .is_some_and(|off| stmt.location().start_offset() >= off)
+            {
+                &post_exec_load_tainted
+            } else {
+                &load_tainted
+            };
+            self.collect_stmt_with_load_tainted(stmt, &tainted, &keys_tainted, stmt_load_tainted, file);
             let multi_end = stmt.location().end_offset();
             for (name, value) in super::multi_constants::pairs_to_fold(stmt).unwrap_or_default() {
                 self.local_written_at.entry(name.clone()).or_insert(multi_end);
-                self.collect_write(name, value, &tainted, &keys_tainted, &load_tainted, file);
+                self.collect_write(name, value, &tainted, &keys_tainted, stmt_load_tainted, file);
             }
         }
     }
@@ -5264,8 +5367,17 @@ impl ClassConsts {
     }
 
     fn enum_load_labels(&self, node: &Node<'_>) -> Option<Vec<String>> {
-        self.load_list(node)?
-            .into_iter()
+        let consumer_offset = node.location().start_offset();
+        let can_use_load = match self.first_non_declarative_offset {
+            None => true,
+            Some(off) => !self.deferred && consumer_offset < off,
+        };
+        let list = if can_use_load {
+            self.load_list(node)?
+        } else {
+            self.list(node)?
+        };
+        list.into_iter()
             .map(|lit| match lit {
                 Literal::Str { value } => Some(value),
                 Literal::Sym { value } => Some(value.as_str().to_string()),

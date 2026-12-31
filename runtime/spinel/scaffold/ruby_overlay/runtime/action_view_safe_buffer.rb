@@ -425,7 +425,34 @@ module ActionText
 end
 
 module ActionView
+  class LookupContext
+    def vc_requested_details
+      { formats: formats, variants: variants }
+    end unless method_defined?(:vc_requested_details)
+  end
+
+  if const_defined?(:OutputBuffer, false)
+    class OutputBuffer
+      def with_buffer(buf = nil)
+        new_buffer = buf || +""
+        old_buffer, @raw_buffer = @raw_buffer, new_buffer
+        yield
+        new_buffer
+      ensure
+        @raw_buffer = old_buffer
+      end
+    end
+  end
+
   class Base
+    def output_buffer
+      @output_buffer ||= ActiveSupport::SafeBuffer.new
+    end
+
+    def output_buffer=(buf)
+      @output_buffer = buf
+    end
+
     # Rails' `render(renderable)` from a view: the object renders itself on this view (a component's `render_in`).
     # Not a partial or a template by name, which no view context here looks up.
     def render(options = {}, args = {}, &block)

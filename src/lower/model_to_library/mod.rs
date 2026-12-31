@@ -24,6 +24,7 @@
 pub(crate) mod adapter_emit;
 pub(crate) mod primary_key_guard;
 mod clone_share;
+pub(crate) mod late_defaults;
 pub(crate) mod accessor_surface;
 pub(crate) mod schema;
 pub use schema::col_storage_name;
@@ -839,16 +840,19 @@ impl Drop for RequestFinderRegistryGuard<'_> {
 
 thread_local! {
     static MODULE_WRITERS: std::cell::RefCell<HashMap<String, Vec<Symbol>>> = std::cell::RefCell::new(HashMap::default());
+    static WRITERS_ELSEWHERE: std::cell::RefCell<HashMap<ClassId, crate::det::HashSet<Symbol>>> = std::cell::RefCell::new(Default::default());
 }
 
-/// The public writers (`def x=`) of each library module, for the mass assignment of the models that include them,
-/// held for the guard's life.
-pub(crate) struct ModuleWritersGuard(HashMap<String, Vec<Symbol>>);
+/// The public writers (`def x=`) of each library module, for the mass assignment of the models that include them, and
+/// the models that answer a writer they do not define, held for the guard's life.
+pub(crate) struct ModuleWritersGuard(HashMap<String, Vec<Symbol>>, HashMap<ClassId, crate::det::HashSet<Symbol>>);
 
 impl Drop for ModuleWritersGuard {
     fn drop(&mut self) {
         let previous = std::mem::take(&mut self.0);
         MODULE_WRITERS.with(|slot| *slot.borrow_mut() = previous);
+        let previous = std::mem::take(&mut self.1);
+        WRITERS_ELSEWHERE.with(|slot| *slot.borrow_mut() = previous);
     }
 }
 
@@ -866,7 +870,33 @@ pub(crate) fn share_module_writers(app: &crate::App) -> ModuleWritersGuard {
             }
         }
     }
-    ModuleWritersGuard(MODULE_WRITERS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), writers)))
+    // A module's records answer the writers of the modules it includes too.
+    let own = writers.clone();
+    for (module, reached) in crate::analyze::modules_included_by_modules(app) {
+        let more: Vec<Symbol> = reached.iter().filter_map(|m| own.get(m.0.as_str())).flatten().cloned().collect();
+        if more.is_empty() {
+            continue;
+        }
+        let list = writers.entry(module.0.as_str().to_string()).or_default();
+        for writer in more {
+            if !list.contains(&writer) {
+                list.push(writer);
+            }
+        }
+    }
+    let elsewhere = crate::analyze::writers_from_elsewhere(app);
+    ModuleWritersGuard(
+        MODULE_WRITERS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), writers)),
+        WRITERS_ELSEWHERE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), elsewhere)),
+    )
+}
+
+/// Whether a record of `model` or of a subclass may answer a writer from elsewhere than the model's own body: any, or
+/// that of `column`.
+pub(crate) fn has_writer_elsewhere(model: &ClassId, column: Option<&Symbol>) -> bool {
+    WRITERS_ELSEWHERE.with(|slot| {
+        slot.borrow().get(model).is_some_and(|writers| column.is_none_or(|column| writers.contains(column)))
+    })
 }
 
 pub(crate) fn included_module_writers(module: &str) -> Vec<Symbol> {
@@ -1400,6 +1430,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     };
     let mut out = Vec::new();
     for (mut methods, _, table, model) in all_methods {
+        self::late_defaults::apply(&mut methods, model, table, runtime_relation, &mut classes);
         if ruby_read_values && model.shares_attributes_with_clones {
             self::clone_share::apply(&mut methods, model, table, &mut classes);
         }
@@ -1991,7 +2022,7 @@ pub fn lower_model_to_library_class(model: &Model, schema: &Schema) -> LibraryCl
 /// observation. Typing and method selection remain the caller's job.
 fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>) -> LibraryClass {
     let unmatched_visibility = apply_inherited_visibility(model, &mut methods);
-    let mut unknown_calls = replayed_class_body(model);
+    let mut unknown_calls = run_class_body(model);
     unknown_calls.extend(unmatched_visibility);
     LibraryClass {
         parent: model.parent.clone(),
@@ -2210,13 +2241,14 @@ pub(crate) fn inherited_visibility(model: &Model) -> Vec<(bool, &str, crate::dia
     out
 }
 
-/// The class-body statements the Ruby family replays (`ingest::app_extension_calls`), in source order.
-fn replayed_class_body(model: &Model) -> Vec<Expr> {
+/// The class-body statements the emitted class runs where they stand (`ingest::app_extension_calls`,
+/// `ingest::body_statements`), in source order.
+fn run_class_body(model: &Model) -> Vec<Expr> {
     model
         .body
         .iter()
         .filter_map(|item| match item {
-            crate::dialect::ModelBodyItem::Unknown { expr, .. } if expr.decisions & crate::expr::REPLAYED_CLASS_BODY != 0 => Some(expr.clone()),
+            crate::dialect::ModelBodyItem::Unknown { expr, .. } if expr.decisions & crate::expr::RUNS_IN_CLASS_BODY != 0 => Some(expr.clone()),
             _ => None,
         })
         .collect()
@@ -2278,6 +2310,48 @@ pub(crate) fn touches_class_state(expr: &Expr, cvars: bool) -> bool {
         }
         ExprNode::Assign { target: LValue::Const { .. }, .. } => false,
         _ => mentions(expr, cvars),
+    }
+}
+
+/// Whether a class-body statement calls or writes something that outlives the body and is not the class's own
+/// macro surface: a call on another object (`Registry.add(self)`, `LIST << 1`), a write through one, or a write of a
+/// `@@x` or `$x`. An `@ivar` statement answers `false`: it has its own rule ([`touches_class_ivar`]).
+pub(crate) fn reaches_outside(expr: &Expr) -> bool {
+    use crate::expr::LValue;
+    fn on_self(recv: Option<&Expr>) -> bool {
+        recv.is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+    }
+    // A value built on the spot (`%w[a b].map`): nothing else holds it.
+    fn literal(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Lit { .. } | ExprNode::Array { .. } | ExprNode::Hash { .. } => true,
+            ExprNode::Send { recv: Some(r), .. } => literal(r),
+            _ => false,
+        }
+    }
+    fn outside(target: &LValue) -> bool {
+        match target {
+            LValue::Attr { recv, .. } | LValue::Index { recv, .. } => !on_self(Some(recv)),
+            LValue::Var { name, .. } => name.as_str().starts_with("@@") || name.as_str().starts_with('$'),
+            _ => false,
+        }
+    }
+    fn walk(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Send { recv: Some(r), .. } if !on_self(Some(r)) && !literal(r) => return true,
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } if outside(target) => return true,
+            ExprNode::MultiAssign { targets, .. } if targets.iter().any(outside) => return true,
+            _ => {}
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |child| found = found || walk(child));
+        found
+    }
+    match &*expr.node {
+        // The class's own macros, and a constant's value, have their own rules.
+        ExprNode::Send { recv, .. } if on_self(recv.as_ref()) => false,
+        ExprNode::Assign { target: LValue::Const { .. }, .. } => false,
+        _ => !touches_class_ivar(expr) && walk(expr),
     }
 }
 
@@ -5652,6 +5726,7 @@ end
                 array_stored: false,
                 unset_until_assigned: true,
                 collated: false,
+                serial: false,
             }],
             indexes: Vec::new(),
             foreign_keys: Vec::new(),

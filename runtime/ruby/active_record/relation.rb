@@ -252,6 +252,9 @@ module ActiveRecord
       # association's name (`_inversed_from`); nil for any other relation.
       @inverse_owner = nil
       @inverse_name = nil
+      # The columns that have the owner's id and, for `as:`, its class.
+      @owner_key = nil
+      @owner_type = nil
       # The owner's own rows of it, when they were loaded, and what the list gives each of its records.
       @list_target = nil
       @list_seeds = @scope_attributes
@@ -1606,15 +1609,26 @@ module ActiveRecord
     end
 
     def reverse_one_order_term(term)
-      t = term.strip
+      t = term.to_s.strip
       upper = t.upcase
-      if upper.end_with?(" DESC")
+      nulls = ""
+      if upper.end_with?(" NULLS FIRST")
+        nulls = " NULLS LAST"
+        t = t[0, t.length - 12].to_s.strip
+        upper = t.upcase
+      elsif upper.end_with?(" NULLS LAST")
+        nulls = " NULLS FIRST"
+        t = t[0, t.length - 11].to_s.strip
+        upper = t.upcase
+      end
+      reversed = if upper.end_with?(" DESC")
         "#{t[0, t.length - 5]} ASC"
       elsif upper.end_with?(" ASC")
         "#{t[0, t.length - 4]} DESC"
       else
         "#{t} DESC"
       end
+      nulls.empty? ? reversed : "#{reversed}#{nulls}"
     end
 
     # SQLite's ordering of two attribute values: NULL sorts first, then
@@ -2444,18 +2458,38 @@ module ActiveRecord
     # `"beds"."position" DESC`. A term that is already qualified, or that
     # is an expression rather than a column, is kept as written.
     def qualify_order_term(term, table)
-      words = term.split(" ")
-      return term if words.length == 0 || words.length > 2
-      col = words[0]
+      raw = term.to_s
+      words = raw.split(" ")
+      return raw if words.length == 0 || words.length > 4
+      col = words[0].to_s
       qualified = ""
       if col.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
         qualified = "#{table}.#{col}"
       elsif col.match?(/\A"[A-Za-z_][A-Za-z0-9_]*"\z/)
         qualified = "#{ActiveRecord.adapter.quote_column_name(table)}.#{col}"
       else
-        return term
+        return raw
       end
-      words.length == 2 ? "#{qualified} #{words[1]}" : qualified
+      return qualified if words.length == 1
+      idx = 1
+      out = qualified
+      if idx < words.length
+        dir_word = words[idx].to_s
+        dir = dir_word.upcase
+        if dir == "ASC" || dir == "DESC"
+          out = "#{out} #{dir_word}"
+          idx += 1
+        end
+      end
+      if idx + 1 < words.length && words[idx].to_s.upcase == "NULLS"
+        pos_word = words[idx + 1].to_s
+        pos = pos_word.upcase
+        if pos == "FIRST" || pos == "LAST"
+          out = "#{out} #{words[idx]} #{pos_word}"
+          idx += 2
+        end
+      end
+      idx == words.length ? out : raw
     end
 
     def where_clauses
@@ -2589,7 +2623,9 @@ module ActiveRecord
     # NULL. The key is read off this relation, not off the owner again: an owner
     # that is a call (`Cart.create!.items`) runs once. A key `where` did not
     # record says nothing of the owner.
-    def _null_without(key)
+    def _null_without(key, type = nil)
+      @owner_key = key
+      @owner_type = type
       return self unless @scope_attributes.fetch(key, true).nil?
       @unsaved_owner = true
       none!
@@ -3896,10 +3932,14 @@ module ActiveRecord
 
     # An ORDER BY term on one of this table's columns, qualified by the table as Rails writes `order(:id)`; any other as given.
     def qualified_order(term)
-      words = term.strip.split(/\s+/)
-      col = order_column(term)
-      return term if col.nil? || words[0].to_s.include?(".") || !@model.schema_columns.include?(col.to_sym)
-      words.length == 2 ? "#{@table}.#{col} #{words[1]}" : "#{@table}.#{col}"
+      raw = term.to_s
+      words = raw.strip.split(/\s+/)
+      return raw if words.length == 0 || words.length > 4
+      first = words[0].to_s
+      return raw if first.include?(".")
+      col = first.start_with?("\"") && first.end_with?("\"") && first.length >= 2 ? first[1, first.length - 2].to_s : first
+      return raw unless col.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) && @model.schema_columns.include?(col.to_sym)
+      qualify_order_term(words.join(" "), @table)
     end
 
     # `sum(:col)` / `sum("<sql expr>")` — SQL SUM over the relation, as
@@ -5262,9 +5302,24 @@ module ActiveRecord
       created
     end
 
-    # A new record of the relation's: a given value wins over its scope's.
+    # A new record of the relation's: a given value wins over its scope's. In an owner's list no computed default waits,
+    # as Rails' `build_record` reads what the record changes.
     def new_in_scope(attributes)
-      @model.new(scope_attributes.merge(attributes))
+      made = @model.new(scope_attributes.merge(attributes))
+      unless list_owner.nil?
+        keep_owner(made, @owner_key)
+        keep_owner(made, @owner_type)
+        made._take_late_defaults
+      end
+      made
+    end
+
+    # The list's owner stands over whatever was given, as Rails assigns it once more (`Association#initialize_attributes`).
+    def keep_owner(made, key)
+      return nil if key.nil?
+      value = scope_attributes.fetch(key, nil)
+      made[key] = value unless value.nil? || made[key] == value
+      nil
     end
 
     # Rails' `find_or_create_by` — the first row matching `conditions`,
@@ -5342,7 +5397,10 @@ module ActiveRecord
     end
 
     def build(conditions)
-      new_in_scope(conditions)
+      built = new_in_scope(conditions)
+      # As in a list: an association's `build` comes here too.
+      built._take_late_defaults
+      built
     end
 
     # ---- SQL composition --------------------------------------------
@@ -6553,8 +6611,18 @@ module ActiveRecord
           term = "#{term} COLLATE #{words[2]}"
           at = 3
         end
-        raise ArgumentError, "Order \"" + s + "\" is not a column name" if words.length > at + 1
-        parts << (words.length > at ? "#{term} #{order_direction(words[at])}" : term)
+        if words.length > at && words[at].to_s.upcase != "NULLS"
+          term = "#{term} #{order_direction(words[at])}"
+          at += 1
+        end
+        if words.length == at + 2 && words[at].to_s.upcase == "NULLS"
+          null_pos = words[at + 1].to_s.upcase
+          raise ArgumentError, "Order \"" + s + "\" is not a column name" unless null_pos == "FIRST" || null_pos == "LAST"
+          term = "#{term} NULLS #{null_pos}"
+          at += 2
+        end
+        raise ArgumentError, "Order \"" + s + "\" is not a column name" if words.length != at
+        parts << term
       end
       parts.join(", ")
     end

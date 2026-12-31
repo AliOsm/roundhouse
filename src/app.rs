@@ -306,6 +306,9 @@ pub struct App {
     /// emitted tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_importmaps: Vec<(String, Importmap)>,
+    /// Kept apart from `importmap`, which an app without a `config/importmap.rb` has none of.
+    #[serde(skip)]
+    pub importmap_tables: ImportmapTables,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inertia: Option<InertiaConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1452,6 +1455,17 @@ pub struct Importmap {
     pub pins: Vec<ImportmapPin>,
 }
 
+/// What an `Importmap::Map` the app builds itself looks in, read only by a tree that ships one.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ImportmapTables {
+    /// The app's JavaScript by its path in the source.
+    pub files: Vec<String>,
+    /// Each asset's logical path with its integrity.
+    pub assets: Vec<(String, Option<String>)>,
+    /// Why the integrity algorithm could not be read.
+    pub unread: Option<String>,
+}
+
 /// importmap-rails' `preload:`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1477,11 +1491,34 @@ pub struct ImportmapPin {
     /// `pin_all_from`'s: the app's own file, so one no asset path serves is missing, and no gem's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub of_a_directory: bool,
+    #[serde(default, skip_serializing_if = "Integrity::is_none")]
+    pub integrity: Integrity,
+}
+
+/// A pin's `integrity:`, `None` in a map without `enable_integrity!`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Integrity {
+    #[default]
+    None,
+    /// `true`: the asset's own hash, which `ingest::propshaft` puts in its place.
+    OfAsset,
+    Hash(String),
+}
+
+impl Integrity {
+    pub fn is_none(&self) -> bool {
+        *self == Integrity::None
+    }
+
+    pub fn hash(&self) -> Option<&str> {
+        if let Integrity::Hash(hash) = self { Some(hash) } else { None }
+    }
 }
 
 impl ImportmapPin {
     pub fn new(name: impl Into<String>, path: impl Into<String>) -> Self {
-        ImportmapPin { name: name.into(), path: path.into(), preload: Preload::Always, of_a_directory: false }
+        ImportmapPin { name: name.into(), path: path.into(), preload: Preload::Always, of_a_directory: false, integrity: Integrity::None }
     }
 
     pub fn preloads(&self, entries: &[&str]) -> bool {
@@ -1505,6 +1542,18 @@ impl App {
     /// offsets are another file's, not to be compared with the class's own.
     pub fn in_included_block(&self, class: &ClassId, span: Span) -> bool {
         self.included_blocks.get(class).is_some_and(|blocks| blocks.iter().any(|b| b.part.contains(span)))
+    }
+
+    /// The classes of the `X = Struct.new(…)` constants the models' bodies keep.
+    pub fn struct_constants_kept(&self) -> crate::det::HashSet<ClassId> {
+        let structs: crate::det::HashSet<&ClassId> = self.library_classes.iter()
+            .filter(|c| matches!(c.origin, Some(crate::dialect::LibraryClassOrigin::StructConstant { .. })))
+            .map(|c| &c.name)
+            .collect();
+        self.models.iter()
+            .flat_map(|model| model.body.iter().filter_map(move |item| model.constant_as_class(item)))
+            .filter(|id| structs.contains(id))
+            .collect()
     }
 
     /// Each of the app's classes and its superclass, a leading `::`
@@ -1829,6 +1878,21 @@ impl App {
             .map(|(m, set)| (m, set.into_iter().next().unwrap()))
             .collect()
     }
+    /// Whether `model` is a plain Ruby class on the model path: its chain of app superclasses ends in a class with
+    /// none (`include ActiveModel::Model`, or a subclass of such a form). An Active Record model's ends in
+    /// `ApplicationRecord`, which `ActiveRecord::Base` follows.
+    pub(crate) fn is_plain_ruby_model(&self, model: &crate::dialect::Model) -> bool {
+        let mut current = model;
+        for _ in 0..32 {
+            let Some(parent) = &current.parent else { return true };
+            match self.models.iter().find(|m| m.name == *parent) {
+                Some(next) => current = next,
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// The path a span's file was read from (`sources[n - 1]`), for an app
     /// whose ingest has finished; `None` for the synthetic `FileId(0)`.
     pub fn source_path(&self, file: crate::span::FileId) -> Option<&str> {
@@ -1891,6 +1955,7 @@ impl App {
             generated_route_helper_calls: Vec::new(),
             importmap: None,
             engine_importmaps: Vec::new(),
+            importmap_tables: ImportmapTables::default(),
             inertia: None,
             vite_manifest: None,
             stylesheets: Vec::new(),

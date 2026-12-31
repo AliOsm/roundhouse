@@ -38,6 +38,13 @@ pub struct GenericClass {
     pub results: HashMap<String, std::sync::Arc<Ty>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InitializerScope {
+    Method,
+    Lambda,
+    Intercepted(&'static str),
+}
+
 /// Emit-pipeline state. Built once per `rust::emit` call (in
 /// `collect_global_class_methods`) after every category of
 /// `LibraryClass` has been assembled. Holds the cross-LC dispatch
@@ -190,6 +197,10 @@ pub struct EmitCtx {
     /// Bare break and next are valid only inside a Rust loop, never
     /// through a closure boundary.
     pub in_native_loop: Cell<bool>,
+
+    /// The return target while emitting a receiver initializer, or the
+    /// first target whose exit would be trapped by a Rust closure.
+    pub(super) initializer_scope: Cell<Option<InitializerScope>>,
 
     /// True while rendering the body of a `pub fn new(...) -> Self`
     /// (Ruby `def initialize`). Rust constructors have no `self`

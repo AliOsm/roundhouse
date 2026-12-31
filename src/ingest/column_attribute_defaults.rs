@@ -2,8 +2,10 @@
 //! columns (activerecord 8.1.4): the column keeps its type, reader and
 //! storage, and a new record whose attributes do not name it starts at `v`
 //! instead of the column default. A record read back keeps what the row
-//! holds. A lambda's body runs with the class as `self` each time a record
-//! is built, so `default: -> { defaults[:title] }` calls the class method.
+//! holds. A lambda's body runs with the class as `self`, once for each new
+//! record that needs it, so `default: -> { defaults[:title] }` calls the
+//! class method: in the constructor, or on the Ruby family at the first read
+//! or the save (`lower::model_to_library::late_defaults`).
 //!
 //! The declaration leaves the class body for `Model::attribute_defaults`,
 //! which the constructor reads where it reads the column default

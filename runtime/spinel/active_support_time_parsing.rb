@@ -131,6 +131,31 @@ module ActiveSupport
     ActiveSupport.present(t)
   end
 
+  # Encrypted `:datetime` attribute decoder: canonical UTC DB text uses
+  # `parse_db_time`; legacy plaintext honors explicit offsets (`Z` /
+  # `[+-]HH:?MM`), accepts date-only `YYYY-MM-DD` and zone-less ISO-8601 as
+  # UTC, and rejects malformed text as `nil`.
+  def self.parse_encrypted_db_time(str)
+    return nil if str.nil?
+    s = str.strip
+    return nil if s.empty?
+    if (m = /\A(\d{4})-(\d{2})-(\d{2})\z/.match(s))
+      return ActiveSupport.present(Time.utc(m[1].to_i, m[2].to_i, m[3].to_i))
+    end
+    m = /\A(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):?(\d{2}))?\z/i.match(s)
+    return nil if m.nil?
+    frac = m[7]
+    micros = frac ? "#{frac}000000"[0, 6].to_i : 0
+    t = Time.utc(m[1].to_i, m[2].to_i, m[3].to_i, m[4].to_i, m[5].to_i, m[6].to_i, micros)
+    if m[9]
+      offset_secs = m[10].to_i * 3600 + m[11].to_i * 60
+      t = m[9] == "+" ? t - offset_secs : t + offset_secs
+    end
+    ActiveSupport.present(t)
+  rescue ArgumentError
+    nil
+  end
+
   def self.db_now
     t = ActiveSupport.now.utc
     format(

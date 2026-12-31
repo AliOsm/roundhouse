@@ -796,7 +796,25 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     }
     register_stdlib_class(classes, "SolidQueue::Deprecator", &[], &[("warn", Ty::Nil)]);
     // importmap-rails' map object (runtime/spinel/importmap.rb), an engine's `mattr_accessor :importmap` default.
-    register_stdlib_class(classes, "Importmap::Map", &[("new", Ty::Class { id: ClassId(Symbol::from("Importmap::Map")), args: vec![].into() })], &[]);
+    let map = Ty::Class { id: ClassId(Symbol::from("Importmap::Map")), args: vec![].into() };
+    let by_name = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Untyped) };
+    register_stdlib_class(
+        classes,
+        "Importmap::Map",
+        &[("new", map.clone())],
+        &[
+            ("draw", map),
+            ("pin", Ty::Untyped),
+            ("pin_all_from", Ty::Untyped),
+            ("enable_integrity!", Ty::Bool),
+            ("packages", by_name.clone()),
+            ("directories", by_name.clone()),
+            ("to_json", Ty::Str),
+            ("digest", Ty::Str),
+            ("preloaded_module_paths", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
+            ("preloaded_module_packages", by_name),
+        ],
+    );
     // Ruby's `Hash.ruby2_keywords_hash(hash)`: a copy of the Hash, flagged to splat as keywords.
     classes.entry(ClassId(Symbol::from("Hash"))).or_default().class_methods.entry(Symbol::from("ruby2_keywords_hash")).or_insert(
         Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) },
@@ -884,6 +902,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         state.is_module = true;
         state.class_methods.insert(Symbol::from("[]"), Ty::Untyped);
         state.class_methods.insert(Symbol::from("[]="), Ty::Untyped);
+        state.class_methods.insert(Symbol::from("delete"), Ty::Untyped);
+        state.class_methods.insert(Symbol::from("key?"), Ty::Bool);
+        state.class_methods.insert(Symbol::from("clear"), Ty::Nil);
         state.class_methods.insert(Symbol::from("state"), Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) });
     }
     {
@@ -1052,8 +1073,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             info.constants.insert(Symbol::from(name), Ty::Str);
         }
     }
+    let ipaddr_ty = Ty::Class { id: ClassId(Symbol::from("IPAddr")), args: vec![].into() };
     register_stdlib_class(classes, "IPAddr", &[], &[
         ("ipv4?", Ty::Bool), ("ipv6?", Ty::Bool), ("ipv4_mapped?", Ty::Bool),
+        ("native", ipaddr_ty), ("family", Ty::Int),
         ("loopback?", Ty::Bool), ("private?", Ty::Bool), ("link_local?", Ty::Bool),
         ("to_s", Ty::Str),
         ("octets", Ty::Array { elem: std::sync::Arc::new(Ty::Int) }),

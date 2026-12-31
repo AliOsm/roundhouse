@@ -1556,15 +1556,15 @@ module ActionView
     end
 
     # The import map's tags where the call or the map asks for more than `javascript_importmap_tags` above writes: the JSON,
-    # the paths to preload and the `import` lines are the caller's.
-    def self.importmap_tags(json, preloads, imports)
-      importmap_json_tag(json) + "\n" + importmap_preload_tags(preloads) + "\n" + importmap_module_tag(imports)
+    # the links to preload and the `import` lines are the caller's.
+    def self.importmap_tags(json, links, imports)
+      importmap_json_tag(json) + "\n" + importmap_link_tags(links) + "\n" + importmap_module_tag(imports)
     end
 
-    # `named` holds a line for each entry point a path is preloaded for, the entry point and the path, and `*` for all of them.
-    # Not a list beside `paths`: no way to walk two at once emits for every target.
-    def self.importmap_tags_for(json, paths, named, entry)
-      importmap_json_tag(json) + "\n" + importmap_preload_tags_for(paths, named, entry) + "\n" + importmap_module_tag(%(import "#{entry}"))
+    # `named` holds a line for each entry point a link is written for, the entry point and the link, and `*` for all of them.
+    # Not a list beside `links`: no way to walk two at once emits for every target.
+    def self.importmap_tags_for(json, links, named, entry)
+      importmap_json_tag(json) + "\n" + importmap_link_tags_for(links, named, entry) + "\n" + importmap_module_tag(%(import "#{entry}"))
     end
 
     def self.importmap_json_tag(json)
@@ -1576,12 +1576,18 @@ module ActionView
       paths.map { |path| %(<link rel="modulepreload" href="#{attr_escape(path)}") + attr + ">" }.join("\n")
     end
 
-    def self.importmap_preload_tags_for(paths, named, entry)
+    # A pin's links, escaped where they were written; the tab stands for the nonce, which Rails puts before `integrity`.
+    def self.importmap_link_tags(links)
+      attr = importmap_nonce_attr
+      links.map { |link| %(<link rel="modulepreload" href=") + link.gsub("\t", attr) }.join("\n")
+    end
+
+    def self.importmap_link_tags_for(links, named, entry)
       chosen = []
-      paths.each do |path|
-        chosen << path if named.include?("\n#{entry} #{path}\n") || named.include?("\n* #{path}\n")
+      links.each do |link|
+        chosen << link if named.include?("\n#{entry} #{link}\n") || named.include?("\n* #{link}\n")
       end
-      importmap_preload_tags(chosen)
+      importmap_link_tags(chosen)
     end
 
     def self.importmap_module_tag(imports)

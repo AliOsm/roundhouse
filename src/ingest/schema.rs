@@ -819,6 +819,7 @@ fn apply_table_verb(
                             if col.name.as_str() == c {
                                 col.default = default_for(col);
                                 col.default_expression = expression.clone();
+                                col.serial = false;
                             }
                         }
                         validate_generated_migration_candidate(&candidate, verb, file, dialect)?;
@@ -830,6 +831,7 @@ fn apply_table_verb(
                         if col.name.as_str() == c {
                             col.default = default_for(col);
                             col.default_expression = expression.clone();
+                            col.serial = false;
                             updated = true;
                         }
                     }
@@ -1373,6 +1375,12 @@ fn fold_column(
                 if !opts.default_given {
                     col.default = existing.default.clone();
                     col.default_expression = existing.default_expression.clone();
+                    if existing.serial
+                        && matches!(col.col_type, ColumnType::Integer | ColumnType::BigInt)
+                        && !col.array
+                    {
+                        col.serial = true;
+                    }
                 }
                 col.primary_key = existing.primary_key;
             }
@@ -2692,6 +2700,7 @@ fn table_from_create_table(
                 array_stored: false,
                 unset_until_assigned: false,
                 collated: false,
+                serial: false,
             }),
             Some(t) => column_with_type(t, id_name.clone(), &opts, &table_name, file),
         };
@@ -2979,6 +2988,7 @@ fn virtual_table_from_call(call: &ruby_prism::CallNode<'_>) -> Option<(Symbol, T
             array_stored: false,
             unset_until_assigned: false,
             collated: false,
+            serial: false,
         })
         .collect();
     Some((
@@ -3021,6 +3031,7 @@ pub(super) fn view_columns_from_sql(sql: &str, tables: &IndexMap<Symbol, Table>)
             array_stored: false,
             unset_until_assigned: false,
             collated: false,
+            serial: false,
         })
         .collect()
 }
@@ -3067,6 +3078,7 @@ fn timestamp_columns_with(nullable: bool) -> [Column; 2] {
         array_stored: false,
         unset_until_assigned: false,
         collated: false,
+        serial: false,
     };
     [col("created_at"), col("updated_at")]
 }
@@ -3198,6 +3210,7 @@ fn reference_column(name: &str) -> Column {
         array_stored: false,
         unset_until_assigned: false,
         collated: false,
+        serial: false,
     }
 }
 
@@ -3730,6 +3743,10 @@ fn column_with_type(
         // `smallint` reads alike.
         "integer" | "smallint" => ColumnType::Integer,
         "bigint" => ColumnType::BigInt,
+        // PostgreSQL sequence-backed integer pseudo-types (`t.serial` /
+        // `t.bigserial` on non-PK columns such as monotonic protocol numbers).
+        "serial" if !opts.array => ColumnType::Integer,
+        "bigserial" if !opts.array => ColumnType::BigInt,
         "float" => ColumnType::Float,
         "decimal" | "numeric" => {
             if let Some(unheld) = &opts.unheld_decimal {
@@ -3793,6 +3810,8 @@ fn column_with_type(
             Some(3 | 4) | None | Some(5..=8) => None,
             Some(_) => Some(false),
         }
+    } else if type_name == "serial" {
+        Some(false)
     } else {
         None
     };
@@ -3804,10 +3823,13 @@ fn column_with_type(
     } else {
         None
     };
+    let is_serial = matches!(type_name, "serial" | "bigserial") && !opts.array;
     Ok(Column {
         name: Symbol::from(col_name),
         col_type,
-        nullable: opts.nullable.unwrap_or(true),
+        // PostgreSQL `serial` / `bigserial` columns are NOT NULL by default unless
+        // `null: true` (or a later `change_column_null(..., true)`) explicitly opts in.
+        nullable: opts.nullable.unwrap_or(!is_serial),
         // An array column's literal default (`[]`, `[0]`, `["a"]`) is kept
         // as JSON when each element is of the column's kind; a target that
         // stores the Array reads it (`Column::stored_default`).
@@ -3834,6 +3856,7 @@ fn column_with_type(
         array_stored: false,
         unset_until_assigned: false,
         collated: opts.collated,
+        serial: is_serial,
     })
 }
 

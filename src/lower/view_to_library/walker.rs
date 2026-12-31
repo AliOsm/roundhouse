@@ -529,6 +529,11 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             if matches!(method.as_str(), "raise" | "fail" | "throw") && !ctx.reads_local(stmt) {
                 return vec![rewrite_helpers_in_expr(stmt, ctx)];
             }
+            // Not dropped where the typer knows no helper of the name: Rails raises as the page renders, and the emit says
+            // that nothing defines it.
+            if !ctx.reads_local(stmt) && matches!(stmt.ty, None | Some(crate::ty::Ty::Untyped | crate::ty::Ty::Var { .. })) {
+                return vec![rewrite_helpers_in_expr(stmt, ctx)];
+            }
             vec![todo_io_append("unknown stmt", stmt.span)]
         }
         // `<% case action_name when "all" %>…<% when … %>…<% end %>` at
@@ -1601,7 +1606,18 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     // the `turbo_frame_tag` call itself unresolved.
     if let ExprNode::Send { recv: None, method, args: sa, block, .. } = &*inner.node {
         if method.as_str() == "turbo_frame_tag" && !ctx.is_local("turbo_frame_tag") {
-            if let Some(stmts) = emit_turbo_frame_tag(sa, block.as_ref(), ctx) {
+            let splatted = sa.split_last().filter(|(last, _)| splatted_into_a_frame(last));
+            // Not a block that answers a String of its own: the tag builder writes only what the block appends.
+            if let Some((splat, ids)) = splatted.filter(|_| !block.as_ref().is_some_and(answers_a_string))
+                && let Some(attributes) = super::turbo_frames::splatted_attributes(&frame_args(ids, ctx), splat, &|e| frame_record(e, ctx))
+            {
+                let builder = Expr::new(inner.span, ExprNode::Send { recv: None, method: Symbol::from("tag"), args: Vec::new(), block: None, parenthesized: false });
+                let node = ExprNode::Send { recv: Some(builder), method: Symbol::from("turbo_frame"), args: vec![attributes], block: block.clone(), parenthesized: true };
+                return emit_io_append(&Expr::new(inner.span, node), ctx);
+            }
+            if splatted.is_none()
+                && let Some(stmts) = emit_turbo_frame_tag(sa, block.as_ref(), ctx)
+            {
                 return stmts;
             }
         }
@@ -2262,6 +2278,23 @@ fn emit_turbo_frame_tag(args: &[Expr], block: Option<&Expr>, ctx: &ViewCtx) -> O
     Some(out)
 }
 
+fn answers_a_string(block: &Expr) -> bool {
+    let ExprNode::Lambda { body, .. } = &*block.node else { return false };
+    if body_writes_erb_buf(body) {
+        return false;
+    }
+    let last = match &*body.node {
+        ExprNode::Seq { exprs } => exprs.last().unwrap_or(body),
+        _ => body,
+    };
+    matches!(&*last.node, ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. })
+}
+
+/// `**attrs`, which comes here as `attrs`; no frame's id is a Hash.
+fn splatted_into_a_frame(last: &Expr) -> bool {
+    matches!(&*last.node, ExprNode::KeywordSplat { .. }) || !matches!(&*last.node, ExprNode::Hash { .. }) && matches!(last.ty, Some(crate::ty::Ty::Hash { .. }))
+}
+
 /// Value-position lowering of `turbo_frame_tag(...) [do ... end]` returning
 /// `(preamble_statements, raw_markup_expr)` so assignment statements can emit
 /// flat capture statements before assigning the local, and nested expression
@@ -2271,6 +2304,9 @@ fn emit_turbo_frame_tag_value(e: &Expr, ctx: &ViewCtx) -> Option<(Vec<Expr>, Exp
         return None;
     };
     if method.as_str() != "turbo_frame_tag" || ctx.is_local("turbo_frame_tag") {
+        return None;
+    }
+    if args.last().is_some_and(splatted_into_a_frame) {
         return None;
     }
     let rewritten_args = frame_args(args, ctx);

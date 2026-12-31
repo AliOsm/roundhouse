@@ -66,7 +66,7 @@ mod ivar_set;
 pub(crate) use ivar_set::controller_name_of;
 mod effects;
 pub(crate) mod diagnostics;
-pub(crate) use diagnostics::{datetime_local_time_reads, has_errors, reparsed_bound, warn_in_unreached_views};
+pub(crate) use diagnostics::{datetime_local_time_reads, has_errors, refuse_enum_grouped_calculations, reparsed_bound, warn_in_unreached_views};
 pub mod open_classes;
 pub(crate) mod forwarding;
 mod private_calls;
@@ -1515,6 +1515,7 @@ impl Analyzer {
             }
             false
         }
+        let structs_kept = app.struct_constants_kept();
         for name in by_name.keys() {
             let mut current: Option<&ClassId> = Some(*name);
             for _ in 0..32 {
@@ -1533,6 +1534,10 @@ impl Analyzer {
                         && class.methods().any(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance)
                 }) || has_included_initialize(defs, &by_name, &mut crate::det::HashSet::default())
                 {
+                    break;
+                }
+                // Ruby's own constructor takes keywords either way.
+                if structs_kept.contains(cur_id) {
                     break;
                 }
                 let struct_origin = defs.iter().find_map(|class| class.origin.as_ref());
@@ -2949,9 +2954,12 @@ impl Analyzer {
                 }
             }
         };
+        let structs_kept = app.struct_constants_kept();
         for model in &app.models {
             for item in &model.body {
-                if let ModelBodyItem::Unknown { expr, .. } = item {
+                if let ModelBodyItem::Unknown { expr, .. } = item
+                    && !model.constant_as_class(item).is_some_and(|id| structs_kept.contains(&id))
+                {
                     push_const(Ty::Class { id: model.name.clone(), args: vec![].into() }, expr);
                 }
             }
@@ -3384,6 +3392,7 @@ impl Analyzer {
         let _typing_models = crate::timings::begin("typing: models");
         let superclasses = class_state::superclasses(app);
         let module_writes = instance_variables_of_modules(app);
+        let structs_kept = app.struct_constants_kept();
         for model in &mut app.models {
             // A model the round did not move feeds nothing but the
             // registry, and the harvest at the top of the round already
@@ -3482,7 +3491,11 @@ impl Analyzer {
                 }
             }
             // Own constants layered over the global registry (own shadows).
-            let class_constants = global_constants.with_own(extract_const_assignments(&model.body));
+            let mut own_constants = extract_const_assignments(&model.body);
+            for id in model.body.iter().filter_map(|item| model.constant_as_class(item)).filter(|id| structs_kept.contains(id)) {
+                own_constants.remove(&Symbol::from(crate::naming::last_segment(id.0.as_str())));
+            }
+            let class_constants = global_constants.with_own(own_constants);
 
             let class_ctx = Ctx {
                 self_ty: Some(Ty::Class { id: model.name.clone(), args: vec![].into() }),
@@ -8057,7 +8070,9 @@ impl Analyzer {
                             })
                 };
                 let direct = params_by_method.get(key);
-                let shape = if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| {
+                // Not after a positional argument: `Span.new(1, high: 2)` hands `high` the whole Hash.
+                let by_member = params_by_method.struct_keywords.get(key).filter(|_| kw_tys.group && positional == 0);
+                let shape = if by_member.is_some() { by_member } else if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| {
                     // Not an includer whose own `def`s disagree: Ruby runs those, never the module's.
                     if params_by_method.poisoned.contains(key) {
                         return None;
@@ -8092,10 +8107,16 @@ impl Analyzer {
                     }
                 }
                 if self.sidecar_slots.wanted && !kw_tys.loose.is_empty() {
-                    let sidecar_shape = if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| self.included_param_shape(key, params_by_method).map(|(shape, _)| shape)) };
+                    let sidecar_shape = if by_member.is_some() { by_member } else if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| self.included_param_shape(key, params_by_method).map(|(shape, _)| shape)) };
                     open.sidecar.note(key, sidecar_shape.map(|shape| shape.slots.as_slice()), positional, &kw_tys.loose);
                 }
-                let arg_tys = Self::place_keyword_args(shape, arg_tys.clone(), kw_tys.clone());
+                let kw_placed = if by_member.is_some() && kw_tys.splat.is_some() {
+                    // Not the Hash's value type: it joins what every member is given.
+                    SiteKeywords { keys: Vec::new(), splat: Some(Ty::Untyped), ..kw_tys.clone() }
+                } else {
+                    kw_tys.clone()
+                };
+                let arg_tys = Self::place_keyword_args(shape, arg_tys.clone(), kw_placed);
                 match shape {
                     Some(shape) => {
                         // Not a positional argument nobody typed: the join leaves it out (`open_param_slots`), the default unused.
@@ -8642,6 +8663,14 @@ impl Analyzer {
                     shapes.poisoned.insert(k);
                 }
             }
+        }
+        let structs_kept = app.struct_constants_kept();
+        for class in app.library_classes.iter().filter(|class| structs_kept.contains(&class.name)) {
+            let Some(crate::dialect::LibraryClassOrigin::StructConstant { keyword_init: false, positional_written: false, .. }) = class.origin else { continue };
+            let key = (class.name.clone(), Symbol::from("initialize"), MethodReceiver::Instance);
+            let Some(shape) = shapes.by_key.get(&key) else { continue };
+            let slots = shape.slots.iter().map(|(name, _)| (name.clone(), ParamKind::Keyword { required: false })).collect();
+            shapes.struct_keywords.insert(key, ParamShape { slots, keywords_by_kind: true });
         }
         shapes
     }
@@ -12285,6 +12314,91 @@ fn mixes_in(
     out
 }
 
+/// The names of the writers (`def x=`) some of a model's records answer and the model itself does not define: a module it
+/// mixes in, a class it inherits from, or a subclass of it, which inherits its constructor, does.
+pub(crate) fn writers_from_elsewhere(app: &App) -> HashMap<ClassId, HashSet<Symbol>> {
+    use crate::dialect::{AccessorKind, MethodDef, MethodReceiver, MethodVisibility};
+    let index = SourceMethodIndex::new(app);
+    let written = |m: &MethodDef| {
+        let own = m.receiver == MethodReceiver::Instance
+            && m.visibility == MethodVisibility::Public
+            && matches!(m.kind, AccessorKind::Method)
+            && !m.name_span.is_synthetic();
+        let base = m.name.as_str().strip_suffix('=').filter(|_| own)?;
+        base.chars().all(|c| c.is_alphanumeric() || c == '_').then(|| Symbol::from(base))
+    };
+    let mut out: HashMap<ClassId, HashSet<Symbol>> = HashMap::default();
+    for owner in app.models.iter().map(|m| &m.name).chain(app.library_classes.iter().filter(|c| !c.is_module).map(|c| &c.name)) {
+        let mut models: Vec<ClassId> = Vec::new();
+        let mut found: HashSet<Symbol> = HashSet::default();
+        let mut seen: HashSet<ClassId> = HashSet::default();
+        let mut pending = vec![owner.clone()];
+        while let Some(class) = pending.pop() {
+            if !seen.insert(class.clone()) {
+                continue;
+            }
+            let Some(decls) = index.by_name.get(&class) else { continue };
+            if let Some(i) = decls.model {
+                let model = &app.models[i];
+                if class != *owner {
+                    found.extend(model.methods().filter_map(written));
+                }
+                pending.extend(model.parent.iter().map(|parent| stored_target(&class, parent, &index.classes)));
+                pending.extend(model_includes_in(model, &index.classes));
+                pending.extend(mixes_in(&model.body, "prepend", Some((&model.name, &index.classes))));
+                models.push(class);
+                continue;
+            }
+            for &i in &decls.library {
+                let lc = &app.library_classes[i];
+                found.extend(lc.methods().filter_map(written));
+                pending.extend(lc.parent.iter().map(|parent| stored_target(&class, parent, &index.classes)));
+                pending.extend(lc.includes().map(|include| stored_target(&class, include, &index.classes)));
+                for call in lc.calls() {
+                    let ExprNode::Send { recv: None, method, args, .. } = &*call.node else { continue };
+                    if method.as_str() == "prepend" {
+                        pending.extend(args.iter().filter_map(|arg| match &*arg.node {
+                            ExprNode::Const { path } => Some(stored_target(&class, &mixin_path_id(path), &index.classes)),
+                            _ => None,
+                        }));
+                    }
+                }
+            }
+        }
+        if !found.is_empty() {
+            for model in models {
+                out.entry(model).or_default().extend(found.iter().cloned());
+            }
+        }
+    }
+    out
+}
+
+/// Each library module that includes another, with every module it reaches so.
+pub(crate) fn modules_included_by_modules(app: &App) -> Vec<(ClassId, Vec<ClassId>)> {
+    let classes = source_class_names(app);
+    let mut includes: BTreeMap<String, Vec<ClassId>> = BTreeMap::new();
+    for lc in app.library_classes.iter().filter(|c| c.is_module) {
+        let targets: Vec<ClassId> = lc.includes().map(|include| stored_target(&lc.name, include, &classes)).collect();
+        if !targets.is_empty() {
+            includes.entry(lc.name.0.as_str().to_string()).or_default().extend(targets);
+        }
+    }
+    let reach = |module: &str| {
+        let mut reached: Vec<ClassId> = Vec::new();
+        let mut pending: Vec<ClassId> = includes[module].clone();
+        while let Some(next) = pending.pop() {
+            if next.0.as_str() == module || reached.contains(&next) {
+                continue;
+            }
+            pending.extend(includes.get(next.0.as_str()).into_iter().flatten().cloned());
+            reached.push(next);
+        }
+        reached
+    };
+    includes.keys().map(|module| (ClassId(Symbol::from(module.as_str())), reach(module))).collect()
+}
+
 fn source_class_names(app: &App) -> HashMap<ClassId, ()> {
     app.models
         .iter()
@@ -12987,6 +13101,9 @@ struct ParamShapes {
     /// or `Param::from_keyword`), for the models', library classes' and
     /// test modules' `def`s; `None` when two `def`s of a key disagree.
     keyword_named: HashMap<ParamKey, Option<BTreeSet<Symbol>>>,
+    /// The constructors of the structs [`crate::app::App::struct_constants_kept`] names, as a call of keywords alone
+    /// reads them: Ruby binds each to the member it names, unless `keyword_init: false` is written out.
+    struct_keywords: HashMap<ParamKey, ParamShape>,
 }
 
 impl ParamShapes {

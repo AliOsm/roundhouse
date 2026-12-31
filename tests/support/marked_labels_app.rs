@@ -12,6 +12,7 @@ pub fn app() -> Overlay {
         .write("app/models/shelf.rb", "class Shelf < ApplicationRecord\nend\n")
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("app/controllers/shelves_controller.rb", "class ShelvesController < ApplicationController\n  def index\n    @back = \"/back?a=1&b=2\"\n  end\nend\n")
+        .write("app/helpers/shelves_helper.rb", HELPER)
         .write("app/views/shelves/index.html.erb", INDEX)
         .write(TEST, ANSWERS)
 }
@@ -28,6 +29,42 @@ const INDEX: &str = r##"<p>a<%= link_to "&laquo; <b>".html_safe, params[:url], r
 <p>j<%= link_to((params[:on] ? (label = "&uarr;".html_safe) : (label = "&darr;".html_safe)), @back) %><% label = params[:name] %><%= params[:on] ? label : "<i>off</i>".html_safe %></p>
 <p>k<%= params[:on] ? link_to((params[:id] ? "&uarr;".html_safe : params[:name]), "/a") : link_to((params[:id] ? "&darr;".html_safe : params[:name]), "/b") %></p>
 <p>l<%= params[:on] ? link_to((params[:url] ? "&uarr;".html_safe : params[:name]), "/a") : "&ndash;".html_safe %></p>
+<p>m<%= link_to((params[:on] ? ((f = -> { "<b>s</b>".html_safe }); "<b>on</b>".html_safe) : "off".html_safe), "/") %><% f = -> { params[:name] } %><%= params[:on] ? f.call : "<i>x</i>".html_safe %></p>
+<p>n<% kept = "old" %><%= link_to(params[:on] ? (kept = "<b>on</b>".html_safe) : "off", "/") %></p>
+<p>o<% kept = "<old>" %><%= link_to(params[:on] ? (kept = "<b>on</b>".html_safe) : kept, "/") %></p>
+<p>p<%= marked(params[:on], params[:name]) %></p>
+<p>q<%= rewritten(params[:on], params[:name]) %></p>
+<p>r<%= rewritten_after(params[:on], params[:name]) %></p>
+"##;
+
+const HELPER: &str = r##"module ShelvesHelper
+  def marked(on, name)
+    if on
+      label = "<b>on</b>".html_safe
+    else
+      label, _rest = [name, "x"]
+    end
+    content_tag(:i, label)
+  end
+
+  def rewritten(on, name)
+    label = name
+    rewrite = -> { label = name }
+    if on
+      label = "<b>on</b>".html_safe
+    else
+      rewrite.call
+    end
+    content_tag(:i, label)
+  end
+
+  def rewritten_after(on, name)
+    label = "<b>on</b>".html_safe
+    rewrite = -> { label = name }
+    rewrite.call unless on
+    label
+  end
+end
 "##;
 
 const ANSWERS: &str = r##"require "test_helper"
@@ -51,7 +88,13 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       'i<a href="/back?a=1&amp;b=2">&para;</a>',
       'j<a href="/back?a=1&amp;b=2">&uarr;</a>&lt;n&gt;',
       'k<a href="/a">&uarr;</a>',
-      'l<a href="/a">&uarr;</a>'
+      'l<a href="/a">&uarr;</a>',
+      'm<a href="/"><b>on</b></a>&lt;n&gt;',
+      'n<a href="/"><b>on</b></a>',
+      'o<a href="/"><b>on</b></a>',
+      'p<i><b>on</b></i>',
+      'q<i><b>on</b></i>',
+      'r<b>on</b>'
     ], shown
   end
 
@@ -69,7 +112,13 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       'i&lt;n&gt;',
       'j<a href="/back?a=1&amp;b=2">&darr;</a><i>off</i>',
       'k<a href="/b">&lt;n&gt;</a>',
-      'l&ndash;'
+      'l&ndash;',
+      'm<a href="/">off</a><i>x</i>',
+      'n<a href="/">off</a>',
+      'o<a href="/">&lt;old&gt;</a>',
+      'p<i>&lt;n&gt;</i>',
+      'q<i>&lt;n&gt;</i>',
+      'r&lt;n&gt;'
     ], shown
   end
 end

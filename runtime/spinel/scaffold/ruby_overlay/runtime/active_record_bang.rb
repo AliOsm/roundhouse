@@ -13,10 +13,67 @@ require_relative "turbo_broadcastable"
 module ActiveModel
   class ForbiddenAttributesError < StandardError
   end unless const_defined?(:ForbiddenAttributesError, false)
+
+  if const_defined?(:Name, false)
+    class Name
+      alias_method :_shared_initialize, :initialize unless method_defined?(:_shared_initialize)
+
+      def initialize(*args)
+        if args.length == 6
+          _shared_initialize(*args)
+        elsif args.length >= 1 && args.length <= 3
+          klass, namespace, name = args
+          resolved_name = (name || (klass.respond_to?(:name) ? klass.name : klass.to_s)).to_s
+          ns_prefix = namespace && namespace.respond_to?(:name) && namespace.name ? "#{namespace.name}::" : nil
+          relative = ns_prefix && resolved_name.start_with?(ns_prefix) ? resolved_name.delete_prefix(ns_prefix) : resolved_name
+          demod = resolved_name.include?("::") ? resolved_name.split("::").last : resolved_name
+          element = ActiveSupport::Inflector.underscore(demod)
+          singular = ActiveSupport::Inflector.underscore(resolved_name).tr("/", "_")
+          plural = ActiveSupport::Inflector.pluralize(singular)
+          rel_singular = ActiveSupport::Inflector.underscore(relative).tr("/", "_")
+          rel_plural = ActiveSupport::Inflector.pluralize(rel_singular)
+          i18n_key = ActiveSupport::Inflector.underscore(resolved_name).to_sym
+          human = ActiveSupport.humanize(element)
+          _shared_initialize(resolved_name, human, element, singular, plural, i18n_key)
+          @klass = klass
+          @param_key = rel_singular
+          @route_key = plural == singular ? "#{rel_plural}_index" : rel_plural
+          @singular_route_key = ActiveSupport::Inflector.singularize(rel_plural)
+          @collection = ActiveSupport.tableize(resolved_name)
+        else
+          raise ArgumentError, "wrong number of arguments (given #{args.length}, expected 1..3 or 6)"
+        end
+      end
+
+      def param_key
+        @param_key || @singular
+      end
+
+      def route_key
+        @route_key || @plural
+      end
+
+      def singular_route_key
+        @singular_route_key || @singular
+      end
+
+      def collection
+        @collection || ActiveSupport.tableize(@name)
+      end
+    end
+  end
 end
 
 module ActiveRecord
   class Base
+    # Safe CRuby fallback for models inheriting directly from ActiveRecord::Base
+    # without a synthesized `to_param` (synthesized ApplicationRecord/model
+    # overrides still take precedence via normal Ruby inheritance). Follows
+    # Base's `id&.to_s` contract rather than gating on `persisted?`.
+    def to_param
+      val = respond_to?(:id) ? id : nil
+      val.nil? ? nil : val.to_s
+    end
     EMPTY_SCHEMA_SYMBOLS = [].freeze
     EMPTY_SCHEMA_HASH = {}.freeze
     RH_BATCH_PEERS_MAX = 512
@@ -390,7 +447,15 @@ module ActiveRecord
     alias_method :_shared_assign_attributes_hash, :_assign_attributes_hash if method_defined?(:_assign_attributes_hash) && !method_defined?(:_shared_assign_attributes_hash)
 
     def _assign_attributes_hash(attributes)
-      _shared_assign_attributes_hash(_attributes_given(attributes))
+      given = _attributes_given(attributes)
+      if given.is_a?(Hash)
+        # Of two Hash values given one name, as a String and as a Symbol, Rails assigns the last alone, in the first's place.
+        names = {}
+        hashes = {}
+        given.each { |name, value| hashes[names[name.to_s] ||= name] = value if value.is_a?(Hash) }
+        given = given.reject { |_, value| value.is_a?(Hash) }.merge(hashes) unless hashes.empty?
+      end
+      _shared_assign_attributes_hash(given)
     end
 
     # The Hash of what was given: a permitted `<Resource>Params`, say, is none.
@@ -409,31 +474,100 @@ module ActiveRecord
       attributes
     end
 
+    # Attributes that name one both as a String and as a Symbol. Read by a name they answer the last value; `pairs` has
+    # each name and value in the order given, as Rails assigns them.
+    class GivenTwice < Hash
+      attr_accessor :pairs
+    end
+
+    def _given_by_symbol(attrs)
+      attrs = _attributes_given(attrs)
+      return attrs unless attrs.is_a?(Hash)
+      symbolized = attrs.to_h { |name, value| [name.to_s.to_sym, value] }
+      return symbolized if symbolized.length == attrs.length
+      pairs = attrs.map { |name, value| [name.to_s.to_sym, value] }
+      given = GivenTwice.new.update(symbolized)
+      given.pairs = pairs
+      given
+    end
+
+    # A model with a writer of the app's for a column defines its own.
+    def _columns_written_by_app = []
+
+    # Rails assigns each value that is no Hash in turn, and then the Hash ones, the last of a name's. A name's last value
+    # is read from `given`: an association sets its key there. A value another replaces is left out where no writer of the
+    # app's would be told: Rails does not cast it, and the generated writer might refuse it.
+    def _each_pair_given(given, pairs)
+      last = {}
+      hashes = {}
+      pairs.each_with_index do |(name, value), at|
+        last[name] = at
+        hashes[name] = value if value.is_a?(Hash)
+      end
+      pairs.each_with_index do |(name, value), at|
+        next if value.is_a?(Hash)
+        replaced = last[name] != at || hashes.key?(name)
+        next if replaced && self.class.column_names.include?(name.to_s) && !_columns_written_by_app.include?(name)
+        yield name, last[name] == at ? given[name] : value
+      end
+      hashes.each { |name, value| yield name, value }
+      nil
+    end
+
     # The values of the relation the record is built in first, and then the given ones, a Hash value last, as Rails does.
     # Each name with the Hash that has its value: the two may give one name.
     def _each_attribute_given(attrs)
       given = _attributes_given(attrs)
+      if given.is_a?(GivenTwice)
+        _each_pair_given(given, given.pairs) { |name, value| yield name, { name => value } }
+        return
+      end
       # Rails asks for `each_pair` alone, with a block.
       names = []
       given.each_pair { |name, _value| names << name }
       if given.is_a?(ActiveRecord::Relation::ScopeValues)
         names = given.given || []
         scope = given.scope || given
-        scope.each_key { |name| yield name.to_sym, scope }
+        scope.each_key { |name| yield name.to_s.to_sym, scope }
+        if given.pairs
+          _each_pair_given(given, given.pairs) { |name, value| yield name, { name => value } }
+          _each_owner_key_lost(given, scope) { |name| yield name, scope }
+          return
+        end
       end
       hashes, others = names.partition { |name| given[name].is_a?(Hash) }
       # Not `given`: permitted params keep the names as Strings and read either.
-      others.each { |name| yield name.to_sym, attrs }
-      hashes.each { |name| yield name.to_sym, attrs }
+      others.each { |name| yield name.to_s.to_sym, attrs }
+      hashes.each { |name| yield name.to_s.to_sym, attrs }
+      _each_owner_key_lost(given, scope) { |name| yield name, scope } if scope
       nil
+    end
+
+    # The columns that have the owner of the record's list and that the given values took from it: Rails assigns those
+    # once more (`Association#initialize_attributes`).
+    def _each_owner_key_lost(given, scope)
+      given.owner_keys&.each do |name|
+        value = scope[name]
+        yield name unless value.nil? || instance_variable_get(:"@#{name}") == value
+      end
     end
 
     # A permitted `<Resource>Params` keeps the names as Strings.
     def _each_attribute_in_turn(attrs)
       given = _attributes_given(attrs)
       raise ArgumentError, "When assigning attributes, you must pass a hash as an argument, #{attrs.class} passed." unless given.is_a?(Hash)
-      given.each { |name, value| yield name.to_sym unless value.is_a?(Hash) }
-      given.each { |name, value| yield name.to_sym if value.is_a?(Hash) }
+      if given.is_a?(GivenTwice)
+        # The block reads the value from `attrs`.
+        last = given.dup
+        _each_pair_given(last, given.pairs) do |name, value|
+          attrs[name] = value
+          yield name
+        end
+        attrs.update(last)
+        return
+      end
+      given.each { |name, value| yield name.to_s.to_sym unless value.is_a?(Hash) }
+      given.each { |name, value| yield name.to_s.to_sym if value.is_a?(Hash) }
       nil
     end
 
@@ -1758,6 +1892,7 @@ module ActiveRecord
     # `self[attr]` fallback) before type-casting wrappers like `ActionText::Content`.
     def read_attribute_before_type_cast(attr_name)
       key = attr_name.to_s
+      __send__(:"_take_late_#{key}") if instance_variable_get(:"@__late_#{key}")
       raw_ivar = :"@#{key}_raw"
       return instance_variable_get(raw_ivar) if instance_variable_defined?(raw_ivar)
       ivar = :"@#{key}"
@@ -1893,11 +2028,13 @@ module ActiveRecord
         if init_params.length >= 2 && init_params[1][1] == :defer_initialize_callbacks
           obj = allocate
           obj.send(:initialize, ActiveRecord::Base::EMPTY_ATTRS, true)
+          obj._drop_late_defaults
           obj.attributes.freeze
         elsif init_params == [[:opt, :attrs]]
           obj = allocate
           obj.define_singleton_method(:after_initialize) { nil }
           obj.send(:initialize, ActiveRecord::Base::EMPTY_ATTRS)
+          obj._drop_late_defaults
           obj.attributes.freeze
         else
           ActiveRecord::Base::EMPTY_ATTRS
@@ -1905,6 +2042,30 @@ module ActiveRecord
       rescue StandardError
         ActiveRecord::Base::EMPTY_ATTRS
       end
+    end
+
+    # A model with an `attribute` default run at its first read defines its own: not run at all, as what a new record's
+    # changes are read against has none of its own.
+    def _drop_late_defaults
+      nil
+    end
+
+    # `Marshal` asks before it writes a record's ivars: each copy would run its own.
+    def respond_to_missing?(name, include_private = false)
+      _take_late_defaults if name == :marshal_dump
+      super
+    end
+
+    # Not left to a read of the frozen record, which could not keep them.
+    def freeze
+      _take_late_defaults
+      super
+    end
+
+    # A clone that shares its original's attributes shares a default that waits too; another would run it once more.
+    def clone(freeze: nil)
+      _take_late_defaults unless respond_to?(:__share_columns)
+      super
     end
 
     SCALAR_DIRTY_KINDS = {
@@ -4392,6 +4553,7 @@ module ActiveRecord
     end
 
     def inspect
+      _take_late_defaults
       filters = self.class.filter_attributes
       return super if filters.nil? || filters.empty?
       attrs = attributes
@@ -4478,13 +4640,14 @@ module RoundhouseJsonColumn
   class RawBaseline
     attr_reader :raw
 
-    def initialize(raw, mode, coder = nil, deterministic = false, support_unencrypted = nil, json_mode = nil)
+    def initialize(raw, mode, coder = nil, deterministic = false, support_unencrypted = nil, json_mode = nil, cast_arg = nil)
       @raw = raw.is_a?(String) ? raw.dup : raw
       @mode = mode
       @coder = coder
       @deterministic = deterministic
       @support_unencrypted = support_unencrypted
       @json_mode = json_mode
+      @cast_arg = cast_arg
     end
 
     def decode
@@ -4498,10 +4661,15 @@ module RoundhouseJsonColumn
       when :load_coded
         RoundhouseJsonColumn.load_coded(@coder, @raw)
       when :decrypt
-        begin
+        plain = begin
           ActiveRecord::Encryption.decrypt_column(@raw, @deterministic, @support_unencrypted)
         rescue ActiveRecord::Encryption::Errors::Base
-          @raw
+          return @raw
+        end
+        if @json_mode
+          @cast_arg.nil? ? ActiveSupport.public_send(@json_mode, plain) : ActiveSupport.public_send(@json_mode, plain, @cast_arg)
+        else
+          plain
         end
       when :decrypt_json
         plain = begin
@@ -4548,9 +4716,9 @@ module RoundhouseJsonColumn
     RawBaseline.new(raw, :load_coded, coder)
   end
 
-  def self.raw_encrypted_baseline(raw, deterministic, support_unencrypted)
+  def self.raw_encrypted_baseline(raw, deterministic, support_unencrypted, cast_method = nil, cast_arg = nil)
     return nil if raw.nil?
-    RawBaseline.new(raw, :decrypt, nil, deterministic, support_unencrypted)
+    RawBaseline.new(raw, :decrypt, nil, deterministic, support_unencrypted, cast_method, cast_arg)
   end
 
   def self.raw_encrypted_json_baseline(raw, deterministic, support_unencrypted, json_mode, coder = nil)

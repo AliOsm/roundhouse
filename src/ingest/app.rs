@@ -3338,6 +3338,7 @@ end
             app.views.push(view);
         }
     }
+    super::kaminari_views::expand(&mut app, vfs, dir);
 
     // Shared test-support modules — `test/test_helpers/*.rb`, mixed
     // into every test case by the app's own `test/test_helper.rb`
@@ -3906,6 +3907,10 @@ end
         Some(lock) => crate::i18n::gems::gem_locale_files(vfs, dir, lock, &path_gem_dirs(vfs, dir)),
         None => (Vec::new(), Vec::new()),
     };
+    // With the gem's templates, which render whether or not it is installed here.
+    if app.gem_lock.as_ref().is_some_and(|lock| lock.has("kaminari-core")) && !gem_files.iter().any(|(path, _)| path.ends_with("/kaminari.yml")) {
+        gem_files.insert(0, ("kaminari-core/config/locales/kaminari.yml".to_string(), super::kaminari_views::LOCALE.to_string()));
+    }
     let application_rb = vfs.read_to_string(&dir.join("config/application.rb")).unwrap_or_default();
     let configured = application_rb.lines().map(str::trim).filter(|l| !l.starts_with('#')).find_map(available_locales_line).and_then(Result::ok);
     gem_files.retain(|(path, _)| crate::i18n::rails_i18n::loads(path, &application_rb, configured.as_deref()));
@@ -7180,6 +7185,7 @@ fn class_methods_includes(app: &mut App, carriers: &mut Vec<ConcernClassMethodSp
                         concern_calls: Vec::new(),
                         has_other_extensions: false,
                         own_singleton: Vec::new(),
+                        aliases: Vec::new(),
                     });
                     carriers.len() - 1
                 }
@@ -7220,6 +7226,18 @@ fn splice_concern_class_methods_into_includers(
         }
     }
     let class_side = concern_class_method_catalog(&app.library_classes, carriers);
+    // Ruby's alias looks `super` up by the original's name; the copy would look up its own.
+    for carrier in carriers {
+        let Some((methods, _)) = class_side.get(&carrier.owner) else { continue };
+        for method in methods {
+            if carrier.aliases.contains(&method.name_span) && calls_super(&method.body) {
+                app.ingest_drops.push(crate::app::IngestDrop {
+                    span: method.name_span,
+                    message: "alias of a class method that calls `super` is not supported".into(),
+                });
+            }
+        }
+    }
     let mut module_includes: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
     for lc in &app.library_classes {
         module_includes.entry(lc.name.clone()).or_default().extend(lc.cloned_includes());
@@ -14325,7 +14343,7 @@ pub(super) fn ingest_importmap_of<V: Vfs + ?Sized>(
     file: &str,
     engine: Option<&[String]>,
 ) -> IngestResult<crate::app::Importmap> {
-    use crate::app::{Importmap, ImportmapPin, Preload};
+    use crate::app::{Importmap, ImportmapPin, Integrity, Preload};
     super::sources::register(file, source);
     let result = super::prism::parse(source.as_bytes(), file);
     let root = result.node();
@@ -14338,7 +14356,9 @@ pub(super) fn ingest_importmap_of<V: Vfs + ?Sized>(
         under: Option<String>,
         to: Option<String>,
         preload: Preload,
+        integrity: Integrity,
     }
+    let mut hashes = false;
     // As `Importmap::Map` holds them: a Hash of each, where a later pin of a name replaces the first in its place.
     let mut pins: Vec<ImportmapPin> = Vec::new();
     let mut dirs: Vec<Dir> = Vec::new();
@@ -14363,7 +14383,7 @@ pub(super) fn ingest_importmap_of<V: Vfs + ?Sized>(
                     continue;
                 };
                 let path = asset_path(&options.to.unwrap_or_else(|| format!("{name}.js")));
-                put(&mut pins, ImportmapPin { name, path, preload: options.preload, of_a_directory: false });
+                put(&mut pins, ImportmapPin { name, path, preload: options.preload, of_a_directory: false, integrity: options.integrity });
             }
             "pin_all_from" => {
                 let dir = args.first().and_then(|d| string_literal_value(d).or_else(|| engine.and_then(|e| engine_root_join(d, e))));
@@ -14371,19 +14391,20 @@ pub(super) fn ingest_importmap_of<V: Vfs + ?Sized>(
                     unread("this `pin_all_from` is not written out")?;
                     continue;
                 };
-                let entry = Dir { dir, under: options.under, to: options.to, preload: options.preload };
+                let entry = Dir { dir, under: options.under, to: options.to, preload: options.preload, integrity: options.integrity };
                 match dirs.iter_mut().find(|d| d.dir == entry.dir) {
                     Some(held) => *held = entry,
                     None => dirs.push(entry),
                 }
             }
-            "enable_integrity!" if writes_no_integrity(vfs, app_dir, source) => {}
-            "enable_integrity!" => unread("the hashes `enable_integrity!` writes are not supported")?,
+            // The hashes are Propshaft's; an engine's assets are not in the table they are made from.
+            "enable_integrity!" if engine.is_none() && has_propshaft(vfs, app_dir) => hashes = true,
+            "enable_integrity!" => unread("the hashes `enable_integrity!` writes are read from Propshaft only")?,
             _ => unread("only `pin` and `pin_all_from` are read")?,
         }
     }
     // After every `pin`, wherever they are written.
-    for Dir { dir, under, to, preload } in dirs {
+    for Dir { dir, under, to, preload, integrity } in dirs {
         let root = app_dir.join(&dir);
         if !vfs.is_dir(&root) {
             continue;
@@ -14400,28 +14421,17 @@ pub(super) fn ingest_importmap_of<V: Vfs + ?Sized>(
             // An empty `under:` is kept, where an empty `to:` is not.
             let name = [under.as_deref(), Some(stem).filter(|s| !s.is_empty())].into_iter().flatten().collect::<Vec<_>>().join("/");
             let logical = [to.as_deref().or(under.as_deref()).unwrap_or(""), rel].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
-            put(&mut pins, ImportmapPin { name, path: asset_path(&logical), preload: preload.clone(), of_a_directory: true });
+            put(&mut pins, ImportmapPin { name, path: asset_path(&logical), preload: preload.clone(), of_a_directory: true, integrity: integrity.clone() });
         }
+    }
+    if !hashes {
+        pins.iter_mut().for_each(|p| p.integrity = Integrity::None);
     }
     Ok(Importmap { pins })
 }
 
-fn names_algorithm(line: &str) -> bool {
-    let line = line.trim();
-    line.contains("integrity_hash_algorithm") && !line.starts_with('#') && !line.ends_with("= nil")
-}
-
-/// Whether `enable_integrity!` changes nothing: Propshaft answers no hash until the app names an algorithm, and no pin gives its own.
-fn writes_no_integrity<V: Vfs + ?Sized>(vfs: &V, app_dir: &Path, source: &str) -> bool {
-    let config = app_dir.join("config");
-    let files = [config.clone(), config.join("environments"), config.join("initializers")]
-        .iter()
-        .flat_map(|dir| vfs.read_dir(dir).unwrap_or_default())
-        .filter(|p| p.extension().is_some_and(|e| e == "rb"))
-        .collect::<Vec<_>>();
+fn has_propshaft<V: Vfs + ?Sized>(vfs: &V, app_dir: &Path) -> bool {
     vfs.read_to_string(&app_dir.join("Gemfile.lock")).is_ok_and(|lock| crate::gems::Lockfile::parse(&lock).has("propshaft"))
-        && !source.contains("sha256-") && !source.contains("sha384-") && !source.contains("sha512-")
-        && !files.iter().any(|f| vfs.read_to_string(f).is_ok_and(|text| text.lines().any(names_algorithm)))
 }
 
 /// `path_to_asset`, before the digest: a URL and a path from the root are their own.
@@ -14436,12 +14446,13 @@ struct PinOptions {
     to: Option<String>,
     under: Option<String>,
     preload: crate::app::Preload,
+    integrity: crate::app::Integrity,
 }
 
 /// The options of a pin, or `None` where one is not a literal.
 fn pin_options(rest: &[Node<'_>]) -> Option<PinOptions> {
-    use crate::app::Preload;
-    let mut options = PinOptions { to: None, under: None, preload: Preload::Always };
+    use crate::app::{Integrity, Preload};
+    let mut options = PinOptions { to: None, under: None, preload: Preload::Always, integrity: Integrity::OfAsset };
     let [hash] = rest else { return rest.is_empty().then_some(options) };
     for element in hash.as_keyword_hash_node()?.elements().iter() {
         let pair = element.as_assoc_node()?;
@@ -14463,8 +14474,15 @@ fn pin_options(rest: &[Node<'_>]) -> Option<PinOptions> {
                     Preload::For(vec![text(&value)?])
                 }
             }
-            // Read only under `enable_integrity!`.
-            "integrity" => {}
+            "integrity" => {
+                options.integrity = if value.as_true_node().is_some() {
+                    Integrity::OfAsset
+                } else if value.as_false_node().is_some() || value.as_nil_node().is_some() {
+                    Integrity::None
+                } else {
+                    Integrity::Hash(string_literal_value(&value)?)
+                }
+            }
             _ => return None,
         }
     }
@@ -14473,7 +14491,7 @@ fn pin_options(rest: &[Node<'_>]) -> Option<PinOptions> {
 
 /// Every `*.js` and `*.jsm` under `dir`, at any depth — importmap-rails'
 /// `Dir[path.join("**/*.js{,m}")]`.
-fn collect_js_tree<V: Vfs + ?Sized>(
+pub(super) fn collect_js_tree<V: Vfs + ?Sized>(
     vfs: &V,
     dir: &Path,
     out: &mut Vec<PathBuf>,
@@ -19353,8 +19371,22 @@ pub(crate) fn importmap_json(pins: &[crate::app::ImportmapPin]) -> String {
     if pins.is_empty() {
         return "{\n  \"imports\": {}\n}".to_string();
     }
-    let lines: Vec<String> = pins.iter().map(|p| format!("    \"{}\": \"{}\"", json_escape(&p.name), json_escape(&p.path))).collect();
-    format!("{{\n  \"imports\": {{\n{}\n  }}\n}}", lines.join(",\n"))
+    let line = |key: &str, value: &str| format!("    \"{}\": \"{}\"", json_escape(key), json_escape(value));
+    let imports: Vec<String> = pins.iter().map(|p| line(&p.name, &p.path)).collect();
+    // By path, as a Hash holds them: of two pins of one file the later one's, in the first one's place.
+    let mut hashes: Vec<(&str, &str)> = Vec::new();
+    for (path, hash) in pins.iter().filter_map(|p| Some((p.path.as_str(), p.integrity.hash()?))) {
+        match hashes.iter_mut().find(|(held, _)| *held == path) {
+            Some(held) => held.1 = hash,
+            None => hashes.push((path, hash)),
+        }
+    }
+    let integrity = if hashes.is_empty() {
+        String::new()
+    } else {
+        format!(",\n  \"integrity\": {{\n{}\n  }}", hashes.iter().map(|(path, hash)| line(path, hash)).collect::<Vec<_>>().join(",\n"))
+    };
+    format!("{{\n  \"imports\": {{\n{}\n  }}{integrity}\n}}", imports.join(",\n"))
 }
 
 fn json_escape(s: &str) -> String {
@@ -20516,17 +20548,50 @@ fn extract_default_per_page(source: &[u8], file: &str) -> Option<u64> {
 /// reads (the initializer ledger's definition of "consumed"), whether or
 /// not its value is a positive Integer literal.
 pub(super) fn kaminari_default_per_page(source: &[u8], file: &str) -> (bool, Option<u64>) {
+    let mut found = None;
+    let mut recognized = false;
+    for (name, value) in kaminari_settings(source, file) {
+        if name != "default_per_page" {
+            continue;
+        }
+        recognized = true;
+        found = integer_literal(&value).filter(|&n| n > 0);
+        if found.is_none() {
+            survey::record(&IngestError::Unsupported {
+                file: file.to_string(),
+                message: format!("default_per_page is not a positive Integer literal (`{value}`); the emitted app does not apply it"),
+            });
+        }
+    }
+    (recognized, found)
+}
+
+/// An Integer literal's value: `1_000`, `0x10`, `010`.
+pub(super) fn integer_literal(text: &str) -> Option<u64> {
+    let digits = text.replace('_', "").to_ascii_lowercase();
+    let (digits, radix) = match digits.as_bytes() {
+        [b'0', b'x', ..] => (&digits[2..], 16),
+        [b'0', b'b', ..] => (&digits[2..], 2),
+        [b'0', b'o', ..] => (&digits[2..], 8),
+        [b'0', b'd', ..] => (&digits[2..], 10),
+        [b'0', _, ..] => (&digits[1..], 8),
+        _ => (digits.as_str(), 10),
+    };
+    u64::from_str_radix(digits, radix).ok()
+}
+
+/// Each `c.<name> = <value>` of the source's `Kaminari.configure do |c| … end`, the value as written.
+pub(super) fn kaminari_settings(source: &[u8], file: &str) -> Vec<(String, String)> {
     let src = String::from_utf8_lossy(source);
+    let mut out = Vec::new();
     // Cheap skip before parsing: this runs over every initializer, and
     // most never name Kaminari.
     if !src.contains("Kaminari") {
-        return (false, None);
+        return out;
     }
     let result = super::prism::parse(source, file);
     let root = result.node();
-    let Some(program) = root.as_program_node() else { return (false, None) };
-    let mut found = None;
-    let mut recognized = false;
+    let Some(program) = root.as_program_node() else { return out };
     for stmt in initializer_statements(&program) {
         let Some(call) = stmt.as_call_node() else { continue };
         if super::util::constant_id_str(&call.name()) != "configure" {
@@ -20550,39 +20615,21 @@ pub(super) fn kaminari_default_per_page(source: &[u8], file: &str) -> (bool, Opt
         let Some(body) = block.body().and_then(|b| b.as_statements_node()) else { continue };
         for inner in body.body().iter() {
             let Some(assign) = inner.as_call_node() else { continue };
-            if super::util::constant_id_str(&assign.name()) != "default_per_page=" {
-                continue;
-            }
             let on_param = assign
                 .receiver()
                 .and_then(|r| r.as_local_variable_read_node())
                 .is_some_and(|r| super::util::constant_id_str(&r.name()) == param);
-            if !on_param {
-                continue;
-            }
-            recognized = true;
-            let Some(args) = assign.arguments() else { continue };
-            let args: Vec<_> = args.arguments().iter().collect();
-            let [value] = args.as_slice() else { continue };
-            let literal = value
-                .as_integer_node()
-                .and_then(|i| super::util::integer_i64(&i.value()))
-                .and_then(|n| u64::try_from(n).ok())
-                .filter(|&n| n > 0);
-            if literal.is_none() {
+            if let Some(name) = super::util::constant_id_str(&assign.name()).strip_suffix('=')
+                && on_param
+                && let Some(args) = assign.arguments()
+                && let [value] = args.arguments().iter().collect::<Vec<_>>().as_slice()
+            {
                 let loc = value.location();
-                survey::record(&IngestError::Unsupported {
-                    file: file.to_string(),
-                    message: format!(
-                        "default_per_page is not a positive Integer literal (`{}`); the emitted app does not apply it",
-                        &src[loc.start_offset()..loc.end_offset()]
-                    ),
-                });
+                out.push((name.to_string(), src[loc.start_offset()..loc.end_offset()].to_string()));
             }
-            found = literal;
         }
     }
-    (recognized, found)
+    out
 }
 
 /// `forgery_protection_verification_strategy`, app-wide, in Rails'

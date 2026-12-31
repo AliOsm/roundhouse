@@ -1404,21 +1404,25 @@ fn report_body_statements(app: &App, target: BuildTarget) {
             && (matches!(&*call.node, ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str().starts_with('$'))
                 || (!ruby_library_emit && (class_side_write(call) || crate::ingest::singleton_mixins::mixed_in(call).is_some())))
     };
-    for lc in &app.library_classes {
-        for call in lc.calls().filter(refused) {
-            let written = crate::emit::ruby::emit_expr(call);
-            emit::diagnostics::report_unsupported(
-                call.span,
-                target.as_str(),
-                "class body statement",
-                format!(
-                    "`{}` in the body of `{}` runs where it stands when the body loads; the {} emit has no class body that runs it so, and drops it",
-                    written.lines().next().unwrap_or_default().trim(),
-                    lc.name.0.as_str(),
-                    target.as_str()
-                ),
-            );
-        }
+    // A library class's body, and a model's: only a plain Ruby one has statements marked so there.
+    let in_classes = app.library_classes.iter().flat_map(|lc| lc.calls().map(move |call| (&lc.name, call)));
+    let in_models = app.models.iter().flat_map(|m| m.body.iter().filter_map(move |item| match item {
+        crate::dialect::ModelBodyItem::Unknown { expr, .. } => Some((&m.name, expr)),
+        _ => None,
+    }));
+    for (owner, call) in in_classes.chain(in_models).filter(|(_, call)| refused(call)) {
+        let written = crate::emit::ruby::emit_expr(call);
+        emit::diagnostics::report_unsupported(
+            call.span,
+            target.as_str(),
+            "class body statement",
+            format!(
+                "`{}` in the body of `{}` runs where it stands when the body loads; the {} emit has no class body that runs it so, and drops it",
+                written.lines().next().unwrap_or_default().trim(),
+                owner.0.as_str(),
+                target.as_str()
+            ),
+        );
     }
 }
 
@@ -2406,6 +2410,58 @@ fn carried_migrations_use_hstore(fixture: &Path) -> Result<bool, String> {
     let mut migrations = Vec::new();
     walk_dir_into(&dir, "db/migrate/", &mut migrations)?;
     Ok(migrations.iter().any(|(_, text)| text.lines().any(|line| !line.trim_start().starts_with('#') && line.contains("hstore"))))
+}
+
+/// `Importmap::Map` with what it reads, for a tree whose own code builds one. Not for an engine's `Importmap::Map.new` alone, whose
+/// pins are read at ingest.
+fn ship_importmap_map(files: &mut Vec<(String, String)>, app: &App, cruby: bool) -> Result<(), String> {
+    // Not both in one file: a factory can make the map another class pins to.
+    let own = |calls: &[&str]| files.iter().any(|(p, text)| p.ends_with(".rb") && !p.starts_with("runtime/") && calls.iter().any(|call| text.contains(call)));
+    let builds = own(&["Importmap::Map.new"]) && own(&[".pin(", ".pin ", ".pin_all_from", "Importmap::Map.new.draw(", ".draw(Rails.root"]);
+    if let Some(why) = app.importmap_tables.unread.as_ref().filter(|_| builds && own(&[".enable_integrity!"])) {
+        return Err(format!("an import map built at run time enables integrity: {why}"));
+    }
+    if !(builds && cruby) {
+        files.retain(|(p, _)| p != "runtime/importmap_map_cruby.rb");
+    }
+    files.retain(|(p, _)| p != "runtime/importmap_map.rbs");
+    if !builds {
+        files.retain(|(p, _)| p != "runtime/importmap_map.rb");
+        return Ok(());
+    }
+    let quote = |s: &str| format!("{s:?}").replace('#', "\\#");
+    let tables = &app.importmap_tables;
+    let listed: Vec<String> = tables.files.iter().map(|f| format!("    {},\n", quote(f))).collect();
+    let hashes: Vec<String> =
+        tables.assets.iter().map(|(path, hash)| format!("    {} => {},\n", quote(path), quote(hash.as_deref().unwrap_or("")))).collect();
+    files.push((
+        "runtime/importmap_tables.rb".to_string(),
+        format!("# frozen_string_literal: true\n\nmodule Importmap\n  FILES = [\n{}  ]\n\n  HASHES = {{\n{}  }}\nend\n", listed.concat(), hashes.concat()),
+    ));
+    files.push(("sig/runtime/importmap_map.rbs".to_string(), crate::runtime_files::read_to_string("runtime/spinel/importmap_map.rbs")?));
+    inject_importmap_map_require(files)
+}
+
+/// Both Spinel and the ruby overlay call this.
+fn inject_importmap_map_require(files: &mut [(String, String)]) -> Result<(), String> {
+    if !files.iter().any(|(p, _)| p == "runtime/importmap_tables.rb") {
+        return Ok(());
+    }
+    let own = files.iter().any(|(p, _)| p == "runtime/importmap_map_cruby.rb");
+    let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else {
+        return Err("boot.rb missing for the import map's require".into());
+    };
+    if boot.contains("require_relative \"runtime/importmap_tables\"") {
+        return Ok(());
+    }
+    let anchor = "require_relative \"runtime/importmap\"\n";
+    let at = boot.find(anchor).ok_or("boot.rb missing the importmap require")?;
+    let mut requires = "require \"json\"\nrequire \"digest\"\nrequire_relative \"runtime/importmap_tables\"\nrequire_relative \"runtime/importmap_map\"\n".to_string();
+    if own {
+        requires.push_str("require_relative \"runtime/importmap_map_cruby\"\n");
+    }
+    boot.insert_str(at + anchor.len(), &requires);
+    Ok(())
 }
 
 /// `boot.rb` requires `runtime/hstore_column` after the JSON-column seam it adds to, only in a tree that ships it.
@@ -7742,7 +7798,9 @@ fn ruby_family_runtime_files(
     // base's eagerly-rewritten one at dedupe) and strips routes.rb's eager
     // controller-require header.
     apply_controller_dispatch(&mut files, app, true);
+    apply_ruby_family_controller_autoloads(&mut files, app);
     apply_cruby_test_support(&mut files);
+    apply_minitest_mock(&mut files);
     apply_route_table_root(&mut files, app);
     rack_mounts::apply(&mut files, app, true)?;
     apply_cable_strip(&mut files, app)?;
@@ -7785,6 +7843,7 @@ fn ruby_family_runtime_files(
     settle_clock_columns(&mut files, app)?;
     inject_array_column_require(&mut files, app)?;
     inject_hstore_column_require(&mut files)?;
+    inject_importmap_map_require(&mut files)?;
     inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
     // coders over CRuby's Psych.
@@ -8373,18 +8432,25 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
         for lc in &app.library_classes {
             anchors.entry(crate::emit::ruby::library_file_anchor(lc.name.0.as_str(), app)).or_default().push(lc.name.0.as_str());
         }
-        let through = |anchor: &str| -> Option<String> {
-            let names = anchors.get(anchor)?;
-            names
+        let through_chain = |anchor: &str| -> Vec<String> {
+            let Some(names) = anchors.get(anchor) else { return Vec::new() };
+            let mut matches: Vec<(&str, String)> = names
                 .iter()
-                .filter_map(|name| {
+                .flat_map(|name| {
                     autoloaded
                         .iter()
-                        .filter(|(constant, _)| *name == constant || name.starts_with(&format!("{constant}::")))
-                        .max_by_key(|(constant, _)| constant.len())
+                        .filter(move |(constant, _)| *name == constant || name.starts_with(&format!("{constant}::")))
+                        .map(|(constant, target)| (constant.as_str(), anchor_of(target)))
                 })
-                .max_by_key(|(constant, _)| constant.len())
-                .map(|(_, target)| anchor_of(target))
+                .collect();
+            matches.sort_by_key(|(constant, _)| constant.len());
+            let mut out: Vec<String> = Vec::new();
+            for (_, prog) in matches {
+                if !out.contains(&prog) {
+                    out.push(prog);
+                }
+            }
+            out
         };
         for (path, content) in files.iter_mut() {
             let Some(rel) = path.strip_prefix("app/").and_then(|p| p.strip_suffix(".rb")) else { continue };
@@ -8395,24 +8461,35 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
             // Not the program this file's own declarations load from: it is the one loading it, and requiring it again
             // is a no-op that leaves a class its constants name undefined (Doorkeeper's `ADAPTERS_MAPPING` of the
             // generator classes its own source file declares above it).
-            let own = through(rel);
+            let own = through_chain(rel).into_iter().last();
             let mut changed = false;
-            let lines: Vec<String> = content
-                .lines()
-                .map(|line| {
-                    let target = line
-                        .strip_prefix("require_relative \"")
-                        .and_then(|l| l.strip_suffix('"'))
-                        .map(|r| normalize_source(&format!("{dir}/{r}")));
-                    match target.as_deref().and_then(through).filter(|program| own.as_ref() != Some(program)) {
-                        Some(program) => {
-                            changed = true;
-                            format!("RoundhouseAutoload.require_gem_file({program:?})")
-                        }
-                        None => line.to_string(),
+            let mut emitted_gem_requires: crate::det::HashSet<String> = Default::default();
+            let mut lines: Vec<String> = Vec::new();
+            for line in content.lines() {
+                let target = line
+                    .strip_prefix("require_relative \"")
+                    .and_then(|l| l.strip_suffix('"'))
+                    .map(|r| normalize_source(&format!("{dir}/{r}")));
+                let chain: Vec<String> = target.as_deref().map(&through_chain).unwrap_or_default();
+                // A target whose most specific program is this file's own program keeps its
+                // require_relative so that file still loads; ancestor programs are required first.
+                let keeps_line = chain.is_empty() || chain.last() == own.as_ref();
+                let programs_for_target: Vec<String> = chain
+                    .into_iter()
+                    .filter(|program| own.as_ref() != Some(program))
+                    .collect();
+                if !keeps_line || !programs_for_target.is_empty() {
+                    changed = true;
+                }
+                for program in programs_for_target {
+                    if emitted_gem_requires.insert(program.clone()) {
+                        lines.push(format!("RoundhouseAutoload.require_gem_file({program:?})"));
                     }
-                })
-                .collect();
+                }
+                if keeps_line {
+                    lines.push(line.to_string());
+                }
+            }
             if changed {
                 *content = lines.join("\n") + "\n";
             }
@@ -11818,6 +11895,201 @@ fn apply_cruby_lazy_row_autoloads(files: &mut Vec<(String, String)>, app: &App) 
     *models_rb = out;
 }
 
+/// Register Ruby `autoload` declarations in `boot.rb` for every emitted
+/// controller when `routes.rb` loads controllers lazily (CRuby/JRuby).
+/// Mirrors Rails Zeitwerk so cross-controller constant references (such as
+/// `is_a?(Admin::UsersController)` in `ApplicationController` or class
+/// methods called from services/tests) resolve on demand without eagerly
+/// requiring every controller at boot.
+fn apply_ruby_family_controller_autoloads(files: &mut Vec<(String, String)>, app: &App) {
+    use std::fmt::Write;
+
+    let existing_paths: crate::det::HashSet<String> = files.iter().map(|(p, _)| p.clone()).collect();
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut seen: crate::det::HashSet<String> = crate::det::HashSet::default();
+    for controller in &app.controllers {
+        let class_name = controller.name.0.as_str();
+        if class_name.is_empty() || !seen.insert(class_name.to_string()) {
+            continue;
+        }
+        let stem = crate::naming::underscore(class_name);
+        let rel_path = format!("app/controllers/{stem}.rb");
+        if existing_paths.contains(&rel_path) {
+            entries.push((class_name.to_string(), rel_path));
+        }
+    }
+    if entries.is_empty() {
+        return;
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // When a controller is nested inside another emitted controller (e.g.
+    // `ReportsController::ExportsController` under `ReportsController`), attach
+    // the child's autoload at the bottom of its nearest emitted ancestor
+    // controller file instead of `boot.rb`, so both parent and child remain
+    // lazily loaded.
+    let emitted_controllers: crate::det::HashMap<String, String> = entries.iter().cloned().collect();
+    let mut boot_entries: Vec<(String, String)> = Vec::new();
+    let mut nested_under_controller: crate::det::HashMap<String, Vec<(String, String, String)>> =
+        crate::det::HashMap::default();
+    for (class_name, rel_path) in entries {
+        let mut parent_match: Option<(String, String)> = None;
+        let parts: Vec<&str> = class_name.split("::").collect();
+        for split in (1..parts.len()).rev() {
+            let prefix = parts[..split].join("::");
+            if let Some(parent_path) = emitted_controllers.get(&prefix) {
+                parent_match = Some((parent_path.clone(), parts[split..].join("::")));
+                break;
+            }
+        }
+        if let Some((parent_path, suffix)) = parent_match {
+            let parent_prefix = class_name.strip_suffix(&format!("::{suffix}")).unwrap_or("");
+            nested_under_controller
+                .entry(parent_path)
+                .or_default()
+                .push((parent_prefix.to_string(), suffix, rel_path));
+        } else {
+            boot_entries.push((class_name, rel_path));
+        }
+    }
+
+    let mut nested_boot_entries: Vec<(String, String, String)> = Vec::new();
+    for (parent_path, children) in nested_under_controller {
+        let depth = parent_path.split('/').count().saturating_sub(1);
+        let root_rel = "../".repeat(depth);
+        if let Some((_, content)) = files.iter_mut().find(|(p, _)| *p == parent_path) {
+            let mut snippet = String::from("\n# Lazy autoloads for nested controllers under this controller.\n");
+            for (parent_const, suffix, child_rel) in children {
+                nested_boot_entries.push((parent_const.clone(), suffix.clone(), child_rel.clone()));
+                let target_rel = format!("{root_rel}{child_rel}");
+                let suffix_parts: Vec<&str> = suffix.split("::").collect();
+                let leaf = suffix_parts.last().copied().unwrap_or("");
+                writeln!(snippet, "begin").unwrap();
+                writeln!(snippet, "  __rh_ns = ::{parent_const}").unwrap();
+                for seg in &suffix_parts[..suffix_parts.len().saturating_sub(1)] {
+                    writeln!(
+                        snippet,
+                        "  __rh_ns = __rh_ns.const_defined?(:{seg}, false) ? __rh_ns.const_get(:{seg}, false) : __rh_ns.const_set(:{seg}, ::Module.new)"
+                    )
+                    .unwrap();
+                }
+                writeln!(
+                    snippet,
+                    "  unless __rh_ns.const_defined?(:{leaf}, false) || __rh_ns.autoload?(:{leaf})"
+                )
+                .unwrap();
+                writeln!(
+                    snippet,
+                    "    __rh_ns.autoload(:{leaf}, File.expand_path({target_rel:?}, __dir__))"
+                )
+                .unwrap();
+                writeln!(snippet, "  end").unwrap();
+                writeln!(snippet, "end").unwrap();
+            }
+            content.push_str(&snippet);
+        }
+    }
+
+    if boot_entries.is_empty() && nested_boot_entries.is_empty() {
+        return;
+    }
+
+    let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else {
+        return;
+    };
+    let mut block = String::from(
+        "\n# Lazy autoloads for emitted controllers (mirrors Zeitwerk when routes.rb does not eagerly require them).\n",
+    );
+    if !boot_entries.is_empty() {
+        block.push_str("[\n");
+        for (class_name, rel_path) in &boot_entries {
+            writeln!(block, "  [{class_name:?}, {rel_path:?}],").unwrap();
+        }
+        block.push_str(
+            "].each do |__rh_ctl_name, __rh_ctl_path|\n\
+               __rh_parts = __rh_ctl_name.split(\"::\")\n\
+               __rh_leaf = __rh_parts.pop.to_sym\n\
+               __rh_ns = Object\n\
+               __rh_ok = true\n\
+               __rh_parts.each do |__rh_seg|\n\
+                 __rh_sym = __rh_seg.to_sym\n\
+                 if __rh_ns.autoload?(__rh_sym)\n\
+                   __rh_ok = false\n\
+                   break\n\
+                 elsif __rh_ns.const_defined?(__rh_sym, false)\n\
+                   __rh_ns = __rh_ns.const_get(__rh_sym, false)\n\
+                   unless __rh_ns.is_a?(::Module)\n\
+                     __rh_ok = false\n\
+                     break\n\
+                   end\n\
+                 else\n\
+                   __rh_ns = __rh_ns.const_set(__rh_sym, ::Module.new)\n\
+                 end\n\
+               end\n\
+               next unless __rh_ok\n\
+               unless __rh_ns.const_defined?(__rh_leaf, false) || __rh_ns.autoload?(__rh_leaf)\n\
+                 __rh_ns.autoload(__rh_leaf, File.expand_path(__rh_ctl_path, __dir__))\n\
+               end\n\
+             end\n",
+        );
+    }
+    if !nested_boot_entries.is_empty() {
+        block.push_str(
+            "# Register nested controller autoloads at boot when an eager support file already opened the parent namespace.\n[\n",
+        );
+        for (parent_const, suffix, rel_path) in &nested_boot_entries {
+            writeln!(block, "  [{parent_const:?}, {suffix:?}, {rel_path:?}],").unwrap();
+        }
+        block.push_str(
+            "].each do |__rh_parent_name, __rh_suffix, __rh_ctl_path|\n\
+               __rh_ns = Object\n\
+               __rh_ok = true\n\
+               __rh_parent_name.split(\"::\").each do |__rh_seg|\n\
+                 __rh_sym = __rh_seg.to_sym\n\
+                 if __rh_ns.autoload?(__rh_sym) || !__rh_ns.const_defined?(__rh_sym, false)\n\
+                   __rh_ok = false\n\
+                   break\n\
+                 end\n\
+                 __rh_ns = __rh_ns.const_get(__rh_sym, false)\n\
+                 unless __rh_ns.is_a?(::Module)\n\
+                   __rh_ok = false\n\
+                   break\n\
+                 end\n\
+               end\n\
+               next unless __rh_ok\n\
+               __rh_parts = __rh_suffix.split(\"::\")\n\
+               __rh_leaf = __rh_parts.pop.to_sym\n\
+               __rh_parts.each do |__rh_seg|\n\
+                 __rh_sym = __rh_seg.to_sym\n\
+                 if __rh_ns.autoload?(__rh_sym)\n\
+                   __rh_ok = false\n\
+                   break\n\
+                 elsif __rh_ns.const_defined?(__rh_sym, false)\n\
+                   __rh_ns = __rh_ns.const_get(__rh_sym, false)\n\
+                   unless __rh_ns.is_a?(::Module)\n\
+                     __rh_ok = false\n\
+                     break\n\
+                   end\n\
+                 else\n\
+                   __rh_ns = __rh_ns.const_set(__rh_sym, ::Module.new)\n\
+                 end\n\
+               end\n\
+               next unless __rh_ok\n\
+               unless __rh_ns.const_defined?(__rh_leaf, false) || __rh_ns.autoload?(__rh_leaf)\n\
+                 __rh_ns.autoload(__rh_leaf, File.expand_path(__rh_ctl_path, __dir__))\n\
+               end\n\
+             end\n",
+        );
+    }
+    const ANCHOR: &str = "require_relative \"app/models\"\n";
+    if let Some(pos) = boot.find(ANCHOR) {
+        let insert_at = pos + ANCHOR.len();
+        boot.insert_str(insert_at, &block);
+    } else {
+        boot.push_str(&block);
+    }
+}
+
 fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
     use std::fmt::Write;
 
@@ -11886,7 +12158,26 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         .collect::<std::collections::BTreeMap<_, _>>()
         .into_iter()
         .collect();
-    if !helper_consts.is_empty() || !helper_method_owners.is_empty() {
+    let mut controller_helper_methods: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for (method, declarers) in &app.helper_method_declarers {
+        let entry = controller_helper_methods.entry(method.as_str().to_string()).or_default();
+        for declarer in declarers {
+            entry.insert(declarer.0.as_str().to_string());
+        }
+    }
+    for (method, owner) in &app.helper_method_index {
+        if app.controllers.iter().any(|c| &c.name == owner) {
+            controller_helper_methods
+                .entry(method.as_str().to_string())
+                .or_default()
+                .insert(owner.0.as_str().to_string());
+        }
+    }
+    for method in &app.view_visible_controller_methods {
+        controller_helper_methods.entry(method.as_str().to_string()).or_default();
+    }
+    if !helper_consts.is_empty() || !helper_method_owners.is_empty() || !controller_helper_methods.is_empty() {
         body.push_str(
             "\nif defined?(ActionController::Base) && ActionController::Base.respond_to?(:register_helpers)\n  ActionController::Base.register_helpers(*[\n",
         );
@@ -11896,6 +12187,18 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         body.push_str("  ].compact, method_owners: {\n");
         for (method, owner) in &helper_method_owners {
             writeln!(body, "    {method:?} => ({owner} if defined?({owner})),").unwrap();
+        }
+        body.push_str("  }, controller_methods: {\n");
+        for (method, declarers) in &controller_helper_methods {
+            if declarers.is_empty() {
+                writeln!(body, "    {method:?} => [],").unwrap();
+            } else {
+                let items: Vec<String> = declarers
+                    .iter()
+                    .map(|d| format!("{d:?}"))
+                    .collect();
+                writeln!(body, "    {method:?} => [{}],", items.join(", ")).unwrap();
+            }
         }
         body.push_str("  })\nend\n");
     }
@@ -11962,6 +12265,20 @@ fn apply_cruby_test_support(files: &mut [(String, String)]) {
             helper.push('\n');
         }
     }
+}
+
+/// `require "minitest/mock"`, which a test file names itself and the emitted one does not carry. The ruby tree's alone: Spinel refuses
+/// a file it cannot load, and with it every test beside the one that mocks.
+fn apply_minitest_mock(files: &mut Vec<(String, String)>) {
+    let mocks = |(path, text): &(String, String)| path.starts_with("test/") && path.ends_with("_test.rb") && text.contains("Minitest::Mock");
+    if !files.iter().any(mocks) {
+        return;
+    }
+    if let Some((_, helper)) = files.iter_mut().find(|(p, _)| p == "test/test_helper.rb") {
+        insert_require_line(helper, "require \"minitest/mock\"");
+    }
+    // Whatever the app's lock says: the emitted tree runs Minitest 6, which gave it a gem of its own.
+    declare_test_gems(files, &["minitest-mock"]);
 }
 
 /// Rails-dom-testing's `css_select` for a spinel tree that carries the
@@ -12095,12 +12412,12 @@ fn apply_controller_dispatch(files: &mut [(String, String)], app: &App, lazy_req
     }
     // Both trees: the test helper's `assert_recognizes` reads it too.
     apply_controller_paths(files, &flat);
-    if arms.is_empty() {
-        return;
-    }
-    let generated = format!(
-        "  def self.instantiate_controller(sym)\n    case sym\n{arms}    else ActiveStorage::Routes.instantiate_controller(sym)\n    end\n  end"
-    );
+    // Not left as it is: the table held is the blog's, and names controllers an app without a route does not have.
+    let generated = if arms.is_empty() {
+        "  def self.instantiate_controller(sym)\n    ActiveStorage::Routes.instantiate_controller(sym)\n  end".to_string()
+    } else {
+        format!("  def self.instantiate_controller(sym)\n    case sym\n{arms}    else ActiveStorage::Routes.instantiate_controller(sym)\n    end\n  end")
+    };
 
     // The test harness dispatches controller tests through its own copy
     // of the same table, hard-coded to the blog. campfire's spliced
@@ -12115,9 +12432,11 @@ fn apply_controller_dispatch(files: &mut [(String, String)], app: &App, lazy_req
         .replace("app/controllers/", "../app/controllers/")
         .replace("runtime/rails_pwa_controller", "../runtime/rails_pwa_controller")
         .replace("    when ", "                 when ");
-    let generated_test_case = format!(
-        "    controller = case matched.controller\n{test_arms}                 else ActiveStorage::Routes.instantiate_controller(matched.controller)\n                 end"
-    );
+    let generated_test_case = if arms.is_empty() {
+        "    controller = ActiveStorage::Routes.instantiate_controller(matched.controller)".to_string()
+    } else {
+        format!("    controller = case matched.controller\n{test_arms}                 else ActiveStorage::Routes.instantiate_controller(matched.controller)\n                 end")
+    };
 
     for (path, content) in files.iter_mut() {
         if path.ends_with("main.rb") && content.contains(HARDCODED) {
@@ -15604,6 +15923,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_pagy_demand(&mut files, app)?;
     apply_gem_runtime_demand(&mut files, app)?;
     apply_pay_demand(&mut files, app)?;
+    ship_importmap_map(&mut files, app, cruby)?;
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
     drop_solid_queue_standin(app, &mut files);
@@ -22480,6 +22800,41 @@ mod tests {
         let ruby = &files.iter().find(|(path, _)| path == "config/application.rb").unwrap().1;
         assert!(ruby.contains(&format!("/assets/{digested}")));
         assert!(!ruby.contains("be38fee9"));
+    }
+
+    /// The require a test file writes itself, for the ruby tree's helper, and the gem it is in.
+    #[test]
+    fn a_test_that_mocks_loads_minitest_mock() {
+        let tree = |test: &str| {
+            let mut files = vec![
+                ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
+                ("test/test_helper.rb".to_string(), "# frozen_string_literal: true\n\nputs 1\n".to_string()),
+                ("test/models/a_test.rb".to_string(), test.to_string()),
+            ];
+            apply_minitest_mock(&mut files);
+            files
+        };
+        let mocks = tree("Minitest::Mock.new\n");
+        assert!(mocks[0].1.contains("gem \"minitest-mock\""), "{}", mocks[0].1);
+        assert!(mocks[1].1.contains("require \"minitest/mock\"\n"), "{}", mocks[1].1);
+        assert!(tree("assert true\n").iter().all(|(_, text)| !text.contains("mock")));
+    }
+
+    /// A gem's dummy app, or an app of models alone: with no route, the tables held the blog's controllers, and Spinel, which
+    /// resolves every require as it builds, refused each of its tests.
+    #[test]
+    fn an_app_without_a_route_names_no_controller_of_the_blogs() {
+        for main in ["runtime/spinel/scaffold/main.rb", "runtime/spinel/scaffold/ruby_overlay/main.rb"] {
+            let read = |path: &str| crate::runtime_files::read_to_string(path).unwrap();
+            let mut files =
+                vec![("main.rb".to_string(), read(main)), ("test/test_helper.rb".to_string(), read("runtime/spinel/test/test_helper.rb"))];
+            apply_controller_dispatch(&mut files, &App::new(), false);
+            for (path, text) in &files {
+                let code: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+                assert!(!code.iter().any(|l| l.contains("ArticlesController") || l.contains("articles_controller")), "{main}: {path}");
+                assert!(ruby_prism::parse(text.as_bytes()).errors().next().is_none(), "{main}: {path} does not parse");
+            }
+        }
     }
 
     /// Both dispatchers reset the app's `CurrentAttributes` subclass.
