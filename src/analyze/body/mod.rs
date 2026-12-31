@@ -708,7 +708,7 @@ pub struct BodyTyper<'a> {
     typed_constants: Option<&'a IdentityHashMap<DeclarationId, Ty>>,
     data_factories: Option<&'a HashMap<crate::span::Span, Ty>>,
     class_factories: Option<&'a HashMap<crate::span::Span, Ty>>,
-    class_object_readers: Option<&'a HashMap<(ClassId, crate::dialect::MethodReceiver, Symbol), bool>>,
+    class_object_readers: Option<&'a HashMap<(ClassId, crate::dialect::MethodReceiver, Symbol), super::ClassObjectReaderKind>>,
     /// Instance methods whose body is a literal `true` or `false` and whose name nothing else defines.
     constant_predicates: Option<&'a HashMap<(ClassId, Symbol), bool>>,
     predicate_bodies: Option<&'a HashMap<(ClassId, Symbol), (Vec<Symbol>, Expr)>>,
@@ -1280,7 +1280,7 @@ impl<'a> BodyTyper<'a> {
 
     pub(super) fn with_class_object_readers(
         mut self,
-        readers: &'a HashMap<(ClassId, crate::dialect::MethodReceiver, Symbol), bool>,
+        readers: &'a HashMap<(ClassId, crate::dialect::MethodReceiver, Symbol), super::ClassObjectReaderKind>,
     ) -> Self {
         self.class_object_readers = Some(readers);
         self
@@ -2296,9 +2296,11 @@ impl<'a> BodyTyper<'a> {
 
     fn is_proven_class_object_reader(&self, method: &Symbol, ctx: &Ctx) -> bool {
         match self.is_class_object_reader(method, ctx) {
-            Some(true) => true,
-            Some(false) => !ctx.local_bindings.contains_key(method) && ctx.query_class_objects.contains(method),
-            None => false,
+            Some(super::ClassObjectReaderKind::NonNil) => true,
+            Some(super::ClassObjectReaderKind::NilableStable) => {
+                !ctx.local_bindings.contains_key(method) && ctx.query_class_objects.contains(method)
+            }
+            Some(super::ClassObjectReaderKind::NilableVolatile) | None => false,
         }
     }
 
@@ -2316,7 +2318,7 @@ impl<'a> BodyTyper<'a> {
         }
     }
 
-    fn is_class_object_reader(&self, name: &Symbol, ctx: &Ctx) -> Option<bool> {
+    fn is_class_object_reader(&self, name: &Symbol, ctx: &Ctx) -> Option<super::ClassObjectReaderKind> {
         let readers = self.class_object_readers?;
         let side = if ctx.class_side {
             crate::dialect::MethodReceiver::Class
@@ -2329,8 +2331,8 @@ impl<'a> BodyTyper<'a> {
         let mut cursor = Some(id.clone());
         for _ in 0..16 {
             let Some(cur) = cursor else { break };
-            if let Some(&non_nil) = readers.get(&(cur.clone(), side, name.clone())) {
-                return Some(non_nil);
+            if let Some(&kind) = readers.get(&(cur.clone(), side, name.clone())) {
+                return Some(kind);
             }
             // Stop at the nearest class that defines `name` on this side so an
             // uncertified subclass override cannot inherit an ancestor's proof.
@@ -2357,7 +2359,9 @@ impl<'a> BodyTyper<'a> {
         }
         match &*cond.node {
             ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
-                if then_branch && self.is_class_object_reader(method, ctx).is_some() {
+                if then_branch
+                    && self.is_class_object_reader(method, ctx) == Some(super::ClassObjectReaderKind::NilableStable)
+                {
                     ctx.query_class_objects.insert(method.clone());
                 }
             }
@@ -2368,7 +2372,7 @@ impl<'a> BodyTyper<'a> {
                         if !then_branch
                             && let ExprNode::Send { recv: None, method: name, args, block: None, .. } = &*r.node
                             && args.is_empty()
-                            && self.is_class_object_reader(name, ctx).is_some()
+                            && self.is_class_object_reader(name, ctx) == Some(super::ClassObjectReaderKind::NilableStable)
                         {
                             ctx.query_class_objects.insert(name.clone());
                         }
@@ -2377,7 +2381,7 @@ impl<'a> BodyTyper<'a> {
                         if then_branch
                             && let ExprNode::Send { recv: None, method: name, args, block: None, .. } = &*r.node
                             && args.is_empty()
-                            && self.is_class_object_reader(name, ctx).is_some()
+                            && self.is_class_object_reader(name, ctx) == Some(super::ClassObjectReaderKind::NilableStable)
                         {
                             ctx.query_class_objects.insert(name.clone());
                         }
@@ -2388,6 +2392,16 @@ impl<'a> BodyTyper<'a> {
             ExprNode::Assign { target: LValue::Var { name, .. }, value }
                 if name.as_str().starts_with("__safe_nav") =>
             {
+                // The safe-navigation temp holds one evaluated value, so narrowing
+                // the temp itself is always sound; narrowing the underlying reader
+                // only applies when the reader is monotone (`NilableStable`).
+                if then_branch
+                    && let ExprNode::Send { recv: None, method, args, block: None, .. } = &*value.node
+                    && args.is_empty()
+                    && self.is_class_object_reader(method, ctx).is_some()
+                {
+                    ctx.query_class_objects.insert(name.clone());
+                }
                 self.narrow_class_object_readers(value, then_branch, ctx);
             }
             ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, left, right, .. } if then_branch => {

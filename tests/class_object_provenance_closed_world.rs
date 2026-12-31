@@ -223,4 +223,143 @@ puts "closed_world_provenance_ok"
             "expected {label} to refuse Module protocol, got: {errs:#?}"
         );
     }
+
+    // Adversarial negative 4: parameter default mutating `@detail_class` must invalidate immutability.
+    let (_, param_default_errs) = emit_and_run::real_blog()
+        .write("app/lib/schema_field_catalog.rb", schema_fields)
+        .write(
+            "app/lib/reset_via_default.rb",
+            "class SchemaFieldCatalog\n  def reset(_v = (@detail_class = nil))\n  end\nend\n",
+        )
+        .edit("app/models/article.rb", "class Article < ApplicationRecord\n", article_edit)
+        .emit(BuildTarget::Ruby);
+    assert!(
+        param_default_errs.iter().any(|e| e.contains("Module protocol")),
+        "expected parameter-default ivar write to refuse Module protocol, got: {param_default_errs:#?}"
+    );
+
+    // Adversarial negative 5: unfrozen memoized ivar hash (`@types ||= ...to_h`) must be refused.
+    let (_, unfrozen_hash_errs) = emit_and_run::real_blog()
+        .write(
+            "app/lib/mutable_hash_reader.rb",
+            r#"class MutableHashReader
+  MAP = { "a" => "Article" }.freeze
+  def go(key)
+    k = types[key]
+    return false if k.nil?
+    check(k)
+  end
+  def mutate
+    types["a"] = []
+  end
+  private
+  def types
+    @types ||= MAP.filter_map { |k, n| c = n.safe_constantize; [k, c] if c }.to_h
+  end
+  def check(k)
+    k.const_defined?(:X, false)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        unfrozen_hash_errs.iter().any(|e| e.contains("Module protocol")),
+        "expected unfrozen memoized hash reader to refuse Module protocol, got: {unfrozen_hash_errs:#?}"
+    );
+
+    // Adversarial negative 6: volatile (non-memoized) reader mutated between safe-nav guard and second call must refuse.
+    let (_, volatile_reader_errs) = emit_and_run::real_blog()
+        .write(
+            "app/lib/volatile_reader.rb",
+            r#"class VolatileReader
+  def initialize
+    @key = :a
+  end
+  def go
+    if detail_class&.name
+      @key = :missing
+      detail_class.const_defined?(:X, false)
+    end
+  end
+  private
+  def detail_class
+    { a: Article }[@key]
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        volatile_reader_errs.iter().any(|e| e.contains("Module protocol")),
+        "expected volatile reader narrowing to refuse Module protocol, got: {volatile_reader_errs:#?}"
+    );
+
+    // Adversarial negative 7: unresolved bare constant receiver (`Lookup.query("text")`) via `include Catalog`
+    // must block closed-world certification of `Catalog::Lookup.query`.
+    let (_, included_const_errs) = emit_and_run::real_blog()
+        .write(
+            "app/lib/catalog_lookup.rb",
+            r#"module Catalog
+  class Lookup
+    def self.query(klass)
+      klass.const_defined?(:X, false)
+    end
+  end
+end
+class CatalogConsumer
+  include Catalog
+  def self.good
+    Catalog::Lookup.query(Article)
+  end
+  def self.bad
+    Lookup.query("text")
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        included_const_errs.iter().any(|e| e.contains("Module protocol")),
+        "expected included-constant call with String arg to refuse Module protocol, got: {included_const_errs:#?}"
+    );
+
+    // Positive: uninvoked lambda `-> { return }` before `@klass = klass` in `initialize` must still allow provenance.
+    let lambda_run = emit_and_run::real_blog()
+        .write(
+            "app/lib/lambda_init_holder.rb",
+            r#"class LambdaInitHolder
+  def self.check
+    new(Article).has_const?
+  end
+  def initialize(klass)
+    _unused = -> { return }
+    @klass = klass
+  end
+  def has_const?
+    klass.const_defined?(:CONFIDENTIAL, false)
+  end
+  private
+  attr_reader :klass
+end
+"#,
+        )
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  CONFIDENTIAL = %w[private_note].freeze\n",
+        )
+        .run_ruby(
+            r#"
+raise "expected true" unless LambdaInitHolder.check == true
+puts "lambda_init_ok"
+"#,
+        );
+    assert!(
+        !lambda_run.errors.iter().any(|e| e.contains("Module protocol")),
+        "unexpected Module protocol errors with uninvoked lambda in initialize: {:#?}",
+        lambda_run.errors
+    );
+    lambda_run.assert_passes();
+    assert!(lambda_run.stdout.contains("lambda_init_ok"), "{}", lambda_run.stdout);
 }
