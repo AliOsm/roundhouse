@@ -1037,8 +1037,12 @@ fn is_capture(value: &Expr) -> bool {
 }
 
 /// A capture, a render of partials, or fields.
-fn is_markup(value: &Expr) -> bool {
+fn is_markup(value: &Expr, own: &crate::det::HashSet<String>) -> bool {
     let ExprNode::Send { recv: None, method, args, block, .. } = &*value.node else { return false };
+    // An app's own helper of the name may answer a request's text.
+    if own.contains(method.as_str()) {
+        return false;
+    }
     is_capture(value)
         || method.as_str() == "fields_for" && block.is_some()
         || crate::lower::view::classify_render_partial(None, method.as_str(), args, block.as_ref(), &|_| true, &|_| false).is_some()
@@ -1046,24 +1050,24 @@ fn is_markup(value: &Expr) -> bool {
 
 /// The locals of a view that only a `capture` is ever assigned to. Not one a block binds, or that anything else is written to:
 /// its text may be a request's.
-pub(super) fn captured_locals(body: &Expr) -> Vec<Symbol> {
-    fn walk(e: &Expr, held: &mut Vec<Symbol>, other: &mut Vec<Symbol>) {
+pub(super) fn captured_locals(body: &Expr, own: &crate::det::HashSet<String>) -> Vec<Symbol> {
+    fn walk(e: &Expr, own: &crate::det::HashSet<String>, held: &mut Vec<Symbol>, other: &mut Vec<Symbol>) {
         let mut drop = |target: &LValue| {
             if let LValue::Var { name, .. } = target {
                 other.push(name.clone());
             }
         };
         match &*e.node {
-            ExprNode::Assign { target: LValue::Var { name, .. }, value } if is_markup(value) => held.push(name.clone()),
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } if is_markup(value, own) => held.push(name.clone()),
             ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => drop(target),
             ExprNode::MultiAssign { targets, .. } => targets.iter().for_each(drop),
             ExprNode::Lambda { params, .. } => other.extend(params.iter().cloned()),
             _ => {}
         }
-        e.node.for_each_child(&mut |c| walk(c, held, other));
+        e.node.for_each_child(&mut |c| walk(c, own, held, other));
     }
     let (mut held, mut other) = (Vec::new(), Vec::new());
-    walk(body, &mut held, &mut other);
+    walk(body, own, &mut held, &mut other);
     held.retain(|name| !other.contains(name));
     held
 }
@@ -2711,6 +2715,26 @@ fn expr_writes_erb_buf(e: &Expr) -> bool {
     found
 }
 
+/// `content_tag(:div, render(@books) || "none")`: Rails answers nil for a list of none, and the page's own output has the
+/// same in `emit_io_append`.
+fn rendered_or(left: &Expr, right: &Expr, span: crate::span::Span, ctx: &ViewCtx) -> Option<Expr> {
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*left.node else { return None };
+    let is_local = |n: &str| ctx.is_local(n) || ctx.assigned_locals.iter().any(|a| a == n);
+    let rp = classify_render_partial(None, method.as_str(), args, None, &is_local, &|n| ctx.is_options_ivar(n))?;
+    let (cap, flag) = (format!("__rh_cap_{}", left.span.start), Symbol::from(format!("__rendered_{}", left.span.start)));
+    let render = super::partial::emit_flagged_collection_render(&rp, &flag, &ViewCtx { accumulator: cap.clone(), ..ctx.inlined() })?;
+    let unset = Expr::new(span, ExprNode::Assign {
+        target: LValue::Var { id: VarId(0), name: flag.clone() },
+        value: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }),
+    });
+    let shown = Expr::new(span, ExprNode::If {
+        cond: var_ref(flag),
+        then_branch: view_helpers_call("raw", vec![accumulator_result_ref(&cap)]),
+        else_branch: rewrite_helpers_in_expr(right, ctx),
+    });
+    Some(seq(vec![unset, assign_accumulator_string_new(&cap), render, shown]))
+}
+
 /// `j render(@book)`, `raw(render @books)`: a render that is a value, not the page's own output.
 fn rendered_apart(rp: &crate::lower::view::RenderPartial<'_>, span: crate::span::Span, ctx: &ViewCtx) -> Option<Expr> {
     let cap = format!("__rh_cap_{}", span.start);
@@ -2745,6 +2769,12 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
         let mut safe = view_helpers_call("raw", vec![emit_yield(args, ctx)]);
         safe.inherit_span(e.span);
         return safe;
+    }
+    if let ExprNode::BoolOp { op: BoolOpKind::Or, left, right, .. } = &*e.node
+        && let Some(mut shown) = rendered_or(left, right, e.span, ctx)
+    {
+        shown.inherit_span(e.span);
+        return shown;
     }
     // `content_tag(:div, text_field(:book, :title))`: the fields are a value (`ingest::bare_form_fields`).
     if let ExprNode::Send { recv: None, method, args, block: Some(block), .. } = &*e.node

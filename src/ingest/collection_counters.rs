@@ -1,10 +1,10 @@
-//! `<%= render partial: "book", collection: @books %>` where `_book` reads `book_counter`, the element's place: read as
-//! `safe_join(@books.each_with_index.map { |book, book_counter| render(partial: "book", locals: { … }) })`.
+//! `<%= render partial: "book", collection: @books %>` where `_book` reads `book_counter`, the element's place: given a
+//! local of the name, whose value the collection's loop puts in the place of what is written here.
 
 use crate::app::App;
 use crate::det::{HashMap, HashSet};
 use crate::expr::{Expr, ExprNode, Literal};
-use crate::ident::{Symbol, VarId};
+use crate::ident::Symbol;
 
 pub(super) fn rewrite(app: &mut App) {
     let mut readers: HashMap<String, HashSet<Symbol>> = HashMap::default();
@@ -43,12 +43,6 @@ fn key(k: &Expr) -> &str {
 }
 
 fn write(e: &mut Expr, dir: &str, readers: &HashMap<String, HashSet<Symbol>>) {
-    if let ExprNode::BoolOp { left, right, .. } = &mut *e.node {
-        // Not of an empty list's `render(…) || "none"`: Rails answers nil there, and a joined list "".
-        write(right, dir, readers);
-        left.node.for_each_child_mut(&mut |c| write(c, dir, readers));
-        return;
-    }
     e.node.for_each_child_mut(&mut |c| write(c, dir, readers));
     let span = e.span;
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &mut *e.node else { return };
@@ -63,51 +57,21 @@ fn write(e: &mut Expr, dir: &str, readers: &HashMap<String, HashSet<Symbol>>) {
     };
     let Some(partial) = text("partial") else { return };
     let (folder, base) = partial.rsplit_once('/').unwrap_or((dir, partial.as_str()));
-    let local = text("as").unwrap_or_else(|| base.to_string());
-    let counter = Symbol::from(format!("{local}_counter"));
+    let counter = Symbol::from(format!("{}_counter", text("as").as_deref().unwrap_or(base)));
+    // Not one with `cached:`, whose misses are rendered in a loop of their own.
     if !readers.get(&format!("{folder}/_{base}")).is_some_and(|names| names.contains(&counter))
+        || !entries.iter().any(|(k, _)| key(k) == "collection")
         || !entries.iter().all(|(k, _)| matches!(key(k), "partial" | "collection" | "as" | "locals"))
-        || !entries.iter().all(|(k, v)| key(k) != "locals" || matches!(&*v.node, ExprNode::Hash { .. }))
     {
         return;
     }
-    let Some(at) = entries.iter().position(|(k, _)| key(k) == "collection") else { return };
     let node = |node: ExprNode| Expr::new(span, node);
-    let sym = |name: &str| node(ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } });
-    let call = |recv: Option<Expr>, method: &str, args: Vec<Expr>, block: Option<Expr>| {
-        node(ExprNode::Send { recv, method: Symbol::from(method), args, block, parenthesized: true })
-    };
-    let list = entries.remove(at).1;
-    let mut locals = match entries.iter_mut().find(|(k, _)| key(k) == "locals").map(|(_, v)| &mut *v.node) {
-        Some(ExprNode::Hash { entries, .. }) => std::mem::take(entries),
-        _ => Vec::new(),
-    };
-    // Rails sets the element and its place over locals of their names.
-    locals.retain(|(k, _)| key(k) != local && key(k) != counter.as_str());
-    let var = |name: &str| node(ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
-    locals.push((sym(&local), var(&local)));
-    locals.push((sym(counter.as_str()), var(counter.as_str())));
-    let shown = call(
-        None,
-        "render",
-        vec![node(ExprNode::Hash {
-            entries: vec![
-                (sym("partial"), node(ExprNode::Lit { value: Literal::Str { value: partial.clone() } })),
-                (sym("locals"), node(ExprNode::Hash { entries: locals, kwargs: false })),
-            ],
-            kwargs: true,
-        })],
-        None,
-    );
-    let block = node(ExprNode::Lambda {
-        params: vec![Symbol::from(local.as_str()), counter],
-        rest_param: None,
-        extra_params: vec![],
-        block_param: None,
-        block_locals: vec![],
-        body: shown,
-        block_style: Default::default(),
-    });
-    let rows = call(Some(call(Some(list), "each_with_index", vec![], None)), "map", vec![], Some(block));
-    *e = call(None, "safe_join", vec![rows], None);
+    let sym = |name: Symbol| node(ExprNode::Lit { value: Literal::Sym { value: name } });
+    let place = (sym(counter.clone()), node(ExprNode::Lit { value: Literal::Int { value: 0 } }));
+    match entries.iter_mut().find(|(k, _)| key(k) == "locals").map(|(_, v)| &mut *v.node) {
+        Some(ExprNode::Hash { entries, .. }) if entries.iter().any(|(k, _)| key(k) == counter.as_str()) => {}
+        Some(ExprNode::Hash { entries, .. }) => entries.push(place),
+        Some(_) => {}
+        None => entries.push((sym(Symbol::from("locals")), node(ExprNode::Hash { entries: vec![place], kwargs: false }))),
+    }
 }

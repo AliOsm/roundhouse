@@ -1386,7 +1386,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         }
     }
     // Not a name the caller gives: it may hold that before a capture is assigned to it.
-    let captured_locals = self::walker::captured_locals(&rewritten).into_iter().filter(|name| !locals.iter().any(|l| l == name.as_str())).collect::<Vec<_>>();
+    let captured_locals = self::walker::captured_locals(&rewritten, &lx.app_helper_names).into_iter().filter(|name| !locals.iter().any(|l| l == name.as_str())).collect::<Vec<_>>();
     let mut ctx = ViewCtx {
         in_kept_block: false,
         locals,

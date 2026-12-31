@@ -449,7 +449,9 @@ pub fn classify_render_partial<'a>(
                 && matches!(&*r.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }) =>
             {
                 // A singular reader's record is no `Association`, whatever names its partial.
-                let one = crate::naming::singularize(m.as_str()) == m.as_str();
+                // Not by the name alone: `series` may answer a list, whose elements may be of no one class.
+                let list = arg.ty.as_ref().is_some_and(|ty| matches!(ty, crate::ty::Ty::Array { .. } | crate::ty::Ty::Tuple { .. } | crate::ty::Ty::Relation { .. }));
+                let one = !list && crate::naming::singularize(m.as_str()) == m.as_str();
                 if let Some(typed) = render_by_class(arg, if one { "" } else { m.as_str() }) {
                     return Some(typed);
                 }

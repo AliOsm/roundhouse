@@ -35,10 +35,12 @@ pub(super) fn emit_flagged_collection_render(
     }
     let render = emit_render_partial(rp, ctx)?;
     // After the locals `bind_locals_once` binds, the `each` is last.
-    let mut stmts = match &*render.node {
-        ExprNode::Seq { exprs } => exprs.clone(),
-        _ => vec![render],
-    };
+    let mut stmts = vec![render];
+    while let Some(ExprNode::Seq { exprs }) = stmts.last().map(|last| &*last.node) {
+        let exprs = exprs.clone();
+        stmts.pop();
+        stmts.extend(exprs);
+    }
     let mut each = stmts.pop()?;
     let ExprNode::Send { method, block: Some(block), .. } = &mut *each.node else {
         return None;
@@ -673,8 +675,22 @@ fn emit_named_collection_each(
     locals: Option<&[(Expr, Expr)]>,
     ctx: &ViewCtx,
 ) -> Option<Expr> {
-    let (var_name, render_call) = named_collection_item_render(partial, as_name, locals, ctx)?;
-    let inner = accumulator_append_call(render_call, ctx);
+    // Rails sets the element's place over a local of its name.
+    let counter = format!("{}_counter", as_name.unwrap_or_else(|| partial.rsplit('/').next().unwrap_or(partial)));
+    let place = Symbol::from(format!("__at_{}", collection.span.start));
+    let numbered: Option<Vec<(Expr, Expr)>> = locals
+        .filter(|entries| entries.iter().any(|(k, _)| local_key_name(k).as_deref() == Some(counter.as_str())))
+        .map(|entries| {
+            let shown = |k: &Expr, v: &Expr| if local_key_name(k).as_deref() == Some(counter.as_str()) { var_ref(place.clone()) } else { v.clone() };
+            entries.iter().map(|(k, v)| (k.clone(), shown(k, v))).collect()
+        });
+    let (var_name, render_call) = named_collection_item_render(partial, as_name, numbered.as_deref().or(locals), ctx)?;
+    let int = |value: i64| Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value } });
+    let mut inner = accumulator_append_call(render_call, ctx);
+    if numbered.is_some() {
+        let next = send(Some(var_ref(place.clone())), "+", vec![int(1)], None, false);
+        inner = seq(vec![inner, bind_temp(&place, next), nil_lit()]);
+    }
     let block_lambda = Expr::new(
         Span::synthetic(),
         ExprNode::Lambda { extra_params: Vec::new(),
@@ -686,13 +702,14 @@ fn emit_named_collection_each(
             block_style: BlockStyle::Brace,
         },
     );
-    Some(send(
+    let each = send(
         Some(collection.clone()),
         "each",
         Vec::new(),
         Some(block_lambda),
         false,
-    ))
+    );
+    Some(if numbered.is_some() { seq(vec![bind_temp(&place, int(0)), each]) } else { each })
 }
 
 /// The name for a collection render's block param: `name`, or `name`

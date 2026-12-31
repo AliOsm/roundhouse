@@ -35,12 +35,17 @@ end
 const INDEX: &str = r##"<div><%= render partial: "book", collection: @books, locals: { mark: "#" } %></div>
 <div><%= render partial: "shelves/word", collection: ["a", "<b>"], as: :item %></div>
 <div><%= content_tag(:u, render(partial: "word", collection: ["c"], as: :item)) %></div>
+<div><% seen = [] %><%= render partial: "word", collection: ["a", "b"], as: :item, locals: { tip: (seen << "x").size } %><%= seen.size %></div>
+<div><% item = "outer" %><%= render partial: "word", collection: ["a", "b"], as: :item, locals: { tip: item } %></div>
+<div><%= render(partial: "word", collection: [], as: :item) || "none" %></div>
+<div><%= content_tag(:u, render(partial: "word", collection: [], as: :item) || "none") %></div>
+<div><%= content_tag(:u, render(partial: "word", collection: ["d"], as: :item) || "none") %></div>
 "##;
 
 const BOOK: &str = r##"<p><%= mark %><%= book_counter + 1 %> <%= book.title %><%= " last" if book_counter + 1 == @books.size %></p>
 "##;
 
-const WORD: &str = r##"<i class="<%= item_counter.even? ? "e" : "o" %>"><%= item %></i>"##;
+const WORD: &str = r##"<i class="<%= item_counter.even? ? "e" : "o" %>"><%= item %><%= local_assigns[:tip] %></i>"##;
 
 const ANSWERS: &str = r##"require "test_helper"
 
@@ -51,12 +56,20 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
     Book.create!(title: "Emma")
     Book.create!(title: "Dune")
     get "/shelves"
-    assert_equal ["<p>#1 Dune</p><p>#2 Emma last</p>", '<i class="e">a</i><i class="o">&lt;b&gt;</i>', '<u><i class="e">c</i></u>'], shown
+    assert_equal ["<p>#1 Dune</p><p>#2 Emma last</p>", '<i class="e">a</i><i class="o">&lt;b&gt;</i>', '<u><i class="e">c</i></u>'] + WORDS, shown
   end
 
   test "an empty list shows nothing" do
     get "/shelves"
     assert_equal "", shown.first
   end
+
+  WORDS = [
+    '<i class="e">a1</i><i class="o">b1</i>1',
+    '<i class="e">aouter</i><i class="o">bouter</i>',
+    "none",
+    "<u>none</u>",
+    '<u><i class="e">d</i></u>'
+  ]
 end
 "##;

@@ -50,15 +50,29 @@ fn write(e: &mut Expr, builders: &mut Vec<(Symbol, Option<String>)>) {
         }
         return;
     }
-    let known = builders.len();
-    if let ExprNode::Send { method, args, block: Some(block), .. } = &*e.node
-        && let ExprNode::Lambda { params, .. } = &*block.node
+    if let ExprNode::Lambda { .. } = &*e.node {
+        return block_of(e, None, builders);
+    }
+    // Not every child alike: a block's receiver and arguments run outside it.
+    if let ExprNode::Send { recv, method, args, block: Some(block), .. } = &mut *e.node
+        && let ExprNode::Lambda { .. } = &*block.node
     {
-        // Another block's parameter of the name hides the builder.
-        for (i, param) in params.iter().enumerate() {
-            builders.push((param.clone(), (i == 0).then(|| partial(method.as_str(), args)).flatten()));
-        }
+        let given = partial(method.as_str(), args);
+        recv.iter_mut().chain(args.iter_mut()).for_each(|c| write(c, builders));
+        return block_of(block, given, builders);
     }
     e.node.for_each_child_mut(&mut |c| write(c, builders));
+}
+
+fn block_of(block: &mut Expr, given: Option<String>, builders: &mut Vec<(Symbol, Option<String>)>) {
+    let ExprNode::Lambda { params, extra_params, rest_param, block_param, block_locals, body, .. } = &mut *block.node else { return };
+    let known = builders.len();
+    // Another binding of the name hides the builder.
+    let named = params.iter().chain(rest_param.iter()).chain(block_param.iter()).chain(block_locals.iter());
+    builders.extend(named.chain(extra_params.iter().map(|p| &p.name)).map(|name| (name.clone(), None)));
+    if !params.is_empty() {
+        builders[known].1 = given;
+    }
+    write(body, builders);
     builders.truncate(known);
 }

@@ -478,7 +478,7 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         EscapeJavascript { text } if matches!(&*text.node, ExprNode::If { .. }) => {
             let ExprNode::If { cond, then_branch, else_branch } = &*text.node else { unreachable!() };
             let js = |text: &Expr| emit_view_helper_call(&EscapeJavascript { text }, ctx);
-            let node = ExprNode::If { cond: rewrite_helpers_in_expr(cond, ctx), then_branch: js(then_branch)?, else_branch: js(else_branch)? };
+            let node = ExprNode::If { cond: super::predicates::rewrite_predicates_in(&rewrite_helpers_in_expr(cond, ctx), ctx), then_branch: js(then_branch)?, else_branch: js(else_branch)? };
             Some(Expr { ty: Some(crate::ty::Ty::Str), ..Expr::new(text.span, node) })
         }
         EscapeJavascript { text } => {

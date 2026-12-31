@@ -24,6 +24,12 @@ pub(super) fn rewrite(app: &mut App) {
     }
 }
 
+fn writes(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Assign { .. } | ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. });
+    e.node.for_each_child(&mut |c| found = found || writes(c));
+    found
+}
+
 fn write(e: &mut Expr, assigned: &HashSet<Symbol>, own: &HashSet<Symbol>) {
     e.node.for_each_child_mut(&mut |c| write(c, assigned, own));
     let span = e.span;
@@ -49,18 +55,32 @@ fn write(e: &mut Expr, assigned: &HashSet<Symbol>, own: &HashSet<Symbol>) {
         // `object_name.to_s` in Rails, where `fields_for` would take a record here for the object.
         _ => at(ExprNode::StringInterp { parts: vec![InterpPart::Expr { expr: args[0].clone() }] }),
     };
-    // A select's choices may be a Hash too, ahead of its options.
-    let options = if method.as_str().ends_with("select") { 3 } else { 2 };
-    let given = args.iter_mut().skip(options).find_map(|arg| match &mut *arg.node {
-        ExprNode::Hash { entries, .. } => {
-            let object = entries.iter().position(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "object"))?;
-            Some(entries.remove(object).1)
-        }
+    // Rails reads `object:` in the options alone, and a select's choices or a check box's values may be Hashes too.
+    let options = match method.as_str() {
+        "select" | "time_zone_select" | "radio_button" => 3..4,
+        "label" => 2..4,
+        "collection_check_boxes" | "collection_checkboxes" | "collection_radio_buttons" => 5..6,
+        "grouped_collection_select" => 7..8,
+        _ => 2..3,
+    };
+    let is_object = |k: &Expr| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "object");
+    let held = |arg: &Expr| match &*arg.node {
+        ExprNode::Hash { entries, .. } => entries.iter().position(|(k, _)| is_object(k)),
+        _ => None,
+    };
+    let found = args.iter().enumerate().take(options.end).skip(options.start).find_map(|(at, arg)| held(arg).map(|entry| (at, entry)));
+    // Not one read before what an argument ahead of it writes.
+    if found.is_some() && args.iter().any(writes) {
+        return;
+    }
+    let given = found.and_then(|(at, entry)| match &mut *args[at].node {
+        ExprNode::Hash { entries, .. } => Some(entries.remove(entry).1),
         _ => None,
     });
     let record = given
-        .filter(|given| !matches!(&*given.node, ExprNode::Lit { value: Literal::Nil }))
-        .or_else(|| plain.filter(|name| assigned.contains(name)).map(|name| at(ExprNode::Ivar { name })));
+        .filter(|given| !crate::lower::view::is_falsy_lit(given))
+        // `book[]` is numbered by `@book`.
+        .or_else(|| plain.map(|name| Symbol::from(name.as_str().trim_end_matches("[]"))).filter(|name| assigned.contains(name)).map(|name| at(ExprNode::Ivar { name })));
     let field = at(ExprNode::Send {
         recv: Some(at(ExprNode::Var { id: VarId(0), name: Symbol::from(BUILDER) })),
         method: method.clone(),
