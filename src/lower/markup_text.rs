@@ -869,6 +869,7 @@ impl<'a> Body<'a> {
             // Not as `flow` left them: a later assignment of the template's own is not followed, and may hold text.
             let mut assigned = Vec::new();
             assigned_locals(shown, &mut assigned);
+            assigned.iter().for_each(|name| drop(self.lambdas.remove(name)));
             self.vars.extend(assigned.into_iter().map(|name| (name, Kind::Text)));
         }
         marks

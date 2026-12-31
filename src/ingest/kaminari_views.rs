@@ -19,7 +19,7 @@ use crate::App;
 use crate::controller_layout::controller_path;
 use crate::diagnostic::DiagnosticKind;
 use crate::dialect::View;
-use crate::expr::{Expr, ExprNode, Literal};
+use crate::expr::{Expr, ExprNode, InterpPart, Literal};
 use crate::ident::Symbol;
 use crate::span::Span;
 use crate::vfs::Vfs;
@@ -53,9 +53,9 @@ struct Config {
     left: String,
     right: String,
     param_name: String,
-    /// What the routes name in their paths, where Rails would put the page, with the view folders each one's controller shows.
+    /// What the routes name in their paths, where Rails would put the page or another param, with their controllers.
     in_paths: BTreeMap<String, BTreeSet<String>>,
-    controllers: BTreeSet<String>,
+    shown: ShownFrom,
     /// The folder of the template being read.
     folder: String,
 }
@@ -63,6 +63,14 @@ struct Config {
 struct Call {
     theme: Option<String>,
     options: BTreeMap<String, Expr>,
+}
+
+/// What the templates of a theme are handed beside the gem's own names, over all its calls.
+#[derive(Default)]
+struct Theme {
+    extra: BTreeSet<String>,
+    /// They ask which of them a call gave.
+    asks: bool,
 }
 
 pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
@@ -91,21 +99,14 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
         }
         return;
     };
-    config.controllers = app
-        .controllers
-        .iter()
-        .map(|c| controller_path(c.name.0.as_str()))
-        .collect();
+    config.shown = ShownFrom::of(app);
     for route in crate::lower::routes::flatten_routes(app) {
         for param in route.path_params {
-            let folders = config.in_paths.entry(param).or_default();
-            if !folders.contains(&controller_path(route.controller.0.as_str())) {
-                folders.extend(shown_folders(app, route.controller.0.as_str()));
-            }
+            config.in_paths.entry(param).or_default().insert(route.controller.0.to_string());
         }
     }
     // What the calls of one theme hand its templates beside the gem's own.
-    let mut themes: BTreeMap<Option<String>, BTreeSet<String>> = BTreeMap::new();
+    let mut themes: BTreeMap<Option<String>, Theme> = BTreeMap::new();
     for view in &app.views {
         config.folder = folder_of(view);
         for_each_call(&view.body, &mut |e| {
@@ -115,11 +116,11 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
                     .keys()
                     .filter(|key| !OPTIONS.contains(&key.as_str()))
                     .cloned();
-                themes.entry(call.theme).or_default().extend(extra);
+                themes.entry(call.theme).or_default().extra.extend(extra);
             }
         });
     }
-    themes.retain(|theme, extra| {
+    themes.retain(|theme, given| {
         let folder = folder(theme.as_deref());
         let mut wanted = vec!["paginator".to_string()];
         let mut seen = BTreeSet::new();
@@ -149,12 +150,13 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
             let Some(view) = app.views.iter().find(|v| v.name.as_str() == file) else {
                 return false;
             };
+            // Not the one asked for alone: a locale's own (`_paginator.en`) may show other tags.
             if name == "paginator" {
-                wanted.extend(
-                    TAGS.iter()
-                        .filter(|(tag, _)| names(&view.body, &format!("{tag}_tag")))
-                        .map(|(tag, _)| tag.to_string()),
-                );
+                let localized = format!("{file}.");
+                for view in app.views.iter().filter(|v| v.name.as_str() == file || v.name.as_str().starts_with(&localized)) {
+                    let used = TAGS.iter().filter(|(tag, _)| names(&view.body, &format!("{tag}_tag")));
+                    wanted.extend(used.map(|(tag, _)| tag.to_string()));
+                }
             }
         }
         // `_first_page.en`, a locale's own, too.
@@ -166,7 +168,8 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
             })
         }) {
-            write_template(&mut view.body, &folder, extra);
+            given.asks |= asks_what_is_given(&view.body);
+            write_template(&mut view.body, &folder, &given.extra);
         }
         true
     });
@@ -187,45 +190,120 @@ fn folder_of(view: &View) -> String {
         .to_string()
 }
 
-/// The view folders the controller `name` shows: its own, those of the classes above it, and those a string in any of
-/// them names (`render template: "articles/index"`).
-fn shown_folders(app: &App, name: &str) -> BTreeSet<String> {
-    fn strings(e: &Expr, wanted: &mut Vec<String>) {
-        if let ExprNode::Lit {
-            value: Literal::Str { value },
-        } = &*e.node
-            && let Some((folder, _)) = value.rsplit_once('/')
-        {
-            wanted.push(folder.to_string());
+/// Which controllers may show a template: those of the folder it is under, and the classes below them, unless anything
+/// else names that folder.
+#[derive(Default)]
+struct ShownFrom {
+    /// The controllers of each folder that has one.
+    of: BTreeMap<String, BTreeSet<String>>,
+    named_elsewhere: BTreeSet<String>,
+    /// A render of a name only known at run time: it may be any template.
+    any: bool,
+}
+
+impl ShownFrom {
+    fn of(app: &App) -> ShownFrom {
+        let mut shown = ShownFrom::default();
+        let last = |name: &str| name.rsplit("::").next().unwrap_or(name).to_string();
+        for controller in &app.controllers {
+            let name = controller.name.0.as_str();
+            let mut below = BTreeSet::from([name.to_string()]);
+            // By the last name alone: `BaseController` in `module Admin` is written without it.
+            while let Some(more) = app.controllers.iter().find(|c| {
+                !below.contains(c.name.0.as_str())
+                    && c.parent.as_ref().is_some_and(|parent| below.iter().any(|b| last(b) == last(parent.0.as_str())))
+            }) {
+                below.insert(more.name.0.to_string());
+            }
+            shown.of.entry(controller_path(name)).or_default().extend(below);
         }
-        e.node.for_each_child(&mut |c| strings(c, wanted));
-    }
-    let mut wanted = Vec::new();
-    let mut at = Some(name.to_string());
-    let mut above = 0;
-    while let Some(class) = at.take_if(|_| above < 16) {
-        wanted.push(controller_path(&class));
-        if let Some(controller) = app.controllers.iter().find(|c| c.name.0.as_str() == class) {
-            controller
-                .actions()
-                .for_each(|action| strings(&action.body, &mut wanted));
-            at = controller
-                .parent
-                .as_ref()
-                .map(|parent| parent.0.to_string());
+        let models: BTreeSet<String> = app.models.iter().map(|m| crate::naming::snake_case(&last(m.name.0.as_str()))).collect();
+        for controller in &app.controllers {
+            let own = controller_path(controller.name.0.as_str());
+            controller.actions().for_each(|action| shown.read(&action.body, Some(&own), &models));
         }
-        above += 1;
+        for view in &app.views {
+            let folder = folder_of(view);
+            let own = shown.owner(&folder);
+            shown.read(&view.body, own.as_deref(), &models);
+            // `render @shelves` shows `shelves/_shelf` from anywhere, and what it renders.
+            let one = crate::naming::singularize(folder.rsplit('/').next().unwrap_or(&folder));
+            let file = view.name.as_str().rsplit('/').next().unwrap_or_default();
+            if file.split('.').next() == Some(&format!("_{one}")) && (calls(&view.body) || names(&view.body, "render")) {
+                shown.named_elsewhere.extend(own);
+            }
+        }
+        let methods = app.library_classes.iter().flat_map(|lc| lc.methods()).chain(app.models.iter().flat_map(|m| m.methods()));
+        methods.for_each(|m| shown.read(&m.body, None, &models));
+        shown
     }
-    let mut shown = BTreeSet::new();
-    while let Some(folder) = wanted.pop() {
-        if shown.insert(folder.clone()) {
-            app.views
-                .iter()
-                .filter(|v| folder_of(v) == folder)
-                .for_each(|v| strings(&v.body, &mut wanted));
+
+    /// The folder with a controller that `folder` is, or is under.
+    fn owner(&self, folder: &str) -> Option<String> {
+        let mut above = Some(folder.trim_start_matches('/'));
+        while let Some(folder) = above {
+            if self.of.contains_key(folder) {
+                return Some(folder.to_string());
+            }
+            above = folder.rsplit_once('/').map(|(up, _)| up);
+        }
+        None
+    }
+
+    fn name(&mut self, text: &str, from: Option<&str>) {
+        if let Some(owner) = text.rsplit_once('/').and_then(|(folder, _)| self.owner(folder)) {
+            if from != Some(owner.as_str()) {
+                self.named_elsewhere.insert(owner);
+            }
         }
     }
-    shown
+
+    fn read(&mut self, e: &Expr, from: Option<&str>, models: &BTreeSet<String>) {
+        match &*e.node {
+            ExprNode::Lit { value: Literal::Str { value } } => self.name(value, from),
+            ExprNode::StringInterp { parts } => {
+                if let Some(InterpPart::Text { value }) = parts.first() {
+                    self.name(value, from);
+                }
+            }
+            ExprNode::Send { method, args, .. } if matches!(method.as_str(), "render" | "render_to_string") => {
+                for arg in args {
+                    match &*arg.node {
+                        ExprNode::Hash { entries, .. } => {
+                            let template = |key: &Expr| matches!(literal(key).as_deref(), Some("partial" | "template" | "action" | "file" | "layout"));
+                            self.any |= entries.iter().any(|(key, value)| template(key) && !told(value, models));
+                        }
+                        _ => self.any |= !told(arg, models),
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| self.read(c, from, models));
+    }
+
+    /// Whether a controller `routed` names may show a template of `folder`, for all this can tell.
+    fn may_be_by(&self, folder: &str, routed: &BTreeSet<String>) -> bool {
+        match self.owner(folder) {
+            None => true,
+            Some(owner) => self.any || self.named_elsewhere.contains(&owner) || self.of[&owner].iter().any(|c| routed.contains(c)),
+        }
+    }
+}
+
+/// Whether what a `render` is handed says which template it shows: a name written out, or a record or list of them.
+fn told(e: &Expr, models: &BTreeSet<String>) -> bool {
+    let a_model = |name: &str| models.contains(name) || models.contains(&crate::naming::singularize(name));
+    match &*e.node {
+        ExprNode::Lit { .. } | ExprNode::Ivar { .. } => true,
+        ExprNode::StringInterp { parts } => matches!(parts.first(), Some(InterpPart::Text { value }) if !value.is_empty()),
+        ExprNode::If { then_branch, else_branch, .. } => told(then_branch, models) && told(else_branch, models),
+        ExprNode::BoolOp { left, right, .. } => told(left, models) && told(right, models),
+        ExprNode::Var { name, .. } => a_model(name.as_str()),
+        ExprNode::Send { recv: None, method, args, .. } => args.is_empty() && a_model(method.as_str()),
+        ExprNode::Send { method, .. } => method.as_str() == "new" || a_model(method.as_str()),
+        _ => false,
+    }
 }
 
 /// Told here: a template's call of a helper nothing defines is emitted as written.
@@ -304,6 +382,12 @@ fn names(e: &Expr, name: &str) -> bool {
         matches!(&*e.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == name);
     e.node
         .for_each_child(&mut |c| found = found || names(c, name));
+    found
+}
+
+fn asks_what_is_given(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Defined { .. }) || matches!(&*e.node, ExprNode::Send { recv: None, method, .. } if matches!(method.as_str(), "local_assigns" | "binding"));
+    e.node.for_each_child(&mut |c| found = found || asks_what_is_given(c));
     found
 }
 
@@ -398,11 +482,17 @@ impl Call {
         let name = named
             .as_deref()
             .unwrap_or(config.param_name.trim_matches([':', '"', '\'']));
-        if config
-            .in_paths
-            .get(name)
-            .is_some_and(|folders| config.may_show(folders))
-        {
+        let mut in_path = vec![name.to_string()];
+        // A param given to every link, too: `params: { reader_id: 2 }` changes the path of `/readers/:reader_id/loans`.
+        if let Some(ExprNode::Hash { entries, .. }) = read.get("params").map(|params| &*params.node) {
+            in_path.extend(entries.iter().filter_map(|(key, _)| literal(key)));
+        }
+        if in_path.iter().any(|name| {
+            config
+                .in_paths
+                .get(name)
+                .is_some_and(|routed| config.shown.may_be_by(&config.folder, routed))
+        }) {
             return None;
         }
         let theme = match read.get("theme") {
@@ -525,10 +615,12 @@ fn code(source: &str, given: &[&Expr], span: Span) -> Expr {
     }
 }
 
-fn write_calls(e: &mut Expr, themes: &BTreeMap<Option<String>, BTreeSet<String>>, config: &Config) {
+fn write_calls(e: &mut Expr, themes: &BTreeMap<Option<String>, Theme>, config: &Config) {
     if is_call(e)
         && let Some(call) = Call::read(e, config)
-        && let Some(extra) = themes.get(&call.theme)
+        && let Some(Theme { extra, asks }) = themes.get(&call.theme)
+        // One not given is nil in the templates, which is not the same to `local_assigns.key?(:label)`.
+        && (!asks || extra.iter().all(|key| call.options.get(key).is_some_and(|value| !matches!(&*value.node, ExprNode::If { .. }))))
         && let ExprNode::Send { args, .. } = &*e.node
     {
         let mut given: Vec<&Expr> = vec![&args[0]];
@@ -557,15 +649,9 @@ fn write_calls(e: &mut Expr, themes: &BTreeMap<Option<String>, BTreeSet<String>>
         };
         let outer = asked("outer_window", &config.outer_window);
         let inner = asked("inner_window", &config.window);
-        // A side of no width takes the outer window's.
-        let side = |side: String| match side.parse::<u32>() {
-            Ok(0) => outer.clone(),
-            Ok(_) => side,
-            Err(_) => format!("({side} == 0 ? {outer} : {side})"),
-        };
         let (left, right) = (
-            side(asked("left", &config.left)),
-            side(asked("right", &config.right)),
+            asked("left", &config.left),
+            asked("right", &config.right),
         );
         let numbers = [
             asked("total_pages", "__given_0.total_pages"),
@@ -579,6 +665,7 @@ fn write_calls(e: &mut Expr, themes: &BTreeMap<Option<String>, BTreeSet<String>>
             asked("window", &inner),
             left,
             right,
+            outer,
         ];
         let extra: String = extra
             .iter()
@@ -714,20 +801,6 @@ fn rendered_block(e: &Expr) -> Option<&Expr> {
 }
 
 impl Config {
-    /// Whether the template being read is under one of `folders`, or under no controller's, which any may show.
-    fn may_show(&self, folders: &BTreeSet<String>) -> bool {
-        let mut above = Some(self.folder.as_str());
-        let mut owned = false;
-        while let Some(folder) = above {
-            if folders.contains(folder) {
-                return true;
-            }
-            owned = owned || self.controllers.contains(folder);
-            above = folder.rsplit_once('/').map(|(up, _)| up);
-        }
-        !owned
-    }
-
     /// None for a setting that is no literal here.
     fn read<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<Config> {
         let mut config = Config {
@@ -737,7 +810,7 @@ impl Config {
             right: "0".into(),
             param_name: ":page".into(),
             in_paths: BTreeMap::new(),
-            controllers: BTreeSet::new(),
+            shown: ShownFrom::default(),
             folder: String::new(),
         };
         let folder = dir.join("config/initializers");

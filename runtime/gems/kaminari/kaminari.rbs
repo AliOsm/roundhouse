@@ -35,7 +35,7 @@ module Kaminari
 
   module Helpers
     class Paginator
-      def initialize: (Integer total_pages, Integer number, untyped per_page, untyped remote, String path, Hash[String, untyped] query, Hash[Symbol, untyped] params, (Symbol | String) param_name, Integer window, Integer left, Integer right) -> void
+      def initialize: (Integer total_pages, Integer number, untyped per_page, untyped remote, String path, Hash[String, untyped] query, Hash[Symbol, untyped] params, (Symbol | String) param_name, Integer window, Integer left, Integer right, Integer outer) -> void
       def total_pages: () -> Integer
       def per_page: () -> untyped
       def remote: () -> untyped
@@ -47,14 +47,13 @@ module Kaminari
       def current_page: () -> Kaminari::Helpers::PageProxy
       def each_page: () { (Kaminari::Helpers::PageProxy) -> untyped } -> untyped
       def relevant_pages: () -> Array[Integer]
-      def gapped?: () -> bool
       def gap: () -> Kaminari::Helpers::Paginator
       def url_of: (Integer number) -> String
       def with_page: (Hash[untyped, untyped] params, Array[String] names, Integer? number) -> Hash[String, untyped]
     end
 
     class PageProxy
-      def initialize: (Kaminari::Helpers::Paginator paginator, Integer number) -> void
+      def initialize: (Kaminari::Helpers::Paginator paginator, Integer number, bool truncated) -> void
       def number: () -> Integer
       def current?: () -> bool
       def first?: () -> bool

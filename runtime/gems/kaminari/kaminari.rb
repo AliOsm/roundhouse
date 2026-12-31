@@ -28,7 +28,7 @@ module Kaminari
     def window(original, limit_value, offset_value, known_total)
       return original[offset_value, limit_value] || [] if known_total.nil?
       # A total larger than the Array says the app cut the page itself.
-      return original if known_total > original.length
+      return original.dup if known_total > original.length
       original.first(known_total)[offset_value, limit_value] || []
     end
 
@@ -39,7 +39,8 @@ module Kaminari
     end
 
     def limit(num)
-      PaginatableArray.new(@original, num.to_s.to_i, @offset_value, @known_total, true)
+      size = num.nil? ? Rails.application.default_per_page : num.to_s.to_i
+      PaginatableArray.new(@original, size, @offset_value, @known_total, true)
     end
 
     def offset(num)
@@ -71,7 +72,8 @@ module Kaminari
     def current_page
       paged!("current_page")
       raise ZeroPerPageOperation, "Current page was incalculable. Perhaps you called .per(0)?" if @limit_value == 0
-      @offset_value / @limit_value + 1
+      before = @offset_value < 0 ? 0 : @offset_value
+      before / @limit_value + 1
     end
 
     def next_page
@@ -100,14 +102,15 @@ module Kaminari
     end
 
     def to_a
-      @items
+      @items.dup
     end
 
     def to_ary
       @items
     end
 
-    def as_json(_options = nil)
+    def as_json(options = nil)
+      raise NotImplementedError, "as_json(…) of a Kaminari::PaginatableArray" unless options.nil? || options.empty?
       @items
     end
 
@@ -146,7 +149,7 @@ module Kaminari
     class Paginator
       attr_reader :total_pages, :per_page, :remote, :number, :window, :left, :right
 
-      def initialize(total_pages, number, per_page, remote, path, query, params, param_name, window, left, right)
+      def initialize(total_pages, number, per_page, remote, path, query, params, param_name, window, left, right, outer)
         @total_pages = total_pages
         @number = number
         @per_page = per_page
@@ -156,8 +159,9 @@ module Kaminari
         @params = params
         @param_name = param_name.to_s
         @window = window
-        @left = left
-        @right = right
+        # A side of no width takes the outer window's.
+        @left = left == 0 ? outer : left
+        @right = right == 0 ? outer : right
         @gapped = false
       end
 
@@ -166,20 +170,16 @@ module Kaminari
       end
 
       def current_page
-        PageProxy.new(self, @number)
+        PageProxy.new(self, @number, false)
       end
 
       def each_page
-        relevant_pages.each { |number| yield PageProxy.new(self, number) }
+        relevant_pages.each { |number| yield PageProxy.new(self, number, @gapped) }
       end
 
       def relevant_pages
         near = (1..@left + 1).to_a | (@number - @window - 1..@number + @window + 1).to_a | (@total_pages - @right..@total_pages).to_a
         near.sort.reject { |number| number < 1 || number > @total_pages }
-      end
-
-      def gapped?
-        @gapped
       end
 
       def gap
@@ -219,9 +219,11 @@ module Kaminari
     class PageProxy
       attr_reader :number
 
-      def initialize(paginator, number)
+      # `truncated`: the gap was the last tag shown as the loop came to the page, whatever is shown since.
+      def initialize(paginator, number, truncated)
         @paginator = paginator
         @number = number
+        @truncated = truncated
       end
 
       def current?
@@ -274,7 +276,7 @@ module Kaminari
       end
 
       def was_truncated?
-        @paginator.gapped?
+        @truncated
       end
 
       def display_tag?
