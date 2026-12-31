@@ -319,7 +319,7 @@ pub struct App {
     pub engine_importmaps: Vec<(String, Importmap)>,
     /// Kept apart from `importmap`, which an app without a `config/importmap.rb` has none of.
     #[serde(skip)]
-    pub importmap_tables: ImportmapTables,
+    pub asset_tables: AssetTables,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inertia: Option<InertiaConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1489,13 +1489,16 @@ pub struct Importmap {
     pub pins: Vec<ImportmapPin>,
 }
 
-/// What an `Importmap::Map` the app builds itself looks in, read only by a tree that ships one.
+/// What Propshaft looks up as the app runs, for the parts of the runtime that answer without its load path.
 #[derive(Clone, Debug, PartialEq, Default)]
-pub struct ImportmapTables {
+pub struct AssetTables {
     /// The app's JavaScript by its path in the source.
     pub files: Vec<String>,
     /// Each asset's logical path with its integrity.
     pub assets: Vec<(String, Option<String>)>,
+    /// The stylesheets under `app/assets` (`stylesheet_link_tag :app`), and every one served (`:all`), as the tag names them.
+    pub app_sheets: Vec<String>,
+    pub sheets: Vec<String>,
     /// Why the integrity algorithm could not be read.
     pub unread: Option<String>,
 }
@@ -1977,7 +1980,7 @@ impl App {
             generated_route_helper_calls: Vec::new(),
             importmap: None,
             engine_importmaps: Vec::new(),
-            importmap_tables: ImportmapTables::default(),
+            asset_tables: AssetTables::default(),
             inertia: None,
             vite_manifest: None,
             stylesheets: Vec::new(),

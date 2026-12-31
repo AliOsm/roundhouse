@@ -22876,6 +22876,10 @@ mod asset_host;
 mod jbuilder_forms_app;
 #[path = "emit_and_run/jbuilder_forms.rs"]
 mod jbuilder_forms;
+#[path = "support/propshaft_tags_app.rs"]
+mod propshaft_tags_app;
+#[path = "emit_and_run/propshaft_tags.rs"]
+mod propshaft_tags;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]

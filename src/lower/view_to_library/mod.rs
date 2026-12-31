@@ -1485,7 +1485,17 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         app_has_own_blank: lx.app_has_own_blank,
         ground_blank_calls: lx.ground_blank_calls,
         model_param_keys: lx.model_param_keys.clone(),
-        stylesheets: app.stylesheets.clone(),
+        stylesheets: if app.asset_tables.app_sheets.is_empty() { app.stylesheets.clone() } else { app.asset_tables.app_sheets.clone() },
+        every_stylesheet: {
+            let file = |s: &String| if s.ends_with(".css") { s.clone() } else { format!("{s}.css") };
+            let mut every = app.asset_tables.sheets.clone();
+            every.extend(app.stylesheets.iter().filter(|s| !app.asset_tables.sheets.contains(s)).cloned());
+            // As ingest ordered them where there is no load path to sort.
+            if !app.asset_tables.sheets.is_empty() {
+                every.sort_by_key(file);
+            }
+            every
+        },
         lexxy: app.gem_lock.as_ref().is_some_and(|lock| lock.has("lexxy")),
         lexxy_editor_adapter: app.gem_lock.as_ref().is_some_and(lexxy_uses_editor_adapter),
         partial_ivars: closures.clone(),
@@ -8714,6 +8724,8 @@ pub(super) struct ViewCtx {
     /// ...)` expansion: a `:app` symbol arg fans out to one call per
     /// stylesheet, mirroring how Rails' Propshaft resolves `:app`.
     pub(super) stylesheets: Vec<String>,
+    /// `:all`'s, which are the gems' and those outside `app/assets` too.
+    pub(super) every_stylesheet: Vec<String>,
     /// The app's rich-text editor is Lexxy — the `lexxy` gem is in its
     /// Gemfile.lock. Rails' `rich_text_area` then renders one
     /// `<lexxy-editor>` holding the call's block, where Trix renders a

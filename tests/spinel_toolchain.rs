@@ -279,6 +279,10 @@ mod asset_host;
 mod jbuilder_forms_app;
 #[path = "spinel_toolchain/jbuilder_forms.rs"]
 mod jbuilder_forms;
+#[path = "support/propshaft_tags_app.rs"]
+mod propshaft_tags_app;
+#[path = "spinel_toolchain/propshaft_tags.rs"]
+mod propshaft_tags;
 #[path = "support/command_argument_parens_app.rs"]
 mod command_argument_parens_app;
 #[path = "spinel_toolchain/command_argument_parens.rs"]

@@ -1,0 +1,13 @@
+module ActionView
+  module ViewHelpers
+    ASSET_INTEGRITY: Hash[String, String]
+    ALL_STYLESHEETS: Array[String]
+    APP_STYLESHEETS: Array[String]
+    def self.compute_asset_path: (untyped path, ?untyped _options) -> String
+    def self.all_stylesheets_paths: () -> Array[String]
+    def self.app_stylesheets_paths: () -> Array[String]
+    def self.asset_integrity: (untyped source, ?type: untyped) -> String?
+    def self.integrity_context?: () -> bool
+    def self.with_integrity: (untyped source, untyped opts, String type) -> Hash[Symbol, untyped]
+  end
+end

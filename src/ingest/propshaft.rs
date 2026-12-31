@@ -312,9 +312,8 @@ fn compile(logical: &str, bytes: &[u8], paths: &BTreeMap<String, String>) -> Vec
     let Some((regex, css)) = pattern(logical) else {
         return bytes.to_vec();
     };
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return bytes.to_vec();
-    };
+    // Each byte that is no UTF-8 stands as the character of its number in a private plane, and goes back as the byte.
+    let text = &readable(bytes);
     let directory = Path::new(logical)
         .parent()
         .unwrap_or(Path::new(""))
@@ -353,8 +352,21 @@ fn compile(logical: &str, bytes: &[u8], paths: &BTreeMap<String, String>) -> Vec
                 None => format!("{}{end}{newline}", &captures[1]),
             }
         })
-        .into_owned()
-        .into_bytes()
+        .chars()
+        .flat_map(|c| match (c as u32).checked_sub(STRAY_BYTE) {
+            Some(byte @ 0x80..=0xFF) => vec![byte as u8],
+            _ => c.to_string().into_bytes(),
+        })
+        .collect()
+}
+
+const STRAY_BYTE: u32 = 0x10_0000;
+
+fn readable(bytes: &[u8]) -> String {
+    bytes
+        .utf8_chunks()
+        .flat_map(|chunk| chunk.valid().chars().chain(chunk.invalid().iter().filter_map(|b| char::from_u32(STRAY_BYTE + u32::from(*b)))).collect::<Vec<_>>())
+        .collect()
 }
 
 fn app_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, importmap: bool) -> IngestResult<BTreeMap<String, Vec<u8>>> {
@@ -700,6 +712,31 @@ fn unread_algorithm(file: &Path) -> IngestError {
     }
 }
 
+/// The logical paths under `app/assets`, less the folder tailwindcss-rails takes off the load path.
+fn app_asset_names<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &crate::App) -> IngestResult<std::collections::BTreeSet<String>> {
+    let base = dir.join("app/assets");
+    let mut names = std::collections::BTreeSet::new();
+    if !vfs.is_dir(&base) {
+        return Ok(names);
+    }
+    let tailwind = app.gem_lock.as_ref().is_some_and(|lock| lock.has("tailwindcss-rails"));
+    for root in vfs.read_dir(&base)? {
+        let name = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if !vfs.is_dir(&root) || name.starts_with('.') || (tailwind && name == "tailwind") {
+            continue;
+        }
+        let mut found = BTreeMap::new();
+        collect(vfs, &root, &root, &mut found)?;
+        names.extend(found.into_keys());
+    }
+    Ok(names)
+}
+
+fn sheet_names<'a>(assets: impl Iterator<Item = &'a String>) -> Vec<String> {
+    // Whole where the name has a dot of its own, which the tag would read as an extension.
+    assets.filter_map(|path| path.strip_suffix(".css").map(|stem| if stem.contains('.') { path.clone() } else { stem.to_string() })).collect()
+}
+
 fn ruby_string(value: &str) -> String {
     format!("{value:?}").replace('#', "\\#")
 }
@@ -726,15 +763,17 @@ pub(super) fn ingest<V: Vfs + ?Sized>(
     let importmap = app.gem_lock.as_ref().is_some_and(|lock| lock.has("importmap-rails"));
     let assets = app_assets(vfs, dir, importmap)?;
     let paths = digested_paths(&assets, &version);
-    if importmap {
-        // Not reported here: only a map that enables integrity reads it, and `hash_pins` reports for the app's own.
+    {
+        // Not reported here: only what writes an integrity reads it, and `hash_pins` reports for the app's own map.
         let (algorithm, unread) = match integrity_algorithm(vfs, dir) {
             Ok(algorithm) => (algorithm, None),
             Err(error) => (None, Some(error.to_string())),
         };
         let hash = |logical: &str, bytes: &[u8]| algorithm.as_deref().map(|a| integrity(a, &compile(logical, bytes, &paths)));
-        app.importmap_tables = crate::app::ImportmapTables {
-            files: script_files(vfs, dir)?,
+        app.asset_tables = crate::app::AssetTables {
+            files: if importmap { script_files(vfs, dir)? } else { Vec::new() },
+            app_sheets: sheet_names(app_asset_names(vfs, dir, app)?.iter()),
+            sheets: sheet_names(assets.keys()),
             assets: assets.iter().map(|(logical, bytes)| (logical.clone(), hash(logical, bytes))).collect(),
             unread,
         };
