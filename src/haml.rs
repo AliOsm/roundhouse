@@ -871,9 +871,9 @@ struct PairKey {
     value_is_hash: bool,
 }
 
-/// In a method that takes everything, where a template may `yield` and pass a bare `**` on.
+/// In a loop of a method that takes everything, where a template may `yield`, `next` and pass a bare `**` on.
 fn parses(body: &str) -> bool {
-    ruby_prism::parse(format!("def _(*, **, &)\n_({body}\n)\nend").as_bytes()).errors().next().is_none()
+    ruby_prism::parse(format!("def _(*, **, &)\nwhile _\n_({body}\n)\nend\nend").as_bytes()).errors().next().is_none()
 }
 
 /// `body` read as the arguments of a call, which is what haml makes of it.
@@ -1389,10 +1389,11 @@ mod tests {
     #[test]
     fn attributes_ruby_cannot_read_are_reported() {
         for page in ["%p{ class: [ }", "%p{ class: [1 }", "%p{ a: 1 b: 2 }"] {
-            let (ruby, _) = compile_haml_mapped(page);
+            let ((ruby, _), gaps) = crate::ingest::survey::gaps_of(|| compile_haml_mapped(page));
             assert!(!ruby.contains("haml_attrs"), "{page}:\n{ruby}");
+            assert!(gaps.iter().any(|gap| gap.to_string().contains("haml attributes that don't parse")), "{page}: {gaps:?}");
         }
-        for page in ["%p{ class: yield }", "%p{ **given, a: 1 }", "%p{ a:, b: 1 }"] {
+        for page in ["%p{ title: (next if @last), b: @b }", "%p{ class: yield }", "%p{ **given, a: 1 }", "%p{ a:, b: 1 }"] {
             assert!(compile_haml_mapped(page).0.contains("haml_attrs"), "{page}");
         }
     }
