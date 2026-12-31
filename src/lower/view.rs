@@ -298,6 +298,10 @@ pub enum RenderPartial<'a> {
         /// An explicit `object:`, which Rails binds under the partial's
         /// `as:` name whatever `locals:` holds.
         object: Option<&'a Expr>,
+        /// Explicit `as:` override (`as: :item` or `as: "item"`), used when
+        /// `object:` is present to bind the object under `as_name` rather than
+        /// the partial's base name.
+        as_name: Option<&'a str>,
     },
     /// `render "lists/more", **more` (or `render "lists/more", a: 1, **more`) —
     /// a named partial whose locals arrive as a runtime Hash / keyword splat.
@@ -486,6 +490,7 @@ pub fn classify_render_partial<'a>(
                 arg: None,
                 locals: None,
                 object: None,
+                as_name: None,
             }),
             // Explicit kwarg form: `render partial: "x/y", collection: c,
             // as: :item` / `render partial: "x/y", item: rec`.
@@ -528,6 +533,7 @@ pub fn classify_render_partial<'a>(
                             arg,
                             locals: Some(entries),
                             object: None,
+                            as_name: None,
                         });
                     }
                     ExprNode::KeywordSplat { value } => {
@@ -795,6 +801,7 @@ fn classify_render_kwargs(entries: &[(Expr, Expr)]) -> Option<RenderPartial<'_>>
             arg: first_local,
             locals: locals_entries,
             object,
+            as_name,
         })
     }
 }

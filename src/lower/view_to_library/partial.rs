@@ -205,7 +205,7 @@ pub(super) fn emit_render_partial(rp: &RenderPartial<'_>, ctx: &ViewCtx) -> Opti
         // convention; additional hash entries get dropped today —
         // matches existing classifier policy). Its locals are bound as a
         // record render's are.
-        RenderPartial::Named { partial, arg, locals, object } => {
+        RenderPartial::Named { partial, arg, locals, object, as_name } => {
             let entries = locals.unwrap_or_default();
             let (module, stem) = super::partial_name_to_key(partial, &ctx.resource_dir, &ctx.partial_stems);
             let record: Option<String> = match ctx.strict_locals.get(&(module.clone(), stem.clone())) {
@@ -224,7 +224,7 @@ pub(super) fn emit_render_partial(rp: &RenderPartial<'_>, ctx: &ViewCtx) -> Opti
             // too, since a local after it may assign what it reads.
             if let Some(o) = object.filter(|_| !entries.is_empty()) {
                 if reads_without_effect(o, ctx) && entries.iter().all(|(_, v)| reads_without_effect(v, ctx)) {
-                    let call = named_partial_object_call(partial, *arg, *locals, Some(o), ctx)?;
+                    let call = named_partial_object_call(partial, *arg, *locals, Some(o), *as_name, ctx)?;
                     return Some(accumulator_append_call(call, ctx));
                 }
                 let mut binds = Vec::new();
@@ -240,18 +240,18 @@ pub(super) fn emit_render_partial(rp: &RenderPartial<'_>, ctx: &ViewCtx) -> Opti
                 let early = object_first.then(|| bind_object(&mut binds));
                 let bound = bind_local_values(entries, entries[0].1.span, ctx, &mut binds);
                 let object = early.unwrap_or_else(|| bind_object(&mut binds));
-                binds.push(accumulator_append_call(named_partial_object_call(partial, *arg, Some(&bound), Some(&object), ctx)?, ctx));
+                binds.push(accumulator_append_call(named_partial_object_call(partial, *arg, Some(&bound), Some(&object), *as_name, ctx)?, ctx));
                 return Some(seq(binds));
             }
             if !evaluated_out_of_order(entries, call_position(&module, &stem, record.as_deref(), ctx), ctx) {
-                let call = named_partial_object_call(partial, *arg, *locals, *object, ctx)?;
+                let call = named_partial_object_call(partial, *arg, *locals, *object, *as_name, ctx)?;
                 return Some(accumulator_append_call(call, ctx));
             }
             // The temps are named after the first local's value, as a
             // collection's are after the collection.
             let mut binds = Vec::new();
             let bound = bind_effectful_locals(entries, entries[0].1.span, ctx, &mut binds);
-            binds.push(accumulator_append_call(named_partial_object_call(partial, *arg, Some(&bound), *object, ctx)?, ctx));
+            binds.push(accumulator_append_call(named_partial_object_call(partial, *arg, Some(&bound), *object, *as_name, ctx)?, ctx));
             Some(seq(binds))
         }
         // `render "lists/more", **more` — bind the runtime locals hash once,
@@ -1501,10 +1501,11 @@ pub(super) fn named_partial_object_call(
     arg: Option<&Expr>,
     locals: Option<&[(Expr, Expr)]>,
     object: Option<&Expr>,
+    as_name: Option<&str>,
     ctx: &ViewCtx,
 ) -> Option<Expr> {
     match object {
-        Some(object) => named_partial_call_bound(partial, None, locals, None, Some(object), ctx),
+        Some(object) => named_partial_call_bound(partial, None, locals, None, Some(object), as_name, ctx),
         None => named_partial_call(partial, arg, locals, ctx),
     }
 }
@@ -1523,7 +1524,7 @@ pub(super) fn named_partial_call_with_record(
     record_override: Option<Expr>,
     ctx: &ViewCtx,
 ) -> Option<Expr> {
-    named_partial_call_bound(partial, arg, locals, record_override, None, ctx)
+    named_partial_call_bound(partial, arg, locals, record_override, None, None, ctx)
 }
 
 /// The named-partial call. A `record_override` is the captured block a
@@ -1536,6 +1537,7 @@ fn named_partial_call_bound(
     locals: Option<&[(Expr, Expr)]>,
     record_override: Option<Expr>,
     object: Option<&Expr>,
+    as_name: Option<&str>,
     ctx: &ViewCtx,
 ) -> Option<Expr> {
 
@@ -1587,11 +1589,12 @@ fn named_partial_call_bound(
             // partials.
             let record_override_given = record_override.is_some();
             // When `object:` targets a `**kwrest` partial whose slot 0 is NOT
-            // the object's local name (e.g. `(**attrs)` with `_rh_rec`, or
-            // `(title: "def", **attrs)`), bind slot 0 from `locals`/default and
-            // forward `<partial_base>: object` via `strict_kwargs` (where it
-            // lands in `named[1..]` if declared there, or in `**kwrest`).
-            let obj_local_name = base_name.trim_start_matches('_');
+            // the object's local name (`as:` or `<partial_base>`, e.g.
+            // `(**attrs)` with `_rh_rec`, or `(title: "def", **attrs)`), bind
+            // slot 0 from `locals`/default and forward `<obj_local_name>: object`
+            // via `strict_kwargs` (where it lands in `named[1..]` if declared
+            // there, or in `**kwrest`).
+            let obj_local_name = as_name.unwrap_or_else(|| base_name.trim_start_matches('_'));
             let kwrest_object_entry = if record_override.is_none()
                 && let Some(contract) = strict_decl
                 && contract.kwrest.is_some()

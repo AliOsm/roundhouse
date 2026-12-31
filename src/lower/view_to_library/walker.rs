@@ -2730,7 +2730,7 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
         && method.as_str() == "render"
         && block.is_none()
         && !ctx.is_local("render")
-        && let Some(crate::lower::view::RenderPartial::Named { partial, arg, locals, object }) =
+        && let Some(crate::lower::view::RenderPartial::Named { partial, arg, locals, object, as_name }) =
             classify_render_partial(
                 recv.as_ref(),
                 method.as_str(),
@@ -2753,6 +2753,7 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
             rewritten_arg.as_ref(),
             rewritten_locals.as_deref(),
             rewritten_object.as_ref(),
+            as_name,
             ctx,
         ) {
             let mut safe = view_helpers_call("raw", vec![call]);
@@ -2841,11 +2842,11 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
             if method.as_str() == "render" && !ctx.is_local("render") {
                 let is_local = |n: &str| ctx.is_local(n);
                 let is_options_ivar = |n: &str| ctx.is_options_ivar(n);
-                if let Some(crate::lower::view::RenderPartial::Named { partial, arg, locals, object }) =
+                if let Some(crate::lower::view::RenderPartial::Named { partial, arg, locals, object, as_name }) =
                     classify_render_partial(None, method.as_str(), args, None, &is_local, &is_options_ivar)
                 {
                     let render_ctx = ctx.for_render(args);
-                    if let Some(call) = super::partial::named_partial_object_call(partial, arg, locals, object, &render_ctx) {
+                    if let Some(call) = super::partial::named_partial_object_call(partial, arg, locals, object, as_name, &render_ctx) {
                         // Rails' `render` returns an html-safe SafeBuffer so
                         // callers that pass the fragment through a local or
                         // hash (`<%= filter[:fields] %>`, `<%= empty %>`) do

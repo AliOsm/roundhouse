@@ -501,6 +501,7 @@ fn interpret_render_call(
         let mut layout_name: Option<String> = None;
         let mut locals: HashMap<Symbol, Ty> = HashMap::default();
         let mut collection_ty: Option<Ty> = None;
+        let mut object_ty: Option<Ty> = None;
         let mut as_name: Option<Symbol> = None;
         for (k, v) in entries {
             let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
@@ -518,11 +519,18 @@ fn interpret_render_call(
                 "collection" => {
                     collection_ty = v.ty.clone();
                 }
-                "as" => {
-                    if let ExprNode::Lit { value: Literal::Sym { value } } = &*v.node {
+                "object" => {
+                    object_ty = v.ty.clone();
+                }
+                "as" => match &*v.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => {
                         as_name = Some(value.clone());
                     }
-                }
+                    ExprNode::Lit { value: Literal::Str { value } } => {
+                        as_name = Some(Symbol::from(value.as_str()));
+                    }
+                    _ => {}
+                },
                 "layout" => {
                     if let ExprNode::Lit { value: Literal::Str { value } } = &*v.node {
                         layout_name = Some(value.clone());
@@ -544,6 +552,12 @@ fn interpret_render_call(
                     .entry(Symbol::from(format!("{}_counter", local.as_str()).as_str()))
                     .or_insert(Ty::Int);
                 locals.entry(local).or_insert(elem_ty);
+            } else if let Some(obj) = object_ty {
+                let local = as_name.unwrap_or_else(|| {
+                    let base = name.rsplit('/').next().unwrap_or(&name);
+                    Symbol::from(base.trim_start_matches('_'))
+                });
+                locals.insert(local, obj);
             }
             let partial = resolve_partial_path(&name, current_view);
             return Some((Symbol::from(partial.as_str()), locals));

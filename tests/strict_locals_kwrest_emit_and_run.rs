@@ -694,9 +694,9 @@ puts "callee_shadowing_ok"
     assert_runs_clean_with_ruby_warnings(overlay, &script);
 }
 
-/// 7. Record renders (`render @item`) and `object:` renders
-///    (`render partial: "shared/card", object: @item`) targeting `**kwrest`
-///    partials (both `(**attrs)` and `(label:/title: "def", **attrs)`).
+/// 7. Record renders (`render @item`) and `object:` renders (both with and
+///    without `as:` and `locals:`) targeting `**kwrest` partials (`(**attrs)`,
+///    `(item:, **attrs)`, and `(label:/title: "def", **attrs)`).
 #[test]
 fn record_and_object_renders_into_kwrest_partials_e2e() {
     let overlay = emit_and_run::real_blog()
@@ -740,13 +740,21 @@ end
         .write(
             "app/views/shared/_card.html.erb",
             r#"<%# locals: (**attrs) %>
-<div class="obj-kw" id="<%= attrs[:id] %>"><%= attrs[:card].title %></div>
+<% obj = attrs[:badge] || attrs[:card] %>
+<div class="obj-kw" id="<%= attrs[:id] %>" data-keys="<%= attrs.keys.map(&:to_s).sort.join(",") %>"><%= obj.title %></div>
 "#,
         )
         .write(
             "app/views/shared/_titled_card.html.erb",
             r#"<%# locals: (title: "def", **attrs) %>
-<div class="obj-titled" data-title="<%= title %>" id="<%= attrs[:id] %>"><%= attrs[:titled_card].title %></div>
+<% obj = attrs[:badge] || attrs[:titled_card] %>
+<div class="obj-titled" data-title="<%= title %>" id="<%= attrs[:id] %>" data-keys="<%= attrs.keys.map(&:to_s).sort.join(",") %>"><%= obj.title %></div>
+"#,
+        )
+        .write(
+            "app/views/shared/_item_card.html.erb",
+            r#"<%# locals: (item:, **attrs) %>
+<div class="obj-as-item" data-extra="<%= attrs[:extra] %>" data-keys="<%= attrs.keys.map(&:to_s).sort.join(",") %>"><%= item.title %></div>
 "#,
         )
         .write(
@@ -755,8 +763,13 @@ end
 <%= render @item, label: "custom", tone: "warm" %>
 <%= render partial: "shared/card", object: @item %>
 <%= render partial: "shared/card", object: @item, locals: { id: "c1" } %>
+<%= render partial: "shared/card", object: @item, as: :badge %>
 <%= render partial: "shared/titled_card", object: @item %>
 <%= render partial: "shared/titled_card", object: @item, locals: { title: "custom", id: "tc1" } %>
+<%= render partial: "shared/titled_card", object: @item, as: :badge, locals: { title: "custom" } %>
+<%= render partial: "shared/titled_card", object: @item, as: "badge" %>
+<%= render partial: "shared/item_card", object: @item, as: :item %>
+<%= render partial: "shared/item_card", object: @item, as: :item, locals: { extra: "ok" } %>
 "#,
         );
 
@@ -765,10 +778,15 @@ end
 body = get_page("/cards/demo")
 raise "record default label:\n#{{body}}" unless body.include?('<div class="item-rec" data-label="def" data-tone="">Widget</div>')
 raise "record custom label:\n#{{body}}" unless body.include?('<div class="item-rec" data-label="custom" data-tone="warm">Widget</div>')
-raise "object kwrest-only bare:\n#{{body}}" unless body.include?('<div class="obj-kw" id="">Widget</div>')
-raise "object kwrest-only with locals:\n#{{body}}" unless body.include?('<div class="obj-kw" id="c1">Widget</div>')
-raise "object titled default:\n#{{body}}" unless body.include?('<div class="obj-titled" data-title="def" id="">Widget</div>')
-raise "object titled with locals:\n#{{body}}" unless body.include?('<div class="obj-titled" data-title="custom" id="tc1">Widget</div>')
+raise "object kwrest-only bare:\n#{{body}}" unless body.include?('<div class="obj-kw" id="" data-keys="card">Widget</div>')
+raise "object kwrest-only with locals:\n#{{body}}" unless body.include?('<div class="obj-kw" id="c1" data-keys="card,id">Widget</div>')
+raise "object kwrest-only with as: :badge:\n#{{body}}" unless body.include?('<div class="obj-kw" id="" data-keys="badge">Widget</div>')
+raise "object titled default:\n#{{body}}" unless body.include?('<div class="obj-titled" data-title="def" id="" data-keys="titled_card">Widget</div>')
+raise "object titled with locals:\n#{{body}}" unless body.include?('<div class="obj-titled" data-title="custom" id="tc1" data-keys="id,titled_card">Widget</div>')
+raise "object titled with as: :badge + locals:\n#{{body}}" unless body.include?('<div class="obj-titled" data-title="custom" id="" data-keys="badge">Widget</div>')
+raise "object titled with as: string bare:\n#{{body}}" unless body.include?('<div class="obj-titled" data-title="def" id="" data-keys="badge">Widget</div>')
+raise "object as: :item matching required slot 0 bare:\n#{{body}}" unless body.include?('<div class="obj-as-item" data-extra="" data-keys="">Widget</div>')
+raise "object as: :item matching required slot 0 with locals:\n#{{body}}" unless body.include?('<div class="obj-as-item" data-extra="ok" data-keys="extra">Widget</div>')
 puts "record_object_kwrest_ok"
 "#
     );
