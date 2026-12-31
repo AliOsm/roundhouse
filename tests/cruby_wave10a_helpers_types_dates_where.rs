@@ -5,9 +5,11 @@
 //!    instead of lowering to `ActiveSupport.date_days_ago` (`undefined method '-@' for Date`).
 //! 3. `ActiveRecord::Relation#where` / `find_by` / `where.not` unpack single Array SQL
 //!    conditions (`["LOWER(title) = ?", val]`, `["LOWER(title) = :t", { t: val }]`, `[]`).
-//! 4. `ActiveModel::Type::{Value, String, Integer, Float, Decimal, Date, DateTime}`,
-//!    `ActiveRecord::Type::{Float, Decimal, Date}`, and `ActiveSupport::TimeWithZone`
-//!    work on Ruby/JRuby and are reported as `ruby_family_runtime_constant` on Spinel.
+//! 4. `ActiveModel::Type::{Value, String, Integer, Float, Decimal, Date, DateTime}` and
+//!    `ActiveRecord::Type::{Float, Decimal, Date}` work on Ruby/JRuby and are reported as
+//!    `ruby_family_runtime_constant` on Spinel; `when ActiveSupport::TimeWithZone, Time`
+//!    folds the redundant `TimeWithZone` pattern into the shared `Time` arm while standalone
+//!    uses (`is_a?`, separate `when` arm) keep reporting the unresolved constant.
 //! 5. `helper_method` declared in a `lib/` concern included into a controller (transitively)
 //!    exposes view-visible controller methods in views and ViewComponent `helpers.<m>`, and
 //!    ViewComponent `helpers.request` / `helpers.params` / `helpers.<helper_method>` route
@@ -58,6 +60,50 @@ end
 "#,
         )
         .write(
+            "app/lib/sibling_concerns.rb",
+            r#"module UnusedHelperSibling
+  extend ActiveSupport::Concern
+
+  included do
+    helper_method :leaked_sibling_helper
+  end
+
+  def leaked_sibling_helper
+    "leaked_sibling"
+  end
+end
+
+module UsedSiblingConcern
+  def sibling_label
+    "sibling_ok"
+  end
+end
+"#,
+        )
+        .write(
+            "app/lib/prepended_chain.rb",
+            r#"module InnerPrependedHelper
+  extend ActiveSupport::Concern
+
+  included do
+    helper_method :prepended_tag
+  end
+
+  def prepended_tag
+    "prep_ok"
+  end
+end
+
+module OuterPrepender
+  prepend InnerPrependedHelper
+
+  def outer_tag
+    "outer_ok"
+  end
+end
+"#,
+        )
+        .write(
             "app/lib/card_base.rb",
             r#"class CardBase
   def helpers
@@ -75,16 +121,26 @@ end
 
   def render_card
     method_tag = helpers.request.get? ? "GET" : "OTHER"
-    "#{helpers.current_viewer_name}|#{helpers.current_policy_tag(@label)}|#{method_tag}|#{helpers.params["q"]}|#{helpers.controller_name}"
+    "#{helpers.current_viewer_name}|#{helpers.current_policy_tag(@label)}|#{helpers.prepended_tag}|#{method_tag}|#{helpers.params["q"]}|#{helpers.params[:q]}|#{helpers.controller_name}|#{helpers.sanitize("<b>ok</b>")}"
   end
 end
 "##,
         )
         .write(
             "app/lib/date_math_probe.rb",
-            r#"class DateMathProbe
+            r##"class CustomSuffixType < ActiveModel::Type::Value
+  def cast(value)
+    "#{value}!"
+  end
+end
+
+class DateMathProbe
   def self.diff_days(a, b)
     a - b
+  end
+
+  def self.typed_date_sub(other)
+    Date.new(2026, 5, 10) - other
   end
 
   def self.cast_all(raw_date, raw_dt, raw_dec, raw_float, ts)
@@ -106,23 +162,49 @@ end
       ActiveModel::Type::Value.new.cast(:raw),
       ActiveModel::Type.lookup(:date).cast(raw_date),
       ActiveRecord::Type::Date.new.cast(raw_date),
-      kind
+      kind,
+      CustomSuffixType.new.deserialize("hi"),
+      ActiveModel::Type::Decimal.new(scale: 2).cast("12.345"),
+      ActiveModel::Type.lookup(:decimal, scale: 2).cast("12.345")
     ]
   end
 end
-"#,
+"##,
         )
         .edit(
             "app/controllers/application_controller.rb",
             "class ApplicationController < ActionController::Base",
-            "class ApplicationController < ActionController::Base\n  include PolicyAuth",
+            "class ApplicationController < ActionController::Base\n  include PolicyAuth\n  include UsedSiblingConcern",
+        )
+        .write(
+            "config/initializers/prepender.rb",
+            "OuterPrepender.prepend(InnerPrependedHelper)\nApplicationController.prepend(OuterPrepender)\n",
         )
         .write(
             "app/controllers/probes_controller.rb",
-            r#"class ProbesController < ApplicationController
+            r##"class ProbesController < ApplicationController
+  helper_method :sanitize
+
   def show
+    @san_prefix = "ctl_san"
     @comp = GreetingComponent.new(label: "card")
     @ctl_tag = helpers.current_policy_tag("ctl")
+    render :show
+  end
+
+  private
+
+  def sanitize(text)
+    "#{@san_prefix}:#{text}"
+  end
+end
+"##,
+        )
+        .write(
+            "app/controllers/other_probes_controller.rb",
+            r#"class OtherProbesController < ApplicationController
+  def show
+    @comp = GreetingComponent.new(label: "other")
     render :show
   end
 end
@@ -130,23 +212,31 @@ end
         )
         .write(
             "app/views/probes/show.html.erb",
-            "<%= current_policy_tag(\"view\") %>::<%= @ctl_tag %>::<%= @comp.render_card %>\n",
+            "<%= current_policy_tag(\"view\") %>::<%= prepended_tag %>::<%= @ctl_tag %>::<%= @comp.render_card %>\n",
+        )
+        .write(
+            "app/views/other_probes/show.html.erb",
+            "<%= @comp.render_card %>\n",
         )
         .edit(
             "config/routes.rb",
             "root \"articles#index\"",
-            "root \"articles#index\"\n  get \"/probe\", to: \"probes#show\"",
+            "root \"articles#index\"\n  get \"/probe\", to: \"probes#show\"\n  get \"/other_probe\", to: \"other_probes#show\"",
         )
         .run_ruby(
             r##"
-# 1. Untyped Date - Date returns Rational day difference (not Date#date_days_ago crash).
+# 1. Untyped & statically typed Date - Date returns Rational day difference (not Date#date_days_ago crash).
 diff = DateMathProbe.diff_days(Date.new(2026, 5, 10), Date.new(2026, 5, 3))
 raise "Date - Date failed: #{diff.inspect}" unless diff == 7
 shifted = DateMathProbe.diff_days(Date.new(2026, 5, 10), 2)
 raise "Date - Integer failed: #{shifted.inspect}" unless shifted == Date.new(2026, 5, 8)
+typed_diff = DateMathProbe.typed_date_sub(Date.new(2026, 5, 3))
+raise "typed Date - Date failed: #{typed_diff.inspect}" unless typed_diff == 7
+typed_shifted = DateMathProbe.typed_date_sub(2)
+raise "typed Date - Integer failed: #{typed_shifted.inspect}" unless typed_shifted == Date.new(2026, 5, 8)
 
-# 2. ActiveModel::Type::* and ActiveSupport::TimeWithZone value constant.
-d, dt, dec, flt, str, i, raw, looked, ar_d, kind = DateMathProbe.cast_all("2026-05-01", "2026-05-01T12:00:00Z", "12.5", "3.25", Time.utc(2026, 5, 1))
+# 2. ActiveModel::Type::* (including Value#deserialize subclass dispatch & Decimal scale) and ActiveSupport::TimeWithZone.
+d, dt, dec, flt, str, i, raw, looked, ar_d, kind, custom_deser, scaled_dec, looked_scaled = DateMathProbe.cast_all("2026-05-01", "2026-05-01T12:00:00Z", "12.5", "3.25", Time.utc(2026, 5, 1))
 raise "Date cast failed: #{d.inspect}" unless d == Date.new(2026, 5, 1)
 raise "DateTime cast failed: #{dt.inspect}" unless dt.is_a?(Time)
 raise "Decimal cast failed: #{dec.inspect}" unless dec == 12.5
@@ -157,8 +247,11 @@ raise "Value cast failed: #{raw.inspect}" unless raw == :raw
 raise "lookup(:date) failed: #{looked.inspect}" unless looked == Date.new(2026, 5, 1)
 raise "ActiveRecord::Type::Date cast failed: #{ar_d.inspect}" unless ar_d == Date.new(2026, 5, 1)
 raise "TimeWithZone case failed: #{kind.inspect}" unless kind == "time"
+raise "Value#deserialize override failed: #{custom_deser.inspect}" unless custom_deser == "hi!"
+raise "Decimal(scale: 2) failed: #{scaled_dec.inspect}" unless scaled_dec == BigDecimal("12.35")
+raise "lookup(:decimal, scale: 2) failed: #{looked_scaled.inspect}" unless looked_scaled == BigDecimal("12.35")
 
-# 3. ActiveRecord::Relation#where / find_by / where.not with Array SQL conditions.
+# 3. ActiveRecord::Relation#where / find_by / find_sole_by / where.not with Array SQL conditions.
 Article.create!(title: "Alpha", body: "first article body")
 Article.create!(title: "Beta", body: "second article body")
 found_pos = Article.where(["LOWER(title) = ?", "alpha"]).to_a
@@ -171,8 +264,14 @@ found_not = Article.where.not(["LOWER(title) = ?", "alpha"]).to_a
 raise "where.not([sql, bind]) failed: #{found_not.map(&:title).inspect}" unless found_not.map(&:title) == ["Beta"]
 found_empty = Article.where([]).to_a
 raise "where([]) failed: #{found_empty.size}" unless found_empty.size == 2
+sole_empty = Article.where(title: "Alpha").find_sole_by([])
+raise "find_sole_by([]) failed: #{sole_empty.inspect}" unless sole_empty && sole_empty.title == "Alpha"
 
-# 4. Controller-included lib concern helper_method in view AND ViewComponent helpers.<m> / helpers.request / helpers.params.
+# 4. Controller-included lib concern helper_method (including transitive prepend), sibling non-leakage,
+#    helpers.params[:q] Symbol key, and controller-scoped helper_method :sanitize dispatch vs fallback.
+raise "unused sibling helper leaked" if ActionController::Base.rh_controller_helper_methods.key?("leaked_sibling_helper")
+raise "unused gem helper leaked" if ActionController::Base.rh_controller_helper_methods.key?("should_not_leak")
+
 status, _headers, body = Main.run_rack({
   "REQUEST_METHOD" => "GET",
   "PATH_INFO" => "/probe",
@@ -180,7 +279,16 @@ status, _headers, body = Main.run_rack({
   "rack.input" => StringIO.new("")
 })
 html = body.each.to_a.join
-raise "probe status=#{status} body=#{html.inspect}" unless status == 200 && html.include?("allowed:view::allowed:ctl::Ada|allowed:card|GET|hello|probes")
+raise "probe status=#{status} body=#{html.inspect}" unless status == 200 && html.include?("allowed:view::prep_ok::allowed:ctl::Ada|allowed:card|prep_ok|GET|hello|hello|probes|ctl_san:")
+
+status2, _headers2, body2 = Main.run_rack({
+  "REQUEST_METHOD" => "GET",
+  "PATH_INFO" => "/other_probe",
+  "QUERY_STRING" => "q=world",
+  "rack.input" => StringIO.new("")
+})
+html2 = body2.each.to_a.join
+raise "other_probe status=#{status2} body=#{html2.inspect}" unless status2 == 200 && html2.include?("Ada|allowed:other|prep_ok|GET|world|world|other_probes|") && !html2.include?("ctl_san:")
 
 puts "wave10a_ok"
 "##,
@@ -237,8 +345,43 @@ end
 }
 
 #[test]
-fn spinel_reports_overlay_only_types_and_time_with_zone() {
-    let (_, errors) = emit_and_run::real_blog()
+fn time_with_zone_errors_outside_shared_time_when_arm() {
+    let (_, is_a_errors) = emit_and_run::real_blog()
+        .write(
+            "app/lib/twz_is_a_probe.rb",
+            r#"class TwzIsAProbe
+  def self.zoned?
+    Time.current.is_a?(ActiveSupport::TimeWithZone)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        is_a_errors.iter().any(|e| e.contains("ActiveSupport::TimeWithZone")),
+        "expected is_a?(ActiveSupport::TimeWithZone) to report an error, got: {is_a_errors:#?}"
+    );
+
+    let (_, split_arm_errors) = emit_and_run::real_blog()
+        .write(
+            "app/lib/twz_split_arm_probe.rb",
+            r#"class TwzSplitArmProbe
+  def self.label
+    case Time.current
+    when ActiveSupport::TimeWithZone then "zoned"
+    when Time then "time"
+    end
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        split_arm_errors.iter().any(|e| e.contains("ActiveSupport::TimeWithZone")),
+        "expected separate `when ActiveSupport::TimeWithZone` arm to report an error, got: {split_arm_errors:#?}"
+    );
+
+    let (_, spinel_errors) = emit_and_run::real_blog()
         .write(
             "app/lib/type_probe.rb",
             r#"class TypeProbe
@@ -253,11 +396,45 @@ end
         )
         .emit(BuildTarget::Spinel);
     assert!(
-        errors.iter().any(|e| e.contains("ActiveSupport::TimeWithZone")),
-        "expected Spinel to report ActiveSupport::TimeWithZone unsupported, got: {errors:#?}"
+        spinel_errors.iter().any(|e| e.contains("ActiveSupport::TimeWithZone")),
+        "expected Spinel to report standalone ActiveSupport::TimeWithZone, got: {spinel_errors:#?}"
     );
     assert!(
-        errors.iter().any(|e| e.contains("ActiveModel::Type::Date")),
-        "expected Spinel to report ActiveModel::Type::Date unsupported, got: {errors:#?}"
+        spinel_errors.iter().any(|e| e.contains("ActiveModel::Type::Date")),
+        "expected Spinel to report ActiveModel::Type::Date unsupported, got: {spinel_errors:#?}"
     );
+
+    // A user-defined lexical `ActiveSupport::TimeWithZone` must not be folded away.
+    let run = emit_and_run::real_blog()
+        .write(
+            "app/lib/custom_twz_probe.rb",
+            r#"module CustomTwzSpace
+  module ActiveSupport
+    class TimeWithZone
+    end
+  end
+
+  class Matcher
+    def self.classify(val)
+      case val
+      when ActiveSupport::TimeWithZone, Time
+        "matched"
+      else
+        "other"
+      end
+    end
+  end
+end
+"#,
+        )
+        .run_ruby(
+            r#"
+raise "custom class lost" unless CustomTwzSpace::Matcher.classify(CustomTwzSpace::ActiveSupport::TimeWithZone.new) == "matched"
+raise "Time lost" unless CustomTwzSpace::Matcher.classify(Time.utc(2026, 5, 1)) == "matched"
+raise "other failed" unless CustomTwzSpace::Matcher.classify("nope") == "other"
+puts "custom_twz_ok"
+"#,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("custom_twz_ok"), "{}", run.stdout);
 }

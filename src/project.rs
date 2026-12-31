@@ -12363,6 +12363,16 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         for declarer in declarers {
             entry.insert(declarer.0.as_str().to_string());
         }
+        match crate::ingest::helper_method_scope::Exposing::of(app, method).controllers() {
+            Some(indices) => {
+                for &idx in indices {
+                    entry.insert(app.controllers[idx].name.0.as_str().to_string());
+                }
+            }
+            None => {
+                entry.insert(crate::ingest::helper_method_scope::EVERY_CONTROLLER.to_string());
+            }
+        }
     }
     for (method, owner) in &app.helper_method_index {
         if controller_names.contains(owner) {

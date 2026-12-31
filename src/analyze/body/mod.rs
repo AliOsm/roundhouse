@@ -5408,12 +5408,19 @@ impl<'a> BodyTyper<'a> {
 
             ExprNode::Case { scrutinee, arms } => {
                 self.analyze_expr(scrutinee, ctx);
-                let mut branch_tys = Vec::new();
                 for arm in arms.iter_mut() {
-                    let pred = if let crate::expr::Pattern::Expr { expr: class } = &mut arm.pattern
+                    if let crate::expr::Pattern::Expr { expr: class } = &mut arm.pattern
                         && matches!(&*class.node, ExprNode::Const { .. })
                     {
                         self.analyze_expr(class, ctx);
+                    }
+                }
+                self.drop_redundant_time_with_zone_arms(arms);
+                let mut branch_tys = Vec::new();
+                for arm in arms.iter_mut() {
+                    let pred = if let crate::expr::Pattern::Expr { expr: class } = &arm.pattern
+                        && matches!(&*class.node, ExprNode::Const { .. })
+                    {
                         let reader = |name: &Symbol| self.self_attribute_ty(name, ctx);
                         (self.is_class_object(class, ctx)
                             && !self.owns_operator(class.ty.as_ref(), &Symbol::from("==="), true)).then(|| {
@@ -10519,6 +10526,87 @@ fn time_parse_ty(recv: &Expr, method: &Symbol, args: &[Expr]) -> Option<Ty> {
 }
 
 impl BodyTyper<'_> {
+    /// `when ActiveSupport::TimeWithZone, Time` shares one arm for both names:
+    /// Roundhouse represents zoned times as `Time`, so when `ActiveSupport::TimeWithZone`
+    /// is unmodeled (not an app-defined class) and shares a `when` clause with Ruby's
+    /// `Time` (separated only by pure constant/literal patterns), drop the redundant
+    /// `TimeWithZone` arm so `when Time` handles both without inventing an empty
+    /// `ActiveSupport::TimeWithZone` class. Standalone uses (`is_a?`, a `when` arm of
+    /// its own) remain unresolved errors.
+    fn drop_redundant_time_with_zone_arms(&self, arms: &mut Vec<crate::expr::Arm>) {
+        let is_unmodeled_twz = |arm: &crate::expr::Arm| -> bool {
+            if arm.guard.is_some() {
+                return false;
+            }
+            let crate::expr::Pattern::Expr { expr } = &arm.pattern else {
+                return false;
+            };
+            let ExprNode::Const { path } = &*expr.node else {
+                return false;
+            };
+            if written_class_id(path).0.as_str() != "ActiveSupport::TimeWithZone" {
+                return false;
+            }
+            matches!(expr.ty.as_ref(), Some(Ty::Var { .. }))
+                || (expr.decisions & crate::expr::RESOLVED_CLASS_REF == 0
+                    && !self.classes().contains_key(&ClassId(Symbol::from("ActiveSupport::TimeWithZone"))))
+        };
+        let is_ruby_time = |arm: &crate::expr::Arm| -> bool {
+            if arm.guard.is_some() {
+                return false;
+            }
+            let crate::expr::Pattern::Expr { expr } = &arm.pattern else {
+                return false;
+            };
+            let ExprNode::Const { path } = &*expr.node else {
+                return false;
+            };
+            if written_class_id(path).0.as_str() != "Time" {
+                return false;
+            }
+            crate::expr::ExprCold::diagnostic(&expr.cold).is_none()
+                && matches!(
+                    expr.ty.as_ref(),
+                    Some(Ty::Class { id, args }) if args.is_empty() && id.0.as_str() == "Time"
+                )
+        };
+        let is_pure_pattern = |arm: &crate::expr::Arm| -> bool {
+            match &arm.pattern {
+                crate::expr::Pattern::Lit { .. } => true,
+                crate::expr::Pattern::Expr { expr } => matches!(&*expr.node, ExprNode::Const { .. }),
+                _ => false,
+            }
+        };
+        let same_when_arm = |a: &crate::expr::Arm, b: &crate::expr::Arm| -> bool {
+            a.guard.is_none()
+                && b.guard.is_none()
+                && a.body.span == b.body.span
+                && a.body == b.body
+        };
+
+        let mut drop_indices = Vec::new();
+        for (i, arm) in arms.iter().enumerate() {
+            if !is_unmodeled_twz(arm) {
+                continue;
+            }
+            let has_sibling_time = arms.iter().enumerate().any(|(j, other)| {
+                if j == i || !is_ruby_time(other) || !same_when_arm(arm, other) {
+                    return false;
+                }
+                let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                arms[lo + 1..hi]
+                    .iter()
+                    .all(|mid| same_when_arm(arm, mid) && is_pure_pattern(mid))
+            });
+            if has_sibling_time {
+                drop_indices.push(i);
+            }
+        }
+        for i in drop_indices.into_iter().rev() {
+            arms.remove(i);
+        }
+    }
+
     // A declared constructor can return another class. Only the default
     // Class#new operation promises an instance of the receiving class.
     fn defines_class_method(&self, ty: Option<&Ty>, name: &str) -> bool {

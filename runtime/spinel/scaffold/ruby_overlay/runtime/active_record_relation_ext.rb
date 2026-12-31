@@ -1350,7 +1350,7 @@ module ActiveRecord
 
     def add_condition(condition, args, negate)
       if condition.is_a?(Array) && args.empty?
-        return self if condition.empty?
+        return false if condition.empty?
         condition, *args = condition if condition[0].is_a?(String)
       end
       return rh_shared_add_condition(condition, args, negate) if @__rh_cond_resolved

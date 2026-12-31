@@ -30,6 +30,7 @@ use super::library_class::{
     classify_class_file_with_siblings, ingest_concern_class_method_spans,
     ingest_concern_filters, ingest_concern_included_redefs,
     ingest_concern_model_items_with_constants, ingest_helper_method_names,
+    ingest_helper_method_names_by_module,
     ingest_library_classes, ingest_library_classes_beside, ingest_nested_library_classes,
     ingest_rails_application_singleton_methods,
 };
@@ -1678,7 +1679,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         boot_required.iter().chain(&required_lib_files).cloned().collect(),
     ));
     let mut held_aliases: Vec<super::inherited_alias::Held> = Vec::new();
-    let mut pending_lib_helper_methods: Vec<(Vec<crate::ident::ClassId>, Vec<crate::ident::Symbol>)> = Vec::new();
+    let mut pending_lib_helper_methods: Vec<(crate::ident::ClassId, Vec<crate::ident::Symbol>)> = Vec::new();
     for (sub, support_dir, entries) in support_batches {
         let sub = sub.as_str();
         for entry in entries {
@@ -1969,15 +1970,9 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                         app.concern_included_redefs.entry(id).or_default().push(name);
                     }
                     concern_enums.extend(append_concern_items(&mut app, scan, |_| true));
-                    let helper_names = ingest_helper_method_names(&source);
-                    if !helper_names.is_empty() {
-                        let declarers: Vec<crate::ident::ClassId> = app.library_classes[start..]
-                            .iter()
-                            .filter(|lc| lc.is_module)
-                            .map(|lc| lc.name.clone())
-                            .collect();
-                        if !declarers.is_empty() {
-                            pending_lib_helper_methods.push((declarers, helper_names));
+                    for (declarer, helper_names) in ingest_helper_method_names_by_module(&source) {
+                        if !helper_names.is_empty() {
+                            pending_lib_helper_methods.push((declarer, helper_names));
                         }
                     }
                 }
@@ -3091,6 +3086,20 @@ end
                 for inc in lc.includes() {
                     push_lexical(lc.name.0.as_str(), inc.0.as_str(), &mut queue);
                 }
+                for call in lc.calls() {
+                    if let crate::expr::ExprNode::Send { recv: None, method, args, .. } = &*call.node
+                        && method.as_str() == "prepend"
+                    {
+                        for arg in args {
+                            if let crate::expr::ExprNode::Const { path } = &*arg.node {
+                                let joined: String = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+                                if !joined.trim_start_matches("::").is_empty() {
+                                    push_lexical(lc.name.0.as_str(), &joined, &mut queue);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             for mixin in app
                 .module_mixins
@@ -3100,13 +3109,9 @@ end
                 queue.push(mixin.module.as_str().trim_start_matches("::").to_string());
             }
         }
-        for (declarers, names) in pending_lib_helper_methods {
-            let active: Vec<crate::ident::ClassId> = declarers
-                .into_iter()
-                .filter(|d| reachable_modules.contains(d.0.as_str().trim_start_matches("::")))
-                .collect();
-            if !active.is_empty() {
-                app.declare_helper_methods(names, &active);
+        for (declarer, names) in pending_lib_helper_methods {
+            if reachable_modules.contains(declarer.0.as_str().trim_start_matches("::")) {
+                app.declare_helper_methods(names, &[declarer]);
             }
         }
     }

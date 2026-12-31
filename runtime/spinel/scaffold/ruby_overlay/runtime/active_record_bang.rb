@@ -2966,10 +2966,21 @@ end
 module ActiveModel
   module Type
     class Value
+      attr_reader :precision, :scale, :limit
+
+      def initialize(precision: nil, limit: nil, scale: nil)
+        @precision = precision
+        @limit = limit
+        @scale = scale
+      end
+
       def cast(value)
         value
       end
-      alias_method :deserialize, :cast
+
+      def deserialize(value)
+        cast(value)
+      end
     end unless const_defined?(:Value, false)
 
     class Boolean < Value
@@ -2980,7 +2991,6 @@ module ActiveModel
         return nil if value.nil? || value == ""
         !FALSE_VALUES.include?(value)
       end
-      alias_method :deserialize, :cast
     end unless const_defined?(:Boolean, false)
 
     class Integer < Value
@@ -2988,7 +2998,6 @@ module ActiveModel
         return nil if value.nil? || value == ""
         ActiveSupport.cast_integer(value)
       end
-      alias_method :deserialize, :cast
     end unless const_defined?(:Integer, false)
 
     class Float < Value
@@ -2996,29 +3005,29 @@ module ActiveModel
         return nil if value.nil? || value == ""
         ActiveSupport.cast_float(value)
       end
-      alias_method :deserialize, :cast
     end unless const_defined?(:Float, false)
 
     class Decimal < Value
       def cast(value)
         return nil if value.nil? || value == ""
-        ActiveSupport.cast_decimal(value)
+        if !@scale.nil? && ActiveSupport.respond_to?(:cast_decimal_to_scale)
+          ActiveSupport.cast_decimal_to_scale(value, @scale)
+        else
+          ActiveSupport.cast_decimal(value)
+        end
       end
-      alias_method :deserialize, :cast
     end unless const_defined?(:Decimal, false)
 
     class Date < Value
       def cast(value)
         ActiveSupport.cast_date(value)
       end
-      alias_method :deserialize, :cast
     end unless const_defined?(:Date, false)
 
     class DateTime < Value
       def cast(value)
         ActiveSupport.cast_datetime(value)
       end
-      alias_method :deserialize, :cast
     end unless const_defined?(:DateTime, false)
 
     class String < Value
@@ -3026,27 +3035,22 @@ module ActiveModel
         return nil if value.nil?
         ActiveSupport.cast_string(value)
       end
-      alias_method :deserialize, :cast
     end unless const_defined?(:String, false)
 
-    def self.lookup(name, **_kwargs)
-      case name.to_sym
-      when :boolean then Boolean.new
-      when :integer then Integer.new
-      when :float then Float.new
-      when :decimal then Decimal.new
-      when :date then Date.new
-      when :datetime then DateTime.new
-      when :string then String.new
-      else Value.new
+    def self.lookup(name, **kwargs)
+      klass = case name.to_sym
+      when :boolean then Boolean
+      when :integer then Integer
+      when :float then Float
+      when :decimal then Decimal
+      when :date then Date
+      when :datetime then DateTime
+      when :string then String
+      else Value
       end
+      kwargs.empty? ? klass.new : klass.new(**kwargs)
     end unless respond_to?(:lookup)
   end
-end
-
-module ActiveSupport
-  class TimeWithZone
-  end unless const_defined?(:TimeWithZone, false)
 end
 
 module ActiveRecord

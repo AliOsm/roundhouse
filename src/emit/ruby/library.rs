@@ -10417,6 +10417,8 @@ fn rewrite_helper_calls(
             *expr = crate::lower::view::pluralize_helper_call(args.pop().unwrap(), word, plural);
             return;
         }
+        let mut rewritten_helpers_params = false;
+        let mut dispatch_view_visible_helper = false;
         if let ExprNode::Send { recv: Some(r), method, args, block, .. } = &mut *expr.node {
             let bare_helpers = matches!(&*r.node,
                 ExprNode::Send { recv: None, method: h, args, block: None, .. }
@@ -10432,13 +10434,15 @@ fn rewrite_helper_calls(
                     *r.node = ExprNode::Const {
                         path: vec![Symbol::from("ActionController"), Symbol::from("Current")],
                     };
-                } else if (matches!(
+                } else if matches!(
                     method.as_str(),
                     "cookies" | "session" | "flash" | "params" | "controller_path" | "controller_name" | "action_name"
                 ) && args.is_empty()
-                    && block.is_none())
-                    || view_visible.contains(method)
+                    && block.is_none()
                 {
+                    if method.as_str() == "params" {
+                        rewritten_helpers_params = true;
+                    }
                     *r.node = ExprNode::Send {
                         recv: Some(Expr::new(
                             span,
@@ -10451,10 +10455,58 @@ fn rewrite_helper_calls(
                         block: None,
                         parenthesized: false,
                     };
+                } else if view_visible.contains(method) {
+                    if MARKS_AT_RUN_TIME.with(|m| m.get()) {
+                        dispatch_view_visible_helper = true;
+                    } else if !is_framework_view_helper(method.as_str()) {
+                        *r.node = ExprNode::Send {
+                            recv: Some(Expr::new(
+                                span,
+                                ExprNode::Const {
+                                    path: vec![Symbol::from("ActionController"), Symbol::from("Current")],
+                                },
+                            )),
+                            method: Symbol::from("controller"),
+                            args: vec![],
+                            block: None,
+                            parenthesized: false,
+                        };
+                    } else {
+                        *r.node = ExprNode::Const { path: view_helpers_path() };
+                    }
                 } else {
                     *r.node = ExprNode::Const { path: view_helpers_path() };
                 }
             }
+        }
+        if rewritten_helpers_params {
+            expr.ty = Some(crate::ty::Ty::Hash {
+                key: std::sync::Arc::new(crate::ty::Ty::Str),
+                value: std::sync::Arc::new(crate::ty::Ty::Class {
+                    id: ClassId(Symbol::from("Roundhouse::ParamValue")),
+                    args: vec![].into(),
+                }),
+            });
+        } else if dispatch_view_visible_helper {
+            let span = expr.span;
+            let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
+            let ExprNode::Send { method, mut args, block, .. } = node else { unreachable!() };
+            args.insert(
+                0,
+                Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Sym { value: method } }),
+            );
+            *expr.node = ExprNode::Send {
+                recv: Some(Expr::new(
+                    span,
+                    ExprNode::Const {
+                        path: vec![Symbol::from("ActionController"), Symbol::from("Current")],
+                    },
+                )),
+                method: Symbol::from("dispatch_helper"),
+                args,
+                block,
+                parenthesized: true,
+            };
         }
     }
 
