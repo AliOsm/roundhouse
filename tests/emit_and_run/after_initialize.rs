@@ -550,3 +550,32 @@ print Shipment.order(:id).pluck(:status).join(",") + "|" + BootLog.entries.join(
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
+
+/// `ActiveRecord::QueryLogs` settings only write comments into the SQL, as the `query_log_tags` settings do; the rest of
+/// the callback runs, and one whose value calls the app is still reported.
+#[test]
+fn a_callback_that_sets_the_query_logs_tags_is_not_reported() {
+    let tags = r#"Rails.application.config.after_initialize do
+  next unless Rails.application.config.active_record.query_log_tags_enabled
+
+  ActiveRecord::QueryLogs.taggings = ActiveRecord::QueryLogs.taggings.merge(
+    desk: ->(context) { context[:controller]&.class&.name }
+  )
+  ActiveRecord::QueryLogs.tags = [:application, :desk]
+end
+"#;
+    let both = r#"Rails.application.config.after_initialize do
+  ActiveRecord::QueryLogs.tags = [:application]
+  $desks_opened = 2
+end
+"#;
+    base()
+        .write("config/initializers/tags.rb", tags)
+        .write("config/initializers/both.rb", both)
+        .run_ruby(&format!("{SERVE}raise $desks_opened.inspect unless $desks_opened == 2\n"))
+        .assert_passes();
+    let (_tree, errors) = base()
+        .write("config/initializers/tags.rb", "Rails.application.config.after_initialize do\n  ActiveRecord::QueryLogs.tags = Missing.tags\nend\n")
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("after_initialize callback call") || e.contains("Missing")), "{errors:?}");
+}
