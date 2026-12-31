@@ -246,7 +246,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         })
         .map(|m| m.name.as_str().to_string())
         .collect();
-    let helpers = if binder.is_some() { constructor_helpers(class)? } else { Default::default() };
+    let (helpers, receiver_init) = constructor_helpers(class, &static_method_names)?;
 
     // `mutates_self` flag is filled by `analyze::mutates_self::propagate`
     // alongside the str_color pass in `emit/rust.rs`'s transform
@@ -288,6 +288,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     }
     let names = binder.map(|b| (0..b.names.len()).map(|i| crate::emit::shared::class_param_name(b, i)).collect::<Vec<_>>())
         .unwrap_or_default();
+    let mut predicates = Vec::new();
     let (params, bounds) = if names.is_empty() {
         (String::new(), String::new())
     } else {
@@ -299,7 +300,23 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                 let param = (class.name.clone(), i);
                 if ctx.generic_hash_keys.contains(&param) { bound.push_str(" + Eq + std::hash::Hash"); }
                 if ctx.generic_hash_defaults.contains(&param) { bound.push_str(" + Default"); }
-                if ctx.generic_json.string_keys.contains(&param) { bound.push_str(" + ToString"); }
+                for (j, rhs) in names.iter().enumerate() {
+                    if ctx.generic_json.equality.contains(&(class.name.clone(), i, j, Equality::Optional)) {
+                        predicates.push(format!("Option<{n}>: PartialEq<Option<{rhs}>>"));
+                    }
+                    if ctx.generic_json.equality.contains(&(class.name.clone(), i, j, Equality::Value)) {
+                        if i != j {
+                            write!(bound, " + PartialEq<{rhs}>").unwrap();
+                        } else if !ctx.generic_hash_keys.contains(&param) {
+                            bound.push_str(" + PartialEq");
+                        }
+                    }
+                }
+                if ctx.generic_json.display.contains(&param) {
+                    bound.push_str(" + std::fmt::Display");
+                } else if ctx.generic_json.to_string_params.contains(&param) {
+                    bound.push_str(" + ToString");
+                }
                 if ctx.generic_json.params.contains(&param) { bound.push_str(" + serde::Serialize"); }
                 if ctx.generic_json.decode.contains(&param) { bound.push_str(" + serde::de::DeserializeOwned"); }
             }
@@ -347,7 +364,11 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // receiver) — Rust's free-function-in-impl form. Callers reach
     // them via `Type::name(...)`, same dispatch path static-safe
     // instance methods use.
-    writeln!(out, "impl{bounds} {name}{params} {{").unwrap();
+    write!(out, "impl{bounds} {name}{params}").unwrap();
+    if !predicates.is_empty() {
+        write!(out, " where {}", predicates.join(", ")).unwrap();
+    }
+    out.push_str(" {\n");
     // A class method has no instance to supply T. Put these methods
     // on one concrete specialization so Box::make() needs no turbofish.
     let mut class_body = String::new();
@@ -384,12 +405,12 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                 MethodReceiver::Instance => {
                     let is_static = static_method_names.contains(m.name.as_str());
                     let mutates = mutating_methods.contains(m.name.as_str());
-                    let render = || emit_instance_method(m, mutates, is_static, None, marker.as_deref(), &ivars);
+                    let render = || emit_instance_method(m, mutates, is_static, None, marker.as_deref(), receiver_init.as_ref(), &ivars);
                     if !helpers.is_empty() && m.name.as_str() == "initialize" {
                         super::expr::with_constructor_helpers(helpers.clone(), render)?
                     } else if let Some(alias) = helpers.get(m.name.as_str()) {
                         let private = super::expr::with_constructor_helpers(helpers.clone(), || {
-                            emit_instance_method(m, false, true, Some(alias), marker.as_deref(), &ivars)
+                            emit_instance_method(m, false, true, Some(alias), marker.as_deref(), None, &ivars)
                         })?;
                         format!("{}\n{private}", render()?)
                     } else {
@@ -589,13 +610,20 @@ fn is_raise_only_body(body: &Expr) -> bool {
 
 type ParamSet = crate::det::HashSet<(crate::ident::ClassId, usize)>;
 
+// Option<L> does not inherit L's cross-type PartialEq<R> implementation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum Equality { Value, Optional }
+
 /// A widened field can contain both a generated class and a parameter,
 /// e.g. Box<U>. Both must support serialization to serde_json::Value.
 #[derive(Debug, Default)]
 pub(crate) struct JsonBounds {
     pub params: ParamSet,
     pub decode: ParamSet,
-    pub string_keys: ParamSet,
+    pub to_string_params: ParamSet,
+    pub display: ParamSet,
+    // PartialEq is directional. Equal indices can compare either T or Option<T>.
+    pub(super) equality: crate::det::HashSet<(crate::ident::ClassId, usize, usize, Equality)>,
     pub classes: crate::det::HashSet<crate::ident::ClassId>,
 }
 
@@ -606,7 +634,7 @@ impl JsonBounds {
         match &*expr.node {
             ExprNode::Array { elements, .. } => for item in elements { self.require_value(item); },
             ExprNode::Hash { entries, .. } => for (key, value) in entries {
-                if let Some(ty) = &key.ty { self.require_string_key(ty); }
+                if let Some(ty) = &key.ty { self.require_to_string(ty); }
                 self.require_value(value);
             },
             ExprNode::If { then_branch: a, else_branch: b, .. }
@@ -622,15 +650,50 @@ impl JsonBounds {
         }
     }
 
-    // into_value calls to_string on each key when building a JSON object.
-    fn require_string_key(&mut self, key: &Ty) {
-        if let Ty::TypeParam { binder, index } = key {
-            self.string_keys.insert((binder.owner.clone(), *index));
+    fn require_to_string(&mut self, ty: &Ty) {
+        if let Ty::TypeParam { binder, index } = ty {
+            self.to_string_params.insert((binder.owner.clone(), *index));
         }
     }
 
+    // Only classes declaring a nominal bound introduce new requirements. A caller
+    // forwarding those requirements may itself have unbounded parameters.
+    fn require_equality(&mut self, lhs: &Ty, rhs: &Ty, forwarded: Option<Equality>) {
+        // Preserve the exact predicate for Option<T> even on self-comparison.
+        // Another method can also require Option<T>: PartialEq<Option<U>>,
+        // in which case rustc cannot infer the former from T: PartialEq.
+        if lhs == rhs && !matches!(lhs.peel_nilable(), Ty::TypeParam { .. }) {
+            super::ty::visit_rendered(lhs, &mut |ty| {
+                if let Ty::TypeParam { binder, index } = ty
+                    && (forwarded.is_some() || binder.upper_bounds.iter().any(Option::is_some))
+                {
+                    self.equality.insert((binder.owner.clone(), *index, *index, Equality::Value));
+                }
+            });
+        } else if let (Ty::Array { elem: left }, Ty::Array { elem: right }) = (lhs, rhs) {
+            // Vec<L> == Vec<R> requires L: PartialEq<R>, in that direction.
+            self.require_equality(left, right, forwarded);
+        } else if let (Ty::TypeParam { binder: left, index: i }, Ty::TypeParam { binder: right, index: j }) =
+            (lhs.peel_nilable(), rhs.peel_nilable())
+            && left.owner == right.owner
+            && (forwarded.is_some() || left.upper_bounds.iter().any(Option::is_some))
+        {
+            let shape = if super::expr::util::is_option_ty(lhs) && super::expr::util::is_option_ty(rhs) {
+                Equality::Optional
+            } else {
+                forwarded.unwrap_or(Equality::Value)
+            };
+            self.equality.insert((left.owner.clone(), *i, *j, shape));
+        }
+    }
+
+    fn parameter_count(&self) -> usize {
+        self.params.len() + self.decode.len() + self.to_string_params.len()
+            + self.display.len() + self.equality.len()
+    }
+
     fn len(&self) -> usize {
-        self.params.len() + self.decode.len() + self.string_keys.len() + self.classes.len()
+        self.parameter_count() + self.classes.len()
     }
 
     fn require_decode(&mut self, storage: &Ty) {
@@ -707,6 +770,7 @@ pub(super) fn generic_bounds<'a>(
     enum Position { Tail, Inferred, Contextual }
     fn collect_types<'a>(
         e: &'a Expr, types: &mut Vec<&'a Ty>, ret: Option<&Ty>, position: Position,
+        indexed: &mut crate::det::HashMap<&'a str, Ty>,
         defaults: &mut ParamSet, json: &mut JsonBounds, methods: &super::GlobalMethodsMap,
     ) {
         let tail = matches!(position, Position::Tail);
@@ -722,6 +786,35 @@ pub(super) fn generic_bounds<'a>(
             && (storage.contains_class_param() || e.ty.as_ref().is_some_and(Ty::contains_class_param))
         {
             storage_bounds(e, storage, json);
+        }
+        // Rust indexing omits the out-of-bounds nil arm. Only remove that
+        // arm for actual index reads and locals initialized from them.
+        let storage = |value: &Expr| super::expr::indexed_storage(value, &|name| indexed.get(name).cloned());
+        // A nullable conversion formats the contained value. A direct
+        // interpolation uses Rust's Display, which also supplies ToString.
+        let bounded = |value: &Expr| value.ty.as_ref().and_then(super::expr::util::bounded_class_param);
+        match &*e.node {
+            ExprNode::Send { recv: Some(recv), method, args, .. } => match method.as_str() {
+                "to_s" => json.to_string_params.extend(bounded(recv)),
+                "==" | "!=" if args.len() == 1 && !super::expr::is_nil_test(method.as_str(), args) => {
+                    let lhs = storage(recv);
+                    let rhs = storage(&args[0]);
+                    if let (Some(lhs), Some(rhs)) = (lhs.as_ref().or(recv.ty.as_ref()), rhs.as_ref().or(args[0].ty.as_ref())) {
+                        json.require_equality(lhs, rhs, None);
+                    }
+                }
+                _ => {}
+            },
+            ExprNode::StringInterp { parts } => for part in parts {
+                if let crate::expr::InterpPart::Expr { expr } = part {
+                    if expr.ty.as_ref().is_some_and(super::expr::util::is_option_ty) {
+                        json.to_string_params.extend(bounded(expr));
+                    } else {
+                        json.display.extend(bounded(expr));
+                    }
+                }
+            },
+            _ => {}
         }
         // Mirror the receiver substitution used by generic_value for
         // constructors and instance calls. The registry uses short names.
@@ -788,8 +881,22 @@ pub(super) fn generic_bounds<'a>(
                 _ if collection || contextual.iter().any(|arg| std::ptr::eq(*arg, c)) => Position::Contextual,
                 _ => Position::Inferred,
             };
-            collect_types(c, types, ret, child, defaults, json, methods)
+            if let ExprNode::Lambda { params, .. } = &*e.node {
+                let mut inner = indexed.clone();
+                for param in params { inner.remove(param.as_str()); }
+                collect_types(c, types, ret, child, &mut inner, defaults, json, methods);
+            } else {
+                collect_types(c, types, ret, child, indexed, defaults, json, methods);
+            }
         });
+        // The RHS reads the old binding and may introduce its own locals.
+        // As in emit_assign, only the first write fixes Rust storage.
+        if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node
+            && let Some(ty) = super::expr::indexed_storage(value, &|key| indexed.get(key).cloned())
+                .or_else(|| value.ty.as_ref().filter(|ty| ty.contains_class_param()).cloned())
+        {
+            indexed.entry(name.as_str()).or_insert(ty);
+        }
     }
     let mut defaults = ParamSet::default();
     let mut json = JsonBounds::default();
@@ -810,7 +917,14 @@ pub(super) fn generic_bounds<'a>(
                 types.extend(method.signature.as_ref());
             }
             let ret = super::method::effective_return_ty(method);
-            collect_types(&method.body, &mut types, ret.as_ref(), Position::Tail, &mut defaults, &mut json, methods);
+            // The seeded local already owns the parameter's storage before any branch writes.
+            let mut indexed = crate::det::HashMap::default();
+            if class.class_params().is_some() {
+                for (param, _, ty) in LibraryClass::parameter_seeds(method) {
+                    indexed.insert(param.name.as_str(), ty.clone());
+                }
+            }
+            collect_types(&method.body, &mut types, ret.as_ref(), Position::Tail, &mut indexed, &mut defaults, &mut json, methods);
         }
         (*class, types)
     }).collect();
@@ -828,14 +942,26 @@ pub(super) fn generic_bounds<'a>(
             }
             // Propagate a callee's bound to each concrete argument, even
             // when the caller has no class parameters of its own.
-            if !json.params.is_empty() || !json.decode.is_empty() || !json.string_keys.is_empty() {
+            if json.parameter_count() != 0 {
                 for ty in types {
                     super::ty::visit_rendered(ty, &mut |ty| {
                         if let Ty::Class { id, args } = ty {
                             for (i, arg) in args.iter().enumerate() {
                                 if json.params.contains(&(id.clone(), i)) { json.require(arg); }
                                 if json.decode.contains(&(id.clone(), i)) { json.require_decode(arg); }
-                                if json.string_keys.contains(&(id.clone(), i)) { json.require_string_key(arg); }
+                                if json.to_string_params.contains(&(id.clone(), i)) { json.require_to_string(arg); }
+                                if let Ty::TypeParam { binder, index } = arg
+                                    && json.display.contains(&(id.clone(), i))
+                                {
+                                    json.display.insert((binder.owner.clone(), *index));
+                                }
+                                for (j, rhs) in args.iter().enumerate() {
+                                    for shape in [Equality::Value, Equality::Optional] {
+                                        if json.equality.contains(&(id.clone(), i, j, shape)) {
+                                            json.require_equality(arg, rhs, Some(shape));
+                                        }
+                                    }
+                                }
                             }
                         }
                     });
@@ -1079,7 +1205,11 @@ fn check_generic_nil_tests(class: &LibraryClass) -> Result<Vec<crate::ident::Sym
 /// A generic method needs its receiver for type inference at ordinary
 /// call sites. Before Self exists, use a private associated function for
 /// each stateless helper reachable from initialize, including sibling calls.
-fn constructor_helpers(class: &LibraryClass) -> Result<crate::det::HashMap<String, String>, String> {
+/// If a reachable helper uses state, all calls run on one seeded receiver.
+fn constructor_helpers(
+    class: &LibraryClass,
+    static_methods: &crate::det::HashSet<String>,
+) -> Result<(crate::det::HashMap<String, String>, Option<super::method::ReceiverInit>), String> {
     use crate::det::{HashMap, HashSet};
     fn collect(e: &Expr, queue: &mut Vec<String>) -> bool {
         match &*e.node {
@@ -1095,7 +1225,9 @@ fn constructor_helpers(class: &LibraryClass) -> Result<crate::det::HashMap<Strin
             }
             ExprNode::SelfRef | ExprNode::Ivar { .. } => true,
             _ => {
-                let mut stateful = matches!(&*e.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. });
+                let mut stateful = matches!(&*e.node,
+                    ExprNode::Assign { target: LValue::Ivar { .. }, .. }
+                    | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. });
                 e.node.for_each_child(&mut |c| stateful |= collect(c, queue));
                 stateful
             }
@@ -1106,22 +1238,99 @@ fn constructor_helpers(class: &LibraryClass) -> Result<crate::det::HashMap<Strin
         .filter(|m| m.receiver == MethodReceiver::Instance)
         .map(|m| (m.name.as_str(), m)).collect();
     let mut helpers = HashMap::default();
-    let Some(init) = methods.get("initialize") else { return Ok(helpers) };
+    let Some(init) = methods.get("initialize") else { return Ok((helpers, None)) };
     // Alias collisions happen after Ruby suffixes become Rust identifiers.
     let mut occupied: HashSet<_> = class.methods()
         .map(|m| super::expr::sanitize_ident(m.name.as_str())).collect();
     let mut queue = Vec::new();
+    // Generated model constructors have their own super call, writer
+    // routes and hydration hooks. Only analyze source initializers here.
+    if init.name_span.is_synthetic() {
+        return Ok((helpers, None));
+    }
+    let generic = class.class_params().is_some();
     collect(&init.body, &mut queue);
+    let mut stateful = None;
     while let Some(key) = queue.pop() {
         let Some(method) = methods.get(key.as_str()) else { continue };
         if helpers.contains_key(&key) { continue; }
-        if key == "initialize" || collect(&method.body, &mut queue) {
+        if static_methods.contains(&key) {
+            continue;
+        }
+        if key == "initialize" {
             return Err(format!("{}#initialize calls {key} before its instance is available", class.name.0.as_str()));
+        }
+        let reads_self = collect(&method.body, &mut queue);
+        if reads_self || !generic {
+            stateful.get_or_insert_with(|| key.clone());
         }
         let alias = super::expr::util::method_alias("__rh_constructor_", &key, &mut occupied);
         helpers.insert(key, alias);
     }
-    Ok(helpers)
+    if let Some(helper) = stateful {
+        // The indexed initializer loop rereads the field so in-place mutations
+        // stay visible. Ruby keeps the original array if the field is rebound.
+        let mut pending = vec![&init.body];
+        while let Some(expr) = pending.pop() {
+            expr.node.for_each_child(&mut |c| pending.push(c));
+            let ExprNode::Send { recv: Some(r), method, block: Some(block), .. } = &*expr.node else { continue };
+            let ExprNode::Ivar { name } = &*r.node else { continue };
+            if method.as_str() != "each" || !matches!(r.ty, Some(Ty::Array { .. })) { continue; }
+            let mut seen = HashSet::default();
+            // The result of each's block is discarded. A local lambda only
+            // creates a closure here. Keep checking it if it can be used,
+            // including through an alias or the assignment's result.
+            let mut body = vec![(block, block, true)];
+            while let Some((scope, e, discarded)) = body.pop() {
+                if discarded && let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node
+                    && matches!(&*value.node, ExprNode::Lambda { .. })
+                {
+                    let mut reads = HashSet::default();
+                    super::expr::collect_var_reads(scope, &mut reads);
+                    if !reads.contains(name.as_str()) { continue; }
+                }
+                let writes = |target: &LValue| match target {
+                    LValue::Ivar { name: field } => field == name,
+                    LValue::Attr { recv, name: field } => field == name && matches!(&*recv.node, ExprNode::SelfRef),
+                    _ => false,
+                };
+                let replaces = match &*e.node {
+                    ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => writes(target),
+                    ExprNode::MultiAssign { targets, .. } => targets.iter().any(writes),
+                    ExprNode::Send { recv, method, .. }
+                        if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) => {
+                        if seen.insert(method) && let Some(callee) = methods.get(method.as_str()) {
+                            body.push((&callee.body, &callee.body, false));
+                        }
+                        method.as_str().strip_suffix('=') == Some(name.as_str())
+                    }
+                    _ => false,
+                };
+                if replaces {
+                    return Err(format!("{}#initialize: reassigning @{name} during @{name}.each is unsupported", class.name.0));
+                }
+                match &*e.node {
+                    ExprNode::Seq { exprs } => {
+                        for (i, child) in exprs.iter().enumerate() {
+                            body.push((scope, child, discarded || i + 1 < exprs.len()));
+                        }
+                    }
+                    ExprNode::If { cond, then_branch, else_branch } if discarded => {
+                        body.extend([(scope, cond, false), (scope, then_branch, true), (scope, else_branch, true)]);
+                    }
+                    ExprNode::Lambda { body: inner, .. } if std::ptr::eq(e, block) => {
+                        e.node.for_each_child(&mut |c| body.push((scope, c, std::ptr::eq(c, inner))));
+                    }
+                    ExprNode::Lambda { .. } if discarded => continue,
+                    _ => e.node.for_each_child(&mut |c| body.push((scope, c, false))),
+                }
+            }
+        }
+        let mut name = "__rh_initialize".to_string();
+        while occupied.contains(&name) { name.push('_'); }
+        return Ok((HashMap::default(), Some(super::method::ReceiverInit { name, helper })));
+    }
+    Ok((helpers, None))
 }
 
 /// Static-method probe: returns `true` when the method body
@@ -1132,15 +1341,10 @@ fn method_reads_self(body: &Expr) -> bool {
     fn walk(e: &Expr) -> bool {
         match &*e.node {
             ExprNode::SelfRef | ExprNode::Ivar { .. } => true,
-            ExprNode::Assign { target, value } => {
-                if matches!(target, LValue::Ivar { .. }) {
-                    return true;
-                }
-                if let LValue::Attr { recv, .. } | LValue::Index { recv, .. } = target {
-                    if walk(recv) { return true; }
-                }
-                walk(value)
-            }
+            // Other targets use for_each_child below, including both the
+            // receiver and the index of an indexed assignment.
+            ExprNode::Assign { target: LValue::Ivar { .. }, .. }
+            | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. } => true,
             ExprNode::Seq { exprs } => exprs.iter().any(walk),
             ExprNode::If { cond, then_branch, else_branch } => {
                 walk(cond) || walk(then_branch) || walk(else_branch)

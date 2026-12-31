@@ -38,6 +38,13 @@ pub struct GenericClass {
     pub results: HashMap<String, std::sync::Arc<Ty>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InitializerScope {
+    Method,
+    Lambda,
+    Intercepted(&'static str),
+}
+
 /// Emit-pipeline state. Built once per `rust::emit` call (in
 /// `collect_global_class_methods`) after every category of
 /// `LibraryClass` has been assembled. Holds the cross-LC dispatch
@@ -191,6 +198,10 @@ pub struct EmitCtx {
     /// through a closure boundary.
     pub in_native_loop: Cell<bool>,
 
+    /// The return target while emitting a receiver initializer, or the
+    /// first target whose exit would be trapped by a Rust closure.
+    pub(super) initializer_scope: Cell<Option<InitializerScope>>,
+
     /// True while rendering the body of a `pub fn new(...) -> Self`
     /// (Ruby `def initialize`). Rust constructors have no `self`
     /// mid-body — ivar reads emit as bare locals, ivar assigns emit
@@ -270,7 +281,9 @@ impl EmitCtx {
         out.generic_hash_defaults.extend(self.generic_hash_defaults.iter().cloned());
         out.generic_json.params.extend(self.generic_json.params.iter().cloned());
         out.generic_json.decode.extend(self.generic_json.decode.iter().cloned());
-        out.generic_json.string_keys.extend(self.generic_json.string_keys.iter().cloned());
+        out.generic_json.to_string_params.extend(self.generic_json.to_string_params.iter().cloned());
+        out.generic_json.display.extend(self.generic_json.display.iter().cloned());
+        out.generic_json.equality.extend(self.generic_json.equality.iter().cloned());
         out.generic_json.classes.extend(self.generic_json.classes.iter().cloned());
         out.global_mutating_methods.extend(self.global_mutating_methods.iter().cloned());
         out
