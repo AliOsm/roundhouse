@@ -4892,7 +4892,12 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     // and `Widget.where.not(...)` reaches Base.where with no argument.
     // Keep the whole-app gate consistent with the per-body gate below.
     let mut wants_model_chain = false;
-    crate::lower::for_each_hook_body_ref(app, &mut |body| {
+    // Not the hook bodies alone, which leave out the views: `render @shelf.books.order(:title)` may be the app's only chain.
+    let each_body = |visit: &mut dyn FnMut(&crate::expr::Expr)| {
+        crate::lower::for_each_hook_body_ref(app, &mut |body| visit(body));
+        app.views.iter().for_each(|view| visit(&view.body));
+    };
+    each_body(&mut |body| {
         wants_model_chain = wants_model_chain
             || crate::lower::scope_chain::mentions_model_chain_start(body, &models);
     });
@@ -4910,7 +4915,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     // why it never showed there).
     let mut wants_assoc_lookup = false;
     let mut wants_cardinality = false;
-    crate::lower::for_each_hook_body_ref(app, &mut |body| {
+    each_body(&mut |body| {
         wants_cardinality = wants_cardinality || crate::lower::scope_chain::mentions_assoc_cardinality(body, &assocs);
         wants_assoc_lookup = wants_assoc_lookup
             || crate::lower::scope_chain::mentions_assoc_lookup(body, &assocs)
@@ -9453,7 +9458,7 @@ pub(crate) fn is_view_helper_markup(method: &str) -> bool {
         method,
         "auto_link" | "sanitize" | "sanitize_with" | "sanitize_allowing" | "sanitize_action_text_content" | "simple_format"
             | "highlight" | "strip_tags" | "csrf_meta_tags" | "csp_meta_tag" | "javascript_importmap_tags"
-            | "turbo_stream_from" | "tag" | "tag_html" | "content_tag_pre" | "time_select_html" | "image_tag_around"
+            | "turbo_stream_from" | "tag" | "tag_html" | "content_tag_pre" | "time_select_html" | "date_select_html" | "image_tag_around"
             | "button_to_html" | "render_yield" | "get_yield" | "get_slot" | "html_escape" | "escape_once" | "cdata_section"
     )
 }

@@ -461,6 +461,8 @@ mod attribute_writes;
 mod late_defaults;
 #[path = "emit_and_run/text_writer_given_value.rs"]
 mod text_writer_given_value;
+#[path = "emit_and_run/temporal_writer_super.rs"]
+mod temporal_writer_super;
 #[path = "emit_and_run/store_accessor.rs"]
 mod store_accessor;
 #[path = "emit_and_run/rspec_specs.rs"]
@@ -18010,6 +18012,22 @@ mod errors_by_name;
 mod turbo_frame_splat_app;
 #[path = "emit_and_run/turbo_frame_splat.rs"]
 mod turbo_frame_splat;
+#[path = "support/render_value_app.rs"]
+mod render_value_app;
+#[path = "emit_and_run/render_value.rs"]
+mod render_value;
+#[path = "support/bare_form_fields_app.rs"]
+mod bare_form_fields_app;
+#[path = "emit_and_run/bare_form_fields.rs"]
+mod bare_form_fields;
+#[path = "support/rendered_builder_app.rs"]
+mod rendered_builder_app;
+#[path = "emit_and_run/rendered_builder.rs"]
+mod rendered_builder;
+#[path = "support/collection_counter_app.rs"]
+mod collection_counter_app;
+#[path = "emit_and_run/collection_counter.rs"]
+mod collection_counter;
 #[path = "emit_and_run/undefined_view_helper.rs"]
 mod undefined_view_helper;
 #[path = "emit_and_run/helper_escaping.rs"]
@@ -25018,6 +25036,10 @@ mod paginate_helper;
 mod page_links_app;
 #[path = "emit_and_run/page_links.rs"]
 mod page_links;
+#[path = "support/date_select_app.rs"]
+mod date_select_app;
+#[path = "emit_and_run/date_select.rs"]
+mod date_select;
 #[path = "support/extension_gem_package_app.rs"]
 mod extension_gem_package_app;
 #[path = "support/faker_shape_gem.rs"]
