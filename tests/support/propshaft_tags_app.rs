@@ -12,13 +12,14 @@ pub fn app() -> emit_and_run::Overlay {
         .write("app/assets/stylesheets/all.css", ".all { color: red }\n")
         .write("app/assets/stylesheets/tagged.min.css", ".min { color: red }\n")
         .write("lib/assets/stylesheets/tagged_library.css", ".lib { color: green }\n")
+        .write("app/assets/tailwind/source_only.css", ".source { color: red }\n")
         .write("app/assets/javascripts/first.js", "console.log(1)\n")
         .write("app/assets/javascripts/second.js", "console.log(2)\n")
         .write("app/controllers/tags_controller.rb", "class TagsController < ActionController::Base\n  layout false\n\n  def each\n  end\n\n  def groups\n  end\n\n  def checked\n  end\n\n  def paths\n  end\nend\n")
         .write("app/views/tags/each.html.erb", "<%= javascript_include_tag \"first\", \"second\", defer: true %>\n<%= stylesheet_link_tag \"tagged/button\", \"tagged_library\" %>\n<%= javascript_include_tag \"first\", crossorigin: true %>\n<%= javascript_include_tag :first, :second, skip_pipeline: true %>\n")
         .write("app/views/tags/groups.html.erb", "<%= stylesheet_link_tag :app %>\n<hr>\n<%= stylesheet_link_tag :all %>\n")
         .write("app/views/tags/checked.html.erb", "<%= javascript_include_tag \"first\", \"second\", integrity: true %>\n<%= stylesheet_link_tag \"tagged/button\", integrity: false %>\n")
-        .write("app/views/tags/paths.html.erb", "<%= app_stylesheets_paths.include?(\"tagged_library.css\") %> <%= all_stylesheets_paths.include?(\"tagged_library.css\") %> <%= asset_integrity(\"first\", type: :javascript) %> <%= compute_asset_path(\"first.js\") %>\n")
+        .write("app/views/tags/paths.html.erb", "<%= app_stylesheets_paths.include?(\"tagged_library.css\") %> <%= all_stylesheets_paths.include?(\"tagged_library.css\") %> <%= asset_integrity(\"first\", type: :javascript) %> <%= asset_integrity(\"first.js\", extname: false) %> <%= compute_asset_path(\"first.js\") %>\n")
         .edit(
             "config/routes.rb",
             "Rails.application.routes.draw do\n",
@@ -55,6 +56,7 @@ class TagsControllerTest < ActionDispatch::IntegrationTest
     assert_not_includes app, "tagged_library"
     assert_equal 1, all.scan("tagged.min").size
     assert_includes all, "/assets/all-D.css"
+    assert_not_includes all, "source_only"
     assert_includes all, %(<link rel="stylesheet" href="/assets/tagged/button-D.css" />\n<link rel="stylesheet" href="/assets/tagged_library-D.css" />)
   end
 
@@ -70,7 +72,7 @@ class TagsControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "the helpers beside them" do
-    assert_equal "false true #{FIRST} /assets/first-D.js", page("/tags/paths")
+    assert_equal "false true #{FIRST} #{FIRST} /assets/first-D.js", page("/tags/paths")
   end
 end
 "##,

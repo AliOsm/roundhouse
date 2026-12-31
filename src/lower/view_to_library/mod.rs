@@ -1486,16 +1486,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         ground_blank_calls: lx.ground_blank_calls,
         model_param_keys: lx.model_param_keys.clone(),
         stylesheets: if app.asset_tables.app_sheets.is_empty() { app.stylesheets.clone() } else { app.asset_tables.app_sheets.clone() },
-        every_stylesheet: {
-            let file = |s: &String| if s.ends_with(".css") { s.clone() } else { format!("{s}.css") };
-            let mut every = app.asset_tables.sheets.clone();
-            if !every.is_empty() {
-                let held: crate::det::HashSet<String> = every.iter().map(file).collect();
-                every.extend(app.stylesheets.iter().filter(|s| !held.contains(&format!("{s}.css"))).cloned());
-                every.sort_by_key(file);
-            }
-            every
-        },
+        every_stylesheet: app.every_stylesheet(),
         lexxy: app.gem_lock.as_ref().is_some_and(|lock| lock.has("lexxy")),
         lexxy_editor_adapter: app.gem_lock.as_ref().is_some_and(lexxy_uses_editor_adapter),
         partial_ivars: closures.clone(),

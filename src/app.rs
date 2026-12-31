@@ -1568,6 +1568,18 @@ impl ImportmapPin {
 }
 
 impl App {
+    /// The stylesheets on Propshaft's load path, the gems' the app links included, by file name; empty without Propshaft.
+    pub fn every_stylesheet(&self) -> Vec<String> {
+        let file = |s: &String| if s.ends_with(".css") { s.clone() } else { format!("{s}.css") };
+        let mut every = self.asset_tables.sheets.clone();
+        if !every.is_empty() {
+            let held: crate::det::HashSet<String> = every.iter().map(file).collect();
+            every.extend(self.stylesheets.iter().filter(|s| !held.contains(&format!("{s}.css"))).cloned());
+            every.sort_by_key(file);
+        }
+        every
+    }
+
     pub(crate) fn declare_helper_methods(&mut self, names: impl IntoIterator<Item = Symbol>, declarers: &[ClassId]) {
         for name in names {
             self.helper_method_declarers.entry(name.clone()).or_default().extend(declarers.iter().cloned());

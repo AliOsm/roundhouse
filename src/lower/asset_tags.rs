@@ -35,12 +35,14 @@ pub fn apply(app: &mut App, target: BuildTarget) -> Vec<Diagnostic> {
 
 fn rewrite(e: &mut Expr, names: &[&str], unread: &mut impl FnMut(&Expr)) {
     e.node.for_each_child_mut(&mut |c| rewrite(c, names, unread));
+    let app_helper = e.decisions & crate::expr::APP_HELPER_CALL != 0;
     let ExprNode::Send { recv: recv @ None, method, args, parenthesized, .. } = &mut *e.node else { return };
-    if !names.contains(&method.as_str()) {
+    if !names.contains(&method.as_str()) || app_helper {
         return;
     }
+    let view_helpers = || super::jbuilder_to_library::const_path(&[Symbol::from("ActionView"), Symbol::from("ViewHelpers")]);
     if PROPSHAFT.contains(&method.as_str()) {
-        *recv = Some(super::jbuilder_to_library::const_path(&[Symbol::from("ActionView"), Symbol::from("ViewHelpers")]));
+        *recv = Some(view_helpers());
         *parenthesized = true;
         return;
     }
@@ -49,24 +51,30 @@ fn rewrite(e: &mut Expr, names: &[&str], unread: &mut impl FnMut(&Expr)) {
     let ExprNode::Hash { entries, .. } = &mut *options.node else { return };
     let is_true = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Bool { value: true } });
     // Of the app's `public/`, and no asset.
-    if let Some(at) = entries.iter().position(|(k, v)| literal(k) == Some("skip_pipeline") && is_true(v)) && sources.iter().all(|s| literal(s).is_some()) {
+    if let Some(at) = entries.iter().position(|(k, v)| literal(k) == Some("skip_pipeline") && is_true(v)) 
+        && sources.iter().all(|s| literal(s).is_some())
+        && !matches!(sources.first().map(|s| &*s.node), Some(ExprNode::Lit { value: Literal::Sym { value } }) if matches!(value.as_str(), "app" | "all"))
+    {
         entries.remove(at);
         for source in sources.iter_mut() {
             let name = literal(source).unwrap_or_default().to_string();
-            if !name.starts_with('/') && !name.contains("://") {
+            if !name.is_empty() && !name.starts_with('/') && !url(&name) {
                 *source = text(&format!("{folder}{name}"), source.span);
             }
         }
+    }
+    // A URL has no hash to write, so Propshaft writes none.
+    if sources.iter().all(|s| literal(s).is_some_and(url)) {
+        entries.retain(|(k, v)| !(literal(k) == Some("integrity") && is_true(v)));
     }
     for (name, value) in entries.iter_mut().filter(|(_, v)| is_true(v)) {
         match literal(name) {
             Some("crossorigin") => *value = text("anonymous", value.span),
             Some("nonce") => {
-                let nonce = ExprNode::Send { recv: None, method: Symbol::from("content_security_policy_nonce"), args: Vec::new(), block: None, parenthesized: false };
+                let nonce = ExprNode::Send { recv: Some(view_helpers()), method: Symbol::from("content_security_policy_nonce"), args: Vec::new(), block: None, parenthesized: false };
                 *value = Expr::new(value.span, nonce);
             }
-            // A URL has no hash to write, so Propshaft writes none.
-            Some("integrity") if !sources.iter().all(|s| literal(s).is_some_and(|s| s.contains("://") || s.starts_with("//"))) => unread(value),
+            Some("integrity") => unread(value),
             _ => {}
         }
     }
@@ -82,4 +90,8 @@ fn literal(e: &Expr) -> Option<&str> {
 
 fn text(value: &str, span: crate::span::Span) -> Expr {
     Expr::new(span, ExprNode::Lit { value: Literal::Str { value: value.into() } })
+}
+
+fn url(source: &str) -> bool {
+    source.contains("://") || source.starts_with("//") || source.starts_with("data:") || source.starts_with("cid:")
 }

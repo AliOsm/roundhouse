@@ -2476,7 +2476,7 @@ fn ship_propshaft_helper(files: &mut Vec<(String, String)>, app: &App) -> Result
     let hashes: String = app.asset_tables.assets.iter().map(|(path, hash)| format!("      {} => {},\n", quote(path), quote(hash.as_deref().unwrap_or("")))).collect();
     let listed = |sheets: &[String]| sheets.iter().map(|s| quote(&if s.ends_with(".css") { s.clone() } else { format!("{s}.css") })).collect::<Vec<_>>().join(", ");
     let (_, text) = files.iter_mut().find(|(p, _)| p == "runtime/propshaft_helper.rb").ok_or("ship_propshaft_helper: no runtime file")?;
-    text.push_str(&format!("\nmodule ActionView\n  module ViewHelpers\n    ASSET_INTEGRITY = {{\n{hashes}    }}\n    ALL_STYLESHEETS = [{}]\n    APP_STYLESHEETS = [{}]\n  end\nend\n", listed(&app.asset_tables.sheets), listed(&app.asset_tables.app_sheets)));
+    text.push_str(&format!("\nmodule ActionView\n  module ViewHelpers\n    ASSET_INTEGRITY = {{\n{hashes}    }}\n    ALL_STYLESHEETS = [{}]\n    APP_STYLESHEETS = [{}]\n  end\nend\n", listed(&app.every_stylesheet()), listed(&app.asset_tables.app_sheets)));
     files.push(("sig/runtime/propshaft_helper.rbs".to_string(), crate::runtime_files::read_to_string("runtime/spinel/propshaft_helper.rbs")?));
     inject_propshaft_helper_require(files)
 }

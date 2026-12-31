@@ -4,8 +4,10 @@
 # hash by its logical path and `""` for none, and the lists are written below it: the emitted app has no load path to read.
 module ActionView
   module ViewHelpers
-    def self.asset_integrity(source, type: nil)
-      ext = type.to_s == "stylesheet" ? ".css" : (type.to_s == "javascript" ? ".js" : "")
+    def self.asset_integrity(source, options = EMPTY_HTML_OPTS)
+      type = options.fetch(:type, "").to_s
+      ext = type == "stylesheet" ? ".css" : (type == "javascript" ? ".js" : "")
+      ext = options[:extname] ? options[:extname].to_s : "" if options.key?(:extname)
       path = source.to_s
       path = "#{path}#{ext}" unless ext.empty? || asset_extname?(path, ext)
       hash = ASSET_INTEGRITY.fetch(path, "")
@@ -42,7 +44,7 @@ module ActionView
           out[k] = v unless v.nil? || v == true || v == false
         end
       end
-      out[:integrity] = asset_integrity(source, type: type) if asked
+      out[:integrity] = asset_integrity(source, { type: type }) if asked
       out
     end
 

@@ -371,7 +371,7 @@ fn readable(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn app_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, importmap: bool) -> IngestResult<BTreeMap<String, Vec<u8>>> {
+fn app_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, importmap: bool, tailwind: bool) -> IngestResult<BTreeMap<String, Vec<u8>>> {
     let mut assets = BTreeMap::new();
     for base in ["app/assets", "lib/assets", "vendor/assets"] {
         let base = dir.join(base);
@@ -381,6 +381,10 @@ fn app_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, importmap: bool) -> IngestRe
         let mut roots = vfs.read_dir(&base)?;
         roots.sort();
         for root in roots {
+            // What tailwindcss-rails builds from, which it takes off the load path.
+            if tailwind && root.ends_with("app/assets/tailwind") {
+                continue;
+            }
             if vfs.is_dir(&root)
                 && !root
                     .file_name()
@@ -595,7 +599,7 @@ pub(super) fn version_is_consumed<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool 
     };
     lock.has("propshaft")
         && read_version(vfs, dir).is_ok()
-        && app_assets(vfs, dir, lock.has("importmap-rails")).is_ok_and(|assets| !assets.is_empty())
+        && app_assets(vfs, dir, lock.has("importmap-rails"), lock.has("tailwindcss-rails")).is_ok_and(|assets| !assets.is_empty())
 }
 
 /// importmap-rails' `resolve_asset_paths`: each pin's path through Propshaft's `path_to_asset`, a pin whose asset is
@@ -715,13 +719,12 @@ fn unread_algorithm(file: &Path) -> IngestError {
 }
 
 /// The logical paths under `app/assets`, less the folder tailwindcss-rails takes off the load path.
-fn app_asset_names<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &crate::App) -> IngestResult<std::collections::BTreeSet<String>> {
+fn app_asset_names<V: Vfs + ?Sized>(vfs: &V, dir: &Path, tailwind: bool) -> IngestResult<std::collections::BTreeSet<String>> {
     let base = dir.join("app/assets");
     let mut names = std::collections::BTreeSet::new();
     if !vfs.is_dir(&base) {
         return Ok(names);
     }
-    let tailwind = app.gem_lock.as_ref().is_some_and(|lock| lock.has("tailwindcss-rails"));
     for root in vfs.read_dir(&base)? {
         let name = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         if !vfs.is_dir(&root) || name.starts_with('.') || (tailwind && name == "tailwind") {
@@ -763,7 +766,8 @@ pub(super) fn ingest<V: Vfs + ?Sized>(
         }
     };
     let importmap = app.gem_lock.as_ref().is_some_and(|lock| lock.has("importmap-rails"));
-    let assets = app_assets(vfs, dir, importmap)?;
+    let tailwind = app.gem_lock.as_ref().is_some_and(|lock| lock.has("tailwindcss-rails"));
+    let assets = app_assets(vfs, dir, importmap, tailwind)?;
     let paths = digested_paths(&assets, &version);
     {
         // Not reported here: only what writes an integrity reads it, and `hash_pins` reports for the app's own map.
@@ -774,7 +778,7 @@ pub(super) fn ingest<V: Vfs + ?Sized>(
         let hash = |logical: &str, bytes: &[u8]| algorithm.as_deref().map(|a| integrity(a, &compile(logical, bytes, &paths)));
         app.asset_tables = crate::app::AssetTables {
             files: if importmap { script_files(vfs, dir)? } else { Vec::new() },
-            app_sheets: sheet_names(app_asset_names(vfs, dir, app)?.iter()),
+            app_sheets: sheet_names(app_asset_names(vfs, dir, tailwind)?.iter()),
             sheets: sheet_names(assets.keys()),
             assets: assets.iter().map(|(logical, bytes)| (logical.clone(), hash(logical, bytes))).collect(),
             unread,
