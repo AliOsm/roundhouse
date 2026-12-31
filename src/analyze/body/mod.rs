@@ -10855,6 +10855,9 @@ pub(crate) fn resolve_declared_type(
                 let raw = id.0.as_str();
                 let rooted = raw.starts_with("::");
                 let trimmed = raw.trim_start_matches("::");
+                if trimmed == "ActiveSupport::TimeWithZone" && resolve_id(id).is_none() {
+                    return Ty::Time;
+                }
                 for suffix in ["::PrivateRelation", "::PrivateAssociationRelation", "::PrivateCollectionProxy"] {
                     if let Some(owner_str) = trimmed.strip_suffix(suffix)
                         && !owner_str.is_empty()

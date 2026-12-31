@@ -442,7 +442,9 @@ module ActiveSupport
   # process zone. Boot does not pin `ENV["TZ"]`.
   def self.cast_datetime(value)
     return nil if value.nil?
-    return value unless value.is_a?(String)
+    return value if value.is_a?(Time)
+    return cast_datetime(value.to_s) if value.is_a?(Date)
+    return nil unless value.is_a?(String)
     return nil if value.empty?
     utc = Rails.application.config_time_zone == "UTC"
     if value.include?("-")

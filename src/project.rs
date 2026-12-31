@@ -10628,15 +10628,25 @@ fn apply_job_registry_locate(files: &mut [(String, String)], app: &App) {
     if !calls_arguments_deserialize(app) && app.job_plans.is_empty() {
         return;
     }
-    let mut generated = format!("{HEAD}  def self.locate(model_name, id)\n    case model_name\n");
     // Not a model with neither a table nor its own `self.find` (MissionControl::Jobs::RecurringTask): Rails' locator raises for it too.
     let finds = |m: &crate::dialect::Model| {
         !m.attributes.fields.is_empty()
             || m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Method { method, .. }
                 if method.name.as_str() == "find" && method.receiver == crate::dialect::MethodReceiver::Class))
     };
-    for model in app.models.iter().filter(|m| finds(m) && !crate::lower::model_to_library::markers::is_abstract_class(m)) {
-        let name = model.name.0.as_str();
+    let locatable: Vec<&str> = app
+        .models
+        .iter()
+        .filter(|m| finds(m) && !crate::lower::model_to_library::markers::is_abstract_class(m))
+        .map(|m| m.name.0.as_str())
+        .collect();
+    // Ruby 4.0 rejects a `case` with no `when`/`in` clause; leave the scaffold's
+    // direct `raise NameError` body in place when no model is locatable.
+    if locatable.is_empty() {
+        return;
+    }
+    let mut generated = format!("{HEAD}  def self.locate(model_name, id)\n    case model_name\n");
+    for name in locatable {
         generated.push_str(&format!(
             "    when \"{name}\"\n      {name}.find(GlobalID::Locator.cast_id(id))\n"
         ));
@@ -12880,6 +12890,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::InvalidAuthenticityToken",
     "ActionController::InvalidCrossOriginRequest",
     "ActionController::RoutingError",
+    "ActionDispatch::ParamError",
     "ActionDispatch::Http::Parameters::ParseError",
     "AbstractController::ActionNotFound",
     "ActionView::MissingTemplate",
@@ -12899,12 +12910,15 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "Arel::Nodes::Not",
     "Arel::Nodes::Case",
     "Arel::Nodes::NamedFunction",
+    "Arel::Nodes::True",
+    "Arel::Nodes::False",
     "Arel::Nodes::Ordering",
     "Arel::Nodes::Ascending",
     "Arel::Nodes::Descending",
     "Arel::Nodes::Predicate",
     "Arel::Nodes::Grouping",
     "ActiveModel::UnknownAttributeError",
+    "ActiveModel::Validations::PresenceValidator",
     // `runtime/ruby/active_record/connection_not_established.rb`,
     // `encryption_errors.rb` and `stale_object_error.rb`. A rescue of
     // ConnectionNotEstablished catches the two children. Strict targets
@@ -12927,6 +12941,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     // lowerer; these two classes are the ruby-family casters.
     "ActiveRecord::Type::String",
     "ActiveRecord::Type::Integer",
+    "ActiveRecord::Type::DateTime",
     "ActiveRecord::Type::Value",
     // Thread-local state and the notification fan-out. ruby family and
     // spinel, required from rails.rb. ConfigurationFile parses YAML and is
@@ -12944,6 +12959,8 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     // resolves its enclosing namespace as a value, which needs the same
     // runtime availability policy as the error itself.
     "ActiveStorage::Analyzer",
+    "ActiveStorage::Attached::One",
+    "ActiveStorage::Attached::Many",
     "ActiveStorage::Analyzer::NullAnalyzer",
     "ActiveStorage::Transformers",
     "ActiveStorage::Transformers::Transformer",
@@ -12977,10 +12994,12 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
 fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'static str> {
     // Spinel recognizes GeneratorError only as a literal rescue name.
     if target == "spinel" {
-        // The Arel ordering and predicate nodes live on the CRuby overlay (`arel_predicates.rb`).
+        // The Arel ordering and predicate nodes live on the CRuby overlay (`arel_predicates.rb`),
+        // and `PresenceValidator` lives on the Ruby/JRuby overlay (`active_record_bang.rb`).
         if matches!(
             name,
             "ActiveSupport::ConfigurationFile"
+                | "ActiveModel::Validations::PresenceValidator"
                 | "Arel::Nodes::Ordering"
                 | "Arel::Nodes::Ascending"
                 | "Arel::Nodes::Descending"
