@@ -1081,6 +1081,10 @@ mod around_callbacks;
 mod untyped_argument_app;
 #[path = "spinel_toolchain/untyped_argument.rs"]
 mod untyped_argument;
+#[path = "support/marked_labels_app.rs"]
+mod marked_labels_app;
+#[path = "spinel_toolchain/marked_labels.rs"]
+mod marked_labels;
 #[path = "support/record_index_by_string_app.rs"]
 mod record_index_by_string_app;
 #[path = "spinel_toolchain/record_index_by_string.rs"]
