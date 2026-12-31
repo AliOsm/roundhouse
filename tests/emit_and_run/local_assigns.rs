@@ -43,3 +43,51 @@ fn a_render_of_a_computed_partial_leaves_it_reported() {
         "{errors:#?}"
     );
 }
+
+/// What one written-out Hash would answer wrongly stays reported.
+#[test]
+fn a_partial_whose_hash_is_not_the_one_passed_leaves_it_reported() {
+    let books = "app/views/books/index.html.erb";
+    let badge = "app/views/books/_badge.html.erb";
+    let call = "<%= render \"badge\", wide: true, book: @books.first %>";
+    let of = |file: &str, from: &str, to: &str| {
+        let (_, errors) = app().edit(file, from, to).emit(BuildTarget::Ruby);
+        assert!(
+            errors.iter().any(|e| e.contains("`local_assigns`")),
+            "{to}: {errors:#?}"
+        );
+    };
+    of(badge, "<em>", "<em><% local_assigns.delete(:wide) %>");
+    of(badge, "<em>", "<em><% local_assigns[:wide] = 2 %>");
+    of(
+        badge,
+        "<em>",
+        "<em><% given = local_assigns %><% given.delete(:wide) %>",
+    );
+    of(badge, "<%= book %>", "<%= local_assigns.size %>");
+    for more in [
+        "<%= render \"badge\", book: @books.first, wide: true %>",
+        "<%= render partial: \"books/ba#{@books.size}\", locals: { book: @books.first } %>",
+        "<%= render \"books/#{@books.size}\", book: @books.first %>",
+        "<%= render \"#{@books.size}ge\", book: @books.first %>",
+        "<%= render partial: \"books/span\", locals: { note: \"a\" }, layout: \"books/ba#{@books.size}\" %>",
+    ] {
+        of(books, call, &format!("{call}\n{more}"));
+    }
+}
+
+/// A name built at run time that cannot come out as this partial's says nothing of it.
+#[test]
+fn a_computed_name_that_cannot_be_this_partial_leaves_it_readable() {
+    let (_, errors) = app()
+        .edit(
+            "app/views/books/index.html.erb",
+            "<%= render \"span\", note: \"open\" %>",
+            "<%= render partial: \"books/sp#{@books.size}\", locals: { note: \"a\" } %>",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        !errors.iter().any(|e| e.contains("`local_assigns`")),
+        "{errors:#?}"
+    );
+}

@@ -18,6 +18,7 @@ pub fn app() -> Overlay {
         .write("app/views/books/_title.html.erb", TITLE)
         .write("app/views/books/_mark.html.erb", MARK)
         .write("app/views/books/_span.html.erb", SPAN)
+        .write("app/views/books/_badge.html.erb", BADGE)
         .write(TEST, ANSWERS)
 }
 
@@ -36,9 +37,10 @@ end
 const INDEX: &str = r##"<% @books.each do |book| %>
 <%= render partial: "books/line", locals: { book: book, label: "New" } %>
 <% end %>
-<%= render "books/line", label: "Old", book: @books.first %>
+<%= render "books/line", book: @books.first, label: "Old" %>
 <%= render "span", span: { from: 1, to: 9 } %>
 <%= render "span", note: "open" %>
+<%= render "badge", wide: true, book: @books.first %>
 "##;
 
 // The local assigned below keeps nothing from what is handed on.
@@ -49,11 +51,14 @@ const LINE: &str = r##"<% label = label.upcase %>
 const TITLE: &str = r##"<b><%= book.title %></b> <%= render "books/mark", local_assigns %> <u><%= local_assigns.size %></u>
 "##;
 
-const MARK: &str = r##"<i><%= label %>/<%= local_assigns.keys.map(&:to_s).sort.join(",") %></i>
+const MARK: &str = r##"<i><%= label %>/<%= local_assigns.keys.join(",") %></i>
 "##;
 
 const SPAN: &str = r##"<% range = local_assigns.dig(:span) %>
 <p><%= range ? "#{range[:from]}-#{range[:to]}" : "none" %></p>
+"##;
+
+const BADGE: &str = r##"<em><%= local_assigns.keys.join(",") %> <%= local_assigns.dig("wide").inspect %> <%= local_assigns.dig(:wide).inspect %><% [1].each do |book| %> <%= book %><% end %></em>
 "##;
 
 const ANSWERS: &str = r##"require "test_helper"
@@ -71,6 +76,7 @@ class BooksControllerTest < ActionDispatch::IntegrationTest
       %(<div class="line" data-label="OLD"><b>Kokoro</b> <i>Old/book,label</i> <u>2</u></div>)
     ], lines
     assert_equal ["<p>1-9</p>", "<p>none</p>"], response.body.scan(/<p>.*?<\/p>/)
+    assert_equal ["<em>wide,book nil true 1</em>"], response.body.scan(/<em>.*?<\/em>/)
   end
 end
 "##;

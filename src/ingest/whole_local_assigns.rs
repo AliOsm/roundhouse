@@ -6,14 +6,12 @@
 //! <%= render partial: "cards/buttons", locals: { book: book, wide: wide } %>
 //! ```
 //!
-//! Only where every render of the partial spells its locals and all of them pass the same names: `local_assigns` has
-//! no key for a local a render leaves out, which one written-out Hash cannot say of two renders. Any other partial is
-//! left as written, and the emit reports the call.
-
-use std::collections::BTreeSet;
+//! Only where every render of the partial spells its locals and all of them pass the same names in the same order:
+//! `local_assigns` has no key for a local a render leaves out, which one written-out Hash cannot say of two renders.
+//! Any other partial is left as written, and the emit reports the call.
 
 use crate::App;
-use crate::expr::{Expr, ExprNode, Literal};
+use crate::expr::{Expr, ExprNode, InterpPart, LValue, Literal};
 use crate::ident::Symbol;
 use crate::span::Span;
 
@@ -41,6 +39,12 @@ fn round(app: &mut App) -> bool {
         let Some(names) = passed_names(app, &partial) else {
             continue;
         };
+        if (app.views.iter())
+            .filter(|v| v.name.as_str() == partial)
+            .any(|v| shadowed(&v.body, &names) || changes_it(&v.body))
+        {
+            continue;
+        }
         for view in app.views.iter_mut().filter(|v| v.name.as_str() == partial) {
             let mut assigned = Vec::new();
             assigned_locals(&view.body, &mut assigned);
@@ -81,7 +85,83 @@ fn reads_whole(e: &Expr) -> bool {
     found
 }
 
-fn write_out(e: &mut Expr, names: &BTreeSet<Symbol>, assigned: &[Symbol]) {
+/// Read where a block, a `rescue` or a pattern gives one of the names to another value.
+fn shadowed(e: &Expr, names: &[Symbol]) -> bool {
+    let block = names
+        .iter()
+        .any(|name| super::form_record_lists::lambda_binds(e, name));
+    let mut found = block && reads_whole(e) || super::around_callbacks::binds_otherwise(e);
+    e.node
+        .for_each_child(&mut |c| found = found || shadowed(c, names));
+    found
+}
+
+/// Whether the partial changes the Hash, by that name or by a local's, which one written out at each read forgets.
+fn changes_it(body: &Expr) -> bool {
+    fn aliases(e: &Expr, out: &mut Vec<Symbol>) {
+        if let ExprNode::Assign {
+            target: LValue::Var { name, .. },
+            value,
+        } = &*e.node
+            && is_local_assigns(value)
+        {
+            out.push(name.clone());
+        }
+        e.node.for_each_child(&mut |c| aliases(c, out));
+    }
+    fn changes(e: &Expr, named: &[Symbol]) -> bool {
+        let it = |e: &Expr| {
+            is_local_assigns(e)
+                || match &*e.node {
+                    ExprNode::Var { name, .. } => named.contains(name),
+                    ExprNode::Send {
+                        recv: None,
+                        method,
+                        args,
+                        ..
+                    } => args.is_empty() && named.contains(method),
+                    _ => false,
+                }
+        };
+        let stores = |target: &LValue| matches!(target, LValue::Index { recv, .. } if it(recv));
+        let mut found = match &*e.node {
+            ExprNode::Send {
+                recv: Some(recv),
+                method,
+                ..
+            } => {
+                let method = method.as_str();
+                it(recv)
+                    && (method.ends_with('!')
+                        || matches!(
+                            method,
+                            "[]="
+                                | "store"
+                                | "delete"
+                                | "delete_if"
+                                | "keep_if"
+                                | "update"
+                                | "replace"
+                                | "clear"
+                                | "shift"
+                                | "default="
+                                | "compare_by_identity"
+                        ))
+            }
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => stores(target),
+            ExprNode::MultiAssign { targets, .. } => targets.iter().any(stores),
+            _ => false,
+        };
+        e.node
+            .for_each_child(&mut |c| found = found || changes(c, named));
+        found
+    }
+    let mut named = Vec::new();
+    aliases(body, &mut named);
+    changes(body, &named)
+}
+
+fn write_out(e: &mut Expr, names: &[Symbol], assigned: &[Symbol]) {
     let one = reads_one(e);
     if is_local_assigns(e) {
         let span = e.span;
@@ -145,7 +225,6 @@ fn passed_value(name: &Symbol, key: Expr, span: Span, assigned: &[Symbol]) -> Ex
 }
 
 fn assigned_locals(e: &Expr, out: &mut Vec<Symbol>) {
-    use crate::expr::LValue;
     match &*e.node {
         ExprNode::Assign {
             target: LValue::Var { name, .. },
@@ -168,7 +247,7 @@ fn assigned_locals(e: &Expr, out: &mut Vec<Symbol>) {
 }
 
 /// The locals every render of `partial` passes, when they all pass the same ones.
-fn passed_names(app: &App, partial: &str) -> Option<BTreeSet<Symbol>> {
+fn passed_names(app: &App, partial: &str) -> Option<Vec<Symbol>> {
     // `render @cards` reaches `cards/_card` with no name to find it by, and passes the record and its counters.
     let (dir, leaf) = partial.rsplit_once("/_")?;
     if crate::naming::singularize(dir.rsplit('/').next()?) == leaf {
@@ -209,7 +288,7 @@ fn passed_names(app: &App, partial: &str) -> Option<BTreeSet<Symbol>> {
 
 struct Sites<'a> {
     partial: &'a str,
-    agreed: Option<BTreeSet<Symbol>>,
+    agreed: Option<Vec<Symbol>>,
     readable: bool,
 }
 
@@ -231,14 +310,15 @@ impl Sites<'_> {
                 None => {
                     self.readable &=
                         !super::form_record_lists::names_partial(args, dir, self.partial)
-                            && !computed(args)
+                            && !computed(args, dir, self.partial)
                 }
             }
             // `render partial: "row", layout: "cards/frame"` renders the layout as a partial too, with the locals given.
             let wraps = args.iter().any(|a| match &*a.node {
                 ExprNode::Hash { entries, .. } => entries.iter().any(|(k, v)| {
                     symbol(k).is_some_and(|k| k.as_str() == "layout")
-                        && string(v).is_some_and(|path| partial_name(path, dir) == self.partial)
+                        && (string(v).is_some_and(|path| partial_name(path, dir) == self.partial)
+                            || may_spell(v, dir, self.partial))
                 }),
                 _ => false,
             });
@@ -266,11 +346,11 @@ impl Sites<'_> {
 
 /// A partial named by a value only the run has: it may be any of them. Not `render @card, …` or `render Row.new(…)`,
 /// an object, which picks its own.
-fn computed(args: &[Expr]) -> bool {
+fn computed(args: &[Expr], dir: &str, partial: &str) -> bool {
     let unknown = |e: &Expr| match &*e.node {
         ExprNode::Var { .. } => true,
         ExprNode::Send { method, .. } => method.as_str() != "new",
-        _ => false,
+        _ => may_spell(e, dir, partial),
     };
     match args {
         [options] => match &*options.node {
@@ -283,6 +363,27 @@ fn computed(args: &[Expr]) -> bool {
         [name, locals] => matches!(&*locals.node, ExprNode::Hash { .. }) && unknown(name),
         _ => false,
     }
+}
+
+/// `"books/#{kind}"`, which some `kind` makes this partial's name.
+fn may_spell(e: &Expr, dir: &str, partial: &str) -> bool {
+    let ExprNode::StringInterp { parts } = &*e.node else {
+        return false;
+    };
+    let text = |part: Option<&InterpPart>| match part {
+        Some(InterpPart::Text { value }) => value.clone(),
+        _ => String::new(),
+    };
+    let (head, tail) = (text(parts.first()), text(parts.last()));
+    let head = head.trim_start_matches('/');
+    let Some((own, leaf)) = partial.rsplit_once("/_") else {
+        return true;
+    };
+    let whole = format!("{own}/{leaf}");
+    let spells = |name: &str| {
+        name.len() >= head.len() + tail.len() && name.starts_with(head) && name.ends_with(&tail)
+    };
+    spells(&whole) || own == dir && spells(leaf)
 }
 
 fn names_it(value: &Expr, dir: &str, partial: &str) -> bool {
@@ -313,16 +414,23 @@ fn partial_name(path: &str, own_dir: &str) -> String {
 }
 
 /// The partial a render names by a literal, with the locals it passes (`None` when some are not spelled out).
-fn named(args: &[Expr], dir: &str) -> Option<(String, Option<BTreeSet<Symbol>>)> {
-    let keys = |e: &Expr| -> Option<BTreeSet<Symbol>> {
+fn named(args: &[Expr], dir: &str) -> Option<(String, Option<Vec<Symbol>>)> {
+    let keys = |e: &Expr| -> Option<Vec<Symbol>> {
         let ExprNode::Hash { entries, .. } = &*e.node else {
             return None;
         };
-        entries.iter().map(|(k, _)| symbol(k).cloned()).collect()
+        let mut names = Vec::new();
+        for (key, _) in entries {
+            let key = symbol(key)?;
+            if !names.contains(key) {
+                names.push(key.clone());
+            }
+        }
+        Some(names)
     };
     match args {
         [path] if string(path).is_some() => {
-            Some((partial_name(string(path)?, dir), Some(BTreeSet::new())))
+            Some((partial_name(string(path)?, dir), Some(Vec::new())))
         }
         [path, locals] if string(path).is_some() => {
             Some((partial_name(string(path)?, dir), keys(locals)))
@@ -335,7 +443,7 @@ fn named(args: &[Expr], dir: &str) -> Option<(String, Option<BTreeSet<Symbol>>)>
                 .iter()
                 .find(|(k, _)| symbol(k).is_some_and(|k| k.as_str() == "partial"))
                 .and_then(|(_, v)| string(v))?;
-            let mut names = Some(BTreeSet::new());
+            let mut names = Some(Vec::new());
             for (key, value) in entries {
                 match symbol(key).map(|k| k.as_str()) {
                     Some(
