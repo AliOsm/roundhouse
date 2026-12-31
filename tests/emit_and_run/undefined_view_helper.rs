@@ -71,7 +71,7 @@ fn a_partial_nothing_renders_is_not() {
     };
     assert_eq!(with("<p>x</p>", "gild"), 0);
     assert_eq!(with("<%= render \"books/spine\" %>", "gild"), 2);
-// A partial named as the page renders is not found: that call is the one that fails.
+    // A partial named as the page renders is not found: that call is the one that fails.
     assert_eq!(with("<% %w[label].each do |name| %><%= render \"books/#{name}\" %><% end %>", "render`"), 1);
 }
 
@@ -83,7 +83,7 @@ fn a_top_level_template_is_read_too() {
         let app = app("<p>x</p>").write("app/controllers/books_controller.rb", &controller).write("app/views/missing.html.erb", "<%= gild %>");
         app.emit(BuildTarget::Ruby).1.into_iter().filter(|e| e.contains("the view calls `gild`")).count()
     };
-    assert_eq!(with("render template: \"missing\""), 1);
+    assert_eq!(with("render \"/missing\""), 1);
     assert_eq!(with("render :index"), 0);
 }
 
