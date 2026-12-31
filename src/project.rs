@@ -17474,19 +17474,42 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
             // are installed locally.
             boot_gem_pins.sort();
             boot_gem_pins.dedup();
-            for (name, ver) in &boot_gem_pins {
-                if boot.contains(&format!("gem {name:?}, \"= {ver}\"")) {
-                    continue;
-                }
-                let major = ver.split('.').next().filter(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_digit()));
-                if let Some(m) = major {
-                    requires.push_str(&format!(
-                        "begin\n  gem {name:?}, \"= {ver}\"\nrescue Gem::LoadError, Gem::Requirement::BadRequirementError\n  begin\n    gem {name:?}, \"~> {m}.0\"\n  rescue Gem::LoadError\n    nil\n  end\nend\n"
-                    ));
-                } else {
-                    requires.push_str(&format!(
-                        "begin\n  gem {name:?}, \"= {ver}\"\nrescue Gem::LoadError, Gem::Requirement::BadRequirementError\n  nil\nend\n"
-                    ));
+            let pending_pins: Vec<&(String, String)> = boot_gem_pins
+                .iter()
+                .filter(|(name, ver)| {
+                    !boot.contains(&format!("_rh_activate_gem.call({name:?}, {ver:?},"))
+                        && !boot.contains(&format!("gem {name:?}, \"= {ver}\""))
+                })
+                .collect();
+            if !pending_pins.is_empty() {
+                // Verify the full local dependency closure via `Gem::RequestSet` before calling
+                // `gem` so a partially-satisfiable pin cannot leave transitive dependencies
+                // activated after raising and conflict with a later fallback `require`.
+                requires.push_str(
+                    r#"require "rubygems/resolver"
+_rh_activate_gem = lambda do |name, ver, major|
+  ["= #{ver}", *(major ? ["~> #{major}.0"] : [])].each do |req|
+    rs = Gem::RequestSet.new(Gem::Dependency.new(name, req))
+    rs.remote = false
+    specs = rs.resolve(Gem::Resolver::CurrentSet.new)
+    next if specs.any? { |s| (loaded = Gem.loaded_specs[s.name]) && loaded.version != s.version }
+    gem name, req
+    break
+  rescue Gem::LoadError, Gem::UnsatisfiableDependencyError, Gem::Requirement::BadRequirementError
+    next
+  end
+end
+"#,
+                );
+                for (name, ver) in pending_pins {
+                    let major = ver
+                        .split('.')
+                        .next()
+                        .filter(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_digit()));
+                    match major {
+                        Some(m) => requires.push_str(&format!("_rh_activate_gem.call({name:?}, {ver:?}, {m:?})\n")),
+                        None => requires.push_str(&format!("_rh_activate_gem.call({name:?}, {ver:?}, nil)\n")),
+                    }
                 }
             }
         }

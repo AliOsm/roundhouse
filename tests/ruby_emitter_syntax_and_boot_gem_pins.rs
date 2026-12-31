@@ -115,14 +115,30 @@ puts "syntax_edges_ok"
 #[test]
 fn boot_rb_activates_locked_rack_version_before_eager_requires() {
     let fixture = roundhouse::fixtures::real_blog();
-    let lock = std::fs::read_to_string(fixture.join("Gemfile.lock"))
-        .unwrap()
-        .replacen(
-            "    addressable (2.9.0)",
-            "    addressable (2.9.0-x86_64-linux-gnu)",
-            1,
-        )
-        .replacen("DEPENDENCIES\n", "DEPENDENCIES\n  addressable\n", 1);
+    let raw_lock = std::fs::read_to_string(fixture.join("Gemfile.lock")).unwrap();
+    let mut replaced_addr = false;
+    let mut lock_lines: Vec<String> = raw_lock
+        .lines()
+        .map(|line| {
+            if !replaced_addr && line.starts_with("    addressable (") {
+                replaced_addr = true;
+                "    addressable (2.9.0-x86_64-linux-gnu)".to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if !replaced_addr
+        && let Some(pos) = lock_lines.iter().position(|l| l.starts_with("    rack ("))
+    {
+        lock_lines.insert(pos, "    addressable (2.9.0-x86_64-linux-gnu)".to_string());
+    }
+    let lock = format!(
+        "{}\n",
+        lock_lines
+            .join("\n")
+            .replacen("DEPENDENCIES\n", "DEPENDENCIES\n  addressable\n", 1)
+    );
     let gemfile = std::fs::read_to_string(fixture.join("Gemfile")).unwrap() + "gem \"addressable\"\n";
 
     let (emitted, _errors) = emit_and_run::real_blog()
@@ -135,17 +151,78 @@ fn boot_rb_activates_locked_rack_version_before_eager_requires() {
         .emit(BuildTarget::Ruby);
 
     let boot = std::fs::read_to_string(emitted.join("boot.rb")).expect("boot.rb");
-    let rack_pin_pos = boot.find("gem \"rack\", \"=").expect("expected locked rack activation in boot.rb");
+    let helper_pos = boot
+        .find("_rh_activate_gem = lambda do")
+        .expect("expected _rh_activate_gem helper in boot.rb");
+    let rack_pin_pos = boot
+        .find("_rh_activate_gem.call(\"rack\", ")
+        .expect("expected locked rack activation in boot.rb");
     let addr_pin_pos = boot
-        .find("gem \"addressable\", \"= 2.9.0\"")
+        .find("_rh_activate_gem.call(\"addressable\", \"2.9.0\", \"2\")")
         .expect("expected platform-stripped addressable pin in boot.rb");
     assert!(
-        boot.contains("rescue Gem::LoadError, Gem::Requirement::BadRequirementError"),
-        "expected BadRequirementError rescue in boot.rb:\n{boot}"
+        boot.contains("Gem::RequestSet.new")
+            && boot.contains("Gem::UnsatisfiableDependencyError")
+            && boot.contains("Gem::Requirement::BadRequirementError"),
+        "expected RequestSet atomic dependency check in boot.rb:\n{boot}"
     );
     let req_pos = boot.find("require \"addressable\"").expect("expected require \"addressable\" in boot.rb");
     assert!(
-        rack_pin_pos < req_pos && addr_pin_pos < req_pos,
+        helper_pos < rack_pin_pos && rack_pin_pos < req_pos && addr_pin_pos < req_pos,
         "expected locked gem activations before eager require:\n{boot}"
+    );
+
+    // Verify a failed pin whose transitive dependency is missing does not leave
+    // sibling dependencies activated in `Gem.loaded_specs` before fallback `require`.
+    let helper_start = boot.find("require \"rubygems/resolver\"").unwrap();
+    let helper_end = boot[helper_start..].find("\nend\n").unwrap() + helper_start + 5;
+    let helper_src = &boot[helper_start..helper_end];
+    let probe = format!(
+        r##"
+require "tmpdir"
+require "fileutils"
+Dir.mktmpdir do |dir|
+  specs_dir = File.join(dir, "specifications")
+  gems_dir = File.join(dir, "gems")
+  FileUtils.mkdir_p([specs_dir, gems_dir])
+  make_gem = lambda do |name, ver, deps = []|
+    lib = File.join(gems_dir, "#{{name}}-#{{ver}}", "lib")
+    FileUtils.mkdir_p(lib)
+    File.write(File.join(lib, "#{{name}}.rb"), "$loaded_#{{name}} = #{{ver.inspect}}\n")
+    dep_lines = deps.map {{ |dn, dr| "  s.add_runtime_dependency #{{dn.inspect}}, #{{dr.inspect}}" }}.join("\n")
+    File.write(File.join(specs_dir, "#{{name}}-#{{ver}}.gemspec"), <<~RUBY)
+      Gem::Specification.new do |s|
+        s.name = #{{name.inspect}}
+        s.version = #{{ver.inspect}}
+        s.summary = "test"
+        s.authors = ["test"]
+        s.files = ["lib/#{{name}}.rb"]
+      #{{dep_lines}}
+      end
+    RUBY
+  end
+  make_gem.call("shareddep", "1.0.0")
+  make_gem.call("shareddep", "2.0.0")
+  make_gem.call("alpha", "1.0.0", [["shareddep", "= 1.0.0"], ["missingdep", "= 1.0.0"]])
+  make_gem.call("alpha", "2.0.0", [["shareddep", "= 2.0.0"]])
+  Gem.use_paths(dir, [dir])
+{helper_src}
+  _rh_activate_gem.call("alpha", "1.0.0", "1")
+  raise "leaked shareddep!" if Gem.loaded_specs.key?("shareddep")
+  require "alpha"
+  raise "expected alpha 2.0.0, got #{{$loaded_alpha.inspect}}" unless $loaded_alpha == "2.0.0"
+  puts "atomic_pin_ok"
+end
+"##
+    );
+    let out = Command::new("ruby")
+        .args(["-e", &probe])
+        .output()
+        .expect("ruby atomic pin probe");
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("atomic_pin_ok"),
+        "atomic pin probe failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
 }
