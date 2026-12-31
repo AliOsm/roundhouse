@@ -815,6 +815,12 @@ pub(super) fn push_schema_methods(
             let is_enum = model.enums.contains_key(&col.name);
             let is_decimal = matches!(col.col_type, crate::schema::ColumnType::Decimal { .. });
             for (name, runtime, ret) in pending_change_methods(col) {
+                if !cruby_target
+                    && (name.as_str().ends_with("_came_from_user?")
+                        || name.as_str().ends_with("_before_type_cast"))
+                {
+                    continue;
+                }
                 if name.as_str().ends_with("_before_type_cast") && (is_enum || is_decimal) {
                     continue;
                 }

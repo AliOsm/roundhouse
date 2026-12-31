@@ -163,6 +163,7 @@ pub fn emit_method(m: &MethodDef) -> String {
 /// routes, views, fixtures, importmap, schema) and emits only one
 /// `.rb` file per `LibraryClass`. Mirrors `typescript::emit_library`.
 pub use library::record_rendered;
+pub(crate) use library::app_uses_user_input_tracking;
 
 pub fn emit_library(app: &App) -> Vec<EmittedFile> {
     library::emit_library_class_decls(app)
@@ -317,6 +318,7 @@ fn emit_lowered_models_with_param_binds_and_lcs(
     param_binds: bool,
     cruby: bool,
 ) -> (Vec<EmittedFile>, Vec<LibraryClass>) {
+    let _indexes = library::install_lookup_indexes(app);
     let (lcs, params_specs) = lowered_model_lcs_with_param_binds(app, param_binds, cruby);
     let files = emit_model_classes(&lcs, app, &params_specs);
     (files, lcs)

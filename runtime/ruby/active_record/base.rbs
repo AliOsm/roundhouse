@@ -229,8 +229,6 @@ module ActiveRecord
     def changed_attribute_names_to_save: () -> Array[String]
     def changed_attributes: () -> Hash[String, untyped]
     def attribute_changed?: (String name) -> bool
-    def attribute_came_from_user?: (Symbol | String name) -> bool
-    def read_attribute_before_type_cast: (Symbol | String name) -> untyped
     def will_save_change_to_attribute?: (Symbol | String name) -> bool
     def changed?: () -> bool
     def has_changes_to_save?: () -> bool

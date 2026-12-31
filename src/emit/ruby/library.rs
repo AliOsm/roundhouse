@@ -15616,6 +15616,136 @@ fn emit_library_class_decl_with_nested(
     emit_library_class_decl_in(lc, app, &app.library_classes, &[], &[], out_path, synthesized_siblings, nested)
 }
 
+fn is_user_input_reader_name(name: &str) -> bool {
+    matches!(name, "read_attribute_before_type_cast" | "attribute_came_from_user?")
+        || (name.len() > "_before_type_cast".len() && name.ends_with("_before_type_cast"))
+        || (name.len() > "_came_from_user?".len() && name.ends_with("_came_from_user?"))
+}
+
+fn expr_uses_user_input_tracking(expr: &Expr) -> bool {
+    fn walk(e: &Expr, found: &mut bool) {
+        if *found {
+            return;
+        }
+        match &*e.node {
+            ExprNode::Send { method, .. } if is_user_input_reader_name(method.as_str()) => {
+                *found = true;
+                return;
+            }
+            ExprNode::Lit { value: Literal::Sym { value } } if is_user_input_reader_name(value.as_str()) => {
+                *found = true;
+                return;
+            }
+            ExprNode::Lit { value: Literal::Str { value } } if is_user_input_reader_name(value.as_str()) => {
+                *found = true;
+                return;
+            }
+            ExprNode::StringInterp { parts } => {
+                for part in parts {
+                    if let crate::expr::InterpPart::Text { value } = part
+                        && (value.contains("_before_type_cast")
+                            || value.contains("_came_from_user?")
+                            || value.contains("read_attribute_before_type_cast")
+                            || value.contains("attribute_came_from_user?"))
+                    {
+                        *found = true;
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |child| walk(child, found));
+    }
+    let mut found = false;
+    walk(expr, &mut found);
+    found
+}
+
+fn program_items_use_user_input_tracking(items: &[crate::app::ProgramItem]) -> bool {
+    for item in items {
+        match item {
+            crate::app::ProgramItem::Statement(expr) => {
+                if expr_uses_user_input_tracking(expr) {
+                    return true;
+                }
+            }
+            crate::app::ProgramItem::Branch { condition, then_items, else_items, .. } => {
+                if expr_uses_user_input_tracking(condition)
+                    || program_items_use_user_input_tracking(then_items)
+                    || program_items_use_user_input_tracking(else_items)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether anything in the app (models, library classes, compiled gems,
+/// controllers, views, helpers, tests, or file programs) reads
+/// `*_before_type_cast`, `*_came_from_user?`,
+/// `read_attribute_before_type_cast`, or `attribute_came_from_user?`
+/// (including through dynamic names). Apps that never read them pay no
+/// emitted writer/initialize tracking overhead.
+pub(crate) fn app_uses_user_input_tracking(app: &App) -> bool {
+    let mut used = false;
+    crate::lower::for_each_emit_body_ref(app, &mut |expr| {
+        if !used && expr_uses_user_input_tracking(expr) {
+            used = true;
+        }
+    });
+    if used {
+        return true;
+    }
+    app.file_programs
+        .iter()
+        .any(|program| program_items_use_user_input_tracking(&program.items))
+}
+
+thread_local! {
+    static USER_INPUT_TRACKING_CACHE: std::cell::RefCell<Option<(usize, bool)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct UserInputTrackingGuard<'a>(
+    Option<(usize, bool)>,
+    std::marker::PhantomData<&'a App>,
+);
+
+impl Drop for UserInputTrackingGuard<'_> {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        USER_INPUT_TRACKING_CACHE.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+impl UserInputTrackingGuard<'_> {
+    fn install(app: &App) -> UserInputTrackingGuard<'_> {
+        let key = app as *const App as usize;
+        let used = app.native_object_extend && app_uses_user_input_tracking(app);
+        let previous = USER_INPUT_TRACKING_CACHE.with(|slot| slot.borrow_mut().replace((key, used)));
+        UserInputTrackingGuard(previous, std::marker::PhantomData)
+    }
+}
+
+fn user_input_tracking_enabled(app: &App) -> bool {
+    if !app.native_object_extend {
+        return false;
+    }
+    let key = app as *const App as usize;
+    if let Some(cached) = USER_INPUT_TRACKING_CACHE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|(k, used)| (*k == key).then_some(*used))
+    }) {
+        return cached;
+    }
+    app_uses_user_input_tracking(app)
+}
+
 /// Whether `lc` is a table-backed or ActiveRecord::Base-inheriting model class
 /// (excluding tableless `ActiveModel::Model` form objects whose superclass chain
 /// terminates without `ActiveRecord::Base`).
@@ -17377,7 +17507,7 @@ fn emit_library_class_decl_inner(
         // keeping writer ownership on the model class for direct hydration.
         // Tableless ActiveModel forms are excluded (they do not inherit
         // `ActiveRecord::Base`).
-        let ar_model = if app.native_object_extend { is_active_record_model(app, lc) } else { None };
+        let ar_model = if user_input_tracking_enabled(app) { is_active_record_model(app, lc) } else { None };
         let wrap_ar_init = ar_model.is_some()
             && m.receiver == MethodReceiver::Instance
             && m.name_span.is_synthetic()
@@ -18488,16 +18618,22 @@ impl ConstantReaderIndex {
 pub(crate) struct LookupIndexes<'a> {
     _readers: ConstantReaderIndexGuard<'a>,
     _names: NameIndexGuard<'a>,
+    _tracking: UserInputTrackingGuard<'a>,
 }
 
 pub(crate) fn install_lookup_indexes(app: &App) -> LookupIndexes<'_> {
-    LookupIndexes { _readers: ConstantReaderIndex::install(app), _names: NameIndex::install(app) }
+    LookupIndexes {
+        _readers: ConstantReaderIndex::install(app),
+        _names: NameIndex::install(app),
+        _tracking: UserInputTrackingGuard::install(app),
+    }
 }
 
 fn install_lookup_indexes_for<'a>(app: &'a App, classes: &'a [LibraryClass]) -> LookupIndexes<'a> {
     LookupIndexes {
         _readers: ConstantReaderIndex::install_from(app, classes),
         _names: NameIndex::install_from(app, classes),
+        _tracking: UserInputTrackingGuard::install(app),
     }
 }
 

@@ -1184,11 +1184,16 @@ module ActiveRecord
     # as `_shared_initialize`, so a test can hold the two to the same ivars.
     alias_method :_shared_initialize, :initialize
 
+    class << self
+      attr_accessor :rh_track_user_input
+    end
+    self.rh_track_user_input = false
+
     def initialize(attrs = EMPTY_ATTRS)
       @id_previously_changed = false
       @persisted = false
       @destroyed = false
-      if attrs.is_a?(Hash) && !attrs.empty? && !attrs.equal?(HYDRATE_ATTRS) && !attrs.equal?(EMPTY_ATTRS)
+      if Base.rh_track_user_input && attrs.is_a?(Hash) && !attrs.empty? && !attrs.equal?(HYDRATE_ATTRS) && !attrs.equal?(EMPTY_ATTRS)
         fu = nil
         attrs.each do |k, v|
           canon = self.class._resolve_attribute_alias(k.to_s)
@@ -2586,7 +2591,7 @@ module ActiveRecord
     end
 
     def _assign_attributes_hash(attributes)
-      return super unless attributes.is_a?(Hash) && !attributes.empty?
+      return super unless Base.rh_track_user_input && attributes.is_a?(Hash) && !attributes.empty?
       prev = @__rh_noting_set
       noted = {}
       @__rh_noting_set = noted
@@ -2605,7 +2610,7 @@ module ActiveRecord
 
     def write_attribute(name, value)
       res = super
-      _rh_note_user_input(name, value)
+      _rh_note_user_input(name, value) if Base.rh_track_user_input
       res
     end
 

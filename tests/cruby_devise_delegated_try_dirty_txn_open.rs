@@ -396,3 +396,106 @@ fn cruby_devise_test_integration_helpers_wiring() {
         String::from_utf8_lossy(&probe.stderr)
     );
 }
+
+#[test]
+fn user_input_tracking_is_omitted_when_unused_and_refused_on_spinel() {
+    // 1. An app that never calls `*_before_type_cast`, `*_came_from_user?`,
+    //    `read_attribute_before_type_cast`, or `attribute_came_from_user?`
+    //    must pay zero emitted writer/initialize tracking overhead.
+    let (unused_emitted, unused_errors) = emit_and_run::empty_app()
+        .write(
+            "db/schema.rb",
+            r#"ActiveRecord::Schema[8.0].define(version: 2026_01_01_000001) do
+  create_table "articles", force: :cascade do |t|
+    t.string "title"
+    t.text "body"
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/article.rb",
+            "class Article < ActiveRecord::Base\nend\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(unused_errors.is_empty(), "unexpected emit errors: {unused_errors:#?}");
+    let article_rb = std::fs::read_to_string(unused_emitted.join("app/models/article.rb")).expect("article.rb");
+    let models_rb = std::fs::read_to_string(unused_emitted.join("app/models.rb")).expect("models.rb");
+    assert!(!article_rb.contains("_rh_note_user_input"), "unused app must not emit _rh_note_user_input:\n{article_rb}");
+    assert!(!article_rb.contains("_rh_note_indexed_user_input"), "unused app must not emit _rh_note_indexed_user_input:\n{article_rb}");
+    assert!(!article_rb.contains("__rh_in_init"), "unused app must not wrap initialize with Fiber[:__rh_in_init]:\n{article_rb}");
+    assert!(!models_rb.contains("rh_track_user_input = true"), "unused app must not enable rh_track_user_input:\n{models_rb}");
+
+    // 2. Dynamic name reads (`public_send(:"#{col}_came_from_user?")` /
+    //    `send(:title_before_type_cast)`) count as use and enable tracking.
+    let (dyn_emitted, dyn_errors) = emit_and_run::empty_app()
+        .write(
+            "db/schema.rb",
+            r#"ActiveRecord::Schema[8.0].define(version: 2026_01_01_000001) do
+  create_table "articles", force: :cascade do |t|
+    t.string "title"
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/article.rb",
+            r##"class Article < ActiveRecord::Base
+  def check_dynamic(col)
+    [public_send(:"#{col}_came_from_user?"), public_send(:"#{col}_before_type_cast")]
+  end
+end
+"##,
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(dyn_errors.is_empty(), "unexpected dynamic emit errors: {dyn_errors:#?}");
+    let dyn_out = Command::new("ruby")
+        .args([
+            "-I.",
+            "-e",
+            r#"
+              require "boot"
+              a = Article.new(title: "typed in")
+              raise "expected [true, 'typed in'], got #{a.check_dynamic(:title).inspect}" unless a.check_dynamic(:title) == [true, "typed in"]
+              puts "DYNAMIC_TRACKING_OK"
+            "#,
+        ])
+        .current_dir(&dyn_emitted)
+        .output()
+        .expect("run dynamic tracking probe");
+    assert!(
+        dyn_out.status.success() && String::from_utf8_lossy(&dyn_out.stdout).contains("DYNAMIC_TRACKING_OK"),
+        "dynamic tracking probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&dyn_out.stdout),
+        String::from_utf8_lossy(&dyn_out.stderr)
+    );
+
+    // 3. Targets without the CRuby overlay (Spinel) must report unknown method
+    //    errors rather than silently answering `nil` or `false`.
+    for (label, body) in [
+        ("title_before_type_cast", "def probe\n  title_before_type_cast\nend"),
+        ("title_came_from_user?", "def probe\n  title_came_from_user?\nend"),
+        ("read_attribute_before_type_cast", "def probe\n  read_attribute_before_type_cast(:title)\nend"),
+        ("attribute_came_from_user?", "def probe\n  attribute_came_from_user?(:title)\nend"),
+    ] {
+        let (_spinel_emitted, spinel_errors) = emit_and_run::empty_app()
+            .write(
+                "db/schema.rb",
+                r#"ActiveRecord::Schema[8.0].define(version: 2026_01_01_000001) do
+  create_table "articles", force: :cascade do |t|
+    t.string "title"
+  end
+end
+"#,
+            )
+            .write(
+                "app/models/article.rb",
+                &format!("class Article < ActiveRecord::Base\n  {body}\nend\n"),
+            )
+            .emit(BuildTarget::Spinel);
+        assert!(
+            spinel_errors.iter().any(|e| e.contains("no known method") || e.contains("send_dispatch_failed") || e.contains(label)),
+            "expected Spinel emit error for {label}, got: {spinel_errors:#?}"
+        );
+    }
+}

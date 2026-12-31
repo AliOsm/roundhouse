@@ -1347,14 +1347,6 @@ module ActiveRecord
       changed
     end
 
-    def attribute_came_from_user?(_name)
-      false
-    end
-
-    def read_attribute_before_type_cast(_name)
-      nil
-    end
-
     # `changed_attributes`: nothing is pending here (see `changes_to_save`), so it is empty. The ruby family's
     # connection.rb reopen holds the real one.
     def changed_attributes

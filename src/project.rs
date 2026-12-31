@@ -12099,6 +12099,11 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         }
         body.push_str("  })\nend\n");
     }
+    if app.native_object_extend && crate::emit::ruby::app_uses_user_input_tracking(app) {
+        body.push_str(
+            "\nif defined?(ActiveRecord::Base) && ActiveRecord::Base.respond_to?(:rh_track_user_input=)\n  ActiveRecord::Base.rh_track_user_input = true\nend\n",
+        );
+    }
 
     if let Some((_, content)) = files.iter_mut().find(|(p, _)| p == "app/models.rb") {
         *content = body;
