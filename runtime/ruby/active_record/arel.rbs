@@ -105,12 +105,16 @@ module Arel
     end
 
     class Ascending < Ordering
+      @expr: Arel::Attribute | Arel::Nodes::Node
+      @nulls: String
       def nulls_first: () -> Ascending
       def nulls_last: () -> Ascending
       def to_s: () -> String
     end
 
     class Descending < Ordering
+      @expr: Arel::Attribute | Arel::Nodes::Node
+      @nulls: String
       def nulls_first: () -> Descending
       def nulls_last: () -> Descending
       def to_s: () -> String
