@@ -4945,7 +4945,7 @@ fn builtin_cable_mount_runs_with_supported_sibling_routes() {
     emit_and_run::real_blog()
         .write("app/channels/application_cable/connection.rb", "module ApplicationCable\n  class Connection < ActionCable::Connection::Base\n    def connect\n      reject_unauthorized_connection\n    end\n  end\nend\n")
         .write("app/controllers/widgets_controller.rb", "class WidgetsController < ActionController::Base\n  def index\n    render plain: 'widgets'\n  end\nend\n")
-        .write("config/routes.rb", "Rails.application.routes.draw do\n  get '/widgets', to: 'widgets#index'\n  mount ActionCable.server => '/cable'\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  get '/widgets', to: 'widgets#index'\n  resources(:articles) { resources :comments }\n  mount ActionCable.server => '/cable'\nend\n")
         .run_ruby(r##"
 require "rack"
 require "rack/mock"

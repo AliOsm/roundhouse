@@ -57,3 +57,29 @@ fn a_guarded_call_a_local_and_the_app_s_helper_are_not() {
         .run_test("test/controllers/books_controller_test.rb")
         .assert_passes();
 }
+
+/// A partial nothing renders was given none of its locals, and Rails never reads it either. One another page leads to is.
+#[test]
+fn a_partial_nothing_renders_is_not() {
+    let with = |index: &str, called: &str| {
+        let (_, errors) = app(index)
+            .write("app/views/books/_spine.html.erb", "<b><%= gild %></b><%= render \"books/label\" %>")
+            .write("app/views/books/_label.html.erb", "<i><%= gilded %></i>")
+            .emit(BuildTarget::Ruby);
+        errors.into_iter().filter(|e| e.contains(&format!("the view calls `{called}"))).count()
+    };
+    assert_eq!(with("<p>x</p>", "gild"), 0);
+    assert_eq!(with("<%= render \"books/spine\" %>", "gild"), 2);
+// A partial named as the page renders is not found: that call is the one that fails.
+    assert_eq!(with("<% %w[label].each do |name| %><%= render \"books/#{name}\" %><% end %>", "render`"), 1);
+}
+
+/// The url Active Storage's own engine names was written without the module that holds it.
+#[test]
+fn the_direct_uploads_urls_are_answered() {
+    let test = "require \"test_helper\"\n\nclass BooksControllerTest < ActionDispatch::IntegrationTest\n  test \"shown\" do\n    get \"/books\"\n    assert_includes response.body, \"<p>/rails/active_storage/direct_uploads http://www.example.com/rails/active_storage/direct_uploads</p>\"\n  end\nend\n";
+    app("<p><%= rails_direct_uploads_path %> <%= rails_direct_uploads_url %></p>")
+        .write("test/controllers/books_controller_test.rb", test)
+        .run_test("test/controllers/books_controller_test.rb")
+        .assert_passes();
+}

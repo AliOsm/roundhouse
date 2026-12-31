@@ -45,6 +45,7 @@ pub(super) fn findings(index: &Index, classes: &[LibraryClass], files: &[(String
     let mixed_in = index.mixed_in();
     let names: HashSet<&str> = held.keys().map(|name| last_segment(name)).collect();
     let mut out = Vec::new();
+    let mut shown: Option<HashSet<Template>> = None;
     // Not every file: only calls written in a class of `held` are kept, and most of the tree is a runtime that opens none.
     for (path, text) in files.iter().filter(|(path, text)| path.ends_with(".rb") && opens_one_of(text, &names)) {
         let parsed = ruby_prism::parse(text.as_bytes());
@@ -57,7 +58,10 @@ pub(super) fn findings(index: &Index, classes: &[LibraryClass], files: &[(String
             let total = call.caller.as_ref().and_then(|c| counts.get(&(call.owner.clone(), c.clone(), call.method.clone()))).copied();
             let span = source_span(lcs, &call, total.unwrap_or(0));
             let mut found = warning(span, &call.target, &call.method, format!("{} ({path}:{})", call.problem, call.line));
-            if call.unanswered_in_template && template_spells(sources, span, &call.method) {
+            if call.unanswered_in_template
+                && template_spells(sources, span, &call.method)
+                && call.caller.as_ref().is_some_and(|(name, _)| shown.get_or_insert_with(|| shown_templates(files)).contains(&template(&call.owner, name)))
+            {
                 found.severity = crate::diagnostic::Severity::Error;
                 found.message = format!("the view calls `{}`, which the emitted Ruby defines nowhere it can reach", call.method);
             }
@@ -67,9 +71,109 @@ pub(super) fn findings(index: &Index, classes: &[LibraryClass], files: &[(String
     out
 }
 
-/// Whether the app's file at `span` spells `method` as a word of its own. A call the compiler wrote is not the app's.
+/// A template's module, and its method without the `_into` of the one that writes to a buffer.
+type Template = (String, String);
+
+fn template(module: &str, method: &str) -> Template {
+    (module.to_string(), method.strip_suffix("_into").unwrap_or(method).to_string())
+}
+
+/// The templates something outside the views leads to. One nothing renders has no parameter for the locals it reads,
+/// and raises for nobody.
+fn shown_templates(files: &[(String, String)]) -> HashSet<Template> {
+    let mut renders = Renders { owner: String::new(), caller: None, held: HashSet::default(), roots: Vec::new(), calls: HashMap::default(), whole: HashSet::default() };
+    for (_, text) in files.iter().filter(|(path, text)| path.ends_with(".rb") && text.contains("Views::")) {
+        renders.visit(&ruby_prism::parse(text.as_bytes()).node());
+    }
+    let mut shown: HashSet<Template> = HashSet::default();
+    let mut next = std::mem::take(&mut renders.roots);
+    next.extend(renders.held.iter().filter(|(module, _)| renders.whole.contains(module)).cloned());
+    while let Some(at) = next.pop() {
+        if shown.insert(at.clone()) {
+            next.extend(renders.calls.get(&at).into_iter().flatten().cloned());
+        }
+    }
+    shown
+}
+
+struct Renders {
+    owner: String,
+    caller: Option<String>,
+    held: HashSet<Template>,
+    roots: Vec<Template>,
+    calls: HashMap<Template, Vec<Template>>,
+    /// Modules named other than to call a method written there (`Views::Books.public_send(name)`).
+    whole: HashSet<String>,
+}
+
+impl Renders {
+    fn body(&mut self, path: &ruby_prism::Node<'_>, body: Option<ruby_prism::Node<'_>>) {
+        let (Some(name), Some(body)) = (const_text(path), body) else { return };
+        let owner = qualify(&self.owner, &name);
+        let owner = std::mem::replace(&mut self.owner, owner);
+        self.visit(&body);
+        self.owner = owner;
+    }
+
+    fn leads_to(&mut self, to: Template) {
+        match &self.caller {
+            Some(from) if self.owner.starts_with("Views::") => self.calls.entry(template(&self.owner, from)).or_default().push(to),
+            _ => self.roots.push(to),
+        }
+    }
+
+    fn names(&mut self, node: &ruby_prism::Node<'_>) {
+        if let Some(name) = const_text(node).map(|n| n.trim_start_matches("::").to_string()).filter(|n| n.starts_with("Views::")) {
+            self.whole.insert(name);
+        }
+    }
+}
+
+impl<'pr> Visit<'pr> for Renders {
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        self.body(&node.constant_path(), node.body());
+    }
+
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        self.body(&node.constant_path(), node.body());
+    }
+
+    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+        let name = text_of(&node.name());
+        if self.owner.starts_with("Views::") {
+            self.held.insert(template(&self.owner, &name));
+        }
+        let caller = self.caller.replace(name);
+        ruby_prism::visit_def_node(self, node);
+        self.caller = caller;
+    }
+
+    fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
+        self.names(&node.as_node());
+    }
+
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        let method = text_of(&node.name());
+        match node.receiver() {
+            Some(receiver) => match const_text(&receiver).map(|n| n.trim_start_matches("::").to_string()).filter(|n| n.starts_with("Views::")) {
+                Some(module) if !matches!(method.as_str(), "public_send" | "send" | "__send__" | "method" | "public_method") => self.leads_to(template(&module, &method)),
+                _ => self.visit(&receiver),
+            },
+            None if self.owner.starts_with("Views::") => self.leads_to(template(&self.owner.clone(), &method)),
+            None => {}
+        }
+        if let Some(arguments) = node.arguments() {
+            self.visit_arguments_node(&arguments);
+        }
+        if let Some(block) = node.block() {
+            self.visit(&block);
+        }
+    }
+}
+
+/// Whether the app's file at `span` spells `method` as a word of its own. Not a call the compiler wrote, nor a gem's own page.
 fn template_spells(sources: &[crate::span::SourceFile], span: Span, method: &str) -> bool {
-    let Some(file) = (span.file.0 as usize).checked_sub(1).and_then(|i| sources.get(i)) else { return false };
+    let Some(file) = (span.file.0 as usize).checked_sub(1).and_then(|i| sources.get(i)).filter(|f| !super::of_a_gem(&f.path)) else { return false };
     let of_a_name = |c: char| c.is_alphanumeric() || c == '_';
     file.text.match_indices(method).any(|(at, _)| {
         !file.text[..at].ends_with(of_a_name) && !file.text[at + method.len()..].starts_with(of_a_name)
@@ -226,6 +330,14 @@ impl<'pr> Visit<'pr> for Reader<'_> {
         let tested = std::mem::replace(&mut self.tested, tests.0);
         ruby_prism::visit_def_node(self, node);
         (self.caller, self.tested) = (caller, tested);
+    }
+
+    /// `jb_local0_title = title`: written to raise as Rails does where no key given as the page renders names the local.
+    fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+        let bare = node.value().as_call_node().is_some_and(|call| call.receiver().is_none() && call.is_variable_call());
+        if !(bare && text_of(&node.name()).starts_with("jb_local")) {
+            ruby_prism::visit_local_variable_write_node(self, node);
+        }
     }
 
     /// `defined?(X.y)` asks, and calls nothing that may be missing.
