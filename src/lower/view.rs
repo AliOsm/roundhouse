@@ -186,6 +186,11 @@ pub enum ViewHelperKind<'a> {
     /// `render_attrs(hash)` — the attribute-hash helper the HAML and Slim
     /// compilers emit for dynamic attributes (never written in ERB).
     RenderAttrs { attrs: &'a Expr },
+    /// `haml_attrs(hash)`, the same as haml writes them, and `haml_merge(first, rest)` of a Hash not written out.
+    HamlAttrs { attrs: &'a Expr },
+    HamlMerge { first: &'a Expr, rest: &'a Expr },
+    /// `haml_object(record, prefix)`, of `%li[record, prefix]`.
+    HamlObject { args: &'a [Expr] },
     /// `haml_class(static, value)` — the HAML compiler's shortcut-class
     /// merge helper (`.g{ class: k }`, see `src/haml.rs`'s `element`):
     /// `static_classes` is the folded `.class` shortcuts, `value` the
@@ -1003,6 +1008,9 @@ pub fn classify_view_helper<'a>(
             Some(ViewHelperKind::TurboStreamFrom { streamables: args })
         }
         ("render_attrs", 1) => Some(ViewHelperKind::RenderAttrs { attrs: &args[0] }),
+        ("haml_attrs", 1) => Some(ViewHelperKind::HamlAttrs { attrs: &args[0] }),
+        ("haml_merge", 2) => Some(ViewHelperKind::HamlMerge { first: &args[0], rest: &args[1] }),
+        ("haml_object", 1 | 2) => Some(ViewHelperKind::HamlObject { args }),
         ("haml_class", 2) => Some(ViewHelperKind::HamlClass {
             static_classes: &args[0],
             value: &args[1],

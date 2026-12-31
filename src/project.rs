@@ -7227,6 +7227,7 @@ fn ruby_family_runtime_files(
 ) -> Result<Vec<(String, String)>, String> {
     // Keep the original immutable App borrowed across base assembly and overlays.
     let _indexes = emit::ruby::install_lookup_indexes(app);
+    let _tracking = emit::ruby::UserInputTrackingGuard::install(app);
     let _body_names = crate::lower::model_to_library::schema::share_model_body_names(&app.models, &Default::default());
     let _registry = crate::lower::model_to_library::share_request_finder_registry(&app.models, &app.schema);
     let _writers = crate::lower::model_to_library::share_module_writers(app);
@@ -7794,7 +7795,7 @@ fn ruby_family_runtime_files(
     if !app.gem_middlewares.is_empty() {
         let stacked = stack_middlewares(&app.gem_middlewares, &app.gem_middleware_blocks, &app.gem_middleware_args, "app");
         let body = format!(
-            "# frozen_string_literal: true\n# The Rack middleware the app's gems put on Rails' stack from their\n# Railties (`App::gem_middlewares`), outermost first.\nmodule GemMiddleware\n  def self.wrap(app)\n    stack = {stacked}\n    # Rails finalizes the routes once the stack is built (a gem's `RouteSet#finalize!`).\n    ActionDispatch::Routing::RouteSet.finalize_app!\n    stack\n  end\n\n  # The test harness's request through the stack (Rails' integration tests run it), the block at its bottom.\n  def self.around(env, &inner)\n    wrap(inner).call(env)\n  end\n\n  # `Controller.action(name)`'s endpoint (runtime/action_controller_endpoint.rb), over the env it is called with.\n  def self.endpoint(controller, action, env)\n    unless defined?(::Main) && ::Main.respond_to?(:run_endpoint)\n      main_rb = File.join(Rails.root.to_s, \"main.rb\")\n      require main_rb if File.file?(main_rb)\n    end\n    ::Main.run_endpoint(controller, action, env)\n  end\nend\n"
+            "# frozen_string_literal: true\n# The Rack middleware the app's gems put on Rails' stack from their\n# Railties (`App::gem_middlewares`), outermost first.\nmodule GemMiddleware\n  def self.wrap(app)\n    stack = {stacked}\n    # Rails finalizes the routes once the stack is built (a gem's `RouteSet#finalize!`).\n    ActionDispatch::Routing::RouteSet.finalize_app!\n    stack\n  end\n\n  # The test harness's request through the stack (Rails' integration tests run it), the block at its bottom.\n  # Build the Rack middleware stack once per process (matching Rails boot) so middleware state\n  # configured by `RouteSet.finalize_app!` (such as Devise's Warden config) persists across requests.\n  def self.around(env, &inner)\n    prev = Thread.current[:__rh_gem_middleware_inner]\n    Thread.current[:__rh_gem_middleware_inner] = inner\n    (@__rh_around_stack ||= wrap(->(e) {{ Thread.current[:__rh_gem_middleware_inner].call(e) }})).call(env)\n  ensure\n    Thread.current[:__rh_gem_middleware_inner] = prev\n  end\n\n  # `Controller.action(name)`'s endpoint (runtime/action_controller_endpoint.rb), over the env it is called with.\n  def self.endpoint(controller, action, env)\n    unless defined?(::Main) && ::Main.respond_to?(:run_endpoint)\n      main_rb = File.join(Rails.root.to_s, \"main.rb\")\n      require main_rb if File.file?(main_rb)\n    end\n    ::Main.run_endpoint(controller, action, env)\n  end\nend\n"
         );
         for (path, content) in files.iter_mut() {
             if path == "runtime/gem_middleware.rb" {
@@ -7861,7 +7862,7 @@ fn ruby_family_runtime_files(
     // controller-require header.
     apply_controller_dispatch(&mut files, app, true);
     apply_ruby_family_controller_autoloads(&mut files, app);
-    apply_cruby_test_support(&mut files);
+    apply_cruby_test_support(&mut files, app);
     apply_minitest_mock(&mut files);
     apply_test_caching(&mut files);
     apply_route_table_root(&mut files, app);
@@ -12266,6 +12267,11 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         }
         body.push_str("  })\nend\n");
     }
+    if app.native_object_extend && crate::emit::ruby::app_uses_user_input_tracking(app) {
+        body.push_str(
+            "\nif defined?(ActiveRecord::Base) && ActiveRecord::Base.respond_to?(:rh_track_user_input=)\n  ActiveRecord::Base.rh_track_user_input = true\nend\n",
+        );
+    }
 
     if let Some((_, content)) = files.iter_mut().find(|(p, _)| p == "app/models.rb") {
         *content = body;
@@ -12315,7 +12321,7 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
 /// can run — `stub_const`) at the END of the ruby tree's test helper,
 /// after `TestBase` exists. The spinel tree never gets the file, so a
 /// test calling one fails there as the gap it is.
-fn apply_cruby_test_support(files: &mut [(String, String)]) {
+fn apply_cruby_test_support(files: &mut [(String, String)], app: &App) {
     if !files.iter().any(|(p, _)| p == "test/test_support_cruby.rb") {
         return;
     }
@@ -12327,6 +12333,12 @@ fn apply_cruby_test_support(files: &mut [(String, String)]) {
             }
             helper.push_str(line);
             helper.push('\n');
+        }
+        for (base, module) in &app.test_base_runtime_includes {
+            let stmt = format!("{base}.include({module}) if defined?({base}) && defined?({module})\n");
+            if !helper.contains(&stmt) {
+                helper.push_str(&stmt);
+            }
         }
     }
 }
@@ -16240,10 +16252,20 @@ fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Res
         ("paperclip", crate::ingest::paperclip::used(app)),
         ("lockbox", crate::ingest::lockbox::used(app)),
         ("kaminari", crate::lower::kaminari::called(app)),
+        ("haml", crate::lower::haml_attributes::used(app)),
     ];
     for (gem, _) in gems.into_iter().filter(|(_, used)| *used) {
         let dir = format!("runtime/gems/{gem}");
         crate::runtime_files::walk_into(&dir, &format!("{dir}/"), files)?;
+        // Not after Active Record: it reopens the view helpers, which load later.
+        if gem == "haml" {
+            let (_, text) = files
+                .iter_mut()
+                .find(|(p, _)| p == "runtime/attr_value_text.rb")
+                .ok_or("spinel tree has no runtime/attr_value_text.rb to load haml's attributes after")?;
+            text.push_str("require_relative \"gems/haml/haml\"\n");
+            continue;
+        }
         // After Active Record, which each reads or reopens.
         let (_, active_record) = files
             .iter_mut()

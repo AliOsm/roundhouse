@@ -25895,6 +25895,10 @@ mod attribute_column_type;
 mod temporal_column_default_app;
 #[path = "emit_and_run/temporal_column_default.rs"]
 mod temporal_column_default;
+#[path = "support/haml_forms_app.rs"]
+mod haml_forms_app;
+#[path = "emit_and_run/haml_forms.rs"]
+mod haml_forms;
 #[path = "support/haml_attributes_app.rs"]
 mod haml_attributes_app;
 #[path = "emit_and_run/haml_attributes.rs"]

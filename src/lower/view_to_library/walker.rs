@@ -3127,6 +3127,10 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
     // A `**opts` argument the keyword lowering made positional stays a
     // splat on the Ruby emit (`expr::ERASED_KEYWORD_SPLAT`).
     out.decisions |= e.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
+    // A `try` fallback guard stays on its `&&`. The bit shares its value with other node kinds' flags.
+    if matches!(&*e.node, ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, .. }) {
+        out.decisions |= e.decisions & crate::expr::TRY_FALLBACK_GUARD;
+    }
     // Not dropped: an argument walk rewrites the call once more, and would take it for Action View's.
     out.decisions |= e.decisions & crate::expr::APP_HELPER_CALL;
     // Not a fresh, untyped node: a rebuilt `[]` the i18n lowering typed `Array[String]` would read as `Array[untyped]`

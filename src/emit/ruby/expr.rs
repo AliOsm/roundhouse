@@ -449,6 +449,33 @@ pub fn emit_expr(e: &Expr) -> String {
     if is_locked_external_gem_constant(e) {
         return emit_node(&e.node);
     }
+    if e.decisions & crate::expr::TRY_FALLBACK_GUARD != 0
+        && carries_body_statements()
+        && let ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, left, right, .. } = &*e.node
+        && let ExprNode::Send { recv: Some(call_recv), method, .. } = &*right.node
+    {
+        let lhs = emit_expr(left);
+        if lhs == emit_expr(call_recv) {
+            let sym = emit_literal(&crate::expr::Literal::Sym { value: method.clone() });
+            let is_cheap = matches!(&*left.node, ExprNode::Var { .. } | ExprNode::SelfRef);
+            if is_cheap {
+                let call_s = emit_expr(right);
+                return format!("(::NilClass === {lhs} ? nil : ({lhs}.respond_to?({sym}) ? {call_s} : nil))");
+            }
+            let tmp = format!("__rh_try_{}_{}", e.span.start, e.span.end);
+            let mut rebound = right.clone();
+            if let ExprNode::Send { recv: Some(r), .. } = &mut *rebound.node {
+                let mut held = Expr::new(
+                    left.span,
+                    ExprNode::Var { id: crate::ident::VarId(0), name: crate::ident::Symbol::from(tmp.as_str()) },
+                );
+                held.ty = r.ty.clone();
+                *r = held;
+            }
+            let call_s = emit_expr(&rebound);
+            return format!("(::NilClass === ({tmp} = {lhs}) ? nil : ({tmp}.respond_to?({sym}) ? {call_s} : nil))");
+        }
+    }
     // A constant of `X`'s `class << self` lives on its singleton class.
     if e.decisions & crate::expr::SINGLETON_CONSTANT_REF != 0
         && carries_body_statements()
