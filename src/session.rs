@@ -87,9 +87,11 @@ fn analyze_and_lower_in_session(app: &mut App, target: crate::build_target::Buil
     let registry = if crate::memory_census::enabled() { analyzer.census_drop() } else { analyzer.into_class_registry() };
     #[cfg(not(feature = "memory-census"))]
     let registry = analyzer.into_class_registry();
-    let diagnostics = crate::timings::phase("post-analyze lowerings", || {
+    // Not after the lowerings: they put the columns in the aliases' places.
+    let mut diagnostics = if target.has_runtime_relation() { Vec::new() } else { crate::lower::alias_attribute_keys::refuse_string_reads(app, target.as_str()) };
+    diagnostics.extend(crate::timings::phase("post-analyze lowerings", || {
         crate::lower::apply_post_analyze_lowerings_for(app, &registry, target)
-    });
+    }));
     #[cfg(feature = "memory-census")]
     if crate::memory_census::enabled() {
         crate::memory_census::census("after lowerings", app);
@@ -149,6 +151,9 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     }
     if ruby_family {
         crate::lower::attribute_column_types::apply(app);
+    }
+    crate::lower::column_slot::apply_encrypted_attribute_types(app);
+    if ruby_family {
         for model in &app.models {
             let Some(table) = app.schema.tables.get_mut(&model.table.0) else { continue };
             for column in table.columns.iter_mut().filter(|c| model.enums.contains_key(&c.name)) {
@@ -241,6 +246,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found
     } else {
         let mut found = crate::ingest::each_validator::refuse(app, target.as_str());
+        found.extend(crate::ingest::message_translations::drop_computed_keys(app, target.as_str()));
         found.extend(crate::ingest::has_many_hold::dropped_callbacks(app, false));
         found.extend(crate::ingest::sitemap_config::refuse(app, target.as_str()));
         found.extend(crate::lower::serialize::refuse_coded(app, target.as_str()));

@@ -123,9 +123,23 @@ fn declaration(expr: &Expr) -> Option<(Vec<Symbol>, Options)> {
     (!names.is_empty()).then_some((names, options))
 }
 
-/// Whether `e` calls a method without a receiver, or reads `self` or an instance variable (the class body's, moved into an instance method).
-fn reads_implicit_self(e: &Expr) -> bool {
-    if matches!(&*e.node, ExprNode::SelfRef | ExprNode::Ivar { .. } | ExprNode::Send { recv: None, .. }) {
+/// The associations a subclass's declaration names, when it can stand in the model above it (`sti_validations`): not with
+/// a method's name, which the model may not have.
+pub(super) fn moved_names(expr: &Expr) -> Option<Vec<Symbol>> {
+    let (names, options) = declaration(expr)?;
+    let own = matches!(options.reject_if, Some(RejectIf::Method(..))) || options.limit.is_some_and(|limit| matches!(&*limit.node, ExprNode::Send { .. }));
+    (!own).then_some(names)
+}
+
+/// Whether `e` calls a method without a receiver, or reads `self` or an instance variable, or sets one (the class body's, moved into an instance method).
+pub(super) fn reads_implicit_self(e: &Expr) -> bool {
+    let sets = |target: &crate::expr::LValue| matches!(target, crate::expr::LValue::Ivar { .. });
+    let set = match &*e.node {
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => sets(target),
+        ExprNode::MultiAssign { targets, .. } => targets.iter().any(sets),
+        _ => false,
+    };
+    if set || matches!(&*e.node, ExprNode::SelfRef | ExprNode::Ivar { .. } | ExprNode::Send { recv: None, .. }) {
         return true;
     }
     let mut found = false;
@@ -166,8 +180,6 @@ struct Target {
     /// `allow_destroy: true`: a truthy `_destroy` marks the record.
     allow_destroy: bool,
     reject_if: Option<RejectIf>,
-    /// The declaring model, for `RecordNotFound`'s message.
-    owner: String,
     /// `as:`: the target's `<as>_type` column and the value Rails writes
     /// there, the owner's `polymorphic_name`.
     polymorphic_type: Option<(String, String)>,
@@ -321,7 +333,6 @@ fn targets(
                 inverse,
                 allow_destroy: options.allow_destroy,
                 reject_if: resolved_reject_if.clone(),
-                owner: model.name.0.as_str().to_string(),
                 polymorphic_type,
                 replace,
                 limit: if kind == Kind::HasMany { options.limit.clone() } else { None },
@@ -392,7 +403,7 @@ pub(crate) fn autosave_source(name: &str, class: &str, human: &str, skip_inverse
 /// has_many/has_one ones after it, with their foreign key, belongs_to
 /// ones before it, the parent carrying the id.
 fn source(target: &Target) -> String {
-    let Target { update_only, name, class, foreign_key, kind, inverse, allow_destroy, owner, reject_if, polymorphic_type, replace, limit } = target;
+    let Target { update_only, name, class, foreign_key, kind, inverse, allow_destroy, reject_if, polymorphic_type, replace, limit } = target;
     let ivar = format!("@__nested_{name}");
     let doomed = format!("@__nested_{name}_destroy");
     let replaced = format!("@__nested_{name}_replaced");
@@ -404,7 +415,7 @@ fn source(target: &Target) -> String {
         "false"
     };
     let not_found = format!(
-        "raise ActiveRecord::RecordNotFound, \"Couldn't find {class} with ID=#{{id}} for {owner} with ID=#{{self.id}}\""
+        "raise ActiveRecord::RecordNotFound, \"Couldn't find {class} with ID=#{{id}} for #{{self.class.name}} with ID=#{{self.id}}\""
     );
     // Rejection reads the whole entry, `id` included, before it is split;
     // a marked entry is never rejected.
@@ -496,9 +507,10 @@ fn source(target: &Target) -> String {
     let destroy_marked = |clear: &str, destroy: &str| format!(
         "    if {name}_loaded?\n      __rh_target = {name}\n      if !__rh_target.nil? && __rh_target.marked_for_destruction?\n{clear}        {destroy}\n      end\n    end\n"
     );
+    // Not left cleared where a child's save raises: the rollback undoes the others' too, and the next save writes them all.
     let save = match kind {
         Kind::BelongsTo => format!(
-            "  def __nested_{name}_save\n    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      children.each do |child|\n        next if child.marked_for_destruction?\n        child.save!\n        self.{foreign_key} = child.id\n      end\n    end\n{destroy_target}    self.{foreign_key} = nil if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n  end\n\n  before_save :__nested_{name}_save\n\n  def __nested_{name}_destroy\n{destroy_doomed}  end\n\n  after_save :__nested_{name}_destroy\n\n  def __nested_{name}_given\n    !{ivar}.nil? && {ivar}.any? {{ |record| !record.marked_for_destruction? }}\n  end\n\n  def __nested_{name}_marked\n    return true if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n    return false unless {name}_loaded?\n    __rh_target = {name}\n    !__rh_target.nil? && __rh_target.marked_for_destruction?\n  end\n\n",
+            "  def __nested_{name}_save\n    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      begin\n        children.each do |child|\n          next if child.marked_for_destruction?\n          child.save!\n          self.{foreign_key} = child.id\n        end\n      rescue StandardError\n        {ivar} = children\n        raise\n      end\n    end\n{destroy_target}    self.{foreign_key} = nil if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n  end\n\n  before_save :__nested_{name}_save\n\n  def __nested_{name}_destroy\n{destroy_doomed}  end\n\n  after_save :__nested_{name}_destroy\n\n  def __nested_{name}_given\n    !{ivar}.nil? && {ivar}.any? {{ |record| !record.marked_for_destruction? }}\n  end\n\n  def __nested_{name}_marked\n    return true if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n    return false unless {name}_loaded?\n    __rh_target = {name}\n    !__rh_target.nil? && __rh_target.marked_for_destruction?\n  end\n\n",
             destroy_target = destroy_marked(&format!("        self.{foreign_key} = nil\n"), "throw :abort if __rh_target.persisted? && !__rh_target.destroy")
         ),
         Kind::HasMany | Kind::HasOne => {
@@ -531,7 +543,7 @@ fn source(target: &Target) -> String {
                 )
             };
             replace_old + &format!(
-                "  def __nested_{name}_save\n{given}    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      children.each do |child|\n        next if child.marked_for_destruction?\n        child.{foreign_key} = id\n{set_type}        child.save!\n      end\n    end\n{destroy_doomed}{reset}  end\n\n  after_save :__nested_{name}_save\n\n"
+                "  def __nested_{name}_save\n{given}    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      begin\n        children.each do |child|\n          next if child.marked_for_destruction?\n          child.{foreign_key} = id\n{set_type}          child.save!\n        end\n      rescue StandardError\n        {ivar} = children\n        raise\n      end\n    end\n{destroy_doomed}{reset}  end\n\n  after_save :__nested_{name}_save\n\n"
             )
         }
     };
@@ -539,7 +551,11 @@ fn source(target: &Target) -> String {
     let save = if *kind == Kind::HasMany {
         save
     } else {
-        save.replacen(&format!("  def __nested_{name}_save\n"), &format!("  def __nested_{name}_save\n    {built} = nil\n"), 1)
+        save.replacen(&format!("  def __nested_{name}_save\n"), &format!("  def __nested_{name}_save\n    __rh_built = {built}\n    {built} = nil\n"), 1).replacen(
+            &format!("        {ivar} = children\n"),
+            &format!("        {ivar} = children\n        {built} = __rh_built\n"),
+            1,
+        )
     };
     // The lambda's body replaces this placeholder's once ingested
     // (`expand`).

@@ -400,20 +400,8 @@ fn emit_send_base(
                 recv: Some(inner),
                 ..
             } if m.as_str() == "[]" => {
-                let array_ty = match &*inner.node {
-                    ExprNode::Ivar { name } => super::ivar_field_ty(name.as_str()),
-                    _ => inner.ty.clone(),
-                };
-                match array_ty.as_ref().map(super::util::peel_nil) {
-                    Some(crate::ty::Ty::Array { elem }) => {
-                        super::util::is_option_ty(elem)
-                    }
-                    _ => r
-                        .ty
-                        .as_ref()
-                        .map(super::util::is_option_ty)
-                        .unwrap_or(false),
-                }
+                array_element_is_optional(inner)
+                    .unwrap_or_else(|| r.ty.as_ref().is_some_and(super::util::is_option_ty))
             }
             // A call's `ty` comes from the callee's declared signature
             // (`article.title()` on a nullable column reads `Option
@@ -946,6 +934,19 @@ fn argument_slots<'a>(
         }
     }
     slots
+}
+
+// Indexing returns the stored element. The extra nil for a missing
+// Ruby index does not create an Option around the Rust element.
+pub(super) fn array_element_is_optional(array: &Expr) -> Option<bool> {
+    let field = match &*array.node {
+        ExprNode::Ivar { name } => super::ivar_field_ty(name.as_str()),
+        _ => None,
+    };
+    match field.as_ref().or(array.ty.as_ref()).map(super::util::peel_nil) {
+        Some(crate::ty::Ty::Array { elem }) => Some(super::util::is_option_ty(elem)),
+        _ => None,
+    }
 }
 
 /// Does `arg` read an element out of an Array by integer index?

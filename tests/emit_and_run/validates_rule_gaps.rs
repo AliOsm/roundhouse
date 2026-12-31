@@ -7,7 +7,7 @@ use super::emit_and_run;
 /// `presence:` rejects is rejected on both sides. The rule with the gap is
 /// dropped whole, never just its option: without `conditions:` the
 /// uniqueness check below would reject the archived duplicates Rails
-/// accepts. A message option the build does not lower (a lambda `too_long:`) keeps
+/// accepts. A message option the build does not lower (a lambda that reads the error's data) keeps
 /// its rule, with the default message. A call-level option it does not
 /// lower (`on: :publish`) reaches every rule, so the call is dropped, and
 /// a blank subtitle saves, as in Rails. An acceptance rule kept beside a
@@ -53,7 +53,7 @@ const COMMENT: &str = r#"class Comment < ApplicationRecord
   BODY_RANGE = Range.new(1, 20)
 
   validates :body, presence: true, length: { in: BODY_RANGE }
-  validates :author, presence: true, length: { in: 1..20, too_long: ->(_comment, _data) { "is long" }, too_short: ->(_comment, _data) { "is short" } }
+  validates :author, presence: true, length: { in: 1..20, too_long: ->(_comment, data) { "is over #{data[:count]}" }, too_short: ->(_comment, data) { "is under #{data[:count]}" } }
   validates :signature, presence: true, length: { maximum: ->(_comment) { 20 } }
   validates :rank, presence: true, numericality: { odd: true }
   validates :email, presence: true, email: true

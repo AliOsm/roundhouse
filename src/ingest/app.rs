@@ -3470,10 +3470,12 @@ end
                         &base_index_by_name,
                         &reopened_bases.bases,
                         &shared_test_helpers.modules,
+                        &shared_test_helpers.base_scoped,
                         &module_instance_methods,
                     );
                     splice_test_helpers(&mut tm, &helpers);
                     carry_reopened_base_nested_classes(&mut tm, &app.test_modules, &reopened_bases.nested);
+                    carry_reopened_base_nested_classes(&mut tm, &app.test_modules, &shared_test_helpers.base_scoped_nested);
                     carry_shared_helper_nested_classes(&mut tm, &shared_test_helpers.nested);
                     // The helper's other classes ride along, the reopened
                     // Rails bases among them: a module they include for
@@ -3650,11 +3652,13 @@ end
                     &base_index_by_name,
                     &reopened_bases.bases,
                     &shared_test_helpers.modules,
+                    &shared_test_helpers.base_scoped,
                     &module_instance_methods,
                 );
                 splice_test_helpers(&mut tm, &helpers);
                 carry_included_test_helpers(&mut tm, &included_test_helpers);
                 carry_reopened_base_nested_classes(&mut tm, &app.test_modules, &reopened_bases.nested);
+                carry_reopened_base_nested_classes(&mut tm, &app.test_modules, &shared_test_helpers.base_scoped_nested);
                 carry_shared_helper_nested_classes(&mut tm, &shared_test_helpers.nested);
                 let idx = app.test_modules.len();
                 let name = tm.name.0.as_str().to_string();
@@ -4484,6 +4488,7 @@ end
     super::discard::expand_discard_models(&mut app)?;
     super::closure_tree::expand(&mut app)?;
     super::lockbox::expand(&mut app)?;
+    super::parent_changed::expand(&mut app);
     super::audited::expand(&mut app, vfs, dir)?;
     super::delayed_job::expand(&mut app);
     // After the splice (a concern's `included do` can write it), before a concern's own `to_param` is copied in.
@@ -23201,6 +23206,7 @@ fn test_case_helpers(
     base_index: &HashMap<String, usize>,
     reopened: &[LibraryClass],
     shared: &[LibraryClass],
+    base_scoped: &[(String, LibraryClass)],
     module_instance_methods: &HashMap<crate::ident::ClassId, Vec<Symbol>>,
 ) -> Vec<LibraryClass> {
     // The instance methods of the modules a class includes: they answer
@@ -23223,7 +23229,7 @@ fn test_case_helpers(
     let mut shadowed: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
     collect_included(tm, &mut shadowed);
     let mut out: Vec<LibraryClass> = Vec::new();
-    if !reopened.is_empty() {
+    if !reopened.is_empty() || !base_scoped.is_empty() {
         let mut current = tm.parent.as_ref().map(|p| p.0.as_str().trim_start_matches("::").to_string());
         let mut seen: crate::det::HashSet<String> = crate::det::HashSet::default();
         while let Some(name) = current {
@@ -23236,6 +23242,16 @@ fn test_case_helpers(
             // that base's, inherited as it is, so the farther one is not
             // copied over it.
             for lc in reopened.iter().rev().filter(|lc| lc.name.0.as_str().trim_start_matches("::") == name) {
+                let mut lc = lc.clone();
+                lc.retain_methods(|m| !shadowed.contains(&m.name));
+                for m in lc.methods_mut() {
+                    if should_restore_helper_keywords(&m.params) {
+                        restore_source_keywords(&mut m.params);
+                    }
+                }
+                out.push(lc);
+            }
+            for (_, lc) in base_scoped.iter().filter(|(base, _)| base == &name) {
                 let mut lc = lc.clone();
                 lc.retain_methods(|m| !shadowed.contains(&m.name));
                 for m in lc.methods_mut() {
@@ -23313,7 +23329,62 @@ fn is_context_free_helper_default(e: &crate::expr::Expr) -> bool {
 
 struct SharedTestHelpers {
     modules: Vec<LibraryClass>,
+    /// Modules included directly into a specific Rails test base (e.g.
+    /// `ActionDispatch::IntegrationTest.include(MyIntegrationHelpers)`),
+    /// keyed by the receiver base name so they only splice into tests
+    /// descending from that base.
+    base_scoped: Vec<(String, LibraryClass)>,
+    /// Nested classes/structs defined inside `base_scoped` modules, keyed by
+    /// the receiver Rails test base so they are carried onto tests descending
+    /// from that base.
+    base_scoped_nested: Vec<(String, LibraryClass)>,
     nested: Vec<(String, LibraryClass)>,
+}
+
+/// Linearize Ruby's `Module#ancestors` lookup order for `name` across
+/// `all_classes`: for `module A; include B; include C; end`, Ruby searches
+/// `[A, C, ...C's includes, B, ...B's includes]` (later `include` wins).
+fn ruby_include_ancestors(
+    name: &str,
+    all_classes: &[LibraryClass],
+    visiting: &mut crate::det::HashSet<String>,
+) -> Vec<String> {
+    if !visiting.insert(name.to_string()) {
+        return Vec::new();
+    }
+    let mut chain = vec![name.to_string()];
+    for lc in all_classes
+        .iter()
+        .filter(|c| c.name.0.as_str().trim_start_matches("::") == name)
+    {
+        for inc in lc.includes() {
+            let inc_name = inc.0.as_str().trim_start_matches("::");
+            let sub = ruby_include_ancestors(inc_name, all_classes, visiting);
+            let mut insert_at = 1;
+            for m in sub {
+                if !chain.contains(&m) {
+                    chain.insert(insert_at, m);
+                    insert_at += 1;
+                }
+            }
+        }
+    }
+    visiting.remove(name);
+    chain
+}
+
+fn expand_wanted_ruby_order(seeds: &[Symbol], all_classes: &[LibraryClass]) -> Vec<String> {
+    let mut ordered: Vec<String> = Vec::new();
+    let mut visiting = crate::det::HashSet::default();
+    for seed in seeds {
+        let name = seed.as_str().trim_start_matches("::");
+        for anc in ruby_include_ancestors(name, all_classes, &mut visiting) {
+            if !ordered.contains(&anc) {
+                ordered.push(anc);
+            }
+        }
+    }
+    ordered
 }
 
 fn ingest_test_helper_modules<V: Vfs + ?Sized>(
@@ -23322,65 +23393,177 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
 ) -> IngestResult<SharedTestHelpers> {
     let helper_files = test_helper_dir_files(vfs, dir)?;
     if helper_files.is_empty() {
-        return Ok(SharedTestHelpers { modules: Vec::new(), nested: Vec::new() });
+        return Ok(SharedTestHelpers {
+            modules: Vec::new(),
+            base_scoped: Vec::new(),
+            base_scoped_nested: Vec::new(),
+            nested: Vec::new(),
+        });
     }
 
-    let wanted = test_case_wide_includes(vfs, dir)?;
-    if wanted.is_empty() {
-        return Ok(SharedTestHelpers { modules: Vec::new(), nested: Vec::new() });
+    let mut helper_rb_seeds: Vec<Symbol> = Vec::new();
+    let helper_rb = dir.join("test/test_helper.rb");
+    if vfs.exists(&helper_rb) {
+        if let Some(source) = read_or_ledger(vfs, &helper_rb)? {
+            if let Some(classes) = unwrap_or_record(ingest_library_classes(
+                &source,
+                &helper_rb.display().to_string(),
+            ))? {
+                for lc in classes {
+                    helper_rb_seeds.extend(lc.includes().map(|c| c.0.clone()));
+                }
+            }
+        }
+    }
+    let mut direct_case_calls_by_file: Vec<Vec<Vec<Symbol>>> = Vec::new();
+    let mut on_load_seeds_by_file: Vec<Vec<Symbol>> = Vec::new();
+    let mut direct_base_calls: Vec<(String, Vec<Symbol>)> = Vec::new();
+    let mut all_classes: Vec<LibraryClass> = Vec::new();
+    for entry in helper_files {
+        let Some(source) = read_or_ledger(vfs, &entry)? else { continue };
+        let file_str = entry.display().to_string();
+        let mut file_case_calls: Vec<Vec<Symbol>> = Vec::new();
+        for (base, args) in direct_test_base_includes(&source, &file_str) {
+            if args.is_empty() {
+                continue;
+            }
+            if base == "ActiveSupport::TestCase" {
+                file_case_calls.push(args);
+            } else {
+                direct_base_calls.push((base, args));
+            }
+        }
+        direct_case_calls_by_file.push(file_case_calls);
+        on_load_seeds_by_file.push(on_load_only_test_includes(&source, &file_str));
+        let Some(classes) = unwrap_or_record(ingest_library_classes(&source, &file_str))? else {
+            continue;
+        };
+        all_classes.extend(classes);
+    }
+
+    let mut wanted: Vec<String> = expand_wanted_ruby_order(&helper_rb_seeds, &all_classes);
+    for (case_calls, on_load_seeds) in direct_case_calls_by_file
+        .into_iter()
+        .zip(on_load_seeds_by_file.into_iter())
+    {
+        for name in expand_ruby_include_calls(&case_calls, &all_classes) {
+            if !wanted.contains(&name) {
+                wanted.push(name);
+            }
+        }
+        for name in expand_wanted_ruby_order(&on_load_seeds, &all_classes) {
+            if !wanted.contains(&name) {
+                wanted.push(name);
+            }
+        }
+    }
+
+    if wanted.is_empty() && direct_base_calls.is_empty() {
+        return Ok(SharedTestHelpers {
+            modules: Vec::new(),
+            base_scoped: Vec::new(),
+            base_scoped_nested: Vec::new(),
+            nested: Vec::new(),
+        });
+    }
+
+    let mut base_scoped: Vec<(String, LibraryClass)> = Vec::new();
+    let mut base_scoped_nested: Vec<(String, LibraryClass)> = Vec::new();
+    if !direct_base_calls.is_empty() {
+        let mut bases_seen: Vec<String> = Vec::new();
+        for (base, _) in &direct_base_calls {
+            if !bases_seen.contains(base) {
+                bases_seen.push(base.clone());
+            }
+        }
+        for base in bases_seen {
+            let calls: Vec<Vec<Symbol>> = direct_base_calls
+                .iter()
+                .filter(|(b, _)| b == &base)
+                .map(|(_, args)| args.clone())
+                .collect();
+            let expanded = expand_ruby_include_calls(&calls, &all_classes);
+            for mod_name in &expanded {
+                for lc in all_classes
+                    .iter()
+                    .filter(|c| c.name.0.as_str().trim_start_matches("::") == mod_name)
+                {
+                    let mut lc = lc.clone();
+                    for m in lc.methods_mut() {
+                        if m.params.iter().any(|p| p.from_kwrest || p.rest) {
+                            restore_source_keywords(&mut m.params);
+                        }
+                    }
+                    base_scoped.push((base.clone(), lc));
+                }
+            }
+            for lc in &all_classes {
+                let name = lc.name.0.as_str().trim_start_matches("::");
+                if expanded.iter().any(|w| w == name) {
+                    continue;
+                }
+                if let Some(owner) = expanded.iter().find(|w| {
+                    name.starts_with(w.as_str()) && name[w.len()..].starts_with("::")
+                }) {
+                    let prefix = format!("{owner}::");
+                    let short = name.strip_prefix(&prefix).unwrap_or(name).to_string();
+                    let mut inner = lc.clone();
+                    inner.name = crate::ident::ClassId(Symbol::from(short.as_str()));
+                    if let Some(parent) = &inner.parent {
+                        let p = parent.0.as_str().trim_start_matches("::");
+                        if let Some(rest) = p.strip_prefix(&prefix) {
+                            inner.parent = Some(crate::ident::ClassId(Symbol::from(rest)));
+                        }
+                    }
+                    for m in inner.methods_mut() {
+                        restore_source_keywords(&mut m.params);
+                    }
+                    base_scoped_nested.push((base.clone(), inner));
+                }
+            }
+        }
     }
 
     let mut out: Vec<LibraryClass> = Vec::new();
     let mut nested: Vec<(String, LibraryClass)> = Vec::new();
-    for entry in helper_files {
-        let Some(source) = read_or_ledger(vfs, &entry)? else { continue };
-        let Some(classes) =
-            unwrap_or_record(ingest_library_classes(&source, &entry.display().to_string()))?
-        else {
-            continue;
-        };
-        for mut lc in classes {
-            let name = lc.name.0.as_str().trim_start_matches("::").to_string();
-            if wanted.iter().any(|w| w.as_str().trim_start_matches("::") == name) {
-                for m in lc.methods_mut() {
-                    if m.params.iter().any(|p| p.from_kwrest || p.rest) {
-                        restore_source_keywords(&mut m.params);
-                    }
-                }
-                out.push(lc);
-                continue;
-            }
-            if let Some(owner) = wanted.iter().find(|w| {
-                let owner = w.as_str().trim_start_matches("::");
-                name.starts_with(owner) && name[owner.len()..].starts_with("::")
-            }) {
-                let owner_str = owner.as_str().trim_start_matches("::");
-                let prefix = format!("{owner_str}::");
-                let short = name.strip_prefix(&prefix).unwrap_or(&name).to_string();
-                let mut inner = lc;
-                inner.name = crate::ident::ClassId(Symbol::from(short.as_str()));
-                if let Some(parent) = &inner.parent {
-                    let p = parent.0.as_str().trim_start_matches("::");
-                    if let Some(rest) = p.strip_prefix(&prefix) {
-                        inner.parent = Some(crate::ident::ClassId(Symbol::from(rest)));
-                    }
-                }
-                for m in inner.methods_mut() {
+    for mut lc in all_classes {
+        let name = lc.name.0.as_str().trim_start_matches("::").to_string();
+        if wanted.iter().any(|w| w == &name) {
+            for m in lc.methods_mut() {
+                if m.params.iter().any(|p| p.from_kwrest || p.rest) {
                     restore_source_keywords(&mut m.params);
                 }
-                nested.push((owner_str.to_string(), inner));
             }
+            out.push(lc);
+            continue;
+        }
+        if let Some(owner) = wanted.iter().find(|w| {
+            name.starts_with(w.as_str()) && name[w.len()..].starts_with("::")
+        }) {
+            let prefix = format!("{owner}::");
+            let short = name.strip_prefix(&prefix).unwrap_or(&name).to_string();
+            let mut inner = lc;
+            inner.name = crate::ident::ClassId(Symbol::from(short.as_str()));
+            if let Some(parent) = &inner.parent {
+                let p = parent.0.as_str().trim_start_matches("::");
+                if let Some(rest) = p.strip_prefix(&prefix) {
+                    inner.parent = Some(crate::ident::ClassId(Symbol::from(rest)));
+                }
+            }
+            for m in inner.methods_mut() {
+                restore_source_keywords(&mut m.params);
+            }
+            nested.push((owner.clone(), inner));
         }
     }
-    // Include order, so a name defined twice resolves the way Ruby's
-    // `include A, B` would.
+    // Ruby ancestor lookup order, so a name defined twice resolves the way Ruby does.
     out.sort_by_key(|lc| {
         wanted
             .iter()
-            .position(|w| w == &lc.name.0)
+            .position(|w| w == lc.name.0.as_str().trim_start_matches("::"))
             .unwrap_or(usize::MAX)
     });
-    Ok(SharedTestHelpers { modules: out, nested })
+    Ok(SharedTestHelpers { modules: out, base_scoped, base_scoped_nested, nested })
 }
 
 struct IncludedTestHelper {
@@ -23389,6 +23572,11 @@ struct IncludedTestHelper {
     prepends: Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>,
     file_requires: Vec<String>,
     gem_requires: Vec<String>,
+    /// True when the helper module is already spliced into every test case
+    /// (`shared_test_helpers`): only carry the module definition itself when
+    /// another carried helper or test explicitly references its constant (e.g.
+    /// `module Setup; include SharedHelper; end`).
+    shared_only_on_ref: bool,
 }
 
 /// Each `test/test_helpers/` or `test/support/` file that is not spliced into
@@ -23456,9 +23644,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
         else {
             continue;
         };
-        if shared.iter().any(|lc| lc.name == top.name) {
-            continue;
-        }
+        let shared_only_on_ref = shared.iter().any(|lc| lc.name == top.name);
         let top = top.name.clone();
         let mut classes = classes;
         for lc in &mut classes {
@@ -23478,6 +23664,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
             prepends,
             file_requires,
             gem_requires,
+            shared_only_on_ref,
         });
     }
     // Top-level helper modules defined directly in `test/test_helper.rb`
@@ -23509,6 +23696,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
                         prepends: Vec::new(),
                         file_requires: Vec::new(),
                         gem_requires: Vec::new(),
+                        shared_only_on_ref: false,
                     });
                 }
             }
@@ -23740,8 +23928,9 @@ fn carry_included_test_helpers(
                 prepends,
                 file_requires,
                 gem_requires,
+                shared_only_on_ref,
             } = helper;
-            let is_included = tm.includes.contains(module);
+            let is_included = !shared_only_on_ref && tm.includes.contains(module);
             let is_referenced = referenced_consts.contains(&module.0);
             if !is_included && !is_referenced {
                 continue;
@@ -23867,11 +24056,51 @@ fn carry_included_test_helpers(
     tm.inner_classes = final_order;
 }
 
-/// Modules a file mixes into the test cases through a top-level
-/// `ActiveSupport.on_load(:action_dispatch_integration_test |
-/// :active_support_test_case) do include M end`. Every test module is a
-/// spliced test case here, so both hooks reach the same place.
-fn on_load_test_includes(source: &[u8], file: &str) -> Vec<Symbol> {
+/// Simulate Ruby's `Target.include(*args)` across a sequence of `include`
+/// statements in source order, maintaining the full expanded ancestor chain
+/// (highest precedence first):
+/// - A later `include` statement takes precedence over an earlier one.
+/// - Within one `include(A, B)` call, `A` takes precedence over `B` (Ruby
+///   inserts arguments right-to-left).
+/// - Any module already present in the ancestor chain (directly or transitively
+///   via an earlier include) keeps its original position.
+fn expand_ruby_include_calls(
+    calls: &[Vec<Symbol>],
+    all_classes: &[LibraryClass],
+) -> Vec<String> {
+    let mut chain: Vec<String> = Vec::new();
+    let mut visiting = crate::det::HashSet::default();
+    for args in calls {
+        for m in args.iter().rev() {
+            let name = m.as_str().trim_start_matches("::");
+            let sub = ruby_include_ancestors(name, all_classes, &mut visiting);
+            let mut insert_at = 0;
+            for anc in sub {
+                if !chain.contains(&anc) {
+                    chain.insert(insert_at, anc);
+                    insert_at += 1;
+                }
+            }
+        }
+    }
+    chain
+}
+
+fn apply_ruby_include_calls(calls: &[Vec<Symbol>], out: &mut Vec<Symbol>) {
+    for args in calls {
+        for m in args.iter().rev() {
+            if !out.contains(m) {
+                out.insert(0, m.clone());
+            }
+        }
+    }
+}
+
+/// Direct reopen-free includes at the foot of a `test/support/*.rb` file,
+/// preserving the receiver Rails test base and per-statement argument groups:
+///   ActiveSupport::TestCase.include(MyHelpers, ExtraHelpers)
+///   ActionDispatch::IntegrationTest.include(MyIntegrationHelpers)
+fn direct_test_base_includes(source: &[u8], file: &str) -> Vec<(String, Vec<Symbol>)> {
     let result = super::prism::parse(source, file);
     let root = result.node();
     let stmts = root
@@ -23883,7 +24112,41 @@ fn on_load_test_includes(source: &[u8], file: &str) -> Vec<Symbol> {
     let mut out = Vec::new();
     for stmt in stmts {
         let Some(call) = stmt.as_call_node() else { continue };
-        if super::util::constant_id_str(&call.name()) != "on_load" {
+        if super::util::constant_id_str(&call.name()) != "include" || call.block().is_some() {
+            continue;
+        }
+        let Some(recv) = call.receiver().map(|r| text(r.location())) else { continue };
+        let recv = recv.trim_start_matches("::");
+        if !RAILS_TEST_BASES.iter().any(|(base, _)| *base == recv) {
+            continue;
+        }
+        let mut args = Vec::new();
+        for arg in call.arguments().into_iter().flat_map(|a| a.arguments().iter()) {
+            if arg.as_constant_read_node().is_some() || arg.as_constant_path_node().is_some() {
+                args.push(Symbol::from(text(arg.location()).trim_start_matches("::")));
+            }
+        }
+        if !args.is_empty() {
+            out.push((recv.to_string(), args));
+        }
+    }
+    out
+}
+
+fn on_load_only_test_includes(source: &[u8], file: &str) -> Vec<Symbol> {
+    let result = super::prism::parse(source, file);
+    let root = result.node();
+    let stmts = root
+        .as_program_node()
+        .map(|p| p.statements().body().iter().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let src = String::from_utf8_lossy(source).into_owned();
+    let text = |loc: ruby_prism::Location<'_>| src[loc.start_offset()..loc.end_offset()].to_string();
+    let mut out = Vec::new();
+    for stmt in stmts {
+        let Some(call) = stmt.as_call_node() else { continue };
+        let call_name = super::util::constant_id_str(&call.name());
+        if call_name != "on_load" {
             continue;
         }
         if call.receiver().map(|r| text(r.location())).as_deref() != Some("ActiveSupport") {
@@ -23905,9 +24168,34 @@ fn on_load_test_includes(source: &[u8], file: &str) -> Vec<Symbol> {
             }
             for arg in inc.arguments().into_iter().flat_map(|a| a.arguments().iter()) {
                 if arg.as_constant_read_node().is_some() || arg.as_constant_path_node().is_some() {
-                    out.push(Symbol::from(text(arg.location()).trim_start_matches("::")));
+                    let sym = Symbol::from(text(arg.location()).trim_start_matches("::"));
+                    if !out.contains(&sym) {
+                        out.push(sym);
+                    }
                 }
             }
+        }
+    }
+    out
+}
+
+/// Modules a file mixes into every test case through a top-level
+/// `ActiveSupport.on_load(:action_dispatch_integration_test |
+/// :active_support_test_case) do include M end` or
+/// `ActiveSupport::TestCase.include(M)`. Specific subclass includes
+/// (`ActionDispatch::IntegrationTest.include(M)`) are handled per-base via
+/// [`direct_test_base_includes`].
+fn on_load_test_includes(source: &[u8], file: &str) -> Vec<Symbol> {
+    let direct_calls: Vec<Vec<Symbol>> = direct_test_base_includes(source, file)
+        .into_iter()
+        .filter(|(base, _)| base == "ActiveSupport::TestCase")
+        .map(|(_, args)| args)
+        .collect();
+    let mut out = Vec::new();
+    apply_ruby_include_calls(&direct_calls, &mut out);
+    for sym in on_load_only_test_includes(source, file) {
+        if !out.contains(&sym) {
+            out.push(sym);
         }
     }
     out

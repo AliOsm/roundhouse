@@ -12,7 +12,7 @@
 use crate::ty::{FnTy, Ty};
 
 pub fn crystal_ty(t: &Ty) -> String {
-    match t {
+    match crate::emit::shared::gradual_bound(t) {
         Ty::Int => "Int64".to_string(),
         Ty::Float => "Float64".to_string(),
         Ty::Bool => "Bool".to_string(),
@@ -108,7 +108,7 @@ fn render_union(variants: &[Ty]) -> String {
 /// Used to decide whether a method signature should be emitted with
 /// type annotations or left bare for Crystal inference.
 pub fn has_untyped(t: &Ty) -> bool {
-    match t {
+    match crate::emit::shared::gradual_bound(t) {
         Ty::Untyped => true,
         Ty::Array { elem } => has_untyped(elem),
         Ty::Hash { key, value } => has_untyped(key) || has_untyped(value),

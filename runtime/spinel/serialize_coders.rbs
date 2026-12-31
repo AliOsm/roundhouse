@@ -1,6 +1,24 @@
 module RoundhouseJsonColumn
   def self.checked_array: (untyped value, String action) -> Array[untyped]?
   def self.checked_hash: (untyped value, String action) -> Hash[untyped, untyped]?
+  def self.array_coder: (untyped coder) -> TypedArrayCoder
+  def self.hash_coder: (untyped coder) -> TypedHashCoder
+
+  class TypedArrayCoder
+    @coder: untyped
+    def initialize: (untyped coder) -> void
+    def load: (String? raw) -> Array[untyped]
+    def dump: (untyped value) -> String?
+    def forces_equality?: (untyped value) -> bool
+  end
+
+  class TypedHashCoder
+    @coder: untyped
+    def initialize: (untyped coder) -> void
+    def load: (String? raw) -> Hash[untyped, untyped]
+    def dump: (untyped value) -> String?
+    def forces_equality?: (untyped value) -> bool
+  end
 
   module YamlCoder
     def self.load: (String? yaml) -> untyped

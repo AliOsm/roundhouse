@@ -681,6 +681,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("captures", Ty::Array { elem: std::sync::Arc::new(str_or_nil_m) }),
         ("size", Ty::Int),
         ("length", Ty::Int),
+        // nil for a group that took no part, as `[]`.
+        ("begin", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        ("end", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
     ]);
     // `Zlib` — `crc32` is the whole ported surface (see
     // `runtime/ruby/zlib.rb`); registering only it keeps a call to
@@ -881,6 +884,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         state.is_module = true;
         state.class_methods.insert(Symbol::from("[]"), Ty::Untyped);
         state.class_methods.insert(Symbol::from("[]="), Ty::Untyped);
+        state.class_methods.insert(Symbol::from("delete"), Ty::Untyped);
+        state.class_methods.insert(Symbol::from("key?"), Ty::Bool);
+        state.class_methods.insert(Symbol::from("clear"), Ty::Nil);
         state.class_methods.insert(Symbol::from("state"), Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) });
     }
     {
@@ -1049,8 +1055,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             info.constants.insert(Symbol::from(name), Ty::Str);
         }
     }
+    let ipaddr_ty = Ty::Class { id: ClassId(Symbol::from("IPAddr")), args: vec![].into() };
     register_stdlib_class(classes, "IPAddr", &[], &[
         ("ipv4?", Ty::Bool), ("ipv6?", Ty::Bool), ("ipv4_mapped?", Ty::Bool),
+        ("native", ipaddr_ty), ("family", Ty::Int),
         ("loopback?", Ty::Bool), ("private?", Ty::Bool), ("link_local?", Ty::Bool),
         ("to_s", Ty::Str),
         ("octets", Ty::Array { elem: std::sync::Arc::new(Ty::Int) }),
@@ -1744,8 +1752,19 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("encode_www_form", Ty::Str), ("decode_www_form", Ty::Untyped),
     ], &[]);
     for parser in ["URI::RFC2396_Parser", "URI::RFC3986_Parser"] {
-        register_stdlib_class(classes, parser, &[], &[("escape", Ty::Str), ("unescape", Ty::Str)]);
+        register_stdlib_class(classes, parser, &[], &[
+            ("escape", Ty::Str), ("unescape", Ty::Str),
+            ("make_regexp", Ty::Class { id: ClassId(Symbol::from("Regexp")), args: vec![].into() }),
+        ]);
     }
+    // What the runtime's module defines; nil for nil.
+    let number_text = || Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+    register_stdlib_class(classes, "ActiveSupport::NumberHelper", &[
+        ("number_to_delimited", number_text()), ("number_to_currency", number_text()),
+        ("number_to_percentage", number_text()), ("number_to_phone", number_text()),
+        ("number_to_rounded", number_text()), ("number_to_human", number_text()),
+        ("number_to_human_size", number_text()),
+    ], &[]);
     // `extract` answers the URLs found in a string, as Strings; the block form is typed in
     // `body/send.rs`. RFC3986_Parser's `extract` is an obsolete shim over this one, so it is left out.
     classes.entry(ClassId(Symbol::from("URI::RFC2396_Parser"))).or_default().instance_methods

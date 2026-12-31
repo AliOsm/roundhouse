@@ -192,6 +192,8 @@ pub const BODY_STATEMENT: u64 = 1 << 27;
 /// Ruby every Ruby-family tree runs, Spinel's too, so each writes it back
 /// where the source has it, among the constants it reads and writes.
 pub const CONSTANT_STATEMENT: u64 = 1 << 40;
+/// A class-body statement the emitted class runs where the source has it, however it was found.
+pub const RUNS_IN_CLASS_BODY: u64 = REPLAYED_CLASS_BODY | BODY_STATEMENT | CONSTANT_STATEMENT;
 
 /// On a body statement or a constant's value: the source wrote it inside
 /// the class's own `class << self`, where Ruby runs it with the singleton
@@ -474,6 +476,9 @@ pub struct ExprCold {
     /// may replace (`**coins.presence`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keyword_splat: bool,
+    /// A `find(ids)` analyze typed as a list of records (`analyze::body::send::kept_list_find`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finds_a_list: bool,
     /// Where a class macro's call ran this statement of the class body.
     /// Its `span` is where it is written, which in a macro says nothing of
     /// when it runs.
@@ -501,6 +506,7 @@ static EMPTY_COLD: ExprCold = ExprCold {
     url_options: false,
     query_data: false,
     keyword_splat: false,
+    finds_a_list: false,
     macro_step: None,
 };
 
@@ -514,6 +520,7 @@ impl ExprCold {
             && !self.url_options
             && !self.query_data
             && !self.keyword_splat
+            && !self.finds_a_list
             && self.macro_step.is_none()
     }
 

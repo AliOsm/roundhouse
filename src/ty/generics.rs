@@ -139,6 +139,11 @@ impl ClassParams {
 }
 
 impl Ty {
+    pub(crate) fn nominal_bound(&self) -> Option<&ClassId> {
+        let Ty::TypeParam { binder, index } = self else { return None };
+        binder.upper_bounds.get(*index)?.as_ref()
+    }
+
     pub(crate) fn class_binder(&self, owner: &ClassId) -> Option<&Arc<ClassParams>> {
         let Ty::TypeParam { binder, .. } = self.find_type(
             &|ty| matches!(ty, Ty::TypeParam { binder, .. } if &binder.owner == owner),
@@ -160,7 +165,10 @@ impl Ty {
         {
             sig.ret = result.into();
         }
-        if matches!(receiver, Ty::Class { id, .. } if id != owner)
+        // A nominal bound is a raw receiver too. Erase its own slots
+        // after substituting `self`, which still denotes the caller's T.
+        if (matches!(receiver, Ty::Class { id, .. } if id != owner)
+            || receiver.nominal_bound().is_some() && receiver.class_binder(owner).is_none())
             && self.class_binder(owner).is_some()
         {
             applied.subst_self(&Ty::Class {
