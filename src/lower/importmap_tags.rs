@@ -34,7 +34,7 @@ pub fn apply(app: &mut App) -> Vec<Diagnostic> {
         .into_iter()
         .filter(|name| !app.library_classes.iter().any(|lc| lc.methods().any(|m| m.name.as_str() == *name)))
         .collect();
-    let asset_host = super::asset_host::configured(app);
+    let asset_host = super::asset_host::named(app);
     let App { views, importmap, engine_importmaps, .. } = app;
     let maps = Maps {
         own: importmap.as_ref().map(|m| m.pins.as_slice()),

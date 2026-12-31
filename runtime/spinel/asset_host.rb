@@ -95,7 +95,11 @@ module ActionView
     end
 
     def self.importmap_json_tag(json)
-      importmap_json_tag_of_app(json.gsub(%r{"/[^"]*"}) { |path| "\"#{on_asset_host(path[1, path.length - 2].to_s)}\"" })
+      # A path is the value of an import, whose name can start with a slash too, and the name of an integrity.
+      cut = json.index("\n  \"integrity\": {") || json.length
+      imports = json[0, cut].to_s.gsub(%r{": "/[^"]*"}) { |pair| "\": \"#{on_asset_host(pair[4, pair.length - 5].to_s)}\"" }
+      integrity = json[cut, json.length - cut].to_s.gsub(%r{"/[^"]*":}) { |name| "\"#{on_asset_host(name[1, name.length - 3].to_s)}\":" }
+      importmap_json_tag_of_app(imports + integrity)
     end
 
     def self.importmap_link_tags(links)

@@ -440,7 +440,8 @@ thread_local! {
 pub(crate) fn hoist_pure_helper_constants_with_nonces(lcs: &mut [LibraryClass], request_nonces: bool, asset_host: bool) {
     REQUEST_NONCES.with(|n| n.set(request_nonces));
     ASSET_HOST.with(|h| h.set(asset_host));
-    SPLIT_DYNAMIC_IMAGE_TAG.with(|s| s.set(true));
+    // Not with an asset host: the halves are built once around a mark that would take the host itself.
+    SPLIT_DYNAMIC_IMAGE_TAG.with(|s| s.set(!asset_host));
     hoist_pure_helper_constants(lcs);
     SPLIT_DYNAMIC_IMAGE_TAG.with(|s| s.set(false));
     REQUEST_NONCES.with(|n| n.set(false));
