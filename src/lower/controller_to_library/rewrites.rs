@@ -138,9 +138,13 @@ pub(crate) fn partial_view_call_with_record(
             .find(|(k, _)| k.as_str() == name)
             .map(|(_, v)| v.clone())
     };
-    let mut view_args: Vec<Expr> = vec![lookup(&contract.record)
-        .or_else(|| record_override.cloned())
-        .unwrap_or_else(|| nil_expr(span))];
+    let mut view_args: Vec<Expr> = vec![if contract.record == crate::lower::view_to_library::SYNTH_KWREST_REC {
+        nil_expr(span)
+    } else {
+        lookup(&contract.record)
+            .or_else(|| record_override.cloned())
+            .unwrap_or_else(|| nil_expr(span))
+    }];
     for n in &contract.closure {
         view_args.push(ivar(n.as_str(), span));
     }
@@ -180,7 +184,7 @@ pub(crate) fn partial_view_call_with_record(
                 .map(|slot| flash_lookup(span, slot)),
         }
     };
-    view_args.extend(contract.extras_args(lookup, request_value, None, || nil_expr(span), span));
+    view_args.extend(contract.extras_args(lookup, request_value, Some(locals), None, || nil_expr(span), span));
     Some(Expr::new(
         span,
         ExprNode::Send {
@@ -5711,13 +5715,16 @@ fn turbo_stream_render_body(
             return Err("the partial is not a template this app defines");
         };
         // A local the partial does not declare would be silently dropped
-        // (the partial's lowered function has no parameter for it).
-        if locals.iter().any(|(name, _)| {
-            let n = name.as_str();
-            n != contract.record
-                && !contract.closure.iter().any(|c| c == n)
-                && !contract.extras.iter().any(|c| c == n)
-        }) {
+        // (the partial's lowered function has no parameter for it), unless
+        // the partial accepts trailing `**kwrest`.
+        if !contract.has_kwrest
+            && locals.iter().any(|(name, _)| {
+                let n = name.as_str();
+                n != contract.record
+                    && !contract.closure.iter().any(|c| c == n)
+                    && !contract.extras.iter().any(|c| c == n)
+            })
+        {
             return Err("`locals:` names a local the partial does not declare");
         }
         let qualified = format!("{}/{}", crate::naming::underscore(&module), stem);
