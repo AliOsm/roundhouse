@@ -674,6 +674,9 @@ fn classify_render_layout<'a>(
                     _ => LayoutLocals::Dynamic(v),
                 });
             }
+            // Which formats the layout partial is looked up in, not a local
+            // (`render_formats_option`).
+            "formats" => {}
             _ => return None,
         }
     }

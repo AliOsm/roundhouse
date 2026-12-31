@@ -3480,6 +3480,10 @@ pub(crate) struct PartialFormBinding {
     /// over the record local's name (`bot: @bot` holding a User is
     /// `user[name]` in Rails).
     pub(crate) model_class: Option<String>,
+    /// True when the defining `form_with` set an explicit `scope:`: forwarded
+    /// partials must keep that scope rather than letting `f.object`'s model
+    /// class overwrite `model_name`.
+    pub(crate) scoped: bool,
     /// The defining `form_with`'s `namespace:` — a partial's fields
     /// belong to that form, so they carry its id prefix too.
     pub(crate) id_prefix: String,
@@ -3691,7 +3695,8 @@ fn partial_form_bindings_and_conflicts(
                                     record_local,
                                     // The names are the caller's to give: no two callers' differ in this.
                                     model_name: if name_local.is_some() { form_builder::BUILDER_NAME_MARK.to_string() } else { model_name },
-                                    model_class: form.model_class.clone().or(record_class),
+                                    model_class: if form.scoped { None } else { form.model_class.clone().or(record_class) },
+                                    scoped: form.scoped,
                                     name_local,
                                     index_local,
                                     id_prefix: id_prefix.to_string(),
@@ -3916,7 +3921,7 @@ fn partial_form_bindings_and_conflicts(
                     &binding.form_local,
                     &refs,
                     &binding.id_prefix,
-                    &FormScope { model_name: Some(binding.model_name.clone()), model_class: binding.model_class.clone(), scoped: false, recordless: binding.recordless, builder: binding.builder.clone(), options: binding.builder_options.clone(), nested: false },
+                    &FormScope { model_name: Some(binding.model_name.clone()), model_class: binding.model_class.clone(), scoped: binding.scoped, recordless: binding.recordless, builder: binding.builder.clone(), options: binding.builder_options.clone(), nested: false },
                     &stems,
                     &mut next,
                 );

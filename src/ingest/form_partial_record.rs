@@ -582,9 +582,6 @@ fn renders(
     {
         return;
     }
-    if let Some(p) = &path {
-        seeded.push((p.clone(), form_local.clone()));
-    }
     let span = Span::synthetic();
     let mut hand = |local: String, method: &str| {
         let local = Symbol::from(local);
@@ -600,6 +597,13 @@ fn renders(
         locals.push((key, value));
     };
     if !has_record {
+        // Only partials that actually receive `__<local>_object` (rather than
+        // an explicit record local like `widget: @widget`) propagate it onward
+        // via the `object_partials` fixpoint, leaving unbound child partials
+        // called from record-bound partials (`bound_form_info`) untouched.
+        if let Some(p) = &path {
+            seeded.push((p.clone(), form_local.clone()));
+        }
         hand(format!("__{}_object", form_local.as_str()), "object");
     }
     if with_names {
