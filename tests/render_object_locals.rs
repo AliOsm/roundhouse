@@ -297,7 +297,8 @@ fn a_render_with_a_hash_that_is_not_a_literal_stays_bare() {
         .write("app/views/authors/listed.html.erb", "<% opts = { flag: \"no\" } %><ul><%= render @posts, opts %></ul>\n")
         .write("app/views/authors/first.html.erb", "<ul><%= render @post, \"flag\" => \"one\" %></ul>\n")
         .emit(BuildTarget::Ruby);
-    assert!(errors.is_empty(), "{errors:#?}");
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    assert!(errors.iter().all(|e| e.contains("the view calls `render`")), "{errors:#?}");
     let view = |name: &str| std::fs::read_to_string(emitted.join(format!("app/views/authors/{name}.rb"))).unwrap();
     assert!(view("listed").contains("(render posts, opts)"), "{}", view("listed"));
     assert!(view("first").contains("(render post, \"flag\" => \"one\")"), "{}", view("first"));

@@ -48,9 +48,12 @@ The audit also reads the emitted text itself (`src/emit/audit/written.rs`),
 for calls the renderer rewrites after lowering and calls that need no type: a
 call on a module's constant, a module's own call inside `def self.`, and the
 number of positional arguments passed to one of those, to a class's own
-method or to `X.new`. These are always warnings. It does not check keyword
-names, a call with a splat, or an instance method's arguments, and it does
-not see a wrong result from a call that resolves.
+method or to `X.new`. These are warnings, but for one kind: a name an app's
+template calls without a receiver and nothing defines (`<%= policy(@loan) %>`
+without a runtime behind it, a local no `render` gives). The page would raise,
+so that is an error, unless nothing outside the views leads to the template.
+It does not check keyword names, a call with a splat, or an instance method's
+arguments, and it does not see a wrong result from a call that resolves.
 
 `--audit` lists the warnings about the app's own code, and
 `ROUNDHOUSE_AUDIT=1` those about compiled gem source too. How to use it is in

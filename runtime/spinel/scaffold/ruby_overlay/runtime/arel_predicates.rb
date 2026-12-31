@@ -363,6 +363,10 @@ module Arel
     def average
       Nodes::NamedFunction.new("AVG", [self])
     end
+
+    def lower
+      Nodes::NamedFunction.new("LOWER", [self])
+    end
   end
 
   module Nodes
@@ -436,6 +440,14 @@ module Arel
 
       def not
         Not.new(self)
+      end
+
+      def asc
+        Ascending.new(self)
+      end
+
+      def desc
+        Descending.new(self)
       end
     end
 
