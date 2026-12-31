@@ -4941,6 +4941,10 @@ impl Analyzer {
         if !app.concern_spliced_actions.is_empty() {
             let _typing_concerns = crate::timings::begin("typing: concern splice");
             let origins = &app.concern_spliced_actions;
+            let mut predicates_by_name: HashMap<&Symbol, Vec<&Expr>> = HashMap::default();
+            for ((_, name), (_, body)) in &self.predicate_bodies {
+                predicates_by_name.entry(name).or_default().push(body);
+            }
             // Each controller's actions type against the registry alone, so the controllers are typed side by side.
             parallel::map(&mut app.controllers, |controller| {
                 let Some(by_method) = origins.get(&controller.name) else { return };
@@ -4976,7 +4980,9 @@ impl Analyzer {
                     if newly_filled.is_empty() {
                         continue;
                     }
-                    if has_pseudo_key || action_touches_any_ivar(action, &newly_filled) {
+                    if has_pseudo_key
+                        || action_touches_any_ivar(action, &newly_filled, &predicates_by_name)
+                    {
                         pending.push((idx, module, newly_filled));
                     }
                 }
@@ -15324,15 +15330,25 @@ mod rbs_ingestion_tests {
     }
 }
 
-/// Whether `action`'s body or parameter defaults read or write any ivar named
-/// in `candidates`. Used by Phase B′ (`typing: concern splice`) to skip
-/// re-typing concern-spliced actions when none of the newly-filled plain ivars
-/// from `concern_ivar_env` appear anywhere in the action.
-fn action_touches_any_ivar(action: &crate::dialect::Action, candidates: &[(&Symbol, &Ty)]) -> bool {
+/// Whether `action`'s body, parameter defaults, or any transitively expanded
+/// `predicate_bodies` helper they call read or write any ivar named in
+/// `candidates`. Used by Phase B′ (`typing: concern splice`) to skip re-typing
+/// concern-spliced actions when none of the newly-filled plain ivars from
+/// `concern_ivar_env` can influence typing.
+fn action_touches_any_ivar(
+    action: &crate::dialect::Action,
+    candidates: &[(&Symbol, &Ty)],
+    predicates_by_name: &HashMap<&Symbol, Vec<&Expr>>,
+) -> bool {
     fn matches_any(name: &Symbol, candidates: &[(&Symbol, &Ty)]) -> bool {
         candidates.iter().any(|(k, _)| *k == name)
     }
-    fn expr_touches(expr: &crate::expr::Expr, candidates: &[(&Symbol, &Ty)]) -> bool {
+    fn expr_touches<'a>(
+        expr: &'a crate::expr::Expr,
+        candidates: &[(&Symbol, &Ty)],
+        predicates_by_name: &HashMap<&'a Symbol, Vec<&'a Expr>>,
+        visited_predicates: &mut HashSet<&'a Symbol>,
+    ) -> bool {
         use crate::expr::{ExprNode, LValue};
         let direct = match &*expr.node {
             ExprNode::Ivar { name } => matches_any(name, candidates),
@@ -15341,7 +15357,20 @@ fn action_touches_any_ivar(action: &crate::dialect::Action, candidates: &[(&Symb
             ExprNode::MultiAssign { targets, .. } => targets
                 .iter()
                 .any(|t| matches!(t, LValue::Ivar { name } if matches_any(name, candidates))),
-            ExprNode::Defined { operand } => expr_touches(operand, candidates),
+            ExprNode::Defined { operand } => {
+                expr_touches(operand, candidates, predicates_by_name, visited_predicates)
+            }
+            ExprNode::Send { method, .. } => {
+                if let Some((key, bodies)) = predicates_by_name.get_key_value(method)
+                    && visited_predicates.insert(*key)
+                {
+                    bodies.iter().any(|body| {
+                        expr_touches(body, candidates, predicates_by_name, visited_predicates)
+                    })
+                } else {
+                    false
+                }
+            }
             _ => false,
         };
         if direct {
@@ -15349,15 +15378,22 @@ fn action_touches_any_ivar(action: &crate::dialect::Action, candidates: &[(&Symb
         }
         let mut found = false;
         expr.node.for_each_child(&mut |child| {
-            if !found && expr_touches(child, candidates) {
+            if !found && expr_touches(child, candidates, predicates_by_name, visited_predicates) {
                 found = true;
             }
         });
         found
     }
-    expr_touches(&action.body, candidates)
-        || action.opt_params.iter().any(|(_, default)| expr_touches(default, candidates))
-        || action.kw_params.iter().any(|(_, default)| default.as_ref().is_some_and(|d| expr_touches(d, candidates)))
+    let mut visited_predicates: HashSet<&Symbol> = HashSet::default();
+    expr_touches(&action.body, candidates, predicates_by_name, &mut visited_predicates)
+        || action.opt_params.iter().any(|(_, default)| {
+            expr_touches(default, candidates, predicates_by_name, &mut visited_predicates)
+        })
+        || action.kw_params.iter().any(|(_, default)| {
+            default.as_ref().is_some_and(|d| {
+                expr_touches(d, candidates, predicates_by_name, &mut visited_predicates)
+            })
+        })
 }
 
 /// module → the union of every INCLUDING controller's ivar environment,
