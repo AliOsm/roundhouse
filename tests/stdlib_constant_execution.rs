@@ -680,7 +680,7 @@ fn core_feature_probes_answer_as_settled_in_native_spinel() {
 
 /// net-http-persistent's `TimedStackMulti` over connection_pool 3's `TimedStack`: the parent hands its `**` to methods the
 /// child wrote with `options = {}`.
-const OPTIONS_HASH_SOURCE: &str = r#"class DeskStack
+const OPTIONS_HASH_SOURCE: &str = r##"class DeskStack
   attr_reader :log
 
   def initialize
@@ -725,9 +725,9 @@ class RoomStack < DeskStack
     @log.delete_at(@log.index { |line| line.end_with?(options[:room].to_s) } || 0)
   end
 end
-"#;
+"##;
 
-const OPTIONS_HASH_SCRIPT: &str = r#"
+const OPTIONS_HASH_SCRIPT: &str = r##"
 desks = DeskStack.new
 desks.push("a")
 desks.push("b", room: "x")
@@ -743,7 +743,7 @@ raise rooms.log.inspect unless rooms.log == ["a in x", "b in y", "c in ", "d in 
 got = [rooms.pop(room: "x"), rooms.pop(timeout: 2, room: "y"), rooms.pop(room: "none"), rooms.pop]
 raise got.inspect unless got == ["a in x", "b in y", false, "c in "]
 puts "options hash passed"
-"#;
+"##;
 
 #[test]
 fn anonymous_keywords_arrive_as_an_options_hash() {

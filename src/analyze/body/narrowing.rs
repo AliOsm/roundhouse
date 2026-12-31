@@ -342,6 +342,7 @@ fn class_name_to_ty(name: &Symbol, core: bool, path: &[Symbol]) -> Ty {
         "Symbol" => Ty::Sym,
         "NilClass" => Ty::Nil,
         "TrueClass" | "FalseClass" => Ty::Bool,
+        "Date" if core => Ty::Date,
         // `Array` and `Hash` must narrow to their parameterized IR
         // forms — `Ty::Class { id: Array }` falls through dispatch
         // (which goes through array_method only on `Ty::Array { .. }`).
