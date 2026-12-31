@@ -11,12 +11,50 @@ use crate::ty::Ty;
 
 struct Owners<'a> {
     parents: HashMap<&'a ClassId, &'a ClassId>,
-    defined: HashMap<(&'a ClassId, bool, Cow<'a, str>), MethodVisibility>,
+    defined: HashMap<(Cow<'a, str>, bool, Cow<'a, str>), MethodVisibility>,
 }
 
 impl<'a> Owners<'a> {
     fn of(app: &'a App) -> Self {
         let mut out = Owners { parents: HashMap::default(), defined: HashMap::default() };
+        // Seed runtime-private methods on `Turbo::Streams::TagBuilder` so
+        // external calls like `turbo_stream.render_template(...)` are rejected
+        // with `send_dispatch_failed` even without an app reopen.
+        let tb_name = Cow::Borrowed(crate::ingest::load_hooks::TURBO_STREAMS_TAG_BUILDER_CLASS);
+        for private_name in ["render_template", "render_record", "turbo_stream_dom_id"] {
+            out.defined.insert(
+                (tb_name.clone(), false, Cow::Borrowed(private_name)),
+                MethodVisibility::Private,
+            );
+        }
+        // Seed private instance methods from modules included into
+        // `Turbo::Streams::TagBuilder` before walking `app.library_classes`
+        // (so a later public override on `TagBuilder` itself still wins).
+        {
+            let mut pending: Vec<&ClassId> = app
+                .library_classes
+                .iter()
+                .filter(|c| c.name.0.as_str() == crate::ingest::load_hooks::TURBO_STREAMS_TAG_BUILDER_CLASS)
+                .flat_map(|c| c.includes())
+                .collect();
+            let mut seen = crate::det::HashSet::default();
+            while let Some(module) = pending.pop() {
+                if !seen.insert(module.clone()) {
+                    continue;
+                }
+                for lc in app.library_classes.iter().filter(|c| c.name == *module) {
+                    for m in lc.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
+                        if m.visibility == MethodVisibility::Private {
+                            out.defined.insert(
+                                (tb_name.clone(), false, Cow::Borrowed(m.name.as_str())),
+                                MethodVisibility::Private,
+                            );
+                        }
+                    }
+                    pending.extend(lc.includes());
+                }
+            }
+        }
         for model in &app.models {
             // Walk model.body in source order so a marker (`private :foo`)
             // changes visibility for earlier/synthesized/inherited methods,
@@ -39,23 +77,23 @@ impl<'a> Owners<'a> {
             for (idx, item) in model.body.iter().enumerate() {
                 match item {
                     crate::dialect::ModelBodyItem::Method { method, .. } => {
-                        let key = (&model.name, method.receiver == MethodReceiver::Class, Cow::Borrowed(method.name.as_str()));
+                        let key = (Cow::Borrowed(model.name.0.as_str()), method.receiver == MethodReceiver::Class, Cow::Borrowed(method.name.as_str()));
                         out.defined.insert(key, method.visibility);
                     }
                     crate::dialect::ModelBodyItem::Scope { scope, .. } => {
                         out.defined.insert(
-                            (&model.name, true, Cow::Borrowed(scope.name.as_str())),
+                            (Cow::Borrowed(model.name.0.as_str()), true, Cow::Borrowed(scope.name.as_str())),
                             MethodVisibility::Public,
                         );
                     }
                     crate::dialect::ModelBodyItem::Association { assoc, .. } => {
                         out.defined.insert(
-                            (&model.name, false, Cow::Borrowed(assoc.name().as_str())),
+                            (Cow::Borrowed(model.name.0.as_str()), false, Cow::Borrowed(assoc.name().as_str())),
                             MethodVisibility::Public,
                         );
                     }
                     crate::dialect::ModelBodyItem::Alias { new, old, .. } => {
-                        let old_key = (&model.name, false, Cow::Borrowed(old.as_str()));
+                        let old_key = (Cow::Borrowed(model.name.0.as_str()), false, Cow::Borrowed(old.as_str()));
                         let source_vis = match out.defined.get(&old_key).copied() {
                             Some(vis) => Some(vis),
                             // Skip forward-only aliases to a local def/assoc declared below.
@@ -64,7 +102,7 @@ impl<'a> Owners<'a> {
                         };
                         if let Some(vis) = source_vis {
                             out.defined.insert(
-                                (&model.name, false, Cow::Borrowed(new.as_str())),
+                                (Cow::Borrowed(model.name.0.as_str()), false, Cow::Borrowed(new.as_str())),
                                 vis,
                             );
                         }
@@ -85,13 +123,13 @@ impl<'a> Owners<'a> {
                                     ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value.as_str(),
                                     _ => continue,
                                 };
-                                out.defined.insert((&model.name, class_side, Cow::Borrowed(name)), visibility);
+                                out.defined.insert((Cow::Borrowed(model.name.0.as_str()), class_side, Cow::Borrowed(name)), visibility);
                             }
                         }
                     }
                     crate::dialect::ModelBodyItem::Unknown { .. } => {
                         for name in crate::lower::model_to_library::body_item_accessor_methods_at(model, idx) {
-                            out.defined.insert((&model.name, false, Cow::Owned(name)), MethodVisibility::Public);
+                            out.defined.insert((Cow::Borrowed(model.name.0.as_str()), false, Cow::Owned(name)), MethodVisibility::Public);
                         }
                     }
                     _ => {}
@@ -101,7 +139,7 @@ impl<'a> Owners<'a> {
         for lc in &app.library_classes {
             // Not a module's instance side: whether an includer's call reaches it depends on the includer.
             for m in lc.methods().filter(|m| !lc.is_module || m.receiver == MethodReceiver::Class) {
-                let key = (&lc.name, m.receiver == MethodReceiver::Class, Cow::Borrowed(m.name.as_str()));
+                let key = (Cow::Borrowed(lc.name.0.as_str()), m.receiver == MethodReceiver::Class, Cow::Borrowed(m.name.as_str()));
                 // Not the first definition: Ruby keeps the later one, visibility included.
                 out.defined.insert(key, m.visibility);
             }
@@ -129,7 +167,7 @@ impl<'a> Owners<'a> {
                                     && m.name_span.start > call.span.start
                             });
                             if !redefined_later {
-                                out.defined.insert((&lc.name, class_side, Cow::Borrowed(name)), visibility);
+                                out.defined.insert((Cow::Borrowed(lc.name.0.as_str()), class_side, Cow::Borrowed(name)), visibility);
                             }
                         }
                     }
@@ -153,7 +191,7 @@ impl<'a> Owners<'a> {
         let mut cur = Some(class);
         for _ in 0..32 {
             let Some(id) = cur else { return false };
-            if let Some(visibility) = self.defined.get(&(id, class_side, Cow::Borrowed(name))) {
+            if let Some(visibility) = self.defined.get(&(Cow::Borrowed(id.0.as_str()), class_side, Cow::Borrowed(name))) {
                 return *visibility == MethodVisibility::Private;
             }
             cur = self.parents.get(id).copied();

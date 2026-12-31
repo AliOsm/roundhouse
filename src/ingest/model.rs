@@ -365,6 +365,7 @@ fn ingest_registered_model(
                 continue;
             }
             let definition = visibility::definition(&statement).map(|d| d.as_node());
+            let inline_acc = visibility::inline_accessor(&statement).map(|(_, c)| c);
             // `Visibility` and the table-name declaration know the model's
             // statements by their offsets in the model's file, which a spliced
             // statement's offsets (into its initializer) can equal. A spliced
@@ -375,8 +376,14 @@ fn ingest_registered_model(
                 report_hook_statement(hook, file, &statement, class_name.as_str(), &err);
                 continue;
             }
-            let stmt = definition.as_ref().unwrap_or(&statement);
-            if stmt.as_def_node().is_none() && statement.as_call_node().is_some_and(|c| visibility::marker(&c)) {
+            if let Some(inner) = &inline_acc && inner.arguments().is_none() {
+                note_end(&mut prev_end, spliced, &statement);
+                continue;
+            }
+            let inline_acc_node = inline_acc.map(|c| c.as_node());
+            let is_inline = definition.is_some() || inline_acc_node.is_some();
+            let stmt = definition.as_ref().or(inline_acc_node.as_ref()).unwrap_or(&statement);
+            if !is_inline && statement.as_call_node().is_some_and(|c| visibility::marker(&c)) {
                 note_end(&mut prev_end, spliced, &statement);
                 let is_inherited = visibility.names_inherited(&statement);
                 if is_inherited

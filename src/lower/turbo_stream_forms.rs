@@ -38,6 +38,109 @@ pub(crate) fn is_builder(recv: &Expr) -> bool {
     matches!(&*recv.node, ExprNode::Send { recv: None, method, args, block: None, .. } if method.as_str() == "turbo_stream" && args.is_empty())
 }
 
+/// `Turbo::Streams::TagBuilder` plus every module (both app and source-gem)
+/// directly or transitively included into `Turbo::Streams::TagBuilder`.
+pub(crate) fn tag_builder_strict_classes(app: &App) -> crate::det::HashSet<crate::ident::ClassId> {
+    let mut out = crate::det::HashSet::default();
+    let tb_id = crate::ident::ClassId(Symbol::from(
+        crate::ingest::load_hooks::TURBO_STREAMS_TAG_BUILDER_CLASS,
+    ));
+    let mut pending: Vec<crate::ident::ClassId> = Vec::new();
+    for lc in app.library_classes.iter().filter(|c| c.name == tb_id) {
+        out.insert(lc.name.clone());
+        pending.extend(lc.includes().cloned());
+    }
+    while let Some(module) = pending.pop() {
+        let normalized = module.0.as_str().trim_start_matches("::");
+        for lc in app
+            .library_classes
+            .iter()
+            .filter(|c| c.name.0.as_str().trim_start_matches("::") == normalized)
+        {
+            if out.insert(lc.name.clone()) {
+                pending.extend(lc.includes().cloned());
+            }
+        }
+    }
+    out
+}
+
+/// Public non-reserved instance method names contributed to
+/// `Turbo::Streams::TagBuilder` via `ActiveSupport.on_load(:turbo_streams_tag_builder)`
+/// (either defined directly in the hook or defined on a module directly or
+/// transitively included by it).
+pub(crate) fn custom_turbo_stream_actions(
+    library_classes: &[crate::dialect::LibraryClass],
+) -> crate::det::HashSet<String> {
+    use crate::dialect::{MethodReceiver, MethodVisibility};
+    let mut out = crate::det::HashSet::default();
+    let mut hidden = crate::det::HashSet::default();
+    let mut pending: Vec<&crate::ident::ClassId> = Vec::new();
+    for lc in library_classes
+        .iter()
+        .filter(|c| c.name.0.as_str() == crate::ingest::load_hooks::TURBO_STREAMS_TAG_BUILDER_CLASS)
+    {
+        for m in lc.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
+            if crate::ingest::load_hooks::is_reserved_tag_builder_method(m.name.as_str()) {
+                continue;
+            }
+            if m.visibility == MethodVisibility::Public {
+                hidden.remove(m.name.as_str());
+                out.insert(m.name.as_str().to_string());
+            } else {
+                out.remove(m.name.as_str());
+                hidden.insert(m.name.as_str().to_string());
+            }
+        }
+        for call in lc.calls().filter(|c| c.decisions & crate::expr::INHERITED_VISIBILITY != 0) {
+            if let ExprNode::Send { method: marker, args, .. } = &*call.node {
+                let is_public = marker.as_str() == "public";
+                for arg in args {
+                    let name = match &*arg.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                        ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+                        _ => continue,
+                    };
+                    if crate::ingest::load_hooks::is_reserved_tag_builder_method(name) {
+                        continue;
+                    }
+                    if is_public {
+                        hidden.remove(name);
+                    } else {
+                        out.remove(name);
+                        hidden.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        pending.extend(lc.includes());
+    }
+    let mut seen = crate::det::HashSet::default();
+    while let Some(module) = pending.pop() {
+        let normalized = module.0.as_str().trim_start_matches("::");
+        if !seen.insert(normalized.to_string()) {
+            continue;
+        }
+        for lc in library_classes
+            .iter()
+            .filter(|c| c.name.0.as_str().trim_start_matches("::") == normalized)
+        {
+            for m in lc
+                .methods()
+                .filter(|m| m.receiver == MethodReceiver::Instance && m.visibility == MethodVisibility::Public)
+            {
+                if !crate::ingest::load_hooks::is_reserved_tag_builder_method(m.name.as_str())
+                    && !hidden.contains(m.name.as_str())
+                {
+                    out.insert(m.name.as_str().to_string());
+                }
+            }
+            pending.extend(lc.includes());
+        }
+    }
+    out
+}
+
 impl Forms {
     pub(crate) fn of(app: &App, target: BuildTarget) -> Self {
         let mut partials = HashMap::default();

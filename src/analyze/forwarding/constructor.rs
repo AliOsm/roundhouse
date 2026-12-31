@@ -143,10 +143,14 @@ pub(super) fn index_unmodeled_lookup_mutations(app: &App, index: &mut SourceCont
             hook_targets: Some(&hook_targets),
             class_side_methods: Some(&class_side_methods),
             harmless_on_receiver: None,
+            scalar_on_receiver: None,
+            scalar_app_methods: None,
             question,
         };
         let lookup_changers = lookup_changing_methods(app, &context);
         let context = ConstructorMutationContext { app_methods: &lookup_changers, ..context };
+        let scalar_app_methods = super::inherited_receiver::scalar_lookup_changing_methods(app, &context);
+        let context = ConstructorMutationContext { scalar_app_methods: Some(&scalar_app_methods), ..context };
         let findings = collect_app_lookup_mutations(app, index, &context);
         let set = match question {
             Question::NewOrInitialize => &mut index.unmodeled_constructor_lookup,
@@ -605,6 +609,8 @@ fn resolve_mutating_hook_modules(
                     hook_targets: None,
                     class_side_methods: None,
                     harmless_on_receiver: None,
+                    scalar_on_receiver: None,
+                    scalar_app_methods: None,
                     question,
                 };
                 let scan = scan_constructor_mutations(
@@ -676,9 +682,13 @@ fn collect_app_lookup_mutations(
             .flatten();
             // Not a module's: its instance methods become a class's singleton ones when it is extended.
             let self_is_class = method.receiver == MethodReceiver::Class && !class.is_module;
-            let harmless = (method.name.as_str() == "inherited" && method.receiver == MethodReceiver::Class && !class.is_module)
+            let receiver_methods = (method.name.as_str() == "inherited" && method.receiver == MethodReceiver::Class && !class.is_module)
                 .then(|| super::inherited_receiver::harmless_methods(app, index, context, &class.name, method));
-            let context = &ConstructorMutationContext { harmless_on_receiver: harmless.as_ref(), ..*context };
+            let context = &ConstructorMutationContext {
+                harmless_on_receiver: receiver_methods.as_ref().map(|r| &r.harmless),
+                scalar_on_receiver: receiver_methods.as_ref().map(|r| &r.scalar),
+                ..*context
+            };
             scan_in(
                 context,
                 &method.body,
@@ -888,12 +898,54 @@ pub(super) fn scan_constructor_mutations(
     callback_receiver: Option<&Symbol>,
     class_method: Option<&MethodDef>,
 ) -> ConstructorMutationScan {
-    fn receiver_uses_callback(receiver: &Expr, callback_receiver: &Symbol) -> bool {
+    fn contains_var(expr: &Expr, target: &Symbol) -> bool {
+        if matches!(&*expr.node, ExprNode::Var { name, .. } if name == target) {
+            return true;
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |child| found |= contains_var(child, target));
+        found
+    }
+    fn is_class_resolving_method(method: &Symbol) -> bool {
+        matches!(method.as_str(), "constantize" | "safe_constantize" | "const_get")
+    }
+    fn receiver_uses_callback(
+        receiver: &Expr,
+        callback_receiver: &Symbol,
+        context: &ConstructorMutationContext<'_>,
+        allow_scalar_exemption: bool,
+    ) -> bool {
+        // Class-returning conversions (`child.name.constantize`,
+        // `Object.const_get(child.name)`) recover the class object itself from a
+        // scalar read, so they must remain treated as using the callback class.
+        if let ExprNode::Send { method, .. } = &*receiver.node
+            && is_class_resolving_method(method)
+            && contains_var(receiver, callback_receiver)
+        {
+            return true;
+        }
+        // A proven zero-arg built-in `Module`/`Kernel` scalar read (`child.name`,
+        // `child.to_s`, `child.inspect`, `child.object_id`) evaluates to a
+        // String/nil/Integer, so chaining a non-eval scalar method on it
+        // (`child.name.underscore`) never dispatches on `child` itself.
+        // Lookup-mutating calls such as `child.name.instance_eval { ... }`
+        // disable the exemption so eval blocks on scalar values remain conservative.
+        if allow_scalar_exemption
+            && let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*receiver.node
+            && args.is_empty()
+            && matches!(&*recv.node, ExprNode::Var { name, .. } if name == callback_receiver)
+            && context.scalar_on_receiver.is_some_and(|names| names.contains(method))
+        {
+            return false;
+        }
         match &*receiver.node {
             ExprNode::Var { name, .. } => name == callback_receiver,
+            // Only the direct scalar query (`child.name.<m>`) is guaranteed to
+            // receive a scalar value; intermediate calls (`child.name.split.<m>`)
+            // may change the receiver type and must stay conservative.
             ExprNode::Send {
                 recv: Some(recv), ..
-            } => receiver_uses_callback(recv, callback_receiver),
+            } => receiver_uses_callback(recv, callback_receiver, context, false),
             _ => false,
         }
     }
@@ -918,13 +970,40 @@ pub(super) fn scan_constructor_mutations(
         recv.is_some_and(|recv| matches!(&*recv.node, ExprNode::Var { name, .. } if name == callback_receiver))
             && context.harmless_on_receiver.is_some_and(|names| names.contains(method))
     }
-    fn contains_callback(expr: &Expr, callback_receiver: &Symbol) -> bool {
+    fn contains_callback(
+        expr: &Expr,
+        callback_receiver: &Symbol,
+        context: &ConstructorMutationContext<'_>,
+        allow_scalar_exemption: bool,
+    ) -> bool {
         if matches!(&*expr.node, ExprNode::Var { name, .. } if name == callback_receiver) {
             return true;
         }
+        // Class-returning conversions (`child.name.constantize`,
+        // `Object.const_get(child.name)`) recover the class object from a
+        // scalar read, so passing them as an argument still passes the class.
+        if let ExprNode::Send { method, .. } = &*expr.node
+            && is_class_resolving_method(method)
+            && contains_var(expr, callback_receiver)
+        {
+            return true;
+        }
+        // A proven zero-arg built-in `Module`/`Kernel` scalar read (`child.name`,
+        // `child.to_s`, `child.inspect`, `child.object_id`) evaluates to a
+        // String/nil/Integer rather than passing the class object itself on,
+        // unless consumed by an unverified app helper that could `constantize` it.
+        if allow_scalar_exemption
+            && let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node
+            && args.is_empty()
+            && matches!(&*recv.node, ExprNode::Var { name, .. } if name == callback_receiver)
+            && context.scalar_on_receiver.is_some_and(|names| names.contains(method))
+        {
+            return false;
+        }
         let mut found = false;
-        expr.node
-            .for_each_child(&mut |child| found |= contains_callback(child, callback_receiver));
+        expr.node.for_each_child(&mut |child| {
+            found |= contains_callback(child, callback_receiver, context, allow_scalar_exemption)
+        });
         found
     }
 
@@ -978,16 +1057,27 @@ pub(super) fn scan_constructor_mutations(
             // receiver. A send that passes the receiver on as an argument
             // keeps today's handling.
             let mutates_callback_receiver = callback_receiver.is_some_and(|callback_receiver| {
+                let is_app_send = sends_app_method(method, args, context.app_methods);
+                let is_scalar_app_send = context
+                    .scalar_app_methods
+                    .is_some_and(|names| sends_app_method(method, args, names));
                 ((mutates_lookup
-                    || (sends_app_method(method, args, context.app_methods)
+                    || (is_app_send
                         && !harmless_on_receiver(recv.as_ref(), method, callback_receiver, context)))
                     && recv
                         .as_ref()
-                        .is_some_and(|recv| receiver_uses_callback(recv, callback_receiver)))
+                        .is_some_and(|recv| {
+                            receiver_uses_callback(
+                                recv,
+                                callback_receiver,
+                                context,
+                                !mutates_lookup && !is_scalar_app_send,
+                            )
+                        }))
                     || (!runs_own_harmless_method(recv.as_ref(), method, callback_receiver, context)
-                        && args
-                            .iter()
-                            .any(|arg| contains_callback(arg, callback_receiver)))
+                        && args.iter().any(|arg| {
+                            contains_callback(arg, callback_receiver, context, !is_app_send)
+                        }))
             });
             if mutates_lookup || mutates_callback_receiver {
                 match recv.as_ref().map(|recv| &*recv.node) {
@@ -1098,6 +1188,10 @@ pub(super) struct ConstructorMutationContext<'a> {
     pub(super) class_side_methods: Option<&'a HashSet<Symbol>>,
     /// The app's methods that leave lookup alone when sent to the callback receiver (`inherited_receiver`).
     pub(super) harmless_on_receiver: Option<&'a HashSet<Symbol>>,
+    /// Proven zero-arg built-in scalar queries on the callback receiver (`inherited_receiver`).
+    pub(super) scalar_on_receiver: Option<&'a HashSet<Symbol>>,
+    /// Subset of `app_methods` that may dispatch on a scalar result (`String`/`nil`/`Integer`).
+    pub(super) scalar_app_methods: Option<&'a HashSet<Symbol>>,
     pub(super) question: Question,
 }
 

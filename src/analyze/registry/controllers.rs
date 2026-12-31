@@ -306,23 +306,27 @@ pub(in crate::analyze) fn register(
         app_ctrl.class_methods.insert(Symbol::from("pagy"), Ty::Untyped);
         let nullable_int = Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() };
         let mut pagy = ClassInfo::default();
+        let mut countless = ClassInfo::default();
         for (m, ty) in [
             ("page", Ty::Int),
             ("limit", Ty::Int),
-            ("count", Ty::Int),
             ("offset", Ty::Int),
             ("last", Ty::Int),
             ("pages", Ty::Int),
             ("from", Ty::Int),
             ("to", Ty::Int),
             ("previous", nullable_int.clone()),
-            ("next", nullable_int),
+            ("next", nullable_int.clone()),
             ("series_nav", Ty::Str),
             ("info_tag", Ty::Str),
         ] {
-            pagy.instance_methods.insert(Symbol::from(m), ty);
+            pagy.instance_methods.insert(Symbol::from(m), ty.clone());
+            countless.instance_methods.insert(Symbol::from(m), ty);
         }
+        pagy.instance_methods.insert(Symbol::from("count"), Ty::Int);
+        countless.instance_methods.insert(Symbol::from("count"), nullable_int);
         classes.insert(ClassId(Symbol::from("Pagy")), pagy);
+        classes.insert(ClassId(Symbol::from("Pagy::Countless")), countless);
         // `include Pagy::Method` resolves; the method itself is on Base.
         let mut method = ClassInfo::default();
         method.is_module = true;

@@ -1,0 +1,227 @@
+//! Fold pure guards in a typed library method. Facts come from positional
+//! RBS parameters, a caller's closed inputs and straight-line assignments.
+//! Unknown values do not justify removing a branch.
+use crate::{
+    Symbol, Ty,
+    det::HashMap,
+    dialect::MethodDef,
+    expr::{BoolOpKind, Expr, ExprNode as N, LValue, Literal},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Fact {
+    Nil,
+    Bool(bool),
+    EmptyList,
+    EmptyString,
+    Boolean,
+    String,
+    Integer,
+    Zero,
+    Integers,
+    IntegerOrNil,
+    NonScalarClass,
+}
+
+use Fact::*;
+
+#[derive(Clone)]
+pub(super) struct Facts {
+    locals: HashMap<Symbol, Fact>,
+    // The caller must establish that these reads are pure and invariant.
+    input: fn(&Expr) -> Option<Fact>,
+}
+
+impl Facts {
+    pub fn new(method: &MethodDef, input: fn(&Expr) -> Option<Fact>) -> Self {
+        let mut locals = HashMap::default();
+        if let Some(Ty::Fn(f)) = &method.signature {
+            for (p, sig) in method.params.iter().zip(f.params.iter()) {
+                let fact = match &*sig.ty {
+                    Ty::Bool => Boolean,
+                    Ty::Int => Integer,
+                    Ty::Str => String,
+                    Ty::Array { elem } if **elem == Ty::Int => Integers,
+                    _ => continue,
+                };
+                locals.insert(p.name.clone(), fact);
+            }
+        }
+        Self { locals, input }
+    }
+
+    pub fn bind(&mut self, name: &Symbol, fact: Fact) {
+        self.locals.insert(name.clone(), fact);
+    }
+
+    // Only expressions safe to elide may return a fact. In particular,
+    // a boolean return type alone says nothing about a call's effects.
+    fn value(&self, e: &Expr) -> Option<Fact> {
+        match &*e.node {
+            N::Var { name, .. } => self.locals.get(name).copied(),
+            N::Lit { value: Literal::Bool { value } } => Some(Bool(*value)),
+            N::Lit { value: Literal::Nil } => Some(Nil),
+            N::Lit { value: Literal::Int { value: 0 } } => Some(Zero),
+            N::Lit { value: Literal::Int { .. } } => Some(Integer),
+            N::BoolOp { op, left, right, .. } => match (op, self.value(left)?) {
+                (BoolOpKind::And, Bool(false)) => Some(Bool(false)),
+                (BoolOpKind::Or, Bool(true)) => Some(Bool(true)),
+                (_, Bool(_)) => self.value(right),
+                (BoolOpKind::And, Boolean) if self.value(right) == Some(Bool(false)) => Some(Bool(false)),
+                (BoolOpKind::And, Boolean) if self.value(right) == Some(Bool(true)) => Some(Boolean),
+                _ => None,
+            },
+            N::Send { recv: Some(r), method, args, block: None, .. } => {
+                match (method.as_str(), args.as_slice()) {
+                    ("!", []) => match self.value(r)? {
+                        Bool(v) => Some(Bool(!v)),
+                        Boolean => Some(Boolean),
+                        _ => None,
+                    },
+                    ("nil?", []) => match self.value(r)? {
+                        Nil => Some(Bool(true)),
+                        IntegerOrNil => None,
+                        _ => Some(Bool(false)),
+                    },
+                    (">", [n]) if self.value(r) == Some(Zero) && self.value(n) == Some(Zero) => {
+                        Some(Bool(false))
+                    }
+                    ("empty?", []) if self.value(r) == Some(EmptyList) => Some(Bool(true)),
+                    ("[]", [i])
+                        if self.value(r) == Some(Integers)
+                            && matches!(&*i.node, N::Lit { value: Literal::Int { .. } } | N::Var { .. })
+                            && i.ty == Some(Ty::Int) =>
+                    {
+                        Some(IntegerOrNil)
+                    }
+                    ("is_a?", [class])
+                        if matches!(self.value(r)?, String | Integer | Zero | IntegerOrNil)
+                            && (self.input)(class) == Some(NonScalarClass) =>
+                    {
+                        Some(Bool(false))
+                    }
+                    ("==", [s])
+                        if self.value(r) == Some(EmptyString)
+                            && matches!(&*s.node, N::Lit { value: Literal::Str { value } } if value.is_empty()) =>
+                    {
+                        Some(Bool(true))
+                    }
+                    ("==" | ">", [n])
+                        if let N::Send { recv: Some(items), method: len, args, block: None, .. } =
+                            &*r.node
+                            && len.as_str() == "length"
+                            && args.is_empty()
+                            && let N::Lit { value: Literal::Int { value } } = &*n.node =>
+                    {
+                        match self.value(items)? {
+                            EmptyList if *value == 0 => Some(Bool(method.as_str() == "==")),
+                            Integers => Some(Boolean),
+                            _ => None,
+                        }
+                    }
+                    _ => (self.input)(e),
+                }
+            }
+            _ => (self.input)(e),
+        }
+    }
+
+    // Only prune dead stores at method level. An inner sequence can
+    // assign a local that the enclosing expression or next iteration reads.
+    pub fn fold_method(&mut self, body: &mut Expr) {
+        let N::Seq { exprs } = &mut *body.node else {
+            return self.fold(body);
+        };
+        let pure = self.fold_seq(exprs);
+        for (i, name) in pure.into_iter().rev() {
+            if i + 1 < exprs.len() && !live(&exprs[i + 1..], &name) {
+                exprs.remove(i);
+            }
+        }
+    }
+
+    fn fold_seq(&mut self, exprs: &mut Vec<Expr>) -> Vec<(usize, Symbol)> {
+        let mut pure = Vec::new();
+        let mut i = 0;
+        while i < exprs.len() {
+            self.fold(&mut exprs[i]);
+            match &*exprs[i].node {
+                N::Return { .. } => {
+                    exprs.truncate(i + 1);
+                    break;
+                }
+                // A trailing nil is observable even when preceding work remains.
+                N::Lit { value: Literal::Nil } if i + 1 < exprs.len() => {
+                    exprs.remove(i);
+                    continue;
+                }
+                N::Assign { target: LValue::Var { name, .. }, .. } if self.locals.contains_key(name) => {
+                    pure.push((i, name.clone()));
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        pure
+    }
+
+    fn fold(&mut self, e: &mut Expr) {
+        if let N::If { cond, then_branch, else_branch } = &*e.node
+            && let Some(Bool(take)) = self.value(cond)
+        {
+            *e = if take { then_branch.clone() } else { else_branch.clone() };
+            self.fold(e);
+            return;
+        }
+        if matches!(&*e.node, N::BoolOp { .. })
+            && let Some(Bool(value)) = self.value(e)
+        {
+            *e.node = N::Lit { value: Literal::Bool { value } };
+            e.ty = Some(Ty::Bool);
+            return;
+        }
+        if let N::Seq { exprs } = &mut *e.node {
+            self.fold_seq(exprs);
+            return;
+        }
+        if let N::Assign { target: LValue::Var { name, .. }, value } = &mut *e.node {
+            self.fold(value);
+            if let Some(fact) = self.value(value) {
+                self.bind(name, fact);
+            } else {
+                self.locals.remove(name);
+            }
+            return;
+        }
+        // A branch, loop or block may execute zero or multiple times.
+        // Forget affected inputs before descending, and never export a
+        // fact from just one path. Block parameters shadow outer locals.
+        if matches!(&*e.node, N::Var { .. } | N::Lit { .. } | N::Ivar { .. } | N::SelfRef | N::Const { .. }) {
+            return;
+        }
+        self.locals.retain(|name, _| !super::params_permit::assigns_local(e, name));
+        let mut inner = self.clone();
+        if matches!(&*e.node, N::Lambda { .. } | N::Let { .. }) {
+            inner.locals.clear();
+        }
+        e.node.for_each_child_mut(&mut |child| inner.clone().fold(child));
+    }
+}
+
+fn live(stmts: &[Expr], name: &Symbol) -> bool {
+    fn reads(e: &Expr, name: &Symbol) -> bool {
+        let mut found = matches!(&*e.node, N::Var { name: n, .. }
+            | N::OpAssign { target: LValue::Var { name: n, .. }, .. } if n == name);
+        e.node.for_each_child(&mut |c| found |= reads(c, name));
+        found
+    }
+    for stmt in stmts {
+        if reads(stmt, name) {
+            return true;
+        }
+        if matches!(&*stmt.node, N::Assign { target: LValue::Var { name: n, .. }, .. } if n == name) {
+            break;
+        }
+    }
+    false
+}

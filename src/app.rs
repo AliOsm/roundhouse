@@ -263,6 +263,12 @@ pub struct App {
     /// The insertions it could not read, reported by analyze.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gem_middleware_refusals: Vec<crate::diagnostic::Diagnostic>,
+    /// Hard refusals for invalid `ActiveSupport.on_load(:turbo_streams_tag_builder)` blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turbo_streams_tag_builder_refusals: Vec<crate::diagnostic::Diagnostic>,
+    /// Controller lookup prefixes attached to synthetic views created by `lower::view_calls`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub view_lookup_prefixes: HashMap<Symbol, Vec<String>>,
     /// The classes ActionMailer's `register_interceptor` and `register_observer` name (`ingest::mail_hooks`).
     #[serde(default, skip_serializing_if = "crate::ingest::mail_hooks::MailHooks::is_empty")]
     pub mail_hooks: crate::ingest::mail_hooks::MailHooks,
@@ -541,6 +547,9 @@ pub struct App {
     /// keeps the in-process queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_adapter: Option<String>,
+    /// `Jbuilder.key_format camelize: :lower` and its like in an initializer, as the statements a template would write them with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jbuilder_defaults: Vec<Expr>,
     /// The Redis the app's `Sidekiq.configure_client` block names
     /// (`config.redis = { url: …, password: …, db: …, timeout: … }`),
     /// read at ingest from `config/initializers`. It is the only source
@@ -1417,17 +1426,37 @@ impl MixinKind {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct PagyConfig {
-    /// `require "pagy/extras/overflow"`'s mode: `empty_page` (the extra's
-    /// own default) unless a `Pagy::DEFAULT[:overflow] =` names another.
-    /// `None` without the extra, where the gem raises past the end.
+    /// Pagy 9: `require "pagy/extras/overflow"`'s mode: `empty_page` (the
+    /// extra's own default) unless a `Pagy::DEFAULT[:overflow] =` names
+    /// another. `None` without the extra, where the gem raises past the end.
     pub overflow: Option<String>,
-    /// `require "pagy/extras/array"`: `pagy_array` exists.
+    /// Pagy 9: `require "pagy/extras/array"`: `pagy_array` exists.
     pub array: bool,
-    /// `Pagy::DEFAULT[:limit] =`, an Integer literal of at least 1.
-    pub limit: Option<i64>,
-    /// What the initializers set that this model does not read: another
-    /// extra, another `Pagy::DEFAULT` key, a value that is not a literal.
-    pub unmodeled: Vec<(crate::span::Span, String)>,
+    /// Pagy 9: `Pagy::DEFAULT[:limit] =`, an Integer literal of at least 1.
+    pub default_limit: Option<i64>,
+    /// Pagy 9: every `Pagy::DEFAULT[...] =` write (reported as `FrozenError`
+    /// on Pagy 43).
+    pub default_writes: Vec<(crate::span::Span, String)>,
+    /// Pagy 9: every `require "pagy/extras/..."` (reported as `LoadError` on
+    /// Pagy 43).
+    pub extra_requires: Vec<(crate::span::Span, String)>,
+    /// Pagy 9: unmodeled settings (other extra, other `Pagy::DEFAULT` key, or
+    /// non-literal value).
+    pub unmodeled_v9: Vec<(crate::span::Span, String)>,
+    /// Pagy 43: `Pagy::OPTIONS[:limit] =`, an Integer literal of at least 1
+    /// before `Pagy::OPTIONS.freeze`.
+    pub options_limit: Option<i64>,
+    /// Pagy 43: whether a top-level unconditional `Pagy::OPTIONS.freeze` was
+    /// seen in `config/initializers/`.
+    pub options_frozen: bool,
+    /// Every occurrence of `Pagy::OPTIONS` across initializers,
+    /// `config/environments/*.rb`, `config/application.rb`, and engine
+    /// initializers (reported as `NameError` on Pagy 9).
+    pub options_writes: Vec<(crate::span::Span, String)>,
+    /// Pagy 43: unmodeled/invalid `Pagy::OPTIONS` occurrences (nested,
+    /// conditional, non-`:limit`, write after `.freeze`, `store`/`merge!`/etc.,
+    /// or any occurrence outside host `config/initializers/`).
+    pub unmodeled_v43: Vec<(crate::span::Span, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -1883,21 +1912,6 @@ impl App {
             .map(|(m, set)| (m, set.into_iter().next().unwrap()))
             .collect()
     }
-    /// Whether `model` is a plain Ruby class on the model path: its chain of app superclasses ends in a class with
-    /// none (`include ActiveModel::Model`, or a subclass of such a form). An Active Record model's ends in
-    /// `ApplicationRecord`, which `ActiveRecord::Base` follows.
-    pub(crate) fn is_plain_ruby_model(&self, model: &crate::dialect::Model) -> bool {
-        let mut current = model;
-        for _ in 0..32 {
-            let Some(parent) = &current.parent else { return true };
-            match self.models.iter().find(|m| m.name == *parent) {
-                Some(next) => current = next,
-                None => return false,
-            }
-        }
-        false
-    }
-
     /// The path a span's file was read from (`sources[n - 1]`), for an app
     /// whose ingest has finished; `None` for the synthetic `FileId(0)`.
     pub fn source_path(&self, file: crate::span::FileId) -> Option<&str> {
@@ -1947,6 +1961,8 @@ impl App {
             shard_resolver_source: None,
             config_ru_url_map: None,
             gem_middleware_refusals: Vec::new(),
+            turbo_streams_tag_builder_refusals: Vec::new(),
+            view_lookup_prefixes: HashMap::default(),
             mail_hooks: Default::default(),
             included_hoist_conflicts: Vec::new(),
             superclass_refusals: Vec::new(),
@@ -1991,6 +2007,7 @@ impl App {
             enqueues_job_instances: false,
             native_plans: Vec::new(),
             queue_adapter: None,
+            jbuilder_defaults: Vec::new(),
             sidekiq_redis: SidekiqRedisConfig::default(),
             sidekiq_worker: SidekiqWorkerDefaults::default(),
             cable_redis: None,

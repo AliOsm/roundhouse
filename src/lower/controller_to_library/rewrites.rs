@@ -17,6 +17,30 @@ use crate::ty::Ty;
 use super::params::{ParamsSpec, ParamsSpecs};
 use super::util::{map_expr, map_expr_mut};
 
+thread_local! {
+    static CUSTOM_TURBO_STREAM_ACTIONS: std::cell::RefCell<HashSet<String>> =
+        std::cell::RefCell::new(HashSet::default());
+}
+
+pub(super) fn with_custom_turbo_stream_actions<T>(
+    actions: &HashSet<String>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Reset(HashSet<String>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CUSTOM_TURBO_STREAM_ACTIONS.with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let prev = CUSTOM_TURBO_STREAM_ACTIONS.with(|c| std::mem::replace(&mut *c.borrow_mut(), actions.clone()));
+    let _reset = Reset(prev);
+    f()
+}
+
+fn is_custom_turbo_stream_action(name: &str) -> bool {
+    CUSTOM_TURBO_STREAM_ACTIONS.with(|c| c.borrow().contains(name))
+}
+
 // ---------------------------------------------------------------------------
 // Render-template-as-Views-call rewrite. Spinel doesn't have Rails'
 // implicit-render-of-eponymous-template; every render goes through an
@@ -114,9 +138,13 @@ pub(crate) fn partial_view_call_with_record(
             .find(|(k, _)| k.as_str() == name)
             .map(|(_, v)| v.clone())
     };
-    let mut view_args: Vec<Expr> = vec![lookup(&contract.record)
-        .or_else(|| record_override.cloned())
-        .unwrap_or_else(|| nil_expr(span))];
+    let mut view_args: Vec<Expr> = vec![if contract.record == crate::lower::view_to_library::SYNTH_KWREST_REC {
+        nil_expr(span)
+    } else {
+        lookup(&contract.record)
+            .or_else(|| record_override.cloned())
+            .unwrap_or_else(|| nil_expr(span))
+    }];
     for n in &contract.closure {
         view_args.push(ivar(n.as_str(), span));
     }
@@ -156,7 +184,7 @@ pub(crate) fn partial_view_call_with_record(
                 .map(|slot| flash_lookup(span, slot)),
         }
     };
-    view_args.extend(contract.extras_args(lookup, request_value, None, || nil_expr(span), span));
+    view_args.extend(contract.extras_args(lookup, request_value, Some(locals), None, || nil_expr(span), span));
     Some(Expr::new(
         span,
         ExprNode::Send {
@@ -5549,12 +5577,14 @@ fn turbo_stream_render_body(
             },
         ));
     }
-    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*value.node else {
+    let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*value.node else {
         return Err("the value is not a `turbo_stream.<action>(…)` builder call; markup built by \
                     app code (a responder, a helper) is not lowered");
     };
     // One `lower::view_calls` gave a partial of its own.
-    if matches!(&*recv.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str()).eq(["Views", "StreamCalls"])) {
+    if block.is_none()
+        && matches!(&*recv.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str()).eq(["Views", "StreamCalls"]))
+    {
         return Ok(value.clone());
     }
     let is_builder = match &*recv.node {
@@ -5569,6 +5599,17 @@ fn turbo_stream_render_body(
                     app code (a responder, a helper) is not lowered");
     }
     let action = method.as_str();
+    // Custom `ActiveSupport.on_load(:turbo_streams_tag_builder)` action when
+    // `view_calls` declined (e.g. ivar mutation or `self` reference): keep the
+    // `turbo_stream.<custom>(*args, &block)` call so the CRuby/JRuby overlay's
+    // `ActionController::TurboStreamRenderCruby#turbo_stream` runs it directly.
+    if is_custom_turbo_stream_action(action) {
+        return Ok(value.clone());
+    }
+    if block.is_some() {
+        return Err("the value is not a `turbo_stream.<action>(…)` builder call; markup built by \
+                    app code (a responder, a helper) is not lowered");
+    }
     if !matches!(action, "append" | "prepend" | "replace" | "update" | "before" | "after" | "remove") {
         return Err("only append, prepend, replace, update, before, after and remove are \
                     lowered (`*_all` targets a selector, and the rest are custom actions)");
@@ -5674,13 +5715,16 @@ fn turbo_stream_render_body(
             return Err("the partial is not a template this app defines");
         };
         // A local the partial does not declare would be silently dropped
-        // (the partial's lowered function has no parameter for it).
-        if locals.iter().any(|(name, _)| {
-            let n = name.as_str();
-            n != contract.record
-                && !contract.closure.iter().any(|c| c == n)
-                && !contract.extras.iter().any(|c| c == n)
-        }) {
+        // (the partial's lowered function has no parameter for it), unless
+        // the partial accepts trailing `**kwrest`.
+        if !contract.has_kwrest
+            && locals.iter().any(|(name, _)| {
+                let n = name.as_str();
+                n != contract.record
+                    && !contract.closure.iter().any(|c| c == n)
+                    && !contract.extras.iter().any(|c| c == n)
+            })
+        {
             return Err("`locals:` names a local the partial does not declare");
         }
         let qualified = format!("{}/{}", crate::naming::underscore(&module), stem);

@@ -80,7 +80,7 @@ pub(super) fn ingest_on_load_reopens(source: &[u8], file: &str, app: &mut App) {
             continue;
         }
         let Some(recv) = call.receiver() else { continue };
-        if constant_path_of(&recv).map(|p| p.join("::")).as_deref() != Some("ActiveSupport") {
+        if constant_path_of(&recv).map(|p| p.join("::").trim_start_matches("::").to_string()).as_deref() != Some("ActiveSupport") {
             continue;
         }
         let hook = call
@@ -88,6 +88,10 @@ pub(super) fn ingest_on_load_reopens(source: &[u8], file: &str, app: &mut App) {
             .and_then(|args| args.arguments().iter().next())
             .and_then(|a| a.as_symbol_node().map(|s| String::from_utf8_lossy(s.unescaped()).into_owned()))
             .unwrap_or_else(|| "?".to_string());
+        if hook == super::load_hooks::TURBO_STREAMS_TAG_BUILDER_HOOK {
+            super::load_hooks::ingest_turbo_streams_tag_builder_call(&call, &scope, source, file, app);
+            continue;
+        }
         let Some(body) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body()) else {
             continue;
         };
@@ -209,11 +213,14 @@ thread_local! {
 /// Forget the refusals of an earlier ingest.
 pub(super) fn reset() {
     REFUSED.with(|r| r.borrow_mut().clear());
+    super::load_hooks::reset_tag_builder_pending();
 }
 
 /// Whether every statement of `body` is an `ActiveSupport.on_load(:hook)`
 /// whose block holds only what this file carries: `include M` for a hook
-/// with a class, and `Const.extend M`, each of literal constants.
+/// with a class, `Const.extend M`, or (for `:turbo_streams_tag_builder`)
+/// purely syntactic non-reserved `def` / `include` / visibility / `alias`
+/// declarations.
 pub(super) fn carries_all(body: Node<'_>, path: &str) -> bool {
     let refused = REFUSED.with(|r| r.borrow().iter().filter(|(file, _)| file == path || file.ends_with(&format!("/{path}"))).map(|(_, at)| *at).collect::<Vec<_>>());
     let statements = flatten_statements(body);
@@ -221,13 +228,27 @@ pub(super) fn carries_all(body: Node<'_>, path: &str) -> bool {
         && statements.iter().all(|stmt| {
             let Some(call) = stmt.as_call_node() else { return false };
             if constant_id_str(&call.name()) != "on_load"
-                || call.receiver().and_then(|r| constant_path_of(&r)).is_none_or(|p| p != ["ActiveSupport"])
+                || call.receiver().and_then(|r| constant_path_of(&r)).is_none_or(|p| {
+                    p.iter().map(String::as_str).filter(|s| !s.is_empty()).ne(["ActiveSupport"])
+                })
             {
                 return false;
             }
             let args: Vec<Node<'_>> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
             let [hook] = args.as_slice() else { return false };
             let Some(hook) = hook.as_symbol_node().map(|s| String::from_utf8_lossy(s.unescaped()).into_owned()) else { return false };
+            if hook == super::load_hooks::TURBO_STREAMS_TAG_BUILDER_HOOK {
+                // Purely syntactic check: `engine_config::prepare` runs before
+                // `on_load_reopen` ingests anything, so this must not read `REFUSED`
+                // or any other post-ingest state.
+                let Some(block) = call.block().and_then(|b| b.as_block_node()) else { return false };
+                if block.parameters().is_some() {
+                    return false;
+                }
+                return block
+                    .body()
+                    .is_none_or(|inner| flatten_statements(inner).iter().all(super::load_hooks::tag_builder_statement_ok));
+            }
             let Some(inner) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body()) else { return false };
             flatten_statements(inner).iter().all(|stmt| {
                 let Some(call) = stmt.as_call_node() else { return false };
@@ -424,6 +445,7 @@ fn hook_class(hook: &str) -> Option<&'static str> {
         "action_mailer" => "ActionMailer::Base",
         "active_job" => "ActiveJob::Base",
         "active_record" => "ActiveRecord::Base",
+        "turbo_streams_tag_builder" => "Turbo::Streams::TagBuilder",
         _ => return None,
     })
 }

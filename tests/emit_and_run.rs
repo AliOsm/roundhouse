@@ -174,6 +174,8 @@ mod cookie_options_app;
 mod cookie_options;
 #[path = "emit_and_run/turbo_action_helper.rs"]
 mod turbo_action_helper;
+#[path = "emit_and_run/turbo_streams_tag_builder.rs"]
+mod turbo_streams_tag_builder;
 #[path = "emit_and_run/turbo_refresh_streams.rs"]
 mod turbo_refresh_streams;
 #[path = "emit_and_run/test_helper_reopens.rs"]
@@ -817,6 +819,10 @@ mod array_excluding;
 mod array_excluding_runs;
 #[path = "emit_and_run/integer_query_find_by.rs"]
 mod integer_query_find_by;
+#[path = "support/constantize_anywhere_app.rs"]
+mod constantize_anywhere_app;
+#[path = "emit_and_run/constantize_anywhere.rs"]
+mod constantize_anywhere;
 #[path = "support/local_assigns_app.rs"]
 mod local_assigns_app;
 #[path = "emit_and_run/local_assigns.rs"]
@@ -1002,12 +1008,12 @@ mod instance_extend;
 mod class_configuration;
 #[path = "support/class_body_calls.rs"]
 mod class_body_calls_contract;
-#[path = "emit_and_run/active_model_class_body.rs"]
-mod active_model_class_body;
 #[path = "emit_and_run/class_body_calls.rs"]
 mod class_body_calls;
 #[path = "emit_and_run/class_body_state.rs"]
 mod class_body_state;
+#[path = "emit_and_run/model_class_body.rs"]
+mod model_class_body;
 #[path = "support/dry_initializer.rs"]
 mod dry_initializer;
 #[path = "support/runtime_block_signature.rs"]
@@ -18024,6 +18030,10 @@ mod bare_form_fields;
 mod rendered_builder_app;
 #[path = "emit_and_run/rendered_builder.rs"]
 mod rendered_builder;
+#[path = "support/option_marks_app.rs"]
+mod option_marks_app;
+#[path = "emit_and_run/option_marks.rs"]
+mod option_marks;
 #[path = "support/collection_counter_app.rs"]
 mod collection_counter_app;
 #[path = "emit_and_run/collection_counter.rs"]
@@ -22866,6 +22876,10 @@ mod importmap_map;
 mod asset_host_app;
 #[path = "emit_and_run/asset_host.rs"]
 mod asset_host;
+#[path = "support/jbuilder_forms_app.rs"]
+mod jbuilder_forms_app;
+#[path = "emit_and_run/jbuilder_forms.rs"]
+mod jbuilder_forms;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]
@@ -24996,6 +25010,8 @@ mod validates_on_context_constant;
 mod validates_with_built_once_listed;
 #[path = "emit_and_run/validates_with_class_option.rs"]
 mod validates_with_class_option;
+#[path = "emit_and_run/validates_with_each.rs"]
+mod validates_with_each;
 #[path = "emit_and_run/validation_custom_context.rs"]
 mod validation_custom_context;
 #[path = "emit_and_run/validation_message_number_helper.rs"]
@@ -25854,6 +25870,8 @@ mod helper_method_scope;
 mod alias_after_private_app;
 #[path = "emit_and_run/alias_after_private.rs"]
 mod alias_after_private;
+#[path = "emit_and_run/inline_visibility_attr_accessors.rs"]
+mod inline_visibility_attr_accessors;
 
 #[path = "support/prepended_own_def_app.rs"]
 mod prepended_own_def_app;

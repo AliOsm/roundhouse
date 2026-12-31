@@ -3354,6 +3354,10 @@ impl<'a> BodyTyper<'a> {
                     }
                 }
                 if id.0.as_str() == "Jbuilder" {
+                    // The class makes a builder, or the JSON of one, where a builder's own `new` or `encode` is a key.
+                    if !instance_receiver && matches!(method.as_str(), "new" | "encode") {
+                        return if method.as_str() == "new" { Ty::Class { id: id.clone(), args: vec![].into() } } else { Ty::Str };
+                    }
                     return match method.as_str() {
                         "array!" => Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
                         "target!" => Ty::Str,
@@ -3795,8 +3799,16 @@ impl<'a> BodyTyper<'a> {
                 }
                 if id.0.as_str() == "Turbo::Streams::TagBuilder"
                     && matches!(
-                        method.as_str().strip_suffix("_all").unwrap_or(method.as_str()),
-                        "remove" | "replace" | "before" | "after" | "update" | "append" | "prepend" | "action" | "refresh"
+                        method.as_str(),
+                        "remove" | "remove_all"
+                            | "replace" | "replace_all"
+                            | "before" | "before_all"
+                            | "after" | "after_all"
+                            | "update" | "update_all"
+                            | "append" | "append_all"
+                            | "prepend" | "prepend_all"
+                            | "action" | "action_all"
+                            | "refresh"
                     )
                 {
                     return Ty::Str;
@@ -6092,7 +6104,7 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         | "squish" | "remove" | "indent" | "strip_heredoc"
         | "html_safe" | "to_query" | "to_param" | "to" => Ty::Str,
         "at" | "from" => Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() },
-        "constantize" | "safe_constantize" => unknown(),
+        "constantize" | "safe_constantize" => Ty::Untyped,
         // JSON encoding is provided by the Ruby runtime; the other
         // ActiveSupport conversions need their own shared implementations.
         "to_json" => Ty::Str,

@@ -761,6 +761,10 @@ fn unmodeled_object_renders(app: &App) -> Vec<Diagnostic> {
             Some(RenderPartial::Collection { .. } | RenderPartial::Association { .. } | RenderPartial::TypedCollection { .. } | RenderPartial::CollectionNamed { .. })
         )
     }
+    // `render(…) || "none"` is lowered over what was rendered, but not where the records come from a cache.
+    fn is_cached(e: &Expr) -> bool {
+        matches!(render(e), Some(RenderPartial::CollectionNamed { cached, cached_key, .. }) if cached || cached_key.is_some())
+    }
     // Not a local something else is written to as well, which may be what is asked.
     fn lists_held(e: &Expr, out: &mut HashSet<Symbol>, other: &mut HashSet<Symbol>) {
         match &*e.node {
@@ -775,8 +779,8 @@ fn unmodeled_object_renders(app: &App) -> Vec<Diagnostic> {
     fn asked(e: &Expr, held: &HashSet<Symbol>, out: &mut Vec<Diagnostic>) {
         let is_held = |e: &Expr| matches!(&*e.node, ExprNode::Var { name, .. } if held.contains(name));
         let question = match &*e.node {
-            ExprNode::If { cond, .. } => (is_held(cond) || is_list(cond)).then_some(cond),
-            ExprNode::BoolOp { op, left, .. } => (is_held(left) || is_list(left) && matches!(op, crate::expr::BoolOpKind::And)).then_some(left),
+            ExprNode::If { cond, .. } | ExprNode::While { cond, .. } => (is_held(cond) || is_list(cond)).then_some(cond),
+            ExprNode::BoolOp { op, left, .. } => (is_held(left) || is_list(left) && (matches!(op, crate::expr::BoolOpKind::And) || is_cached(left))).then_some(left),
             ExprNode::Send { recv: Some(to), method, .. } if matches!(method.as_str(), "nil?" | "!") => (is_held(to) || is_list(to)).then_some(to),
             _ => None,
         };
@@ -984,6 +988,11 @@ fn unmodeled_block_renders(app: &App) -> Vec<Diagnostic> {
         };
         let full = format!("{dir}/_{base}");
         let partial = app.views.iter().find(|v| v.name.as_str() == full)?;
+        if matches!(locals, Some(crate::lower::view::LayoutLocals::Dynamic(_)))
+            && partial.strict_locals.is_none()
+        {
+            return Some("dynamic `locals:` with a block render is only modeled for partials declaring strict locals (`<%# locals: (...) %>`)");
+        }
         let (mut count, mut in_block) = (0, false);
         yields(&partial.body, false, &mut count, &mut in_block);
         if count != 1 || in_block {
@@ -1003,9 +1012,12 @@ fn unmodeled_block_renders(app: &App) -> Vec<Diagnostic> {
             }
             return None;
         };
-        let passed = locals.is_some_and(|ls| {
-            ls.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == record.as_str()))
-        });
+        let passed = match locals {
+            Some(crate::lower::view::LayoutLocals::Literal(ls)) => ls.iter().any(|(k, _)| {
+                matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == record.as_str())
+            }),
+            _ => false,
+        };
         if passed {
             return Some("the partial's yielded body rides its record local, which this render also passes");
         }
@@ -1023,6 +1035,402 @@ fn unmodeled_block_renders(app: &App) -> Vec<Diagnostic> {
     for view in &app.views {
         let dir = view.name.as_str().rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         visit(&view.body, dir, &reason, &mut out);
+    }
+    out
+}
+
+/// Collection renders targeting a partial that declares strict locals `**kwrest`
+/// are refused: Rails unsets `@strict_local_keys` when a keyrest exists, leaking
+/// implicit `<as>`, `<as>_counter`, and `<as>_iteration` locals into `**kwrest`.
+fn collection_renders_of_kwrest_partials(app: &App) -> Vec<Diagnostic> {
+    use crate::lower::view::{classify_render_partial, RenderPartial};
+    let kwrest_partials: crate::det::HashSet<&str> = app
+        .views
+        .iter()
+        .filter(|v| v.strict_kwrest.is_some())
+        .map(|v| v.name.as_str())
+        .collect();
+    if kwrest_partials.is_empty() {
+        return Vec::new();
+    }
+    let resolve = |partial: &str, caller_dir: &str| -> String {
+        match partial.rsplit_once('/') {
+            Some((d, b)) => format!("{d}/_{}", b.trim_start_matches('_')),
+            None if caller_dir.is_empty() => format!("_{}", partial.trim_start_matches('_')),
+            None => format!("{caller_dir}/_{}", partial.trim_start_matches('_')),
+        }
+    };
+    let check_kwargs_collection = |e: &Expr, caller_dir: &str| -> Option<String> {
+        let ExprNode::Send { method, args, .. } = &*e.node else { return None };
+        let is_render = matches!(method.as_str(), "render" | "render_to_string")
+            || matches!(method.as_str(), "append" | "prepend" | "replace" | "update" | "before" | "after" | "action" | "append_all" | "prepend_all" | "replace_all" | "update_all" | "before_all" | "after_all" | "action_all");
+        if !is_render {
+            return None;
+        }
+        for a in args {
+            let ExprNode::Hash { entries, .. } = &*a.node else { continue };
+            let mut partial = None;
+            let mut has_collection = false;
+            for (k, v) in entries {
+                let ExprNode::Lit { value: crate::expr::Literal::Sym { value } } = &*k.node else { continue };
+                match value.as_str() {
+                    "partial" => {
+                        if let ExprNode::Lit { value: crate::expr::Literal::Str { value: p } } = &*v.node {
+                            partial = Some(p.as_str());
+                        }
+                    }
+                    "collection" => has_collection = true,
+                    _ => {}
+                }
+            }
+            if has_collection && let Some(p) = partial {
+                return Some(resolve(p, caller_dir));
+            }
+        }
+        None
+    };
+    let mut out = Vec::new();
+    let msg = "collection renders targeting a partial declaring strict locals `**kwrest` are not supported";
+    fn visit_view(
+        e: &Expr,
+        caller_dir: &str,
+        kwrest_partials: &crate::det::HashSet<&str>,
+        resolve: &dyn Fn(&str, &str) -> String,
+        check_kwargs_collection: &dyn Fn(&Expr, &str) -> Option<String>,
+        msg: &str,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        if !e.span.is_synthetic() {
+            let mut target = None;
+            if let ExprNode::Send { recv, method, args, block, .. } = &*e.node
+                && let Some(rp) = classify_render_partial(
+                    recv.as_ref(),
+                    method.as_str(),
+                    args,
+                    block.as_ref(),
+                    &|_| true,
+                    &|_| false,
+                )
+            {
+                target = match rp {
+                    RenderPartial::Collection { name, .. } => {
+                        Some(format!("{name}/_{}", crate::naming::singularize(name)))
+                    }
+                    RenderPartial::Association { method, .. } => {
+                        Some(format!("{method}/_{}", crate::naming::singularize(method)))
+                    }
+                    RenderPartial::TypedCollection { partial, .. } => Some(resolve(&partial, caller_dir)),
+                    RenderPartial::CollectionNamed { partial, .. } => Some(resolve(partial, caller_dir)),
+                    _ => None,
+                };
+            }
+            if target.is_none() {
+                target = check_kwargs_collection(e, caller_dir);
+            }
+            if let Some(t) = target
+                && kwrest_partials.contains(t.as_str())
+            {
+                out.push(Diagnostic::unsupported(
+                    e.span,
+                    None,
+                    "collection render with **kwrest partial",
+                    msg,
+                ));
+            }
+        }
+        e.node.for_each_child(&mut |c| {
+            visit_view(c, caller_dir, kwrest_partials, resolve, check_kwargs_collection, msg, out)
+        });
+    }
+    for view in &app.views {
+        let dir = view.name.as_str().rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        visit_view(&view.body, dir, &kwrest_partials, &resolve, &check_kwargs_collection, msg, &mut out);
+    }
+    fn visit_non_view(
+        e: &Expr,
+        caller_dir: &str,
+        kwrest_partials: &crate::det::HashSet<&str>,
+        check_kwargs_collection: &dyn Fn(&Expr, &str) -> Option<String>,
+        msg: &str,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        if !e.span.is_synthetic()
+            && let Some(t) = check_kwargs_collection(e, caller_dir)
+            && kwrest_partials.contains(t.as_str())
+        {
+            out.push(Diagnostic::unsupported(
+                e.span,
+                None,
+                "collection render with **kwrest partial",
+                msg,
+            ));
+        }
+        e.node.for_each_child(&mut |c| {
+            visit_non_view(c, caller_dir, kwrest_partials, check_kwargs_collection, msg, out)
+        });
+    }
+    for controller in &app.controllers {
+        let dir = crate::naming::snake_case(
+            controller.name.0.as_str().strip_suffix("Controller").unwrap_or(controller.name.0.as_str()),
+        );
+        for action in controller.actions() {
+            visit_non_view(&action.body, &dir, &kwrest_partials, &check_kwargs_collection, msg, &mut out);
+        }
+    }
+    for lc in &app.library_classes {
+        for m in lc.methods() {
+            visit_non_view(&m.body, "", &kwrest_partials, &check_kwargs_collection, msg, &mut out);
+        }
+    }
+    out
+}
+
+/// Warn when a render call targeting a `**kwrest` partial passes a statically
+/// visible literal Symbol key that Roundhouse strips as an internal or active
+/// non-declared request-context parameter (`yield_body`, `_rh_rec`, or active
+/// undeclared `action_name`/`controller_name`/`path_parameters`). Rails forwards
+/// every extra key into `**kwrest`, so stripping these keys is a ledgered
+/// divergence.
+fn warn_stripped_kwrest_reserved_keys(app: &App) -> Vec<Diagnostic> {
+    use crate::lower::view::{classify_render_partial, RenderPartial};
+
+    let request_context = crate::lower::view_to_library::request_context_views(&app.views);
+    let mut stripped_by_view: HashMap<&str, (&str, crate::det::HashSet<&'static str>)> =
+        HashMap::default();
+    for view in &app.views {
+        let Some(kwrest) = view.strict_kwrest.as_ref() else { continue };
+        let declared = |name: &str| {
+            view.strict_locals
+                .iter()
+                .flatten()
+                .any(|p| p.name.as_str() == name)
+        };
+        let mut stripped: crate::det::HashSet<&'static str> = crate::det::HashSet::default();
+        for internal in [
+            crate::lower::view_to_library::YIELD_BODY,
+            crate::lower::view_to_library::SYNTH_KWREST_REC,
+        ] {
+            if !declared(internal) {
+                stripped.insert(internal);
+            }
+        }
+        if request_context.contains(view.name.as_str()) {
+            for ctx_name in ["action_name", "controller_name", "path_parameters"] {
+                if !declared(ctx_name) {
+                    stripped.insert(ctx_name);
+                }
+            }
+        }
+        if !stripped.is_empty() {
+            stripped_by_view.insert(view.name.as_str(), (kwrest.as_str(), stripped));
+        }
+    }
+    if stripped_by_view.is_empty() {
+        return Vec::new();
+    }
+
+    let resolve = |partial: &str, caller_dir: &str| -> String {
+        match partial.rsplit_once('/') {
+            Some((d, b)) => format!("{d}/_{}", b.trim_start_matches('_')),
+            None if caller_dir.is_empty() => format!("_{}", partial.trim_start_matches('_')),
+            None => format!("{caller_dir}/_{}", partial.trim_start_matches('_')),
+        }
+    };
+
+    fn collect_literal_sym_keys<'a>(e: &'a Expr, out: &mut Vec<(&'a str, crate::span::Span)>) {
+        match &*e.node {
+            ExprNode::Hash { entries, .. } => {
+                for (k, _) in entries {
+                    if let ExprNode::Lit { value: crate::expr::Literal::Sym { value } } = &*k.node {
+                        let span = if !k.span.is_synthetic() { k.span } else { e.span };
+                        out.push((value.as_str(), span));
+                    }
+                }
+            }
+            ExprNode::KeywordSplat { value } => collect_literal_sym_keys(value, out),
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "merge" && args.len() == 1 =>
+            {
+                collect_literal_sym_keys(r, out);
+                collect_literal_sym_keys(&args[0], out);
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen: crate::det::HashSet<(crate::span::Span, String, String)> =
+        crate::det::HashSet::default();
+
+    let mut emit_if_reserved =
+        |target: &str,
+         call_span: crate::span::Span,
+         keys: &[(&str, crate::span::Span)]| {
+            let Some((kwrest, stripped)) = stripped_by_view.get(target) else { return };
+            for &(key, key_span) in keys {
+                if !stripped.contains(key) {
+                    continue;
+                }
+                let span = if !key_span.is_synthetic() { key_span } else { call_span };
+                if span.is_synthetic() {
+                    continue;
+                }
+                if !seen.insert((span, target.to_string(), key.to_string())) {
+                    continue;
+                }
+                out.push(Diagnostic {
+                    severity: crate::diagnostic::Severity::Warning,
+                    ..Diagnostic::unsupported(
+                        span,
+                        None,
+                        "reserved key in **kwrest partial locals",
+                        format!(
+                            "reserved key `:{key}` is stripped and not forwarded to `**{kwrest}` in `{target}` (Rails forwards every extra key into `**{kwrest}`)"
+                        ),
+                    )
+                });
+            }
+        };
+
+    fn check_expr(
+        e: &Expr,
+        caller_dir: &str,
+        is_view: bool,
+        resolve: &dyn Fn(&str, &str) -> String,
+        emit_if_reserved: &mut dyn FnMut(&str, crate::span::Span, &[(&str, crate::span::Span)]),
+    ) {
+        if let ExprNode::Send { recv, method, args, block, .. } = &*e.node {
+            let is_render = recv.is_none()
+                && matches!(method.as_str(), "render" | "render_to_string");
+            let is_turbo_stream = matches!(
+                method.as_str(),
+                "append"
+                    | "prepend"
+                    | "replace"
+                    | "update"
+                    | "before"
+                    | "after"
+                    | "action"
+                    | "append_all"
+                    | "prepend_all"
+                    | "replace_all"
+                    | "update_all"
+                    | "before_all"
+                    | "after_all"
+                    | "action_all"
+            );
+            let mut matched = false;
+            if is_render {
+                match args.as_slice() {
+                    [first, rest @ ..]
+                        if matches!(
+                            &*first.node,
+                            ExprNode::Lit { value: crate::expr::Literal::Str { .. } }
+                        ) =>
+                    {
+                        if let ExprNode::Lit { value: crate::expr::Literal::Str { value: p } } =
+                            &*first.node
+                        {
+                            let mut keys = Vec::new();
+                            for a in rest {
+                                collect_literal_sym_keys(a, &mut keys);
+                            }
+                            if !keys.is_empty() {
+                                let target = resolve(p, caller_dir);
+                                emit_if_reserved(&target, e.span, &keys);
+                            }
+                            matched = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !matched && (is_render || is_turbo_stream) {
+                for a in args {
+                    let ExprNode::Hash { entries, .. } = &*a.node else { continue };
+                    let mut target_partial: Option<&str> = None;
+                    let mut locals_expr: Option<&Expr> = None;
+                    for (k, v) in entries {
+                        let ExprNode::Lit { value: crate::expr::Literal::Sym { value } } = &*k.node
+                        else {
+                            continue;
+                        };
+                        match value.as_str() {
+                            "partial" | "layout" => {
+                                if let ExprNode::Lit {
+                                    value: crate::expr::Literal::Str { value: p },
+                                } = &*v.node
+                                {
+                                    target_partial = Some(p.as_str());
+                                }
+                            }
+                            "locals" => locals_expr = Some(v),
+                            _ => {}
+                        }
+                    }
+                    if let (Some(p), Some(l)) = (target_partial, locals_expr) {
+                        let mut keys = Vec::new();
+                        collect_literal_sym_keys(l, &mut keys);
+                        if !keys.is_empty() {
+                            let target = resolve(p, caller_dir);
+                            emit_if_reserved(&target, e.span, &keys);
+                        }
+                        matched = true;
+                    }
+                }
+            }
+            if !matched
+                && is_view
+                && is_render
+                && let Some(RenderPartial::Record { name, locals: Some(entries), .. }) =
+                    classify_render_partial(
+                        recv.as_ref(),
+                        method.as_str(),
+                        args,
+                        block.as_ref(),
+                        &|_| true,
+                        &|_| false,
+                    )
+            {
+                let mut keys = Vec::new();
+                for (k, _) in entries {
+                    if let ExprNode::Lit { value: crate::expr::Literal::Sym { value } } = &*k.node {
+                        let span = if !k.span.is_synthetic() { k.span } else { e.span };
+                        keys.push((value.as_str(), span));
+                    }
+                }
+                if !keys.is_empty() {
+                    let target = format!("{}/_{name}", crate::naming::pluralize_snake(name));
+                    emit_if_reserved(&target, e.span, &keys);
+                }
+            }
+        }
+        e.node.for_each_child(&mut |c| {
+            check_expr(c, caller_dir, is_view, resolve, emit_if_reserved)
+        });
+    }
+
+    for view in &app.views {
+        let dir = view.name.as_str().rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        check_expr(&view.body, dir, true, &resolve, &mut emit_if_reserved);
+    }
+    for controller in &app.controllers {
+        let dir = crate::naming::snake_case(
+            controller
+                .name
+                .0
+                .as_str()
+                .strip_suffix("Controller")
+                .unwrap_or(controller.name.0.as_str()),
+        );
+        for action in controller.actions() {
+            check_expr(&action.body, &dir, false, &resolve, &mut emit_if_reserved);
+        }
+    }
+    for lc in &app.library_classes {
+        for m in lc.methods() {
+            check_expr(&m.body, "", false, &resolve, &mut emit_if_reserved);
+        }
     }
     out
 }
@@ -1846,6 +2254,8 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     // evidence; this does not widen the general library diagnostic policy.
     out.extend(super::alba::diagnose(app));
     out.extend(unmodeled_block_renders(app));
+    out.extend(collection_renders_of_kwrest_partials(app));
+    out.extend(warn_stripped_kwrest_reserved_keys(app));
     out.extend(unmodeled_object_renders(app));
     out.extend(unlowered_form_record_lists(app));
     out.extend(unmodeled_computed_partial_renders(app));
@@ -1928,18 +2338,48 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
         regexp_call_refusal(expr, out);
         expr.node.for_each_child(&mut |child| collect_constants(child, out));
     }
+    // `Turbo::Streams::TagBuilder` reopens and every module (both app modules
+    // and source-gem modules) directly or transitively included into
+    // `Turbo::Streams::TagBuilder` are checked strictly like `after_initialize`
+    // (`diagnose_expr` + `unchecked_strict_calls`) so unmodeled `@view_context.*`
+    // or bare `tag.*` / typo calls never slip past the lenient library policy.
+    // Note: a module included into a class other than `TagBuilder` keeps itself
+    // as its lookup owner (`analyze/mod.rs` `module_self_types` / `sole_includer`),
+    // so bare `action(...)` calls fail honestly under this strict check.
+    let tag_builder_strict = crate::lower::turbo_stream_forms::tag_builder_strict_classes(app);
     // Declaration DSL arguments are handled by the class-body ledger;
     // this pass covers executable support methods and initializers.
     for class in app.library_classes.iter().chain(app.rails_application.iter()) {
+        let strict_tag_builder = tag_builder_strict.contains(&class.name);
         for method in class.methods() {
             if class.name.0.as_str() == crate::ingest::puma_boot::CLASS {
                 diagnose_expr_in(&method.body, &mut out, false);
                 unchecked_boot_calls(&method.body, method.name_span, &mut out);
+            } else if strict_tag_builder {
+                diagnose_expr(&method.body, &mut out);
+                unchecked_strict_calls(
+                    &method.body,
+                    "Turbo::Streams::TagBuilder method call",
+                    "so nothing checks that the emitted program answers it",
+                    &mut out,
+                );
             } else {
                 collect_constants(&method.body, &mut out);
             }
             for param in &method.params {
-                if let Some(default) = &param.default { collect_constants(default, &mut out); }
+                if let Some(default) = &param.default {
+                    if strict_tag_builder {
+                        diagnose_expr(default, &mut out);
+                        unchecked_strict_calls(
+                            default,
+                            "Turbo::Streams::TagBuilder method call",
+                            "so nothing checks that the emitted program answers it",
+                            &mut out,
+                        );
+                    } else {
+                        collect_constants(default, &mut out);
+                    }
+                }
             }
         }
         for (_, value) in class.constants() { collect_constants(value, &mut out); }
@@ -2043,27 +2483,42 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     }
     out.extend(app.unknown_association_targets.iter().cloned());
     out.extend(app.missing_attribute_writers.iter().cloned());
-    // A pagy before 43's initializer settings pagy9.rb does not carry: the emitted app would paginate without them.
-    if let Some(major) = crate::ingest::pagy_locked_major(app).filter(|m| *m < 9)
-        && let Some(lock) = app.gem_lock.as_ref()
-    {
-        let version = lock.version_of("pagy").unwrap_or_default();
-        out.push(Diagnostic::unsupported(
-            crate::span::Span::synthetic(),
-            None,
-            "pagy",
-            format!("pagy {version} (major {major}) is not modeled: only 9 (runtime pagy9.rb) and 43 (pagy.rb) are"),
-        ));
-    }
-    if app.gem_lock.as_ref().is_some_and(|lock| lock.has("pagy")) && crate::ingest::pagy_locked_before_43(app) {
-        for (span, what) in &app.pagy.unmodeled {
-            out.push(Diagnostic::unsupported(*span, None, "pagy", format!("{what} is not modeled; the emitted app paginates without it")));
+    // Pagy version gate (9.x and 43.6.2–43.8.13) and version-aware initializer/boot diagnostics.
+    if let Some(lock) = app.gem_lock.as_ref().filter(|l| l.has("pagy")) {
+        if let Some(version) = lock.version_of("pagy")
+            && !crate::ingest::pagy_locked_version_supported(app)
+        {
+            out.push(Diagnostic::unsupported(
+                crate::span::Span::synthetic(),
+                None,
+                "pagy",
+                format!("pagy {version} is not modeled: supported versions are 9.x and 43.6.2–43.8.13"),
+            ));
+        }
+        if crate::ingest::pagy_locked_before_43(app) {
+            for (span, what) in &app.pagy.unmodeled_v9 {
+                out.push(Diagnostic::unsupported(*span, None, "pagy", format!("{what} is not modeled; the emitted app paginates without it")));
+            }
+            for (span, what) in &app.pagy.options_writes {
+                out.push(Diagnostic::unsupported(*span, None, "pagy", format!("{what}: `Pagy::OPTIONS` does not exist in pagy 9 (raises NameError at boot)")));
+            }
+        } else {
+            for (span, what) in &app.pagy.unmodeled_v43 {
+                out.push(Diagnostic::unsupported(*span, None, "pagy", format!("{what} is not modeled; the emitted app paginates without it")));
+            }
+            for (span, what) in &app.pagy.default_writes {
+                out.push(Diagnostic::unsupported(*span, None, "pagy", format!("{what}: `Pagy::DEFAULT` is frozen in pagy 43 and raises FrozenError at boot")));
+            }
+            for (span, what) in &app.pagy.extra_requires {
+                out.push(Diagnostic::unsupported(*span, None, "pagy", format!("{what}: `pagy/extras/*` does not exist in pagy 43 and raises LoadError at boot")));
+            }
         }
     }
     out.extend(crate::lower::activerecord_import::refusals(app));
     out.extend(crate::ingest::delayed_job::refusals(app));
     out.extend(crate::ingest::audited::refusals(app));
     out.extend(app.gem_middleware_refusals.iter().cloned());
+    out.extend(app.turbo_streams_tag_builder_refusals.iter().cloned());
     out.extend(app.mail_hooks.refusals.iter().cloned());
     out.extend(app.included_hoist_conflicts.iter().cloned());
     out.extend(app.superclass_refusals.iter().cloned());
@@ -2395,6 +2850,15 @@ pub(crate) fn route_protocol_urls(app: &App) -> Vec<Diagnostic> {
 /// carried only when every call resolves and this is an error. One report
 /// per chain: `a.b.c` on an untyped `a` names `b`, the first unchecked link.
 fn unchecked_callback_calls(expr: &Expr, out: &mut Vec<Diagnostic>) {
+    unchecked_strict_calls(
+        expr,
+        "after_initialize callback call",
+        "so nothing checks that the emitted program answers it at boot",
+        out,
+    );
+}
+
+fn unchecked_strict_calls(expr: &Expr, construct: &str, tail: &str, out: &mut Vec<Diagnostic>) {
     fn unchecked(expr: &Expr) -> bool {
         match &*expr.node {
             ExprNode::Send { recv: Some(r), .. } => {
@@ -2419,12 +2883,12 @@ fn unchecked_callback_calls(expr: &Expr, out: &mut Vec<Diagnostic>) {
             out.push(Diagnostic::unsupported(
                 expr.span,
                 None,
-                "after_initialize callback call",
-                format!("`{}`: {why}, so nothing checks that the emitted program answers it at boot", method.as_str()),
+                construct,
+                format!("`{}`: {why}, {tail}", method.as_str()),
             ));
         }
     }
-    expr.node.for_each_child(&mut |child| unchecked_callback_calls(child, out));
+    expr.node.for_each_child(&mut |child| unchecked_strict_calls(child, construct, tail, out));
 }
 
 /// A type is "unknown" if it's `None` or `Ty::Var(n)` (a placeholder the

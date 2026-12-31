@@ -3877,7 +3877,6 @@ end
     app.vite_manifest = super::vite::read_manifest(vfs, dir);
     let vite_digest = app.vite_manifest.as_ref().map(|m| m.digest.clone());
     app.inertia = super::inertia::load_inertia_config(vfs, dir, vite_digest.as_deref())?;
-    app.pagy = super::pagy::load_settings(vfs, dir)?;
 
     // An engine's initializers run at boot as the host's do, and the boot
     // program takes their top-level constant writes
@@ -3897,6 +3896,10 @@ end
             }
         }
     }
+
+    // After engine initializers are registered so any diagnostic span points
+    // to a registered file, and before `sources::snapshot()` below.
+    app.pagy = super::pagy::load_settings(vfs, dir, &path_gems)?;
 
     // A component's sidecar template, whose `call` view_component_templates compiles after the drain.
     for template in component_templates(vfs, &dir.join("app/components")) {
@@ -3925,6 +3928,7 @@ end
         false
     };
     let callbacks = super::after_initialize::read_all(vfs, dir, &app.library_class_files)?;
+    let tag_builder_included_namespaces = super::load_hooks::prepare_turbo_streams_tag_builder(&mut app);
     let sources = std::sync::Arc::new(super::sources::snapshot());
     let const_resolver =
         crate::analyze::ConstResolverTask::start(std::sync::Arc::clone(&sources));
@@ -4179,6 +4183,20 @@ end
     // dropped whole and the method is inferred as before.
     let external_methods: HashSet<_> = app.rbs_signatures.iter()
         .flat_map(|(owner, methods)| methods.keys().map(move |name| (owner.clone(), name.clone()))).collect();
+    // A `sig` in a class-body branch annotates only where the class was
+    // read with its load-time conditionals, from this very file: a model
+    // refuses them, and a refused file holds no class at all, though
+    // another file may open the class. The file must declare the class
+    // itself as a library class: a model file that declares another
+    // class beside the model is read, but not the model's body.
+    let admits_branches: HashSet<crate::ident::ClassId> = app.library_classes.iter()
+        .filter(|class| !class.conditional_definitions.is_empty())
+        .map(|class| class.name.clone())
+        .collect();
+    let read_openings: HashSet<(String, crate::ident::ClassId)> = app.library_class_files.iter()
+        .flat_map(|(path, classes)| classes.iter().map(move |class| (path.clone(), class.clone())))
+        .collect();
+    let mut reads = Vec::new();
     for root in ["app", "lib"] {
         let tree = dir.join(root);
         if !vfs.is_dir(&tree) {
@@ -4187,26 +4205,79 @@ end
         let Ok(entries) = read_rb_files(vfs, &tree) else { continue };
         for entry in entries {
             let Ok(source) = vfs.read(&entry) else { continue };
-            let ((signatures, abstracts), spellings) =
-                crate::rbs::collect_spellings(|| super::sorbet_sig::declarations_for_libraries(&source, Some(&mut receivers)));
-            drop_abstract_stubs(&mut app, &abstracts);
-            for (class_id, methods) in &signatures {
-                let declared = app.rbs_signatures.entry(class_id.clone()).or_default();
-                for (name, ty) in methods {
-                    declared.entry(name.clone()).or_insert_with(|| ty.clone());
+            let (read, spellings) =
+                crate::rbs::collect_spellings(|| super::sorbet_sig::ingest_sorbet_file(&source, Some(&mut receivers)));
+            reads.push((entry.display().to_string(), read, spellings));
+        }
+    }
+    // How many files define each method: a branch's signature holds only
+    // while no other file defines it, since which definition holds then
+    // depends on load order.
+    let mut defining: HashMap<(crate::ident::ClassId, crate::ident::Symbol), usize> = HashMap::default();
+    // And on which sides, across every file: the table keys a signature
+    // by name alone, so a branch's signature for one side would also
+    // type another file's method of that name on the other.
+    let mut sides: HashMap<(crate::ident::ClassId, crate::ident::Symbol), (bool, bool)> = HashMap::default();
+    for (_, read, _) in &reads {
+        for key in &read.defined {
+            *defining.entry(key.clone()).or_default() += 1;
+        }
+        for (key, (instance, singleton)) in &read.sides {
+            let both = sides.entry(key.clone()).or_default();
+            both.0 |= instance;
+            both.1 |= singleton;
+        }
+    }
+    for (path, read, spellings) in reads {
+        let super::sorbet_sig::SorbetDeclarations { mut signatures, abstracts, from_branch, .. } = read;
+        // A signature dropped here leaves the spelling of the one it
+        // would have replaced as it was.
+        let mut dropped: HashSet<(crate::ident::ClassId, crate::ident::Symbol)> = HashSet::default();
+        // A name some file defines on each side keeps no signature at all,
+        // as within one file: a property's or an instance method's would
+        // type another file's class method of that name too.
+        for (owner, methods) in signatures.iter_mut() {
+            methods.retain(|name, _| {
+                let key = (owner.clone(), name.clone());
+                let both = sides.get(&key).is_some_and(|(instance, singleton)| *instance && *singleton);
+                if both {
+                    dropped.insert(key);
                 }
+                !both
+            });
+        }
+        for ((owner, name), branch) in &from_branch {
+            let key = (owner.clone(), name.clone());
+            // Which of two files' definitions holds depends on load order.
+            let shared = defining.get(&key).is_some_and(|files| *files > 1);
+            if shared
+                || !admits_branches.contains(&branch.holder)
+                || !read_openings.contains(&(path.clone(), branch.holder.clone()))
+            {
+                if let Some(methods) = signatures.get_mut(owner) {
+                    methods.remove(name);
+                }
+                dropped.insert(key);
             }
-            // Provenance follows definitions, even when the shared signature
-            // table keeps an earlier seed. Sidecars and façades still win.
-            for (class_id, methods) in spellings {
-                for (name, mut spelled) in methods {
-                    if external_methods.contains(&(class_id.clone(), name.clone())) { continue; }
-                    let current = signatures.get(&class_id).and_then(|m| m.get(&name));
-                    let selected = app.rbs_signatures.get(&class_id).and_then(|m| m.get(&name));
-                    if selected.is_none() { continue; }
-                    if current != selected { spelled.clear(); }
-                    app.rbs_spellings.entry(class_id.clone()).or_default().insert(name, spelled);
-                }
+        }
+        drop_abstract_stubs(&mut app, &abstracts);
+        for (class_id, methods) in &signatures {
+            let declared = app.rbs_signatures.entry(class_id.clone()).or_default();
+            for (name, ty) in methods {
+                declared.entry(name.clone()).or_insert_with(|| ty.clone());
+            }
+        }
+        // Provenance follows definitions, even when the shared signature
+        // table keeps an earlier seed. Sidecars and façades still win.
+        for (class_id, methods) in spellings {
+            for (name, mut spelled) in methods {
+                if external_methods.contains(&(class_id.clone(), name.clone())) { continue; }
+                if dropped.contains(&(class_id.clone(), name.clone())) { continue; }
+                let current = signatures.get(&class_id).and_then(|m| m.get(&name));
+                let selected = app.rbs_signatures.get(&class_id).and_then(|m| m.get(&name));
+                if selected.is_none() { continue; }
+                if current != selected { spelled.clear(); }
+                app.rbs_spellings.entry(class_id.clone()).or_default().insert(name, spelled);
             }
         }
     }
@@ -4251,7 +4322,13 @@ end
         let name = c.name.0.as_str();
         name.split("::").next().unwrap_or(name).to_string()
     }));
+    callback_constants.extend(tag_builder_included_namespaces);
     let class_evals_taken = keep_initializer_defined(&mut app, dir, &sources, &gem_mounts, initializer_defined, &initializer_mixed_in, class_eval_openings, &callback_constants);
+    // After every library class (app/models, lib/, source gems, and
+    // initializer-defined modules) is in `app.library_classes`, check included
+    // modules for reserved `Turbo::Streams::TagBuilder` overrides and commit
+    // admitted reopens.
+    super::load_hooks::finalize_turbo_streams_tag_builder(&mut app);
     // `self.queue_adapter =` on ApplicationJob (see `App::queue_adapter`).
     apply_application_job_queue_adapter(&mut app);
     // Solid Queue's recurring tasks (`recurring_schedule`), started by the
@@ -4289,6 +4366,7 @@ end
         ));
     }
     super::propshaft::ingest(vfs, dir, &mut app)?;
+    app.jbuilder_defaults = super::jbuilder_defaults::read(vfs, dir)?;
     // The after_initialize callbacks (read before the source snapshot):
     // applied once every library class exists, so a reopen finds its module.
     super::after_initialize::apply(&mut app, callbacks)?;

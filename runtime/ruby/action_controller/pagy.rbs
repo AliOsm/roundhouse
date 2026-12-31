@@ -8,6 +8,14 @@ class Pagy
 
   SERIES_SLOTS: Integer
   HEX: String
+  DEFAULT_LIMIT: Integer
+  MAX_OFFSET: Integer
+  MAX_INT64_DIGITS: String
+  MIN_INT64_DIGITS: String
+
+  self.@default_limit: Integer
+  self.@clamp_offset: bool
+  self.@floor_countless_page: bool
 
   @page: Integer
   @limit: Integer
@@ -21,6 +29,25 @@ class Pagy
   @next: Integer?
   @url_left: String
   @url_right: String
+
+  def self.default_limit: () -> Integer
+  def self.default_limit=: (Integer limit) -> Integer
+  def self.clamp_offset: () -> bool
+  def self.clamp_offset=: (bool enabled) -> bool
+  def self.floor_countless_page: () -> bool
+  def self.floor_countless_page=: (bool enabled) -> bool
+
+  def self.parse_overflow_int: (String _text) -> Integer
+  def self.parse_negative_overflow_int: (String _text) -> Integer
+  def self.parse_overflow_float: (Float _val) -> Integer
+  def self.safe_offset_overflow: (Integer _limit, Integer _steps) -> Integer
+  def self.countless_fetch_limit: (Integer limit) -> Integer
+  def self.coerce_collection: ((ActiveRecord::Relation | Array[untyped] | Hash[Symbol, (Integer | Float | String | bool | Roundhouse::ParamValue)?])? collection) -> (ActiveRecord::Relation | Array[untyped] | Hash[Symbol, (Integer | Float | String | bool | Roundhouse::ParamValue)?])?
+  def self.exceeds_digits: (String digits, String bound) -> bool
+  def self.parse_int_string: (String text) -> Integer
+  def self.parse_int: ((Integer | Float | String | bool | Roundhouse::ParamValue)? val) -> Integer?
+  def self.safe_offset: (Integer limit, Integer page) -> Integer
+  def self.compute_series_items: (Integer current, Integer last_page) -> Array[Integer]
 
   def initialize: (Integer count, Integer page, Integer limit, String path, String query) -> void
   def page: () -> Integer
@@ -48,11 +75,61 @@ class Pagy
   def self.canonical: (String raw) -> String
   def self.decoded_text: (String raw) -> String
   def self.split_query: (String query) -> Array[Array[String]]
+  def self.raw_page_param: (String query) -> String?
   def self.page_param: (String query) -> Integer
+  def self.resolve_limit: (Hash[Symbol, (Integer | Float | String | bool | Roundhouse::ParamValue)?]? options) -> Integer
+  def self.resolve_offset_page: (Hash[Symbol, (Integer | Float | String | bool | Roundhouse::ParamValue)?]? options, String query) -> Integer
+  def self.build_countless: (Hash[Symbol, (Integer | Float | String | bool | Roundhouse::ParamValue)?]? options, String path, String query) -> Countless
+
+  class Countless
+    @page: Integer
+    @limit: Integer
+    @has_count: bool
+    @known_last: Integer?
+    @offset: Integer
+    @last: Integer
+    @from: Integer
+    @to: Integer
+    @in_page: Integer
+    @previous: Integer?
+    @next: Integer?
+    @url_left: String
+    @url_right: String
+
+    def initialize: (Integer page, Integer limit, Integer? known_last, String path, String query) -> void
+    def finalize: (Integer fetched_size) -> Countless
+    def page: () -> Integer
+    def limit: () -> Integer
+    def count: () -> Integer?
+    def offset: () -> Integer
+    def last: () -> Integer
+    def pages: () -> Integer
+    def from: () -> Integer
+    def to: () -> Integer
+    def previous: () -> Integer?
+    def next: () -> Integer?
+    def in_page: () -> Integer
+    def info_tag: () -> String
+    def series_nav: () -> String
+    def series_items: () -> Array[Integer]
+    def previous_tag: () -> String
+    def next_tag: () -> String
+    def anchor: (Integer target, String text, String aria_label) -> String
+  end
 end
 
 module ActionController
   class Base
-    def pagy: (ActiveRecord::Relation collection, ?Hash[Symbol, Integer] options) -> [Pagy, ActiveRecord::Relation]
+    def pagy: (
+      Symbol | ActiveRecord::Relation | Array[untyped] first,
+      ?(ActiveRecord::Relation | Array[untyped] | Hash[Symbol, (Integer | Float | String | bool | Roundhouse::ParamValue)?] | nil) second,
+      ?Hash[Symbol, (Integer | Float | String | bool | Roundhouse::ParamValue)?]? third
+    ) -> [::Pagy | ::Pagy::Countless, ActiveRecord::Relation | Array[untyped]]
+
+    def pagy_dispatch: (
+      Symbol paginator_kind,
+      (ActiveRecord::Relation | Array[untyped] | Hash[Symbol, (Integer | Float | String | bool | Roundhouse::ParamValue)?])? raw_collection,
+      (ActiveRecord::Relation | Array[untyped] | Hash[Symbol, (Integer | Float | String | bool | Roundhouse::ParamValue)?])? raw_options
+    ) -> [::Pagy | ::Pagy::Countless, ActiveRecord::Relation | Array[untyped]]
   end
 end
