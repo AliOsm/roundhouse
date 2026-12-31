@@ -1135,8 +1135,7 @@ module ActiveRecord
           if has_rest || pos_max >= 2
             return callable.call(@record, _message_proc_data(attribute, options))
           elsif pos_max == 1
-            req = params.count { |kind, _| kind == :req }
-            return req == 1 ? callable.call(@record) : callable.call
+            return callable.call(@record)
           else
             return callable.call
           end

@@ -739,36 +739,91 @@ end
         "expected child.name.instance_eval hook to refuse keyword constructor, got: {eval_errors:#?}"
     );
 
-    // 2. Optional-arg message proc (`->(record = nil)`), `errors.dup; copy.clear` detaching
-    //    plain-owner details, and `extend` / `prepend` ViewComponent `t` overrides.
+    // 2. `class String; def install_factory` on `child.name` stays conservative.
+    let (_, string_helper_errors) = emit_and_run::real_blog()
+        .write(
+            "app/lib/string_factory_hook.rb",
+            r#"class String
+  def install_factory
+    Object.const_get(self).define_singleton_method(:new) { |*a| a }
+  end
+end
+class StringHookBase
+  def self.inherited(child)
+    child.name.install_factory
+    super
+  end
+end
+class StringHookChild < StringHookBase
+  def initialize(label:)
+    @label = label
+  end
+end
+class StringHookCaller
+  def self.make
+    StringHookChild.new(label: "x")
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        string_helper_errors.iter().any(|e| e.contains("constructor keyword arguments")),
+        "expected String#install_factory on child.name to refuse keyword constructor, got: {string_helper_errors:#?}"
+    );
+
+    // 3. `t("missing", default: :shared_html)` stays unsupported (HTML-safe fallback key).
+    let (_, html_default_errors) = emit_and_run::real_blog()
+        .write("config/locales/en.yml", "en:\n  shared_html: \"<b>hi</b>\"\n")
+        .write("app/lib/view_component/base.rb", vc_base)
+        .write(
+            "app/components/html_default_component.rb",
+            "class HtmlDefaultComponent < ViewComponent::Base\n  def label\n    t(\"missing\", default: :shared_html)\n  end\nend\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        html_default_errors.iter().any(|e| e.contains("component's translation")),
+        "expected HTML-safe default: symbol to stay unsupported, got: {html_default_errors:#?}"
+    );
+
+    // 4. Optional-arg message proc (`->(record = nil)`), 1-arg non-lambda `proc { |record| ... }`,
+    //    `errors.dup; copy.clear` detaching plain-owner details, and `extend` / `prepend`
+    //    (including shadowed `Admin::Labels` vs global `Labels`) ViewComponent `t` overrides.
     let run = emit_and_run::real_blog()
         .write("config/locales/en.yml", "en:\n  shared:\n    saving: \"Saving...\"\n")
         .write("app/lib/view_component/base.rb", vc_base)
         .write(
             "app/lib/labels_mixin.rb",
-            "module LabelsMixin\n  def t(_key)\n    \"custom_from_mixin\"\n  end\nend\n",
+            "module LabelsMixin\n  def t(_key)\n    \"custom_from_mixin\"\n  end\nend\nmodule Admin\n  module LabelsMixin\n  end\nend\n",
         )
         .write(
             "app/components/prepended_component.rb",
             "class PrependedComponent < ViewComponent::Base\n  prepend LabelsMixin\n  def label\n    t(\"shared.saving\")\n  end\nend\n",
         )
         .write(
+            "app/components/admin/shadow_prepended_component.rb",
+            "class Admin::ShadowPrependedComponent < ViewComponent::Base\n  prepend LabelsMixin\n  def label\n    t(\"shared.saving\")\n  end\nend\n",
+        )
+        .write(
             "app/components/extended_component.rb",
             "class ExtendedComponent < ViewComponent::Base\n  extend LabelsMixin\n  def self.label\n    t(\"shared.saving\")\n  end\nend\n",
         )
         .run_ruby(
-            r#"
-owner = Object.new
+            r##"
+owner = Struct.new(:name).new("Ada")
 errors = ActiveModel::Errors.new(owner)
 errors.add(:name, "invalid", message: ->(record = nil) { "missing" })
 raise "optional proc failed: #{errors[:name].inspect}" unless errors[:name] == ["missing"]
+errors.add(:title, "invalid", message: proc { |record| "#{record.name} missing" })
+raise "non-lambda 1-arg proc failed: #{errors[:title].inspect}" unless errors[:title] == ["Ada missing"]
 copy = errors.dup
 copy.clear
 raise "dup leaked clear to original: #{errors[:name].inspect}" unless errors[:name] == ["missing"]
 raise "prepend t bypassed: #{PrependedComponent.new.label.inspect}" unless PrependedComponent.new.label == "custom_from_mixin"
+raise "shadowed prepend t bypassed: #{Admin::ShadowPrependedComponent.new.label.inspect}" unless Admin::ShadowPrependedComponent.new.label == "custom_from_mixin"
 raise "extend t bypassed: #{ExtendedComponent.label.inspect}" unless ExtendedComponent.label == "custom_from_mixin"
 puts "round3_guards_ok"
-"#,
+"##,
         );
     run.assert_passes();
     assert!(run.stdout.contains("round3_guards_ok"), "{}", run.stdout);

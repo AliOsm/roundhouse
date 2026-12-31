@@ -1666,8 +1666,9 @@ fn resolve_mixin_const_id(
     app: &App,
     owner: &crate::ident::ClassId,
     path: &[crate::ident::Symbol],
+    already_resolved: bool,
 ) -> Option<crate::ident::ClassId> {
-    let rooted = path.first().is_some_and(|p| p.as_str().is_empty());
+    let rooted = already_resolved || path.first().is_some_and(|p| p.as_str().is_empty());
     let written = path
         .iter()
         .filter(|p| !p.as_str().is_empty())
@@ -1730,7 +1731,12 @@ fn collect_class_and_mixin_translations(
                     {
                         for arg in args {
                             if let ExprNode::Const { path } = &*arg.node
-                                && let Some(mod_id) = resolve_mixin_const_id(app, &name, path)
+                                && let Some(mod_id) = resolve_mixin_const_id(
+                                    app,
+                                    &name,
+                                    path,
+                                    arg.decisions & crate::expr::RESOLVED_MIXIN != 0,
+                                )
                             {
                                 queue.push((mod_id, crate::dialect::MethodReceiver::Instance));
                             }
@@ -1744,7 +1750,12 @@ fn collect_class_and_mixin_translations(
                     {
                         for arg in args {
                             if let ExprNode::Const { path } = &*arg.node
-                                && let Some(mod_id) = resolve_mixin_const_id(app, &name, path)
+                                && let Some(mod_id) = resolve_mixin_const_id(
+                                    app,
+                                    &name,
+                                    path,
+                                    arg.decisions & crate::expr::RESOLVED_MIXIN != 0,
+                                )
                             {
                                 queue.push((mod_id, crate::dialect::MethodReceiver::Instance));
                             }
@@ -1884,10 +1895,25 @@ fn descendant_translation_overrides(
     overridden
 }
 
+/// Whether a `default:` translation option value is guaranteed not to resolve
+/// to an HTML-safe fallback key (only literal strings, non-relative non-HTML
+/// literal symbols, or literal arrays of those).
+fn safe_non_html_default(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Lit { value: crate::expr::Literal::Str { .. } } => true,
+        ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => {
+            let s = value.as_str();
+            !s.is_empty() && !s.starts_with('.') && !is_html_translation_key(s)
+        }
+        ExprNode::Array { elements, .. } => elements.iter().all(safe_non_html_default),
+        _ => false,
+    }
+}
+
 /// A non-relative, non-HTML literal translation key (`"shared.saving"`,
-/// `:cancel`) that bypasses sidecar scoping and HTML-escaping when no sidecar
-/// locale files exist, matching `ViewComponent::Translatable#translate`'s
-/// direct `::I18n.translate` fallback.
+/// `:cancel`) whose options cannot select an HTML-safe fallback key via
+/// `default:` or forwarded/splatted kwargs, matching `ViewComponent::Translatable#translate`'s
+/// direct `::I18n.translate` fallback when no sidecar locale files exist.
 fn plain_global_translation_key(args: &[Expr]) -> bool {
     let Some(first) = args.first() else { return false };
     let key = match &*first.node {
@@ -1895,7 +1921,31 @@ fn plain_global_translation_key(args: &[Expr]) -> bool {
         ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str(),
         _ => return false,
     };
-    !key.is_empty() && !key.starts_with('.') && !is_html_translation_key(key)
+    if key.is_empty() || key.starts_with('.') || is_html_translation_key(key) {
+        return false;
+    }
+    for arg in &args[1..] {
+        match &*arg.node {
+            ExprNode::KeywordSplat { .. }
+            | ExprNode::ForwardKeywords
+            | ExprNode::ForwardKeywordsWithPairs { .. }
+            | ExprNode::Splat { .. } => return false,
+            ExprNode::Hash { entries, .. } => {
+                for (k, v) in entries {
+                    let is_default = match &*k.node {
+                        ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str() == "default",
+                        ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value == "default",
+                        _ => return false,
+                    };
+                    if is_default && !safe_non_html_default(v) {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// `ViewComponent::Translatable::HTML_SAFE_TRANSLATION_KEY`, `/(?:_|\b)html\z/`:

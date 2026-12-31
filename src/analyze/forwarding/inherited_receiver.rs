@@ -24,6 +24,88 @@ const CLASS_SCALAR_READS: &[&str] = &["name", "to_s", "inspect", "object_id"];
 /// What a class is an instance of.
 const CLASS_ANCESTORS: &[&str] = &["Class", "Module", "Object", "Kernel", "BasicObject"];
 
+/// Classes of scalar values returned by `CLASS_SCALAR_READS` (`String`, `nil`, `Integer`)
+/// and their shared ancestors.
+const SCALAR_RESULT_CLASSES: &[&str] = &["String", "Integer", "Numeric", "NilClass", "Object", "Kernel", "BasicObject"];
+
+/// Subset of `context.app_methods` (lookup-changing app methods) that could
+/// dispatch on a scalar result of `CLASS_SCALAR_READS` (`String`/`nil`/`Integer`).
+/// If any scalar/root class is dynamically opened with mixins or class-body calls
+/// (e.g. `String.define_method`, `String.include`), conservatively returns all of
+/// `context.app_methods`.
+pub(super) fn scalar_lookup_changing_methods(
+    app: &App,
+    context: &ConstructorMutationContext<'_>,
+) -> HashSet<Symbol> {
+    if context.app_methods.is_empty() {
+        return HashSet::default();
+    }
+    let is_scalar = |name: &str| SCALAR_RESULT_CLASSES.contains(&name.trim_start_matches("::"));
+    let mut dynamic_scalar = app.module_mixins.iter().any(|m| is_scalar(m.target.as_str()));
+    let mut out = HashSet::default();
+    for class in super::classes(app) {
+        if is_scalar(class.name.0.as_str()) {
+            if class.includes().next().is_some()
+                || class.has_calls()
+                || !class.conditional_definitions.is_empty()
+            {
+                dynamic_scalar = true;
+            }
+            for method in class.methods() {
+                if method.receiver == MethodReceiver::Instance && context.app_methods.contains(&method.name) {
+                    out.insert(method.name.clone());
+                }
+            }
+        }
+    }
+    if !dynamic_scalar {
+        let mut touches_scalar = false;
+        fn scan_expr(e: &Expr, is_scalar: &impl Fn(&str) -> bool, hit: &mut bool) {
+            if *hit {
+                return;
+            }
+            if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
+                && matches!(
+                    method.as_str(),
+                    "define_method"
+                        | "include"
+                        | "prepend"
+                        | "class_eval"
+                        | "module_eval"
+                        | "class_exec"
+                        | "module_exec"
+                        | "alias_method"
+                )
+                && spelling(r).is_some_and(|n| is_scalar(&n))
+            {
+                *hit = true;
+                return;
+            }
+            e.node.for_each_child(&mut |c| scan_expr(c, is_scalar, hit));
+        }
+        for class in super::classes(app) {
+            for call in class.calls() {
+                scan_expr(call, &is_scalar, &mut touches_scalar);
+            }
+            for method in class.methods() {
+                scan_expr(&method.body, &is_scalar, &mut touches_scalar);
+            }
+        }
+        for model in &app.models {
+            for method in model.methods() {
+                scan_expr(&method.body, &is_scalar, &mut touches_scalar);
+            }
+        }
+        if touches_scalar {
+            dynamic_scalar = true;
+        }
+    }
+    if dynamic_scalar {
+        return context.app_methods.clone();
+    }
+    out
+}
+
 pub(super) struct ReceiverMethods {
     /// Methods sent directly to `child` that leave constructor lookup alone.
     pub(super) harmless: HashSet<Symbol>,

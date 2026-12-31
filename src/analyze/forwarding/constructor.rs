@@ -144,10 +144,13 @@ pub(super) fn index_unmodeled_lookup_mutations(app: &App, index: &mut SourceCont
             class_side_methods: Some(&class_side_methods),
             harmless_on_receiver: None,
             scalar_on_receiver: None,
+            scalar_app_methods: None,
             question,
         };
         let lookup_changers = lookup_changing_methods(app, &context);
         let context = ConstructorMutationContext { app_methods: &lookup_changers, ..context };
+        let scalar_app_methods = super::inherited_receiver::scalar_lookup_changing_methods(app, &context);
+        let context = ConstructorMutationContext { scalar_app_methods: Some(&scalar_app_methods), ..context };
         let findings = collect_app_lookup_mutations(app, index, &context);
         let set = match question {
             Question::NewOrInitialize => &mut index.unmodeled_constructor_lookup,
@@ -607,6 +610,7 @@ fn resolve_mutating_hook_modules(
                     class_side_methods: None,
                     harmless_on_receiver: None,
                     scalar_on_receiver: None,
+                    scalar_app_methods: None,
                     question,
                 };
                 let scan = scan_constructor_mutations(
@@ -1051,12 +1055,22 @@ pub(super) fn scan_constructor_mutations(
             // keeps today's handling.
             let mutates_callback_receiver = callback_receiver.is_some_and(|callback_receiver| {
                 let is_app_send = sends_app_method(method, args, context.app_methods);
+                let is_scalar_app_send = context
+                    .scalar_app_methods
+                    .is_some_and(|names| sends_app_method(method, args, names));
                 ((mutates_lookup
                     || (is_app_send
                         && !harmless_on_receiver(recv.as_ref(), method, callback_receiver, context)))
                     && recv
                         .as_ref()
-                        .is_some_and(|recv| receiver_uses_callback(recv, callback_receiver, context, !mutates_lookup)))
+                        .is_some_and(|recv| {
+                            receiver_uses_callback(
+                                recv,
+                                callback_receiver,
+                                context,
+                                !mutates_lookup && !is_scalar_app_send,
+                            )
+                        }))
                     || (!runs_own_harmless_method(recv.as_ref(), method, callback_receiver, context)
                         && args.iter().any(|arg| {
                             contains_callback(arg, callback_receiver, context, !is_app_send)
@@ -1173,6 +1187,8 @@ pub(super) struct ConstructorMutationContext<'a> {
     pub(super) harmless_on_receiver: Option<&'a HashSet<Symbol>>,
     /// Proven zero-arg built-in scalar queries on the callback receiver (`inherited_receiver`).
     pub(super) scalar_on_receiver: Option<&'a HashSet<Symbol>>,
+    /// Subset of `app_methods` that may dispatch on a scalar result (`String`/`nil`/`Integer`).
+    pub(super) scalar_app_methods: Option<&'a HashSet<Symbol>>,
     pub(super) question: Question,
 }
 
