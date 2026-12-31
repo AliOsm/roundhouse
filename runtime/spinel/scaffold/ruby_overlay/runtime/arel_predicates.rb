@@ -17,21 +17,256 @@ module Arel
     Nodes::SqlLiteral.new("*")
   end
 
+  def self._quote_ident(name)
+    s = name.to_s
+    return s if s.length >= 2 && s.start_with?('"') && s.end_with?('"')
+    if defined?(ActiveRecord) && ActiveRecord.respond_to?(:adapter) && ActiveRecord.adapter.respond_to?(:quote_column_name)
+      ActiveRecord.adapter.quote_column_name(s)
+    else
+      %("#{s.gsub('"', '""')}")
+    end
+  end
+
   class Table
     # Rails' `Arel::Table#[]` dynamic alias for `attribute(name)` (e.g.
     # `model.arel_table[col].sum` or `arel_table[Arel.star]`).
     def [](name)
       attribute(name.to_s)
     end
+
+    def to_sql
+      Arel._quote_ident(@name)
+    end
+
+    def to_s
+      to_sql
+    end
   end
 
   class SelectManager
+    def initialize(source = nil)
+      if source.is_a?(String)
+        @sql = source
+        @from = nil
+      else
+        @sql = nil
+        @from = source
+      end
+      @projections = []
+      @wheres = []
+      @groups = []
+      @havings = []
+      @orders = []
+      @distinct = false
+      @limit = nil
+      @offset = nil
+    end
+
+    def from(source)
+      @from = source
+      self
+    end
+
+    def project(*exprs)
+      @projections.concat(exprs.flatten)
+      self
+    end
+
+    def where(expr)
+      @wheres << expr
+      self
+    end
+
+    def group(*exprs)
+      @groups.concat(exprs.flatten)
+      self
+    end
+
+    def having(expr)
+      @havings << expr
+      self
+    end
+
+    def order(*exprs)
+      @orders.concat(exprs.flatten)
+      self
+    end
+    alias_method :order_sql, :order
+
+    def distinct(val = true)
+      @distinct = val ? true : false
+      self
+    end
+
+    def take(limit)
+      @limit = limit
+      self
+    end
+
+    def skip(offset)
+      @offset = offset
+      self
+    end
+
+    def _has_builder_clauses?
+      !@from.nil? || !@projections.empty? || !@wheres.empty? || !@groups.empty? ||
+        !@havings.empty? || !@orders.empty? || @distinct || !@limit.nil? || !@offset.nil?
+    end
+
+    def _parse_simple_select(sql)
+      s = sql.strip
+      return nil unless s.match?(/\ASELECT\b/i)
+      # Scan top-level (depth 0, outside quotes) SQL clause keywords so
+      # builder mutations on a Relation#arel manager preserve existing
+      # clauses and table qualifiers without wrapping in an opaque alias.
+      depth = 0
+      in_sq = false
+      in_dq = false
+      i = 0
+      n = s.bytesize
+      clauses = []
+      while i < n
+        b = s.getbyte(i)
+        if in_sq
+          if b == 39
+            if i + 1 < n && s.getbyte(i + 1) == 39
+              i += 2
+              next
+            end
+            in_sq = false
+          end
+          i += 1
+          next
+        elsif in_dq
+          if b == 34
+            if i + 1 < n && s.getbyte(i + 1) == 34
+              i += 2
+              next
+            end
+            in_dq = false
+          end
+          i += 1
+          next
+        end
+        if b == 39
+          in_sq = true
+          i += 1
+          next
+        elsif b == 34
+          in_dq = true
+          i += 1
+          next
+        elsif b == 40
+          depth += 1
+          i += 1
+          next
+        elsif b == 41
+          depth -= 1 if depth > 0
+          i += 1
+          next
+        end
+        if depth == 0 && (i == 0 || !s.getbyte(i - 1).chr.match?(/[A-Za-z0-9_]/))
+          rest = s.byteslice(i, n - i)
+          if rest.match?(/\A(?:UNION|INTERSECT|EXCEPT)\b/i)
+            return nil
+          elsif (m = rest.match(/\A(SELECT\s+DISTINCT|SELECT|FROM|WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|OFFSET)\b/i))
+            key = m[1].upcase.gsub(/\s+/, " ")
+            clauses << [key, i, i + m[0].bytesize]
+            i += m[0].bytesize
+            next
+          end
+        end
+        i += 1
+      end
+      return nil if clauses.empty? || !clauses[0][0].start_with?("SELECT")
+      parsed = {}
+      clauses.each_with_index do |(key, _start_pos, body_start), idx|
+        end_pos = idx + 1 < clauses.length ? clauses[idx + 1][1] : n
+        parsed[key] = s.byteslice(body_start, end_pos - body_start).strip
+      end
+      return nil unless parsed.key?("FROM")
+      parsed
+    end
+
+    def to_sql
+      if !@sql.nil? && !_has_builder_clauses?
+        return ActiveRecord::Relation.inline_sql(@sql)
+      end
+      parsed = @sql.nil? ? nil : _parse_simple_select(ActiveRecord::Relation.inline_sql(@sql))
+      if parsed
+        base_distinct = parsed.key?("SELECT DISTINCT")
+        base_proj = parsed["SELECT DISTINCT"] || parsed["SELECT"]
+        cols = [base_proj, *@projections.map { |p| p.respond_to?(:to_sql) ? p.to_sql : p.to_s }].join(", ")
+        sql = (@distinct || base_distinct) ? +"SELECT DISTINCT #{cols}" : +"SELECT #{cols}"
+        from_sql = if !@from.nil?
+          @from.respond_to?(:to_sql) ? @from.to_sql : @from.to_s
+        else
+          parsed["FROM"]
+        end
+        sql << " FROM #{from_sql}"
+        wheres = []
+        wheres << "(#{parsed["WHERE"]})" if parsed["WHERE"] && !parsed["WHERE"].empty?
+        @wheres.each { |w| wheres << (w.respond_to?(:to_sql) ? w.to_sql : w.to_s) }
+        sql << " WHERE " << wheres.join(" AND ") unless wheres.empty?
+        groups = []
+        groups << parsed["GROUP BY"] if parsed["GROUP BY"] && !parsed["GROUP BY"].empty?
+        @groups.each { |g| groups << (g.respond_to?(:to_sql) ? g.to_sql : g.to_s) }
+        sql << " GROUP BY " << groups.join(", ") unless groups.empty?
+        havings = []
+        havings << "(#{parsed["HAVING"]})" if parsed["HAVING"] && !parsed["HAVING"].empty?
+        @havings.each { |h| havings << (h.respond_to?(:to_sql) ? h.to_sql : h.to_s) }
+        sql << " HAVING " << havings.join(" AND ") unless havings.empty?
+        orders = []
+        orders << parsed["ORDER BY"] if parsed["ORDER BY"] && !parsed["ORDER BY"].empty?
+        @orders.each { |o| orders << (o.respond_to?(:to_sql) ? o.to_sql : o.to_s) }
+        sql << " ORDER BY " << orders.join(", ") unless orders.empty?
+        lim = @limit.nil? ? parsed["LIMIT"] : @limit
+        off = @offset.nil? ? parsed["OFFSET"] : @offset
+        if !lim.nil?
+          sql << " LIMIT #{lim}"
+        elsif !off.nil?
+          sql << " LIMIT 9223372036854775807"
+        end
+        sql << " OFFSET #{off}" unless off.nil?
+        return sql
+      end
+      cols = @projections.empty? ? "*" : @projections.map { |p| p.respond_to?(:to_sql) ? p.to_sql : p.to_s }.join(", ")
+      sql = @distinct ? +"SELECT DISTINCT #{cols}" : +"SELECT #{cols}"
+      if !@from.nil?
+        from_sql = @from.respond_to?(:to_sql) ? @from.to_sql : @from.to_s
+        sql << " FROM #{from_sql}"
+      elsif !@sql.nil?
+        base_sql = ActiveRecord::Relation.inline_sql(@sql)
+        sql << " FROM (#{base_sql}) AS __rh_arel_base"
+      end
+      unless @wheres.empty?
+        sql << " WHERE " << @wheres.map { |w| w.respond_to?(:to_sql) ? w.to_sql : w.to_s }.join(" AND ")
+      end
+      unless @groups.empty?
+        sql << " GROUP BY " << @groups.map { |g| g.respond_to?(:to_sql) ? g.to_sql : g.to_s }.join(", ")
+      end
+      unless @havings.empty?
+        sql << " HAVING " << @havings.map { |h| h.respond_to?(:to_sql) ? h.to_sql : h.to_s }.join(" AND ")
+      end
+      unless @orders.empty?
+        sql << " ORDER BY " << @orders.map { |o| o.respond_to?(:to_sql) ? o.to_sql : o.to_s }.join(", ")
+      end
+      if !@limit.nil?
+        sql << " LIMIT #{@limit}"
+      elsif !@offset.nil?
+        # SQLite requires LIMIT with OFFSET and PostgreSQL rejects LIMIT -1.
+        sql << " LIMIT 9223372036854775807"
+      end
+      sql << " OFFSET #{@offset}" unless @offset.nil?
+      sql
+    end
+
     def to_s
       to_sql
     end
 
     def exists
-      Nodes::Predicate.new("EXISTS (#{@sql})")
+      Nodes::Predicate.new("EXISTS (#{to_sql})")
     end
 
     def as(alias_name)
@@ -344,6 +579,153 @@ module Arel
         inner = @distinct ? "DISTINCT #{args}" : args
         sql = "#{@name}(#{inner})"
         @alias_name ? "#{sql} AS #{@alias_name}" : sql
+      end
+
+      def to_s
+        to_sql
+      end
+    end
+
+    class As < Node
+      attr_reader :left, :right
+
+      def initialize(left, right)
+        @left = left
+        @right = right
+      end
+
+      def to_sql
+        l = @left.respond_to?(:to_sql) ? @left.to_sql : @left.to_s
+        l = "(#{l})" if @left.is_a?(Union) || @left.is_a?(UnionAll) || @left.is_a?(Arel::SelectManager)
+        r = @right.respond_to?(:to_sql) ? @right.to_sql : @right.to_s
+        "#{l} AS #{r}"
+      end
+
+      def to_s
+        to_sql
+      end
+    end
+
+    class In < Predicate
+      attr_reader :left, :right
+
+      def initialize(left, right)
+        @left = left
+        @right = right
+        l = left.respond_to?(:to_sql) ? left.to_sql : left.to_s
+        sql = if right.is_a?(Array)
+          right.empty? ? "1=0" : "#{l} IN (#{right.map { |v| Nodes.embed(v) }.join(", ")})"
+        elsif right.respond_to?(:to_sql)
+          "#{l} IN (#{right.to_sql})"
+        else
+          "#{l} IN (#{Nodes.embed(right)})"
+        end
+        super(sql)
+      end
+    end
+
+    class NotIn < Predicate
+      attr_reader :left, :right
+
+      def initialize(left, right)
+        @left = left
+        @right = right
+        l = left.respond_to?(:to_sql) ? left.to_sql : left.to_s
+        sql = if right.is_a?(Array)
+          right.empty? ? "1=1" : "#{l} NOT IN (#{right.map { |v| Nodes.embed(v) }.join(", ")})"
+        elsif right.respond_to?(:to_sql)
+          "#{l} NOT IN (#{right.to_sql})"
+        else
+          "#{l} NOT IN (#{Nodes.embed(right)})"
+        end
+        super(sql)
+      end
+    end
+
+    class Union < Node
+      attr_reader :left, :right
+
+      def initialize(left, right)
+        @left = left
+        @right = right
+      end
+
+      def _flat_operands
+        l = @left.is_a?(Union) ? @left._flat_operands : [@left]
+        r = @right.is_a?(Union) ? @right._flat_operands : [@right]
+        l + r
+      end
+
+      def _render_operand(op)
+        sql = op.respond_to?(:to_sql) ? op.to_sql : op.to_s
+        op.is_a?(UnionAll) ? "SELECT * FROM (#{sql}) AS __rh_u" : sql
+      end
+
+      def to_sql
+        _flat_operands.map { |op| _render_operand(op) }.join(" UNION ")
+      end
+
+      def as(alias_name)
+        SqlLiteral.new("(#{to_sql}) AS #{Arel._quote_ident(alias_name)}")
+      end
+
+      def to_s
+        to_sql
+      end
+    end
+
+    class UnionAll < Node
+      attr_reader :left, :right
+
+      def initialize(left, right)
+        @left = left
+        @right = right
+      end
+
+      def _flat_operands
+        l = @left.is_a?(UnionAll) ? @left._flat_operands : [@left]
+        r = @right.is_a?(UnionAll) ? @right._flat_operands : [@right]
+        l + r
+      end
+
+      def _render_operand(op)
+        sql = op.respond_to?(:to_sql) ? op.to_sql : op.to_s
+        op.is_a?(Union) ? "SELECT * FROM (#{sql}) AS __rh_ua" : sql
+      end
+
+      def to_sql
+        _flat_operands.map { |op| _render_operand(op) }.join(" UNION ALL ")
+      end
+
+      def as(alias_name)
+        SqlLiteral.new("(#{to_sql}) AS #{Arel._quote_ident(alias_name)}")
+      end
+
+      def to_s
+        to_sql
+      end
+    end
+
+    class TableAlias < Node
+      attr_reader :relation, :name
+
+      def initialize(relation, name)
+        @relation = relation
+        @name = name.to_s
+      end
+
+      def [](column)
+        Arel::Attribute.new("#{Arel._quote_ident(@name)}.#{column}")
+      end
+
+      def attribute(column)
+        self[column]
+      end
+
+      def to_sql
+        rel = @relation.respond_to?(:to_sql) ? @relation.to_sql : @relation.to_s
+        rel = "(#{rel})" if @relation.is_a?(Union) || @relation.is_a?(UnionAll) || @relation.is_a?(Arel::SelectManager)
+        "#{rel} #{Arel._quote_ident(@name)}"
       end
 
       def to_s

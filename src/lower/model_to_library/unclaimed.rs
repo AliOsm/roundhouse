@@ -29,7 +29,7 @@ use crate::analyze::ConstResolver;
 use crate::app::App;
 use crate::diagnostic::Diagnostic;
 use crate::dialect::Model;
-use crate::expr::{ExprNode, Literal};
+use crate::expr::{Expr, ExprNode, Literal};
 use crate::schema::Schema;
 use crate::span::Span;
 
@@ -396,6 +396,19 @@ fn calls(
         // warns, as other arities do.
         if recv.is_none() && name == "attribute" {
             if let ExprNode::Send { args, .. } = &*expr.node {
+                if let Some((attr, _)) = crate::lower::column_slot::EncryptedCast::parse_encrypted_attribute_args(args)
+                    && let Some(col) = schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name == attr))
+                    && crate::lower::column_slot::ColumnSlot::classify(col, model).has_encrypted_cast()
+                {
+                    if has_default(args) {
+                        out.push(Unclaimed {
+                            span: expr.span,
+                            name: name.to_string(),
+                            reason: Some(format!("the `default:` of `{attr}`, an encrypted {} column, is not applied to a new record", super::column_type_word(&col.col_type))),
+                        });
+                    }
+                    continue;
+                }
                 if let Some(decl) = super::markers::attribute_api_decl(args)
                     && !(super::markers::has_app_options(decl.options)
                         && schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name)))
@@ -406,7 +419,11 @@ fn calls(
                     match (decl.ty, column) {
                         // Over a column of another type, the column's cast, reader and storage are kept
                         // (`markers::attribute_matches_column`).
-                        (Some(ty), Some(col)) if !model.enums.contains_key(attr) && !super::markers::attribute_matches_column(ty.as_str(), col) => {
+                        (Some(ty), Some(col))
+                            if !model.enums.contains_key(attr)
+                                && !super::markers::attribute_matches_column(ty.as_str(), col)
+                                && !crate::lower::column_slot::ColumnSlot::classify(col, model).has_encrypted_cast() =>
+                        {
                             out.push(Unclaimed {
                                 span: expr.span,
                                 name: name.to_string(),
@@ -693,4 +710,14 @@ mod tests {
         refusing.refused_class_macros.push(Span { file: crate::span::FileId(1), start: 4, end: 17 });
         assert!(names(&refusing) == ["shout"]);
     }
+}
+
+/// Whether an `attribute` call gives a `default:` other than nil.
+fn has_default(args: &[Expr]) -> bool {
+    args.iter().any(|arg| {
+        matches!(&*arg.node, ExprNode::Hash { entries, .. } if entries.iter().any(|(key, value)| {
+            matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value: key } } if key.as_str() == "default")
+                && !matches!(&*value.node, ExprNode::Lit { value: Literal::Nil })
+        }))
+    })
 }

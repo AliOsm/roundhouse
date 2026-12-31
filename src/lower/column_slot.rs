@@ -15,7 +15,7 @@
 //! schema is not this codec.
 
 use crate::dialect::Model;
-use crate::expr::{Expr, ExprNode, LValue};
+use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol};
 use crate::schema::{Column, ColumnType};
 use crate::span::Span;
@@ -99,6 +99,218 @@ impl Logical {
     }
 }
 
+/// Declared `attribute :col, :<type>` cast layered over an encrypted string/text
+/// column (`attribute :score, :decimal` + `encrypts :score`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EncryptedCast {
+    Decimal { scale: Option<u8> },
+    Integer,
+    Float,
+    Boolean,
+    Date,
+    DateTime,
+}
+
+impl EncryptedCast {
+    pub(crate) fn from_symbol(name: &str, scale: Option<u8>) -> Option<Self> {
+        match name {
+            "decimal" => Some(Self::Decimal { scale }),
+            "integer" => Some(Self::Integer),
+            "float" => Some(Self::Float),
+            "boolean" => Some(Self::Boolean),
+            "date" => Some(Self::Date),
+            "datetime" => Some(Self::DateTime),
+            _ => None,
+        }
+    }
+
+    /// Parse `attribute :col, :<type>[, precision: ..., scale: ..., limit: ..., default: ...]`
+    /// on an encrypted column, returning `(cast, matched)` for the last matching
+    /// declaration on `col`.
+    pub(crate) fn parse_encrypted_attribute_args(args: &[Expr]) -> Option<(Symbol, Self)> {
+        let (name_expr, ty_expr, opts_expr) = match args {
+            [name, ty] => (name, ty, None),
+            [name, ty, opts] => (name, ty, Some(opts)),
+            _ => return None,
+        };
+        let ExprNode::Lit { value: Literal::Sym { value: name } } = &*name_expr.node else {
+            return None;
+        };
+        let ExprNode::Lit { value: Literal::Sym { value: ty } } = &*ty_expr.node else {
+            return None;
+        };
+        let mut scale: Option<u8> = None;
+        if let Some(opts) = opts_expr {
+            let ExprNode::Hash { entries, .. } = &*opts.node else { return None };
+            for (k, v) in entries {
+                let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
+                    return None;
+                };
+                match key.as_str() {
+                    super::model_to_library::markers::PARENT_ACCESSORS => {}
+                    "default" => match &*v.node {
+                        ExprNode::Lit {
+                            value: Literal::Nil
+                                | Literal::Bool { .. }
+                                | Literal::Int { .. }
+                                | Literal::Float { .. }
+                                | Literal::Str { .. }
+                                | Literal::Sym { .. },
+                        } => {}
+                        ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, .. }
+                            if params.is_empty() && extra_params.is_empty() => {}
+                        _ => return None,
+                    },
+                    "precision" | "limit" => {
+                        let ExprNode::Lit { value: Literal::Int { value: n } } = &*v.node else {
+                            return None;
+                        };
+                        if *n < 0 {
+                            return None;
+                        }
+                    }
+                    "scale" => {
+                        let ExprNode::Lit { value: Literal::Int { value: n } } = &*v.node else {
+                            return None;
+                        };
+                        scale = u8::try_from(*n).ok();
+                        if scale.is_none() {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        let cast = Self::from_symbol(ty.as_str(), if ty.as_str() == "decimal" { scale } else { None })?;
+        Some((name.clone(), cast))
+    }
+
+    pub(crate) fn of_column(model: &Model, col: &Symbol) -> Option<Self> {
+        model.body.iter().rev().find_map(|item| {
+            let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { return None };
+            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
+                return None;
+            };
+            if method.as_str() != "attribute" {
+                return None;
+            }
+            if let Some((name, cast)) = Self::parse_encrypted_attribute_args(args)
+                && name == *col
+            {
+                return Some(cast);
+            }
+            let decl = super::model_to_library::markers::attribute_api_decl(args)?;
+            if *decl.name == *col {
+                return decl.ty.and_then(|t| Self::from_symbol(t.as_str(), None));
+            }
+            None
+        })
+    }
+
+    pub(crate) fn ty(self) -> Ty {
+        match self {
+            Self::Decimal { .. } | Self::Float => Ty::Float,
+            Self::Integer => Ty::Int,
+            Self::Boolean => Ty::Bool,
+            Self::Date => Ty::Date,
+            Self::DateTime => Ty::Time,
+        }
+    }
+
+    fn cast_method(self) -> &'static str {
+        match self {
+            Self::Decimal { scale: Some(_) } => "cast_decimal_to_scale",
+            Self::Decimal { scale: None } => "cast_decimal",
+            Self::Integer => "cast_integer",
+            Self::Float => "cast_float",
+            Self::Boolean => "cast_boolean",
+            Self::Date => "cast_date",
+            Self::DateTime => "cast_datetime",
+        }
+    }
+
+    /// UTC-aware reader helper matching [`Self::serialize_for_encrypt`]:
+    /// `format_db_time` / `format_db_date` serialize UTC text without an offset,
+    /// so reads decode via `parse_encrypted_db_time` (canonical UTC fast path
+    /// plus offset/date-only legacy plaintext support) / `parse_db_date`.
+    fn read_method(self) -> &'static str {
+        match self {
+            Self::Date => "parse_db_date",
+            Self::DateTime => "parse_encrypted_db_time",
+            _ => self.cast_method(),
+        }
+    }
+
+    fn extra_cast_args(self, span: Span) -> Vec<Expr> {
+        match self {
+            Self::Decimal { scale: Some(s) } => vec![Expr::new(span, ExprNode::Lit { value: Literal::Int { value: s as i64 } })],
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn cast_expr(self, span: Span, value: Expr) -> Expr {
+        let ret = Ty::Union { variants: vec![self.ty(), Ty::Nil].into() };
+        let mut args = vec![value];
+        args.extend(self.extra_cast_args(span));
+        active_support(span, self.cast_method(), args, ret)
+    }
+
+    pub(crate) fn read_cast_expr(self, span: Span, value: Expr) -> Expr {
+        let ret = Ty::Union { variants: vec![self.ty(), Ty::Nil].into() };
+        let mut args = vec![value];
+        args.extend(self.extra_cast_args(span));
+        active_support(span, self.read_method(), args, ret)
+    }
+
+    pub(crate) fn serialize_for_encrypt(self, span: Span, value: Expr) -> Expr {
+        let casted = self.cast_expr(span, value);
+        match self {
+            Self::Date => active_support(
+                span,
+                "format_db_date",
+                vec![casted],
+                Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() },
+            ),
+            Self::DateTime => active_support(
+                span,
+                "format_db_time",
+                vec![casted],
+                Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() },
+            ),
+            _ => casted,
+        }
+    }
+}
+
+/// Update `model.attributes.fields` before analysis for encrypted columns that
+/// also declare `attribute :col, :decimal | :integer | :float | :boolean | :date | :datetime`,
+/// so method bodies reading the encrypted attribute see its logical type.
+pub(crate) fn apply_encrypted_attribute_types(app: &mut crate::App) {
+    for model in &mut app.models {
+        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        let encrypted = super::encrypts::encrypted_columns(model);
+        if encrypted.is_empty() {
+            continue;
+        }
+        let coded_or_json: crate::det::HashSet<Symbol> = super::serialize::coded_serialize_decls(model)
+            .into_iter()
+            .map(|d| d.column)
+            .chain(super::serialize::json_serialize_columns(model))
+            .collect();
+        for col in &table.columns {
+            if !encrypted.contains(&col.name) || coded_or_json.contains(&col.name) {
+                continue;
+            }
+            if let Some(cast) = EncryptedCast::of_column(model, &col.name)
+                && let Some(ty) = model.attributes.fields.get_mut(&col.name)
+            {
+                *ty = Ty::Union { variants: vec![cast.ty(), Ty::Nil].into() };
+            }
+        }
+    }
+}
+
 /// Storage, read coercion, and write normalization for one column.
 pub struct ColumnSlot<'a> {
     col: &'a Column,
@@ -116,6 +328,8 @@ pub struct ColumnSlot<'a> {
     /// + `encrypts :credentials`): the stored text is encrypted JSON, so reads decrypt before
     /// JSON decode and writes encrypt after JSON dump.
     encrypted: Option<super::encrypts::EncryptedOpts>,
+    /// Declared `attribute :col, :<type>` cast layered over `Codec::Encrypted`.
+    encrypted_cast: Option<EncryptedCast>,
 }
 
 impl<'a> ColumnSlot<'a> {
@@ -138,7 +352,12 @@ impl<'a> ColumnSlot<'a> {
         let serialized = matches!(codec, Some(Codec::Json)) && super::serialize::json_serialize_columns(model).contains(&col.name);
         let hstore = matches!(codec, Some(Codec::Json)) && col.col_type == ColumnType::Hstore && coded.is_none() && !store && !serialized;
         let json_encrypted = if matches!(codec, Some(Codec::Json)) { encrypted } else { None };
-        Self { col, codec, store, hstore, serialized, coded, encrypted: json_encrypted }
+        let encrypted_cast = if matches!(codec, Some(Codec::Encrypted(_))) {
+            EncryptedCast::of_column(model, &col.name)
+        } else {
+            None
+        };
+        Self { col, codec, store, hstore, serialized, coded, encrypted: json_encrypted, encrypted_cast }
     }
 
     pub fn is_temporal(&self) -> bool {
@@ -186,6 +405,10 @@ impl<'a> ColumnSlot<'a> {
         matches!(self.codec, Some(Codec::Encrypted(_)))
     }
 
+    pub fn has_encrypted_cast(&self) -> bool {
+        self.encrypted_cast.is_some()
+    }
+
     pub fn storage_name(&self) -> Symbol {
         storage_name(self.col)
     }
@@ -209,7 +432,10 @@ impl<'a> ColumnSlot<'a> {
             }
             Codec::Json => Some((self.json_load(), Ty::Untyped)),
             Codec::Encrypted(opts) => {
-                let ret = super::model_to_library::ty_of_column_slot(self.col);
+                let ret = match self.encrypted_cast {
+                    Some(cast) => Ty::Union { variants: vec![cast.ty(), Ty::Nil].into() },
+                    None => super::model_to_library::ty_of_column_slot(self.col),
+                };
                 Some((self.encrypted_load(opts), ret))
             }
         }
@@ -350,8 +576,13 @@ impl<'a> ColumnSlot<'a> {
         let Codec::Encrypted(opts) = self.codec? else {
             return None;
         };
+        let span = value.span;
+        let prepared = match self.encrypted_cast {
+            Some(cast) => cast.serialize_for_encrypt(span, value),
+            None => value,
+        };
         let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
-        Some(encrypt_column_call(value.span, value, opts, slot_ty))
+        Some(encrypt_column_call(span, prepared, opts, slot_ty))
     }
 
     /// Method hydration calls. JSON skips `dump`, encrypted columns skip
@@ -387,12 +618,16 @@ impl<'a> ColumnSlot<'a> {
                 Ty::Nil,
             ),
         };
-        ar_encryption(
+        let decrypted = ar_encryption(
             Span::synthetic(),
             "decrypt_column",
             vec![self.stored(), det, support_unencrypted],
             slot_ty,
-        )
+        );
+        match self.encrypted_cast {
+            Some(cast) => cast.read_cast_expr(Span::synthetic(), decrypted),
+            None => decrypted,
+        }
     }
 
     fn temporal_reader(&self, logical: Logical) -> Expr {
@@ -990,9 +1225,32 @@ fn coded_default_args(coded: &super::serialize::CodedSerializeDecl, col: &Column
     vec![fresh, default, has_default, is_proc]
 }
 
-/// The coder class a coded `serialize` names, as written.
-fn coder_ref(coded: &super::serialize::CodedSerializeDecl) -> Expr {
-    Expr::new(Span::synthetic(), ExprNode::Const { path: coded.coder.clone() })
+/// The coder expression a coded `serialize` uses, wrapped with
+/// `RoundhouseJsonColumn.array_coder` / `hash_coder` when `type: Array` / `type: Hash`
+/// guards a custom app coder.
+pub(crate) fn coder_ref(coded: &super::serialize::CodedSerializeDecl) -> Expr {
+    let raw = Expr::new(Span::synthetic(), ExprNode::Const { path: coded.coder.clone() });
+    match coded.object_class {
+        Some(super::serialize::ObjectClass::Array) => json_column(
+            Span::synthetic(),
+            "array_coder",
+            vec![raw],
+            Ty::Class {
+                id: ClassId(Symbol::from("RoundhouseJsonColumn::TypedArrayCoder")),
+                args: vec![].into(),
+            },
+        ),
+        Some(super::serialize::ObjectClass::Hash) => json_column(
+            Span::synthetic(),
+            "hash_coder",
+            vec![raw],
+            Ty::Class {
+                id: ClassId(Symbol::from("RoundhouseJsonColumn::TypedHashCoder")),
+                args: vec![].into(),
+            },
+        ),
+        None => raw,
+    }
 }
 
 fn json_column(span: Span, method: &str, args: Vec<Expr>, ty: Ty) -> Expr {

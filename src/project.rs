@@ -7746,6 +7746,7 @@ fn ruby_family_runtime_files(
     // base's eagerly-rewritten one at dedupe) and strips routes.rb's eager
     // controller-require header.
     apply_controller_dispatch(&mut files, app, true);
+    apply_ruby_family_controller_autoloads(&mut files, app);
     apply_cruby_test_support(&mut files);
     apply_route_table_root(&mut files, app);
     rack_mounts::apply(&mut files, app, true)?;
@@ -11838,6 +11839,201 @@ fn apply_cruby_lazy_row_autoloads(files: &mut Vec<(String, String)>, app: &App) 
     let mut out = kept_lines.join("\n");
     out.push('\n');
     *models_rb = out;
+}
+
+/// Register Ruby `autoload` declarations in `boot.rb` for every emitted
+/// controller when `routes.rb` loads controllers lazily (CRuby/JRuby).
+/// Mirrors Rails Zeitwerk so cross-controller constant references (such as
+/// `is_a?(Admin::UsersController)` in `ApplicationController` or class
+/// methods called from services/tests) resolve on demand without eagerly
+/// requiring every controller at boot.
+fn apply_ruby_family_controller_autoloads(files: &mut Vec<(String, String)>, app: &App) {
+    use std::fmt::Write;
+
+    let existing_paths: crate::det::HashSet<String> = files.iter().map(|(p, _)| p.clone()).collect();
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut seen: crate::det::HashSet<String> = crate::det::HashSet::default();
+    for controller in &app.controllers {
+        let class_name = controller.name.0.as_str();
+        if class_name.is_empty() || !seen.insert(class_name.to_string()) {
+            continue;
+        }
+        let stem = crate::naming::underscore(class_name);
+        let rel_path = format!("app/controllers/{stem}.rb");
+        if existing_paths.contains(&rel_path) {
+            entries.push((class_name.to_string(), rel_path));
+        }
+    }
+    if entries.is_empty() {
+        return;
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // When a controller is nested inside another emitted controller (e.g.
+    // `ReportsController::ExportsController` under `ReportsController`), attach
+    // the child's autoload at the bottom of its nearest emitted ancestor
+    // controller file instead of `boot.rb`, so both parent and child remain
+    // lazily loaded.
+    let emitted_controllers: crate::det::HashMap<String, String> = entries.iter().cloned().collect();
+    let mut boot_entries: Vec<(String, String)> = Vec::new();
+    let mut nested_under_controller: crate::det::HashMap<String, Vec<(String, String, String)>> =
+        crate::det::HashMap::default();
+    for (class_name, rel_path) in entries {
+        let mut parent_match: Option<(String, String)> = None;
+        let parts: Vec<&str> = class_name.split("::").collect();
+        for split in (1..parts.len()).rev() {
+            let prefix = parts[..split].join("::");
+            if let Some(parent_path) = emitted_controllers.get(&prefix) {
+                parent_match = Some((parent_path.clone(), parts[split..].join("::")));
+                break;
+            }
+        }
+        if let Some((parent_path, suffix)) = parent_match {
+            let parent_prefix = class_name.strip_suffix(&format!("::{suffix}")).unwrap_or("");
+            nested_under_controller
+                .entry(parent_path)
+                .or_default()
+                .push((parent_prefix.to_string(), suffix, rel_path));
+        } else {
+            boot_entries.push((class_name, rel_path));
+        }
+    }
+
+    let mut nested_boot_entries: Vec<(String, String, String)> = Vec::new();
+    for (parent_path, children) in nested_under_controller {
+        let depth = parent_path.split('/').count().saturating_sub(1);
+        let root_rel = "../".repeat(depth);
+        if let Some((_, content)) = files.iter_mut().find(|(p, _)| *p == parent_path) {
+            let mut snippet = String::from("\n# Lazy autoloads for nested controllers under this controller.\n");
+            for (parent_const, suffix, child_rel) in children {
+                nested_boot_entries.push((parent_const.clone(), suffix.clone(), child_rel.clone()));
+                let target_rel = format!("{root_rel}{child_rel}");
+                let suffix_parts: Vec<&str> = suffix.split("::").collect();
+                let leaf = suffix_parts.last().copied().unwrap_or("");
+                writeln!(snippet, "begin").unwrap();
+                writeln!(snippet, "  __rh_ns = ::{parent_const}").unwrap();
+                for seg in &suffix_parts[..suffix_parts.len().saturating_sub(1)] {
+                    writeln!(
+                        snippet,
+                        "  __rh_ns = __rh_ns.const_defined?(:{seg}, false) ? __rh_ns.const_get(:{seg}, false) : __rh_ns.const_set(:{seg}, ::Module.new)"
+                    )
+                    .unwrap();
+                }
+                writeln!(
+                    snippet,
+                    "  unless __rh_ns.const_defined?(:{leaf}, false) || __rh_ns.autoload?(:{leaf})"
+                )
+                .unwrap();
+                writeln!(
+                    snippet,
+                    "    __rh_ns.autoload(:{leaf}, File.expand_path({target_rel:?}, __dir__))"
+                )
+                .unwrap();
+                writeln!(snippet, "  end").unwrap();
+                writeln!(snippet, "end").unwrap();
+            }
+            content.push_str(&snippet);
+        }
+    }
+
+    if boot_entries.is_empty() && nested_boot_entries.is_empty() {
+        return;
+    }
+
+    let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else {
+        return;
+    };
+    let mut block = String::from(
+        "\n# Lazy autoloads for emitted controllers (mirrors Zeitwerk when routes.rb does not eagerly require them).\n",
+    );
+    if !boot_entries.is_empty() {
+        block.push_str("[\n");
+        for (class_name, rel_path) in &boot_entries {
+            writeln!(block, "  [{class_name:?}, {rel_path:?}],").unwrap();
+        }
+        block.push_str(
+            "].each do |__rh_ctl_name, __rh_ctl_path|\n\
+               __rh_parts = __rh_ctl_name.split(\"::\")\n\
+               __rh_leaf = __rh_parts.pop.to_sym\n\
+               __rh_ns = Object\n\
+               __rh_ok = true\n\
+               __rh_parts.each do |__rh_seg|\n\
+                 __rh_sym = __rh_seg.to_sym\n\
+                 if __rh_ns.autoload?(__rh_sym)\n\
+                   __rh_ok = false\n\
+                   break\n\
+                 elsif __rh_ns.const_defined?(__rh_sym, false)\n\
+                   __rh_ns = __rh_ns.const_get(__rh_sym, false)\n\
+                   unless __rh_ns.is_a?(::Module)\n\
+                     __rh_ok = false\n\
+                     break\n\
+                   end\n\
+                 else\n\
+                   __rh_ns = __rh_ns.const_set(__rh_sym, ::Module.new)\n\
+                 end\n\
+               end\n\
+               next unless __rh_ok\n\
+               unless __rh_ns.const_defined?(__rh_leaf, false) || __rh_ns.autoload?(__rh_leaf)\n\
+                 __rh_ns.autoload(__rh_leaf, File.expand_path(__rh_ctl_path, __dir__))\n\
+               end\n\
+             end\n",
+        );
+    }
+    if !nested_boot_entries.is_empty() {
+        block.push_str(
+            "# Register nested controller autoloads at boot when an eager support file already opened the parent namespace.\n[\n",
+        );
+        for (parent_const, suffix, rel_path) in &nested_boot_entries {
+            writeln!(block, "  [{parent_const:?}, {suffix:?}, {rel_path:?}],").unwrap();
+        }
+        block.push_str(
+            "].each do |__rh_parent_name, __rh_suffix, __rh_ctl_path|\n\
+               __rh_ns = Object\n\
+               __rh_ok = true\n\
+               __rh_parent_name.split(\"::\").each do |__rh_seg|\n\
+                 __rh_sym = __rh_seg.to_sym\n\
+                 if __rh_ns.autoload?(__rh_sym) || !__rh_ns.const_defined?(__rh_sym, false)\n\
+                   __rh_ok = false\n\
+                   break\n\
+                 end\n\
+                 __rh_ns = __rh_ns.const_get(__rh_sym, false)\n\
+                 unless __rh_ns.is_a?(::Module)\n\
+                   __rh_ok = false\n\
+                   break\n\
+                 end\n\
+               end\n\
+               next unless __rh_ok\n\
+               __rh_parts = __rh_suffix.split(\"::\")\n\
+               __rh_leaf = __rh_parts.pop.to_sym\n\
+               __rh_parts.each do |__rh_seg|\n\
+                 __rh_sym = __rh_seg.to_sym\n\
+                 if __rh_ns.autoload?(__rh_sym)\n\
+                   __rh_ok = false\n\
+                   break\n\
+                 elsif __rh_ns.const_defined?(__rh_sym, false)\n\
+                   __rh_ns = __rh_ns.const_get(__rh_sym, false)\n\
+                   unless __rh_ns.is_a?(::Module)\n\
+                     __rh_ok = false\n\
+                     break\n\
+                   end\n\
+                 else\n\
+                   __rh_ns = __rh_ns.const_set(__rh_sym, ::Module.new)\n\
+                 end\n\
+               end\n\
+               next unless __rh_ok\n\
+               unless __rh_ns.const_defined?(__rh_leaf, false) || __rh_ns.autoload?(__rh_leaf)\n\
+                 __rh_ns.autoload(__rh_leaf, File.expand_path(__rh_ctl_path, __dir__))\n\
+               end\n\
+             end\n",
+        );
+    }
+    const ANCHOR: &str = "require_relative \"app/models\"\n";
+    if let Some(pos) = boot.find(ANCHOR) {
+        let insert_at = pos + ANCHOR.len();
+        boot.insert_str(insert_at, &block);
+    } else {
+        boot.push_str(&block);
+    }
 }
 
 fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {

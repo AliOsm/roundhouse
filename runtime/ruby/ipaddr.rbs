@@ -19,6 +19,8 @@ class IPAddr
   def prefix: () -> Integer
   def ipv4?: () -> bool
   def ipv6?: () -> bool
+  def family: () -> Integer
+  def native: () -> IPAddr
   def ipv4_mapped?: () -> bool
   def ipv4_compat?: () -> bool
   # `IPAddr`, not `untyped`: the body reads `other.octets`. The stdlib
