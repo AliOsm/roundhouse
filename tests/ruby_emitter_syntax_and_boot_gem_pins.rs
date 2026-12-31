@@ -43,7 +43,7 @@ fn ruby_emitter_syntax_edge_cases_parse_and_run_cleanly() {
   end
 
   def self.locale_with_next(early)
-    I18n.with_locale(:en) do
+    I18n.with_locale(:fr) do
       next "early:#{I18n.locale}" if early
       "late:#{I18n.locale}"
     end
@@ -53,6 +53,7 @@ end
 
     let run = emit_and_run::real_blog()
         .write("config/locales/en.yml", "en:\n  edge:\n    hello: \"Hi %{who}\"\n")
+        .write("config/locales/fr.yml", "fr:\n  edge:\n    hello: \"Bonjour %{who}\"\n")
         .write("app/lib/syntax_edge_helper.rb", helper)
         .write(
             "app/controllers/edge_views_controller.rb",
@@ -79,9 +80,10 @@ h = SyntaxEdgeHelper.hash_with_word_and(true)
 raise "hash_with_word_and failed: #{h.inspect}" unless h == { a: "yes", b: 1 }
 kw = SyntaxEdgeHelper.do_block_in_kwarg([1, nil, 2])
 raise "do_block_in_kwarg failed: #{kw.inspect}" unless kw == [:x, [1, 2], true]
-raise "locale_with_next(true) failed" unless SyntaxEdgeHelper.locale_with_next(true) == "early:en"
-raise "locale_with_next(false) failed" unless SyntaxEdgeHelper.locale_with_next(false) == "late:en"
-raise "locale not restored" unless I18n.locale.to_sym == :en
+raise "locale_with_next(true) failed" unless SyntaxEdgeHelper.locale_with_next(true) == "early:fr"
+raise "locale not restored after early next: #{I18n.locale}" unless I18n.locale.to_sym == :en
+raise "locale_with_next(false) failed" unless SyntaxEdgeHelper.locale_with_next(false) == "late:fr"
+raise "locale not restored after normal return: #{I18n.locale}" unless I18n.locale.to_sym == :en
 html = Views::EdgeViews.show("T-42")
 raise "view render missing Ticket: #{html}" unless html.include?("<p>T-42</p>")
 raise "view render missing empty turbo-frame: #{html}" unless html.include?("<turbo-frame id=\"empty_frame\"></turbo-frame>")
@@ -116,8 +118,8 @@ fn boot_rb_activates_locked_rack_version_before_eager_requires() {
     let lock = std::fs::read_to_string(fixture.join("Gemfile.lock"))
         .unwrap()
         .replacen(
-            "\n    rack (",
-            "\n    addressable (2.8.7)\n    rack (",
+            "    addressable (2.9.0)",
+            "    addressable (2.9.0-x86_64-linux-gnu)",
             1,
         )
         .replacen("DEPENDENCIES\n", "DEPENDENCIES\n  addressable\n", 1);
@@ -134,9 +136,16 @@ fn boot_rb_activates_locked_rack_version_before_eager_requires() {
 
     let boot = std::fs::read_to_string(emitted.join("boot.rb")).expect("boot.rb");
     let rack_pin_pos = boot.find("gem \"rack\", \"=").expect("expected locked rack activation in boot.rb");
+    let addr_pin_pos = boot
+        .find("gem \"addressable\", \"= 2.9.0\"")
+        .expect("expected platform-stripped addressable pin in boot.rb");
+    assert!(
+        boot.contains("rescue Gem::LoadError, Gem::Requirement::BadRequirementError"),
+        "expected BadRequirementError rescue in boot.rb:\n{boot}"
+    );
     let req_pos = boot.find("require \"addressable\"").expect("expected require \"addressable\" in boot.rb");
     assert!(
-        rack_pin_pos < req_pos,
-        "expected rack gem activation before eager require:\n{boot}"
+        rack_pin_pos < req_pos && addr_pin_pos < req_pos,
+        "expected locked gem activations before eager require:\n{boot}"
     );
 }

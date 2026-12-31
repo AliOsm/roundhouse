@@ -17412,7 +17412,7 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
     let mut eager_requires = Vec::new();
     let mut bundler_requires: Vec<String> = Vec::new();
     let mut boot_gem_pins: Vec<(String, String)> = Vec::new();
-    if let Some(rack_ver) = lock.version_of("rack") {
+    if let Some(rack_ver) = lock.release_version_of("rack") {
         boot_gem_pins.push(("rack".to_string(), rack_ver.to_string()));
     }
     for gem in needed {
@@ -17427,7 +17427,7 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
             None => {}
         }
         let version = gem.version.as_deref();
-        if let Some(v) = version {
+        if let Some(v) = lock.release_version_of(&gem.name) {
             boot_gem_pins.push((gem.name.clone(), v.to_string()));
         }
         let pinned = match version {
@@ -17481,11 +17481,11 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
                 let major = ver.split('.').next().filter(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_digit()));
                 if let Some(m) = major {
                     requires.push_str(&format!(
-                        "begin\n  gem {name:?}, \"= {ver}\"\nrescue Gem::LoadError\n  begin\n    gem {name:?}, \"~> {m}.0\"\n  rescue Gem::LoadError\n    nil\n  end\nend\n"
+                        "begin\n  gem {name:?}, \"= {ver}\"\nrescue Gem::LoadError, Gem::Requirement::BadRequirementError\n  begin\n    gem {name:?}, \"~> {m}.0\"\n  rescue Gem::LoadError\n    nil\n  end\nend\n"
                     ));
                 } else {
                     requires.push_str(&format!(
-                        "begin\n  gem {name:?}, \"= {ver}\"\nrescue Gem::LoadError\n  nil\nend\n"
+                        "begin\n  gem {name:?}, \"= {ver}\"\nrescue Gem::LoadError, Gem::Requirement::BadRequirementError\n  nil\nend\n"
                     ));
                 }
             }
