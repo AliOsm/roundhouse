@@ -62,6 +62,9 @@ struct Config {
     left: String,
     right: String,
     param_name: String,
+    /// Whether a name's plural is English's under `:en` and the name itself under another locale, as Rails has it for an app
+    /// with no inflections of another locale, and no locale that falls back to `:en`.
+    plural_by_locale: bool,
     /// What the routes name in their paths, where Rails would put the page or another param, with their controllers.
     in_paths: BTreeMap<String, BTreeSet<String>>,
     shown: ShownFrom,
@@ -122,7 +125,7 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
                 "rel_next_prev_link_tags" => &["path_to_next_page", "path_to_prev_page"],
                 _ => &[],
             };
-            !asked.iter().any(|name| own(name))
+            !asked.iter().any(|name| own(name) || routed.contains(*name))
         })
         .collect();
     let paged = templated(app) && !own("paginate");
@@ -470,10 +473,13 @@ fn written_link(e: &Expr, kind: Link, config: &Config) -> Option<Expr> {
         if key != "entry_name" || matches!(&*name.node, ExprNode::Lit { value: Literal::Nil } | ExprNode::If { .. }) {
             return None;
         }
+        if !config.plural_by_locale {
+            return None;
+        }
         given.push(name);
         let source = "raw(__given_0.total_pages < 2 \
-            ? t(\"helpers.page_entries_info.one_page.display_entries\", entry_name: __given_1.pluralize(__given_0.size), count: __given_0.total_count) \
-            : t(\"helpers.page_entries_info.more_pages.display_entries\", entry_name: __given_1.pluralize(__given_0.size), first: (__given_0.offset_value || 0) + 1, last: (__given_0.offset_value || 0) + __given_0.to_a.size, total: __given_0.total_count))";
+            ? t(\"helpers.page_entries_info.one_page.display_entries\", entry_name: I18n.locale.to_s == \"en\" ? __given_1.pluralize(__given_0.size) : __given_1, count: __given_0.total_count) \
+            : t(\"helpers.page_entries_info.more_pages.display_entries\", entry_name: I18n.locale.to_s == \"en\" ? __given_1.pluralize(__given_0.size) : __given_1, first: (__given_0.offset_value || 0) + 1, last: (__given_0.offset_value || 0) + __given_0.to_a.size, total: __given_0.total_count))";
         return Some(code(source, &given, e.span));
     }
     // The gem's tag takes these for its own.
@@ -772,6 +778,29 @@ fn links_known(read: &BTreeMap<String, Expr>, config: &Config) -> bool {
     true
 }
 
+fn plural_by_locale<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
+    let mut texts: Vec<String> = vfs.read_to_string(&dir.join("config/application.rb")).into_iter().collect();
+    for folder in ["config/environments", "config/initializers"] {
+        for file in super::app::read_rb_files(vfs, &dir.join(folder)).unwrap_or_default() {
+            texts.extend(vfs.read_to_string(&file));
+        }
+    }
+    let lines: Vec<&str> = texts.iter().flat_map(|text| text.lines()).map(str::trim).filter(|line| !line.starts_with('#')).collect();
+    let mentions = |what: &str| lines.iter().any(|line| line.contains(what));
+    let defaults: Vec<&str> = lines.iter().filter_map(|line| line.split_once("default_locale").map(|(_, value)| value)).collect();
+    let not_english = |value: &&str| value.trim_start_matches([' ', '=', ':', '"', '\'']).chars().next().is_some_and(char::is_alphabetic) && !value.contains(":en") && !value.contains("\"en") && !value.contains("'en");
+    // `fallbacks = true` falls back to the default locale.
+    let falls_back_to_english = lines.iter().any(|line| line.contains("fallbacks") && (line.contains("en") && line.contains('[') || line.contains(":en")))
+        || mentions("fallbacks") && (defaults.is_empty() || !defaults.iter().all(not_english));
+    let other_locales = vfs.read_dir(&dir.join("config/locales")).unwrap_or_default().iter().any(|path| {
+        // `devise.fr.yml`, and a folder that may hold any.
+        let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
+        vfs.is_dir(path) || stem.rsplit('.').next().unwrap_or_default() != "en"
+    });
+    let own_rules = lines.iter().any(|line| line.contains("inflections(") && !line.contains("inflections(:en)"));
+    !own_rules && !(falls_back_to_english && other_locales)
+}
+
 fn literal(e: &Expr) -> Option<String> {
     match &*e.node {
         ExprNode::Lit {
@@ -1065,10 +1094,12 @@ impl Config {
             left: "0".into(),
             right: "0".into(),
             param_name: ":page".into(),
+            plural_by_locale: true,
             in_paths: BTreeMap::new(),
             shown: ShownFrom::default(),
             folder: String::new(),
         };
+        config.plural_by_locale = plural_by_locale(vfs, dir);
         let folder = dir.join("config/initializers");
         if !vfs.is_dir(&folder) {
             return Some(config);

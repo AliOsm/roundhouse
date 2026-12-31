@@ -66,17 +66,43 @@ fn a_link_not_known_here_is_reported() {
         ("link_to_prev_page", "link_to_prev_page BookShelf.page(2), \"Back\""),
         ("next_page_path", "next_page_path @shelves, theme: \"a\""),
         ("next_page_path", "next_page_path @shelves, param_name: \"p[]\""),
-        // It asks `path_to_prev_page`, the app's own below.
-        ("link_to_prev_page", "link_to_prev_page @shelves, \"Back\""),
         ("page_entries_info", "page_entries_info @shelves"),
     ] {
         let (_emitted, errors) = app()
-            .write("app/helpers/shelves_helper.rb", "module ShelvesHelper\n  def options_for_link\n    { class: \"a\" }\n  end\n\n  def path_to_prev_page(list, options = {})\n    \"/own\"\n  end\nend\n")
+            .write("app/helpers/shelves_helper.rb", "module ShelvesHelper\n  def options_for_link\n    { class: \"a\" }\n  end\nend\n")
             .write("app/views/shelves/names.html.erb", &format!("<%= {call} %>\n"))
             .write(TEST, "")
             .emit(BuildTarget::Ruby);
         assert!(errors.iter().any(|e| e.contains(name)), "{call}: {errors:#?}");
     }
+}
+
+/// Each asks another helper for its path: here the app's own, and a route's.
+#[test]
+fn a_link_that_asks_a_helper_of_the_app_s_is_reported() {
+    let routes = "Rails.application.routes.draw do\n  get \"/shelves/names\", to: \"shelves#names\", as: :next_page\n  get \"/shelves\", to: \"shelves#index\"\nend\n";
+    for (name, call) in [("link_to_prev_page", "link_to_prev_page @shelves, \"Back\""), ("url_to_next_page", "url_to_next_page @shelves")] {
+        let (_emitted, errors) = app()
+            .write("config/routes.rb", routes)
+            .write("app/helpers/shelves_helper.rb", "module ShelvesHelper\n  def path_to_prev_page(list, options = {})\n    \"/own\"\n  end\nend\n")
+            .write("app/views/shelves/index.html.erb", "x\n")
+            .write("app/views/shelves/names.html.erb", &format!("<%= {call} %>\n"))
+            .write(TEST, "")
+            .emit(BuildTarget::Ruby);
+        assert!(errors.iter().any(|e| e.contains(name)), "{call}: {errors:#?}");
+    }
+}
+
+/// Rails has no plurals for a locale with no rules of its own, nor one that falls back to English's.
+#[test]
+fn a_caption_s_name_is_plural_by_the_locale() {
+    let application = |setting: &str| format!("require_relative \"boot\"\nmodule Shelves\n  class Application < Rails::Application\n    {setting}\n  end\nend\n");
+    let french = "fr:\n  helpers:\n    page_entries_info:\n      one_page:\n        display_entries:\n          zero: \"%{entry_name}\"\n          one: \"un %{entry_name}\"\n          other: \"%{count} %{entry_name}\"\n      more_pages:\n        display_entries: \"%{first}-%{last} %{entry_name}\"\n";
+    let page = || app().write("config/locales/fr.yml", french).write("app/views/shelves/names.html.erb", "<b><%= page_entries_info @names, entry_name: \"livre\" %></b>\n");
+    let test = "require \"test_helper\"\n\nclass ShelvesControllerTest < ActionDispatch::IntegrationTest\n  test \"plural\" do\n    2.times { |i| BookShelf.create!(name: i.to_s) }\n    get \"/shelves/names\"\n    assert_includes response.body, \"<b>2 livre</b>\"\n  end\nend\n";
+    page().write("config/application.rb", &application("config.i18n.default_locale = :fr")).write(TEST, test).run_test(TEST).assert_passes();
+    let (_emitted, errors) = page().write("config/application.rb", &application("config.i18n.fallbacks = true")).write(TEST, "").emit(BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("page_entries_info")), "{errors:#?}");
 }
 
 #[test]
