@@ -25469,6 +25469,11 @@ mod route_files;
 mod helper_form_record_app;
 #[path = "emit_and_run/helper_form_record.rs"]
 mod helper_form_record;
+||||||| d0c71bf68c4
+#[path = "support/written_partial_names_app.rs"]
+mod written_partial_names_app;
+#[path = "emit_and_run/written_partial_names.rs"]
+mod written_partial_names;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "emit_and_run/marked_for_destruction.rs"]
