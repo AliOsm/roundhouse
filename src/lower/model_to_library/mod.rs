@@ -841,11 +841,12 @@ impl Drop for RequestFinderRegistryGuard<'_> {
 thread_local! {
     static MODULE_WRITERS: std::cell::RefCell<HashMap<String, Vec<Symbol>>> = std::cell::RefCell::new(HashMap::default());
     static WRITERS_ELSEWHERE: std::cell::RefCell<HashMap<ClassId, crate::det::HashSet<Symbol>>> = std::cell::RefCell::new(Default::default());
+    static OVER_PARENTS_WRITERS: std::cell::RefCell<crate::det::HashSet<ClassId>> = std::cell::RefCell::new(Default::default());
 }
 
 /// The public writers (`def x=`) of each library module, for the mass assignment of the models that include them, and
-/// the models that answer a writer they do not define, held for the guard's life.
-pub(crate) struct ModuleWritersGuard(HashMap<String, Vec<Symbol>>, HashMap<ClassId, crate::det::HashSet<Symbol>>);
+/// the models that answer a writer they do not define or are given one over their parent's, held for the guard's life.
+pub(crate) struct ModuleWritersGuard(HashMap<String, Vec<Symbol>>, HashMap<ClassId, crate::det::HashSet<Symbol>>, crate::det::HashSet<ClassId>);
 
 impl Drop for ModuleWritersGuard {
     fn drop(&mut self) {
@@ -853,6 +854,8 @@ impl Drop for ModuleWritersGuard {
         MODULE_WRITERS.with(|slot| *slot.borrow_mut() = previous);
         let previous = std::mem::take(&mut self.1);
         WRITERS_ELSEWHERE.with(|slot| *slot.borrow_mut() = previous);
+        let previous = std::mem::take(&mut self.2);
+        OVER_PARENTS_WRITERS.with(|slot| *slot.borrow_mut() = previous);
     }
 }
 
@@ -885,10 +888,19 @@ pub(crate) fn share_module_writers(app: &crate::App) -> ModuleWritersGuard {
         }
     }
     let elsewhere = crate::analyze::writers_from_elsewhere(app);
+    let over_parents =
+        app.models.iter().filter(|m| crate::ingest::inherited_accessors::on_an_ancestors_table(app, m)).map(|m| m.name.clone()).collect();
     ModuleWritersGuard(
         MODULE_WRITERS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), writers)),
         WRITERS_ELSEWHERE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), elsewhere)),
+        OVER_PARENTS_WRITERS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), over_parents)),
     )
+}
+
+/// Whether `model` is given its columns' writers over the ones it inherits, which its records then do not answer
+/// (`on_an_ancestors_table`).
+pub(crate) fn writes_over_parents(model: &ClassId) -> bool {
+    OVER_PARENTS_WRITERS.with(|slot| slot.borrow().contains(model))
 }
 
 /// Whether a record of `model` or of a subclass may answer a writer from elsewhere than the model's own body: any, or
