@@ -13,7 +13,7 @@ pub(super) fn rewrite(app: &mut App) {
 }
 
 /// The name the partial of `call`'s builder goes by, where its class is known.
-fn partial(method: &str, args: &[Expr]) -> Option<String> {
+fn partial(method: &str, args: &[Expr], outer: Option<String>) -> Option<String> {
     if !matches!(method, "form_with" | "form_for" | "fields_for" | "fields" | "simple_form_for" | "simple_fields_for") {
         return None;
     }
@@ -23,7 +23,7 @@ fn partial(method: &str, args: &[Expr]) -> Option<String> {
     });
     let builder = options.flatten().find(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "builder"));
     match builder.map(|(_, v)| &*v.node) {
-        None => Some("form".into()),
+        None => outer,
         Some(ExprNode::Const { path }) => snake_case(path.last()?.as_str()).strip_suffix("_builder").map(str::to_string),
         Some(_) => None,
     }
@@ -57,7 +57,13 @@ fn write(e: &mut Expr, builders: &mut Vec<(Symbol, Option<String>)>) {
     if let ExprNode::Send { recv, method, args, block: Some(block), .. } = &mut *e.node
         && let ExprNode::Lambda { .. } = &*block.node
     {
-        let given = partial(method.as_str(), args);
+        // A builder's own `fields_for` hands on its class.
+        let outer = match recv.as_ref().map(|r| &*r.node) {
+            Some(ExprNode::Var { name, .. }) => builders.iter().rev().find(|(builder, _)| builder == name).and_then(|(_, partial)| partial.clone()),
+            Some(_) => None,
+            None => Some("form".into()),
+        };
+        let given = partial(method.as_str(), args, outer);
         recv.iter_mut().chain(args.iter_mut()).for_each(|c| write(c, builders));
         return block_of(block, given, builders);
     }
@@ -73,6 +79,7 @@ fn block_of(block: &mut Expr, given: Option<String>, builders: &mut Vec<(Symbol,
     if !params.is_empty() {
         builders[known].1 = given;
     }
+    extra_params.iter_mut().filter_map(|p| p.default.as_mut()).for_each(|default| write(default, builders));
     write(body, builders);
     builders.truncate(known);
 }

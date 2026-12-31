@@ -15,6 +15,7 @@ pub fn app() -> Overlay {
         .write("app/views/shelves/index.html.erb", INDEX)
         .write("app/views/shelves/_book.html.erb", BOOK)
         .write("app/views/shelves/_word.html.erb", WORD)
+        .write("app/views/books/_book.html.erb", "<s><%= book_counter %><%= book.title %></s>\n")
         .write(TEST, ANSWERS)
 }
 
@@ -41,6 +42,7 @@ const INDEX: &str = r##"<div><%= render partial: "book", collection: @books, loc
 <div><%= content_tag(:u, render(partial: "word", collection: [], as: :item) || "none") %></div>
 <div><%= content_tag(:u, render(partial: "word", collection: ["d"], as: :item) || "none") %></div>
 <div><%= content_tag(:u, render(partial: "word", collection: [], as: :item) || "<none>") %></div>
+<div><%= render partial: "books/book", collection: @books %>!<%= render @books %>!<%= render(@books) || "no books" %></div>
 "##;
 
 const BOOK: &str = r##"<p><%= mark %><%= book_counter + 1 %> <%= book.title %><%= " last" if book_counter + 1 == @books.size %></p>
@@ -62,7 +64,7 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
 
   test "an empty list shows nothing" do
     get "/shelves"
-    assert_equal "", shown.first
+    assert_equal ["", "!!no books"], [shown.first, shown.last]
   end
 
   WORDS = [
@@ -71,7 +73,8 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
     "none",
     "<u>none</u>",
     '<u><i class="e">d</i></u>',
-    "<u>&lt;none&gt;</u>"
+    "<u>&lt;none&gt;</u>",
+    "<s>0Dune</s><s>1Emma</s>!<s>0Dune</s><s>1Emma</s>!<s>0Dune</s><s>1Emma</s>"
   ]
 end
 "##;

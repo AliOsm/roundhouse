@@ -58,6 +58,7 @@ const PAGE: &str = r##"<p>a<%= content_tag(:div, render(@shelf), class: "c") %><
 <p>i<%= render @recent %></p>
 <p>j<%= render @featured.shelf, tip: "t" %></p>
 <p>k<% held = render(@books) %><%= content_tag(:div, held) %></p>
+<p>l<% said = render(@shelf) %><% said.sub!("title", params[:on].to_s) %><%= said %></p>
 "##;
 
 const SCRIPT: &str = r##"a("<%= j render(@shelf) %>");
@@ -71,6 +72,7 @@ h("<%= j(content_tag(:u, render(@books))) %>");
 i("<%= j render(@featured) %>");
 j("<%= j render(@recent) %>");
 k("<% held = render(@books) %><%= j held %>");
+l("<%= content_tag(:div, j(params[:on] ? "<" : ">")) %>");
 "##;
 
 const ANSWERS: &str = r##"require "test_helper"
@@ -107,10 +109,12 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       "h<i>a&#39;&lt;</i>",
       "i#{two}",
       'j<b title="t">&lt;s&gt;</b>',
-      "k<div>#{two}</div>"
+      "k<div>#{two}</div>",
+      "l&lt;b 1=&quot;&quot;&gt;&amp;lt;s&amp;gt;&lt;/b&gt;"
     ]
     assert_equal rows, page("/shelves?on=1")
     rows[3] = "d<div>&lt;none&gt;</div>"
+    rows[11] = "l&lt;b =&quot;&quot;&gt;&amp;lt;s&amp;gt;&lt;/b&gt;"
     assert_equal rows, page("/shelves")
   end
 
@@ -127,11 +131,13 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       "h(\"<u>#{two}<\\/u>\");\n",
       "i(\"<i>a&#39;&lt;<\\/i>\\n\");\n",
       "j(\"#{two}\");\n",
-      "k(\"#{two}\");\n"
+      "k(\"#{two}\");\n",
+      "l(\"<div>&lt;</div>\");\n"
     ]
     assert_equal rows, script("1")
     rows[3] = "d(\"&lt;none&gt;\");\n"
     rows[6] = "g(\"\");\n"
+    rows[11] = "l(\"<div>&gt;</div>\");\n"
     assert_equal rows, script(nil)
   end
 end

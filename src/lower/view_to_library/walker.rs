@@ -1062,6 +1062,15 @@ pub(super) fn captured_locals(body: &Expr, own: &crate::det::HashSet<String>) ->
             ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => drop(target),
             ExprNode::MultiAssign { targets, .. } => targets.iter().for_each(drop),
             ExprNode::Lambda { params, .. } => other.extend(params.iter().cloned()),
+            // Text put into it is not known to be escaped, and Rails takes the mark off for most of these.
+            ExprNode::Send { recv: Some(to), method, .. }
+                if method.as_str().ends_with(['!', '=']) && !matches!(method.as_str(), "==" | "!=" | "===")
+                    || matches!(method.as_str(), "<<" | "concat" | "insert" | "prepend" | "replace") =>
+            {
+                if let ExprNode::Var { name, .. } = &*to.node {
+                    other.push(name.clone());
+                }
+            }
             _ => {}
         }
         e.node.for_each_child(&mut |c| walk(c, own, held, other));
@@ -2555,6 +2564,12 @@ pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
     {
         return Some(view_helpers_call("raw", vec![e.clone()]));
     }
+    // `j(flag ? "<" : ">")`: each side is escaped by itself.
+    if let ExprNode::If { cond, then_branch, else_branch } = &*e.node
+        && let (Some(then_branch), Some(else_branch)) = (safe_buffer_value(then_branch, ctx), safe_buffer_value(else_branch, ctx))
+    {
+        return Some(Expr { node: Box::new(ExprNode::If { cond: cond.clone(), then_branch, else_branch }), ..e.clone() });
+    }
     // A render of several records, written apart (`rendered_apart`).
     if let ExprNode::Seq { exprs } = &*e.node {
         let (last, before) = exprs.split_last()?;
@@ -2731,7 +2746,7 @@ fn rendered_or(left: &Expr, right: &Expr, span: crate::span::Span, ctx: &ViewCtx
     let is_local = |n: &str| ctx.is_local(n) || ctx.assigned_locals.iter().any(|a| a == n);
     let rp = classify_render_partial(None, method.as_str(), args, None, &is_local, &|n| ctx.is_options_ivar(n))?;
     let (cap, flag) = (format!("__rh_cap_{}", left.span.start), Symbol::from(format!("__rendered_{}", left.span.start)));
-    let render = super::partial::emit_flagged_collection_render(&rp, &flag, &ViewCtx { accumulator: cap.clone(), ..ctx.inlined() })?;
+    let render = super::partial::emit_flagged_collection_render(&rp, &flag, &ViewCtx { accumulator: cap.clone(), ..ctx.for_render(args).inlined() })?;
     let unset = Expr::new(span, ExprNode::Assign {
         target: LValue::Var { id: VarId(0), name: flag.clone() },
         value: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }),

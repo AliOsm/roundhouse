@@ -701,13 +701,15 @@ fn unmodeled_object_renders(app: &App) -> Vec<Diagnostic> {
             Some(RenderPartial::Collection { .. } | RenderPartial::Association { .. } | RenderPartial::TypedCollection { .. } | RenderPartial::CollectionNamed { .. })
         )
     }
-    fn lists_held(e: &Expr, out: &mut HashSet<Symbol>) {
-        if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node
-            && is_list(value)
-        {
-            out.insert(name.clone());
+    // Not a local something else is written to as well, which may be what is asked.
+    fn lists_held(e: &Expr, out: &mut HashSet<Symbol>, other: &mut HashSet<Symbol>) {
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } if is_list(value) => _ = out.insert(name.clone()),
+            ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => _ = other.insert(name.clone()),
+            ExprNode::Lambda { params, .. } => other.extend(params.iter().cloned()),
+            _ => {}
         }
-        e.node.for_each_child(&mut |c| lists_held(c, out));
+        e.node.for_each_child(&mut |c| lists_held(c, out, other));
     }
     // Rails answers nil for a list of none, and the text here is "" then, so it can't be asked whether there was any.
     fn asked(e: &Expr, held: &HashSet<Symbol>, out: &mut Vec<Diagnostic>) {
@@ -764,8 +766,9 @@ fn unmodeled_object_renders(app: &App) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     for view in &app.views {
         visit(app, &|class| model(class).is_some(), &own_path, &view.body, &mut out);
-        let mut held = HashSet::default();
-        lists_held(&view.body, &mut held);
+        let (mut held, mut other) = (HashSet::default(), HashSet::default());
+        lists_held(&view.body, &mut held, &mut other);
+        held.retain(|name| !other.contains(name));
         asked(&view.body, &held, &mut out);
     }
     out

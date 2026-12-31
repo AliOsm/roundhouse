@@ -68,6 +68,15 @@ fn write(e: &mut Expr, assigned: &HashSet<Symbol>, own: &HashSet<Symbol>) {
         ExprNode::Hash { entries, .. } => entries.iter().position(|(k, _)| is_object(k)),
         _ => None,
     };
+    // Nor one of options worked out, which are read later.
+    fn names_object(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "object");
+        e.node.for_each_child(&mut |c| found = found || names_object(c));
+        found
+    }
+    if args.iter().take(options.end).skip(options.start).any(|arg| !matches!(&*arg.node, ExprNode::Hash { .. }) && names_object(arg)) {
+        return;
+    }
     let found = args.iter().enumerate().take(options.end).skip(options.start).find_map(|(at, arg)| held(arg).map(|entry| (at, entry)));
     // Not one read before what an argument ahead of it writes.
     if found.is_some() && args.iter().any(writes) {
@@ -77,10 +86,21 @@ fn write(e: &mut Expr, assigned: &HashSet<Symbol>, own: &HashSet<Symbol>) {
         ExprNode::Hash { entries, .. } => Some(entries.remove(entry).1),
         _ => None,
     });
+    // `book[]` is numbered by `@book`.
+    let page = plain.map(|name| Symbol::from(name.as_str().trim_end_matches("[]"))).filter(|name| assigned.contains(name)).map(|name| at(ExprNode::Ivar { name }));
     let record = given
         .filter(|given| !crate::lower::view::is_falsy_lit(given))
-        // `book[]` is numbered by `@book`.
-        .or_else(|| plain.map(|name| Symbol::from(name.as_str().trim_end_matches("[]"))).filter(|name| assigned.contains(name)).map(|name| at(ExprNode::Ivar { name })));
+        .map(|given| match page.clone() {
+            // Rails reads the page's own for an object that is nil as well.
+            Some(page) if !matches!(&*given.node, ExprNode::Lit { .. } | ExprNode::SelfRef) => at(ExprNode::BoolOp {
+                op: crate::expr::BoolOpKind::Or,
+                surface: Default::default(),
+                left: given,
+                right: page,
+            }),
+            _ => given,
+        })
+        .or(page);
     let field = at(ExprNode::Send {
         recv: Some(at(ExprNode::Var { id: VarId(0), name: Symbol::from(BUILDER) })),
         method: method.clone(),

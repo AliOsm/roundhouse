@@ -666,6 +666,29 @@ fn caller_record_ivar(ctx: &ViewCtx, module: &str, method: &str) -> Expr {
     }
 }
 
+fn place_lit(value: i64) -> Expr {
+    Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value } })
+}
+
+/// `locals` with `<name>_counter` read from `place`, where they or the partial (`reads`) have it: Rails sets the element's
+/// place over a local of the name.
+fn numbered_locals(
+    name: &str,
+    locals: Option<&[(Expr, Expr)]>,
+    place: &Symbol,
+    reads: impl Fn(&str) -> bool,
+) -> Option<Vec<(Expr, Expr)>> {
+    let counter = format!("{name}_counter");
+    let entries = locals.unwrap_or_default();
+    let is_counter = |k: &Expr| local_key_name(k).as_deref() == Some(counter.as_str());
+    if !reads(&counter) && !entries.iter().any(|(k, _)| is_counter(k)) {
+        return None;
+    }
+    let mut out: Vec<_> = entries.iter().filter(|(k, _)| !is_counter(k)).cloned().collect();
+    out.push((lit_sym(Symbol::from(counter.as_str())), var_ref(place.clone())));
+    Some(out)
+}
+
 /// `render partial: "…", collection: xs, as: :x` — iterate `xs`, calling
 /// the named partial per element.
 fn emit_named_collection_each(
@@ -675,21 +698,13 @@ fn emit_named_collection_each(
     locals: Option<&[(Expr, Expr)]>,
     ctx: &ViewCtx,
 ) -> Option<Expr> {
-    // Rails sets the element's place over a local of its name.
-    let counter = format!("{}_counter", as_name.unwrap_or_else(|| partial.rsplit('/').next().unwrap_or(partial)));
+    let base = partial.rsplit('/').next().unwrap_or(partial);
     let place = Symbol::from(format!("__at_{}", collection.span.start));
-    let numbered: Option<Vec<(Expr, Expr)>> = locals
-        .filter(|entries| entries.iter().any(|(k, _)| local_key_name(k).as_deref() == Some(counter.as_str())))
-        .map(|entries| {
-            let shown = |k: &Expr, v: &Expr| if local_key_name(k).as_deref() == Some(counter.as_str()) { var_ref(place.clone()) } else { v.clone() };
-            entries.iter().map(|(k, v)| (k.clone(), shown(k, v))).collect()
-        });
+    let numbered = numbered_locals(as_name.unwrap_or(base), locals, &place, |_| false);
     let (var_name, render_call) = named_collection_item_render(partial, as_name, numbered.as_deref().or(locals), ctx)?;
-    let int = |value: i64| Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value } });
     let mut inner = accumulator_append_call(render_call, ctx);
     if numbered.is_some() {
-        let next = send(Some(var_ref(place.clone())), "+", vec![int(1)], None, false);
-        inner = seq(vec![inner, bind_temp(&place, next), nil_lit()]);
+        inner = seq(vec![inner, bind_temp(&place, send(Some(var_ref(place.clone())), "+", vec![place_lit(1)], None, false)), nil_lit()]);
     }
     let block_lambda = Expr::new(
         Span::synthetic(),
@@ -709,7 +724,7 @@ fn emit_named_collection_each(
         Some(block_lambda),
         false,
     );
-    Some(if numbered.is_some() { seq(vec![bind_temp(&place, int(0)), each]) } else { each })
+    Some(if numbered.is_some() { seq(vec![bind_temp(&place, place_lit(0)), each]) } else { each })
 }
 
 /// The name for a collection render's block param: `name`, or `name`
@@ -1270,7 +1285,10 @@ fn emit_partial_each(
     let plural_camel = camelize_path(&snake_case(plural_name));
     let stem = ctx.partial_stems.stem(&plural_camel, &singular);
     let mut extra = partial_extra_args(ctx, &plural_camel, &stem);
-    extra.extend(locals_extra_args(locals, &plural_camel, &stem, ctx));
+    let place = Symbol::from(format!("__at_{}", recv.span.start));
+    let extras = ctx.partial_extras.get(&(plural_camel.clone(), stem.to_string()));
+    let numbered = numbered_locals(&singular, locals, &place, |counter| extras.is_some_and(|names| names.iter().any(|n| n == counter)));
+    extra.extend(locals_extra_args(numbered.as_deref().or(locals), &plural_camel, &stem, ctx));
     let var_name = unshadowed(singular.chars().next().unwrap_or('x').to_string(), &extra);
 
     let mut call_args = vec![record_slot(ctx, &plural_camel, &stem, var_ref(var_name.clone()))];
@@ -1288,7 +1306,10 @@ fn emit_partial_each(
         None,
         true,
     );
-    let inner = accumulator_append_call(render_call, ctx);
+    let mut inner = accumulator_append_call(render_call, ctx);
+    if numbered.is_some() {
+        inner = seq(vec![inner, bind_temp(&place, send(Some(var_ref(place.clone())), "+", vec![place_lit(1)], None, false)), nil_lit()]);
+    }
     let block_lambda = Expr::new(
         Span::synthetic(),
         ExprNode::Lambda { extra_params: Vec::new(), rest_param: None,
@@ -1299,13 +1320,14 @@ fn emit_partial_each(
             block_style: BlockStyle::Brace,
         },
     );
-    send(
+    let each = send(
         Some(recv.clone()),
         "each",
         Vec::new(),
         Some(block_lambda),
         false,
-    )
+    );
+    if numbered.is_some() { seq(vec![bind_temp(&place, place_lit(0)), each]) } else { each }
 }
 
 /// What a block-less render passes in a partial's record slot: the
