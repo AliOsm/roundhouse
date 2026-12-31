@@ -711,7 +711,7 @@ fn binds(e: &Expr, name: &Symbol) -> bool {
     found
 }
 
-pub(super) fn lambda_binds(e: &Expr, name: &Symbol) -> bool {
+fn lambda_binds(e: &Expr, name: &Symbol) -> bool {
     matches!(&*e.node, ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. }
         if params.contains(name)
             || rest_param.as_ref() == Some(name)

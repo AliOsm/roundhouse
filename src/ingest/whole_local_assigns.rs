@@ -41,7 +41,7 @@ fn round(app: &mut App) -> bool {
         };
         if (app.views.iter())
             .filter(|v| v.name.as_str() == partial)
-            .any(|v| shadowed(&v.body, &names) || changes_it(&v.body))
+            .any(|v| super::around_callbacks::binds_otherwise(&v.body) || changes_it(&v.body))
         {
             continue;
         }
@@ -82,17 +82,6 @@ fn reads_whole(e: &Expr) -> bool {
     let mut found = false;
     e.node
         .for_each_child(&mut |c| found |= !(one && is_local_assigns(c)) && reads_whole(c));
-    found
-}
-
-/// Read where a block, a `rescue` or a pattern gives one of the names to another value.
-fn shadowed(e: &Expr, names: &[Symbol]) -> bool {
-    let block = names
-        .iter()
-        .any(|name| super::form_record_lists::lambda_binds(e, name));
-    let mut found = block && reads_whole(e) || super::around_callbacks::binds_otherwise(e);
-    e.node
-        .for_each_child(&mut |c| found = found || shadowed(c, names));
     found
 }
 
@@ -213,7 +202,7 @@ fn passed_value(name: &Symbol, key: Expr, span: Span, assigned: &[Symbol]) -> Ex
             },
         )
     };
-    // Not the bare name of a keyword, nor of a local the partial assigns: `local_assigns` keeps the value passed.
+    // Not the bare name of a keyword, nor of a local the partial assigns or a block takes: `local_assigns` keeps the value passed.
     if crate::naming::safe_local(name.as_str()) != name.as_str() || assigned.contains(name) {
         return send(
             Some(send(None, Symbol::from("local_assigns"), Vec::new())),
@@ -241,6 +230,7 @@ fn assigned_locals(e: &Expr, out: &mut Vec<Symbol>) {
                 None
             }
         })),
+        ExprNode::Lambda { .. } => crate::expr::lambda_names(e, |name| out.push(name.clone())),
         _ => {}
     }
     e.node.for_each_child(&mut |c| assigned_locals(c, out));
@@ -269,8 +259,8 @@ fn passed_names(app: &App, partial: &str) -> Option<Vec<Symbol>> {
     }
     for controller in &app.controllers {
         let dir = crate::controller_layout::controller_path(controller.name.0.as_str());
-        for action in controller.actions() {
-            sites.read(&action.body, &dir);
+        for method in controller.actions().chain(controller.class_methods()) {
+            sites.read(&method.body, &dir);
         }
     }
     for class in &app.library_classes {
@@ -281,6 +271,11 @@ fn passed_names(app: &App, partial: &str) -> Option<Vec<Symbol>> {
     for model in &app.models {
         for method in model.methods() {
             sites.read(&method.body, "");
+        }
+        for item in &model.body {
+            if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item {
+                sites.read(expr, "");
+            }
         }
     }
     sites.agreed.filter(|_| sites.readable)
@@ -293,12 +288,19 @@ struct Sites<'a> {
 }
 
 impl Sites<'_> {
+    /// `named` as this partial. One named with no folder where the folder is not known may be.
+    fn is_it(&self, named: &str) -> bool {
+        named == self.partial || named.starts_with("/_") && self.partial.ends_with(named)
+    }
+
     fn read(&mut self, e: &Expr, dir: &str) {
         if !self.readable {
             return;
         }
-        if let ExprNode::Send { method, args, .. } = &*e.node
-            && method.as_str().starts_with("render")
+        // `json.partial! "cards/card", card: card` too.
+        let render = matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str().starts_with("render") || method.as_str() == "partial!");
+        if let ExprNode::Send { args, .. } = &*e.node
+            && render
         {
             match named(args, dir) {
                 Some((name, names)) if name == self.partial => match (names, &self.agreed) {
@@ -306,7 +308,7 @@ impl Sites<'_> {
                     (Some(names), Some(agreed)) if names == *agreed => {}
                     _ => self.readable = false,
                 },
-                Some(_) => {}
+                Some((name, _)) => self.readable &= !self.is_it(&name),
                 None => {
                     self.readable &=
                         !super::form_record_lists::names_partial(args, dir, self.partial)
@@ -317,7 +319,7 @@ impl Sites<'_> {
             let wraps = args.iter().any(|a| match &*a.node {
                 ExprNode::Hash { entries, .. } => entries.iter().any(|(k, v)| {
                     symbol(k).is_some_and(|k| k.as_str() == "layout")
-                        && (string(v).is_some_and(|path| partial_name(path, dir) == self.partial)
+                        && (string(v).is_some_and(|path| self.is_it(&partial_name(path, dir)))
                             || may_spell(v, dir, self.partial))
                 }),
                 _ => false,
@@ -327,12 +329,12 @@ impl Sites<'_> {
         // Not only `render`: a broadcast or a form names a partial too (`broadcast_append_to …, partial: "cards/card"`).
         else if let ExprNode::Hash { entries, .. } = &*e.node
             && entries.iter().any(|(k, v)| {
-                symbol(k).is_some_and(|k| k.as_str() == "partial") && names_it(v, dir, self.partial)
+                symbol(k).is_some_and(|k| k.as_str() == "partial")
+                    && string(v).is_none_or(|path| self.is_it(&partial_name(path, dir)))
             })
         {
             self.readable = false;
         }
-        let render = matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str().starts_with("render"));
         e.node.for_each_child(&mut |c| {
             // A render's own options are read above.
             if render && let ExprNode::Hash { entries, .. } = &*c.node {
@@ -384,10 +386,6 @@ fn may_spell(e: &Expr, dir: &str, partial: &str) -> bool {
         name.len() >= head.len() + tail.len() && name.starts_with(head) && name.ends_with(&tail)
     };
     spells(&whole) || own == dir && spells(leaf)
-}
-
-fn names_it(value: &Expr, dir: &str, partial: &str) -> bool {
-    string(value).is_none_or(|path| partial_name(path, dir) == partial)
 }
 
 fn string(e: &Expr) -> Option<&str> {

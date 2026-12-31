@@ -7576,6 +7576,10 @@ fn rewrite_local_assigns_to_locals_with_map(
                     }
                 }
             }
+            ExprNode::Lambda { .. } => crate::expr::lambda_names(e, |name| {
+                writes.insert(name.as_str().to_string());
+                all_vars.insert(name.as_str().to_string());
+            }),
             _ => {}
         }
         e.node.for_each_child(&mut |c| collect_local_assigns_and_writes(c, la_keys, writes, all_vars));

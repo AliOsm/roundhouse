@@ -64,7 +64,27 @@ fn a_partial_whose_hash_is_not_the_one_passed_leaves_it_reported() {
         "<em>",
         "<em><% given = local_assigns %><% given.delete(:wide) %>",
     );
-    of(badge, "<%= book %>", "<%= local_assigns.size %>");
+    of(
+        "app/controllers/books_controller.rb",
+        "  def index",
+        "  def self.shown(book) = render(partial: \"badge\", locals: { book: book, note: \"x\" })\n\n  def index",
+    );
+    for hook in [
+        "  after_create_commit -> { broadcast_append_to \"books\", partial: \"books/badge\", locals: { book: self, note: \"x\" } }\n",
+        "  def shown = ApplicationController.render(partial: \"badge\", locals: { book: self, note: \"x\" })\n",
+    ] {
+        of("app/models/book.rb", "end\n", &format!("{hook}end\n"));
+    }
+    let (_, errors) = app()
+        .write(
+            "app/views/books/index.json.jbuilder",
+            "json.partial! \"books/badge\", wide: true, book: @books.first, note: \"x\"\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        errors.iter().any(|e| e.contains("`local_assigns`")),
+        "jbuilder: {errors:#?}"
+    );
     for more in [
         "<%= render \"badge\", book: @books.first, wide: true %>",
         "<%= render partial: \"books/ba#{@books.size}\", locals: { book: @books.first } %>",

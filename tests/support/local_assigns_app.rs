@@ -58,7 +58,7 @@ const SPAN: &str = r##"<% range = local_assigns.dig(:span) %>
 <p><%= range ? "#{range[:from]}-#{range[:to]}" : "none" %></p>
 "##;
 
-const BADGE: &str = r##"<em><%= local_assigns.keys.join(",") %> <%= local_assigns.dig("wide").inspect %> <%= local_assigns.dig(:wide).inspect %><% [1].each do |book| %> <%= book %><% end %></em>
+const BADGE: &str = r##"<em><%= local_assigns.keys.join(",") %> <%= local_assigns.dig("wide").inspect %> <%= local_assigns.dig(:wide).inspect %><% [1].each do |book| %> <%= book %>/<%= local_assigns.dig(:book).title %>/<%= local_assigns[:book].title %>/<%= local_assigns.values.last.title %><% end %></em>
 "##;
 
 const ANSWERS: &str = r##"require "test_helper"
@@ -76,7 +76,7 @@ class BooksControllerTest < ActionDispatch::IntegrationTest
       %(<div class="line" data-label="OLD"><b>Kokoro</b> <i>Old/book,label</i> <u>2</u></div>)
     ], lines
     assert_equal ["<p>1-9</p>", "<p>none</p>"], response.body.scan(/<p>.*?<\/p>/)
-    assert_equal ["<em>wide,book nil true 1</em>"], response.body.scan(/<em>.*?<\/em>/)
+    assert_equal ["<em>wide,book nil true 1/Kokoro/Kokoro/Kokoro</em>"], response.body.scan(/<em>.*?<\/em>/)
   end
 end
 "##;
