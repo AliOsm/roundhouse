@@ -3338,6 +3338,7 @@ end
             app.views.push(view);
         }
     }
+    super::kaminari_views::expand(&mut app, vfs, dir);
 
     // Shared test-support modules — `test/test_helpers/*.rb`, mixed
     // into every test case by the app's own `test/test_helper.rb`
@@ -3906,6 +3907,10 @@ end
         Some(lock) => crate::i18n::gems::gem_locale_files(vfs, dir, lock, &path_gem_dirs(vfs, dir)),
         None => (Vec::new(), Vec::new()),
     };
+    // With the gem's templates, which render whether or not it is installed here.
+    if app.gem_lock.as_ref().is_some_and(|lock| lock.has("kaminari-core")) && !gem_files.iter().any(|(path, _)| path.ends_with("/kaminari.yml")) {
+        gem_files.insert(0, ("kaminari-core/config/locales/kaminari.yml".to_string(), super::kaminari_views::LOCALE.to_string()));
+    }
     let application_rb = vfs.read_to_string(&dir.join("config/application.rb")).unwrap_or_default();
     let configured = application_rb.lines().map(str::trim).filter(|l| !l.starts_with('#')).find_map(available_locales_line).and_then(Result::ok);
     gem_files.retain(|(path, _)| crate::i18n::rails_i18n::loads(path, &application_rb, configured.as_deref()));
@@ -20530,17 +20535,50 @@ fn extract_default_per_page(source: &[u8], file: &str) -> Option<u64> {
 /// reads (the initializer ledger's definition of "consumed"), whether or
 /// not its value is a positive Integer literal.
 pub(super) fn kaminari_default_per_page(source: &[u8], file: &str) -> (bool, Option<u64>) {
+    let mut found = None;
+    let mut recognized = false;
+    for (name, value) in kaminari_settings(source, file) {
+        if name != "default_per_page" {
+            continue;
+        }
+        recognized = true;
+        found = integer_literal(&value).filter(|&n| n > 0);
+        if found.is_none() {
+            survey::record(&IngestError::Unsupported {
+                file: file.to_string(),
+                message: format!("default_per_page is not a positive Integer literal (`{value}`); the emitted app does not apply it"),
+            });
+        }
+    }
+    (recognized, found)
+}
+
+/// An Integer literal's value: `1_000`, `0x10`, `010`.
+pub(super) fn integer_literal(text: &str) -> Option<u64> {
+    let digits = text.replace('_', "").to_ascii_lowercase();
+    let (digits, radix) = match digits.as_bytes() {
+        [b'0', b'x', ..] => (&digits[2..], 16),
+        [b'0', b'b', ..] => (&digits[2..], 2),
+        [b'0', b'o', ..] => (&digits[2..], 8),
+        [b'0', b'd', ..] => (&digits[2..], 10),
+        [b'0', _, ..] => (&digits[1..], 8),
+        _ => (digits.as_str(), 10),
+    };
+    u64::from_str_radix(digits, radix).ok()
+}
+
+/// Each `c.<name> = <value>` of the source's `Kaminari.configure do |c| … end`, the value as written.
+pub(super) fn kaminari_settings(source: &[u8], file: &str) -> Vec<(String, String)> {
     let src = String::from_utf8_lossy(source);
+    let mut out = Vec::new();
     // Cheap skip before parsing: this runs over every initializer, and
     // most never name Kaminari.
     if !src.contains("Kaminari") {
-        return (false, None);
+        return out;
     }
     let result = super::prism::parse(source, file);
     let root = result.node();
-    let Some(program) = root.as_program_node() else { return (false, None) };
-    let mut found = None;
-    let mut recognized = false;
+    let Some(program) = root.as_program_node() else { return out };
     for stmt in initializer_statements(&program) {
         let Some(call) = stmt.as_call_node() else { continue };
         if super::util::constant_id_str(&call.name()) != "configure" {
@@ -20564,39 +20602,21 @@ pub(super) fn kaminari_default_per_page(source: &[u8], file: &str) -> (bool, Opt
         let Some(body) = block.body().and_then(|b| b.as_statements_node()) else { continue };
         for inner in body.body().iter() {
             let Some(assign) = inner.as_call_node() else { continue };
-            if super::util::constant_id_str(&assign.name()) != "default_per_page=" {
-                continue;
-            }
             let on_param = assign
                 .receiver()
                 .and_then(|r| r.as_local_variable_read_node())
                 .is_some_and(|r| super::util::constant_id_str(&r.name()) == param);
-            if !on_param {
-                continue;
-            }
-            recognized = true;
-            let Some(args) = assign.arguments() else { continue };
-            let args: Vec<_> = args.arguments().iter().collect();
-            let [value] = args.as_slice() else { continue };
-            let literal = value
-                .as_integer_node()
-                .and_then(|i| super::util::integer_i64(&i.value()))
-                .and_then(|n| u64::try_from(n).ok())
-                .filter(|&n| n > 0);
-            if literal.is_none() {
+            if let Some(name) = super::util::constant_id_str(&assign.name()).strip_suffix('=')
+                && on_param
+                && let Some(args) = assign.arguments()
+                && let [value] = args.arguments().iter().collect::<Vec<_>>().as_slice()
+            {
                 let loc = value.location();
-                survey::record(&IngestError::Unsupported {
-                    file: file.to_string(),
-                    message: format!(
-                        "default_per_page is not a positive Integer literal (`{}`); the emitted app does not apply it",
-                        &src[loc.start_offset()..loc.end_offset()]
-                    ),
-                });
+                out.push((name.to_string(), src[loc.start_offset()..loc.end_offset()].to_string()));
             }
-            found = literal;
         }
     }
-    (recognized, found)
+    out
 }
 
 /// `forgery_protection_verification_strategy`, app-wide, in Rails'
