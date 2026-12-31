@@ -775,6 +775,10 @@ mod each_with_index;
 mod index_with_contract;
 #[path = "support/interpolated_constantize_app.rs"]
 mod interpolated_constantize_app;
+#[path = "support/local_assigns_app.rs"]
+mod local_assigns_app;
+#[path = "spinel_toolchain/local_assigns.rs"]
+mod local_assigns;
 #[path = "spinel_toolchain/interpolated_constantize.rs"]
 mod interpolated_constantize;
 #[path = "support/controller_reader_overrides_app.rs"]

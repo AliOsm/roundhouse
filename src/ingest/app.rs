@@ -4680,6 +4680,7 @@ end
     super::vite::lower_vite_tags(&mut app);
     super::rendered_builder::rewrite(&mut app);
     super::collection_counters::rewrite(&mut app);
+    super::whole_local_assigns::expand(&mut app);
     super::form_record_lists::specialize_view_locals(&mut app);
     super::form_record_lists::specialize(&mut app);
     super::view_defs::lower(&mut app);
