@@ -890,8 +890,15 @@ fn replacement_metadata_follows_the_final_definition_in_both_orders() {
                             ("app/services/first.rb", first.clone()), ("app/services/last.rb", last.clone())]
                     } else { vec![("app/services/example.rb", format!("{TYPES}{first}{last}"))] };
                     let rbs = emitted(&files);
+                    // In one file, a later definition without a signature the
+                    // reader accepts drops the earlier one, and its body is
+                    // inferred: the nested body returns
+                    // `::Billing::Capabilities::Refund.new`. A signature from an
+                    // earlier file stays the seed.
                     let expected = if final_signature == "accepted" && nested_last {
                         "def self.build: () -> Capabilities::Refund"
+                    } else if nested_last && !split {
+                        "def self.build: () -> Billing::Capabilities::Refund"
                     } else { "def self.build: () -> ::Capabilities::Refund" };
                     assert!(rbs.contains(expected), "{reader} {final_signature} split={split}: {rbs}");
                     assert!(rbs.contains("def self.other: () -> Capabilities::Refund"), "{rbs}");
