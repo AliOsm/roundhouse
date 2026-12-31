@@ -203,6 +203,13 @@ pub struct Model {
 }
 
 impl Model {
+    /// The name a constant one of the model's body statements writes has as a class: `Ticket::Outcome`.
+    pub fn constant_as_class(&self, item: &ModelBodyItem) -> Option<ClassId> {
+        let ModelBodyItem::Unknown { expr, .. } = item else { return None };
+        let (constant, _) = crate::class_body::constant_of(expr)?;
+        Some(ClassId(Symbol::from(format!("{}::{}", self.name.0.as_str(), constant.as_str()))))
+    }
+
     /// Validation execution order: each prepended callback goes ahead of earlier ones.
     pub fn validation_order(&self) -> impl Iterator<Item = &ModelBodyItem> {
         let prepended = |item: &&ModelBodyItem| matches!(item, ModelBodyItem::Validation { validation, .. } if validation.prepend);

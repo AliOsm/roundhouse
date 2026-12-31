@@ -1508,11 +1508,22 @@ pub fn ingest_model_value_classes(source: &[u8], file: &str, outer: &str) -> Vec
         .collect()
 }
 
+/// The class of a model's `X = Struct.new(:a)` without a block, which the model walk keeps as the model's constant.
+/// The analyzer reads the class in its place ([`crate::app::App::struct_constants_kept`]), and `session` drops it before
+/// anything is written.
+fn kept_struct_class(statement: &ruby_prism::Node<'_>, enclosing: &[ruby_prism::Node<'_>], owner: &ClassId, file: &str) -> Option<Vec<LibraryClass>> {
+    let spec = struct_constant(statement, enclosing).filter(|spec| spec.body.is_none())?;
+    struct_constant_class(owner, spec, file).ok()
+}
+
 /// The classes [`model_value_class`] statements of `owner`'s body declare,
-/// in source order.
+/// and those of the structs it keeps, in source order.
 fn model_value_classes(owner: &ClassId, class: &ruby_prism::ClassNode<'_>, file: &str) -> Vec<LibraryClass> {
     let statements = class.body().map(flatten_statements).unwrap_or_default();
-    statements.iter().filter_map(|s| model_value_class_of(s, &statements, owner, file)).flatten().collect()
+    statements.iter()
+        .filter_map(|s| model_value_class_of(s, &statements, owner, file).or_else(|| kept_struct_class(s, &statements, owner, file)))
+        .flatten()
+        .collect()
 }
 
 /// A file whose only statement is `X = Struct.new(…)` or `A::X = Struct.new(…)`,
