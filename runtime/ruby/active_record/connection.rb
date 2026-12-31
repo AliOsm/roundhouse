@@ -230,6 +230,11 @@ module ActiveRecord
     def after_commit(work)
       ActiveRecord::Base._after_commit(work)
     end
+
+    def open?
+      depth = Db._txn_depth
+      depth > 0 && ActiveRecord::Base._txn_parent_joinable?(depth)
+    end
   end
 
   class EnlistedRecord

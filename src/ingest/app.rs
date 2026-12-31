@@ -3452,6 +3452,7 @@ end
     // def sign_in_as(user)`), spliced into each test class that descends from
     // the base reopened.
     let reopened_bases = reopened_test_base_methods(vfs, dir)?;
+    app.test_base_runtime_includes = reopened_bases.runtime_includes;
 
     // Test classes left out for a base the emitted harness lacks.
     let mut unharnessed: Vec<String> = Vec::new();
@@ -22997,6 +22998,10 @@ struct ReopenedTestBases {
     /// `class ActionDispatch::IntegrationTest`), keyed by the enclosing base
     /// name with the `<Base>::` prefix stripped from the class's name/parent.
     nested: Vec<(String, LibraryClass)>,
+    /// Runtime-provided gem test helper modules (`Devise::Test::IntegrationHelpers`,
+    /// `Warden::Test::Helpers`) included into reopened Rails test bases in
+    /// `test/test_helper.rb`.
+    runtime_includes: Vec<(String, String)>,
 }
 
 /// The instance methods, constants, and nested classes `test/test_helper.rb`
@@ -23006,16 +23011,17 @@ struct ReopenedTestBases {
 fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<ReopenedTestBases> {
     let helper_rb = dir.join("test/test_helper.rb");
     if !vfs.exists(&helper_rb) {
-        return Ok(ReopenedTestBases { bases: Vec::new(), nested: Vec::new() });
+        return Ok(ReopenedTestBases { bases: Vec::new(), nested: Vec::new(), runtime_includes: Vec::new() });
     }
     let Some(source) = read_or_ledger(vfs, &helper_rb)? else {
-        return Ok(ReopenedTestBases { bases: Vec::new(), nested: Vec::new() });
+        return Ok(ReopenedTestBases { bases: Vec::new(), nested: Vec::new(), runtime_includes: Vec::new() });
     };
     let Some(classes) = unwrap_or_record(ingest_library_classes(&source, &helper_rb.display().to_string()))? else {
-        return Ok(ReopenedTestBases { bases: Vec::new(), nested: Vec::new() });
+        return Ok(ReopenedTestBases { bases: Vec::new(), nested: Vec::new(), runtime_includes: Vec::new() });
     };
     let mut reopened: Vec<LibraryClass> = Vec::new();
     let mut nested: Vec<(String, LibraryClass)> = Vec::new();
+    let mut runtime_includes: Vec<(String, String)> = Vec::new();
     let mut modules: Vec<LibraryClass> = classes.iter().filter(|lc| lc.is_module).cloned().collect();
     // Not among the classes: a module that only delegates defines nothing, and the library ingest passes it over.
     modules.extend(undefining_modules(&source, &helper_rb.display().to_string(), &modules));
@@ -23025,6 +23031,12 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
             // Ahead of the class: its own `def` of a name wins over an included module's.
             for include in lc.includes() {
                 let included = include.0.as_str().trim_start_matches("::");
+                if matches!(included, "Devise::Test::IntegrationHelpers" | "Warden::Test::Helpers") {
+                    let pair = (name.clone(), included.to_string());
+                    if !runtime_includes.contains(&pair) {
+                        runtime_includes.push(pair);
+                    }
+                }
                 reopened.extend(modules.iter().filter(|m| m.name.0.as_str().trim_start_matches("::") == included).filter_map(|m| as_test_base(m, &lc.name)));
             }
         }
@@ -23139,7 +23151,7 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
             }
         }
     }
-    Ok(ReopenedTestBases { bases: reopened, nested })
+    Ok(ReopenedTestBases { bases: reopened, nested, runtime_includes })
 }
 
 fn carry_shared_helper_nested_classes(

@@ -665,6 +665,8 @@ impl Analyzer {
                     // What was assigned, in any form the writer takes, or the stored value.
                     let raw_ty = Ty::Union { variants: vec![ty.clone(), Ty::Str, Ty::Sym, Ty::Nil].into() };
                     cls.instance_methods.entry(Symbol::from(format!("{n}_before_type_cast"))).or_insert(raw_ty);
+                } else if app.native_object_extend {
+                    cls.instance_methods.entry(Symbol::from(format!("{n}_before_type_cast"))).or_insert(Ty::Untyped);
                 }
                 let predicate = Symbol::from(format!("{n}?"));
                 cls.instance_methods.entry(predicate).or_insert(Ty::Bool);
@@ -677,6 +679,11 @@ impl Analyzer {
                 for suffix in ["_changed?", "_previously_changed?"] {
                     cls.instance_methods
                         .entry(Symbol::from(format!("{n}{suffix}")))
+                        .or_insert(Ty::Bool);
+                }
+                if app.native_object_extend {
+                    cls.instance_methods
+                        .entry(Symbol::from(format!("{n}_came_from_user?")))
                         .or_insert(Ty::Bool);
                 }
                 cls.instance_methods
@@ -1354,6 +1361,15 @@ impl Analyzer {
                 variants: vec![Ty::Str, Ty::Nil].into(),
             });
             base.instance_methods.entry(Symbol::from("audit_comment=")).or_insert(Ty::Untyped);
+        }
+        if app.native_object_extend {
+            let base = classes.entry(ClassId(Symbol::from("ActiveRecord::Base"))).or_default();
+            base.instance_methods
+                .entry(Symbol::from("attribute_came_from_user?"))
+                .or_insert(Ty::Bool);
+            base.instance_methods
+                .entry(Symbol::from("read_attribute_before_type_cast"))
+                .or_insert(Ty::Untyped);
         }
 
         // ActiveModel::Validations / Model modules + the ActiveModel::Errors

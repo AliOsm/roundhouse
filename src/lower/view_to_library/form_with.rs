@@ -2890,6 +2890,11 @@ pub(super) fn rewrite_errors_each_body(body: &Expr, var_name: &str) -> Expr {
         other => other.clone(),
     };
     let mut out = Expr::new(body.span, new_node);
+    // `TRY_FALLBACK_GUARD` shares its bit with `WRITTEN_EMPTY_PARENS` on Send/Hash;
+    // propagate it only when the expression is a `BoolOp::And`.
+    if matches!(&*body.node, ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, .. }) {
+        out.decisions |= body.decisions & crate::expr::TRY_FALLBACK_GUARD;
+    }
     out.ty = body.ty.clone();
     out.set_hint(*body.hint());
     out
