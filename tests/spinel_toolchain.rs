@@ -251,6 +251,10 @@ mod aasm;
 mod route_redirect_location_app;
 #[path = "spinel_toolchain/route_redirect_location.rs"]
 mod route_redirect_location;
+#[path = "support/respond_to_guards_app.rs"]
+mod respond_to_guards_app;
+#[path = "spinel_toolchain/respond_to_guards.rs"]
+mod respond_to_guards;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "spinel_toolchain/nested_record_form.rs"]

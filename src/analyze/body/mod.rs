@@ -2449,6 +2449,29 @@ impl<'a> BodyTyper<'a> {
         }
     }
 
+    /// Where `cond` answered `holds`, a local that said yes to `e.respond_to?(:response)` though nothing `e` can be
+    /// answers it is a value the inference has not seen: untyped, not the class the call would fail on.
+    fn untype_answering_locals(&self, cond: &Expr, holds: bool, ctx: &mut Ctx) {
+        match &*cond.node {
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. } if method.as_str() == "!" && args.is_empty() => {
+                self.untype_answering_locals(r, !holds, ctx);
+            }
+            ExprNode::BoolOp { op, left, right, .. } if holds == matches!(op, crate::expr::BoolOpKind::And) => {
+                self.untype_answering_locals(left, holds, ctx);
+                self.untype_answering_locals(right, holds, ctx);
+            }
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. } if holds && method.as_str() == "respond_to?" => {
+                if let ExprNode::Var { name, .. } = &*r.node
+                    && let Some(ExprNode::Lit { value: Literal::Sym { value: asked } }) = args.first().map(|a| &*a.node)
+                    && ctx.local_bindings.get(name).is_some_and(|ty| self.never_responds(ty, asked))
+                {
+                    ctx.local_bindings.insert(name.clone(), Ty::Untyped);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// A class object of unknown identity: any class answers a Module query
     /// as Ruby runs it, but a write through it (`define_method`) would land
     /// on whichever subclass it is, which no method table here can follow.
@@ -3350,6 +3373,7 @@ impl<'a> BodyTyper<'a> {
                     }
                     _ => seeded.clone(),
                 };
+                self.untype_answering_locals(left, matches!(op, crate::expr::BoolOpKind::And), &mut right_ctx);
                 // A narrowed `x.attr` stays valid only while `x` is not
                 // rebound or written through between the guard and the use.
                 narrowing::drop_unstable_members(&mut right_ctx, &[&*left, &*right]);
@@ -5382,17 +5406,7 @@ impl<'a> BodyTyper<'a> {
                     None => base.clone(),
                 };
                 self.narrow_class_object_readers(cond, true, &mut then_ctx);
-                // `if e.respond_to?(:response)` where nothing `e` can be answers it: the branch is for a value the
-                // inference has not seen, so `e` is untyped there rather than the class it would fail on.
-                if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*cond.node
-                    && method.as_str() == "respond_to?"
-                    && let ExprNode::Var { name, .. } = &*r.node
-                    && let Some(ExprNode::Lit { value: Literal::Sym { value: asked } }) = args.first().map(|a| &*a.node)
-                    && let Some(ty) = base.local_bindings.get(name)
-                    && self.never_responds(ty, asked)
-                {
-                    then_ctx.local_bindings.insert(name.clone(), Ty::Untyped);
-                }
+                self.untype_answering_locals(cond, true, &mut then_ctx);
                 narrowing::drop_unstable_members(&mut then_ctx, &[&*cond, &*then_branch]);
                 let t = self.analyze_expr(then_branch, &then_ctx);
                 let mut else_ctx = match &pred {
@@ -5400,6 +5414,7 @@ impl<'a> BodyTyper<'a> {
                     None => base.clone(),
                 };
                 self.narrow_class_object_readers(cond, false, &mut else_ctx);
+                self.untype_answering_locals(cond, false, &mut else_ctx);
                 narrowing::drop_unstable_members(&mut else_ctx, &[&*cond, &*else_branch]);
                 let e = self.analyze_expr(else_branch, &else_ctx);
                 // Not joined with the else branch: no value reaches it.
@@ -6208,6 +6223,7 @@ impl<'a> BodyTyper<'a> {
                                 local_ctx = narrowing::apply_narrowing(&local_ctx, &pred, false);
                             }
                             self.narrow_class_object_readers(cond, false, &mut local_ctx);
+                            self.untype_answering_locals(cond, false, &mut local_ctx);
                         }
                         // The mirror image is `unless`, which the ingest
                         // spells `if cond; <nothing>; else <diverge>; end`:
@@ -6224,6 +6240,7 @@ impl<'a> BodyTyper<'a> {
                                 local_ctx = narrowing::apply_narrowing(&local_ctx, &pred, true);
                             }
                             self.narrow_class_object_readers(cond, true, &mut local_ctx);
+                            self.untype_answering_locals(cond, true, &mut local_ctx);
                         }
                     }
                 }
