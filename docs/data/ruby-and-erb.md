@@ -248,7 +248,10 @@ as the plain Ruby they amount to:
 - `Ractor.make_shareable(value)` freezes `value` deeply and returns it,
   so it is typed as `value`. A model body's constant folding
   (`ClassConsts`) reads `NAME = Ractor.make_shareable(…)` as it reads
-  `NAME = ….freeze`, so a validation naming it still lowers. A class
+  `NAME = ….freeze`, so a validation naming it still lowers. Frozen Hash
+  integer subscript folding requires `.freeze` directly (it does not
+  treat `Ractor.make_shareable({…})` as frozen, matching
+  `is_frozen_hash`). A class
   macro's list constants look through it too, which no test pins. The
   other readers that look through `.freeze` (a library class's or the
   routes' constants, enum key lists, `delegated_type` types) do not look

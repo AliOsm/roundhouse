@@ -25474,6 +25474,11 @@ mod helper_form_record;
 mod written_partial_names_app;
 #[path = "emit_and_run/written_partial_names.rs"]
 mod written_partial_names;
+||||||| d0c71bf68c4
+#[path = "support/field_of_many_columns_app.rs"]
+mod field_of_many_columns_app;
+#[path = "emit_and_run/field_of_many_columns.rs"]
+mod field_of_many_columns;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "emit_and_run/marked_for_destruction.rs"]
@@ -26114,6 +26119,8 @@ mod read_local_names;
 
 #[path = "emit_and_run/argument_packets.rs"]
 mod argument_packets;
+#[path = "emit_and_run/frozen_hash_int_subscripts.rs"]
+mod frozen_hash_int_subscripts;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
