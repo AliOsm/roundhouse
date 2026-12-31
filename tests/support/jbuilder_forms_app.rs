@@ -44,7 +44,7 @@ fn base() -> emit_and_run::Overlay {
 end
 "##,
         )
-        .write("app/controllers/builders_controller.rb", "class BuildersController < ApplicationController\n  def show\n    @member = Member.new(\"A\", 3)\n    @none = nil\n  end\n\n  def late\n  end\n\n  def cached\n    @title = params[:title].to_s\n  end\nend\n")
+        .write("app/controllers/builders_controller.rb", "class BuildersController < ApplicationController\n  def show\n    @member = Member.new(\"A\", 3)\n    @none = nil\n  end\n\n  def late\n  end\n\n  def seen\n    @viewer = params[:viewer].to_s\n    @members = [Member.new(\"seen by #{@viewer}\", 1)]\n  end\n\n  def cached\n    @title = params[:title].to_s\n  end\nend\n")
         .write("app/views/members/_member.json.jbuilder", "json.extract! member, :name\njson.is_marked local_assigns.fetch(:marked, false)\n")
         .write(
             "app/views/builders/show.json.jbuilder",
@@ -63,12 +63,13 @@ json.no_members do
 end
 "##,
         )
+        .write("app/views/builders/seen.json.jbuilder", "viewer = @viewer\njson.array! @members, partial: \"members/member\", as: :member, cached: ->(_member) { [\"member\", viewer] }\n")
         .write("app/views/builders/cached.json.jbuilder", "json.cache_root! \"builders\" do\n  json.title @title\nend\n")
         .write("app/views/builders/late.json.jbuilder", "json.title \"t\"\njson.cache_root! \"late\" do\n  json.title \"u\"\nend\n")
         .edit(
             "config/routes.rb",
             "Rails.application.routes.draw do\n",
-            "Rails.application.routes.draw do\n  get \"/builders/show\", to: \"builders#show\", defaults: { format: :json }\n  get \"/builders/late\", to: \"builders#late\", defaults: { format: :json }\n  get \"/builders/cached\", to: \"builders#cached\", defaults: { format: :json }\n",
+            "Rails.application.routes.draw do\n  get \"/builders/show\", to: \"builders#show\", defaults: { format: :json }\n  get \"/builders/late\", to: \"builders#late\", defaults: { format: :json }\n  get \"/builders/seen\", to: \"builders#seen\", defaults: { format: :json }\n  get \"/builders/cached\", to: \"builders#cached\", defaults: { format: :json }\n",
         )
 }
 
@@ -87,6 +88,17 @@ class BuildersControllerTest < ActionDispatch::IntegrationTest
     assert_equal '{"first_name":"A","last_name":null,"list_of":[{"the_number":1},{"the_number":2}]}', Member.report
     assert_equal '{"first_name":"A","nested_part":{"inner_key":1}}', Member.stepwise
     assert_equal '{"name":"B","first_age":4}', Member.new("B", 4).to_builder.target!
+  end
+
+  test "a cache keyed by a function tells its keys apart" do
+    ActionController::Base.perform_caching = true
+    Rails.cache.clear
+    %w[a b a].each do |viewer|
+      get "/builders/seen", params: { viewer: viewer }
+      assert_equal %([{"name":"seen by #{viewer}","is_marked":false}]), response.body
+    end
+  ensure
+    ActionController::Base.perform_caching = false
   end
 
   test "cache_root! where the controller does not cache" do
@@ -111,6 +123,13 @@ class BuildersControllerTest < ActionDispatch::IntegrationTest
   test "the app's settings reach every template" do
     get "/builders/show"
     assert_equal '{"firstName":"A","nestedPart":{"innerKey":1},"rawHash":{"some_key":1},"builtMember":{"name":"A","firstAge":3},"theMember":{"name":"A","isMarked":true},"noMembers":[]}', response.body
+  end
+
+  test "and a cached template, cached or not" do
+    get "/builders/cached", params: { title: nil }
+    assert_equal '{"title":""}', response.body
+    get "/builders/seen", params: { viewer: "a" }
+    assert_equal '[{"name":"seen by a","isMarked":false}]', response.body
   end
 
   test "and every builder made in Ruby" do

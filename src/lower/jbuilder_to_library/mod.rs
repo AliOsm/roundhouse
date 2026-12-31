@@ -1036,7 +1036,7 @@ fn walk_cached_template(body: &Expr, ctx: &Ctx, built: bool) -> Option<Vec<Expr>
             io_append_call(&ctx.accumulator, var_ref(hit_var.clone())),
         ),
     ]);
-    let uncached = seq(emit_object(&inner_stmts, ctx));
+    let uncached = seq(if built { tree::walk(inner, ctx)? } else { emit_object(&inner_stmts, ctx) });
     Some(vec![if_expr(
         send(Some(helpers()), "jbuilder_caching?", Vec::new(), None, false),
         cached,
@@ -4377,13 +4377,15 @@ fn emit_array_partial(
 }
 
 /// An element's JSON read from the fragment cache, as `cached: true` keeps it by the element and `cached: ->(x) { … }` by the answer.
-fn cached_element(cached: Option<&Expr>, partial_path: &str, item: &Symbol, rendered: Expr) -> Expr {
-    let Some(cached) = cached else { return rendered };
+fn cached_element(locals: &[(Symbol, Expr)], partial_path: &str, item: &Symbol, rendered: Expr) -> Expr {
+    let given = |name: &str| locals.iter().find(|(local, _)| local.as_str() == name).map(|(_, value)| value);
+    let by = given(super::jbuilder_forms::CACHED_BY);
+    let Some(cached) = by.or(given(super::jbuilder_forms::CACHED)) else { return rendered };
     let helpers = || const_path(&[Symbol::from("ActionView"), Symbol::from("ViewHelpers")]);
-    let is_proc = matches!(&*cached.node, ExprNode::Lambda { .. })
-        || matches!(&cached.ty, Some(crate::ty::Ty::Fn { .. }))
-        || matches!(&*cached.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if matches!(method.as_str(), "lambda" | "proc"));
-    let key = if is_proc { send(Some(cached.clone()), "call", vec![var_ref(item.clone())], None, true) } else { var_ref(item.clone()) };
+    let key = match by {
+        Some(by) => send(Some(by.clone()), "call", vec![var_ref(item.clone())], None, true),
+        None => var_ref(item.clone()),
+    };
     let block = ExprNode::Lambda {
         extra_params: Vec::new(),
         rest_param: None,
@@ -4396,7 +4398,7 @@ fn cached_element(cached: Option<&Expr>, partial_path: &str, item: &Symbol, rend
     let kept = send(Some(helpers()), "jbuilder_cached", vec![lit_str(partial_path.to_string()), key], Some(Expr::new(Span::synthetic(), block)), true);
     // The key is worked out only where the controller caches, and an option that is not written out only says whether to.
     let caching = send(Some(helpers()), "jbuilder_caching?", Vec::new(), None, true);
-    let cond = if is_proc || matches!(&*cached.node, ExprNode::Lit { .. }) {
+    let cond = if by.is_some() || matches!(&*cached.node, ExprNode::Lit { .. }) {
         caching
     } else {
         Expr::new(
@@ -4428,8 +4430,7 @@ fn emit_present_array_partial(
 
     let mut all = vec![(item_var.clone(), var_ref(item_var.clone()))];
     all.extend(locals.iter().cloned());
-    let cached = locals.iter().find(|(name, _)| name.as_str() == super::jbuilder_forms::CACHED).map(|(_, value)| value);
-    let partial_call = cached_element(cached, partial_path, item_var, partial_call(partial_path, all, ctx));
+    let partial_call = cached_element(locals, partial_path, item_var, partial_call(partial_path, all, ctx));
 
     let block = Expr::new(
         Span::synthetic(),
@@ -5028,7 +5029,7 @@ fn partial_call_with(
     n: usize,
     ctx: &Ctx,
 ) -> (Vec<Expr>, Expr) {
-    let locals: Vec<(Symbol, Expr)> = locals.into_iter().filter(|(name, _)| name.as_str() != super::jbuilder_forms::CACHED).collect();
+    let locals: Vec<(Symbol, Expr)> = locals.into_iter().filter(|(name, _)| !super::jbuilder_forms::is_cached(name.as_str())).collect();
     let (mod_path, method) = partial_target(partial_path, &ctx.resource_dir, &ctx.partials.stems);
     let key = partial_key(&mod_path, &method);
     let mut bind: Vec<Expr> = Vec::new();
@@ -5177,7 +5178,7 @@ fn partial_params(app: &App) -> PartialParams {
     for (_, sites) in &edges {
         for PartialSite { key, locals, .. } in sites {
             let entry = bound.entry(key.clone()).or_default();
-            for (n, _) in locals.into_iter().filter(|(n, _)| n.as_str() != super::jbuilder_forms::CACHED) {
+            for (n, _) in locals.into_iter().filter(|(n, _)| !super::jbuilder_forms::is_cached(n.as_str())) {
                 let n = Symbol::from(crate::naming::safe_local(n.as_str()));
                 if !entry.contains(&n) {
                     entry.push(n);

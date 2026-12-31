@@ -143,10 +143,13 @@ class Jbuilder
   # The same of a partial that has formatted its keys itself.
   def merge_formatted!(text)
     formatter = @formatter
+    ignore_nil = @ignore_nil
     @formatter = nil
+    @ignore_nil = false
     merge_json!(text)
   ensure
     @formatter = formatter
+    @ignore_nil = ignore_nil
   end
 
   def self.collection?(value)

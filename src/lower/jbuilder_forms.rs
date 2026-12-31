@@ -9,8 +9,14 @@ use crate::ident::Symbol;
 use crate::span::Span;
 use crate::ty::Ty;
 
-/// The local that carries `cached:`; `jbuilder_to_library` takes it out before the partial is called.
+/// The locals that carry `cached:`, a flag and a function of the element apart: one bound ahead of the loop is a variable by then, and
+/// a function taken for a flag would keep every key it tells apart as one. `jbuilder_to_library` takes them out of the partial's call.
 pub(crate) const CACHED: &str = "__jb_cached";
+pub(crate) const CACHED_BY: &str = "__jb_cached_by";
+
+pub(crate) fn is_cached(name: &str) -> bool {
+    name == CACHED || name == CACHED_BY
+}
 
 pub fn apply(app: &mut App, target: BuildTarget) {
     let ruby_family = matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel);
@@ -50,8 +56,19 @@ fn rewrite(e: &mut Expr, known: &Known<'_>, dir: &str, ruby_family: bool) {
         let has = |name: &str| entries.iter().any(|(k, _)| is_key(k, name));
         // Not beside `locals:`, which is then not all the partial is given.
         if has("partial") && has("as") && !has("locals") && let Some((key, value)) = entries.iter_mut().find(|(k, _)| is_key(k, "cached")) {
-            if !matches!(&*value.node, ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil }) {
-                *key = symbol(CACHED, key.span);
+            let flag = |t: &Ty| matches!(t, Ty::Bool | Ty::Nil);
+            let name = match (&*value.node, &value.ty) {
+                (ExprNode::Lit { value: Literal::Bool { value: true } }, _) => Some(CACHED),
+                (ExprNode::Lit { .. }, _) => None,
+                (ExprNode::Lambda { .. }, _) | (_, Some(Ty::Fn { .. })) => Some(CACHED_BY),
+                (ExprNode::Send { recv: None, method, block: Some(_), .. }, _) if matches!(method.as_str(), "lambda" | "proc") => Some(CACHED_BY),
+                (_, Some(Ty::Union { variants })) if variants.iter().all(flag) => Some(CACHED),
+                (_, Some(ty)) if flag(ty) => Some(CACHED),
+                // Rendered each time: which of the two it is, is not known.
+                _ => None,
+            };
+            if let Some(name) = name {
+                *key = symbol(name, key.span);
             }
         }
     }
@@ -63,7 +80,8 @@ fn by_name(args: &mut Vec<Expr>, (plain, partials): &Known<'_>, dir: &str) {
     let class = id.0.as_str().to_string();
     let Some(named) = plain.get(&class).filter(|_| args.len() <= 2) else { return };
     let (mut path, mut element) = super::jbuilder_to_library::model_partial_path(&class, dir);
-    if let Some(named) = named.as_ref().filter(|named| !path.ends_with(named.as_str())) {
+    let (conventional, _) = super::jbuilder_to_library::model_partial_path(&class, "");
+    if let Some(named) = named.as_ref().filter(|named| **named != conventional) {
         element = Symbol::from(named.rsplit('/').next().unwrap_or(named));
         // Under the controller's namespace first, as Action View merges its prefix into the path.
         let own = dir.rsplit_once('/').map(|(namespace, _)| format!("{namespace}/{named}")).filter(|own| partials.contains(&partial_file(own)));

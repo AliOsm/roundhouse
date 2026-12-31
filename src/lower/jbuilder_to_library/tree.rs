@@ -201,6 +201,10 @@ pub(super) fn rewrite(e: &mut Expr, ctx: &Ctx) -> Option<()> {
     let (name, mut args, mut block) = (method.as_str().to_string(), args.clone(), block.clone());
     for arg in &mut args {
         rewrite(arg, ctx)?;
+        // As the text's values are; a builder made in Ruby is in a body whose routes are settled already.
+        if !ctx.template.is_empty() {
+            *arg = super::rewrite_h_escape(&super::rewrite_route_helpers(arg, ctx));
+        }
     }
     if let Some(block) = &mut block {
         let ExprNode::Lambda { params, extra_params, rest_param: None, body, .. } = &mut *block.node else { return None };
@@ -288,7 +292,8 @@ fn statement(name: &str, mut args: Vec<Expr>, block: Option<Expr>, ctx: &Ctx) ->
         ("cache!" | "cache_if!" | "cache_root!", _, Some(block)) if takes(&block, 0) => {
             let ExprNode::Lambda { body, .. } = *block.node else { return None };
             // The arguments first, as Ruby evaluates them whether or not anything is cached.
-            args.retain(|arg| !super::is_literal_value(arg));
+            // Not an option or a key that only reads (`expires_in: 5.minutes`), which nothing here uses.
+            args.retain(|arg| !super::is_literal_value(arg) && !super::only_reads(arg));
             for arg in &mut args {
                 // Not left as keywords, which stand only in a call.
                 if let ExprNode::Hash { kwargs, .. } = &mut *arg.node {
