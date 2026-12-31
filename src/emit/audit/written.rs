@@ -128,7 +128,8 @@ impl Renders {
     }
 
     fn names(&mut self, node: &ruby_prism::Node<'_>) {
-        if let Some(name) = const_text(node).map(|n| n.trim_start_matches("::").to_string()).filter(|n| of_views(n)) {
+        // Not `Views` alone, which the runtime names to look a template up in it.
+        if let Some(name) = const_text(node).map(|n| n.trim_start_matches("::").to_string()).filter(|n| n.starts_with("Views::")) {
             self.whole.insert(name);
         }
     }
@@ -154,10 +155,6 @@ impl<'pr> Visit<'pr> for Renders {
     }
 
     fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
-        self.names(&node.as_node());
-    }
-
-    fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
         self.names(&node.as_node());
     }
 
