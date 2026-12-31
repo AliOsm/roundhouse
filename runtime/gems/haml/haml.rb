@@ -42,10 +42,15 @@ module ActionView
       merged
     end
 
+    # No name a page can give: it is taken out before the names are written.
+    HAML_MERGED = "\0merged"
+
     # Haml keeps these four as lists inside `data:` too, so an id there is written `[1, 2]`, and one alone `[1]`.
     def self.haml_nested_merge(first, rest)
-      merged = {}
-      [first, rest].each do |attrs|
+      # A third Hash adds to the lists the first two left, not a list around them.
+      given = first.key?(HAML_MERGED) ? [rest] : [first, rest]
+      merged = first.key?(HAML_MERGED) ? first.dup : { HAML_MERGED => true }
+      given.each do |attrs|
         attrs.each do |k, v|
           name = k.to_s
           kept = name == "id" || name == "class" || name == "data" || name == "aria"
@@ -97,7 +102,7 @@ module ActionView
     def self.haml_nested(name, attrs)
       out = {}
       attrs.each do |k, v|
-        next if v.equal?(attrs)
+        next if v.equal?(attrs) || k == HAML_MERGED
         inner = k.nil? ? name : "#{name}-#{k.to_s.tr("_", "-")}"
         if v.is_a?(Hash)
           out.merge!(haml_nested(inner, v))

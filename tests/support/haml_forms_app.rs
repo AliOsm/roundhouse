@@ -152,6 +152,7 @@ three' }
 %p{ class: %w[col-#{7}] }
 %p{ data: {}, aria: {} }
 %p{ @first, @rest }
+%p{ @first, @rest, { data: { id: 4 } } }
 :plain
   hello #@who &
 :escaped
@@ -187,7 +188,7 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
       "s</h1>\n<a href=\"x\" title=\"y\">\# not one</a>\n<i lang=\"d \# e\" title=\"a\n\# b\nc\"></i>\n",
       "t</h1>\n<p class=\"\"></p>\n",
       "u</h1>\n<i a=\"1\" title=\"3\"></i>\n<i b=\"2\"></i>\n<i class=\"d loan\" id=\"loan_new\"></i>\n",
-      "v</h1>\n<p title=\"a,b\"></p>\n<p lang=\"y\" title=\"x\"></p>\n<p class=\"col-\#{7}\"></p>\n<p></p>\n<p data-id=\"[1, 2]\" data-x-y=\"3\"></p>\nhello <w> &\n\nA &amp; &lt;w&gt; &lt;w&gt;\n"
+      "v</h1>\n<p title=\"a,b\"></p>\n<p lang=\"y\" title=\"x\"></p>\n<p class=\"col-\#{7}\"></p>\n<p></p>\n<p data-id=\"[1, 2]\" data-x-y=\"3\"></p>\n<p data-id=\"[1, 2, 4]\" data-x-y=\"3\"></p>\nhello <w> &\n\nA &amp; &lt;w&gt; &lt;w&gt;\n"
     ], forms
   end
 end

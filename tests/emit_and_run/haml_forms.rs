@@ -42,5 +42,6 @@ fn a_target_without_hamls_runtime_reports_what_needs_it() {
     assert_eq!(reported("- list = [\"a\", \"b\"]\n%p{ title: list }\n"), 1);
     assert_eq!(reported("%p{ data: { a: { b: 1 } } }\n"), 1);
     assert_eq!(reported("%i[Loan.new]\n"), 1);
-    assert_eq!(reported("%p{ data: {}, aria: {}, title: \"t\" }\n"), 0);
+    let written = app().write("app/views/loans/index.html.haml", "%p{ data: {}, aria: {}, title: \"t\" }\n").emit(BuildTarget::Rust).1;
+    assert!(!written.iter().any(|e| e.contains("index.html.haml")), "{written:#?}");
 }

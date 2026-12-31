@@ -701,6 +701,9 @@ impl Compiler {
             }
             Some(body) => {
                 self.text(&format!("<{tag}"));
+                if !parses(body) {
+                    return unsupported("haml attributes that don't parse");
+                }
                 let given_whole = hashes(body);
                 let mut body = body.clone();
                 let mut before = String::new();
@@ -866,6 +869,11 @@ struct Group {
 struct PairKey {
     name: String,
     value_is_hash: bool,
+}
+
+/// In a method that takes everything, where a template may `yield` and pass a bare `**` on.
+fn parses(body: &str) -> bool {
+    ruby_prism::parse(format!("def _(*, **, &)\n_({body}\n)\nend").as_bytes()).errors().next().is_none()
 }
 
 /// `body` read as the arguments of a call, which is what haml makes of it.
@@ -1375,6 +1383,17 @@ mod tests {
         ] {
             let (ruby, _) = compile_haml_mapped(page);
             assert!(ruby.contains(writes), "{page}:\n{ruby}");
+        }
+    }
+
+    #[test]
+    fn attributes_ruby_cannot_read_are_reported() {
+        for page in ["%p{ class: [ }", "%p{ class: [1 }", "%p{ a: }}"] {
+            let (ruby, _) = compile_haml_mapped(page);
+            assert!(!ruby.contains("haml_attrs"), "{page}:\n{ruby}");
+        }
+        for page in ["%p{ class: yield }", "%p{ **given, a: 1 }", "%p{ a:, b: 1 }"] {
+            assert!(compile_haml_mapped(page).0.contains("haml_attrs"), "{page}");
         }
     }
 

@@ -2,6 +2,7 @@ module ActionView
   module ViewHelpers
     def self.haml_attrs: (untyped attrs) -> String
     def self.haml_merge: (untyped first, untyped rest) -> Hash[String, untyped]
+    HAML_MERGED: String
     def self.haml_nested_merge: (untyped first, untyped rest) -> Hash[String, untyped]
     def self.haml_object: (untyped object, ?untyped prefix) -> Hash[String, untyped]
     def self.haml_underscore: (String name) -> String
