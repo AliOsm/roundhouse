@@ -209,6 +209,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_01_01_000001) do
     t.string "public_key"
     t.text "answers"
     t.text "pending_answers"
+    t.text "det_metadata"
     t.text "metadata"
     t.text "settings"
     t.datetime "created_at", null: false
@@ -263,9 +264,11 @@ end
 
   attribute :answers, :json, default: -> { {} }
   attribute :pending_answers, :json
+  attribute :det_metadata, :json
   attribute :metadata, :json
   attribute :settings, :json, default: -> { {} }
   encrypts :answers, :pending_answers
+  encrypts :det_metadata, deterministic: true
 
   # Domain method overriding 0-arg AR#changed? with a 1-arg signature.
   def changed?(pair)
@@ -322,6 +325,7 @@ raise "default answers not Hash: #{a.answers.inspect}" unless a.answers == {}
 raise "default pending_answers not nil: #{a.pending_answers.inspect}" unless a.pending_answers.nil?
 a.merge_answers("q1" => 5)
 a.pending_answers = { "q2" => 3 }
+a.det_metadata = "secret-text"
 a.metadata = { "a" => 1 }
 a.settings = { "s" => 2 }
 a.save!
@@ -329,11 +333,21 @@ a.save!
 reloaded = Article.find(a.id)
 raise "reloaded answers mismatch: #{reloaded.answers.inspect}" unless reloaded.answers == { "q1" => 5 }
 raise "reloaded pending mismatch: #{reloaded.pending_answers.inspect}" unless reloaded.pending_answers == { "q2" => 3 }
+raise "reloaded det_metadata mismatch: #{reloaded.det_metadata.inspect}" unless reloaded.det_metadata == "secret-text"
 raise "reloaded metadata mismatch: #{reloaded.metadata.inspect}" unless reloaded.metadata == { "a" => 1 }
 raise "reloaded settings mismatch: #{reloaded.settings.inspect}" unless reloaded.settings == { "s" => 2 }
 raise "custom changed?(pair) broken" unless reloaded.changed?([1, 2]) && !reloaded.changed?([1, 1])
 
-# Unencrypted `attribute :col, :json` over text columns decodes in `pluck` and encodes Hashes in `where`.
+# Both encrypted and unencrypted `attribute :col, :json` over text columns decode in `pluck`,
+# and `where` encodes both scalar and Hash values (including deterministic encrypted JSON).
+plucked_answers = Article.where(id: a.id).pluck(:answers)
+raise "plucked encrypted answers not decoded Hash: #{plucked_answers.inspect}" unless plucked_answers == [{ "q1" => 5 }]
+plucked_pending = Article.where(id: a.id).pluck(:pending_answers)
+raise "plucked encrypted pending_answers not decoded Hash: #{plucked_pending.inspect}" unless plucked_pending == [{ "q2" => 3 }]
+plucked_det = Article.where(id: a.id).pluck(:det_metadata)
+raise "plucked deterministic encrypted det_metadata mismatch: #{plucked_det.inspect}" unless plucked_det == ["secret-text"]
+where_det = Article.where(det_metadata: "secret-text").pluck(:id)
+raise "where(det_metadata: String) failed: #{where_det.inspect}" unless where_det == [a.id]
 plucked_meta = Article.where(id: a.id).pluck(:metadata)
 raise "plucked metadata not decoded Hash: #{plucked_meta.inspect}" unless plucked_meta == [{ "a" => 1 }]
 plucked_settings = Article.where(id: a.id).pluck(:settings)
@@ -343,9 +357,18 @@ raise "where(metadata: Hash) failed: #{where_meta.inspect}" unless where_meta ==
 where_settings = Article.where(settings: { "s" => 2 }).pluck(:id)
 raise "where(settings: Hash) failed: #{where_settings.inspect}" unless where_settings == [a.id]
 
+scalar = Article.create!(title: "Scalar", metadata: "text", settings: "text", public_key: "art-scalar")
+raise "where(metadata: String) failed" unless Article.where(metadata: "text").count == 1
+raise "where(settings: String) failed" unless Article.where(settings: "text").count == 1
+raise "where(metadata: Array) failed" unless Article.where(metadata: ["text", { "a" => 1 }]).count == 2
+raise "pluck scalar metadata failed" unless Article.where(id: scalar.id).pluck(:metadata) == ["text"]
+raise "pluck scalar settings failed" unless Article.where(id: scalar.id).pluck(:settings) == ["text"]
+scalar.destroy!
+
 # Default persists on save without reading first, and updates work despite overridden changed?(pair).
 b = Article.create!(title: "Beta", public_key: "art-2")
 raise "persisted default mismatch: #{Article.find(b.id).answers.inspect}" unless Article.find(b.id).answers == {}
+raise "pluck persisted default + nil mismatch" unless Article.where(id: b.id).pluck(:answers, :pending_answers) == [[{}, nil]]
 b.update!(title: "Beta2")
 raise "update failed" unless Article.find(b.id).title == "Beta2"
 

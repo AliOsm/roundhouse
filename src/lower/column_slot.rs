@@ -621,26 +621,7 @@ impl<'a> ColumnSlot<'a> {
 
     fn encrypted_load(&self, opts: super::encrypts::EncryptedOpts) -> Expr {
         let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
-        let det = with_ty(
-            Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Bool { value: opts.deterministic } }),
-            Ty::Bool,
-        );
-        let support_unencrypted = match opts.support_unencrypted_data {
-            Some(b) => with_ty(
-                Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Bool { value: b } }),
-                Ty::Bool,
-            ),
-            None => with_ty(
-                Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Nil }),
-                Ty::Nil,
-            ),
-        };
-        let decrypted = ar_encryption(
-            Span::synthetic(),
-            "decrypt_column",
-            vec![self.stored(), det, support_unencrypted],
-            slot_ty,
-        );
+        let decrypted = decrypt_column_call(Span::synthetic(), self.stored(), opts, slot_ty);
         match self.encrypted_cast {
             Some(cast) => cast.read_cast_expr(Span::synthetic(), decrypted),
             None => decrypted,
@@ -1078,6 +1059,26 @@ pub(crate) fn encrypt_query_values_call(
             support_unencrypted,
         ],
         Ty::Array { elem: Ty::Str.into() },
+    )
+}
+
+/// `ActiveRecord::Encryption.decrypt_column(raw, deterministic, support_unencrypted)`
+pub(crate) fn decrypt_column_call(
+    span: Span,
+    raw: Expr,
+    opts: super::encrypts::EncryptedOpts,
+    ty: Ty,
+) -> Expr {
+    let lit_bool = |b| with_ty(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Bool { value: b } }), Ty::Bool);
+    let support_unencrypted = match opts.support_unencrypted_data {
+        Some(b) => lit_bool(b),
+        None => with_ty(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil }), Ty::Nil),
+    };
+    ar_encryption(
+        span,
+        "decrypt_column",
+        vec![raw, lit_bool(opts.deterministic), support_unencrypted],
+        ty,
     )
 }
 
