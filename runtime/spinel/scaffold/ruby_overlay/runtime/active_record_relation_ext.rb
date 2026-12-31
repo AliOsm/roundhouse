@@ -483,14 +483,14 @@ module ActiveRecord
 
     def find_by(conditions = nil, *args, **kwargs)
       if conditions.is_a?(String) || conditions.is_a?(Array)
-        return where(conditions, *args).limit(1).first
+        return where(conditions, *args).take
       end
       if conditions.nil? && !kwargs.empty?
-        return where(kwargs).limit(1).first
+        return where(kwargs).take
       end
       if conditions.is_a?(Hash)
         conds = kwargs.empty? ? conditions : conditions.merge(kwargs)
-        return where(conds).limit(1).first
+        return where(conds).take
       end
       rh_shared_find_by(conditions)
     end

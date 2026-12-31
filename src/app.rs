@@ -1417,17 +1417,37 @@ impl MixinKind {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct PagyConfig {
-    /// `require "pagy/extras/overflow"`'s mode: `empty_page` (the extra's
-    /// own default) unless a `Pagy::DEFAULT[:overflow] =` names another.
-    /// `None` without the extra, where the gem raises past the end.
+    /// Pagy 9: `require "pagy/extras/overflow"`'s mode: `empty_page` (the
+    /// extra's own default) unless a `Pagy::DEFAULT[:overflow] =` names
+    /// another. `None` without the extra, where the gem raises past the end.
     pub overflow: Option<String>,
-    /// `require "pagy/extras/array"`: `pagy_array` exists.
+    /// Pagy 9: `require "pagy/extras/array"`: `pagy_array` exists.
     pub array: bool,
-    /// `Pagy::DEFAULT[:limit] =`, an Integer literal of at least 1.
-    pub limit: Option<i64>,
-    /// What the initializers set that this model does not read: another
-    /// extra, another `Pagy::DEFAULT` key, a value that is not a literal.
-    pub unmodeled: Vec<(crate::span::Span, String)>,
+    /// Pagy 9: `Pagy::DEFAULT[:limit] =`, an Integer literal of at least 1.
+    pub default_limit: Option<i64>,
+    /// Pagy 9: every `Pagy::DEFAULT[...] =` write (reported as `FrozenError`
+    /// on Pagy 43).
+    pub default_writes: Vec<(crate::span::Span, String)>,
+    /// Pagy 9: every `require "pagy/extras/..."` (reported as `LoadError` on
+    /// Pagy 43).
+    pub extra_requires: Vec<(crate::span::Span, String)>,
+    /// Pagy 9: unmodeled settings (other extra, other `Pagy::DEFAULT` key, or
+    /// non-literal value).
+    pub unmodeled_v9: Vec<(crate::span::Span, String)>,
+    /// Pagy 43: `Pagy::OPTIONS[:limit] =`, an Integer literal of at least 1
+    /// before `Pagy::OPTIONS.freeze`.
+    pub options_limit: Option<i64>,
+    /// Pagy 43: whether a top-level unconditional `Pagy::OPTIONS.freeze` was
+    /// seen in `config/initializers/`.
+    pub options_frozen: bool,
+    /// Every occurrence of `Pagy::OPTIONS` across initializers,
+    /// `config/environments/*.rb`, `config/application.rb`, and engine
+    /// initializers (reported as `NameError` on Pagy 9).
+    pub options_writes: Vec<(crate::span::Span, String)>,
+    /// Pagy 43: unmodeled/invalid `Pagy::OPTIONS` occurrences (nested,
+    /// conditional, non-`:limit`, write after `.freeze`, `store`/`merge!`/etc.,
+    /// or any occurrence outside host `config/initializers/`).
+    pub unmodeled_v43: Vec<(crate::span::Span, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -1883,21 +1903,6 @@ impl App {
             .map(|(m, set)| (m, set.into_iter().next().unwrap()))
             .collect()
     }
-    /// Whether `model` is a plain Ruby class on the model path: its chain of app superclasses ends in a class with
-    /// none (`include ActiveModel::Model`, or a subclass of such a form). An Active Record model's ends in
-    /// `ApplicationRecord`, which `ActiveRecord::Base` follows.
-    pub(crate) fn is_plain_ruby_model(&self, model: &crate::dialect::Model) -> bool {
-        let mut current = model;
-        for _ in 0..32 {
-            let Some(parent) = &current.parent else { return true };
-            match self.models.iter().find(|m| m.name == *parent) {
-                Some(next) => current = next,
-                None => return false,
-            }
-        }
-        false
-    }
-
     /// The path a span's file was read from (`sources[n - 1]`), for an app
     /// whose ingest has finished; `None` for the synthetic `FileId(0)`.
     pub fn source_path(&self, file: crate::span::FileId) -> Option<&str> {

@@ -489,6 +489,14 @@ pub(super) fn emit_library_class_decls_for_target(app: &App, cruby: bool) -> Vec
         });
         lms
     };
+    let mut data_blocks_by_owner: HashMap<PathBuf, Vec<&LibraryClass>> = HashMap::default();
+    for block in &data_blocks {
+        let owner = file_owner(block.name.0.as_str(), app, classes);
+        data_blocks_by_owner
+            .entry(super::class_paths::class_rb(&owner))
+            .or_default()
+            .push(*block);
+    }
     let files = super::par_render::map(app, classes, &roots, |(lc, kids)| {
         let lc: &LibraryClass = lc;
         // `underscore`, not `snake_case`: a namespaced reopen
@@ -498,12 +506,14 @@ pub(super) fn emit_library_class_decls_for_target(app: &App, cruby: bool) -> Vec
         // Makefile's dependency list.
         let out_path = super::class_paths::class_rb(lc.name.0.as_str());
         let mut files = if kids.is_empty() {
-            emit_library_class_pair_in(lc, app, classes, &lowered_models, &factories, out_path)
+            emit_library_class_pair_in(lc, app, classes, &lowered_models, &factories, out_path.clone())
         } else {
-            emit_library_class_with_nested(lc, kids, app, classes, &lowered_models, &factories, out_path)
+            emit_library_class_with_nested(lc, kids, app, classes, &lowered_models, &factories, out_path.clone())
         };
-        for block in &data_blocks {
-            splice_data_block(&mut files, block, app, classes, &lowered_models, &factories);
+        if let Some(blocks) = data_blocks_by_owner.get(&out_path) {
+            for block in blocks {
+                splice_data_block(&mut files, block, app, classes, &lowered_models, &factories);
+            }
         }
         files
     })
@@ -2940,6 +2950,9 @@ fn splice_data_block(
     let owner = file_owner(name, app, classes);
     let owner_rb_path = super::class_paths::class_rb(&owner);
     let owner_rbs_path = super::class_paths::class_rbs(&owner);
+    if !files.iter().any(|file| file.path == owner_rb_path || file.path == owner_rbs_path) {
+        return;
+    }
     let depth = name.split("::").count();
     let last = name.rsplit("::").next().unwrap_or(name);
     let indent = "  ".repeat(depth - 1);
@@ -4882,7 +4895,12 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     // and `Widget.where.not(...)` reaches Base.where with no argument.
     // Keep the whole-app gate consistent with the per-body gate below.
     let mut wants_model_chain = false;
-    crate::lower::for_each_hook_body_ref(app, &mut |body| {
+    // Not the hook bodies alone, which leave out the views: `render @shelf.books.order(:title)` may be the app's only chain.
+    let each_body = |visit: &mut dyn FnMut(&crate::expr::Expr)| {
+        crate::lower::for_each_hook_body_ref(app, &mut |body| visit(body));
+        app.views.iter().for_each(|view| visit(&view.body));
+    };
+    each_body(&mut |body| {
         wants_model_chain = wants_model_chain
             || crate::lower::scope_chain::mentions_model_chain_start(body, &models);
     });
@@ -4900,7 +4918,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     // why it never showed there).
     let mut wants_assoc_lookup = false;
     let mut wants_cardinality = false;
-    crate::lower::for_each_hook_body_ref(app, &mut |body| {
+    each_body(&mut |body| {
         wants_cardinality = wants_cardinality || crate::lower::scope_chain::mentions_assoc_cardinality(body, &assocs);
         wants_assoc_lookup = wants_assoc_lookup
             || crate::lower::scope_chain::mentions_assoc_lookup(body, &assocs)
@@ -9443,7 +9461,7 @@ pub(crate) fn is_view_helper_markup(method: &str) -> bool {
         method,
         "auto_link" | "sanitize" | "sanitize_with" | "sanitize_allowing" | "sanitize_action_text_content" | "simple_format"
             | "highlight" | "strip_tags" | "csrf_meta_tags" | "csp_meta_tag" | "javascript_importmap_tags"
-            | "turbo_stream_from" | "tag" | "tag_html" | "content_tag_pre" | "time_select_html" | "image_tag_around"
+            | "turbo_stream_from" | "tag" | "tag_html" | "content_tag_pre" | "time_select_html" | "date_select_html" | "image_tag_around"
             | "button_to_html" | "render_yield" | "get_yield" | "get_slot" | "html_escape" | "escape_once" | "cdata_section"
     )
 }
@@ -21165,6 +21183,12 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                             crate::schema::ColumnType::Float => "cast_float",
                             crate::schema::ColumnType::Decimal { .. } => "cast_decimal",
                             crate::schema::ColumnType::Boolean => "cast_boolean",
+                            // Only where an app's writer hands it on: another text is cast before its writer is called.
+                            crate::schema::ColumnType::String { .. } | crate::schema::ColumnType::Text
+                                if crate::lower::model_to_library::schema::app_writer_casts_below(model, c) =>
+                            {
+                                "cast_string"
+                            }
                             _ => return None,
                         };
                         Some((c.name.clone(), cast))
@@ -21172,6 +21196,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                     .collect()
             })
             .unwrap_or_default();
+        let handed_on: BTreeSet<Symbol> = casts.iter().filter(|(_, cast)| **cast == "cast_string").map(|(col, _)| col.clone()).collect();
         let mut scales: HashMap<Symbol, i64> = table.map(|t| crate::lower::model_to_library::schema::decimal_scales(t).into_iter().collect()).unwrap_or_default();
         // A model's `attribute :name, :type` writers cast as ActiveModel's
         // types do, as `ingest::active_model_attributes` casts a plain
@@ -21222,7 +21247,8 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
         }
         // Columns only: an ActiveModel attribute has no `_before_type_cast`,
         // so its check reads the cast value (`"abc"` is 0, Rails 8.1.4).
-        checked.retain(|c| casts.contains_key(c) && table.is_some_and(|t| t.columns.iter().any(|col| col.name == *c)));
+        // Nor does a text an app's writer hands on keep its input: it may have been changed in place since.
+        checked.retain(|c| casts.contains_key(c) && !handed_on.contains(c) && table.is_some_and(|t| t.columns.iter().any(|col| col.name == *c)));
         // A column held unset until assigned has a method writer over its
         // `@<col>_raw` slot (`validations::hold_unset_presence_columns`).
         let held: Vec<Symbol> = crate::lower::validations::held_unset_columns(&app.models, &app.schema)
@@ -21298,6 +21324,12 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                 cast_to_scale(value, *scale);
             }
             widen_cast_writer_signature(m);
+            // What the app's `super` answers: the value as it was given.
+            if handed_on.contains(&col) {
+                let given = sp_expr(ExprNode::Var { id: crate::ident::VarId(0), name: param.clone() });
+                let write = std::mem::replace(&mut m.body, sp_expr(ExprNode::Lit { value: Literal::Nil }));
+                m.body = sp_expr(ExprNode::Seq { exprs: vec![write, given] });
+            }
             cast_cols.insert(col.clone());
             if checked.contains(&col) {
                 let keep_raw = sp_expr(ExprNode::Assign {
@@ -23712,7 +23744,7 @@ def self._preload_batch_{name}(records)
   end
   variants = {variations}
   records.each do |r|
-    att = ActiveStorage::Attached.new("{owner}".freeze, r.id, "{attr}".freeze, variants)
+    att = ActiveStorage::Attached.new("{owner}".freeze, r.id, "{attr}".freeze, variants, r)
     found = att_ids[r.id]
     if found.nil?
       att._preload_row(0, nil)

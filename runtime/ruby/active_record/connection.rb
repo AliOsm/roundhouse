@@ -2830,11 +2830,9 @@ module ActiveRecord
       all.without(*records)
     end
 
-    # `User.take` — the Rails 8 authentication generator's tests set up
-    # with it (`setup { @user = User.take }`), so the Rails Guides store
-    # reaches here. Same row as `first` under SQLite; see Relation#take.
+    # Like Relation#take, leave the order to the database.
     def self.take
-      ActiveRecord::Relation.new(self).first
+      ActiveRecord::Relation.new(self).take
     end
 
     # The Relation load path's Hash fallback for a hand-written model
