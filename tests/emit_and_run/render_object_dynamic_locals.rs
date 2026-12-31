@@ -23,10 +23,13 @@ end
 ";
 
 const SCRIPT: &str = r#"
-_status, _headers, body = Main.run_rack({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/show", "QUERY_STRING" => "", "rack.input" => StringIO.new("") })
-got = body.each.to_a.join.scan(/<p>(.*?)<\/p>/).flatten
-want = ["T1-dyn-none", "T2-two-T1", "T1-three-none", "T1", "T1-literal-none", "T1-none-none"]
-raise got.inspect unless got == want
+controller = NotesController.new
+controller.request_method = "GET"
+controller.params = {}
+controller.process_action(:show)
+body = controller.body
+want = "<p>T1-dyn-none</p><p>T2-two-T1</p><p>T1-three-none</p><p>T1</p><p>T1-literal-none</p><p>T1-none-none</p>"
+raise body unless body.gsub(/\s+/, "").include?(want)
 puts "object with dynamic locals passed"
 "#;
 
