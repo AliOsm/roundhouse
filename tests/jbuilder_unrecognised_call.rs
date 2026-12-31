@@ -68,17 +68,6 @@ const TEMPLATES: &[(&str, &str)] = &[
         "set_block_param",
         "json.count @widgets.size\njson.set!(:gadget) do |g|\n  g.name \"g\"\nend\n",
     ),
-    // An inline partial whose `cached:` is a call: jbuilder evaluates
-    // it (and raises `RuntimeError: bad` here); the lowered call to the
-    // partial would not. Both spellings.
-    (
-        "partial_cached_call",
-        "json.count @widgets.size\njson.gadget @widgets.first, partial: \"widgets/widget\", as: :widget, cached: raise(\"bad\")\n",
-    ),
-    (
-        "set_partial_cached_call",
-        "json.count @widgets.size\njson.set! :gadget, @widgets.first, partial: \"widgets/widget\", as: :widget, cached: raise(\"bad\")\n",
-    ),
     // A partial path built at run time is lowered to a switch over the
     // partials it may name (#360) only with some fixed text, outside the
     // collection form. These stay refused.
@@ -89,6 +78,18 @@ const TEMPLATES: &[(&str, &str)] = &[
     (
         "dynamic_partial_no_text",
         "json.count @widgets.size\njson.partial! \"#{@widgets.first.name}\", widget: @widgets.first\n",
+    ),
+];
+
+/// An inline partial whose `cached:` is a call: jbuilder evaluates it, and it raises `RuntimeError: bad` here. Both spellings.
+const CACHED_CALL: &[(&str, &str)] = &[
+    (
+        "partial_cached_call",
+        "json.count @widgets.size\njson.gadget @widgets.first, partial: \"widgets/widget\", as: :widget, cached: raise(\"bad\")\n",
+    ),
+    (
+        "set_partial_cached_call",
+        "json.count @widgets.size\njson.set! :gadget, @widgets.first, partial: \"widgets/widget\", as: :widget, cached: raise(\"bad\")\n",
     ),
 ];
 
@@ -185,6 +186,7 @@ fn app() -> roundhouse::App {
     let mut files: HashMap<PathBuf, Vec<u8>> = HashMap::new();
     let all = TEMPLATES
         .iter()
+        .chain(CACHED_CALL)
         .copied()
         .chain(SET_BANG.iter().chain(INLINE_PARTIAL).map(|(n, t, _)| (*n, *t)))
         .chain([DYNAMIC_NO_MATCH]);
@@ -253,6 +255,7 @@ fn render_all(tag: &str, files: &[(String, String)]) -> HashMap<String, String> 
     script.push_str("Widget = Struct.new(:id, :name)\nwidgets = [Widget.new(1, \"a\"), Widget.new(2, \"b\")]\n");
     for name in TEMPLATES
         .iter()
+        .chain(CACHED_CALL)
         .map(|(n, _)| *n)
         .chain(SET_BANG.iter().chain(INLINE_PARTIAL).map(|(n, _, _)| *n))
         .chain([DYNAMIC_NO_MATCH.0])
@@ -316,8 +319,7 @@ fn an_unrecognised_json_call_is_refused_where_it_stands() {
 }
 
 /// On CRuby each template raises the refusal. Jbuilder raises
-/// `RuntimeError: bad` on `options_raise` and the two `cached:` calls
-/// and renders the others; before
+/// `RuntimeError: bad` on `options_raise` and renders the others; before
 /// the fix the first four rendered `{"count":2}` and `set_block_param`
 /// raised `NoMethodError` mapping over the Symbol `:gadget`.
 #[test]
@@ -343,6 +345,14 @@ fn a_dynamic_partial_path_matching_no_partial_is_refused() {
     let out = render_all("dynamic", &files);
     let got = &out[DYNAMIC_NO_MATCH.0];
     assert!(got.starts_with("raises RuntimeError: ") && got.contains(refusal), "{got}");
+}
+
+#[test]
+fn a_cached_option_is_evaluated() {
+    let out = render_all("cached_call", &emitted());
+    for (name, _) in CACHED_CALL {
+        assert_eq!(&out[*name], "raises RuntimeError: bad", "{name}");
+    }
 }
 
 /// `json.set!(:k, …)` is `json.k(…)`: a pair, an array built by the

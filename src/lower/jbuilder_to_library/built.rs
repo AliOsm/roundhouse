@@ -50,7 +50,15 @@ fn lower(body: &mut Expr, ctx: &Ctx, diags: &mut Vec<Diagnostic>) {
         [one] if one.as_str() == BUILDER || !names_local(body, BUILDER) => rename(body, one, &Symbol::from(BUILDER)),
         _ => why = Some("more than one builder is held in a local here"),
     }
-    if why.is_none() && tree::rewrite(body, ctx).is_none() {
+    // Another value the method calls `json` is no builder: only the builders' own blocks are rewritten then.
+    let written = if why.is_some() {
+        true
+    } else if held.is_empty() {
+        each_builder(body, ctx)
+    } else {
+        tree::rewrite(body, ctx).is_some()
+    };
+    if why.is_none() && !written {
         why = Some("a statement of its block has no form the runtime's builder takes");
     }
     if let Some(why) = why {
@@ -59,6 +67,15 @@ fn lower(body: &mut Expr, ctx: &Ctx, diags: &mut Vec<Diagnostic>) {
         first_class(body, &mut at);
         diags.push(Diagnostic::unsupported(at, None, "Jbuilder outside a template", why.to_string()));
     }
+}
+
+fn each_builder(e: &mut Expr, ctx: &Ctx) -> bool {
+    if matches!(&*e.node, ExprNode::Send { recv: Some(recv), .. } if is_class(recv)) {
+        return tree::rewrite(e, ctx).is_some();
+    }
+    let mut ok = true;
+    e.node.for_each_child_mut(&mut |c| ok = each_builder(c, ctx) && ok);
+    ok
 }
 
 fn first_class(e: &Expr, at: &mut Span) {
@@ -85,6 +102,10 @@ fn normalize(e: &mut Expr, ctx: &Ctx, why: &mut Option<&'static str>) {
         return;
     }
     let mut first: Vec<Expr> = ctx.defaults.iter().cloned().collect();
+    if args.iter().any(|arg| extract_hash(arg).is_none()) {
+        *why = Some("its options are not written out");
+        return;
+    }
     for (key, value) in args.iter().filter_map(extract_hash).flatten() {
         let setting = match &*key.node {
             ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "ignore_nil" => "ignore_nil!",
@@ -99,39 +120,36 @@ fn normalize(e: &mut Expr, ctx: &Ctx, why: &mut Option<&'static str>) {
     let inner = match block.take() {
         None => None,
         Some(block) => {
-            let ExprNode::Lambda { params, extra_params, rest_param: None, body, .. } = &*block.node else {
+            let ExprNode::Lambda { params, extra_params, rest_param: None, body, block_locals, .. } = &*block.node else {
                 *why = Some("its block is not written out");
                 return;
             };
-            let [given] = params.as_slice() else {
-                *why = Some("its block does not take the builder alone");
-                return;
-            };
-            if !extra_params.is_empty() {
+            if params.len() > 1 || !extra_params.is_empty() {
                 *why = Some("its block does not take the builder alone");
                 return;
             }
             let mut body = body.clone();
-            if given.as_str() != BUILDER {
-                if names_local(&body, BUILDER) {
+            if let Some(given) = params.first().filter(|given| given.as_str() != BUILDER) {
+                if names_local(&body, BUILDER) || read_under(&body, given, BUILDER) {
                     *why = Some("its block reads another builder than its own");
                     return;
                 }
                 rename(&mut body, given, &Symbol::from(BUILDER));
             }
-            Some(body)
+            Some((body, block_locals.clone()))
         }
     };
     let new = if first.is_empty() && inner.is_none() {
         send(Some(const_path(&[Symbol::from("Jbuilder")])), "new", Vec::new(), None, false)
     } else {
+        let (inner, block_locals) = inner.unzip();
         first.extend(inner);
         let block = ExprNode::Lambda {
             params: vec![Symbol::from(BUILDER)],
             rest_param: None,
             extra_params: Vec::new(),
             block_param: None,
-            block_locals: Vec::new(),
+            block_locals: block_locals.unwrap_or_default(),
             body: seq(first),
             block_style: BlockStyle::Do,
         };
@@ -173,6 +191,18 @@ fn names_local(e: &Expr, name: &str) -> bool {
         return false;
     }
     e.node.for_each_child(&mut |c| found = found || names_local(c, name));
+    found
+}
+
+/// Whether a block that takes `taken` for itself reads `name`: renamed to it, `name` would be the block's.
+fn read_under(e: &Expr, name: &Symbol, taken: &str) -> bool {
+    if let ExprNode::Lambda { params, body, .. } = &*e.node
+        && params.iter().any(|p| p.as_str() == taken)
+    {
+        return names_local(body, name.as_str());
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || read_under(c, name, taken));
     found
 }
 

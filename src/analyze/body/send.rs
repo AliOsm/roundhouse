@@ -3314,6 +3314,10 @@ impl<'a> BodyTyper<'a> {
                     };
                 }
                 if id.0.as_str() == "Jbuilder" {
+                    // The class makes a builder, or the JSON of one, where a builder's own `new` or `encode` is a key.
+                    if !instance_receiver && matches!(method.as_str(), "new" | "encode") {
+                        return if method.as_str() == "new" { Ty::Class { id: id.clone(), args: vec![].into() } } else { Ty::Str };
+                    }
                     return match method.as_str() {
                         "array!" => Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
                         "target!" => Ty::Str,

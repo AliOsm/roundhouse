@@ -234,7 +234,6 @@ module ActionView
 
     # One element of a collection rendered with `cached:`, by the partial and the element's own key.
     def self.jbuilder_cached(template, element)
-      return yield unless jbuilder_caching?
       key = jbuilder_cache_key(template, element)
       hit = jbuilder_fragment_read(key)
       hit.nil? ? jbuilder_fragment_write(key, yield) : hit

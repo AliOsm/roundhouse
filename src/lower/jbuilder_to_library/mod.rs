@@ -365,6 +365,10 @@ fn build_library_class(
     };
     let arg_columns = arg_model.as_deref().map(|m| columns_for_model(m, app)).unwrap_or_default();
     let arg_attributes = arg_model.as_deref().and_then(|m| attribute_names(m, app));
+    // Ahead of the plans below, which know a statement by where it is.
+    if ruby_family {
+        late_root_cache(&mut rewritten);
+    }
     let ctx = Ctx {
         resource_dir: dir.to_string(),
         accumulator: "io".to_string(),
@@ -412,16 +416,13 @@ fn build_library_class(
         record_shapes: std::rc::Rc::new(RecordShapes::build(app)),
     };
 
-    if ruby_family {
-        late_root_cache(&mut rewritten);
-    }
     let mut body_stmts: Vec<Expr> = Vec::new();
     body_stmts.push(assign_accumulator_string_new(&ctx.accumulator));
     let recorded = crate::ingest::survey::mark();
     let written = walk_template(&rewritten, &ctx);
     let needed = !ctx.defaults.is_empty() || tree::needed(&rewritten, &ctx);
     let refused = crate::ingest::survey::mark();
-    let built = if ruby_family && (needed || written.iter().any(refuses)) { tree::walk(&rewritten, &ctx) } else { None };
+    let built = if ruby_family && (needed || written.iter().any(refuses)) { walk_cached_template(&rewritten, &ctx, true).or_else(|| tree::walk(&rewritten, &ctx)) } else { None };
     match built {
         Some(tree) => {
             crate::ingest::survey::rewind(recorded);
@@ -448,7 +449,7 @@ fn build_library_class(
     let mut body = seq(body_stmts);
     // Templates are lowered as they are emitted, after the lowerings' reports are taken: a site left as a raise is reported here,
     // and not where it was made, which may be a text the builder has since replaced.
-    report_refusals(&body, view.body.span);
+    report_refusals(&body, view.body.span, app.unreachable_views.contains(&view.name));
     // File-grain catch-all: whatever the walk-level stamps didn't reach
     // (`io = String.new`, the `{`/`}` wrappers, the trailing `io`)
     // attributes to the template as a whole — same convention as the
@@ -929,7 +930,7 @@ enum JbStmt<'a> {
 }
 
 fn walk_template(body: &Expr, ctx: &Ctx) -> Vec<Expr> {
-    if let Some(cached) = walk_cached_template(body, ctx) {
+    if let Some(cached) = walk_cached_template(body, ctx, false) {
         return cached;
     }
     emit_object(&flatten_cache_blocks(stmts_of(body)), ctx)
@@ -962,7 +963,7 @@ fn walk_template(body: &Expr, ctx: &Ctx) -> Vec<Expr> {
 /// may read the request). A `cache!` among other statements, with
 /// options, or nested, stays transparent (`flatten_cache_blocks`): the
 /// block renders every time.
-fn walk_cached_template(body: &Expr, ctx: &Ctx) -> Option<Vec<Expr>> {
+fn walk_cached_template(body: &Expr, ctx: &Ctx, built: bool) -> Option<Vec<Expr>> {
     let stmts = stmts_of(body);
     let [only] = stmts.as_slice() else { return None };
     let ExprNode::Send { recv: Some(recv), method, args, block: Some(block), .. } = &*only.node else {
@@ -972,7 +973,12 @@ fn walk_cached_template(body: &Expr, ctx: &Ctx) -> Option<Vec<Expr>> {
     if !(method.as_str() == "cache!" || root) || !is_json_receiver(recv) {
         return None;
     }
-    let [key] = args.as_slice() else { return None };
+    let none = nil_lit();
+    let key = match args.as_slice() {
+        [] => &none,
+        [key] => key,
+        _ => return None,
+    };
     if matches!(&*key.node, ExprNode::Hash { .. }) {
         return None;
     }
@@ -998,7 +1004,11 @@ fn walk_cached_template(body: &Expr, ctx: &Ctx) -> Option<Vec<Expr>> {
     };
 
     let mut miss = vec![assign_accumulator_string_new(&cap)];
-    miss.extend(emit_object(&inner_stmts, &cap_ctx));
+    if built {
+        miss.extend(tree::walk(inner, &cap_ctx)?);
+    } else {
+        miss.extend(emit_object(&inner_stmts, &cap_ctx));
+    }
     let mut cap_result = var_ref(Symbol::from(cap.as_str()));
     cap_result.set_hint(Some(IrHint::StringBuilderResult));
     miss.push(io_append_call(
@@ -1313,12 +1323,16 @@ fn emit_merged_partial(call: Expr, ctx: &Ctx, out: &mut Vec<Expr>, sep: Sep) -> 
     if sep == Sep::After { Sep::After } else { Sep::Unknown }
 }
 
-fn report_refusals(e: &Expr, template: Span) {
+fn report_refusals(e: &Expr, template: Span, unreachable: bool) {
     if let Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, detail, .. }) = e.diagnostic() {
         let span = if e.span.is_synthetic() { template } else { e.span };
-        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(span, None, construct.clone(), detail.clone()));
+        let mut refusal = crate::diagnostic::Diagnostic::unsupported(span, None, construct.clone(), detail.clone());
+        if unreachable {
+            refusal.severity = crate::diagnostic::Severity::Warning;
+        }
+        crate::emit::diagnostics::push(refusal);
     }
-    e.node.for_each_child(&mut |c| report_refusals(c, template));
+    e.node.for_each_child(&mut |c| report_refusals(c, template, unreachable));
 }
 
 /// `json.cache_root!` after the template has set something raises where the controller caches, and is its block where it does not.
@@ -1326,7 +1340,10 @@ fn late_root_cache(body: &mut Expr) {
     let ExprNode::Seq { exprs } = &mut *body.node else { return };
     let root = |e: &Expr| matches!(&*e.node, ExprNode::Send { recv: Some(recv), method, block: Some(_), .. } if method.as_str() == "cache_root!" && is_json_receiver(recv));
     let Some(at) = exprs.iter().position(root) else { return };
-    if !exprs[..at].iter().any(mentions_json) {
+    // A setting defines nothing, and a statement under a condition only where it runs.
+    let defines = |e: &Expr| matches!(&*e.node, ExprNode::Send { recv: Some(recv), method, .. } if is_json_receiver(recv)
+        && !matches!(method.as_str(), "key_format!" | "ignore_nil!" | "deep_format_keys!"));
+    if !exprs[..at].iter().any(defines) {
         return;
     }
     let message = lit_str("cache_root! can't be used after JSON structures have been defined".to_string());
@@ -4362,21 +4379,32 @@ fn emit_array_partial(
 /// An element's JSON read from the fragment cache, as `cached: true` keeps it by the element and `cached: ->(x) { … }` by the answer.
 fn cached_element(cached: Option<&Expr>, partial_path: &str, item: &Symbol, rendered: Expr) -> Expr {
     let Some(cached) = cached else { return rendered };
-    let key = match &*cached.node {
-        ExprNode::Lit { .. } => var_ref(item.clone()),
-        _ => send(Some(cached.clone()), "call", vec![var_ref(item.clone())], None, true),
-    };
+    let helpers = || const_path(&[Symbol::from("ActionView"), Symbol::from("ViewHelpers")]);
+    let is_proc = matches!(&*cached.node, ExprNode::Lambda { .. })
+        || matches!(&cached.ty, Some(crate::ty::Ty::Fn { .. }))
+        || matches!(&*cached.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if matches!(method.as_str(), "lambda" | "proc"));
+    let key = if is_proc { send(Some(cached.clone()), "call", vec![var_ref(item.clone())], None, true) } else { var_ref(item.clone()) };
     let block = ExprNode::Lambda {
         extra_params: Vec::new(),
         rest_param: None,
         params: Vec::new(),
         block_param: None,
         block_locals: Vec::new(),
-        body: rendered,
+        body: rendered.clone(),
         block_style: crate::expr::BlockStyle::Brace,
     };
-    let helpers = const_path(&[Symbol::from("ActionView"), Symbol::from("ViewHelpers")]);
-    send(Some(helpers), "jbuilder_cached", vec![lit_str(partial_path.to_string()), key], Some(Expr::new(Span::synthetic(), block)), true)
+    let kept = send(Some(helpers()), "jbuilder_cached", vec![lit_str(partial_path.to_string()), key], Some(Expr::new(Span::synthetic(), block)), true);
+    // The key is worked out only where the controller caches, and an option that is not written out only says whether to.
+    let caching = send(Some(helpers()), "jbuilder_caching?", Vec::new(), None, true);
+    let cond = if is_proc || matches!(&*cached.node, ExprNode::Lit { .. }) {
+        caching
+    } else {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: crate::expr::BoolOpSurface::Symbol, left: cached.clone(), right: caching },
+        )
+    };
+    Expr::new(Span::synthetic(), ExprNode::If { cond, then_branch: kept, else_branch: rendered })
 }
 
 fn emit_present_array_partial(
@@ -5149,7 +5177,7 @@ fn partial_params(app: &App) -> PartialParams {
     for (_, sites) in &edges {
         for PartialSite { key, locals, .. } in sites {
             let entry = bound.entry(key.clone()).or_default();
-            for (n, _) in locals {
+            for (n, _) in locals.into_iter().filter(|(n, _)| n.as_str() != super::jbuilder_forms::CACHED) {
                 let n = Symbol::from(crate::naming::safe_local(n.as_str()));
                 if !entry.contains(&n) {
                     entry.push(n);

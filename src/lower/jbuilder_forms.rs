@@ -65,10 +65,11 @@ fn by_name(args: &mut Vec<Expr>, (plain, partials): &Known<'_>, dir: &str) {
     let (mut path, mut element) = super::jbuilder_to_library::model_partial_path(&class, dir);
     if let Some(named) = named.as_ref().filter(|named| !path.ends_with(named.as_str())) {
         element = Symbol::from(named.rsplit('/').next().unwrap_or(named));
-        path = named.clone();
+        // Under the controller's namespace first, as Action View merges its prefix into the path.
+        let own = dir.rsplit_once('/').map(|(namespace, _)| format!("{namespace}/{named}")).filter(|own| partials.contains(&partial_file(own)));
+        path = own.unwrap_or_else(|| named.clone());
     }
-    let written = path.rsplit_once('/').map_or(format!("_{path}"), |(folder, name)| format!("{folder}/_{name}"));
-    if !partials.contains(&written) {
+    if !partials.contains(&partial_file(&path)) {
         return;
     }
     let span = args[0].span;
@@ -82,6 +83,10 @@ fn by_name(args: &mut Vec<Expr>, (plain, partials): &Known<'_>, dir: &str) {
     entries.insert(0, (symbol(element.as_str(), span), args[0].clone()));
     let name = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: path.as_str().into() } });
     *args = vec![name, Expr::new(span, ExprNode::Hash { entries, kwargs: true })];
+}
+
+fn partial_file(path: &str) -> String {
+    path.rsplit_once('/').map_or(format!("_{path}"), |(folder, name)| format!("{folder}/_{name}"))
 }
 
 fn is_key(e: &Expr, name: &str) -> bool {

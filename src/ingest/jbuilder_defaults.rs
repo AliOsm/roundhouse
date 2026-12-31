@@ -39,6 +39,14 @@ pub(super) fn read<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Vec<Exp
             ruby_prism::visit_call_node(self, call);
         }
     }
+    struct Locals(bool);
+    impl<'pr> Visit<'pr> for Locals {
+        fn visit_local_variable_read_node(&mut self, _node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            self.0 = true;
+        }
+        // A lambda's own parameter is its own.
+        fn visit_lambda_node(&mut self, _node: &ruby_prism::LambdaNode<'pr>) {}
+    }
     let initializers = dir.join("config/initializers");
     let mut out = Vec::new();
     if !vfs.is_dir(&initializers) {
@@ -56,6 +64,12 @@ pub(super) fn read<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Vec<Exp
         let top: Vec<Node<'_>> = parsed.node().as_program_node().map(|p| p.statements().body().iter().collect()).unwrap_or_default();
         for call in top.iter().filter_map(|n| n.as_call_node()) {
             let Some(name) = own_name(&call) else { continue };
+            // Not an argument the initializer works out in a local, which the template would read as a method of its own.
+            let mut locals = Locals(false);
+            locals.visit_call_node(&call);
+            if locals.0 {
+                continue;
+            }
             let arguments = call.arguments().map(|a| &source[a.location().start_offset()..a.location().end_offset()]).unwrap_or("");
             let statement = format!("json.{name}({arguments})");
             out.push(ingest_ruby_program(&statement, "<jbuilder settings>")?);
