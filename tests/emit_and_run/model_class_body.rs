@@ -139,7 +139,7 @@ puts "ran"
 
 #[test]
 fn an_active_record_model_reports_what_it_cannot_run() {
-    for body in ["  Registry.all << name\n", "  Registry.name_of = name\n", "  @@n = 1\n", "  Registry.add(self.class) if true\n", "  Registry.missing(self)\n"] {
+    for body in ["  Registry.all << name\n", "  Registry.name_of = name\n", "  @@n = 1\n", "  Registry.add(self.class) if true\n", "  Registry.missing(self)\n", "  if true\n    CACHE = Registry.all\n  end\n"] {
         let gauge = format!("class Gauge < ApplicationRecord\n  self.table_name = \"articles\"\n{body}end\n");
         let (_emitted, app, errors) = overlay().write("app/models/gauge.rb", &gauge).emit_with_app(BuildTarget::Ruby);
         let errors: Vec<String> = errors.iter().map(|d| d.render(&app.sources)).collect();
