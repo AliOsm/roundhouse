@@ -17411,6 +17411,10 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
     };
     let mut eager_requires = Vec::new();
     let mut bundler_requires: Vec<String> = Vec::new();
+    let mut boot_gem_pins: Vec<(String, String)> = Vec::new();
+    if let Some(rack_ver) = lock.version_of("rack") {
+        boot_gem_pins.push(("rack".to_string(), rack_ver.to_string()));
+    }
     for gem in needed {
         // Not only a gem that loads by its name: the app's Gemfile can say what Bundler requires for it.
         match lock.gemfile_requires.get(&gem.name) {
@@ -17423,6 +17427,9 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
             None => {}
         }
         let version = gem.version.as_deref();
+        if let Some(v) = version {
+            boot_gem_pins.push((gem.name.clone(), v.to_string()));
+        }
         let pinned = match version {
             Some(v) => format!("gem {:?}, \"= {v}\"", gem.name),
             None => format!("gem {:?}", gem.name),
@@ -17453,13 +17460,42 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
     if let Some((_, boot)) = files.iter_mut().find(|(path, _)| path == "boot.rb") {
         eager_requires.sort();
         eager_requires.dedup();
-        let mut requires = eager_requires
-            .iter()
-            .filter(|feature| !boot.contains(&format!("require {feature:?}")))
-            .map(|feature| format!("require {feature:?}\n"))
-            .collect::<String>();
+        let mut requires = String::new();
         bundler_requires.sort();
         bundler_requires.dedup();
+        let has_requires = eager_requires
+            .iter()
+            .any(|feature| !boot.contains(&format!("require {feature:?}")))
+            || !bundler_requires.is_empty();
+        if has_requires {
+            // Activate locked versions of shared transitive gems (e.g. `rack` 2.x vs 3.x)
+            // and eagerly-required runtime gems before `require` so standalone `ruby` runs
+            // (without `bundle exec`) stay on the locked major line when multiple versions
+            // are installed locally.
+            boot_gem_pins.sort();
+            boot_gem_pins.dedup();
+            for (name, ver) in &boot_gem_pins {
+                if boot.contains(&format!("gem {name:?}, \"= {ver}\"")) {
+                    continue;
+                }
+                let major = ver.split('.').next().filter(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_digit()));
+                if let Some(m) = major {
+                    requires.push_str(&format!(
+                        "begin\n  gem {name:?}, \"= {ver}\"\nrescue Gem::LoadError\n  begin\n    gem {name:?}, \"~> {m}.0\"\n  rescue Gem::LoadError\n    nil\n  end\nend\n"
+                    ));
+                } else {
+                    requires.push_str(&format!(
+                        "begin\n  gem {name:?}, \"= {ver}\"\nrescue Gem::LoadError\n  nil\nend\n"
+                    ));
+                }
+            }
+        }
+        for feature in eager_requires
+            .iter()
+            .filter(|feature| !boot.contains(&format!("require {feature:?}")))
+        {
+            requires.push_str(&format!("require {feature:?}\n"));
+        }
         for name in &bundler_requires {
             requires.push_str(&bundler_require(name));
         }
