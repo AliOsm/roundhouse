@@ -158,7 +158,7 @@ fn register_record_key_surface(classes: &mut HashMap<ClassId, ClassInfo>) {
     let id = ClassId(Symbol::from("ActiveRecord::Base"));
     for (rbs, class_side, instance) in [
         (BASE, &["primary_key", "table_name"][..], BASE_INSTANCE),
-        (KEYS, &["base_class"][..], &[][..]),
+        (KEYS, &["base_class", "polymorphic_name"][..], &[][..]),
     ] {
         let Ok(parsed) = crate::rbs::parse_app_signatures(rbs) else { continue };
         let Some(methods) = parsed.get(&id) else { continue };
@@ -262,6 +262,23 @@ pub(in crate::analyze) fn register_lockbox(classes: &mut HashMap<ClassId, ClassI
     for (name, parent) in [("Lockbox::Error", "StandardError"), ("Lockbox::DecryptionError", "Lockbox::Error")] {
         classes.entry(ClassId(Symbol::from(name))).or_default().parent = Some(ClassId(Symbol::from(parent)));
     }
+}
+
+/// kaminari's `paginate_array` and the page of a loaded Array it answers, as the shipped runtime declares them.
+pub(in crate::analyze) fn register_kaminari(classes: &mut HashMap<ClassId, ClassInfo>) {
+    const RBS: &str = include_str!("../../../runtime/gems/kaminari/kaminari.rbs");
+    let class = |name: &str| ClassId(Symbol::from(name));
+    let Ok(mut parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
+    if let Some(methods) = parsed.remove(&class("Kaminari")) {
+        classes.entry(class("Kaminari")).or_default().class_methods.extend(methods);
+    }
+    let page = classes.entry(class(crate::lower::kaminari::ARRAY)).or_default();
+    if let Some(methods) = parsed.remove(&class(crate::lower::kaminari::ARRAY)) {
+        page.instance_methods.extend(methods);
+    }
+    page.includes.push(class("Enumerable"));
+    page.each_forwards_block = true;
+    classes.entry(class("Kaminari::ZeroPerPageOperation")).or_default().parent = Some(class("ZeroDivisionError"));
 }
 
 /// activerecord-import's class methods, which every model answers in an app that locks the gem.

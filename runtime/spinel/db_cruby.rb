@@ -65,6 +65,20 @@ module Db
   @permit_lock  = Mutex.new
   @permit_cv    = ConditionVariable.new
   @permit_owner = nil
+  @epoch_lock   = Mutex.new
+  @non_txn_write_epoch = 0
+
+  def self._non_txn_write_epoch
+    @epoch_lock.synchronize { @non_txn_write_epoch }
+  end
+
+  def self._note_non_txn_write!(conn, sql)
+    return if conn.transaction_active?
+    s = sql.to_s.b
+    return if s.start_with?("ROLLBACK", "PRAGMA", "BEGIN", "SAVEPOINT", "RELEASE", "SELECT ") && !s.include?(";")
+    return if s.match?(/\A\s*(?:ROLLBACK|PRAGMA|BEGIN|SAVEPOINT|RELEASE|SELECT)\b/i) && !s.include?(";")
+    @epoch_lock.synchronize { @non_txn_write_epoch += 1 }
+  end
   WRITE_PERMIT_TIMEOUT = 5.0
   @write_permit_timeout = WRITE_PERMIT_TIMEOUT
   # Told how long a writer waited, when it had to: `call(stage, since)`
@@ -1335,6 +1349,7 @@ module Db
         rowid = conn.last_insert_row_id
         changed = conn.changes
         forget_statements(conn) if sql.start_with?(*DDL_STARTS)
+        _note_non_txn_write!(conn, s)
       end
     ensure
       spent = t0 ? Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 : 0.0
@@ -1391,6 +1406,7 @@ module Db
           exec_conn = conn
           rowid = conn.last_insert_row_id
           changed = conn.changes
+          _note_non_txn_write!(conn, s)
         rescue SQLite3::Exception => e
           Db.raise_statement_error(e.message, e.is_a?(SQLite3::BusyException))
         ensure

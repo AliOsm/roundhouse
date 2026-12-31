@@ -347,10 +347,7 @@ fn normalize_generic_init(e: &mut Expr, class: &LibraryClass) -> Result<(), Stri
 }
 
 impl LibraryClass {
-    /// Keep RBS `instance` late-bound during analysis. For a factory whose
-    /// only exit is new(...), use the constructor's inferred arguments in
-    /// the emitted declaration and the registry used by model callers.
-    pub(crate) fn for_typed_emit(&self) -> Result<std::borrow::Cow<'_, Self>, String> {
+    fn check_generic_class_storage(&self) -> Result<(), String> {
         // Singleton storage belongs to the class object, never to the
         // instance struct. Neither typed emitter has that storage yet.
         fn class_storage(e: &Expr) -> bool {
@@ -368,12 +365,15 @@ impl LibraryClass {
             e.node.for_each_child(&mut |child| found |= class_storage(child));
             found
         }
-        let generic = self.class_params().is_some();
-        if generic
-            && let Some(m) = self.methods().find(|m| m.receiver == MethodReceiver::Class && class_storage(&m.body))
+        if let Some(m) = self.methods().find(|m| m.receiver == MethodReceiver::Class && class_storage(&m.body))
         {
             return Err(format!("{}.{} uses a class instance variable in a generic class", self.name.0, m.name));
         }
+        Ok(())
+    }
+
+    /// Parameter bindings inserted before the source body by typed emission.
+    pub(crate) fn parameter_seeds(method: &MethodDef) -> impl Iterator<Item = (&Param, VarId, &Ty)> {
         // A conditional write binds the method parameter, even inside a
         // loop or a rescue arm. Do not cross block or local binding scopes.
         fn branch_write(e: &Expr, name: &Symbol, ty: &Ty, nested: bool, mut shadowed: bool) -> Option<VarId> {
@@ -392,7 +392,13 @@ impl LibraryClass {
                 ExprNode::Lambda { .. } | ExprNode::Let { .. } => return None,
                 ExprNode::Assign { target: crate::expr::LValue::Var { name: dest, id }, .. }
                     if dest == name && nested
-                        && e.ty.as_ref().is_some_and(|t| t == ty || (!shadowed && t == ty.peel_nilable())) => return Some(*id),
+                        && e.ty.as_ref().is_some_and(|t| {
+                            // Indexing Array[T?] adds a second nil arm for a missing element.
+                            let nested_nil = t.peel_nilable() == ty && ty != ty.peel_nilable()
+                                && matches!(ty.peel_nilable(), Ty::TypeParam { binder, .. }
+                                    if binder.upper_bounds.iter().any(Option::is_some));
+                            t == ty || nested_nil || (!shadowed && t == ty.peel_nilable())
+                        }) => return Some(*id),
                 // Compound updates read the old binding even at method scope.
                 // A nil guard narrows the parameter without declaring a local.
                 ExprNode::OpAssign { target: crate::expr::LValue::Var { name: dest, id }, .. }
@@ -409,6 +415,24 @@ impl LibraryClass {
             });
             found
         }
+        let formals = match &method.signature {
+            Some(Ty::Fn(sig)) => sig.params.as_slice(),
+            _ => &[],
+        };
+        method.params.iter().zip(formals).filter_map(|(param, formal)| {
+            let id = branch_write(&method.body, &param.name, &formal.ty, false, false)?;
+            Some((param, id, formal.ty.as_ref()))
+        })
+    }
+
+    /// Keep RBS `instance` late-bound during analysis. For a factory whose
+    /// only exit is new(...), use the constructor's inferred arguments in
+    /// the emitted declaration and the registry used by model callers.
+    pub(crate) fn for_typed_emit(&self) -> Result<std::borrow::Cow<'_, Self>, String> {
+        let generic = self.class_params().is_some();
+        if generic {
+            self.check_generic_class_storage()?;
+        }
         let mut class = self.resolve_factories(&|_| false);
         if generic && let Some(index) = self.methods().position(|m|
             m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")
@@ -420,14 +444,13 @@ impl LibraryClass {
         for (index, method) in self.methods().enumerate() {
             // A method on a generic class may use only concrete parameters.
             // Its loop controls still have to survive each iteration.
-            if generic && let Some(Ty::Fn(sig)) = &method.signature {
-                for (param, formal) in method.params.iter().zip(&sig.params) {
-                    let Some(id) = branch_write(&method.body, &param.name, &formal.ty, false, false) else { continue };
+            if generic {
+                for (param, id, ty) in Self::parameter_seeds(method) {
                     let body = &mut class.to_mut().method_at_mut(index).body;
                     let name = param.name.clone();
                     let target = crate::expr::LValue::Var { id, name: name.clone() };
                     let mut value = Expr::new(body.span, ExprNode::Var { id, name });
-                    value.ty = Some((*formal.ty).clone());
+                    value.ty = Some(ty.clone());
                     let seed = Expr::new(body.span, ExprNode::Assign { target, value });
                     if let ExprNode::Seq { exprs } = &mut *body.node {
                         exprs.insert(0, seed);
@@ -2996,7 +3019,7 @@ fn build_methods_with_finder_inputs(
             })
         })
         .unwrap_or_else(|| Symbol::from("id"));
-    push_validate_method(&mut methods, model, errors_readers, runtime_relation, &primary_key, schema.tables.get(&model.table.0), schema);
+    push_validate_method(&mut methods, model, models, errors_readers, runtime_relation, &primary_key, schema.tables.get(&model.table.0), schema);
     push_association_methods(&mut methods, model, models, &through_joins, runtime_relation, schema.tables.get(&model.table.0));
     push_unknown_marker_methods(&mut methods, model);
     push_attr_accessor_methods(&mut methods, model);
@@ -4267,6 +4290,7 @@ fn build_class_info_with_finder_inputs(
         }
     }
     info.source_class_methods.extend(model.scopes().map(|s| s.name.clone()));
+    info.grouping_scopes = crate::lower::group_count::grouping_scopes(model);
 
     // Attributes row from schema columns.
     if let Some(t) = table {

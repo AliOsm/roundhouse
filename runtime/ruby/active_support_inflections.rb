@@ -79,6 +79,11 @@ module ActiveSupport
     ActiveSupport::Inflector.singularize(text.to_s)
   end
 
+  def self.tableize(text)
+    raise NoMethodError, "undefined method 'tableize' for nil" if text.nil?
+    ActiveSupport::Inflector.pluralize(ActiveSupport.underscore(text.to_s))
+  end
+
   def self.humanize(text)
     raise NoMethodError, "undefined method 'humanize' for nil" if text.nil?
     s = text.to_s.tr("_", " ").lstrip
@@ -174,7 +179,7 @@ end
 # transliteration, constant lookup, or locale-specific rule catalogs. String
 # methods match default ASCII identifier behavior; configured acronym tables
 # are intentionally not modeled. `classify` is the one exception: it takes
-# its singular from `ActiveSupport.singularize`. `tableize`, locale mutation,
+# its singular from `ActiveSupport.singularize`. Locale mutation,
 # constantization, transliteration, and parameterization remain unexposed.
 module ActiveSupport
   module Inflector

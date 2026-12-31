@@ -72,7 +72,7 @@ fn new_errors_api_requires_runtime_support() {
     }
     // Not `ActiveModel::Error`: on emit, what an iteration yields is already the `ErrorDetail` the lowering iterates.
     refuses("errors.first.options", "no known method `options`");
-    refuses("errors.of_kind?(title.to_sym, :blank)", "of_kind?");
+    refuses("errors.of_kind?(title, :blank)", "of_kind?");
     refuses("errors.details[:title].map { |detail| detail[:count] }", "no known method `[]`");
 }
 
@@ -84,6 +84,7 @@ fn errors_merge_details_and_added_are_admitted() {
 #[test]
 fn errors_where_on_a_literal_field_is_admitted() {
     admits("errors.where(:title, :blank).map(&:full_message)");
+    admits("errors.where(title.to_sym).map(&:full_message); errors.of_kind?(title.to_sym, :blank)");
 }
 
 #[test]
