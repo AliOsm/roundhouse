@@ -26097,6 +26097,8 @@ mod read_local_names;
 
 #[path = "emit_and_run/argument_packets.rs"]
 mod argument_packets;
+#[path = "emit_and_run/enum_constants_required_ignored_lib.rs"]
+mod enum_constants_required_ignored_lib;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]

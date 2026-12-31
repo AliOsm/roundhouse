@@ -150,7 +150,499 @@ impl EnumConstants {
         );
         for name in tainted.into_iter().filter(|name| names.contains(name)) {
             self.foreign_key_taint.insert(name.clone());
-            self.foreign_taint.insert(name);
+            self.foreign_taint.insert(name.clone());
+            self.non_input_mapping_taint.insert(name);
+        }
+    }
+
+    /// Side-effect-free rebinding scan for non-input sources (such as ignored
+    /// `lib/` files required only by controllers or helpers): records taint
+    /// when `source` rebinds or reflectively replaces an already-recorded
+    /// constant, without adding new declarations to `self.values`,
+    /// `self.write_counts`, or namespaces.
+    pub(in crate::ingest) fn record_foreign_rebindings(&mut self, source: &[u8]) {
+        let result = prism::parse_silent(source);
+        if result.errors().next().is_some() {
+            return;
+        }
+        let known_leaves: crate::det::HashSet<String> = self
+            .write_counts
+            .keys()
+            .chain(self.values.keys())
+            .map(|name| name.rsplit("::").next().unwrap_or(name).to_string())
+            .collect();
+        let alias_names: crate::det::HashSet<String> = self
+            .namespace_aliases
+            .iter()
+            .map(|(alias, _, _)| alias.clone())
+            .collect();
+
+        struct Scanner<'a> {
+            constants: &'a EnumConstants,
+            known_leaves: &'a crate::det::HashSet<String>,
+            alias_names: &'a crate::det::HashSet<String>,
+            local_aliases: crate::det::HashSet<String>,
+            nesting: Vec<String>,
+            unknown_scope_depth: usize,
+            tainted_leaves: crate::det::HashSet<String>,
+            tainted_mapping_leaves: crate::det::HashSet<String>,
+            tainted_mapping_paths: crate::det::HashSet<String>,
+            reflected_owners: crate::det::HashSet<String>,
+        }
+
+        impl Scanner<'_> {
+            fn is_recorded(&self, path: &str) -> bool {
+                self.constants.write_counts.contains_key(path)
+                    || self.constants.values.contains_key(path)
+            }
+
+            fn record_exact_match(&mut self, qualified: &str, leaf: &str) {
+                self.tainted_leaves.insert(leaf.to_string());
+                self.tainted_mapping_paths.insert(qualified.to_string());
+                if matches!(
+                    self.constants.values.get(qualified),
+                    Some(EnumConstant::Namespace)
+                ) {
+                    self.reflected_owners.insert(leaf.to_string());
+                }
+            }
+
+            fn record_leaf_match(&mut self, leaf: &str) {
+                self.tainted_leaves.insert(leaf.to_string());
+                self.tainted_mapping_leaves.insert(leaf.to_string());
+            }
+
+            fn is_alias_segment(&self, segment: &str) -> bool {
+                self.alias_names.contains(segment) || self.local_aliases.contains(segment)
+            }
+
+            fn prefix_is_aliased(&self, full_path: &str) -> bool {
+                let mut prefix = full_path;
+                while let Some((parent, _)) = prefix.rsplit_once("::") {
+                    let seg = parent.rsplit("::").next().unwrap_or(parent);
+                    if self.is_alias_segment(parent)
+                        || self.is_alias_segment(seg)
+                        || self.constants.write_counts.contains_key(parent)
+                    {
+                        return true;
+                    }
+                    prefix = parent;
+                }
+                false
+            }
+
+            fn matching_suffixes(&self, suffix_path: &str) -> Vec<String> {
+                let suffix = format!("::{suffix_path}");
+                self.constants
+                    .write_counts
+                    .keys()
+                    .chain(self.constants.values.keys())
+                    .filter(|k| k.as_str() == suffix_path || k.ends_with(&suffix))
+                    .cloned()
+                    .collect()
+            }
+
+            fn rhs_references_recorded(&self, node: &Node<'_>) -> bool {
+                if let Some(inner) = unwrap_const_wrapper(node) {
+                    return self.rhs_references_recorded(&inner);
+                }
+                if let Some(call) = node.as_call_node()
+                    && matches!(constant_id_str(&call.name()).as_ref(), "itself" | "dup" | "clone")
+                    && call.arguments().is_none()
+                    && call.block().is_none()
+                    && let Some(recv) = call.receiver()
+                {
+                    return self.rhs_references_recorded(&recv);
+                }
+                let Some(raw_path) = EnumConstants::path(node) else {
+                    return false;
+                };
+                if let Some(full) = raw_path.strip_prefix("::") {
+                    return self.is_recorded(full) || self.is_alias_segment(full);
+                }
+                if self.is_recorded(&raw_path) || self.is_alias_segment(&raw_path) {
+                    return true;
+                }
+                self.nesting
+                    .iter()
+                    .rev()
+                    .any(|owner| self.is_recorded(&format!("{owner}::{raw_path}")))
+            }
+
+            fn push_scope(&mut self, path_node: &Node<'_>) -> bool {
+                let Some(path) = EnumConstants::path(path_node) else {
+                    self.unknown_scope_depth += 1;
+                    return false;
+                };
+                if path.contains("::") && !path.starts_with("::") && !self.nesting.is_empty() {
+                    self.unknown_scope_depth += 1;
+                    return false;
+                }
+                let qualified = if let Some(rooted) = path.strip_prefix("::") {
+                    rooted.to_string()
+                } else if let Some(owner) = self.nesting.last() {
+                    format!("{owner}::{path}")
+                } else {
+                    path.clone()
+                };
+                let is_alias = qualified.split("::").any(|seg| self.is_alias_segment(seg))
+                    || self.is_alias_segment(&qualified)
+                    || self.constants.write_counts.contains_key(&qualified);
+                if is_alias {
+                    self.unknown_scope_depth += 1;
+                    return false;
+                }
+                self.nesting.push(qualified);
+                true
+            }
+
+            fn pop_scope(&mut self, pushed: bool) {
+                if pushed {
+                    self.nesting.pop();
+                } else {
+                    self.unknown_scope_depth -= 1;
+                }
+            }
+
+            fn check_unqualified_write(&mut self, leaf: &str) {
+                if self.unknown_scope_depth > 0 {
+                    if self.known_leaves.contains(leaf) {
+                        self.record_leaf_match(leaf);
+                    }
+                    return;
+                }
+                let qualified = match self.nesting.last() {
+                    Some(owner) => format!("{owner}::{leaf}"),
+                    None => leaf.to_string(),
+                };
+                if self.is_recorded(&qualified) {
+                    self.record_exact_match(&qualified, leaf);
+                }
+            }
+
+            fn check_qualified_write(&mut self, target: &Node<'_>, leaf: &str) {
+                let Some(raw_path) = EnumConstants::path(target) else {
+                    if self.known_leaves.contains(leaf) {
+                        self.record_leaf_match(leaf);
+                    }
+                    return;
+                };
+                if let Some(full) = raw_path.strip_prefix("::") {
+                    if self.prefix_is_aliased(full) {
+                        if self.known_leaves.contains(leaf) {
+                            self.record_leaf_match(leaf);
+                        }
+                    } else if self.is_recorded(full) {
+                        self.record_exact_match(full, leaf);
+                    }
+                    return;
+                }
+                if self.prefix_is_aliased(&raw_path) {
+                    if self.known_leaves.contains(leaf) {
+                        self.record_leaf_match(leaf);
+                    }
+                    return;
+                }
+                if self.unknown_scope_depth > 0 {
+                    for matched in self.matching_suffixes(&raw_path) {
+                        self.record_exact_match(&matched, leaf);
+                    }
+                    return;
+                }
+                let mut exact_matches = Vec::new();
+                for owner in self.nesting.iter().rev() {
+                    let candidate = format!("{owner}::{raw_path}");
+                    if self.is_recorded(&candidate) {
+                        exact_matches.push(candidate);
+                    }
+                }
+                if let Some(innermost) = self.nesting.last() {
+                    match self.constants.ancestry_of(innermost) {
+                        Some(ancs) => {
+                            for anc in ancs {
+                                let candidate = format!("{anc}::{raw_path}");
+                                if self.is_recorded(&candidate) {
+                                    exact_matches.push(candidate);
+                                }
+                            }
+                        }
+                        None => {
+                            exact_matches.extend(self.matching_suffixes(&raw_path));
+                        }
+                    }
+                }
+                if self.is_recorded(&raw_path) {
+                    exact_matches.push(raw_path);
+                }
+                for matched in exact_matches {
+                    self.record_exact_match(&matched, leaf);
+                }
+            }
+        }
+
+        impl<'pr> ruby_prism::Visit<'pr> for Scanner<'_> {
+            fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+                let cp = node.constant_path();
+                ruby_prism::Visit::visit(self, &cp);
+                if let Some(superclass) = node.superclass() {
+                    ruby_prism::Visit::visit(self, &superclass);
+                }
+                let pushed = self.push_scope(&cp);
+                if let Some(body) = node.body() {
+                    ruby_prism::Visit::visit(self, &body);
+                }
+                self.pop_scope(pushed);
+            }
+
+            fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+                let cp = node.constant_path();
+                ruby_prism::Visit::visit(self, &cp);
+                let pushed = self.push_scope(&cp);
+                if let Some(body) = node.body() {
+                    ruby_prism::Visit::visit(self, &body);
+                }
+                self.pop_scope(pushed);
+            }
+
+            fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+                ruby_prism::Visit::visit(self, &node.expression());
+                self.unknown_scope_depth += 1;
+                if let Some(body) = node.body() {
+                    ruby_prism::Visit::visit(self, &body);
+                }
+                self.unknown_scope_depth -= 1;
+            }
+
+            fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+                let leaf = constant_id_str(&node.name()).to_string();
+                self.check_unqualified_write(&leaf);
+                if self.rhs_references_recorded(&node.value()) {
+                    self.local_aliases.insert(leaf);
+                }
+                ruby_prism::visit_constant_write_node(self, node);
+            }
+
+            fn visit_constant_operator_write_node(
+                &mut self,
+                node: &ruby_prism::ConstantOperatorWriteNode<'pr>,
+            ) {
+                let leaf = constant_id_str(&node.name()).to_string();
+                self.check_unqualified_write(&leaf);
+                ruby_prism::visit_constant_operator_write_node(self, node);
+            }
+
+            fn visit_constant_or_write_node(
+                &mut self,
+                node: &ruby_prism::ConstantOrWriteNode<'pr>,
+            ) {
+                let leaf = constant_id_str(&node.name()).to_string();
+                self.check_unqualified_write(&leaf);
+                if self.rhs_references_recorded(&node.value()) {
+                    self.local_aliases.insert(leaf);
+                }
+                ruby_prism::visit_constant_or_write_node(self, node);
+            }
+
+            fn visit_constant_and_write_node(
+                &mut self,
+                node: &ruby_prism::ConstantAndWriteNode<'pr>,
+            ) {
+                let leaf = constant_id_str(&node.name()).to_string();
+                self.check_unqualified_write(&leaf);
+                ruby_prism::visit_constant_and_write_node(self, node);
+            }
+
+            fn visit_constant_target_node(&mut self, node: &ruby_prism::ConstantTargetNode<'pr>) {
+                let leaf = constant_id_str(&node.name()).to_string();
+                self.check_unqualified_write(&leaf);
+            }
+
+            fn visit_constant_path_write_node(
+                &mut self,
+                node: &ruby_prism::ConstantPathWriteNode<'pr>,
+            ) {
+                let target = node.target();
+                if let Some(leaf) = target.name() {
+                    let leaf = constant_id_str(&leaf).to_string();
+                    self.check_qualified_write(&target.as_node(), &leaf);
+                    if self.rhs_references_recorded(&node.value()) {
+                        self.local_aliases.insert(leaf);
+                    }
+                }
+                ruby_prism::visit_constant_path_write_node(self, node);
+            }
+
+            fn visit_constant_path_operator_write_node(
+                &mut self,
+                node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>,
+            ) {
+                let target = node.target();
+                if let Some(leaf) = target.name() {
+                    self.check_qualified_write(&target.as_node(), constant_id_str(&leaf));
+                }
+                ruby_prism::visit_constant_path_operator_write_node(self, node);
+            }
+
+            fn visit_constant_path_or_write_node(
+                &mut self,
+                node: &ruby_prism::ConstantPathOrWriteNode<'pr>,
+            ) {
+                let target = node.target();
+                if let Some(leaf) = target.name() {
+                    let leaf = constant_id_str(&leaf).to_string();
+                    self.check_qualified_write(&target.as_node(), &leaf);
+                    if self.rhs_references_recorded(&node.value()) {
+                        self.local_aliases.insert(leaf);
+                    }
+                }
+                ruby_prism::visit_constant_path_or_write_node(self, node);
+            }
+
+            fn visit_constant_path_and_write_node(
+                &mut self,
+                node: &ruby_prism::ConstantPathAndWriteNode<'pr>,
+            ) {
+                let target = node.target();
+                if let Some(leaf) = target.name() {
+                    self.check_qualified_write(&target.as_node(), constant_id_str(&leaf));
+                }
+                ruby_prism::visit_constant_path_and_write_node(self, node);
+            }
+
+            fn visit_constant_path_target_node(
+                &mut self,
+                node: &ruby_prism::ConstantPathTargetNode<'pr>,
+            ) {
+                if let Some(leaf) = node.name() {
+                    self.check_qualified_write(&node.as_node(), constant_id_str(&leaf));
+                }
+                ruby_prism::visit_constant_path_target_node(self, node);
+            }
+
+            fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+                let dispatched_str_write = || -> Option<String> {
+                    if !matches!(
+                        constant_id_str(&node.name()).as_ref(),
+                        "send" | "__send__" | "public_send"
+                    ) {
+                        return None;
+                    }
+                    let args: Vec<Node<'_>> = node.arguments()?.arguments().iter().collect();
+                    let [method, name, ..] = args.as_slice() else {
+                        return None;
+                    };
+                    if !matches!(
+                        symbol_or_string_value(method).as_deref(),
+                        Some("const_set" | "remove_const")
+                    ) {
+                        return None;
+                    }
+                    symbol_or_string_value(name)
+                };
+                if let Some(name) = super::super::named_constant_write(node)
+                    .or_else(|| super::super::dispatched_named_constant_write(node))
+                    .or_else(dispatched_str_write)
+                {
+                    self.record_leaf_match(&name);
+                } else {
+                    let is_const_mutation = matches!(
+                        constant_id_str(&node.name()).as_ref(),
+                        "const_set" | "remove_const"
+                    ) || (matches!(
+                        constant_id_str(&node.name()).as_ref(),
+                        "send" | "__send__" | "public_send"
+                    ) && node
+                        .arguments()
+                        .and_then(|a| a.arguments().iter().next())
+                        .and_then(|first| symbol_or_string_value(&first))
+                        .is_some_and(|m| matches!(m.as_str(), "const_set" | "remove_const")));
+                    if is_const_mutation {
+                        match node.receiver() {
+                            None => {
+                                if self.unknown_scope_depth > 0 {
+                                    self.reflected_owners.insert("Object".to_string());
+                                } else if let Some(owner) = self.nesting.last() {
+                                    if self.is_recorded(owner) {
+                                        let leaf = owner.rsplit("::").next().unwrap_or(owner);
+                                        self.reflected_owners.insert(leaf.to_string());
+                                        self.tainted_mapping_paths.insert(owner.clone());
+                                    }
+                                } else {
+                                    self.reflected_owners.insert("Object".to_string());
+                                }
+                            }
+                            Some(recv) if recv.as_self_node().is_some() => {
+                                if self.unknown_scope_depth > 0 {
+                                    self.reflected_owners.insert("Object".to_string());
+                                } else if let Some(owner) = self.nesting.last() {
+                                    if self.is_recorded(owner) {
+                                        let leaf = owner.rsplit("::").next().unwrap_or(owner);
+                                        self.reflected_owners.insert(leaf.to_string());
+                                        self.tainted_mapping_paths.insert(owner.clone());
+                                    }
+                                } else {
+                                    self.reflected_owners.insert("Object".to_string());
+                                }
+                            }
+                            Some(recv) => {
+                                if let Some(raw_path) = EnumConstants::path(&recv) {
+                                    let bare = raw_path.trim_start_matches("::");
+                                    if bare == "Object" {
+                                        self.reflected_owners.insert("Object".to_string());
+                                    } else if self.is_recorded(bare) {
+                                        let leaf = bare.rsplit("::").next().unwrap_or(bare);
+                                        self.reflected_owners.insert(leaf.to_string());
+                                        self.tainted_mapping_paths.insert(bare.to_string());
+                                    } else if !raw_path.starts_with("::") {
+                                        for owner in self.nesting.iter().rev() {
+                                            let cand = format!("{owner}::{raw_path}");
+                                            if self.is_recorded(&cand) {
+                                                let leaf = cand.rsplit("::").next().unwrap_or(&cand);
+                                                self.reflected_owners.insert(leaf.to_string());
+                                                self.tainted_mapping_paths.insert(cand);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ruby_prism::visit_call_node(self, node);
+            }
+        }
+
+        let mut scanner = Scanner {
+            constants: self,
+            known_leaves: &known_leaves,
+            alias_names: &alias_names,
+            local_aliases: Default::default(),
+            nesting: Vec::new(),
+            unknown_scope_depth: 0,
+            tainted_leaves: Default::default(),
+            tainted_mapping_leaves: Default::default(),
+            tainted_mapping_paths: Default::default(),
+            reflected_owners: Default::default(),
+        };
+        ruby_prism::Visit::visit(&mut scanner, &result.node());
+        let Scanner {
+            tainted_leaves,
+            tainted_mapping_leaves,
+            tainted_mapping_paths,
+            reflected_owners,
+            ..
+        } = scanner;
+        for leaf in tainted_leaves {
+            self.foreign_rebinding_taint.insert(leaf.clone());
+            self.live_rebinding_taint.insert(leaf.clone());
+            self.foreign_taint.insert(leaf.clone());
+            self.foreign_key_taint.insert(leaf);
+        }
+        self.non_input_mapping_taint.extend(tainted_mapping_leaves);
+        self.qualified_mapping_taint.extend(tainted_mapping_paths);
+        for owner in reflected_owners {
+            self.reflected.insert(owner.clone());
+            self.reopened.insert(owner);
         }
     }
 
