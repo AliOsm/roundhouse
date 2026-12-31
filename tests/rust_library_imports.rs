@@ -29,15 +29,25 @@ class Shelf[T]
   def at: (Array[T] items, Integer i) -> T?
 end
 "##;
-    let classes = parse_library_with_rbs(source, &format!("{imports}{rbs}"), "shelf.rb").unwrap();
-    let mut rs = rust::emit_library_classes_with_imports(&classes, imports).unwrap();
+    let emit = |imports: &str| {
+        let classes = parse_library_with_rbs(source, &format!("{imports}{rbs}"), "shelf.rb").unwrap();
+        rust::emit_library_classes_with_imports(&classes, imports).unwrap()
+    };
+    let mut rs = emit(imports);
     assert!(!rs.contains("struct Source"));
-    let ambiguous = format!("{imports}module Nested\n{imports}end\n");
-    assert!(
-        rust::emit_library_classes_with_imports(&classes, &ambiguous)
-            .unwrap_err()
-            .contains("ambiguous generic import")
-    );
+    assert!(rs.contains("pub source: Source<T>"));
+    // Every declaration must produce the same Rust we compile and run below.
+    for declaration in [
+        "class Source[T]\nend\n",
+        "class Source[T]\n  def size: () -> Integer\nend\n",
+        "class Source[T]\n  @value: T\nend\n",
+        "class Source[T]\n  def self.size: () -> Integer\nend\n",
+        "class Source[T]\nend\nclass Source\nend\n",
+        "class Source\nend\nclass Source[T]\nend\n",
+        "class Source[T]\nend\nclass Source[T]\nend\n",
+    ] {
+        assert_eq!(emit(declaration), rs, "{declaration}");
+    }
     rs.push_str(
         r#"
 #[derive(Clone,Default)]
@@ -64,4 +74,38 @@ fn main(){
         .unwrap();
     assert!(output.status.success(), "{rs}\n{}", String::from_utf8_lossy(&output.stderr));
     assert!(Command::new(dir.join("run")).status().unwrap().success());
+}
+
+#[test]
+fn imported_classes_must_have_unambiguous_rust_names_and_arities() {
+    let source = b"class Shelf\n  def initialize(item); @item = item; end\nend";
+    let rbs = "class Shelf[T]\n  def initialize: (T item) -> void\nend\n";
+    let classes = parse_library_with_rbs(source, rbs, "shelf.rb").unwrap();
+    let emit = |imports: &str| rust::emit_library_classes_with_imports(&classes, imports);
+    assert_eq!(emit(rbs).unwrap(), rust::emit_library_classes(&classes).unwrap());
+
+    let generic = "class Source[T]\nend\n";
+    for nested in ["class Source\nend\n", generic] {
+        let legacy = format!("module Legacy\n{nested}end\n");
+        for imports in [format!("{generic}{legacy}"), format!("{legacy}{generic}")] {
+            assert_eq!(emit(&imports).unwrap_err(), "ambiguous generic import Source", "{imports}");
+        }
+    }
+    for imports in ["class Legacy::Shelf\nend\n", "class Legacy::Shelf[T]\nend\n"] {
+        assert_eq!(emit(imports).unwrap_err(), "ambiguous generic import Shelf", "{imports}");
+    }
+    assert_eq!(emit("class Shelf\nend\n").unwrap(), emit(rbs).unwrap());
+    assert_eq!(emit("class Shelf[K, V]\nend\n").unwrap_err(), "conflicting generic arities for Shelf");
+    let plain_rbs = "class Shelf\n  def initialize: (Integer item) -> void\nend\n";
+    let plain = parse_library_with_rbs(source, plain_rbs, "shelf.rb").unwrap();
+    assert_eq!(
+        rust::emit_library_classes_with_imports(&plain, rbs).unwrap_err(),
+        "conflicting generic arities for Shelf"
+    );
+    assert_eq!(
+        rust::emit_library_classes_with_imports(&plain, "class Legacy::Shelf[T]\nend\n").unwrap_err(),
+        "ambiguous generic import Shelf"
+    );
+    let conflict = format!("{generic}class Source[K, V]\nend\n");
+    assert_eq!(emit(&conflict).unwrap_err(), "conflicting generic arities for Source");
 }

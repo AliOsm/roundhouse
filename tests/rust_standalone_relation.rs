@@ -39,7 +39,11 @@ fn the_read_is_lazy_and_executes_the_same_statements_as_ruby() {
         run(Command::new("sqlite3").current_dir(cwd).args(["entries.db", seed]));
     };
     seed_db(&dir);
-    let native = run(Command::new(read).current_dir(&dir).arg("sqlite"));
+    let native = run(Command::new(&read).current_dir(&dir).arg("sqlite"));
+    let reversed_dir = scratch::dir("standalone-relation-reversed");
+    seed_db(&reversed_dir);
+    let reversed = run(Command::new(&read).current_dir(&reversed_dir).args(["sqlite", "reverse"]));
+    assert_eq!(native.stdout, reversed.stdout);
     let reference = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/standalone_relation/reference.rb");
     let ruby_dir = scratch::dir("reference-relation");
     seed_db(&ruby_dir);

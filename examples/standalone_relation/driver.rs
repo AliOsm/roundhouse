@@ -34,10 +34,12 @@ impl<M> ModelDescriptor<M> {
 struct Article(i64, String, Option<String>, bool, i64);
 
 fn sqlite(sql: &str) -> String {
-    let result = Command::new("sqlite3")
-        .args(["-batch", "-noheader", "-nullvalue", "NULL", "entries.db", sql])
-        .output()
-        .unwrap();
+    let mut command = Command::new("sqlite3");
+    if std::env::args().nth(2).as_deref() == Some("reverse") {
+        command.args(["-cmd", "PRAGMA reverse_unordered_selects=ON"]);
+    }
+    let result =
+        command.args(["-batch", "-noheader", "-nullvalue", "NULL", "entries.db", sql]).output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     String::from_utf8(result.stdout).unwrap()
 }
@@ -91,12 +93,16 @@ fn main() {
     assert_eq!(missing.first(), None);
     assert_eq!(statements.borrow().len(), 3);
     let mut all = root.r#where("id >= ?", vec![7]);
-    assert_eq!(all.first(), Some(expected.clone()));
+    // Without ORDER BY the limited read and the full read may see different first rows.
+    let first = all.first().unwrap();
     let mut loaded = all.to_a();
-    assert_eq!(loaded, [expected.clone(), Article(8, "post".into(), Some("sub".into()), true, 2)]);
+    assert!(loaded.contains(&first));
+    let cached = loaded.clone();
+    loaded.sort_by_key(|row| row.0);
+    assert_eq!(loaded, [expected, Article(8, "post".into(), Some("sub".into()), true, 2)]);
     loaded.clear();
-    assert_eq!(all.first(), Some(expected));
-    assert_eq!(all.to_a().len(), 2);
+    assert_eq!(all.first().as_ref(), cached.first());
+    assert_eq!(all.to_a(), cached);
     assert_eq!(statements.borrow().len(), 5);
     sqlite("UPDATE entries SET title='edited' WHERE id=7");
     assert_eq!(filtered.first().unwrap().1, "edited");

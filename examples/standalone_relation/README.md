@@ -1,9 +1,15 @@
 # A standalone Ruby Relation in Rust
 
-Run `cargo test --test rust_standalone_relation`. The test compiles emitted
-Rust with a recording adapter, then compares it to Ruby on two fresh SQLite
-databases. The comparison needs Ruby and the sqlite3 command. Set
-`ROUNDHOUSE_REQUIRE_PREREQUISITES=1` to fail if either is missing.
+Run `cargo test --test rust_library_imports --test rust_standalone_relation`.
+Set `ROUNDHOUSE_REQUIRE_PREREQUISITES=1` to require Ruby and the sqlite3 command.
+
+| Case | Expected result |
+| --- | --- |
+| Imported `Source[T]` with a typed read, no methods, metadata only, a field or a singleton method | Identical Rust that compiles and runs with the host's `Source<T>` |
+| Reopened class or local class repeated in the contract | Preserve the original type parameters |
+| Conflicting arities or a generic short name shared by different classes | Reject the import before emitting Rust |
+| Recording adapter | No query before the first read |
+| SQLite with normal and reversed unordered scans | Same statements as Ruby, same rows, cache retains the order it loaded |
 
 To inspect just the library, run `cargo run --example standalone_relation`.
 The host in [driver.rs](driver.rs) supplies the descriptor, integer escaping,

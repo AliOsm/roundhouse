@@ -43,17 +43,24 @@ pub fn emit_library_classes_with_imports(
     decide::decide_classes(&mut classes);
     let mut ctx = collect_global_class_methods(&[], None, None, &[], &[], &[], &classes);
     if !imports.is_empty() {
-        for (owner, methods) in crate::rbs::parse_app_signatures(imports)? {
-            if classes.iter().any(|c| c.name == owner) {
+        // Rust's generic registry uses short names. Reserve plain imports too,
+        // otherwise they can silently acquire another class's type arguments.
+        let mut occupied: crate::det::HashSet<_> = classes.iter()
+            .map(|c| c.name.0.as_str().rsplit("::").next().unwrap().to_owned()).collect();
+        for (owner, arity) in crate::rbs::import_arities(imports)? {
+            if let Some(local) = classes.iter().find(|c| c.name == owner) {
+                if arity > 0 && local.class_params().map_or(0, |p| p.names.len()) != arity {
+                    return Err(format!("conflicting generic arities for {}", owner.0.as_str()));
+                }
                 continue;
             }
-            let Some(binder) = methods.values().find_map(|ty| ty.class_binder(&owner)) else { continue };
             let name = owner.0.as_str().rsplit("::").next().unwrap();
-            let info = ctx::GenericClass { arity: binder.names.len(), ..Default::default() };
-            if classes.iter().any(|c| c.name.0.as_str().rsplit("::").next() == Some(name))
-                || ctx.generic_classes.insert(name.to_owned(), info).is_some()
-            {
+            let fresh = occupied.insert(name.to_owned());
+            if ctx.generic_classes.contains_key(name) || (arity > 0 && !fresh) {
                 return Err(format!("ambiguous generic import {name}"));
+            }
+            if arity > 0 {
+                ctx.generic_classes.insert(name.to_owned(), ctx::GenericClass { arity, ..Default::default() });
             }
         }
     }
