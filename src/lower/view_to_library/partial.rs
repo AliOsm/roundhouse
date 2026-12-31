@@ -1400,7 +1400,7 @@ fn emit_partial_each(
     let extras = ctx.partial_extras.get(&key);
     let declared = ctx.strict_locals.get(&key);
     let numbered = numbered_locals(&singular, locals, &place, |counter| {
-        extras.is_some_and(|names| names.iter().any(|n| n == counter)) || declared.is_some_and(|params| params.iter().any(|p| p.name.as_str() == counter))
+        extras.is_some_and(|names| names.iter().any(|n| n == counter)) || declared.is_some_and(|params| params.named.iter().any(|p| p.name.as_str() == counter))
     });
     extra.extend(locals_extra_args(numbered.as_deref().or(locals), &plural_camel, &stem, ctx));
     let var_name = unshadowed(singular.chars().next().unwrap_or('x').to_string(), &extra);
