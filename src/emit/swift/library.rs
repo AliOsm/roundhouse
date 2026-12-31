@@ -1316,7 +1316,7 @@ fn is_empty_body(body: &Expr) -> bool {
 
 /// The synthesized statement for an empty value-returning body.
 fn default_return(ret_ty: Option<&Ty>) -> String {
-    match ret_ty {
+    match ret_ty.map(crate::emit::shared::gradual_bound) {
         Some(Ty::Int) => "return 0".to_string(),
         Some(Ty::Float) => "return 0.0".to_string(),
         Some(Ty::Bool) => "return false".to_string(),

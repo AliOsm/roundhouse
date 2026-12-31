@@ -47,6 +47,7 @@ ActiveRecord::Schema[8.0].define(version: 2026_01_01_000001) do
     t.integer "detail_id"
     t.text "secret_score"
     t.integer "points"
+    t.integer "state", default: 0
     t.timestamps
   end
 end
@@ -72,6 +73,12 @@ class Entry < ApplicationRecord
   delegated_type :detail, types: DETAIL_TYPES, optional: true
 
   encrypts :secret_score
+  alias_attribute :caption, :title
+  enum :state, { draft: 0, active: 1 }
+
+  def title=(value)
+    super(value.is_a?(String) ? value.strip : value)
+  end
 
   scope :for_entry, ->(target) { where(id: target.try(:id) || target) }
 
@@ -176,6 +183,25 @@ class EntryTest < ActiveSupport::TestCase
     assert_equal "first", fresh.read_attribute_before_type_cast(:title)
     fresh.title = nil
     assert_nil fresh.read_attribute_before_type_cast(:title)
+
+    # Regression: custom writer super(value.strip) is not overwritten by
+    # assign_attributes, alias_attribute resolves to the canonical column in
+    # both directions, and invalid enum assignment raises without committing
+    # bogus before_type_cast input.
+    aliased = Entry.new
+    aliased.assign_attributes(title: "  first  ")
+    assert_equal "first", aliased.read_attribute_before_type_cast(:title)
+    assert_equal "first", aliased.read_attribute_before_type_cast(:caption)
+    assert_equal true, aliased.attribute_came_from_user?(:caption)
+    aliased.assign_attributes(caption: "via_alias")
+    assert_equal "via_alias", aliased.read_attribute_before_type_cast(:title)
+    assert_equal "via_alias", aliased.read_attribute_before_type_cast(:caption)
+    aliased.title = "second"
+    assert_equal "second", aliased.read_attribute_before_type_cast(:caption)
+
+    aliased.state = "active"
+    assert_raises(ArgumentError) { aliased.state = "bogus" }
+    refute_equal "bogus", aliased.read_attribute_before_type_cast(:state)
   end
 end
 "#,

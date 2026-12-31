@@ -3738,7 +3738,7 @@ fn model_body_names(models: &[Model]) -> crate::det::HashSet<Symbol> {
                     if let Some(c) = &validation.if_cond {
                         walk(c, &mut out);
                     }
-                    if let Some(c) = &validation.unless_cond {
+                    for c in validation.unless_cond.iter().chain(&validation.message_proc) {
                         walk(c, &mut out);
                     }
                     // `validate :m, if: :will_save_change_to_<col>?` —

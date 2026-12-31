@@ -14,7 +14,7 @@
 use crate::ty::{FnTy, Ty};
 
 pub fn swift_ty(t: &Ty) -> String {
-    match t {
+    match crate::emit::shared::gradual_bound(t) {
         Ty::Int => "Int".to_string(),
         Ty::Float => "Double".to_string(),
         Ty::Bool => "Bool".to_string(),

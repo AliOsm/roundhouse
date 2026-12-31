@@ -361,6 +361,7 @@ module ActiveRecord
     def _take_errors: (Base other) -> nil
     def _note_reloaded: () -> nil
     def id_previously_was: () -> untyped
+    def saved_change_to_id: () -> untyped
     def _note_unloaded: (Hash[String, untyped] row) -> nil
     def has_attribute?: (Symbol name) -> bool
     def _missing_attribute: (Symbol name) -> nil

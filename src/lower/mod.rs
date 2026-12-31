@@ -27,6 +27,7 @@ pub mod association_new;
 pub mod blank;
 pub mod respond_to;
 pub mod broadcast_calls;
+pub(crate) mod kaminari;
 pub mod module_mixins;
 pub mod broadcasts;
 pub mod chain;
@@ -1688,6 +1689,9 @@ pub(crate) fn for_each_sided_hook_body(
                     if let Some(cond) = &mut validation.unless_cond {
                         f(cond);
                     }
+                    if let Some(message) = &mut validation.message_proc {
+                        f(message);
+                    }
                     for rule in &mut validation.rules {
                         if let crate::dialect::ValidationRule::Uniqueness {
                             conditions: Some(cond),
@@ -1870,6 +1874,9 @@ pub(crate) fn for_each_sided_hook_body_ref(
                     }
                     if let Some(cond) = &validation.unless_cond {
                         f(cond);
+                    }
+                    if let Some(message) = &validation.message_proc {
+                        f(message);
                     }
                     for rule in &validation.rules {
                         if let crate::dialect::ValidationRule::Uniqueness {

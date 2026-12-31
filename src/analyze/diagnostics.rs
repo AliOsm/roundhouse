@@ -1190,12 +1190,14 @@ fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
             },
             _ => return None,
         };
-        let mut group = crate::lower::group_count::group_in_relation_chain(recv)?;
-        let mut group_args: Vec<&Expr> = group.group_args.iter().collect();
-        // Not the nearest `group` alone: Rails keys the Hash by each one's columns.
-        while let Some(outer) = group.base.and_then(crate::lower::group_count::group_in_relation_chain) {
-            group_args.extend(outer.group_args);
-            group = outer;
+        // Not the nearest `group` alone: Rails keys the Hash by each one's columns, a scope's among them.
+        let groups = crate::lower::group_count::groups_past_scopes(recv, &|name| crate::lower::group_count::scope_body(model, name));
+        let group_args: Vec<&Expr> = groups.into_iter().flatten().collect();
+        if group_args.is_empty() {
+            return None;
+        }
+        if !crate::lower::group_count::always_grouped(recv, &|name| crate::lower::group_count::scope_body(model, name)) {
+            return Some((name, "a scope of the chain groups on some of its paths alone, so it answers a number or a Hash".to_string()));
         }
         if name == "average" {
             return Some((name, "no runtime computes a grouped average".to_string()));
@@ -2111,7 +2113,13 @@ pub fn diagnose_with_coverage(app: &App) -> (Vec<Diagnostic>, PreloadCoverage) {
     }
     let mut seen = crate::det::HashSet::default();
     out.retain(|d| seen.insert((d.span.file, d.span.start, d.code(), d.message.clone())));
-    // A template no request reaches (`ingest::unreachable_views`): its errors stay visible, as warnings.
+    warn_in_unreached_views(app, &mut out);
+    super::attribution::explain_excluded_constants(&mut out, app);
+    (out, coverage)
+}
+
+/// A template no request reaches (`ingest::unreachable_views`): its errors stay visible, as warnings.
+pub(crate) fn warn_in_unreached_views(app: &App, out: &mut [Diagnostic]) {
     if !app.unreachable_views.is_empty() {
         let files: crate::det::HashSet<crate::span::FileId> = app
             .views
@@ -2119,14 +2127,12 @@ pub fn diagnose_with_coverage(app: &App) -> (Vec<Diagnostic>, PreloadCoverage) {
             .filter(|v| app.unreachable_views.contains(&v.name))
             .flat_map(|v| std::iter::once(v.body.span.file).chain(v.variant_files()))
             .collect();
-        for d in &mut out {
+        for d in out {
             if d.severity == crate::diagnostic::Severity::Error && files.contains(&d.span.file) {
                 d.severity = crate::diagnostic::Severity::Warning;
             }
         }
     }
-    super::attribution::explain_excluded_constants(&mut out, app);
-    (out, coverage)
 }
 
 /// One warning per class that defines methods under computed names: the

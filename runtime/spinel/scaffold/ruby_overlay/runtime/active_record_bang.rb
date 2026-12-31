@@ -1133,7 +1133,7 @@ module ActiveRecord
       @destroyed = false
       if attrs.is_a?(Hash) && !attrs.empty? && !attrs.equal?(HYDRATE_ATTRS) && !attrs.equal?(EMPTY_ATTRS)
         fu = {}
-        attrs.each { |k, v| fu[k.to_s] = v }
+        attrs.each { |k, v| fu[self.class._resolve_attribute_alias(k.to_s)] = v }
         @__rh_from_user = fu
       end
     end
@@ -1760,7 +1760,9 @@ module ActiveRecord
     end
 
     def _rh_note_user_input(key, value)
-      (@__rh_from_user ||= {})[key] = value
+      canon = self.class._resolve_attribute_alias(key.to_s)
+      (@__rh_from_user ||= {})[canon] = value
+      @__rh_noting_set[canon] = true if @__rh_noting_set
       nil
     end
 
@@ -1769,7 +1771,7 @@ module ActiveRecord
     end
 
     def attribute_came_from_user?(attr_name)
-      key = attr_name.to_s
+      key = self.class._resolve_attribute_alias(attr_name.to_s)
       return true if @__rh_from_user && @__rh_from_user.key?(key)
       attribute_changed?(key)
     end
@@ -1779,7 +1781,7 @@ module ActiveRecord
     # `write_attribute` / synthesized column setters, falling back to `@<attr>_raw`,
     # `@<attr>`, or `self[attr]`.
     def read_attribute_before_type_cast(attr_name)
-      key = attr_name.to_s
+      key = self.class._resolve_attribute_alias(attr_name.to_s)
       return @__rh_from_user[key] if @__rh_from_user && @__rh_from_user.key?(key)
       raw_ivar = :"@#{key}_raw"
       return instance_variable_get(raw_ivar) if instance_variable_defined?(raw_ivar)
@@ -2508,17 +2510,27 @@ module ActiveRecord
     end
 
     def _assign_attributes_hash(attributes)
-      res = super
+      prev = @__rh_noting_set
+      noted = {}
+      @__rh_noting_set = noted
+      begin
+        res = super
+      ensure
+        @__rh_noting_set = prev
+      end
       if attributes.is_a?(Hash) && !attributes.empty?
         fu = (@__rh_from_user ||= {})
-        attributes.each { |name, value| fu[name.to_s] = value }
+        attributes.each do |name, value|
+          canon = self.class._resolve_attribute_alias(name.to_s)
+          fu[canon] = value unless noted.key?(canon)
+        end
       end
       res
     end
 
     def write_attribute(name, value)
       res = super
-      (@__rh_from_user ||= {})[name.to_s] = value
+      _rh_note_user_input(name, value)
       res
     end
 

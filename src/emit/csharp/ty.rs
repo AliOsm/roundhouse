@@ -16,7 +16,7 @@
 use crate::ty::{FnTy, Ty};
 
 pub fn csharp_ty(t: &Ty) -> String {
-    match t {
+    match crate::emit::shared::gradual_bound(t) {
         Ty::Int => "long".to_string(),
         Ty::Float => "double".to_string(),
         Ty::Bool => "bool".to_string(),

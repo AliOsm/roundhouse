@@ -232,7 +232,8 @@ module ActiveRecord
     end
 
     def open?
-      false
+      depth = Db._txn_depth
+      depth > 0 && ActiveRecord::Base._txn_parent_joinable?(depth)
     end
   end
 
@@ -3959,6 +3960,10 @@ module ActiveRecord
     # What `saved_change_to_id?(from: nil)` asks (`lower::dirty_predicate_kwargs`): nil after the save that gave the id.
     def id_previously_was
       id_previously_changed? ? nil : id
+    end
+
+    def saved_change_to_id
+      saved_changes["id"]
     end
 
     def has_attribute?(name)
