@@ -549,7 +549,7 @@ pub fn errors(
 ) -> Vec<Diagnostic> {
     let index = Index::of(files);
     let mut out = sends(&index, classes, models, sources);
-    let views: Vec<_> = classes.iter().filter(|lc| lc.name.0.as_str().starts_with("Views::")).cloned().collect();
+    let views: Vec<_> = classes.iter().filter(|lc| written::of_views(lc.name.0.as_str())).cloned().collect();
     out.extend(written::findings(&index, &views, files, sources));
     out.retain(|d| d.severity == crate::diagnostic::Severity::Error);
     out

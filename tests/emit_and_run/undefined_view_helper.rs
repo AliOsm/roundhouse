@@ -75,6 +75,19 @@ fn a_partial_nothing_renders_is_not() {
     assert_eq!(with("<% %w[label].each do |name| %><%= render \"books/#{name}\" %><% end %>", "render`"), 1);
 }
 
+/// Those right under `app/views` are methods of `Views` itself.
+#[test]
+fn a_top_level_template_is_read_too() {
+    let with = |index: &str| {
+        let controller = format!("class BooksController < ApplicationController\n  def index\n    {index}\n  end\nend\n");
+        let app = app("<p>x</p>").write("app/controllers/books_controller.rb", &controller).write("app/views/missing.html.erb", "<%= gild %>");
+        app.emit(BuildTarget::Ruby).1.into_iter().filter(|e| e.contains("the view calls `gild`")).count()
+    };
+    assert_eq!(with("render \"/missing\""), 1);
+    assert_eq!(with("render template: \"missing\""), 1);
+    assert_eq!(with("render :index"), 0);
+}
+
 /// The url Active Storage's own engine names was written without the module that holds it.
 #[test]
 fn the_direct_uploads_urls_are_answered() {
@@ -92,6 +105,8 @@ fn a_frame_not_written_as_turbo_rails_does_is_reported() {
         "<% a = { class: \"c\" } %><% f = turbo_frame_tag(\"x\", **a) %><%= f %>",
         "<% s = [1] %><%= turbo_frame_tag bound(@book), **s.to_h { |n| [:lang, n.to_s] } %>",
         "<% a = { src: @book } %><%= turbo_frame_tag \"x\", **a %>",
+        "<% a = { class: \"c\" } %><%= turbo_frame_tag @book, **a %>",
+        "<% a = { class: \"c\" } %><%= turbo_frame_tag(\"x\", **a) { \"in\" } %>",
     ] {
         let errors = app(view).emit(BuildTarget::Ruby).1;
         assert_eq!(errors.iter().filter(|e| e.contains("the view calls `turbo_frame_tag`")).count(), 1, "{view}: {errors:?}");

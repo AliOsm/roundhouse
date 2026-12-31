@@ -1606,14 +1606,18 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     // the `turbo_frame_tag` call itself unresolved.
     if let ExprNode::Send { recv: None, method, args: sa, block, .. } = &*inner.node {
         if method.as_str() == "turbo_frame_tag" && !ctx.is_local("turbo_frame_tag") {
-            if let Some((splat, ids)) = sa.split_last().filter(|(last, _)| splatted_into_a_frame(last))
+            let splatted = sa.split_last().filter(|(last, _)| splatted_into_a_frame(last));
+            // Not a block that answers a String of its own: the tag builder writes only what the block appends.
+            if let Some((splat, ids)) = splatted.filter(|_| !block.as_ref().is_some_and(answers_a_string))
                 && let Some(attributes) = super::turbo_frames::splatted_attributes(&frame_args(ids, ctx), splat, &|e| frame_record(e, ctx))
             {
                 let builder = Expr::new(inner.span, ExprNode::Send { recv: None, method: Symbol::from("tag"), args: Vec::new(), block: None, parenthesized: false });
                 let node = ExprNode::Send { recv: Some(builder), method: Symbol::from("turbo_frame"), args: vec![attributes], block: block.clone(), parenthesized: true };
                 return emit_io_append(&Expr::new(inner.span, node), ctx);
             }
-            if let Some(stmts) = emit_turbo_frame_tag(sa, block.as_ref(), ctx) {
+            if splatted.is_none()
+                && let Some(stmts) = emit_turbo_frame_tag(sa, block.as_ref(), ctx)
+            {
                 return stmts;
             }
         }
@@ -2272,6 +2276,15 @@ fn emit_turbo_frame_tag(args: &[Expr], block: Option<&Expr>, ctx: &ViewCtx) -> O
         ctx,
     ));
     Some(out)
+}
+
+fn answers_a_string(block: &Expr) -> bool {
+    let ExprNode::Lambda { body, .. } = &*block.node else { return false };
+    let last = match &*body.node {
+        ExprNode::Seq { exprs } => exprs.last().unwrap_or(body),
+        _ => body,
+    };
+    matches!(&*last.node, ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. })
 }
 
 /// `**attrs`, which comes here as `attrs`; no frame's id is a Hash.

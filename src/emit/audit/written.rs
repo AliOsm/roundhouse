@@ -74,6 +74,11 @@ pub(super) fn findings(index: &Index, classes: &[LibraryClass], files: &[(String
 /// A template's module, and its method without the `_into` of the one that writes to a buffer.
 type Template = (String, String);
 
+/// A module of templates: `Views` alone holds those that stand right under `app/views`.
+pub(super) fn of_views(module: &str) -> bool {
+    module == "Views" || module.starts_with("Views::")
+}
+
 fn template(module: &str, method: &str) -> Template {
     (module.to_string(), method.strip_suffix("_into").unwrap_or(method).to_string())
 }
@@ -82,7 +87,7 @@ fn template(module: &str, method: &str) -> Template {
 /// and raises for nobody.
 fn shown_templates(files: &[(String, String)]) -> HashSet<Template> {
     let mut renders = Renders { owner: String::new(), caller: None, held: HashSet::default(), roots: Vec::new(), calls: HashMap::default(), whole: HashSet::default() };
-    for (_, text) in files.iter().filter(|(path, text)| path.ends_with(".rb") && text.contains("Views::")) {
+    for (_, text) in files.iter().filter(|(path, text)| path.ends_with(".rb") && text.contains("Views")) {
         renders.visit(&ruby_prism::parse(text.as_bytes()).node());
     }
     let mut shown: HashSet<Template> = HashSet::default();
@@ -117,13 +122,13 @@ impl Renders {
 
     fn leads_to(&mut self, to: Template) {
         match &self.caller {
-            Some(from) if self.owner.starts_with("Views::") => self.calls.entry(template(&self.owner, from)).or_default().push(to),
+            Some(from) if of_views(&self.owner) => self.calls.entry(template(&self.owner, from)).or_default().push(to),
             _ => self.roots.push(to),
         }
     }
 
     fn names(&mut self, node: &ruby_prism::Node<'_>) {
-        if let Some(name) = const_text(node).map(|n| n.trim_start_matches("::").to_string()).filter(|n| n.starts_with("Views::")) {
+        if let Some(name) = const_text(node).map(|n| n.trim_start_matches("::").to_string()).filter(|n| of_views(n)) {
             self.whole.insert(name);
         }
     }
@@ -140,7 +145,7 @@ impl<'pr> Visit<'pr> for Renders {
 
     fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
         let name = text_of(&node.name());
-        if self.owner.starts_with("Views::") {
+        if of_views(&self.owner) {
             self.held.insert(template(&self.owner, &name));
         }
         let caller = self.caller.replace(name);
@@ -152,14 +157,18 @@ impl<'pr> Visit<'pr> for Renders {
         self.names(&node.as_node());
     }
 
+    fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
+        self.names(&node.as_node());
+    }
+
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
         let method = text_of(&node.name());
         match node.receiver() {
-            Some(receiver) => match const_text(&receiver).map(|n| n.trim_start_matches("::").to_string()).filter(|n| n.starts_with("Views::")) {
+            Some(receiver) => match const_text(&receiver).map(|n| n.trim_start_matches("::").to_string()).filter(|n| of_views(n)) {
                 Some(module) if !matches!(method.as_str(), "public_send" | "send" | "__send__" | "method" | "public_method") => self.leads_to(template(&module, &method)),
                 _ => self.visit(&receiver),
             },
-            None if self.owner.starts_with("Views::") => self.leads_to(template(&self.owner.clone(), &method)),
+            None if of_views(&self.owner) => self.leads_to(template(&self.owner.clone(), &method)),
             None => {}
         }
         if let Some(arguments) = node.arguments() {
@@ -361,7 +370,7 @@ impl<'pr> Visit<'pr> for Reader<'_> {
             let start = node.message_loc().unwrap_or_else(|| node.location()).start_offset();
             let line = self.text.as_bytes()[..start].iter().filter(|b| **b == b'\n').count() + 1;
             let unanswered_in_template = node.receiver().is_none()
-                && self.owner.starts_with("Views::")
+                && of_views(&self.owner)
                 && self.index.defines(&target, &method, true) == Lookup::Missing;
             self.found.push(Call { owner: self.owner.clone(), caller: self.caller.clone(), nth, target, method: method.clone(), line, problem, unanswered_in_template });
         }
