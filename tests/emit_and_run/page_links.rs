@@ -65,10 +65,13 @@ fn a_link_not_known_here_is_reported() {
         ("link_to_prev_page", "link_to_prev_page @shelves, \"Back\", params: { controller: \"names\" }"),
         ("link_to_prev_page", "link_to_prev_page BookShelf.page(2), \"Back\""),
         ("next_page_path", "next_page_path @shelves, theme: \"a\""),
+        ("next_page_path", "next_page_path @shelves, param_name: \"p[]\""),
+        // It asks `path_to_prev_page`, the app's own below.
+        ("link_to_prev_page", "link_to_prev_page @shelves, \"Back\""),
         ("page_entries_info", "page_entries_info @shelves"),
     ] {
         let (_emitted, errors) = app()
-            .write("app/helpers/shelves_helper.rb", "module ShelvesHelper\n  def options_for_link\n    { class: \"a\" }\n  end\nend\n")
+            .write("app/helpers/shelves_helper.rb", "module ShelvesHelper\n  def options_for_link\n    { class: \"a\" }\n  end\n\n  def path_to_prev_page(list, options = {})\n    \"/own\"\n  end\nend\n")
             .write("app/views/shelves/names.html.erb", &format!("<%= {call} %>\n"))
             .write(TEST, "")
             .emit(BuildTarget::Ruby);

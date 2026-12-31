@@ -109,6 +109,22 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
         .map(|(name, _)| *name)
         .filter(|name| app.views.iter().any(|v| names(&v.body, name)) && !own(name) && !routed.contains(*name))
         .collect();
+    // Not one that asks a helper the app wrote its own of.
+    let written: BTreeSet<&str> = links
+        .iter()
+        .copied()
+        .filter(|name| {
+            let asked: &[&str] = match *name {
+                "link_to_next_page" => &["path_to_next_page"],
+                "link_to_prev_page" | "link_to_previous_page" => &["path_to_prev_page"],
+                "next_page_url" | "url_to_next_page" => &["next_page_path"],
+                "prev_page_url" | "previous_page_url" | "url_to_prev_page" | "url_to_previous_page" => &["prev_page_path"],
+                "rel_next_prev_link_tags" => &["path_to_next_page", "path_to_prev_page"],
+                _ => &[],
+            };
+            !asked.iter().any(|name| own(name))
+        })
+        .collect();
     let paged = templated(app) && !own("paginate");
     if !paged && links.is_empty() {
         return;
@@ -131,7 +147,7 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
     }
     for view in &mut app.views {
         config.folder = folder_of(view);
-        write_links(&mut view.body, &links, &config);
+        write_links(&mut view.body, &written, &config);
         decline_links(&mut view.body, &links, "its options, block or route give what the emitted app can't write the same");
     }
     if !paged {
@@ -730,7 +746,7 @@ fn links_known(read: &BTreeMap<String, Expr>, config: &Config) -> bool {
         }
     }
     let named = read.get("param_name").and_then(literal);
-    if named.as_deref().is_some_and(|name| !gem_reads(name)) {
+    if named.as_deref().is_some_and(|name| !gem_reads(name) || name.contains("[]")) {
         return false;
     }
     let name = named
@@ -1072,6 +1088,7 @@ impl Config {
                     "right" => &mut config.right,
                     "param_name"
                         if value.starts_with([':', '"', '\''])
+                            && !value.contains("[]")
                             && gem_reads(value.trim_matches([':', '"', '\''])) =>
                     {
                         config.param_name = value;
