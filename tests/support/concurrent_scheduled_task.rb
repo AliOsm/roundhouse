@@ -78,8 +78,10 @@ gone = Concurrent::ScheduledTask.execute(60, executor: one) { seen.push("cancell
 expect "a longer delay does not hold it up", Concurrent::ScheduledTask.execute(0.02, executor: one) { :short }.value(5), :short
 expect "cancel", [gone.cancel, gone.rejected?, gone.value(5), gone.cancel], [true, true, nil, false]
 expect "its reason", gone.reason.is_a?(Concurrent::CancelledOperationError), true
-one.post { gate.pop }
-soon = Concurrent::ScheduledTask.execute(0.1, executor: one) { seen.push("cancelled") }
+one.post { seen.push("held"); gate.pop }
+seen.pop
+soon = Concurrent::ScheduledTask.execute(0.02, executor: one) { seen.push("cancelled") }
+sleep 0.005 until one.queue_length == 1
 soon.cancel
 gate.push(1)
 expect "cancelled before it ran", [soon.rejected?, soon.value(5)], [true, nil]
