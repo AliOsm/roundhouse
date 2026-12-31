@@ -20850,6 +20850,8 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                             crate::schema::ColumnType::Float => "cast_float",
                             crate::schema::ColumnType::Decimal { .. } => "cast_decimal",
                             crate::schema::ColumnType::Boolean => "cast_boolean",
+                            // Only where an app's writer hands it on: another text is cast before its writer is called.
+                            _ if crate::lower::model_to_library::schema::app_writer_casts_below(model, c) => "cast_string",
                             _ => return None,
                         };
                         Some((c.name.clone(), cast))
@@ -20857,6 +20859,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                     .collect()
             })
             .unwrap_or_default();
+        let handed_on: BTreeSet<Symbol> = casts.iter().filter(|(_, cast)| **cast == "cast_string").map(|(col, _)| col.clone()).collect();
         let mut scales: HashMap<Symbol, i64> = table.map(|t| crate::lower::model_to_library::schema::decimal_scales(t).into_iter().collect()).unwrap_or_default();
         // A model's `attribute :name, :type` writers cast as ActiveModel's
         // types do, as `ingest::active_model_attributes` casts a plain
@@ -20907,7 +20910,8 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
         }
         // Columns only: an ActiveModel attribute has no `_before_type_cast`,
         // so its check reads the cast value (`"abc"` is 0, Rails 8.1.4).
-        checked.retain(|c| casts.contains_key(c) && table.is_some_and(|t| t.columns.iter().any(|col| col.name == *c)));
+        // Nor does a text an app's writer hands on keep its input: it may have been changed in place since.
+        checked.retain(|c| casts.contains_key(c) && !handed_on.contains(c) && table.is_some_and(|t| t.columns.iter().any(|col| col.name == *c)));
         // A column held unset until assigned has a method writer over its
         // `@<col>_raw` slot (`validations::hold_unset_presence_columns`).
         let held: Vec<Symbol> = crate::lower::validations::held_unset_columns(&app.models, &app.schema)
