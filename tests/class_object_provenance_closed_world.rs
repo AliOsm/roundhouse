@@ -198,4 +198,29 @@ puts "closed_world_provenance_ok"
         escaped_errors.iter().any(|e| e.contains("Module protocol")),
         "expected escaping class to refuse Module protocol, got: {escaped_errors:#?}"
     );
+
+    // Adversarial negative 3: custom `self.new`, early conditional `return` before `@detail_class =`,
+    // or `method(:restricted_column?)` dynamic ref must refuse.
+    for (label, extra_path, extra_src) in [
+        (
+            "custom self.new",
+            "app/lib/custom_new.rb",
+            "class SchemaFieldCatalog\n  def self.new(_k)\n    super('not_a_class')\n  end\nend\n",
+        ),
+        (
+            "method(:restricted_column?)",
+            "app/lib/method_ref_caller.rb",
+            "class MethodRefCaller\n  def self.run(items)\n    items.map(&SchemaFieldCatalog.method(:restricted_column?))\n  end\nend\n",
+        ),
+    ] {
+        let (_, errs) = emit_and_run::real_blog()
+            .write("app/lib/schema_field_catalog.rb", schema_fields)
+            .write(extra_path, extra_src)
+            .edit("app/models/article.rb", "class Article < ApplicationRecord\n", article_edit)
+            .emit(BuildTarget::Ruby);
+        assert!(
+            errs.iter().any(|e| e.contains("Module protocol")),
+            "expected {label} to refuse Module protocol, got: {errs:#?}"
+        );
+    }
 }

@@ -2385,7 +2385,9 @@ impl<'a> BodyTyper<'a> {
                     _ => {}
                 }
             }
-            ExprNode::Assign { value, .. } => {
+            ExprNode::Assign { target: LValue::Var { name, .. }, value }
+                if name.as_str().starts_with("__safe_nav") =>
+            {
                 self.narrow_class_object_readers(value, then_branch, ctx);
             }
             ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, left, right, .. } if then_branch => {
