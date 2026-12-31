@@ -8070,7 +8070,9 @@ impl Analyzer {
                             })
                 };
                 let direct = params_by_method.get(key);
-                let shape = if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| {
+                // Not after a positional argument: `Span.new(1, high: 2)` hands `high` the whole Hash.
+                let by_member = params_by_method.struct_keywords.get(key).filter(|_| kw_tys.group && positional == 0);
+                let shape = if by_member.is_some() { by_member } else if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| {
                     // Not an includer whose own `def`s disagree: Ruby runs those, never the module's.
                     if params_by_method.poisoned.contains(key) {
                         return None;
@@ -8105,10 +8107,16 @@ impl Analyzer {
                     }
                 }
                 if self.sidecar_slots.wanted && !kw_tys.loose.is_empty() {
-                    let sidecar_shape = if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| self.included_param_shape(key, params_by_method).map(|(shape, _)| shape)) };
+                    let sidecar_shape = if by_member.is_some() { by_member } else if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| self.included_param_shape(key, params_by_method).map(|(shape, _)| shape)) };
                     open.sidecar.note(key, sidecar_shape.map(|shape| shape.slots.as_slice()), positional, &kw_tys.loose);
                 }
-                let arg_tys = Self::place_keyword_args(shape, arg_tys.clone(), kw_tys.clone());
+                let kw_placed = if by_member.is_some() && kw_tys.splat.is_some() {
+                    // Not the Hash's value type: it joins what every member is given.
+                    SiteKeywords { keys: Vec::new(), splat: Some(Ty::Untyped), ..kw_tys.clone() }
+                } else {
+                    kw_tys.clone()
+                };
+                let arg_tys = Self::place_keyword_args(shape, arg_tys.clone(), kw_placed);
                 match shape {
                     Some(shape) => {
                         // Not a positional argument nobody typed: the join leaves it out (`open_param_slots`), the default unused.
@@ -8655,6 +8663,14 @@ impl Analyzer {
                     shapes.poisoned.insert(k);
                 }
             }
+        }
+        let structs_kept = app.struct_constants_kept();
+        for class in app.library_classes.iter().filter(|class| structs_kept.contains(&class.name)) {
+            let Some(crate::dialect::LibraryClassOrigin::StructConstant { keyword_init: false, positional_written: false, .. }) = class.origin else { continue };
+            let key = (class.name.clone(), Symbol::from("initialize"), MethodReceiver::Instance);
+            let Some(shape) = shapes.by_key.get(&key) else { continue };
+            let slots = shape.slots.iter().map(|(name, _)| (name.clone(), ParamKind::Keyword { required: false })).collect();
+            shapes.struct_keywords.insert(key, ParamShape { slots, keywords_by_kind: true });
         }
         shapes
     }
@@ -13000,6 +13016,9 @@ struct ParamShapes {
     /// or `Param::from_keyword`), for the models', library classes' and
     /// test modules' `def`s; `None` when two `def`s of a key disagree.
     keyword_named: HashMap<ParamKey, Option<BTreeSet<Symbol>>>,
+    /// The constructors of the structs [`crate::app::App::struct_constants_kept`] names, as a call of keywords alone
+    /// reads them: Ruby binds each to the member it names, unless `keyword_init: false` is written out.
+    struct_keywords: HashMap<ParamKey, ParamShape>,
 }
 
 impl ParamShapes {

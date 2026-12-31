@@ -213,6 +213,25 @@ fn a_models_struct_constant_without_a_block_is_the_class_it_defines() {
     let run = struct_constant_app().run_ruby(STRUCT_CONSTANT_SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
+
+    let given = |rest: &str, call: &str| {
+        struct_constant_app().write("app/models/ticket.rb", &format!(
+            "class Ticket < ApplicationRecord\n  Span = Struct.new(:low, :high{rest})\n\n  def self.top = {call}\nend\n"
+        ))
+    };
+    for (rest, call) in [
+        ("", "(Span.new(low: 1, high: 3).low + 1) + Span.new(low: 1, high: 3).high"),
+        ("", "Span.new(high: 4).high + 1"),
+        ("", "Span.new(**{ low: 1, high: \"4\" }).low + 4"),
+        ("", "Span.new(low: 1, **{ high: \"4\" }).low + 4"),
+        ("", "Span.new(1, high: 4).high.fetch(:high) + 1"),
+        ("", "Span.new({ low: 1, high: 4 }).low.fetch(:high) + 1"),
+        (", keyword_init: false", "Span.new(low: 1, high: 4).low.fetch(:high) + 1"),
+    ] {
+        given(rest, call).run_ruby("raise Ticket.top.inspect unless Ticket.top == 5\n").assert_passes();
+    }
+    let errors = given("", "Span.new(low: \"1\", high: 4).low + 1").check_errors();
+    assert!(!errors.is_empty() && errors.iter().all(|e| e.contains("String")), "{errors:?}");
 }
 
 /// Ruby's own Struct: it is a Hash key by its members, which a class with their readers is not.
