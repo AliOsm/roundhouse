@@ -538,7 +538,7 @@ fn controller_state_ivars(files: &mut [(String, String)]) -> Result<(), String> 
 
 /// The builder of a template not written as text, only where a view makes one.
 fn ship_jbuilder(files: &mut Vec<(String, String)>) -> Result<(), String> {
-    if files.iter().any(|(p, text)| p.starts_with("app/views/") && text.contains("Jbuilder.new")) {
+    if files.iter().any(|(p, text)| p.ends_with(".rb") && !p.starts_with("runtime/") && text.contains("Jbuilder.new")) {
         return Ok(());
     }
     files.retain(|(p, _)| p != "runtime/jbuilder.rb");
@@ -7981,6 +7981,7 @@ fn ruby_family_runtime_files(
     apply_ruby_family_controller_autoloads(&mut files, app);
     apply_cruby_test_support(&mut files, app);
     apply_minitest_mock(&mut files);
+    apply_test_caching(&mut files);
     apply_route_table_root(&mut files, app);
     rack_mounts::apply(&mut files, app, true)?;
     apply_cable_strip(&mut files, app)?;
@@ -10744,15 +10745,25 @@ fn apply_job_registry_locate(files: &mut [(String, String)], app: &App) {
     if !calls_arguments_deserialize(app) && app.job_plans.is_empty() {
         return;
     }
-    let mut generated = format!("{HEAD}  def self.locate(model_name, id)\n    case model_name\n");
     // Not a model with neither a table nor its own `self.find` (MissionControl::Jobs::RecurringTask): Rails' locator raises for it too.
     let finds = |m: &crate::dialect::Model| {
         !m.attributes.fields.is_empty()
             || m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Method { method, .. }
                 if method.name.as_str() == "find" && method.receiver == crate::dialect::MethodReceiver::Class))
     };
-    for model in app.models.iter().filter(|m| finds(m) && !crate::lower::model_to_library::markers::is_abstract_class(m)) {
-        let name = model.name.0.as_str();
+    let locatable: Vec<&str> = app
+        .models
+        .iter()
+        .filter(|m| finds(m) && !crate::lower::model_to_library::markers::is_abstract_class(m))
+        .map(|m| m.name.0.as_str())
+        .collect();
+    // Ruby 4.0 rejects a `case` with no `when`/`in` clause; leave the scaffold's
+    // direct `raise NameError` body in place when no model is locatable.
+    if locatable.is_empty() {
+        return;
+    }
+    let mut generated = format!("{HEAD}  def self.locate(model_name, id)\n    case model_name\n");
+    for name in locatable {
         generated.push_str(&format!(
             "    when \"{name}\"\n      {name}.find(GlobalID::Locator.cast_id(id))\n"
         ));
@@ -12465,6 +12476,17 @@ fn apply_cruby_test_support(files: &mut [(String, String)], app: &App) {
     }
 }
 
+/// The harness turns fragment caching off for every test; an app whose `config/environments/test.rb` says otherwise has it its way.
+fn apply_test_caching(files: &mut [(String, String)]) {
+    let set = files.iter().any(|(path, text)| {
+        path == "config/application.rb"
+            && text.split_once("def action_controller_perform_caching").is_some_and(|(_, body)| body.split("\n    def ").next().is_some_and(|b| b.contains("\"test\"")))
+    });
+    if set && let Some((_, helper)) = files.iter_mut().find(|(p, _)| p == "test/test_helper.rb") {
+        *helper = helper.replacen("\nActionController::Base.perform_caching = false\n", "\n", 1);
+    }
+}
+
 /// `require "minitest/mock"`, which a test file names itself and the emitted one does not carry. The ruby tree's alone: Spinel refuses
 /// a file it cannot load, and with it every test beside the one that mocks.
 fn apply_minitest_mock(files: &mut Vec<(String, String)>) {
@@ -12996,6 +13018,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::InvalidAuthenticityToken",
     "ActionController::InvalidCrossOriginRequest",
     "ActionController::RoutingError",
+    "ActionDispatch::ParamError",
     "ActionDispatch::Http::Parameters::ParseError",
     "AbstractController::ActionNotFound",
     "ActionView::MissingTemplate",
@@ -13015,12 +13038,15 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "Arel::Nodes::Not",
     "Arel::Nodes::Case",
     "Arel::Nodes::NamedFunction",
+    "Arel::Nodes::True",
+    "Arel::Nodes::False",
     "Arel::Nodes::Ordering",
     "Arel::Nodes::Ascending",
     "Arel::Nodes::Descending",
     "Arel::Nodes::Predicate",
     "Arel::Nodes::Grouping",
     "ActiveModel::UnknownAttributeError",
+    "ActiveModel::Validations::PresenceValidator",
     // `runtime/ruby/active_record/connection_not_established.rb`,
     // `encryption_errors.rb` and `stale_object_error.rb`. A rescue of
     // ConnectionNotEstablished catches the two children. Strict targets
@@ -13043,6 +13069,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     // lowerer; these two classes are the ruby-family casters.
     "ActiveRecord::Type::String",
     "ActiveRecord::Type::Integer",
+    "ActiveRecord::Type::DateTime",
     "ActiveRecord::Type::Value",
     // Thread-local state and the notification fan-out. ruby family and
     // spinel, required from rails.rb. ConfigurationFile parses YAML and is
@@ -13060,6 +13087,8 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     // resolves its enclosing namespace as a value, which needs the same
     // runtime availability policy as the error itself.
     "ActiveStorage::Analyzer",
+    "ActiveStorage::Attached::One",
+    "ActiveStorage::Attached::Many",
     "ActiveStorage::Analyzer::NullAnalyzer",
     "ActiveStorage::Transformers",
     "ActiveStorage::Transformers::Transformer",
@@ -13093,10 +13122,12 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
 fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'static str> {
     // Spinel recognizes GeneratorError only as a literal rescue name.
     if target == "spinel" {
-        // The Arel ordering and predicate nodes live on the CRuby overlay (`arel_predicates.rb`).
+        // The Arel ordering and predicate nodes live on the CRuby overlay (`arel_predicates.rb`),
+        // and `PresenceValidator` lives on the Ruby/JRuby overlay (`active_record_bang.rb`).
         if matches!(
             name,
             "ActiveSupport::ConfigurationFile"
+                | "ActiveModel::Validations::PresenceValidator"
                 | "Arel::Nodes::Ordering"
                 | "Arel::Nodes::Ascending"
                 | "Arel::Nodes::Descending"
@@ -16197,6 +16228,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_pay_demand(&mut files, app)?;
     ship_importmap_map(&mut files, app, cruby)?;
     ship_asset_host(&mut files, app)?;
+    apply_test_caching(&mut files);
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
     drop_solid_queue_standin(app, &mut files);

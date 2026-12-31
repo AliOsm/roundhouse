@@ -5641,38 +5641,39 @@ pub(crate) fn view_uses_dynamic_url_hash(body: &Expr) -> bool {
 /// `if action_name == "create"`): those reading one, and those rendering
 /// a partial that does, so the values reach the partial.
 pub(crate) fn request_context_views(views: &[View]) -> crate::det::HashSet<String> {
-    let mut out: crate::det::HashSet<String> = views
-        .iter()
-        .filter(|v| {
-            view_uses_dynamic_url_hash(&v.body)
-                || view_uses_bare_name(&v.body, "path_parameters")
-                || (split_view_name(v.name.as_str()).1.starts_with('_')
-                    && (view_uses_bare_name(&v.body, "action_name") || view_uses_bare_name(&v.body, "controller_name")))
-        })
-        .map(|v| v.name.as_str().to_string())
-        .collect();
+    let mut out: crate::det::HashSet<String> =
+        views.iter().filter(|v| reads_request_context(v)).map(|v| v.name.as_str().to_string()).collect();
+    if out.is_empty() {
+        return out;
+    }
     let pools = crate::det::HashMap::default();
     let stems = PartialStems::of(views);
-    loop {
-        let needed: crate::det::HashSet<ViewKey> = views
-            .iter()
-            .filter(|v| out.contains(v.name.as_str()) && split_view_name(v.name.as_str()).1.starts_with('_'))
-            .filter_map(|v| view_key_of(v, &stems))
-            .collect();
-        let more: Vec<String> = views
-            .iter()
-            .filter(|v| !out.contains(v.name.as_str()))
-            .filter(|v| {
-                let (dir, _) = split_view_name(v.name.as_str());
-                render_partial_keys(&v.body, dir, &pools, &stems).iter().any(|k| needed.contains(k))
-            })
-            .map(|v| v.name.as_str().to_string())
-            .collect();
-        if more.is_empty() {
-            return out;
+    let mut callers: crate::det::HashMap<ViewKey, Vec<&View>> = crate::det::HashMap::default();
+    for view in views {
+        for key in render_partial_keys(&view.body, split_view_name(view.name.as_str()).0, &pools, &stems) {
+            callers.entry(key).or_default().push(view);
         }
-        out.extend(more);
     }
+    let mut left: Vec<&View> = views.iter().filter(|v| out.contains(v.name.as_str())).collect();
+    while let Some(view) = left.pop() {
+        if !split_view_name(view.name.as_str()).1.starts_with('_') {
+            continue;
+        }
+        for caller in view_key_of(view, &stems).iter().filter_map(|key| callers.get(key)).flatten() {
+            if out.insert(caller.name.as_str().to_string()) {
+                // Every format's template of the name, whose partials' keys may differ.
+                left.extend(views.iter().filter(|v| v.name == caller.name));
+            }
+        }
+    }
+    out
+}
+
+fn reads_request_context(v: &View) -> bool {
+    view_uses_dynamic_url_hash(&v.body)
+        || view_uses_bare_name(&v.body, "path_parameters")
+        || (split_view_name(v.name.as_str()).1.starts_with('_')
+            && (view_uses_bare_name(&v.body, "action_name") || view_uses_bare_name(&v.body, "controller_name")))
 }
 
 pub(crate) fn view_uses_bare_name(body: &Expr, name: &str) -> bool {
@@ -5979,20 +5980,32 @@ pub(crate) fn is_layout_dir(dir: &str, is_partial: bool) -> bool {
 /// generic dispatch previously wrapped layouts body-only; a layout
 /// reading @user had no way to receive it there.)
 pub fn layout_wrap_expr(app: &crate::App, layout: &str, inner: Expr) -> Option<Expr> {
-    layout_wrap_expr_with(app, &view_ivar_closures(&app.views, &app.controllers), layout, inner)
+    layout_wrap_expr_with(app, &LayoutReads::of(app), layout, inner)
 }
 
-/// `layout_wrap_expr` over closures the caller computed once for every render it wraps.
+/// What the templates of an app read, which every render a layout wraps is asked about.
+pub(crate) struct LayoutReads {
+    closures: crate::det::HashMap<ViewKey, Vec<Symbol>>,
+    request_context: crate::det::HashSet<String>,
+}
+
+impl LayoutReads {
+    pub(crate) fn of(app: &crate::App) -> Self {
+        Self { closures: view_ivar_closures(&app.views, &app.controllers), request_context: request_context_views(&app.views) }
+    }
+}
+
+/// `layout_wrap_expr` over reads the caller computed once for every render it wraps.
 pub(crate) fn layout_wrap_expr_with(
     app: &crate::App,
-    closures: &crate::det::HashMap<ViewKey, Vec<Symbol>>,
+    reads: &LayoutReads,
     layout: &str,
     inner: Expr,
 ) -> Option<Expr> {
     let stems = PartialStems::of(&app.views);
     let layout = app.views.iter().find(|v| v.format.as_str() == "html" && v.name.as_str() == layout)?;
     let key = view_key_of(layout, &stems)?;
-    let ivars = closures.get(&key).cloned().unwrap_or_default();
+    let ivars = reads.closures.get(&key).cloned().unwrap_or_default();
     let span = inner.span;
     let ivar = |name: &Symbol| Expr::new(span, ExprNode::Ivar { name: name.clone() });
     let flash_slot = |slot: &str| {
@@ -6024,7 +6037,7 @@ pub(crate) fn layout_wrap_expr_with(
     args.push(flash_slot("alert"));
     // The extras `collect_extra_params` gives the layout's def, in its order. Not the action's literal names, as an
     // action's own view gets them: a layout also wraps a render from a filter or an inherited action.
-    let request_context = request_context_views(&app.views).contains(layout.name.as_str());
+    let request_context = reads.request_context.contains(layout.name.as_str());
     let controller_send = |name: &str| {
         Expr::new(
             span,

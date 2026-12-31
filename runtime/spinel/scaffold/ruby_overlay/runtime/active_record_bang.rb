@@ -801,8 +801,44 @@ module ActiveRecord
     # objects (`attribute` Symbol, `type`, `message`, `full_message`) while `to_a`/`full_messages` stay Strings.
     class ErrorMessages < Array
       class ErrorEntry
-        def initialize(detail)
-          @detail = detail
+        def initialize(detail_or_base, attribute = :__rh_unset, type = :invalid, **options)
+          if attribute.equal?(:__rh_unset) && detail_or_base.respond_to?(:full_message) && detail_or_base.respond_to?(:attribute)
+            @detail = detail_or_base
+            @base = nil
+            @options = options
+          else
+            @base = detail_or_base
+            @options = options
+            attr_str = attribute.to_s
+            msg = if options.key?(:message)
+              m = options[:message]
+              if m.respond_to?(:call)
+                ar = m.arity
+                ar == 0 ? m.call.to_s : (ar == 1 ? m.call(detail_or_base).to_s : m.call(detail_or_base, options).to_s)
+              else
+                m.to_s
+              end
+            elsif type.is_a?(Symbol)
+              ErrorMessages::DEFAULT_ERROR_MESSAGES[type] || type.to_s.tr("_", " ")
+            else
+              type.to_s
+            end
+            full = if attr_str == "base"
+              msg
+            else
+              human = if detail_or_base.class.respond_to?(:human_attribute_name)
+                detail_or_base.class.human_attribute_name(attr_str)
+              else
+                ActiveSupport.humanize(attr_str.tr(".", "_"))
+              end
+              "#{human} #{msg}"
+            end
+            @detail = ActiveRecord::ErrorDetail.new(attr_str, type.to_s, msg, full, type.is_a?(Symbol), options.empty?)
+          end
+        end
+
+        def base
+          @base
         end
 
         def attribute
@@ -823,7 +859,7 @@ module ActiveRecord
         end
 
         def options
-          {}
+          @options || {}
         end
 
         def details
@@ -866,24 +902,25 @@ module ActiveRecord
         end
       end
 
-      def initialize(record, messages)
+      def initialize(record, messages = [], record_backed: false)
         super(messages)
         @record = record
+        @_record_backed = record_backed
       end
 
       def [](*args)
         key = args.first
-        args.size == 1 && (key.is_a?(Symbol) || key.is_a?(String)) ? @record.error_messages_for(key.to_s) : super
+        args.size == 1 && (key.is_a?(Symbol) || key.is_a?(String)) ? _error_messages_for(key.to_s) : super
       end
 
       def clear
-        @record.error_details.clear
+        _error_details.clear
         super
         self
       end
 
       def messages
-        ActiveSupport.errors_messages(@record.error_details)
+        ActiveSupport.errors_messages(_error_details)
       end
 
       def full_messages
@@ -974,22 +1011,22 @@ module ActiveRecord
       end
 
       def attribute_names
-        @record.error_details.map { |d| d.attribute.to_sym }.uniq
+        _error_details.map { |d| d.attribute.to_sym }.uniq
       end
       def objects
-        @record.error_details
+        _error_details
       end
 
       def where(attribute, type = nil, **_options)
         attr = attribute.to_s
         if type.nil?
-          @record.error_details.select { |e| e.attribute == attr }
+          _error_details.select { |e| e.attribute == attr }
         elsif type.is_a?(Symbol)
           kind = type.to_s
-          @record.error_details.select { |e| e.attribute == attr && e.symbolic && e.kind == kind }
+          _error_details.select { |e| e.attribute == attr && e.symbolic && e.kind == kind }
         else
           kind = type.to_s
-          @record.error_details.select { |e| e.attribute == attr && !e.symbolic && e.kind == kind }
+          _error_details.select { |e| e.attribute == attr && !e.symbolic && e.kind == kind }
         end
       end
 
@@ -997,7 +1034,7 @@ module ActiveRecord
         if type.is_a?(Symbol)
           where(attribute, type).any?
         else
-          @record.error_messages_for(attribute.to_s).include?(type.to_s)
+          _error_messages_for(attribute.to_s).include?(type.to_s)
         end
       end
 
@@ -1010,20 +1047,20 @@ module ActiveRecord
             matches.any?
           end
         else
-          @record.error_messages_for(attribute.to_s).include?(type.to_s)
+          _error_messages_for(attribute.to_s).include?(type.to_s)
         end
       end
 
       def delete(attribute, type = nil)
         attr = attribute.to_s
         removed = []
-        @record.error_details.reject! do |e|
+        _error_details.reject! do |e|
           match = e.attribute == attr && (type.nil? || (e.symbolic == type.is_a?(Symbol) && e.kind == type.to_s))
           removed << e.message if match
           match
         end
         if !removed.empty?
-          replace(@record.error_details.map(&:full_message))
+          replace(_error_details.map(&:full_message))
           removed
         else
           nil
@@ -1031,11 +1068,11 @@ module ActiveRecord
       end
 
       def full_messages_for(attribute)
-        @record.error_full_messages_for(attribute.to_s)
+        _error_full_messages_for(attribute.to_s)
       end
 
       def messages_for(attribute)
-        @record.error_messages_for(attribute.to_s)
+        _error_messages_for(attribute.to_s)
       end
 
       def include?(attribute)
@@ -1050,7 +1087,7 @@ module ActiveRecord
 
       def to_hash(full_messages = false)
         out = {}
-        @record.error_details.each do |e|
+        _error_details.each do |e|
           (out[e.attribute.to_sym] ||= []) << (full_messages ? e.full_message : e.message)
         end
         out
@@ -1058,7 +1095,7 @@ module ActiveRecord
 
       def details
         out = {}
-        @record.error_details.each do |e|
+        _error_details.each do |e|
           (out[e.attribute.to_sym] ||= []) << { error: _detail_type(e) }
         end
         out
@@ -1099,20 +1136,70 @@ module ActiveRecord
         confirmation: "doesn't match"
       }.freeze
 
+      def _message_proc_data(attribute, options)
+        attr_str = attribute.to_s
+        model_name = if @record.class.respond_to?(:model_name) && @record.class.model_name.respond_to?(:human)
+          @record.class.model_name.human
+        else
+          @record.class.name.to_s
+        end
+        attr_human = if @record.class.respond_to?(:human_attribute_name)
+          @record.class.human_attribute_name(attr_str)
+        else
+          ActiveSupport.humanize(attr_str.tr(".", "_"))
+        end
+        value = if attr_str == "base"
+          nil
+        elsif @record.respond_to?(:read_attribute_for_validation)
+          @record.read_attribute_for_validation(attribute)
+        elsif @record.respond_to?(attribute)
+          @record.public_send(attribute)
+        else
+          nil
+        end
+        options.merge(model: model_name, attribute: attr_human, value: value)
+      end
+
+      def _call_message_proc(callable, attribute, options)
+        params = if callable.respond_to?(:parameters)
+          callable.parameters
+        elsif callable.respond_to?(:method)
+          callable.method(:call).parameters
+        end
+        if params
+          has_rest = params.any? { |kind, _| kind == :rest }
+          pos_max = params.count { |kind, _| kind == :req || kind == :opt }
+          if has_rest || pos_max >= 2
+            return callable.call(@record, _message_proc_data(attribute, options))
+          elsif pos_max == 1
+            return callable.call(@record)
+          else
+            return callable.call
+          end
+        end
+        arity = callable.respond_to?(:arity) ? callable.arity : 0
+        arity == 2 ? callable.call(@record, _message_proc_data(attribute, options)) : callable.call
+      end
+
       def add(attribute, type = :invalid, **options)
         attr = attribute.to_s
         symbolic = type.is_a?(Symbol)
         kind = type.to_s
         msg = if !options[:message].nil?
           raw = options[:message]
-          raw = raw.call if raw.respond_to?(:call)
+          raw = _call_message_proc(raw, attribute, options) if raw.respond_to?(:call)
           raw.is_a?(Symbol) ? _resolve_error_symbol(raw, options, attr) : raw.to_s
         elsif symbolic
           _resolve_error_symbol(type, options, attr)
         elsif type.respond_to?(:call)
-          type.call.to_s
+          _call_message_proc(type, attribute, options).to_s
         else
           kind
+        end
+        if options[:strict]
+          full = _format_full_message(attr, msg)
+          exc_class = options[:strict].is_a?(Class) ? options[:strict] : ActiveModel::StrictValidationFailed
+          raise exc_class, full
         end
         optionless = options.all? { |k, _| k == :message || k == :strict }
         _append_error_detail(attr, type, msg, optionless)
@@ -1137,22 +1224,46 @@ module ActiveRecord
         _resolve_error_symbol(type, opts, attribute.to_s)
       end
 
+      def initialize_copy(source)
+        super
+        @_record_backed = false
+        @_plain_error_details = source.send(:_error_details).dup
+      end
+
       private
 
-      def _append_error_detail(attribute, type, msg, optionless)
-        attr = attribute.to_s
-        symbolic = type.is_a?(Symbol)
-        kind = type.to_s
-        full = if attr == "base"
+      def _error_details
+        (@_record_backed && @record.respond_to?(:error_details)) ? @record.error_details : (@_plain_error_details ||= [])
+      end
+
+      def _error_messages_for(attr)
+        return @record.error_messages_for(attr) if @_record_backed && @record.respond_to?(:error_messages_for)
+        _error_details.select { |e| e.attribute == attr }.map(&:message)
+      end
+
+      def _error_full_messages_for(attr)
+        return @record.error_full_messages_for(attr) if @_record_backed && @record.respond_to?(:error_full_messages_for)
+        _error_details.select { |e| e.attribute == attr }.map(&:full_message)
+      end
+
+      def _format_full_message(attr, msg)
+        if attr == "base"
           msg
         else
           human = @record.class.respond_to?(:human_attribute_name) ? @record.class.human_attribute_name(attr) : ActiveSupport.humanize(attr.tr(".", "_"))
           format = _errors_format
           format.nil? ? "#{human} #{msg}" : format.gsub("%{attribute}") { human }.gsub("%{message}") { msg.to_s }
         end
+      end
+
+      def _append_error_detail(attribute, type, msg, optionless)
+        attr = attribute.to_s
+        symbolic = type.is_a?(Symbol)
+        kind = type.to_s
+        full = _format_full_message(attr, msg)
         self << full
         detail = ActiveRecord::ErrorDetail.new(attr, kind, msg, full, symbolic, optionless)
-        @record.error_details << detail
+        _error_details << detail
         detail
       end
 
@@ -1174,7 +1285,7 @@ module ActiveRecord
       end
 
       def _error_entries
-        details = @record.error_details
+        details = _error_details
         entries = details.map { |d| ErrorEntry.new(d) }
         if length > details.length
           seen = Hash.new(0)
@@ -1345,8 +1456,8 @@ module ActiveRecord
 
     def errors
       e = @errors
-      return @errors = ErrorMessages.new(self, NO_ERROR_MESSAGES) if e.nil?
-      @errors = ErrorMessages.new(self, e) if e.instance_of?(Array)
+      return @errors = ErrorMessages.new(self, NO_ERROR_MESSAGES, record_backed: true) if e.nil?
+      @errors = ErrorMessages.new(self, e, record_backed: true) if e.instance_of?(Array)
       @errors
     end
 
@@ -5217,6 +5328,7 @@ module ActionDispatch
       "ActionController::MissingExactTemplate" => 406,
       "ActionController::InvalidAuthenticityToken" => 422,
       "ActionController::InvalidCrossOriginRequest" => 422,
+      "ActionDispatch::ParamError" => 400,
       "ActionDispatch::Http::Parameters::ParseError" => 400,
       "ActionController::BadRequest" => 400,
       "ActionController::ParameterMissing" => 400,
@@ -5256,4 +5368,51 @@ if defined?(ActiveSupport) && ActiveSupport.respond_to?(:error_detail)
     end
   end
   ActiveSupport.singleton_class.prepend(ActiveSupportErrorDetailOptionsCruby)
+end
+
+if defined?(ActiveModel) && defined?(ActiveRecord::Base::ErrorMessages)
+  ActiveModel.const_set(:Errors, ActiveRecord::Base::ErrorMessages) unless ActiveModel.const_defined?(:Errors, false)
+  ActiveModel.const_set(:Error, ActiveRecord::Base::ErrorMessages::ErrorEntry) unless ActiveModel.const_defined?(:Error, false)
+  ActiveModel.const_set(:StrictValidationFailed, Class.new(StandardError)) unless ActiveModel.const_defined?(:StrictValidationFailed, false)
+end
+
+if defined?(ActiveModel::EachValidator)
+  module ActiveModel
+    class EachValidator
+      def initialize(options = {})
+        @attributes = Array(options[:attributes])
+        raise ArgumentError, ":attributes cannot be blank" if @attributes.empty?
+        @options = options.reject { |key| key == :attributes }
+      end
+
+      def prepare_value_for_validation(value, _record, _attribute)
+        value
+      end
+
+      def validate(record)
+        @attributes.each do |attribute|
+          value = if record.respond_to?(:read_attribute_for_validation)
+            record.read_attribute_for_validation(attribute)
+          else
+            record.public_send(attribute)
+          end
+          next if (value.nil? && @options[:allow_nil]) || (value.blank? && @options[:allow_blank])
+          value = prepare_value_for_validation(value, record, attribute)
+          validate_each(record, attribute, value)
+        end
+      end
+    end
+
+    module Validations
+      class PresenceValidator < EachValidator
+        def validate_each(record, attribute, value)
+          if value.blank?
+            opts = @options.is_a?(Hash) ? @options : {}
+            record.errors.add(attribute, :blank, **opts)
+          end
+          nil
+        end
+      end unless const_defined?(:PresenceValidator, false)
+    end
+  end
 end

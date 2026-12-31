@@ -661,6 +661,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             Symbol::from("preprocessed_variations"),
             Ty::Array { elem: std::sync::Arc::new(class_ty(&variation_id)) },
         );
+        classes.insert(ClassId(Symbol::from("ActiveStorage::Attached::One")), attached.clone());
         classes.insert(attached_id.clone(), attached);
 
         let mut one_attachment = ClassInfo::default();
@@ -810,6 +811,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             many.instance_methods.insert(Symbol::from("first"), nilable(class_ty(&many_row_id)));
             many.instance_methods.insert(Symbol::from("last"), nilable(class_ty(&many_row_id)));
             many.instance_methods.insert(Symbol::from("destroy"), Ty::Nil);
+            classes.insert(ClassId(Symbol::from("ActiveStorage::Attached::Many")), many.clone());
             classes.insert(many_id, many);
         }
 
@@ -1182,6 +1184,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ],
     );
     register_node(classes, "Arel::Nodes::NamedFunction", &[], &pred_and_alias);
+    register_node(classes, "Arel::Nodes::True", &[], &pred_and_alias);
+    register_node(classes, "Arel::Nodes::False", &[], &pred_and_alias);
     // An ordering's `expr` is what it sorts by: the column's attribute
     // for a term `relation.order_values` builds from a Symbol or Hash,
     // or the SQL literal an app ordering wraps

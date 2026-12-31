@@ -819,6 +819,10 @@ mod array_excluding;
 mod array_excluding_runs;
 #[path = "emit_and_run/integer_query_find_by.rs"]
 mod integer_query_find_by;
+#[path = "support/constantize_anywhere_app.rs"]
+mod constantize_anywhere_app;
+#[path = "emit_and_run/constantize_anywhere.rs"]
+mod constantize_anywhere;
 #[path = "emit_and_run/interpolated_constantize.rs"]
 mod interpolated_constantize;
 #[path = "emit_and_run/multi_constant_calls.rs"]
@@ -18022,6 +18026,10 @@ mod bare_form_fields;
 mod rendered_builder_app;
 #[path = "emit_and_run/rendered_builder.rs"]
 mod rendered_builder;
+#[path = "support/option_marks_app.rs"]
+mod option_marks_app;
+#[path = "emit_and_run/option_marks.rs"]
+mod option_marks;
 #[path = "support/collection_counter_app.rs"]
 mod collection_counter_app;
 #[path = "emit_and_run/collection_counter.rs"]
@@ -22864,6 +22872,10 @@ mod importmap_map;
 mod asset_host_app;
 #[path = "emit_and_run/asset_host.rs"]
 mod asset_host;
+#[path = "support/jbuilder_forms_app.rs"]
+mod jbuilder_forms_app;
+#[path = "emit_and_run/jbuilder_forms.rs"]
+mod jbuilder_forms;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]
@@ -24996,6 +25008,8 @@ mod validates_on_context_constant;
 mod validates_with_built_once_listed;
 #[path = "emit_and_run/validates_with_class_option.rs"]
 mod validates_with_class_option;
+#[path = "emit_and_run/validates_with_each.rs"]
+mod validates_with_each;
 #[path = "emit_and_run/validation_custom_context.rs"]
 mod validation_custom_context;
 #[path = "emit_and_run/validation_message_number_helper.rs"]
