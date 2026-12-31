@@ -58,6 +58,7 @@ fn main() {
     assert_eq!(published.first(), Some(8));
     let mut one = published.exclude_hash(filter(&[("subtitle", Value::Null)]), vec![]);
     assert_eq!(one.first(), Some(8));
+    assert_eq!(one.to_a(), [8]);
     let mut named = articles.filter_hash(filter(&[("title", json!("O'Hare"))]), vec![]);
     assert_eq!(named.first(), Some(9));
     let mut grouped =
