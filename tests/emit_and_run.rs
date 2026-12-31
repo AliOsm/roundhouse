@@ -819,6 +819,10 @@ mod array_excluding;
 mod array_excluding_runs;
 #[path = "emit_and_run/integer_query_find_by.rs"]
 mod integer_query_find_by;
+#[path = "support/constantize_anywhere_app.rs"]
+mod constantize_anywhere_app;
+#[path = "emit_and_run/constantize_anywhere.rs"]
+mod constantize_anywhere;
 #[path = "emit_and_run/interpolated_constantize.rs"]
 mod interpolated_constantize;
 #[path = "emit_and_run/multi_constant_calls.rs"]

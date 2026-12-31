@@ -1766,18 +1766,35 @@ impl<'a> BodyTyper<'a> {
         {
             return None;
         }
-        let ExprNode::StringInterp { parts } = &*recv.node else { return None };
         // An interpolation is a hole that may stand for any text, `::` and "" included, not one constant segment.
         let mut pieces: Vec<Option<String>> = Vec::new();
-        for part in parts {
-            match part {
-                crate::expr::InterpPart::Text { value } => match pieces.last_mut() {
-                    Some(Some(text)) => text.push_str(value),
-                    _ => pieces.push(Some(value.clone())),
-                },
-                crate::expr::InterpPart::Expr { .. } => pieces.push(None),
+        fn read(name: &Expr, pieces: &mut Vec<Option<String>>) {
+            let text = |value: &str, pieces: &mut Vec<Option<String>>| match pieces.last_mut() {
+                Some(Some(text)) => text.push_str(value),
+                _ => pieces.push(Some(value.to_string())),
+            };
+            match &*name.node {
+                ExprNode::StringInterp { parts } => {
+                    for part in parts {
+                        match part {
+                            crate::expr::InterpPart::Text { value } => text(value, pieces),
+                            crate::expr::InterpPart::Expr { .. } => pieces.push(None),
+                        }
+                    }
+                }
+                ExprNode::Lit { value: crate::expr::Literal::Str { value } } => text(value, pieces),
+                ExprNode::Send { recv: Some(left), method, args, block: None, .. } if method.as_str() == "+" && args.len() == 1 => {
+                    read(left, pieces);
+                    read(&args[0], pieces);
+                }
+                _ => pieces.push(None),
             }
         }
+        // Not a lone literal: that name is one constant, which the lookup of a plain literal settles.
+        if !matches!(&*recv.node, ExprNode::StringInterp { .. } | ExprNode::Send { .. }) {
+            return None;
+        }
+        read(recv, &mut pieces);
         if !pieces.iter().any(|p| p.as_ref().is_some_and(|t| t.chars().any(|c| c.is_ascii_alphanumeric()))) {
             return None;
         }
