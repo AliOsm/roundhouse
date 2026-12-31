@@ -68,6 +68,20 @@ fn main() {
     assert_eq!(ids, [7, 8]);
     let missing = filter(&[("subtitle", Value::Null), ("published", json!(false))]);
     assert_eq!(articles.filter_hash(missing, vec![]).to_a(), [7]);
+    // Lists use the same methods as scalar equality. Check both the
+    // normal list and the nullable arm under positive and negated filters.
+    let mut listed = articles.filter_hash(filter(&[("id", json!([8, 7, 7]))]), vec![]);
+    let mut ids = listed.to_a();
+    ids.sort();
+    assert_eq!(ids, [7, 8]);
+    let quoted = filter(&[("title", json!(["O'Hare", "absent"]))]);
+    assert_eq!(articles.filter_hash(quoted, vec![]).to_a(), [9]);
+    let nullable = filter(&[("subtitle", json!(["sub", null]))]);
+    assert!(articles.exclude_hash(nullable.clone(), vec![]).to_a().is_empty());
+    assert_eq!(articles.filter_hash(nullable, vec![]).to_a().len(), 3);
+    let empty = filter(&[("id", json!([]))]);
+    assert!(articles.filter_hash(empty.clone(), vec![]).to_a().is_empty());
+    assert_eq!(articles.exclude_hash(empty, vec![]).to_a().len(), 3);
     let mut ranked = articles.r#where("rank = ?", vec![0]);
     assert_eq!(ranked.exclude_hash(filter(&[("id", json!(7))]), vec![]).to_a(), [9]);
     assert_eq!(published.to_a().len(), 2);

@@ -54,7 +54,7 @@ the relation. Rails 8.0.4 memoizes that call. The example preserves the Ruby
 runtime's behavior. It does not enable this path for generated applications.
 
 
-## Scalar hash reads
+## Flat hash reads
 
 The separate [hash driver](hash_driver.rs) calls the same Ruby `where` and
 `not` bodies compiled with the [hash signatures](../../runtime/contracts/active_record_hash_read.rbs).
@@ -63,8 +63,10 @@ negation, chaining, and reuse of the original relation. Ruby still owns
 the SQL predicates. The host escapes scalars and supplies a SQLite reader.
 
 The caller supplies flat, schema-checked column names and matching integer,
-boolean, string or nil values. This closed read excludes aliases, casts,
-codecs, enums, associations, lists, and writes. The example checks the
+boolean, string or nil values, or flat lists of those values. An empty
+positive list returns no records, but this standalone read may still
+query SQLite. This closed read excludes aliases, casts, codecs, enums,
+associations, nested lists, ranges and writes. The example checks the
 selected operations and does not change application emission.
 
 ## Binding Ruby calls from RBS

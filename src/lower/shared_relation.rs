@@ -201,6 +201,9 @@ fn specialize(m: &mut MethodDef) -> Result<(), String> {
                 "use of the removed constructor argument"
             }
             N::Ivar { name } if invariant(name.as_str()).is_some() => name.as_str(),
+            N::Send { method, args, .. }
+                if m.name.as_str()=="value_predicate" && method.as_str()=="is_a?"
+                && matches!(args.as_slice(),[class] if matches!(&*class.node,N::Const{path} if matches!(path.as_slice(),[name] if name.as_str()=="Array"))) => return,
             N::Send { method, .. }
                 if matches!(
                     method.as_str(),
