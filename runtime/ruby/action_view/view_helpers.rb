@@ -2186,6 +2186,84 @@ module ActionView
       out + "</select>\n"
     end
 
+    # `date_select` and `select_date` (`lower::date_select`): the parts of `layout` in order, `1` a select of the year, `2`
+    # of the month and `3` of the day, and `a`, `b` and `c` the same as hidden fields. `missing` is shown for no value.
+    def self.date_select_html(name, id, positional, layout, value, missing, today, first_year, last_year, months, two_digits, blank, prompts, separator, attrs, hidden_attrs)
+      src = value == "" ? missing : value
+      raise("a date select's value #{src} is no date") if src != "" && !digit_shape?(src, "0000-00-00")
+      empty = src == ""
+      year = empty ? 1 : src[0, 4].to_s.to_i
+      month = empty ? 0 : src[5, 2].to_s.to_i
+      day = empty ? 0 : src[8, 2].to_s.to_i
+      # As in Rails: a day nobody picks is the first, which every month has.
+      day = 1 if layout.include?("c")
+      middle = empty ? today[0, 4].to_s.to_i : year
+      shown = html_escape(name)
+      labels = months.split("|")
+      asked = prompts.split("|")
+      out = ""
+      seen = false
+      i = 0
+      while i < layout.length
+        part = layout[i, 1].to_s
+        if part == "1" || part == "2" || part == "3"
+          out = out + separator if seen
+          seen = true
+        end
+        n = part == "1" || part == "a" ? 1 : (part == "2" || part == "b" ? 2 : 3)
+        field = n == 1 ? "year" : (n == 2 ? "month" : "day")
+        input_name = positional ? "#{shown}(#{n}i)]" : "#{shown}[#{field}]"
+        input_id = positional ? "#{id}_#{n}i" : "#{id}_#{field}"
+        if part == "a" || part == "b" || part == "c"
+          held = n == 1 ? year : (n == 2 ? month : day)
+          held = 1 if held == 0
+          out = out + %(<input type="hidden" id="#{input_id}" name="#{input_name}" value="#{held}" autocomplete="off"#{hidden_attrs} />\n)
+        else
+          out = out + %(<select id="#{input_id}" name="#{input_name}"#{attrs}>\n)
+          out = out + %(<option value="" label=" "></option>\n) if blank
+          out = out + %(<option value="">#{html_escape(asked[n - 1].to_s)}</option>\n) if asked.length > 0
+          if n == 1
+            first = first_year == 0 ? middle - 5 : first_year
+            last = last_year == 0 ? middle + 5 : last_year
+            out = out + year_options(first, last, empty ? 0 : year)
+          elsif n == 2
+            m = 1
+            while m <= 12
+              out = out + select_option(m, month, labels[m - 1].to_s)
+              m += 1
+            end
+          else
+            d = 1
+            while d <= 31
+              out = out + select_option(d, day, two_digits && d < 10 ? "0#{d}" : d.to_s)
+              d += 1
+            end
+          end
+          out = out + "</select>\n"
+        end
+        i += 1
+      end
+      out
+    end
+
+    def self.year_options(first, last, selected)
+      step = first < last ? 1 : -1
+      count = first < last ? last - first : first - last
+      raise("There are too many years options to be built. Are you sure you haven't mistyped something? You can provide the :max_years_allowed parameter.") if count > 1000
+      out = ""
+      y = first
+      while count >= 0
+        out = out + select_option(y, selected, y.to_s)
+        y += step
+        count -= 1
+      end
+      out
+    end
+
+    def self.select_option(value, selected, text)
+      value == selected ? %(<option value="#{value}" selected="selected">#{text}</option>\n) : %(<option value="#{value}">#{text}</option>\n)
+    end
+
     # One attribute of a date or time field, `kind` its input's type, in Rails 8.1.4's format of a date's or a time's
     # text: `YYYY-MM-DD`, or that and `HH:MM:SS`, a fraction and a zone after it. Nothing for nil or an empty text.
     def self.temporal_attr(name, kind, value)

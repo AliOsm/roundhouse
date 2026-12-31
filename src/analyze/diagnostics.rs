@@ -141,6 +141,36 @@ fn form_builders_chosen_at_render(app: &App) -> Vec<Diagnostic> {
     out
 }
 
+fn unlowered_date_selects(app: &App) -> Vec<Diagnostic> {
+    fn visit(app: &App, e: &Expr, out: &mut Vec<Diagnostic>) {
+        if let ExprNode::Send { recv: None, method, args, .. } = &*e.node
+            && method.as_str() == "select_date"
+            && e.decisions & crate::expr::APP_HELPER_CALL == 0
+            && !app.helper_method_index.contains_key(method)
+        {
+            let dated = |ty: &Ty| match ty {
+                Ty::Class { id, .. } => matches!(id.0.as_str(), "Date" | "Time" | "DateTime" | "ActiveSupport::TimeWithZone"),
+                Ty::Date | Ty::Time | Ty::Nil => true,
+                _ => false,
+            };
+            let known = |e: &Expr| match &e.ty {
+                Some(Ty::Union { variants }) => variants.iter().all(dated),
+                Some(ty) => dated(ty),
+                None => false,
+            };
+            let reason = crate::lower::date_select::bare_refusal(args, &app.i18n)
+                .or_else(|| args.first().is_some_and(|date| !known(date)).then_some("its value is not known to be a date or a time"));
+            if let Some(reason) = reason {
+                out.push(Diagnostic::unsupported(e.span, None, "select_date", format!("`select_date`: {reason}")));
+            }
+        }
+        e.node.for_each_child(&mut |c| visit(app, c, out));
+    }
+    let mut out = Vec::new();
+    app.views.iter().for_each(|view| visit(app, &view.body, &mut out));
+    out
+}
+
 fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
     type Overrides = crate::det::HashMap<String, crate::det::HashSet<String>>;
     fn visit(app: &App, overrides: &Overrides, expr: &Expr, out: &mut Vec<Diagnostic>) {
@@ -253,9 +283,13 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                     out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.{m}`: {reason}")));
                 }
             } else if m == "time_select"
-                && let Some(reason) = crate::lower::view::time_select_refusal(args).map(str::to_string).or_else(|| time_select_column_refusal(app, r.ty.as_ref(), args))
+                && let Some(reason) = crate::lower::view::time_select_refusal(args).map(str::to_string).or_else(|| time_select_column_refusal(app, r.ty.as_ref(), args, false))
             {
                 out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.time_select`: {reason}")));
+            } else if m == "date_select"
+                && let Some(reason) = crate::lower::date_select::form_refusal(args, &app.i18n).map(str::to_string).or_else(|| time_select_column_refusal(app, r.ty.as_ref(), args, true))
+            {
+                out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.date_select`: {reason}")));
             } else if m == "collection_select" || m == "grouped_collection_select" {
                 if let Some(reason) = crate::lower::view::collection_select_refusal(args, m == "grouped_collection_select") {
                     out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.{m}`: {reason}")));
@@ -431,7 +465,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
 /// Why a `form.time_select` the arguments allow still has no lowering: its record is no known model, its attribute
 /// no time or datetime column, or the app shows times in a `config.time_zone` other than UTC, where Rails presents
 /// the value in that zone and the lowering writes the stored one.
-fn time_select_column_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) -> Option<String> {
+fn time_select_column_refusal(app: &App, builder: Option<&Ty>, args: &[Expr], dated: bool) -> Option<String> {
     use crate::schema::ColumnType;
     let (field, _) = crate::lower::classify_form_builder_args(args);
     let field = field?;
@@ -451,6 +485,8 @@ fn time_select_column_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) ->
             Some(format!("`{field}` is shown in the app's `config.time_zone`, and the lowering writes the stored time"))
         }
         Some(ColumnType::Time | ColumnType::Clock | ColumnType::DateTime) => None,
+        Some(ColumnType::Date) if dated => None,
+        _ if dated => Some(format!("`{field}` is not a date or datetime column of {}, so its value isn't one the lowering reads", model.name.0)),
         _ => Some(format!("`{field}` is not a time or datetime column of {}, so its value isn't one the lowering reads", model.name.0)),
     }
 }
@@ -1838,6 +1874,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     }
     out.extend(attribute_macro_refusals(app));
     out.extend(unlowered_form_builder_calls(app));
+    out.extend(unlowered_date_selects(app));
     out.extend(form_builders_chosen_at_render(app));
     out.extend(unlowered_current_page(app));
     out.extend(helper_stylesheet_link_tags(app));

@@ -415,7 +415,7 @@ pub(super) fn is_markup_helper_call(e: &Expr, ctx: &ViewCtx) -> bool {
         ExprNode::Send { recv: None, method, args, block: None, parenthesized }
             if matches!(
                 super::walker::classify_template_helper(method.as_str(), args, *parenthesized, ctx),
-                Some(LinkTo { .. } | LinkToIf { .. } | ButtonTo { .. } | ContentTag { .. }
+                Some(SelectDate { .. } | LinkTo { .. } | LinkToIf { .. } | ButtonTo { .. } | ContentTag { .. }
                     | CsrfMetaTags | CspMetaTag | TurboRefreshTag { .. } | StylesheetLinkTag { .. }
                     | JavascriptImportmapTags { .. } | EngineImportmapTags { .. } | SettledImportmap { .. }
                     | TurboStreamFrom { .. } | ContentForGetter { .. })
@@ -464,6 +464,7 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         // Rails' `pluralize` returns a String that isn't html-safe (the
         // word is the caller's), so the template escapes it, as it does
         // `truncate`'s.
+        SelectDate { args } => super::form_builder::select_date(args, ctx),
         Pluralize { count, word, plural } => {
             let count = rewrite_helpers_in_expr(*count, ctx);
             let word = rewrite_helpers_in_expr(*word, ctx);
