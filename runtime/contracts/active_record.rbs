@@ -1,7 +1,24 @@
 # Public reads on a relation with a known model. Load after the Ruby
 # sidecar only for a typed library. Raw callers keep Base as their row.
 module ActiveRecord
+  # The model class object a relation holds, distinct from a record M.
+  # In Ruby these are the model's existing class methods. The two load
+  # paths are a named row (instantiate) and a projection in statement
+  # order (_columns_sql paired with _hydrate_all).
+  class ModelDescriptor[M < Base]
+    def table_name: () -> String
+    def _table_sql: () -> String
+    def primary_key: () -> String
+    def schema_columns: () -> Array[Symbol]
+    def instantiate: (Hash[String, untyped] _row) -> M
+    def _columns_sql: () -> String
+    def _hydrate_all: (String sql) -> Array[M]
+  end
+
   class Relation[M < Base]
+    def initialize: (ModelDescriptor[M] model, ?bool scoped) -> void
+    def model: () -> ModelDescriptor[M]
+    def klass: () -> ModelDescriptor[M]
     def where: (?(Hash[String | Symbol, untyped] | String | nil) condition, *untyped args) -> Relation[M]
     def not: (?(Hash[String | Symbol, untyped] | String | nil) condition, *untyped args) -> Relation[M]
     def to_a: () -> Array[M]
