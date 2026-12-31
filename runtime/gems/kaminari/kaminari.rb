@@ -161,6 +161,8 @@ module Kaminari
       query.each { |key, value| asked[key.to_s] = value }
       %w[authenticity_token commit utf8 _method script_name original_script_name].each { |key| asked.delete(key) }
       params.each { |key, value| asked[key.to_s] = value }
+      # A list of pages, or a name of nothing, is written by no link here.
+      raise ArgumentError, "param_name: #{param_name.to_s.inspect} is not supported" if param_name.to_s.empty? || param_name.to_s.include?("[]")
       asked = with_page(asked, param_name.to_s.delete("]").split("["), number <= 1 ? nil : number)
       # As the router drops them, at the top alone.
       given = {}

@@ -828,6 +828,10 @@ fn entries(e: &Expr, out: &mut BTreeMap<String, Expr>) -> Option<()> {
         ExprNode::KeywordSplat { value } => entries(value, out),
         ExprNode::Hash { entries, .. } => {
             for (key, value) in entries {
+                // The gem reads its options by Symbols, and lets another key be.
+                if !matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) {
+                    return None;
+                }
                 out.insert(literal(key)?, value.clone());
             }
             Some(())
