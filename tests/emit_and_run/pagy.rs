@@ -750,9 +750,40 @@ puts "PASS {label}"
     }
 }
 
-/// Spinel-compatible paginator assertions (matching `pagy9::the_paginator_on_spinel`):
-/// verifies `Pagy`, `Pagy::Countless`, `Pagy.default_limit`, `Pagy.clamp_offset`,
-/// `Pagy.floor_countless_page`, `series_nav`, `info_tag`, and `Pagy::OptionError`.
+/// Widened Pagy 43 app shared by `the_paginator_on_native_ruby` and
+/// `the_paginator_on_spinel`:
+/// - `Pagy::OPTIONS[:limit] = 10` + `.freeze`
+/// - `Pagination::BoundsCheck` forwarding wrapper (`*args, **vars` + `zsuper`)
+/// - `ArticlesController#index` calling `pagy(:countless, scope, limit: 2)`
+/// - `ArticlesController#show` calling implicit `pagy(@article.comments, limit: 2)`
+///   (exercises `Base#pagy`'s non-Symbol `else` branch and the `Array` path that
+///   Spinel's `has_many` readers take)
+fn spinel_pagy43_app() -> emit_and_run::Overlay {
+    app_v43(
+        "43.8.8",
+        "pagy(:countless, scope, limit: 2)",
+        Some("Pagy::OPTIONS[:limit] = 10\nPagy::OPTIONS.freeze\n"),
+        Some("*args, **vars"),
+    )
+    .edit(
+        "app/controllers/articles_controller.rb",
+        "  def show\n  end\n",
+        "  def show\n    @pagy, @page_comments = pagy(@article.comments, limit: 2)\n  end\n",
+    )
+    .edit(
+        "app/views/articles/show.html.erb",
+        "<hr class=\"my-8\">\n",
+        "<hr class=\"my-8\">\n<div id=\"comments-page\"><%= @page_comments.map(&:commenter).join(\",\") %>|<%= @pagy.count %>|<%= @pagy.pages %>|<%= @pagy.page %></div>\n",
+    )
+}
+
+/// Spinel-compatible paginator assertions (matching `pagy9::the_paginator_on_spinel`
+/// and `yield_partial_render.rs`'s direct `process_action` dispatch):
+/// exercises `Pagy`, standalone `Pagy::Countless` (including lexical `OptionError`
+/// lookup), `Pagy.default_limit`/`clamp_offset`/`floor_countless_page`, both
+/// `Base#pagy` branches (explicit `:countless` on a relation and implicit `:offset`
+/// on `@article.comments`), and the `(*args, **vars)` `BoundsCheck` forwarding
+/// wrapper + out-of-range `ActiveRecord::RecordNotFound`.
 const SPINEL_ASSERTIONS: &str = r##"
 def expect(label, got, want)
   raise "#{label}: got #{got.inspect}, want #{want.inspect}" unless got == want
@@ -787,39 +818,131 @@ expect("countless floored page", c_floor.page, 1)
 expect("resolve omitted limit", Pagy.resolve_limit(nil), 10)
 expect("resolve explicit nil limit", Pagy.resolve_limit({ limit: nil }), 20)
 
-raised = false
+raised_limit = false
 begin
   Pagy.resolve_limit({ limit: 0 })
 rescue Pagy::OptionError
-  raised = true
+  raised_limit = true
 end
-expect("option error on limit 0", raised, true)
+expect("option error on limit 0", raised_limit, true)
+
+# Lexical OptionError lookup inside standalone Pagy::Countless#initialize.
+raised_countless_page = false
+begin
+  Pagy::Countless.new(0, 2, nil, "/articles", "")
+rescue Pagy::OptionError
+  raised_countless_page = true
+end
+expect("countless option error on page 0", raised_countless_page, true)
+
+raised_countless_limit = false
+begin
+  Pagy::Countless.new(1, 0, nil, "/articles", "")
+rescue Pagy::OptionError
+  raised_countless_limit = true
+end
+expect("countless option error on limit 0", raised_countless_limit, true)
+
+# Controller dispatch via process_action (no Rack dispatcher on Spinel):
+# seeds SQLite and exercises both `:countless` (`index`) and implicit `:offset`
+# on `has_many` (`show`), each passing through `BoundsCheck#pagy(*args, **vars)`.
+Comment.delete_all
+Article.delete_all
+a1 = Article.create!(title: "Post 1", body: "body number 1 is long enough")
+Article.create!(title: "Post 2", body: "body number 2 is long enough")
+Article.create!(title: "Post 3", body: "body number 3 is long enough")
+Article.create!(title: "Post 4", body: "body number 4 is long enough")
+Article.create!(title: "Post 5", body: "body number 5 is long enough")
+5.times { |i| Comment.create!(article_id: a1.id, commenter: "c#{i + 1}", body: "x") }
+
+def run_index(query)
+  controller = ArticlesController.new
+  controller.request_method = "GET"
+  controller.request_path = "/articles"
+  controller.query_string = query
+  controller.process_action(:index)
+  controller.body
+end
+
+def run_show(article_id, query)
+  controller = ArticlesController.new
+  controller.request_method = "GET"
+  controller.request_path = "/articles/#{article_id}"
+  controller.query_string = query
+  controller.params = { "id" => article_id.to_s }
+  controller.process_action(:show)
+  controller.body
+end
+
+idx1 = run_index("")
+raise "index p1 missing Post 1/2: #{idx1}" unless idx1.include?(">Post 1<") && idx1.include?(">Post 2<") && !idx1.include?(">Post 3<")
+raise "index p1 missing countless nav: #{idx1}" unless idx1.include?("page=2+2")
+raise "index p1 missing countless info: #{idx1}" unless idx1.include?("Page 1 of 2")
+
+idx2 = run_index("page=2+2")
+raise "index p2 missing Post 3/4: #{idx2}" unless idx2.include?(">Post 3<") && idx2.include?(">Post 4<") && !idx2.include?(">Post 5<")
+
+not_found_index = false
+begin
+  run_index("page=99")
+rescue ActiveRecord::RecordNotFound
+  not_found_index = true
+end
+expect("bounds check 404 on countless page=99", not_found_index, true)
+
+show1 = run_show(a1.id, "")
+raise "show p1 comments mismatch: #{show1}" unless show1.include?(%(<div id="comments-page">c1,c2|5|3|1</div>))
+
+show2 = run_show(a1.id, "page=2")
+raise "show p2 comments mismatch: #{show2}" unless show2.include?(%(<div id="comments-page">c3,c4|5|3|2</div>))
+
+show3 = run_show(a1.id, "page=3")
+raise "show p3 comments mismatch: #{show3}" unless show3.include?(%(<div id="comments-page">c5|5|3|3</div>))
+
+not_found_show = false
+begin
+  run_show(a1.id, "page=99")
+rescue ActiveRecord::RecordNotFound
+  not_found_show = true
+end
+expect("bounds check 404 on show comments page=99", not_found_show, true)
+
 puts "pagy43 spinel passed"
 "##;
 
 #[test]
 fn the_paginator_on_native_ruby() {
-    let run = app_v43(
-        "43.8.8",
-        "pagy(:countless, scope, limit: 2)",
-        Some("Pagy::OPTIONS[:limit] = 10\nPagy::OPTIONS.freeze\n"),
-        None,
-    )
-    .run_ruby(SPINEL_ASSERTIONS);
+    let run = spinel_pagy43_app().run_ruby(SPINEL_ASSERTIONS);
     run.assert_passes();
     assert!(run.stdout.contains("pagy43 spinel passed"), "{}", run.stdout);
+
+    // Also verify Spinel emit succeeds cleanly with valid Ruby syntax across
+    // the widened app (including the forwarding wrapper and both actions).
+    let (emitted, errors) = spinel_pagy43_app().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "Spinel emit reported errors: {errors:#?}");
+    for rel in [
+        "runtime/action_controller/pagy.rb",
+        "app/controllers/application_controller.rb",
+        "app/controllers/articles_controller.rb",
+    ] {
+        let path = emitted.join(rel);
+        let check = std::process::Command::new("ruby")
+            .args(["-c"])
+            .arg(&path)
+            .output()
+            .expect("ruby -c");
+        assert!(
+            check.status.success(),
+            "Spinel emitted {rel} failed `ruby -c`:\n{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
 }
 
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn the_paginator_on_spinel() {
-    let run = app_v43(
-        "43.8.8",
-        "pagy(:countless, scope, limit: 2)",
-        Some("Pagy::OPTIONS[:limit] = 10\nPagy::OPTIONS.freeze\n"),
-        None,
-    )
-    .run_spinel(SPINEL_ASSERTIONS);
+    let run = spinel_pagy43_app().run_spinel_with_db(SPINEL_ASSERTIONS);
     run.assert_passes();
     assert!(run.stdout.contains("pagy43 spinel passed"), "{}", run.stdout);
 }
