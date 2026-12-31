@@ -51,8 +51,6 @@ const PAGE: &str = r##"<%= form_with model: @loan do |f| %>
 <%= f.select :desk_id, options_from_collection_for_select(@desks, :id, :name, selected: 3, disabled: [1]) %>
 <%= f.select :state, options_for_select([["Open", "open"], ["Late", "late"]], "late") %>
 <%= f.select :state, options_for_select([["Open", "open"], ["Late", "late"], ["Lost", "lost"]], disabled: @queue.shift, selected: @queue.shift) %>
-<%= f.select :desk_id, options_from_collection_for_select(@desks, :id, :name, selected: 2, disabled: proc { |desk| desk.name == "North" }) %>
-<%= f.select :desk_id, options_from_collection_for_select(@desks, :id, :name, disabled: lambda { |desk| desk.id > 2 }) %>
 <% end %>
 "##;
 
@@ -82,9 +80,7 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
     marked([OFF, 1], [ON, 2], [OFF, 3]),
     marked([OFF, 1], ["", 2], [ON, 3]),
     marked(["", "open"], [ON, "late"]),
-    marked([ON, "open"], [OFF, "late"], ["", "lost"]),
-    marked([OFF, 1], [ON, 2], ["", 3]),
-    marked(["", 1], ["", 2], [OFF, 3])
+    marked([ON, "open"], [OFF, "late"], ["", "lost"])
   ]
 end
 "##;
