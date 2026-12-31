@@ -420,6 +420,31 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         base.class_methods
             .entry(Symbol::from("reflect_on_all_associations"))
             .or_insert(Ty::Array { elem: std::sync::Arc::new(assoc_refl) });
+        let att_refl = Ty::Class {
+            id: ClassId(Symbol::from("ActiveStorage::Reflection::HasAttachedReflection")),
+            args: vec![].into(),
+        };
+        let variation_ty = Ty::Class {
+            id: ClassId(Symbol::from("ActiveStorage::Variation")),
+            args: vec![].into(),
+        };
+        base.class_methods
+            .entry(Symbol::from("reflect_on_attachment"))
+            .or_insert(att_refl.clone());
+        base.class_methods
+            .entry(Symbol::from("reflect_on_all_attachments"))
+            .or_insert(Ty::Array { elem: std::sync::Arc::new(att_refl) });
+        base.class_methods
+            .entry(Symbol::from("_attachment_names"))
+            .or_insert(Ty::Array { elem: std::sync::Arc::new(Ty::Sym) });
+        base.class_methods
+            .entry(Symbol::from("_attachment_macros"))
+            .or_insert(Ty::Array { elem: std::sync::Arc::new(Ty::Sym) });
+        base.class_methods
+            .entry(Symbol::from("_attachment_variations"))
+            .or_insert(Ty::Array {
+                elem: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(variation_ty) }),
+            });
         base.class_methods
             .entry(Symbol::from("strict_loading_by_default"))
             .or_insert(Ty::Bool);
@@ -581,6 +606,13 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         let variant_id = ClassId(Symbol::from("ActiveStorage::VariantWithRecord"));
         let service_id = ClassId(Symbol::from("ActiveStorage::Service"));
         let analyzer_id = ClassId(Symbol::from("ActiveStorage::ImageAnalyzer"));
+        let variation_id = ClassId(Symbol::from("ActiveStorage::Variation"));
+        let one_attachment_id = ClassId(Symbol::from("ActiveStorage::OneAttachment"));
+        let saver_options_id = ClassId(Symbol::from("ActiveStorage::SaverOptions"));
+        let variant_transforms_id = ClassId(Symbol::from("ActiveStorage::VariantTransformations"));
+        let named_variant_id = ClassId(Symbol::from("ActiveStorage::NamedVariant"));
+        let has_attached_refl_id = ClassId(Symbol::from("ActiveStorage::Reflection::HasAttachedReflection"));
+        let ar_base_id = ClassId(Symbol::from("ActiveRecord::Base"));
         let class_ty = |id: &ClassId| Ty::Class { id: id.clone(), args: vec![].into() };
         let nilable = |ty: Ty| Ty::Union { variants: vec![ty, Ty::Nil].into() };
         let nilable_str = nilable(Ty::Str);
@@ -589,6 +621,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         for (m, ty) in [
             ("attached?", Ty::Bool),
             ("blob", nilable(class_ty(&blob_id))),
+            ("attachment", nilable(class_ty(&one_attachment_id))),
+            ("record", nilable(class_ty(&ar_base_id))),
+            ("record_id", nilable(Ty::Int)),
+            ("mark_pending_purge", Ty::Nil),
             ("filename", nilable(class_ty(&filename_id))),
             ("content_type", nilable_str.clone()),
             ("download", nilable_str.clone()),
@@ -606,6 +642,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("variant", class_ty(&variant_id)),
             ("representation", class_ty(&variant_id)),
             ("preview", class_ty(&variant_id)),
+            ("find_variation", nilable(class_ty(&variation_id))),
             ("url", nilable_str.clone()),
             ("route_url", Ty::Str),
             ("attach_blob", Ty::Nil),
@@ -618,9 +655,48 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         }
         attached.instance_methods.insert(
             Symbol::from("variations"),
-            Ty::Array { elem: std::sync::Arc::new(class_ty(&ClassId(Symbol::from("ActiveStorage::Variation")))) },
+            Ty::Array { elem: std::sync::Arc::new(class_ty(&variation_id)) },
+        );
+        attached.instance_methods.insert(
+            Symbol::from("preprocessed_variations"),
+            Ty::Array { elem: std::sync::Arc::new(class_ty(&variation_id)) },
         );
         classes.insert(attached_id.clone(), attached);
+
+        let mut one_attachment = ClassInfo::default();
+        for (m, ty) in [
+            ("id", nilable(Ty::Int)),
+            ("name", Ty::Str),
+            ("record_type", Ty::Str),
+            ("record_id", nilable(Ty::Int)),
+            ("blob_id", Ty::Int),
+            ("blob", nilable(class_ty(&blob_id))),
+            ("record", nilable(class_ty(&ar_base_id))),
+            ("filename", nilable(class_ty(&filename_id))),
+            ("content_type", nilable_str.clone()),
+            ("byte_size", Ty::Int),
+            ("metadata", class_ty(&metadata_id)),
+            ("key", Ty::Str),
+            ("signed_id", Ty::Str),
+            ("download", nilable_str.clone()),
+            ("video?", Ty::Bool),
+            ("image?", Ty::Bool),
+            ("audio?", Ty::Bool),
+            ("variable?", Ty::Bool),
+            ("previewable?", Ty::Bool),
+            ("representable?", Ty::Bool),
+            ("find_variation", nilable(class_ty(&variation_id))),
+            ("variant", class_ty(&variant_id)),
+            ("representation", class_ty(&variant_id)),
+            ("preview", class_ty(&variant_id)),
+            ("url", nilable_str.clone()),
+            ("route_url", Ty::Str),
+            ("purge", Ty::Nil),
+            ("purge_later", Ty::Nil),
+        ] {
+            one_attachment.instance_methods.insert(Symbol::from(m), ty);
+        }
+        classes.insert(one_attachment_id, one_attachment);
 
         // `has_many_attached` proxy — `attachments` answers
         // `ManyAttachment` (runtime join-row value), not the
@@ -798,7 +874,6 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         // variant record's own attachment once processed (nil for the
         // identity variant), `blob` the ORIGINAL, `image_blob` the
         // transformed one.
-        let variation_id = ClassId(Symbol::from("ActiveStorage::Variation"));
         let mut variant = ClassInfo::default();
         for (m, ty) in [
             ("processed", class_ty(&variant_id)),
@@ -822,15 +897,18 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         variant_record.class_methods.insert(Symbol::from("count"), Ty::Int);
         classes.insert(ClassId(Symbol::from("ActiveStorage::VariantRecord")), variant_record);
 
-        // One `attachable.variant :name, resize_to_limit: [w, h],
-        // format: :f` declaration, constructed into the reader by
-        // `lower::attached`.
+        // One `attachable.variant :name, ...` declaration, constructed into the
+        // reader and attachment reflection hooks by `lower::attached`.
         let mut variation = ClassInfo::default();
         for (m, ty) in [
             ("name", Ty::Str),
             ("width", Ty::Int),
             ("height", Ty::Int),
             ("format", Ty::Str),
+            ("resize_mode", Ty::Str),
+            ("saver_strip", nilable(Ty::Bool)),
+            ("saver_quality", nilable(Ty::Int)),
+            ("preprocessed", nilable(Ty::Bool)),
             ("resize?", Ty::Bool),
             ("output_format", Ty::Str),
             ("output_content_type", Ty::Str),
@@ -840,7 +918,87 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             variation.instance_methods.insert(Symbol::from(m), ty);
         }
         variation.class_methods.insert(Symbol::from("decode"), nilable(class_ty(&variation_id)));
-        classes.insert(variation_id, variation);
+        variation.class_methods.insert(Symbol::from("decode_legacy"), nilable(class_ty(&variation_id)));
+        variation.class_methods.insert(Symbol::from("decode_format_token"), nilable_str.clone());
+        classes.insert(variation_id.clone(), variation);
+
+        let mut saver_options = ClassInfo::default();
+        saver_options.instance_methods.insert(Symbol::from("strip"), nilable(Ty::Bool));
+        saver_options.instance_methods.insert(Symbol::from("quality"), nilable(Ty::Int));
+        saver_options.instance_methods.insert(Symbol::from("key?"), Ty::Bool);
+        saver_options.instance_methods.insert(
+            Symbol::from("[]"),
+            Ty::Union { variants: vec![Ty::Bool, Ty::Int, Ty::Nil].into() },
+        );
+        saver_options.instance_methods.insert(
+            Symbol::from("fetch"),
+            Ty::Union { variants: vec![Ty::Bool, Ty::Int].into() },
+        );
+        classes.insert(saver_options_id.clone(), saver_options);
+
+        let mut variant_transforms = ClassInfo::default();
+        variant_transforms.instance_methods.insert(Symbol::from("to_variation"), class_ty(&variation_id));
+        variant_transforms.instance_methods.insert(Symbol::from("key?"), Ty::Bool);
+        variant_transforms.instance_methods.insert(
+            Symbol::from("[]"),
+            Ty::Union {
+                variants: vec![
+                    Ty::Array { elem: std::sync::Arc::new(Ty::Int) },
+                    Ty::Sym,
+                    class_ty(&saver_options_id),
+                    Ty::Nil,
+                ]
+                .into(),
+            },
+        );
+        variant_transforms.instance_methods.insert(
+            Symbol::from("fetch"),
+            Ty::Union {
+                variants: vec![
+                    Ty::Array { elem: std::sync::Arc::new(Ty::Int) },
+                    Ty::Sym,
+                    class_ty(&saver_options_id),
+                ]
+                .into(),
+            },
+        );
+        classes.insert(variant_transforms_id.clone(), variant_transforms);
+
+        let mut named_variant = ClassInfo::default();
+        named_variant
+            .instance_methods
+            .insert(Symbol::from("transformations"), class_ty(&variant_transforms_id));
+        named_variant
+            .instance_methods
+            .insert(Symbol::from("preprocessed"), nilable(Ty::Bool));
+        classes.insert(named_variant_id.clone(), named_variant);
+
+        let mut has_attached_refl = ClassInfo::default();
+        has_attached_refl.instance_methods.insert(Symbol::from("name"), Ty::Sym);
+        has_attached_refl.instance_methods.insert(Symbol::from("macro"), Ty::Sym);
+        has_attached_refl.instance_methods.insert(
+            Symbol::from("named_variants"),
+            Ty::Hash {
+                key: std::sync::Arc::new(Ty::Sym),
+                value: std::sync::Arc::new(class_ty(&named_variant_id)),
+            },
+        );
+        classes.insert(has_attached_refl_id.clone(), has_attached_refl);
+        for sub in [
+            "ActiveStorage::Reflection::HasOneAttachedReflection",
+            "ActiveStorage::Reflection::HasManyAttachedReflection",
+        ] {
+            let mut sub_cls = ClassInfo::default();
+            sub_cls.parent = Some(has_attached_refl_id.clone());
+            classes.insert(ClassId(Symbol::from(sub)), sub_cls);
+        }
+
+        for job in ["ActiveStorage::PurgeJob", "ActiveStorage::TransformJob"] {
+            let mut job_cls = ClassInfo::default();
+            job_cls.instance_methods.insert(Symbol::from("perform"), Ty::Nil);
+            job_cls.class_methods.insert(Symbol::from("perform_later"), Ty::Nil);
+            classes.insert(ClassId(Symbol::from(job)), job_cls);
+        }
 
         // The pixel seam: bytes in, bytes out; raises in the shared
         // runtime, reopened over ruby-vips by the ruby family.
