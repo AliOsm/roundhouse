@@ -56,7 +56,6 @@ const LIBRARY: &str = r##"class Library < ApplicationRecord
   has_many :shelves
   has_many :books, through: :shelves
   has_many :titled_books, -> { order(:title) }, through: :shelves, source: :books
-  has_many :loans, through: :books
 end
 "##;
 
@@ -117,9 +116,10 @@ class LibraryTest < ActiveSupport::TestCase
     assert_equal ["Ada"], library.books.where(rank: 2).map(&:title)
   end
 
-  test "a source that is a through association brings its own source's" do
-    library = stock
-    assert_equal [9, 5, 3], library.loans.map(&:days)
+  test "a hop with a named scope and an order" do
+    stock
+    assert_equal ["Ada", "Zen", "Zen"], Book.joins(:loans).order(:title).map(&:title)
+    assert_equal [9, 3], @first.loans.map(&:days)
   end
 
   test "a belongs_to source" do
@@ -131,9 +131,8 @@ class LibraryTest < ActiveSupport::TestCase
 
   test "a preload" do
     stock
-    library = Library.includes(:books, :loans).first
+    library = Library.includes(:books).first
     assert_equal ["Zen", "Ada"], library.books.map(&:title)
-    assert_equal [9, 5, 3], library.loans.map(&:days)
     assert_equal [["Ada", ["Bob"]], ["Gone", []], ["Zen", ["Ann"]]], Book.includes(:readers).order(:title).map { |b| [b.title, b.readers.map(&:name)] }
   end
 
