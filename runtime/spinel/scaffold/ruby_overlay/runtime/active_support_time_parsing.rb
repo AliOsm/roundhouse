@@ -158,6 +158,29 @@ module ActiveSupport
     ActiveSupport.present(t)
   end
 
+  # Encrypted `:datetime` attribute decoder: fast UTC path for canonical
+  # `format_db_time` strings (`YYYY-MM-DD HH:MM:SS[.ffffff]`), while legacy
+  # unencrypted plaintext honors explicit timezone offsets (`Z` / `[+-]HH:?MM`),
+  # accepts date-only `YYYY-MM-DD` (midnight UTC) and zone-less ISO-8601 as UTC,
+  # and returns `nil` for malformed strings instead of decoding a wrong instant.
+  def self.parse_encrypted_db_time(str)
+    return nil if str.nil? || str.empty?
+    if (utc = _rh_parse_canonical_db_utc(str))
+      return ActiveSupport.present(utc)
+    end
+    s = str.strip
+    if (m = /\A(\d{4})-(\d{2})-(\d{2})\z/.match(s))
+      return ActiveSupport.present(Time.utc(m[1].to_i, m[2].to_i, m[3].to_i))
+    end
+    if s.match?(/\A\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\z/i)
+      t = s.match?(/(?:Z|[+-]\d{2}:?\d{2})\z/i) ? Time.parse(s).utc : Time.parse("#{s} UTC")
+      return ActiveSupport.present(t)
+    end
+    nil
+  rescue ArgumentError
+    nil
+  end
+
   # A temporal column as JSON. Rails serializes an AR temporal value
   # through `TimeWithZone#as_json`, which is `xmlschema(3)` — ISO8601
   # with exactly three fractional digits and the app zone's offset
