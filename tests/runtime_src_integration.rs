@@ -1689,7 +1689,9 @@ fn every_runtime_method_body_concretely_typed() {
     // column's class.
     // MEASURED 1703 with `first_or_create`, `first_or_create!` and `first_or_initialize`'s block (relation.rb), +3: each hands its new
     // record to the block, as `find_or_create_by` does.
-    const CEILING: usize = 1703;
+    // MEASURED 1711 with `_given_by_symbol` (connection.rb) and `keep_in_list` (relation.rb): what `new` or `update` is given may be
+    // permitted parameters, and a list's own value is of its column's class.
+    const CEILING: usize = 1711;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

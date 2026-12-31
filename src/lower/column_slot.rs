@@ -524,6 +524,13 @@ impl<'a> ColumnSlot<'a> {
         Some(active_support(cast.span, logical.format(), vec![cast], logical.stored_ty()))
     }
 
+    /// A value still untyped as the native one, for a writer that takes no other: `parse_db_*(format_db_*(value))`.
+    pub fn logical_cast(&self, value: Expr) -> Option<Expr> {
+        let (ty, parse, _) = self.temporal_seam()?;
+        let stored = self.format_cast(value)?;
+        Some(active_support(stored.span, parse, vec![stored], Ty::Union { variants: vec![ty, Ty::Nil].into() }))
+    }
+
     /// `RoundhouseJsonColumn.dump` (an hstore's `cast_hstore`), typed as the string slot. `None` for every
     /// other column, including temporal — those format instead.
     pub fn json_dump(&self, value: Expr) -> Option<Expr> {

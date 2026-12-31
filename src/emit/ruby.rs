@@ -30,7 +30,7 @@ mod inverse_seating;
 mod library;
 pub(crate) use library::{is_view_helper_element, is_view_helper_markup};
 mod par_render;
-pub(crate) use library::install_lookup_indexes;
+pub(crate) use library::{install_lookup_indexes, UserInputTrackingGuard};
 pub(crate) use library::app_presents_time_zoned;
 pub(crate) use library::zoneless_in_time_zone;
 pub(crate) use library::is_time_zone_call;
@@ -309,6 +309,7 @@ fn materialize_models_with_param_binds(
 
 pub fn emit_lowered_models(app: &App) -> Vec<EmittedFile> {
     let _indexes = library::install_lookup_indexes(app);
+    let _tracking = library::UserInputTrackingGuard::install(app);
     let (lcs, params_specs) = lowered_model_lcs(app);
     emit_model_classes(&lcs, app, &params_specs)
 }
@@ -319,6 +320,7 @@ fn emit_lowered_models_with_param_binds_and_lcs(
     cruby: bool,
 ) -> (Vec<EmittedFile>, Vec<LibraryClass>) {
     let _indexes = library::install_lookup_indexes(app);
+    let _tracking = library::UserInputTrackingGuard::install(app);
     let (lcs, params_specs) = lowered_model_lcs_with_param_binds(app, param_binds, cruby);
     let files = emit_model_classes(&lcs, app, &params_specs);
     (files, lcs)
@@ -370,6 +372,8 @@ fn lowered_model_lcs_with_param_binds(
         record_reads::apply(&mut lcs, app, &app.library_classes, &keeps_defaults, &keeps_defaults_hard);
         widen_cruby_dirty_predicates(&mut lcs);
     }
+    // Last: the passes above know a column's reader, writer and hydration by the ivar.
+    crate::lower::model_to_library::late_defaults::guard_ivars(&mut lcs, app);
     (lcs, params_specs)
 }
 
@@ -1733,6 +1737,7 @@ fn emit_spinel_in_scope(app: &App, param_binds: bool, cruby: bool) -> Vec<Emitte
 
 fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
     let _indexes = library::install_lookup_indexes(app);
+    let _tracking = library::UserInputTrackingGuard::install(app);
     let mut files = Vec::new();
     files.extend(emit_lowered_schema_pair(app));
     files.extend(emit_lowered_migrations_pair(app));

@@ -81,6 +81,7 @@ pub mod first_or_create;
 pub mod default_self_recv;
 mod attr_or_assign;
 mod json_or_assign;
+pub(crate) mod association_built;
 mod system_exception;
 mod case_class_narrow;
 pub(crate) mod reset_counters;
@@ -434,6 +435,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Not with `symbolize_keys`: by then `update!(settings: …)`, which says a merge goes into a JSON column, is taken apart.
     ("deep_merge", &["forwarding_keywords", "params_value_reads"]),
     ("json_or_assign", &[]),
+    ("association_built", &[]),
     // Before the fused rewrites, which key on the plain Hash type this pass leaves on an indifferent hash.
     ("indifferent_access", &[]),
     // Independent send rewrites: one fused tree walk in
@@ -1074,6 +1076,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         json_or_assign::apply(app);
     }
     ran!("json_or_assign");
+    if target.has_runtime_relation() {
+        association_built::apply(app);
+    }
+    ran!("association_built");
     diags.extend(indifferent_access::apply_indifferent_access_lowering(app));
     ran!("indifferent_access");
     // Not fused: a local bound to `arel_table` is a whole-body fact, which a per-node rewrite cannot see
@@ -1192,7 +1198,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("relation_difference_materialize");
     defined_ivar_memo::apply_defined_ivar_memo_lowering(app);
     ran!("defined_ivar_memo");
-    sti_subclass_callbacks::apply_sti_subclass_callbacks(app);
+    sti_subclass_callbacks::apply_sti_subclass_callbacks(app, target.has_runtime_relation());
     ran!("sti_subclass_callbacks");
     crate::timings::phase("post-analyze: fused pre-tag rewrites", || {
         fused::apply_fused_pre_tag_rewrites(app, target);
@@ -1246,7 +1252,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("unscope_check");
     inquiry::apply_inquiry_lowering(app);
     ran!("inquiry");
-    has_one_builder::apply_has_one_builder_lowering(app);
+    has_one_builder::apply_has_one_builder_lowering(app, target.has_runtime_relation());
     ran!("has_one_builder");
     config_reader::apply_config_reader_lowering_for(app, target);
     ran!("config_reader");

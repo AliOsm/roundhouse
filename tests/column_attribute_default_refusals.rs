@@ -24,7 +24,7 @@ const MODELS: &[(&str, &str, &str)] = &[
     ("Seeded", "ApplicationRecord", "  @seed = \"class seed\"\n  attribute :title, default: -> { @seed }\n"),
     // A block that rebinds `self`.
     ("Rebound", "ApplicationRecord", "  attribute :title, default: -> { String.instance_eval { name } }\n"),
-    // A temporal column: modelled by the Ruby-family constructor (which formats the default), refused by a strict
+    // A temporal column: modelled on the Ruby family (which formats the default), refused by a strict
     // target's (`stamped_temporal_default_is_modelled_on_ruby_and_refused_on_rust`).
     ("Stamped", "ApplicationRecord", "  attribute :published_at, :datetime, default: -> { Time.now }\n"),
     // The framework's configuration.

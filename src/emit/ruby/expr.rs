@@ -1154,11 +1154,16 @@ fn emit_cast(value: &Expr, target_ty: &crate::ty::Ty) -> String {
     let pure_read = match &*value.node {
         ExprNode::Var { .. } | ExprNode::Ivar { .. } => target_is_nilable,
         ExprNode::Send { recv: Some(r), method, args, block: None, .. } if target_is_nilable => {
-            let recv_is_name = matches!(&*r.node, ExprNode::Var { .. } | ExprNode::Ivar { .. });
+            let recv_is_name = matches!(&*r.node, ExprNode::Var { .. } | ExprNode::Ivar { .. })
+                || matches!(&*r.node, ExprNode::SelfRef) && crate::lower::model_to_library::late_defaults::is_read(method);
             let reader_or_lookup = args.is_empty()
                 || (method.as_str() == "[]"
                     && args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { .. })));
             recv_is_name && reader_or_lookup
+        }
+        // The column's ivar, once its default is taken (`lower::model_to_library::late_defaults`).
+        ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+            target_is_nilable && crate::lower::model_to_library::late_defaults::is_read(method)
         }
         _ => false,
     };

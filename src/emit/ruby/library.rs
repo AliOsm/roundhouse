@@ -279,6 +279,7 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
 
 pub(super) fn emit_library_class_decls_for_target(app: &App, cruby: bool) -> Vec<EmittedFile> {
     let _indexes = install_lookup_indexes(app);
+    let _tracking = UserInputTrackingGuard::install(app);
     let mut lcs: Vec<LibraryClass> = app.library_classes.clone();
     order_openings_by_load(&mut lcs, app);
     // An alias of an ancestor's method is the native `alias_method` here.
@@ -6310,6 +6311,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
 
     let mut generated: Vec<LibraryClass> = Vec::new();
     let builders = &NamedBuilders::of(&app.sources);
+    let waiting = &crate::lower::association_built::models_with_late_defaults(app);
     for lc in lcs.iter_mut() {
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
         let mut assocs: Vec<(Symbol, ClassId, Symbol, Symbol, Option<Symbol>, Option<Symbol>, crate::dialect::Dependent, Span)> = Vec::new();
@@ -6349,7 +6351,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                 span,
             ));
         }
-        let belongs = belongs_to_builders(model, builders);
+        let belongs = belongs_to_builders(model, builders, waiting);
         if assocs.is_empty() && belongs.is_empty() {
             continue;
         }
@@ -6402,6 +6404,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
             };
             let unstage = unstage_nested(model, n);
             let read = kept_reader(model, &name);
+            let run_line = if waiting.contains(&target) { RUN_BUILT } else { "" };
             let mut src = String::new();
             // Not the model class itself: as Rails' GeneratedAssociationMethods, a module the model includes first, so
             // the model's own def and its concerns override a builder and reach it through `super`.
@@ -6426,6 +6429,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
+                 {run_line}\
                  {inverse_line}\
                  \x20   yield(record) if block_given?\n\
                  \x20   __replace_{n}(record)\n\
@@ -6439,6 +6443,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
+                 {run_line}\
                  {inverse_line}\
                  \x20   yield(record) if block_given?\n\
                  \x20   record.save\n\
@@ -6452,6 +6457,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
+                 {run_line}\
                  {inverse_line}\
                  \x20   yield(record) if block_given?\n\
                  \x20   saved = record.save\n\
@@ -6503,6 +6509,9 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
     lcs.extend(generated);
 }
 
+/// Rails' `build_record` reads what the record changes, which runs its computed defaults (`lower::association_built`).
+const RUN_BUILT: &str = "    record._take_late_defaults\n";
+
 /// The reader a builder of association `name` calls: the generated one, whether or not the model writes its own.
 fn kept_reader(model: &crate::dialect::Model, name: &Symbol) -> String {
     let own = crate::ingest::column_accessors::overridable_readers(model).contains(name)
@@ -6522,7 +6531,7 @@ fn unstage_nested(model: &crate::dialect::Model, n: &str) -> String {
 
 /// A belongs_to's `build_<name>`, `create_<name>`, `create_<name>!`, `reload_<name>` and `reset_<name>`, as modules of
 /// source. The writer holds an unsaved record and the owner's save saves it (`apply_belongs_to_autosave`).
-fn belongs_to_builders(model: &crate::dialect::Model, builders: &NamedBuilders<'_>) -> Vec<(String, Span)> {
+fn belongs_to_builders(model: &crate::dialect::Model, builders: &NamedBuilders<'_>, waiting: &crate::det::HashSet<ClassId>) -> Vec<(String, Span)> {
     use crate::dialect::Association;
     let owner = model.name.0.as_str();
     let mut out: Vec<(Symbol, String, Span)> = Vec::new();
@@ -6536,6 +6545,7 @@ fn belongs_to_builders(model: &crate::dialect::Model, builders: &NamedBuilders<'
         {
             continue;
         }
+        let run_line = if waiting.contains(target) { RUN_BUILT } else { "" };
         let target = target.0.as_str().trim_start_matches("::");
         let unstage = unstage_nested(model, n);
         let read = kept_reader(model, name);
@@ -6543,6 +6553,7 @@ fn belongs_to_builders(model: &crate::dialect::Model, builders: &NamedBuilders<'
             "    merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
              \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
              \x20   record = ::{target}.new(merged)\n\
+             {run_line}\
              \x20   yield(record) if block_given?\n"
         );
         let src = format!(
@@ -15710,7 +15721,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-struct UserInputTrackingGuard<'a>(
+pub(crate) struct UserInputTrackingGuard<'a>(
     Option<(usize, bool)>,
     std::marker::PhantomData<&'a App>,
 );
@@ -15723,15 +15734,19 @@ impl Drop for UserInputTrackingGuard<'_> {
 }
 
 impl UserInputTrackingGuard<'_> {
-    fn install(app: &App) -> UserInputTrackingGuard<'_> {
-        let key = app as *const App as usize;
+    pub(crate) fn install(app: &App) -> UserInputTrackingGuard<'_> {
         let used = app.native_object_extend && app_uses_user_input_tracking(app);
+        Self::install_value(app, used)
+    }
+
+    pub(super) fn install_value(app: &App, used: bool) -> UserInputTrackingGuard<'_> {
+        let key = app as *const App as usize;
         let previous = USER_INPUT_TRACKING_CACHE.with(|slot| slot.borrow_mut().replace((key, used)));
         UserInputTrackingGuard(previous, std::marker::PhantomData)
     }
 }
 
-fn user_input_tracking_enabled(app: &App) -> bool {
+pub(super) fn user_input_tracking_enabled(app: &App) -> bool {
     if !app.native_object_extend {
         return false;
     }
@@ -18618,14 +18633,12 @@ impl ConstantReaderIndex {
 pub(crate) struct LookupIndexes<'a> {
     _readers: ConstantReaderIndexGuard<'a>,
     _names: NameIndexGuard<'a>,
-    _tracking: UserInputTrackingGuard<'a>,
 }
 
 pub(crate) fn install_lookup_indexes(app: &App) -> LookupIndexes<'_> {
     LookupIndexes {
         _readers: ConstantReaderIndex::install(app),
         _names: NameIndex::install(app),
-        _tracking: UserInputTrackingGuard::install(app),
     }
 }
 
@@ -18633,7 +18646,6 @@ fn install_lookup_indexes_for<'a>(app: &'a App, classes: &'a [LibraryClass]) -> 
     LookupIndexes {
         _readers: ConstantReaderIndex::install_from(app, classes),
         _names: NameIndex::install_from(app, classes),
-        _tracking: UserInputTrackingGuard::install(app),
     }
 }
 
@@ -21129,6 +21141,7 @@ pub(crate) fn apply_boolean_lowering(lcs: &mut [LibraryClass], app: &App) {
 pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &App) {
     apply_enum_raw_input_lowering(lcs, app);
     apply_string_keyed_attrs_lowering(lcs, app);
+    apply_marshal_of_late_defaults(lcs, app);
     apply_datetime_text_cast_lowering(lcs, app);
     apply_dynamic_human_attribute_name(lcs, app);
     apply_model_filter_attributes(lcs, app);
@@ -21579,10 +21592,19 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
         // reads nothing of a typed params object, nor allocates for the empty Hash a bare record is built from.
         // `attrs = attrs.to_a.reverse.uniq { |k, _| k.to_s }.reverse.to_h { |k, v| [k.to_s.to_sym, v] } if attrs.is_a?(Hash) && attrs.any? { |k, _| k.is_a?(String) }`
         let string_key = send(var("k"), "is_a?", vec![sp_expr(ExprNode::Const { path: vec![Symbol::from("String")] })], None);
+        let in_turn = assigns_given_in_turn(&init.body);
+        let a_hash = send(var("attrs"), "is_a?", vec![sp_expr(ExprNode::Const { path: vec![Symbol::from("Hash")] })], None);
+        // What is assigned in turn is read by name from what `_given_by_symbol` answers for permitted parameters too:
+        // `if !attrs.is_a?(Hash) || attrs.any? { … }`.
+        let (op, left) = if in_turn && init.name.as_str() != "initialize" {
+            (crate::expr::BoolOpKind::Or, sp_expr(ExprNode::Send { recv: Some(a_hash), method: Symbol::from("!"), args: Vec::new(), block: None, parenthesized: false }))
+        } else {
+            (crate::expr::BoolOpKind::And, a_hash)
+        };
         let cond = sp_expr(ExprNode::BoolOp {
-            op: crate::expr::BoolOpKind::And,
+            op,
             surface: crate::expr::BoolOpSurface::Symbol,
-            left: send(var("attrs"), "is_a?", vec![sp_expr(ExprNode::Const { path: vec![Symbol::from("Hash")] })], None),
+            left,
             right: send(var("attrs"), "any?", Vec::new(), Some(block(&["k", "_"], string_key))),
         });
         let pair = sp_expr(ExprNode::Array {
@@ -21594,7 +21616,12 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
         let last_of_each = ["reverse", "uniq", "reverse"].into_iter().fold(send(var("attrs"), "to_a", Vec::new(), None), |pairs, method| {
             send(pairs, method, Vec::new(), (method == "uniq").then(|| block(&["k", "_"], key_text())))
         });
-        let symbolized = send(last_of_each, "to_h", Vec::new(), Some(block(&["k", "v"], pair)));
+        let symbolized = if in_turn {
+            // `_given_by_symbol(attrs)`: the own writer of a name given both ways runs for each value, as Rails runs it.
+            sp_expr(ExprNode::Send { recv: None, method: Symbol::from("_given_by_symbol"), args: vec![var("attrs")], block: None, parenthesized: true })
+        } else {
+            send(last_of_each, "to_h", Vec::new(), Some(block(&["k", "v"], pair)))
+        };
         let assign = sp_expr(ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("attrs") }, value: symbolized });
         let guarded = sp_expr(ExprNode::If { cond, then_branch: assign, else_branch: sp_expr(ExprNode::Lit { value: Literal::Nil }) });
         let body = std::mem::replace(&mut init.body, sp_expr(ExprNode::Lit { value: Literal::Nil }));
@@ -21607,6 +21634,32 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
         };
         }
     }
+}
+
+/// `Marshal` writes a record's ivars, so a default not run yet runs first: each copy would run its own. The runtime's
+/// `respond_to_missing?` does it where the app has no `marshal_dump`; here is each it has, a concern's too.
+fn apply_marshal_of_late_defaults(lcs: &mut [LibraryClass], app: &App) {
+    if !super::expr::carries_body_statements() || crate::lower::association_built::models_with_late_defaults(app).is_empty() {
+        return;
+    }
+    let source = "def marshal_dump\n  _take_late_defaults if ::ActiveRecord::Base === self\n  nil\nend\n";
+    let first = crate::runtime_src::parse_methods(source).expect("`marshal_dump` parses").remove(0).body;
+    for method in lcs.iter_mut().flat_map(|lc| lc.methods_mut()) {
+        if method.receiver != MethodReceiver::Instance || method.name.as_str() != "marshal_dump" {
+            continue;
+        }
+        let mut body = first.clone();
+        let ExprNode::Seq { exprs } = &mut *body.node else { return };
+        exprs[1] = method.body.clone();
+        method.body = body;
+    }
+}
+
+/// Whether a constructor or an update hands each name it was given to its writer in turn (`schema::assign_given_in_turn`).
+fn assigns_given_in_turn(body: &Expr) -> bool {
+    let mut found = matches!(&*body.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "_each_attribute_given" | "_each_attribute_in_turn"));
+    body.node.for_each_child(&mut |child| found = found || assigns_given_in_turn(child));
+    found
 }
 
 /// Ruby-family pre-emit pass: `Model.human_attribute_name(attr)` of an attribute only known when it runs (Devise's

@@ -457,6 +457,8 @@ mod hstore_fixtures;
 mod hstore_records;
 #[path = "emit_and_run/attribute_writes.rs"]
 mod attribute_writes;
+#[path = "emit_and_run/late_defaults.rs"]
+mod late_defaults;
 #[path = "emit_and_run/store_accessor.rs"]
 mod store_accessor;
 #[path = "emit_and_run/rspec_specs.rs"]
