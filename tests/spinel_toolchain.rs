@@ -255,7 +255,6 @@ mod route_redirect_location;
 mod written_partial_names_app;
 #[path = "spinel_toolchain/written_partial_names.rs"]
 mod written_partial_names;
-||||||| d0c71bf68c4
 #[path = "support/field_of_many_columns_app.rs"]
 mod field_of_many_columns_app;
 #[path = "spinel_toolchain/field_of_many_columns.rs"]

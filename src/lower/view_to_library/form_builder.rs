@@ -6677,7 +6677,8 @@ fn emit_field_named_at_render(field: &Expr, texted: bool, binding: &FormBuilderB
         out.extend(named(written.clone()));
         return out;
     }
-    const MOST: usize = 24;
+    // A label's branch is one piece of text, where a field's is all it writes.
+    let most = if texted { 24 } else { 100 };
     let columns = (!binding.recordless).then(|| binding.metadata_class(ctx)).flatten().and_then(|class| ctx.column_names.get(class));
     let mut names: Vec<&String> = columns.into_iter().flatten().filter(|column| may_be(field, column)).collect();
     names.sort();
@@ -6696,7 +6697,7 @@ fn emit_field_named_at_render(field: &Expr, texted: bool, binding: &FormBuilderB
         let shared = written.filter(|w| !w.iter().any(calls_marked) && own.is_some_and(|own| text.replace(FIELD_NAME_MARK, name) == own));
         kinds.push((vec![name], shared, text));
     }
-    if names.is_empty() || kinds.len() > MOST {
+    if names.is_empty() || kinds.len() > most {
         let why = if names.is_empty() { "no column of the form's model is known to have it" } else { "too many of the model's columns could have it" };
         crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
             field.span,
