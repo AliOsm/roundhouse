@@ -1213,6 +1213,10 @@ mod render_value;
 mod bare_form_fields_app;
 #[path = "spinel_toolchain/bare_form_fields.rs"]
 mod bare_form_fields;
+#[path = "support/rendered_builder_app.rs"]
+mod rendered_builder_app;
+#[path = "spinel_toolchain/rendered_builder.rs"]
+mod rendered_builder;
 #[path = "support/sti_with_options_app.rs"]
 mod sti_with_options_app;
 #[path = "spinel_toolchain/sti_with_options.rs"]

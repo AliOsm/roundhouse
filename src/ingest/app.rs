@@ -4701,6 +4701,7 @@ end
     super::partial_name_locals::expand(&mut app);
     super::formless_fields::stamp(&mut app);
     super::bare_form_fields::rewrite(&mut app);
+    super::rendered_builder::rewrite(&mut app);
     gap_uniqueness_on_polymorphic_attribute(&mut app);
     // After every model and library class: a custom `validates` key is
     // kept only when it names an app `EachValidator`.

@@ -38,6 +38,7 @@ mod graphql_ruby;
 mod lexical_const;
 mod guarded_include;
 mod bare_form_fields;
+mod rendered_builder;
 mod batch_enumerators;
 mod lock_versions;
 pub(crate) mod paperclip;

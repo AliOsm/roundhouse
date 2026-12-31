@@ -18006,6 +18006,10 @@ mod render_value;
 mod bare_form_fields_app;
 #[path = "emit_and_run/bare_form_fields.rs"]
 mod bare_form_fields;
+#[path = "support/rendered_builder_app.rs"]
+mod rendered_builder_app;
+#[path = "emit_and_run/rendered_builder.rs"]
+mod rendered_builder;
 #[path = "emit_and_run/undefined_view_helper.rs"]
 mod undefined_view_helper;
 #[path = "emit_and_run/helper_escaping.rs"]
