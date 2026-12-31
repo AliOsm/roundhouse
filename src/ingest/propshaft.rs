@@ -376,9 +376,21 @@ fn app_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, importmap: bool) -> IngestRe
             }
         }
     }
+    let configured = added_paths(vfs, dir, &[dir.join("config/application.rb")])?;
+    let initializers = dir.join("config/initializers");
+    let initializers = if vfs.is_dir(&initializers) { super::app::read_rb_files(vfs, &initializers)? } else { Vec::new() };
+    let initialized = added_paths(vfs, dir, &initializers)?;
+    // A folder inside another on the list is not a root of its own (`LoadPath#dedup`, by the text of the path).
+    let mut whole: Vec<&str> = if importmap { vec!["app/javascript", "vendor/javascript"] } else { Vec::new() };
+    whole.extend(configured.iter().chain(&initialized).filter(|f| f.whole).map(|f| f.dir.as_str()));
+    let bare: Vec<&str> = configured.iter().chain(&initialized).filter(|f| !f.whole).map(|f| f.dir.as_str()).collect();
+    let is_root = |dir: &str, among: &[&str]| !among.iter().any(|held| *held != dir && dir.starts_with(held));
+    let roots = |folders: &[Folder]| folders.iter().filter(|f| f.whole && is_root(&f.dir, &whole)).map(|f| f.dir.clone()).collect::<Vec<_>>();
+    // `config/application.rb` runs before importmap-rails' initializer, and the app's initializers after it.
+    add_folders(vfs, dir, &roots(&configured), &mut assets)?;
     // importmap-rails' engine adds the app's two JavaScript directories, each a root of its own.
     if importmap {
-        for base in ["app/javascript", "vendor/javascript"] {
+        for base in ["app/javascript", "vendor/javascript"].into_iter().filter(|base| is_root(base, &whole)) {
             let root = dir.join(base);
             if vfs.is_dir(&root) {
                 let mut scripts = BTreeMap::new();
@@ -389,6 +401,7 @@ fn app_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, importmap: bool) -> IngestRe
             }
         }
     }
+    add_folders(vfs, dir, &roots(&initialized), &mut assets)?;
     // A mounted engine's directories its own initializer adds to the paths, each a root of its own as Propshaft reads one.
     for root in super::engine_config::asset_dirs() {
         if vfs.is_dir(&root) {
@@ -400,11 +413,27 @@ fn app_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, importmap: bool) -> IngestRe
             }
         }
     }
-    for rel in added_paths(vfs, dir)? {
-        let root = dir.join(&rel);
-        // A folder inside one already read is not a root of its own (`LoadPath#dedup`).
-        let inside = importmap && ["app/javascript", "vendor/javascript"].iter().any(|held| rel.starts_with(held));
-        if inside || !vfs.is_dir(&root) {
+    // Last: Propshaft puts what does not start with the app's root, as `"app/components"` does not, behind all that does.
+    let bare: Vec<String> = bare.iter().filter(|d| is_root(d, &bare)).map(|d| d.to_string()).collect();
+    add_folders(vfs, dir, &bare, &mut assets)?;
+    Ok(assets)
+}
+
+/// One of `config.assets.paths`, `whole` where it is given from the app's root (`Rails.root.join`).
+struct Folder {
+    dir: String,
+    whole: bool,
+}
+
+fn add_folders<V: Vfs + ?Sized>(
+    vfs: &V,
+    dir: &Path,
+    folders: &[String],
+    assets: &mut BTreeMap<String, Vec<u8>>,
+) -> IngestResult<()> {
+    for rel in folders {
+        let root = dir.join(rel);
+        if !vfs.is_dir(&root) {
             continue;
         }
         let mut added = BTreeMap::new();
@@ -417,13 +446,13 @@ fn app_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, importmap: bool) -> IngestRe
             }
         }
     }
-    Ok(assets)
+    Ok(())
 }
 
-/// The folders the app adds to `config.assets.paths` at boot, relative to its root and in the order they are added.
-fn added_paths<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Vec<String>> {
+/// The folders `files` add to `config.assets.paths`, relative to the app's root and in the order they are added.
+fn added_paths<V: Vfs + ?Sized>(vfs: &V, dir: &Path, files: &[PathBuf]) -> IngestResult<Vec<Folder>> {
     struct Added {
-        dirs: Vec<String>,
+        dirs: Vec<Folder>,
         unread: bool,
     }
     impl Added {
@@ -431,8 +460,8 @@ fn added_paths<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Vec<String>
             for value in values {
                 if let Some(list) = value.as_array_node() {
                     self.take(list.elements().iter());
-                } else if let Some(dir) = path_of(&value).filter(|d| !d.starts_with('/') && !d.contains("..")) {
-                    self.dirs.push(dir);
+                } else if let Some(folder) = path_of(&value).filter(|f| !f.dir.starts_with('/') && !f.dir.contains("..")) {
+                    self.dirs.push(folder);
                 } else {
                     self.unread = true;
                 }
@@ -454,11 +483,6 @@ fn added_paths<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Vec<String>
             ruby_prism::visit_call_operator_write_node(self, write);
         }
     }
-    let mut files = vec![dir.join("config/application.rb")];
-    let initializers = dir.join("config/initializers");
-    if vfs.is_dir(&initializers) {
-        files.extend(super::app::read_rb_files(vfs, &initializers)?);
-    }
     let mut dirs = Vec::new();
     for file in files.iter().filter(|f| vfs.exists(f)) {
         let bytes = vfs.read(file)?;
@@ -466,14 +490,14 @@ fn added_paths<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Vec<String>
         let mut added = Added { dirs: Vec::new(), unread: false };
         added.visit(&parsed.node());
         // `node_modules` is a package manager's, and all of it would be written into the emitted app.
-        let modules = added.dirs.iter().any(|d| d.starts_with("node_modules") && vfs.is_dir(&dir.join(d)));
+        let modules = added.dirs.iter().any(|f| f.dir.starts_with("node_modules") && vfs.is_dir(&dir.join(&f.dir)));
         if added.unread || modules {
             super::survey::continue_or_fail(IngestError::Unsupported {
                 file: file.display().to_string(),
                 message: "`config.assets.paths` is given a folder that is not written out, or `node_modules`".to_string(),
             })?;
         }
-        dirs.extend(added.dirs.into_iter().filter(|d| !d.starts_with("node_modules")));
+        dirs.extend(added.dirs.into_iter().filter(|f| !f.dir.starts_with("node_modules")));
     }
     Ok(dirs)
 }
@@ -490,9 +514,9 @@ fn is_config_assets(node: &Node<'_>) -> bool {
 }
 
 /// `"app/components"`, `Rails.root.join("app", "components")`, either in a lone interpolation or with `.to_s`.
-fn path_of(node: &Node<'_>) -> Option<String> {
+fn path_of(node: &Node<'_>) -> Option<Folder> {
     if let Some(text) = string_value(node) {
-        return Some(text.trim_end_matches('/').to_string());
+        return Some(Folder { dir: text.trim_end_matches('/').to_string(), whole: false });
     }
     if let Some(text) = node.as_interpolated_string_node() {
         let parts: Vec<Node<'_>> = text.parts().iter().collect();
@@ -507,7 +531,7 @@ fn path_of(node: &Node<'_>) -> Option<String> {
         "to_s" if call.arguments().is_none() => path_of(&receiver),
         "join" if receiver.as_call_node().is_some_and(|root| constant_id_str(&root.name()) == "root") => {
             let parts: Option<Vec<String>> = call.arguments()?.arguments().iter().map(|a| string_value(&a)).collect();
-            Some(parts?.join("/").trim_end_matches('/').to_string())
+            Some(Folder { dir: parts?.join("/").trim_end_matches('/').to_string(), whole: true })
         }
         _ => None,
     }
@@ -602,7 +626,7 @@ fn integrity_algorithm<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Opt
         for file in super::app::read_rb_files(vfs, &folder)? {
             if everywhere {
                 files.push(file);
-            } else if names_algorithm(vfs, &file).next().is_some() {
+            } else if names_algorithm(vfs, &file).any(|line| !SETTING.captures(line.trim()).is_some_and(|c| c.get(2).is_some())) {
                 // One page is written for every environment.
                 return Err(unread_algorithm(&file));
             }

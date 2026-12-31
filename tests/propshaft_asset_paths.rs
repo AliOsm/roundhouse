@@ -272,7 +272,7 @@ fn added_asset_paths_are_served() {
     let lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n    importmap-rails (2.2.3)\n    propshaft (1.3.2)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  importmap-rails\n  propshaft (= 1.3.2)\n";
     emit_and_run::empty_app()
         .write("Gemfile.lock", lock)
-        .write("config/application.rb", "module AssetProbe\n  class Application < Rails::Application\n    config.load_defaults 8.1\n    config.assets.paths.push(\"app/first\", root.join(\"app/second\"))\n  end\nend\n")
+        .write("config/application.rb", "module AssetProbe\n  class Application < Rails::Application\n    config.load_defaults 8.1\n    config.assets.paths.push(\"app/first\", root.join(\"app/second\"), root.join(\"app/second/inner\"))\n  end\nend\n")
         .write(
             "config/initializers/assets.rb",
             "Rails.application.config.assets.version = \"1.0\"\nRails.application.config.assets.paths << \"app/components\"\nRails.application.config.assets.paths += [\"#{Rails.root.join(\"app\", \"icons\")}\"]\n",
@@ -280,23 +280,27 @@ fn added_asset_paths_are_served() {
         .write("app/first/one.js", "1;\n")
         .write("app/first/both.js", "'first';\n")
         .write("app/second/both.js", "'second';\n")
+        .write("app/second/inner/deep.js", "2;\n")
+        .write("app/javascript/both.js", "'javascript';\n")
+        .write("config/environments/test.rb", "Rails.application.configure do\n  config.assets.integrity_hash_algorithm = nil\nend\n")
         .write("app/components/menu/menu_controller.js", "export {}\n")
         .write("app/components/menu_component.rb", "class MenuComponent\nend\n")
         .write("app/icons/star.svg", "<svg/>\n")
-        .write("config/importmap.rb", "pin \"one\"\npin \"both\"\npin_all_from \"app/components\", under: \"controllers\", to: \"\"\n")
+        .write("config/importmap.rb", "enable_integrity!\npin \"one\"\npin \"both\"\npin_all_from \"app/components\", under: \"controllers\", to: \"\"\n")
         .run_ruby(
             r##"
 require "digest"
 digest = ->(body) { Digest::SHA1.hexdigest(body + "1.0")[0, 8] }
 expected = [
   ["one", "/assets/one-#{digest.("1;\n")}.js"],
-  ["both", "/assets/both-#{digest.("'first';\n")}.js"],
+  ["both", "/assets/both-#{digest.("'second';\n")}.js"],
   ["controllers/menu/menu_controller", "/assets/menu/menu_controller-#{digest.("export {}\n")}.js"],
 ]
 actual = Importmap.pins.map { |pin| [pin[:name], pin[:path]] }
 raise actual.inspect unless actual == expected
 star = "/assets/star-#{digest.("<svg/>\n")}.svg"
 raise "no star" unless Rails.application.propshaft_asset_path("star.svg") == star && File.exist?("static" + star)
+raise "a folder in a folder is a root" unless Rails.application.propshaft_asset_path("deep.js") == "/assets/deep.js"
 raise "a component's Ruby is served" if Dir["static/**/*.rb"].any?
 puts "added paths are served"
 "##,
