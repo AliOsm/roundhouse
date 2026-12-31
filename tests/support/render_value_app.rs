@@ -36,6 +36,8 @@ const CONTROLLER: &str = r##"class ShelvesController < ApplicationController
   def index
     @shelf = Shelf.first
     @books = @shelf.books
+    @featured = @shelf.books.first
+    @recent = @shelf.books
     @mark = "<"
     respond_to do |format|
       format.html
@@ -52,6 +54,9 @@ const PAGE: &str = r##"<p>a<%= content_tag(:div, render(@shelf), class: "c") %><
 <p>e<% list = render(@books) %><%= list %>!<%= list %></p>
 <p>f<%= link_to render(@shelf), "/shelves" %></p>
 <p>g<%= content_tag(:div) { render(@shelf.books.order(title: :desc)) } %></p>
+<p>h<%= render @featured %></p>
+<p>i<%= render @recent %></p>
+<p>j<%= render @featured.shelf, tip: "t" %></p>
 "##;
 
 const SCRIPT: &str = r##"a("<%= j render(@shelf) %>");
@@ -62,6 +67,8 @@ e("<%= j render(partial: "books/book", collection: @books) %>");
 f("<%= j render(@shelf, tip: "t") %>");
 g("<%= j(render(@shelf.books)) if params[:on] %>");
 h("<%= j(content_tag(:u, render(@books))) %>");
+i("<%= j render(@featured) %>");
+j("<%= j render(@recent) %>");
 "##;
 
 const ANSWERS: &str = r##"require "test_helper"
@@ -94,7 +101,10 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       "d<div>#{two}</div>",
       "e#{two}!#{two}",
       'f<a href="/shelves"><b title="">&lt;s&gt;</b></a>',
-      "g<div><i>b&lt;</i><i>a&#39;&lt;</i></div>"
+      "g<div><i>b&lt;</i><i>a&#39;&lt;</i></div>",
+      "h<i>a&#39;&lt;</i>",
+      "i#{two}",
+      'j<b title="t">&lt;s&gt;</b>'
     ]
     assert_equal rows, page("/shelves?on=1")
     rows[3] = "d<div>&lt;none&gt;</div>"
@@ -111,7 +121,9 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       "e(\"#{two}\");\n",
       "f(\"<b title=\\\"t\\\">&lt;s&gt;<\\/b>\\n\");\n",
       "g(\"#{two}\");\n",
-      "h(\"<u>#{two}<\\/u>\");\n"
+      "h(\"<u>#{two}<\\/u>\");\n",
+      "i(\"<i>a&#39;&lt;<\\/i>\\n\");\n",
+      "j(\"#{two}\");\n"
     ]
     assert_equal rows, script("1")
     rows[3] = "d(\"&lt;none&gt;\");\n"

@@ -242,6 +242,11 @@ pub(super) fn emit_render_partial(rp: &RenderPartial<'_>, ctx: &ViewCtx) -> Opti
         // each receiver, and the element class's partial renders each
         // record, exactly as `render partial: "posts/post", collection:
         // <chain>` does.
+        // Not a component or another object that answers `render_in`, whose class names no partial.
+        RenderPartial::TypedRecord { record, class, partial, locals } => {
+            ctx.model_lineage.contains_key(class.as_str()).then_some(())?;
+            emit_render_partial(&RenderPartial::Named { partial, arg: None, locals: Some(locals.unwrap_or_default()), object: Some(record) }, ctx)
+        }
         RenderPartial::TypedCollection { collection, partial, locals } => {
             bind_locals_once((*collection).clone(), *locals, collection.span, ctx, |recv, locals| {
                 emit_named_collection_each(recv, partial, None, locals, ctx)

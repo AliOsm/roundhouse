@@ -4184,7 +4184,8 @@ pub(crate) fn render_locals_keys(
                     && let RenderPartial::Collection { locals: Some(locals), .. }
                     | RenderPartial::Record { locals: Some(locals), .. }
                     | RenderPartial::Association { locals: Some(locals), .. }
-                    | RenderPartial::TypedCollection { locals: Some(locals), .. } = &rp
+                    | RenderPartial::TypedCollection { locals: Some(locals), .. }
+                    | RenderPartial::TypedRecord { locals: Some(locals), .. } = &rp
                     && let Some(key) = render_partial_key(&rp, dir, stems)
                 {
                     // `render @posts, flag: false` — the object form's
@@ -6278,7 +6279,7 @@ fn render_partial_key(
         | RenderPartial::CollectionNamed { partial, .. } => {
             partial_name_to_key(partial, dir, stems)
         }
-        RenderPartial::TypedCollection { partial, .. } => partial_name_to_key(partial, dir, stems),
+        RenderPartial::TypedCollection { partial, .. } | RenderPartial::TypedRecord { partial, .. } => partial_name_to_key(partial, dir, stems),
         // A full-template render is a render-graph edge like any other:
         // the caller's closure must cover the action view's.
         RenderPartial::Template { name } => template_name_to_key(name, dir),
