@@ -4048,12 +4048,14 @@ fn rewrite_library_partial_render(
         .as_deref()
         .filter(|_| in_helper)
         .map(|n| Expr::new(span, ExprNode::Ivar { name: Symbol::from(n) }));
-    view_args.push(
+    view_args.push(if contract.record == crate::lower::view_to_library::SYNTH_KWREST_REC {
+        nil()
+    } else {
         locals_lookup(&contract.record)
             .or(record_ivar)
             .or_else(|| param_lookup(&contract.record))
-            .unwrap_or_else(nil),
-    );
+            .unwrap_or_else(nil)
+    });
     for n in &contract.closure {
         // Not the helper's same-named param: the partial's ivar is the rendering template's, which `rewrite_helper_ivars` reaches.
         let ivar = in_helper.then(|| Expr::new(span, ExprNode::Ivar { name: Symbol::from(n.as_str()) }));
@@ -4064,6 +4066,7 @@ fn rewrite_library_partial_render(
     view_args.extend(contract.extras_args(
         locals_lookup,
         param_lookup,
+        Some(&locals),
         caller_flash.as_ref(),
         nil,
         span,

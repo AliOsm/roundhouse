@@ -775,6 +775,10 @@ mod each_with_index;
 mod index_with_contract;
 #[path = "support/interpolated_constantize_app.rs"]
 mod interpolated_constantize_app;
+#[path = "support/constantize_anywhere_app.rs"]
+mod constantize_anywhere_app;
+#[path = "spinel_toolchain/constantize_anywhere.rs"]
+mod constantize_anywhere;
 #[path = "spinel_toolchain/interpolated_constantize.rs"]
 mod interpolated_constantize;
 #[path = "support/controller_reader_overrides_app.rs"]
@@ -1225,6 +1229,10 @@ mod bare_form_fields;
 mod rendered_builder_app;
 #[path = "spinel_toolchain/rendered_builder.rs"]
 mod rendered_builder;
+#[path = "support/option_marks_app.rs"]
+mod option_marks_app;
+#[path = "spinel_toolchain/option_marks.rs"]
+mod option_marks;
 #[path = "support/collection_counter_app.rs"]
 mod collection_counter_app;
 #[path = "spinel_toolchain/collection_counter.rs"]

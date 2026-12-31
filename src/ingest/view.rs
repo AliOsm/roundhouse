@@ -155,6 +155,24 @@ pub fn ingest_template(
     }
     template_lines(&mut body, source);
 
+    let mut parsed_strict = parse_strict_locals(source, file)?;
+    let is_partial = name.rsplit('/').next().is_some_and(|b| b.starts_with('_'));
+    if !is_partial && parsed_strict.kwrest.is_some() {
+        super::survey::continue_or_fail(super::IngestError::Unsupported {
+            file: file.to_string(),
+            message: "strict locals **kwrest is only supported on partials".to_string(),
+        })?;
+        parsed_strict.kwrest = None;
+        if parsed_strict.named.as_ref().is_some_and(Vec::is_empty) {
+            parsed_strict.named = None;
+        }
+    }
+    let header_strict_locals = parsed_strict
+        .named
+        .as_ref()
+        .map(|ps| ps.iter().map(|p| p.name.clone()).collect())
+        .unwrap_or_default();
+
     Ok(View {
         name: Symbol::from(name),
         analysis_only: false,
@@ -165,19 +183,27 @@ pub fn ingest_template(
         format: Symbol::from(format),
         locals: Row::closed(),
         body,
-        strict_locals: parse_strict_locals(source),
+        strict_locals: parsed_strict.named,
+        strict_kwrest: parsed_strict.kwrest,
+        header_strict_locals,
     })
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct ParsedStrictLocals {
+    named: Option<Vec<crate::dialect::Param>>,
+    kwrest: Option<Symbol>,
+}
+
 /// Parse a Rails strict-locals magic comment — a leading `<%# locals:
-/// (comment:, was_merged: false, …) -%>` — into ordered KEYWORD
-/// `Param`s. Required locals (`comment:`) get no default; defaulted
-/// ones (`was_merged: false`) carry the parsed literal. Returns `None`
-/// when the template has no such header (the common case). Only the
-/// literal defaults lobsters uses (true/false/nil/int/str/sym) are
-/// modeled; an unrecognized default degrades to `nil` (the param stays
-/// optional, just mis-defaulted — no caller in the corpus hits it).
-fn parse_strict_locals(source: &str) -> Option<Vec<crate::dialect::Param>> {
+/// (comment:, was_merged: false, **attrs) -%>` — into ordered KEYWORD
+/// `Param`s plus an optional trailing `**kwrest` name. Required locals
+/// (`comment:`) get no default; defaulted ones (`was_merged: false`) carry
+/// the parsed expression. Returns `named: None, kwrest: None` when the
+/// template has no such header or declares `()`. Invalid/unsupported
+/// entries (`**`, `&blk`, `**nil`, positional, `*rest`, non-trailing or
+/// duplicate `**`) report an explicit `IngestError::Unsupported`.
+fn parse_strict_locals(source: &str, file: &str) -> IngestResult<ParsedStrictLocals> {
     use crate::dialect::Param;
     // Rails ActionView strict locals must be an ERB comment whose body
     // consists solely of `locals: (...)` (optional whitespace and optional
@@ -240,24 +266,77 @@ fn parse_strict_locals(source: &str) -> Option<Vec<crate::dialect::Param>> {
         }
         let inner = &rest[..end_idx];
         let mut params = Vec::new();
+        let mut kwrest: Option<Symbol> = None;
         for entry in split_top_level_commas(inner) {
             let entry = entry.trim();
             if entry.is_empty() {
                 continue;
             }
-            // `name:` (required) or `name: <default>` (optional). A colon-less
-            // entry (`**attrs`, or a splat) isn't a plain local — SKIP it, don't
-            // abort the whole header (a `?` here dropped every declared local).
-            let Some(colon) = entry.find(':') else { continue };
+            if let Some(after_stars) = entry.strip_prefix("**") {
+                let ident = after_stars.trim();
+                if kwrest.is_some() {
+                    super::survey::continue_or_fail(super::IngestError::Unsupported {
+                        file: file.to_string(),
+                        message: format!(
+                            "unsupported strict locals entry `{entry}`: duplicate `**` keyword rest"
+                        ),
+                    })?;
+                    continue;
+                }
+                if ident.is_empty() {
+                    super::survey::continue_or_fail(super::IngestError::Unsupported {
+                        file: file.to_string(),
+                        message: "unsupported strict locals entry: anonymous `**` is not supported"
+                            .to_string(),
+                    })?;
+                    continue;
+                }
+                if ident == "nil" {
+                    super::survey::continue_or_fail(super::IngestError::Unsupported {
+                        file: file.to_string(),
+                        message: "unsupported strict locals entry: `**nil` is not supported"
+                            .to_string(),
+                    })?;
+                    continue;
+                }
+                if !is_ruby_local_ident(ident)
+                    || crate::naming::is_reserved_local(ident)
+                    || matches!(ident, "self" | "true" | "false")
+                {
+                    super::survey::continue_or_fail(super::IngestError::Unsupported {
+                        file: file.to_string(),
+                        message: format!("unsupported strict locals entry `{entry}`"),
+                    })?;
+                    continue;
+                }
+                kwrest = Some(Symbol::from(ident));
+                continue;
+            }
+            if kwrest.is_some() {
+                super::survey::continue_or_fail(super::IngestError::Unsupported {
+                    file: file.to_string(),
+                    message: format!(
+                        "unsupported strict locals entry `{entry}`: `**` keyword rest must be trailing"
+                    ),
+                })?;
+                continue;
+            }
+            // `name:` (required) or `name: <default>` (optional).
             // `Foo::Bar` is a constant path, not a keyword parameter.
-            if entry[colon + 1..].starts_with(':') {
+            let valid_kw = entry.find(':').and_then(|colon| {
+                if entry[colon + 1..].starts_with(':') {
+                    return None;
+                }
+                let name = entry[..colon].trim();
+                is_ruby_local_ident(name).then(|| (name, entry[colon + 1..].trim()))
+            });
+            let Some((name, default_src)) = valid_kw else {
+                super::survey::continue_or_fail(super::IngestError::Unsupported {
+                    file: file.to_string(),
+                    message: format!("unsupported strict locals entry `{entry}`"),
+                })?;
                 continue;
-            }
-            let name = entry[..colon].trim();
-            if !is_ruby_local_ident(name) {
-                continue;
-            }
-            let default_src = entry[colon + 1..].trim();
+            };
             let sym = Symbol::from(name);
             if default_src.is_empty() {
                 params.push(Param::keyword(sym, None));
@@ -265,9 +344,13 @@ fn parse_strict_locals(source: &str) -> Option<Vec<crate::dialect::Param>> {
                 params.push(Param::keyword(sym, Some(parse_default_literal(default_src))));
             }
         }
-        return (!params.is_empty()).then_some(params);
+        return Ok(if kwrest.is_some() {
+            ParsedStrictLocals { named: Some(params), kwrest }
+        } else {
+            ParsedStrictLocals { named: (!params.is_empty()).then_some(params), kwrest: None }
+        });
     }
-    None
+    Ok(ParsedStrictLocals { named: None, kwrest: None })
 }
 
 fn is_ruby_local_ident(name: &str) -> bool {
@@ -284,11 +367,16 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
     let mut buf = String::new();
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for c in s.chars() {
         match quote {
             Some(q) => {
                 buf.push(c);
-                if c == q {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == q {
                     quote = None;
                 }
             }
@@ -460,7 +548,9 @@ mod tests {
     }
 
     fn locals_names(src: &str) -> Vec<String> {
-        parse_strict_locals(src)
+        parse_strict_locals(src, "<test>")
+            .expect("strict locals")
+            .named
             .unwrap_or_default()
             .iter()
             .map(|p| p.name.as_str().to_string())
@@ -470,11 +560,13 @@ mod tests {
     #[test]
     fn strict_locals_parses_required_and_defaulted() {
         let src = "<%# locals: (comment:, was_merged: false, story: nil) -%>\n<div>";
-        let ps = parse_strict_locals(src).unwrap();
+        let parsed = parse_strict_locals(src, "<test>").unwrap();
+        let ps = parsed.named.unwrap();
         assert_eq!(ps.len(), 3);
         assert_eq!(ps[0].name.as_str(), "comment");
         assert!(ps[0].default.is_none()); // required
         assert!(ps[1].default.is_some()); // was_merged: false
+        assert_eq!(parsed.kwrest, None);
     }
 
     #[test]
@@ -482,7 +574,7 @@ mod tests {
         use crate::expr::{ExprNode, Literal};
         // `[]` → a real empty Array; `1.5` → Float; neither degrades to nil.
         let src = "<%# locals: (a: [], b: 1.5, c: :x, d: 3) -%>";
-        let ps = parse_strict_locals(src).unwrap();
+        let ps = parse_strict_locals(src, "<test>").unwrap().named.unwrap();
         assert!(matches!(&*ps[0].default.as_ref().unwrap().node, ExprNode::Array { .. }));
         assert!(matches!(
             &*ps[1].default.as_ref().unwrap().node,
@@ -496,9 +588,14 @@ mod tests {
 
     #[test]
     fn strict_locals_colonless_entry_is_skipped_not_fatal() {
-        // A splat/colon-less entry must not abort the whole header.
+        // Trailing `**attrs` is captured as `kwrest` alongside named locals.
         let src = "<%# locals: (comment:, **attrs) -%>";
-        assert_eq!(locals_names(src), vec!["comment"]);
+        let parsed = parse_strict_locals(src, "<test>").unwrap();
+        assert_eq!(
+            parsed.named.unwrap().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            vec!["comment"]
+        );
+        assert_eq!(parsed.kwrest.as_ref().map(|s| s.as_str()), Some("attrs"));
     }
 
     #[test]
@@ -506,12 +603,15 @@ mod tests {
         // A bare `locals:` in a NON-header comment must not scavenge a `(`
         // from later template code and hijack the signature.
         let src = "<%# locals: no parens here %>\n<%= foo(bar) %>";
-        assert_eq!(parse_strict_locals(src), None);
+        assert_eq!(parse_strict_locals(src, "<test>").unwrap(), ParsedStrictLocals { named: None, kwrest: None });
     }
 
     #[test]
     fn strict_locals_absent_returns_none() {
-        assert_eq!(parse_strict_locals("<div>plain view</div>"), None);
+        assert_eq!(
+            parse_strict_locals("<div>plain view</div>", "<test>").unwrap(),
+            ParsedStrictLocals { named: None, kwrest: None }
+        );
     }
 
     #[test]
@@ -520,16 +620,16 @@ mod tests {
         // mid-prose and parenthetical Ruby constant types must not be
         // misparsed as a Rails strict-locals header.
         let prose = "<%# Period selector. locals: period (LeadTime::Period, active), url (proc) %>\n<div>";
-        assert_eq!(parse_strict_locals(prose), None);
+        assert_eq!(parse_strict_locals(prose, "<test>").unwrap(), ParsedStrictLocals { named: None, kwrest: None });
 
         // Even when `locals:` starts the comment, text between `locals:` and `(`
         // disqualifies it as a strict-locals magic comment.
         let prose_head = "<%# locals: period (LeadTime::Period) %>\n<div>";
-        assert_eq!(parse_strict_locals(prose_head), None);
+        assert_eq!(parse_strict_locals(prose_head, "<test>").unwrap(), ParsedStrictLocals { named: None, kwrest: None });
 
         // Trailing prose after `)` also disqualifies it.
         let trailing = "<%# locals: (period: nil) are optional %>\n<div>";
-        assert_eq!(parse_strict_locals(trailing), None);
+        assert_eq!(parse_strict_locals(trailing, "<test>").unwrap(), ParsedStrictLocals { named: None, kwrest: None });
     }
 
     #[test]

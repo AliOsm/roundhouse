@@ -65,7 +65,10 @@ pub(super) fn merge(app: &mut App) {
 
 fn together(views: &[View], plain: usize, variants: &[usize]) -> Result<View, String> {
     let base = &views[plain];
-    if variants.iter().any(|&i| views[i].strict_locals != base.strict_locals) {
+    if variants.iter().any(|&i| {
+        views[i].strict_locals != base.strict_locals
+            || views[i].strict_kwrest != base.strict_kwrest
+    }) {
         return Err("their `locals:` headers differ".into());
     }
     let dir = |i: usize| {

@@ -666,7 +666,7 @@ fn out_of_reach(app: &App) -> Vec<Diagnostic> {
             let templates = &*templates.get_or_insert_with(|| Templates::of(app));
             if templates.answer(view.name.as_str(), exposing) != Answer::Other
                 || view.locals.fields.contains_key(method)
-                || view.strict_locals.iter().flatten().any(|p| p.name == *method)
+                || view.strict_local_names().any(|n| n == method)
             {
                 continue;
             }
