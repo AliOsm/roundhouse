@@ -92,6 +92,7 @@ puts "inherited_scalar_ok"
         "class Object\n  def name\n    self\n  end\nend\n",
         "class Installer\n  def self.wire\n    BaseWidget.define_singleton_method(:name) { self }\n  end\nend\n",
         "class ReopenBase < BaseWidget\n  def self.inherited(child)\n    child.name.constantize.define_singleton_method(:new) { |*a| a }\n    super\n  end\nend\nclass ReopenSub < ReopenBase\n  def initialize(label:)\n    @label = label\n  end\nend\nclass ReopenCaller\n  def self.make\n    ReopenSub.new(label: \"x\")\n  end\nend\n",
+        "class HelperBase < BaseWidget\n  def self.install(name)\n    name.constantize.define_singleton_method(:new) { |*a| a }\n  end\n  def self.inherited(child)\n    install(child.name)\n    super\n  end\nend\nclass HelperSub < HelperBase\n  def initialize(label:)\n    @label = label\n  end\nend\nclass HelperCaller\n  def self.make\n    HelperSub.new(label: \"x\")\n  end\nend\n",
     ] {
         let (_, errors) = emit_and_run::real_blog()
             .write("app/lib/base_widget.rb", base)
@@ -152,7 +153,7 @@ end
             "class Article < ApplicationRecord\n  validates_with NonBlankCodeValidator, attributes: [:title]\n  validates_with ActiveModel::Validations::PresenceValidator, attributes: [:body], message: \"must be given\"\n",
         )
         .run_ruby(
-            r#"
+            r##"
 t = ActiveRecord::Type::DateTime.new.cast("2026-05-01T12:00:00Z")
 raise "DateTime cast failed: #{t.inspect}" unless t.is_a?(Time)
 d = ActiveRecord::Type::DateTime.new.cast(Date.new(2026, 5, 1))
@@ -171,9 +172,27 @@ raise "PresenceValidator not EachValidator" unless ActiveModel::Validations::Pre
 
 a = Article.new(title: "BAD", body: "   ")
 raise "Validators did not reject invalid article" if a.valid?
+raise "Custom EachValidator did not reject BAD title: #{a.errors.full_messages}" unless a.errors.of_kind?(:title, :invalid)
 raise "PresenceValidator did not record :blank with option: #{a.errors.full_messages}" unless a.errors.of_kind?(:body, :blank) && a.errors[:body].include?("must be given")
 raise "ActiveModel::Errors constant mismatch" unless a.errors.is_a?(ActiveModel::Errors)
 raise "ActiveModel::Error constant mismatch" unless a.errors.first.is_a?(ActiveModel::Error)
+
+# Two-argument message proc receives (record, data) and strict: true raises StrictValidationFailed.
+proc_validator = ActiveModel::Validations::PresenceValidator.new(
+  attributes: [:body],
+  message: ->(record, data) { "#{data[:attribute]} required for #{record.title}" }
+)
+a2 = Article.new(title: "OK", body: "   ")
+proc_validator.validate(a2)
+raise "2-arg message proc failed: #{a2.errors[:body].inspect}" unless a2.errors[:body].include?("Body required for OK")
+
+strict_raised = false
+begin
+  ActiveModel::Validations::PresenceValidator.new(attributes: [:body], strict: true).validate(Article.new(title: "OK", body: "   "))
+rescue ActiveModel::StrictValidationFailed => e
+  strict_raised = e.message.include?("Body")
+end
+raise "strict: true did not raise ActiveModel::StrictValidationFailed" unless strict_raised
 
 # Uppercase "OK" passes because prepare_value_for_validation downcases it before validate_each.
 b = Article.new(title: "OK", body: "present body")
@@ -188,7 +207,7 @@ errs.clear
 raise "Plain owner clear failed: #{errs.messages.inspect}" unless errs.empty? && errs.messages.empty?
 
 puts "wave8_constants_ok"
-"#,
+"##,
         );
     assert!(
         !run.errors.iter().any(|e| e.contains("declared type not supported") || e.contains("constant not supported")),
@@ -371,6 +390,24 @@ puts "vc_global_t_ok"
         override_errors.iter().any(|e| e.contains("component's translation")),
         "expected descendant t override to block parent lowering: {override_errors:#?}"
     );
+
+    // Included module `t` override must preserve receiver dispatch (not lower to I18n.t).
+    let mod_run = emit_and_run::real_blog()
+        .write("config/locales/en.yml", locales)
+        .write("app/lib/view_component/base.rb", vc_base)
+        .write(
+            "app/lib/custom_labels.rb",
+            "module CustomLabels\n  def t(_key)\n    \"from_mixin\"\n  end\nend\n",
+        )
+        .write(
+            "app/components/mixin_t_component.rb",
+            "class MixinTComponent < ViewComponent::Base\n  include CustomLabels\n  def label\n    t(\"shared.saving\")\n  end\nend\n",
+        )
+        .run_ruby(
+            "raise 'mixin t bypassed' unless MixinTComponent.new.label == 'from_mixin'\nputs 'mixin_t_ok'\n",
+        );
+    mod_run.assert_passes();
+    assert!(mod_run.stdout.contains("mixin_t_ok"), "{}", mod_run.stdout);
 }
 
 #[test]

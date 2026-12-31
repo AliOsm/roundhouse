@@ -963,6 +963,7 @@ pub(super) fn scan_constructor_mutations(
         expr: &Expr,
         callback_receiver: &Symbol,
         context: &ConstructorMutationContext<'_>,
+        allow_scalar_exemption: bool,
     ) -> bool {
         if matches!(&*expr.node, ExprNode::Var { name, .. } if name == callback_receiver) {
             return true;
@@ -978,8 +979,10 @@ pub(super) fn scan_constructor_mutations(
         }
         // A proven zero-arg built-in `Module`/`Kernel` scalar read (`child.name`,
         // `child.to_s`, `child.inspect`, `child.object_id`) evaluates to a
-        // String/nil/Integer rather than passing the class object itself on.
-        if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node
+        // String/nil/Integer rather than passing the class object itself on,
+        // unless consumed by an unverified app helper that could `constantize` it.
+        if allow_scalar_exemption
+            && let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node
             && args.is_empty()
             && matches!(&*recv.node, ExprNode::Var { name, .. } if name == callback_receiver)
             && context.scalar_on_receiver.is_some_and(|names| names.contains(method))
@@ -987,8 +990,9 @@ pub(super) fn scan_constructor_mutations(
             return false;
         }
         let mut found = false;
-        expr.node
-            .for_each_child(&mut |child| found |= contains_callback(child, callback_receiver, context));
+        expr.node.for_each_child(&mut |child| {
+            found |= contains_callback(child, callback_receiver, context, allow_scalar_exemption)
+        });
         found
     }
 
@@ -1042,16 +1046,17 @@ pub(super) fn scan_constructor_mutations(
             // receiver. A send that passes the receiver on as an argument
             // keeps today's handling.
             let mutates_callback_receiver = callback_receiver.is_some_and(|callback_receiver| {
+                let is_app_send = sends_app_method(method, args, context.app_methods);
                 ((mutates_lookup
-                    || (sends_app_method(method, args, context.app_methods)
+                    || (is_app_send
                         && !harmless_on_receiver(recv.as_ref(), method, callback_receiver, context)))
                     && recv
                         .as_ref()
                         .is_some_and(|recv| receiver_uses_callback(recv, callback_receiver, context)))
                     || (!runs_own_harmless_method(recv.as_ref(), method, callback_receiver, context)
-                        && args
-                            .iter()
-                            .any(|arg| contains_callback(arg, callback_receiver, context)))
+                        && args.iter().any(|arg| {
+                            contains_callback(arg, callback_receiver, context, !is_app_send)
+                        }))
             });
             if mutates_lookup || mutates_callback_receiver {
                 match recv.as_ref().map(|recv| &*recv.node) {

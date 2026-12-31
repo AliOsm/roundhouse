@@ -1662,6 +1662,39 @@ fn synthetic_constants(e: &mut Expr) {
 /// `*.yml` loaded into an `I18n::Backend::Simple` subclass) is not modelled.
 /// Which of `t` / `translate` a component's own lineage answers below `ViewComponent::Base` (its own class, an
 /// `ApplicationComponent` it extends) on `receiver`'s side, each apart: one does not answer the other's calls.
+/// Collect `t` / `translate` methods defined by `class` or any module
+/// transitively included into it (excluding `ViewComponent::Translatable`).
+fn collect_class_and_mixin_translations(
+    app: &App,
+    class: &crate::ident::ClassId,
+    receiver: crate::dialect::MethodReceiver,
+    out: &mut Vec<&'static str>,
+) {
+    let mut visited: crate::det::HashSet<crate::ident::ClassId> = Default::default();
+    let mut queue: Vec<crate::ident::ClassId> = vec![class.clone()];
+    while let Some(name) = queue.pop() {
+        if matches!(name.0.as_str(), "ViewComponent::Base" | "ViewComponent::Translatable")
+            || !visited.insert(name.clone())
+        {
+            continue;
+        }
+        for c in app.library_classes.iter().filter(|c| c.name == name) {
+            for method in ["t", "translate"] {
+                if c.methods().any(|m| m.receiver == receiver && m.name.as_str() == method)
+                    && !out.contains(&method)
+                {
+                    out.push(method);
+                }
+            }
+            if receiver == crate::dialect::MethodReceiver::Instance {
+                for inc in c.includes() {
+                    queue.push(inc.clone());
+                }
+            }
+        }
+    }
+}
+
 fn translations_answered(app: &App, class: &crate::ident::ClassId, receiver: crate::dialect::MethodReceiver) -> Vec<&'static str> {
     let mut answered = Vec::new();
     let mut current = Some(class.clone());
@@ -1670,16 +1703,8 @@ fn translations_answered(app: &App, class: &crate::ident::ClassId, receiver: cra
         if name.0.as_str() == "ViewComponent::Base" {
             break;
         }
-        let mut parent = None;
-        for c in app.library_classes.iter().filter(|c| c.name == name) {
-            for method in ["t", "translate"] {
-                if c.methods().any(|m| m.receiver == receiver && m.name.as_str() == method) && !answered.contains(&method) {
-                    answered.push(method);
-                }
-            }
-            parent = parent.or_else(|| c.parent.clone());
-        }
-        current = parent;
+        collect_class_and_mixin_translations(app, &name, receiver, &mut answered);
+        current = app.library_classes.iter().filter(|c| c.name == name).find_map(|c| c.parent.clone());
     }
     answered
 }
@@ -1790,29 +1815,7 @@ fn descendant_translation_overrides(
         if !seen.insert(name.clone()) {
             continue;
         }
-        for c in app.library_classes.iter().filter(|c| c.name == name) {
-            for method in ["t", "translate"] {
-                if c.methods().any(|m| m.receiver == receiver && m.name.as_str() == method)
-                    && !overridden.contains(&method)
-                {
-                    overridden.push(method);
-                }
-            }
-            // Also check modules included by the descendant.
-            if receiver == crate::dialect::MethodReceiver::Instance {
-                for inc in c.includes() {
-                    for m_cls in app.library_classes.iter().filter(|mc| &mc.name == inc) {
-                        for method in ["t", "translate"] {
-                            if m_cls.methods().any(|m| m.receiver == receiver && m.name.as_str() == method)
-                                && !overridden.contains(&method)
-                            {
-                                overridden.push(method);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        collect_class_and_mixin_translations(app, &name, receiver, &mut overridden);
         if let Some(kids) = children_by_parent.get(&name) {
             queue.extend(kids.iter().cloned());
         }

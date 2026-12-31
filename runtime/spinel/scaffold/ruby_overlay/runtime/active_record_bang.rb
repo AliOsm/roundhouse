@@ -1099,20 +1099,54 @@ module ActiveRecord
         confirmation: "doesn't match"
       }.freeze
 
+      def _message_proc_data(attribute, options)
+        attr_str = attribute.to_s
+        model_name = if @record.class.respond_to?(:model_name) && @record.class.model_name.respond_to?(:human)
+          @record.class.model_name.human
+        else
+          @record.class.name.to_s
+        end
+        attr_human = if @record.class.respond_to?(:human_attribute_name)
+          @record.class.human_attribute_name(attr_str)
+        else
+          ActiveSupport.humanize(attr_str.tr(".", "_"))
+        end
+        value = if attr_str == "base"
+          nil
+        elsif @record.respond_to?(:read_attribute_for_validation)
+          @record.read_attribute_for_validation(attribute)
+        elsif @record.respond_to?(attribute)
+          @record.public_send(attribute)
+        else
+          nil
+        end
+        options.merge(model: model_name, attribute: attr_human, value: value)
+      end
+
+      def _call_message_proc(callable, attribute, options)
+        arity = callable.respond_to?(:arity) ? callable.arity : 0
+        arity == 0 ? callable.call : callable.call(@record, _message_proc_data(attribute, options))
+      end
+
       def add(attribute, type = :invalid, **options)
         attr = attribute.to_s
         symbolic = type.is_a?(Symbol)
         kind = type.to_s
         msg = if !options[:message].nil?
           raw = options[:message]
-          raw = raw.call if raw.respond_to?(:call)
+          raw = _call_message_proc(raw, attribute, options) if raw.respond_to?(:call)
           raw.is_a?(Symbol) ? _resolve_error_symbol(raw, options, attr) : raw.to_s
         elsif symbolic
           _resolve_error_symbol(type, options, attr)
         elsif type.respond_to?(:call)
-          type.call.to_s
+          _call_message_proc(type, attribute, options).to_s
         else
           kind
+        end
+        if options[:strict]
+          full = _format_full_message(attr, msg)
+          exc_class = options[:strict].is_a?(Class) ? options[:strict] : ActiveModel::StrictValidationFailed
+          raise exc_class, full
         end
         optionless = options.all? { |k, _| k == :message || k == :strict }
         _append_error_detail(attr, type, msg, optionless)
@@ -1153,17 +1187,21 @@ module ActiveRecord
         _error_details.select { |e| e.attribute == attr }.map(&:full_message)
       end
 
-      def _append_error_detail(attribute, type, msg, optionless)
-        attr = attribute.to_s
-        symbolic = type.is_a?(Symbol)
-        kind = type.to_s
-        full = if attr == "base"
+      def _format_full_message(attr, msg)
+        if attr == "base"
           msg
         else
           human = @record.class.respond_to?(:human_attribute_name) ? @record.class.human_attribute_name(attr) : ActiveSupport.humanize(attr.tr(".", "_"))
           format = _errors_format
           format.nil? ? "#{human} #{msg}" : format.gsub("%{attribute}") { human }.gsub("%{message}") { msg.to_s }
         end
+      end
+
+      def _append_error_detail(attribute, type, msg, optionless)
+        attr = attribute.to_s
+        symbolic = type.is_a?(Symbol)
+        kind = type.to_s
+        full = _format_full_message(attr, msg)
         self << full
         detail = ActiveRecord::ErrorDetail.new(attr, kind, msg, full, symbolic, optionless)
         _error_details << detail
@@ -5186,6 +5224,7 @@ end
 if defined?(ActiveModel) && defined?(ActiveRecord::Base::ErrorMessages)
   ActiveModel.const_set(:Errors, ActiveRecord::Base::ErrorMessages) unless ActiveModel.const_defined?(:Errors, false)
   ActiveModel.const_set(:Error, ActiveRecord::Base::ErrorMessages::ErrorEntry) unless ActiveModel.const_defined?(:Error, false)
+  ActiveModel.const_set(:StrictValidationFailed, Class.new(StandardError)) unless ActiveModel.const_defined?(:StrictValidationFailed, false)
 end
 
 if defined?(ActiveModel::EachValidator)
