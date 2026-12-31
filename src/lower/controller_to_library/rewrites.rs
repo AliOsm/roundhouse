@@ -3438,6 +3438,25 @@ fn match_params_helper<'a>(
     helper_specs.get(method).copied()
 }
 
+/// The spec of a permit chain that `rewrite_to_from_raw` made statements
+/// of (`_p = <Class>.from_raw(@params); _p.k = v; …; _p`) or a value map
+/// with defaults, alone or under a filter.
+fn merged_chain_spec<'a>(arg: &Expr, params_specs: &'a ParamsSpecs) -> Option<&'a ParamsSpec> {
+    match &*arg.node {
+        ExprNode::Seq { exprs } => match (&*exprs.first()?.node, &*exprs.last()?.node) {
+            (ExprNode::Assign { target: LValue::Var { name: set, .. }, value }, ExprNode::Var { name, .. })
+                if set == name => match_params_helper(value, &BTreeMap::new(), params_specs),
+            _ => None,
+        },
+        ExprNode::Send { recv: Some(recv), method, block: None, .. } => match method.as_str() {
+            "__rh_reverse_merge" => match_params_helper(recv, &BTreeMap::new(), params_specs),
+            "except" | "slice" | "compact" => merged_chain_spec(recv, params_specs),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether `<model_class>.<factory>` exists for this params class: the
 /// model lowerer synthesizes the typed factories only on the model a
 /// list's resource names, so `has_many :comments, class_name:
@@ -3985,6 +4004,16 @@ pub(super) fn rewrite_update_to_typed_variant(
             return None;
         }
         let spec = match_params_helper(&args[0], &helper_specs, params_specs)
+            // A chain with merges or defaults written in the call. A receiver
+            // known to be something else (another model, a Hash) keeps its
+            // `update`.
+            .or_else(|| merged_chain_spec(&args[0], params_specs).filter(|spec| {
+                match recv.ty.as_ref().map(Ty::peel_nilable) {
+                    None | Some(Ty::Untyped | Ty::Var { .. }) => !sources.is_hash(recv),
+                    Some(Ty::Class { id, .. }) => has_typed_factory(id.0.as_str(), spec),
+                    Some(_) => false,
+                }
+            }))
             // Not a Hash's own `update`.
             .or_else(|| params_specs.by_class(&sources.class(&args[0], params_specs).filter(|_| !sources.is_hash(recv))?))?;
         // The variant exists only on the model the resource is named

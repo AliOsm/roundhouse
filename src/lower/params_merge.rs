@@ -75,7 +75,7 @@ use crate::span::Span;
 use crate::ty::{FnTy, Ty};
 
 use super::controller_to_library::params::{
-    collect_specs, helper_spec_map, model_from_params_name, params_source_class, ParamsSpec,
+    collect_specs, helper_spec_map, model_from_params_name, params_source_class, reverse_merge_class, ParamsSpec,
     ParamsSpecs,
 };
 
@@ -818,10 +818,21 @@ const RUNTIME_ATTRS_SLOTS: &[&str] = &[
 fn convert_attributes_assignments(app: &mut App, specs: &ParamsSpecs) {
     for controller in &mut app.controllers {
         let actions: Vec<crate::dialect::Action> = controller.actions().cloned().collect();
-        let helpers: BTreeMap<Symbol, ClassId> = helper_spec_map(&actions, specs)
+        let mut helpers: BTreeMap<Symbol, ClassId> = helper_spec_map(&actions, specs)
             .into_iter()
             .map(|(name, spec)| (name, spec.class_id.clone()))
             .collect();
+        // A helper whose merges are all converted here answers a Hash, not
+        // the params object its permit list names.
+        let hashes: Vec<Symbol> = actions
+            .into_iter()
+            .filter(|action| helpers.contains_key(&action.name))
+            .filter_map(|mut action| {
+                convert_attributes_in(&mut action.body, &helpers, specs);
+                (!leaves_params_object(&action.body, specs)).then_some(action.name)
+            })
+            .collect();
+        helpers.retain(|name, _| !hashes.contains(name));
         for item in &mut controller.body {
             let crate::dialect::ControllerBodyItem::Action { action, .. } = item else {
                 continue;
@@ -829,6 +840,18 @@ fn convert_attributes_assignments(app: &mut App, specs: &ParamsSpecs) {
             convert_attributes_in(&mut action.body, &helpers, specs);
         }
     }
+}
+
+/// Whether a permit in `body` is still read as a params object, outside
+/// the `.to_attrs` that makes it a Hash.
+fn leaves_params_object(body: &Expr, specs: &ParamsSpecs) -> bool {
+    if matches!(&*body.node, ExprNode::Send { method, .. } if method.as_str() == "to_attrs") {
+        return false;
+    }
+    let mut found = params_source_class(body, &BTreeMap::new(), specs).is_some()
+        || reverse_merge_class(body, specs).is_some();
+    body.node.for_each_child(&mut |c| found = found || leaves_params_object(c, specs));
+    found
 }
 
 /// `<params>.to_attrs`, TYPED.
@@ -866,6 +889,10 @@ fn to_attrs_send(recv: Expr, span: crate::span::Span) -> Expr {
 }
 
 fn convert_attributes_in(e: &mut Expr, helpers: &BTreeMap<Symbol, ClassId>, specs: &ParamsSpecs) {
+    // Inside out: a merge converted below makes its result a Hash, so a
+    // `.merge` or a slot around it has no params object left to convert.
+    e.node
+        .for_each_child_mut(&mut |c| convert_attributes_in(c, helpers, specs));
     // `<params>.merge(k: v)` — the params object is the RECEIVER here,
     // not an argument, so it needs its own shape. Rails answers `merge`
     // because Parameters is hash-like; ours is a typed struct, and the
@@ -906,8 +933,6 @@ fn convert_attributes_in(e: &mut Expr, helpers: &BTreeMap<Symbol, ClassId>, spec
             }
         }
     }
-    e.node
-        .for_each_child_mut(&mut |c| convert_attributes_in(c, helpers, specs));
 }
 
 /// Rewrite `<helper>` to `<helper>.to_attrs` at every call site whose
