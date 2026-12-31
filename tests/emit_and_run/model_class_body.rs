@@ -1,7 +1,7 @@
-//! A class that includes `ActiveModel::Model` runs its class body's statements
-//! as a plain class does, or reports them: it takes the model path, which
-//! dropped a call on another object and a write to the class's own constant
-//! with no diagnostic (issue #3572). The expected values are Ruby's.
+//! A model, Active Record or `ActiveModel`, runs its class body's statements
+//! as a plain class does, or reports them: the model path dropped a call on
+//! another object and a write to the class's own constant with no diagnostic
+//! (issue #3572). The expected values are Ruby's.
 
 use super::emit_and_run::{real_blog, Overlay};
 use roundhouse::project::BuildTarget;
@@ -119,4 +119,44 @@ fn a_concerns_call_that_the_includer_would_answer_differently_is_an_error() {
         .emit_with_app(BuildTarget::Ruby);
     let errors: Vec<String> = errors.iter().map(|d| d.render(&app.sources)).collect();
     assert!(errors.iter().any(|e| e.contains("hosted.rb:4")), "{errors:#?}");
+}
+
+/// The same for an Active Record model.
+#[test]
+fn an_active_record_model_runs_what_a_plain_class_runs() {
+    let gauge = "class Gauge < ApplicationRecord\n  self.table_name = \"articles\"\n  include Hosted\n  CACHE = {}\n  CACHE[:a] = 1\n  LIST = []\n  [1, 2].each { |x| LIST << x }\n  Registry.add(self)\n  def self.seen = [CACHE, LIST]\nend\n";
+    overlay()
+        .write("app/models/concerns/hosted.rb", HOSTED)
+        .write("app/models/gauge.rb", gauge)
+        .run_ruby(
+            r##"Gauge.seen == [{ a: 1 }, [1, 2]] || raise(Gauge.seen.inspect)
+Registry.all == ["Gauge", "Gauge"] || raise(Registry.all.inspect)
+puts "ran"
+"##,
+        )
+        .assert_passes();
+}
+
+#[test]
+fn an_active_record_model_reports_what_it_cannot_run() {
+    for body in ["  Registry.all << name\n", "  Registry.name_of = name\n", "  @@n = 1\n", "  Registry.add(self.class) if true\n  Registry.missing(self)\n"] {
+        let gauge = format!("class Gauge < ApplicationRecord\n  self.table_name = \"articles\"\n{body}end\n");
+        let (_emitted, app, errors) = overlay().write("app/models/gauge.rb", &gauge).emit_with_app(BuildTarget::Ruby);
+        let errors: Vec<String> = errors.iter().map(|d| d.render(&app.sources)).collect();
+        assert!(errors.iter().any(|e| e.contains("gauge.rb")), "not reported:\n{body}{errors:#?}");
+    }
+}
+
+/// A condition only reads: the call in it does not make the statement one that
+/// reaches outside, and a declaration in its branch is still named.
+#[test]
+fn a_condition_that_calls_another_object_is_not_itself_reported() {
+    let gauge = |branch: &str| format!("class Gauge < ApplicationRecord\n  self.table_name = \"articles\"\n  {branch} if Registry.all.any?\nend\n");
+    let errors = |branch: &str| -> Vec<String> {
+        let (_emitted, app, errors) = overlay().write("app/models/gauge.rb", &gauge(branch)).emit_with_app(BuildTarget::Ruby);
+        errors.iter().map(|d| d.render(&app.sources)).filter(|e| e.contains("gauge.rb")).collect()
+    };
+    assert_eq!(errors("puts 'some'"), Vec::<String>::new());
+    let named = errors("positioned_by :position");
+    assert!(named.len() == 1 && named[0].contains("positioned_by"), "{named:#?}");
 }

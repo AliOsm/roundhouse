@@ -2320,6 +2320,10 @@ pub(crate) fn reaches_outside(expr: &Expr) -> bool {
         found
     }
     match &*expr.node {
+        // A condition only reads: what its branches do decides, each as a statement of its own.
+        ExprNode::If { then_branch, else_branch, .. } => reaches_outside(then_branch) || reaches_outside(else_branch),
+        ExprNode::Case { arms, .. } => arms.iter().any(|arm| reaches_outside(&arm.body)),
+        ExprNode::Seq { exprs } => exprs.iter().any(reaches_outside),
         // The class's own macros, and a constant's value, have their own rules.
         ExprNode::Send { recv, .. } if on_self(recv.as_ref()) => false,
         ExprNode::Assign { target: LValue::Const { .. }, .. } => false,
