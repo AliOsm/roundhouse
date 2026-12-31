@@ -861,6 +861,9 @@ pub struct Validation {
     /// What a `message:` Proc answers (`proc { I18n.t("taken") }`), its record parameter read as `self`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_proc: Option<Expr>,
+    /// `strict:`: the class a failed rule raises with the full message, in place of recording the error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<Vec<Symbol>>,
 }
 
 /// Inclusive or exclusive numeric range from `inclusion: { in: 1..3 }`.
