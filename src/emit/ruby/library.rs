@@ -17340,6 +17340,52 @@ fn emit_library_class_decl_inner(
         if let Some(name) = m.replaced_name() {
             owned.get_or_insert_with(|| m.clone()).name = Symbol::from(name);
         }
+        // On CRuby/JRuby, record user-supplied values in synthesized model
+        // column/attribute writers so `attribute_came_from_user?` tracks
+        // same-value assignments (`record.title = record.title`) and
+        // `read_attribute_before_type_cast` reflects subsequent direct writes
+        // (including `nil` and raw input before encryption/casting) while
+        // keeping writer ownership on the model class for direct hydration.
+        if app.native_object_extend
+            && m.receiver == MethodReceiver::Instance
+            && m.name_span.is_synthetic()
+            && m.params.len() == 1
+            && !m.params[0].rest
+            && !m.params[0].from_keyword
+            && !m.params[0].from_kwrest
+            && let Some(col) = m.name.as_str().strip_suffix('=')
+            && !col.starts_with('_')
+            && let Some(model) = app.models.iter().find(|model| model.name == lc.name)
+        {
+            let table_has_col = app
+                .schema
+                .tables
+                .get(&model.table.0)
+                .is_some_and(|t| t.columns.iter().any(|c| c.name.as_str() == col));
+            let is_user_writer = (m.kind == crate::dialect::AccessorKind::AttributeWriter
+                && (!col.ends_with("_raw") || table_has_col))
+                || (m.kind == crate::dialect::AccessorKind::Method && table_has_col);
+            if is_user_writer {
+                let copy = owned.get_or_insert_with(|| m.clone());
+                let param_name = copy.params[0].name.clone();
+                let span = Span::synthetic();
+                let note_call = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: None,
+                        method: Symbol::from("_rh_note_user_input"),
+                        args: vec![
+                            Expr::new(span, ExprNode::Lit { value: Literal::Str { value: col.to_string() } }),
+                            Expr::new(span, ExprNode::Var { name: param_name, id: crate::ident::VarId(0) }),
+                        ],
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                let orig = std::mem::replace(&mut copy.body, Expr::new(span, ExprNode::Lit { value: Literal::Nil }));
+                copy.body = Expr::new(span, ExprNode::Seq { exprs: vec![note_call, orig] });
+            }
+        }
         render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
         if super::record_reads::marks_as_written(lc, m) {
             writeln!(s, "{body_pad}alias_method :_attributes_as_written, :attributes").unwrap();

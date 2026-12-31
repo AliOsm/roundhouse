@@ -232,8 +232,7 @@ module ActiveRecord
     end
 
     def open?
-      depth = Db._txn_depth
-      depth > 0 && ActiveRecord::Base._txn_parent_joinable?(depth)
+      false
     end
   end
 

@@ -2720,22 +2720,23 @@ if defined?(::Warden)
       end unless const_defined?(:Helpers, false)
     end
 
-    unless respond_to?(:test_mode!)
-      def self.test_mode!
-        unless ::Warden::Test::WardenHelpers === ::Warden
-          ::Warden.extend(::Warden::Test::WardenHelpers)
-          if defined?(::Warden::Manager) && ::Warden::Manager.respond_to?(:on_request)
-            ::Warden::Manager.on_request do |proxy|
-              unless proxy.respond_to?(:asset_request?) && proxy.asset_request?
-                while (blk = ::Warden._on_next_request.shift)
-                  blk.call(proxy)
-                end
+    # Always replace `Warden.test_mode!`: when `warden` is compiled from source,
+    # its original `Warden.extend(Warden::Test::WardenHelpers)` lowers to a
+    # runtime-mixin stub that raises at test boot.
+    def self.test_mode!
+      unless ::Warden::Test::WardenHelpers === ::Warden
+        ::Warden.extend(::Warden::Test::WardenHelpers)
+        if defined?(::Warden::Manager) && ::Warden::Manager.respond_to?(:on_request)
+          ::Warden::Manager.on_request do |proxy|
+            unless proxy.respond_to?(:asset_request?) && proxy.asset_request?
+              while (blk = ::Warden._on_next_request.shift)
+                blk.call(proxy)
               end
             end
           end
         end
-        true
       end
+      true
     end
   end
 

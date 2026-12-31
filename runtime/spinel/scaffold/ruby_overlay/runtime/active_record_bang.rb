@@ -1133,7 +1133,7 @@ module ActiveRecord
       @destroyed = false
       if attrs.is_a?(Hash) && !attrs.empty? && !attrs.equal?(HYDRATE_ATTRS) && !attrs.equal?(EMPTY_ATTRS)
         fu = {}
-        attrs.each { |k, v| fu[k.to_s] = [v, :__rh_init] }
+        attrs.each { |k, v| fu[k.to_s] = v }
         @__rh_from_user = fu
       end
     end
@@ -1759,6 +1759,11 @@ module ActiveRecord
       saved_change_to_attribute(attr_name)
     end
 
+    def _rh_note_user_input(key, value)
+      (@__rh_from_user ||= {})[key] = value
+      nil
+    end
+
     def changed_attribute_names_to_save
       changes_to_save.keys
     end
@@ -1771,37 +1776,15 @@ module ActiveRecord
 
     # Rails' `ActiveModel::AttributeMethods::BeforeTypeCast#read_attribute_before_type_cast`:
     # returns the raw user-supplied value when recorded via `new` / `assign_attributes` /
-    # `write_attribute`, falling back to `@<attr>_raw`, `@<attr>` (decrypting user-assigned
-    # ciphertext so encrypted attribute validators see the user's input), or `self[attr]`.
+    # `write_attribute` / synthesized column setters, falling back to `@<attr>_raw`,
+    # `@<attr>`, or `self[attr]`.
     def read_attribute_before_type_cast(attr_name)
       key = attr_name.to_s
-      ivar = :"@#{key}"
+      return @__rh_from_user[key] if @__rh_from_user && @__rh_from_user.key?(key)
       raw_ivar = :"@#{key}_raw"
-      has_enc = defined?(ActiveRecord::Encryption) && ActiveRecord::Encryption.respond_to?(:encryptor)
-      if @__rh_from_user && @__rh_from_user.key?(key)
-        entry = @__rh_from_user[key]
-        raw = entry[0]
-        snap = entry[1]
-        cur = instance_variable_defined?(ivar) ? instance_variable_get(ivar) : nil
-        if snap.equal?(:__rh_init)
-          if cur.is_a?(String) && has_enc && ActiveRecord::Encryption.encryptor.encrypted?(cur)
-            dec = ActiveRecord::Encryption.decrypt_column(cur, false, nil)
-            return dec == raw.to_s ? raw : dec
-          end
-          return cur if !cur.nil? && !raw.nil? && cur.class.equal?(raw.class) && cur != raw
-          return raw
-        elsif cur == snap
-          return raw
-        end
-      end
       return instance_variable_get(raw_ivar) if instance_variable_defined?(raw_ivar)
-      if instance_variable_defined?(ivar)
-        val = instance_variable_get(ivar)
-        if val.is_a?(String) && has_enc && ActiveRecord::Encryption.encryptor.encrypted?(val) && attribute_came_from_user?(key)
-          return ActiveRecord::Encryption.decrypt_column(val, false, nil)
-        end
-        return val
-      end
+      ivar = :"@#{key}"
+      return instance_variable_get(ivar) if instance_variable_defined?(ivar)
       self[key]
     end
 
@@ -2122,8 +2105,7 @@ module ActiveRecord
       @__before_last_save = previous
       @__last_saved_attributes = _attributes_snapshot
       _reread_held_columns
-      @__rh_raw_row = nil
-      @__rh_raw_cols = nil
+      _clear_lazy_dirty
       @__touched_updated_at = nil
       @__unloaded_writes = nil
       @__forced_changes = nil
@@ -2529,22 +2511,14 @@ module ActiveRecord
       res = super
       if attributes.is_a?(Hash) && !attributes.empty?
         fu = (@__rh_from_user ||= {})
-        attributes.each do |name, value|
-          key = name.to_s
-          ivar = :"@#{key}"
-          snap = instance_variable_defined?(ivar) ? instance_variable_get(ivar) : nil
-          fu[key] = [value, snap]
-        end
+        attributes.each { |name, value| fu[name.to_s] = value }
       end
       res
     end
 
     def write_attribute(name, value)
       res = super
-      key = name.to_s
-      ivar = :"@#{key}"
-      snap = instance_variable_defined?(ivar) ? instance_variable_get(ivar) : nil
-      (@__rh_from_user ||= {})[key] = [value, snap]
+      (@__rh_from_user ||= {})[name.to_s] = value
       res
     end
 

@@ -164,6 +164,18 @@ class EntryTest < ActiveSupport::TestCase
     assert loaded.secret_score_came_from_user?
     assert_equal "bad_input", loaded.secret_score_before_type_cast
     assert_includes loaded.changed_attribute_names_to_save, "secret_score"
+
+    # Regression: save settlement clears user-input provenance, same-value direct
+    # setter still marks came_from_user?, and direct nil write updates before_type_cast.
+    loaded.save!
+    assert_equal false, loaded.secret_score_came_from_user?
+    assert_equal false, loaded.attribute_came_from_user?(:title)
+    loaded.title = loaded.title
+    assert_equal true, loaded.attribute_came_from_user?(:title)
+    fresh = Entry.new(title: "first")
+    assert_equal "first", fresh.read_attribute_before_type_cast(:title)
+    fresh.title = nil
+    assert_nil fresh.read_attribute_before_type_cast(:title)
   end
 end
 "#,
@@ -306,12 +318,18 @@ fn cruby_devise_test_integration_helpers_wiring() {
             "-Itest",
             "-e",
             r#"
+              module ::Warden
+                def self.test_mode!
+                  raise "roundhouse: Module mixin at run time not supported (all targets)"
+                end
+              end
               module ::Devise
                 module Test
                   autoload :IntegrationHelpers, "/nonexistent/devise/test/integration_helpers"
                 end
               end
               require "test_helper"
+              raise "expected Warden.test_mode! replaced" unless ::Warden.test_mode! == true
               raise "expected IntegrationHelpers shim" unless Devise::Test::IntegrationHelpers.const_defined?(:RH_CRUBY_SHIM, false)
               owner = ActiveRecord::Base.instance_method(:_note_hydrated).owner
               raise "expected _note_hydrated owner ActiveRecord::Base, got #{owner}" unless owner == ActiveRecord::Base

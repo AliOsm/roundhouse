@@ -276,7 +276,9 @@ pub const PLATFORM_GUARDED_CONST: u64 = 1 << 63;
 /// Ruby-family targets (`carries_body_statements`), `emit::ruby::expr`
 /// guards the call with `respond_to?` so non-answering receivers (e.g.
 /// `Integer` on `x.try(:id) || x`) return `nil` as Rails' `Object#try` does.
-pub const TRY_FALLBACK_GUARD: u64 = 1 << 32;
+/// Shares its bit with [`WRITTEN_EMPTY_PARENS`], which only lives on `Send`
+/// (and `NORMALIZED_TRAILING_KWARGS`, which only lives on `Hash`).
+pub const TRY_FALLBACK_GUARD: u64 = WRITTEN_EMPTY_PARENS;
 /// On a receiverless call of an Action View helper's name: a method of the app's own answers it, or which one does was
 /// refused (`ingest::helper_overrides`), so nothing reads it as Action View's. Shares its bit with
 /// [`PLATFORM_GUARDED_CONST`], which only a constant read carries: every bit is taken.

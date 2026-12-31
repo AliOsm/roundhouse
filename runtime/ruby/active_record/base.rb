@@ -1344,15 +1344,15 @@ module ActiveRecord
     end
 
     def changed_attribute_names_to_save
-      changes_to_save.keys
+      changed
     end
 
-    def attribute_came_from_user?(name)
-      attribute_changed?(name.to_s)
+    def attribute_came_from_user?(_name)
+      false
     end
 
-    def read_attribute_before_type_cast(name)
-      attribute_was(name.to_s)
+    def read_attribute_before_type_cast(_name)
+      nil
     end
 
     # `changed_attributes`: nothing is pending here (see `changes_to_save`), so it is empty. The ruby family's
