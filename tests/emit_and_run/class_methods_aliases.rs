@@ -4,6 +4,7 @@
 
 use super::emit_and_run;
 use emit_and_run::real_blog;
+use roundhouse::project::BuildTarget;
 
 const BLOCK: &str = r#"module Sized
   extend ActiveSupport::Concern
@@ -62,4 +63,17 @@ fn a_class_method_made_without_def_reaches_the_includer() {
         .run_ruby(SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("aliases passed"), "{}", run.stdout);
+}
+
+/// Ruby's alias looks `super` up by the original's name, which the copy no longer carries.
+#[test]
+fn an_alias_of_a_class_method_calling_super_is_reported() {
+    for alias in ["alias total size", "alias_method :total, :size"] {
+        let counted = format!("module Counted\n  extend ActiveSupport::Concern\n\n  class_methods do\n    def size\n      super + 1\n    end\n    {alias}\n  end\nend\n");
+        let (_, errors) = real_blog()
+            .write("app/models/counted.rb", &counted)
+            .write("app/models/parcel.rb", "class Parcel\n  include Counted\nend\n")
+            .emit(BuildTarget::Ruby);
+        assert!(errors.iter().any(|e| e.contains("alias of a class method that calls `super`")), "{alias}: {errors:#?}");
+    }
 }
