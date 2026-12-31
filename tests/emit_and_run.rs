@@ -1356,6 +1356,10 @@ mod campfire_caches;
 mod action_text_markdown;
 #[path = "emit_and_run/nested_class_requires_its_namespace.rs"]
 mod nested_class_requires_its_namespace;
+#[path = "support/scoped_groups_app.rs"]
+mod scoped_groups_app;
+#[path = "emit_and_run/scoped_groups.rs"]
+mod scoped_groups;
 #[path = "emit_and_run/runtime_namespace_declarations.rs"]
 mod runtime_namespace_declarations;
 #[path = "emit_and_run/nested_include_require_top.rs"]
@@ -15055,25 +15059,6 @@ puts "string inflections passed"
     ));
     run.assert_passes();
     assert!(run.stdout.contains("string inflections passed"), "{}", run.stdout);
-}
-
-/// #293: `tableize` has no runtime body. It is refused at check time, not
-/// emitted onto a String no runtime reopens.
-#[test]
-fn string_extensions_without_a_runtime_body_are_refused() {
-    for (call, method) in [(r#""Status".tableize"#, "tableize")] {
-        let errors = emit_and_run::real_blog()
-            .edit(
-                "app/models/article.rb",
-                "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy",
-                &format!(
-                    "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n\n  def self.probe\n    {call}\n  end"
-                ),
-            )
-            .check_errors();
-        let gap = format!("{method} lacks a shared runtime/lowering implementation");
-        assert!(errors.iter().any(|e| e.contains(&gap)), "{method}: {errors:?}");
-    }
 }
 
 /// The exact inclusion bridge and its carrier can be in different

@@ -12840,6 +12840,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport::NumberHelper", "number_to_delimited"),
     ("ActiveSupport", "errors_attribute_names"),
     ("ActiveSupport", "errors_delete"),
+    ("ActiveSupport", "tableize"),
     ("ActiveSupport", "errors_where"),
     ("Kaminari", "paginate_array"),
     ("ActiveSupport", "errors_details"),
@@ -12857,7 +12858,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
 /// `attributes_before_type_cast` is a Hash of every column's raw stored
 /// value, one value type per column, which a strict target's Hash cannot
 /// hold.
-const RUBY_SPINEL_ONLY_INSTANCE_METHODS: &[&str] = &["attributes_before_type_cast", "assign_attributes", "attributes="];
+const RUBY_SPINEL_ONLY_INSTANCE_METHODS: &[&str] = &["attributes_before_type_cast", "assign_attributes", "attributes=", "saved_change_to_id"];
 
 /// True only for an application model instance (including nullable model
 /// unions) that does not define its own method with this spelling.

@@ -485,12 +485,43 @@ impl<'a> BodyTyper<'a> {
     /// The Hash a grouped count answers when `recv` is a grouped
     /// relation chain; `None` when it is not grouped.
     fn grouped_count_hash(&self, recv: &Expr, recv_ty: &Ty) -> Option<Ty> {
-        let group_args = Self::group_args_in_count_chain(recv)?;
         // The receiver of `count` is the `group(...)` result, so its
         // type names the model whose schema owns the grouped column.
         let model = Self::relation_model(recv_ty)?;
-        let key = self.grouped_key_ty(model, group_args).unwrap_or(Ty::Untyped);
+        let key = self.chain_group(recv, model)?.and_then(|args| self.grouped_key_ty(model, args)).unwrap_or(Ty::Untyped);
         Some(Ty::Hash { key: std::sync::Arc::new(key), value: std::sync::Arc::new(Ty::Int) })
+    }
+
+    /// The one `group(...)` of a chain, past the model's own scopes: `Some(None)` where there are several, or a scope's own,
+    /// whose key is no single column's here.
+    fn chain_group<'e>(&self, expr: &'e Expr, model: &ClassId) -> Option<Option<&'e [Expr]>> {
+        let cls = self.classes().get(model);
+        let mut groups: Vec<Option<&[Expr]>> = Vec::new();
+        let mut at = Some(expr);
+        while let Some(ExprNode::Send { recv, method, args, block: None, .. }) = at.map(|e| &*e.node) {
+            if method.as_str() == "group" {
+                groups.push(Some(args));
+            } else if crate::lower::group_count::drops_groups(method.as_str(), args) {
+                break;
+            } else if !crate::lower::group_count::keeps_groups(method.as_str(), args) {
+                let Some(cls) = cls.filter(|cls| Self::scope_of(cls, model, method)) else { break };
+                if cls.grouping_scopes.contains(method) {
+                    groups.push(None);
+                }
+            }
+            at = recv.as_ref();
+        }
+        match groups[..] {
+            [] => None,
+            [one] => Some(one),
+            _ => Some(None),
+        }
+    }
+
+    /// Whether `method` is a scope of the model's, or a class method that answers a relation of it.
+    fn scope_of(cls: &ClassInfo, model: &ClassId, method: &Symbol) -> bool {
+        !cls.materializing_scopes.contains(method)
+            && cls.class_methods.get(method).is_some_and(|ty| matches!(unwrap_fn_ret(ty), Ty::Relation { of } if of == *model))
     }
 
     /// The model a relation-typed value is over. Both relation
@@ -667,9 +698,9 @@ impl<'a> BodyTyper<'a> {
             }
             _ => return None,
         };
-        if let Some(group_args) = recv.and_then(Self::group_args_in_count_chain) {
+        if let Some(group) = recv.and_then(|recv| self.chain_group(recv, model)) {
             let value = self.classes().get(model).and_then(|cls| self.sum_column_ty(cls, column_arg)).unwrap_or(Ty::Float);
-            let key = self.schema_grouped_key_ty(model, group_args).unwrap_or(Ty::Untyped);
+            let key = group.and_then(|args| self.schema_grouped_key_ty(model, args)).unwrap_or(Ty::Untyped);
             return Some(Ty::Hash { key: std::sync::Arc::new(key), value: std::sync::Arc::new(value) });
         }
         if !is_const_class && !recv.is_some_and(|expr| self.direct_relation_chain(expr, model, instance_self)) {
@@ -726,6 +757,10 @@ impl<'a> BodyTyper<'a> {
         let ExprNode::Lit { value: crate::expr::Literal::Sym { value: col } } = &*arg.node else {
             return None;
         };
+        // An enum's comes back as its label.
+        if self.classes().get(model)?.label_columns.contains(col) {
+            return self.grouped_key_ty(model, args);
+        }
         self.classes().get(model)?.attributes.fields.get(col).cloned()
     }
 
@@ -772,8 +807,7 @@ impl<'a> BodyTyper<'a> {
     fn relation_behind_scopes(&self, expr: &Expr, model: &ClassId, instance_self: Option<&Ty>) -> bool {
         let ExprNode::Send { recv: Some(recv), method, block: None, .. } = &*expr.node else { return false };
         let Some(cls) = self.classes().get(model) else { return false };
-        let scope = !cls.materializing_scopes.contains(method)
-            && cls.class_methods.get(method).is_some_and(|ty| matches!(unwrap_fn_ret(ty), Ty::Relation { of } if of == *model));
+        let scope = Self::scope_of(cls, model, method);
         let builder = crate::catalog::lookup(method.as_str(), crate::catalog::ReceiverContext::Relation)
             .is_some_and(|entry| entry.chain == crate::catalog::ChainKind::Builder);
         (scope || builder) && (self.direct_relation_chain(recv, model, instance_self) || self.relation_behind_scopes(recv, model, instance_self))
@@ -5978,10 +6012,8 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         // ActiveSupport String extensions. Pluralization/inflection
         // methods all return Str; comparison-style return Bool. Match
         // the surface of `ActiveSupport::Inflector` that real Rails
-        // code reaches for in views and helpers. `tableize` is not here:
-        // no runtime answers it, so it stays unknown and reads as a
-        // `String extension` gap.
-        "pluralize" | "singularize" | "camelize" | "camelcase"
+        // code reaches for in views and helpers.
+        "pluralize" | "singularize" | "tableize" | "camelize" | "camelcase"
         | "underscore" | "dasherize" | "titleize" | "titlecase"
         | "upcase_first" | "downcase_first"
         | "humanize" | "demodulize" | "deconstantize" | "classify"

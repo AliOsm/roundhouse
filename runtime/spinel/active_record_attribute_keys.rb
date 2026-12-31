@@ -16,6 +16,10 @@ module ActiveRecord
       self
     end
 
+    def self.polymorphic_name
+      base_class.name.to_s
+    end
+
     # What a polymorphic `*_type` column holds for the class's records.
     def self._polymorphic_type
       base_class.name.to_s

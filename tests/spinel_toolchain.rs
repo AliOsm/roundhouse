@@ -713,6 +713,10 @@ mod test_creates;
 mod broadcasts_declared_contract;
 #[path = "spinel_toolchain/broadcasts_declared.rs"]
 mod broadcasts_declared;
+#[path = "support/scoped_groups_app.rs"]
+mod scoped_groups_app;
+#[path = "spinel_toolchain/scoped_groups.rs"]
+mod scoped_groups;
 #[path = "support/turbo_forms.rs"]
 mod turbo_forms_contract;
 #[path = "spinel_toolchain/turbo_forms.rs"]

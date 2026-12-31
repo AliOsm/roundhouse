@@ -433,6 +433,8 @@ pub struct ClassInfo {
     /// answers its Array, an unclassified one is assumed to still be a
     /// query and re-wraps as the relation.
     pub materializing_scopes: crate::det::HashSet<Symbol>,
+    /// Scopes and class methods whose own chain has a `group(...)`.
+    pub grouping_scopes: crate::det::HashSet<Symbol>,
     /// Methods whose every return is the value of the BLOCK they were
     /// called with — `yield` on each path, or the block handed on to
     /// another such method (lobsters' `get_from_cache(opts, &)`, which
@@ -5021,7 +5023,7 @@ impl<'a> BodyTyper<'a> {
                             Some(id.0.as_str())
                         }
                         Some(Ty::Str)
-                            if matches!(method.as_str(), "to_date" | "to_time" | "to_datetime" | "in_time_zone" | "tableize")
+                            if matches!(method.as_str(), "to_date" | "to_time" | "to_datetime" | "in_time_zone")
                                 || (method.as_str() == "as_json" && !self.native_object_extend) =>
                         {
                             Some("String extension")
