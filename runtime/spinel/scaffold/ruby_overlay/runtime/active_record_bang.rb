@@ -1993,6 +1993,12 @@ module ActiveRecord
       nil
     end
 
+    # `Marshal` asks before it writes a record's ivars: each copy would run its own.
+    def respond_to_missing?(name, include_private = false)
+      _take_late_defaults if name == :marshal_dump
+      super
+    end
+
     # Not left to a read of the frozen record, which could not keep them.
     def freeze
       _take_late_defaults

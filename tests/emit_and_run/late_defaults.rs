@@ -258,13 +258,15 @@ const STAMP: &str = r#"class Stamp < ApplicationRecord
   end
 end
 "#;
-/// Reads its ivars itself. Ruby alone: Rails keeps no value in one.
+/// Reads the ivars itself. Ruby alone: Rails keeps no value in one.
+const PACKING: &str = "module Packing\n  def marshal_dump = instance_variables.to_h { |name| [name, instance_variable_get(name)] }\nend\n";
 const DUMPED: &str = r#"class Dumped < ApplicationRecord
+  include Packing
   self.table_name = "lamps"
   self.inheritance_column = nil
   attribute :code, default: -> { Log.said("dumped", "d#{Log.count}") }
 
-  def marshal_dump = instance_variables.to_h { |name| [name, instance_variable_get(name)] }
+  def respond_to?(all, hidden = false) = super
 
   def marshal_load(values)
     values.each { |name, value| instance_variable_set(name, value) }
@@ -572,7 +574,7 @@ check "run by inspect", Log.taken, ALL
 "##;
 
 /// Each has its own way to be written or read, which goes before what runs the default.
-const CRATE: &str = "class Crate < ApplicationRecord\n  self.table_name = \"covers\"\n  attribute :code, default: -> { Log.said(\"crate\", \"c#{Log.count}\") }\n  attr_accessor :hook, :read\n\n  def respond_to?(asked, all = false) = asked == :hooked || super\nend\n";
+const CRATE: &str = "class Crate < ApplicationRecord\n  self.table_name = \"covers\"\n  attribute :code, default: -> { Log.said(\"crate\", \"c#{Log.count}\") }\n  attr_accessor :hook, :read\n\n  def respond_to?(asked) = asked == :hooked || super\nend\n";
 const PARCEL: &str = r#"class Parcel < Crate
   def _dump(level) = code
 
@@ -580,14 +582,14 @@ const PARCEL: &str = r#"class Parcel < Crate
 end
 "#;
 const PACKET: &str = r#"class Packet < Parcel
-  def marshal_dump = [code]
+  def marshal_dump = [instance_variable_get(:@code)]
 
   def marshal_load(values)
     @read = "marshal_load #{values.first}"
   end
 end
 "#;
-const LOOSE: &str = "class Loose < Crate\n  def marshal_load(values)\n    raise \"not what wrote it\"\n  end\nend\n";
+const LOOSE: &str = "class Loose < Crate\n  delegate_missing_to :name\n\n  def marshal_load(values)\n    raise \"not what wrote it\"\n  end\nend\n";
 
 /// A record written by Marshal has its values, not the default still to be run. Not on Rails, whose Marshal takes no model
 /// that `normalizes` with a lambda.
@@ -595,8 +597,9 @@ const MARSHAL: &str = r##"Log.taken
 lamp = Marshal.load(Marshal.dump(Lamp.new))
 check "marshalled", [lamp.code, Log.taken], ["c", ALL]
 bytes = Marshal.dump(Dumped.new)
-check "its own marshal_dump", [Marshal.load(bytes).code, Marshal.load(bytes).code, Log.taken], ["d0", "d0", ["dumped"]]
+check "its concern's marshal_dump", [Marshal.load(bytes).code, Marshal.load(bytes).code, Log.taken], ["d0", "d0", ["dumped"]]
 twice = ->(record) { Marshal.dump(record).then { |text| [text, text] }.map { |text| Marshal.load(text).then { |made| made.read || made.code } }.uniq + Log.taken }
+check "its own respond_to?", [Crate, Loose].map { |model| model.new.respond_to?(:hooked) }, [true, true]
 check "its subclasses'", [Crate, Loose].map { |model| twice.(model.new) }, [["c0", "crate"]] * 2
 check "its subclasses' own", [Parcel, Packet].map { |model| twice.(model.new.tap { |made| made.hook = proc { 1 } }) }, [["_load c0", "crate"], ["marshal_load c0", "crate"]]
 "##;
@@ -638,6 +641,7 @@ fn app() -> Overlay {
 #[test]
 fn a_computed_default_waits_for_the_first_read() {
     app()
+        .write("app/models/concerns/packing.rb", PACKING)
         .write("app/models/dumped.rb", DUMPED)
         .write("app/models/crate.rb", CRATE)
         .write("app/models/parcel.rb", PARCEL)
