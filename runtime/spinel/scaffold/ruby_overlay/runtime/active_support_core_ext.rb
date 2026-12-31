@@ -1647,6 +1647,81 @@ module I18n
       false
     end
   end
+
+  # CRuby `I18n::Config` parity for gems (e.g. `i18n` gem's `I18n::Base#translate`)
+  # that read `config.backend`, `config.available_locales_set`, `config.exception_handler`,
+  # and `config.interpolation_patterns` directly on `I18n.config`.
+  class RoundhouseBackend
+    def translate(locale, key, options = {})
+      opts = options.is_a?(Hash) ? options.merge(locale: locale) : { locale: locale }
+      I18n.translate_any(key, opts, "", false, true)
+    rescue I18n::MissingTranslationData
+      if defined?(I18n::MissingTranslation)
+        throw(:exception, I18n::MissingTranslation.new(locale, key, opts))
+      end
+      raise
+    end
+
+    def exists?(locale, key, options = {})
+      opts = options.is_a?(Hash) ? options : {}
+      I18n.exists?(key, locale: locale, scope: opts[:scope])
+    end
+
+    def localize(locale, object, format = :default, options = {})
+      I18n.localize(object, format: format, locale: locale)
+    end
+
+    def transliterate(locale, string, replacement = nil)
+      I18n.transliterate(string, locale: locale, replacement: replacement)
+    end
+
+    def available_locales
+      I18n.available_locales
+    end
+
+    def reload!; nil; end
+    def eager_load!; nil; end
+  end unless const_defined?(:RoundhouseBackend, false)
+
+  class Config
+    def backend
+      @backend ||= I18n::RoundhouseBackend.new
+    end unless method_defined?(:backend)
+
+    def backend=(value)
+      @backend = value
+    end unless method_defined?(:backend=)
+
+    def available_locales_set
+      require "set"
+      set = Set.new
+      available_locales.each do |loc|
+        set << loc.to_sym
+        set << loc.to_s
+      end
+      set
+    end unless method_defined?(:available_locales_set)
+
+    def available_locales_initialized?
+      true
+    end unless method_defined?(:available_locales_initialized?)
+
+    def clear_available_locales_set
+      nil
+    end unless method_defined?(:clear_available_locales_set)
+
+    def exception_handler
+      @exception_handler ||= (defined?(I18n::ExceptionHandler) ? I18n::ExceptionHandler.new : nil)
+    end unless method_defined?(:exception_handler)
+
+    def exception_handler=(value)
+      @exception_handler = value
+    end unless method_defined?(:exception_handler=)
+
+    def interpolation_patterns
+      @interpolation_patterns ||= [defined?(I18n::DEFAULT_INTERPOLATION_PATTERNS) ? I18n::DEFAULT_INTERPOLATION_PATTERNS : /%\{([^}]+)\}/]
+    end unless method_defined?(:interpolation_patterns)
+  end
 end
 
 # ActiveSupport's `core_ext/object/json.rb`: `#as_json(options = nil)` on Ruby

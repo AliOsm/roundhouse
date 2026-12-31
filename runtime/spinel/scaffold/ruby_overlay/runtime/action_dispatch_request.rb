@@ -264,8 +264,16 @@ module ActionDispatch
     def format
       return @format_mime unless @format_mime.nil?
       if @format.nil?
+        ext = @params["format"].to_s
+        if ext.empty?
+          last_seg = path_info.to_s.split("/").last.to_s
+          if last_seg.include?(".")
+            cand = last_seg.split(".").last.to_s
+            ext = cand if !cand.empty? && !Mime::Type.lookup_by_extension(cand).nil?
+          end
+        end
         @format = ActionDispatch::MimeNegotiation.format_name(
-          @params["format"].to_s,
+          ext,
           @env["HTTP_ACCEPT"].to_s,
           @env["HTTP_X_REQUESTED_WITH"].to_s,
           @env["CONTENT_TYPE"].to_s

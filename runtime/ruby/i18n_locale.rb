@@ -36,6 +36,32 @@ module I18n
       @locale_name
     end
 
+    def locale
+      if !@locale_name.empty?
+        found = I18n.available_named(@locale_name)
+        return found unless found.nil?
+        I18nHost.locale_symbol(@locale_name)
+      else
+        default_locale
+      end
+    end
+
+    def locale=(value)
+      if value.nil?
+        @locale_name = ""
+        I18nHost.set_locale_name("")
+        return default_locale
+      end
+      checked = I18n.checked_locale(value)
+      @locale_name = checked.to_s
+      I18nHost.set_locale_name(@locale_name)
+      checked
+    end
+
+    def enforce_available_locales
+      I18n.enforce_available_locales
+    end
+
     def default_locale
       I18n.app_default_locale
     end

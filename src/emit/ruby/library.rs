@@ -8317,6 +8317,22 @@ fn helper_read_ivars(app: &App) -> std::rc::Rc<HelperIvars> {
     crate::app_answers::of(app, "helper read ivars", || helper_read_ivars_walk(app))
 }
 
+/// Union of controller ivar names that app helpers read or app views assign.
+/// Emitted onto `ActionView::TestCase::ROUNDHOUSE_HELPER_IVARS` on CRuby so
+/// `ActionView::TestCase` / `ViewComponent::TestCase` (whose controller is a
+/// plain `ActionController::Base`, not `ApplicationController`) answer unset
+/// controller ivars with `nil` instead of `NoMethodError`, without swallowing
+/// arbitrary typos.
+pub(super) fn helper_and_view_ivars(app: &App) -> Vec<String> {
+    let helper = helper_read_ivars(app);
+    let view = view_assigned_ivars(app);
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for s in helper.read.iter().chain(view.iter()) {
+        names.insert(s.as_str().to_string());
+    }
+    names.into_iter().collect()
+}
+
 fn helper_read_ivars_walk(app: &App) -> HelperIvars {
     let helper_modules = helper_module_ids(app);
     let called_by_name = helpers_called_by_name(app);

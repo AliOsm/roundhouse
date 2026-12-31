@@ -2063,9 +2063,14 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
     // carries blog-shaped stand-ins for — see `render_test_helper`.
     // Emitted unconditionally — every spinel project carries the helper
     // even when no test files are produced yet.
+    let helper_ivars = if cruby {
+        library::helper_and_view_ivars(app)
+    } else {
+        Vec::new()
+    };
     files.push(EmittedFile {
         path: PathBuf::from("test/test_helper.rb"),
-        content: render_test_helper(&fixture_lcs, &truncate_lines, cruby),
+        content: render_test_helper(&fixture_lcs, &truncate_lines, &helper_ivars, cruby),
     });
 
     // Test fixtures — one `<Plural>Fixtures` LibraryClass per YAML file
@@ -3287,6 +3292,7 @@ fn fixture_file_stem(class_name: &str) -> String {
 fn render_test_helper(
     fixture_lcs: &[LibraryClass],
     truncate_lines: &[String],
+    helper_ivars: &[String],
     cruby: bool,
 ) -> String {
     // (1) The require chain. The source list is a hand-maintained
@@ -3473,6 +3479,13 @@ end
                 .unwrap();
             }
             out.push_str("end\n");
+        }
+        if !helper_ivars.is_empty() {
+            out.push_str("\nif defined?(ActionView::TestCase)\n  ActionView::TestCase.instance_variable_set(:@__rh_helper_ivars, {\n");
+            for name in helper_ivars {
+                writeln!(out, "    {name:?}.to_sym => true,").unwrap();
+            }
+            out.push_str("  }.freeze)\nend\n");
         }
     }
     out
