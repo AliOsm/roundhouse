@@ -241,6 +241,7 @@ pub mod relation_residue;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod oj;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod haml_attributes;
 pub mod ruby_family_gems;
 pub(crate) mod ruby_family_url_helpers;
 #[cfg(not(target_arch = "wasm32"))]

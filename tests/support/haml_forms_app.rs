@@ -1,5 +1,5 @@
 //! HAML's rarer forms (attributes over several lines, `(…)` attributes, `&`/`!`/`==`, filters, a block closed by the line
-//! after it). The test passes on Rails 8.1.4 with haml 7.5.2, whose newlines between tags it leaves out.
+//! after it). The test passes on Rails 8.1.4 with haml 7.5.2.
 
 use super::emit_and_run::{Overlay, empty_app};
 
@@ -34,6 +34,7 @@ const CONTROLLER: &str = r##"class LoansController < ApplicationController
     @n = 3
     @tag = "<i>"
     @loans = [1, 2]
+    @loan = Loan.new
   end
 end
 "##;
@@ -130,6 +131,18 @@ three' }
       b
   T
 %pre= t.inspect
+%h1 s
+%a{ href: 'x', # it's here
+  title: 'y' } # not one
+%i{ title: "a
+  # b
+  c", lang: %q(d # e) }
+%h1 t
+%p(class="")
+%h1 u
+%i{ { a: 1 }, title: @n }
+%i{ @n > 1 ? { b: 2 } : { c: 3 } }
+%i.d[@loan]
 "##;
 
 const ANSWERS: &str = r##"require "test_helper"
@@ -138,26 +151,29 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
   test "each form" do
     get "/loans"
     assert_response :success
-    forms = response.body.gsub(/\s*\n\s*/, "").split("<h1>").drop(1)
+    forms = response.body[/<h1>.*(?=<\/body>|\z)/m].split("<h1>").drop(1)
     assert_equal [
-      'a</h1><a class="y" href="/x">go</a>',
-      'b</h1><i class="info" title="one twothree"></i>',
-      'c</h1><div data-q="{&quot;a&quot;:1,&quot;b&quot;:[2]}"><b>in</b></div>',
-      'd</h1><i title="a } b">x</i>',
-      'e</h1><p id="i" title="t">4</p>',
-      'f</h1><ul><li>[1, 2, nil]</li><li>[2, 4, 4]</li></ul>',
-      'g</h1><a href="/x" title="a b3">go</a><b title="3">y</b><i class="k b" lang="a">z</i><u href="/x" title="t">w</u>',
-      'h</h1>= not code%p text\\ two3',
-      'i</h1>&nbsp;a < b&lt;i&gt;<b><i></b>',
-      'j</h1><p>&lt;i&gt;</p><p><i></p><p>&lt;i&gt;</p><p><i></p>&lt;i&gt;<i>',
-      'k</h1><p>n &lt;i&gt;</p>n &lt;i&gt;n <i>',
-      'l</h1><p>[1, 2, 3]</p><b>x</b>',
-      'm</h1>a <b>%p <i><b>x</b>',
-      'n</h1><script>var a = "3";if (a) {b("<i>");}</script><b>x</b>',
-      'o</h1><style>a { b: c }</style>a &lt;b&gt;',
-      'p</h1><!-- hi there --><!--<i>y</i>--><!--[if IE]><i>z</i><![endif]-->',
-      'q</h1><div class="md:flex a@b">x</div><br>',
-      'r</h1><pre>&quot;a\\n  b\\n&quot;</pre>'
+      "a</h1>\n<a class=\"y\" href=\"/x\">go</a>\n",
+      "b</h1>\n<i class=\"info\" title=\"one two\nthree\"></i>\n",
+      "c</h1>\n<div data-q=\"{&quot;a&quot;:1,&quot;b&quot;:[2]}\">\n<b>in</b>\n</div>\n",
+      "d</h1>\n<i title=\"a } b\">x</i>\n",
+      "e</h1>\n<p id=\"i\" title=\"t\">4</p>\n",
+      "f</h1>\n<ul>\n<li>[1, 2, nil]</li>\n<li>[2, 4, 4]</li>\n</ul>\n",
+      "g</h1>\n<a href=\"/x\" title=\"a b3\">go</a>\n<b title=\"3\">y</b>\n<i class=\"k b\" lang=\"a\">z</i>\n<u href=\"/x\" title=\"t\">w</u>\n",
+      "h</h1>\n= not code\n%p text\n\\ two\n3\n",
+      "i</h1>\n&nbsp;\na < b\n&lt;i&gt;\n<b><i></b>\n",
+      "j</h1>\n<p>&lt;i&gt;</p>\n<p><i></p>\n<p>&lt;i&gt;</p>\n<p><i></p>\n&lt;i&gt;\n<i>\n",
+      "k</h1>\n<p>n &lt;i&gt;</p>\nn &lt;i&gt;\nn <i>\n",
+      "l</h1>\n<p>[1, 2, 3]</p>\n<b>x</b>\n",
+      "m</h1>\na <b>\n%p <i>\n\n<b>x</b>\n",
+      "n</h1>\n<script>\n  var a = \"3\";\n  \n  if (a) {\n    b(\"<i>\");\n  }\n</script>\n<b>x</b>\n",
+      "o</h1>\n<style>\n  a { b: c }\n</style>\na &lt;b&gt;\n",
+      "p</h1>\n<!-- hi there -->\n<!--\n<i>y</i>\n-->\n<!--[if IE]>\n<i>z</i>\n<![endif]-->\n",
+      "q</h1>\n<div class=\"md:flex a@b\">x</div>\n<br>\n",
+      "r</h1>\n<pre>&quot;a\\n  b\\n&quot;</pre>\n",
+      "s</h1>\n<a href=\"x\" title=\"y\">\# not one</a>\n<i lang=\"d \# e\" title=\"a\n\# b\nc\"></i>\n",
+      "t</h1>\n<p class=\"\"></p>\n",
+      "u</h1>\n<i a=\"1\" title=\"3\"></i>\n<i b=\"2\"></i>\n<i class=\"d loan\" id=\"loan_new\"></i>\n"
     ], forms
   end
 end

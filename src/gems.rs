@@ -1019,7 +1019,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("activesupport", GemFate::Framework),
     ("cssbundling-rails", GemFate::Framework),
     ("dartsass-rails", GemFate::Framework),
-    ("haml-rails", GemFate::Framework), // HAML templates are ingested (src/haml)
+    ("haml-rails", GemFate::Framework), // HAML templates are ingested (src/haml), their attributes over runtime/gems/haml
     ("importmap-rails", GemFate::Framework),
     ("i18n", GemFate::Framework), // catalog/gems: I18n
     ("jbuilder", GemFate::Framework), // `json` is a Jbuilder (analyze/registry/view)

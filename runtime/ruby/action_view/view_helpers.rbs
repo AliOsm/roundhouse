@@ -369,6 +369,10 @@ module ActionView
     # Rails' ERB::Util.xml_name_escape on an attribute name (ASCII
     # rule exact; a non-ASCII character becomes "_").
     def self.xml_name_escape: (String name) -> String
+    def self.haml_attrs: (Hash[Symbol, untyped] attrs) -> String
+    def self.haml_merge: (Hash[Symbol, untyped] first, Hash[Symbol, untyped] rest) -> Hash[Symbol, untyped]
+    def self.haml_attr: (String name, untyped v) -> String
+    def self.haml_boolean_attr?: (String name) -> bool
     def self.haml_class: (String static_classes, untyped value) -> String
     def self.haml_id: (String static_id, untyped value) -> String
 

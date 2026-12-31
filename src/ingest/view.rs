@@ -130,7 +130,8 @@ pub fn ingest_template(
     super::sources::register(file, source);
     let ((compiled, map), mut gaps) = super::survey::gaps_of(|| compile(source));
     // A line is read more than once.
-    gaps.dedup_by_key(|gap| gap.to_string());
+    let mut told = crate::det::HashSet::default();
+    gaps.retain(|gap| told.insert(gap.to_string()));
     for gap in gaps {
         let message = match gap {
             super::IngestError::Unsupported { message, .. } => message,
