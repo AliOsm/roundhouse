@@ -23265,6 +23265,8 @@ mod boolop_precedence;
 mod concern_marker_then_copy;
 #[path = "emit_and_run/concern_extend_order.rs"]
 mod concern_extend_order;
+#[path = "emit_and_run/class_methods_aliases.rs"]
+mod class_methods_aliases;
 #[path = "emit_and_run/concern_with_options.rs"]
 mod concern_with_options;
 

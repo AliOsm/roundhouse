@@ -8799,22 +8799,10 @@ pub fn ingest_concern_class_method_spans(
                 if def.receiver().is_none() {
                     out.push(super::util::def_name_span(&def, file));
                 }
-            } else if let Some(call) = stmt.as_call_node()
-                && call.receiver().is_none()
-                && matches!(
-                    constant_id_str(&call.name()).as_ref(),
-                    "attr_reader" | "attr_writer" | "attr_accessor"
-                )
-            {
-                // `attr_reader` / `attr_writer` / `attr_accessor` inside
-                // `class_methods do` / `module ClassMethods` stamp the call
-                // span onto their synthesized class-side accessors so concern
-                // splicing copies them onto includers (e.g. ViewComponent::Cacheable).
-                out.push(Span {
-                    file: super::sources::file_id(file),
-                    start: call.location().start_offset() as u32,
-                    end: call.location().end_offset() as u32,
-                });
+            } else {
+                // Any other statement that defines a method (`alias`, `alias_method`,
+                // `attr_accessor`) gives it the statement's span.
+                out.push(super::util::node_span(&stmt, file));
             }
         }
     }
