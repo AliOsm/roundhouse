@@ -8204,6 +8204,11 @@ pub(super) fn walk_counting(body: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
 }
 
 impl FormBuilderBinding {
+    /// No record to read values from: an unnamed form is `form_with url:`'s, but for one given a record (`fields_for "", @book`).
+    pub(super) fn valueless(&self) -> bool {
+        self.recordless || self.model_name.is_empty() && self.model_class.is_none()
+    }
+
     pub(super) fn metadata_class<'a>(&'a self, ctx: &'a ViewCtx) -> Option<&'a str> {
         self.model_class.as_deref().or_else(|| {
             // A nested field prefix is not a model identity. In particular,
