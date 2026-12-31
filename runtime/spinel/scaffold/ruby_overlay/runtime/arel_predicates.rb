@@ -128,6 +128,10 @@ module Arel
     def average
       Nodes::NamedFunction.new("AVG", [self])
     end
+
+    def lower
+      Nodes::NamedFunction.new("LOWER", [self])
+    end
   end
 
   module Nodes

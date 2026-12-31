@@ -2692,6 +2692,7 @@ fn table_from_create_table(
                 array_stored: false,
                 unset_until_assigned: false,
                 collated: false,
+                serial: false,
             }),
             Some(t) => column_with_type(t, id_name.clone(), &opts, &table_name, file),
         };
@@ -2979,6 +2980,7 @@ fn virtual_table_from_call(call: &ruby_prism::CallNode<'_>) -> Option<(Symbol, T
             array_stored: false,
             unset_until_assigned: false,
             collated: false,
+            serial: false,
         })
         .collect();
     Some((
@@ -3021,6 +3023,7 @@ pub(super) fn view_columns_from_sql(sql: &str, tables: &IndexMap<Symbol, Table>)
             array_stored: false,
             unset_until_assigned: false,
             collated: false,
+            serial: false,
         })
         .collect()
 }
@@ -3067,6 +3070,7 @@ fn timestamp_columns_with(nullable: bool) -> [Column; 2] {
         array_stored: false,
         unset_until_assigned: false,
         collated: false,
+        serial: false,
     };
     [col("created_at"), col("updated_at")]
 }
@@ -3198,6 +3202,7 @@ fn reference_column(name: &str) -> Column {
         array_stored: false,
         unset_until_assigned: false,
         collated: false,
+        serial: false,
     }
 }
 
@@ -3730,6 +3735,10 @@ fn column_with_type(
         // `smallint` reads alike.
         "integer" | "smallint" => ColumnType::Integer,
         "bigint" => ColumnType::BigInt,
+        // PostgreSQL sequence-backed integer pseudo-types (`t.serial` /
+        // `t.bigserial` on non-PK columns such as monotonic protocol numbers).
+        "serial" if !opts.array => ColumnType::Integer,
+        "bigserial" if !opts.array => ColumnType::BigInt,
         "float" => ColumnType::Float,
         "decimal" | "numeric" => {
             if let Some(unheld) = &opts.unheld_decimal {
@@ -3793,6 +3802,8 @@ fn column_with_type(
             Some(3 | 4) | None | Some(5..=8) => None,
             Some(_) => Some(false),
         }
+    } else if type_name == "serial" {
+        Some(false)
     } else {
         None
     };
@@ -3834,6 +3845,7 @@ fn column_with_type(
         array_stored: false,
         unset_until_assigned: false,
         collated: opts.collated,
+        serial: matches!(type_name, "serial" | "bigserial"),
     })
 }
 

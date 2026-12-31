@@ -425,6 +425,19 @@ module ActionText
 end
 
 module ActionView
+  if const_defined?(:OutputBuffer, false)
+    class OutputBuffer
+      def with_buffer(buf = nil)
+        new_buffer = buf || +""
+        old_buffer, @raw_buffer = @raw_buffer, new_buffer
+        yield
+        new_buffer
+      ensure
+        @raw_buffer = old_buffer
+      end
+    end
+  end
+
   class Base
     # Rails' `render(renderable)` from a view: the object renders itself on this view (a component's `render_in`).
     # Not a partial or a template by name, which no view context here looks up.

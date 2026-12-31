@@ -5695,6 +5695,7 @@ end
                 array_stored: false,
                 unset_until_assigned: true,
                 collated: false,
+                serial: false,
             }],
             indexes: Vec::new(),
             foreign_keys: Vec::new(),

@@ -449,6 +449,11 @@ fn column_definition_in(col: &Column, dialect: Dialect, hstore_schema: Option<&s
         }
     } else if let (Dialect::Postgres, ColumnType::Hstore, Some(holder)) = (dialect, &col.col_type, hstore_schema) {
         format!("{holder}.hstore")
+    } else if dialect == Dialect::Postgres && col.serial {
+        match col.col_type {
+            ColumnType::Integer => "serial".to_string(),
+            _ => "bigserial".to_string(),
+        }
     } else {
         dialect.column_type(&col.col_type)
     };
@@ -1840,6 +1845,7 @@ mod tests {
             array_stored: false,
             unset_until_assigned: false,
             collated: false,
+            serial: false,
         }
     }
 

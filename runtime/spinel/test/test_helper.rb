@@ -3144,9 +3144,9 @@ module RequestDispatch
     rack_env["rack.session"] = @__session ||= ActionDispatch::Session.new
     asked.session = @__session
     @__routed = false
+    @__response = nil
     @__rack_env = nil
     answered = GemMiddleware.around(rack_env) do |env|
-      @__routed = true
       @__rack_env = env
       env.each { |k, v| asked.env[k] = v }
       # Not left at the test's own: a middleware above may have put another session in its place.
@@ -3170,11 +3170,13 @@ module RequestDispatch
             headers: {},
           )
           @response = @__response
+          @__routed = true
           next [404, { "Content-Type" => ActionDispatch::PublicExceptions.content_type(json) }, [@__response.body]]
         end
         raise "No route matches #{method} #{path}"
       end
       if matched.controller == :__rh_rack_endpoint && _rh_dispatch_rack_endpoint(matched, env, method, params, as, headers)
+        @__routed = true
         next [@__response.status, @__response.headers, [@__response.body.to_s]]
       end
       controller = case matched.controller
@@ -3183,9 +3185,10 @@ module RequestDispatch
                    else ActiveStorage::Routes.instantiate_controller(matched.controller)
                    end
       run_controller(controller, matched.action, matched.path_params, matched.req_format, method, wire_method, path, query, params, headers, as, matched.defaults, raw_env)
+      @__routed = true
       [@__response.status, @__response.headers, [@__response.body.to_s]]
     end
-    return @__response if @__routed
+    return @__response if @__routed && !@__response.nil?
     # A middleware answered before the routes (a throttle's 429): its Rack response is the test's.
     status, answer_headers, chunks = answered
     text = +""
@@ -3488,6 +3491,7 @@ module RequestDispatch
     # Raw query for path-option redirects that keep it — same slot every
     # target's dispatcher seeds (`query_string` on the controller).
     controller.query_string = request_query
+    controller.assign_action_name(action) if controller.respond_to?(:assign_action_name)
     # Same object where module-function helpers reach it, and the
     # controller alongside — mirrors the dispatcher's pair.
     ActionController::Current.request = controller.request

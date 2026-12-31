@@ -445,6 +445,12 @@ fn parse_column_def(
     let generated_int4_compatible =
         has_nonportable_int4_source_type(type_phrase).then_some(false);
 
+    let serial = {
+        let (base, _, _) = strip_parens_capture_nums(element_phrase.unwrap_or(type_phrase));
+        let leaf = base.rsplit_once('.').map_or(base.as_str(), |(_, n)| n);
+        !array && matches!(leaf, "serial" | "serial4" | "bigserial" | "serial8")
+    };
+
     Ok(Some(Column {
         name: Symbol::from(col_name),
         col_type,
@@ -465,6 +471,7 @@ fn parse_column_def(
         array_stored: false,
         unset_until_assigned: false,
         collated: top_level_words(modifiers).iter().any(|(_, word)| word == "COLLATE"),
+        serial,
     }))
 }
 

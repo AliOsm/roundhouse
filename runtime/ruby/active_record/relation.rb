@@ -6553,8 +6553,18 @@ module ActiveRecord
           term = "#{term} COLLATE #{words[2]}"
           at = 3
         end
-        raise ArgumentError, "Order \"" + s + "\" is not a column name" if words.length > at + 1
-        parts << (words.length > at ? "#{term} #{order_direction(words[at])}" : term)
+        if words.length > at && words[at].to_s.upcase != "NULLS"
+          term = "#{term} #{order_direction(words[at])}"
+          at += 1
+        end
+        if words.length == at + 2 && words[at].to_s.upcase == "NULLS"
+          null_pos = words[at + 1].to_s.upcase
+          raise ArgumentError, "Order \"" + s + "\" is not a column name" unless null_pos == "FIRST" || null_pos == "LAST"
+          term = "#{term} NULLS #{null_pos}"
+          at += 2
+        end
+        raise ArgumentError, "Order \"" + s + "\" is not a column name" if words.length != at
+        parts << term
       end
       parts.join(", ")
     end

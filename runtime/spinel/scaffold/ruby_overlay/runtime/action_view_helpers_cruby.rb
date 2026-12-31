@@ -1582,14 +1582,28 @@ module ActionController
       @rh_helper_method_owners ||= {}
     end
 
-    def self.register_helpers(*mods, method_owners: nil)
+    def self.rh_controller_helper_methods
+      @rh_controller_helper_methods ||= {}
+    end
+
+    def self.register_helpers(*mods, method_owners: nil, controller_methods: nil)
       list = ActionController::Base.rh_helper_modules
       mods.each { |m| list << m if m && !list.include?(m) }
       if method_owners.is_a?(Hash)
         owners = ActionController::Base.rh_helper_method_owners
         method_owners.each { |k, v| owners[k.to_s] = v if v }
       end
+      if controller_methods.is_a?(Array)
+        cm = ActionController::Base.rh_controller_helper_methods
+        controller_methods.each { |m| cm[m.to_s] = true if m }
+      end
       ActionController::Base.instance_variable_set(:@rh_helpers_proxy, nil)
+    end
+
+    def view_context
+      vc = ActionView::Base.new
+      vc.controller = self if vc.respond_to?(:controller=)
+      vc
     end
 
     def self.rh_app_helpers_proxy
@@ -1754,6 +1768,154 @@ end
 if defined?(ActionView::Base)
   module ActionView
     class Base
+      def self.annotate_rendered_view_with_filenames
+        @annotate_rendered_view_with_filenames || false
+      end
+
+      def self.annotate_rendered_view_with_filenames=(val)
+        @annotate_rendered_view_with_filenames = !!val
+      end
+
+      attr_writer :controller
+
+      def controller
+        @controller
+      end
+
+      def request
+        @controller ? @controller.request : nil
+      end
+
+      def params
+        @controller ? @controller.params : nil
+      end
+
+      def session
+        @controller ? @controller.session : nil
+      end
+
+      def flash
+        @controller ? @controller.flash : nil
+      end
+
+      def cookies
+        @controller ? @controller.cookies : nil
+      end
+
+      def headers
+        @controller ? @controller.headers : nil
+      end
+
+      def controller_name
+        @controller ? @controller.controller_name : nil
+      end
+
+      def controller_path
+        @controller ? @controller.controller_path : nil
+      end
+
+      def action_name
+        @controller ? @controller.action_name : nil
+      end
+
+      def output_buffer
+        @output_buffer ||= ActionView::OutputBuffer.new
+      end
+
+      def output_buffer=(buf)
+        @output_buffer = buf
+      end
+
+      def t(*args, **kwargs, &block)
+        _rh_dispatch_view_helper(:t, args, kwargs, block) do
+          ActionView::ViewHelpers.translate(*args, **kwargs)
+        end
+      end
+
+      def translate(*args, **kwargs, &block)
+        _rh_dispatch_view_helper(:translate, args, kwargs, block) do
+          ActionView::ViewHelpers.translate(*args, **kwargs)
+        end
+      end
+
+      def l(*args, **kwargs, &block)
+        _rh_dispatch_view_helper(:l, args, kwargs, block) do
+          ActionView::ViewHelpers.localize(*args, **kwargs)
+        end
+      end
+
+      def localize(*args, **kwargs, &block)
+        _rh_dispatch_view_helper(:localize, args, kwargs, block) do
+          ActionView::ViewHelpers.localize(*args, **kwargs)
+        end
+      end
+
+      def method_missing(name, *args, **kwargs, &block)
+        _rh_dispatch_view_helper(name, args, kwargs, block) { super }
+      end
+
+      def respond_to_missing?(name, include_private = false)
+        key = name.to_s
+        return true if @controller && ActionController::Base.rh_controller_helper_methods.key?(key) && @controller.respond_to?(name, true)
+        owner = ActionController::Base.rh_helper_method_owners[key]
+        return true if owner && owner.respond_to?(name)
+        return true if ActionController::Base.rh_helper_modules.any? { |mod| mod.respond_to?(name) }
+        return true if @controller && @controller.respond_to?(name)
+        return true if ActionView::ViewHelpers.respond_to?(name)
+        _rh_ensure_route_helpers
+        return true if defined?(RouteHelpers) && RouteHelpers.respond_to?(name)
+        super
+      end
+
+      def _rh_ensure_route_helpers
+        return if ActionView::Base.instance_variable_get(:@_rh_route_helpers_loaded)
+        ActionView::Base.instance_variable_set(:@_rh_route_helpers_loaded, true)
+        return unless defined?(Rails) && Rails.respond_to?(:root) && Rails.root
+        path = File.join(Rails.root.to_s, "app/route_helpers.rb")
+        require path if File.file?(path)
+      end
+
+      def _rh_dispatch_view_helper(name, args, kwargs, block)
+        key = name.to_s
+        if @controller && ActionController::Base.rh_controller_helper_methods.key?(key) && @controller.respond_to?(name, true)
+          return kwargs.empty? ? @controller.send(name, *args, &block) : @controller.send(name, *args, **kwargs, &block)
+        end
+        owner = ActionController::Base.rh_helper_method_owners[key]
+        if owner && owner.respond_to?(name)
+          return _rh_with_current_controller { kwargs.empty? ? owner.public_send(name, *args, &block) : owner.public_send(name, *args, **kwargs, &block) }
+        end
+        ActionController::Base.rh_helper_modules.each do |mod|
+          if mod.respond_to?(name)
+            return _rh_with_current_controller { kwargs.empty? ? mod.public_send(name, *args, &block) : mod.public_send(name, *args, **kwargs, &block) }
+          end
+        end
+        if @controller && @controller.respond_to?(name)
+          return kwargs.empty? ? @controller.public_send(name, *args, &block) : @controller.public_send(name, *args, **kwargs, &block)
+        end
+        if ActionView::ViewHelpers.respond_to?(name)
+          return _rh_with_current_controller { kwargs.empty? ? ActionView::ViewHelpers.public_send(name, *args, &block) : ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block) }
+        end
+        _rh_ensure_route_helpers
+        if defined?(RouteHelpers) && RouteHelpers.respond_to?(name)
+          return kwargs.empty? ? RouteHelpers.public_send(name, *args, &block) : RouteHelpers.public_send(name, *args, **kwargs, &block)
+        end
+        yield
+      end
+
+      def _rh_with_current_controller
+        if @controller && defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller) && ActionController::Current.controller.nil?
+          ActionController::Current.controller = @controller
+          begin
+            yield
+          ensure
+            ActionController::Current.controller = nil
+          end
+        else
+          yield
+        end
+      end
+      private :_rh_ensure_route_helpers, :_rh_dispatch_view_helper, :_rh_with_current_controller
+
       @_rh_form_with_observed = false
 
       def self._form_with_entry

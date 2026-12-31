@@ -1010,7 +1010,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     for pred in [
         "eq", "not_eq", "in", "not_in", "gt", "gteq", "lt", "lteq",
         "matches", "does_not_match", "between", "eq_any", "in_any",
-        "asc", "desc", "count", "sum", "minimum", "maximum", "average", "as",
+        "asc", "desc", "count", "sum", "minimum", "maximum", "average", "lower", "as",
     ] {
         arel_attribute.instance_methods.insert(Symbol::from(pred), arel_node.clone());
     }

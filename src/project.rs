@@ -8377,18 +8377,25 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
         for lc in &app.library_classes {
             anchors.entry(crate::emit::ruby::library_file_anchor(lc.name.0.as_str(), app)).or_default().push(lc.name.0.as_str());
         }
-        let through = |anchor: &str| -> Option<String> {
-            let names = anchors.get(anchor)?;
-            names
+        let through_chain = |anchor: &str| -> Vec<String> {
+            let Some(names) = anchors.get(anchor) else { return Vec::new() };
+            let mut matches: Vec<(&str, String)> = names
                 .iter()
-                .filter_map(|name| {
+                .flat_map(|name| {
                     autoloaded
                         .iter()
-                        .filter(|(constant, _)| *name == constant || name.starts_with(&format!("{constant}::")))
-                        .max_by_key(|(constant, _)| constant.len())
+                        .filter(move |(constant, _)| *name == constant || name.starts_with(&format!("{constant}::")))
+                        .map(|(constant, target)| (constant.as_str(), anchor_of(target)))
                 })
-                .max_by_key(|(constant, _)| constant.len())
-                .map(|(_, target)| anchor_of(target))
+                .collect();
+            matches.sort_by_key(|(constant, _)| constant.len());
+            let mut out: Vec<String> = Vec::new();
+            for (_, prog) in matches {
+                if !out.contains(&prog) {
+                    out.push(prog);
+                }
+            }
+            out
         };
         for (path, content) in files.iter_mut() {
             let Some(rel) = path.strip_prefix("app/").and_then(|p| p.strip_suffix(".rb")) else { continue };
@@ -8399,24 +8406,33 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
             // Not the program this file's own declarations load from: it is the one loading it, and requiring it again
             // is a no-op that leaves a class its constants name undefined (Doorkeeper's `ADAPTERS_MAPPING` of the
             // generator classes its own source file declares above it).
-            let own = through(rel);
+            let own = through_chain(rel).into_iter().last();
             let mut changed = false;
-            let lines: Vec<String> = content
-                .lines()
-                .map(|line| {
-                    let target = line
-                        .strip_prefix("require_relative \"")
-                        .and_then(|l| l.strip_suffix('"'))
-                        .map(|r| normalize_source(&format!("{dir}/{r}")));
-                    match target.as_deref().and_then(through).filter(|program| own.as_ref() != Some(program)) {
-                        Some(program) => {
-                            changed = true;
-                            format!("RoundhouseAutoload.require_gem_file({program:?})")
+            let mut emitted_gem_requires: crate::det::HashSet<String> = Default::default();
+            let mut lines: Vec<String> = Vec::new();
+            for line in content.lines() {
+                let target = line
+                    .strip_prefix("require_relative \"")
+                    .and_then(|l| l.strip_suffix('"'))
+                    .map(|r| normalize_source(&format!("{dir}/{r}")));
+                let programs_for_target: Vec<String> = target
+                    .as_deref()
+                    .map(&through_chain)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|program| own.as_ref() != Some(program))
+                    .collect();
+                if programs_for_target.is_empty() {
+                    lines.push(line.to_string());
+                } else {
+                    changed = true;
+                    for program in programs_for_target {
+                        if emitted_gem_requires.insert(program.clone()) {
+                            lines.push(format!("RoundhouseAutoload.require_gem_file({program:?})"));
                         }
-                        None => line.to_string(),
                     }
-                })
-                .collect();
+                }
+            }
             if changed {
                 *content = lines.join("\n") + "\n";
             }
@@ -11890,7 +11906,20 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         .collect::<std::collections::BTreeMap<_, _>>()
         .into_iter()
         .collect();
-    if !helper_consts.is_empty() || !helper_method_owners.is_empty() {
+    let controller_helper_methods: Vec<String> = app
+        .view_visible_controller_methods
+        .iter()
+        .map(|m| m.as_str().to_string())
+        .chain(
+            app.helper_method_index
+                .iter()
+                .filter(|(_, owner)| app.controllers.iter().any(|c| &c.name == *owner))
+                .map(|(method, _)| method.as_str().to_string()),
+        )
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !helper_consts.is_empty() || !helper_method_owners.is_empty() || !controller_helper_methods.is_empty() {
         body.push_str(
             "\nif defined?(ActionController::Base) && ActionController::Base.respond_to?(:register_helpers)\n  ActionController::Base.register_helpers(*[\n",
         );
@@ -11901,7 +11930,11 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         for (method, owner) in &helper_method_owners {
             writeln!(body, "    {method:?} => ({owner} if defined?({owner})),").unwrap();
         }
-        body.push_str("  })\nend\n");
+        body.push_str("  }, controller_methods: [\n");
+        for method in &controller_helper_methods {
+            writeln!(body, "    {method:?},").unwrap();
+        }
+        body.push_str("  ])\nend\n");
     }
 
     if let Some((_, content)) = files.iter_mut().find(|(p, _)| p == "app/models.rb") {

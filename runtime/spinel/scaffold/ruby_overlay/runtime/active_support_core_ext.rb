@@ -231,6 +231,24 @@ class SafeString < String
     String.instance_method(:concat).bind_call(self, value.to_s)
   end
 
+  # ActionView::OutputBuffer / ViewComponent compatibility: temporarily swap
+  # buffer contents while yielding, returning what was accumulated and
+  # restoring the prior contents in `ensure`.
+  def with_buffer(buf = nil)
+    new_buf = buf.nil? ? +"" : buf.to_s
+    old = dup
+    old_safe = @html_safe
+    String.instance_method(:replace).bind_call(self, new_buf)
+    @html_safe = true
+    begin
+      yield
+      dup
+    ensure
+      String.instance_method(:replace).bind_call(self, old)
+      @html_safe = old_safe
+    end
+  end
+
   # Rails' `SafeBuffer#<<` / `concat` / `replace` / `insert` / `prepend` / `[]=`:
   # escape untrusted writes while the buffer is safe, matching `safe_string_spinel.rb`.
   def <<(other)
@@ -2446,7 +2464,7 @@ if defined?(ActiveSupport::Notifications)
           end
           if @monotonic
             @listener.call(name, start, finish, nil, payload)
-          elsif @listener.arity == 1
+          elsif (@listener.respond_to?(:arity) ? @listener.arity : @listener.method(:call).arity) == 1
             cpu_ms = Thread.current[:active_support_event_cpu_ms] || 0.0
             gc_ms = Thread.current[:active_support_event_gc_ms] || 0.0
             @listener.call(Event.new(name, Time.at(wall + start), Time.at(wall + finish), nil, payload, finish - start, cpu_ms, gc_ms))
