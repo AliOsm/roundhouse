@@ -33,6 +33,8 @@ fn helper_app(view_body: Expr) -> App {
         locals: Row::default(),
         body: view_body,
         strict_locals: None,
+        strict_kwrest: None,
+        header_strict_locals: Vec::new(),
         analysis_only: false,
         broadcast_locals: Vec::new(),
         any_record: false,

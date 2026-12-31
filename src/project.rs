@@ -1831,6 +1831,37 @@ fn report_block_render_partials(app: &App, target: BuildTarget) {
     }
 }
 
+/// Strict-locals `**kwrest` (`<%# locals: (..., **attrs) %>`) is supported
+/// only on the Ruby-family view targets (`Blog | Ruby | Jruby | Spinel |
+/// Futamura`). Refuse it explicitly on all other targets.
+fn report_strict_kwrest_partials(app: &App, target: BuildTarget) {
+    if matches!(
+        target,
+        BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Futamura
+    ) {
+        return;
+    }
+    for view in &app.views {
+        if view.strict_kwrest.is_none() {
+            continue;
+        }
+        let mut d = crate::diagnostic::Diagnostic::unsupported(
+            view.body.span,
+            Some(crate::ident::Symbol::from(target.as_str())),
+            "strict locals **kwrest",
+            format!(
+                "`{}` declares strict locals `**kwrest`, which target `{}` does not support",
+                view.name.as_str(),
+                target.as_str(),
+            ),
+        );
+        if app.unreachable_views.contains(&view.name) {
+            d.severity = crate::diagnostic::Severity::Warning;
+        }
+        emit::diagnostics::push(d);
+    }
+}
+
 /// Off the ruby family a target wraps every html response in
 /// `layouts/application` when the app has it, and in nothing when it
 /// does not; it has no layout per controller or action. A render that
@@ -5459,6 +5490,7 @@ fn target_files_inner(
     report_tzinfo_reads(app, target);
     report_seed_helpers(app, target);
     report_block_render_partials(app, target);
+    report_strict_kwrest_partials(app, target);
     report_current_page_calls(app, target);
     report_view_request_reads(app, target);
     report_time_tag_calls(app, target);

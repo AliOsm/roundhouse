@@ -861,6 +861,11 @@ fn unmodeled_block_renders(app: &App) -> Vec<Diagnostic> {
         };
         let full = format!("{dir}/_{base}");
         let partial = app.views.iter().find(|v| v.name.as_str() == full)?;
+        if matches!(locals, Some(crate::lower::view::LayoutLocals::Dynamic(_)))
+            && partial.strict_locals.is_none()
+        {
+            return Some("dynamic `locals:` with a block render is only modeled for partials declaring strict locals (`<%# locals: (...) %>`)");
+        }
         let (mut count, mut in_block) = (0, false);
         yields(&partial.body, false, &mut count, &mut in_block);
         if count != 1 || in_block {
@@ -880,9 +885,12 @@ fn unmodeled_block_renders(app: &App) -> Vec<Diagnostic> {
             }
             return None;
         };
-        let passed = locals.is_some_and(|ls| {
-            ls.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == record.as_str()))
-        });
+        let passed = match locals {
+            Some(crate::lower::view::LayoutLocals::Literal(ls)) => ls.iter().any(|(k, _)| {
+                matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == record.as_str())
+            }),
+            _ => false,
+        };
         if passed {
             return Some("the partial's yielded body rides its record local, which this render also passes");
         }
@@ -900,6 +908,152 @@ fn unmodeled_block_renders(app: &App) -> Vec<Diagnostic> {
     for view in &app.views {
         let dir = view.name.as_str().rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         visit(&view.body, dir, &reason, &mut out);
+    }
+    out
+}
+
+/// Collection renders targeting a partial that declares strict locals `**kwrest`
+/// are refused: Rails unsets `@strict_local_keys` when a keyrest exists, leaking
+/// implicit `<as>`, `<as>_counter`, and `<as>_iteration` locals into `**kwrest`.
+fn collection_renders_of_kwrest_partials(app: &App) -> Vec<Diagnostic> {
+    use crate::lower::view::{classify_render_partial, RenderPartial};
+    let kwrest_partials: crate::det::HashSet<&str> = app
+        .views
+        .iter()
+        .filter(|v| v.strict_kwrest.is_some())
+        .map(|v| v.name.as_str())
+        .collect();
+    if kwrest_partials.is_empty() {
+        return Vec::new();
+    }
+    let resolve = |partial: &str, caller_dir: &str| -> String {
+        match partial.rsplit_once('/') {
+            Some((d, b)) => format!("{d}/_{}", b.trim_start_matches('_')),
+            None if caller_dir.is_empty() => format!("_{}", partial.trim_start_matches('_')),
+            None => format!("{caller_dir}/_{}", partial.trim_start_matches('_')),
+        }
+    };
+    let check_kwargs_collection = |e: &Expr, caller_dir: &str| -> Option<String> {
+        let ExprNode::Send { method, args, .. } = &*e.node else { return None };
+        let is_render = matches!(method.as_str(), "render" | "render_to_string")
+            || matches!(method.as_str(), "append" | "prepend" | "replace" | "update" | "before" | "after" | "action" | "append_all" | "prepend_all" | "replace_all" | "update_all" | "before_all" | "after_all" | "action_all");
+        if !is_render {
+            return None;
+        }
+        for a in args {
+            let ExprNode::Hash { entries, .. } = &*a.node else { continue };
+            let mut partial = None;
+            let mut has_collection = false;
+            for (k, v) in entries {
+                let ExprNode::Lit { value: crate::expr::Literal::Sym { value } } = &*k.node else { continue };
+                match value.as_str() {
+                    "partial" => {
+                        if let ExprNode::Lit { value: crate::expr::Literal::Str { value: p } } = &*v.node {
+                            partial = Some(p.as_str());
+                        }
+                    }
+                    "collection" => has_collection = true,
+                    _ => {}
+                }
+            }
+            if has_collection && let Some(p) = partial {
+                return Some(resolve(p, caller_dir));
+            }
+        }
+        None
+    };
+    let mut out = Vec::new();
+    let msg = "collection renders targeting a partial declaring strict locals `**kwrest` are not supported";
+    fn visit_view(
+        e: &Expr,
+        caller_dir: &str,
+        kwrest_partials: &crate::det::HashSet<&str>,
+        resolve: &dyn Fn(&str, &str) -> String,
+        check_kwargs_collection: &dyn Fn(&Expr, &str) -> Option<String>,
+        msg: &str,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        if !e.span.is_synthetic() {
+            let mut target = None;
+            if let ExprNode::Send { recv, method, args, block, .. } = &*e.node
+                && let Some(rp) = classify_render_partial(
+                    recv.as_ref(),
+                    method.as_str(),
+                    args,
+                    block.as_ref(),
+                    &|_| true,
+                    &|_| false,
+                )
+            {
+                target = match rp {
+                    RenderPartial::Collection { name, .. } => {
+                        Some(format!("{name}/_{}", crate::naming::singularize(name)))
+                    }
+                    RenderPartial::Association { method, .. } => {
+                        Some(format!("{method}/_{}", crate::naming::singularize(method)))
+                    }
+                    RenderPartial::TypedCollection { partial, .. } => Some(resolve(&partial, caller_dir)),
+                    RenderPartial::CollectionNamed { partial, .. } => Some(resolve(partial, caller_dir)),
+                    _ => None,
+                };
+            }
+            if target.is_none() {
+                target = check_kwargs_collection(e, caller_dir);
+            }
+            if let Some(t) = target
+                && kwrest_partials.contains(t.as_str())
+            {
+                out.push(Diagnostic::unsupported(
+                    e.span,
+                    None,
+                    "collection render with **kwrest partial",
+                    msg,
+                ));
+            }
+        }
+        e.node.for_each_child(&mut |c| {
+            visit_view(c, caller_dir, kwrest_partials, resolve, check_kwargs_collection, msg, out)
+        });
+    }
+    for view in &app.views {
+        let dir = view.name.as_str().rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        visit_view(&view.body, dir, &kwrest_partials, &resolve, &check_kwargs_collection, msg, &mut out);
+    }
+    fn visit_non_view(
+        e: &Expr,
+        caller_dir: &str,
+        kwrest_partials: &crate::det::HashSet<&str>,
+        check_kwargs_collection: &dyn Fn(&Expr, &str) -> Option<String>,
+        msg: &str,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        if !e.span.is_synthetic()
+            && let Some(t) = check_kwargs_collection(e, caller_dir)
+            && kwrest_partials.contains(t.as_str())
+        {
+            out.push(Diagnostic::unsupported(
+                e.span,
+                None,
+                "collection render with **kwrest partial",
+                msg,
+            ));
+        }
+        e.node.for_each_child(&mut |c| {
+            visit_non_view(c, caller_dir, kwrest_partials, check_kwargs_collection, msg, out)
+        });
+    }
+    for controller in &app.controllers {
+        let dir = crate::naming::snake_case(
+            controller.name.0.as_str().strip_suffix("Controller").unwrap_or(controller.name.0.as_str()),
+        );
+        for action in controller.actions() {
+            visit_non_view(&action.body, &dir, &kwrest_partials, &check_kwargs_collection, msg, &mut out);
+        }
+    }
+    for lc in &app.library_classes {
+        for m in lc.methods() {
+            visit_non_view(&m.body, "", &kwrest_partials, &check_kwargs_collection, msg, &mut out);
+        }
     }
     out
 }
@@ -1723,6 +1877,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     // evidence; this does not widen the general library diagnostic policy.
     out.extend(super::alba::diagnose(app));
     out.extend(unmodeled_block_renders(app));
+    out.extend(collection_renders_of_kwrest_partials(app));
     out.extend(unmodeled_object_renders(app));
     out.extend(unlowered_form_record_lists(app));
     out.extend(unmodeled_computed_partial_renders(app));

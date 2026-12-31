@@ -453,18 +453,34 @@ fn interpret_render_call(
         }
     }
 
-    // Named partial: `render "name", k: v, k: v` or `render "name"`.
-    if let ExprNode::Lit { value: Literal::Str { value: name } } = &*first.node {
-        let partial = resolve_partial_path(name, current_view);
-        let mut locals = HashMap::default();
-        for a in &args[1..] {
-            if let ExprNode::Hash { entries, .. } = &*a.node {
+    // Extract literal Symbol-keyed entries from a Hash, KeywordSplat, or
+    // `.merge(...)` chain so splatted partial renders still seed typed locals.
+    fn collect_literal_hash_locals(expr: &Expr, locals: &mut HashMap<Symbol, Ty>) {
+        match &*expr.node {
+            ExprNode::Hash { entries, .. } => {
                 for (k, v) in entries {
                     if let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node {
                         locals.insert(key.clone(), v.ty.clone().unwrap_or(Ty::Untyped));
                     }
                 }
             }
+            ExprNode::KeywordSplat { value } => collect_literal_hash_locals(value, locals),
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "merge" && args.len() == 1 =>
+            {
+                collect_literal_hash_locals(r, locals);
+                collect_literal_hash_locals(&args[0], locals);
+            }
+            _ => {}
+        }
+    }
+
+    // Named partial: `render "name", k: v, k: v` or `render "name"`.
+    if let ExprNode::Lit { value: Literal::Str { value: name } } = &*first.node {
+        let partial = resolve_partial_path(name, current_view);
+        let mut locals = HashMap::default();
+        for a in &args[1..] {
+            collect_literal_hash_locals(a, &mut locals);
         }
         return Some((Symbol::from(partial.as_str()), locals));
     }
@@ -497,15 +513,7 @@ fn interpret_render_call(
                     }
                 }
                 "locals" => {
-                    if let ExprNode::Hash { entries: loc_entries, .. } = &*v.node {
-                        for (lk, lv) in loc_entries {
-                            if let ExprNode::Lit { value: Literal::Sym { value: loc_key } } =
-                                &*lk.node
-                            {
-                                locals.insert(loc_key.clone(), lv.ty.clone().unwrap_or(Ty::Untyped));
-                            }
-                        }
-                    }
+                    collect_literal_hash_locals(v, &mut locals);
                 }
                 "collection" => {
                     collection_ty = v.ty.clone();

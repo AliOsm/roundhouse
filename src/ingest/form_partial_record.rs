@@ -22,24 +22,51 @@ pub(super) fn add(app: &mut App) {
     let (named, object_only) = named_partials(app);
     let indexed = indexed_partials(app, &named);
     let mut added: Vec<(String, Symbol)> = Vec::new();
+    let mut object_partials: crate::det::HashSet<(String, Symbol)> =
+        named.iter().cloned().collect();
     for view in &mut app.views {
         let own_dir = view.name.as_str().rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
         let mut found = Vec::new();
+        let mut seeded = Vec::new();
         let scope = Scope { own_dir: &own_dir, named: &named, object_only: &object_only, indexed: &indexed };
-        scopes(&mut view.body, &scope, &mut found);
-        // A partial's own builder is a local: what it forwards is bound from the partial's caller.
-        if let Some((_, base)) = view.name.as_str().rsplit_once('/').filter(|(_, b)| b.starts_with('_')) {
-            let own = format!("{own_dir}/{base}");
-            for (_, local) in named.iter().filter(|(name, _)| *name == own) {
-                renders(&mut view.body, local, None, &scope, true, &mut found);
-            }
-        }
+        scopes(&mut view.body, &scope, &mut found, &mut seeded);
         for (path, local) in found {
-            let (dir, base) = match path.rsplit_once('/') {
-                Some((d, b)) => (d.to_string(), b.to_string()),
-                None => (own_dir.clone(), path),
-            };
-            added.push((format!("{dir}/_{base}"), local));
+            added.push((partial_name(&path, &own_dir), local));
+        }
+        for (path, form_local) in seeded {
+            object_partials.insert((partial_name(&path, &own_dir), form_local));
+        }
+    }
+    // Fixpoint: every partial that received a form builder (via `form_with`,
+    // `form_for`, `fields_for`, or forwarding from another bound partial) may
+    // forward that builder to nested partials (shorthand, `partial:`, or
+    // `layout:`, including `**` keyword-splat merge chains).
+    let mut scanned: crate::det::HashSet<(String, Symbol)> = crate::det::HashSet::default();
+    loop {
+        let mut pending: Vec<(String, Symbol)> = object_partials
+            .iter()
+            .filter(|item| !scanned.contains(*item))
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            break;
+        }
+        pending.sort();
+        for (partial_view_name, local) in pending {
+            scanned.insert((partial_view_name.clone(), local.clone()));
+            for view in app.views.iter_mut().filter(|v| v.name.as_str() == partial_view_name) {
+                let own_dir = view.name.as_str().rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+                let mut found = Vec::new();
+                let mut seeded = Vec::new();
+                let scope = Scope { own_dir: &own_dir, named: &named, object_only: &object_only, indexed: &indexed };
+                renders(&mut view.body, &local, None, &scope, RenderOrigin::ForwardedPartial, &mut found, &mut seeded);
+                for (path, injected) in found {
+                    added.push((partial_name(&path, &own_dir), injected));
+                }
+                for (path, child_form) in seeded {
+                    object_partials.insert((partial_name(&path, &own_dir), child_form));
+                }
+            }
         }
     }
     for (name, local) in added {
@@ -57,6 +84,13 @@ pub(super) fn add(app: &mut App) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderOrigin {
+    FormScope,
+    FieldsFor,
+    ForwardedPartial,
+}
+
 struct Scope<'a> {
     own_dir: &'a str,
     /// The partials handed a builder's names, with the local the builder comes in.
@@ -72,8 +106,58 @@ fn partial_name(path: &str, own_dir: &str) -> String {
     format!("{dir}/_{base}")
 }
 
-/// `render "x", a: b` or `render partial: "x", locals: { a: b }`: the path and the locals.
-fn render_call(e: &Expr) -> Option<(&str, &[(Expr, Expr)])> {
+/// Collect all literal hash entries across a plain Hash, `KeywordSplat`,
+/// or `.merge(...)` chain.
+fn collect_literal_hash_entries<'a>(e: &'a Expr, out: &mut Vec<&'a (Expr, Expr)>) {
+    match &*e.node {
+        ExprNode::Hash { entries, .. } => out.extend(entries.iter()),
+        ExprNode::KeywordSplat { value } => collect_literal_hash_entries(value, out),
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "merge" && args.len() == 1 =>
+        {
+            collect_literal_hash_entries(r, out);
+            collect_literal_hash_entries(&args[0], out);
+        }
+        _ => {}
+    }
+}
+
+fn hash_entries_match(e: &Expr, pred: &impl Fn(&[(Expr, Expr)]) -> bool) -> bool {
+    match &*e.node {
+        ExprNode::Hash { entries, .. } => pred(entries),
+        ExprNode::KeywordSplat { value } => hash_entries_match(value, pred),
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "merge" && args.len() == 1 =>
+        {
+            hash_entries_match(&args[0], pred) || hash_entries_match(r, pred)
+        }
+        _ => false,
+    }
+}
+
+fn find_hash_entries_mut<'a>(
+    e: &'a mut Expr,
+    pred: &impl Fn(&[(Expr, Expr)]) -> bool,
+) -> Option<&'a mut Vec<(Expr, Expr)>> {
+    match &mut *e.node {
+        ExprNode::Hash { entries, .. } => pred(entries).then_some(entries),
+        ExprNode::KeywordSplat { value } => find_hash_entries_mut(value, pred),
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "merge" && args.len() == 1 =>
+        {
+            if hash_entries_match(&args[0], pred) {
+                find_hash_entries_mut(&mut args[0], pred)
+            } else {
+                find_hash_entries_mut(r, pred)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `render "x", a: b` or `render partial:/layout: "x", locals: { a: b }`
+/// (including `**` keyword-splat / `.merge` chains): the path and the literal locals.
+fn render_call(e: &Expr) -> Option<(&str, Vec<&(Expr, Expr)>)> {
     let ExprNode::Send { recv: None, method, args, .. } = &*e.node else { return None };
     if method.as_str() != "render" {
         return None;
@@ -82,17 +166,19 @@ fn render_call(e: &Expr) -> Option<(&str, &[(Expr, Expr)])> {
     match args.as_slice() {
         [first] => {
             let ExprNode::Hash { entries, kwargs: true } = &*first.node else { return None };
-            let path = entries.iter().find(|(k, _)| key(k, "partial"))?;
+            let path = entries.iter().find(|(k, _)| key(k, "partial") || key(k, "layout"))?;
             let locals = entries.iter().find(|(k, _)| key(k, "locals"))?;
-            match (&*path.1.node, &*locals.1.node) {
-                (ExprNode::Lit { value: Literal::Str { value } }, ExprNode::Hash { entries, .. }) => Some((value, entries)),
-                _ => None,
-            }
+            let ExprNode::Lit { value: Literal::Str { value } } = &*path.1.node else { return None };
+            let mut out = Vec::new();
+            collect_literal_hash_entries(&locals.1, &mut out);
+            (!out.is_empty()).then_some((value.as_str(), out))
         }
-        [path, locals] => match (&*path.node, &*locals.node) {
-            (ExprNode::Lit { value: Literal::Str { value } }, ExprNode::Hash { entries, kwargs: true }) => Some((value, entries)),
-            _ => None,
-        },
+        [path, locals] => {
+            let ExprNode::Lit { value: Literal::Str { value } } = &*path.node else { return None };
+            let mut out = Vec::new();
+            collect_literal_hash_entries(locals, &mut out);
+            (!out.is_empty()).then_some((value.as_str(), out))
+        }
         _ => None,
     }
 }
@@ -375,7 +461,7 @@ fn named_partials(app: &App) -> (Vec<(String, Symbol)>, Vec<String>) {
     }
 }
 
-fn scopes(e: &mut Expr, scope: &Scope<'_>, found: &mut Vec<(String, Symbol)>) {
+fn scopes(e: &mut Expr, scope: &Scope<'_>, found: &mut Vec<(String, Symbol)>, seeded: &mut Vec<(String, Symbol)>) {
     if let ExprNode::Send { recv: None, method, args, block: Some(block), .. } = &mut *e.node
         && matches!(method.as_str(), "form_with" | "form_for")
         && let ExprNode::Lambda { params, extra_params, body, .. } = &mut *block.node
@@ -393,7 +479,7 @@ fn scopes(e: &mut Expr, scope: &Scope<'_>, found: &mut Vec<(String, Symbol)>) {
             }),
             _ => None,
         });
-        renders(body, &param, model.as_deref(), scope, false, found);
+        renders(body, &param, model.as_deref(), scope, RenderOrigin::FormScope, found, seeded);
     }
     if let ExprNode::Send { method, block: Some(block), .. } = &mut *e.node
         && method.as_str() == "fields_for"
@@ -401,9 +487,9 @@ fn scopes(e: &mut Expr, scope: &Scope<'_>, found: &mut Vec<(String, Symbol)>) {
         && extra_params.is_empty()
         && let Some(param) = params.first().cloned()
     {
-        renders(body, &param, None, scope, true, found);
+        renders(body, &param, None, scope, RenderOrigin::FieldsFor, found, seeded);
     }
-    e.node.for_each_child_mut(&mut |c| scopes(c, scope, found));
+    e.node.for_each_child_mut(&mut |c| scopes(c, scope, found, seeded));
 }
 
 fn simple_ref(e: &Expr) -> Option<String> {
@@ -415,20 +501,56 @@ fn simple_ref(e: &Expr) -> Option<String> {
     }
 }
 
-/// `nested`: a `fields_for`'s builder, or one a partial forwards, whose render gains its locals only where they are followed.
-fn renders(e: &mut Expr, param: &Symbol, model: Option<&str>, scope: &Scope<'_>, nested: bool, found: &mut Vec<(String, Symbol)>) {
+/// Inspect render calls forwarding `param` into a child partial (plain Hash
+/// or base Hash inside a `KeywordSplat`/`.merge` chain, for shorthand,
+/// `partial:`, and `layout:` renders).
+fn renders(
+    e: &mut Expr,
+    param: &Symbol,
+    model: Option<&str>,
+    scope: &Scope<'_>,
+    origin: RenderOrigin,
+    found: &mut Vec<(String, Symbol)>,
+    seeded: &mut Vec<(String, Symbol)>,
+) {
     // Not inside a block that binds the same name: its `f` is not the builder.
     if let ExprNode::Lambda { params, .. } = &*e.node
         && params.contains(param)
     {
         return;
     }
-    e.node.for_each_child_mut(&mut |c| renders(c, param, model, scope, nested, found));
+    e.node.for_each_child_mut(&mut |c| renders(c, param, model, scope, origin, found, seeded));
     let ExprNode::Send { recv: None, method, args, .. } = &mut *e.node else { return };
     if method.as_str() != "render" {
         return;
     }
     let is_param = |v: &Expr| reads(v, param);
+    let has_param_entry = |entries: &[(Expr, Expr)]| {
+        entries.iter().any(|(k, v)| {
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { .. } }) && is_param(v)
+        })
+    };
+    let is_record = |v: &Expr| {
+        model.is_some_and(|m| simple_ref(v).as_deref() == Some(m))
+            || matches!(&*v.node, ExprNode::Send { recv: Some(r), method, .. } if method.as_str() == "object" && is_param(r))
+    };
+    // Check whether ANY literal hash entry across the whole locals expression
+    // already carries the record (before mutably borrowing the base Hash).
+    let has_record = match args.as_slice() {
+        [first, ..] if matches!(&*first.node, ExprNode::Hash { kwargs: true, .. }) => {
+            let ExprNode::Hash { entries, .. } = &*first.node else { return };
+            let Some((_, v)) = entries.iter().find(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "locals")) else { return };
+            let mut all = Vec::new();
+            collect_literal_hash_entries(v, &mut all);
+            all.iter().any(|(_, lv)| is_record(lv))
+        }
+        [_, locals] => {
+            let mut all = Vec::new();
+            collect_literal_hash_entries(locals, &mut all);
+            all.iter().any(|(_, lv)| is_record(lv))
+        }
+        _ => return,
+    };
     let (path, locals) = match args.as_mut_slice() {
         [first, ..] if matches!(&*first.node, ExprNode::Hash { kwargs: true, .. }) => {
             let ExprNode::Hash { entries, .. } = &mut *first.node else { return };
@@ -437,13 +559,13 @@ fn renders(e: &mut Expr, param: &Symbol, model: Option<&str>, scope: &Scope<'_>,
                 _ => None,
             });
             let Some((_, v)) = entries.iter_mut().find(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "locals")) else { return };
-            let ExprNode::Hash { entries, .. } = &mut *v.node else { return };
+            let Some(entries) = find_hash_entries_mut(v, &has_param_entry) else { return };
             (path, entries)
         }
         [path, locals] => {
             let ExprNode::Lit { value: Literal::Str { value: path } } = &*path.node else { return };
             let path = Some(path.clone());
-            let ExprNode::Hash { entries, kwargs: true } = &mut *locals.node else { return };
+            let Some(entries) = find_hash_entries_mut(locals, &has_param_entry) else { return };
             (path, entries)
         }
         _ => return,
@@ -454,15 +576,14 @@ fn renders(e: &mut Expr, param: &Symbol, model: Option<&str>, scope: &Scope<'_>,
     }) else {
         return;
     };
-    // Not when a local is already the record (the form's `model:` or `f.object`): the binding reads that one.
-    let is_record = |v: &Expr| {
-        model.is_some_and(|m| simple_ref(v).as_deref() == Some(m))
-            || matches!(&*v.node, ExprNode::Send { recv: Some(r), method, .. } if method.as_str() == "object" && is_param(r))
-    };
-    let has_record = locals.iter().any(|(_, v)| is_record(v));
     let with_names = path.as_ref().is_some_and(|p| scope.named.contains(&(partial_name(p, scope.own_dir), form_local.clone())));
-    if nested && !with_names || path.as_ref().is_some_and(|p| scope.object_only.contains(&partial_name(p, scope.own_dir))) {
+    if (origin == RenderOrigin::FieldsFor && !with_names)
+        || path.as_ref().is_some_and(|p| scope.object_only.contains(&partial_name(p, scope.own_dir)))
+    {
         return;
+    }
+    if let Some(p) = &path {
+        seeded.push((p.clone(), form_local.clone()));
     }
     let span = Span::synthetic();
     let mut hand = |local: String, method: &str| {
