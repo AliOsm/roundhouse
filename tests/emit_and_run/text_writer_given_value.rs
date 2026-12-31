@@ -19,6 +19,10 @@ const SCHEMA: &str = r#"  create_table "notes", force: :cascade do |t|
     t.string "rank"
     t.string "level"
   end
+
+  create_table "reports", force: :cascade do |t|
+    t.string "title"
+  end
 "#;
 const BASE: &str = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n";
 const NOTE: &str = r#"class Note < ApplicationRecord
@@ -78,6 +82,18 @@ const TICKET: &str = r#"class Ticket < ApplicationRecord
   end
 end
 "#;
+
+/// On the table its abstract parent names, its columns' writers are generated over that parent's.
+const BASE_REPORT: &str = r#"class BaseReport < ApplicationRecord
+  self.abstract_class = true
+  self.table_name = "reports"
+
+  def title=(value)
+    self[:title] = value.to_s
+  end
+end
+"#;
+const REPORT: &str = "class Report < BaseReport\nend\n";
 
 const CHECKS: &str = r##"
 def check(name, got, want)
@@ -139,6 +155,12 @@ check "no number", ticket.valid?, false
 ticket.update!(rank: 8)
 check "a number again", [ticket.rank, ticket.reload.rank], ["8", "8"]
 check "a declared one", [ticket.level, ticket.reload.level], ["t", "t"]
+
+report = Report.create!
+report.update!(title: true)
+check "over its parent's", report.reload.title, "true"
+report.title = false
+check "and assigned", report.tap(&:save!).reload.title, "false"
 "##;
 
 fn app() -> Overlay {
@@ -149,6 +171,8 @@ fn app() -> Overlay {
         .write("app/models/note.rb", NOTE)
         .write("app/models/memo.rb", MEMO)
         .write("app/models/ticket.rb", TICKET)
+        .write("app/models/base_report.rb", BASE_REPORT)
+        .write("app/models/report.rb", REPORT)
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
 }
 
@@ -172,7 +196,7 @@ ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:"
 ActiveRecord::Schema.verbose = false
 ActiveRecord::Schema.define do
 {SCHEMA}end
-{BASE}{BODIED}{NOTE}{MEMO}{TICKET}{CHECKS}"#
+{BASE}{BODIED}{NOTE}{MEMO}{TICKET}{BASE_REPORT}{REPORT}{CHECKS}"#
     );
     let Some(out) = prerequisite::output_of(std::process::Command::new("ruby").args(["-e", &script])) else {
         return;

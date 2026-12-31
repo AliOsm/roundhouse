@@ -7952,6 +7952,7 @@ pub(crate) fn app_writer_casts_below(model: &Model, col: &Column) -> bool {
         !crate::emit::ruby::expr::spinel_app_emit_enabled()
             && !col.primary_key
             && matches!(col.col_type, ColumnType::String { .. } | ColumnType::Text)
+            && (app_defines_writer(model, &col.name) || !super::writes_over_parents(&model.name))
             // A coder's text or a ciphertext: its writer makes that of what it is given.
             && !slot.is_json()
             && slot.encrypt_value(nil_lit()).is_none()
