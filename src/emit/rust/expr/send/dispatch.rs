@@ -359,6 +359,7 @@ pub(super) fn dispatch_method_by_recv_ty(
     };
     match recv_ty {
         Some(Ty::Array { elem }) => match method {
+            "dup" | "clone" if args.is_empty() => Some(format!("{recv_s}.clone()")),
             // An element that is never nil or false makes `none?` mean no elements at all
             "none?" if args.is_empty() && matches!(**elem, Ty::Str | Ty::Int | Ty::Float | Ty::Sym) => {
                 Some(format!("{recv_s}.is_empty()"))

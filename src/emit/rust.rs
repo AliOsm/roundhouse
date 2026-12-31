@@ -27,12 +27,36 @@ pub use runtime_method::emit_method;
 /// Render a library unit with the same cross-class constructor signatures
 /// used in project emission.
 pub fn emit_library_classes(classes: &[crate::dialect::LibraryClass]) -> Result<String, String> {
+    emit_library_classes_with_imports(classes, "")
+}
+
+/// Include generic types provided by the embedding Rust program in the
+/// library's type registry. Their method bodies live outside this unit.
+pub fn emit_library_classes_with_imports(
+    classes: &[crate::dialect::LibraryClass],
+    imports: &str,
+) -> Result<String, String> {
     let mut classes = classes.to_vec();
     let registry = decide::str_color::build_registry(&classes, &[]);
     decide::str_color::color_classes(&mut classes, &registry);
     crate::analyze::mutates_self::propagate(&mut classes);
     decide::decide_classes(&mut classes);
-    let ctx = collect_global_class_methods(&[], None, None, &[], &[], &[], &classes);
+    let mut ctx = collect_global_class_methods(&[], None, None, &[], &[], &[], &classes);
+    if !imports.is_empty() {
+        for (owner, methods) in crate::rbs::parse_app_signatures(imports)? {
+            if classes.iter().any(|c| c.name == owner) {
+                continue;
+            }
+            let Some(binder) = methods.values().find_map(|ty| ty.class_binder(&owner)) else { continue };
+            let name = owner.0.as_str().rsplit("::").next().unwrap();
+            let info = ctx::GenericClass { arity: binder.names.len(), ..Default::default() };
+            if classes.iter().any(|c| c.name.0.as_str().rsplit("::").next() == Some(name))
+                || ctx.generic_classes.insert(name.to_owned(), info).is_some()
+            {
+                return Err(format!("ambiguous generic import {name}"));
+            }
+        }
+    }
     expr::with_emit_ctx(ctx, || {
         classes.iter().map(library::emit_library_class).collect()
     })
