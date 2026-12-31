@@ -20827,7 +20827,7 @@ pub(crate) fn apply_boolean_lowering(lcs: &mut [LibraryClass], app: &App) {
 pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &App) {
     apply_enum_raw_input_lowering(lcs, app);
     apply_string_keyed_attrs_lowering(lcs, app);
-    apply_marshal_of_late_defaults(lcs, app);
+    apply_marshal_of_late_defaults(lcs);
     apply_datetime_text_cast_lowering(lcs, app);
     apply_dynamic_human_attribute_name(lcs, app);
     apply_model_filter_attributes(lcs, app);
@@ -21322,36 +21322,32 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
     }
 }
 
-/// `Marshal` writes a record's ivars, so a default not run yet runs first: each copy would run its own. Rails writes the
-/// attributes' values.
-fn apply_marshal_of_late_defaults(lcs: &mut [LibraryClass], app: &App) {
-    let waiting = crate::lower::association_built::models_with_late_defaults(app);
-    if waiting.is_empty() {
+/// `Marshal` writes a record's ivars, so a default not run yet runs first: each copy would run its own. Whatever writes
+/// the record, a method of the app's too, Ruby asks for a `marshal_dump` before.
+fn apply_marshal_of_late_defaults(lcs: &mut [LibraryClass]) {
+    if !super::expr::carries_body_statements() {
         return;
     }
-    // One of the app's own may read the ivars itself.
-    for lc in lcs.iter_mut().filter(|lc| waiting.contains(&lc.name)) {
-        for m in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Instance && matches!(m.name.as_str(), "marshal_dump" | "_dump")) {
-            crate::lower::association_built::take_first(&mut m.body, None);
-        }
-    }
-    let methods = crate::analyze::SourceMethodIndex::new(app);
-    for model in app.models.iter().filter(|model| waiting.contains(&model.name)) {
-        let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else { continue };
-        if lc.methods().any(|m| m.receiver == MethodReceiver::Instance && matches!(m.name.as_str(), "marshal_dump" | "marshal_load" | "_dump")) {
+    for lc in lcs.iter_mut().filter(|lc| lc.methods().any(|m| m.name.as_str() == "_take_late_defaults")) {
+        let class = lc.name.0.clone();
+        let own = lc.methods_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "respond_to?");
+        let name = own.as_ref().and_then(|m| m.params.first()).map_or("name", |param| param.name.as_str());
+        // `respond_to?(...)` names nothing to ask.
+        if !name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
             continue;
         }
-        let source = if methods.instance_method(&model.name, "marshal_dump") {
-            "def marshal_dump\n  _take_late_defaults\n  super\nend\n"
-        } else if methods.instance_method(&model.name, "_dump") {
-            "def _dump(level)\n  _take_late_defaults\n  super\nend\n"
-        } else {
-            "def marshal_dump\n  _take_late_defaults\n  instance_variables.to_h { |name| [name, instance_variable_get(name)] }\nend\n\
-             def marshal_load(values)\n  values.each { |name, value| instance_variable_set(name, value) }\nend\n"
-        };
-        for mut method in crate::runtime_src::parse_methods(source).expect("the Marshal methods parse") {
-            method.enclosing_class = Some(lc.name.0.clone());
-            lc.add_method(method);
+        let source = format!("def respond_to?({name}, all = false)\n  _take_late_defaults if {name} == :marshal_dump\n  super\nend\n");
+        let mut method = crate::runtime_src::parse_methods(&source).expect("`respond_to?` parses").remove(0);
+        match own {
+            Some(own) => {
+                let ExprNode::Seq { exprs } = &mut *method.body.node else { continue };
+                exprs[1] = own.body.clone();
+                own.body = method.body;
+            }
+            None => {
+                method.enclosing_class = Some(class);
+                lc.add_method(method);
+            }
         }
     }
 }

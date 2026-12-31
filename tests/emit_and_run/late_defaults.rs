@@ -79,6 +79,12 @@ const SCHEMA: &str = r#"  create_table "rooms", force: :cascade do |t|
     t.datetime "stamped_at"
   end
 
+  create_table "tallies", force: :cascade do |t|
+    t.string "owner_name"
+    t.string "name"
+    t.integer "pos"
+  end
+
   create_table "covers", force: :cascade do |t|
     t.string "type"
     t.integer "room_id"
@@ -236,6 +242,9 @@ end
 /// A subclass alone has the default, and its base holds nothing.
 const BOLT: &str = "class Bolt < Badge2\n  attribute :code, default: -> { Log.said(\"code\", \"c\") }\nend\n";
 const BADGE2: &str = "class Badge2 < ApplicationRecord\n  self.table_name = \"bolts\"\n  belongs_to :room, optional: true\nend\n";
+/// In a list of two models' that have the same name, by another key than their id.
+const TALLY: &str = "class Tally < ApplicationRecord\n  attribute :pos, default: -> { Log.said(\"pos\", 1) }\nend\n";
+const DESK: &str = "class Desk < ApplicationRecord\n  self.table_name = \"rooms\"\n  has_many :tallies, primary_key: :title, foreign_key: :owner_name\nend\n";
 /// A subclass whose last default for the column is no lambda.
 const COVER: &str = "class Cover < ApplicationRecord\n  belongs_to :room, optional: true\nend\n";
 const CAP: &str = "class Cap < Cover\n  attribute :code, default: -> { Log.said(\"cap\", \"c\") }\n  attribute :code, default: \"plain\"\nend\n";
@@ -273,6 +282,7 @@ const ROOM: &str = r#"class Room < ApplicationRecord
   has_many :bolts
   has_many :covers
   has_many :stamps, as: :holder
+  has_many :tallies, primary_key: :title, foreign_key: :owner_name
   accepts_nested_attributes_for :bolts, :covers
 
   def self.pushed
@@ -280,6 +290,19 @@ const ROOM: &str = r#"class Room < ApplicationRecord
     room.gauges << Gauge.new
     room.gauges = room.gauges.to_a + [Gauge.new]
     room.gauges.length
+  end
+
+  def self.tallied(at_desk, way)
+    owner = at_desk ? Desk.create!(title: "o") : Room.create!(title: "o")
+    tally =
+      case way
+      when "new" then owner.tallies.new
+      when "build" then owner.tallies.build(name: "n")
+      when "block" then owner.tallies.new { |made| made.name = "b" }
+      end
+    tally.pos = 7
+    tally.save!
+    [tally.pos, tally.owner_name]
   end
 
   def self.capped = create!(title: "c", covers_attributes: [{ name: "x" }]).covers.map(&:name)
@@ -442,6 +465,7 @@ end
 Log.taken
 check "not run by a new owner's list", [Room.pushed, Log.taken], [3, []]
 check "a default its subclass declares again", [Room.capped, Cap.new.code, Log.taken], [["x"], "plain", []]
+check "one of two owners' list", [true, false].flat_map { |at_desk| ["new", "build", "block"].map { |way| [Room.tallied(at_desk, way), Log.taken] } }, [[[7, "o"], ["pos"]]] * 6
 check "a scope's value, nil given", ["nil", "narrowed nil"].map { |way| Room.create!(title: "s").stamped(way) }, [[nil, 2020]] * 2
 check "a scope's value, by a writer", ["writer", "narrowed writer", "created writer"].map { |way| Room.create!(title: "s").stamped(way) }, [["scoped", 2024]] * 3
 check "an `as:` list's owner", [{ holder: nil }, { holder: other }, { holder_id: 0, holder_type: "Wire" }].map { |given| room.held_by(given) }, [[true, "Room"]] * 3
@@ -547,6 +571,24 @@ lamp.inspect
 check "run by inspect", Log.taken, ALL
 "##;
 
+/// Each has its own way to be written or read, which goes before what runs the default.
+const CRATE: &str = "class Crate < ApplicationRecord\n  self.table_name = \"covers\"\n  attribute :code, default: -> { Log.said(\"crate\", \"c#{Log.count}\") }\n  attr_accessor :hook, :read\n\n  def respond_to?(asked, all = false) = asked == :hooked || super\nend\n";
+const PARCEL: &str = r#"class Parcel < Crate
+  def _dump(level) = code
+
+  def self._load(text) = new(code: text).tap { |made| made.read = "_load #{text}" }
+end
+"#;
+const PACKET: &str = r#"class Packet < Parcel
+  def marshal_dump = [code]
+
+  def marshal_load(values)
+    @read = "marshal_load #{values.first}"
+  end
+end
+"#;
+const LOOSE: &str = "class Loose < Crate\n  def marshal_load(values)\n    raise \"not what wrote it\"\n  end\nend\n";
+
 /// A record written by Marshal has its values, not the default still to be run. Not on Rails, whose Marshal takes no model
 /// that `normalizes` with a lambda.
 const MARSHAL: &str = r##"Log.taken
@@ -554,6 +596,9 @@ lamp = Marshal.load(Marshal.dump(Lamp.new))
 check "marshalled", [lamp.code, Log.taken], ["c", ALL]
 bytes = Marshal.dump(Dumped.new)
 check "its own marshal_dump", [Marshal.load(bytes).code, Marshal.load(bytes).code, Log.taken], ["d0", "d0", ["dumped"]]
+twice = ->(record) { Marshal.dump(record).then { |text| [text, text] }.map { |text| Marshal.load(text).then { |made| made.read || made.code } }.uniq + Log.taken }
+check "its subclasses'", [Crate, Loose].map { |model| twice.(model.new) }, [["c0", "crate"]] * 2
+check "its subclasses' own", [Parcel, Packet].map { |model| twice.(model.new.tap { |made| made.hook = proc { 1 } }) }, [["_load c0", "crate"], ["marshal_load c0", "crate"]]
 "##;
 
 fn app() -> Overlay {
@@ -585,12 +630,20 @@ fn app() -> Overlay {
         .write("app/models/cover.rb", COVER)
         .write("app/models/cap.rb", CAP)
         .write("app/models/stamp.rb", STAMP)
+        .write("app/models/tally.rb", TALLY)
+        .write("app/models/desk.rb", DESK)
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
 }
 
 #[test]
 fn a_computed_default_waits_for_the_first_read() {
-    app().write("app/models/dumped.rb", DUMPED).run_ruby(&format!("{CHECKS}{RUBY_CHECKS}{MARSHAL}")).assert_passes();
+    app()
+        .write("app/models/dumped.rb", DUMPED)
+        .write("app/models/crate.rb", CRATE)
+        .write("app/models/parcel.rb", PARCEL)
+        .write("app/models/packet.rb", PACKET)
+        .write("app/models/loose.rb", LOOSE)
+        .run_ruby(&format!("{CHECKS}{RUBY_CHECKS}{MARSHAL}")).assert_passes();
 }
 
 #[test]
@@ -617,7 +670,7 @@ ActiveRecord::Schema.define do
 class ApplicationRecord < ActiveRecord::Base
   primary_abstract_class
 end
-{LOG}{LINK}{NOTED}{PLATE}{DISH}{NICKED}{NAMING}{HIDDEN}{SIGN}{ARROW}{LAMP}{SPOT}{BADGE}{MARKED}{WIRE}{HEARD}{GAUGE_BASE}{GAUGE}{DIAL}{BADGE2}{BOLT}{COVER}{CAP}{STAMP}{ROOM}{CHECKS}{RUBY_CHECKS}"#
+{LOG}{LINK}{NOTED}{PLATE}{DISH}{NICKED}{NAMING}{HIDDEN}{SIGN}{ARROW}{LAMP}{SPOT}{BADGE}{MARKED}{WIRE}{HEARD}{GAUGE_BASE}{GAUGE}{DIAL}{BADGE2}{BOLT}{COVER}{CAP}{STAMP}{TALLY}{DESK}{ROOM}{CHECKS}{RUBY_CHECKS}"#
     );
     let Some(out) = prerequisite::output_of(std::process::Command::new("ruby").args(["-e", &script])) else {
         return;

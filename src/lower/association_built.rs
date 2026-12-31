@@ -87,7 +87,7 @@ pub(crate) fn apply(app: &mut App) {
             } else if built.iter().any(|n| n == name)
                 && let [record] = method.params.as_slice()
             {
-                take_first(&mut method.body, Some(&record.name));
+                take_first(&mut method.body, &record.name);
             }
         }
     }
@@ -135,19 +135,19 @@ fn run_each(e: &mut Expr, models: &HashSet<ClassId>) {
     run_defaults(e, models);
 }
 
-/// `record._take_late_defaults`, or the record's own.
-fn taken(record: Option<&Symbol>, span: crate::span::Span) -> Expr {
-    let record = record.map(|name| Expr::new(span, ExprNode::Var { id: VarId(0), name: name.clone() }));
+/// `record._take_late_defaults`
+fn taken(record: &Symbol, span: crate::span::Span) -> Expr {
+    let record = Expr::new(span, ExprNode::Var { id: VarId(0), name: record.clone() });
     let mut take = Expr::new(
         span,
-        ExprNode::Send { recv: record, method: Symbol::from("_take_late_defaults"), args: vec![], block: None, parenthesized: false },
+        ExprNode::Send { recv: Some(record), method: Symbol::from("_take_late_defaults"), args: vec![], block: None, parenthesized: false },
     );
     take.ty = Some(Ty::Nil);
     take
 }
 
 /// The same, ahead of `body`.
-pub(crate) fn take_first(body: &mut Expr, record: Option<&Symbol>) {
+fn take_first(body: &mut Expr, record: &Symbol) {
     let ty = body.ty.clone();
     let span = body.span;
     let take = taken(record, span);

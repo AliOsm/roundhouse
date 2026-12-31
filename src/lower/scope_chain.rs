@@ -5540,6 +5540,10 @@ fn dispatch_undecided_owner(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> 
             arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Expr { expr: const_expr(expr.span, &class) }, guard: None, body: unread(expr, &read, given, is_alias) });
             continue;
         }
+        // `rewrite` sees the `case` alone.
+        if builds_in_a_list(expr, ctx) {
+            super::association_built::run_defaults(&mut body, &ctx.assocs.run_when_built);
+        }
         answered.push(model);
         arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Expr { expr: const_expr(expr.span, &class) }, guard: None, body });
     }
