@@ -7,14 +7,10 @@ const PROBE: &str = r##"class ChildWait
   def initialize(pid)
     @pid = pid
     @lock = Mutex.new
-    @polls = 0
   end
-
-  attr_reader :polls
 
   def exitstatus
     until @lock.synchronize { @status ||= Process.wait2(@pid, Process::WNOHANG)&.last }
-      @polls += 1
       sleep 0.02
     end
     @status.exitstatus
@@ -28,22 +24,25 @@ const PROBE: &str = r##"class ChildWait
 end
 "##;
 
-const ASSERTIONS: &str = r##"waiting = ChildWait.new(Process.spawn("sleep 0.3; exit 3"))
-raise "exitstatus" unless waiting.exitstatus == 3
-raise "it blocked" unless waiting.polls > 1
+const ASSERTIONS: &str = r##"# A child ends once its file is there, so the calls before that find it running. After 10 seconds it ends without.
+def child(file, code) = Process.spawn("n=0; until [ -e #{file} ] || [ $n -ge 500 ]; do n=$((n + 1)); sleep 0.02; done; exit #{code}")
+
+pid = child("wnohang-one", 3)
+raise "it blocked" unless Process.wait2(pid, Process::WNOHANG).nil?
+File.write("wnohang-one", "")
+raise "exitstatus" unless ChildWait.new(pid).exitstatus == 3
 
 first = Process.spawn("exit 4")
-second = Process.spawn("sleep 0.3; exit 5")
+second = child("wnohang-two", 5)
 seen = []
-polls = 0
 begin
   loop do
-    polls += 1
     ChildWait.gather(seen)
+    File.write("wnohang-two", "") if seen == [[first, 4]]
     sleep 0.02
   end
 rescue Errno::ECHILD
-  raise seen.inspect unless seen == [[first, 4], [second, 5]] && polls > 1
+  raise seen.inspect unless seen == [[first, 4], [second, 5]]
 end
 puts "wnohang passed"
 "##;
