@@ -7185,6 +7185,7 @@ fn class_methods_includes(app: &mut App, carriers: &mut Vec<ConcernClassMethodSp
                         concern_calls: Vec::new(),
                         has_other_extensions: false,
                         own_singleton: Vec::new(),
+                        aliases: Vec::new(),
                     });
                     carriers.len() - 1
                 }
@@ -7225,6 +7226,18 @@ fn splice_concern_class_methods_into_includers(
         }
     }
     let class_side = concern_class_method_catalog(&app.library_classes, carriers);
+    // Ruby's alias looks `super` up by the original's name; the copy would look up its own.
+    for carrier in carriers {
+        let Some((methods, _)) = class_side.get(&carrier.owner) else { continue };
+        for method in methods {
+            if carrier.aliases.contains(&method.name_span) && calls_super(&method.body) {
+                app.ingest_drops.push(crate::app::IngestDrop {
+                    span: method.name_span,
+                    message: "alias of a class method that calls `super` is not supported".into(),
+                });
+            }
+        }
+    }
     let mut module_includes: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
     for lc in &app.library_classes {
         module_includes.entry(lc.name.clone()).or_default().extend(lc.cloned_includes());
