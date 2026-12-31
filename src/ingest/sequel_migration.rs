@@ -256,6 +256,7 @@ fn ingest_column_stmt(
                 array_stored: false,
                 unset_until_assigned: false,
                 collated: false,
+                serial: false,
             });
         }
         "foreign_key" => {
@@ -298,6 +299,7 @@ fn ingest_column_stmt(
                 array_stored: false,
                 unset_until_assigned: false,
                 collated: false,
+                serial: false,
             });
         }
         "index" => {
@@ -378,6 +380,7 @@ fn ingest_column_stmt(
                 array_stored: false,
                 unset_until_assigned: false,
                 collated: false,
+                serial: false,
             });
         }
     }

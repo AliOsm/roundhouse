@@ -2104,6 +2104,10 @@ mod response_status;
 mod view_begin_rescue_app;
 #[path = "spinel_toolchain/view_begin_rescue.rs"]
 mod view_begin_rescue;
+#[path = "support/paginate_helper_app.rs"]
+mod paginate_helper_app;
+#[path = "spinel_toolchain/paginate_helper.rs"]
+mod paginate_helper;
 #[path = "support/date_input_app.rs"]
 mod date_input_app;
 #[path = "spinel_toolchain/date_input.rs"]

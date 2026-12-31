@@ -16,7 +16,7 @@ pub(crate) fn locked(app: &App) -> bool {
 
 pub(crate) fn called(app: &App) -> bool {
     fn names(e: &Expr) -> bool {
-        let mut found = matches!(&*e.node, ExprNode::Const { path } if path.first().is_some_and(|p| p.as_str() == "Kaminari"));
+        let mut found = matches!(&*e.node, ExprNode::Const { path } if path.iter().find(|p| !p.as_str().is_empty()).is_some_and(|p| p.as_str() == "Kaminari"));
         e.node.for_each_child(&mut |c| found = found || names(c));
         found
     }

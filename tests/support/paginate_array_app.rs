@@ -118,6 +118,20 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
     assert_equal [[3, 4], 2], Shelf.numbers(7, limit: 2, offset: 2).then { |page| [page.to_a, page.current_page] }
   end
 
+  test "a window with no size, or before the first" do
+    assert_equal 25, Shelf.numbers(30).page(1).limit(nil).size
+    before = Shelf.numbers(3, limit: 2, offset: -1)
+    assert_equal [[3], 1, true, nil], [before.to_a, before.current_page, before.first_page?, before.prev_page]
+  end
+
+  test "a page is its own list" do
+    rows = [1, 2, 3]
+    page = Kaminari.paginate_array(rows, total_count: 30)
+    rows << 4
+    page.to_a.clear
+    assert_equal [1, 2, 3], page.to_a
+  end
+
   test "no rows a page" do
     assert_equal [], Shelf.numbers(7).page(1).per(0).to_a
     assert_raises(Kaminari::ZeroPerPageOperation) { Shelf.numbers(7).page(1).per(0).total_pages }

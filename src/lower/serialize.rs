@@ -39,6 +39,8 @@ pub struct CodedSerializeDecl {
     pub column: Symbol,
     pub coder: Vec<Symbol>,
     pub default: Option<crate::expr::Expr>,
+    /// Optional `type: Array` / `type: Hash` guard over a custom app coder.
+    pub object_class: Option<ObjectClass>,
 }
 
 pub fn coded_serialize_decls(model: &Model) -> Vec<CodedSerializeDecl> {
@@ -91,11 +93,11 @@ pub fn coded_serialize_decls(model: &Model) -> Vec<CodedSerializeDecl> {
                 continue;
             }
             let coder = vec![Symbol::from("RoundhouseJsonColumn"), Symbol::from(runtime)];
-            out.push(CodedSerializeDecl { span: expr.span, column, coder, default: None });
+            out.push(CodedSerializeDecl { span: expr.span, column, coder, default: None, object_class: None });
             continue;
         }
         // (a stdlib name the model shadows is the model's constant, an app's coder class if it is one)
-        if object_class.is_some() || (rooted && matches!(top.as_slice(), ["YAML" | "Psych" | "JSON"])) {
+        if rooted && matches!(top.as_slice(), ["YAML" | "Psych" | "JSON"]) {
             continue;
         }
         if matches!(top.as_slice(), [name @ ("YAML" | "Psych" | "JSON")] if !bare_shadowed(model, name)) {
@@ -115,21 +117,26 @@ pub fn coded_serialize_decls(model: &Model) -> Vec<CodedSerializeDecl> {
         if !model.singleton_coders.contains(&coder) {
             continue;
         }
-        out.push(CodedSerializeDecl { span: expr.span, column, coder, default });
+        out.push(CodedSerializeDecl { span: expr.span, column, coder, default, object_class });
     }
     out
 }
 
 /// Whether a model reads a column through one of the runtime's coders (`RoundhouseJsonColumn::YamlCoder` and its
-/// siblings): Spinel's tree ships `runtime/serialize_coders.rb`, and Psych with it, only then.
+/// siblings, or a `type: Array`/`type: Hash` wrapper over an app coder): Spinel's tree ships
+/// `runtime/serialize_coders.rb`, and Psych with it, only then.
 pub fn uses_runtime_coder(app: &crate::App) -> bool {
-    app.models.iter().any(|m| coded_serialize_decls(m).iter().any(|d| d.coder.first().is_some_and(|s| s.as_str() == "RoundhouseJsonColumn")))
+    app.models.iter().any(|m| {
+        coded_serialize_decls(m).iter().any(|d| {
+            d.coder.first().is_some_and(|s| s.as_str() == "RoundhouseJsonColumn") || d.object_class.is_some()
+        })
+    })
 }
 
 /// `type: Array` or `type: Hash` (bare or from the top): the object class Rails' `ColumnSerializer` reads NULL as and
 /// checks each value against. Any other class is not modelled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ObjectClass {
+pub enum ObjectClass {
     Array,
     Hash,
 }

@@ -6,6 +6,7 @@
 //! expected values are ActiveRecord 8.1.4's answers.
 
 use super::emit_and_run;
+use roundhouse::project::BuildTarget;
 
 fn app() -> emit_and_run::Overlay {
     emit_and_run::empty_app()
@@ -151,6 +152,121 @@ fn a_models_value_class_block_methods_answer_as_rails_does() {
 #[ignore = "requires the Spinel toolchain"]
 fn a_models_value_class_block_methods_answer_as_rails_does_on_spinel() {
     let run = app().run_spinel_with_db(SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
+}
+
+fn struct_constant_app() -> emit_and_run::Overlay {
+    emit_and_run::empty_app()
+        .write("app/models/application_record.rb", r##"class ApplicationRecord < ActiveRecord::Base
+  self.abstract_class = true
+end
+"##)
+        .write("app/models/ticket.rb", r##"class Ticket < ApplicationRecord
+  Outcome = Struct.new(:ticket, :created, :reason, keyword_init: true)
+  Span = Struct.new(:low, :high)
+
+  def settle
+    with_lock do
+      return Outcome.new(reason: "blank") if body.nil?
+
+      Outcome.new(ticket: self, created: true)
+    end
+  end
+
+  def self.settled(body)
+    outcome = create!(body: body).settle
+    return outcome.reason unless outcome.ticket
+
+    outcome.reason = "new" if outcome.created
+    [outcome.ticket.body, outcome.reason]
+  end
+
+  def self.span
+    span = Span.new(1)
+    span.high = 4
+    [span.low, span.high, Span.new(2).high]
+  end
+end
+"##)
+        .write("db/schema.rb", r##"ActiveRecord::Schema.define do
+  create_table "tickets", force: :cascade do |t|
+    t.string "body"
+  end
+end
+"##)
+}
+
+/// Rails: `["a", "new"]`, "blank" and `[1, 4, nil]`
+const STRUCT_CONSTANT_SCRIPT: &str = r#"raise Ticket.settled("a").inspect unless Ticket.settled("a") == ["a", "new"]
+raise Ticket.settled(nil).inspect unless Ticket.settled(nil) == "blank"
+raise Ticket.span.inspect unless Ticket.span == [1, 4, nil]
+puts "probe passed"
+"#;
+
+#[test]
+fn a_models_struct_constant_without_a_block_is_the_class_it_defines() {
+    let errors = struct_constant_app().check_errors();
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = struct_constant_app().edit("app/models/ticket.rb", "Span.new(2).high", "Span.new(2).width").check_errors();
+    assert!(matches!(errors.as_slice(), [error] if error.contains("no known method `width` on Ticket::Span")), "{errors:?}");
+    let run = struct_constant_app().run_ruby(STRUCT_CONSTANT_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
+
+    let given = |rest: &str, call: &str| {
+        struct_constant_app().write("app/models/ticket.rb", &format!(
+            "class Ticket < ApplicationRecord\n  Span = Struct.new(:low, :high{rest})\n\n  def self.top = {call}\nend\n"
+        ))
+    };
+    for (rest, call) in [
+        ("", "(Span.new(low: 1, high: 3).low + 1) + Span.new(low: 1, high: 3).high"),
+        ("", "Span.new(high: 4).high + 1"),
+        ("", "Span.new(**{ low: 1, high: \"4\" }).low + 4"),
+        ("", "Span.new(low: 1, **{ high: \"4\" }).low + 4"),
+        ("", "Span.new(1, high: 4).high.fetch(:high) + 1"),
+        ("", "Span.new({ low: 1, high: 4 }).low.fetch(:high) + 1"),
+        (", keyword_init: false", "Span.new(low: 1, high: 4).low.fetch(:high) + 1"),
+    ] {
+        given(rest, call).run_ruby("raise Ticket.top.inspect unless Ticket.top == 5\n").assert_passes();
+    }
+    let errors = given("", "Span.new(low: \"1\", high: 4).low + 1").check_errors();
+    assert!(!errors.is_empty() && errors.iter().all(|e| e.contains("String")), "{errors:?}");
+}
+
+/// Ruby's own Struct: it is a Hash key by its members, which a class with their readers is not.
+#[test]
+fn the_ruby_family_writes_a_models_struct_constant_without_a_block_as_it_stands() {
+    for target in [BuildTarget::Ruby, BuildTarget::Jruby, BuildTarget::Spinel] {
+        let (emitted, errors) = struct_constant_app().emit(target);
+        assert!(errors.is_empty(), "{target:?}: {errors:?}");
+        let model = std::fs::read_to_string(emitted.join("app/models/ticket.rb")).unwrap();
+        assert!(model.contains("  Outcome = Struct.new(:ticket, :created, :reason, keyword_init: true)\n  Span = Struct.new(:low, :high)\n"), "{target:?}: {model}");
+        assert!(!emitted.join("app/models/ticket/span.rb").exists(), "{target:?}");
+    }
+    let run = struct_constant_app().run_ruby(r#"raise "not a Struct" unless Ticket::Span.new(1, 2).is_a?(Struct)
+raise "not equal" unless ({ Ticket::Span.new(1, 2) => :found })[Ticket::Span.new(1, 2)] == :found
+raise "keywords" unless Ticket::Span.new(low: 1, high: 2).high == 2
+puts "probe passed"
+"#);
+    run.assert_passes();
+    assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
+}
+
+/// A type read from the struct is no class the target can write.
+#[test]
+fn every_target_but_the_ruby_family_refuses_a_models_struct_constant_without_a_block() {
+    let others = [BuildTarget::Blog, BuildTarget::Ruby, BuildTarget::Jruby, BuildTarget::Spinel];
+    for target in BuildTarget::ALL.iter().copied().filter(|t| !others.contains(t)) {
+        let (_, errors) = struct_constant_app().emit(target);
+        assert!(errors.iter().any(|e| e.contains("Struct is not available as a class/module value")), "{target:?}: {errors:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_models_struct_constant_without_a_block_is_the_class_it_defines_on_spinel() {
+    let run = struct_constant_app().run_spinel_with_db(STRUCT_CONSTANT_SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
 }

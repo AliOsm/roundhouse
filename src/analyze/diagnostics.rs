@@ -1160,6 +1160,17 @@ fn unrenderable_association_joins(app: &App) -> Vec<Diagnostic> {
 
 /// Not left to the type alone: a grouped calculation typed as a Hash checks clean and then raises or answers other keys.
 fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
+    refuse_grouped_calculations(app, None)
+}
+
+/// The targets whose runtime keys the Hash by stored value. The Ruby family's keys it by label, as Rails does.
+pub(crate) fn refuse_enum_grouped_calculations(app: &App, target: &str) -> Vec<Diagnostic> {
+    let mut out = refuse_grouped_calculations(app, Some(target));
+    warn_in_unreached_views(app, &mut out);
+    out
+}
+
+fn refuse_grouped_calculations(app: &App, stored_value_target: Option<&str>) -> Vec<Diagnostic> {
     use crate::expr::Literal;
     let models: HashMap<&crate::ident::ClassId, &crate::dialect::Model> = app.models.iter().map(|m| (&m.name, m)).collect();
     let literal = |e: &Expr| match &*e.node {
@@ -1200,14 +1211,16 @@ fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
         if group_args.is_empty() {
             return None;
         }
+        // `diagnose` reports what no target answers.
+        let unanswered = |why: String| stored_value_target.is_none().then_some((name, why));
         if !crate::lower::group_count::always_grouped(recv, &|name| crate::lower::group_count::scope_body(model, name)) {
-            return Some((name, "a scope of the chain groups on some of its paths alone, so it answers a number or a Hash".to_string()));
+            return unanswered("a scope of the chain groups on some of its paths alone, so it answers a number or a Hash".to_string());
         }
         if name == "average" {
-            return Some((name, "no runtime computes a grouped average".to_string()));
+            return unanswered("no runtime computes a grouped average".to_string());
         }
         if name != "count" && args.is_empty() {
-            return Some((name, "it names no column".to_string()));
+            return unanswered("it names no column".to_string());
         }
         if !matches!(name, "sum" | "count")
             && let Some(column) = args.first().and_then(|arg| literal(arg))
@@ -1217,25 +1230,22 @@ fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
             // Not an alias's accessor: the lowering reads its column.
             && !model.methods().any(|m| m.name == column)
         {
-            return Some((name, format!("`{column}` is not a column of `{}`", model.name.0)));
+            return unanswered(format!("`{column}` is not a column of `{}`", model.name.0));
         }
-        // The Ruby family's runtime answers by label.
-        if app.native_library_keywords {
-            return None;
-        }
+        stored_value_target?;
         let label = group_args.iter().filter_map(|e| literal(e)).find(|column| model.enums.contains_key(column))?;
         Some((name, format!("Rails keys the Hash by the labels of the enum `{label}`, and the runtime by its stored values")))
     };
-    fn visit(expr: &Expr, refusal: &dyn Fn(&Expr) -> Option<(&'static str, String)>, out: &mut Vec<Diagnostic>) {
+    fn visit(expr: &Expr, target: Option<&str>, refusal: &dyn Fn(&Expr) -> Option<(&'static str, String)>, out: &mut Vec<Diagnostic>) {
         if !expr.span.is_synthetic()
             && let Some((name, why)) = refusal(expr)
         {
-            out.push(Diagnostic::unsupported(expr.span, None, format!("grouped {name}").as_str(), why));
+            out.push(Diagnostic::unsupported(expr.span, target.map(Symbol::from), format!("grouped {name}").as_str(), why));
         }
-        expr.node.for_each_child(&mut |child| visit(child, refusal, out));
+        expr.node.for_each_child(&mut |child| visit(child, target, refusal, out));
     }
     let mut out = Vec::new();
-    crate::lower::for_each_emit_body_ref(app, &mut |body| visit(body, &refusal, &mut out));
+    crate::lower::for_each_emit_body_ref(app, &mut |body| visit(body, stored_value_target, &refusal, &mut out));
     out
 }
 
