@@ -381,6 +381,12 @@ fn calls(
         // warns, as other arities do.
         if recv.is_none() && name == "attribute" {
             if let ExprNode::Send { args, .. } = &*expr.node {
+                if let Some((attr, _)) = crate::lower::column_slot::EncryptedCast::parse_encrypted_attribute_args(args)
+                    && let Some(col) = schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name == attr))
+                    && crate::lower::column_slot::ColumnSlot::classify(col, model).has_encrypted_cast()
+                {
+                    continue;
+                }
                 if let Some(decl) = super::markers::attribute_api_decl(args)
                     && !(super::markers::has_app_options(decl.options)
                         && schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name)))

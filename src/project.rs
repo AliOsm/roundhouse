@@ -11877,12 +11877,14 @@ fn apply_ruby_family_controller_autoloads(files: &mut Vec<(String, String)>, app
         }
     }
 
+    let mut nested_boot_entries: Vec<(String, String, String)> = Vec::new();
     for (parent_path, children) in nested_under_controller {
         let depth = parent_path.split('/').count().saturating_sub(1);
         let root_rel = "../".repeat(depth);
         if let Some((_, content)) = files.iter_mut().find(|(p, _)| *p == parent_path) {
             let mut snippet = String::from("\n# Lazy autoloads for nested controllers under this controller.\n");
             for (parent_const, suffix, child_rel) in children {
+                nested_boot_entries.push((parent_const.clone(), suffix.clone(), child_rel.clone()));
                 let target_rel = format!("{root_rel}{child_rel}");
                 let suffix_parts: Vec<&str> = suffix.split("::").collect();
                 let leaf = suffix_parts.last().copied().unwrap_or("");
@@ -11912,7 +11914,7 @@ fn apply_ruby_family_controller_autoloads(files: &mut Vec<(String, String)>, app
         }
     }
 
-    if boot_entries.is_empty() {
+    if boot_entries.is_empty() && nested_boot_entries.is_empty() {
         return;
     }
 
@@ -11920,38 +11922,89 @@ fn apply_ruby_family_controller_autoloads(files: &mut Vec<(String, String)>, app
         return;
     };
     let mut block = String::from(
-        "\n# Lazy autoloads for emitted controllers (mirrors Zeitwerk when routes.rb does not eagerly require them).\n[\n",
+        "\n# Lazy autoloads for emitted controllers (mirrors Zeitwerk when routes.rb does not eagerly require them).\n",
     );
-    for (class_name, rel_path) in &boot_entries {
-        writeln!(block, "  [{class_name:?}, {rel_path:?}],").unwrap();
-    }
-    block.push_str(
-        "].each do |__rh_ctl_name, __rh_ctl_path|\n\
-           __rh_parts = __rh_ctl_name.split(\"::\")\n\
-           __rh_leaf = __rh_parts.pop.to_sym\n\
-           __rh_ns = Object\n\
-           __rh_ok = true\n\
-           __rh_parts.each do |__rh_seg|\n\
-             __rh_sym = __rh_seg.to_sym\n\
-             if __rh_ns.autoload?(__rh_sym)\n\
-               __rh_ok = false\n\
-               break\n\
-             elsif __rh_ns.const_defined?(__rh_sym, false)\n\
-               __rh_ns = __rh_ns.const_get(__rh_sym, false)\n\
-               unless __rh_ns.is_a?(::Module)\n\
-                 __rh_ok = false\n\
-                 break\n\
+    if !boot_entries.is_empty() {
+        block.push_str("[\n");
+        for (class_name, rel_path) in &boot_entries {
+            writeln!(block, "  [{class_name:?}, {rel_path:?}],").unwrap();
+        }
+        block.push_str(
+            "].each do |__rh_ctl_name, __rh_ctl_path|\n\
+               __rh_parts = __rh_ctl_name.split(\"::\")\n\
+               __rh_leaf = __rh_parts.pop.to_sym\n\
+               __rh_ns = Object\n\
+               __rh_ok = true\n\
+               __rh_parts.each do |__rh_seg|\n\
+                 __rh_sym = __rh_seg.to_sym\n\
+                 if __rh_ns.autoload?(__rh_sym)\n\
+                   __rh_ok = false\n\
+                   break\n\
+                 elsif __rh_ns.const_defined?(__rh_sym, false)\n\
+                   __rh_ns = __rh_ns.const_get(__rh_sym, false)\n\
+                   unless __rh_ns.is_a?(::Module)\n\
+                     __rh_ok = false\n\
+                     break\n\
+                   end\n\
+                 else\n\
+                   __rh_ns = __rh_ns.const_set(__rh_sym, ::Module.new)\n\
+                 end\n\
                end\n\
-             else\n\
-               __rh_ns = __rh_ns.const_set(__rh_sym, ::Module.new)\n\
-             end\n\
-           end\n\
-           next unless __rh_ok\n\
-           unless __rh_ns.const_defined?(__rh_leaf, false) || __rh_ns.autoload?(__rh_leaf)\n\
-             __rh_ns.autoload(__rh_leaf, File.expand_path(__rh_ctl_path, __dir__))\n\
-           end\n\
-         end\n",
-    );
+               next unless __rh_ok\n\
+               unless __rh_ns.const_defined?(__rh_leaf, false) || __rh_ns.autoload?(__rh_leaf)\n\
+                 __rh_ns.autoload(__rh_leaf, File.expand_path(__rh_ctl_path, __dir__))\n\
+               end\n\
+             end\n",
+        );
+    }
+    if !nested_boot_entries.is_empty() {
+        block.push_str(
+            "# Register nested controller autoloads at boot when an eager support file already opened the parent namespace.\n[\n",
+        );
+        for (parent_const, suffix, rel_path) in &nested_boot_entries {
+            writeln!(block, "  [{parent_const:?}, {suffix:?}, {rel_path:?}],").unwrap();
+        }
+        block.push_str(
+            "].each do |__rh_parent_name, __rh_suffix, __rh_ctl_path|\n\
+               __rh_ns = Object\n\
+               __rh_ok = true\n\
+               __rh_parent_name.split(\"::\").each do |__rh_seg|\n\
+                 __rh_sym = __rh_seg.to_sym\n\
+                 if __rh_ns.autoload?(__rh_sym) || !__rh_ns.const_defined?(__rh_sym, false)\n\
+                   __rh_ok = false\n\
+                   break\n\
+                 end\n\
+                 __rh_ns = __rh_ns.const_get(__rh_sym, false)\n\
+                 unless __rh_ns.is_a?(::Module)\n\
+                   __rh_ok = false\n\
+                   break\n\
+                 end\n\
+               end\n\
+               next unless __rh_ok\n\
+               __rh_parts = __rh_suffix.split(\"::\")\n\
+               __rh_leaf = __rh_parts.pop.to_sym\n\
+               __rh_parts.each do |__rh_seg|\n\
+                 __rh_sym = __rh_seg.to_sym\n\
+                 if __rh_ns.autoload?(__rh_sym)\n\
+                   __rh_ok = false\n\
+                   break\n\
+                 elsif __rh_ns.const_defined?(__rh_sym, false)\n\
+                   __rh_ns = __rh_ns.const_get(__rh_sym, false)\n\
+                   unless __rh_ns.is_a?(::Module)\n\
+                     __rh_ok = false\n\
+                     break\n\
+                   end\n\
+                 else\n\
+                   __rh_ns = __rh_ns.const_set(__rh_sym, ::Module.new)\n\
+                 end\n\
+               end\n\
+               next unless __rh_ok\n\
+               unless __rh_ns.const_defined?(__rh_leaf, false) || __rh_ns.autoload?(__rh_leaf)\n\
+                 __rh_ns.autoload(__rh_leaf, File.expand_path(__rh_ctl_path, __dir__))\n\
+               end\n\
+             end\n",
+        );
+    }
     const ANCHOR: &str = "require_relative \"app/models\"\n";
     if let Some(pos) = boot.find(ANCHOR) {
         let insert_at = pos + ANCHOR.len();

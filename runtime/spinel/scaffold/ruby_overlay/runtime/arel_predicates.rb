@@ -19,6 +19,7 @@ module Arel
 
   def self._quote_ident(name)
     s = name.to_s
+    return s if s.length >= 2 && s.start_with?('"') && s.end_with?('"')
     if defined?(ActiveRecord) && ActiveRecord.respond_to?(:adapter) && ActiveRecord.adapter.respond_to?(:quote_column_name)
       ActiveRecord.adapter.quote_column_name(s)
     else
@@ -31,10 +32,6 @@ module Arel
     # `model.arel_table[col].sum` or `arel_table[Arel.star]`).
     def [](name)
       attribute(name.to_s)
-    end
-
-    def attribute(column)
-      Attribute.new("#{Arel._quote_ident(@name)}.#{column}")
     end
 
     def to_sql
@@ -94,6 +91,7 @@ module Arel
       @orders.concat(exprs.flatten)
       self
     end
+    alias_method :order_sql, :order
 
     def distinct(val = true)
       @distinct = val ? true : false
@@ -115,9 +113,122 @@ module Arel
         !@havings.empty? || !@orders.empty? || @distinct || !@limit.nil? || !@offset.nil?
     end
 
+    def _parse_simple_select(sql)
+      s = sql.strip
+      return nil unless s.match?(/\ASELECT\b/i)
+      # Scan top-level (depth 0, outside quotes) SQL clause keywords so
+      # builder mutations on a Relation#arel manager preserve existing
+      # clauses and table qualifiers without wrapping in an opaque alias.
+      depth = 0
+      in_sq = false
+      in_dq = false
+      i = 0
+      n = s.bytesize
+      clauses = []
+      while i < n
+        b = s.getbyte(i)
+        if in_sq
+          if b == 39
+            if i + 1 < n && s.getbyte(i + 1) == 39
+              i += 2
+              next
+            end
+            in_sq = false
+          end
+          i += 1
+          next
+        elsif in_dq
+          if b == 34
+            if i + 1 < n && s.getbyte(i + 1) == 34
+              i += 2
+              next
+            end
+            in_dq = false
+          end
+          i += 1
+          next
+        end
+        if b == 39
+          in_sq = true
+          i += 1
+          next
+        elsif b == 34
+          in_dq = true
+          i += 1
+          next
+        elsif b == 40
+          depth += 1
+          i += 1
+          next
+        elsif b == 41
+          depth -= 1 if depth > 0
+          i += 1
+          next
+        end
+        if depth == 0 && (i == 0 || !s.getbyte(i - 1).chr.match?(/[A-Za-z0-9_]/))
+          rest = s.byteslice(i, n - i)
+          if rest.match?(/\A(?:UNION|INTERSECT|EXCEPT)\b/i)
+            return nil
+          elsif (m = rest.match(/\A(SELECT\s+DISTINCT|SELECT|FROM|WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|OFFSET)\b/i))
+            key = m[1].upcase.gsub(/\s+/, " ")
+            clauses << [key, i, i + m[0].bytesize]
+            i += m[0].bytesize
+            next
+          end
+        end
+        i += 1
+      end
+      return nil if clauses.empty? || !clauses[0][0].start_with?("SELECT")
+      parsed = {}
+      clauses.each_with_index do |(key, _start_pos, body_start), idx|
+        end_pos = idx + 1 < clauses.length ? clauses[idx + 1][1] : n
+        parsed[key] = s.byteslice(body_start, end_pos - body_start).strip
+      end
+      return nil unless parsed.key?("FROM")
+      parsed
+    end
+
     def to_sql
       if !@sql.nil? && !_has_builder_clauses?
         return ActiveRecord::Relation.inline_sql(@sql)
+      end
+      parsed = @sql.nil? ? nil : _parse_simple_select(ActiveRecord::Relation.inline_sql(@sql))
+      if parsed
+        base_distinct = parsed.key?("SELECT DISTINCT")
+        base_proj = parsed["SELECT DISTINCT"] || parsed["SELECT"]
+        cols = @projections.empty? ? base_proj : @projections.map { |p| p.respond_to?(:to_sql) ? p.to_sql : p.to_s }.join(", ")
+        sql = (@distinct || base_distinct) ? +"SELECT DISTINCT #{cols}" : +"SELECT #{cols}"
+        from_sql = if !@from.nil?
+          @from.respond_to?(:to_sql) ? @from.to_sql : @from.to_s
+        else
+          parsed["FROM"]
+        end
+        sql << " FROM #{from_sql}"
+        wheres = []
+        wheres << "(#{parsed["WHERE"]})" if parsed["WHERE"] && !parsed["WHERE"].empty?
+        @wheres.each { |w| wheres << (w.respond_to?(:to_sql) ? w.to_sql : w.to_s) }
+        sql << " WHERE " << wheres.join(" AND ") unless wheres.empty?
+        groups = []
+        groups << parsed["GROUP BY"] if parsed["GROUP BY"] && !parsed["GROUP BY"].empty?
+        @groups.each { |g| groups << (g.respond_to?(:to_sql) ? g.to_sql : g.to_s) }
+        sql << " GROUP BY " << groups.join(", ") unless groups.empty?
+        havings = []
+        havings << "(#{parsed["HAVING"]})" if parsed["HAVING"] && !parsed["HAVING"].empty?
+        @havings.each { |h| havings << (h.respond_to?(:to_sql) ? h.to_sql : h.to_s) }
+        sql << " HAVING " << havings.join(" AND ") unless havings.empty?
+        orders = []
+        orders << parsed["ORDER BY"] if parsed["ORDER BY"] && !parsed["ORDER BY"].empty?
+        @orders.each { |o| orders << (o.respond_to?(:to_sql) ? o.to_sql : o.to_s) }
+        sql << " ORDER BY " << orders.join(", ") unless orders.empty?
+        lim = @limit.nil? ? parsed["LIMIT"] : @limit
+        off = @offset.nil? ? parsed["OFFSET"] : @offset
+        if !lim.nil?
+          sql << " LIMIT #{lim}"
+        elsif !off.nil?
+          sql << " LIMIT 9223372036854775807"
+        end
+        sql << " OFFSET #{off}" unless off.nil?
+        return sql
       end
       cols = @projections.empty? ? "*" : @projections.map { |p| p.respond_to?(:to_sql) ? p.to_sql : p.to_s }.join(", ")
       sql = @distinct ? +"SELECT DISTINCT #{cols}" : +"SELECT #{cols}"
@@ -481,6 +592,7 @@ module Arel
 
       def to_sql
         l = @left.respond_to?(:to_sql) ? @left.to_sql : @left.to_s
+        l = "(#{l})" if @left.is_a?(Union) || @left.is_a?(UnionAll) || @left.is_a?(Arel::SelectManager)
         r = @right.respond_to?(:to_sql) ? @right.to_sql : @right.to_s
         "#{l} AS #{r}"
       end
@@ -549,6 +661,10 @@ module Arel
         _flat_operands.map { |op| _render_operand(op) }.join(" UNION ")
       end
 
+      def as(alias_name)
+        SqlLiteral.new("(#{to_sql}) AS #{Arel._quote_ident(alias_name)}")
+      end
+
       def to_s
         to_sql
       end
@@ -577,6 +693,10 @@ module Arel
         _flat_operands.map { |op| _render_operand(op) }.join(" UNION ALL ")
       end
 
+      def as(alias_name)
+        SqlLiteral.new("(#{to_sql}) AS #{Arel._quote_ident(alias_name)}")
+      end
+
       def to_s
         to_sql
       end
@@ -600,6 +720,7 @@ module Arel
 
       def to_sql
         rel = @relation.respond_to?(:to_sql) ? @relation.to_sql : @relation.to_s
+        rel = "(#{rel})" if @relation.is_a?(Union) || @relation.is_a?(UnionAll) || @relation.is_a?(Arel::SelectManager)
         "#{rel} #{Arel._quote_ident(@name)}"
       end
 

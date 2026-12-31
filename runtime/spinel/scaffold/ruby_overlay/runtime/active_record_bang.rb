@@ -4535,13 +4535,14 @@ module RoundhouseJsonColumn
   class RawBaseline
     attr_reader :raw
 
-    def initialize(raw, mode, coder = nil, deterministic = false, support_unencrypted = nil, json_mode = nil)
+    def initialize(raw, mode, coder = nil, deterministic = false, support_unencrypted = nil, json_mode = nil, cast_arg = nil)
       @raw = raw.is_a?(String) ? raw.dup : raw
       @mode = mode
       @coder = coder
       @deterministic = deterministic
       @support_unencrypted = support_unencrypted
       @json_mode = json_mode
+      @cast_arg = cast_arg
     end
 
     def decode
@@ -4560,7 +4561,11 @@ module RoundhouseJsonColumn
         rescue ActiveRecord::Encryption::Errors::Base
           return @raw
         end
-        @json_mode ? ActiveSupport.public_send(@json_mode, plain) : plain
+        if @json_mode
+          @cast_arg.nil? ? ActiveSupport.public_send(@json_mode, plain) : ActiveSupport.public_send(@json_mode, plain, @cast_arg)
+        else
+          plain
+        end
       when :decrypt_json
         plain = begin
           ActiveRecord::Encryption.decrypt_column(@raw, @deterministic, @support_unencrypted)
@@ -4606,9 +4611,9 @@ module RoundhouseJsonColumn
     RawBaseline.new(raw, :load_coded, coder)
   end
 
-  def self.raw_encrypted_baseline(raw, deterministic, support_unencrypted, cast_method = nil)
+  def self.raw_encrypted_baseline(raw, deterministic, support_unencrypted, cast_method = nil, cast_arg = nil)
     return nil if raw.nil?
-    RawBaseline.new(raw, :decrypt, nil, deterministic, support_unencrypted, cast_method)
+    RawBaseline.new(raw, :decrypt, nil, deterministic, support_unencrypted, cast_method, cast_arg)
   end
 
   def self.raw_encrypted_json_baseline(raw, deterministic, support_unencrypted, json_mode, coder = nil)

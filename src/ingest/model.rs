@@ -4602,7 +4602,21 @@ fn first_non_declarative_offset(stmts: &[Node<'_>]) -> Option<usize> {
         }
         if let Some(call) = stmt.as_call_node() {
             let name = constant_id_str(&call.name());
-            if call.receiver().is_none() && DECLARATIVE_MACROS.contains(&name) {
+            if call.receiver().is_none()
+                && DECLARATIVE_MACROS.contains(&name)
+                && call
+                    .arguments()
+                    .is_none_or(|a| a.arguments().iter().all(|arg| is_pure_macro_arg(&arg)))
+            {
+                if name == "with_options"
+                    && let Some(blk) = call.block().and_then(|b| b.as_block_node())
+                    && let Some(body) = blk.body().and_then(|b| b.as_statements_node())
+                {
+                    let inner: Vec<Node<'_>> = body.body().iter().collect();
+                    if first_non_declarative_offset(&inner).is_some() {
+                        return Some(stmt.location().start_offset());
+                    }
+                }
                 continue;
             }
             if call.receiver().is_none()

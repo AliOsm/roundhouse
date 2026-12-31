@@ -44,6 +44,7 @@ ActiveRecord::Schema[8.0].define(version: 2026_01_01_000001) do
   create_table "records", force: :cascade do |t|
     t.string "kind"
     t.text "score"
+    t.text "scaled_score"
     t.text "flag"
     t.text "happened_at"
     t.text "payload"
@@ -95,11 +96,13 @@ class Record < ApplicationRecord
   PREFIX_PATTERN = "#{sanitize_sql_like("rec")}:%".freeze
 
   attribute :score, :decimal
+  attribute :scaled_score, :decimal, precision: 6, scale: 2
   attribute :flag, :boolean
   attribute :happened_at, :datetime
   encrypts :score
+  encrypts :scaled_score
   encrypts :flag
-  encrypts :happened_at
+  encrypts :happened_at, support_unencrypted_data: true
 
   serialize :payload, coder: PayloadCoder, type: Hash
   encrypts :payload
@@ -200,19 +203,31 @@ class RecordTest < ActiveSupport::TestCase
 
   test "encrypts composes with attribute :decimal and :boolean and lazy dirty baselines" do
     t0 = Time.utc(2026, 1, 2, 12, 30, 0)
-    rec = Record.new(kind: "alpha", score: "9.75", flag: "true", happened_at: t0)
+    rec = Record.new(kind: "alpha", score: "9.75", scaled_score: "9.756", flag: "true", happened_at: t0)
     assert_equal true, rec.score.finite?
     assert_equal 9.8, rec.score.round(1)
+    assert_equal 9.76, rec.scaled_score
+    assert_equal true, rec.scaled_score.finite?
     assert_equal true, rec.flag
     assert_equal t0.to_i, rec.happened_at.to_i
     rec.save!
 
     reloaded = Record.find(rec.id)
     assert_equal 9.75, reloaded.score
+    assert_equal 9.76, reloaded.scaled_score
     assert_equal true, reloaded.score.finite?
     assert_equal true, reloaded.flag
     assert_equal t0.to_i, reloaded.happened_at.to_i
     assert_equal false, reloaded.changed?
+
+    # Legacy unencrypted datetime plaintext with explicit offset and date-only text.
+    Record.where(id: rec.id).update_all(happened_at: "2026-01-02T12:00:00+05:00")
+    assert_equal Time.utc(2026, 1, 2, 7, 0, 0).to_i, Record.find(rec.id).happened_at.to_i
+    Record.where(id: rec.id).update_all(happened_at: "2026-01-02")
+    assert_equal Time.utc(2026, 1, 2, 0, 0, 0).to_i, Record.find(rec.id).happened_at.to_i
+    Record.where(id: rec.id).update_all(happened_at: "not-a-timestamp")
+    assert_nil Record.find(rec.id).happened_at
+    Record.where(id: rec.id).update_all(happened_at: ActiveSupport.format_db_time(t0))
 
     reloaded.score = "12.5"
     assert_equal true, reloaded.changed?
@@ -296,12 +311,23 @@ class RecordTest < ActiveSupport::TestCase
     rows = Record.union_ids_for([r1.id])
     assert_equal [[1, r1.id], [2, r1.id], [2, r2.id], [3, r1.id]], rows
 
-    # Offset-only SelectManager and builder clauses on Relation#arel.
+    # Offset-only SelectManager, builder clauses on Relation#arel preserving
+    # qualifiers & clauses on `.from(...)`, and parenthesized aliased unions.
     t = Record.arel_table
     skipped = Arel::SelectManager.new(t).project(t[:id]).order(t[:id]).skip(1)
     assert_equal [[r2.id]], Record.connection.select_rows(skipped)
-    filtered = Record.all.arel.where(Arel::Nodes::In.new(Arel.sql("id"), [r2.id])).project(Arel.sql("id"))
+    filtered = Record.all.arel.where(t[:id].eq(r2.id)).project(t[:id])
     assert_equal [[r2.id]], Record.connection.select_rows(filtered)
+    replaced_from = Record.where(id: r2.id).select(:id).arel.from(t)
+    assert_equal [[r2.id]], Record.connection.select_rows(replaced_from)
+    u = Arel::Nodes::UnionAll.new(
+      Arel::SelectManager.new(t).project(t[:id]).where(t[:id].eq(r1.id)),
+      Arel::SelectManager.new(t).project(t[:id]).where(t[:id].eq(r2.id))
+    )
+    from_as = Arel::SelectManager.new.from(u.as("u")).project(Arel.sql("id")).order(Arel.sql("id"))
+    assert_equal [[r1.id], [r2.id]], Record.connection.select_rows(from_as)
+    from_alias = Arel::SelectManager.new.from(Arel::Nodes::TableAlias.new(u, "u")).project(Arel.sql("id")).order(Arel.sql("id"))
+    assert_equal [[r1.id], [r2.id]], Record.connection.select_rows(from_alias)
   end
 end
 "#,

@@ -1,4 +1,5 @@
 # frozen_string_literal: true
+require "socket"
 # IPAddr — the slice of Ruby's stdlib class the corpus reaches, ported
 # rather than derived.
 #
@@ -116,11 +117,11 @@ class IPAddr
   end
 
   def family
-    ipv4? ? 2 : 10
+    ipv4? ? Socket::AF_INET : Socket::AF_INET6
   end
 
   def native
-    return self unless ipv4_mapped?
+    return self unless ipv4_mapped? || ipv4_compat?
     v4 = "#{@octets[12]}.#{@octets[13]}.#{@octets[14]}.#{@octets[15]}"
     return IPAddr.new("#{v4}/#{@prefix - 96}") if @prefix >= 96 && @prefix < 128
     IPAddr.new(v4)

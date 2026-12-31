@@ -341,6 +341,7 @@ fn rewrite_json_loads_to_raw_baselines(e: &mut Expr) -> bool {
         && matches!(
             method.as_str(),
             "cast_decimal"
+                | "cast_decimal_to_scale"
                 | "cast_integer"
                 | "cast_float"
                 | "cast_boolean"
@@ -348,24 +349,29 @@ fn rewrite_json_loads_to_raw_baselines(e: &mut Expr) -> bool {
                 | "cast_datetime"
                 | "parse_db_date"
                 | "parse_db_time"
+                | "parse_encrypted_db_time"
         )
-        && args.len() == 1
+        && (args.len() == 1 || (method.as_str() == "cast_decimal_to_scale" && args.len() == 2))
         && let Some([raw, det, support_unencrypted]) = extract_encryption_decrypt_args(&args[0])
     {
         let span = e.span;
         let cast_sym = method.clone();
         let recv = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("RoundhouseJsonColumn")] });
+        let mut call_args = vec![
+            raw,
+            det,
+            support_unencrypted,
+            Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: cast_sym } }),
+        ];
+        if args.len() == 2 {
+            call_args.push(args[1].clone());
+        }
         *e = Expr::new(
             span,
             ExprNode::Send {
                 recv: Some(recv),
                 method: Symbol::from("raw_encrypted_baseline"),
-                args: vec![
-                    raw,
-                    det,
-                    support_unencrypted,
-                    Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: cast_sym } }),
-                ],
+                args: call_args,
                 block: None,
                 parenthesized: true,
             },
