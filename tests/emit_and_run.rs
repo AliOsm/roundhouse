@@ -992,6 +992,8 @@ mod instance_extend;
 mod class_configuration;
 #[path = "support/class_body_calls.rs"]
 mod class_body_calls_contract;
+#[path = "emit_and_run/active_model_class_body.rs"]
+mod active_model_class_body;
 #[path = "emit_and_run/class_body_calls.rs"]
 mod class_body_calls;
 #[path = "emit_and_run/class_body_state.rs"]
@@ -22778,6 +22780,10 @@ mod model_delegate_to_reader;
 mod private_calls;
 #[path = "emit_and_run/inherited_visibility.rs"]
 mod inherited_visibility;
+#[path = "support/nested_save_retry_app.rs"]
+mod nested_save_retry_app;
+#[path = "emit_and_run/nested_save_retry.rs"]
+mod nested_save_retry;
 #[path = "emit_and_run/class_side_relations.rs"]
 mod class_side_relations;
 #[path = "emit_and_run/dynamic_where_forms.rs"]

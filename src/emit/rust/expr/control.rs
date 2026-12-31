@@ -107,6 +107,16 @@ fn discard_value(branch: &Expr, text: String) -> String {
     if valued && !trimmed.ends_with(';') && !trimmed.ends_with('}') { format!("{trimmed};") } else { text }
 }
 
+// initialize discards the result before Rust unifies the arms. An if
+// used as an argument or assignment still needs its original value.
+fn emit_branch_tail(branch: &Expr) -> String {
+    let mut text = emit_expr_tail(branch);
+    if super::discarded_initializer_tail() && !text.ends_with(';') {
+        text.push(';');
+    }
+    text
+}
+
 pub(super) fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> String {
     // Ruby `cond ? a : b` and `if cond; a; else b; end` both lower to
     // `ExprNode::If`. The lowerer also produces this shape for the
@@ -142,7 +152,7 @@ pub(super) fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> St
         // branches don't need the braces — skip them so rustc's
         // `unused_braces` lint stays clean (Stage 1 of #22).
         let cond_s = emit_cond(cond);
-        let then_s = with_declared_vars_scope(|| emit_expr_tail(then_branch));
+        let then_s = with_declared_vars_scope(|| emit_branch_tail(then_branch));
         let then_wrapped = wrap_as_block_if_multi(then_branch, then_s);
         if in_return_tail() && current_return_is_option() {
             // Skip the Some wrap when the inner branch already
@@ -156,7 +166,7 @@ pub(super) fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> St
             return format!("if {cond_s} {{ Some({then_wrapped}) }} else {{ None }}");
         }
         // Not the statement form when the branch answers an Option: the `if` is a value, and its absent arm is nil
-        if answers_option_value(then_branch) {
+        if !super::discarded_initializer_tail() && answers_option_value(then_branch) {
             return format!("if {cond_s} {{ {then_wrapped} }} else {{ None }}");
         }
         return format!("if {cond_s} {{ {} }}", discard_value(then_branch, then_wrapped));
@@ -167,7 +177,7 @@ pub(super) fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> St
     // doesn't surface.
     if then_is_nil {
         let cond_s = emit_cond(cond);
-        let else_s = with_declared_vars_scope(|| emit_expr_tail(else_branch));
+        let else_s = with_declared_vars_scope(|| emit_branch_tail(else_branch));
         let else_wrapped = wrap_as_block_if_multi(else_branch, else_s);
         if in_return_tail() && current_return_is_option() {
             if tail_produces_option(else_branch) {
@@ -176,7 +186,7 @@ pub(super) fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> St
             let else_wrapped = owned_literal(else_branch, else_wrapped);
             return format!("if !({cond_s}) {{ Some({else_wrapped}) }} else {{ None }}");
         }
-        if answers_option_value(else_branch) {
+        if !super::discarded_initializer_tail() && answers_option_value(else_branch) {
             return format!("if !({cond_s}) {{ {else_wrapped} }} else {{ None }}");
         }
         return format!("if !({cond_s}) {{ {} }}", discard_value(else_branch, else_wrapped));
@@ -207,7 +217,7 @@ pub(super) fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> St
     // binding into the other branch or the statements after the if.
     let cond_s = emit_cond(cond);
     let arm = |branch: &Expr| {
-        let text = with_declared_vars_scope(|| emit_expr_tail(branch));
+        let text = with_declared_vars_scope(|| emit_branch_tail(branch));
         // A branch-local binding is a statement even at the end of a block.
         if matches!(&*branch.node, ExprNode::Assign { target: LValue::Var { .. }, .. })
             && text.starts_with("let ") && !text.ends_with(';')
@@ -231,7 +241,10 @@ pub(super) fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> St
         s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).is_some_and(|s| !s.replace("\\\\", "").replace("\\\"", "").contains('"'))
     };
     let is_owned = |s: &str| s.ends_with(".to_string()") || s.starts_with("format!(") || s.starts_with("ViewHelpers::raw(");
-    let (then_s, else_s) = if is_str_lit(then_branch) && owned(else_branch, &else_s) {
+    let (then_s, else_s) = if super::discarded_initializer_tail() {
+        // Both arms are complete statements. No string value escapes.
+        (then_s, else_s)
+    } else if is_str_lit(then_branch) && owned(else_branch, &else_s) {
         (format!("{then_s}.to_string()"), else_s)
     } else if is_str_lit(else_branch) && owned(then_branch, &then_s) {
         (then_s, format!("{else_s}.to_string()"))
@@ -363,7 +376,7 @@ pub(super) fn emit_seq(exprs: &[Expr]) -> String {
                 i += 1;
                 continue;
             }
-            let s = if i == last {
+            let s = if i == last || super::discarded_initializer_tail() {
                 emit_expr_tail(e)
             } else {
                 emit_expr(e)
@@ -458,7 +471,7 @@ pub(super) fn emit_return(value: &Expr) -> String {
         // (E0507). Without this the eager-load guard `return
         // self.comments_cache` failed to compile (issue #27).
         if needs_to_string {
-            format!("return {}.to_string()", super::with_return_tail(true, || emit_expr_tail(value)))
+            format!("return {}", owned_literal(value, super::with_return_tail(true, || emit_expr_tail(value))))
         } else if needs_self_clone {
             "return self.clone()".to_string()
         } else if needs_some_wrap {
@@ -708,7 +721,7 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm], storage: Op
             // fields. Without that, `Value::from(self.body)` below
             // would move out of `&self.body` (E0507).
             let inner_case = matches!(&*tail_of(&arm.body).node, ExprNode::Case { .. });
-            let body_s = with_case_tail_option(answers_option && inner_case, || emit_expr_tail(&arm.body));
+            let body_s = with_case_tail_option(answers_option && inner_case, || emit_branch_tail(&arm.body));
             if answers_option {
                 let body_s = if inner_case { body_s } else { some_of_arm(&arm.body, body_s) };
                 return format!("        {pat_s} => {{ {body_s} }}");

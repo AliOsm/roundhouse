@@ -1829,6 +1829,21 @@ impl App {
             .map(|(m, set)| (m, set.into_iter().next().unwrap()))
             .collect()
     }
+    /// Whether `model` is a plain Ruby class on the model path: its chain of app superclasses ends in a class with
+    /// none (`include ActiveModel::Model`, or a subclass of such a form). An Active Record model's ends in
+    /// `ApplicationRecord`, which `ActiveRecord::Base` follows.
+    pub(crate) fn is_plain_ruby_model(&self, model: &crate::dialect::Model) -> bool {
+        let mut current = model;
+        for _ in 0..32 {
+            let Some(parent) = &current.parent else { return true };
+            match self.models.iter().find(|m| m.name == *parent) {
+                Some(next) => current = next,
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// The path a span's file was read from (`sources[n - 1]`), for an app
     /// whose ingest has finished; `None` for the synthetic `FileId(0)`.
     pub fn source_path(&self, file: crate::span::FileId) -> Option<&str> {
