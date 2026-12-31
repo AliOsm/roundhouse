@@ -14,8 +14,10 @@ class Article
   def self._sti_type_names = []
   def self._columns_sql = "id, title, subtitle, published, rank"
 
+  def self.quiet! = @quiet = true
+
   def self._hydrate_all(sql)
-    puts sql
+    puts sql unless @quiet
     rows = IO.popen(["sqlite3", "-batch", "entries.db", sql], &:readlines)
     raise sql unless $?.success?
     rows
@@ -44,3 +46,16 @@ end.enable do
   raise unless scoped.first.include?("edited")
 end
 File.write("trace.txt", visited.to_a.sort.join(" "))
+
+# Beyond the original trace, check that reversing a read leaves both its
+# order and a sibling's order intact, including after loading a window.
+Article.quiet!
+root = ActiveRecord::Relation.new(Article, false)
+ordered = root.order_sql(root.key_order("ASC"))
+sibling = ordered.limit(1)
+raise unless ordered.last.start_with?("8|")
+raise unless ordered.first.start_with?("7|")
+raise unless sibling.last.start_with?("7|")
+raise unless ordered.offset(1).second.nil?
+raise unless ordered.limit(1).bound_exists_sql(2).end_with?("LIMIT 1")
+raise unless ordered.offset(1).bound_exists_sql(2).end_with?("LIMIT 2 OFFSET 1")

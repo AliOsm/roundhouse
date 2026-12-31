@@ -3757,25 +3757,13 @@ module ActiveRecord
       unless @limit.nil? && @offset.nil?
         return to_a.last(n)
       end
-      own_lists
       prior_limit = @limit
-      prior_orders = []
-      i = 0
-      while i < @orders.length
-        prior_orders << @orders[i]
-        i += 1
-      end
+      prior_orders = copy_string_list(@orders)
       if @orders.empty?
         own_orders
         @orders << key_order("DESC")
       else
-        reversed = []
-        i = 0
-        while i < @orders.length
-          reversed << reverse_order_term(@orders[i])
-          i += 1
-        end
-        @orders = reversed
+        @orders = prior_orders.map { |term| reverse_order_term(term) }
       end
       @limit = n
       rows = to_a
@@ -5545,10 +5533,7 @@ module ActiveRecord
       )
       # Respect an existing relation LIMIT: many?/one? on limit(1) must
       # not look past the window.
-      lim = n
-      unless @limit.nil?
-        lim = @limit < n ? @limit : n
-      end
+      lim = capped_limit(@limit, n)
       sql = "#{sql} LIMIT #{lim}"
       sql = "#{sql} OFFSET #{@offset}" unless @offset.nil?
       sql

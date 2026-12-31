@@ -167,7 +167,7 @@ fn simplify(e: &mut Expr, domain: &Domain<'_>) {
                 return;
             }
             if !matches!(path.as_slice(), [name] if matches!(name.as_str(),
-                "Hash" | "Set" | "Range" | "Array" | "Relation" | "Base" | "PolymorphicCondition"))
+                "Hash" | "Set" | "Range" | "Relation" | "Base" | "PolymorphicCondition"))
             {
                 return;
             }

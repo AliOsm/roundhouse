@@ -1,6 +1,6 @@
 //! Exercise the binding independently of a target, SQL optimization or a database.
 use roundhouse::{
-    ClassId,
+    ClassId, Ty,
     expr::{Expr, ExprNode as N},
     lower::relation_api::{Form, RelationApi},
     rbs::print_ty,
@@ -53,6 +53,8 @@ fn selects_a_separate_call_form_for_sql() {
         r#"rows.where("id = 4")"#,
         r#"rows.where("id = ?", key)"#,
         r#"rows.where("id BETWEEN ? AND ?", 1, key)"#,
+        r#"rows.where("id BETWEEN ? AND ?", key, "2")"#,
+        r#"rows.where("id = ?", "1")"#,
     ] {
         let expr = call(ruby);
         let bound = api.bind(&expr, &ClassId("Article".into())).unwrap();
@@ -101,9 +103,19 @@ fn no_binding_for_helpers_wrong_shapes_or_nonempty_markers() {
         "rows.where&.not(id: 1)",
         r#"rows.where("id = #{key}")"#,
         r#"rows.where("id = ?", key) { 1 }"#,
-        r#"rows.where("id BETWEEN ? AND ?", key, "2")"#,
+        "rows.order(:id, :title)",
+        "rows.order(id: :sideways)",
+        "rows.order(id: :asc, title: :desc)",
+        "rows.order(key)",
+        "rows.limit(:id)",
+        "rows.offset(nil)",
+        "rows.count(:id)",
+        "rows.count { true }",
+        "rows.exists?(1)",
+        "rows.find_by({})",
+        r#"rows.find_by("id" => key)"#,
         "rows.where(id: 1) { 2 }",
-        r#"rows.where("id = ?", "1")"#,
+        r#"rows.where("id = ?", [1])"#,
         "rows.not(id: 1)",
         "rows.other.not(id: 1)",
         "rows.where(id: 1).not(id: 2)",
@@ -129,6 +141,11 @@ fn incompatible_or_ambiguous_exports_are_rejected() {
         "%a{roundhouse:public bad.path.not map}\n def not: (Hash[String | Symbol, untyped]) -> M",
         "%a{roundhouse:public}\n def one: () -> M\n def one: () -> Integer",
         "%a{roundhouse:public}\n %a{roundhouse:public}\n def one: () -> M",
+        "%a{roundhouse:public zero}\n def one: () { () -> bool } -> M",
+        "%a{roundhouse:public zero}\n def one: (Integer) -> M",
+        "%a{roundhouse:public order}\n def one: (*Integer) -> M",
+        "%a{roundhouse:public integer}\n def one: (String) -> M",
+        "%a{roundhouse:public integer}\n def one: (n: Integer) -> M",
         "%a{roundhouse:public unknown}\n def one: () -> M",
     ] {
         let source = format!("class ActiveRecord::Relation[M]\n {decl}\nend");
@@ -138,4 +155,43 @@ fn incompatible_or_ambiguous_exports_are_rejected() {
         RelationApi::parse(&READS.replace("Relation[M < Base]", "Relation[M < Base, U]")).is_err()
     );
     assert!(RelationApi::parse(&READS.replace("where_sql bound", "first bound")).is_err());
+}
+
+#[test]
+fn read_shapes_preserve_the_model_until_a_terminal() {
+    let api = RelationApi::parse(READS).unwrap();
+    let article = ClassId("Article".into());
+    for (ruby, ty) in [
+        ("rows.order(:id)", "ActiveRecord::Relation[Article]"),
+        ("rows.order(id: :desc)", "ActiveRecord::Relation[Article]"),
+        ("rows.limit(key)", "ActiveRecord::Relation[Article]"),
+        ("rows.offset(1)", "ActiveRecord::Relation[Article]"),
+        ("rows.take", "Article?"),
+        ("rows.second", "Article?"),
+        ("rows.last", "Article?"),
+        ("rows.find_by(id: key)", "Article?"),
+        ("rows.count", "Integer"),
+        ("rows.exists?", "bool"),
+    ] {
+        let expr = call(ruby);
+        let bound = api.bind(&expr, &article).unwrap_or_else(|| panic!("{ruby}"));
+        assert_eq!(print_ty(&bound.result), ty, "{ruby}");
+    }
+}
+
+#[test]
+fn bound_locals_must_be_scalar_on_every_branch() {
+    let api = RelationApi::parse(READS).unwrap();
+    let article = ClassId("Article".into());
+    for (ty, accepted) in [
+        (Ty::Union { variants: vec![Ty::Int, Ty::Str].into() }, true),
+        (Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }, false),
+        (Ty::Untyped, false),
+        (Ty::Array { elem: Ty::Int.into() }, false),
+    ] {
+        let mut expr = call(r#"rows.where("id = ?", key)"#);
+        let N::Send { args, .. } = &mut *expr.node else { unreachable!() };
+        args[1].ty = Some(ty);
+        assert_eq!(api.bind(&expr, &article).is_some(), accepted);
+    }
 }

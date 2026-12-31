@@ -75,7 +75,7 @@ The [public contract](../../runtime/contracts/active_record.rbs) marks the
 instance methods that a typed provider may expose. For example, an empty
 `where` followed by `not(id: id)` maps to the `where_not` form. An ordinary
 `where(id: id)` uses the hash form and `where("id = ?", id)` uses the
-`where_sql` form with a list of integer binds.
+`where_sql` form with a list of integer or string binds.
 
 [RelationApi](../../src/lower/relation_api.rs) prepares a copy of the
 analyzed code when requested. A provider can inspect each link before
@@ -91,3 +91,29 @@ This step preserves lazy receivers and checks the public call shape.
 The provider still has to validate columns and argument types and supply
 the corresponding implementation. Application emission and existing
 diagnostics are unchanged. See [the flow tests](../../tests/relation_flow.rs).
+
+## Ordered reads and scalar results
+
+The [window signatures](../../runtime/contracts/active_record_window.rbs)
+narrow the standalone hash example to integer limits and offsets, integer
+or string positional binds, blockless count, and zero-argument existence
+checks. The public signatures still describe the wider Ruby methods.
+
+```ruby
+rows = Article.where(published: true)  # ActiveRecord::Relation[Article]
+page = rows.order(id: :desc).limit(3).offset(1)
+page.second                           # Article?
+page.count                            # Integer
+rows.exists?                          # bool
+```
+
+The binder accepts a single symbol or a one-entry symbol hash with an
+ascending or descending direction. The SQLite example uses the primary
+key and the Ruby methods `key_order` and `order_sql`. The library also
+compiles `take`, `second`, and `last`. The binder recognizes `find_by`
+with a symbol-keyed predicate. Linking it to a model is provider work.
+
+The scalar adapter reads the single column used by counts and existence
+probes. It does not hydrate records. The example excludes grouped and
+distinct calculations, array or named SQL binds, blocks, and unchecked
+dynamic parameters. A zero limit short-circuits the existence probe.

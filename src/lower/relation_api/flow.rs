@@ -384,9 +384,16 @@ impl<'a> Flow<'a> {
         *method = name;
         if form == Form::Bound {
             let elements = args.split_off(1);
+            let elem = if elements.iter().all(|arg| arg.ty == Some(Ty::Int)) {
+                Ty::Int
+            } else if elements.iter().all(|arg| arg.ty == Some(Ty::Str)) {
+                Ty::Str
+            } else {
+                Ty::Union { variants: vec![Ty::Int, Ty::Str].into() }
+            };
             args.push(with_ty(
                 Expr::new(e.span, N::Array { elements, style: ArrayStyle::Brackets }),
-                Ty::Array { elem: Ty::Int.into() },
+                Ty::Array { elem: elem.into() },
             ));
         }
         e.ty = Some(result);
