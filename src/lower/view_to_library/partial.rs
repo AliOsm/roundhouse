@@ -93,17 +93,20 @@ fn emit_record_render(
     let bound;
     let mut locals = locals;
     let entries = locals.unwrap_or_default();
-    if evaluated_out_of_order(entries, call_position(&plural_camel, &stem, None, ctx), ctx) {
+    let kwrest_record_contract = ctx
+        .strict_locals
+        .get(&(plural_camel.clone(), stem.clone()))
+        .filter(|c| c.kwrest.is_some() && c.named[0].name.as_str() != singular);
+    let slot0_local = kwrest_record_contract
+        .filter(|c| c.named[0].name.as_str() != super::SYNTH_KWREST_REC)
+        .map(|c| c.named[0].name.as_str());
+    if evaluated_out_of_order(entries, call_position(&plural_camel, &stem, slot0_local, ctx), ctx) {
         record_ref = bind_if_first(record_ref, "record", record.span, entries, ctx, &mut binds);
         bound = bind_effectful_locals(entries, record.span, ctx, &mut binds);
         locals = Some(&bound);
     }
-    let kwrest_only_rec = ctx
-        .strict_locals
-        .get(&(plural_camel.clone(), stem.clone()))
-        .is_some_and(|c| c.kwrest.is_some() && c.named[0].name.as_str() == super::SYNTH_KWREST_REC);
     let extended_locals;
-    let (slot0, effective_locals) = if kwrest_only_rec {
+    let (slot0, effective_locals) = if let Some(contract) = kwrest_record_contract {
         let mut ext = Vec::with_capacity(locals.map_or(0, |l| l.len()) + 1);
         ext.push((lit_sym(Symbol::from(singular)), record_ref));
         if let Some(ls) = locals {
@@ -115,7 +118,26 @@ fn emit_record_render(
             }
         }
         extended_locals = ext;
-        (nil_lit(), Some(extended_locals.as_slice()))
+        let slot0 = if contract.named[0].name.as_str() == super::SYNTH_KWREST_REC {
+            nil_lit()
+        } else {
+            let p0 = &contract.named[0];
+            let raw = locals
+                .and_then(|ls| {
+                    ls.iter().rev().find_map(|(k, v)| match &*k.node {
+                        ExprNode::Lit { value: Literal::Sym { value } }
+                            if value.as_str() == p0.name.as_str() =>
+                        {
+                            Some(super::walker::rewrite_helpers_in_expr(v, ctx))
+                        }
+                        _ => None,
+                    })
+                })
+                .or_else(|| p0.default.clone())
+                .unwrap_or_else(nil_lit);
+            record_slot(ctx, &plural_camel, &stem, raw)
+        };
+        (slot0, Some(extended_locals.as_slice()))
     } else {
         (record_slot(ctx, &plural_camel, &stem, record_ref), locals)
     };
@@ -211,7 +233,7 @@ pub(super) fn emit_render_partial(rp: &RenderPartial<'_>, ctx: &ViewCtx) -> Opti
                         return o.clone();
                     }
                     let name = Symbol::from(format!("__object_{}", o.span.start));
-                    binds.push(bind_temp(&name, o.clone()));
+                    binds.push(bind_temp(&name, super::walker::rewrite_helpers_in_expr(o, ctx)));
                     Expr { span: o.span, ..var_ref(name) }
                 };
                 let object_first = o.span.start < entries[0].0.span.start;
@@ -1471,9 +1493,9 @@ pub(super) fn named_partial_call(
 }
 
 /// `named_partial_call` for a render that may name its `object:`. With
-/// `locals:` beside it, the record is the object, which Rails binds under
-/// the `as:` name whatever the hash holds. Without them the object is
-/// already the single arg.
+/// `object:` given, Rails binds the object under the partial's variable
+/// name (or `as:` name) whatever `locals:` holds — including when `locals:`
+/// is absent on a `**kwrest` partial where slot 0 is `_rh_rec` or another local.
 pub(super) fn named_partial_object_call(
     partial: &str,
     arg: Option<&Expr>,
@@ -1481,9 +1503,9 @@ pub(super) fn named_partial_object_call(
     object: Option<&Expr>,
     ctx: &ViewCtx,
 ) -> Option<Expr> {
-    match (object, locals) {
-        (Some(object), Some(_)) => named_partial_call_bound(partial, None, locals, None, Some(object), ctx),
-        _ => named_partial_call(partial, arg, locals, ctx),
+    match object {
+        Some(object) => named_partial_call_bound(partial, None, locals, None, Some(object), ctx),
+        None => named_partial_call(partial, arg, locals, ctx),
     }
 }
 
@@ -1564,8 +1586,33 @@ fn named_partial_call_bound(
             // dir-convention singular governs only convention-inferred
             // partials.
             let record_override_given = record_override.is_some();
+            // When `object:` targets a `**kwrest` partial whose slot 0 is NOT
+            // the object's local name (e.g. `(**attrs)` with `_rh_rec`, or
+            // `(title: "def", **attrs)`), bind slot 0 from `locals`/default and
+            // forward `<partial_base>: object` via `strict_kwargs` (where it
+            // lands in `named[1..]` if declared there, or in `**kwrest`).
+            let obj_local_name = base_name.trim_start_matches('_');
+            let kwrest_object_entry = if record_override.is_none()
+                && let Some(contract) = strict_decl
+                && contract.kwrest.is_some()
+                && let Some(obj) = object
+                && contract.named[0].name.as_str() != obj_local_name
+            {
+                Some((Symbol::from(obj_local_name), obj.clone()))
+            } else {
+                None
+            };
             let arg_expr = match (record_override, strict_decl, locals.is_some()) {
                 (Some(record), _, _) => record,
+                (None, Some(contract), _) if kwrest_object_entry.is_some() => {
+                    if contract.named[0].name.as_str() == super::SYNTH_KWREST_REC {
+                        nil_lit()
+                    } else {
+                        lookup_local(contract.named[0].name.as_str())
+                            .or_else(|| contract.named[0].default.clone())
+                            .unwrap_or_else(nil_lit)
+                    }
+                }
                 (None, _, _) if let Some(object) = object => object.clone(),
                 (None, strict_decl, has_locals) => match (strict_decl, has_locals) {
                 (Some(contract), _) if contract.named[0].name.as_str() == super::SYNTH_KWREST_REC => {
@@ -1599,10 +1646,39 @@ fn named_partial_call_bound(
                 // the record (index 0) rode positionally as `arg_expr` and
                 // the closure ivars followed. Omitted optionals fall to the
                 // header defaults, and extra caller locals forward to `**kwrest`.
+                let extended_locals;
+                let effective_locals = if let Some((obj_sym, obj_expr)) = kwrest_object_entry {
+                    let mut ext = Vec::with_capacity(locals.map_or(0, |l| l.len()) + 1);
+                    ext.push((lit_sym(obj_sym.clone()), obj_expr));
+                    if let Some(entries) = locals {
+                        for (k, v) in entries {
+                            if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if *value == obj_sym) {
+                                continue;
+                            }
+                            ext.push((k.clone(), v.clone()));
+                        }
+                    }
+                    extended_locals = ext;
+                    Some(extended_locals.as_slice())
+                } else {
+                    locals
+                };
+                let lookup_effective = |name: &str| -> Option<Expr> {
+                    effective_locals.and_then(|entries| {
+                        entries.iter().find_map(|(k, v)| match &*k.node {
+                            ExprNode::Lit { value: Literal::Sym { value } }
+                                if value.as_str() == name =>
+                            {
+                                Some(super::walker::rewrite_helpers_in_expr(v, ctx))
+                            }
+                            _ => None,
+                        })
+                    })
+                };
                 if let Some(hash) = strict_kwargs(
                     contract,
-                    &lookup_local,
-                    locals,
+                    &lookup_effective,
+                    effective_locals,
                     &|v| super::walker::rewrite_helpers_in_expr(v, ctx),
                     context_kwargs(ctx, &module_camel, &method_sym),
                 ) {

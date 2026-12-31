@@ -298,6 +298,78 @@ fn can_keep_form_unrenamed(
     }
 }
 
+fn locals_carries_key(locals: &CallLocals, key: &str) -> bool {
+    let has_key = |entries: &[(Expr, Expr)]| {
+        entries.iter().any(|(k, _)| {
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key)
+        })
+    };
+    match locals {
+        CallLocals::Literal(entries) => has_key(entries),
+        CallLocals::Dynamic(expr) => {
+            let mut links = Vec::new();
+            flatten_merge_chain(expr, &mut links);
+            links.iter().any(|link| {
+                matches!(&*link.node, ExprNode::Hash { entries, .. } if has_key(entries))
+            })
+        }
+    }
+}
+
+/// Whether `e` assigns `name` or rebinds `name` in any nested block, pattern,
+/// or rescue parameter anywhere inside the callee body (because `replace_yields`
+/// recurses into nested blocks).
+fn callee_rebinds(e: &Expr, name: &str) -> bool {
+    if assigned(e, name) {
+        return true;
+    }
+    fn pattern_binds(p: &crate::expr::Pattern, name: &str) -> bool {
+        match p {
+            crate::expr::Pattern::Bind { name: n } => n.as_str() == name,
+            crate::expr::Pattern::Array { elems, rest } => {
+                elems.iter().any(|e| pattern_binds(e, name))
+                    || rest.as_ref().is_some_and(|r| r.as_str() == name)
+            }
+            crate::expr::Pattern::Record { fields, .. } => {
+                fields.iter().any(|(_, p)| pattern_binds(p, name))
+            }
+            crate::expr::Pattern::Wildcard
+            | crate::expr::Pattern::Lit { .. }
+            | crate::expr::Pattern::Expr { .. } => false,
+        }
+    }
+    fn binds_param(e: &Expr, name: &str) -> bool {
+        let mut found = match &*e.node {
+            ExprNode::Lambda {
+                params,
+                rest_param,
+                extra_params,
+                block_param,
+                block_locals,
+                ..
+            } => {
+                params
+                    .iter()
+                    .chain(rest_param)
+                    .chain(block_param)
+                    .chain(block_locals)
+                    .any(|p| p.as_str() == name)
+                    || extra_params.iter().any(|p| p.name.as_str() == name)
+            }
+            ExprNode::BeginRescue { rescues, .. } => rescues
+                .iter()
+                .any(|r| r.binding.as_ref().is_some_and(|b| b.as_str() == name)),
+            ExprNode::Case { arms, .. } => arms.iter().any(|a| pattern_binds(&a.pattern, name)),
+            _ => false,
+        };
+        if !found {
+            e.node.for_each_child(&mut |c| found = found || binds_param(c, name));
+        }
+        found
+    }
+    binds_param(e, name)
+}
+
 fn is_merge_chain(e: &Expr) -> bool {
     matches!(
         &*e.node,
@@ -406,8 +478,9 @@ fn specialized(stmt: &Expr, cx: &mut Cx) -> Option<(Expr, crate::span::Span)> {
     if bare.iter().any(|n| !views.iter().any(|v| v.name.as_str() == format!("{dir}/_{n}"))) {
         return None;
     }
-    // Keep a form-builder local unrenamed when the callee carries `__<n>_object`
-    // and the call passes `(n, n)` with no later merge link able to override `:n`,
+    // Keep a form-builder local unrenamed when the callee carries `__<n>_object`,
+    // the call passes `(n, n)` with no later merge link able to override `:n`,
+    // and the callee body never assigns or rebinds `n` (e.g. `fields_for do |form|`),
     // so the specialized copy retains a single compile-time `FormScope`.
     let mut keep_unrenamed: crate::det::HashSet<String> = crate::det::HashSet::default();
     if let Some(callee_strict) = &partial.strict_locals {
@@ -415,14 +488,27 @@ fn specialized(stmt: &Expr, cx: &mut Cx) -> Option<(Expr, crate::span::Span)> {
             let obj_name = format!("__{n}_object");
             if callee_strict.iter().any(|p| p.name.as_str() == obj_name)
                 && !bound.contains(n.as_str())
-                && can_keep_form_unrenamed(
+            {
+                if can_keep_form_unrenamed(
                     &locals,
                     n,
                     cx.caller_strict_kwrest,
                     cx.caller_strict_named.contains(n.as_str()),
-                )
-            {
-                keep_unrenamed.insert(n.clone());
+                ) && !callee_rebinds(&partial.body, n)
+                {
+                    keep_unrenamed.insert(n.clone());
+                } else if locals_carries_key(&locals, &obj_name) {
+                    // `n` is a compile-time `form_with` builder handed alongside
+                    // `__{n}_object` (`form_partial_record`), which has no runtime
+                    // value once stripped by `partial_form_bindings`. Since `n`
+                    // cannot stay unrenamed here, renaming it to `__yield{k}_{n}`
+                    // would reference the erased `n` and give the specialized copy
+                    // two form-builder locals. Decline specialization so
+                    // `emit_layout_block` lowers the block in the caller's own
+                    // `FormScope` (or `unmodeled_block_renders` refuses if not
+                    // capturable).
+                    return None;
+                }
             }
         }
     }

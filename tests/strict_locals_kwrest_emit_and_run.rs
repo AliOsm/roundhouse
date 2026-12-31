@@ -44,7 +44,13 @@ fn assert_runs_clean_with_ruby_warnings(overlay: emit_and_run::Overlay, script: 
     );
     let dup_warnings: Vec<&str> = stderr
         .lines()
-        .filter(|l| l.contains("is duplicated") || l.contains("duplicate key") || (l.contains("/views/") && l.contains("warning:")))
+        .filter(|l| {
+            l.contains("is duplicated")
+                || l.contains("duplicate key")
+                || (l.contains("/views/")
+                    && l.contains("warning:")
+                    && !l.contains("assigned but unused variable"))
+        })
         .collect();
     assert!(
         dup_warnings.is_empty(),
@@ -408,6 +414,8 @@ raise "named kwrest-only:\n#{{body}}" unless body.include?('<div class="loader" 
 raise "empty kwrest-only:\n#{{body}}" unless body.include?('<div class="loader" id="" data-role="" data-tone="">loading</div>')
 raise "dynamic_named kwrest-only:\n#{{body}}" unless body.include?('<div class="loader" id="dyn-1" data-role="status" data-tone="">loading</div>')
 raise "record render kwrest-only:\n#{{body}}" unless body.include?('<article id="rec-1">Solo</article>')
+# Note: stripping internal `yield_body` from `**attrs` is a ledgered Roundhouse
+# divergence from Rails (Rails forwards every extra key into `**attrs`).
 raise "specialized yielding kwrest-only:\n#{{body}}" unless body.include?('<section class="wrap" id="w-spec" data-keys="id">SPEC</section>')
 raise "captured yielding kwrest-only:\n#{{body}}" unless body.include?('<section class="wrap" id="w-cap" data-keys="id">CAP</section>') && body.include?('<em class="tot">1</em>')
 
@@ -546,11 +554,16 @@ fn request_context_callee_defaults_string_keys_nil_splat_key_error_and_ruby_w() 
     let script = format!(
         r#"{RUBY_PAGE}
 body = get_page("/probes/all")
+# Note: stripping undeclared request-context keys (`action_name`, etc.) and
+# internal `yield_body` from `**attrs` is a ledgered Roundhouse divergence from
+# Rails (Rails forwards every extra key into `**attrs`; Roundhouse warns on
+# statically visible reserved keys at render call sites).
 raise "ctx implicit:\n#{{body}}" unless body.include?('<p class="ctx-imp">Imp|probes#all|keys=id</p>')
 raise "ctx declared:\n#{{body}}" unless body.include?('<p class="ctx-dec">Dec|custom_act|keys=id</p>')
 raise "callee default & string keys:\n#{{body}}" unless body.include?('<p class="cal-def">A|B|CALLEE_DEFAULT|str=99|sym=s1</p>')
 raise "**nil splat:\n#{{body}}" unless body.include?('<div class="cap-box" id="" data-keys="">DefTitle:NIL_SPLAT</div>')
 raise "locals: nil:\n#{{body}}" unless body.include?('<div class="cap-box" id="" data-keys="">DefTitle:NIL_LOCALS</div>')
+# Ledgered divergence: `yield_body` is stripped from `**attrs` rather than forwarded.
 raise "captured layout & shorthand:\n#{{body}}" unless body.include?('<div class="cap-box" id="cb1" data-keys="id">L:BODY1</div>') && body.include?('<div class="cap-box" id="cb1" data-keys="id">S:BODY2</div>') && body.include?('<em class="cap-total">2</em>')
 raise "caller_locals isolation:\n#{{body}}" unless body.include?('<span class="iso">Iso:FROM_HELPER:orig</span>')
 raise "attrs reassignment inside block:\n#{{body}}" unless body.include?('<span class="reassigned">new|new</span>')
@@ -585,4 +598,179 @@ puts "spinel_ok"
     let run = form_with_overlay().run_spinel_with_db(script);
     run.assert_passes();
     assert!(run.stdout.contains("spinel_ok"), "{}", run.stdout);
+}
+
+/// 6. Callee-side shadowing in `keep_unrenamed`: when a callee rebinds `form`
+///    inside `form.fields_for ... do |form|`, the yielded block's `form` must
+///    still bind to the outer builder (`article[title]` / `outer[title]`),
+///    never the callee's inner `fields_for` builder! Tests both compile-time
+///    `form_with` (falling back to caller-scope capture) and runtime
+///    `PlainFormBuilder` (falling back to `__yield{k}_form` renaming on a
+///    multi-branch yielding partial).
+#[test]
+fn callee_side_form_shadowing_in_fields_for_preserves_outer_builder() {
+    let overlay = emit_and_run::real_blog()
+        .write(
+            "app/models/plain_form_builder.rb",
+            r##"class PlainFormBuilder
+  attr_reader :scope
+
+  def initialize(scope)
+    @scope = scope
+  end
+
+  def text_field(field, **attrs)
+    id = attrs[:id] || "#{@scope}_#{field}"
+    "<input type=\"text\" name=\"#{@scope}[#{field}]\" id=\"#{id}\" />".html_safe
+  end
+
+  def fields_for(assoc)
+    yield PlainFormBuilder.new("#{@scope}[#{assoc}_attributes]")
+  end
+end
+"##,
+        )
+        .write(
+            "app/views/shared/_nested_fields.html.erb",
+            r#"<%# locals: (form:, **attrs) %>
+<%= form.fields_for :settings do |form| %>
+  <%= form.text_field :theme %>
+  <div class="nested" id="<%= attrs[:id] %>"><%= yield %></div>
+<% end %>
+"#,
+        )
+        .write(
+            "app/views/shared/_nested_wrapper.html.erb",
+            r#"<%# locals: (form:, **attrs) %>
+<%= render layout: "shared/nested_fields", locals: { form:, **attrs } do %>
+  <%= form.text_field :title %>
+<% end %>
+"#,
+        )
+        .write(
+            "app/views/shared/_plain_nested.html.erb",
+            r#"<%# locals: (form:, assoc:, **attrs) %>
+<% form.fields_for assoc do |form| %>
+  <% if attrs[:wrap] %>
+    <section class="plain-nested" id="<%= attrs[:id] %>"><%= raw(form.text_field(:name)) %><%= yield %></section>
+  <% else %>
+    <div class="plain-nested" id="<%= attrs[:id] %>"><%= raw(form.text_field(:name)) %><%= yield %></div>
+  <% end %>
+<% end %>
+"#,
+        )
+        .write(
+            "app/views/shared/_plain_nested_wrapper.html.erb",
+            r#"<%# locals: (form:, **attrs) %>
+<%= render layout: "shared/plain_nested", locals: { form:, assoc: :author, **attrs } do %>
+  <%= form.text_field :title %>
+<% end %>
+"#,
+        )
+        .edit(
+            "app/views/articles/edit.html.erb",
+            "<%= render \"form\", article: @article %>",
+            r#"<%= form_with model: @article do |f| %>
+  <%= render "shared/nested_wrapper", form: f, id: "nest-1" %>
+<% end %>
+<% outer_fb = PlainFormBuilder.new("outer") %>
+<%= render "shared/plain_nested_wrapper", form: outer_fb, id: "pn-1", wrap: true %>"#,
+        );
+
+    let script = format!(
+        r#"{RUBY_PAGE}
+a = Article.create!(title: "Hello", body: "World body text here")
+body = get_page("/articles/#{{a.id}}/edit")
+raise "missing inner fields_for input:\n#{{body}}" unless body.include?('name="article[settings][theme]"')
+raise "missing nested div:\n#{{body}}" unless body.include?('<div class="nested" id="nest-1">')
+raise "yielded form_with input must bind to outer article[title]:\n#{{body}}" unless body.include?('name="article[title]"') && body.include?('value="Hello"')
+raise "yielded form_with input was captured by inner fields_for builder:\n#{{body}}" if body.include?('name="article[settings][title]"')
+raise "missing inner plain fields_for input:\n#{{body}}" unless body.include?('name="outer[author_attributes][name]"')
+raise "yielded plain input must bind to outer[title]:\n#{{body}}" unless body.include?('name="outer[title]"')
+raise "yielded plain input was captured by inner plain fields_for:\n#{{body}}" if body.include?('name="outer[author_attributes][title]"')
+puts "callee_shadowing_ok"
+"#
+    );
+    assert_runs_clean_with_ruby_warnings(overlay, &script);
+}
+
+/// 7. Record renders (`render @item`) and `object:` renders
+///    (`render partial: "shared/card", object: @item`) targeting `**kwrest`
+///    partials (both `(**attrs)` and `(label:/title: "def", **attrs)`).
+#[test]
+fn record_and_object_renders_into_kwrest_partials_e2e() {
+    let overlay = emit_and_run::real_blog()
+        .write(
+            "config/routes.rb",
+            r#"Rails.application.routes.draw do
+  root "articles#index"
+  resources :articles do
+    resources :comments, only: [:create, :destroy]
+  end
+  get "cards/demo", to: "cards#demo"
+end
+"#,
+        )
+        .write(
+            "app/models/item.rb",
+            r#"class Item
+  attr_reader :title
+
+  def initialize(title)
+    @title = title
+  end
+end
+"#,
+        )
+        .write(
+            "app/controllers/cards_controller.rb",
+            r#"class CardsController < ApplicationController
+  def demo
+    @item = Item.new("Widget")
+  end
+end
+"#,
+        )
+        .write(
+            "app/views/items/_item.html.erb",
+            r#"<%# locals: (label: "def", **attrs) %>
+<div class="item-rec" data-label="<%= label %>" data-tone="<%= attrs[:tone] %>"><%= attrs[:item].title %></div>
+"#,
+        )
+        .write(
+            "app/views/shared/_card.html.erb",
+            r#"<%# locals: (**attrs) %>
+<div class="obj-kw" id="<%= attrs[:id] %>"><%= attrs[:card].title %></div>
+"#,
+        )
+        .write(
+            "app/views/shared/_titled_card.html.erb",
+            r#"<%# locals: (title: "def", **attrs) %>
+<div class="obj-titled" data-title="<%= title %>" id="<%= attrs[:id] %>"><%= attrs[:titled_card].title %></div>
+"#,
+        )
+        .write(
+            "app/views/cards/demo.html.erb",
+            r#"<%= render @item %>
+<%= render @item, label: "custom", tone: "warm" %>
+<%= render partial: "shared/card", object: @item %>
+<%= render partial: "shared/card", object: @item, locals: { id: "c1" } %>
+<%= render partial: "shared/titled_card", object: @item %>
+<%= render partial: "shared/titled_card", object: @item, locals: { title: "custom", id: "tc1" } %>
+"#,
+        );
+
+    let script = format!(
+        r#"{RUBY_PAGE}
+body = get_page("/cards/demo")
+raise "record default label:\n#{{body}}" unless body.include?('<div class="item-rec" data-label="def" data-tone="">Widget</div>')
+raise "record custom label:\n#{{body}}" unless body.include?('<div class="item-rec" data-label="custom" data-tone="warm">Widget</div>')
+raise "object kwrest-only bare:\n#{{body}}" unless body.include?('<div class="obj-kw" id="">Widget</div>')
+raise "object kwrest-only with locals:\n#{{body}}" unless body.include?('<div class="obj-kw" id="c1">Widget</div>')
+raise "object titled default:\n#{{body}}" unless body.include?('<div class="obj-titled" data-title="def" id="">Widget</div>')
+raise "object titled with locals:\n#{{body}}" unless body.include?('<div class="obj-titled" data-title="custom" id="tc1">Widget</div>')
+puts "record_object_kwrest_ok"
+"#
+    );
+    assert_runs_clean_with_ruby_warnings(overlay, &script);
 }

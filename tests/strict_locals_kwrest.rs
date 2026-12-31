@@ -453,3 +453,83 @@ fn kwrest_binds_as_hash_without_unresolved_type_and_emits_valid_ruby_and_spinel_
         }
     }
 }
+
+#[test]
+fn warns_on_statically_visible_reserved_keys_stripped_from_kwrest() {
+    let mut app = ingest_app_from_tree(minimal_app(&[
+        (
+            "app/views/articles/show.html.erb",
+            r#"<% extra = { id: "m1" } %>
+<%= render "articles/ctx_implicit", title: "A", action_name: "spoofed", id: "x" %>
+<%= render "articles/ctx_implicit", title: "B", action_name: "spoofed_merge", **extra %>
+<%= render "articles/ctx_declared", title: "C", action_name: "allowed", id: "y" %>
+<%= render "articles/plain_kwrest", title: "D", action_name: "forwarded", id: "z" %>
+<%= render "articles/cap_wrap", yield_body: "spoof", id: "w1" do %>hi<% end %>
+<%= render layout: "articles/cap_wrap", locals: { yield_body: "spoof2", **extra } do %>hi2<% end %>
+"#,
+        ),
+        (
+            "app/views/articles/_ctx_implicit.html.erb",
+            "<%# locals: (title:, **attrs) %>\n<p><%= title %> <%= action_name %> <%= attrs[:id] %></p>\n",
+        ),
+        (
+            "app/views/articles/_ctx_declared.html.erb",
+            "<%# locals: (title:, action_name: \"fallback\", **attrs) %>\n<p><%= title %> <%= action_name %> <%= attrs[:id] %></p>\n",
+        ),
+        (
+            "app/views/articles/_plain_kwrest.html.erb",
+            "<%# locals: (title:, **attrs) %>\n<p><%= title %> <%= attrs[:action_name] %> <%= attrs[:id] %></p>\n",
+        ),
+        (
+            "app/views/articles/_cap_wrap.html.erb",
+            "<%# locals: (**attrs) %>\n<div id=\"<%= attrs[:id] %>\"><%= yield %></div>\n",
+        ),
+    ]))
+    .expect("ingest reserved-key warning fixture");
+
+    Analyzer::new(&app).analyze(&mut app);
+    let diags = diagnose(&app);
+    let errs: Vec<_> = diags.iter().filter(|d| d.severity == Severity::Error).collect();
+    assert!(errs.is_empty(), "expected zero errors, got: {errs:#?}");
+
+    let reserved_warnings: Vec<_> = diags
+        .iter()
+        .filter(|d| {
+            d.severity == Severity::Warning
+                && d.message.contains("reserved key in **kwrest partial locals")
+        })
+        .collect();
+
+    let action_name_warnings: Vec<_> = reserved_warnings
+        .iter()
+        .filter(|d| d.message.contains("`:action_name`"))
+        .collect();
+    assert_eq!(
+        action_name_warnings.len(),
+        2,
+        "expected 2 warnings for undeclared `:action_name` on `_ctx_implicit` (literal + merge), got: {reserved_warnings:#?}"
+    );
+    assert!(
+        action_name_warnings
+            .iter()
+            .all(|d| d.message.contains("articles/_ctx_implicit")),
+        "action_name warnings must target `_ctx_implicit` only: {action_name_warnings:#?}"
+    );
+
+    let yield_body_warnings: Vec<_> = reserved_warnings
+        .iter()
+        .filter(|d| d.message.contains("`:yield_body`"))
+        .collect();
+    assert_eq!(
+        yield_body_warnings.len(),
+        2,
+        "expected 2 warnings for `:yield_body` on `_cap_wrap` (literal + layout merge), got: {reserved_warnings:#?}"
+    );
+
+    assert!(
+        !reserved_warnings
+            .iter()
+            .any(|d| d.message.contains("_ctx_declared") || d.message.contains("_plain_kwrest")),
+        "must NOT warn when `action_name:` is declared in header or partial does not use request context: {reserved_warnings:#?}"
+    );
+}
