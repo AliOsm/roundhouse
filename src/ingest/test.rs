@@ -952,23 +952,37 @@ fn has_callback_local_next(expr: &Expr) -> bool {
 }
 
 /// Isolate a callback body containing a callback-local `next` inside a single-
-/// iteration `begin` loop so `next` exits only that callback (leaving later
-/// setups and the test body intact) instead of raising `LocalJumpError` in Ruby.
+/// iteration `1.times do ... end` block so `next` exits only that callback
+/// (leaving later setups and the test body intact) instead of raising
+/// `LocalJumpError` in Ruby.
 fn isolate_callback_next(expr: Expr) -> Expr {
     if !has_callback_local_next(&expr) {
         return expr;
     }
     let syn = Span::synthetic();
-    let cond = Expr::new(syn, ExprNode::Lit { value: Literal::Bool { value: true } });
-    let brk = Expr::new(syn, ExprNode::Break { value: None });
-    let body = match *expr.node {
-        ExprNode::Seq { mut exprs } => {
-            exprs.push(brk);
-            Expr::new(syn, ExprNode::Seq { exprs })
-        }
-        node => Expr::new(syn, ExprNode::Seq { exprs: vec![Expr::new(expr.span, node), brk] }),
-    };
-    Expr::new(syn, ExprNode::While { cond, body, until_form: false })
+    let one = Expr::new(syn, ExprNode::Lit { value: Literal::Int { value: 1 } });
+    let block = Expr::new(
+        syn,
+        ExprNode::Lambda {
+            params: Vec::new(),
+            rest_param: None,
+            extra_params: Vec::new(),
+            block_param: None,
+            block_locals: Vec::new(),
+            body: expr,
+            block_style: crate::expr::BlockStyle::Do,
+        },
+    );
+    Expr::new(
+        syn,
+        ExprNode::Send {
+            recv: Some(one),
+            method: Symbol::from("times"),
+            args: Vec::new(),
+            block: Some(block),
+            parenthesized: false,
+        },
+    )
 }
 
 /// All `setup` declarations (and any `load_fixtures` override) declared on

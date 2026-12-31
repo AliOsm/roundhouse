@@ -54,7 +54,13 @@ class ActiveSupport::TestCase
   end
 
   setup do
-    SetupLog.record(:case_setup_2)
+    SetupLog.record(:case_setup_2_start)
+    next if true
+    SetupLog.record(:case_setup_2_skipped)
+  end
+
+  setup do
+    SetupLog.record(:case_setup_3)
   end
 
   teardown do
@@ -83,7 +89,7 @@ class SetupOrderTest < ActiveSupport::TestCase
   end
 
   test "runs all TestCase setups without IntegrationTest setup" do
-    assert_equal [:case_setup_1, :case_setup_2, :model_own_setup], SetupLog.events
+    assert_equal [:case_setup_1, :case_setup_2_start, :case_setup_3, :model_own_setup], SetupLog.events
   end
 end
 "#,
@@ -92,13 +98,20 @@ end
             "test/controllers/integration_setup_order_test.rb",
             r#"require "test_helper"
 
-class IntegrationSetupOrderTest < ActionDispatch::IntegrationTest
+class BaseIntegrationTest < ActionDispatch::IntegrationTest
+end
+
+class IntegrationSetupOrderTest < BaseIntegrationTest
   setup do
     SetupLog.record(:integration_own_setup)
   end
 
-  test "runs TestCase setups then IntegrationTest setup then own setup" do
-    assert_equal [:case_setup_1, :case_setup_2, :integration_setup, :integration_own_setup], SetupLog.events
+  teardown do
+    SetupLog.record(:integration_own_teardown)
+  end
+
+  test "runs TestCase setups then IntegrationTest setup then own setup and teardown once" do
+    assert_equal [:case_setup_1, :case_setup_2_start, :case_setup_3, :integration_setup, :integration_own_setup], SetupLog.events
   end
 end
 "#,
@@ -124,8 +137,8 @@ SetupLog.reset!
 require File.expand_path(int_file)
 out << SetupLog.events.dup
 
-want_model = [:case_setup_1, :case_setup_2, :model_own_setup, :case_teardown_1]
-want_int = [:case_setup_1, :case_setup_2, :integration_setup, :integration_own_setup, :integration_teardown, :case_teardown_1]
+want_model = [:case_setup_1, :case_setup_2_start, :case_setup_3, :model_own_setup, :case_teardown_1]
+want_int = [:case_setup_1, :case_setup_2_start, :case_setup_3, :integration_setup, :integration_own_setup, :integration_own_teardown, :integration_teardown, :case_teardown_1]
 raise "model order wrong: #{out[0].inspect}" unless out[0] == want_model
 raise "integration order wrong: #{out[1].inspect}" unless out[1] == want_int
 puts "setup_order_ok"
@@ -196,6 +209,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_01_01_000001) do
     t.string "public_key"
     t.text "answers"
     t.text "pending_answers"
+    t.text "metadata"
+    t.text "settings"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
   end
@@ -248,6 +263,8 @@ end
 
   attribute :answers, :json, default: -> { {} }
   attribute :pending_answers, :json
+  attribute :metadata, :json
+  attribute :settings, :json, default: -> { {} }
   encrypts :answers, :pending_answers
 
   # Domain method overriding 0-arg AR#changed? with a 1-arg signature.
@@ -305,12 +322,26 @@ raise "default answers not Hash: #{a.answers.inspect}" unless a.answers == {}
 raise "default pending_answers not nil: #{a.pending_answers.inspect}" unless a.pending_answers.nil?
 a.merge_answers("q1" => 5)
 a.pending_answers = { "q2" => 3 }
+a.metadata = { "a" => 1 }
+a.settings = { "s" => 2 }
 a.save!
 
 reloaded = Article.find(a.id)
 raise "reloaded answers mismatch: #{reloaded.answers.inspect}" unless reloaded.answers == { "q1" => 5 }
 raise "reloaded pending mismatch: #{reloaded.pending_answers.inspect}" unless reloaded.pending_answers == { "q2" => 3 }
+raise "reloaded metadata mismatch: #{reloaded.metadata.inspect}" unless reloaded.metadata == { "a" => 1 }
+raise "reloaded settings mismatch: #{reloaded.settings.inspect}" unless reloaded.settings == { "s" => 2 }
 raise "custom changed?(pair) broken" unless reloaded.changed?([1, 2]) && !reloaded.changed?([1, 1])
+
+# Unencrypted `attribute :col, :json` over text columns decodes in `pluck` and encodes Hashes in `where`.
+plucked_meta = Article.where(id: a.id).pluck(:metadata)
+raise "plucked metadata not decoded Hash: #{plucked_meta.inspect}" unless plucked_meta == [{ "a" => 1 }]
+plucked_settings = Article.where(id: a.id).pluck(:settings)
+raise "plucked settings not decoded Hash: #{plucked_settings.inspect}" unless plucked_settings == [{ "s" => 2 }]
+where_meta = Article.where(metadata: { "a" => 1 }).pluck(:id)
+raise "where(metadata: Hash) failed: #{where_meta.inspect}" unless where_meta == [a.id]
+where_settings = Article.where(settings: { "s" => 2 }).pluck(:id)
+raise "where(settings: Hash) failed: #{where_settings.inspect}" unless where_settings == [a.id]
 
 # Default persists on save without reading first, and updates work despite overridden changed?(pair).
 b = Article.create!(title: "Beta", public_key: "art-2")

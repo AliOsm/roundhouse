@@ -1243,7 +1243,14 @@ pub(super) fn push_schema_methods(
         push_schema_uuid_query_columns(methods, model, table);
         push_condition_model(methods, model, models);
     }
-    let json_coder = crate::lower::serialize::json_serialize_columns(model);
+    let mut json_coder = crate::lower::serialize::json_serialize_columns(model);
+    for (_, col, _) in crate::lower::serialize::json_attribute_decls(model) {
+        if table.columns.iter().any(|c| {
+            c.name == col && matches!(c.col_type, crate::schema::ColumnType::String { .. } | crate::schema::ColumnType::Text)
+        }) {
+            json_coder.insert(col);
+        }
+    }
     if table.columns.iter().any(|c| json_coder.contains(&c.name)) {
         push_schema_symbol_list(methods, owner, "schema_json_coder_columns", table, |c| json_coder.contains(&c.name));
     }
@@ -6261,7 +6268,7 @@ fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: 
         block_param: None,
     });
     let forces = |decl: &crate::lower::serialize::CodedSerializeDecl| {
-        if !decl.coder.first().is_some_and(|s| s.as_str() == "RoundhouseJsonColumn")
+        if !(decl.coder.len() > 1 && decl.coder.first().is_some_and(|s| s.as_str() == "RoundhouseJsonColumn"))
             && decl.object_class.is_none()
         {
             return lit_bool(false);
