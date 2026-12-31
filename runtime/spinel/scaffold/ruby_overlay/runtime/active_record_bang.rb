@@ -5379,6 +5379,12 @@ end
 if defined?(ActiveModel::EachValidator)
   module ActiveModel
     class EachValidator
+      def initialize(options = {})
+        @attributes = Array(options[:attributes])
+        raise ArgumentError, ":attributes cannot be blank" if @attributes.empty?
+        @options = options.reject { |key| key == :attributes }
+      end
+
       def prepare_value_for_validation(value, _record, _attribute)
         value
       end
