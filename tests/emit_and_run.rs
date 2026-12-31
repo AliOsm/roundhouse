@@ -24978,6 +24978,10 @@ mod json_changed_in_place;
 mod json_update_columns_app;
 #[path = "emit_and_run/json_update_columns.rs"]
 mod json_update_columns;
+#[path = "support/paginate_helper_app.rs"]
+mod paginate_helper_app;
+#[path = "emit_and_run/paginate_helper.rs"]
+mod paginate_helper;
 #[path = "support/extension_gem_package_app.rs"]
 mod extension_gem_package_app;
 #[path = "support/faker_shape_gem.rs"]

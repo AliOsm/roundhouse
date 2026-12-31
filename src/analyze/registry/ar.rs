@@ -278,6 +278,11 @@ pub(in crate::analyze) fn register_kaminari(classes: &mut HashMap<ClassId, Class
     }
     page.includes.push(class("Enumerable"));
     page.each_forwards_block = true;
+    for name in ["Kaminari::Helpers::Paginator", "Kaminari::Helpers::PageProxy"] {
+        if let Some(methods) = parsed.remove(&class(name)) {
+            classes.entry(class(name)).or_default().instance_methods.extend(methods);
+        }
+    }
     classes.entry(class("Kaminari::ZeroPerPageOperation")).or_default().parent = Some(class("ZeroDivisionError"));
 }
 
