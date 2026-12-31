@@ -901,9 +901,27 @@ pub(super) fn push_schema_methods(
 
     // `Model.model_name`, Rails' `ActiveModel::Name` of the class, each form written in: the runtime derives none, and a
     // strict target has no inflector to. The ruby family's only, whose runtime carries `ActiveModel::Name`.
-    if runtime_relation == super::RuntimeRelation::Present
-        && !model.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "model_name")
-    {
+    // Skip synthesis when the model or any ancestor model explicitly defines `def self.model_name`
+    // (e.g. `ApplicationRecord` overriding `model_name` to demodulize namespaced models), so the
+    // synthesized method does not shadow the inherited override.
+    let defines_model_name_in_chain = {
+        let mut cur = Some(model);
+        let mut hops = 0usize;
+        let mut found = false;
+        while let Some(m) = cur {
+            if m.methods().any(|md| md.receiver == MethodReceiver::Class && md.name.as_str() == "model_name") {
+                found = true;
+                break;
+            }
+            hops += 1;
+            if hops > 32 {
+                break;
+            }
+            cur = m.parent.as_ref().and_then(|p| models.iter().find(|cand| &cand.name == p));
+        }
+        found
+    };
+    if runtime_relation == super::RuntimeRelation::Present && !defines_model_name_in_chain {
         methods.push(model_name_method(model));
     }
 

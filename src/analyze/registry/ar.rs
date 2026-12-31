@@ -278,6 +278,11 @@ pub(in crate::analyze) fn register_kaminari(classes: &mut HashMap<ClassId, Class
     }
     page.includes.push(class("Enumerable"));
     page.each_forwards_block = true;
+    for name in ["Kaminari::Helpers::Paginator", "Kaminari::Helpers::PageProxy"] {
+        if let Some(methods) = parsed.remove(&class(name)) {
+            classes.entry(class(name)).or_default().instance_methods.extend(methods);
+        }
+    }
     classes.entry(class("Kaminari::ZeroPerPageOperation")).or_default().parent = Some(class("ZeroDivisionError"));
 }
 
@@ -932,6 +937,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
 
     let quoted = Ty::Class { id: ClassId(Symbol::from("Arel::Nodes::Quoted")), args: vec![].into() };
     let case_node = Ty::Class { id: ClassId(Symbol::from("Arel::Nodes::Case")), args: vec![].into() };
+    let asc_node = Ty::Class { id: ClassId(Symbol::from("Arel::Nodes::Ascending")), args: vec![].into() };
+    let desc_node = Ty::Class { id: ClassId(Symbol::from("Arel::Nodes::Descending")), args: vec![].into() };
     let pred_and_alias: Vec<(&str, Ty)> = vec![
         ("eq", arel_node.clone()),
         ("not_eq", arel_node.clone()),
@@ -943,6 +950,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("not_in", arel_node.clone()),
         ("matches", arel_node.clone()),
         ("as", sql_literal.clone()),
+        ("asc", asc_node),
+        ("desc", desc_node),
         ("to_s", Ty::Str),
         ("to_sql", Ty::Str),
     ];
@@ -1027,7 +1036,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     for pred in [
         "eq", "not_eq", "in", "not_in", "gt", "gteq", "lt", "lteq",
         "matches", "does_not_match", "between", "eq_any", "in_any",
-        "asc", "desc", "count", "sum", "minimum", "maximum", "average", "as",
+        "asc", "desc", "count", "sum", "minimum", "maximum", "average", "lower", "as",
     ] {
         arel_attribute.instance_methods.insert(Symbol::from(pred), arel_node.clone());
     }

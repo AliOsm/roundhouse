@@ -267,6 +267,10 @@ mod importmap_nonce;
 mod importmap_preloads_app;
 #[path = "spinel_toolchain/importmap_preloads.rs"]
 mod importmap_preloads;
+#[path = "support/importmap_map_app.rs"]
+mod importmap_map_app;
+#[path = "spinel_toolchain/importmap_map.rs"]
+mod importmap_map;
 #[path = "support/command_argument_parens_app.rs"]
 mod command_argument_parens_app;
 #[path = "spinel_toolchain/command_argument_parens.rs"]
@@ -1201,6 +1205,10 @@ mod sti_subclass_associations;
 mod paginate_array_app;
 #[path = "spinel_toolchain/paginate_array.rs"]
 mod paginate_array;
+#[path = "support/turbo_frame_splat_app.rs"]
+mod turbo_frame_splat_app;
+#[path = "spinel_toolchain/turbo_frame_splat.rs"]
+mod turbo_frame_splat;
 #[path = "support/sti_with_options_app.rs"]
 mod sti_with_options_app;
 #[path = "spinel_toolchain/sti_with_options.rs"]
@@ -2092,6 +2100,10 @@ mod response_status;
 mod view_begin_rescue_app;
 #[path = "spinel_toolchain/view_begin_rescue.rs"]
 mod view_begin_rescue;
+#[path = "support/paginate_helper_app.rs"]
+mod paginate_helper_app;
+#[path = "spinel_toolchain/paginate_helper.rs"]
+mod paginate_helper;
 #[path = "support/date_input_app.rs"]
 mod date_input_app;
 #[path = "spinel_toolchain/date_input.rs"]

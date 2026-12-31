@@ -1,0 +1,37 @@
+module Importmap
+  FILES: Array[String]
+  HASHES: Hash[String, String]
+
+  class MappedDir
+    attr_reader dir: String
+    attr_reader path: String?
+    attr_reader under: String?
+    attr_reader preload: untyped
+    attr_reader integrity: untyped
+    def initialize: (String dir, String? path, String? under, untyped preload, untyped integrity) -> void
+  end
+
+  class MappedFile
+    attr_reader name: String
+    attr_reader path: String
+    attr_reader preload: untyped
+    attr_reader integrity: untyped
+    def initialize: (String name, String path, untyped preload, untyped integrity) -> void
+    def to_s: () -> String
+    def inspect: () -> String
+  end
+
+  class Map
+    attr_reader packages: Hash[String, MappedFile]
+    attr_reader directories: Hash[String, MappedDir]
+    def initialize: () -> void
+    def draw: () { (Importmap::Map) -> untyped } -> Importmap::Map
+    def enable_integrity!: () -> bool
+    def pin: (String name, ?to: String?, ?preload: untyped, ?integrity: untyped) -> MappedFile
+    def pin_all_from: (untyped dir, ?under: String?, ?to: String?, ?preload: untyped, ?integrity: untyped) -> MappedDir
+    def preloaded_module_paths: (resolver: untyped, ?entry_point: untyped, ?cache_key: untyped) -> Array[String]
+    def preloaded_module_packages: (resolver: untyped, ?entry_point: untyped, ?cache_key: untyped) -> Hash[String, MappedFile]
+    def to_json: (resolver: untyped, ?cache_key: untyped) -> String
+    def digest: (resolver: untyped) -> String
+  end
+end

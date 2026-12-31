@@ -44,6 +44,7 @@ fn tiny_blog_round_trips() {
                     array_stored: false,
                     unset_until_assigned: false,
                     collated: false,
+                    serial: false,
                 },
                 Column {
                     name: Symbol::from("title"),
@@ -64,6 +65,7 @@ fn tiny_blog_round_trips() {
                     array_stored: false,
                     unset_until_assigned: false,
                     collated: false,
+                    serial: false,
                 },
             ],
             indexes: vec![],
@@ -263,6 +265,7 @@ fn tiny_blog_round_trips() {
         generated_route_helper_calls: Vec::new(),
         importmap: None,
         engine_importmaps: Vec::new(),
+        importmap_tables: Default::default(),
         inertia: None,
         vite_manifest: None,
         stylesheets: vec![],

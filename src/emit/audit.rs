@@ -531,8 +531,8 @@ pub fn audit(
 ) -> Vec<Diagnostic> {
     let index = Index::of(files);
     let mut out = sends(&index, classes, models, sources);
-    // After the errors are picked: what the text alone shows stays a warning.
-    for d in written::findings(&index, classes, files) {
+    // After the errors are picked: what the text alone shows stays a warning, but for a template's own calls.
+    for d in written::findings(&index, classes, files, sources) {
         if !out.iter().any(|o| o.span == d.span && !d.span.is_synthetic() && same_send(&o.kind, &d.kind)) {
             out.push(d);
         }
@@ -540,14 +540,17 @@ pub fn audit(
     out
 }
 
-/// The errors of [`audit`], without reading the written files back for its warnings.
+/// The errors of [`audit`], reading back the written views alone.
 pub fn errors(
     classes: &[crate::dialect::LibraryClass],
     files: &[(String, String)],
     models: &HashSet<&str>,
     sources: &[crate::span::SourceFile],
 ) -> Vec<Diagnostic> {
-    let mut out = sends(&Index::of(files), classes, models, sources);
+    let index = Index::of(files);
+    let mut out = sends(&index, classes, models, sources);
+    let views: Vec<_> = classes.iter().filter(|lc| written::of_views(lc.name.0.as_str())).cloned().collect();
+    out.extend(written::findings(&index, &views, files, sources));
     out.retain(|d| d.severity == crate::diagnostic::Severity::Error);
     out
 }
