@@ -2,9 +2,10 @@
 //!
 //! Ingest expands `mattr_accessor :x` into `def self.x; @@x; end`, its
 //! writer, and the seed `@@x = nil unless defined?(@@x)`
-//! (`ingest::library_class::mattr_nil_seed`), as Rails stores it. Spinel
-//! has no class variables, and refuses the reads, the writes and the
-//! seed's `defined?` (`project::report_native_ruby_syntax`). Campfire's
+//! (`ingest::library_class::mattr_nil_seed`), as Rails stores it. The
+//! targets outside the Ruby family have no class variables, and refuse the
+//! reads, the writes and the seed's `defined?`
+//! (`project::report_native_ruby_syntax`). Campfire's
 //! script-source memo (`InlineScriptHashes.last_script_sources`,
 //! once-campfire#370) is one.
 //!

@@ -2701,6 +2701,10 @@ values, so any other key is an error. `errors.added?(:field, :type)` is
 `of_kind?` asked only of errors with nothing beside their type, which
 is Rails' `strict_match?` with no options: `added?(:body, :too_short)`
 is false, because `length` keeps `count:`. With options it is an error.
+A field not written as a literal is accepted by all of these when its
+type is a Symbol, a String or either: `ActiveSupport.errors_where`, on
+the Ruby family and Spinel only. `error.match?(:field, :type)` compares
+the detail's own, with a Symbol field.
 
 `errors.import(error, attribute: :field)` and `errors.merge!(other)`
 add another record's errors, and Rails names each imported attribute

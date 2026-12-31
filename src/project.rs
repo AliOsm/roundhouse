@@ -2247,6 +2247,10 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
     for (alias, method) in crate::lower::string_core_ext::STRING_ALIASES {
         requires.push_str(&format!("  alias_method :{alias}, :{method}\n"));
     }
+    // A call the lowering left on a receiver not known to be a String alone: a column that may be null, a view's, a test's.
+    if own(&|text| text.replace("Inflector.parameterize", "").contains(".parameterize")) {
+        requires.push_str("  def parameterize(separator: \"-\", preserve_case: false)\n    Inflector.parameterize_with(self, separator.to_s, preserve_case)\n  end\n");
+    }
     requires.push_str("end\n");
     let mut sigs = Vec::new();
     if own(&|text| text.contains("OrderedOptions")) || app.config_for_options {
@@ -3673,6 +3677,12 @@ fn report_native_ruby_syntax(app: &App, target: BuildTarget) {
                     && matches!(&*operand.node, ExprNode::Send { recv: Some(r), method, args, block: None, .. }
                         if method.as_str() == "const_get" && !matches!(&*r.node, ExprNode::Const { .. })
                             && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Lit { value: crate::expr::Literal::Sym { .. } }))) => None,
+            // `defined?(@@x)`: Spinel answers whether a line that has run set it, up the hierarchy too, as CRuby does.
+            // While the program loads, only the one ingest writes, which guards the nil a `mattr_accessor` with no
+            // `default:` starts with (`mattr_nil_seed`): the emitted body can move one the app wrote past a write of `@@x`.
+            ExprNode::Defined { operand }
+                if target == BuildTarget::Spinel && (!load_time || operand.span.is_synthetic())
+                    && matches!(&*operand.node, ExprNode::Var { name, .. } if name.as_str().starts_with("@@")) => None,
             ExprNode::Defined { .. } => Some("runtime defined? query"),
             // A `define_method` block's `&block`, kept by ingest: only the Ruby emitter (Spinel's and Roda's too) binds it.
             ExprNode::Lambda { block_param: Some(_), .. } if !matches!(target, BuildTarget::Spinel | BuildTarget::Roda) => {
@@ -3929,7 +3939,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
             || app.library_classes.iter().any(|class| class.methods().any(|method| method.name.as_str() == name))
             || app.controllers.iter().any(|controller| controller.actions().any(|action| action.name.as_str() == name))
     };
-    let kernel: Vec<&str> = ["Rational", "Integer", "Float", "throw", "catch", "update_attribute", "attribute_in_database", "attribute_present?", "increment!", "decrement!", "mark_for_destruction", "marked_for_destruction?", "create_or_find_by", "create_or_find_by!", "find_by_sql", "cache_page", "expire_page", "page_cache_directory", "view_context"]
+    let kernel: Vec<&str> = ["Rational", "Integer", "Float", "throw", "catch", "update_attribute", "update_attribute!", "attribute_in_database", "attribute_present?", "increment!", "decrement!", "mark_for_destruction", "marked_for_destruction?", "create_or_find_by", "create_or_find_by!", "find_by_sql", "cache_page", "expire_page", "page_cache_directory", "view_context"]
         .into_iter()
         .filter(|name| !defines(name))
         .collect();
@@ -4011,7 +4021,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (Some(_), "new") if admitted => Some("Kernel#Pathname"),
                 (None, "throw") if kernel.contains(&"throw") => Some("Kernel#throw"),
                 (None, "catch") if kernel.contains(&"catch") => Some("Kernel#catch"),
-                (_, "update_attribute") if kernel.contains(&"update_attribute") => Some("ActiveRecord::Base#update_attribute"),
+                (_, name @ ("update_attribute" | "update_attribute!")) if kernel.contains(&name) => Some("ActiveRecord::Base#update_attribute"),
                 (_, name @ ("mark_for_destruction" | "marked_for_destruction?")) if kernel.contains(&name) => Some("ActiveRecord::Base#mark_for_destruction"),
                 // The bare form: `touch: true` is written out where it is called (`lower::column_ops`).
                 (_, name @ ("increment!" | "decrement!")) if kernel.contains(&name) => Some("ActiveRecord::Base#increment!"),
@@ -4052,6 +4062,15 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (Some(_), "transpose") if !matches!(target, BuildTarget::Crystal) && matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#transpose"),
                 (Some(_), "shuffle") if !matches!(target, BuildTarget::Crystal) && matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#shuffle"),
                 (Some(_), "minmax") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#minmax"),
+                (Some(_), "intersection") if recv_ty.is_some_and(|t| matches!(t.clone().strip_nil(), Ty::Array { .. })) => Some("Array#intersection"),
+                (Some(_), "difference") if recv_ty.is_some_and(|t| matches!(t.clone().strip_nil(), Ty::Array { .. })) => Some("Array#difference"),
+                (Some(_), "union") if recv_ty.is_some_and(|t| matches!(t.clone().strip_nil(), Ty::Array { .. })) => Some("Array#union"),
+                (Some(_), "flatten") if recv_ty.is_some_and(|t| matches!(t.clone().strip_nil(), Ty::Hash { .. })) => Some("Hash#flatten"),
+                (Some(_), "reverse_each") if recv_ty.is_some_and(|t| matches!(t.clone().strip_nil(), Ty::Hash { .. })) => Some("Hash#reverse_each"),
+                (Some(_), "clamp") if recv_ty.is_some_and(|t| matches!(t.clone().strip_nil(), Ty::Time | Ty::Date)) => Some("Comparable#clamp on a Time or a Date"),
+                (Some(_), "begin" | "end") if recv_ty.is_some_and(|t| matches!(t.clone().strip_nil(), Ty::Class { id, .. } if id.0.as_str() == "MatchData")) => Some("MatchData#begin and #end"),
+                (Some(_), "make_regexp") if recv_ty.is_some_and(|t| matches!(t.clone().strip_nil(), Ty::Class { id, .. } if id.0.as_str().starts_with("URI::RFC"))) => Some("URI::RFC2396_Parser#make_regexp"),
+                (Some(r), "commercial" | "valid_commercial?") if matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).eq(["Date"])) => Some("Date.commercial"),
                 (Some(_), "minmax_by") if matches!(recv_ty, Some(Ty::Array { .. } | Ty::Hash { .. })) => Some("Enumerable#minmax_by"),
                 (Some(_), "group_by") if matches!(recv_ty, Some(Ty::Hash { .. })) => Some("Hash#group_by"),
                 (Some(_), "find_all") if matches!(recv_ty, Some(Ty::Hash { .. })) => Some("Hash#find_all"),
@@ -5203,6 +5222,22 @@ fn target_files_inner(
         Some(lowered) => {
             with_redirects = lowered;
             &with_redirects
+        }
+        None => app,
+    };
+    let with_view_calls;
+    let app = match crate::lower::view_calls::lower_for_target(app, target) {
+        Some(lowered) => {
+            with_view_calls = lowered;
+            &with_view_calls
+        }
+        None => app,
+    };
+    let with_escaped_targets;
+    let app = match crate::lower::controller_to_library::broadcasts::lower_for_target(app, target) {
+        Some(lowered) => {
+            with_escaped_targets = lowered;
+            &with_escaped_targets
         }
         None => app,
     };
@@ -8819,6 +8854,13 @@ at_exit { Db.exec(\"DROP SCHEMA IF EXISTS \" + TEST_SCHEMA + \" CASCADE\") }\n";
         test_postgresql.to_string()
     };
     helper.1 = helper.1.replace(TEST_SQLITE, &test_postgresql);
+    const SCHEMA_LOOP: &str = "Schema.statements.each { |sql| Db.exec(sql) }\n";
+    if matches!(target, RequireTarget::RubyFamily) && helper.1.contains(SCHEMA_LOOP) {
+        // Wrap DDL creation in one transaction on PostgreSQL so hundreds of
+        // CREATE TABLE/INDEX statements commit once instead of fsyncing per statement.
+        const PG_SCHEMA_BATCH: &str = "Db.exec(\"BEGIN\")\nbegin\n  Schema.statements.each { |sql| Db.exec(sql) }\n  Db.exec(\"COMMIT\")\nrescue Exception\n  Db.exec(\"ROLLBACK\") rescue nil\n  raise\nend\n";
+        helper.1 = helper.1.replacen(SCHEMA_LOOP, PG_SCHEMA_BATCH, 1);
+    }
     Ok(())
 }
 
@@ -12802,8 +12844,12 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport::NumberHelper", "number_to_rounded"),
     ("ActiveSupport::NumberHelper", "number_to_human"),
     ("ActiveSupport::NumberHelper", "number_to_human_size"),
+    ("ActiveSupport::NumberHelper", "number_to_delimited"),
     ("ActiveSupport", "errors_attribute_names"),
     ("ActiveSupport", "errors_delete"),
+    ("ActiveSupport", "tableize"),
+    ("ActiveSupport", "errors_where"),
+    ("Kaminari", "paginate_array"),
     ("ActiveSupport", "errors_details"),
     ("ActiveSupport", "errors_group_by_attribute"),
     ("ActiveSupport", "error_detail"),
@@ -12819,7 +12865,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
 /// `attributes_before_type_cast` is a Hash of every column's raw stored
 /// value, one value type per column, which a strict target's Hash cannot
 /// hold.
-const RUBY_SPINEL_ONLY_INSTANCE_METHODS: &[&str] = &["attributes_before_type_cast", "assign_attributes", "attributes="];
+const RUBY_SPINEL_ONLY_INSTANCE_METHODS: &[&str] = &["attributes_before_type_cast", "assign_attributes", "attributes=", "saved_change_to_id"];
 
 /// True only for an application model instance (including nullable model
 /// unions) that does not define its own method with this spelling.
@@ -15796,6 +15842,7 @@ fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Res
         ("activerecord_import", crate::lower::activerecord_import::called(app)),
         ("paperclip", crate::ingest::paperclip::used(app)),
         ("lockbox", crate::ingest::lockbox::used(app)),
+        ("kaminari", crate::lower::kaminari::called(app)),
     ];
     for (gem, _) in gems.into_iter().filter(|(_, used)| *used) {
         let dir = format!("runtime/gems/{gem}");
@@ -22282,10 +22329,7 @@ mod tests {
                    "/assets/actiontext.js",
                    "/assets/nowhere.js"]
                 .iter()
-                .map(|p| crate::app::ImportmapPin {
-                    name: p.to_string(),
-                    path: p.to_string(),
-                })
+                .map(|p| crate::app::ImportmapPin::new(*p, *p))
                 .collect(),
         });
         let mut files = vec![
@@ -22335,7 +22379,7 @@ mod tests {
         app.importmap = Some(crate::app::Importmap {
             pins: ["/assets/application-bfcdf840.js", "/assets/controllers/index-ee64e1f1.js", "/assets/stray-0123abcd.js"]
                 .iter()
-                .map(|p| crate::app::ImportmapPin { name: p.to_string(), path: p.to_string() })
+                .map(|p| crate::app::ImportmapPin::new(*p, *p))
                 .collect(),
         });
         // application's compiled bytes differ from its source (a rewritten RAILS_ASSET_URL); index's do not.

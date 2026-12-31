@@ -173,6 +173,8 @@ pub enum ViewHelperKind<'a> {
     /// `javascript_importmap_tags "application", importmap: M.importmap`:
     /// an engine's own import map (`App::engine_importmaps`).
     EngineImportmapTags { entry: &'a Expr, module: String },
+    /// A call `lower::importmap_tags` settled: the `ViewHelpers` method, and its arguments as they are.
+    SettledImportmap { method: &'static str, args: &'a [Expr] },
     /// `<%= turbo_stream_from "channel" %>` and the multi-streamable
     /// form campfire writes (`turbo_stream_from room, :messages`). The
     /// stream NAME is spelled by `lower::broadcasts::stream_name`,
@@ -785,6 +787,29 @@ pub struct TurboStreamCall<'a> {
     pub content: Option<&'a Expr>,
 }
 
+/// A builder call's action, whether it names its targets by a selector, and its arguments from the target on.
+pub fn turbo_stream_action<'a>(method: &'a str, args: &'a [Expr]) -> Option<(&'a str, bool, &'a [Expr])> {
+    let known = |m: &str| matches!(m, "append" | "prepend" | "replace" | "update" | "remove" | "before" | "after");
+    if known(method) {
+        return Some((method, false, args));
+    }
+    if let Some(action) = method.strip_suffix("_all").filter(|m| known(m)) {
+        return Some((action, true, args));
+    }
+    if !matches!(method, "action" | "action_all") {
+        return None;
+    }
+    let (name, rest) = args.split_first()?;
+    let name = match &*name.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+        ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+        _ => return None,
+    };
+    // Not a name the tag would have to escape, nor `refresh`, which has no target.
+    let plain = !name.is_empty() && name != "refresh" && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    plain.then_some((name, method == "action_all", rest))
+}
+
 /// Classify `turbo_stream.<action>(target[, content])`.
 ///
 /// Unlike `classify_view_helper` this needs the RECEIVER: `turbo_stream`
@@ -808,21 +833,11 @@ pub fn classify_turbo_stream_call<'a>(
     if !is_builder {
         return None;
     }
-    let (action, targets_attr) = match method {
-        "append" | "prepend" | "replace" | "update" | "remove" | "before" | "after" => (method, false),
-        "append_all" => ("append", true),
-        "prepend_all" => ("prepend", true),
-        "replace_all" => ("replace", true),
-        "update_all" => ("update", true),
-        "remove_all" => ("remove", true),
-        "before_all" => ("before", true),
-        "after_all" => ("after", true),
-        _ => return None,
-    };
+    let (action, targets_attr, args) = turbo_stream_action(method, args)?;
     match args {
         // `turbo_stream.remove @message` / `turbo_stream.remove_all ".flash"` — target(s) only, no template.
-        [target] if action == "remove" => Some(TurboStreamCall {
-            action: "remove",
+        [target, ..] if action == "remove" => Some(TurboStreamCall {
+            action,
             target,
             targets_attr,
             content: None,
@@ -963,6 +978,10 @@ pub fn classify_view_helper<'a>(
         ("turbo_refresh_method_tag" | "turbo_refresh_scroll_tag", _) => turbo_refresh_tag_form(method, args)
             .ok()
             .map(|(name, content)| ViewHelperKind::TurboRefreshTag { name, content }),
+        _ if crate::lower::importmap_tags::SETTLED.contains(&method) => {
+            let method = crate::lower::importmap_tags::SETTLED.iter().find(|m| **m == method)?.trim_start_matches('_');
+            Some(ViewHelperKind::SettledImportmap { method, args })
+        }
         ("javascript_importmap_tags", 0) => {
             Some(ViewHelperKind::JavascriptImportmapTags { entry: None })
         }

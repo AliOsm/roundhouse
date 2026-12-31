@@ -6,14 +6,15 @@ use super::*;
 impl<'a> BodyTyper<'a> {
     /// `owner.accounts.visible` → `Relation[Account]`, where dispatch answered the association's Array. A bare
     /// association read stays the loaded Array, and so does an owner the seed does not take.
-    pub(super) fn association_scope_relation(&self, recv: &Expr, method: &Symbol, dispatched: &Ty) -> Option<Ty> {
+    pub(super) fn association_scope_relation(&self, recv: &Expr, method: &Symbol, dispatched: &Ty, ctx: &Ctx) -> Option<Ty> {
         let Ty::Array { elem } = dispatched else { return None };
         let Ty::Class { id: target, .. } = &**elem else { return None };
         let Some(Ty::Array { elem: recv_elem }) = recv.ty.as_ref() else { return None };
         if **recv_elem != **elem || !self.is_relation_step(target, method) {
             return None;
         }
-        self.seeded_has_many_read(recv, None).then(|| Ty::Relation { of: target.clone() })
+        let self_ty = if ctx.class_side { None } else { ctx.self_ty.as_ref() };
+        self.seeded_has_many_read(recv, self_ty).then(|| Ty::Relation { of: target.clone() })
     }
 
     /// A has_many read the seed takes (`owner.items`, or a bare `items` in the owner's own body): an owner it reads

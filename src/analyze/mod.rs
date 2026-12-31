@@ -66,7 +66,7 @@ mod ivar_set;
 pub(crate) use ivar_set::controller_name_of;
 mod effects;
 pub(crate) mod diagnostics;
-pub(crate) use diagnostics::{datetime_local_time_reads, has_errors, reparsed_bound};
+pub(crate) use diagnostics::{datetime_local_time_reads, has_errors, reparsed_bound, warn_in_unreached_views};
 pub mod open_classes;
 pub(crate) mod forwarding;
 mod private_calls;
@@ -94,7 +94,7 @@ pub use diagnostics::{diagnose, diagnose_helper_modules, diagnose_with_coverage,
 pub use forwarding::dedup_keyword_refusals;
 
 pub use body::{stamp_expected_on_empty_return_tail, BodyTyper, ClassInfo, ConstScope, Ctx};
-pub(crate) use body::{PARAM_VALUE, is_param_value};
+pub(crate) use body::{PARAM_VALUE, is_param_value, is_request_row};
 use render::{
     collect_action_render_partials, collect_action_render_views, collect_content_partial_literals,
     collect_dynamic_render_ivars, content_partial_view_name,
@@ -520,7 +520,7 @@ impl Analyzer {
             for family in ["descendants", "subclasses"] {
                 cls.class_methods.insert(Symbol::from(family), Ty::Array { elem: std::sync::Arc::new(class_ty.clone()) });
             }
-            for text in ["quoted_table_name", "inheritance_column", "sti_name"] {
+            for text in ["quoted_table_name", "inheritance_column", "sti_name", "polymorphic_name"] {
                 cls.class_methods.insert(Symbol::from(text), Ty::Str);
             }
             if composite.is_some() {
@@ -755,6 +755,9 @@ impl Analyzer {
             // `has_secure_password` generates `password=`/
             // `password_confirmation=` writers + `authenticate`.
             register_has_secure_password(&model.body, &mut cls.instance_methods, &mut cls.class_methods, &self_ty);
+            for decl in crate::lower::secure_token::secure_token_decls(&model.body) {
+                cls.instance_methods.entry(Symbol::from(format!("regenerate_{}", decl.attr))).or_insert(Ty::Bool);
+            }
             // `generates_token_for :purpose` — the token round-trip
             // Rails 7.1 added (the guide's unsubscribe link).
             register_generates_token_for(model, &mut cls.instance_methods, &mut cls.class_methods, &self_ty);
@@ -831,6 +834,7 @@ impl Analyzer {
                     cls.materializing_scopes.insert(scope.name.clone());
                 }
             }
+            cls.grouping_scopes = crate::lower::group_count::grouping_scopes(model);
             // What aasm's block defines as the class loads (`aasm_surface`); a method the app writes itself wins.
             for (name, ty) in aasm_surface::instance_methods(model) {
                 cls.instance_methods.entry(name).or_insert(ty);
@@ -1031,6 +1035,7 @@ impl Analyzer {
                 ("update_column", Ty::Bool),
                 ("update_columns", Ty::Bool),
                 ("update_attribute", Ty::Bool),
+                ("update_attribute!", instantiate(ReturnKind::BoolOrNil)),
                 // The record itself, as `Base` in connection.rb answers a self call.
                 ("increment!", Ty::Untyped),
                 ("decrement!", Ty::Untyped),
@@ -1331,6 +1336,9 @@ impl Analyzer {
         }
         if crate::ingest::lockbox::used(app) {
             registry::ar::register_lockbox(&mut classes);
+        }
+        if crate::lower::kaminari::locked(app) {
+            registry::ar::register_kaminari(&mut classes);
         }
         if crate::lower::activerecord_import::locked(app) {
             registry::ar::register_activerecord_import(&mut classes);
@@ -2017,6 +2025,9 @@ impl Analyzer {
                     // it can't lower reports on its own line.
                     let known = crate::ingest::util::is_view_helper_marker_include(&segs)
                         || segs == ["ActiveModel", "Attributes"]
+                        || crate::ingest::util::is_serialization_marker_include(&segs)
+                        // Its one method is the class's when extended; included, it defines a method no form object calls.
+                        || segs == ["ActiveModel", "Callbacks"]
                         || in_every_record(&segs.join("::"))
                         || self.classes.contains_key(&id)
                         || body::RUBY_TOP_LEVEL.contains(&name.as_str());
@@ -3372,6 +3383,7 @@ impl Analyzer {
         // into controller bodies. Dispatch reads the registry.
         let _typing_models = crate::timings::begin("typing: models");
         let superclasses = class_state::superclasses(app);
+        let module_writes = instance_variables_of_modules(app);
         for model in &mut app.models {
             // A model the round did not move feeds nothing but the
             // registry, and the harvest at the top of the round already
@@ -3416,6 +3428,19 @@ impl Analyzer {
             // a schema column of the same name).
             for name in collect_attr_accessor_names(&model.body) {
                 class_ivars.entry(name).or_insert(Ty::Untyped);
+            }
+            // What a module it includes writes: a `def` of that module's `included` block is the model's own, and no write
+            // of the model's names the variable.
+            let mut pending = self.classes.get(&model.name).map(|cls| cls.includes.clone()).unwrap_or_default();
+            let mut seen = crate::det::HashSet::default();
+            while let Some(id) = pending.pop() {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                for name in module_writes.get(&id).into_iter().flatten() {
+                    class_ivars.entry(name.clone()).or_insert(Ty::Untyped);
+                }
+                pending.extend(self.classes.get(&id).into_iter().flat_map(|cls| cls.includes.iter().cloned()));
             }
             // A tableless model's `errors` fills `@errors`, which no source
             // line writes: unseeded, a read of it was nil alone, and
@@ -10118,6 +10143,7 @@ pub(crate) fn instantiate_return_kind(
         ReturnKind::Int => Ty::Int,
         ReturnKind::IntOrNil => Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() },
         ReturnKind::Bool => Ty::Bool,
+        ReturnKind::BoolOrNil => Ty::Union { variants: vec![Ty::Bool, Ty::Nil].into() },
         ReturnKind::HashStrUntyped => Ty::Hash {
             key: std::sync::Arc::new(Ty::Str),
             value: std::sync::Arc::new(Ty::Untyped),
@@ -14054,6 +14080,15 @@ fn ivars_assigned_by_statement(body: &Expr) -> Vec<Symbol> {
             }
             _ => {}
         }
+    }
+    out
+}
+
+/// The instance variables each module's own methods write.
+fn instance_variables_of_modules(app: &App) -> HashMap<ClassId, Vec<Symbol>> {
+    let mut out: HashMap<ClassId, Vec<Symbol>> = HashMap::default();
+    for module in app.library_classes.iter().filter(|c| c.is_module) {
+        out.entry(module.name.clone()).or_default().extend(module_ivar_writes(module, HashMap::default()).into_keys());
     }
     out
 }

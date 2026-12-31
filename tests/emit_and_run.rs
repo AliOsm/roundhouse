@@ -37,6 +37,14 @@ mod child_form_model;
 mod route_params_app;
 #[path = "emit_and_run/route_params.rs"]
 mod route_params;
+#[path = "support/concern_block_variables_app.rs"]
+mod concern_block_variables_app;
+#[path = "emit_and_run/concern_block_variables.rs"]
+mod concern_block_variables;
+#[path = "support/macro_argument_block_app.rs"]
+mod macro_argument_block_app;
+#[path = "emit_and_run/macro_argument_block.rs"]
+mod macro_argument_block;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "emit_and_run/relation_argument_forms.rs"]
@@ -200,6 +208,10 @@ mod view_defs;
 mod prepended_form_app;
 #[path = "emit_and_run/prepended_form.rs"]
 mod prepended_form;
+#[path = "support/date_from_parts_app.rs"]
+mod date_from_parts_app;
+#[path = "emit_and_run/date_from_parts.rs"]
+mod date_from_parts;
 #[path = "support/local_object_defs_app.rs"]
 mod local_object_defs_app;
 #[path = "emit_and_run/local_object_defs.rs"]
@@ -225,6 +237,10 @@ mod singleton_url_options_app;
 mod slot_macro_constructor;
 #[path = "emit_and_run/singleton_url_options.rs"]
 mod singleton_url_options;
+#[path = "support/sti_nested_attributes_app.rs"]
+mod sti_nested_attributes_app;
+#[path = "emit_and_run/sti_nested_attributes.rs"]
+mod sti_nested_attributes;
 #[path = "support/layout_controller_name_app.rs"]
 mod layout_controller_name_app;
 #[path = "emit_and_run/layout_controller_name.rs"]
@@ -667,6 +683,10 @@ mod gem_array_first_contract;
 mod gem_array_first;
 #[path = "support/stdlib_singleton.rs"]
 mod stdlib_singleton_contract;
+#[path = "support/core_method_gaps_app.rs"]
+mod core_method_gaps_app;
+#[path = "emit_and_run/core_method_gaps.rs"]
+mod core_method_gaps;
 #[path = "emit_and_run/stdlib_singleton.rs"]
 mod stdlib_singleton;
 #[path = "support/mutable_literals.rs"]
@@ -699,6 +719,38 @@ mod partial_named_name;
 mod named_segments_contract;
 #[path = "emit_and_run/named_segments.rs"]
 mod named_segments;
+#[path = "support/controller_turbo_streams.rs"]
+mod controller_turbo_streams_contract;
+#[path = "emit_and_run/controller_turbo_streams.rs"]
+mod controller_turbo_streams;
+#[path = "support/turbo_counts.rs"]
+mod turbo_counts_contract;
+#[path = "emit_and_run/turbo_counts.rs"]
+mod turbo_counts;
+#[path = "support/view_test_calls.rs"]
+mod view_test_calls_contract;
+#[path = "emit_and_run/view_test_calls.rs"]
+mod view_test_calls;
+#[path = "support/turbo_view_helpers.rs"]
+mod turbo_view_helpers_contract;
+#[path = "emit_and_run/turbo_view_helpers.rs"]
+mod turbo_view_helpers;
+#[path = "support/turbo_target_escape.rs"]
+mod turbo_target_escape_contract;
+#[path = "emit_and_run/turbo_target_escape.rs"]
+mod turbo_target_escape;
+#[path = "support/test_bodies.rs"]
+mod test_bodies_contract;
+#[path = "emit_and_run/test_bodies.rs"]
+mod test_bodies;
+#[path = "support/test_creates.rs"]
+mod test_creates_contract;
+#[path = "emit_and_run/test_creates.rs"]
+mod test_creates;
+#[path = "support/broadcasts_declared.rs"]
+mod broadcasts_declared_contract;
+#[path = "emit_and_run/broadcasts_declared.rs"]
+mod broadcasts_declared;
 #[path = "support/turbo_forms.rs"]
 mod turbo_forms_contract;
 #[path = "emit_and_run/turbo_forms.rs"]
@@ -739,6 +791,10 @@ mod gem_routes;
 mod route_request_guards;
 #[path = "support/option_dsl.rs"]
 mod option_dsl;
+#[path = "support/owner_create_app.rs"]
+mod owner_create_app;
+#[path = "emit_and_run/owner_create.rs"]
+mod owner_create;
 #[path = "emit_and_run/option_dsl.rs"]
 mod option_dsl_runs;
 #[path = "support/string_truncate.rs"]
@@ -853,6 +909,10 @@ mod controller_test_case;
 mod assert_recognizes;
 #[path = "emit_and_run/assert_routing.rs"]
 mod assert_routing;
+#[path = "support/model_method_gaps_app.rs"]
+mod model_method_gaps_app;
+#[path = "emit_and_run/model_method_gaps.rs"]
+mod model_method_gaps;
 #[path = "emit_and_run/test_folders.rs"]
 mod test_folders;
 #[path = "emit_and_run/class_new_constants.rs"]
@@ -1198,10 +1258,18 @@ mod inline_filter_guard;
 mod concern_guarded_filter;
 #[path = "emit_and_run/before_action_return.rs"]
 mod before_action_return;
+#[path = "support/before_commit_app.rs"]
+mod before_commit_app;
+#[path = "emit_and_run/before_commit.rs"]
+mod before_commit;
 #[path = "emit_and_run/sti_global_id.rs"]
 mod sti_global_id;
 #[path = "emit_and_run/sti_has_many.rs"]
 mod sti_has_many;
+#[path = "support/sti_repeated_app.rs"]
+mod sti_repeated_app;
+#[path = "emit_and_run/sti_repeated.rs"]
+mod sti_repeated;
 #[path = "support/sti_has_many_app.rs"]
 mod sti_has_many_app;
 #[path = "emit_and_run/select_alias_forms.rs"]
@@ -1288,6 +1356,10 @@ mod campfire_caches;
 mod action_text_markdown;
 #[path = "emit_and_run/nested_class_requires_its_namespace.rs"]
 mod nested_class_requires_its_namespace;
+#[path = "support/scoped_groups_app.rs"]
+mod scoped_groups_app;
+#[path = "emit_and_run/scoped_groups.rs"]
+mod scoped_groups;
 #[path = "emit_and_run/runtime_namespace_declarations.rs"]
 mod runtime_namespace_declarations;
 #[path = "emit_and_run/nested_include_require_top.rs"]
@@ -1354,6 +1426,8 @@ mod relation_from_aggregates;
 mod validates_exclusion;
 #[path = "emit_and_run/validates_lambda_conditions.rs"]
 mod validates_lambda_conditions;
+#[path = "emit_and_run/validates_length_bound_messages.rs"]
+mod validates_length_bound_messages;
 #[path = "emit_and_run/validates_format_flags.rs"]
 mod validates_format_flags;
 #[path = "emit_and_run/concern_included_constants.rs"]
@@ -1362,6 +1436,8 @@ mod concern_included_constants;
 mod validates_rule_on;
 #[path = "emit_and_run/validates_presence_allow_nil.rs"]
 mod validates_presence_allow_nil;
+#[path = "emit_and_run/validates_proc_messages.rs"]
+mod validates_proc_messages;
 #[path = "emit_and_run/validates_custom_message.rs"]
 mod validates_custom_message;
 #[path = "emit_and_run/presence_rails_blank.rs"]
@@ -1376,6 +1452,10 @@ mod format_allow_nil_blank;
 mod format_value_to_s;
 #[path = "emit_and_run/validates_acceptance.rs"]
 mod validates_acceptance;
+#[path = "support/validates_associated_app.rs"]
+mod validates_associated_app;
+#[path = "emit_and_run/validates_associated.rs"]
+mod validates_associated;
 #[path = "emit_and_run/validates_of_confirmation.rs"]
 mod validates_of_confirmation;
 #[path = "emit_and_run/respond_to_fold.rs"]
@@ -3223,13 +3303,13 @@ fn human_attribute_name_answers_the_locale_on_spinel() {
     human_attribute_name_app().run_spinel(HUMAN_ATTRIBUTE_NAME_ASSERTIONS).assert_passes();
 }
 
+/// The runtime names one on an Active Record model; a form object has no such method there.
 #[test]
-fn human_attribute_name_on_a_dynamic_attribute_stays_an_error() {
+fn human_attribute_name_on_a_form_objects_dynamic_attribute_stays_an_error() {
     let (_emitted, errors) = emit_and_run::real_blog()
-        .edit(
-            "app/models/article.rb",
-            "  validates :title, presence: true\n",
-            "  validates :title, presence: true\n\n  def self.label_for(field)\n    Article.human_attribute_name(field)\n  end\n",
+        .write(
+            "app/models/signup.rb",
+            "class Signup\n  include ActiveModel::Model\n\n  attr_accessor :email\n\n  def self.label_for(field)\n    Signup.human_attribute_name(field)\n  end\nend\n",
         )
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("human_attribute_name")), "{errors:?}");
@@ -14981,25 +15061,6 @@ puts "string inflections passed"
     assert!(run.stdout.contains("string inflections passed"), "{}", run.stdout);
 }
 
-/// #293: `tableize` has no runtime body. It is refused at check time, not
-/// emitted onto a String no runtime reopens.
-#[test]
-fn string_extensions_without_a_runtime_body_are_refused() {
-    for (call, method) in [(r#""Status".tableize"#, "tableize")] {
-        let errors = emit_and_run::real_blog()
-            .edit(
-                "app/models/article.rb",
-                "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy",
-                &format!(
-                    "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n\n  def self.probe\n    {call}\n  end"
-                ),
-            )
-            .check_errors();
-        let gap = format!("{method} lacks a shared runtime/lowering implementation");
-        assert!(errors.iter().any(|e| e.contains(&gap)), "{method}: {errors:?}");
-    }
-}
-
 /// The exact inclusion bridge and its carrier can be in different
 /// reopenings. Consuming the bridge must follow the carrier's identity,
 /// not whether both declarations happened to share a source file.
@@ -17927,6 +17988,10 @@ mod data_attribute_values;
 mod string_bytes;
 #[path = "support/helper_escaping_app.rs"]
 mod helper_escaping_app;
+#[path = "support/errors_by_name_app.rs"]
+mod errors_by_name_app;
+#[path = "emit_and_run/errors_by_name.rs"]
+mod errors_by_name;
 #[path = "emit_and_run/helper_escaping.rs"]
 mod helper_escaping;
 #[path = "emit_and_run/class_body_unknown_call.rs"]
@@ -17941,6 +18006,10 @@ mod to_json_escapes_app;
 mod to_json_escapes;
 #[path = "emit_and_run/string_to_d.rs"]
 mod string_to_d;
+#[path = "support/helper_simple_format_app.rs"]
+mod helper_simple_format_app;
+#[path = "emit_and_run/helper_simple_format.rs"]
+mod helper_simple_format;
 #[path = "emit_and_run/helper_text_methods.rs"]
 mod helper_text_methods;
 #[path = "support/render_to_string_html_app.rs"]
@@ -22743,6 +22812,10 @@ mod spin_test_missing_file;
 mod importmap_nonce_app;
 #[path = "emit_and_run/importmap_nonce.rs"]
 mod importmap_nonce;
+#[path = "support/importmap_preloads_app.rs"]
+mod importmap_preloads_app;
+#[path = "emit_and_run/importmap_preloads.rs"]
+mod importmap_preloads;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]
@@ -23054,6 +23127,10 @@ mod solid_queue_surface;
 mod included_block_attribute_writes;
 #[path = "support/included_block_app.rs"]
 mod included_block_app;
+#[path = "support/accessor_without_default_app.rs"]
+mod accessor_without_default_app;
+#[path = "emit_and_run/accessor_without_default.rs"]
+mod accessor_without_default;
 #[path = "emit_and_run/included_block_statements.rs"]
 mod included_block_statements;
 #[path = "emit_and_run/concern_call_order.rs"]
@@ -23096,6 +23173,10 @@ mod solid_queue_worker;
 mod recurring_task_api;
 #[path = "emit_and_run/job_instance_enqueue.rs"]
 mod job_instance_enqueue;
+#[path = "support/job_keyword_defaults_app.rs"]
+mod job_keyword_defaults_app;
+#[path = "emit_and_run/job_keyword_defaults.rs"]
+mod job_keyword_defaults;
 #[path = "emit_and_run/delegate_missing_to.rs"]
 mod delegate_missing_to;
 #[path = "support/delegate_over_ignored_column_app.rs"]
@@ -23172,6 +23253,8 @@ mod roda_form_fields;
 mod boolop_precedence;
 #[path = "emit_and_run/concern_marker_then_copy.rs"]
 mod concern_marker_then_copy;
+#[path = "emit_and_run/concern_extend_order.rs"]
+mod concern_extend_order;
 #[path = "emit_and_run/concern_with_options.rs"]
 mod concern_with_options;
 
@@ -24174,6 +24257,10 @@ mod classvar_block_initializers;
 mod schema_conditions;
 #[path = "emit_and_run/conditional_model_declaration.rs"]
 mod conditional_model_declaration;
+#[path = "support/paginate_array_app.rs"]
+mod paginate_array_app;
+#[path = "emit_and_run/paginate_array.rs"]
+mod paginate_array;
 #[path = "emit_and_run/concern_class_settings.rs"]
 mod concern_class_settings;
 #[path = "emit_and_run/load_time_constants.rs"]
@@ -24450,6 +24537,10 @@ mod refusal_through_parent;
 mod prepend_around_action;
 #[path = "emit_and_run/around_action_order.rs"]
 mod around_action_order;
+#[path = "support/around_callbacks_app.rs"]
+mod around_callbacks_app;
+#[path = "emit_and_run/around_callbacks.rs"]
+mod around_callbacks;
 #[path = "emit_and_run/url_for_controller_index.rs"]
 mod url_for_controller_index;
 #[path = "emit_and_run/redirect_content_type.rs"]
@@ -24501,6 +24592,10 @@ mod array_as_json_elements;
 mod association_named_ivars;
 #[path = "emit_and_run/attr_reader_splat_list.rs"]
 mod attr_reader_splat_list;
+#[path = "support/attr_readonly_app.rs"]
+mod attr_readonly_app;
+#[path = "emit_and_run/attr_readonly.rs"]
+mod attr_readonly;
 #[path = "emit_and_run/class_body_macro_loop.rs"]
 mod class_body_macro_loop;
 #[path = "emit_and_run/class_body_singleton_loop.rs"]
@@ -24630,6 +24725,14 @@ mod execution_context_per_test;
 mod included_setup_block_self;
 #[path = "emit_and_run/private_lifecycle_hooks.rs"]
 mod private_lifecycle_hooks;
+#[path = "support/param_rows_pluck_app.rs"]
+mod param_rows_pluck_app;
+#[path = "emit_and_run/param_rows_pluck.rs"]
+mod param_rows_pluck;
+#[path = "support/find_a_list_app.rs"]
+mod find_a_list_app;
+#[path = "emit_and_run/find_a_list.rs"]
+mod find_a_list;
 #[path = "emit_and_run/test_case_load_hooks.rs"]
 mod test_case_load_hooks;
 #[path = "emit_and_run/test_class_statement_between_constants.rs"]
@@ -24823,6 +24926,10 @@ mod key_named_validator_listed;
 mod presence_reads_delegated_column;
 #[path = "emit_and_run/sti_subclass_validators_listed.rs"]
 mod sti_subclass_validators_listed;
+#[path = "support/sti_with_options_app.rs"]
+mod sti_with_options_app;
+#[path = "emit_and_run/sti_with_options.rs"]
+mod sti_with_options;
 #[path = "emit_and_run/validates_on_context_constant.rs"]
 mod validates_on_context_constant;
 #[path = "emit_and_run/validates_with_built_once_listed.rs"]
@@ -25678,6 +25785,10 @@ mod alias_after_private;
 
 #[path = "support/prepended_own_def_app.rs"]
 mod prepended_own_def_app;
+#[path = "support/own_association_query_app.rs"]
+mod own_association_query_app;
+#[path = "emit_and_run/own_association_query.rs"]
+mod own_association_query;
 #[path = "emit_and_run/prepended_own_def.rs"]
 mod prepended_own_def;
 #[path = "support/numericality_read_bounds_app.rs"]

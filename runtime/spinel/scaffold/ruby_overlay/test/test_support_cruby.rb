@@ -241,12 +241,12 @@ module RoundhouseSelectorAssertions
     count = matches.size
     if tests[:minimum] && count < tests[:minimum]
       detail = message ? "#{message}. " : ""
-      raise "#{detail}expected at least #{tests[:minimum]} element(s) matching #{selector.inspect}" \
+      raise Minitest::Assertion, "#{detail}expected at least #{tests[:minimum]} element(s) matching #{selector.inspect}" \
             "#{match_with ? " with #{match_with.inspect}" : ""}, found #{count}"
     end
     if tests[:maximum] && count > tests[:maximum]
       detail = message ? "#{message}. " : ""
-      raise "#{detail}expected at most #{tests[:maximum]} element(s) matching #{selector.inspect}" \
+      raise Minitest::Assertion, "#{detail}expected at most #{tests[:maximum]} element(s) matching #{selector.inspect}" \
             "#{match_with ? " with #{match_with.inspect}" : ""}, found #{count}"
     end
 
@@ -574,10 +574,48 @@ module Minitest
   class Assertion < RuntimeError; end unless const_defined?(:Assertion)
 end
 
+# As turbo-rails' engine sets it for a test case.
+Turbo::ThreadDebouncer.debouncer_class = Turbo::ImmediateDebouncer if defined?(Turbo::ThreadDebouncer)
+
 class TestBase
   def before_setup
     nil
   end unless method_defined?(:before_setup)
+
+  # A route helper a test names as it runs (`send("edit_#{name}_url")`); one it names itself is written out.
+  def method_missing(name, *args, **options, &block)
+    path = name.to_s.sub(/_(url|path)\z/, "_path")
+    return super unless name.end_with?("_url", "_path") && RouteHelpers.respond_to?(path)
+    path = options.empty? ? RouteHelpers.public_send(path, *args) : RouteHelpers.public_send(path, *args, **options)
+    name.end_with?("_url") ? ActionView::ViewHelpers.url_for_path(path) : path
+  end
+
+  def respond_to_missing?(name, include_private = false)
+    name = name.to_s
+    (name.end_with?("_url", "_path") && RouteHelpers.respond_to?(name.sub(/_url\z/, "_path"))) || super
+  end
+
+  private
+
+  # The shared harness fails with a String alone, as Spinel has no `Minitest::Assertion`; a test may expect one.
+  def raise(*args, **options)
+    return super if args.empty?
+    if args[0].is_a?(String)
+      failed = caller_locations(1, 1).first&.path.to_s.end_with?("test/test_helper.rb")
+      error = (failed ? Minitest::Assertion : RuntimeError).new(args[0])
+    elsif args[0].respond_to?(:exception)
+      # What is not Kernel's own is the exception's: `raise PolicyError, query: 1`.
+      given = options.reject { |key, _| key == :cause }
+      options = options.slice(:cause)
+      error = args[0].exception(*args[1, 1], **given)
+      error = error.dup if error.frozen?
+    else
+      return super
+    end
+    # Not left to `super`, which would name this method as where it was raised.
+    error.set_backtrace(args[2] || caller(1)) if args[2] || error.backtrace.nil?
+    super(error, **options)
+  end
 end
 
 module RoundhouseAfterTeardown
@@ -1987,15 +2025,34 @@ if defined?(RequestDispatch)
   end
 end
 
-# Delegate `controller_path` from the fresh `ActionController::Base` installed by
-# `ActionView::TestCase#setup` back to the test instance when the test defines
-# `controller_path` (e.g. `define_singleton_method(:controller_path) { path }` in
-# helper unit tests).
+# Delegate `controller_path` and test-case helper methods from the fresh
+# `ActionController::Base` installed by `ActionView::TestCase#setup` back to
+# the test instance, preserving the initialized `request` and `controller_path`
+# fallback. Also define `ActionView::TestCase::TestController` for tests that
+# reference it directly.
 if defined?(ActionView::TestCase)
   module ActionView
     class TestCase
       # Every view helper is the test case's own method in Rails.
       include ActionView::ViewDynamicDispatch
+
+      class TestController < ActionController::Base
+        attr_accessor :__rh_test_case
+
+        def method_missing(name, *args, **kwargs, &block)
+          tc = @__rh_test_case
+          if tc && tc.respond_to?(name, true)
+            tc.send(name, *args, **kwargs, &block)
+          else
+            super
+          end
+        end
+
+        def respond_to_missing?(name, include_private = false)
+          tc = @__rh_test_case
+          (tc && tc.respond_to?(name, true)) || super
+        end
+      end unless const_defined?(:TestController, false)
 
       alias_method :__rh_shared_view_setup, :setup unless method_defined?(:__rh_shared_view_setup)
 
@@ -2008,6 +2065,16 @@ if defined?(ActionView::TestCase)
           ctrl.define_singleton_method(:__rh_view_test_case_delegated) { true }
           ctrl.define_singleton_method(:controller_path) do
             test_case.respond_to?(:controller_path) ? test_case.controller_path : super()
+          end
+          ctrl.define_singleton_method(:method_missing) do |name, *args, **kwargs, &block|
+            if test_case.respond_to?(name, true)
+              test_case.send(name, *args, **kwargs, &block)
+            else
+              super(name, *args, **kwargs, &block)
+            end
+          end
+          ctrl.define_singleton_method(:respond_to_missing?) do |name, include_private = false|
+            test_case.respond_to?(name, true) || super(name, include_private)
           end
         end
       end
@@ -2620,10 +2687,179 @@ if defined?(ActiveRecord::SchemaMigration) && defined?(Rails) && Rails.respond_t
       unless versions.empty?
         sm = ActiveRecord::SchemaMigration.new
         sm.create_table
-        versions.each { |ver| sm.create_version(ver) }
+        conn = ActiveRecord::Base.connection
+        values_sql = versions.map { |ver| "(#{conn.quote(ver.to_s)})" }.join(", ")
+        conn.execute("INSERT INTO \"schema_migrations\" (\"version\") VALUES #{values_sql} ON CONFLICT DO NOTHING")
       end
     end
   rescue StandardError
     nil
+  end
+end
+
+if defined?(FixtureLoader)
+  module FixtureLoader
+    def self.clear_caches!
+      Object.constants.each do |c|
+        next unless c.to_s.end_with?("Fixtures")
+        mod = Object.const_get(c)
+        next unless mod.is_a?(Module)
+        mod.instance_variables.each do |iv|
+          mod.instance_variable_set(iv, nil) if iv.to_s.start_with?("@__fx_")
+        end
+      end
+      nil
+    end
+  end
+end
+
+# CRuby `ActiveSupport::TestCase` + `test "name" do ... end` macro & autorun for
+# test files that are copied through without a compiled autorun shim (e.g. lint tests).
+if defined?(TestBase)
+  class TestBase
+    def self.test(name, &block)
+      test_name = :"test_#{name.to_s.gsub(/\s+/, "_")}"
+      if block_given?
+        define_method(test_name, &block)
+      else
+        define_method(test_name) { skip("No implementation provided for #{name}") }
+      end
+    end unless respond_to?(:test)
+  end
+
+  unless defined?(ActiveSupport::TestCase)
+    module ActiveSupport
+      class TestCase < ::TestBase
+        @__rh_subclasses = []
+
+        def self.inherited(subclass)
+          super
+          ActiveSupport::TestCase.instance_variable_get(:@__rh_subclasses) << subclass
+        end
+
+        def self.__rh_run_unshimmed_subclasses!
+          classes = @__rh_subclasses.uniq.reject { |c| c.instance_variable_get(:@__rh_shimmed) }
+          return if classes.empty?
+          fixtures_dir = File.expand_path("fixtures", __dir__)
+          if File.directory?(fixtures_dir)
+            Dir.glob(File.join(fixtures_dir, "*.rb")).sort.each { |f| require(f) }
+          end
+          fixtures_dirty = true
+          last_clean_write_epoch = nil
+          total_failed = 0
+          classes.each do |klass|
+            methods = klass.instance_methods(true).select { |m| m.to_s.start_with?("test_") }.sort
+            next if methods.empty?
+            failed = 0
+            skipped = 0
+            methods.each do |m|
+              inst = klass.new
+              inst.name = m.to_s if inst.respond_to?(:name=)
+              use_txn = klass.respond_to?(:use_transactional_tests) && klass.use_transactional_tests
+              custom_run = inst.respond_to?(:run) && defined?(TestBase) && inst.method(:run).owner != TestBase
+              ran_body = false
+              did_skip = false
+              did_fail = false
+              ok = true
+              ran_txn = false
+              run_one = -> do
+                ran_body = true
+                ran = -> do
+                  begin
+                    inst.setup
+                    inst.public_send(m)
+                  rescue TestSkipped => e
+                    ok = false
+                    did_skip = true
+                    skipped += 1
+                    puts "SKIP #{klass}##{m}: #{e.message}"
+                  rescue Exception => e
+                    ok = false
+                    did_fail = true
+                    failed += 1
+                    puts "FAIL #{klass}##{m}: #{e.message}"
+                    frame = (e.backtrace && e.backtrace[0]) ? e.backtrace[0].delete_prefix(Dir.pwd + "/") : "?"
+                    puts "  at #{e.class} #{frame}"
+                  ensure
+                    begin
+                      inst.teardown
+                    rescue Exception => te
+                      if !did_fail
+                        skipped -= 1 if did_skip
+                        ok = false
+                        did_fail = true
+                        failed += 1
+                        puts "FAIL #{klass}##{m} (teardown): #{te.message}"
+                      end
+                    end
+                  end
+                end
+                if use_txn && defined?(ActiveRecord::Base)
+                  ran_txn = true
+                  ActiveRecord::Base.transaction(joinable: false) do
+                    ran.call
+                    raise ActiveRecord::Rollback
+                  end
+                else
+                  ran.call
+                end
+              end
+              begin
+                if (fixtures_dirty || (!last_clean_write_epoch.nil? && defined?(Db) && Db.respond_to?(:_non_txn_write_epoch) && Db._non_txn_write_epoch != last_clean_write_epoch)) && defined?(SchemaSetup)
+                  SchemaSetup.reset!
+                  fixtures_dirty = false
+                  last_clean_write_epoch = (defined?(Db) && Db.respond_to?(:_non_txn_write_epoch)) ? Db._non_txn_write_epoch : nil
+                elsif defined?(FixtureLoader) && FixtureLoader.respond_to?(:clear_caches!)
+                  FixtureLoader.clear_caches!
+                end
+                if inst.respond_to?(:__rh_run_with)
+                  inst.__rh_run_with(&run_one)
+                else
+                  run_one.call
+                end
+                if !ran_body && ok
+                  ok = false
+                  did_fail = true
+                  failed += 1
+                  puts "FAIL #{klass}##{m}: test body did not run"
+                end
+              rescue TestSkipped => e
+                if !did_skip && !did_fail
+                  ok = false
+                  did_skip = true
+                  skipped += 1
+                  puts "SKIP #{klass}##{m}: #{e.message}"
+                end
+              rescue Exception => e
+                if !did_fail
+                  skipped -= 1 if did_skip
+                  ok = false
+                  did_fail = true
+                  failed += 1
+                  puts "FAIL #{klass}##{m}: #{e.message}"
+                  frame = (e.backtrace && e.backtrace[0]) ? e.backtrace[0].delete_prefix(Dir.pwd + "/") : "?"
+                  puts "  at #{e.class} #{frame}"
+                end
+              ensure
+                if !use_txn || !ran_txn || custom_run || (!last_clean_write_epoch.nil? && defined?(Db) && Db.respond_to?(:_non_txn_write_epoch) && Db._non_txn_write_epoch != last_clean_write_epoch) || (defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?)
+                  fixtures_dirty = true
+                end
+              end
+            end
+            if failed > 0
+              total_failed += failed
+              puts "#{klass}: #{failed} of #{methods.size} tests failed"
+            else
+              puts "#{klass}: #{methods.size - skipped} tests passed"
+            end
+          end
+          exit(1) if total_failed > 0
+        end
+      end
+    end
+
+    at_exit do
+      ActiveSupport::TestCase.__rh_run_unshimmed_subclasses! if $!.nil?
+    end
   end
 end

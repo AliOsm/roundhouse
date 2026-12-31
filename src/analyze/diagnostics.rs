@@ -1190,12 +1190,14 @@ fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
             },
             _ => return None,
         };
-        let mut group = crate::lower::group_count::group_in_relation_chain(recv)?;
-        let mut group_args: Vec<&Expr> = group.group_args.iter().collect();
-        // Not the nearest `group` alone: Rails keys the Hash by each one's columns.
-        while let Some(outer) = group.base.and_then(crate::lower::group_count::group_in_relation_chain) {
-            group_args.extend(outer.group_args);
-            group = outer;
+        // Not the nearest `group` alone: Rails keys the Hash by each one's columns, a scope's among them.
+        let groups = crate::lower::group_count::groups_past_scopes(recv, &|name| crate::lower::group_count::scope_body(model, name));
+        let group_args: Vec<&Expr> = groups.into_iter().flatten().collect();
+        if group_args.is_empty() {
+            return None;
+        }
+        if !crate::lower::group_count::always_grouped(recv, &|name| crate::lower::group_count::scope_body(model, name)) {
+            return Some((name, "a scope of the chain groups on some of its paths alone, so it answers a number or a Hash".to_string()));
         }
         if name == "average" {
             return Some((name, "no runtime computes a grouped average".to_string()));
@@ -1299,15 +1301,17 @@ fn unlowered_simple_format(app: &App) -> Vec<Diagnostic> {
     if app.helper_method_index.contains_key(&name) || app.view_visible_controller_methods.contains(&name) {
         return Vec::new();
     }
-    fn visit(expr: &Expr, site: Option<bool>, out: &mut Vec<Diagnostic>) {
+    fn visit(expr: &Expr, site: Option<bool>, helper: Option<&App>, out: &mut Vec<Diagnostic>) {
         if !expr.span.is_synthetic()
-            && let ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+            && let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node
             && method.as_str() == "simple_format"
         {
             // `Some(unreachable)` for a template, `None` for a library class.
-            let reason = match site {
-                Some(_) => crate::lower::view::simple_format_form(args).err(),
-                None => Some("a library class's `simple_format` is not lowered (only a template's `sanitize: false` form is)"),
+            let reason = match (site, helper) {
+                (Some(_), _) => crate::lower::view::simple_format_form(args).err(),
+                (None, Some(_)) if block.is_some() => Some("a block is not lowered"),
+                (None, Some(app)) => crate::lower::view_helper_proxy::helper_simple_format_refusal(app, args, expr.span),
+                (None, None) => Some("a library class's `simple_format` is not lowered (only a template's `sanitize: false` form is)"),
             };
             if let Some(reason) = reason {
                 let mut d = Diagnostic::unsupported(expr.span, None, "simple_format", reason);
@@ -1317,17 +1321,21 @@ fn unlowered_simple_format(app: &App) -> Vec<Diagnostic> {
                 out.push(d);
             }
         }
-        expr.node.for_each_child(&mut |child| visit(child, site, out));
+        expr.node.for_each_child(&mut |child| visit(child, site, helper, out));
     }
     let mut out = Vec::new();
     for view in &app.views {
-        visit(&view.body, Some(app.unreachable_views.contains(&view.name)), &mut out);
+        visit(&view.body, Some(app.unreachable_views.contains(&view.name)), None, &mut out);
     }
     // An app helper's runs on CRuby and JRuby (`ViewHelpers.simple_format_text`), and so does one of a module a helper includes.
-    let in_a_view = |name: &ClassId| app.helper_modules.contains(name) || app.helper_method_index.values().any(|owner| owner == name);
-    for lc in app.library_classes.iter().filter(|lc| !(app.native_object_extend && in_a_view(&lc.name))) {
+    // Elsewhere the lowering writes one it can read (`lower::view_helper_proxy`).
+    for lc in &app.library_classes {
+        let helper = crate::lower::view_helper_proxy::answers_a_view(app, &lc.name);
+        if helper && app.native_object_extend {
+            continue;
+        }
         for method in lc.methods() {
-            visit(&method.body, None, &mut out);
+            visit(&method.body, None, helper.then_some(app), &mut out);
         }
     }
     out
@@ -2105,7 +2113,13 @@ pub fn diagnose_with_coverage(app: &App) -> (Vec<Diagnostic>, PreloadCoverage) {
     }
     let mut seen = crate::det::HashSet::default();
     out.retain(|d| seen.insert((d.span.file, d.span.start, d.code(), d.message.clone())));
-    // A template no request reaches (`ingest::unreachable_views`): its errors stay visible, as warnings.
+    warn_in_unreached_views(app, &mut out);
+    super::attribution::explain_excluded_constants(&mut out, app);
+    (out, coverage)
+}
+
+/// A template no request reaches (`ingest::unreachable_views`): its errors stay visible, as warnings.
+pub(crate) fn warn_in_unreached_views(app: &App, out: &mut [Diagnostic]) {
     if !app.unreachable_views.is_empty() {
         let files: crate::det::HashSet<crate::span::FileId> = app
             .views
@@ -2113,14 +2127,12 @@ pub fn diagnose_with_coverage(app: &App) -> (Vec<Diagnostic>, PreloadCoverage) {
             .filter(|v| app.unreachable_views.contains(&v.name))
             .flat_map(|v| std::iter::once(v.body.span.file).chain(v.variant_files()))
             .collect();
-        for d in &mut out {
+        for d in out {
             if d.severity == crate::diagnostic::Severity::Error && files.contains(&d.span.file) {
                 d.severity = crate::diagnostic::Severity::Warning;
             }
         }
     }
-    super::attribution::explain_excluded_constants(&mut out, app);
-    (out, coverage)
 }
 
 /// One warning per class that defines methods under computed names: the

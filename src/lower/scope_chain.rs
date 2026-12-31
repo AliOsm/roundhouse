@@ -2676,6 +2676,17 @@ pub(crate) fn association_primary_key(
         .unwrap_or_else(|| Symbol::from("id"))
 }
 
+/// The model whose name a polymorphic `*_type` holds for `model`'s rows: the root of those that share its table.
+pub(crate) fn table_base<'a>(models: &'a [Model], model: &'a Model) -> &'a Model {
+    let mut base = model;
+    while let Some(parent) =
+        base.parent.as_ref().and_then(|p| models.iter().find(|x| &x.name == p)).filter(|p| p.table == base.table)
+    {
+        base = parent;
+    }
+    base
+}
+
 /// Build the association registry. Table names use the same
 /// `pluralize_snake` the synthesized `table_name` methods use, so the
 /// generated SQL and the runtime agree by construction.
@@ -2948,15 +2959,7 @@ impl AssocRegistry {
                             excluded.insert(key);
                             continue;
                         }
-                        let mut base = m;
-                        while let Some(parent) = base
-                            .parent
-                            .as_ref()
-                            .and_then(|p| models.iter().find(|x| &x.name == p))
-                            .filter(|p| p.table == base.table)
-                        {
-                            base = parent;
-                        }
+                        let base = table_base(models, m);
                         let table = self.table_for(target);
                         has_one_poly.insert(
                             (m.name.clone(), name.clone()),
@@ -3275,16 +3278,7 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                         reg.has_many_reader_counts.insert((m.name.clone(), name.clone()));
                     }
                     if let Some(interface) = as_interface {
-                        // Rails stores the base class: an STI subclass's rows name its table's root model
-                        let mut base = m;
-                        while let Some(parent) = base
-                            .parent
-                            .as_ref()
-                            .and_then(|p| models.iter().find(|x| &x.name == p))
-                            .filter(|p| p.table == base.table)
-                        {
-                            base = parent;
-                        }
+                        let base = table_base(models, m);
                         reg.has_many_poly.insert(
                             (m.name.clone(), name.clone()),
                             (Symbol::from(format!("{}_type", interface.as_str())), base.name.0.as_str().to_string()),
@@ -3349,15 +3343,7 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     let poly_sql = as_interface
                         .as_ref()
                         .map(|interface| {
-                            let mut base = m;
-                            while let Some(parent) = base
-                                .parent
-                                .as_ref()
-                                .and_then(|p| models.iter().find(|x| &x.name == p))
-                                .filter(|p| p.table == base.table)
-                            {
-                                base = parent;
-                            }
+                            let base = table_base(models, m);
                             format!(" AND {qa}.{}_type = '{}'", interface.as_str(), base.name.0.as_str())
                         })
                         .unwrap_or_default();
@@ -4351,6 +4337,7 @@ pub fn mentions_model_chain_start(expr: &Expr, models: &HashSet<ClassId>) -> boo
                 || CLASS_ROOT_TERMINALS.contains(&method.as_str())
                 // The condition may name a polymorphic association, which only the rewriter knows.
                 || matches!(method.as_str(), "find_by" | "find_by!") && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Hash { .. }))
+                || finds_a_list(e).is_some()
                 || counted_terminal(method, args, block.as_ref()).is_some())
                 && const_model(r, models).is_some()
             {
@@ -4448,6 +4435,7 @@ pub fn mentions_bare_chain_start(expr: &Expr, own_unscoped: bool) -> bool {
                 && (is_relation_chain_method(method.as_str())
                     || method.as_str() == "all"
                     || (!own_unscoped && is_unscoped_root(method, args, block.as_ref()))
+                    || finds_a_list(e).is_some()
                     || (recv.is_none() && counted_terminal(method, args, block.as_ref()).is_some()))
             {
                 *found = true;
@@ -7090,7 +7078,7 @@ fn memoize_finder_owner(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Opti
     let declaring = declaring?;
     if ctx.assocs.is_unseedable(Some(&declaring), association)
         || !matches!(owner.ty.as_ref(), Some(crate::ty::Ty::Class { .. }))
-        || !(matches!(method.as_str(), "find_by" | "find_by!") || method.as_str().starts_with("find_by_")
+        || !(matches!(method.as_str(), "find" | "find_by" | "find_by!") || method.as_str().starts_with("find_by_")
             || ctx.assoc_class_method_params(&target, method).is_some()) { return None; }
     let span = expr.span;
     let mut used = HashSet::default();
@@ -7121,6 +7109,8 @@ fn memoize_finder_owner(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Opti
                 for value in elements { bind(value, span, used, params, arguments); }
                 return;
             }
+            // Not the splat itself: the call would spread it over the parameters.
+            ExprNode::Splat { value } => return bind(value, span, used, params, arguments),
             ExprNode::Lit { .. } => return,
             _ => {}
         }
@@ -7520,9 +7510,70 @@ fn is_unscoped_root(method: &Symbol, args: &[Expr], block: Option<&Expr>) -> boo
 }
 
 fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
-    match dispatch_undecided_owner(expr, ctx, locals) {
+    let list = finds_a_list(expr).cloned();
+    let model = match dispatch_undecided_owner(expr, ctx, locals) {
         Some(model) => model,
         None => rewrite_send_to_one(expr, ctx, locals),
+    };
+    if let Some(of) = list {
+        find_a_list(expr, &of, ctx, locals);
+    }
+    model
+}
+
+/// The model of a `find(ids)` the analyzer typed as a list of records.
+fn finds_a_list(expr: &Expr) -> Option<&ClassId> {
+    match (&*expr.node, expr.ty.as_ref()) {
+        (ExprNode::Send { method, args, block: None, .. }, Some(crate::ty::Ty::Array { elem })) if method.as_str() == "find" && args.len() == 1 => match &**elem {
+            crate::ty::Ty::Class { id, .. } => Some(id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `normal`, or `stubbed` while a test's `stub` answers `method` on the class `r`.
+fn unless_stubbed(span: crate::span::Span, r: Expr, method: Symbol, stubbed: Expr, normal: Expr) -> Expr {
+    let send = |recv, name, arg| ExprNode::Send { recv: Some(recv), method: Symbol::from(name), args: vec![syn(span, ExprNode::Lit { value: arg })], block: None, parenthesized: true };
+    let own = syn(span, send(r, "singleton_methods", Literal::Bool { value: false }));
+    let cond = syn(span, send(own, "include?", Literal::Sym { value: method }));
+    syn(span, ExprNode::If { cond, then_branch: stubbed, else_branch: normal })
+}
+
+/// `Book.find(ids)` → `Relation.new(Book).find(ids)`: the class's own takes one id. And `find_list` where only the type
+/// says a list was given, which a later typing of the argument would not.
+fn find_a_list(expr: &mut Expr, of: &ClassId, ctx: &Ctx, locals: &Locals) {
+    let before = expr.clone();
+    let mut stubbed = None;
+    let span = expr.span;
+    let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else { return };
+    if method.as_str() != "find" {
+        return;
+    }
+    let own = match recv.as_ref() {
+        None => ctx.class_self.as_ref() == Some(of),
+        Some(r) if matches!(&*r.node, ExprNode::SelfRef) => ctx.class_self.as_ref() == Some(of),
+        Some(r) => const_model(r, ctx.models).as_ref() == Some(of),
+    };
+    if own {
+        if crate::analyze::ClassInfo::source_class_method(&ctx.assocs.finder_classes, of, method) {
+            return;
+        }
+        if ctx.owner_objects && ctx.assocs.stubbed_class_methods.contains(&(of.clone(), method.clone())) && let Some(class) = recv.clone() {
+            stubbed = Some((class, method.clone(), before));
+        }
+        *recv = Some(relation_new(span, of));
+    } else if !recv.as_ref().is_some_and(|r| is_relation_expr(r, ctx, locals)) {
+        return;
+    }
+    if !matches!(args[0].ty, Some(crate::ty::Ty::Array { .. })) {
+        *method = Symbol::from("find_list");
+    }
+    expr.ty = Some(crate::ty::Ty::Array { elem: std::sync::Arc::new(crate::ty::Ty::Class { id: of.clone(), args: vec![].into() }) });
+    if let Some((class, method, before)) = stubbed {
+        let ty = expr.ty.clone();
+        *expr = unless_stubbed(span, class, method, before, expr.clone());
+        expr.ty = ty;
     }
 }
 
@@ -7905,30 +7956,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                         put(span, Some(seed), method.clone(), args, block, parenthesized)
                     };
                     if let Some(stub_call) = stub_call {
-                        let singleton_methods = put(
-                            span,
-                            Some(r),
-                            Symbol::from("singleton_methods"),
-                            vec![syn(span, ExprNode::Lit { value: Literal::Bool { value: false } })],
-                            None,
-                            true,
-                        );
-                        let has_stub = put(
-                            span,
-                            Some(singleton_methods),
-                            Symbol::from("include?"),
-                            vec![syn(span, ExprNode::Lit { value: Literal::Sym { value: method } })],
-                            None,
-                            true,
-                        );
-                        *expr = syn(
-                            span,
-                            ExprNode::If {
-                                cond: has_stub,
-                                then_branch: stub_call,
-                                else_branch: normal_call,
-                            },
-                        );
+                        *expr = unless_stubbed(span, r, method, stub_call, normal_call);
                     } else {
                         *expr = normal_call;
                     }

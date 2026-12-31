@@ -19,7 +19,7 @@ use literal::{emit_array, emit_closure, emit_hash, emit_string_interp};
 pub(super) use control::{owned_literal, with_case_tail_option};
 pub(super) use literal::emit_literal;
 use send::{cast_via_value_for_union, coerce_arg_for_field_ty, emit_send};
-pub(super) use send::{aligned_args, coerce_arg_for_param_ty, rust_emits_session_or_flash_get, value_container_literal};
+pub(super) use send::{aligned_args, coerce_arg_for_param_ty, is_array_index_read, rust_emits_session_or_flash_get, value_container_literal};
 pub(super) use util::sanitize_ident;
 use util::{indent, is_copy_ty, is_option_of, peel_nil, value_narrowing_coercion};
 
@@ -123,6 +123,32 @@ pub(super) fn mark_local_var_ty(name: &str, ty: crate::ty::Ty) {
     ctx.local_var_types.borrow_mut().insert(name.to_string(), ty);
 }
 
+/// Rust indexing returns the stored element without Ruby's extra nil
+/// for a missing index. Follow aliases and branches with matching storage.
+pub(super) fn indexed_storage(
+    e: &Expr, local: &impl Fn(&str) -> Option<crate::ty::Ty>,
+) -> Option<crate::ty::Ty> {
+    let ty = e.ty.as_ref()?;
+    match &*e.node {
+        ExprNode::Var { name, .. } => local(name.as_str())
+            .filter(|t| t == ty || is_option_of(ty, t))
+            .or_else(|| util::bounded_class_param(ty).map(|_| ty.clone())),
+        ExprNode::Seq { exprs } => indexed_storage(exprs.last()?, local),
+        ExprNode::If { then_branch, else_branch, .. } => {
+            let t = indexed_storage(then_branch, local)?;
+            (indexed_storage(else_branch, local)? == t).then_some(t)
+        }
+        ExprNode::Case { arms, .. } => {
+            let (first, rest) = arms.split_first()?;
+            let t = indexed_storage(&first.body, local)?;
+            rest.iter().all(|arm| indexed_storage(&arm.body, local).as_ref() == Some(&t)).then_some(t)
+        }
+        _ if is_array_index_read(e) => Some(ty.peel_nilable().clone()),
+        // A typed call in the other arm already has its declared result.
+        _ => util::bounded_class_param(ty).map(|_| ty.clone()),
+    }
+}
+
 /// Lookup a Var's declared type. Returns the function param's declared
 /// Ty if present, else the most recent local assignment's RHS ty
 /// recorded by the Seq emit. Used by the narrowing-aware Var read so
@@ -131,6 +157,27 @@ pub(super) fn mark_local_var_ty(name: &str, ty: crate::ty::Ty) {
 /// `Option<T>` in RBS.
 pub(super) fn var_decl_ty(name: &str) -> Option<crate::ty::Ty> {
     param_ty(name).or_else(|| local_var_ty(name))
+}
+
+// A block parameter shadows the method binding only inside the block.
+// Use the stored element type: Array[T?] binds Option<T> even if a method
+// parameter with the same name is a bare T (and vice versa).
+fn emit_array_body(array: &Expr, param: &str, body: impl FnOnce() -> String) -> String {
+    if let Some(crate::ty::Ty::Array { elem }) = array.ty.as_ref().map(peel_nil)
+        && util::bounded_class_param(elem).is_some()
+        && param != "_"
+        && var_decl_ty(param).is_some()
+        && let Some(ctx) = current_emit_ctx()
+    {
+        let mut types = ctx.param_types.borrow().clone();
+        types.insert(param.to_owned(), (**elem).clone());
+        return with_rebound_vars_scope(|| {
+            ctx.local_var_types.borrow_mut().remove(param);
+            ctx.rebound_vars.borrow_mut().remove(param);
+            with_param_types(types, body)
+        });
+    }
+    body()
 }
 
 /// Shared narrowing-write-back: when the body-typer narrowed `name`
@@ -1315,7 +1362,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                                 indent(&body, 1)
                             );
                         }
-                        let body_s = block_body(body);
+                        let body_s = emit_array_body(r, p, || block_body(body));
                         let closure = if body_s.contains('\n') {
                             format!("|{p}| {{\n{};\n}}", indent(&body_s, 1))
                         } else {
@@ -1394,7 +1441,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                             let was_option = field_ty.or_else(|| r.ty.clone()).is_some_and(|t| util::is_option_ty(&t));
                             let iter = if was_option { ".iter().flatten()" } else { ".iter()" };
                             // Not the closure's own `&&T`: the body reads the element as the `&T` every other block here binds
-                            return format!("{}{iter}.find(|__x| {{ let {p} = *__x; {} }}).cloned()", emit_expr(r), block_body(body));
+                            return format!("{}{iter}.find(|__x| {{ let {p} = *__x; {} }}).cloned()", emit_expr(r), emit_array_body(r, p, || block_body(body)));
                         }
                     }
                 }
@@ -1415,7 +1462,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                         if params.len() == 1 || no_params {
                             let recv_s = emit_expr(r);
                             let p = params.first().map_or("_", |s| s.as_str());
-                            let body_s = block_body(body);
+                            let body_s = emit_array_body(r, p, || block_body(body));
                             let closure = if body_s.contains('\n') {
                                 format!("|{p}| {{\n{}\n}}", indent(&body_s, 1))
                             } else {

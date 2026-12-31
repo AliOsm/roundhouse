@@ -6619,23 +6619,49 @@ impl<'a> NamedBuilders<'a> {
     }
 }
 
+/// `child.save` of an `autosave: true` hook, called for a `save` the app defines, with the `validate: false` Rails gives
+/// it: the owner's validation ran the target's. Not in the shared source, where that call becomes one that passes the
+/// app's `save` over, nor on Spinel, whose `save` takes no argument.
+fn skip_second_autosave_validation(lc: &mut LibraryClass) {
+    fn rewrite(expr: &mut Expr) {
+        expr.node.for_each_child_mut(&mut rewrite);
+        let span = expr.span;
+        let ExprNode::Send { recv: Some(recv), method, args, block: None, parenthesized } = &mut *expr.node else { return };
+        if method.as_str() != "save" || !args.is_empty() || !matches!(&*recv.node, ExprNode::Var { name, .. } if name.as_str() == "child") {
+            return;
+        }
+        let lit = |value: Literal| Expr::new(span, ExprNode::Lit { value });
+        let entries = vec![(lit(Literal::Sym { value: Symbol::from("validate") }), lit(Literal::Bool { value: false }))];
+        args.push(Expr::new(span, ExprNode::Hash { entries, kwargs: true }));
+        *parenthesized = true;
+    }
+    for method in lc.methods_mut() {
+        if method.name.as_str().strip_prefix("__autosave_").is_some_and(|rest| rest.ends_with("_save")) {
+            rewrite(&mut method.body);
+        }
+    }
+}
+
 pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
     use crate::dialect::Association;
 
     for lc in lcs.iter_mut() {
+        if app.native_library_keywords {
+            skip_second_autosave_validation(lc);
+        }
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
-        let names: Vec<(Symbol, Symbol, bool)> = model
+        let names: Vec<(Symbol, Symbol, bool, bool)> = model
             .spanned_associations()
             .filter_map(|(span, a)| match a {
                 Association::BelongsTo { name, foreign_key, .. } => {
                     // `autosave: false`: the target is held, and never saved for the owner.
                     let saves = !crate::ingest::nested_attributes::declares_no_autosave(&app.sources, span);
-                    Some((name.clone(), foreign_key.clone(), saves))
+                    Some((name.clone(), foreign_key.clone(), saves, crate::ingest::nested_attributes::declares_autosave(&app.sources, span)))
                 }
                 _ => None,
             })
             .collect();
-        for (name, fk, saves) in names {
+        for (name, fk, saves, declared) in names {
             let writer = Symbol::from(format!("{}=", name.as_str()));
             let Some(w) = lc
                 .methods_mut()
@@ -6686,11 +6712,14 @@ pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
             // A polymorphic writer reads the record's declared key, which
             // need not be its `id`: the autosave assigns through it again.
             // Rails inserts no autosaved target marked for destruction; without autosave the mark has no effect.
-            let skips_marked = [format!("__autosave_{}_save", name.as_str()), format!("__nested_{}_save", name.as_str())]
-                .iter()
-                .any(|hook| lc.methods().any(|m| m.name.as_str() == hook));
+            let has_hook = |hook: String| lc.methods().any(|m| m.name.as_str() == hook);
+            let nested = has_hook(format!("__nested_{}_save", name.as_str()));
+            // A polymorphic one has neither hook.
+            let autosaves = nested || declared;
+            // Not with `autosave: true`, whose own `before_save` saves it: a target that refuses was asked twice.
+            let saves = saves && !has_hook(format!("__autosave_{}_save", name.as_str()));
             if saves {
-                lc.add_method(autosave_method(&lc.name, &name, &fk, &key, keyed_switch || sequence, skips_marked));
+                lc.add_method(autosave_method(&lc.name, &name, &fk, &key, keyed_switch || sequence, nested, autosaves));
                 let class_name = lc.name.clone();
                 lc.edit_methods(|methods| fold_autosave_call_into_hook(methods, &class_name, &name));
             }
@@ -6874,7 +6903,8 @@ fn autosave_method(
     fk: &Symbol,
     key: &Symbol,
     rekey_through_writer: bool,
-    skips_marked: bool,
+    nested: bool,
+    autosaves: bool,
 ) -> crate::dialect::MethodDef {
     let span = Span::synthetic();
     let syn = |n| Expr::new(span, n);
@@ -6896,6 +6926,14 @@ fn autosave_method(
             right: r,
         })
     };
+    let or = |l: Expr, r: Expr| {
+        syn(ExprNode::BoolOp {
+            op: crate::expr::BoolOpKind::Or,
+            surface: crate::expr::BoolOpSurface::default(),
+            left: l,
+            right: r,
+        })
+    };
     // (nil: a key the writer took from an unsaved target, whose `id` is Rails' nil; 0: the sentinel a key keeps)
     let fk_zero = syn(ExprNode::BoolOp {
         op: crate::expr::BoolOpKind::Or,
@@ -6910,12 +6948,7 @@ fn autosave_method(
         }),
     });
     // Not the empty key alone: an unsaved target may have its key already (`Shop.new(id: 5)`, a `primary_key: :code`).
-    let unsaved = syn(ExprNode::BoolOp {
-        op: crate::expr::BoolOpKind::Or,
-        surface: crate::expr::BoolOpSurface::default(),
-        left: fk_zero,
-        right: send(cache(), "new_record?"),
-    });
+    let unsaved = or(fk_zero, send(cache(), "new_record?"));
     let cond = and(
         and(
             syn(ExprNode::Ivar { name: Symbol::from(format!("{}_loaded", name.as_str())) }),
@@ -6923,12 +6956,25 @@ fn autosave_method(
         ),
         unsaved,
     );
-    let cond = if skips_marked { and(cond, send(send(cache(), "marked_for_destruction?"), "!")) } else { cond };
+    let cond = and(cond, send(send(cache(), "destroyed?"), "!"));
+    // Nor one that `<name>_attributes=` was given another for, which `__nested_<name>_save` saves.
+    let given = send(syn(ExprNode::SelfRef), &format!("__nested_{}_given", name.as_str()));
+    let cond = if nested { and(and(cond, send(send(cache(), "marked_for_destruction?"), "!")), send(given, "!")) } else { cond };
     let body = syn(ExprNode::If {
         cond,
         then_branch: syn(ExprNode::Seq {
             exprs: vec![
-                send(cache(), "save"),
+                // Not a target saved meanwhile, whose key alone Rails takes, but where it is autosaved: what it saves with
+                // it does not show in `changed?`.
+                if autosaves {
+                    send(cache(), "save")
+                } else {
+                    syn(ExprNode::If {
+                        cond: send(cache(), "new_record?"),
+                        then_branch: send(cache(), "save"),
+                        else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+                    })
+                },
                 // A polymorphic writer reads the saved record's declared
                 // key, which is not every class's `id`.
                 if rekey_through_writer {
@@ -20871,7 +20917,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
             // Not an app's method of such a name: `self.score = text.to_i` there casts by hand.
             if !checked.is_empty()
                 && m.name_span.is_synthetic()
-                && (m.name.as_str() == "assign_attribute"
+                && (matches!(m.name.as_str(), "assign_attribute" | "_assign_mass_attribute" | "update" | "update!")
                     || m.name.as_str().starts_with("from_params")
                     || (m.name.as_str().starts_with("from_") && m.name.as_str().ends_with("_params"))
                     || m.name.as_str().starts_with("update_from_")
@@ -21062,6 +21108,8 @@ fn unwrap_numericality_cast(rhs: &Expr) -> Option<Expr> {
         {
             Some(args[0].clone())
         }
+        // `update`'s, of the untyped value it was given.
+        ExprNode::Cast { value, .. } => Some(value.clone()),
         _ => None,
     }
 }
@@ -21217,7 +21265,7 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
         }
         // Not a runtime helper: a tree that loads its models without the boot (a framework test) has none, and this
         // reads nothing of a typed params object, nor allocates for the empty Hash a bare record is built from.
-        // `attrs = attrs.to_h { |k, v| [k.to_s.to_sym, v] } if attrs.is_a?(Hash) && attrs.any? { |k, _| k.is_a?(String) }`
+        // `attrs = attrs.to_a.reverse.uniq { |k, _| k.to_s }.reverse.to_h { |k, v| [k.to_s.to_sym, v] } if attrs.is_a?(Hash) && attrs.any? { |k, _| k.is_a?(String) }`
         let string_key = send(var("k"), "is_a?", vec![sp_expr(ExprNode::Const { path: vec![Symbol::from("String")] })], None);
         let cond = sp_expr(ExprNode::BoolOp {
             op: crate::expr::BoolOpKind::And,
@@ -21229,7 +21277,12 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
             elements: vec![send(send(var("k"), "to_s", Vec::new(), None), "to_sym", Vec::new(), None), var("v")],
             style: Default::default(),
         });
-        let symbolized = send(var("attrs"), "to_h", Vec::new(), Some(block(&["k", "v"], pair)));
+        // Of a name given both as a String and as a Symbol the last stands, in its own place: `new` may assign in turn.
+        let key_text = || send(var("k"), "to_s", Vec::new(), None);
+        let last_of_each = ["reverse", "uniq", "reverse"].into_iter().fold(send(var("attrs"), "to_a", Vec::new(), None), |pairs, method| {
+            send(pairs, method, Vec::new(), (method == "uniq").then(|| block(&["k", "_"], key_text())))
+        });
+        let symbolized = send(last_of_each, "to_h", Vec::new(), Some(block(&["k", "v"], pair)));
         let assign = sp_expr(ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("attrs") }, value: symbolized });
         let guarded = sp_expr(ExprNode::If { cond, then_branch: assign, else_branch: sp_expr(ExprNode::Lit { value: Literal::Nil }) });
         let body = std::mem::replace(&mut init.body, sp_expr(ExprNode::Lit { value: Literal::Nil }));
@@ -21582,6 +21635,7 @@ fn read_raw_in_numericality_checks(e: &mut Expr, checked: &BTreeSet<Symbol>) {
 }
 
 fn replace_ivar_reads(e: &mut Expr, col: &Symbol, with: &Expr) {
+    crate::lower::model_to_library::validations::whole_bound(e, col);
     if matches!(&*e.node, ExprNode::Ivar { name } if name == col) {
         *e = with.clone();
         return;

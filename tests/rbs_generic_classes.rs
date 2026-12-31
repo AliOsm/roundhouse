@@ -3313,3 +3313,609 @@ end"#,
     assert_eq!(packed.items, [serde_json::json!(1), serde_json::Value::Null]);
     assert_eq!(packed.pack(7, serde_json::json!("ok"))[0], serde_json::json!({"7": "ok"}));
 }
+
+#[test]
+fn generic_body_dispatches_through_the_bound_without_erasing_the_parameter() {
+    use roundhouse::expr::ExprNode;
+    let classes = parse_library_with_rbs(
+        br#"
+class Entry
+  def self.key; "class"; end
+  def key; 42; end
+  def self.only; "class"; end
+  def value; @value; end
+  def with_key; yield "text"; end
+end
+class Index
+  def key_for(item); item.key; end
+  def copy(item); item.dup; end
+  def missing(item); item.only; end
+  def reflective(item); item.send(:only); end
+  def value(item); item.value; end
+  def optional(item); item.try(:value); end
+  def block(item); item.with_key { |k| k }; end
+end
+"#,
+        r#"
+class Entry[A]
+  @value: A
+  def self.key: () -> String
+  def key: () -> Integer
+  def self.only: () -> String
+  def value: () -> A
+  def with_key: () { (String) -> String } -> String
+end
+class Index[T < Entry]
+  def key_for: (T item) -> Integer
+  def copy: (T item) -> T
+  def missing: (T item) -> untyped
+  def reflective: (T item) -> untyped
+  def value: (T item) -> untyped
+  def optional: (T item) -> untyped
+  def block: (T item) -> String
+end
+"#,
+        "index.rb",
+    ).unwrap();
+    let index = classes.iter().find(|c| c.name.0.as_str() == "Index").unwrap();
+    let body = |name: &str| &index.methods().find(|m| m.name.as_str() == name).unwrap().body;
+    for (name, expected) in [
+        ("key_for", "Integer"), ("copy", "T"), ("missing", "untyped"),
+        ("reflective", "untyped"), ("value", "untyped"), ("optional", "untyped?"),
+    ] {
+        assert_eq!(print_ty(body(name).ty.as_ref().unwrap()), expected, "{name}");
+    }
+    let ExprNode::Send { block: Some(block), .. } = &*body("block").node else { panic!() };
+    let ExprNode::Lambda { body, .. } = &*block.node else { panic!() };
+    assert_eq!(body.ty, Some(Ty::Str));
+}
+
+#[test]
+fn upper_bounds_follow_the_parameter_position_and_lexical_namespace() {
+    let source = br#"
+module Catalog
+  class Entry
+    def key; 42; end
+  end
+  class Lookup
+    def key_for(item); item.key; end
+    def copy(item); item.clone; end
+  end
+end
+class Entry
+  def key; "top"; end
+end
+"#;
+    let sig = r#"
+module Catalog
+  class Entry
+    def key: () -> Integer
+  end
+  class Lookup[U, T < Entry]
+    def key_for: (T item) -> Integer
+    def copy: (T item) -> T
+  end
+end
+class Entry
+  def key: () -> String
+end
+"#;
+    let classes = parse_library_with_rbs(source, sig, "catalog.rb").unwrap();
+    let lookup = classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "Catalog::Lookup")
+        .unwrap();
+    assert_eq!(
+        lookup.class_params().unwrap().upper_bounds,
+        [None, Some(ClassId("Catalog::Entry".into()))]
+    );
+    assert_eq!(lookup.method_at(0).body.ty, Some(Ty::Int));
+    assert!(matches!(&lookup.method_at(1).body.ty,
+        Some(Ty::TypeParam { binder, index: 1 }) if binder.owner == lookup.name));
+}
+
+#[test]
+fn compound_bounds_stay_gradual_and_unbounded_binders_round_trip() {
+    for decl in ["T < Array[String]", "out T", "T < A, A < Entry", "A < Entry, T < A", "T"] {
+        let rbs = format!("class Holder[{decl}]\n  @value: T\nend\n");
+        let ivars = parse_app_ivars(&rbs).unwrap();
+        let actual = &ivars[&ClassId("Holder".into())][&Symbol::from("value")];
+        if decl != "T" {
+            assert_eq!(actual, &Ty::Untyped, "{decl}");
+        } else {
+            let encoded = serde_json::to_string(actual).unwrap();
+            assert!(!encoded.contains("upper_bounds"), "{encoded}");
+            assert_eq!(serde_json::from_str::<Ty>(&encoded).unwrap(), *actual);
+        }
+    }
+}
+
+#[test]
+fn bounded_parameters_use_the_same_instance_types_as_concrete_rbs_signatures() {
+    let classes = parse_library_with_rbs(
+        br#"
+class Entry
+  def dup; "copy"; end
+  def freeze; "frozen"; end
+  def itself; "itself"; end
+  def tap; "tap"; end
+end
+module Catalog
+  class Lookup
+    def copy(item); item.dup; end
+    def parity(n); n.even?; end
+    def lower(s); s.downcase; end
+    def frozen(item); item.freeze; end
+    def identity(item); item.itself; end
+    def tapped(item); item.tap { |x| x }; end
+  end
+end
+"#,
+        r#"
+class Entry
+  def dup: () -> String
+  def freeze: () -> String
+  def itself: () -> String
+  def tap: () { (Entry) -> untyped } -> String
+end
+module Catalog
+  class Lookup[T < ::Entry, N < Integer, S < String]
+    def copy: (T item) -> String
+    def parity: (N n) -> bool
+    def lower: (S s) -> String
+    def frozen: (T item) -> String
+    def identity: (T item) -> String
+    def tapped: (T item) -> String
+  end
+end
+"#,
+        "lookup.rb",
+    ).unwrap();
+    let lookup = classes.iter().find(|c| c.name.0.as_str() == "Catalog::Lookup").unwrap();
+    assert_eq!(lookup.method_at(0).body.ty, Some(Ty::Str));
+    assert_eq!(lookup.method_at(1).body.ty, Some(Ty::Bool));
+    for method in lookup.methods().skip(2) {
+        assert_eq!(method.body.ty, Some(Ty::Str), "{}", method.name.as_str());
+    }
+}
+
+#[test]
+fn bounded_reflection_uses_instance_methods_and_keeps_self() {
+    let classes = parse_library_with_rbs(
+        br#"
+class Entry
+  def again; self; end
+end
+class Factory
+  def new; 42; end
+end
+class Caller
+  def dynamic(item, name); item.send(name); end
+  def public_call(item, name); item.public_send(name); end
+  def missing(item); item.new; end
+  def indirect(item); item.send(:new); end
+  def declared(factory); factory.new; end
+  def construct; Entry.new; end
+end
+"#,
+        r#"
+class Entry
+  def again: () -> self
+end
+class Factory
+  def new: () -> Integer
+end
+class Caller[T < Entry, U < Factory]
+  def dynamic: (T item, Symbol name) -> untyped
+  def public_call: (T item, Symbol name) -> untyped
+  def missing: (T item) -> untyped
+  def indirect: (T item) -> untyped
+  def declared: (U factory) -> untyped
+  def construct: () -> untyped
+end
+"#,
+        "caller.rb",
+    ).unwrap();
+    let caller = classes.iter().find(|c| c.name.0.as_str() == "Caller").unwrap();
+    let types: Vec<_> = caller.methods().map(|m| print_ty(m.body.ty.as_ref().unwrap())).collect();
+    assert_eq!(types, ["T", "T", "untyped", "untyped", "Integer", "Entry"]);
+}
+
+#[test]
+fn bounded_self_returns_keep_the_parameter_but_named_returns_do_not() {
+    let classes = parse_library_with_rbs(
+        br#"
+class Entry
+  def dup; self; end
+  def as_entry; self; end
+end
+class Index
+  def copy(item); item.dup; end
+  def widen(item); item.as_entry; end
+  def present_item(item); item.presence; end
+  def observe(item); item.tap { |x| x }; end
+  def via_send(item); item.send(:dup); end
+end
+"#,
+        r#"
+class Entry
+  def dup: () -> self
+  def as_entry: () -> Entry
+end
+class Index[T < Entry]
+  def copy: (T item) -> T
+  def widen: (T item) -> Entry
+  def present_item: (T item) -> T?
+  def observe: (T item) -> T
+  def via_send: (T item) -> T
+end
+"#,
+        "index.rb",
+    ).unwrap();
+    let index = classes.iter().find(|c| c.name.0.as_str() == "Index").unwrap();
+    assert!(matches!(&index.method_at(0).body.ty,
+        Some(Ty::TypeParam { binder, index: 0 }) if binder.owner == index.name));
+    for (i, expected) in [(1, "Entry"), (2, "T?"), (3, "T"), (4, "T")] {
+        let method = index.method_at(i);
+        assert_eq!(print_ty(method.body.ty.as_ref().unwrap()), expected, "{}", method.name.as_str());
+    }
+}
+
+#[test]
+fn backends_without_class_generics_keep_bounded_signatures_gradual() {
+    use roundhouse::emit::{crystal, csharp, diagnostics, go, python, swift};
+    let emit_all = |decl: &str| {
+        let classes = parse_library_with_rbs(
+            br##"class Holder
+  attr_accessor :name
+  def identity(item); item; end
+  def other(x); x; end
+  def text(item); "val=#{item}"; end
+  def stub; nil; end
+  def set_name(item); self.name = item; nil; end
+end"##,
+            &format!("class Holder[{decl}]
+  @name: String?
+  def name: () -> String?
+  def name=: (String? x) -> String?
+  def identity: (T item) -> T
+  def other: (U x) -> U
+  def text: (T item) -> String
+  def stub: () -> T
+  def set_name: (T item) -> void
+end"),
+            "holder.rb",
+        ).unwrap();
+        let class = &classes[0];
+        let (output, errors) = diagnostics::scope(|| [
+            go::emit_library_class(class).unwrap(),
+            python::emit_library_class(class).unwrap(),
+            crystal::emit_library_class(class).unwrap(),
+            csharp::emit_library_class_result(class).unwrap(),
+            swift::emit_library_class_result(class).unwrap(),
+        ]);
+        assert!(errors.is_empty(), "{errors:?}");
+        output
+    };
+    // Compound bounds still take the original untyped path for both parameters.
+    let gradual = emit_all("T < Array[String], U");
+    assert!(gradual[0].contains("Identity(item interface{}) interface{}"));
+    assert!(gradual[1].contains("ruby_to_s(item)"));
+    assert!(gradual[3].contains("Convert.ToString(item)"));
+    assert!(gradual[4].contains("return nil"));
+    assert_eq!(emit_all("T < String, U"), gradual);
+}
+
+#[test]
+fn rust_bounded_operations_require_traits_only_on_the_used_parameters() {
+    let classes = parse_library_with_rbs(
+        br##"
+class Label
+  def text(item, other); item.to_s; end
+  def optional(item); item.to_s; end
+  def format_item(item); "val=#{item}"; end
+  def format_optional(item); "val=#{item}"; end
+  def same(a, b); a == b; end
+  def different(a, b); a != b; end
+end
+"##,
+        r#"
+class Label[T < String, U < Object, V < String, W < String, X < String, E < Object, F < Object]
+  def text: (T item, U other) -> String
+  def optional: (V? item) -> String
+  def format_item: (W item) -> String
+  def format_optional: (X? item) -> String
+  def same: (E a, E b) -> bool
+  def different: (F a, F b) -> bool
+end
+"#,
+        "label.rb",
+    ).unwrap();
+    let mut rs = rust::emit_library_classes(&classes).unwrap();
+    rs.push_str(r#"
+fn main() {
+    #[derive(Clone, Default)]
+    struct Opaque;
+    #[derive(Clone, Default, PartialEq)]
+    struct Key(i64);
+    // Give each operation a distinct slot so one use cannot mask a
+    // missing trait on another. Opaque supports neither formatting nor equality.
+    let label = Label::<String, Opaque, String, String, String, Key, Key>::default();
+    assert_eq!(label.text("abc".into(), Opaque), "abc");
+    assert_eq!(label.optional(None), "");
+    assert_eq!(label.optional(Some("abc".into())), "abc");
+    assert_eq!(label.format_item("abc".into()), "val=abc");
+    assert_eq!(label.format_optional(None), "val=");
+    assert_eq!(label.format_optional(Some("abc".into())), "val=abc");
+    assert!(label.same(Key(3), Key(3)));
+    assert!(label.different(Key(3), Key(4)));
+}
+"#);
+    let dir = scratch::dir("bounded-string");
+    std::fs::write(dir.join("main.rs"), rs).unwrap();
+    run(Command::new("rustc").current_dir(&dir).args(["--edition=2021", "main.rs", "-o", "probe"]));
+    run(&mut Command::new(dir.join("probe")));
+}
+
+#[test]
+fn rust_bounded_comparisons_and_indexed_interpolation_use_rendered_types() {
+    let classes = parse_library_with_rbs(
+        br##"
+class Cmp
+  def same(a, b); a == b; end
+end
+class Mixed
+  def same(a, b); a == b; end
+end
+class Peers
+  def scalar(a, b); a == b; end
+  def mixed(a, b); a == b; end
+  def unlike(a, b); a != b; end
+  def optional(a, b); a == b; end
+  def forwarded(cmp, a, b); cmp.same(a, b); end
+end
+class Selection
+  def choose(a, b, flag)
+    x = flag ? a[0] : a[1]
+    y = flag ? b[0] : b[1]
+    x == y
+  end
+  def previous(a, b, items)
+    a = items[a == b ? 0 : 1]
+    a == items[0]
+  end
+  def replace(a, b, items, flag)
+    a = items[0] if flag
+    a == b
+  end
+  def optional(a, b, items, flag)
+    if flag; a = items[0]; else; a = items[1]; end
+    a != b
+  end
+  def reset(a, items, flag)
+    a = items[0]
+    a = items[1] if flag
+    items[1] == a
+  end
+  def stored(value); value; end
+  def from_call(value, items, flag)
+    x = flag ? stored(value) : items[0]
+    x == items[1]
+  end
+  def change(a, items, others, flag)
+    a = items[0]
+    a = others[0] if flag
+    a == others[0]
+  end
+  def mixed(a, b, left, right, flag)
+    x = flag ? left : a[0]
+    y = flag ? right : b[0]
+    x == y
+  end
+end
+class Copied
+  def same(a, b); x = a; y = b; x == y; end
+  def different(a, b); x = a; x != b; end
+  def indexed(a, b); x = a[0]; y = b[0]; x == y; end
+  def shadow(items, b, plain); x = plain[0]; items.map { |x| x == b }; end
+end
+class Saved
+  def left(items, b); a = items[0]; a == b; end
+  def right(a, items); b = items[0]; a != b; end
+  def both(items, others); a = items[0]; b = others[0]; a == b; end
+end
+class Direction
+  def arrays(a, b); a == b; end
+  def element(items, b); items[0] == b; end
+  def forwarded(cmp, a, b); cmp.same(a, b); end
+end
+class Siblings
+  def same(a, b); a == b; end
+  def text(item); "#{item}"; end
+  def local(seed, items)
+    item = seed
+    items.each { |item| "#{item}" }
+    "#{item}"
+  end
+  def shadow(item, items)
+    items.each { |item| "#{item}" }
+    "#{item}"
+  end
+end
+class Checks
+  def arrays(a, b); a == b; end
+  def element(items, b); items[0] == b; end
+  def forwarded(cmp, a, b); cmp.same(a, b); end
+  def mixed(a, b); a == b; end
+  def different(a, b); a != b; end
+  def indexed(items); "x=#{items[0]}"; end
+  def saved(items); item = items[0]; "x=#{item}"; end
+  def reset(item, items); item = items[0]; "#{item}"; end
+  def branch(items, flag); "#{flag ? items[0] : items[1]}"; end
+  def maybe(items, flag); "#{flag ? items[0] : items[1]}"; end
+  def contains(items, needle)
+    found = false
+    items.each { |item| found = true if item == needle }
+    found
+  end
+  def different_item(items, needle); items.find { |item| item != needle }; end
+  def nullable(items); "x=#{items[0]}"; end
+  def saved_nullable(items); item = items[0]; "x=#{item}"; end
+  def unused(item); item; end
+end
+"##,
+        r#"
+class Cmp[V < Object]
+  def same: (V a, V b) -> bool
+end
+class Mixed[L < String, R < String]
+  def same: (L a, R b) -> bool
+end
+class Peers[A < String, B, C < String, D < Object, E < String, F < String, G < String, H < String, X < String, Y < String]
+  def scalar: (X? a, Y? b) -> bool
+  def mixed: (A a, B b) -> bool
+  def unlike: (C a, D b) -> bool
+  def optional: (Array[E?] a, Array[F?] b) -> bool
+  def forwarded: (Mixed[Array[G?], Array[H?]] cmp, Array[G?] a, Array[H?] b) -> bool
+end
+class Selection[L < String, R < String, A < String, B < String, U < String, V < String, X < String, Y < String, M < String, N < String]
+  def choose: (Array[L] a, Array[R] b, bool flag) -> bool
+  def previous: (A? a, B? b, Array[A] items) -> bool
+  def replace: (U? a, V? b, Array[U] items, bool flag) -> bool
+  def optional: (X? a, Y? b, Array[X?] items, bool flag) -> bool
+  def reset: (A? a, Array[A] items, bool flag) -> bool
+  def stored: (A value) -> A
+  def from_call: (A value, Array[A] items, bool flag) -> bool
+  def change: (A? a, Array[A] items, Array[A?] others, bool flag) -> bool
+  def mixed: (Array[M] a, Array[N] b, M left, N right, bool flag) -> bool
+end
+class Copied[L < String, R < String, A < String, B < String, X < String, Y < String, U < String, V < String]
+  def same: (L? a, R? b) -> bool
+  def different: (A? a, B? b) -> bool
+  def indexed: (Array[X?] a, Array[Y?] b) -> bool
+  def shadow: (Array[U?] items, V? b, Array[U] plain) -> Array[bool]
+end
+class Saved[A < String, B < String, C < String, D < String, E < String, F < String]
+  def left: (Array[A] items, B b) -> bool
+  def right: (C a, Array[D] items) -> bool
+  def both: (Array[E] items, Array[F] others) -> bool
+end
+class Direction[A < String, B < String, C < String, D < String, E < String, F < String]
+  def arrays: (Array[A] a, Array[B] b) -> bool
+  def element: (Array[C] items, D b) -> bool
+  def forwarded: (Mixed[Array[E], Array[F]] cmp, Array[E] a, Array[F] b) -> bool
+end
+class Siblings[T < String, U, V, W]
+  def same: (U a, U b) -> bool
+  def text: (V item) -> String
+  def local: (T? seed, Array[T] items) -> String
+  def shadow: (T item, Array[T?] items) -> String
+end
+class Checks[A < Object, B < Object, L < String, R < String, T < String, U < Object, V < Object, W < String]
+  def arrays: (Array[A] a, Array[A] b) -> bool
+  def element: (Array[V] items, V b) -> bool
+  def forwarded: (Cmp[Array[B]] cmp, Array[B] a, Array[B] b) -> bool
+  def mixed: (L a, R b) -> bool
+  def different: (L a, R b) -> bool
+  def indexed: (Array[T] items) -> String
+  def saved: (Array[T] items) -> String
+  def reset: (T? item, Array[T] items) -> String
+  def branch: (Array[T] items, bool flag) -> String
+  def maybe: (Array[W?] items, bool flag) -> String
+  def contains: (Array[T] items, T? needle) -> bool
+  def different_item: (Array[T] items, T? needle) -> T?
+  def nullable: (Array[W?] items) -> String
+  def saved_nullable: (Array[W?] items) -> String
+  def unused: (U item) -> U
+end
+"#,
+        "checks.rb",
+    ).unwrap();
+    let mut rs = rust::emit_library_classes(&classes).unwrap();
+    rs.push_str(r#"
+#[derive(Clone, Default)]
+struct Left(i64);
+#[derive(Clone, Default)]
+struct Right(i64);
+impl PartialEq<Right> for Left {
+    fn eq(&self, rhs: &Right) -> bool { self.0 == rhs.0 }
+}
+#[derive(Clone, Default)]
+struct Opaque;
+fn main() {
+    let checks = Checks::<i64, i64, Left, Right, String, Opaque, i64, String>::default();
+    assert!(checks.arrays(vec![1], vec![1]));
+    assert!(checks.element(vec![1], 1));
+    assert!(!checks.forwarded(Cmp::default(), vec![1], vec![2]));
+    // Neither operand supports self-comparison or the reverse direction.
+    assert!(checks.mixed(Left(1), Right(1)));
+    assert!(checks.different(Left(1), Right(2)));
+    assert_eq!(checks.indexed(vec!["ok".into()]), "x=ok");
+    assert_eq!(checks.saved(vec!["ok".into()]), "x=ok");
+    assert_eq!(checks.reset(None, vec!["ok".into()]), "ok");
+    assert_eq!(checks.branch(vec!["a".into(), "b".into()], true), "a");
+    assert_eq!(checks.branch(vec!["a".into(), "b".into()], false), "b");
+    assert_eq!(checks.maybe(vec![None, Some("b".into())], true), "");
+    assert_eq!(checks.maybe(vec![None, Some("b".into())], false), "b");
+    assert!(checks.contains(vec!["a".into()], Some("a".into())));
+    assert!(!checks.contains(vec!["a".into()], None));
+    assert_eq!(checks.different_item(vec!["a".into(), "b".into()], Some("a".into())), Some("b".into()));
+    assert_eq!(checks.different_item(vec!["a".into()], None), Some("a".into()));
+    assert_eq!(checks.nullable(vec![None]), "x=");
+    assert_eq!(checks.saved_nullable(vec![Some("ok".into())]), "x=ok");
+    checks.unused(Opaque);
+    // Keep each pair independent so one comparison cannot supply another's bound.
+    let peers = Peers::<Left, Right, Left, Right, String, String, String, String, String, String>::default();
+    assert!(peers.scalar(None, None));
+    assert!(!peers.scalar(None, Some("ok".into())));
+    assert!(peers.mixed(Left(1), Right(1)));
+    assert!(peers.unlike(Left(1), Right(2)));
+    assert!(peers.optional(vec![None, Some("a".into())], vec![None, Some("a".into())]));
+    assert!(!peers.optional(vec![None], vec![Some("a".into())]));
+    assert!(peers.forwarded(Mixed::default(), vec![None], vec![None]));
+    let selection = Selection::<Left, Right, String, String, String, String, String, String, Left, Right>::default();
+    assert!(selection.choose(vec![Left(1), Left(2)], vec![Right(1), Right(3)], true));
+    assert!(!selection.choose(vec![Left(1), Left(2)], vec![Right(1), Right(3)], false));
+    assert!(selection.previous(None, None, vec!["a".into(), "b".into()]));
+    assert!(!selection.previous(None, Some("b".into()), vec!["a".into(), "b".into()]));
+    assert!(selection.replace(None, Some("x".into()), vec!["x".into()], true));
+    assert!(!selection.replace(None, Some("x".into()), vec![], false));
+    assert!(!selection.optional(Some("x".into()), None, vec![None, Some("x".into())], true));
+    assert!(selection.optional(None, None, vec![None, Some("x".into())], false));
+    assert!(selection.reset(None, vec!["a".into(), "b".into()], true));
+    assert!(!selection.reset(None, vec!["a".into(), "b".into()], false));
+    assert!(selection.mixed(vec![], vec![], Left(1), Right(1), true));
+    assert!(selection.from_call("b".into(), vec!["a".into(), "b".into()], true));
+    assert!(!selection.from_call("b".into(), vec!["a".into(), "b".into()], false));
+    assert!(selection.change(None, vec!["a".into()], vec![None], true));
+    assert!(!selection.change(None, vec!["a".into()], vec![None], false));
+    let copied = Copied::<String, String, String, String, String, String, String, String>::default();
+    assert_eq!(copied.shadow(vec![None, Some("a".into())], None, vec!["x".into()]), vec![true, false]);
+    assert!(copied.same(None, None));
+    assert!(copied.same(Some("a".into()), Some("a".into())));
+    assert!(!copied.same(Some("a".into()), None));
+    assert!(copied.different(None, Some("a".into())));
+    assert!(!copied.different(None, None));
+    assert!(copied.indexed(vec![None], vec![None]));
+    assert!(!copied.indexed(vec![None], vec![Some("a".into())]));
+    let saved = Saved::<Left, Right, Left, Right, Left, Right>::default();
+    assert!(saved.left(vec![Left(1)], Right(1)));
+    assert!(saved.right(Left(1), vec![Right(2)]));
+    assert!(!saved.both(vec![Left(1)], vec![Right(2)]));
+    let direction = Direction::<Left, Right, Left, Right, Left, Right>::default();
+    assert!(direction.arrays(vec![Left(1)], vec![Right(1)]));
+    assert!(!direction.element(vec![Left(1)], Right(2)));
+    assert!(direction.forwarded(Mixed::default(), vec![Left(1)], vec![Right(1)]));
+    let siblings = Siblings::<String, i64, String, Opaque>::default();
+    assert!(siblings.same(1, 1));
+    assert_eq!(siblings.local(None, vec!["inner".into()]), "");
+    assert_eq!(siblings.local(Some("outer".into()), vec!["inner".into()]), "outer");
+    assert_eq!(siblings.text("text".into()), "text");
+    assert_eq!(siblings.shadow("outer".into(), vec![None, Some("inner".into())]), "outer");
+}
+"#);
+    let dir = scratch::dir("bounded-comparisons");
+    std::fs::write(dir.join("main.rs"), rs).unwrap();
+    run(Command::new("rustc").current_dir(&dir).args(["--edition=2021", "main.rs", "-o", "probe"]));
+    run(&mut Command::new(dir.join("probe")));
+}

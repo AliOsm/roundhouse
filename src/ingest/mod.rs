@@ -15,12 +15,16 @@
 //! type. The expression-level recursive descent lives in [`expr`]; small
 //! cross-cutting Prism AST helpers live in [`util`].
 
+mod around_callbacks;
 mod after_initialize;
 mod alba;
+pub(crate) mod attr_readonly;
+pub(crate) mod before_commit;
 mod built_send;
 pub(crate) mod field_error_proc;
 mod conditional_permit;
 mod controller_name_constants;
+mod parent_changed;
 mod params_filter_constants;
 pub(crate) mod unreachable_views;
 mod locale_templates;
@@ -47,7 +51,7 @@ pub(crate) mod mailer_defaults;
 pub(crate) mod collection_writes;
 mod belongs_to_default;
 pub(crate) mod habtm;
-mod message_translations;
+pub(crate) mod message_translations;
 pub(crate) mod has_many_hold;
 pub(crate) mod has_one_write;
 pub(crate) mod mailer_helpers;
@@ -221,6 +225,7 @@ mod gem_shadowed_files;
 pub(crate) mod column_accessors;
 pub(crate) mod model_macros;
 mod referenced_carriers;
+mod concern_extends;
 mod extend_splice;
 mod included_extend;
 pub mod on_load_reopen;

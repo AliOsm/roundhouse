@@ -681,6 +681,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("captures", Ty::Array { elem: std::sync::Arc::new(str_or_nil_m) }),
         ("size", Ty::Int),
         ("length", Ty::Int),
+        // nil for a group that took no part, as `[]`.
+        ("begin", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        ("end", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
     ]);
     // `Zlib` — `crc32` is the whole ported surface (see
     // `runtime/ruby/zlib.rb`); registering only it keeps a call to
@@ -1440,6 +1443,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActiveRecord::RecordNotDestroyed", Some(("record", Ty::Untyped))),
         ("ActiveRecord::StaleObjectError", Some(("record", Ty::Untyped))),
         ("ActiveRecord::ReadOnlyRecord", None),
+        ("ActiveRecord::ReadonlyAttributeError", None),
         ("ActiveRecord::DeleteRestrictionError", None),
         ("ActiveRecord::IrreversibleMigration", None),
         ("ActiveRecord::ConnectionNotEstablished", None),
@@ -1743,8 +1747,19 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("encode_www_form", Ty::Str), ("decode_www_form", Ty::Untyped),
     ], &[]);
     for parser in ["URI::RFC2396_Parser", "URI::RFC3986_Parser"] {
-        register_stdlib_class(classes, parser, &[], &[("escape", Ty::Str), ("unescape", Ty::Str)]);
+        register_stdlib_class(classes, parser, &[], &[
+            ("escape", Ty::Str), ("unescape", Ty::Str),
+            ("make_regexp", Ty::Class { id: ClassId(Symbol::from("Regexp")), args: vec![].into() }),
+        ]);
     }
+    // What the runtime's module defines; nil for nil.
+    let number_text = || Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+    register_stdlib_class(classes, "ActiveSupport::NumberHelper", &[
+        ("number_to_delimited", number_text()), ("number_to_currency", number_text()),
+        ("number_to_percentage", number_text()), ("number_to_phone", number_text()),
+        ("number_to_rounded", number_text()), ("number_to_human", number_text()),
+        ("number_to_human_size", number_text()),
+    ], &[]);
     // `extract` answers the URLs found in a string, as Strings; the block form is typed in
     // `body/send.rs`. RFC3986_Parser's `extract` is an obsolete shim over this one, so it is left out.
     classes.entry(ClassId(Symbol::from("URI::RFC2396_Parser"))).or_default().instance_methods

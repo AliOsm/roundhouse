@@ -75,6 +75,117 @@ pub(super) fn build<V: Vfs + ?Sized>(
     // registration order within each phase.
     let mut deferred_reloader_to_prepare: Vec<Expr> = Vec::new();
     let mut deferred_config_to_prepare: Vec<Expr> = Vec::new();
+    // Lift `config.active_record.encryption.*` assignments from Rails environment
+    // files (`config/environments/{development,test,production}.rb`) BEFORE
+    // initializers so Rails' load order (environment -> initializers -> to_prepare)
+    // is preserved. Guard each file by `Rails.env == "<env>"` and skip statements
+    // that read a local variable bound outside the statement itself.
+    for env_name in ["development", "test", "production"] {
+        let rel = format!("config/environments/{env_name}.rb");
+        let full = dir.join(&rel);
+        let Ok(bytes) = vfs.read(&full) else { continue };
+        let parsed = ruby_prism::parse(&bytes);
+        let Some(prog) = parsed.node().as_program_node() else { continue };
+        let mut env_exprs: Vec<Expr> = Vec::new();
+        for stmt in prog.statements().body().iter() {
+            if has_early_block_exit(&stmt) {
+                break;
+            }
+            let Some(call) = stmt.as_call_node() else { continue };
+            if call.name().as_slice() != b"configure" || call.arguments().is_some() {
+                continue;
+            }
+            let Some(app_call) = call.receiver().and_then(|r| r.as_call_node()) else { continue };
+            if app_call.name().as_slice() != b"application" || app_call.arguments().is_some() {
+                continue;
+            }
+            let is_rails = app_call.receiver().is_some_and(|r| {
+                r.as_constant_read_node()
+                    .is_some_and(|c| c.name().as_slice() == b"Rails")
+                    || r.as_constant_path_node()
+                        .is_some_and(|c| c.parent().is_none() && c.name().is_some_and(|n| n.as_slice() == b"Rails"))
+            });
+            if !is_rails {
+                continue;
+            }
+            let Some(block) = call.block().and_then(|b| b.as_block_node()) else { continue };
+            if block.parameters().is_some() {
+                continue;
+            }
+            let Some(body) = block.body().and_then(|b| b.as_statements_node()) else { continue };
+            for inner in body.body().iter() {
+                // Stop lifting later statements in this `configure` block once an
+                // earlier statement can exit the block (`next`, `break`, `return`,
+                // `redo`) so guarded settings are never executed unconditionally.
+                if has_early_block_exit(&inner) {
+                    break;
+                }
+                let (read, _) = super::prism::scope(|| {
+                    super::survey::without_recording(|| super::expr::ingest_expr(&inner, &rel))
+                });
+                let Ok(expr) = read else { continue };
+                let mut touched = false;
+                let rewritten = rewrite_ar_encryption_config_inner(&expr, &mut touched);
+                if touched
+                    && !leaves_or_needs_application_self(&rewritten, true)
+                    && !reads_unbound_local(&rewritten)
+                {
+                    taken.insert((rel.clone(), inner.location().start_offset() as u32));
+                    env_exprs.push(rewritten);
+                }
+            }
+        }
+        if !env_exprs.is_empty() {
+            let span = env_exprs[0].span;
+            let mut rails_const = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Rails")] });
+            rails_const.decisions |= crate::expr::GENERATED_CONST_REF;
+            let rails_env = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(rails_const),
+                    method: Symbol::from("env"),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            let cond = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(rails_env),
+                    method: Symbol::from("=="),
+                    args: vec![Expr::new(
+                        span,
+                        ExprNode::Lit {
+                            value: crate::expr::Literal::Str {
+                                value: env_name.to_string(),
+                            },
+                        },
+                    )],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            let then_branch = if env_exprs.len() == 1 {
+                env_exprs.pop().unwrap()
+            } else {
+                Expr::new(span, ExprNode::Seq { exprs: env_exprs })
+            };
+            app.boot_program.push(Expr::new(
+                span,
+                ExprNode::If {
+                    cond,
+                    then_branch,
+                    else_branch: Expr::new(
+                        span,
+                        ExprNode::Lit {
+                            value: crate::expr::Literal::Nil,
+                        },
+                    ),
+                },
+            ));
+        }
+    }
     // Rails runs each engine's `load_config_initializers` before the
     // application's, so an engine's statements come first.
     let (host, engines): (Vec<_>, Vec<_>) = initializer_ledger::ledger(vfs, dir, path_gems, &no_engines)
@@ -579,6 +690,320 @@ fn references_active_record_model(
     let mut finder = Finder { model_names, found: false };
     ruby_prism::Visit::visit(&mut finder, node);
     finder.found
+}
+
+/// True when `node` contains a control-flow jump (`next`, `break`, `redo`, or
+/// `return`) that exits the enclosing block/file rather than a nested block,
+/// loop, lambda, or method body.
+fn has_early_block_exit(node: &ruby_prism::Node<'_>) -> bool {
+    struct Finder {
+        found: bool,
+        nested_block_or_loop: usize,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Finder {
+        fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) {}
+        fn visit_class_node(&mut self, _: &ruby_prism::ClassNode<'pr>) {}
+        fn visit_module_node(&mut self, _: &ruby_prism::ModuleNode<'pr>) {}
+        fn visit_singleton_class_node(&mut self, _: &ruby_prism::SingletonClassNode<'pr>) {}
+        fn visit_lambda_node(&mut self, _: &ruby_prism::LambdaNode<'pr>) {}
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            self.nested_block_or_loop += 1;
+            ruby_prism::visit_block_node(self, node);
+            self.nested_block_or_loop -= 1;
+        }
+        fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
+            self.nested_block_or_loop += 1;
+            ruby_prism::visit_while_node(self, node);
+            self.nested_block_or_loop -= 1;
+        }
+        fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
+            self.nested_block_or_loop += 1;
+            ruby_prism::visit_until_node(self, node);
+            self.nested_block_or_loop -= 1;
+        }
+        fn visit_for_node(&mut self, node: &ruby_prism::ForNode<'pr>) {
+            self.nested_block_or_loop += 1;
+            ruby_prism::visit_for_node(self, node);
+            self.nested_block_or_loop -= 1;
+        }
+        fn visit_return_node(&mut self, _: &ruby_prism::ReturnNode<'pr>) {
+            self.found = true;
+        }
+        fn visit_next_node(&mut self, _: &ruby_prism::NextNode<'pr>) {
+            if self.nested_block_or_loop == 0 {
+                self.found = true;
+            }
+        }
+        fn visit_break_node(&mut self, _: &ruby_prism::BreakNode<'pr>) {
+            if self.nested_block_or_loop == 0 {
+                self.found = true;
+            }
+        }
+        fn visit_redo_node(&mut self, _: &ruby_prism::RedoNode<'pr>) {
+            if self.nested_block_or_loop == 0 {
+                self.found = true;
+            }
+        }
+    }
+    let mut finder = Finder { found: false, nested_block_or_loop: 0 };
+    ruby_prism::Visit::visit(&mut finder, node);
+    finder.found
+}
+
+/// True when `expr` reads a local variable not bound inside `expr` itself
+/// (e.g., `key = ENV.fetch(...); config.active_record.encryption.primary_key = key`
+/// where `key` lives in an earlier statement of the configure block).
+fn reads_unbound_local(expr: &Expr) -> bool {
+    fn walk(e: &Expr, bound: &mut crate::det::HashSet<Symbol>) -> bool {
+        match &*e.node {
+            ExprNode::Var { name, .. } => !bound.contains(name),
+            ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } => {
+                let unbound = walk(value, bound);
+                bound.insert(name.clone());
+                unbound
+            }
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } => {
+                let mut inner = bound.clone();
+                for p in params {
+                    inner.insert(p.clone());
+                }
+                if let Some(r) = rest_param {
+                    inner.insert(r.clone());
+                }
+                for p in extra_params {
+                    inner.insert(p.name.clone());
+                }
+                if let Some(b) = block_param {
+                    inner.insert(b.clone());
+                }
+                walk(body, &mut inner)
+            }
+            ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
+                if walk(body, bound) {
+                    return true;
+                }
+                for h in rescues {
+                    let mut inner = bound.clone();
+                    if let Some(v) = &h.binding {
+                        inner.insert(v.clone());
+                    }
+                    if walk(&h.body, &mut inner) {
+                        return true;
+                    }
+                }
+                if else_branch.as_ref().is_some_and(|e| walk(e, bound)) {
+                    return true;
+                }
+                ensure.as_ref().is_some_and(|e| walk(e, bound))
+            }
+            ExprNode::If { cond, then_branch, else_branch } => {
+                if walk(cond, bound) {
+                    return true;
+                }
+                let mut then_bound = bound.clone();
+                if walk(then_branch, &mut then_bound) {
+                    return true;
+                }
+                let mut else_bound = bound.clone();
+                if walk(else_branch, &mut else_bound) {
+                    return true;
+                }
+                for name in then_bound.iter() {
+                    if else_bound.contains(name) {
+                        bound.insert(name.clone());
+                    }
+                }
+                false
+            }
+            ExprNode::Case { scrutinee, arms } => {
+                fn walk_pattern(p: &crate::expr::Pattern, arm_bound: &mut crate::det::HashSet<Symbol>) -> bool {
+                    match p {
+                        crate::expr::Pattern::Wildcard | crate::expr::Pattern::Lit { .. } => false,
+                        crate::expr::Pattern::Bind { name } => {
+                            arm_bound.insert(name.clone());
+                            false
+                        }
+                        crate::expr::Pattern::Array { elems, rest } => {
+                            for el in elems {
+                                if walk_pattern(el, arm_bound) {
+                                    return true;
+                                }
+                            }
+                            if let Some(r) = rest {
+                                arm_bound.insert(r.clone());
+                            }
+                            false
+                        }
+                        crate::expr::Pattern::Record { fields, .. } => {
+                            for (_, fp) in fields {
+                                if walk_pattern(fp, arm_bound) {
+                                    return true;
+                                }
+                            }
+                            false
+                        }
+                        crate::expr::Pattern::Expr { expr } => walk(expr, arm_bound),
+                    }
+                }
+                if walk(scrutinee, bound) {
+                    return true;
+                }
+                let mut has_unconditional_else = false;
+                let mut arm_bounds: Vec<crate::det::HashSet<Symbol>> = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    let mut arm_bound = bound.clone();
+                    if walk_pattern(&arm.pattern, &mut arm_bound) {
+                        return true;
+                    }
+                    if arm.guard.as_ref().is_some_and(|g| walk(g, &mut arm_bound)) {
+                        return true;
+                    }
+                    if walk(&arm.body, &mut arm_bound) {
+                        return true;
+                    }
+                    if matches!(arm.pattern, crate::expr::Pattern::Wildcard) && arm.guard.is_none() {
+                        has_unconditional_else = true;
+                    }
+                    arm_bounds.push(arm_bound);
+                }
+                if has_unconditional_else {
+                    if let Some((first, rest)) = arm_bounds.split_first() {
+                        for name in first {
+                            if rest.iter().all(|b| b.contains(name)) {
+                                bound.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            ExprNode::CaseMatch { scrutinee, arms, else_body } => {
+                fn bind_match_pattern(p: &crate::expr::MatchPattern, arm_bound: &mut crate::det::HashSet<Symbol>) -> bool {
+                    match p {
+                        crate::expr::MatchPattern::Nil => false,
+                        crate::expr::MatchPattern::Value { expr } => walk(expr, arm_bound),
+                        crate::expr::MatchPattern::Bind { name } => {
+                            arm_bound.insert(name.clone());
+                            false
+                        }
+                        crate::expr::MatchPattern::Capture { pattern, name } => {
+                            if bind_match_pattern(pattern, arm_bound) {
+                                return true;
+                            }
+                            arm_bound.insert(name.clone());
+                            false
+                        }
+                        crate::expr::MatchPattern::Alt { alternatives } => {
+                            alternatives.iter().any(|alt| {
+                                let mut alt_bound = arm_bound.clone();
+                                bind_match_pattern(alt, &mut alt_bound)
+                            })
+                        }
+                        crate::expr::MatchPattern::Array { constant, pre, rest, post } => {
+                            if constant.as_ref().is_some_and(|c| walk(c, arm_bound)) {
+                                return true;
+                            }
+                            for item in pre {
+                                if bind_match_pattern(item, arm_bound) {
+                                    return true;
+                                }
+                            }
+                            if let Some(Some(r)) = rest {
+                                arm_bound.insert(r.clone());
+                            }
+                            for item in post {
+                                if bind_match_pattern(item, arm_bound) {
+                                    return true;
+                                }
+                            }
+                            false
+                        }
+                        crate::expr::MatchPattern::Find { constant, pre_rest, middle, post_rest } => {
+                            if constant.as_ref().is_some_and(|c| walk(c, arm_bound)) {
+                                return true;
+                            }
+                            if let Some(r) = pre_rest {
+                                arm_bound.insert(r.clone());
+                            }
+                            for item in middle {
+                                if bind_match_pattern(item, arm_bound) {
+                                    return true;
+                                }
+                            }
+                            if let Some(r) = post_rest {
+                                arm_bound.insert(r.clone());
+                            }
+                            false
+                        }
+                        crate::expr::MatchPattern::Hash { constant, pairs, rest } => {
+                            if constant.as_ref().is_some_and(|c| walk(c, arm_bound)) {
+                                return true;
+                            }
+                            for (k, v) in pairs {
+                                match v {
+                                    Some(sub) => {
+                                        if bind_match_pattern(sub, arm_bound) {
+                                            return true;
+                                        }
+                                    }
+                                    None => {
+                                        arm_bound.insert(k.clone());
+                                    }
+                                }
+                            }
+                            if let Some(crate::expr::HashRest::Collect { name }) = rest {
+                                arm_bound.insert(name.clone());
+                            }
+                            false
+                        }
+                    }
+                }
+                if walk(scrutinee, bound) {
+                    return true;
+                }
+                let mut arm_bounds: Vec<crate::det::HashSet<Symbol>> = Vec::with_capacity(arms.len() + 1);
+                for arm in arms {
+                    let mut arm_bound = bound.clone();
+                    if bind_match_pattern(&arm.pattern, &mut arm_bound) {
+                        return true;
+                    }
+                    if arm.guard.as_ref().is_some_and(|(_, g)| walk(g, &mut arm_bound)) {
+                        return true;
+                    }
+                    if walk(&arm.body, &mut arm_bound) {
+                        return true;
+                    }
+                    arm_bounds.push(arm_bound);
+                }
+                if let Some(eb) = else_body {
+                    let mut else_bound = bound.clone();
+                    if walk(eb, &mut else_bound) {
+                        return true;
+                    }
+                    arm_bounds.push(else_bound);
+                    if let Some((first, rest)) = arm_bounds.split_first() {
+                        for name in first {
+                            if rest.iter().all(|b| b.contains(name)) {
+                                bound.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            _ => {
+                let mut found = false;
+                e.node.for_each_child(&mut |c| {
+                    if !found && walk(c, bound) {
+                        found = true;
+                    }
+                });
+                found
+            }
+        }
+    }
+    let mut bound = crate::det::HashSet::default();
+    walk(expr, &mut bound)
 }
 
 fn leaves_or_needs_application_self(expr: &Expr, outside_blocks: bool) -> bool {

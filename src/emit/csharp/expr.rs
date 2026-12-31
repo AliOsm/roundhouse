@@ -2533,9 +2533,9 @@ fn emit_op_assign(target: &LValue, op: OpAssignOp, value: &Expr) -> String {
 /// scalar or the value is already typed.
 fn nilable_prop_conversion(base: &str, value: &Expr) -> Option<String> {
     use crate::ty::Ty;
-    let rhs_untyped = match value.ty.as_ref() {
+    let rhs_untyped = match value.ty.as_ref().map(crate::emit::shared::gradual_bound) {
         None | Some(Ty::Untyped) => true,
-        Some(Ty::Union { variants }) => variants.iter().any(|v| matches!(v, Ty::Untyped)),
+        Some(Ty::Union { variants }) => variants.iter().any(|v| matches!(crate::emit::shared::gradual_bound(v), Ty::Untyped)),
         _ => false,
     };
     if !rhs_untyped {

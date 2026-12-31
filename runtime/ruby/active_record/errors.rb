@@ -214,6 +214,13 @@ module ActiveRecord
     end
   end
 
+  # Raised assigning an `attr_readonly` attribute of a saved record.
+  class ReadonlyAttributeError < ActiveRecordError
+    def initialize(message = "ActiveRecord::ReadonlyAttributeError")
+      super(message)
+    end
+  end
+
   # Raised saving or destroying a read-only record (connection.rb), or by app code.
   class ReadOnlyRecord < ActiveRecordError
     def initialize(message = "ActiveRecord::ReadOnlyRecord")

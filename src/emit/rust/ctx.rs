@@ -281,7 +281,9 @@ impl EmitCtx {
         out.generic_hash_defaults.extend(self.generic_hash_defaults.iter().cloned());
         out.generic_json.params.extend(self.generic_json.params.iter().cloned());
         out.generic_json.decode.extend(self.generic_json.decode.iter().cloned());
-        out.generic_json.string_keys.extend(self.generic_json.string_keys.iter().cloned());
+        out.generic_json.to_string_params.extend(self.generic_json.to_string_params.iter().cloned());
+        out.generic_json.display.extend(self.generic_json.display.iter().cloned());
+        out.generic_json.equality.extend(self.generic_json.equality.iter().cloned());
         out.generic_json.classes.extend(self.generic_json.classes.iter().cloned());
         out.global_mutating_methods.extend(self.global_mutating_methods.iter().cloned());
         out

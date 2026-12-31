@@ -248,6 +248,13 @@ module Turbo
     Thread.current[:turbo_request_id_in] = serving_key(served_request)
   end
 
+  # A view's `turbo_stream.refresh`; `attributes` is their markup.
+  def self.refresh_stream(request_id, attributes)
+    id = request_id ? request_id.to_s : ""
+    named = id.strip.empty? ? "" : " request-id=\"" + ActionView::ViewHelpers.html_escape(id) + "\""
+    "<turbo-stream" + named + attributes + " action=\"refresh\"></turbo-stream>"
+  end
+
   def self.with_request_id(request_id)
     before = Thread.current[:turbo_request_id]
     before_in = Thread.current[:turbo_request_id_in].to_s

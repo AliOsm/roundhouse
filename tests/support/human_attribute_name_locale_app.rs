@@ -58,3 +58,42 @@ got = [Widget.human_attribute_name(body), Widget.human_attribute_name(:title)]
 raise got.inspect unless got == ["custom body", "custom title"]
 puts "override passed"
 "##;
+
+/// A model that asks for the names of attributes it works out.
+pub fn computed() -> emit_and_run::Overlay {
+    locales().write("app/models/widget.rb", COMPUTED_WIDGET)
+}
+
+const COMPUTED_WIDGET: &str = r##"class Widget < ApplicationRecord
+  COLUMNS = { "first" => "title", "second" => "body", "third" => "zip_code" }
+
+  def self.heading(key)
+    column = COLUMNS[key]
+    return nil if column.blank?
+    Widget.human_attribute_name(column.to_sym)
+  end
+
+  def self.headings(keys)
+    keys.filter_map { |key|
+      column = COLUMNS[key]
+      Widget.human_attribute_name(column.to_sym) if column
+    }.join(", ")
+  end
+
+  def self.own(column) = human_attribute_name(column).upcase
+
+  def heading_of(column)
+    self.class.human_attribute_name("#{column}")
+  end
+end
+"##;
+
+pub const COMPUTED: &str = r##"
+got = [Widget.heading("first"), Widget.heading("none"), Widget.headings(["second", "none", "third"]), Widget.own("title"), Widget.new.heading_of(:body)]
+want = ["Issue", nil, "Normal name, Zip code", "ISSUE", "Normal name"]
+raise got.inspect unless got == want
+I18n.locale = :fr
+raise Widget.headings(["first", "second"]) unless Widget.headings(["first", "second"]) == "Titre, Body"
+I18n.locale = :en
+puts "computed passed"
+"##;

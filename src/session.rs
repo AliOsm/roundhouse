@@ -87,9 +87,11 @@ fn analyze_and_lower_in_session(app: &mut App, target: crate::build_target::Buil
     let registry = if crate::memory_census::enabled() { analyzer.census_drop() } else { analyzer.into_class_registry() };
     #[cfg(not(feature = "memory-census"))]
     let registry = analyzer.into_class_registry();
-    let diagnostics = crate::timings::phase("post-analyze lowerings", || {
+    // Not after the lowerings: they put the columns in the aliases' places.
+    let mut diagnostics = if target.has_runtime_relation() { Vec::new() } else { crate::lower::alias_attribute_keys::refuse_string_reads(app, target.as_str()) };
+    diagnostics.extend(crate::timings::phase("post-analyze lowerings", || {
         crate::lower::apply_post_analyze_lowerings_for(app, &registry, target)
-    });
+    }));
     #[cfg(feature = "memory-census")]
     if crate::memory_census::enabled() {
         crate::memory_census::census("after lowerings", app);
@@ -241,6 +243,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found
     } else {
         let mut found = crate::ingest::each_validator::refuse(app, target.as_str());
+        found.extend(crate::ingest::message_translations::drop_computed_keys(app, target.as_str()));
         found.extend(crate::ingest::has_many_hold::dropped_callbacks(app, false));
         found.extend(crate::ingest::sitemap_config::refuse(app, target.as_str()));
         found.extend(crate::lower::serialize::refuse_coded(app, target.as_str()));
@@ -249,7 +252,9 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found.extend(crate::ingest::has_one_write::refuse(app, false));
         found.extend(crate::ingest::own_serializable_hash::refuse(app, target.as_str()));
         found.extend(crate::ingest::validate_block::refuse(app, target.as_str()));
+        found.extend(crate::ingest::attr_readonly::refuse_non_ruby(app, target.as_str()));
         found.extend(crate::ingest::validates_with::refuse(app, target.as_str()));
+        found.extend(crate::ingest::before_commit::refuse_non_ruby(app, target.as_str()));
         if !matches!(target, crate::build_target::BuildTarget::Blog | crate::build_target::BuildTarget::Futamura) {
             found.extend(crate::lower::encrypts::refuse_non_ruby(app, target.as_str()));
         }
@@ -269,6 +274,10 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         refused.extend(crate::lower::ruby_family_url_helpers::refuse(app, target.as_str()));
         // Not beside `copy_down`: the passes since then may still give a module a method.
         refused.extend(crate::ingest::module_methods::copy_into_models(app, target.as_str()));
+    }
+    // Not before that copy: `reject_if:` may name a method it gives the model, and the declaration then reads as one that runs.
+    if !target.lowers_nested_attributes() {
+        refused.extend(crate::ingest::nested_attributes::refuse(app, target.as_str()));
     }
     refused.extend(analyze_and_lower_with_target(app, target));
     if strict {

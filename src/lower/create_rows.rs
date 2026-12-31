@@ -44,16 +44,26 @@ pub fn apply_create_rows_lowering(app: &mut App) {
         let mut bound = 0;
         rewrite(&mut view.body, None, &models, &defines, &mut bound);
     }
+    // Not an association's: a later pass of the test's writes its owner in, and what answers the reader there takes an Array.
+    super::for_each_test_body(app, &mut |body| {
+        let mut bound = 0;
+        rewrite_with(body, None, &models, &defines, &mut bound, false);
+    });
 }
 
-fn rewrite(
+fn rewrite(expr: &mut Expr, owner: Option<&ClassId>, models: &[ClassId], defines: &[(ClassId, &str)], bound: &mut u32) {
+    rewrite_with(expr, owner, models, defines, bound, true);
+}
+
+fn rewrite_with(
     expr: &mut Expr,
     owner: Option<&ClassId>,
     models: &[ClassId],
     defines: &[(ClassId, &str)],
     bound: &mut u32,
+    associations: bool,
 ) {
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, owner, models, defines, bound));
+    expr.node.for_each_child_mut(&mut |c| rewrite_with(c, owner, models, defines, bound, associations));
     let ExprNode::Send { recv, method, args, block, .. } = &*expr.node else { return };
     if !crate::analyze::creates_rows(method, args) {
         return;
@@ -65,7 +75,7 @@ fn rewrite(
     // An association reader is typed as the Array of its records, and no Array answers `create`.
     let on_relation = match recv.as_ref().and_then(|r| r.ty.as_ref()) {
         Some(Ty::Relation { .. }) => true,
-        Some(Ty::Array { elem }) => matches!(&**elem, Ty::Class { id, .. } if id == model) && models.contains(model),
+        Some(Ty::Array { elem }) => associations && matches!(&**elem, Ty::Class { id, .. } if id == model) && models.contains(model),
         _ => false,
     };
     let on_model = match recv.as_ref().map(|r| (&*r.node, r.ty.as_ref())) {

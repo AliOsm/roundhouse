@@ -34,7 +34,7 @@ pub fn go_zero_value(ty_str: &str) -> &'static str {
 }
 
 pub fn go_ty_stub(ty: Option<&Ty>) -> String {
-    match ty {
+    match ty.map(crate::emit::shared::gradual_bound) {
         Some(ty) if ty.is_stringish() => "string".to_string(),
         Some(Ty::Int) => "int64".to_string(),
         Some(Ty::Float) => "float64".to_string(),
@@ -137,7 +137,7 @@ pub fn go_ty_stub(ty: Option<&Ty>) -> String {
 /// used by `src/emit/go.rs::emit_method` for the runtime-extraction
 /// pipeline.
 pub fn go_ty(ty: &Ty) -> String {
-    match ty {
+    match crate::emit::shared::gradual_bound(ty) {
         Ty::Int => "int64".to_string(),
         Ty::Float => "float64".to_string(),
         Ty::Bool => "bool".to_string(),

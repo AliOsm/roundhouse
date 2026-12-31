@@ -8,6 +8,7 @@ pub fn app() -> Overlay {
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
         .write("db/schema.rb", "ActiveRecord::Schema.define do\nend\n")
         .write("app/models/form/history.rb", include_str!("local_object_defs/forms.rb"))
+        .write("app/models/form/span.rb", include_str!("local_object_defs/spans.rb"))
         .write("app/models/parts.rb", include_str!("local_object_defs/parts.rb"))
 }
 

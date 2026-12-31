@@ -83,6 +83,9 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
                 prepend(&mut lc.method_at_mut(at).body, if_unloaded("_note_loaded", &col.name));
             }
         }
+        // An `alias_attribute`'s arm reads its column.
+        let aliases = crate::ingest::alias_attribute::aliases_over(model, &table.columns);
+        let column = |name: Symbol| aliases.iter().find(|(new, _)| *new == name).map_or(name, |(_, old)| old.clone());
         // `record[key]` raises for a left-out column as its reader does
         // (Rails' `[]` reads with the `missing_attribute` block).
         if let Some(m) = lc.methods_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "[]")
@@ -90,7 +93,7 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
         {
             for arm in arms {
                 let crate::expr::Pattern::Lit { value: Literal::Str { value: col } } = &arm.pattern else { continue };
-                let col = Symbol::from(col.as_str());
+                let col = column(Symbol::from(col.as_str()));
                 if col != primary_key && table.columns.iter().any(|c| c.name == col) {
                     prepend(&mut arm.body, if_unloaded("_missing_attribute", &col));
                 }
@@ -106,6 +109,7 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
                     crate::expr::Pattern::Lit { value: Literal::Str { value } } => Symbol::from(value.as_str()),
                     _ => continue,
                 };
+                let col = column(col);
                 if col != primary_key && table.columns.iter().any(|c| c.name == col) {
                     let note = if_unloaded("_note_loaded", &col);
                     prepend(&mut arm.body, note);
@@ -280,7 +284,7 @@ fn loaded_serializable_hash(body: &mut Expr) {
 }
 
 /// `body` with `stmt` run first, its value still the body's.
-fn prepend(body: &mut Expr, stmt: Expr) {
+pub(super) fn prepend(body: &mut Expr, stmt: Expr) {
     match &mut *body.node {
         ExprNode::Seq { exprs } => exprs.insert(0, stmt),
         _ => {
