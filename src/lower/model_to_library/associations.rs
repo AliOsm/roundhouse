@@ -171,7 +171,8 @@ pub(crate) fn fk_sentinel(model: &Model, foreign_key: &Symbol) -> Expr {
 
 /// Push an `unsupported` error for a `has_many :through` or `has_one
 /// :through` whose source association has a scope (`has_many
-/// :bo_remarks, -> { where(...) }`). The through reader, preload and join
+/// :bo_remarks, -> { limit(3) }`) that is more than conditions and an order
+/// (`ingest::through_source_scope`). The through reader, preload and join
 /// apply only the scopes of the through association and its hop, so they
 /// would return the rows that the source scope filters out. Returns true
 /// when it refused: the caller then synthesizes no reader.
@@ -181,39 +182,16 @@ fn refuse_scoped_through_source(
     assoc: &Association,
     span: Span,
 ) -> bool {
-    let (Association::HasMany { name, through: Some(thr_name), .. } | Association::HasOne { name, through: Some(thr_name), .. }) =
-        assoc
-    else {
-        return false;
-    };
-    let source = model
-        .associations()
-        .filter(|a| a.name() == thr_name)
-        .last()
-        .and_then(|thr| match thr {
-            Association::HasMany { target, .. }
-            | Association::HasOne { target, .. }
-            | Association::BelongsTo { target, polymorphic: false, .. } => Some(target),
-            _ => None,
-        })
-        .and_then(|thr_target| models.iter().find(|m| &m.name == thr_target))
-        .and_then(|thr_model| thr_model.through_source(assoc));
-    let Some(
-        source @ (Association::HasMany { scope: Some(_), .. }
-        | Association::HasOne { scope: Some(_), .. }
-        | Association::BelongsTo { scope: Some(_), .. }),
-    ) = source
-    else {
-        return false;
-    };
+    let name = assoc.name();
+    let Some(source) = crate::ingest::through_source_scope::left_out(model, models, assoc) else { return false };
     crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
         span,
         None,
         "through_source_scope",
         format!(
-            "`{}.{name}`: its source association `{}` has a scope, and the through \
-             reader, preload and join do not apply it, so they would return the rows \
-             that the scope filters out",
+            "`{}.{name}`: its source association `{}` has a scope that is not only `where` and \
+             `order`, and the through reader, preload and join do not apply it, so they would \
+             return the rows that the scope filters out",
             model.name.0,
             source.name()
         ),

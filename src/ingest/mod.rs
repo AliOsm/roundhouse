@@ -279,6 +279,7 @@ pub mod current_page;
 pub(crate) mod helper_overrides;
 pub mod ivar_yield_helpers;
 mod computed_partials;
+pub(crate) mod through_source_scope;
 mod yield_partials;
 mod form_partial_record;
 mod local_object_defs;

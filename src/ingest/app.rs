@@ -4744,6 +4744,7 @@ end
     // After the splice too: the source association may come from a
     // concern on the through model.
     resolve_through_targets(&mut app);
+    super::through_source_scope::fold(&mut app);
     // `allow_browser` becomes a filter plus the method it runs, on the
     // concern (before the splice carries both to the includer) or on
     // the controller that called it directly.
