@@ -46,6 +46,7 @@ const INDEX: &str = r##"<% a = { class: "c", id: "no", data: { turbo_action: "ad
 <%= turbo_frame_tag ["p", "q"], **a %>
 <%= turbo_frame_tag Shelf, **a %>
 <%= turbo_frame_tag Shelf, :edit, **a %>
+<%= turbo_frame_tag "w", **a do %><b>w</b><% "unused" %><% end %>
 "##;
 
 const ANSWERS: &str = r##"require "test_helper"
@@ -62,7 +63,8 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       '<turbo-frame class="c" id="" data-turbo-action="advance"></turbo-frame>',
       '<turbo-frame class="c" id="p_q" data-turbo-action="advance"></turbo-frame>',
       '<turbo-frame class="c" id="new_shelf" data-turbo-action="advance"></turbo-frame>',
-      '<turbo-frame class="c" id="edit_shelf" data-turbo-action="advance"></turbo-frame>'
+      '<turbo-frame class="c" id="edit_shelf" data-turbo-action="advance"></turbo-frame>',
+      '<turbo-frame class="c" id="w" data-turbo-action="advance"><b>w</b></turbo-frame>'
     ], frames
   end
 end

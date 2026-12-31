@@ -2280,6 +2280,9 @@ fn emit_turbo_frame_tag(args: &[Expr], block: Option<&Expr>, ctx: &ViewCtx) -> O
 
 fn answers_a_string(block: &Expr) -> bool {
     let ExprNode::Lambda { body, .. } = &*block.node else { return false };
+    if body_writes_erb_buf(body) {
+        return false;
+    }
     let last = match &*body.node {
         ExprNode::Seq { exprs } => exprs.last().unwrap_or(body),
         _ => body,
