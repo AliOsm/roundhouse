@@ -13962,6 +13962,14 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                         format!("BigDecimal::{mode} is a bundled bigdecimal constant, which the {target} runtime does not supply"),
                     );
                 }
+                ["Process", "WNOHANG"] if !matches!(target, "jruby" | "spinel") && !app_defines_const("Process", "WNOHANG") => {
+                    emit::diagnostics::report_unsupported(
+                        expr.span,
+                        target,
+                        "bundled_constant",
+                        format!("`Process::WNOHANG` is a flag of Ruby's `Process.wait2`, which the {target} runtime does not supply"),
+                    );
+                }
                 _ => {}
             }
         }

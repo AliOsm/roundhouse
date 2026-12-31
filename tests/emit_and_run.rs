@@ -1488,6 +1488,8 @@ mod cross_class_constants;
 mod regex_literal_hash_guard;
 #[path = "emit_and_run/stdlib_values.rs"]
 mod stdlib_values;
+#[path = "emit_and_run/process_wnohang.rs"]
+mod process_wnohang;
 #[path = "emit_and_run/numericality_allow_nil_blank.rs"]
 mod numericality_allow_nil_blank;
 #[path = "emit_and_run/stdlib_email_regexp.rs"]
@@ -24753,6 +24755,8 @@ mod deprecation_assertions;
 mod enqueued_jobs_with;
 #[path = "emit_and_run/execution_context_per_test.rs"]
 mod execution_context_per_test;
+#[path = "emit_and_run/setup_block_next_and_condition.rs"]
+mod setup_block_next_and_condition;
 #[path = "emit_and_run/included_setup_block_self.rs"]
 mod included_setup_block_self;
 #[path = "emit_and_run/private_lifecycle_hooks.rs"]
