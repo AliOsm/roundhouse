@@ -405,17 +405,37 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         // Base itself so concern bodies typed with `self =
         // ActiveRecord::Base` (sole includer of a load-hook module)
         // do not ledger "lacks a shared runtime" for live AR API.
+        let assoc_refl = Ty::Class {
+            id: ClassId(Symbol::from(
+                "ActiveRecord::Reflection::AssociationReflection",
+            )),
+            args: vec![].into(),
+        };
         base.class_methods
             .entry(Symbol::from("reflect_on_association"))
-            .or_insert(Ty::Class {
-                id: ClassId(Symbol::from(
-                    "ActiveRecord::Reflection::AssociationReflection",
-                )),
-                args: vec![].into(),
-            });
+            .or_insert(assoc_refl.clone());
+        base.class_methods
+            .entry(Symbol::from("reflect_on_all_associations"))
+            .or_insert(Ty::Array { elem: std::sync::Arc::new(assoc_refl) });
         base.class_methods
             .entry(Symbol::from("strict_loading_by_default"))
             .or_insert(Ty::Bool);
+    }
+
+    {
+        let refl = classes
+            .entry(ClassId(Symbol::from("ActiveRecord::Reflection::AssociationReflection")))
+            .or_default();
+        for m in ["name", "macro"] {
+            refl.instance_methods.entry(Symbol::from(m)).or_insert(Ty::Sym);
+        }
+        for m in ["foreign_key", "counter_cache_column"] {
+            refl.instance_methods.entry(Symbol::from(m)).or_insert(Ty::Str);
+        }
+        for m in ["polymorphic?", "belongs_to?"] {
+            refl.instance_methods.entry(Symbol::from(m)).or_insert(Ty::Bool);
+        }
+        refl.instance_methods.entry(Symbol::from("klass")).or_insert(Ty::Untyped);
     }
 
     {
@@ -967,6 +987,27 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_node(classes, "Arel::Nodes::As", &[], &pred_and_alias);
     register_node(classes, "Arel::Nodes::Union", &[], &pred_and_alias);
     register_node(classes, "Arel::Nodes::UnionAll", &[], &pred_and_alias);
+    register_node(classes, "Arel::Nodes::On", &[], &[("expr", arel_node.clone()), ("to_s", Ty::Str), ("to_sql", Ty::Str)]);
+    for join in [
+        "Arel::Nodes::Join",
+        "Arel::Nodes::InnerJoin",
+        "Arel::Nodes::OuterJoin",
+        "Arel::Nodes::RightOuterJoin",
+        "Arel::Nodes::FullOuterJoin",
+        "Arel::Nodes::StringJoin",
+    ] {
+        register_node(
+            classes,
+            join,
+            &[],
+            &[
+                ("left", Ty::Untyped),
+                ("right", Ty::Untyped),
+                ("to_s", Ty::Str),
+                ("to_sql", Ty::Str),
+            ],
+        );
+    }
     register_node(
         classes,
         "Arel::Nodes::TableAlias",
@@ -1024,7 +1065,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     let mut arel_table = ClassInfo::default();
     arel_table.instance_methods.insert(Symbol::from("[]"), arel_attribute_ty.clone());
     for m in [
-        "project", "where", "order", "group", "having", "join", "on",
+        "project", "where", "order", "group", "having", "join", "outer_join", "on",
         "take", "skip", "from", "distinct",
     ] {
         arel_table.instance_methods.insert(Symbol::from(m), arel_select_mgr.clone());
@@ -1064,9 +1105,13 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     let mut arel_select = ClassInfo::default();
     arel_select.instance_methods.insert(Symbol::from("exists"), arel_node.clone());
     arel_select.instance_methods.insert(Symbol::from("as"), sql_literal);
+    arel_select.instance_methods.insert(
+        Symbol::from("join_sources"),
+        Ty::Array { elem: std::sync::Arc::new(arel_node.clone()) },
+    );
     arel_select.instance_methods.insert(Symbol::from("to_s"), Ty::Str);
     arel_select.instance_methods.insert(Symbol::from("to_sql"), Ty::Str);
-    for m in ["from", "where", "project", "join", "on", "group", "having", "order", "distinct", "take", "skip"] {
+    for m in ["from", "where", "project", "join", "outer_join", "on", "group", "having", "order", "distinct", "take", "skip"] {
         arel_select.instance_methods.insert(Symbol::from(m), arel_select_mgr.clone());
     }
     classes.insert(ClassId(Symbol::from("Arel::SelectManager")), arel_select);

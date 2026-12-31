@@ -1350,7 +1350,8 @@ module ActiveRecord
     end
 
     def has_changes_to_save?
-      changed?
+      changes = changes_to_save
+      !changes.empty?
     end
 
     # Rails' `changes_applied`, which a caller that wrote the row itself (`update_all`) runs: what is pending becomes

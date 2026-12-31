@@ -90,11 +90,25 @@ fn push_decode_plucked(
     };
     let array_cols: Vec<&Column> = table.columns.iter().filter(|c| c.array_stored).collect();
     let clock_cols: Vec<&Column> = table.columns.iter().filter(|c| c.col_type == crate::schema::ColumnType::Clock).collect();
+    let json_attrs: crate::det::HashSet<Symbol> = crate::lower::serialize::json_attribute_decls(model)
+        .into_iter()
+        .map(|(_, col, _)| col)
+        .collect();
+    let encrypts_by_col: crate::det::HashMap<Symbol, crate::lower::encrypts::EncryptedOpts> =
+        crate::lower::encrypts::encrypts_decls(model)
+            .into_iter()
+            .map(|d| (d.column, d.opts))
+            .collect();
     let json_cols: Vec<&Column> = if runtime_relation == super::RuntimeRelation::Present {
         table
             .columns
             .iter()
-            .filter(|c| !c.array_stored && matches!(c.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Jsonb | crate::schema::ColumnType::Hstore))
+            .filter(|c| {
+                !c.array_stored
+                    && (matches!(c.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Jsonb | crate::schema::ColumnType::Hstore)
+                        || (matches!(c.col_type, crate::schema::ColumnType::String { .. } | crate::schema::ColumnType::Text)
+                            && json_attrs.contains(&c.name)))
+            })
             .collect()
     } else {
         Vec::new()
@@ -133,12 +147,24 @@ fn push_decode_plucked(
     };
     let str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
     for col in json_cols.into_iter().rev() {
+        let raw_value = if crate::lower::encrypts::is_encryptable_column(col)
+            && let Some(&opts) = encrypts_by_col.get(&col.name)
+        {
+            column_slot::decrypt_column_call(
+                Span::synthetic(),
+                with_ty(var_ref(value.clone()), str_or_nil.clone()),
+                opts,
+                str_or_nil.clone(),
+            )
+        } else {
+            with_ty(var_ref(value.clone()), str_or_nil.clone())
+        };
         let load = Expr::new(
             Span::synthetic(),
             ExprNode::Send {
                 recv: Some(class_const(&ClassId(Symbol::from("RoundhouseJsonColumn")))),
                 method: Symbol::from(if col.col_type == crate::schema::ColumnType::Hstore { "load_hstore" } else { "load" }),
-                args: vec![with_ty(var_ref(value.clone()), str_or_nil.clone())],
+                args: vec![raw_value],
                 block: None,
                 parenthesized: true,
             },
@@ -1250,7 +1276,14 @@ pub(super) fn push_schema_methods(
         push_schema_uuid_query_columns(methods, model, table);
         push_condition_model(methods, model, models);
     }
-    let json_coder = crate::lower::serialize::json_serialize_columns(model);
+    let mut json_coder = crate::lower::serialize::json_serialize_columns(model);
+    for (_, col, _) in crate::lower::serialize::json_attribute_decls(model) {
+        if table.columns.iter().any(|c| {
+            c.name == col && matches!(c.col_type, crate::schema::ColumnType::String { .. } | crate::schema::ColumnType::Text)
+        }) {
+            json_coder.insert(col);
+        }
+    }
     if table.columns.iter().any(|c| json_coder.contains(&c.name)) {
         push_schema_symbol_list(methods, owner, "schema_json_coder_columns", table, |c| json_coder.contains(&c.name));
     }
@@ -6093,10 +6126,28 @@ fn declared_stored_value(col: &Column, value: Expr) -> Expr {
 /// another table's conditions. Nothing for a model without one, so the base
 /// class's defaults answer.
 fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: &Table) {
-    let decls = crate::lower::serialize::coded_serialize_decls(model);
+    let mut decls = crate::lower::serialize::coded_serialize_decls(model);
     let det_encrypts = crate::lower::encrypts::deterministic_encrypts_decls(model);
     let json_serialized = crate::lower::serialize::json_serialize_columns(model);
     let json_stored = crate::lower::serialize::json_store_columns(model);
+    for (span, column, default) in crate::lower::serialize::json_attribute_decls(model) {
+        if default.is_some() || decls.iter().any(|d| d.column == column) {
+            continue;
+        }
+        if !table.columns.iter().any(|c| {
+            c.name == column
+                && matches!(c.col_type, crate::schema::ColumnType::String { .. } | crate::schema::ColumnType::Text)
+        }) {
+            continue;
+        }
+        decls.push(crate::lower::serialize::CodedSerializeDecl {
+            span,
+            column,
+            coder: vec![Symbol::from("RoundhouseJsonColumn")],
+            default: None,
+            object_class: None,
+        });
+    }
     let coded = |c: &Column| {
         decls.iter().any(|d| d.column == c.name) || det_encrypts.iter().any(|d| d.column == c.name)
     };
@@ -6281,7 +6332,7 @@ fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: 
         block_param: None,
     });
     let forces = |decl: &crate::lower::serialize::CodedSerializeDecl| {
-        if !decl.coder.first().is_some_and(|s| s.as_str() == "RoundhouseJsonColumn")
+        if !(decl.coder.len() > 1 && decl.coder.first().is_some_and(|s| s.as_str() == "RoundhouseJsonColumn"))
             && decl.object_class.is_none()
         {
             return lit_bool(false);

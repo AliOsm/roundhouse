@@ -1274,6 +1274,16 @@ module ActiveRecord
       rel.send(:rh_shared_find_each, order: order, &block)
     end
 
+    # Flatten Array arguments passed to `select` / `reselect` (e.g.
+    # `select(column_names - ["body"])`) on CRuby while keeping the shared
+    # `relation.rb` / `relation.rbs` signature strictly typed for Spinel.
+    alias_method :rh_shared_format_select_specs, :format_select_specs
+
+    def format_select_specs(specs)
+      rh_shared_format_select_specs(specs.flatten)
+    end
+    private :format_select_specs
+
     # Dynamic association joins (`joins(:card)`, `joins(card: :column)`,
     # `left_outer_joins([:column, { card: :board }])`) when the receiver's
     # model was not statically visible to `lower::scope_chain` (for example,
@@ -1286,6 +1296,8 @@ module ActiveRecord
       specs.each do |spec|
         if spec.is_a?(String)
           joins!(spec)
+        elsif defined?(Arel::Nodes::Join) && (spec.is_a?(Arel::Nodes::Join) || spec.is_a?(Arel::Nodes::SqlLiteral))
+          joins!(spec.to_sql)
         else
           frags = rh_resolve_join_spec(@model, spec, kind)
           if frags
@@ -2036,6 +2048,10 @@ module ActiveRecord
           out.concat(tail)
         end
         out
+      else
+        if defined?(Arel::Nodes::Join) && (spec.is_a?(Arel::Nodes::Join) || spec.is_a?(Arel::Nodes::SqlLiteral))
+          [spec.to_sql]
+        end
       end
     end
 

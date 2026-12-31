@@ -4395,7 +4395,7 @@ fn render_class_method_delegate(
             ));
         }
     }
-    let names: Vec<String> = decls[0].1.iter().map(|p| p.name.as_str().to_string()).collect();
+    let names: Vec<String> = (0..arity).map(|i| format!("__rh_arg_{i}")).collect();
     let sig = names.join(", ");
     let mut call_args = names.clone();
     call_args.push("self".to_string());
@@ -4407,7 +4407,7 @@ fn render_class_method_delegate(
     } else {
         writeln!(out, "    def {name}({sig})").unwrap();
     }
-    out.push_str("      case klass.name\n");
+    out.push_str("      case self.klass.name\n");
     for (model, _) in decls {
         let m = model.0.as_str();
         writeln!(out, "      when \"{m}\" then {m}.{name}({call})").unwrap();

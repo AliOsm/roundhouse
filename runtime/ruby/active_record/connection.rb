@@ -3237,7 +3237,7 @@ module ActiveRecord
         # Rails stamps `updated_at` only when the save writes something
         # (`should_record_timestamps?`), and with nothing pending the
         # UPDATE itself is skipped.
-        fill_timestamps(false) if stamps_timestamps? && changed?
+        fill_timestamps(false) if stamps_timestamps? && has_changes_to_save?
         _adapter_update
         _enlist_write(1)
         __track_saved_changes(was_new)
