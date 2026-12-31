@@ -2265,6 +2265,10 @@ mod attribute_column_type;
 mod temporal_column_default_app;
 #[path = "spinel_toolchain/temporal_column_default.rs"]
 mod temporal_column_default;
+#[path = "support/haml_forms_app.rs"]
+mod haml_forms_app;
+#[path = "spinel_toolchain/haml_forms.rs"]
+mod haml_forms;
 #[path = "support/haml_attributes_app.rs"]
 mod haml_attributes_app;
 #[path = "spinel_toolchain/haml_attributes.rs"]

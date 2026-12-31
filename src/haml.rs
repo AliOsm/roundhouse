@@ -13,13 +13,13 @@
 //! `.class`/`#id` shortcuts, `{…}` Ruby-hash attributes (via the runtime
 //! `render_attrs` helper), `=`/`-` output & silent code (incl. `… do |x|`
 //! blocks and `if/else` middle markers), `#{}` text interpolation, the
-//! `:ruby` filter, doctypes, and `-#` / `/` comments. The fiddly tail
-//! that Mastodon does not use (`(…)` html attrs, `~`, multiline `|`,
-//! object refs, non-`:ruby` filters) is recorded as a survey gap rather
-//! than mis-compiled. Whitespace-removal `<`/`>` is parsed but not yet
-//! semantically applied (a byte-identical conformance follow-on).
+//! `:ruby` / `:javascript` / `:css` / `:plain` filters, `(…)` html attrs,
+//! multiline `|`, doctypes, and `-#` / `/` comments. Object refs and the
+//! other filters are recorded as a survey gap rather than mis-compiled.
+//! Whitespace-removal `<`/`>` is parsed but not yet semantically applied
+//! (a byte-identical conformance follow-on).
 
-use crate::erb::{ErbSegment, is_block_expr, opens_passthrough_block, ruby_string_literal};
+use crate::erb::{ErbSegment, interpolation_end, is_block_expr, is_unescaped_call, opens_passthrough_block, ruby_string_literal};
 
 /// HTML void elements: rendered without a close tag and never opening a
 /// child frame.
@@ -103,8 +103,11 @@ pub fn compile_haml_mapped(source: &str) -> (String, Vec<ErbSegment>) {
     c.out.push_str("_buf = \"\"\n");
 
     let lines = split_lines(source);
+    let unit = lines.iter().map(|(_, l)| leading_ws_len(l)).zip(&lines).find(|(n, (_, l))| *n > 0 && *n < l.len()).map_or(2, |(n, _)| n);
+    let mut adopters = Vec::new();
     let mut i = 0;
     while i < lines.len() {
+        let at = i;
         let (line_start, line) = lines[i];
         i += 1;
         let indent = line.len() - line.trim_start().len();
@@ -113,24 +116,44 @@ pub fn compile_haml_mapped(source: &str) -> (String, Vec<ErbSegment>) {
             continue;
         }
 
-        // Inside a capture frame (`:ruby` / `-#`), deeper lines are taken
-        // verbatim (or dropped) without HAML parsing.
-        if let Some(top) = c.stack.last() {
-            if top.capture != Capture::None && indent > top.indent {
-                if top.capture == Capture::RawRuby {
-                    let e_start = line_start + indent;
-                    c.code(content, e_start);
-                }
-                continue;
-            }
+        // Inside a `-#` comment, deeper lines are dropped without HAML parsing.
+        if c.stack.last().is_some_and(|top| top.capture != Capture::None && indent > top.indent) {
+            continue;
         }
 
-        // Pull in trailing-comma Ruby continuations (e.g.
-        // `= react_component :video,` or `%p= t key,` spanning several
-        // lines). The joined code maps to the first line's range (spans
-        // clamp — below, once the line is compiled).
+        if let Some(name) = content.strip_prefix(':') {
+            c.close_to(indent, false);
+            let end = lines[i..].iter().position(|(_, l)| !l.trim().is_empty() && leading_ws_len(l) <= indent).map_or(lines.len(), |n| i + n);
+            c.filter(name.trim(), &lines[i..end], indent + unit);
+            i = end;
+            continue;
+        }
+
         let mut content = content.to_string();
         let mut joined = false;
+        // `a, |` over several lines, each ending in the bar.
+        if is_piped(&content) {
+            content.truncate(content.trim_end().len() - 1);
+            while let Some((_, next)) = lines.get(i) {
+                let next = next.trim();
+                if !next.is_empty() && !is_piped(next) {
+                    break;
+                }
+                content.push_str(next.strip_suffix('|').unwrap_or(next));
+                joined = true;
+                i += 1;
+            }
+        }
+        // A tag's `{…}` or `(…)` may close lines below, whatever their indentation.
+        while let Some(joint) = is_element(&content).then(|| parse_element_head(&content).open).flatten() {
+            let Some((_, next)) = lines.get(i) else { break };
+            content.push(joint);
+            content.push_str(without_comment(next.trim_start()));
+            joined = true;
+            i += 1;
+        }
+        // Trailing-comma Ruby continuations (`= react_component :video,`, `%p= t key,`). The joined code maps to the
+        // first line's range (spans clamp, below, once the line is compiled).
         if ruby_tail_can_continue(&content) {
             while content.trim_end().ends_with(',') && i < lines.len() {
                 let (_, cont_line) = lines[i];
@@ -141,11 +164,24 @@ pub fn compile_haml_mapped(source: &str) -> (String, Vec<ErbSegment>) {
             }
         }
 
-        let middle = content.starts_with('-')
-            && is_middle_marker(content.trim_start_matches('-').trim_start());
+        let code = content.strip_prefix('-').filter(|c| !c.starts_with('#')).map(str::trim_start);
+        let middle = code.is_some_and(is_middle_marker);
         c.close_to(indent, middle);
         let map_start = c.map.len();
         c.line(&content, indent, line_start);
+        if let Some(code) = code.filter(|_| !middle) {
+            let frame = Frame { indent, close: Close::RubyEnd, capture: Capture::None, ruby_block: false };
+            match opens_passthrough_block(code) {
+                true if !has_children(&lines, i, indent) => {
+                    if let Some(adopter) = adopter(&lines, i, indent, &adopters) {
+                        c.stack.pop();
+                        adopters.push(adopter);
+                    }
+                }
+                false if adopters.contains(&at) => c.stack.push(frame),
+                _ => {}
+            }
+        }
         if joined {
             // The segments this line pushed were sized from the JOINED
             // string, so `e_end` can run past the first source line's
@@ -154,6 +190,7 @@ pub fn compile_haml_mapped(source: &str) -> (String, Vec<ErbSegment>) {
             // indentation/newline folding invented.
             let first_line_end = (line_start + line.len()) as u32;
             for seg in &mut c.map[map_start..] {
+                seg.e_start = seg.e_start.min(first_line_end);
                 seg.e_end = seg.e_end.min(first_line_end);
             }
         }
@@ -164,6 +201,70 @@ pub fn compile_haml_mapped(source: &str) -> (String, Vec<ErbSegment>) {
     }
     c.out.push_str("_buf\n");
     (c.out, c.map)
+}
+
+fn has_children(lines: &[(usize, &str)], next: usize, indent: usize) -> bool {
+    lines[next..].iter().find(|(_, l)| !l.trim().is_empty()).is_some_and(|(_, l)| leading_ws_len(l) > indent)
+}
+
+/// `- xs.each do |x|` with `- y = x` beside it, not under it, and the block's lines under that one: Haml writes an `end`
+/// after whatever a `-` line has under it, so it is the later line that closes the block.
+fn adopter(lines: &[(usize, &str)], next: usize, indent: usize, taken: &[usize]) -> Option<usize> {
+    let mut open = 0;
+    for (n, (_, line)) in lines.iter().enumerate().skip(next).filter(|(_, (_, l))| !l.trim().is_empty()) {
+        match leading_ws_len(line) {
+            deeper if deeper > indent => continue,
+            shallower if shallower < indent => return None,
+            _ => {}
+        }
+        let Some(code) = line.trim_start().strip_prefix('-').filter(|c| !c.starts_with('#')) else { continue };
+        if is_middle_marker(code) {
+            return None;
+        }
+        match (opens_passthrough_block(code), has_children(lines, n + 1, indent) && !code.trim_end().ends_with(',')) {
+            (true, false) => open += 1,
+            (false, true) if open > 0 => open -= 1,
+            (false, true) if !taken.contains(&n) => return Some(n),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_piped(line: &str) -> bool {
+    line.trim_end().strip_suffix('|').is_some_and(|l| l.ends_with(' ') && !is_block_expr(line))
+}
+
+/// A line joined into an attribute hash. A `#` comment would swallow what is written after it.
+fn without_comment(line: &str) -> &str {
+    let (mut quote, mut previous) = (None, ' ');
+    let mut chars = line.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        match quote {
+            Some(_) if ch == '\\' => {
+                chars.next();
+            }
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if matches!(ch, '\'' | '"') => quote = Some(ch),
+            None if ch == '#' && previous.is_whitespace() && !line[i..].starts_with("#{") => return &line[..i],
+            None => {}
+        }
+        previous = ch;
+    }
+    line
+}
+
+fn is_element(content: &str) -> bool {
+    match content.as_bytes() {
+        [b'%', ..] => true,
+        [b'.' | b'#', next, ..] => is_class_char(*next),
+        _ => false,
+    }
+}
+
+fn unsupported(message: impl Into<String>) {
+    crate::ingest::survey::record(&crate::ingest::IngestError::Unsupported { file: String::new(), message: message.into() });
 }
 
 pub(crate) struct Compiler {
@@ -250,76 +351,91 @@ impl Compiler {
             return;
         }
 
+        // What a marker of `n` bytes is followed by, and where that starts.
+        let after = |n: usize| {
+            let rest = &content[n..];
+            (rest.trim(), e_base + n + leading_ws_len(rest))
+        };
+        let text_follows = |rest: &str| rest.starts_with(' ') || rest.starts_with("#{");
         match first {
             b'!' if content.starts_with("!!!") => {
-                // Doctype. The subset only needs HTML5; the bare `!!!`
-                // (XHTML) is approximated to it (rare, layouts only).
-                self.text("<!DOCTYPE html>\n");
+                // `!!! XML` is for XHTML alone.
+                if !content[3..].trim().to_ascii_lowercase().starts_with("xml") {
+                    self.text("<!DOCTYPE html>\n");
+                }
             }
-            b'/' => self.html_comment(content[1..].trim(), indent),
-            b':' => self.filter(content[1..].trim(), indent),
-            b'=' => {
-                let rest = &content[1..];
-                self.output(rest.trim(), false, indent, e_base + 1 + leading_ws_len(rest))
+            b'/' => self.comment(content[1..].trim(), indent),
+            b'&' | b'!' if content[1..].starts_with("==") => self.written(after(3), first == b'!'),
+            b'&' | b'!' if content[1..].starts_with(['=', '~']) => {
+                let (expr, at) = after(2);
+                self.output(expr, first == b'!', indent, at)
             }
-            b'~' => {
-                let rest = &content[1..];
-                self.output(rest.trim(), false, indent, e_base + 1 + leading_ws_len(rest))
-            }
-            b'&' if content.starts_with("&=") => {
-                let rest = &content[2..];
-                self.output(rest.trim(), false, indent, e_base + 2 + leading_ws_len(rest))
-            }
-            b'!' if content.starts_with("!=") => {
-                // Raw (unescaped) output. v1 emits the same `.to_s` form;
-                // the escape distinction is a conformance follow-on.
-                let rest = &content[2..];
-                self.output(rest.trim(), true, indent, e_base + 2 + leading_ws_len(rest))
+            b'&' | b'!' if text_follows(&content[1..]) => self.written(after(1), first == b'!'),
+            b'=' if content.starts_with("==") => self.written(after(2), false),
+            b'=' | b'~' => {
+                let (expr, at) = after(1);
+                self.output(expr, false, indent, at)
             }
             b'-' => {
-                let rest = &content[1..];
-                self.silent(rest.trim_start(), indent, e_base + 1 + leading_ws_len(rest))
+                let (code, at) = after(1);
+                self.silent(code, indent, at)
             }
-            b'%' => self.element(content, indent, e_base),
-            // `.`/`#` start an implicit-div shortcut only when followed by a
-            // name char; otherwise the line is text — notably `#{expr}`
-            // interpolation, which must NOT be read as an `#id`.
-            b'.' | b'#' if content.as_bytes().get(1).is_some_and(|&b| is_name_char(b)) => {
-                self.element(content, indent, e_base)
-            }
-            b'\\' => {
-                // `\` escapes the first char so a literal line can begin
-                // with `%`/`=`/etc.
-                self.text_mapped(content, e_base + 1, e_base + content.len());
-            }
-            _ => self.text_mapped(content, e_base, e_base + content.len()),
+            _ if is_element(content) => self.element(content, indent, e_base),
+            // `\` escapes the first char so a literal line can begin with `%`/`=`/etc.
+            b'\\' => self.written((&content[1..], e_base + 1), false),
+            _ => self.written((content, e_base), false),
         }
+    }
+
+    /// Text as HTML, whose `#{…}` are escaped unless `raw`.
+    fn written(&mut self, (text, at): (&str, usize), raw: bool) {
+        if !raw || !text.contains("#{") {
+            return self.text_mapped(text, at, at + text.len());
+        }
+        self.expression(&ruby_string_literal(text), true, (at, at + text.len()));
+    }
+
+    /// An expression whose end is on a line of its own, so that a comment in it can't take the parentheses along.
+    fn expression(&mut self, expr: &str, raw: bool, (start, end): (usize, usize)) {
+        let raw = raw && !is_unescaped_call(expr);
+        self.out.push_str(if raw { "_buf = _buf + (raw((" } else { "_buf = _buf + (" });
+        let c_start = self.out.len();
+        self.out.push_str(expr);
+        self.seg(c_start, start, end);
+        self.out.push_str(if raw { "\n))).to_s\n" } else { "\n).to_s\n" });
+    }
+
+    /// `/ text`, `/` over children, and `/[if IE]`.
+    fn comment(&mut self, rest: &str, indent: usize) {
+        let revealed = rest.starts_with("![");
+        let rest = if revealed { &rest[1..] } else { rest };
+        let (open, close, rest) = match rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            Some((condition, rest)) if revealed => (format!("<!--[{condition}]><!-->"), "<!--<![endif]-->", rest.trim()),
+            Some((condition, rest)) => (format!("<!--[{condition}]>"), "<![endif]-->", rest.trim()),
+            None => ("<!--".to_string(), "-->", rest),
+        };
+        if rest.is_empty() {
+            self.text(&open);
+            return self.stack.push(Frame { indent, close: Close::Text(close.to_string()), capture: Capture::None, ruby_block: false });
+        }
+        self.text(&format!("{open} {rest} {close}"));
     }
 
     /// `= expr` / `~ expr` / `!= expr` — buffer-output an expression,
     /// opening an output block when it ends in `do`/`{`.
-    pub(crate) fn output(&mut self, expr: &str, _raw: bool, indent: usize, e_start: usize) {
+    pub(crate) fn output(&mut self, expr: &str, raw: bool, indent: usize, e_start: usize) {
+        if !is_block_expr(expr) {
+            return self.expression(expr, raw, (e_start, e_start + expr.len()));
+        }
         self.out.push_str("_buf = _buf + (");
         let c_start = self.out.len();
         self.out.push_str(expr);
         self.seg(c_start, e_start, e_start + expr.len());
-        if is_block_expr(expr) {
-            // `= form_with … do |f|` — same structural shape ERB produces
-            // (`(EXPR do …  end).to_s`), so the view lowerer's block-yielder
-            // handling treats it identically. Closes on dedent.
-            self.out.push('\n');
-            self.stack.push(Frame {
-                indent,
-                close: Close::OutputEnd,
-                capture: Capture::None,
-                ruby_block: false,
-            });
-        } else {
-            // Close on a new line so a trailing Ruby comment in the
-            // expression (`= f.hidden_field :id if x # note`) can't comment
-            // out the `).to_s`.
-            self.out.push_str("\n).to_s\n");
-        }
+        // `= form_with … do |f|` — same structural shape ERB produces
+        // (`(EXPR do …  end).to_s`), so the view lowerer's block-yielder
+        // handling treats it identically. Closes on dedent.
+        self.out.push('\n');
+        self.stack.push(Frame { indent, close: Close::OutputEnd, capture: Capture::None, ruby_block: false });
     }
 
     /// `- code` — passthrough Ruby. Opens a `end`-closed frame when it
@@ -340,23 +456,40 @@ impl Compiler {
         }
     }
 
-    fn filter(&mut self, name: &str, indent: usize) {
-        let capture = if name == "ruby" {
-            Capture::RawRuby
-        } else {
-            // `:javascript` / `:css` / … aren't in the Mastodon subset.
-            crate::ingest::survey::record(&crate::ingest::IngestError::Unsupported {
-                file: String::new(),
-                message: format!("haml filter not supported: :{name}"),
-            });
-            Capture::Skip
-        };
-        self.stack.push(Frame {
-            indent,
-            close: Close::Nothing,
-            capture,
-            ruby_block: false,
+    /// `:name` over `body`, whose lines keep what they are indented beyond `flat`.
+    fn filter(&mut self, name: &str, body: &[(usize, &str)], flat: usize) {
+        let lines = body.iter().map(|(start, line)| {
+            let cut = leading_ws_len(line).min(flat);
+            (start + cut, line[cut..].trim_end())
         });
+        if name == "ruby" {
+            return lines.for_each(|(at, line)| self.code(line, at));
+        }
+        let at = body.first().map_or(0, |(start, _)| *start);
+        let end = body.last().map_or(at, |(start, line)| start + line.len());
+        let text = lines.map(|(_, line)| line).collect::<Vec<_>>().join("\n");
+        let text = text.trim_end();
+        let within = |open: &str, close: &str| {
+            let lines: Vec<String> = text.split('\n').map(|l| format!("  {l}")).collect();
+            format!("{open}\n{}\n{close}\n", lines.join("\n"))
+        };
+        match name {
+            "javascript" => self.written_over(&within("<script>", "</script>"), (at, end)),
+            "css" => self.written_over(&within("<style>", "</style>"), (at, end)),
+            "plain" => self.written_over(&format!("{text}\n"), (at, end)),
+            "escaped" if !text.contains("#{") => {
+                let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;");
+                self.text_mapped(&format!("{text}\n"), at, end);
+            }
+            _ => unsupported(format!("haml filter not supported: :{name}")),
+        }
+    }
+
+    fn written_over(&mut self, text: &str, (at, end): (usize, usize)) {
+        match text.contains("#{") {
+            true => self.expression(&ruby_string_literal(text), true, (at, end)),
+            false => self.text_mapped(text, at, end),
+        }
     }
 
     pub(crate) fn html_comment(&mut self, rest: &str, indent: usize) {
@@ -374,7 +507,10 @@ impl Compiler {
 
     /// `%tag.class#id{attrs}/ content` and `.class`/`#id` implicit divs.
     fn element(&mut self, content: &str, indent: usize, e_base: usize) {
-        let head = parse_element_head(content);
+        let mut head = parse_element_head(content);
+        for (name, value) in std::mem::take(&mut head.html) {
+            head.take_html(&name, value);
+        }
         let tag = head.tag;
 
         // Open tag: static text when there's no `{…}` hash, else route the
@@ -494,42 +630,37 @@ impl Compiler {
             }
         }
 
-        let void = head.self_close || VOID_ELEMENTS.contains(&tag.as_str());
-        if void {
+        let (value, off) = (head.value.as_str(), e_base + head.value_at);
+        if head.self_close && !value.is_empty() {
+            unsupported("haml self-closing tag with content");
+        }
+        if head.self_close || value.is_empty() && VOID_ELEMENTS.contains(&tag.as_str()) {
             return;
         }
 
-        let rest = head.rest.trim_start();
-        if rest.is_empty() {
+        let raw = head.action == Some(b'!');
+        let (output, inner) = match head.action {
+            Some(b'&' | b'!') => match value.strip_prefix(['=', '~']) {
+                Some(inner) => (true, inner),
+                None => (false, value),
+            },
+            Some(_) => (true, value),
+            None => (false, value),
+        };
+        let (output, inner) = match inner.strip_prefix('=') {
+            Some(text) if output => (false, text),
+            _ => (output, inner),
+        };
+        let off = off + (value.len() - inner.len()) + leading_ws_len(inner);
+        let inner = inner.trim();
+        if value.is_empty() {
             // Block element — children render, dedent emits `</tag>`.
-            self.stack.push(Frame {
-                indent,
-                close: Close::Tag(tag),
-                capture: Capture::None,
-                ruby_block: false,
-            });
-        } else if let Some(expr) = rest.strip_prefix("!=") {
-            self.inline_output(expr.trim(), &tag);
-        } else if let Some(expr) = rest.strip_prefix('=') {
-            self.inline_output(expr.trim(), &tag);
-        } else {
-            // Inline text content.
-            let off = e_base + (content.len() - rest.len());
-            self.out.push_str("_buf = _buf + ");
-            let c_start = self.out.len();
-            self.out.push_str(&ruby_string_literal(rest));
-            self.seg(c_start, off, off + rest.len());
-            self.out.push('\n');
-            self.text(&format!("</{tag}>"));
+            return self.stack.push(Frame { indent, close: Close::Tag(tag), capture: Capture::None, ruby_block: false });
         }
-    }
-
-    /// `%tag= expr` — emit `<tag>` + expr + `</tag>` inline (no frame).
-    fn inline_output(&mut self, expr: &str, tag: &str) {
-        self.out.push_str("_buf = _buf + (");
-        self.out.push_str(expr);
-        // Newline-isolate the closer (trailing-comment safety, as `output`).
-        self.out.push_str("\n).to_s\n");
+        match output {
+            true => self.expression(inner, raw, (off, off + inner.len())),
+            false => self.written((inner, off), raw),
+        }
         self.text(&format!("</{tag}>"));
     }
 }
@@ -889,16 +1020,22 @@ fn splice(body: &str, range: (usize, usize), replacement: &str) -> String {
 /// elements with inline `=` output; false for plain text (so `%p Hello,`
 /// is not mis-joined).
 fn ruby_tail_can_continue(content: &str) -> bool {
-    match content.as_bytes().first() {
-        Some(b'=') | Some(b'~') => true,
-        Some(b'-') => !content.starts_with("-#"),
-        Some(b'&') => content.starts_with("&="),
-        Some(b'!') => content.starts_with("!="),
-        Some(b'%') | Some(b'.') | Some(b'#') => content.contains("= "),
+    match content.as_bytes() {
+        [b'=', b'=', ..] | [b'-', b'#', ..] | [b'&' | b'!', b'=', b'=', ..] => false,
+        [b'=' | b'~' | b'-', ..] | [b'&' | b'!', b'=' | b'~', ..] => true,
+        _ if is_element(content) => {
+            let head = parse_element_head(content);
+            match head.action {
+                Some(b'=' | b'~') => !head.value.starts_with('='),
+                Some(b'&' | b'!') => head.value.starts_with(['=', '~']) && !head.value.starts_with("=="),
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
 
+#[derive(Default)]
 struct ElementHead {
     tag: String,
     classes: Vec<String>,
@@ -907,106 +1044,171 @@ struct ElementHead {
     attrs: Option<String>,
     /// Byte range of `attrs` within the *line content* (for span mapping).
     attrs_range: (usize, usize),
+    /// The `(name="value")` attributes, each value as Ruby.
+    html: Vec<(String, String)>,
     self_close: bool,
-    /// Everything after the tag head (inline content / output).
-    rest: String,
+    /// `=`, `~`, `&` or `!` before the value.
+    action: Option<u8>,
+    value: String,
+    value_at: usize,
+    /// The attributes go on in the next line, joined by this.
+    open: Option<char>,
+}
+
+impl ElementHead {
+    /// An attribute of `(…)`: the `{…}` beside it goes before it, but for a class or an id, which are put together.
+    fn take_html(&mut self, name: &str, value: String) {
+        let literal = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).filter(|v| !v.contains(['#', '\\']));
+        let body = self.attrs.get_or_insert_default();
+        let given = find_top_level_pair(body, name).is_some();
+        match (name, literal) {
+            ("class", Some(classes)) => return self.classes.extend(classes.split_whitespace().map(str::to_string)),
+            ("id", Some(id)) => return self.id = Some(self.id.iter().map(String::as_str).chain([id]).collect::<Vec<_>>().join("_")),
+            ("class" | "id", None) if given => return unsupported(format!("haml `{name}` in both `(…)` and `{{…}}`")),
+            _ if given => return,
+            _ if !body.is_empty() && !looks_like_hash_pairs(body) => return unsupported("haml `(…)` attributes beside a hash not written out"),
+            _ => {}
+        }
+        *body = format!("{name:?}: {value}{}{body}", if body.is_empty() { "" } else { ", " });
+    }
 }
 
 /// Parse the `%tag.class#id{attrs}/` head of an element line.
 fn parse_element_head(content: &str) -> ElementHead {
     let bytes = content.as_bytes();
+    let run = |from: usize, of: fn(u8) -> bool| from + bytes[from..].iter().take_while(|b| of(**b)).count();
+    let mut head = ElementHead::default();
     let mut pos = 0;
-    let mut tag = String::new();
-
-    if bytes[pos] == b'%' {
-        pos += 1;
-        while pos < bytes.len() && is_tag_char(bytes[pos]) {
-            tag.push(bytes[pos] as char);
-            pos += 1;
-        }
+    if bytes[0] == b'%' {
+        pos = run(1, |b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'));
+        head.tag = content[1..pos].to_string();
     }
-    if tag.is_empty() {
-        tag.push_str("div");
+    if head.tag.is_empty() {
+        head.tag.push_str("div");
     }
-
-    let mut classes = Vec::new();
-    let mut id = None;
-    while pos < bytes.len() && (bytes[pos] == b'.' || bytes[pos] == b'#') {
-        let kind = bytes[pos];
-        pos += 1;
-        let start = pos;
-        while pos < bytes.len() && is_name_char(bytes[pos]) {
-            pos += 1;
-        }
-        let name = &content[start..pos];
-        if kind == b'.' {
-            classes.push(name.to_string());
+    while let Some(kind @ (b'.' | b'#')) = bytes.get(pos) {
+        let end = run(pos + 1, is_class_char);
+        let name = content[pos + 1..end].to_string();
+        if name.is_empty() {
+            unsupported("haml element with an empty class or id");
+        } else if *kind == b'.' {
+            head.classes.push(name);
         } else {
-            id = Some(name.to_string());
+            head.id = Some(name);
         }
+        pos = end;
     }
 
-    let mut attrs = None;
-    let mut attrs_range = (0, 0);
-    if pos < bytes.len() && bytes[pos] == b'{' {
-        if let Some(end) = matching_brace(bytes, pos) {
-            attrs = Some(content[pos + 1..end].trim().to_string());
-            attrs_range = (pos + 1, end);
-            pos = end + 1;
-        }
-    }
-
-    // Consume trailing markers: `/` self-close, `<`/`>` whitespace removal.
-    let mut self_close = false;
-    while pos < bytes.len() {
-        match bytes[pos] {
-            b'/' => {
-                self_close = true;
-                pos += 1;
+    let (mut hash, mut html, mut object) = (false, false, false);
+    loop {
+        match bytes.get(pos) {
+            Some(b'{') if !hash => {
+                hash = true;
+                // The scanner reads an interpolation, so it is given one.
+                let Some(end) = interpolation_end(&format!("#{}", &content[pos..])) else {
+                    head.open = Some('\n');
+                    return head;
+                };
+                let end = pos + end - 1;
+                head.attrs_range = (pos + 1, end - 1);
+                head.attrs = Some(content[pos + 1..end - 1].trim().to_string());
+                pos = end;
             }
-            b'<' | b'>' => pos += 1, // whitespace removal — parsed, not yet applied
+            Some(b'(') if !html => {
+                html = true;
+                match html_attributes(&content[pos + 1..]) {
+                    Some((attributes, len)) => {
+                        head.html = attributes;
+                        pos += 1 + len;
+                    }
+                    None => {
+                        head.open = Some(' ');
+                        return head;
+                    }
+                }
+            }
+            Some(b'[') if !object => {
+                object = true;
+                unsupported("haml object reference `%tag[object]`");
+                pos = content[pos..].find(']').map_or(content.len(), |n| pos + n + 1);
+            }
             _ => break,
         }
     }
 
-    ElementHead {
-        tag,
-        classes,
-        id,
-        attrs,
-        attrs_range,
-        self_close,
-        rest: content[pos..].to_string(),
+    // `<`/`>` whitespace removal, parsed and not applied.
+    pos += ["<>", "><", ">", "<"].iter().find(|m| content[pos..].starts_with(**m)).map_or(0, |m| m.len());
+    match bytes.get(pos) {
+        Some(b'/') => head.self_close = true,
+        Some(action @ (b'=' | b'~' | b'&' | b'!')) => head.action = Some(*action),
+        _ => pos = pos.wrapping_sub(1),
+    }
+    pos = pos.wrapping_add(1);
+    head.value_at = pos + leading_ws_len(&content[pos..]);
+    head.value = content[pos..].trim().to_string();
+    head
+}
+
+/// `name="value" other=@read flag)`, and its length. `None` where it doesn't close in this text.
+fn html_attributes(text: &str) -> Option<(Vec<(String, String)>, usize)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    loop {
+        at += leading_ws_len(&text[at..]);
+        let rest = &text[at..];
+        if rest.starts_with(')') {
+            return Some((out, at + 1));
+        }
+        let name = rest.find(|c: char| !(c.is_alphanumeric() || "-:@#_.".contains(c))).filter(|n| *n > 0);
+        let Some(name) = name else {
+            if !rest.is_empty() {
+                unsupported("haml `(…)` attributes that don't parse");
+                return Some((out, text.len()));
+            }
+            return None;
+        };
+        let (name, after) = (&rest[..name], rest[name..].trim_start());
+        let Some(value) = after.strip_prefix('=').map(str::trim_start) else {
+            out.push((name.to_string(), "true".to_string()));
+            at = text.len() - after.len();
+            continue;
+        };
+        let (value, len) = match value.chars().next()? {
+            quote @ ('"' | '\'') => {
+                let len = quoted_len(&value[1..], quote)?;
+                (ruby_string_literal(&value[1..1 + len]), len + 2)
+            }
+            _ => {
+                let len = value.find(|c: char| !(c.is_alphanumeric() || "@$_".contains(c))).unwrap_or(value.len());
+                (value[..len].to_string(), len)
+            }
+        };
+        out.push((name.to_string(), value));
+        at = text.len() - (after[after.find('=').map_or(0, |n| n + 1)..].trim_start().len() - len);
     }
 }
 
-fn is_tag_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b':'
+/// How long the text is before `quote`, the quotes inside a `#{…}` aside.
+fn quoted_len(text: &str, quote: char) -> Option<usize> {
+    let mut at = 0;
+    while let Some(ch) = text[at..].chars().next() {
+        if ch == quote {
+            return Some(at);
+        }
+        if ch == '\\' {
+            unsupported("haml `(…)` attribute with a backslash");
+        }
+        at += text[at..].starts_with("#{").then(|| interpolation_end(&text[at..])).flatten().unwrap_or(ch.len_utf8());
+    }
+    None
+}
+
+fn is_class_char(b: u8) -> bool {
+    is_name_char(b) || matches!(b, b':' | b'@')
 }
 
 pub(crate) fn is_name_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
-}
-
-/// Index of the `}` matching the `{` at `open`, ignoring nesting depth.
-/// (Does not track string contents — adequate for the subset's hashes.)
-fn matching_brace(bytes: &[u8], open: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    let mut i = open;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 /// Split into `(byte_offset, line_without_newline)` pairs.
@@ -1255,5 +1457,25 @@ mod tests {
         let (ruby, _) = compile_haml_mapped("%p hi\n");
         assert!(ruby.starts_with("_buf = \"\"\n"));
         assert_eq!(ruby.trim_end().lines().last(), Some("_buf"));
+    }
+
+    /// Compiled before without a word, the first as `<li>[@loan] x</li>`.
+    #[test]
+    fn a_form_not_compiled_is_recorded() {
+        for (page, says) in [
+            ("%li[@loan] x", "haml object reference"),
+            (".w-1/2 y", "haml self-closing tag with content"),
+            ("%p.é x", "haml element with an empty class or id"),
+            (":markdown\n  x", "haml filter not supported: :markdown"),
+            ("%a(title=\"a\\\"b\") x", "haml `(…)` attribute with a backslash"),
+            ("%a{ title: \"t\", class: @k }(class=@l) x", "haml `class` in both"),
+            ("%a{ @given }(title=\"t\") x", "haml `(…)` attributes beside a hash not written out"),
+            ("%a(+) x", "haml `(…)` attributes that don't parse"),
+        ] {
+            let ((ruby, _), gaps) = crate::ingest::survey::gaps_of(|| compile_haml_mapped(page));
+            assert!(gaps.iter().any(|gap| gap.to_string().contains(says)), "{page}: {gaps:?}\n{ruby}");
+        }
+        let (_, gaps) = crate::ingest::survey::gaps_of(|| compile_haml_mapped("%a(title=\"t\"\n  lang=@l){ id: \"i\",\n  class: \"k\" }= @n\n"));
+        assert!(gaps.is_empty(), "{gaps:?}");
     }
 }
