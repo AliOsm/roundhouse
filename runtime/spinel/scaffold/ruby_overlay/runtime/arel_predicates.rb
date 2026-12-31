@@ -132,6 +132,7 @@ module Arel
     end
 
     def on(*exprs)
+      exprs = exprs.compact
       return self if @joins.empty? || exprs.empty?
       cond = if exprs.length == 1
         exprs[0]

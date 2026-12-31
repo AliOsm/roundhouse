@@ -90,11 +90,22 @@ fn push_decode_plucked(
     };
     let array_cols: Vec<&Column> = table.columns.iter().filter(|c| c.array_stored).collect();
     let clock_cols: Vec<&Column> = table.columns.iter().filter(|c| c.col_type == crate::schema::ColumnType::Clock).collect();
+    let json_attrs: crate::det::HashSet<Symbol> = crate::lower::serialize::json_attribute_decls(model)
+        .into_iter()
+        .map(|(_, col, _)| col)
+        .collect();
+    let encrypted_cols = crate::lower::encrypts::encrypted_columns(model);
     let json_cols: Vec<&Column> = if runtime_relation == super::RuntimeRelation::Present {
         table
             .columns
             .iter()
-            .filter(|c| !c.array_stored && matches!(c.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Jsonb | crate::schema::ColumnType::Hstore))
+            .filter(|c| {
+                !c.array_stored
+                    && (matches!(c.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Jsonb | crate::schema::ColumnType::Hstore)
+                        || (matches!(c.col_type, crate::schema::ColumnType::String { .. } | crate::schema::ColumnType::Text)
+                            && json_attrs.contains(&c.name)
+                            && !encrypted_cols.contains(&c.name)))
+            })
             .collect()
     } else {
         Vec::new()

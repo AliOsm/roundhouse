@@ -121,12 +121,16 @@ pub fn coded_serialize_decls(model: &Model) -> Vec<CodedSerializeDecl> {
     }
     // `attribute :col, :json, default: ...` over a table column: encoded and
     // decoded through `RoundhouseJsonColumn` with the declared default applied
-    // on new records (and composed with `encrypts :col` when present).
+    // on new records (and composed with `encrypts :col` when present). Explicit
+    // `serialize` declarations keep precedence; among repeated `attribute`
+    // declarations for the same column, the last declaration wins.
+    let explicit_serialize_cols: HashSet<Symbol> = out.iter().map(|d| d.column.clone()).collect();
     for (span, column, default) in json_attribute_decls(model) {
-        let Some(default) = default else { continue };
-        if out.iter().any(|d| d.column == column) {
+        if explicit_serialize_cols.contains(&column) {
             continue;
         }
+        out.retain(|d| d.column != column);
+        let Some(default) = default else { continue };
         out.push(CodedSerializeDecl {
             span,
             column,
@@ -309,9 +313,25 @@ pub fn serialize_decls(model: &Model) -> Vec<SerializeDecl> {
     out
 }
 
-/// Column names claimed by [`serialize_decls`].
+/// Column names claimed by [`serialize_decls`], plus no-default
+/// `attribute :col, :json` declarations over string/text columns so query
+/// predicates and deterministic encryption encode values as JSON.
 pub fn json_serialize_columns(model: &Model) -> HashSet<Symbol> {
-    serialize_decls(model).into_iter().map(|d| d.column).collect()
+    let mut cols: HashSet<Symbol> = serialize_decls(model).into_iter().map(|d| d.column).collect();
+    let coded_cols: HashSet<Symbol> = coded_serialize_decls(model).into_iter().map(|d| d.column).collect();
+    for (_, col, default) in json_attribute_decls(model) {
+        if default.is_none()
+            && !coded_cols.contains(&col)
+            && model
+                .attributes
+                .fields
+                .get(&col)
+                .is_some_and(|ty| matches!(ty.peel_nilable(), crate::ty::Ty::Str))
+        {
+            cols.insert(col);
+        }
+    }
+    cols
 }
 
 /// The ones of them a `store` declares.

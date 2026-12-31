@@ -46,7 +46,7 @@ const IMPLICIT: &[&str] = &[
     "process_action", "initialize", "initialize_copy", "initialize_dup", "initialize_clone", "to_s", "to_str", "to_a", "to_ary",
     "to_h", "to_hash", "to_proc", "to_sym", "to_i", "to_int", "to_f", "inspect", "hash", "eql?", "==", "===",
     "<=>", "each", "call", "coerce", "method_missing", "respond_to_missing?", "inherited", "included",
-    "extended", "prepended", "method_added", "freeze", "dup", "clone", "validate", "validate_each",
+    "extended", "prepended", "method_added", "freeze", "dup", "clone",
 ];
 
 /// A call by a name built at run time; the prefix and the suffix the name has follow, split by `\u{1}`.
@@ -1136,7 +1136,9 @@ impl<'a> Gems<'a> {
                         if let ExprNode::Const { path } = &*arg.node {
                             let written = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
                             if !written.is_empty() {
-                                consts.push((Some(m.name.0.to_string()), written));
+                                consts.push((Some(m.name.0.to_string()), written.clone()));
+                                calls.push((Target::Virtual(written.clone(), false), "validate".to_string()));
+                                calls.push((Target::Virtual(written, false), "validate_each".to_string()));
                             }
                         }
                     }
@@ -1144,10 +1146,12 @@ impl<'a> Gems<'a> {
             }
         }
         // `each_validator::expand` runs after shaking; keep resolved source-gem
-        // `ActiveModel::EachValidator` classes reachable.
+        // `ActiveModel::EachValidator` classes and their entrypoints reachable.
         for call in &app.each_validator_calls {
             for (_key, class) in &call.keys {
                 consts.push((None, class.clone()));
+                calls.push((Target::Virtual(class.clone(), false), "validate_each".to_string()));
+                calls.push((Target::Virtual(class.clone(), false), "validate".to_string()));
             }
         }
         // A template runs as a method of `ActionView::Base`: what a gem mixes into it (`on_load(:action_view) { include

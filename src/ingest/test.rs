@@ -937,8 +937,46 @@ pub fn ingest_test_case_setup(source: &[u8], file: &str) -> IngestResult<Option<
     ingest_test_base_setup(source, file, &["ActiveSupport", "TestCase"], true)
 }
 
+/// Whether `expr` contains a `next` that targets the enclosing callback block
+/// (i.e. not inside a nested loop or lambda).
+fn has_callback_local_next(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Next { .. } => true,
+        ExprNode::While { .. } | ExprNode::Lambda { .. } => false,
+        _ => {
+            let mut found = false;
+            expr.node.for_each_child(&mut |c| found = found || has_callback_local_next(c));
+            found
+        }
+    }
+}
+
+/// Isolate a callback body containing a callback-local `next` inside a single-
+/// iteration `begin` loop so `next` exits only that callback (leaving later
+/// setups and the test body intact) instead of raising `LocalJumpError` in Ruby.
+fn isolate_callback_next(expr: Expr) -> Expr {
+    if !has_callback_local_next(&expr) {
+        return expr;
+    }
+    let syn = Span::synthetic();
+    let cond = Expr::new(syn, ExprNode::Lit { value: Literal::Bool { value: true } });
+    let brk = Expr::new(syn, ExprNode::Break { value: None });
+    let body = match *expr.node {
+        ExprNode::Seq { mut exprs } => {
+            exprs.push(brk);
+            Expr::new(syn, ExprNode::Seq { exprs })
+        }
+        node => Expr::new(syn, ExprNode::Seq { exprs: vec![Expr::new(expr.span, node), brk] }),
+    };
+    Expr::new(syn, ExprNode::While { cond, body, until_form: false })
+}
+
 /// All `setup` declarations (and any `load_fixtures` override) declared on
 /// reopens of `base` inside `test/test_helper.rb`, in source order.
+/// Distinct `setup do ... end` callbacks run in registration order; named
+/// `setup :name` callbacks follow Rails replacement semantics (a repeated
+/// symbol moves to its latest position); and if multiple `def setup` methods
+/// appear across reopens, only the last definition wins.
 /// When `include_def_setup` is false (reopened subclass bases such as
 /// `ActionDispatch::IntegrationTest` whose `def`s are already spliced by
 /// `reopened_test_base_methods`), only `setup do ... end` / `setup :name`
@@ -953,7 +991,12 @@ pub fn ingest_test_base_setup(
     let root = result.node();
     let mut classes: Vec<ScopedClass<'_>> = Vec::new();
     collect_top_level_classes(&root, &[], &mut classes);
-    let mut setups: Vec<Expr> = Vec::new();
+    enum SetupEntry {
+        Block(Expr),
+        Named(String, Expr),
+    }
+    let mut callbacks: Vec<SetupEntry> = Vec::new();
+    let mut def_setup: Option<Expr> = None;
     let mut after_fixtures: Vec<Expr> = Vec::new();
     for (scope, class) in classes {
         let Some(path) = class_name_path(&class) else { continue };
@@ -963,11 +1006,46 @@ pub fn ingest_test_base_setup(
         }
         let Some(body) = class.body() else { continue };
         for stmt in flatten_statements(body) {
-            if !include_def_setup && stmt.as_def_node().is_some() {
+            if let Some(def) = stmt.as_def_node() {
+                if include_def_setup
+                    && std::str::from_utf8(def.name().as_slice()).ok() == Some("setup")
+                {
+                    if let Some(found) = ingest_setup_declaration(&stmt, file)? {
+                        def_setup = Some(found);
+                    }
+                } else if let Some(stmts) = ingest_load_fixtures_override(&stmt, file)? {
+                    after_fixtures = stmts;
+                }
+                continue;
+            }
+            if let Some(call) = stmt.as_call_node()
+                && call.receiver().is_none()
+                && constant_id_str(&call.name()) == "setup"
+                && call.block().is_none()
+                && call.arguments().is_some()
+            {
+                let found = named_callbacks(&call, "setup", file)?;
+                // `named_callbacks` returns a `Seq` of zero-arg sends (one per named callback).
+                let items = match *found.node {
+                    ExprNode::Seq { exprs } => exprs,
+                    node => vec![Expr::new(found.span, node)],
+                };
+                for item in items {
+                    let key = match &*item.node {
+                        ExprNode::Send { recv: None, method, .. } => Some(method.as_str().to_string()),
+                        _ => None,
+                    };
+                    if let Some(name) = key {
+                        callbacks.retain(|e| !matches!(e, SetupEntry::Named(n, _) if n == &name));
+                        callbacks.push(SetupEntry::Named(name, item));
+                    } else {
+                        callbacks.push(SetupEntry::Block(item));
+                    }
+                }
                 continue;
             }
             if let Some(found) = ingest_setup_declaration(&stmt, file)? {
-                setups.push(found);
+                callbacks.push(SetupEntry::Block(isolate_callback_next(found)));
                 continue;
             }
             if let Some(stmts) = ingest_load_fixtures_override(&stmt, file)? {
@@ -975,14 +1053,23 @@ pub fn ingest_test_base_setup(
             }
         }
     }
-    if after_fixtures.is_empty() && setups.is_empty() {
+    if after_fixtures.is_empty() && callbacks.is_empty() && def_setup.is_none() {
         return Ok(None);
     }
     // The fixture hook's statements run first: Rails loads fixtures
     // in `before_setup`, ahead of every `setup` block, and the
     // harness reloads them per test before this runs.
     let mut exprs = after_fixtures;
-    for s in setups {
+    for entry in callbacks {
+        let s = match entry {
+            SetupEntry::Block(e) | SetupEntry::Named(_, e) => e,
+        };
+        match *s.node {
+            ExprNode::Seq { exprs: own } => exprs.extend(own),
+            node => exprs.push(Expr::new(s.span, node)),
+        }
+    }
+    if let Some(s) = def_setup {
         match *s.node {
             ExprNode::Seq { exprs: own } => exprs.extend(own),
             node => exprs.push(Expr::new(s.span, node)),

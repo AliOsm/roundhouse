@@ -424,10 +424,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         for m in ["name", "macro"] {
             refl.instance_methods.entry(Symbol::from(m)).or_insert(Ty::Sym);
         }
-        for m in ["foreign_key", "class_name", "table_name", "association_primary_key"] {
+        for m in ["foreign_key", "counter_cache_column"] {
             refl.instance_methods.entry(Symbol::from(m)).or_insert(Ty::Str);
         }
-        for m in ["polymorphic?", "belongs_to?", "has_one?", "collection?", "through_reflection?"] {
+        for m in ["polymorphic?", "belongs_to?"] {
             refl.instance_methods.entry(Symbol::from(m)).or_insert(Ty::Bool);
         }
         refl.instance_methods.entry(Symbol::from("klass")).or_insert(Ty::Untyped);

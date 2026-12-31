@@ -281,7 +281,7 @@ pub struct Analyzer {
     /// The parameters of a private method every call of which passes a class object ([`class_object_params`]).
     class_object_params: crate::det::HashSet<(ClassId, Symbol, usize)>,
     /// Private zero-arg readers whose body returns a class object (`true` = non-nil, `false` = nilable).
-    class_object_readers: crate::det::HashMap<(ClassId, Symbol), bool>,
+    class_object_readers: crate::det::HashMap<(ClassId, MethodReceiver, Symbol), bool>,
     /// Each class-owned unification work item's send sites and the
     /// targets it calls, as the last unification collected them. A
     /// site is read off its body's stamped types, so a body no typing
@@ -9920,6 +9920,88 @@ impl ClassObjectOwnerFlags {
     }
 }
 
+/// Collect all local variable names written anywhere inside `e`.
+fn collect_written_locals(e: &Expr, out: &mut crate::det::HashSet<Symbol>) {
+    match &*e.node {
+        ExprNode::Assign { target: LValue::Var { name, .. }, .. }
+        | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
+            out.insert(name.clone());
+        }
+        ExprNode::MultiAssign { targets, .. } => {
+            for t in targets {
+                if let LValue::Var { name, .. } = t {
+                    out.insert(name.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    e.node.for_each_child(&mut |c| collect_written_locals(c, out));
+}
+
+/// Whether `e` returns an `ActiveRecord::Reflection::AssociationReflection`
+/// (from `reflect_on_association` or a block parameter of `reflect_on_all_associations`).
+fn is_reflection_expr(e: &Expr, refl_locals: &crate::det::HashSet<Symbol>, flags: ClassObjectOwnerFlags) -> bool {
+    if flags.klass_owned {
+        return false;
+    }
+    match &*e.node {
+        ExprNode::Var { name, .. } => refl_locals.contains(name),
+        ExprNode::Send { recv: Some(_), method, block: None, .. }
+            if method.as_str() == "reflect_on_association" =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Collect all ivars written anywhere in `lc`'s methods of `receiver`, excluding
+/// the single memoizing `OpAssign` at `except_span`.
+fn ivar_written_elsewhere(
+    lc: &crate::dialect::LibraryClass,
+    receiver: MethodReceiver,
+    ivar: &Symbol,
+    except_span: crate::span::Span,
+) -> bool {
+    fn walk(e: &Expr, ivar: &Symbol, except_span: crate::span::Span, found: &mut bool) {
+        if *found {
+            return;
+        }
+        if e.span != except_span {
+            match &*e.node {
+                ExprNode::Assign { target: LValue::Ivar { name }, .. }
+                | ExprNode::OpAssign { target: LValue::Ivar { name }, .. }
+                    if name == ivar =>
+                {
+                    *found = true;
+                    return;
+                }
+                ExprNode::MultiAssign { targets, .. }
+                    if targets.iter().any(|t| matches!(t, LValue::Ivar { name } if name == ivar)) =>
+                {
+                    *found = true;
+                    return;
+                }
+                ExprNode::Send { method, .. } if method.as_str() == "instance_variable_set" => {
+                    *found = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        e.node.for_each_child(&mut |c| walk(c, ivar, except_span, found));
+    }
+    let mut found = false;
+    for m in lc.methods().filter(|m| m.receiver == receiver) {
+        walk(&m.body, ivar, except_span, &mut found);
+        if found {
+            return true;
+        }
+    }
+    found
+}
+
 /// Whether `expr` evaluates to a class object (`Some(true)` = non-nil,
 /// `Some(false)` = class object or `nil`, `None` = unproven).
 fn expr_class_provenance(
@@ -9927,6 +10009,8 @@ fn expr_class_provenance(
     classes: &crate::det::HashMap<ClassId, ClassInfo>,
     flags: ClassObjectOwnerFlags,
     locals: &crate::det::HashMap<Symbol, bool>,
+    refl_locals: &crate::det::HashSet<Symbol>,
+    safe_memo_ivar: Option<&dyn Fn(&Symbol, crate::span::Span) -> bool>,
 ) -> Option<bool> {
     match &*expr.node {
         ExprNode::Lit { value: Literal::Nil } => Some(false),
@@ -9942,30 +10026,29 @@ fn expr_class_provenance(
             "constantize" if !flags.constantize_owned => Some(true),
             "safe_constantize" if !flags.safe_constantize_owned => Some(false),
             "class" if !flags.class_owned => Some(true),
-            "klass" if !flags.klass_owned => Some(true),
-            _ => {
-                // `expr.freeze` preserves the underlying value.
-                if method.as_str() == "freeze" {
-                    expr_class_provenance(recv, classes, flags, locals)
-                } else {
-                    None
-                }
-            }
+            "klass" if is_reflection_expr(recv, refl_locals, flags) => Some(true),
+            "freeze" => expr_class_provenance(recv, classes, flags, locals, refl_locals, safe_memo_ivar),
+            _ => None,
         },
-        ExprNode::OpAssign { target: LValue::Ivar { .. }, op: crate::expr::OpAssignOp::OrOr, value } => {
-            expr_class_provenance(value, classes, flags, locals)
+        ExprNode::OpAssign { target: LValue::Ivar { name }, op: crate::expr::OpAssignOp::OrOr, value } => {
+            if safe_memo_ivar.is_some_and(|ok| ok(name, expr.span)) {
+                expr_class_provenance(value, classes, flags, locals, refl_locals, safe_memo_ivar)
+            } else {
+                None
+            }
         }
         ExprNode::If { then_branch, else_branch, .. } => {
-            let a = expr_class_provenance(then_branch, classes, flags, locals)?;
-            let b = expr_class_provenance(else_branch, classes, flags, locals)?;
+            let a = expr_class_provenance(then_branch, classes, flags, locals, refl_locals, safe_memo_ivar)?;
+            let b = expr_class_provenance(else_branch, classes, flags, locals, refl_locals, safe_memo_ivar)?;
             Some(a && b)
         }
         ExprNode::Seq { exprs } => {
             let mut inner = locals.clone();
+            let mut inner_refl = refl_locals.clone();
             let mut last = None;
             for stmt in exprs {
                 if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*stmt.node {
-                    match expr_class_provenance(value, classes, flags, &inner) {
+                    match expr_class_provenance(value, classes, flags, &inner, &inner_refl, safe_memo_ivar) {
                         Some(non_nil) => {
                             inner.insert(name.clone(), non_nil);
                         }
@@ -9973,9 +10056,21 @@ fn expr_class_provenance(
                             inner.remove(name);
                         }
                     }
+                    if is_reflection_expr(value, &inner_refl, flags) {
+                        inner_refl.insert(name.clone());
+                    } else {
+                        inner_refl.remove(name);
+                    }
                     last = inner.get(name).copied();
                 } else {
-                    last = expr_class_provenance(stmt, classes, flags, &inner);
+                    last = expr_class_provenance(stmt, classes, flags, &inner, &inner_refl, safe_memo_ivar);
+                    // Conservatively drop locals mutated inside conditionals, loops, or blocks.
+                    let mut written = crate::det::HashSet::default();
+                    collect_written_locals(stmt, &mut written);
+                    for w in &written {
+                        inner.remove(w);
+                        inner_refl.remove(w);
+                    }
                 }
             }
             last
@@ -9983,7 +10078,14 @@ fn expr_class_provenance(
         ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
             if matches!(method.as_str(), "[]" | "fetch") && !args.is_empty() =>
         {
-            hash_values_class_provenance(recv, classes, flags, locals).then_some(false)
+            if !hash_values_class_provenance(recv, classes, flags, locals, refl_locals) {
+                return None;
+            }
+            if method.as_str() == "fetch" && args.len() >= 2 {
+                // Explicit default argument must also be class-valued or nil.
+                expr_class_provenance(&args[1], classes, flags, locals, refl_locals, safe_memo_ivar)?;
+            }
+            Some(false)
         }
         _ => None,
     }
@@ -9996,6 +10098,7 @@ fn hash_values_class_provenance(
     classes: &crate::det::HashMap<ClassId, ClassInfo>,
     flags: ClassObjectOwnerFlags,
     locals: &crate::det::HashMap<Symbol, bool>,
+    refl_locals: &crate::det::HashSet<Symbol>,
 ) -> bool {
     let pair_val_is_class = |body: &Expr, locals: &crate::det::HashMap<Symbol, bool>| -> bool {
         fn check_pair(
@@ -10003,21 +10106,23 @@ fn hash_values_class_provenance(
             classes: &crate::det::HashMap<ClassId, ClassInfo>,
             flags: ClassObjectOwnerFlags,
             locals: &crate::det::HashMap<Symbol, bool>,
+            refl_locals: &crate::det::HashSet<Symbol>,
         ) -> bool {
             match &*e.node {
                 ExprNode::Lit { value: Literal::Nil } => true,
                 ExprNode::Array { elements, .. } if elements.len() == 2 => {
-                    expr_class_provenance(&elements[1], classes, flags, locals).is_some()
+                    expr_class_provenance(&elements[1], classes, flags, locals, refl_locals, None).is_some()
                 }
                 ExprNode::If { then_branch, else_branch, .. } => {
-                    check_pair(then_branch, classes, flags, locals) && check_pair(else_branch, classes, flags, locals)
+                    check_pair(then_branch, classes, flags, locals, refl_locals)
+                        && check_pair(else_branch, classes, flags, locals, refl_locals)
                 }
                 ExprNode::Seq { exprs } => {
                     let mut inner = locals.clone();
                     let mut last_ok = false;
                     for stmt in exprs {
                         if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*stmt.node {
-                            match expr_class_provenance(value, classes, flags, &inner) {
+                            match expr_class_provenance(value, classes, flags, &inner, refl_locals, None) {
                                 Some(non_nil) => {
                                     inner.insert(name.clone(), non_nil);
                                 }
@@ -10027,7 +10132,12 @@ fn hash_values_class_provenance(
                             }
                             last_ok = false;
                         } else {
-                            last_ok = check_pair(stmt, classes, flags, &inner);
+                            last_ok = check_pair(stmt, classes, flags, &inner, refl_locals);
+                            let mut written = crate::det::HashSet::default();
+                            collect_written_locals(stmt, &mut written);
+                            for w in &written {
+                                inner.remove(w);
+                            }
                         }
                     }
                     last_ok
@@ -10035,16 +10145,16 @@ fn hash_values_class_provenance(
                 _ => false,
             }
         }
-        check_pair(body, classes, flags, locals)
+        check_pair(body, classes, flags, locals, refl_locals)
     };
     match &*expr.node {
         ExprNode::Hash { entries, .. } if !entries.is_empty() => entries
             .iter()
-            .all(|(_, v)| expr_class_provenance(v, classes, flags, locals).is_some()),
+            .all(|(_, v)| expr_class_provenance(v, classes, flags, locals, refl_locals, None).is_some()),
         ExprNode::Send { recv: Some(r), method, args, block: None, .. }
             if method.as_str() == "freeze" && args.is_empty() =>
         {
-            hash_values_class_provenance(r, classes, flags, locals)
+            hash_values_class_provenance(r, classes, flags, locals, refl_locals)
         }
         ExprNode::Send { recv: Some(r), method, args, block: None, .. }
             if method.as_str() == "to_h" && args.is_empty() =>
@@ -10065,25 +10175,70 @@ fn hash_values_class_provenance(
         ExprNode::Send { recv: Some(_), method, args, block: Some(blk), .. }
             if method.as_str() == "transform_values" && args.is_empty() =>
         {
-            matches!(&*blk.node, ExprNode::Lambda { body, .. } if expr_class_provenance(body, classes, flags, locals).is_some())
+            matches!(&*blk.node, ExprNode::Lambda { body, .. } if expr_class_provenance(body, classes, flags, locals, refl_locals, None).is_some())
         }
         _ => false,
     }
+}
+
+/// Check every explicit `return` inside `body` (skipping nested lambdas whose
+/// `return` may still exit the method, so conservatively reject any `return`
+/// inside a nested lambda). Returns `None` if any `return` is unproven.
+fn explicit_returns_proven(
+    body: &Expr,
+    classes: &crate::det::HashMap<ClassId, ClassInfo>,
+    flags: ClassObjectOwnerFlags,
+    safe_memo_ivar: &dyn Fn(&Symbol, crate::span::Span) -> bool,
+) -> Option<bool> {
+    fn walk(
+        e: &Expr,
+        classes: &crate::det::HashMap<ClassId, ClassInfo>,
+        flags: ClassObjectOwnerFlags,
+        safe_memo_ivar: &dyn Fn(&Symbol, crate::span::Span) -> bool,
+        all_non_nil: &mut bool,
+    ) -> bool {
+        let empty = crate::det::HashMap::default();
+        let empty_refl = crate::det::HashSet::default();
+        match &*e.node {
+            ExprNode::Return { value } => {
+                match expr_class_provenance(value, classes, flags, &empty, &empty_refl, Some(safe_memo_ivar)) {
+                    Some(non_nil) => {
+                        *all_non_nil = *all_non_nil && non_nil;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => {
+                let mut ok = true;
+                e.node.for_each_child(&mut |c| {
+                    ok = ok && walk(c, classes, flags, safe_memo_ivar, all_non_nil);
+                });
+                ok
+            }
+        }
+    }
+    let mut all_non_nil = true;
+    walk(body, classes, flags, safe_memo_ivar, &mut all_non_nil).then_some(all_non_nil)
 }
 
 /// Private zero-arg methods whose body returns a proven class object (`true` = non-nil, `false` = nilable).
 fn class_object_readers(
     app: &App,
     classes: &crate::det::HashMap<ClassId, ClassInfo>,
-) -> crate::det::HashMap<(ClassId, Symbol), bool> {
+) -> crate::det::HashMap<(ClassId, MethodReceiver, Symbol), bool> {
     use crate::dialect::MethodVisibility;
     let flags = ClassObjectOwnerFlags::from_app(app);
     let empty = crate::det::HashMap::default();
+    let empty_refl = crate::det::HashSet::default();
     let mut out = crate::det::HashMap::default();
     for lc in &app.library_classes {
         for m in lc.methods().filter(|m| m.visibility != MethodVisibility::Public && m.params.is_empty()) {
-            if let Some(non_nil) = expr_class_provenance(&m.body, classes, flags, &empty) {
-                out.insert((lc.name.clone(), m.name.clone()), non_nil);
+            let safe_memo = |ivar: &Symbol, span: crate::span::Span| !ivar_written_elsewhere(lc, m.receiver, ivar, span);
+            if let Some(tail_non_nil) = expr_class_provenance(&m.body, classes, flags, &empty, &empty_refl, Some(&safe_memo))
+                && let Some(ret_non_nil) = explicit_returns_proven(&m.body, classes, flags, &safe_memo)
+            {
+                out.insert((lc.name.clone(), m.receiver, m.name.clone()), tail_non_nil && ret_non_nil);
             }
         }
     }
@@ -10123,76 +10278,193 @@ fn stmt_exits(e: &Expr) -> bool {
     }
 }
 
-/// Collect zero-arg class-object readers that have an early exit nil-guard in `body`
-/// (`return ... if detail_class.nil?` or `return ... unless detail_class`).
-fn early_guarded_readers(
-    body: &Expr,
-    class_id: &ClassId,
-    readers: &crate::det::HashMap<(ClassId, Symbol), bool>,
-) -> crate::det::HashSet<Symbol> {
-    let mut guarded = crate::det::HashSet::default();
-    let ExprNode::Seq { exprs } = &*body.node else { return guarded };
-    let candidates: Vec<&Symbol> = readers
-        .keys()
-        .filter(|(c, _)| c == class_id)
-        .map(|(_, m)| m)
-        .collect();
-    if candidates.is_empty() {
-        return guarded;
-    }
-    for stmt in exprs {
-        let ExprNode::If { cond, then_branch, else_branch } = &*stmt.node else { continue };
-        let else_empty = matches!(&*else_branch.node, ExprNode::Lit { value: Literal::Nil })
-            || matches!(&*else_branch.node, ExprNode::Seq { exprs } if exprs.is_empty());
-        let then_empty = matches!(&*then_branch.node, ExprNode::Lit { value: Literal::Nil })
-            || matches!(&*then_branch.node, ExprNode::Seq { exprs } if exprs.is_empty());
-        for &r in &candidates {
-            if stmt_exits(then_branch) && else_empty && cond_guards_reader(cond, r, true) {
-                guarded.insert(r.clone());
-            } else if stmt_exits(else_branch) && then_empty && cond_guards_reader(cond, r, false) {
-                guarded.insert(r.clone());
-            }
-        }
-    }
-    guarded
-}
-
 /// passes a class object in: a constant naming a class, an object's `class`, or a name's `constantize`. Its body may ask the parameter
 /// a Module query (`at.const_get(mapping)`), as of a local assigned one.
 fn class_object_params(
     app: &App,
     classes: &crate::det::HashMap<ClassId, ClassInfo>,
-    readers: &crate::det::HashMap<(ClassId, Symbol), bool>,
+    readers: &crate::det::HashMap<(ClassId, MethodReceiver, Symbol), bool>,
 ) -> crate::det::HashSet<(ClassId, Symbol, usize)> {
     use crate::dialect::MethodVisibility;
     let flags = ClassObjectOwnerFlags::from_app(app);
-    fn collect_assignments<'a>(e: &'a Expr, out: &mut crate::det::HashMap<Symbol, Vec<Option<&'a Expr>>>) {
-        match &*e.node {
-            ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
-                out.entry(name.clone()).or_default().push(Some(value));
+
+    /// Walk `e` in execution order, tracking proven class-object locals,
+    /// association-reflection locals, and dominating nil-guarded class-object
+    /// readers, and record whether every call to `target` passes a proven class
+    /// object at each positional slot.
+    struct SiteChecker<'a> {
+        classes: &'a crate::det::HashMap<ClassId, ClassInfo>,
+        readers: &'a crate::det::HashMap<(ClassId, MethodReceiver, Symbol), bool>,
+        class_id: &'a ClassId,
+        receiver: MethodReceiver,
+        flags: ClassObjectOwnerFlags,
+        target: &'a Symbol,
+        calls: Vec<(Vec<bool>, bool)>, // (per-arg proven flags, has_splat_at_or_before)
+    }
+
+    impl<'a> SiteChecker<'a> {
+        fn proves_arg(
+            &self,
+            arg: &Expr,
+            locals: &crate::det::HashMap<Symbol, bool>,
+            refl_locals: &crate::det::HashSet<Symbol>,
+            guarded: &crate::det::HashSet<Symbol>,
+        ) -> bool {
+            if expr_class_provenance(arg, self.classes, self.flags, locals, refl_locals, None) == Some(true) {
+                return true;
             }
-            ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
-                out.entry(name.clone()).or_default().push(None);
+            if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*arg.node
+                && args.is_empty()
+                && let Some(&non_nil) = self.readers.get(&(self.class_id.clone(), self.receiver, method.clone()))
+            {
+                return non_nil || guarded.contains(method);
             }
-            ExprNode::MultiAssign { targets, .. } => {
-                for t in targets {
-                    if let LValue::Var { name, .. } = t {
-                        out.entry(name.clone()).or_default().push(None);
+            false
+        }
+
+        fn visit(
+            &mut self,
+            e: &Expr,
+            locals: &mut crate::det::HashMap<Symbol, bool>,
+            refl_locals: &mut crate::det::HashSet<Symbol>,
+            guarded: &mut crate::det::HashSet<Symbol>,
+        ) {
+            match &*e.node {
+                ExprNode::Seq { exprs } => {
+                    for stmt in exprs {
+                        self.visit(stmt, locals, refl_locals, guarded);
+                    }
+                }
+                ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+                    self.visit(value, locals, refl_locals, guarded);
+                    if self.proves_arg(value, locals, refl_locals, guarded) {
+                        locals.insert(name.clone(), true);
+                    } else {
+                        locals.remove(name);
+                    }
+                    if is_reflection_expr(value, refl_locals, self.flags) {
+                        refl_locals.insert(name.clone());
+                    } else {
+                        refl_locals.remove(name);
+                    }
+                }
+                ExprNode::OpAssign { target: LValue::Var { name, .. }, value, .. } => {
+                    self.visit(value, locals, refl_locals, guarded);
+                    locals.remove(name);
+                    refl_locals.remove(name);
+                }
+                ExprNode::MultiAssign { targets, value } => {
+                    self.visit(value, locals, refl_locals, guarded);
+                    for t in targets {
+                        if let LValue::Var { name, .. } = t {
+                            locals.remove(name);
+                            refl_locals.remove(name);
+                        }
+                    }
+                }
+                ExprNode::If { cond, then_branch, else_branch } => {
+                    self.visit(cond, locals, refl_locals, guarded);
+                    let mut then_locals = locals.clone();
+                    let mut then_refl = refl_locals.clone();
+                    let mut then_guarded = guarded.clone();
+                    let mut else_locals = locals.clone();
+                    let mut else_refl = refl_locals.clone();
+                    let mut else_guarded = guarded.clone();
+                    for ((c, r, m), _) in self.readers {
+                        if c == self.class_id && *r == self.receiver {
+                            if cond_guards_reader(cond, m, false) {
+                                then_guarded.insert(m.clone());
+                            }
+                            if cond_guards_reader(cond, m, true) {
+                                else_guarded.insert(m.clone());
+                            }
+                        }
+                    }
+                    self.visit(then_branch, &mut then_locals, &mut then_refl, &mut then_guarded);
+                    self.visit(else_branch, &mut else_locals, &mut else_refl, &mut else_guarded);
+                    // Invalidate any local written inside either branch.
+                    let mut written = crate::det::HashSet::default();
+                    collect_written_locals(then_branch, &mut written);
+                    collect_written_locals(else_branch, &mut written);
+                    for w in &written {
+                        locals.remove(w);
+                        refl_locals.remove(w);
+                    }
+                    // Propagate dominating early-exit nil guards to subsequent statements.
+                    let else_empty = matches!(&*else_branch.node, ExprNode::Lit { value: Literal::Nil })
+                        || matches!(&*else_branch.node, ExprNode::Seq { exprs } if exprs.is_empty());
+                    let then_empty = matches!(&*then_branch.node, ExprNode::Lit { value: Literal::Nil })
+                        || matches!(&*then_branch.node, ExprNode::Seq { exprs } if exprs.is_empty());
+                    if stmt_exits(then_branch) && else_empty {
+                        *guarded = else_guarded;
+                    } else if stmt_exits(else_branch) && then_empty {
+                        *guarded = then_guarded;
+                    }
+                }
+                ExprNode::Send { recv, method, args, block, .. } => {
+                    if let Some(r) = recv {
+                        self.visit(r, locals, refl_locals, guarded);
+                    }
+                    for a in args {
+                        self.visit(a, locals, refl_locals, guarded);
+                    }
+                    if recv.is_none() && method == self.target {
+                        let has_splat = args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. }));
+                        let flags: Vec<bool> = args
+                            .iter()
+                            .map(|a| self.proves_arg(a, locals, refl_locals, guarded))
+                            .collect();
+                        self.calls.push((flags, has_splat));
+                    }
+                    if let Some(blk) = block {
+                        let mut blk_locals = locals.clone();
+                        let mut blk_refl = refl_locals.clone();
+                        let mut blk_guarded = guarded.clone();
+                        if let ExprNode::Lambda { params, extra_params, body, .. } = &*blk.node {
+                            for p in params.iter().chain(extra_params.iter().map(|p| &p.name)) {
+                                blk_locals.remove(p);
+                                blk_refl.remove(p);
+                            }
+                            // `x.reflect_on_all_associations(...).each/map/flat_map/filter_map { |assoc| ... }`
+                            let is_refl_iter = recv.as_ref().is_some_and(|r| {
+                                matches!(&*r.node, ExprNode::Send { method: m, .. } if m.as_str() == "reflect_on_all_associations")
+                            }) && matches!(
+                                method.as_str(),
+                                "each" | "map" | "collect" | "flat_map" | "filter_map" | "select" | "reject" | "find" | "detect"
+                            );
+                            if is_refl_iter && let Some(first_param) = params.first() {
+                                blk_refl.insert(first_param.clone());
+                            }
+                            self.visit(body, &mut blk_locals, &mut blk_refl, &mut blk_guarded);
+                            let mut written = crate::det::HashSet::default();
+                            collect_written_locals(body, &mut written);
+                            for w in &written {
+                                locals.remove(w);
+                                refl_locals.remove(w);
+                            }
+                        } else {
+                            self.visit(blk, &mut blk_locals, &mut blk_refl, &mut blk_guarded);
+                        }
+                    }
+                }
+                _ => {
+                    let mut sub_locals = locals.clone();
+                    let mut sub_refl = refl_locals.clone();
+                    let mut sub_guarded = guarded.clone();
+                    e.node.for_each_child(&mut |c| {
+                        self.visit(c, &mut sub_locals, &mut sub_refl, &mut sub_guarded);
+                    });
+                    let mut written = crate::det::HashSet::default();
+                    collect_written_locals(e, &mut written);
+                    for w in &written {
+                        locals.remove(w);
+                        refl_locals.remove(w);
                     }
                 }
             }
-            _ => {}
         }
-        e.node.for_each_child(&mut |c| collect_assignments(c, out));
     }
-    fn sites<'a>(e: &'a Expr, name: &Symbol, out: &mut Vec<&'a [Expr]>) {
-        if let ExprNode::Send { recv: None, method, args, .. } = &*e.node
-            && method == name
-        {
-            out.push(args.as_slice());
-        }
-        e.node.for_each_child(&mut |c| sites(c, name, out));
-    }
+
     let mut out = crate::det::HashSet::default();
     for lc in &app.library_classes {
         let priv_methods: Vec<_> = lc.methods().filter(|m| m.visibility != MethodVisibility::Public).collect();
@@ -10202,15 +10474,27 @@ fn class_object_params(
         for _ in 0..8 {
             let before = out.len();
             for m in &priv_methods {
-                let mut caller_sites: Vec<(&crate::dialect::MethodDef, Vec<&[Expr]>)> = Vec::new();
+                let mut checker = SiteChecker {
+                    classes,
+                    readers,
+                    class_id: &lc.name,
+                    receiver: m.receiver,
+                    flags,
+                    target: &m.name,
+                    calls: Vec::new(),
+                };
                 for caller in lc.methods().filter(|c| c.receiver == m.receiver) {
-                    let mut calls = Vec::new();
-                    sites(&caller.body, &m.name, &mut calls);
-                    if !calls.is_empty() {
-                        caller_sites.push((caller, calls));
+                    let mut locals: crate::det::HashMap<Symbol, bool> = crate::det::HashMap::default();
+                    for (pi, cp) in caller.params.iter().enumerate() {
+                        if out.contains(&(lc.name.clone(), caller.name.clone(), pi)) {
+                            locals.insert(cp.name.clone(), true);
+                        }
                     }
+                    let mut refl_locals = crate::det::HashSet::default();
+                    let mut guarded = crate::det::HashSet::default();
+                    checker.visit(&caller.body, &mut locals, &mut refl_locals, &mut guarded);
                 }
-                if caller_sites.is_empty() {
+                if checker.calls.is_empty() {
                     continue;
                 }
                 for (i, param) in m.params.iter().enumerate() {
@@ -10220,50 +10504,11 @@ fn class_object_params(
                     if out.contains(&(lc.name.clone(), m.name.clone(), i)) {
                         continue;
                     }
-                    let all_proven = caller_sites.iter().all(|(caller, calls)| {
-                        let mut locals: crate::det::HashMap<Symbol, bool> = crate::det::HashMap::default();
-                        for (pi, cp) in caller.params.iter().enumerate() {
-                            if out.contains(&(lc.name.clone(), caller.name.clone(), pi)) {
-                                locals.insert(cp.name.clone(), true);
-                            }
-                        }
-                        let mut assigns: crate::det::HashMap<Symbol, Vec<Option<&Expr>>> = crate::det::HashMap::default();
-                        collect_assignments(&caller.body, &mut assigns);
-                        let mut changed = true;
-                        while changed {
-                            changed = false;
-                            for (var, rhss) in &assigns {
-                                if locals.contains_key(var) {
-                                    continue;
-                                }
-                                if !rhss.is_empty()
-                                    && rhss.iter().all(|rhs| {
-                                        rhs.is_some_and(|e| expr_class_provenance(e, classes, flags, &locals) == Some(true))
-                                    })
-                                {
-                                    locals.insert(var.clone(), true);
-                                    changed = true;
-                                }
-                            }
-                        }
-                        let guarded = early_guarded_readers(&caller.body, &lc.name, readers);
-                        let proves_arg = |arg: &Expr| -> bool {
-                            if expr_class_provenance(arg, classes, flags, &locals) == Some(true) {
-                                return true;
-                            }
-                            if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*arg.node
-                                && args.is_empty()
-                            {
-                                if let Some(&non_nil) = readers.get(&(lc.name.clone(), method.clone())) {
-                                    return non_nil || guarded.contains(method);
-                                }
-                            }
-                            false
-                        };
-                        let splat = |args: &[Expr]| args.iter().take(i + 1).any(|a| matches!(&*a.node, ExprNode::Splat { .. }));
-                        calls.iter().all(|args| !splat(args) && args.get(i).is_some_and(proves_arg))
-                    });
-                    if all_proven {
+                    if checker
+                        .calls
+                        .iter()
+                        .all(|(arg_flags, has_splat)| !has_splat && arg_flags.get(i).copied() == Some(true))
+                    {
                         out.insert((lc.name.clone(), m.name.clone(), i));
                     }
                 }

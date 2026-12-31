@@ -3485,6 +3485,36 @@ end
                     if drop_unharnessed(&mut app, &tm, &helper_rb, &mut unharnessed) {
                         continue;
                     }
+                    let parent_is_app_base = tm.parent.as_ref().is_some_and(|p| {
+                        base_index_by_name.contains_key(p.0.as_str().trim_start_matches("::"))
+                    });
+                    if !parent_is_app_base && (test_case_teardown.is_some() || !base_teardowns.is_empty()) {
+                        let base_ancestors = rails_test_base_ancestors(&tm, &app.test_modules);
+                        let mut teardown_exprs = Vec::new();
+                        for base in &base_ancestors {
+                            for (name, expr) in &base_teardowns {
+                                if name == base {
+                                    match &*expr.node {
+                                        crate::expr::ExprNode::Seq { exprs } => teardown_exprs.extend(exprs.iter().cloned()),
+                                        _ => teardown_exprs.push(expr.clone()),
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(case_teardown) = &test_case_teardown {
+                            match &*case_teardown.node {
+                                crate::expr::ExprNode::Seq { exprs } => teardown_exprs.extend(exprs.iter().cloned()),
+                                _ => teardown_exprs.push(case_teardown.clone()),
+                            }
+                        }
+                        if !teardown_exprs.is_empty() {
+                            let combined = crate::expr::Expr::new(
+                                crate::span::Span::synthetic(),
+                                crate::expr::ExprNode::Seq { exprs: teardown_exprs },
+                            );
+                            super::test::wrap_teardown_blocks(&mut tm.helpers, &tm.name, combined);
+                        }
+                    }
                     let helpers = test_case_helpers(
                         &tm,
                         &app.test_modules,
@@ -3692,30 +3722,38 @@ end
                     }
                 }
                 if test_case_teardown.is_some() || !base_teardowns.is_empty() {
-                    let mut teardown_exprs = Vec::new();
-                    // Most-specific base first, then `ActiveSupport::TestCase`.
-                    for base in &base_ancestors {
-                        for (name, expr) in &base_teardowns {
-                            if name == base {
-                                match &*expr.node {
-                                    crate::expr::ExprNode::Seq { exprs } => teardown_exprs.extend(exprs.iter().cloned()),
-                                    _ => teardown_exprs.push(expr.clone()),
+                    // Only splice reopened-base teardowns that are not already
+                    // wrapped onto an app-defined ancestor test class in
+                    // `app.test_modules` (which descendants reach via `super()`).
+                    let parent_is_app_base = tm.parent.as_ref().is_some_and(|p| {
+                        base_index_by_name.contains_key(p.0.as_str().trim_start_matches("::"))
+                    });
+                    if !parent_is_app_base {
+                        let mut teardown_exprs = Vec::new();
+                        // Most-specific base first, then `ActiveSupport::TestCase`.
+                        for base in &base_ancestors {
+                            for (name, expr) in &base_teardowns {
+                                if name == base {
+                                    match &*expr.node {
+                                        crate::expr::ExprNode::Seq { exprs } => teardown_exprs.extend(exprs.iter().cloned()),
+                                        _ => teardown_exprs.push(expr.clone()),
+                                    }
                                 }
                             }
                         }
-                    }
-                    if let Some(case_teardown) = &test_case_teardown {
-                        match &*case_teardown.node {
-                            crate::expr::ExprNode::Seq { exprs } => teardown_exprs.extend(exprs.iter().cloned()),
-                            _ => teardown_exprs.push(case_teardown.clone()),
+                        if let Some(case_teardown) = &test_case_teardown {
+                            match &*case_teardown.node {
+                                crate::expr::ExprNode::Seq { exprs } => teardown_exprs.extend(exprs.iter().cloned()),
+                                _ => teardown_exprs.push(case_teardown.clone()),
+                            }
                         }
-                    }
-                    if !teardown_exprs.is_empty() {
-                        let combined = crate::expr::Expr::new(
-                            crate::span::Span::synthetic(),
-                            crate::expr::ExprNode::Seq { exprs: teardown_exprs },
-                        );
-                        super::test::wrap_teardown_blocks(&mut tm.helpers, &tm.name, combined);
+                        if !teardown_exprs.is_empty() {
+                            let combined = crate::expr::Expr::new(
+                                crate::span::Span::synthetic(),
+                                crate::expr::ExprNode::Seq { exprs: teardown_exprs },
+                            );
+                            super::test::wrap_teardown_blocks(&mut tm.helpers, &tm.name, combined);
+                        }
                     }
                 }
                 // The modules the class includes itself next: their bodies

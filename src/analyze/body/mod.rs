@@ -708,7 +708,7 @@ pub struct BodyTyper<'a> {
     typed_constants: Option<&'a IdentityHashMap<DeclarationId, Ty>>,
     data_factories: Option<&'a HashMap<crate::span::Span, Ty>>,
     class_factories: Option<&'a HashMap<crate::span::Span, Ty>>,
-    class_object_readers: Option<&'a HashMap<(ClassId, Symbol), bool>>,
+    class_object_readers: Option<&'a HashMap<(ClassId, crate::dialect::MethodReceiver, Symbol), bool>>,
     /// Instance methods whose body is a literal `true` or `false` and whose name nothing else defines.
     constant_predicates: Option<&'a HashMap<(ClassId, Symbol), bool>>,
     predicate_bodies: Option<&'a HashMap<(ClassId, Symbol), (Vec<Symbol>, Expr)>>,
@@ -1278,7 +1278,10 @@ impl<'a> BodyTyper<'a> {
         self
     }
 
-    pub(super) fn with_class_object_readers(mut self, readers: &'a HashMap<(ClassId, Symbol), bool>) -> Self {
+    pub(super) fn with_class_object_readers(
+        mut self,
+        readers: &'a HashMap<(ClassId, crate::dialect::MethodReceiver, Symbol), bool>,
+    ) -> Self {
         self.class_object_readers = Some(readers);
         self
     }
@@ -2273,6 +2276,32 @@ impl<'a> BodyTyper<'a> {
         false
     }
 
+    fn is_reflection_klass_send(&self, expr: &Expr) -> bool {
+        matches!(
+            &*expr.node,
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if args.is_empty()
+                    && method.as_str() == "klass"
+                    && matches!(
+                        r.ty.as_ref().map(Ty::peel_nilable),
+                        Some(Ty::Class { id, .. })
+                            if matches!(
+                                id.0.as_str(),
+                                "ActiveRecord::Reflection::AssociationReflection" | "ActiveRecord::Relation"
+                            )
+                    )
+                    && !self.owns_operator(r.ty.as_ref(), method, false)
+        )
+    }
+
+    fn is_proven_class_object_reader(&self, method: &Symbol, ctx: &Ctx) -> bool {
+        match self.is_class_object_reader(method, ctx) {
+            Some(true) => true,
+            Some(false) => !ctx.local_bindings.contains_key(method) && ctx.query_class_objects.contains(method),
+            None => false,
+        }
+    }
+
     fn each_branch_is_class_object(&self, expr: &Expr, ctx: &Ctx) -> bool {
         match &*expr.node {
             ExprNode::If { then_branch, else_branch, .. } => {
@@ -2280,22 +2309,44 @@ impl<'a> BodyTyper<'a> {
             }
             // A local that already answers Module queries passes that on, not an identity.
             ExprNode::Var { name, .. } if ctx.query_class_objects.contains(name) => true,
-            _ => self.is_class_object(expr, ctx) || self.answers_module_queries(expr, expr.ty.as_ref(), ctx),
+            ExprNode::Send { recv: None, method, args, block: None, .. }
+                if args.is_empty() && self.is_proven_class_object_reader(method, ctx) => true,
+            _ if self.is_reflection_klass_send(expr) => true,
+            _ => self.is_class_object(expr, ctx),
         }
     }
 
     fn is_class_object_reader(&self, name: &Symbol, ctx: &Ctx) -> Option<bool> {
         let readers = self.class_object_readers?;
+        let side = if ctx.class_side {
+            crate::dialect::MethodReceiver::Class
+        } else {
+            crate::dialect::MethodReceiver::Instance
+        };
         let Some(Ty::Class { id, .. }) = &ctx.self_ty else {
             return None;
         };
         let mut cursor = Some(id.clone());
         for _ in 0..16 {
             let Some(cur) = cursor else { break };
-            if let Some(&non_nil) = readers.get(&(cur.clone(), name.clone())) {
+            if let Some(&non_nil) = readers.get(&(cur.clone(), side, name.clone())) {
                 return Some(non_nil);
             }
-            cursor = self.classes.get(&cur).and_then(|c| c.parent.clone());
+            // Stop at the nearest class that defines `name` on this side so an
+            // uncertified subclass override cannot inherit an ancestor's proof.
+            if let Some(info) = self.classes.get(&cur) {
+                let defines = if ctx.class_side {
+                    info.class_methods.contains_key(name) || info.source_class_methods.contains(name)
+                } else {
+                    info.instance_methods.contains_key(name) || info.attributes.fields.contains_key(name)
+                };
+                if defines {
+                    return None;
+                }
+                cursor = info.parent.clone();
+            } else {
+                break;
+            }
         }
         None
     }
@@ -2356,21 +2407,14 @@ impl<'a> BodyTyper<'a> {
         match &*expr.node {
             ExprNode::Send { recv: Some(r), method, args, block: None, .. } if args.is_empty() => match method.as_str() {
                 "class" => !self.owns_operator(r.ty.as_ref(), method, self.is_class_object(r, ctx)),
-                "klass" => matches!(
-                    r.ty.as_ref().map(Ty::peel_nilable),
-                    Some(Ty::Class { id, .. })
-                        if matches!(
-                            id.0.as_str(),
-                            "ActiveRecord::Reflection::AssociationReflection" | "ActiveRecord::Relation"
-                        )
-                ),
+                "klass" => self.is_reflection_klass_send(expr),
                 // `safe_constantize` is left out: it answers nil for a name nothing defines.
                 "constantize" => matches!(r.ty.as_ref(), Some(Ty::Str))
                     && !self.owns_operator(Some(&Ty::Class { id: ClassId(Symbol::from("String")), args: vec![].into() }), method, false),
                 _ => false,
             },
             ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
-                ctx.query_class_objects.contains(method) || self.is_class_object_reader(method, ctx) == Some(true)
+                self.is_proven_class_object_reader(method, ctx)
             }
             ExprNode::Var { name, .. } => ctx.query_class_objects.contains(name)
                 || matches!(ty, Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "Class" | "Module")),
@@ -4955,7 +4999,11 @@ impl<'a> BodyTyper<'a> {
                     && self.inquirers.is_some()
                     && block.is_none()
                     && recv.is_some()
-                    && !self.app_defines(recv_ty.as_ref(), method)
+                    && matches!(method.as_str(), "reflect_on_all_associations" | "reflect_on_association")
+                    && !self.classes.iter().any(|(id, c)| {
+                        id.0.as_str() != "ActiveRecord::Base"
+                            && (c.class_methods.contains_key(method) || c.instance_methods.contains_key(method))
+                    })
                 {
                     let assoc_refl = Ty::Class {
                         id: ClassId(Symbol::from("ActiveRecord::Reflection::AssociationReflection")),

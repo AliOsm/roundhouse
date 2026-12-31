@@ -2037,21 +2037,12 @@ module ActiveRecord
     def format_select_specs(specs)
       owner = from_names_table? ? "#{quoted_table}." : ""
       cols = []
-      append_select_specs(cols, owner, specs)
+      specs.each do |spec|
+        cols << (spec.is_a?(Symbol) ? "#{owner}#{ActiveRecord.adapter.quote_column_name(spec.to_s)}" : spec.to_s)
+      end
       cols.join(", ")
     end
     private :format_select_specs
-
-    def append_select_specs(cols, owner, list)
-      list.each do |spec|
-        if spec.is_a?(Array)
-          append_select_specs(cols, owner, spec)
-        else
-          cols << (spec.is_a?(Symbol) ? "#{owner}#{ActiveRecord.adapter.quote_column_name(spec.to_s)}" : spec.to_s)
-        end
-      end
-    end
-    private :append_select_specs
 
     # Rails' `reselect(*args)`: the projection replaced by these columns
     # (query_methods.rb `reselect!` assigns `select_values`).

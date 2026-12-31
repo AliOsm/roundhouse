@@ -1269,6 +1269,16 @@ module ActiveRecord
       rel.send(:rh_shared_find_each, order: order, &block)
     end
 
+    # Flatten Array arguments passed to `select` / `reselect` (e.g.
+    # `select(column_names - ["body"])`) on CRuby while keeping the shared
+    # `relation.rb` / `relation.rbs` signature strictly typed for Spinel.
+    alias_method :rh_shared_format_select_specs, :format_select_specs
+
+    def format_select_specs(specs)
+      rh_shared_format_select_specs(specs.flatten)
+    end
+    private :format_select_specs
+
     # Dynamic association joins (`joins(:card)`, `joins(card: :column)`,
     # `left_outer_joins([:column, { card: :board }])`) when the receiver's
     # model was not statically visible to `lower::scope_chain` (for example,
