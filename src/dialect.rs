@@ -1916,6 +1916,9 @@ pub enum LibraryClassOrigin {
         /// constructor does. Omitted, Ruby binds keywords by member name.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         positional_written: bool,
+        /// The model keeps the constant too ([`crate::app::App::struct_constants_kept`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        kept: bool,
     },
     /// A `Dry::Struct` class lowered into its readers and constructor
     /// (`ingest::dry_struct`). Carried so a target can tell the coercions

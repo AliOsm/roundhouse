@@ -111,7 +111,7 @@ fn analyze_and_lower_in_session(app: &mut App, target: crate::build_target::Buil
 fn drop_struct_constant_classes(app: &mut App) {
     let kept = app.struct_constants_kept();
     app.library_classes.retain(|class| {
-        !kept.contains(&class.name) || !matches!(class.origin, Some(crate::dialect::LibraryClassOrigin::StructConstant { .. }))
+        !kept.contains(&class.name) || !matches!(class.origin, Some(crate::dialect::LibraryClassOrigin::StructConstant { kept: true, .. }))
     });
 }
 

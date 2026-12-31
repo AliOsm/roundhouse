@@ -1552,7 +1552,7 @@ impl App {
     /// The classes of the `X = Struct.new(…)` constants the models' bodies keep.
     pub fn struct_constants_kept(&self) -> crate::det::HashSet<ClassId> {
         let structs: crate::det::HashSet<&ClassId> = self.library_classes.iter()
-            .filter(|c| matches!(c.origin, Some(crate::dialect::LibraryClassOrigin::StructConstant { .. })))
+            .filter(|c| matches!(c.origin, Some(crate::dialect::LibraryClassOrigin::StructConstant { kept: true, .. })))
             .map(|c| &c.name)
             .collect();
         self.models.iter()
