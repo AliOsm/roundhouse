@@ -846,3 +846,15 @@ fn a_stacked_application_middleware_use_is_not_dropped() {
     assert_eq!(got, ["config.middleware.use"], "{ledger:#?}");
     assert!(ledger[0].message.contains("config/application.rb:3"), "{}", ledger[0].message);
 }
+
+#[test]
+fn pagy43_options_limit_and_freeze_are_consumed_while_unrelated_pagy_lines_stay_reported() {
+    let (app, ledger) = ingest(&[(
+        "config/initializers/pagy.rb",
+        "Searchkick.extend Pagy::Search\n\nPagy::OPTIONS[:limit] = 10\nPagy::OPTIONS.freeze\n",
+    )]);
+    assert_eq!(app.pagy.options_limit, Some(10));
+    assert!(app.pagy.options_frozen);
+    assert!(app.pagy.unmodeled_v43.is_empty(), "{:?}", app.pagy.unmodeled_v43);
+    assert_eq!(statements(&ledger), ["Searchkick.extend"], "{ledger:#?}");
+}

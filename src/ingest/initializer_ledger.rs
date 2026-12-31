@@ -276,7 +276,7 @@ const RECOGNIZERS: &[Recognizer] = &[
         reads: |p| super::gem_package_settings::extract(p.text.as_bytes(), PROBE).iter().any(|s| s.carried()),
     },
     Recognizer {
-        name: "pagy settings (Pagy::DEFAULT[:overflow] = for a pagy before 43)",
+        name: "pagy settings (Pagy::DEFAULT[:overflow]/[:limit] = for pagy 9; Pagy::OPTIONS[:limit] = / .freeze for pagy 43)",
         origins: INIT,
         levels: TOP_HOOK,
         reads: |p| {

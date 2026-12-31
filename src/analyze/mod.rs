@@ -121,6 +121,61 @@ use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol};
 use crate::ty::{FnTy, ParamKind, Row, Ty};
 
+/// Classification of a controller's `def pagy` wrapper (own or concern-spliced)
+/// for Pagy 43's wrapper allowlist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PagyWrapperKind {
+    /// `(collection, **vars)` (1 required positional + `**kwrest`, no other
+    /// formals): allowed for implicit `pagy(scope, ...)` calls only.
+    ImplicitOnly,
+    /// `(*args, **vars)`, `(*, **)`, or `(...)`: allowed for both implicit and
+    /// explicit paginator calls.
+    Forwarding,
+    /// Any other wrapper signature: refused for both implicit and explicit calls.
+    Unsupported,
+}
+
+impl PagyWrapperKind {
+    /// Combine two wrapper constraints across an inheritance chain; the more
+    /// restrictive constraint wins (`Unsupported` > `ImplicitOnly` > `Forwarding`).
+    pub(crate) fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unsupported, _) | (_, Self::Unsupported) => Self::Unsupported,
+            (Self::ImplicitOnly, _) | (_, Self::ImplicitOnly) => Self::ImplicitOnly,
+            (Self::Forwarding, Self::Forwarding) => Self::Forwarding,
+        }
+    }
+}
+
+fn classify_pagy_wrapper(action: &crate::dialect::Action) -> PagyWrapperKind {
+    use crate::dialect::AnonymousFormal;
+    if !action.opt_params.is_empty()
+        || !action.kw_params.is_empty()
+        || action.block_param.is_some()
+    {
+        return PagyWrapperKind::Unsupported;
+    }
+    let has_kwrest = action.kwrest_param.is_some()
+        || action.anonymous_formal == Some(AnonymousFormal::KeywordRest);
+    if action.anonymous_formal == Some(AnonymousFormal::Forwarding) {
+        return if action.params.fields.is_empty()
+            && action.rest_param.is_none()
+            && action.kwrest_param.is_none()
+        {
+            PagyWrapperKind::Forwarding
+        } else {
+            PagyWrapperKind::Unsupported
+        };
+    }
+    if action.params.fields.is_empty() && action.rest_param.is_some() && has_kwrest {
+        return PagyWrapperKind::Forwarding;
+    }
+    if action.params.fields.len() == 1 && action.rest_param.is_none() && has_kwrest {
+        return PagyWrapperKind::ImplicitOnly;
+    }
+    PagyWrapperKind::Unsupported
+}
+
 pub struct Analyzer {
     classes: HashMap<ClassId, ClassInfo>,
     /// Module lookup owner and escaped `self` values; dispatch keeps its original context.
@@ -242,6 +297,11 @@ pub struct Analyzer {
     /// Whether any source class/module/model defines an explicit `def as_json`
     /// instance method (distinct from ActiveRecord's synthesized `as_json`).
     app_defines_as_json: bool,
+    /// Per-controller Pagy 43 `def pagy` wrapper classification (own or concern-spliced).
+    pagy_wrappers: HashMap<ClassId, PagyWrapperKind>,
+    /// Default page size from `Pagy::OPTIONS[:limit]` (20 when unset), for the
+    /// Pagy 43 `items:` warning message.
+    pagy_default_limit: i64,
     /// Registered Data factories that use the generated initializer, so
     /// `.new` call-site types do not manufacture a source `initialize`.
     data_factories_without_custom_initialize: HashSet<ClassId>,
@@ -1840,6 +1900,20 @@ impl Analyzer {
                         && !m.name_span.is_synthetic()
                 })
             }),
+            pagy_wrappers: if app.gem_lock.as_ref().is_some_and(|l| l.has("pagy"))
+                && !crate::ingest::pagy_locked_before_43(app)
+            {
+                app.controllers
+                    .iter()
+                    .filter_map(|c| {
+                        let action = c.actions().find(|a| a.name.as_str() == "pagy")?;
+                        Some((c.name.clone(), classify_pagy_wrapper(action)))
+                    })
+                    .collect()
+            } else {
+                HashMap::default()
+            },
+            pagy_default_limit: app.pagy.options_limit.unwrap_or(20),
             data_factories_without_custom_initialize,
             strict_descendants_index: None,
             view_seeds: None,
@@ -1909,7 +1983,7 @@ impl Analyzer {
         } else {
             typer
         };
-        let typer = typer.with_class_factories(&self.class_factories).with_class_object_readers(&self.class_object_readers).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_names_by_action(!self.action_names.is_empty()).with_ractor_lowered(self.ractor_lowered).with_native_object_extend(self.native_object_extend).with_app_defines_as_json(self.app_defines_as_json);
+        let typer = typer.with_class_factories(&self.class_factories).with_class_object_readers(&self.class_object_readers).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_names_by_action(!self.action_names.is_empty()).with_ractor_lowered(self.ractor_lowered).with_native_object_extend(self.native_object_extend).with_app_defines_as_json(self.app_defines_as_json).with_pagy(&self.pagy_wrappers, self.pagy_default_limit);
         if self.source_indexed { typer.with_const_resolver(self.const_resolver.clone()) } else { typer }
     }
 
@@ -17755,7 +17829,7 @@ impl Analyzer {
     /// is measured on a copy. Destructured without `..`, so a new field has
     /// to be listed here; `Copy` fields own no heap.
     pub fn census_drop(self) -> HashMap<ClassId, ClassInfo> {
-        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, sidecar_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, action_names, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, strict_descendants_index, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, native_object_extend: _, app_defines_as_json: _, predicate_bodies, relation_params, class_object_params, class_object_readers, sole_includers } = self;
+        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, sidecar_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, action_names, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, strict_descendants_index, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, native_object_extend: _, app_defines_as_json: _, predicate_bodies, relation_params, class_object_params, class_object_readers, sole_includers, pagy_wrappers, pagy_default_limit: _ } = self;
         let mut freed: Vec<(&str, i64)> = vec![
             ("classes (kept)", crate::memory_census::live_delta(|| classes.clone())),
             ("module_self_types", crate::memory_census::freed_by(|| drop(module_self_types))),
@@ -17807,6 +17881,7 @@ impl Analyzer {
             ("class_object_params", crate::memory_census::freed_by(|| drop(class_object_params))),
             ("class_object_readers", crate::memory_census::freed_by(|| drop(class_object_readers))),
             ("sole_includers", crate::memory_census::freed_by(|| drop(sole_includers))),
+            ("pagy_wrappers", crate::memory_census::freed_by(|| drop(pagy_wrappers))),
         ];
         let total: i64 = freed.iter().map(|(_, bytes)| bytes).sum();
         freed.sort_by_key(|(name, bytes)| (-bytes, *name));
