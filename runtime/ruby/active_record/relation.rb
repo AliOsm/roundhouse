@@ -252,6 +252,9 @@ module ActiveRecord
       # association's name (`_inversed_from`); nil for any other relation.
       @inverse_owner = nil
       @inverse_name = nil
+      # The columns that have the owner's id and, for `as:`, its class.
+      @owner_key = nil
+      @owner_type = nil
       # The owner's own rows of it, when they were loaded, and what the list gives each of its records.
       @list_target = nil
       @list_seeds = @scope_attributes
@@ -2620,7 +2623,9 @@ module ActiveRecord
     # NULL. The key is read off this relation, not off the owner again: an owner
     # that is a call (`Cart.create!.items`) runs once. A key `where` did not
     # record says nothing of the owner.
-    def _null_without(key)
+    def _null_without(key, type = nil)
+      @owner_key = key
+      @owner_type = type
       return self unless @scope_attributes.fetch(key, true).nil?
       @unsaved_owner = true
       none!
@@ -5297,9 +5302,24 @@ module ActiveRecord
       created
     end
 
-    # A new record of the relation's: a given value wins over its scope's.
+    # A new record of the relation's: a given value wins over its scope's. In an owner's list no computed default waits,
+    # as Rails' `build_record` reads what the record changes.
     def new_in_scope(attributes)
-      @model.new(scope_attributes.merge(attributes))
+      made = @model.new(scope_attributes.merge(attributes))
+      unless list_owner.nil?
+        keep_owner(made, @owner_key)
+        keep_owner(made, @owner_type)
+        made._take_late_defaults
+      end
+      made
+    end
+
+    # The list's owner stands over whatever was given, as Rails assigns it once more (`Association#initialize_attributes`).
+    def keep_owner(made, key)
+      return nil if key.nil?
+      value = scope_attributes.fetch(key, nil)
+      made[key] = value unless value.nil? || made[key] == value
+      nil
     end
 
     # Rails' `find_or_create_by` — the first row matching `conditions`,
@@ -5377,7 +5397,10 @@ module ActiveRecord
     end
 
     def build(conditions)
-      new_in_scope(conditions)
+      built = new_in_scope(conditions)
+      # As in a list: an association's `build` comes here too.
+      built._take_late_defaults
+      built
     end
 
     # ---- SQL composition --------------------------------------------

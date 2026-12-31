@@ -12314,6 +12314,91 @@ fn mixes_in(
     out
 }
 
+/// The names of the writers (`def x=`) some of a model's records answer and the model itself does not define: a module it
+/// mixes in, a class it inherits from, or a subclass of it, which inherits its constructor, does.
+pub(crate) fn writers_from_elsewhere(app: &App) -> HashMap<ClassId, HashSet<Symbol>> {
+    use crate::dialect::{AccessorKind, MethodDef, MethodReceiver, MethodVisibility};
+    let index = SourceMethodIndex::new(app);
+    let written = |m: &MethodDef| {
+        let own = m.receiver == MethodReceiver::Instance
+            && m.visibility == MethodVisibility::Public
+            && matches!(m.kind, AccessorKind::Method)
+            && !m.name_span.is_synthetic();
+        let base = m.name.as_str().strip_suffix('=').filter(|_| own)?;
+        base.chars().all(|c| c.is_alphanumeric() || c == '_').then(|| Symbol::from(base))
+    };
+    let mut out: HashMap<ClassId, HashSet<Symbol>> = HashMap::default();
+    for owner in app.models.iter().map(|m| &m.name).chain(app.library_classes.iter().filter(|c| !c.is_module).map(|c| &c.name)) {
+        let mut models: Vec<ClassId> = Vec::new();
+        let mut found: HashSet<Symbol> = HashSet::default();
+        let mut seen: HashSet<ClassId> = HashSet::default();
+        let mut pending = vec![owner.clone()];
+        while let Some(class) = pending.pop() {
+            if !seen.insert(class.clone()) {
+                continue;
+            }
+            let Some(decls) = index.by_name.get(&class) else { continue };
+            if let Some(i) = decls.model {
+                let model = &app.models[i];
+                if class != *owner {
+                    found.extend(model.methods().filter_map(written));
+                }
+                pending.extend(model.parent.iter().map(|parent| stored_target(&class, parent, &index.classes)));
+                pending.extend(model_includes_in(model, &index.classes));
+                pending.extend(mixes_in(&model.body, "prepend", Some((&model.name, &index.classes))));
+                models.push(class);
+                continue;
+            }
+            for &i in &decls.library {
+                let lc = &app.library_classes[i];
+                found.extend(lc.methods().filter_map(written));
+                pending.extend(lc.parent.iter().map(|parent| stored_target(&class, parent, &index.classes)));
+                pending.extend(lc.includes().map(|include| stored_target(&class, include, &index.classes)));
+                for call in lc.calls() {
+                    let ExprNode::Send { recv: None, method, args, .. } = &*call.node else { continue };
+                    if method.as_str() == "prepend" {
+                        pending.extend(args.iter().filter_map(|arg| match &*arg.node {
+                            ExprNode::Const { path } => Some(stored_target(&class, &mixin_path_id(path), &index.classes)),
+                            _ => None,
+                        }));
+                    }
+                }
+            }
+        }
+        if !found.is_empty() {
+            for model in models {
+                out.entry(model).or_default().extend(found.iter().cloned());
+            }
+        }
+    }
+    out
+}
+
+/// Each library module that includes another, with every module it reaches so.
+pub(crate) fn modules_included_by_modules(app: &App) -> Vec<(ClassId, Vec<ClassId>)> {
+    let classes = source_class_names(app);
+    let mut includes: BTreeMap<String, Vec<ClassId>> = BTreeMap::new();
+    for lc in app.library_classes.iter().filter(|c| c.is_module) {
+        let targets: Vec<ClassId> = lc.includes().map(|include| stored_target(&lc.name, include, &classes)).collect();
+        if !targets.is_empty() {
+            includes.entry(lc.name.0.as_str().to_string()).or_default().extend(targets);
+        }
+    }
+    let reach = |module: &str| {
+        let mut reached: Vec<ClassId> = Vec::new();
+        let mut pending: Vec<ClassId> = includes[module].clone();
+        while let Some(next) = pending.pop() {
+            if next.0.as_str() == module || reached.contains(&next) {
+                continue;
+            }
+            pending.extend(includes.get(next.0.as_str()).into_iter().flatten().cloned());
+            reached.push(next);
+        }
+        reached
+    };
+    includes.keys().map(|module| (ClassId(Symbol::from(module.as_str())), reach(module))).collect()
+}
+
 fn source_class_names(app: &App) -> HashMap<ClassId, ()> {
     app.models
         .iter()

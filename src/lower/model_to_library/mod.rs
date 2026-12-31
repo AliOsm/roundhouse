@@ -24,6 +24,7 @@
 pub(crate) mod adapter_emit;
 pub(crate) mod primary_key_guard;
 mod clone_share;
+pub(crate) mod late_defaults;
 pub(crate) mod accessor_surface;
 pub(crate) mod schema;
 pub use schema::col_storage_name;
@@ -839,16 +840,19 @@ impl Drop for RequestFinderRegistryGuard<'_> {
 
 thread_local! {
     static MODULE_WRITERS: std::cell::RefCell<HashMap<String, Vec<Symbol>>> = std::cell::RefCell::new(HashMap::default());
+    static WRITERS_ELSEWHERE: std::cell::RefCell<HashMap<ClassId, crate::det::HashSet<Symbol>>> = std::cell::RefCell::new(Default::default());
 }
 
-/// The public writers (`def x=`) of each library module, for the mass assignment of the models that include them,
-/// held for the guard's life.
-pub(crate) struct ModuleWritersGuard(HashMap<String, Vec<Symbol>>);
+/// The public writers (`def x=`) of each library module, for the mass assignment of the models that include them, and
+/// the models that answer a writer they do not define, held for the guard's life.
+pub(crate) struct ModuleWritersGuard(HashMap<String, Vec<Symbol>>, HashMap<ClassId, crate::det::HashSet<Symbol>>);
 
 impl Drop for ModuleWritersGuard {
     fn drop(&mut self) {
         let previous = std::mem::take(&mut self.0);
         MODULE_WRITERS.with(|slot| *slot.borrow_mut() = previous);
+        let previous = std::mem::take(&mut self.1);
+        WRITERS_ELSEWHERE.with(|slot| *slot.borrow_mut() = previous);
     }
 }
 
@@ -866,7 +870,33 @@ pub(crate) fn share_module_writers(app: &crate::App) -> ModuleWritersGuard {
             }
         }
     }
-    ModuleWritersGuard(MODULE_WRITERS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), writers)))
+    // A module's records answer the writers of the modules it includes too.
+    let own = writers.clone();
+    for (module, reached) in crate::analyze::modules_included_by_modules(app) {
+        let more: Vec<Symbol> = reached.iter().filter_map(|m| own.get(m.0.as_str())).flatten().cloned().collect();
+        if more.is_empty() {
+            continue;
+        }
+        let list = writers.entry(module.0.as_str().to_string()).or_default();
+        for writer in more {
+            if !list.contains(&writer) {
+                list.push(writer);
+            }
+        }
+    }
+    let elsewhere = crate::analyze::writers_from_elsewhere(app);
+    ModuleWritersGuard(
+        MODULE_WRITERS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), writers)),
+        WRITERS_ELSEWHERE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), elsewhere)),
+    )
+}
+
+/// Whether a record of `model` or of a subclass may answer a writer from elsewhere than the model's own body: any, or
+/// that of `column`.
+pub(crate) fn has_writer_elsewhere(model: &ClassId, column: Option<&Symbol>) -> bool {
+    WRITERS_ELSEWHERE.with(|slot| {
+        slot.borrow().get(model).is_some_and(|writers| column.is_none_or(|column| writers.contains(column)))
+    })
 }
 
 pub(crate) fn included_module_writers(module: &str) -> Vec<Symbol> {
@@ -1400,6 +1430,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     };
     let mut out = Vec::new();
     for (mut methods, _, table, model) in all_methods {
+        self::late_defaults::apply(&mut methods, model, table, runtime_relation, &mut classes);
         if ruby_read_values && model.shares_attributes_with_clones {
             self::clone_share::apply(&mut methods, model, table, &mut classes);
         }

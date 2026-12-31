@@ -710,6 +710,7 @@ fn ingest_registered_model(
         enum_defaults,
         enum_validated,
         attribute_defaults: IndexMap::new(),
+        subclass_late_defaults: Default::default(),
         class_attr_defaults,
         lexical_shadows: {
             let mut shadows = enum_constants.shadowed_bare_names(&enum_owners, crate::lower::serialize::SHADOWABLE);

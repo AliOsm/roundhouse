@@ -203,7 +203,7 @@ end
     app.test_modules.push(tm);
 
     Analyzer::new(&app).analyze(&mut app);
-    apply_has_one_builder_lowering(&mut app);
+    apply_has_one_builder_lowering(&mut app, true);
 
     let test_out = emit_expr(&app.test_modules[0].tests[0].body);
     let models_out: String = emit_lowered_models(&app)

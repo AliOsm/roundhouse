@@ -368,6 +368,8 @@ fn lowered_model_lcs_with_param_binds(
         record_reads::apply(&mut lcs, app, &app.library_classes, &keeps_defaults, &keeps_defaults_hard);
         widen_cruby_dirty_predicates(&mut lcs);
     }
+    // Last: the passes above know a column's reader, writer and hydration by the ivar.
+    crate::lower::model_to_library::late_defaults::guard_ivars(&mut lcs, app);
     (lcs, params_specs)
 }
 

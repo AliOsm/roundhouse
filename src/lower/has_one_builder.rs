@@ -50,7 +50,7 @@ use crate::det::HashMap;
 /// owner key the foreign key matches — `primary_key:`, else `id`).
 type Builders = HashMap<ClassId, HashMap<Symbol, (ClassId, Symbol, Option<Symbol>, Symbol, Ty)>>;
 
-pub fn apply_has_one_builder_lowering(app: &mut App) {
+pub fn apply_has_one_builder_lowering(app: &mut App, runtime_relation: bool) {
     // Targets with native Ruby keyword dispatch (`--target ruby`) synthesize
     // `build_<name>`, `create_<name>`, `create_<name>!`, and `reload_<name>`
     // directly on the lowered model class so dynamic/untyped receivers,
@@ -94,6 +94,9 @@ pub fn apply_has_one_builder_lowering(app: &mut App) {
         return;
     }
 
+    let waiting = if runtime_relation { super::association_built::models_with_late_defaults(app) } else { Default::default() };
+    let table = &Table { builders: table, waiting };
+
     // Concern module → the single model that includes it, when there is
     // exactly one. `None` for a module two models share: see the header.
     let mut sole_includer: HashMap<ClassId, Option<ClassId>> = HashMap::default();
@@ -112,7 +115,7 @@ pub fn apply_has_one_builder_lowering(app: &mut App) {
         let mut body: Vec<_> = std::mem::take(&mut app.models[i].body);
         for item in &mut body {
             for e in model_item_exprs(item) {
-                rewrite(e, &table, Some(&owner));
+                rewrite(e, table, Some(&owner));
             }
         }
         app.models[i].body = body;
@@ -124,13 +127,13 @@ pub fn apply_has_one_builder_lowering(app: &mut App) {
             .get(&app.library_classes[i].name)
             .and_then(|o| o.clone());
         for method in app.library_classes[i].methods_mut() {
-            rewrite(&mut method.body, &table, owner.as_ref());
+            rewrite(&mut method.body, table, owner.as_ref());
         }
     }
 
     // Everything else — controllers, views, callbacks, tests: an implicit self
     // there is not a model, so only the explicit-receiver form applies.
-    super::for_each_forwarding_body(app, &mut |e| rewrite(e, &table, None));
+    super::for_each_forwarding_body(app, &mut |e| rewrite(e, table, None));
 }
 
 /// The expressions a model body item carries, for the owner-aware walk.
@@ -144,7 +147,13 @@ fn model_item_exprs(item: &mut crate::dialect::ModelBodyItem) -> Vec<&mut Expr> 
     }
 }
 
-fn rewrite(expr: &mut Expr, table: &Builders, self_owner: Option<&ClassId>) {
+struct Table {
+    builders: Builders,
+    /// The models with a default run at its first read (`association_built`).
+    waiting: crate::det::HashSet<ClassId>,
+}
+
+fn rewrite(expr: &mut Expr, table: &Table, self_owner: Option<&ClassId>) {
     expr.node.for_each_child_mut(&mut |c| rewrite(c, table, self_owner));
 
     let ExprNode::Send { recv, method, args, block: None, .. } = &*expr.node else {
@@ -163,7 +172,7 @@ fn rewrite(expr: &mut Expr, table: &Builders, self_owner: Option<&ClassId>) {
             None => return,
         },
     };
-    let Some(by_name) = table.get(owner) else { return };
+    let Some(by_name) = table.builders.get(owner) else { return };
 
     // `create_x!` before `create_x`: the bang name also starts with the
     // non-bang prefix, so testing the shorter one first would strip the
@@ -222,6 +231,7 @@ fn rewrite(expr: &mut Expr, table: &Builders, self_owner: Option<&ClassId>) {
     // (non-bang) answers an unsaved-but-present record when validation
     // fails, never nil, so there is no Nil arm on any of them.
     expr.ty = Some(Ty::Class { id: target.clone(), args: vec![].into() });
+    super::association_built::run_defaults(expr, &table.waiting);
 }
 
 /// The owner column the foreign key matches (`id`, or the association's
