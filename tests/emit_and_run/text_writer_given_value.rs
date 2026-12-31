@@ -12,6 +12,7 @@ const SCHEMA: &str = r#"  create_table "notes", force: :cascade do |t|
     t.text "body"
     t.string "code"
     t.string "plain"
+    t.references "note"
   end
 
   create_table "tickets", primary_key: "number", id: :string, force: :cascade do |t|
@@ -37,6 +38,10 @@ const NOTE: &str = r#"class Note < ApplicationRecord
   def code=(value)
     GIVEN << value
     self[:code] = value
+  end
+
+  def note_id=(value)
+    super
   end
 end
 "#;
@@ -118,6 +123,11 @@ read = [note.title, note.body]
 note.save!
 given << "x"
 check "the text it was given, changed after a read", [read, note.title, note.body, note.changed?], [["g", "g"], "g", "g", false]
+
+reply = Note.new(note_id: note.id)
+check "a reference is no text", [reply.note_id, reply.tap(&:save!).reload.note_id], [note.id, note.id]
+reply.update!(note_id: 5)
+check "nor in update!", reply.note_id, 5
 
 ticket = Ticket.new
 ticket.update!(number: 5, rank: 7, level: true)

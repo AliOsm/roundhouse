@@ -20851,7 +20851,11 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                             crate::schema::ColumnType::Decimal { .. } => "cast_decimal",
                             crate::schema::ColumnType::Boolean => "cast_boolean",
                             // Only where an app's writer hands it on: another text is cast before its writer is called.
-                            _ if crate::lower::model_to_library::schema::app_writer_casts_below(model, c) => "cast_string",
+                            crate::schema::ColumnType::String { .. } | crate::schema::ColumnType::Text
+                                if crate::lower::model_to_library::schema::app_writer_casts_below(model, c) =>
+                            {
+                                "cast_string"
+                            }
                             _ => return None,
                         };
                         Some((c.name.clone(), cast))
