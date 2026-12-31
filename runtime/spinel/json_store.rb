@@ -209,23 +209,14 @@ module RoundhouseJsonColumn
     ActiveSupport::JSON.encode_without_escape(hash)
   end
 
-  def self.give_store(value)
-    Held.new(dump_store(value), value, true)
-  end
-
   def self.hold_store(serialized, held)
-    return Held.new(serialized, load_store(serialized)) unless held && held.from.equal?(serialized)
-    held.given ? Held.new(serialized, load_store(dump_store(held.value))) : held
+    return held if held && held.from.equal?(serialized)
+    Held.new(serialized, load_store(serialized))
   end
 
   # Not Rails' NULL for an empty Hash: the store's writer here writes `{}`, and an empty store over NULL is no change.
   def self.settle_store(serialized, held)
     return serialized unless held && held.from.equal?(serialized)
-    if held.given
-      text = dump_store(held.value)
-      held.cast
-      return text
-    end
     value = held.value
     return serialized if serialized.nil? && value.empty?
     dumped = dump_store(value)

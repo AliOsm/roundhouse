@@ -5,8 +5,9 @@
 //! `new` leaves the column at what it starts from and sets `@__late_code`. Every read of the column's ivar in the
 //! model's methods goes through `_late_code`, which runs the default (`_take_late_code`) while the flag stands, and every
 //! write of the ivar takes the flag down. `_settle_held_columns`, which the save and `attributes` call, takes them all
-//! in column order. An STI subclass's default overrides `_declares_late_code` and `_take_late_code`
-//! (`lower::sti_subclass_callbacks`).
+//! in column order; `_take_late_defaults` does that alone, for a record an association builds (`lower::association_built`),
+//! one frozen or marshalled, and one a save refused. An STI subclass's default overrides `_declares_late_code` and
+//! `_take_late_code` (`lower::sti_subclass_callbacks`).
 //!
 //! Only where a runtime Relation is (Ruby, JRuby, Spinel): a strict target's constructor computes it still. A column that
 //! holds a decoded value, a `has_json` one and an enum keep the default their constructor writes.

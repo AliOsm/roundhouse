@@ -216,6 +216,27 @@ struct SubclassBase {
     base_writers: crate::det::HashSet<String>,
 }
 
+/// The bases of the subclasses whose default is to run at the first read, asked before [`apply_sti_subclass_callbacks`]
+/// has written it.
+pub(crate) fn bases_with_late_defaults(app: &App) -> Vec<ClassId> {
+    let declares = |call: &Expr| matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "attribute");
+    if !app.library_classes.iter().any(|lc| lc.calls().any(declares)) {
+        return Vec::new();
+    }
+    let tables = subclass_tables(app);
+    app.library_classes
+        .iter()
+        .filter_map(|lc| {
+            let base = tables.get(&lc.name)?;
+            let late = |call| {
+                subclass_column_default(call, lc.methods(), base)
+                    .is_some_and(|(name, default)| !matches!(&*default.node, ExprNode::Lit { .. }) && base.waits.contains(&name))
+            };
+            lc.calls().any(late).then(|| base.name.clone())
+        })
+        .collect()
+}
+
 /// Each model subclass's base, by subclass.
 fn subclass_tables(app: &App) -> crate::det::HashMap<ClassId, SubclassBase> {
     let bases: crate::det::HashMap<ClassId, ClassId> =

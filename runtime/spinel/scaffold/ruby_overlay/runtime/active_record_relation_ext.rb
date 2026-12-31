@@ -173,15 +173,18 @@ module ActiveRecord
 
     # The values a scope gives the records built in it. Merged with what a record is given itself, it keeps both: Rails
     # assigns the scope's first, and then the given ones in the order given (`pairs`: where a name is given twice, as a
-    # String and as a Symbol).
+    # String and as a Symbol). `list` has those of the owner's list the records are built in, `owner_key` the name of the
+    # owner's id.
     class ScopeValues < Hash
-      attr_accessor :scope, :given, :pairs
+      attr_accessor :scope, :given, :pairs, :list, :owner_key
 
       def merge(*others)
         given = others.first
         return super if others.length != 1 || block_given? || !given.respond_to?(:to_hash)
         merged = ScopeValues.new.update(self)
         merged.scope = self
+        merged.list = list
+        merged.owner_key = owner_key
         merged.given = []
         given = given.to_hash
         given.each do |name, value|
@@ -196,7 +199,13 @@ module ActiveRecord
     end
 
     def scope_attributes
-      @scope_attributes.empty? ? @scope_attributes : ScopeValues.new.update(@scope_attributes)
+      return @scope_attributes if @scope_attributes.empty?
+      values = ScopeValues.new.update(@scope_attributes)
+      unless list_owner.nil?
+        values.list = @list_seeds
+        values.owner_key = @owner_key || @__assoc_fk
+      end
+      values
     end
 
     def copy_scope_attributes(attrs)
@@ -503,7 +512,7 @@ module ActiveRecord
       merged = scope_attributes
       merged = merged.merge(attrs) if attrs.is_a?(Hash)
       rec = @model.new(merged)
-      rec._settle_held_columns if list_owner
+      rec._take_late_defaults if list_owner
       yield(rec) if block_given?
       add_in_list(rec)
     end
@@ -1243,7 +1252,7 @@ module ActiveRecord
       record = first
       return record unless record.nil?
       refuse_unsaved_owner
-      created = @model.new(scope_attributes.merge(attributes || {}))
+      created = new_in_scope(attributes || {})
       yield created if block_given?
       save_in_list(created, false)
       created
@@ -1254,7 +1263,7 @@ module ActiveRecord
       record = first
       return record unless record.nil?
       refuse_unsaved_owner
-      created = @model.new(scope_attributes.merge(attributes || {}))
+      created = new_in_scope(attributes || {})
       yield created if block_given?
       save_in_list(created, true)
       created
@@ -1700,8 +1709,8 @@ module ActiveRecord
           attrs[@__assoc_type_col] = @__assoc_type_val
         end
         rec = @model.new(attrs)
-        # Rails reads what the new record changes here, so a Hash given to two is each record's own.
-        rec._settle_held_columns
+        # Rails reads what the new record changes here, which runs its computed defaults.
+        rec._take_late_defaults
         if @inverse_owner && @inverse_name && @inverse_owner.respond_to?(:_set_inverse_from_queries)
           @inverse_owner._set_inverse_from_queries(@inverse_name, [rec])
         elsif @__assoc_owner.respond_to?(:_set_inverse_from_queries)
@@ -1719,7 +1728,7 @@ module ActiveRecord
         return rec
       end
       rec = @model.new(attrs)
-      rec._settle_held_columns if list_owner
+      rec._take_late_defaults if list_owner
       yield rec if block
       rec
     end
@@ -1733,7 +1742,7 @@ module ActiveRecord
       # Not `build`, whose record is added before it is saved: the save runs this association's callbacks around itself.
       if @__assoc_owner && @__assoc_name && @__assoc_owner.respond_to?(:"__own_#{@__assoc_name}")
         rec = @__assoc_owner.public_send(:"__own_#{@__assoc_name}", @model.new(scope_attributes.merge(conditions || {})))
-        rec._settle_held_columns
+        rec._take_late_defaults
         yield rec if block
         save_in_list(rec, bang)
         return rec

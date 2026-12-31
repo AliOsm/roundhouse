@@ -27,23 +27,14 @@ module RoundhouseJsonColumn
     dump_hstore(pairs)
   end
 
-  def self.give_hstore(value)
-    Held.new(cast_hstore(value), value, true)
-  end
-
   def self.hold_hstore(serialized, held)
-    return Held.new(serialized, load_hstore(serialized)) unless held && held.from.equal?(serialized)
-    held.given ? Held.new(serialized, load_hstore(cast_hstore(held.value))) : held
+    return held if held && held.from.equal?(serialized)
+    Held.new(serialized, load_hstore(serialized))
   end
 
   # Rails' `changed_in_place?` compares the Hashes: another order of the same keys is no change.
   def self.settle_hstore(serialized, held)
     return serialized unless held && held.from.equal?(serialized)
-    if held.given
-      text = cast_hstore(held.value)
-      held.cast
-      return text
-    end
     return serialized if load_hstore(serialized) == held.value
     held.from = dump_hstore(held.value)
   end
@@ -51,7 +42,7 @@ module RoundhouseJsonColumn
   # A saved record's held value: Rails reads the attribute anew from what it wrote, so `false` set in place is
   # "false" and a Symbol key a String. nil has the next read load it.
   def self.reread_hstore(serialized, held)
-    return held unless held && !held.given && held.from.equal?(serialized)
+    return held unless held && held.from.equal?(serialized)
     load_hstore(serialized) == held.value ? held : nil
   end
 

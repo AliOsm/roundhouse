@@ -434,15 +434,24 @@ module ActiveRecord
       given
     end
 
+    # A model with a writer of the app's for a column defines its own.
+    def _columns_written_by_app = []
+
     # Rails assigns each value that is no Hash in turn, and then the Hash ones, the last of a name's. A name's last value
-    # is read from `given`: an association sets its key there.
+    # is read from `given`: an association sets its key there. A value another replaces is left out where no writer of the
+    # app's would be told: Rails does not cast it, and the generated writer might refuse it.
     def _each_pair_given(given, pairs)
       last = {}
-      pairs.each_with_index { |(name, _), at| last[name] = at }
       hashes = {}
       pairs.each_with_index do |(name, value), at|
-        value = given[name] if last[name] == at
-        value.is_a?(Hash) ? hashes[name] = value : yield(name, value)
+        last[name] = at
+        hashes[name] = value if value.is_a?(Hash)
+      end
+      pairs.each_with_index do |(name, value), at|
+        next if value.is_a?(Hash)
+        replaced = last[name] != at || hashes.key?(name)
+        next if replaced && self.class.column_names.include?(name.to_s) && !_columns_written_by_app.include?(name)
+        yield name, last[name] == at ? given[name] : value
       end
       hashes.each { |name, value| yield name, value }
       nil
@@ -462,17 +471,31 @@ module ActiveRecord
       if given.is_a?(ActiveRecord::Relation::ScopeValues)
         names = given.given || []
         scope = given.scope || given
-        scope.each_key { |name| yield name.to_sym, scope }
+        scope.each_key { |name| yield name.to_s.to_sym, scope }
         if given.pairs
           _each_pair_given(given, given.pairs) { |name, value| yield name, { name => value } }
+          _each_list_value_lost(given, scope) { |name| yield name, scope }
           return
         end
       end
       hashes, others = names.partition { |name| given[name].is_a?(Hash) }
       # Not `given`: permitted params keep the names as Strings and read either.
-      others.each { |name| yield name.to_sym, attrs }
-      hashes.each { |name| yield name.to_sym, attrs }
+      others.each { |name| yield name.to_s.to_sym, attrs }
+      hashes.each { |name| yield name.to_s.to_sym, attrs }
+      _each_list_value_lost(given, scope) { |name| yield name, scope } if scope
       nil
+    end
+
+    # What the owner's list gives its records and the given values took: the owner's id always, another where the record
+    # has none. Rails assigns those once more (`Association#initialize_attributes`).
+    def _each_list_value_lost(given, scope)
+      return if given.list.nil?
+      given.list.each_key do |name|
+        value = scope[name]
+        next if value.nil?
+        held = instance_variable_get(:"@#{name}")
+        yield name if name == given.owner_key ? held != value : held.nil? && !given.given&.include?(name)
+      end
     end
 
     # A permitted `<Resource>Params` keeps the names as Strings.
@@ -489,8 +512,8 @@ module ActiveRecord
         attrs.update(last)
         return
       end
-      given.each { |name, value| yield name.to_sym unless value.is_a?(Hash) }
-      given.each { |name, value| yield name.to_sym if value.is_a?(Hash) }
+      given.each { |name, value| yield name.to_s.to_sym unless value.is_a?(Hash) }
+      given.each { |name, value| yield name.to_s.to_sym if value.is_a?(Hash) }
       nil
     end
 
@@ -1967,19 +1990,15 @@ module ActiveRecord
       end
     end
 
-    # A model with an `attribute` default run at its first read defines its own two: not run at all (what a new record's
-    # changes are read against has none of its own), and each run now.
+    # A model with an `attribute` default run at its first read defines its own: not run at all, as what a new record's
+    # changes are read against has none of its own.
     def _drop_late_defaults
-      nil
-    end
-
-    def _take_late_defaults
       nil
     end
 
     # Not left to a read of the frozen record, which could not keep them.
     def freeze
-      _settle_held_columns unless frozen?
+      _take_late_defaults
       super
     end
 
@@ -1987,14 +2006,6 @@ module ActiveRecord
     def clone(freeze: nil)
       _take_late_defaults unless respond_to?(:__share_columns)
       super
-    end
-
-    alias_method :_shared_clear_attribute_change, :clear_attribute_change
-
-    # Against the column defaults, as a new record's changes are read: the other attributes keep theirs.
-    def clear_attribute_change(name)
-      @__last_saved_attributes = self.class._new_record_defaults_snapshot if new_record? && _dirty_baseline.nil?
-      _shared_clear_attribute_change(name)
     end
 
     SCALAR_DIRTY_KINDS = {
@@ -4482,7 +4493,7 @@ module ActiveRecord
     end
 
     def inspect
-      _settle_held_columns unless frozen?
+      _take_late_defaults
       filters = self.class.filter_attributes
       return super if filters.nil? || filters.empty?
       attrs = attributes

@@ -336,14 +336,13 @@ pub(crate) fn condition_name(attr: &Symbol) -> Symbol {
 /// check and the cast read one call's answer.
 pub(crate) const NORMALIZED_LOCAL: &str = "normalized";
 
-pub(crate) fn normalizes_attribute(model: &Model, attr: &Symbol) -> bool {
-    normalizations(model).contains_key(attr)
-}
-
 /// The column writer's right-hand side for a normalized attribute:
 /// `Model._normalize_<attr>(value)`.
 pub(crate) fn normalized_write(model: &Model, attr: &Symbol, value: Expr) -> Option<Expr> {
-    normalizes_attribute(model, attr).then(|| call_normalizer(&model.name, attr, value))
+    if !normalizations(model).contains_key(attr) {
+        return None;
+    }
+    Some(call_normalizer(&model.name, attr, value))
 }
 
 pub(crate) fn call_normalizer(model: &ClassId, attr: &Symbol, value: Expr) -> Expr {

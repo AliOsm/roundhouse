@@ -6310,7 +6310,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
 
     let mut generated: Vec<LibraryClass> = Vec::new();
     let builders = &NamedBuilders::of(&app.sources);
-    let holding = &crate::lower::association_built::holding_models(app);
+    let waiting = &crate::lower::association_built::models_with_late_defaults(app);
     for lc in lcs.iter_mut() {
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
         let mut assocs: Vec<(Symbol, ClassId, Symbol, Symbol, Option<Symbol>, Option<Symbol>, crate::dialect::Dependent, Span)> = Vec::new();
@@ -6350,7 +6350,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                 span,
             ));
         }
-        let belongs = belongs_to_builders(model, builders, holding);
+        let belongs = belongs_to_builders(model, builders, waiting);
         if assocs.is_empty() && belongs.is_empty() {
             continue;
         }
@@ -6403,7 +6403,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
             };
             let unstage = unstage_nested(model, n);
             let read = kept_reader(model, &name);
-            let cast_line = if holding.contains(&target) { SETTLE_BUILT } else { "" };
+            let run_line = if waiting.contains(&target) { RUN_BUILT } else { "" };
             let mut src = String::new();
             // Not the model class itself: as Rails' GeneratedAssociationMethods, a module the model includes first, so
             // the model's own def and its concerns override a builder and reach it through `super`.
@@ -6428,7 +6428,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
-                 {cast_line}\
+                 {run_line}\
                  {inverse_line}\
                  \x20   yield(record) if block_given?\n\
                  \x20   __replace_{n}(record)\n\
@@ -6442,7 +6442,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
-                 {cast_line}\
+                 {run_line}\
                  {inverse_line}\
                  \x20   yield(record) if block_given?\n\
                  \x20   record.save\n\
@@ -6456,7 +6456,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
-                 {cast_line}\
+                 {run_line}\
                  {inverse_line}\
                  \x20   yield(record) if block_given?\n\
                  \x20   saved = record.save\n\
@@ -6508,8 +6508,8 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
     lcs.extend(generated);
 }
 
-/// Rails' `build_record` reads what the record changes, which casts a Hash it was given (`lower::association_built`).
-const SETTLE_BUILT: &str = "    record._settle_held_columns\n";
+/// Rails' `build_record` reads what the record changes, which runs its computed defaults (`lower::association_built`).
+const RUN_BUILT: &str = "    record._take_late_defaults\n";
 
 /// The reader a builder of association `name` calls: the generated one, whether or not the model writes its own.
 fn kept_reader(model: &crate::dialect::Model, name: &Symbol) -> String {
@@ -6530,7 +6530,7 @@ fn unstage_nested(model: &crate::dialect::Model, n: &str) -> String {
 
 /// A belongs_to's `build_<name>`, `create_<name>`, `create_<name>!`, `reload_<name>` and `reset_<name>`, as modules of
 /// source. The writer holds an unsaved record and the owner's save saves it (`apply_belongs_to_autosave`).
-fn belongs_to_builders(model: &crate::dialect::Model, builders: &NamedBuilders<'_>, holding: &crate::det::HashSet<ClassId>) -> Vec<(String, Span)> {
+fn belongs_to_builders(model: &crate::dialect::Model, builders: &NamedBuilders<'_>, waiting: &crate::det::HashSet<ClassId>) -> Vec<(String, Span)> {
     use crate::dialect::Association;
     let owner = model.name.0.as_str();
     let mut out: Vec<(Symbol, String, Span)> = Vec::new();
@@ -6544,7 +6544,7 @@ fn belongs_to_builders(model: &crate::dialect::Model, builders: &NamedBuilders<'
         {
             continue;
         }
-        let cast_line = if holding.contains(target) { SETTLE_BUILT } else { "" };
+        let run_line = if waiting.contains(target) { RUN_BUILT } else { "" };
         let target = target.0.as_str().trim_start_matches("::");
         let unstage = unstage_nested(model, n);
         let read = kept_reader(model, name);
@@ -6552,7 +6552,7 @@ fn belongs_to_builders(model: &crate::dialect::Model, builders: &NamedBuilders<'
             "    merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
              \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
              \x20   record = ::{target}.new(merged)\n\
-             {cast_line}\
+             {run_line}\
              \x20   yield(record) if block_given?\n"
         );
         let src = format!(
@@ -20827,7 +20827,7 @@ pub(crate) fn apply_boolean_lowering(lcs: &mut [LibraryClass], app: &App) {
 pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &App) {
     apply_enum_raw_input_lowering(lcs, app);
     apply_string_keyed_attrs_lowering(lcs, app);
-    apply_marshal_of_held(lcs, app);
+    apply_marshal_of_late_defaults(lcs, app);
     apply_datetime_text_cast_lowering(lcs, app);
     apply_dynamic_human_attribute_name(lcs, app);
     apply_model_filter_attributes(lcs, app);
@@ -21322,17 +21322,27 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
     }
 }
 
-/// `Marshal` writes a record's ivars: a default not run yet would be run by each copy, and a value held as it was given
-/// is the caller's object. Rails writes the attributes' values.
-fn apply_marshal_of_held(lcs: &mut [LibraryClass], app: &App) {
-    let holding = crate::lower::association_built::holding_models(app);
-    for model in app.models.iter().filter(|model| holding.contains(&model.name)) {
+/// `Marshal` writes a record's ivars, so a default not run yet runs first: each copy would run its own. Rails writes the
+/// attributes' values.
+fn apply_marshal_of_late_defaults(lcs: &mut [LibraryClass], app: &App) {
+    let waiting = crate::lower::association_built::models_with_late_defaults(app);
+    if waiting.is_empty() {
+        return;
+    }
+    let methods = crate::analyze::SourceMethodIndex::new(app);
+    for model in app.models.iter().filter(|model| waiting.contains(&model.name)) {
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else { continue };
-        if lc.methods().any(|m| matches!(m.name.as_str(), "marshal_dump" | "marshal_load" | "_dump")) {
-            continue;
-        }
-        let source = "def marshal_dump\n  _settle_held_columns unless frozen?\n  instance_variables.to_h { |name| [name, instance_variable_get(name)] }\nend\n\
-                      def marshal_load(values)\n  values.each { |name, value| instance_variable_set(name, value) }\nend\n";
+        let own = |names: &[&str]| lc.methods().any(|m| m.receiver == MethodReceiver::Instance && names.contains(&m.name.as_str()));
+        let source = if own(&["marshal_dump", "marshal_load", "_dump"]) {
+            ""
+        } else if methods.instance_method(&model.name, "marshal_dump") {
+            "def marshal_dump\n  _take_late_defaults\n  super\nend\n"
+        } else if methods.instance_method(&model.name, "_dump") {
+            "def _dump(level)\n  _take_late_defaults\n  super\nend\n"
+        } else {
+            "def marshal_dump\n  _take_late_defaults\n  instance_variables.to_h { |name| [name, instance_variable_get(name)] }\nend\n\
+             def marshal_load(values)\n  values.each { |name, value| instance_variable_set(name, value) }\nend\n"
+        };
         for mut method in crate::runtime_src::parse_methods(source).expect("the Marshal methods parse") {
             method.enclosing_class = Some(lc.name.0.clone());
             lc.add_method(method);

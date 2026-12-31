@@ -252,6 +252,8 @@ module ActiveRecord
       # association's name (`_inversed_from`); nil for any other relation.
       @inverse_owner = nil
       @inverse_name = nil
+      # The column that has the owner's id.
+      @owner_key = nil
       # The owner's own rows of it, when they were loaded, and what the list gives each of its records.
       @list_target = nil
       @list_seeds = @scope_attributes
@@ -2590,6 +2592,7 @@ module ActiveRecord
     # that is a call (`Cart.create!.items`) runs once. A key `where` did not
     # record says nothing of the owner.
     def _null_without(key)
+      @owner_key = key
       return self unless @scope_attributes.fetch(key, true).nil?
       @unsaved_owner = true
       none!
@@ -5262,9 +5265,25 @@ module ActiveRecord
       created
     end
 
-    # A new record of the relation's: a given value wins over its scope's.
+    # A new record of the relation's: a given value wins over its scope's. In an owner's list no computed default waits,
+    # as Rails' `build_record` reads what the record changes.
     def new_in_scope(attributes)
-      @model.new(scope_attributes.merge(attributes))
+      made = @model.new(scope_attributes.merge(attributes))
+      unless list_owner.nil?
+        keep_in_list(made, attributes)
+        made._take_late_defaults
+      end
+      made
+    end
+
+    # The list's own values stand where the record has none, and the owner's id over whatever was given, as Rails assigns
+    # them once more (`Association#initialize_attributes`).
+    def keep_in_list(made, attributes)
+      scope_attributes.each do |name, value|
+        next if value.nil? || !@list_seeds.key?(name) || made[name] == value
+        made[name] = value if name == @owner_key || (made[name].nil? && !attributes.key?(name))
+      end
+      nil
     end
 
     # Rails' `find_or_create_by` — the first row matching `conditions`,
@@ -5343,8 +5362,8 @@ module ActiveRecord
 
     def build(conditions)
       built = new_in_scope(conditions)
-      # Not left as given, as Rails' `build_record` leaves nothing uncast (an association's `build` comes here too).
-      built._settle_held_columns
+      # As in a list: an association's `build` comes here too.
+      built._take_late_defaults
       built
     end
 

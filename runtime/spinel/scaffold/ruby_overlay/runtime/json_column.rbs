@@ -4,14 +4,7 @@ module RoundhouseJsonColumn
   def self.load_store: (String? serialized) -> Hash[String, untyped]
   def self.dump_store: (untyped value) -> String
   def self.hold: (String? serialized, Held? held) -> Held
-  def self.give_store: (untyped value) -> Held
   def self.hold_store: (String? serialized, Held? held) -> Held
-  def self.give: (untyped value) -> Held
-  def self.give_coded: (untyped coder, untyped value) -> Held
-  def self.give_as: (untyped given, String? text) -> Held
-  def self.mark: (untyped value) -> String?
-  def self.plain?: (untyped value, Hash[untyped, bool] seen) -> bool
-  def self.given?: (String? serialized, Held? held) -> bool
   def self.dup_held: (Held? held) -> Held?
   def self.settle: (String? serialized, Held? held) -> String?
   def self.settle_serialized: (String? serialized, Held? held) -> String?
@@ -23,11 +16,7 @@ module RoundhouseJsonColumn
 
   class Held
     attr_reader value: untyped
-    attr_reader given: bool
-    attr_reader mark: String?
     attr_accessor from: String?
-    def initialize: (String? from, untyped value, ?bool given, ?String? mark) -> void
-    def as_given?: () -> bool
-    def cast: () -> nil
+    def initialize: (String? from, untyped value) -> void
   end
 end

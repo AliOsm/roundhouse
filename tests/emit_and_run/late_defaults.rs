@@ -1,6 +1,5 @@
-//! What a record does not do at the write but at the first read or save, as Rails: cast the object a decoded column was
-//! given, and run an `attribute` default. And a name given both as a String and as a Symbol, assigned twice.
-//! [`CHECKS`] runs on Rails and on Spinel too.
+//! An `attribute` default that runs code waits for the attribute's first read or the save, as in Rails, and a name given
+//! both as a String and as a Symbol is assigned twice. [`CHECKS`] runs on Rails and on Spinel too.
 
 #[path = "../support/prerequisite.rs"]
 mod prerequisite;
@@ -22,10 +21,6 @@ const SCHEMA: &str = r#"  create_table "rooms", force: :cascade do |t|
     t.string "name"
     t.json "prefs"
     t.text "notes"
-    t.text "tags"
-    t.text "bag"
-    t.json "norm"
-    t.text "tally"
     t.json "seed"
     t.string "code"
     t.integer "size"
@@ -49,6 +44,7 @@ const SCHEMA: &str = r#"  create_table "rooms", force: :cascade do |t|
     t.json "prefs"
     t.boolean "halt"
     t.integer "count"
+    t.date "day"
   end
 
   create_table "plates", force: :cascade do |t|
@@ -62,15 +58,30 @@ const SCHEMA: &str = r#"  create_table "rooms", force: :cascade do |t|
   create_table "logs", force: :cascade do |t|
     t.string "name"
   end
+
+  create_table "gauges", force: :cascade do |t|
+    t.integer "room_id"
+    t.string "type"
+    t.string "name"
+    t.integer "score"
+    t.integer "size"
+    t.date "day"
+    t.boolean "lit"
+    t.json "prefs"
+    t.string "code"
+  end
+
+  create_table "bolts", force: :cascade do |t|
+    t.string "type"
+    t.integer "room_id"
+    t.string "name"
+    t.string "code"
+  end
 "#;
 
 const LAMP: &str = r##"class Lamp < ApplicationRecord
   belongs_to :room, optional: true
   serialize :notes, coder: JSON
-  serialize :tags, type: Array, coder: YAML
-  store :bag, accessors: [:hue], coder: JSON
-  serialize :tally, coder: Tally
-  normalizes :norm, with: ->(value) { Log.said("norm", value.reject { |key, _| key == "drop" }) }
   normalizes :seed, with: ->(value) { value || { "s" => 1 } }, apply_to_nil: true
   normalizes :code, with: ->(value) { value.strip }
   attribute :code, default: -> { Log.said("code", " c ") }
@@ -97,37 +108,12 @@ const LAMP: &str = r##"class Lamp < ApplicationRecord
     self.code = value
   end
 
-  def fill_prefs
-    given = (self.prefs ||= { "a" => 1 })
-    given["b"] = 2
-    prefs
-  end
-
-  def fill_notes
-    (self.notes ||= {})["k"] = "v"
-    notes
-  end
-
-  def fill_norm
-    (self.norm ||= { "drop" => 1 })["k"] = "v"
-    norm
-  end
-
-  def fill_after_a_read
-    given = (self.prefs ||= { "a" => 1 })
-    prefs
-    given["late"] = 1
-    prefs
-  end
-
-  def fill_symbol
-    given = (self.prefs ||= { a: 1 })
-    given[:b] = 2
-    [given.keys, prefs]
-  end
-
   def grow
     self.size += 1
+  end
+
+  def self.created_or_found(name)
+    create_or_find_by(name: name) { |lamp| lamp.code = "z" }
   end
 
   def kept = clone
@@ -153,9 +139,6 @@ const LOG: &str = "class Log < ApplicationRecord\n  def self.said(name, value)\n
 const LINK: &str = "class Link < ApplicationRecord\n  belongs_to :room, optional: true\n  belongs_to :lamp, optional: true\nend\n";
 
 const BADGE: &str = "class Badge < ApplicationRecord\n  belongs_to :room, optional: true\nend\n";
-
-/// A coder of the app's.
-const TALLY: &str = "class Tally\n  def self.dump(value)\n    Log.said(\"dump\", JSON.generate(value))\n  end\n\n  def self.load(text)\n    text.nil? ? {} : JSON.parse(text)\n  end\nend\n";
 
 /// Writers a model does not define itself: a concern's concern has one, and a subclass.
 const NICKED: &str = "module Nicked\n  def nick=(value)\n    self.name = \"#{name}#{value}\"\n  end\nend\n";
@@ -183,40 +166,98 @@ const WIRE: &str = r#"class Wire < ApplicationRecord
   attribute :code, default: -> { "d".dup }
   attribute :count, default: -> { 2 + 3 }
   validates :count, numericality: true, allow_nil: true
-  before_save { throw :abort if halt }
+  def counted(count) = update_attribute!(:count, count)
+
+  before_save do
+    raise "refused" if code == "raise!"
+    throw :abort if halt
+  end
 
   def try_save = save(validate: false)
 end
 "#;
 
+/// What a writer of a concern's and of a subclass's is given, and a hook an abstract parent has.
+const HEARD: &str = r#"module Heard
+  def score=(value)
+    super(value.is_a?(String) ? value.delete(",") : value)
+  end
+
+  def size=(value)
+    self[:size] = value
+  end
+
+  def lit=(value)
+    write_attribute(:lit, value)
+  end
+end
+"#;
+const GAUGE_BASE: &str = r#"class GaugeBase < ApplicationRecord
+  self.abstract_class = true
+
+  def marshal_dump = [name, code]
+
+  def marshal_load(values)
+    @restored = values
+  end
+
+  attr_reader :restored
+end
+"#;
+const GAUGE: &str = r#"class Gauge < GaugeBase
+  include Heard
+  belongs_to :room, optional: true
+  attribute :code, default: -> { Log.said("gauge", "g") }
+  after_initialize { freeze if new_record? && name == "frozen" }
+end
+"#;
+const DIAL: &str = r#"class Dial < Gauge
+  def lit=(value)
+    self.name = value.inspect
+    super
+  end
+end
+"#;
+/// A subclass alone has the default, and its base holds nothing.
+const BOLT: &str = "class Bolt < Badge2\n  attribute :code, default: -> { Log.said(\"code\", \"c\") }\nend\n";
+const BADGE2: &str = "class Badge2 < ApplicationRecord\n  self.table_name = \"bolts\"\n  belongs_to :room, optional: true\nend\n";
 const ROOM: &str = r#"class Room < ApplicationRecord
   has_one :badge
   has_many :lamps
   has_many :links
   has_many :linked, through: :links, source: :lamp
   has_one :star, class_name: "Lamp"
+  has_many :gauges
+  has_many :wires
+  has_many :bolts
+  accepts_nested_attributes_for :bolts
 
-  def built_with(given)
-    first = lamps.build(prefs: given)
-    given["k"] = 1
-    [first.prefs, lamps.build(prefs: given).prefs]
+  def built(way)
+    list = lamps.where(name: "n")
+    case way
+    when "build" then lamps.build
+    when "block" then lamps.build { |lamp| lamp.name = Log.taken.join(" ") }
+    when "narrowed" then lamps.where(name: "n").new
+    when "local" then list.new
+    when "one" then build_star
+    when "through" then linked.build
+    end
   end
 
-  def built_with_a_block(given)
-    lamps.build(prefs: given) { |lamp| lamp.name = given["k"] = "b" }
+  def created_in_a_list(given) = wires.where(code: "z!").create(given).room_id
+
+  def built_in_a_narrowed_list(given) = gauges.where(name: "n").new(given).room_id
+
+  def built_without_a_room
+    [gauges.where(name: "n").new(room: nil), gauges.where(name: "none").first_or_create("room" => nil, room: nil)].map(&:room_id)
   end
 
-  def built_in_a_list(given)
-    lamp = lamps.where(name: "n").new(prefs: given)
-    given["k"] = 1
-    lamp.prefs
+  # Whether a default ran before the block did.
+  def first_or_made
+    lamps.where(name: "first").first_or_create { |lamp| lamp.name = Log.taken.length.to_s }.name
   end
 
-  def star_with(given)
-    star = build_star(prefs: given)
-    given["k"] = 1
-    star.prefs
-  end
+  def built_frozen = [gauges.build(name: "frozen", prefs: { "a" => 1 }).frozen?, gauges.where(name: "frozen").new(prefs: {}).frozen?]
 end
 "#;
 
@@ -225,46 +266,10 @@ const CHECKS: &str = r##"def check(name, got, wanted)
 end
 
 ALL = %w[code size must lit seen_at]
-given = { "a" => 1 }
-lamp = Lamp.new
-lamp.prefs = given
-given["b"] = 2
-check "changed before a read", lamp.prefs, { "a" => 1, "b" => 2 }
-given["c"] = 3
-check "changed after a read", lamp.prefs, { "a" => 1, "b" => 2 }
-given = { "a" => 1 }
-lamp = Lamp.new(prefs: given)
-given["b"] = 2
-lamp.save!
-given["c"] = 3
-check "changed before a save", [lamp.prefs, Lamp.find(lamp.id).prefs], [{ "a" => 1, "b" => 2 }, { "a" => 1, "b" => 2 }]
-given = { "drop" => 1 }
-lamp = Lamp.new
-lamp.norm = given
-given["k"] = 1
-check "normalized at the read", [lamp.norm, given], [{ "k" => 1 }, { "drop" => 1, "k" => 1 }]
-given = { "drop" => 1 }
-lamp = Lamp.new
-lamp.norm = given
-given["k"] = 1
-lamp.save!
-check "normalized at the save", Lamp.find(lamp.id).norm, { "k" => 1 }
-given = {}
-lamp = Lamp.new(notes: given)
-copy = lamp.dup
-given["k"] = 1
-check "a copy has its own", [lamp.notes, copy.notes], [{ "k" => 1 }, {}]
-given = {}
-lamp = Lamp.new(prefs: given, name: "much too long")
-check "refused", lamp.save, false
-given["k"] = 1
-check "changed after a failed save", lamp.prefs, {}
-check "filled", [Lamp.new.fill_prefs, Lamp.new.fill_notes, Lamp.new.fill_norm], [{ "a" => 1, "b" => 2 }, { "k" => "v" }, { "k" => "v" }]
-check "filled after a read", Lamp.new.fill_after_a_read, { "a" => 1 }
-check "filled by Symbols", Lamp.new.fill_symbol, [[:a, :b], { "a" => 1, "b" => 2 }]
 room = Room.create!(title: "r")
-check "built with one Hash", [room.built_with({}), room.star_with({})], [[{}, { "k" => 1 }], {}]
 
+# Rails computes the class's `column_defaults` once, at the first `new` of a model with subclasses.
+Lamp.new
 Log.taken
 lamp = Lamp.new
 check "not run by new", Log.taken, []
@@ -326,26 +331,8 @@ check "no association given", [wire.room_id, wire.owner_id, wire.owner_type, wir
 wire = Wire.new
 wire.room = room
 check "an association assigned", [wire.room_id == room.id, Log.taken], [true, []]
-given = {}
-wire = Wire.new(halt: true, prefs: given)
+wire = Wire.new(halt: true)
 check "halted", [wire.try_save, Log.taken], [false, ["room"]]
-given["k"] = 1
-check "changed after it was halted", wire.prefs, {}
-
-lamp = Lamp.new(norm: { "drop" => 1, "k" => [1] })
-check "normalized once", [lamp.norm, lamp.norm, Log.taken], [{ "k" => [1] }, { "k" => [1] }, ["norm"]]
-lamp = Lamp.new(tally: { "a" => 1 })
-check "dumped once", [lamp.tally, Log.taken], [{ "a" => 1 }, ["dump"]]
-given = { "a" => { "b" => [1] } }
-lamp = Lamp.new(tally: given)
-given["a"]["b"] << 2
-check "changed inside", lamp.tally, { "a" => { "b" => [1, 2] } }
-given = { "a" => { "b" => [1] } }
-lamp = Lamp.new(tally: given, norm: given)
-given["a"]["b"] << 2
-lamp.save!
-found = Lamp.find(lamp.id)
-check "changed inside before a save", [found.tally, found.norm], [{ "a" => { "b" => [1, 2] } }, { "a" => { "b" => [1, 2] } }]
 
 check "a concern's writer in turn", [Sign.new(nick: "x", name: "b").name, Sign.new(name: "b", nick: "x").name], %w[b bx]
 sign = Sign.create!(name: "o")
@@ -355,24 +342,67 @@ sign.update!(name: "c", nick: "x")
 check "updated in turn the other way", Sign.find(sign.id).name, "cx"
 check "a subclass's writer, where given", [Arrow.new(name: "b").name, Arrow.new.name], ["b>", nil]
 check "a subclass's writer of a serialized column", [Spot.new(notes: { "a" => 1 }).notes, Spot.new.notes], [{ "a" => 1 }, nil]
+other = Room.create!(title: "other")
+check "created in an owner's list", [{ room: nil }, { room: other }, { room_id: other.id }, { room: other, room_id: nil }].map { |given| room.created_in_a_list(given) }, [room.id] * 4
+wire = Wire.new("code" => "x", "day" => "2026-01-02")
+check "by Strings, a date by its text", [wire.code, wire.day.to_s, Wire.new(day: "").day.nil?], ["x!", "2026-01-02", true]
+wire.assign_attributes(day: "2026-01-03")
+wire.save!
+check "a date assigned by its text", Wire.find(wire.id).day.to_s, "2026-01-03"
+wire.update(day: "2026-01-04")
+check "a date updated by its text", Wire.find(wire.id).day.to_s, "2026-01-04"
+Log.taken
+created = Lamp.created_or_found("cf")
+check "a default a block's write replaces", [created.code, Log.taken.include?("code")], ["z", false]
 check "a subclass's writer in turn", [Arrow.new(nick: "x", name: "b").name, Arrow.new(name: "b", nick: "x").name], %w[b> b>x>]
+Log.taken
+%w[build narrowed local one].each do |way|
+  room.built(way)
+  check "run where the list builds it: #{way}", Log.taken, ALL
+end
+check "run ahead of the block", [room.built("block").name, Log.taken], [ALL.join(" "), []]
 "##;
 
 /// What Spinel has no counterpart of: String keys beside Symbols, Dirty of a new record, and records Ruby itself reads.
-const RUBY_CHECKS: &str = r##"check "no number", [Wire.new(count: "abc").valid?, Wire.new(count: "7").valid?, Wire.new(count: "abc").save], [false, true, false]
+const RUBY_CHECKS: &str = r##"wire.update("day" => "2026-01-05")
+check "updated by a String", Wire.find(wire.id).day.to_s, "2026-01-05"
+check "a concern's writer is given what was given", [Gauge.new(score: "1,234").score, Gauge.create!(score: "1,234").reload.score], [1234, 1234]
+gauge = Gauge.create!(score: 1)
+gauge.assign_attributes(score: "2,345")
+check "assigned", gauge.score, 2345
+gauge.update!(score: "3,456")
+check "updated", Gauge.find(gauge.id).score, 3456
+[Gauge.new(size: "", lit: ""), Gauge.create!(size: 1, lit: true).tap { |made| made.update!(size: "", lit: "") }, Gauge.new.tap { |made| made.assign_attributes(size: "", lit: "") }].each do |made|
+  check "a blank, by a writer that writes by name", [made.size, made.lit], [nil, nil]
+end
+check "no number", [Gauge.new(size: true).size, Gauge.new(size: [1]).size, Gauge.new(size: "4.7").size], [1, nil, 4]
+other = Room.create!(title: "another")
+check "built in an owner's list", [{ room: other }, { room: other, room_id: other.id }, { room_id: other.id, room: nil }, { "room_id" => nil }].map { |given| room.built_in_a_narrowed_list(given) }, [room.id] * 4
+check "a Hash replaces what stands after it", Gauge.new("prefs" => { "a" => 1 }, prefs: "s").prefs, { "a" => 1 }
+check "a value another replaces", [Gauge.new("day" => false, day: "2026-01-03").day.to_s, Gauge.create!.tap { |made| made.update!("day" => false, day: "2026-01-03") }.day.to_s], ["2026-01-03"] * 2
+Log.taken
+wire = Wire.new(code: "raise")
+refused = (wire.save rescue $!.message)
+check "a default where the save raised", [refused, Log.taken, (wire.counted(1) rescue $!.message), Log.taken], ["refused", ["room"], "refused", []]
+check "found or created in a list", room.lamps.create_or_find_by(name: "cofb", room_id: other.id).room.equal?(room), true
+check "an unknown name", (Gauge.new(5 => 1) rescue $!.class.name), "ActiveModel::UnknownAttributeError"
+check "a nil association in its owner's list", room.built_without_a_room, [room.id, room.id]
+check "a subclass's writer too", [Dial.new(lit: "0"), Dial.new(lit: 1)].map { |dial| [dial.name, dial.lit] }, [["\"0\"", false], ["1", true]]
+Log.taken
+room.built("through")
+check "run where a list through another builds it", Log.taken, ALL
+check "run ahead of the block of a first one", room.first_or_made, ALL.length.to_s
+check "built frozen", room.built_frozen, [true, true]
+check "a parent's marshal_dump", Marshal.load(Marshal.dump(Gauge.new(name: "n"))).restored, ["n", "g"]
+Log.taken
+Room.new(bolts_attributes: [{ name: "x" }])
+check "a subclass's default, built by nested attributes", Log.taken, ["code"]
+check "no number", [Wire.new(count: "abc").valid?, Wire.new(count: "7").valid?, Wire.new(count: "abc").save], [false, true, false]
 wire = Wire.create!(code: "n")
 check "no number updated", [wire.update(count: "abc"), Wire.find(wire.id).count], [false, 5]
 wire = Wire.create!(code: "z")
 check "a concern's writer, not run by a load", [Wire.find(wire.id).code, Wire.where(id: wire.id).to_a.map(&:code)], ["z!", ["z!"]]
 check "frozen, inspected", Lamp.create!(name: "f", prefs: {}).freeze.inspect.include?("Lamp"), true
-check "built with a block", room.built_with_a_block({}).then { |l| [l.name, l.prefs] }, ["b", {}]
-check "built in a list", room.built_in_a_list({}), {}
-given = {}
-lamp = Lamp.new(prefs: given)
-copy = lamp.kept
-check "a clone reads it", copy.prefs, {}
-given["k"] = 1
-check "a clone's read is the original's", [lamp.prefs, lamp.prefs.equal?(copy.prefs)], [{}, true]
 lamp = Lamp.new
 lamp.assign_attributes("prefs" => { "a" => 1 }, prefs: { "b" => 1 })
 check "two Hashes", lamp.prefs, { "b" => 1 }
@@ -402,19 +432,6 @@ check "no column", dish.note, 2
 lamp = Lamp.new(name: "n")
 lamp.assign_attributes("both" => {}, copied: {}, both: {})
 check "two Hashes in the first's place", lamp.name, "c"
-given = [["x"], ["x"]]
-lamp = Lamp.new(tags: given)
-given[1] = given[0]
-lamp.save!
-tags = Lamp.find(lamp.id).tags
-tags[0] << "y"
-check "one Array twice", tags, [%w[x y], %w[x y]]
-copy = Lamp.new(tags: [given[0], given[0]]).dup
-copy.tags[0] << "z"
-check "one Array twice in a copy", copy.tags, [%w[x z], %w[x z]]
-Log.taken
-lamp = Lamp.new(tally: { "a" => 1.to_s })
-check "an ASCII String dumped once", [lamp.tally, Log.taken], [{ "a" => "1" }, ["dump"]]
 check "nil where not given", [Lamp.new.seed, Lamp.new(seed: nil).seed, Lamp.new(seed: { "a" => 1 }).seed], [nil, { "s" => 1 }, { "a" => 1 }]
 Log.taken
 check "a Hash and then none", Lamp.new("prefs" => { "a" => 1 }, prefs: "s").prefs, { "a" => 1 }
@@ -433,9 +450,6 @@ check "both ways by a concern's writer", [Sign.new("nick" => "a", nick: "b").nam
 check "both ways by a subclass's writer", Arrow.new("nick" => "a", nick: "b").name, "a>b>"
 sign.update!("nick" => "a", nick: "b")
 check "both ways updated by a concern's writer", Sign.find(sign.id).name, "cxab"
-lamp = Lamp.create!(norm: { "drop" => 1, "k" => 1 }, tally: { "a" => 1 })
-Log.taken
-check "loaded, run by nothing", [Lamp.find(lamp.id).norm, Lamp.find(lamp.id).tally, Log.taken - ["dump"]], [{ "k" => 1 }, { "a" => 1 }, []]
 given = { "both" => "a", both: "b" }
 Lamp.new(given)
 check "what was given stays", given, { "both" => "a", both: "b" }
@@ -453,33 +467,10 @@ Log.taken
 lamp = Lamp.new
 lamp.inspect
 check "run by inspect", Log.taken, ALL
-given = {}
-built = room.linked.build(prefs: given)
-given["k"] = 1
-check "built through another", built.prefs, {}
-given = {}
-lamp = Lamp.new(prefs: given)
-lamp.inspect
-given["k"] = 1
-check "changed after inspect", lamp.prefs, {}
-text = +"x"
-lamp = Lamp.new(prefs: text)
-text << "y"
-check "a String", lamp.prefs, "xy"
-given = ["x"]
-lamp = Lamp.new
-lamp.tags = given
-given << "y"
-check "a list", lamp.tags, %w[x y]
-given = { "hue" => 1 }
-lamp = Lamp.new
-lamp.bag = given
-given["hue"] = 2
-check "a store", lamp.hue, 2
 "##;
 
-/// A record written by Marshal has its values, not the default still to be run. Not on Rails, whose Marshal
-/// takes no model that `normalizes` with a lambda.
+/// A record written by Marshal has its values, not the default still to be run. Not on Rails, whose Marshal takes no model
+/// that `normalizes` with a lambda.
 const MARSHAL: &str = r##"Log.taken
 lamp = Marshal.load(Marshal.dump(Lamp.new))
 check "marshalled", [lamp.code, Log.taken], ["c", ALL]
@@ -501,27 +492,32 @@ fn app() -> Overlay {
         .write("app/models/plate.rb", PLATE)
         .write("app/models/dish.rb", DISH)
         .write("app/models/hidden.rb", HIDDEN)
-        .write("app/models/tally.rb", TALLY)
         .write("app/models/sign.rb", SIGN)
         .write("app/models/arrow.rb", ARROW)
         .write("app/models/wire.rb", WIRE)
         .write("app/models/room.rb", ROOM)
+        .write("app/models/concerns/heard.rb", HEARD)
+        .write("app/models/gauge_base.rb", GAUGE_BASE)
+        .write("app/models/gauge.rb", GAUGE)
+        .write("app/models/dial.rb", DIAL)
+        .write("app/models/badge2.rb", BADGE2)
+        .write("app/models/bolt.rb", BOLT)
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
 }
 
 #[test]
-fn a_given_value_and_a_default_wait_for_the_first_read() {
+fn a_computed_default_waits_for_the_first_read() {
     app().run_ruby(&format!("{CHECKS}{RUBY_CHECKS}{MARSHAL}")).assert_passes();
 }
 
 #[test]
 #[ignore = "requires the Spinel toolchain"]
-fn a_given_value_and_a_default_wait_for_the_first_read_on_spinel() {
+fn a_computed_default_waits_for_the_first_read_on_spinel() {
     app().run_spinel_with_db(CHECKS).assert_passes();
 }
 
 #[test]
-fn a_given_value_and_a_default_wait_for_the_first_read_on_rails() {
+fn a_computed_default_waits_for_the_first_read_on_rails() {
     let helper = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/rails_oracle.rb");
     let script = format!(
         r#"require {helper:?}
@@ -538,7 +534,7 @@ ActiveRecord::Schema.define do
 class ApplicationRecord < ActiveRecord::Base
   primary_abstract_class
 end
-{LOG}{LINK}{TALLY}{NOTED}{PLATE}{DISH}{NICKED}{NAMING}{HIDDEN}{SIGN}{ARROW}{LAMP}{SPOT}{BADGE}{MARKED}{WIRE}{ROOM}{CHECKS}{RUBY_CHECKS}"#
+{LOG}{LINK}{NOTED}{PLATE}{DISH}{NICKED}{NAMING}{HIDDEN}{SIGN}{ARROW}{LAMP}{SPOT}{BADGE}{MARKED}{WIRE}{HEARD}{GAUGE_BASE}{GAUGE}{DIAL}{BADGE2}{BOLT}{ROOM}{CHECKS}{RUBY_CHECKS}"#
     );
     let Some(out) = prerequisite::output_of(std::process::Command::new("ruby").args(["-e", &script])) else {
         return;

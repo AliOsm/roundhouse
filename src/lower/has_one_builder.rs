@@ -94,8 +94,8 @@ pub fn apply_has_one_builder_lowering(app: &mut App, runtime_relation: bool) {
         return;
     }
 
-    let holding = if runtime_relation { super::association_built::holding_models(app) } else { Default::default() };
-    let table = &Table { builders: table, holding };
+    let waiting = if runtime_relation { super::association_built::models_with_late_defaults(app) } else { Default::default() };
+    let table = &Table { builders: table, waiting };
 
     // Concern module → the single model that includes it, when there is
     // exactly one. `None` for a module two models share: see the header.
@@ -149,8 +149,8 @@ fn model_item_exprs(item: &mut crate::dialect::ModelBodyItem) -> Vec<&mut Expr> 
 
 struct Table {
     builders: Builders,
-    /// The models with a column that keeps the object it is given (`association_built`).
-    holding: crate::det::HashSet<ClassId>,
+    /// The models with a default run at its first read (`association_built`).
+    waiting: crate::det::HashSet<ClassId>,
 }
 
 fn rewrite(expr: &mut Expr, table: &Table, self_owner: Option<&ClassId>) {
@@ -231,7 +231,7 @@ fn rewrite(expr: &mut Expr, table: &Table, self_owner: Option<&ClassId>) {
     // (non-bang) answers an unsaved-but-present record when validation
     // fails, never nil, so there is no Nil arm on any of them.
     expr.ty = Some(Ty::Class { id: target.clone(), args: vec![].into() });
-    super::association_built::cast_given(expr, &table.holding);
+    super::association_built::run_defaults(expr, &table.waiting);
 }
 
 /// The owner column the foreign key matches (`id`, or the association's
