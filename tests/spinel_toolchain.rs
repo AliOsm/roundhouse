@@ -1217,6 +1217,10 @@ mod bare_form_fields;
 mod rendered_builder_app;
 #[path = "spinel_toolchain/rendered_builder.rs"]
 mod rendered_builder;
+#[path = "support/collection_counter_app.rs"]
+mod collection_counter_app;
+#[path = "spinel_toolchain/collection_counter.rs"]
+mod collection_counter;
 #[path = "support/sti_with_options_app.rs"]
 mod sti_with_options_app;
 #[path = "spinel_toolchain/sti_with_options.rs"]

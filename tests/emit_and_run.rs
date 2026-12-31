@@ -18010,6 +18010,10 @@ mod bare_form_fields;
 mod rendered_builder_app;
 #[path = "emit_and_run/rendered_builder.rs"]
 mod rendered_builder;
+#[path = "support/collection_counter_app.rs"]
+mod collection_counter_app;
+#[path = "emit_and_run/collection_counter.rs"]
+mod collection_counter;
 #[path = "emit_and_run/undefined_view_helper.rs"]
 mod undefined_view_helper;
 #[path = "emit_and_run/helper_escaping.rs"]
