@@ -210,6 +210,11 @@ Dir.mktmpdir do |dir|
   make_gem.call("zeta", "2.0.0", [["shareddep", ">= 1.0.0"]])
   make_gem.call("conflict", "1.0.0", [["shareddep", "= 1.0.0"]])
   make_gem.call("conflict", "1.5.0", [["shareddep", "= 2.0.0"]])
+  make_gem.call("conflict", "2.0.0", [["shareddep", "= 2.0.0"]])
+  make_gem.call("predep", "2.0.0.pre")
+  make_gem.call("predep", "3.0.0")
+  make_gem.call("preuser", "1.0.0", [["predep", ">= 1.0.0"]])
+  make_gem.call("preuser", "2.0.0", [["predep", ">= 1.0.0"]])
   Gem.use_paths(dir, [dir])
 {helper_src}
   _rh_activate_gem.call("alpha", "1.0.0", "1")
@@ -222,10 +227,15 @@ Dir.mktmpdir do |dir|
   require "zeta"
   raise "expected zeta 1.0.0 with loaded shareddep 2.0.0, got #{{$loaded_zeta.inspect}}" unless $loaded_zeta == "1.0.0"
   # Pinning conflict 1.0.0 (shareddep = 1.0.0) must fail against loaded shareddep 2.0.0
-  # and fall through cleanly to ~> 1.0 (conflict 1.5.0).
+  # and fall through cleanly to ~> 1.0 (conflict 1.5.0), NOT leave conflict unpinned to load 2.0.0.
   _rh_activate_gem.call("conflict", "1.0.0", "1")
   require "conflict"
   raise "expected conflict 1.5.0 fallback, got #{{$loaded_conflict.inspect}}" unless $loaded_conflict == "1.5.0"
+  # Preloaded prerelease dependency (predep 2.0.0.pre) must match >= 1.0.0 via matches_spec?.
+  gem "predep", "= 2.0.0.pre"
+  _rh_activate_gem.call("preuser", "1.0.0", "1")
+  require "preuser"
+  raise "expected preuser 1.0.0 with loaded predep 2.0.0.pre, got #{{$loaded_preuser.inspect}}" unless $loaded_preuser == "1.0.0"
   puts "atomic_pin_ok"
 end
 "##

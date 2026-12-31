@@ -17574,7 +17574,7 @@ _rh_activate_gem = lambda do |name, ver, major|
   def set.find_all(req)
     if (loaded = Gem.loaded_specs[req.name])
       spec = Gem::Resolver::InstalledSpecification.new(self, loaded)
-      req.match?(spec) ? [spec] : []
+      req.matches_spec?(spec) ? [spec] : []
     else
       super
     end
