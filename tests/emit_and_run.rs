@@ -461,6 +461,8 @@ mod attribute_writes;
 mod late_defaults;
 #[path = "emit_and_run/text_writer_given_value.rs"]
 mod text_writer_given_value;
+#[path = "emit_and_run/temporal_writer_super.rs"]
+mod temporal_writer_super;
 #[path = "emit_and_run/store_accessor.rs"]
 mod store_accessor;
 #[path = "emit_and_run/rspec_specs.rs"]

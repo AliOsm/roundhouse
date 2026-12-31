@@ -781,10 +781,30 @@ pub(super) fn push_schema_methods(
             // `self.banned_at = Time.now.utc`). A custom writer in the
             // model body must win, and `push_user_methods` runs after
             // this and drops collisions — so the synthesized writer
-            // yields here (same dance as `synth_belongs_to_writer`).
-            let writer_name = Symbol::from(format!("{}=", col.name.as_str()));
-            if !super::associations::model_defines_instance_method(model, &writer_name) {
-                methods.push(synth_temporal_writer(owner, col, model));
+            // yields here (same dance as `synth_belongs_to_writer`),
+            // to the name the custom one's `super` calls. The Ruby
+            // family has it without a `super` too, as for any other
+            // column: `attr_readonly` guards it, not the custom one.
+            // Not where the app clones the model, whose `[]=` has no guards.
+            let mut writer = synth_temporal_writer(owner, col, model);
+            let by_app = app_writes_temporal(model, col);
+            if by_app {
+                answer_the_given_value(&mut writer);
+            }
+            let cloned = model.shares_attributes_with_clones;
+            let public = writer.name.clone();
+            let overridden = super::associations::model_defines_instance_method(model, &public);
+            if overridden {
+                writer.name = Symbol::from(format!("_write_{}_raw", col.name.as_str()));
+            }
+            // An enum's storage writer, or a method of the app's, has that name already.
+            if !overridden
+                || !model.enums.contains_key(&col.name)
+                    && !super::associations::model_defines_instance_method(model, &writer.name)
+                    && (by_app && !cloned
+                        || model.methods().any(|m| (!cloned || m.name == public) && super::calls_bare(&m.body, &writer.name)))
+            {
+                methods.push(writer);
             }
         }
         methods.push(synth_attr_writer(
@@ -2014,6 +2034,9 @@ fn params_field_write(
         None => value,
     };
     match table {
+        Some(table) if table.columns.iter().any(|c| c.name == *field && temporal_with_app_writer(model, c)) => {
+            (Symbol::from(format!("{}=", field.as_str())), value)
+        }
         Some(table) => (field_storage_setter(table, field), typed_param_value(model, table, field, value)),
         None => (Symbol::from(format!("{}=", field.as_str())), typed_store_param_value(model, field, value)),
     }
@@ -2443,6 +2466,39 @@ fn synth_temporal_writer(owner: &ClassId, col: &Column, model: &Model) -> Method
         mutates_self: true,
         block_param: None,
     }
+}
+
+/// What `super` answers in the app's own writer: the value it was given, not the text that is stored.
+fn answer_the_given_value(writer: &mut MethodDef) {
+    let Some(Ty::Fn(sig)) = &writer.signature else { return };
+    let name = sig.params[0].name.clone();
+    let write = std::mem::replace(&mut writer.body, nil_lit());
+    writer.body = seq(vec![write, with_ty(var_ref(name.clone()), Ty::Untyped)]);
+    writer.signature = Some(fn_sig(vec![(name, Ty::Untyped)], Ty::Untyped));
+}
+
+/// Whether `update` and a request's params call the app's writer of a temporal `col`, in place of storing its text: not
+/// one the model keeps private, or one that takes not just the value, whose `super` is not rewritten.
+fn temporal_with_app_writer(model: &Model, col: &Column) -> bool {
+    use crate::dialect::{MethodReceiver, MethodVisibility};
+    let writer = format!("{}=", col.name.as_str());
+    app_writes_temporal(model, col)
+        && !model.methods().any(|m| {
+            m.receiver == MethodReceiver::Instance
+                && m.name.as_str() == writer
+                && (m.visibility != MethodVisibility::Public || m.params.len() != 1 || m.params[0].forwarding)
+        })
+}
+
+/// Whether a `col` stored as a temporal's text, and no enum, has a writer of the app's (as [`app_writer_casts_below`]),
+/// and no method of the app's the name of the generated one below it. On Ruby and JRuby alone.
+fn app_writes_temporal(model: &Model, col: &Column) -> bool {
+    reads_decimals()
+        && !crate::emit::ruby::expr::spinel_app_emit_enabled()
+        && ColumnSlot::classify(col, model).is_temporal()
+        && !model.enums.contains_key(&col.name)
+        && !super::associations::model_defines_instance_method(model, &Symbol::from(format!("_write_{}_raw", col.name.as_str())))
+        && (app_defines_writer(model, &col.name) || super::has_writer_elsewhere(&model.name, Some(&col.name)))
 }
 
 /// `def id; @<key>; end` for a model whose key column is not `id`.
@@ -8453,6 +8509,7 @@ fn synth_update_hash(
         let has_json_normalized = runtime_relation == super::RuntimeRelation::Present
             && crate::lower::has_json::declares(model, &col.name)
             && crate::lower::normalizes::normalizations(model).contains_key(&col.name);
+        let by_app = temporal_with_app_writer(model, col);
         let slot_value = if has_json_normalized {
             None
         } else {
@@ -8466,20 +8523,20 @@ fn synth_update_hash(
         .or_else(|| enum_writer_input(model, col, lookup(&col.name), runtime_relation))
         .or_else(|| (column.is_json() || has_json_normalized).then(|| lookup(&col.name)))
         .unwrap_or_else(|| {
-            if app_writer_casts_below(model, col) { lookup(&col.name) } else { slot_cast(col, lookup(&col.name)) }
+            if by_app || app_writer_casts_below(model, col) { lookup(&col.name) } else { slot_cast(col, lookup(&col.name)) }
         });
         let raw_assign = Expr::new(
             Span::synthetic(),
             ExprNode::Send {
                 recv: Some(self_ref()),
-                method: col_storage_setter(col),
+                method: if by_app { Symbol::from(format!("{}=", col.name.as_str())) } else { col_storage_setter(col) },
                 args: vec![slot_value],
                 block: None,
                 parenthesized: false,
             },
         );
 
-        let normalize_assign = if column.is_temporal() {
+        let normalize_assign = if column.is_temporal() && !by_app {
             // Normalize a native `Time` into the raw ISO-text slot
             // through the slot's formatter, the same funnel
             // `synth_initialize` uses. `update! last_active_at:
