@@ -1032,7 +1032,14 @@ impl<'a> Gems<'a> {
             stack.reverse();
             while let Some(m) = stack.pop() {
                 if !out.contains(&m) {
-                    out.push(m.clone());
+                    if !class_side {
+                        for p in self.prepends_of(&m) {
+                            self.module_lineage(&p, &mut out, 0);
+                        }
+                    }
+                    if !out.contains(&m) {
+                        out.push(m.clone());
+                    }
                     let mut more = self.includes_of(&m);
                     more.reverse();
                     stack.extend(more);
@@ -2829,6 +2836,30 @@ mod tests {
         for (owner, class_side, name) in [("Chime::Soft", false, "tone"), ("Chime::Loud", true, "setting")] {
             assert!(!reached.methods.contains(&method(owner, class_side, name)), "{owner} {name}: {reached:#?}");
         }
+    }
+
+    #[test]
+    fn included_module_prepend_answers_before_module_in_lookup_order() {
+        let app = spinel_app(
+            &[("vcheck (1.0)", &[])],
+            &[
+                ("vcheck-1.0/lib/vcheck.rb", "require \"vcheck/validator\"\n"),
+                (
+                    "vcheck-1.0/lib/vcheck/validator.rb",
+                    "module Vcheck\n  module RejectCheck\n    def validate_each(record, attr, val)\n      record.errors.add(attr, :invalid)\n    end\n  end\n\n  module IncludedCheck\n    prepend RejectCheck\n    def validate_each(record, attr, val)\n      nil\n    end\n  end\n\n  class FooValidator < ActiveModel::EachValidator\n    include IncludedCheck\n  end\nend\n",
+                ),
+            ],
+            &[(
+                "app/models/article.rb",
+                "class Article < ApplicationRecord\n",
+                "class Article < ApplicationRecord\n  validates_with Vcheck::FooValidator, attributes: [:title]\n\n",
+            )],
+        );
+        let reached = reached(&app);
+        assert!(
+            reached.methods.contains(&method("Vcheck::RejectCheck", false, "validate_each")),
+            "expected prepended validate_each on included module to be reached: {reached:#?}"
+        );
     }
 
     /// A call by a name built at run time reaches only the methods that name can be: one its

@@ -679,3 +679,97 @@ fn real_doorkeeper_redirect_uri_validator_emits_and_validates() {
             .map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
     );
 }
+
+#[test]
+fn plain_errors_optional_proc_dup_and_mixin_translation_and_eval_guards() {
+    let vc_base = r#"module ViewComponent
+  module Translatable
+    def translate(key = nil, **options)
+      raise NotImplementedError, "roundhouse: component translations are not supported"
+    end
+    def t(key = nil, **options)
+      raise NotImplementedError, "roundhouse: component translations are not supported"
+    end
+  end
+
+  class Base
+    include ViewComponent::Translatable
+
+    def self.__vc_compile; nil; end
+    def self.registered_slots; @registered_slots ||= {}; end
+    def self.registered_slots=(v); @registered_slots = v; end
+    def self.__vc_provided_collection_parameter; nil; end
+    def self.with_collection_parameter(_p); nil; end
+    def self.identifier; @identifier; end
+    def self.identifier=(v); @identifier = v; end
+    def self.virtual_path; @virtual_path; end
+    def self.virtual_path=(v); @virtual_path = v; end
+    def self.config; @config ||= {}; end
+  end
+end
+"#;
+
+    // 1. `child.name.instance_eval` in `inherited` preserves conservative constructor handling.
+    let (_, eval_errors) = emit_and_run::real_blog()
+        .write(
+            "app/lib/eval_hook_base.rb",
+            r#"class EvalHookBase
+  def self.inherited(child)
+    child.name.instance_eval do
+      Object.const_get(self).define_singleton_method(:new) { |*a| [:hooked, *a] }
+    end
+    super
+  end
+end
+class EvalHookChild < EvalHookBase
+  def initialize(label:)
+    @label = label
+  end
+end
+class EvalHookCaller
+  def self.make
+    EvalHookChild.new(label: "x")
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        eval_errors.iter().any(|e| e.contains("constructor keyword arguments")),
+        "expected child.name.instance_eval hook to refuse keyword constructor, got: {eval_errors:#?}"
+    );
+
+    // 2. Optional-arg message proc (`->(record = nil)`), `errors.dup; copy.clear` detaching
+    //    plain-owner details, and `extend` / `prepend` ViewComponent `t` overrides.
+    let run = emit_and_run::real_blog()
+        .write("config/locales/en.yml", "en:\n  shared:\n    saving: \"Saving...\"\n")
+        .write("app/lib/view_component/base.rb", vc_base)
+        .write(
+            "app/lib/labels_mixin.rb",
+            "module LabelsMixin\n  def t(_key)\n    \"custom_from_mixin\"\n  end\nend\n",
+        )
+        .write(
+            "app/components/prepended_component.rb",
+            "class PrependedComponent < ViewComponent::Base\n  prepend LabelsMixin\n  def label\n    t(\"shared.saving\")\n  end\nend\n",
+        )
+        .write(
+            "app/components/extended_component.rb",
+            "class ExtendedComponent < ViewComponent::Base\n  extend LabelsMixin\n  def self.label\n    t(\"shared.saving\")\n  end\nend\n",
+        )
+        .run_ruby(
+            r#"
+owner = Object.new
+errors = ActiveModel::Errors.new(owner)
+errors.add(:name, "invalid", message: ->(record = nil) { "missing" })
+raise "optional proc failed: #{errors[:name].inspect}" unless errors[:name] == ["missing"]
+copy = errors.dup
+copy.clear
+raise "dup leaked clear to original: #{errors[:name].inspect}" unless errors[:name] == ["missing"]
+raise "prepend t bypassed: #{PrependedComponent.new.label.inspect}" unless PrependedComponent.new.label == "custom_from_mixin"
+raise "extend t bypassed: #{ExtendedComponent.label.inspect}" unless ExtendedComponent.label == "custom_from_mixin"
+puts "round3_guards_ok"
+"#,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("round3_guards_ok"), "{}", run.stdout);
+}

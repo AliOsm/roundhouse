@@ -1662,33 +1662,94 @@ fn synthetic_constants(e: &mut Expr) {
 /// `*.yml` loaded into an `I18n::Backend::Simple` subclass) is not modelled.
 /// Which of `t` / `translate` a component's own lineage answers below `ViewComponent::Base` (its own class, an
 /// `ApplicationComponent` it extends) on `receiver`'s side, each apart: one does not answer the other's calls.
+fn resolve_mixin_const_id(
+    app: &App,
+    owner: &crate::ident::ClassId,
+    path: &[crate::ident::Symbol],
+) -> Option<crate::ident::ClassId> {
+    let rooted = path.first().is_some_and(|p| p.as_str().is_empty());
+    let written = path
+        .iter()
+        .filter(|p| !p.as_str().is_empty())
+        .map(|p| p.as_str())
+        .collect::<Vec<_>>()
+        .join("::");
+    if written.is_empty() {
+        return None;
+    }
+    if !rooted {
+        let mut prefix = owner.0.as_str();
+        loop {
+            let candidate = format!("{prefix}::{written}");
+            if let Some(found) = app.library_classes.iter().find(|c| c.name.0.as_str() == candidate) {
+                return Some(found.name.clone());
+            }
+            let Some((parent, _)) = prefix.rsplit_once("::") else { break };
+            prefix = parent;
+        }
+    }
+    app.library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == written)
+        .map(|c| c.name.clone())
+}
+
 /// Collect `t` / `translate` methods defined by `class` or any module
-/// transitively included into it (excluding `ViewComponent::Translatable`).
+/// transitively mixed into it (`include`/`prepend` on the instance side,
+/// `extend` -> module instance methods on the class side), excluding
+/// `ViewComponent::Base` and `ViewComponent::Translatable`.
 fn collect_class_and_mixin_translations(
     app: &App,
     class: &crate::ident::ClassId,
     receiver: crate::dialect::MethodReceiver,
     out: &mut Vec<&'static str>,
 ) {
-    let mut visited: crate::det::HashSet<crate::ident::ClassId> = Default::default();
-    let mut queue: Vec<crate::ident::ClassId> = vec![class.clone()];
-    while let Some(name) = queue.pop() {
+    let mut visited: crate::det::HashSet<(crate::ident::ClassId, crate::dialect::MethodReceiver)> = Default::default();
+    let mut queue: Vec<(crate::ident::ClassId, crate::dialect::MethodReceiver)> = vec![(class.clone(), receiver)];
+    while let Some((name, recv)) = queue.pop() {
         if matches!(name.0.as_str(), "ViewComponent::Base" | "ViewComponent::Translatable")
-            || !visited.insert(name.clone())
+            || !visited.insert((name.clone(), recv))
         {
             continue;
         }
         for c in app.library_classes.iter().filter(|c| c.name == name) {
             for method in ["t", "translate"] {
-                if c.methods().any(|m| m.receiver == receiver && m.name.as_str() == method)
+                if c.methods().any(|m| m.receiver == recv && m.name.as_str() == method)
                     && !out.contains(&method)
                 {
                     out.push(method);
                 }
             }
-            if receiver == crate::dialect::MethodReceiver::Instance {
+            if recv == crate::dialect::MethodReceiver::Instance {
                 for inc in c.includes() {
-                    queue.push(inc.clone());
+                    queue.push((inc.clone(), crate::dialect::MethodReceiver::Instance));
+                }
+                for call in c.calls() {
+                    if let ExprNode::Send { recv: None, method, args, .. } = &*call.node
+                        && method.as_str() == "prepend"
+                    {
+                        for arg in args {
+                            if let ExprNode::Const { path } = &*arg.node
+                                && let Some(mod_id) = resolve_mixin_const_id(app, &name, path)
+                            {
+                                queue.push((mod_id, crate::dialect::MethodReceiver::Instance));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for call in c.calls() {
+                    if let ExprNode::Send { recv: None, method, args, .. } = &*call.node
+                        && method.as_str() == "extend"
+                    {
+                        for arg in args {
+                            if let ExprNode::Const { path } = &*arg.node
+                                && let Some(mod_id) = resolve_mixin_const_id(app, &name, path)
+                            {
+                                queue.push((mod_id, crate::dialect::MethodReceiver::Instance));
+                            }
+                        }
+                    }
                 }
             }
         }

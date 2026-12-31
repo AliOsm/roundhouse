@@ -909,6 +909,7 @@ pub(super) fn scan_constructor_mutations(
         receiver: &Expr,
         callback_receiver: &Symbol,
         context: &ConstructorMutationContext<'_>,
+        allow_scalar_exemption: bool,
     ) -> bool {
         // Class-returning conversions (`child.name.constantize`,
         // `Object.const_get(child.name)`) recover the class object itself from a
@@ -921,9 +922,12 @@ pub(super) fn scan_constructor_mutations(
         }
         // A proven zero-arg built-in `Module`/`Kernel` scalar read (`child.name`,
         // `child.to_s`, `child.inspect`, `child.object_id`) evaluates to a
-        // String/nil/Integer, so chaining a scalar method on it
+        // String/nil/Integer, so chaining a non-eval scalar method on it
         // (`child.name.underscore`) never dispatches on `child` itself.
-        if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*receiver.node
+        // Lookup-mutating calls such as `child.name.instance_eval { ... }`
+        // disable the exemption so eval blocks on scalar values remain conservative.
+        if allow_scalar_exemption
+            && let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*receiver.node
             && args.is_empty()
             && matches!(&*recv.node, ExprNode::Var { name, .. } if name == callback_receiver)
             && context.scalar_on_receiver.is_some_and(|names| names.contains(method))
@@ -934,7 +938,7 @@ pub(super) fn scan_constructor_mutations(
             ExprNode::Var { name, .. } => name == callback_receiver,
             ExprNode::Send {
                 recv: Some(recv), ..
-            } => receiver_uses_callback(recv, callback_receiver, context),
+            } => receiver_uses_callback(recv, callback_receiver, context, allow_scalar_exemption),
             _ => false,
         }
     }
@@ -1052,7 +1056,7 @@ pub(super) fn scan_constructor_mutations(
                         && !harmless_on_receiver(recv.as_ref(), method, callback_receiver, context)))
                     && recv
                         .as_ref()
-                        .is_some_and(|recv| receiver_uses_callback(recv, callback_receiver, context)))
+                        .is_some_and(|recv| receiver_uses_callback(recv, callback_receiver, context, !mutates_lookup)))
                     || (!runs_own_harmless_method(recv.as_ref(), method, callback_receiver, context)
                         && args.iter().any(|arg| {
                             contains_callback(arg, callback_receiver, context, !is_app_send)

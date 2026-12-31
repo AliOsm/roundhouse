@@ -1124,8 +1124,25 @@ module ActiveRecord
       end
 
       def _call_message_proc(callable, attribute, options)
+        params = if callable.respond_to?(:parameters)
+          callable.parameters
+        elsif callable.respond_to?(:method)
+          callable.method(:call).parameters
+        end
+        if params
+          has_rest = params.any? { |kind, _| kind == :rest }
+          pos_max = params.count { |kind, _| kind == :req || kind == :opt }
+          if has_rest || pos_max >= 2
+            return callable.call(@record, _message_proc_data(attribute, options))
+          elsif pos_max == 1
+            req = params.count { |kind, _| kind == :req }
+            return req == 1 ? callable.call(@record) : callable.call
+          else
+            return callable.call
+          end
+        end
         arity = callable.respond_to?(:arity) ? callable.arity : 0
-        arity == 0 ? callable.call : callable.call(@record, _message_proc_data(attribute, options))
+        arity == 2 ? callable.call(@record, _message_proc_data(attribute, options)) : callable.call
       end
 
       def add(attribute, type = :invalid, **options)
@@ -1169,6 +1186,11 @@ module ActiveRecord
         end
         return type.to_s unless type.is_a?(Symbol)
         _resolve_error_symbol(type, opts, attribute.to_s)
+      end
+
+      def initialize_copy(source)
+        super
+        @_plain_error_details = @_plain_error_details.dup if defined?(@_plain_error_details) && @_plain_error_details
       end
 
       private
