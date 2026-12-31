@@ -69,6 +69,8 @@ struct Decl {
     extended: Option<(Range<usize>, String)>,
     /// The other modules named in the calls that are cut.
     mixed: String,
+    /// `private` and the like on a line of its own, with where it is.
+    visibility: Vec<(usize, String)>,
     /// The line of a call of the gem's that can't be read.
     refused: Option<usize>,
 }
@@ -157,16 +159,22 @@ pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(
             Some(line) => Err(format!(
                 "line {line} is a call of the gem's that is not read here"
             )),
-            // A parent's rows are not its children's.
+            // A parent's are not generated for its children.
             None if is_parent
                 && (class.decl.rows.is_some()
                     || !class.decl.fields.is_empty()
-                    || !class.decl.scopes.is_empty()) =>
+                    || !class.decl.scopes.is_empty()
+                    || !class.decl.associations.is_empty()
+                    || !class.decl.predicates.is_empty()
+                    || !class.decl.accessors.is_empty()) =>
             {
                 Err(
-                    "a class with rows, fields or scopes of its own has classes below it"
+                    "a class with rows, fields, scopes or associations of its own has classes below it"
                         .to_string(),
                 )
+            }
+            None if class.decl.defined.iter().any(|name| name == "self.rows") => {
+                Err("it has a `self.rows` of its own".to_string())
             }
             None if is_parent => Ok(String::new()),
             None => with_rows(vfs, dir, class, *source, chain, &classes)
@@ -183,6 +191,15 @@ pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(
             }
         };
         held.insert(class.name.as_str(), i);
+        // What the gem defines is public wherever the class has gone `private` above it.
+        let from = (class.decl.cuts.first()).map_or(class.end, |cut| cut.start);
+        let shown = (class.decl.visibility.iter())
+            .rfind(|(at, _)| *at < from)
+            .filter(|(_, shown)| shown != "public" && !text.is_empty());
+        let text = match shown {
+            Some((_, shown)) => format!("public\n{text}\n{shown}"),
+            None => text,
+        };
         replace(
             &mut edits[class.file],
             &files[class.file].1,
@@ -407,10 +424,8 @@ impl<'pr> Visit<'pr> for Lines<'_> {
             });
         if let Some(test) = test {
             let end = test.location().end_offset() - self.start;
-            if self.text[end..]
-                .trim_start_matches(' ')
-                .starts_with(['\n', '#'])
-            {
+            let after = self.text.get(end..).unwrap_or_default();
+            if after.trim_start_matches(' ').starts_with(['\n', '#']) {
                 self.ends.push(end);
             }
         }
@@ -446,7 +461,9 @@ impl<'pr> Visit<'pr> for Lines<'_> {
 /// The node's text, of the expression that starts at `start`.
 fn source_in<'a>(node: &Node<'_>, start: usize, text: &'a str) -> &'a str {
     let at = node.location();
-    &text[at.start_offset() - start..at.end_offset() - start]
+    // Not indexed: a heredoc's lines lie past the end of the node that opens it.
+    text.get(at.start_offset() - start..at.end_offset() - start)
+        .unwrap_or("\n")
 }
 
 /// A hash's pairs, each under a literal key a method can be named by.
@@ -548,6 +565,10 @@ impl Decl {
                 .map(|a| a.arguments().iter().collect())
                 .unwrap_or_default();
             if !own {
+                continue;
+            }
+            if args.is_empty() && matches!(&*method, "private" | "protected" | "public") {
+                decl.visibility.push((at.start, method));
                 continue;
             }
             match decl.read(&method, &args, call.block().is_some(), &at, text) {
@@ -782,6 +803,13 @@ fn with_rows<V: crate::vfs::Vfs + ?Sized>(
     classes: &[Class],
 ) -> Result<Decl, String> {
     let mut decl = class.decl.clone();
+    // The gem defines no reader over a method the class has from above.
+    for parent in chain {
+        decl.defined
+            .extend(classes[*parent].decl.defined.iter().cloned());
+        decl.answers
+            .extend(classes[*parent].decl.answers.iter().cloned());
+    }
     let Source::File(extension) = from else {
         return Ok(decl);
     };
@@ -818,6 +846,9 @@ fn file_rows(text: &str, extension: &str) -> Option<Vec<Vec<(String, String)>>> 
         serde_yaml_ng::to_value(serde_json::from_str::<serde_json::Value>(text).ok()?).ok()?
     };
     let yaml = (extension == "yml").then_some(text);
+    if yaml.is_some() && !numbers_agree(text) {
+        return None;
+    }
     Some(match &value {
         serde_yaml_ng::Value::Sequence(rows) => rows
             .iter()
@@ -839,6 +870,25 @@ fn file_rows(text: &str, extension: &str) -> Option<Vec<Vec<(String, String)>>> 
     })
 }
 
+/// Whether each number here is one to Psych too, to which `0o7`, `1e3` and `1.5e3` are text.
+fn numbers_agree(file: &str) -> bool {
+    file.split(|c: char| c.is_whitespace() || ",[]{}".contains(c))
+        .filter(|word| word.contains(|c: char| c.is_ascii_digit()))
+        .filter(|word| {
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(word).is_ok_and(|v| v.is_number())
+        })
+        .all(|word| {
+            let digits = word.trim_start_matches(['+', '-']);
+            if digits.starts_with("0x") || digits.starts_with("0b") {
+                return true;
+            }
+            match digits.split_once(['e', 'E']) {
+                Some((value, power)) => value.contains('.') && power.starts_with(['+', '-']),
+                None => digits.chars().all(|c| c.is_ascii_digit() || c == '.'),
+            }
+        })
+}
+
 fn row_of(row: &serde_yaml_ng::Value, yaml: Option<&str>) -> Option<Vec<(String, String)>> {
     row.as_mapping()?
         .iter()
@@ -856,7 +906,7 @@ fn value_of(value: &serde_yaml_ng::Value, yaml: Option<&str>) -> Option<String> 
     Some(match value {
         Value::Null => "nil".into(),
         Value::Bool(flag) => flag.to_string(),
-        Value::Number(number) if number.is_i64() => number.to_string(),
+        Value::Number(number) if number.is_i64() || number.is_u64() => number.to_string(),
         Value::Number(number) => format!("{:?}", number.as_f64().filter(|n| n.is_finite())?),
         // Psych reads more of these than this parser: a date, a time, `yes`, `:name`, `1_000`, `0o7`, `1:30`.
         Value::String(text) if yaml.is_some() && psych_reads(text) => psych_value(text, yaml?)?,
@@ -1110,7 +1160,7 @@ fn generated(
         .collect::<Vec<_>>()
         .join("\n");
     method(
-        "answer",
+        "_answer_of",
         "name",
         &format!(
             "case name.to_s\n{answers}\nelse raise NoMethodError, \"undefined method '#{{name}}' for an instance of {name}\"\nend"

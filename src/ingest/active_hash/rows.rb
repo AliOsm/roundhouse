@@ -96,8 +96,8 @@ class Relation
     find_by_id(id) || raise(ActiveHash::RecordNotFound.new("Couldn't find __CLASS__ with ID=#{id}", "__CLASS__", "id", id))
   end
   def pluck(name, *more)
-    return records.map { |row| row.answer(name) } if more.empty?
-    records.map { |row| [name, *more].map { |one| row.answer(one) } }
+    return records.map { |row| row._answer_of(name) } if more.empty?
+    records.map { |row| [name, *more].map { |one| row._answer_of(one) } }
   end
   def pick(name, *more) = pluck(name, *more).first
   def ids = records.map { |row| row.id }

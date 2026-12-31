@@ -35,6 +35,9 @@ pub fn app() -> Overlay {
         )
         .write("app/models/library/closing.rb", "class Library::Closing < YamlRecord\n  field :hour\nend\n")
         .write("db/fixtures/library/closings.yml", "")
+        .write("app/models/coded_record.rb", CODED)
+        .write("app/models/drawer.rb", "class Drawer < CodedRecord\n  def told = secret\n\n  private\n\n  def secret = \"s#{id}\"\nend\n")
+        .write("db/fixtures/drawers.yml", "- id: 1\n  answer: 'yes'\n  name: Pens\n  shelfmark: 18446744073709551615\n  weight: 1.5e+2\n")
         .write("Gemfile.lock", LOCK)
         .write("db/fixtures/shelves.yml", SHELVES)
         .write(TEST, ANSWERS)
@@ -184,6 +187,13 @@ const YAMLRECORD: &str = r##"class YamlRecord < ActiveYaml::Base
 end
 "##;
 
+const CODED: &str = r##"class CodedRecord < YamlRecord
+  def to_param = "row-#{id}"
+
+  def name = "no. #{id}"
+end
+"##;
+
 const SHELF: &str = r##"class Shelf < YamlRecord
   has_many :books, dependent: :nullify
 
@@ -317,6 +327,9 @@ class GenreTest < ActiveSupport::TestCase
     early = Library::Opening.find(1)
     assert_equal [1991, :day, "2020-01-02"], [early.since.next_year.year, early.kind, early.code]
     assert_equal [true, true], [Room.exists?(4), Room.exists?(9)]
+    drawer = Drawer.first
+    assert_equal ["yes", "row-1", "no. 1", "s1", 18446744073709551615, 150.0], [drawer.answer, drawer.to_param, drawer.name, drawer.told, drawer.shelfmark, drawer.weight]
+    assert_equal [["yes", "no. 1"]], Drawer.pluck(:answer, :name)
     assert_equal [0, nil], [Library::Closing.count, Library::Closing.first]
     assert_equal ["Map room!", nil], [Room.find { |room| room.floor == 2 }&.name, Room.find { |room| room.floor == 9 }]
     assert_equal [5, 6], Room.where(floor: 2).or(Room.where(kind: "loud").or(Room.where(id: 5))).order(:id).map(&:id)

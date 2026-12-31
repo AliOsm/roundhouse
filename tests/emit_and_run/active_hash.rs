@@ -36,6 +36,18 @@ fn a_class_not_read_is_reported() {
             "class Genre < ActiveHash::Base\n  self.data = [{ id: 1, name: \"No\nvel\" }]\nend\n",
         ),
         (
+            "a heredoc",
+            "class Genre < ActiveHash::Base\n  field :note, default: <<~TEXT\n    one\n    two\n  TEXT\n  self.data = [{ id: 1 }]\nend\n",
+        ),
+        (
+            "an association handed down",
+            "class Genre < ActiveHash::Base\n  has_many :books\nend\nclass Novel < Genre\n  self.data = [{ id: 1 }]\nend\n",
+        ),
+        (
+            "text to Psych, a number to others",
+            "class Genre < ActiveYaml::Base\n  set_root_path \"db/codes\"\nend\n",
+        ),
+        (
             "a file with ERB",
             "class Genre < ActiveYaml::Base\n  set_root_path \"db/rows\"\nend\n",
         ),
@@ -49,6 +61,11 @@ fn a_class_not_read_is_reported() {
             ("Gemfile.lock", LOCK),
             ("app/models/genre.rb", class),
             ("db/rows/genres.yml", "- id: 1\n  days: <%= 1 + 1 %>\n"),
+            ("db/codes/genres.yml", "- id: 1\n  code: 1e3\n"),
+            (
+                "app/models/book.rb",
+                "class Book < ApplicationRecord\n  validates :title, format: { with: /a/, message: <<~TEXT }\n    one\n    two\n  TEXT\nend\n",
+            ),
         ];
         let tree = tree
             .iter()
