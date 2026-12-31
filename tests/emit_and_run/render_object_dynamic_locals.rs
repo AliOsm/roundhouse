@@ -30,8 +30,7 @@ raise got.inspect unless got == want
 puts "object with dynamic locals passed"
 "#;
 
-#[test]
-fn an_object_joins_locals_known_only_when_they_run() {
+fn app() -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"notes\", force: :cascade do |t|\n    t.string \"title\"\n  end\nend\n")
@@ -42,6 +41,15 @@ fn an_object_joins_locals_known_only_when_they_run() {
         .write("app/views/notes/show.html.erb", PAGE)
         .write("app/views/shared/_card.html.erb", "<%# locals: (card:, label: \"none\", item: nil) %>\n<p><%= card.title %>-<%= label %>-<%= item ? item.title : \"none\" %></p>\n")
         .write("app/views/notes/_note.html.erb", "<p><%= note.title %></p>\n")
-        .run_ruby(SCRIPT)
-        .assert_passes();
+}
+
+#[test]
+fn an_object_joins_locals_known_only_when_they_run() {
+    app().run_ruby(SCRIPT).assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn an_object_joins_locals_known_only_when_they_run_on_spinel() {
+    app().run_spinel(SCRIPT).assert_passes();
 }
