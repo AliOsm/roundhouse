@@ -62,6 +62,23 @@ const ROOM: &str = r##"class Room < ActiveHash::Base
       .order(:size)
   }
 
+  scope :sized, ->(least) {
+    least = least.to_i
+    if least > 20 # a hall
+      all.select do |room|
+        room.size >= least
+      end
+    elsif least == 0
+      where(size: 0)
+    else
+      case least
+      when 1, 2
+        where(id: least)
+      else where(kind: "loud")
+      end
+    end
+  }
+
   LOWEST = where(floor: 1)
 
   scope :on, ->(floor) { where(floor: floor) }
@@ -316,6 +333,7 @@ class GenreTest < ActiveSupport::TestCase
   test "a class written over several lines reads as it is written" do
     assert_equal [6, 4], Room.wide.map(&:id)
     assert_equal [4], Room.where(floor: 1).wide.where(kind: "quiet").map(&:id)
+    assert_equal [[4], [5], [], [6]], [21, "0", 2, 9].map { |least| Room.sized(least).map(&:id) }
     assert_equal({ pens: 2, "caps" => [1, 2] }, Library::Colour.find(1).tools)
   end
 

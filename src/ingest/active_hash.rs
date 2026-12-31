@@ -381,14 +381,11 @@ impl<'pr> Visit<'pr> for Lines<'_> {
             let count = body.body().iter().count();
             self.ends.extend(ends.take(count.saturating_sub(1)));
         } else if spans
-            && (node.as_if_node().is_some()
-                || node.as_unless_node().is_some()
-                || node.as_while_node().is_some()
-                || node.as_until_node().is_some()
-                || node.as_for_node().is_some()
-                || node.as_case_node().is_some()
+            && (node.as_for_node().is_some()
                 || node.as_case_match_node().is_some()
-                || node.as_begin_node().is_some()
+                || node
+                    .as_begin_node()
+                    .is_some_and(|b| b.rescue_clause().is_some() || b.ensure_clause().is_some())
                 || node.as_def_node().is_some()
                 || node.as_interpolated_string_node().is_some()
                 || node.as_interpolated_symbol_node().is_some()
@@ -396,6 +393,26 @@ impl<'pr> Visit<'pr> for Lines<'_> {
                 || node.as_interpolated_x_string_node().is_some())
         {
             self.whole = false;
+        }
+        // `if a` and `when a` end with their line, where no `then` is written.
+        let test = (node.as_if_node())
+            .filter(|n| n.if_keyword_loc().is_some())
+            .map(|n| n.predicate())
+            .or_else(|| node.as_unless_node().map(|n| n.predicate()))
+            .or_else(|| node.as_while_node().map(|n| n.predicate()))
+            .or_else(|| node.as_until_node().map(|n| n.predicate()))
+            .or_else(|| {
+                node.as_when_node()
+                    .and_then(|n| n.conditions().iter().last())
+            });
+        if let Some(test) = test {
+            let end = test.location().end_offset() - self.start;
+            if self.text[end..]
+                .trim_start_matches(' ')
+                .starts_with(['\n', '#'])
+            {
+                self.ends.push(end);
+            }
         }
         let heredoc = node
             .as_interpolated_string_node()
