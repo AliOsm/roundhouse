@@ -424,6 +424,7 @@ impl Analyzer {
                     names_hash(&ci.block_value_methods),
                     names_hash(&ci.relation_derived),
                     names_hash(&ci.materializing_scopes),
+                    names_hash(&ci.grouping_scopes),
                 )),
             );
         }

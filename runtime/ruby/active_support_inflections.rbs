@@ -7,6 +7,7 @@ module ActiveSupport
   def self.demodulize: (String text) -> String
   # Regular-suffix singularize only (see runtime body).
   def self.singularize: (String text) -> String
+  def self.tableize: (String text) -> String
   def self.humanize: (String? text) -> String
   def self.titleize: (String? text) -> String
   def self.titleize_words: (String s) -> String

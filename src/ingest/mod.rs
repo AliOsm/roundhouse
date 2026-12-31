@@ -24,6 +24,7 @@ mod built_send;
 pub(crate) mod field_error_proc;
 mod conditional_permit;
 mod controller_name_constants;
+mod parent_changed;
 mod params_filter_constants;
 pub(crate) mod unreachable_views;
 mod kaminari_views;

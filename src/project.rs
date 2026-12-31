@@ -4062,6 +4062,15 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (Some(_), "transpose") if !matches!(target, BuildTarget::Crystal) && matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#transpose"),
                 (Some(_), "shuffle") if !matches!(target, BuildTarget::Crystal) && matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#shuffle"),
                 (Some(_), "minmax") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#minmax"),
+                (Some(_), "intersection") if recv_ty.is_some_and(|t| matches!(t.clone().strip_nil(), Ty::Array { .. })) => Some("Array#intersection"),
+                (Some(_), "difference") if recv_ty.is_some_and(|t| matches!(t.clone().strip_nil(), Ty::Array { .. })) => Some("Array#difference"),
+                (Some(_), "union") if recv_ty.is_some_and(|t| matches!(t.clone().strip_nil(), Ty::Array { .. })) => Some("Array#union"),
+                (Some(_), "flatten") if recv_ty.is_some_and(|t| matches!(t.clone().strip_nil(), Ty::Hash { .. })) => Some("Hash#flatten"),
+                (Some(_), "reverse_each") if recv_ty.is_some_and(|t| matches!(t.clone().strip_nil(), Ty::Hash { .. })) => Some("Hash#reverse_each"),
+                (Some(_), "clamp") if recv_ty.is_some_and(|t| matches!(t.clone().strip_nil(), Ty::Time | Ty::Date)) => Some("Comparable#clamp on a Time or a Date"),
+                (Some(_), "begin" | "end") if recv_ty.is_some_and(|t| matches!(t.clone().strip_nil(), Ty::Class { id, .. } if id.0.as_str() == "MatchData")) => Some("MatchData#begin and #end"),
+                (Some(_), "make_regexp") if recv_ty.is_some_and(|t| matches!(t.clone().strip_nil(), Ty::Class { id, .. } if id.0.as_str().starts_with("URI::RFC"))) => Some("URI::RFC2396_Parser#make_regexp"),
+                (Some(r), "commercial" | "valid_commercial?") if matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).eq(["Date"])) => Some("Date.commercial"),
                 (Some(_), "minmax_by") if matches!(recv_ty, Some(Ty::Array { .. } | Ty::Hash { .. })) => Some("Enumerable#minmax_by"),
                 (Some(_), "group_by") if matches!(recv_ty, Some(Ty::Hash { .. })) => Some("Hash#group_by"),
                 (Some(_), "find_all") if matches!(recv_ty, Some(Ty::Hash { .. })) => Some("Hash#find_all"),
@@ -8845,6 +8854,13 @@ at_exit { Db.exec(\"DROP SCHEMA IF EXISTS \" + TEST_SCHEMA + \" CASCADE\") }\n";
         test_postgresql.to_string()
     };
     helper.1 = helper.1.replace(TEST_SQLITE, &test_postgresql);
+    const SCHEMA_LOOP: &str = "Schema.statements.each { |sql| Db.exec(sql) }\n";
+    if matches!(target, RequireTarget::RubyFamily) && helper.1.contains(SCHEMA_LOOP) {
+        // Wrap DDL creation in one transaction on PostgreSQL so hundreds of
+        // CREATE TABLE/INDEX statements commit once instead of fsyncing per statement.
+        const PG_SCHEMA_BATCH: &str = "Db.exec(\"BEGIN\")\nbegin\n  Schema.statements.each { |sql| Db.exec(sql) }\n  Db.exec(\"COMMIT\")\nrescue Exception\n  Db.exec(\"ROLLBACK\") rescue nil\n  raise\nend\n";
+        helper.1 = helper.1.replacen(SCHEMA_LOOP, PG_SCHEMA_BATCH, 1);
+    }
     Ok(())
 }
 
@@ -12828,8 +12844,11 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport::NumberHelper", "number_to_rounded"),
     ("ActiveSupport::NumberHelper", "number_to_human"),
     ("ActiveSupport::NumberHelper", "number_to_human_size"),
+    ("ActiveSupport::NumberHelper", "number_to_delimited"),
     ("ActiveSupport", "errors_attribute_names"),
     ("ActiveSupport", "errors_delete"),
+    ("ActiveSupport", "tableize"),
+    ("ActiveSupport", "errors_where"),
     ("Kaminari", "paginate_array"),
     ("ActiveSupport", "errors_details"),
     ("ActiveSupport", "errors_group_by_attribute"),
@@ -12846,7 +12865,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
 /// `attributes_before_type_cast` is a Hash of every column's raw stored
 /// value, one value type per column, which a strict target's Hash cannot
 /// hold.
-const RUBY_SPINEL_ONLY_INSTANCE_METHODS: &[&str] = &["attributes_before_type_cast", "assign_attributes", "attributes="];
+const RUBY_SPINEL_ONLY_INSTANCE_METHODS: &[&str] = &["attributes_before_type_cast", "assign_attributes", "attributes=", "saved_change_to_id"];
 
 /// True only for an application model instance (including nullable model
 /// unions) that does not define its own method with this spelling.

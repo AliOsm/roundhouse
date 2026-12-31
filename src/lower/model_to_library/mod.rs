@@ -2996,7 +2996,7 @@ fn build_methods_with_finder_inputs(
             })
         })
         .unwrap_or_else(|| Symbol::from("id"));
-    push_validate_method(&mut methods, model, errors_readers, runtime_relation, &primary_key, schema.tables.get(&model.table.0), schema);
+    push_validate_method(&mut methods, model, models, errors_readers, runtime_relation, &primary_key, schema.tables.get(&model.table.0), schema);
     push_association_methods(&mut methods, model, models, &through_joins, runtime_relation, schema.tables.get(&model.table.0));
     push_unknown_marker_methods(&mut methods, model);
     push_attr_accessor_methods(&mut methods, model);
@@ -4267,6 +4267,7 @@ fn build_class_info_with_finder_inputs(
         }
     }
     info.source_class_methods.extend(model.scopes().map(|s| s.name.clone()));
+    info.grouping_scopes = crate::lower::group_count::grouping_scopes(model);
 
     // Attributes row from schema columns.
     if let Some(t) = table {

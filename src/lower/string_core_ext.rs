@@ -3,14 +3,12 @@
 //! `(name, receiver shape, arity, runtime receiver, runtime name)` for
 //! `humanize`, `titleize`/`titlecase`, `upcase_first`,
 //! `downcase_first`, `underscore`, `demodulize`,
-//! `singularize`, `camelize`/`camelcase`, `classify`, `dasherize`,
+//! `singularize`, `tableize`, `camelize`/`camelcase`, `classify`, `dasherize`,
 //! `deconstantize`, `foreign_key`, `remove`, `strip_heredoc`,
 //! `ordinalize`, and `parameterize`. The bodies stay in
 //! `runtime/ruby/active_support_inflections.rb` and
 //! `runtime/ruby/inflector_ext.rb` (`Inflector.parameterize`); this
-//! pass only rewrites the call. `tableize` has no runtime body, so
-//! analysis refuses it (`String extension`) instead of typing it as a
-//! String.
+//! pass only rewrites the call.
 //!
 //! `parameterize` stays on model and library class `def` bodies and
 //! unknown model-body expressions. The fused view walk does not apply that row, which is
@@ -120,6 +118,16 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         arity: 0,
         runtime_receiver: &["ActiveSupport"],
         runtime_name: "singularize",
+        site: Site::Fused,
+        stamp_string: true,
+        on_regexp: None,
+    },
+    StringCoreExt {
+        name: "tableize",
+        receiver: ReceiverShape::StringOrNil,
+        arity: 0,
+        runtime_receiver: &["ActiveSupport"],
+        runtime_name: "tableize",
         site: Site::Fused,
         stamp_string: true,
         on_regexp: None,
@@ -594,6 +602,7 @@ mod tests {
         "strip_heredoc",
         "ordinalize",
         "parameterize",
+        "tableize",
     ];
 
     #[test]

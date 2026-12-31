@@ -474,6 +474,9 @@ pub struct ExprCold {
     /// may replace (`**coins.presence`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keyword_splat: bool,
+    /// A `find(ids)` analyze typed as a list of records (`analyze::body::send::kept_list_find`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finds_a_list: bool,
     /// Where a class macro's call ran this statement of the class body.
     /// Its `span` is where it is written, which in a macro says nothing of
     /// when it runs.
@@ -501,6 +504,7 @@ static EMPTY_COLD: ExprCold = ExprCold {
     url_options: false,
     query_data: false,
     keyword_splat: false,
+    finds_a_list: false,
     macro_step: None,
 };
 
@@ -514,6 +518,7 @@ impl ExprCold {
             && !self.url_options
             && !self.query_data
             && !self.keyword_splat
+            && !self.finds_a_list
             && self.macro_step.is_none()
     }
 

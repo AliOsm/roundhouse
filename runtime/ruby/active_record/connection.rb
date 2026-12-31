@@ -3957,6 +3957,10 @@ module ActiveRecord
       id_previously_changed? ? nil : id
     end
 
+    def saved_change_to_id
+      saved_changes["id"]
+    end
+
     def has_attribute?(name)
       return true if self.class.schema_attribute_api_names.include?(name)
       return false unless self.class.schema_columns.include?(name)

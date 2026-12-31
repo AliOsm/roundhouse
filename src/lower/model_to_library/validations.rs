@@ -25,6 +25,7 @@ use super::{class_const, fn_sig, seq, ErrorsReaders};
 pub(super) fn push_validate_method(
     methods: &mut Vec<MethodDef>,
     model: &Model,
+    models: &[Model],
     errors_readers: ErrorsReaders,
     runtime_relation: super::RuntimeRelation,
     primary_key: &Symbol,
@@ -517,7 +518,7 @@ pub(super) fn push_validate_method(
     // synthesize the same pair here. Skipped when the source defines
     // either name itself.
     if model.parent.is_none() {
-        push_active_model_validation_surface(methods, model, errors_readers);
+        push_active_model_validation_surface(methods, model, models, errors_readers);
         // `ActiveModel::Validations` extends the class with `ActiveModel::Naming`. The ruby family's only, as a table's model has it.
         if runtime_relation == super::RuntimeRelation::Present
             && !model.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "model_name")
@@ -808,6 +809,22 @@ fn throws(model: &Model) -> bool {
     })
 }
 
+/// The models under `model`, at any depth.
+fn descendants<'a>(models: &'a [Model], model: &Model) -> Vec<&'a Model> {
+    let mut found: Vec<&Model> = Vec::new();
+    loop {
+        let more: Vec<&Model> = models
+            .iter()
+            .filter(|m| m.parent.as_ref().is_some_and(|p| *p == model.name || found.iter().any(|f| f.name == *p)))
+            .filter(|m| !found.iter().any(|f| f.name == m.name))
+            .collect();
+        if more.is_empty() {
+            return found;
+        }
+        found.extend(more);
+    }
+}
+
 /// Whether the model body declares `hook`, a method's name or a block: `push_callback_methods` writes either as a method
 /// named after the hook.
 fn declares_validation_hook(model: &Model, hook: crate::dialect::CallbackHook, name: &str) -> bool {
@@ -822,7 +839,7 @@ fn declares_validation_hook(model: &Model, hook: crate::dialect::CallbackHook, n
 
 /// `valid?` + `errors` mirroring the runtime Base implementations,
 /// for `include ActiveModel::Validations` classes with no superclass.
-fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Model, errors_readers: ErrorsReaders) {
+fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Model, models: &[Model], errors_readers: ErrorsReaders) {
     let defines = |name: &str| {
         model.body.iter().any(|item| matches!(
             item,
@@ -954,9 +971,19 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
         // Ahead of the hook, as in Rails: an error it adds stands beside the validations'.
         try_stmts.push(reset("errors"));
         try_stmts.push(reset("error_details"));
-        if declares_validation_hook(model, crate::dialect::CallbackHook::BeforeValidation, "before_validation") {
+        // Not this class's callbacks alone: a subclass inherits this `valid?`, and its own are run by it.
+        let family = descendants(models, model);
+        let mut declared = |hook: crate::dialect::CallbackHook, name: &str| {
+            let own = declares_validation_hook(model, hook, name);
+            let below = family.iter().any(|m| declares_validation_hook(m, hook, name));
+            if below && !own && !defines_instance(name) {
+                super::markers::fold_into_or_push(methods, model, name, super::nil_lit());
+            }
+            own || below
+        };
+        if declared(crate::dialect::CallbackHook::BeforeValidation, "before_validation") {
             // The halt only where the class throws one: no strict target has `catch`.
-            match throws(model).then(halting_before_validation).flatten() {
+            match std::iter::once(model).chain(family.iter().copied()).any(throws).then(halting_before_validation).flatten() {
                 Some(halting) => try_stmts.push(halting),
                 None => try_stmts.push(run_hook("before_validation")),
             }
@@ -983,7 +1010,7 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
                 },
             ),
         ]);
-        if declares_validation_hook(model, crate::dialect::CallbackHook::AfterValidation, "after_validation") {
+        if declared(crate::dialect::CallbackHook::AfterValidation, "after_validation") {
             // Rails answers what the validations found, not what the callback adds to `errors`.
             let found = try_stmts.pop().expect("the answer");
             let name = Symbol::from("__validations_passed");
