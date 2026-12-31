@@ -1185,6 +1185,10 @@ mod view_captured_local;
 mod view_captured_local_app;
 #[path = "spinel_toolchain/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
+#[path = "support/paginate_array_app.rs"]
+mod paginate_array_app;
+#[path = "spinel_toolchain/paginate_array.rs"]
+mod paginate_array;
 #[path = "support/sti_with_options_app.rs"]
 mod sti_with_options_app;
 #[path = "spinel_toolchain/sti_with_options.rs"]

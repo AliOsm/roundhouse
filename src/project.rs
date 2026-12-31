@@ -12841,6 +12841,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport", "errors_attribute_names"),
     ("ActiveSupport", "errors_delete"),
     ("ActiveSupport", "errors_where"),
+    ("Kaminari", "paginate_array"),
     ("ActiveSupport", "errors_details"),
     ("ActiveSupport", "errors_group_by_attribute"),
     ("ActiveSupport", "error_detail"),
@@ -15833,6 +15834,7 @@ fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Res
         ("activerecord_import", crate::lower::activerecord_import::called(app)),
         ("paperclip", crate::ingest::paperclip::used(app)),
         ("lockbox", crate::ingest::lockbox::used(app)),
+        ("kaminari", crate::lower::kaminari::called(app)),
     ];
     for (gem, _) in gems.into_iter().filter(|(_, used)| *used) {
         let dir = format!("runtime/gems/{gem}");

@@ -24272,6 +24272,10 @@ mod classvar_block_initializers;
 mod schema_conditions;
 #[path = "emit_and_run/conditional_model_declaration.rs"]
 mod conditional_model_declaration;
+#[path = "support/paginate_array_app.rs"]
+mod paginate_array_app;
+#[path = "emit_and_run/paginate_array.rs"]
+mod paginate_array;
 #[path = "emit_and_run/concern_class_settings.rs"]
 mod concern_class_settings;
 #[path = "emit_and_run/load_time_constants.rs"]

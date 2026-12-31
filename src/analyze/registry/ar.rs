@@ -264,6 +264,23 @@ pub(in crate::analyze) fn register_lockbox(classes: &mut HashMap<ClassId, ClassI
     }
 }
 
+/// kaminari's `paginate_array` and the page of a loaded Array it answers, as the shipped runtime declares them.
+pub(in crate::analyze) fn register_kaminari(classes: &mut HashMap<ClassId, ClassInfo>) {
+    const RBS: &str = include_str!("../../../runtime/gems/kaminari/kaminari.rbs");
+    let class = |name: &str| ClassId(Symbol::from(name));
+    let Ok(mut parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
+    if let Some(methods) = parsed.remove(&class("Kaminari")) {
+        classes.entry(class("Kaminari")).or_default().class_methods.extend(methods);
+    }
+    let page = classes.entry(class(crate::lower::kaminari::ARRAY)).or_default();
+    if let Some(methods) = parsed.remove(&class(crate::lower::kaminari::ARRAY)) {
+        page.instance_methods.extend(methods);
+    }
+    page.includes.push(class("Enumerable"));
+    page.each_forwards_block = true;
+    classes.entry(class("Kaminari::ZeroPerPageOperation")).or_default().parent = Some(class("ZeroDivisionError"));
+}
+
 /// activerecord-import's class methods, which every model answers in an app that locks the gem.
 pub(in crate::analyze) fn activerecord_import_methods() -> Vec<(Symbol, Ty)> {
     let result = Ty::Class { id: ClassId(Symbol::from(crate::lower::activerecord_import::RESULT)), args: vec![].into() };
