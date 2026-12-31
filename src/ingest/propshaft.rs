@@ -9,6 +9,7 @@ use sha1::{Digest, Sha1};
 
 use super::util::{constant_id_str, flatten_statements, string_value};
 use super::{IngestError, IngestResult};
+use crate::app::Integrity;
 use crate::vfs::Vfs;
 
 static CSS_URL: LazyLock<Regex> =
@@ -399,7 +400,117 @@ fn app_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, importmap: bool) -> IngestRe
             }
         }
     }
+    for rel in added_paths(vfs, dir)? {
+        let root = dir.join(&rel);
+        // A folder inside one already read is not a root of its own (`LoadPath#dedup`).
+        let inside = importmap && ["app/javascript", "vendor/javascript"].iter().any(|held| rel.starts_with(held));
+        if inside || !vfs.is_dir(&root) {
+            continue;
+        }
+        let mut added = BTreeMap::new();
+        collect(vfs, &root, &root, &mut added)?;
+        for (logical, bytes) in added {
+            // Not a component's own Ruby and templates, which Rails would serve from here too: the emitted app is no place to publish them.
+            let source = Path::new(&logical).extension().and_then(|e| e.to_str()).is_some_and(|e| ["rb", "erb", "haml", "slim", "jbuilder"].contains(&e));
+            if !source {
+                assets.entry(logical).or_insert(bytes);
+            }
+        }
+    }
     Ok(assets)
+}
+
+/// The folders the app adds to `config.assets.paths` at boot, relative to its root and in the order they are added.
+fn added_paths<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Vec<String>> {
+    struct Added {
+        dirs: Vec<String>,
+        unread: bool,
+    }
+    impl Added {
+        fn take<'pr>(&mut self, values: impl Iterator<Item = Node<'pr>>) {
+            for value in values {
+                if let Some(list) = value.as_array_node() {
+                    self.take(list.elements().iter());
+                } else if let Some(dir) = path_of(&value).filter(|d| !d.starts_with('/') && !d.contains("..")) {
+                    self.dirs.push(dir);
+                } else {
+                    self.unread = true;
+                }
+            }
+        }
+    }
+    impl<'pr> Visit<'pr> for Added {
+        fn visit_call_node(&mut self, call: &ruby_prism::CallNode<'pr>) {
+            if matches!(constant_id_str(&call.name()), "<<" | "push" | "append" | "concat") && call.receiver().is_some_and(|r| is_assets(&r, "paths")) {
+                self.take(call.arguments().iter().flat_map(|a| a.arguments().iter().collect::<Vec<_>>()));
+            }
+            ruby_prism::visit_call_node(self, call);
+        }
+
+        fn visit_call_operator_write_node(&mut self, write: &ruby_prism::CallOperatorWriteNode<'pr>) {
+            if constant_id_str(&write.read_name()) == "paths" && write.receiver().is_some_and(|r| is_config_assets(&r)) {
+                self.take(std::iter::once(write.value()));
+            }
+            ruby_prism::visit_call_operator_write_node(self, write);
+        }
+    }
+    let mut files = vec![dir.join("config/application.rb")];
+    let initializers = dir.join("config/initializers");
+    if vfs.is_dir(&initializers) {
+        files.extend(super::app::read_rb_files(vfs, &initializers)?);
+    }
+    let mut dirs = Vec::new();
+    for file in files.iter().filter(|f| vfs.exists(f)) {
+        let bytes = vfs.read(file)?;
+        let parsed = super::prism::parse_silent(&bytes);
+        let mut added = Added { dirs: Vec::new(), unread: false };
+        added.visit(&parsed.node());
+        // `node_modules` is a package manager's, and all of it would be written into the emitted app.
+        let modules = added.dirs.iter().any(|d| d.starts_with("node_modules") && vfs.is_dir(&dir.join(d)));
+        if added.unread || modules {
+            super::survey::continue_or_fail(IngestError::Unsupported {
+                file: file.display().to_string(),
+                message: "`config.assets.paths` is given a folder that is not written out, or `node_modules`".to_string(),
+            })?;
+        }
+        dirs.extend(added.dirs.into_iter().filter(|d| !d.starts_with("node_modules")));
+    }
+    Ok(dirs)
+}
+
+fn is_assets(node: &Node<'_>, reader: &str) -> bool {
+    node.as_call_node().is_some_and(|call| constant_id_str(&call.name()) == reader && call.receiver().is_some_and(|r| is_config_assets(&r)))
+}
+
+fn is_config_assets(node: &Node<'_>) -> bool {
+    node.as_call_node().is_some_and(|assets| {
+        constant_id_str(&assets.name()) == "assets"
+            && assets.receiver().and_then(|r| r.as_call_node()).is_some_and(|config| constant_id_str(&config.name()) == "config")
+    })
+}
+
+/// `"app/components"`, `Rails.root.join("app", "components")`, either in a lone interpolation or with `.to_s`.
+fn path_of(node: &Node<'_>) -> Option<String> {
+    if let Some(text) = string_value(node) {
+        return Some(text.trim_end_matches('/').to_string());
+    }
+    if let Some(text) = node.as_interpolated_string_node() {
+        let parts: Vec<Node<'_>> = text.parts().iter().collect();
+        let [part] = parts.as_slice() else { return None };
+        let inner: Vec<Node<'_>> = part.as_embedded_statements_node()?.statements()?.body().iter().collect();
+        let [inner] = inner.as_slice() else { return None };
+        return path_of(inner);
+    }
+    let call = node.as_call_node()?;
+    let receiver = call.receiver()?;
+    match constant_id_str(&call.name()) {
+        "to_s" if call.arguments().is_none() => path_of(&receiver),
+        "join" if receiver.as_call_node().is_some_and(|root| constant_id_str(&root.name()) == "root") => {
+            let parts: Option<Vec<String>> = call.arguments()?.arguments().iter().map(|a| string_value(&a)).collect();
+            Some(parts?.join("/").trim_end_matches('/').to_string())
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn version_is_consumed<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
@@ -430,6 +541,98 @@ fn digest_pins(pins: &mut Vec<crate::app::ImportmapPin>, paths: &BTreeMap<String
     });
 }
 
+/// Each `integrity: true` pin's hash, as `Propshaft::Asset#integrity` makes it from the asset as it is served.
+fn hash_pins<V: Vfs + ?Sized>(
+    vfs: &V,
+    dir: &Path,
+    pins: &mut [crate::app::ImportmapPin],
+    assets: &BTreeMap<String, Vec<u8>>,
+    paths: &BTreeMap<String, String>,
+) -> IngestResult<()> {
+    let algorithm = integrity_algorithm(vfs, dir)?;
+    for pin in pins.iter_mut().filter(|p| p.integrity == Integrity::OfAsset) {
+        pin.integrity = Integrity::None;
+        let (Some(algorithm), Some(logical)) = (algorithm.as_deref(), pin.path.strip_prefix("/assets/")) else { continue };
+        match assets.get(logical) {
+            Some(bytes) => pin.integrity = Integrity::Hash(integrity(algorithm, &compile(logical, bytes, paths))),
+            None if pin.of_a_directory || logical.contains(['?', '#']) => {}
+            // A gem's own asset, or one that is missing: which, this table does not tell.
+            None => super::survey::continue_or_fail(IngestError::Unsupported {
+                file: dir.join("config/importmap.rb").display().to_string(),
+                message: format!("import map: the integrity hash of {logical}, which is not one of the app's own assets"),
+            })?,
+        }
+    }
+    Ok(())
+}
+
+fn integrity(algorithm: &str, bytes: &[u8]) -> String {
+    let digest = match algorithm {
+        "sha256" => sha2::Sha256::digest(bytes).to_vec(),
+        "sha384" => sha2::Sha384::digest(bytes).to_vec(),
+        _ => sha2::Sha512::digest(bytes).to_vec(),
+    };
+    format!("{algorithm}-{}", base64(&digest))
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let bits = (0..3).fold(0u32, |bits, i| bits << 8 | u32::from(chunk.get(i).copied().unwrap_or(0)));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { DIGITS[(bits >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// `config.assets.integrity_hash_algorithm`, `None` where the app names none.
+fn integrity_algorithm<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Option<String>> {
+    static SETTING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^(?:Rails\.application\.)?config\.assets\.integrity_hash_algorithm\s*=\s*(?:["'](sha256|sha384|sha512)["']|(nil))\s*(?:#.*)?$"#).unwrap()
+    });
+    let mut algorithm = None;
+    let mut files = vec![dir.join("config/application.rb")];
+    for (name, everywhere) in [("config/initializers", true), ("config/environments", false)] {
+        let folder = dir.join(name);
+        if !vfs.is_dir(&folder) {
+            continue;
+        }
+        for file in super::app::read_rb_files(vfs, &folder)? {
+            if everywhere {
+                files.push(file);
+            } else if names_algorithm(vfs, &file).next().is_some() {
+                // One page is written for every environment.
+                return Err(unread_algorithm(&file));
+            }
+        }
+    }
+    for file in files {
+        for line in names_algorithm(vfs, &file) {
+            let Some(setting) = SETTING.captures(line.trim()) else { return Err(unread_algorithm(&file)) };
+            algorithm = setting.get(1).map(|m| m.as_str().to_string());
+        }
+    }
+    Ok(algorithm)
+}
+
+fn names_algorithm<V: Vfs + ?Sized>(vfs: &V, file: &Path) -> impl Iterator<Item = String> + use<V> {
+    let text = vfs.read_to_string(file).unwrap_or_default();
+    text.lines()
+        .filter(|line| line.contains("integrity_hash_algorithm") && !line.trim_start().starts_with('#'))
+        .map(str::to_string)
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+fn unread_algorithm(file: &Path) -> IngestError {
+    IngestError::Unsupported {
+        file: file.display().to_string(),
+        message: "`config.assets.integrity_hash_algorithm` is read only where it is one of sha256, sha384 and sha512 for every environment".to_string(),
+    }
+}
+
 fn ruby_string(value: &str) -> String {
     format!("{value:?}").replace('#', "\\#")
 }
@@ -457,6 +660,9 @@ pub(super) fn ingest<V: Vfs + ?Sized>(
     let assets = app_assets(vfs, dir, importmap)?;
     let paths = digested_paths(&assets, &version);
     if let Some(map) = app.importmap.as_mut() {
+        if map.pins.iter().any(|p| p.integrity == Integrity::OfAsset) {
+            hash_pins(vfs, dir, &mut map.pins, &assets, &paths)?;
+        }
         digest_pins(&mut map.pins, &paths);
         // Importmap ingest wrote `importmap_json` from the pins as written, which a CSP hash reads; the page renders the
         // digested pins, so the body is written again from them.

@@ -264,3 +264,77 @@ puts "importmap pins resolve through Propshaft"
         )
         .assert_passes();
 }
+
+/// `config.assets.paths` holds the folders an app adds (maybe's `"app/components"`, mastodon's `Rails.root.join("app", "javascript",
+/// "images")`): their assets are digested and an import map pins them, and a component's Ruby beside them is not served.
+#[test]
+fn added_asset_paths_are_served() {
+    let lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n    importmap-rails (2.2.3)\n    propshaft (1.3.2)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  importmap-rails\n  propshaft (= 1.3.2)\n";
+    emit_and_run::empty_app()
+        .write("Gemfile.lock", lock)
+        .write("config/application.rb", "module AssetProbe\n  class Application < Rails::Application\n    config.load_defaults 8.1\n    config.assets.paths.push(\"app/first\", root.join(\"app/second\"))\n  end\nend\n")
+        .write(
+            "config/initializers/assets.rb",
+            "Rails.application.config.assets.version = \"1.0\"\nRails.application.config.assets.paths << \"app/components\"\nRails.application.config.assets.paths += [\"#{Rails.root.join(\"app\", \"icons\")}\"]\n",
+        )
+        .write("app/first/one.js", "1;\n")
+        .write("app/first/both.js", "'first';\n")
+        .write("app/second/both.js", "'second';\n")
+        .write("app/components/menu/menu_controller.js", "export {}\n")
+        .write("app/components/menu_component.rb", "class MenuComponent\nend\n")
+        .write("app/icons/star.svg", "<svg/>\n")
+        .write("config/importmap.rb", "pin \"one\"\npin \"both\"\npin_all_from \"app/components\", under: \"controllers\", to: \"\"\n")
+        .run_ruby(
+            r##"
+require "digest"
+digest = ->(body) { Digest::SHA1.hexdigest(body + "1.0")[0, 8] }
+expected = [
+  ["one", "/assets/one-#{digest.("1;\n")}.js"],
+  ["both", "/assets/both-#{digest.("'first';\n")}.js"],
+  ["controllers/menu/menu_controller", "/assets/menu/menu_controller-#{digest.("export {}\n")}.js"],
+]
+actual = Importmap.pins.map { |pin| [pin[:name], pin[:path]] }
+raise actual.inspect unless actual == expected
+star = "/assets/star-#{digest.("<svg/>\n")}.svg"
+raise "no star" unless Rails.application.propshaft_asset_path("star.svg") == star && File.exist?("static" + star)
+raise "a component's Ruby is served" if Dir["static/**/*.rb"].any?
+puts "added paths are served"
+"##,
+        )
+        .assert_passes();
+}
+
+/// `enable_integrity!`: each of the app's own pins has the hash of the asset as it is served, by the algorithm the app names;
+/// `integrity: false` and a URL have none, and a String is the pin's own.
+#[test]
+fn importmap_integrity_is_the_served_assets_hash() {
+    let lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n    importmap-rails (2.2.3)\n    propshaft (1.3.2)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  importmap-rails\n  propshaft (= 1.3.2)\n";
+    emit_and_run::empty_app()
+        .write("Gemfile.lock", lock)
+        .write("config/application.rb", "module AssetProbe\n  class Application < Rails::Application\n    config.load_defaults 8.1\n  end\nend\n")
+        .write(
+            "config/initializers/assets.rb",
+            "Rails.application.config.assets.version = \"1.0\"\n# Rails.application.config.assets.integrity_hash_algorithm = \"sha512\"\nRails.application.config.assets.integrity_hash_algorithm = \"sha384\"\n",
+        )
+        .write("app/javascript/application.js", "console.log(RAILS_ASSET_URL('other.js'));\n")
+        .write("app/javascript/other.js", "console.log('other');\n")
+        .write("app/javascript/off.js", "1;\n")
+        .write(
+            "config/importmap.rb",
+            "enable_integrity!\npin \"application\"\npin \"other\", integrity: \"sha256-own\"\npin \"off\", integrity: false\npin \"far\", to: \"https://x.dev/far.js\"\n",
+        )
+        .run_ruby(
+            r##"
+require "digest"
+require "json"
+served = Importmap.pins.map { |pin| [pin[:name], pin[:path]] }.to_h
+bytes = File.binread("static" + served["application"])
+raise bytes unless bytes.include?("/assets/other-")
+expected = { served["application"] => "sha384-" + [Digest::SHA2.new(384).digest(bytes)].pack("m0"), served["other"] => "sha256-own" }
+actual = JSON.parse(Rails.application.importmap_json)["integrity"]
+raise actual.inspect unless actual == expected
+puts "integrity is the served asset's"
+"##,
+        )
+        .assert_passes();
+}
