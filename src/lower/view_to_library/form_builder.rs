@@ -4800,7 +4800,7 @@ fn emit_date_select(args: &[Expr], binding: &FormBuilderBinding, ctx: &ViewCtx) 
     let name = format!("{}[{field}", binding.model_name);
     let id = field_id_value(binding, field.as_str());
     let value = send(Some(field_value_read(binding, field, ctx)), "to_s", vec![], None, false);
-    let missing = if read.blank || !read.prompts.is_empty() { lit_str(String::new()) } else { today_text() };
+    let missing = if read.blank || !read.prompts.is_empty() { lit_str(String::new()) } else { today_text("current") };
     let call = date_select_call(&read, name, id, true, value, missing);
     vec![accumulator_append_call(call, ctx)]
 }
@@ -4821,9 +4821,9 @@ fn field_id_value(binding: &FormBuilderBinding, field: &str) -> Expr {
     }
 }
 
-/// The page's own day, in the app's zone.
-fn today_text() -> Expr {
-    let today = send(Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Time")] })), "current", Vec::new(), None, false);
+/// The day now by `clock`: `current` is the app's zone's, `now` the machine's.
+fn today_text(clock: &str) -> Expr {
+    let today = send(Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Time")] })), clock, Vec::new(), None, false);
     send(Some(today), "strftime", vec![lit_str("%Y-%m-%d".to_string())], None, true)
 }
 
@@ -4832,7 +4832,7 @@ pub(super) fn select_date(args: &[Expr], ctx: &ViewCtx) -> Option<Expr> {
     let read = crate::lower::date_select::read(args.get(1), args.get(2), false, ctx.i18n.catalog()).ok()?;
     let value = match args.first() {
         Some(date) => send(Some(date.clone()), "to_s", vec![], None, false),
-        None => today_text(),
+        None => today_text("current"),
     };
     Some(date_select_call(&read, read.prefix.clone(), lit_str(read.prefix.clone()), false, value, lit_str(String::new())))
 }
@@ -4844,12 +4844,12 @@ fn date_select_call(read: &crate::lower::date_select::DateSelect, name: String, 
     let hidden_attrs = lit_str(if read.disabled { " disabled=\"disabled\"".to_string() } else { String::new() });
     let lit = |value: Literal| Expr::new(Span::synthetic(), ExprNode::Lit { value });
     let year = |given: &Option<Expr>| match given {
-        None => lit(Literal::Int { value: 0 }),
+        None => lit(Literal::Int { value: crate::lower::date_select::NO_YEAR }),
         Some(given) if matches!(&*given.node, ExprNode::Lit { .. }) || given.ty == Some(crate::ty::Ty::Int) => given.clone(),
         // Not alone: a bound that is nil as the page renders is the default range's.
         Some(given) => Expr::new(
             Span::synthetic(),
-            ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left: given.clone(), right: lit(Literal::Int { value: 0 }) },
+            ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left: given.clone(), right: lit(Literal::Int { value: crate::lower::date_select::NO_YEAR }) },
         ),
     };
     view_helpers_call(
@@ -4861,7 +4861,8 @@ fn date_select_call(read: &crate::lower::date_select::DateSelect, name: String, 
             lit_str(read.layout.clone()),
             value,
             missing,
-            today_text(),
+            // Not the app's zone: Rails counts the years from `Date.today`.
+            today_text("now"),
             year(&read.first_year),
             year(&read.last_year),
             lit_str(read.months.clone()),

@@ -2207,10 +2207,11 @@ module ActionView
       day = 1 if layout.include?("c")
       middle = empty ? today[0, 4].to_s.to_i : year
       shown = html_escape(name)
-      first = first_year == 0 ? middle - 5 : first_year
-      last = last_year == 0 ? middle + 5 : last_year
+      # Not 0 for one that is not given: Rails takes it for a year.
+      first = first_year == -1_000_000 ? middle - 5 : first_year
+      last = last_year == -1_000_000 ? middle + 5 : last_year
       # One loop to a method: Elixir's emit takes no more.
-      years = layout.include?("1") ? year_options(first, last, empty ? 0 : year) : ""
+      years = layout.include?("1") ? year_options(first, last, empty ? -1_000_000 : year) : ""
       month_rows = month_options(months.split("|"), month)
       days = day_options(two_digits, day)
       shown_parts = ""

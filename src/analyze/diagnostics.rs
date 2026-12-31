@@ -153,7 +153,7 @@ fn date_parts_by_name(app: &App) -> Vec<Diagnostic> {
     fn visit(e: &Expr, out: &mut Vec<Diagnostic>) {
         if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
             && matches!(method.as_str(), "slice" | "except")
-            && !matches!(recv.ty, Some(Ty::Hash { .. }))
+            && !matches!(recv.ty, Some(Ty::Hash { .. } | Ty::Str | Ty::Array { .. }))
             && args.iter().any(part)
         {
             out.push(Diagnostic::unsupported(e.span, None, "date parts", format!("`{method}` of a date's parts by their names: the params hold the date the parts make")));

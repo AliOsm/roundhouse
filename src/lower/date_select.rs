@@ -16,6 +16,9 @@ const MONTHS: [&str; 12] = [
     "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
 ];
 
+/// A bound that is not given, as no year is: 0 is one.
+pub const NO_YEAR: i64 = -1_000_000;
+
 pub struct DateSelect {
     /// The parts in the order shown, `1` the year, `2` the month and `3` the day; `a`, `b` and `c` are the same, hidden.
     pub layout: String,
@@ -133,11 +136,6 @@ pub fn read(options: Option<&Expr>, html: Option<&Expr>, form: bool, catalog: &C
             "start_year" | "end_year" => {}
             _ => return Err("only `order:`, `start_year:`, `end_year:`, `discard_…:`, `include_blank:`, `prompt:`, `date_separator:` and the month names' options are modeled"),
         }
-    }
-    // Rails would show a page of a thousand years, or raise, where zero is a year here.
-    let zero = |e: &Option<Expr>| matches!(e.as_ref().map(|e| &*e.node), Some(ExprNode::Lit { value: Literal::Int { value: 0 } }));
-    if zero(&out.first_year) || zero(&out.last_year) {
-        return Err("a year of 0 is not modeled");
     }
     if order.is_none() && !rails_english(catalog, "date.order") {
         return Err("the order of the parts is the locale's own: name it with `order:`");

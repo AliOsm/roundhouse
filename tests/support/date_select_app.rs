@@ -45,7 +45,12 @@ const CONTROLLER: &str = r##"class LoansController < ApplicationController
   end
 
   def create
-    loan = Loan.create!(params.require(:loan).permit(:due, :back))
+    given = params.require(:loan).permit(:due, :back)
+    loan = case params[:cut]
+    when "slice" then Loan.create!(given.slice(:back))
+    when "except" then Loan.create!(given.except(:due))
+    else Loan.create!(given)
+    end
     render plain: "#{loan.due}|#{loan.back}"
   end
 end
@@ -75,6 +80,7 @@ const INDEX: &str = r##"<p><%= select_date @at, start_year: 2025, end_year: 2026
 <p><%= select_date @at, prefix: "from", order: [:day, :month, :year], start_year: 2025, end_year: 2025 %></p>
 <p><%= select_date(@at, start_year: 2025, end_year: 2025) + "&" %></p>
 <p><%= link_to("a", "/loans") + "<&>" %></p>
+<p><%= select_date @at, order: [:year], start_year: params[:from].to_i, end_year: 2 %></p>
 <p><%= select_date Date.new(10000, 1, 1), start_year: 10000, end_year: 10001 %></p>
 "##;
 
@@ -128,7 +134,7 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
     ]], found[7]
     assert_equal "<input type=\"hidden\" id=\"loan_back_1i\" name=\"loan[back(1i)]\" value=\"1\" autocomplete=\"off\" />\n%<input type=\"hidden\" id=\"loan_back_3i\" name=\"loan[back(3i)]\" value=\"1\" autocomplete=\"off\" />\n", found[8][0]
     assert_equal ["loan_card_due_1i loan[card][due(1i)] #{chosen(2026)} #{chosen(2026)} 1 #{chosen(2026)}"], found[9][1]
-    years = Time.current.year - 5
+    years = Date.today.year - 5
     assert_equal ["loan_back_1i loan[back(1i)] : 2026:2026 #{2026 - years + 2} ", "loan_back_2i loan[back(2i)] : 12:December 13 ", "loan_back_3i loan[back(3i)] : 31:31 32 "], found[10][1]
     assert_equal %w[desk_loan_due_1i desk_loan_due_2i desk_loan_due_3i], found[11][1].map { |select| select.split.first }
     assert_equal "shelf_loan_due_1i", rows("/loans/new?space=shelf&first=2025")[11][1][0].split.first
@@ -155,7 +161,8 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
     ]], found[1]
     assert_equal %w[from_day from_month from_year], found[2][1].map { |select| select.split.first }
     assert_equal ["%%%&amp;", 3], [found[3][0], found[3][1].size]
-    assert_equal "date_year date[year] 10000 selected=\"selected\":10000 10001:10001 2 #{chosen(10000)}", found[5][1][0]
+    assert_equal "date_year date[year] 10000 selected=\"selected\":10000 10001:10001 2 #{chosen(10000)}", found[6][1][0]
+    assert_equal "date_year date[year] 0:0 2:2 3 ", found[5][1][0]
     assert_equal '<a href="/loans">a</a>&lt;&amp;&gt;', found[4][0]
     assert_equal "date_month date[month] class=\"m\" 1:January 12:December 12 #{chosen(3, "March")}", rows("/loans?day=1")[1][1][1]
   end
@@ -163,6 +170,19 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
   test "the parts come back as a date" do
     post "/loans", params: { loan: { "due(1i)" => "2026", "due(2i)" => "5", "due(3i)" => "4", "back(1i)" => "", "back(2i)" => "", "back(3i)" => "" } }
     assert_equal "2026-05-04|", response.body
+  end
+
+  # `due(1i)` and its like go by their own names, which `due` is none of.
+  test "a date is neither picked nor left out by its name" do
+    sent = { "due(1i)" => "", "due(2i)" => "", "due(3i)" => "", "back(1i)" => "2026", "back(2i)" => "5", "back(3i)" => "4" }
+    post "/loans", params: { cut: "slice", loan: sent }
+    assert_equal "|", response.body
+    post "/loans", params: { cut: "except", loan: sent.merge("due(1i)" => "2026", "due(2i)" => "6", "due(3i)" => "7") }
+    assert_equal "2026-06-07|2026-05-04", response.body
+    post "/loans", params: { cut: "slice", loan: { back: "2026-01-02", due: "2026-01-01" } }
+    assert_equal "|2026-01-02", response.body
+    post "/loans", params: { cut: "except", loan: { back: "2026-01-02", due: "2026-01-01" } }
+    assert_equal "|2026-01-02", response.body
   end
 end
 "##;

@@ -16,7 +16,6 @@ module Params
   def self.no_fields: () -> Array[String]
   def self.multiparameter_fields: (Hash[String, Roundhouse::ParamValue], Array[String]) -> Array[String]
   def self.multiparameter_blank: (Hash[String, Roundhouse::ParamValue], String) -> bool
-  def self.multiparameter_key_of: (String mark) -> String
   def self.multiparameter_refused: (Array[String] fields, bool unsupported, Array[String] temporal) -> bool
   def self.multiparameter_unsupported: (Hash[String, Roundhouse::ParamValue], Array[String]) -> bool
   def self.multiparameter_cast: (Hash[String, Roundhouse::ParamValue], String) -> String
