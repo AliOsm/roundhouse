@@ -1,8 +1,7 @@
 //! Compile the same method set exercised by the unmodified Ruby runtime.
 use std::{path::Path, process::Command};
 
-#[path = "../examples/standalone_relation/main.rs"]
-mod example;
+use roundhouse::{emit::rust::emit_relation_library, lower::shared_relation::METHODS};
 #[path = "support/prerequisite.rs"]
 mod prerequisite;
 #[path = "support/scratch.rs"]
@@ -21,7 +20,7 @@ fn build(dir: &Path, source: &str) {
 
 #[test]
 fn the_read_is_lazy_and_executes_the_same_statements_as_ruby() {
-    let rust = example::compile().unwrap();
+    let rust = emit_relation_library().unwrap();
     assert!(rust.contains("pub fn first(&mut self) -> Option<M>"));
     assert!(rust.contains("pub model: ModelDescriptor<M>"));
     let dir = scratch::dir("standalone-relation");
@@ -53,8 +52,42 @@ fn the_read_is_lazy_and_executes_the_same_statements_as_ruby() {
     };
     assert!(ruby.status.success(), "{}", String::from_utf8_lossy(&ruby.stderr));
     let trace = std::fs::read_to_string(ruby_dir.join("trace.txt")).unwrap();
-    let mut methods: Vec<_> = example::METHODS.split_whitespace().collect();
+    let mut methods: Vec<_> = METHODS.split_whitespace().collect();
     methods.sort();
     assert_eq!(trace.trim(), methods.join(" "));
     assert_eq!(String::from_utf8(native.stdout).unwrap(), String::from_utf8(ruby.stdout).unwrap());
+}
+
+#[test]
+#[ignore = "builds a standalone Cargo project for scalar hash reads and runs SQLite"]
+fn scalar_conditions_and_grouped_negation() {
+    let dir = scratch::dir("standalone-hash-read");
+    let source = roundhouse::emit::rust::emit_hash_relation_library().unwrap();
+    let driver = include_str!("../examples/standalone_relation/hash_driver.rs");
+    std::fs::write(dir.join("main.rs"), format!("{source}\n{driver}")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        r#"
+[package]
+name = "scalar-read"
+version = "0.1.0"
+edition = "2024"
+[[bin]]
+name = "scalar-read"
+path = "main.rs"
+[dependencies]
+serde_json = "1"
+"#,
+    )
+    .unwrap();
+    run(Command::new("sqlite3")
+        .current_dir(&dir)
+        .args(["entries.db", include_str!("../examples/standalone_relation/seed.sql")]));
+    run(Command::new("cargo").current_dir(&dir).args([
+        "run",
+        "--offline",
+        "--quiet",
+        "--target-dir",
+        "target",
+    ]));
 }
