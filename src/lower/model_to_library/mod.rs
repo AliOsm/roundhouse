@@ -3144,7 +3144,7 @@ fn build_methods_with_finder_inputs(
     // method wins). The Attachment MODEL itself gets its blob helpers
     // here too (`url` / `filename` / `content_type`).
     crate::lower::attachment_model::push_attachment_record_methods(&mut methods, model);
-    crate::lower::attached::push_attached_methods(&mut methods, model);
+    crate::lower::attached::push_attached_methods(&mut methods, model, models);
     // Snapshot BEFORE push_user_methods: an association reader or
     // `attr_accessor` pair's PRISTINE synthesized body, for
     // `resolve_model_aliases` below. `push_user_methods` mutates

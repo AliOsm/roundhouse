@@ -417,6 +417,9 @@ fn emit_form_inline(
             };
             let mut opts_expr = rewrite_helpers_in_expr(raw_opts, ctx);
             opts_expr.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+            if let ExprNode::Hash { kwargs, .. } = &mut *opts_expr.node {
+                *kwargs = false;
+            }
             let opts_var = Symbol::from(format!("{}_opts_rh", form_param.as_str()));
             let mut out: Vec<Expr> = form_with_entry(ctx).into_iter().collect();
             out.push(Expr::new(

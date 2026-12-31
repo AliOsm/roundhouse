@@ -6,6 +6,10 @@ module ActiveRecord
     def row_at: (Array[M] rows, Integer index) -> M?
     def load_records: () -> Array[M]
     def spawn: () -> Relation[M]
+    def unloaded_spawn: () -> Relation[M]
+    def ordered_spawn: () -> Relation[M]
+    def order_sql!: (String fragment) -> Relation[M]
+    def own_orders: () -> Relation[M]
     def where: (String condition, *Integer args) -> Relation[M]
     def where_args!: (String condition, Array[Integer] args) -> Relation[M]
     def add_condition: (String condition, Array[Integer] args, bool negate) -> bool

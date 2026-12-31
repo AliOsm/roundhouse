@@ -2195,7 +2195,8 @@ fn walk_block_content(body: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         return walk_body(body, ctx);
     }
     match &*body.node {
-        ExprNode::Seq { exprs } if !exprs.is_empty() => {
+        ExprNode::Seq { exprs } if exprs.is_empty() => Vec::new(),
+        ExprNode::Seq { exprs } => {
             let (last, lead) = exprs.split_last().unwrap();
             let mut out: Vec<Expr> = lead.iter().flat_map(|s| walk_stmt(s, ctx)).collect();
             out.extend(emit_capture_return_append(last, ctx));

@@ -1386,6 +1386,8 @@ mod autoload_once_paths;
 mod config_require_relative;
 #[path = "emit_and_run/active_storage_current.rs"]
 mod active_storage_current;
+#[path = "emit_and_run/active_storage_variants.rs"]
+mod active_storage_variants;
 #[path = "emit_and_run/defined_const_fold.rs"]
 mod defined_const_fold;
 #[path = "emit_and_run/job_payload.rs"]
@@ -25012,6 +25014,10 @@ mod json_update_columns;
 mod paginate_helper_app;
 #[path = "emit_and_run/paginate_helper.rs"]
 mod paginate_helper;
+#[path = "support/page_links_app.rs"]
+mod page_links_app;
+#[path = "emit_and_run/page_links.rs"]
+mod page_links;
 #[path = "support/extension_gem_package_app.rs"]
 mod extension_gem_package_app;
 #[path = "support/faker_shape_gem.rs"]
