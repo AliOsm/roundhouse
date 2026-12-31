@@ -285,12 +285,17 @@ impl EncryptedCast {
 
 /// Update `model.attributes.fields` before analysis for encrypted columns that
 /// also declare `attribute :col, :decimal | :integer | :float | :boolean | :date | :datetime`,
-/// so method bodies reading the encrypted attribute see its logical type.
+/// and for string/text columns declaring `attribute :col, :json[, default: ...]`,
+/// so method bodies reading the attribute see its logical type.
 pub(crate) fn apply_encrypted_attribute_types(app: &mut crate::App) {
     for model in &mut app.models {
         let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
         let encrypted = super::encrypts::encrypted_columns(model);
-        if encrypted.is_empty() {
+        let json_attrs: crate::det::HashSet<Symbol> = super::serialize::json_attribute_decls(model)
+            .into_iter()
+            .map(|(_, col, _)| col)
+            .collect();
+        if encrypted.is_empty() && json_attrs.is_empty() {
             continue;
         }
         let coded_or_json: crate::det::HashSet<Symbol> = super::serialize::coded_serialize_decls(model)
@@ -299,6 +304,13 @@ pub(crate) fn apply_encrypted_attribute_types(app: &mut crate::App) {
             .chain(super::serialize::json_serialize_columns(model))
             .collect();
         for col in &table.columns {
+            if json_attrs.contains(&col.name)
+                && matches!(col.col_type, ColumnType::String { .. } | ColumnType::Text)
+                && let Some(ty) = model.attributes.fields.get_mut(&col.name)
+            {
+                *ty = Ty::Untyped;
+                continue;
+            }
             if !encrypted.contains(&col.name) || coded_or_json.contains(&col.name) {
                 continue;
             }
@@ -349,7 +361,12 @@ impl<'a> ColumnSlot<'a> {
                 .or_else(|| encrypted.map(Codec::Encrypted))
         };
         let store = matches!(codec, Some(Codec::Json)) && super::serialize::json_store_columns(model).contains(&col.name);
-        let serialized = matches!(codec, Some(Codec::Json)) && super::serialize::json_serialize_columns(model).contains(&col.name);
+        let serialized = matches!(codec, Some(Codec::Json))
+            && (super::serialize::json_serialize_columns(model).contains(&col.name)
+                || (matches!(col.col_type, ColumnType::String { .. } | ColumnType::Text)
+                    && super::serialize::json_attribute_decls(model)
+                        .iter()
+                        .any(|(_, c, d)| *c == col.name && d.is_none())));
         let hstore = matches!(codec, Some(Codec::Json)) && col.col_type == ColumnType::Hstore && coded.is_none() && !store && !serialized;
         let json_encrypted = if matches!(codec, Some(Codec::Json)) { encrypted } else { None };
         let encrypted_cast = if matches!(codec, Some(Codec::Encrypted(_))) {
@@ -1176,6 +1193,8 @@ fn temporal_codec(col_type: &ColumnType) -> Option<Codec> {
 fn is_generic_json(col: &Column, model: &Model) -> bool {
     if super::serialize::json_serialize_columns(model).contains(&col.name)
         || super::serialize::coded_serialize_decls(model).iter().any(|d| d.column == col.name)
+        || (matches!(col.col_type, ColumnType::String { .. } | ColumnType::Text)
+            && super::serialize::json_attribute_decls(model).iter().any(|(_, c, _)| *c == col.name))
     {
         return true;
     }

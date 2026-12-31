@@ -934,53 +934,76 @@ fn transactional_tests_method(stmt: &Node) -> Option<MethodDef> {
 /// by `ingest_test_helper_modules`), and a `teardown` there has no
 /// home yet — the emitted `TestBase#teardown` is ours.
 pub fn ingest_test_case_setup(source: &[u8], file: &str) -> IngestResult<Option<Expr>> {
+    ingest_test_base_setup(source, file, &["ActiveSupport", "TestCase"], true)
+}
+
+/// All `setup` declarations (and any `load_fixtures` override) declared on
+/// reopens of `base` inside `test/test_helper.rb`, in source order.
+/// When `include_def_setup` is false (reopened subclass bases such as
+/// `ActionDispatch::IntegrationTest` whose `def`s are already spliced by
+/// `reopened_test_base_methods`), only `setup do ... end` / `setup :name`
+/// callbacks are collected.
+pub fn ingest_test_base_setup(
+    source: &[u8],
+    file: &str,
+    base: &[&str],
+    include_def_setup: bool,
+) -> IngestResult<Option<Expr>> {
     let result = super::prism::parse(source, file);
     let root = result.node();
     let mut classes: Vec<ScopedClass<'_>> = Vec::new();
     collect_top_level_classes(&root, &[], &mut classes);
+    let mut setups: Vec<Expr> = Vec::new();
+    let mut after_fixtures: Vec<Expr> = Vec::new();
     for (scope, class) in classes {
         let Some(path) = class_name_path(&class) else { continue };
-        // Not any `…::TestCase`: an `ActionController::TestCase` reopen's callbacks would run on model tests too.
         let full: Vec<&str> = scope.iter().chain(path.iter()).map(String::as_str).collect();
-        if full != ["ActiveSupport", "TestCase"] {
+        if full.as_slice() != base {
             continue;
         }
         let Some(body) = class.body() else { continue };
-        let mut setup: Option<Expr> = None;
-        let mut after_fixtures: Vec<Expr> = Vec::new();
         for stmt in flatten_statements(body) {
-            if setup.is_none() {
-                if let Some(found) = ingest_setup_declaration(&stmt, file)? {
-                    setup = Some(found);
-                    continue;
-                }
+            if !include_def_setup && stmt.as_def_node().is_some() {
+                continue;
+            }
+            if let Some(found) = ingest_setup_declaration(&stmt, file)? {
+                setups.push(found);
+                continue;
             }
             if let Some(stmts) = ingest_load_fixtures_override(&stmt, file)? {
                 after_fixtures = stmts;
             }
         }
-        if after_fixtures.is_empty() {
-            return Ok(setup);
-        }
-        // The fixture hook's statements run first: Rails loads fixtures
-        // in `before_setup`, ahead of every `setup` block, and the
-        // harness reloads them per test before this runs.
-        let mut exprs = after_fixtures;
-        match setup {
-            Some(s) => match *s.node {
-                ExprNode::Seq { exprs: own } => exprs.extend(own),
-                node => exprs.push(Expr::new(s.span, node)),
-            },
-            None => {}
-        }
-        return Ok(Some(Expr::new(Span::synthetic(), ExprNode::Seq { exprs })));
     }
-    Ok(None)
+    if after_fixtures.is_empty() && setups.is_empty() {
+        return Ok(None);
+    }
+    // The fixture hook's statements run first: Rails loads fixtures
+    // in `before_setup`, ahead of every `setup` block, and the
+    // harness reloads them per test before this runs.
+    let mut exprs = after_fixtures;
+    for s in setups {
+        match *s.node {
+            ExprNode::Seq { exprs: own } => exprs.extend(own),
+            node => exprs.push(Expr::new(s.span, node)),
+        }
+    }
+    Ok(Some(Expr::new(Span::synthetic(), ExprNode::Seq { exprs })))
 }
 
 /// App-wide `teardown do … end` blocks declared on `ActiveSupport::TestCase`
 /// inside `test/test_helper.rb`, in reverse (ActiveSupport LIFO) order.
 pub fn ingest_test_case_teardown(source: &[u8], file: &str) -> IngestResult<Option<Expr>> {
+    ingest_test_base_teardown(source, file, &["ActiveSupport", "TestCase"])
+}
+
+/// `teardown do … end` blocks declared on reopens of `base` inside
+/// `test/test_helper.rb`, in reverse (ActiveSupport LIFO) order.
+pub fn ingest_test_base_teardown(
+    source: &[u8],
+    file: &str,
+    base: &[&str],
+) -> IngestResult<Option<Expr>> {
     let result = super::prism::parse(source, file);
     let root = result.node();
     let mut classes: Vec<ScopedClass<'_>> = Vec::new();
@@ -988,9 +1011,8 @@ pub fn ingest_test_case_teardown(source: &[u8], file: &str) -> IngestResult<Opti
     let mut teardowns: Vec<Expr> = Vec::new();
     for (scope, class) in classes {
         let Some(path) = class_name_path(&class) else { continue };
-        // Not any `…::TestCase`: an `ActionController::TestCase` reopen's callbacks would run on model tests too.
         let full: Vec<&str> = scope.iter().chain(path.iter()).map(String::as_str).collect();
-        if full != ["ActiveSupport", "TestCase"] {
+        if full.as_slice() != base {
             continue;
         }
         let Some(body) = class.body() else { continue };

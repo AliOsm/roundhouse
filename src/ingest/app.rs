@@ -3386,8 +3386,15 @@ end
     // top-level helper module defined directly in `test/test_helper.rb`.
     let included_test_helpers = ingest_included_test_helper_files(vfs, dir, &shared_test_helpers.modules, &test_files)?;
     // The app-wide `setup` and `teardown` the same file declares — see
-    // `ingest_test_case_setup` / `ingest_test_case_teardown`.
-    let (test_case_setup, test_case_teardown): (Option<crate::expr::Expr>, Option<crate::expr::Expr>) = {
+    // `ingest_test_case_setup` / `ingest_test_case_teardown` — plus callbacks
+    // declared on reopened Rails test subclasses such as
+    // `ActionDispatch::IntegrationTest`.
+    let (test_case_setup, test_case_teardown, base_setups, base_teardowns): (
+        Option<crate::expr::Expr>,
+        Option<crate::expr::Expr>,
+        Vec<(String, crate::expr::Expr)>,
+        Vec<(String, crate::expr::Expr)>,
+    ) = {
         let helper_rb = dir.join("test/test_helper.rb");
         if vfs.exists(&helper_rb) {
             match read_or_ledger(vfs, &helper_rb)? {
@@ -3395,12 +3402,26 @@ end
                     let path_str = helper_rb.display().to_string();
                     let setup = unwrap_or_record(super::test::ingest_test_case_setup(&source, &path_str))?.flatten();
                     let teardown = unwrap_or_record(super::test::ingest_test_case_teardown(&source, &path_str))?.flatten();
-                    (setup, teardown)
+                    let mut sub_setups = Vec::new();
+                    let mut sub_teardowns = Vec::new();
+                    for &(base, parent) in RAILS_TEST_BASES {
+                        if parent.is_empty() {
+                            continue;
+                        }
+                        let parts: Vec<&str> = base.split("::").collect();
+                        if let Some(s) = unwrap_or_record(super::test::ingest_test_base_setup(&source, &path_str, &parts, false))?.flatten() {
+                            sub_setups.push((base.to_string(), s));
+                        }
+                        if let Some(t) = unwrap_or_record(super::test::ingest_test_base_teardown(&source, &path_str, &parts))?.flatten() {
+                            sub_teardowns.push((base.to_string(), t));
+                        }
+                    }
+                    (setup, teardown, sub_setups, sub_teardowns)
                 }
-                None => (None, None),
+                None => (None, None, Vec::new(), Vec::new()),
             }
         } else {
-            (None, None)
+            (None, None, Vec::new(), Vec::new())
         }
     };
 
@@ -3634,12 +3655,68 @@ end
                 // carried here, so the `include` would name nothing.
                 tm.includes.retain(|i| !shared_test_helpers.modules.iter().any(|lc| &lc.name == i));
                 // The app-wide setup and teardown first: what they call is
-                // reached, so the helper splice below copies it.
-                if let Some(case_setup) = &test_case_setup {
-                    splice_test_case_setup(&mut tm, case_setup);
+                // reached, so the helper splice below copies it. Subclass
+                // Rails-base setups (`ActionDispatch::IntegrationTest`) run
+                // after `ActiveSupport::TestCase` setup and before the class's
+                // own; teardowns run in reverse LIFO order.
+                let base_ancestors = if !base_setups.is_empty() || !base_teardowns.is_empty() {
+                    rails_test_base_ancestors(&tm, &app.test_modules)
+                } else {
+                    Vec::new()
+                };
+                if test_case_setup.is_some() || !base_setups.is_empty() {
+                    let mut setup_exprs = Vec::new();
+                    if let Some(case_setup) = &test_case_setup {
+                        match &*case_setup.node {
+                            crate::expr::ExprNode::Seq { exprs } => setup_exprs.extend(exprs.iter().cloned()),
+                            _ => setup_exprs.push(case_setup.clone()),
+                        }
+                    }
+                    // Ancestors from root down to most-specific base.
+                    for base in base_ancestors.iter().rev() {
+                        for (name, expr) in &base_setups {
+                            if name == base {
+                                match &*expr.node {
+                                    crate::expr::ExprNode::Seq { exprs } => setup_exprs.extend(exprs.iter().cloned()),
+                                    _ => setup_exprs.push(expr.clone()),
+                                }
+                            }
+                        }
+                    }
+                    if !setup_exprs.is_empty() {
+                        let combined = crate::expr::Expr::new(
+                            crate::span::Span::synthetic(),
+                            crate::expr::ExprNode::Seq { exprs: setup_exprs },
+                        );
+                        splice_test_case_setup(&mut tm, &combined);
+                    }
                 }
-                if let Some(case_teardown) = &test_case_teardown {
-                    super::test::wrap_teardown_blocks(&mut tm.helpers, &tm.name, case_teardown.clone());
+                if test_case_teardown.is_some() || !base_teardowns.is_empty() {
+                    let mut teardown_exprs = Vec::new();
+                    // Most-specific base first, then `ActiveSupport::TestCase`.
+                    for base in &base_ancestors {
+                        for (name, expr) in &base_teardowns {
+                            if name == base {
+                                match &*expr.node {
+                                    crate::expr::ExprNode::Seq { exprs } => teardown_exprs.extend(exprs.iter().cloned()),
+                                    _ => teardown_exprs.push(expr.clone()),
+                                }
+                            }
+                        }
+                    }
+                    if let Some(case_teardown) = &test_case_teardown {
+                        match &*case_teardown.node {
+                            crate::expr::ExprNode::Seq { exprs } => teardown_exprs.extend(exprs.iter().cloned()),
+                            _ => teardown_exprs.push(case_teardown.clone()),
+                        }
+                    }
+                    if !teardown_exprs.is_empty() {
+                        let combined = crate::expr::Expr::new(
+                            crate::span::Span::synthetic(),
+                            crate::expr::ExprNode::Seq { exprs: teardown_exprs },
+                        );
+                        super::test::wrap_teardown_blocks(&mut tm.helpers, &tm.name, combined);
+                    }
                 }
                 // The modules the class includes itself next: their bodies
                 // are reachability roots, and they answer ahead of its
@@ -22998,17 +23075,9 @@ fn carry_shared_helper_nested_classes(
     carry_nested_classes_from_candidates(tm, &candidates);
 }
 
-/// Carry nested classes/structs defined inside reopened Rails test bases
-/// (e.g. `FakeSamlResponse` on `ActionDispatch::IntegrationTest`) onto test
-/// classes that inherit from that base and reference them.
-fn carry_reopened_base_nested_classes(
-    tm: &mut TestModule,
-    bases: &[TestModule],
-    nested: &[(String, LibraryClass)],
-) {
-    if nested.is_empty() {
-        return;
-    }
+/// Walk `tm`'s parent chain through custom test bases and `RAILS_TEST_BASES`,
+/// returning ancestor names from nearest parent to root.
+fn rails_test_base_ancestors(tm: &TestModule, bases: &[TestModule]) -> Vec<String> {
     let mut ancestors: Vec<String> = Vec::new();
     let mut current = tm.parent.as_ref().map(|p| p.0.as_str().trim_start_matches("::").to_string());
     while let Some(name) = current {
@@ -23025,6 +23094,21 @@ fn carry_reopened_base_nested_classes(
                 .filter(|p| !p.is_empty()),
         };
     }
+    ancestors
+}
+
+/// Carry nested classes/structs defined inside reopened Rails test bases
+/// (e.g. `FakeSamlResponse` on `ActionDispatch::IntegrationTest`) onto test
+/// classes that inherit from that base and reference them.
+fn carry_reopened_base_nested_classes(
+    tm: &mut TestModule,
+    bases: &[TestModule],
+    nested: &[(String, LibraryClass)],
+) {
+    if nested.is_empty() {
+        return;
+    }
+    let ancestors = rails_test_base_ancestors(tm, bases);
     let candidates: Vec<(&str, &LibraryClass)> = nested
         .iter()
         .filter(|(base, _)| ancestors.iter().any(|a| a == base))

@@ -1281,6 +1281,8 @@ module ActiveRecord
       specs.each do |spec|
         if spec.is_a?(String)
           joins!(spec)
+        elsif defined?(Arel::Nodes::Join) && (spec.is_a?(Arel::Nodes::Join) || spec.is_a?(Arel::Nodes::SqlLiteral))
+          joins!(spec.to_sql)
         else
           frags = rh_resolve_join_spec(@model, spec, kind)
           if frags
@@ -2027,6 +2029,10 @@ module ActiveRecord
           out.concat(tail)
         end
         out
+      else
+        if defined?(Arel::Nodes::Join) && (spec.is_a?(Arel::Nodes::Join) || spec.is_a?(Arel::Nodes::SqlLiteral))
+          [spec.to_sql]
+        end
       end
     end
 

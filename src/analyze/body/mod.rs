@@ -708,6 +708,7 @@ pub struct BodyTyper<'a> {
     typed_constants: Option<&'a IdentityHashMap<DeclarationId, Ty>>,
     data_factories: Option<&'a HashMap<crate::span::Span, Ty>>,
     class_factories: Option<&'a HashMap<crate::span::Span, Ty>>,
+    class_object_readers: Option<&'a HashMap<(ClassId, Symbol), bool>>,
     /// Instance methods whose body is a literal `true` or `false` and whose name nothing else defines.
     constant_predicates: Option<&'a HashMap<(ClassId, Symbol), bool>>,
     predicate_bodies: Option<&'a HashMap<(ClassId, Symbol), (Vec<Symbol>, Expr)>>,
@@ -1028,6 +1029,7 @@ impl<'a> BodyTyper<'a> {
             typed_constants: None,
             data_factories: None,
             class_factories: None,
+            class_object_readers: None,
             constant_predicates: None,
             predicate_bodies: None,
             relation_params: None,
@@ -1273,6 +1275,11 @@ impl<'a> BodyTyper<'a> {
 
     pub(super) fn with_class_factories(mut self, factories: &'a HashMap<crate::span::Span, Ty>) -> Self {
         self.class_factories = Some(factories);
+        self
+    }
+
+    pub(super) fn with_class_object_readers(mut self, readers: &'a HashMap<(ClassId, Symbol), bool>) -> Self {
+        self.class_object_readers = Some(readers);
         self
     }
 
@@ -2273,7 +2280,69 @@ impl<'a> BodyTyper<'a> {
             }
             // A local that already answers Module queries passes that on, not an identity.
             ExprNode::Var { name, .. } if ctx.query_class_objects.contains(name) => true,
-            _ => self.is_class_object(expr, ctx),
+            _ => self.is_class_object(expr, ctx) || self.answers_module_queries(expr, expr.ty.as_ref(), ctx),
+        }
+    }
+
+    fn is_class_object_reader(&self, name: &Symbol, ctx: &Ctx) -> Option<bool> {
+        let readers = self.class_object_readers?;
+        let Some(Ty::Class { id, .. }) = &ctx.self_ty else {
+            return None;
+        };
+        let mut cursor = Some(id.clone());
+        for _ in 0..16 {
+            let Some(cur) = cursor else { break };
+            if let Some(&non_nil) = readers.get(&(cur.clone(), name.clone())) {
+                return Some(non_nil);
+            }
+            cursor = self.classes.get(&cur).and_then(|c| c.parent.clone());
+        }
+        None
+    }
+
+    fn narrow_class_object_readers(&self, cond: &Expr, then_branch: bool, ctx: &mut Ctx) {
+        if self.class_object_readers.is_none() {
+            return;
+        }
+        match &*cond.node {
+            ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+                if then_branch && self.is_class_object_reader(method, ctx).is_some() {
+                    ctx.query_class_objects.insert(method.clone());
+                }
+            }
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. } if args.is_empty() => {
+                match method.as_str() {
+                    "!" => self.narrow_class_object_readers(r, !then_branch, ctx),
+                    "nil?" => {
+                        if !then_branch
+                            && let ExprNode::Send { recv: None, method: name, args, block: None, .. } = &*r.node
+                            && args.is_empty()
+                            && self.is_class_object_reader(name, ctx).is_some()
+                        {
+                            ctx.query_class_objects.insert(name.clone());
+                        }
+                    }
+                    "present?" => {
+                        if then_branch
+                            && let ExprNode::Send { recv: None, method: name, args, block: None, .. } = &*r.node
+                            && args.is_empty()
+                            && self.is_class_object_reader(name, ctx).is_some()
+                        {
+                            ctx.query_class_objects.insert(name.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, left, right, .. } if then_branch => {
+                self.narrow_class_object_readers(left, true, ctx);
+                self.narrow_class_object_readers(right, true, ctx);
+            }
+            ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, left, right, .. } if !then_branch => {
+                self.narrow_class_object_readers(left, false, ctx);
+                self.narrow_class_object_readers(right, false, ctx);
+            }
+            _ => {}
         }
     }
 
@@ -2287,11 +2356,22 @@ impl<'a> BodyTyper<'a> {
         match &*expr.node {
             ExprNode::Send { recv: Some(r), method, args, block: None, .. } if args.is_empty() => match method.as_str() {
                 "class" => !self.owns_operator(r.ty.as_ref(), method, self.is_class_object(r, ctx)),
+                "klass" => matches!(
+                    r.ty.as_ref().map(Ty::peel_nilable),
+                    Some(Ty::Class { id, .. })
+                        if matches!(
+                            id.0.as_str(),
+                            "ActiveRecord::Reflection::AssociationReflection" | "ActiveRecord::Relation"
+                        )
+                ),
                 // `safe_constantize` is left out: it answers nil for a name nothing defines.
                 "constantize" => matches!(r.ty.as_ref(), Some(Ty::Str))
                     && !self.owns_operator(Some(&Ty::Class { id: ClassId(Symbol::from("String")), args: vec![].into() }), method, false),
                 _ => false,
             },
+            ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+                ctx.query_class_objects.contains(method) || self.is_class_object_reader(method, ctx) == Some(true)
+            }
             ExprNode::Var { name, .. } => ctx.query_class_objects.contains(name)
                 || matches!(ty, Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "Class" | "Module")),
             _ => false,
@@ -4871,6 +4951,23 @@ impl<'a> BodyTyper<'a> {
                 {
                     return ty;
                 }
+                if matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
+                    && self.inquirers.is_some()
+                    && block.is_none()
+                    && recv.is_some()
+                    && !self.app_defines(recv_ty.as_ref(), method)
+                {
+                    let assoc_refl = Ty::Class {
+                        id: ClassId(Symbol::from("ActiveRecord::Reflection::AssociationReflection")),
+                        args: vec![].into(),
+                    };
+                    if method.as_str() == "reflect_on_all_associations" {
+                        return Ty::Array { elem: std::sync::Arc::new(assoc_refl) };
+                    }
+                    if method.as_str() == "reflect_on_association" {
+                        return Ty::Union { variants: vec![assoc_refl, Ty::Nil].into() };
+                    }
+                }
                 // Kernel#proc / Kernel#lambda with a literal block answer
                 // the Proc that block becomes: the value `->(x) { … }` is,
                 // typed the same way, by the block (core `kernel.rbs`:
@@ -5163,6 +5260,7 @@ impl<'a> BodyTyper<'a> {
                     Some(p) => narrowing::apply_narrowing(&base, p, true),
                     None => base.clone(),
                 };
+                self.narrow_class_object_readers(cond, true, &mut then_ctx);
                 // `if e.respond_to?(:response)` where nothing `e` can be answers it: the branch is for a value the
                 // inference has not seen, so `e` is untyped there rather than the class it would fail on.
                 if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*cond.node
@@ -5180,6 +5278,7 @@ impl<'a> BodyTyper<'a> {
                     Some(p) => narrowing::apply_narrowing(&base, p, false),
                     None => base.clone(),
                 };
+                self.narrow_class_object_readers(cond, false, &mut else_ctx);
                 narrowing::drop_unstable_members(&mut else_ctx, &[&*cond, &*else_branch]);
                 let e = self.analyze_expr(else_branch, &else_ctx);
                 // Not joined with the else branch: no value reaches it.
@@ -5987,6 +6086,7 @@ impl<'a> BodyTyper<'a> {
                             if let Some(pred) = narrowing::extract_narrowing_with(cond, &narrowing::Probe { class_side: ctx.class_side, ..narrowing::Probe::without_members(&|n| self.self_attribute_ty(n, ctx)) }) {
                                 local_ctx = narrowing::apply_narrowing(&local_ctx, &pred, false);
                             }
+                            self.narrow_class_object_readers(cond, false, &mut local_ctx);
                         }
                         // The mirror image is `unless`, which the ingest
                         // spells `if cond; <nothing>; else <diverge>; end`:
@@ -6002,6 +6102,7 @@ impl<'a> BodyTyper<'a> {
                             if let Some(pred) = narrowing::extract_narrowing_with(cond, &narrowing::Probe { class_side: ctx.class_side, ..narrowing::Probe::without_members(&|n| self.self_attribute_ty(n, ctx)) }) {
                                 local_ctx = narrowing::apply_narrowing(&local_ctx, &pred, true);
                             }
+                            self.narrow_class_object_readers(cond, true, &mut local_ctx);
                         }
                     }
                 }

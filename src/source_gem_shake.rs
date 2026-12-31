@@ -46,7 +46,7 @@ const IMPLICIT: &[&str] = &[
     "process_action", "initialize", "initialize_copy", "initialize_dup", "initialize_clone", "to_s", "to_str", "to_a", "to_ary",
     "to_h", "to_hash", "to_proc", "to_sym", "to_i", "to_int", "to_f", "inspect", "hash", "eql?", "==", "===",
     "<=>", "each", "call", "coerce", "method_missing", "respond_to_missing?", "inherited", "included",
-    "extended", "prepended", "method_added", "freeze", "dup", "clone",
+    "extended", "prepended", "method_added", "freeze", "dup", "clone", "validate", "validate_each",
 ];
 
 /// A call by a name built at run time; the prefix and the suffix the name has follow, split by `\u{1}`.
@@ -1127,6 +1127,27 @@ impl<'a> Gems<'a> {
                 if let crate::dialect::ModelBodyItem::Callback { callback, .. } = item {
                     calls.extend(callback.targets.iter().map(|t| (Target::Virtual(m.name.0.to_string(), false), t.to_string())));
                 }
+                // `validates_with` expands after shaking; keep referenced source-gem validators reachable.
+                if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item
+                    && let ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+                    && method.as_str() == "validates_with"
+                {
+                    for arg in args {
+                        if let ExprNode::Const { path } = &*arg.node {
+                            let written = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
+                            if !written.is_empty() {
+                                consts.push((Some(m.name.0.to_string()), written));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // `each_validator::expand` runs after shaking; keep resolved source-gem
+        // `ActiveModel::EachValidator` classes reachable.
+        for call in &app.each_validator_calls {
+            for (_key, class) in &call.keys {
+                consts.push((None, class.clone()));
             }
         }
         // A template runs as a method of `ActionView::Base`: what a gem mixes into it (`on_load(:action_view) { include
