@@ -2557,6 +2557,13 @@ pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         let last = safe_buffer_value(last, ctx)?;
         return Some(Expr { ty: last.ty.clone(), node: Box::new(ExprNode::Seq { exprs: before.iter().cloned().chain([last]).collect() }), ..e.clone() });
     }
+    // It escaped its rows itself.
+    if matches!(&*e.node, ExprNode::Send { recv: None, method, args, block: None, .. } if method.as_str() == "safe_join" && matches!(args.len(), 1 | 2))
+        && !ctx.app_helper_names.contains("safe_join")
+        && !ctx.is_local("safe_join")
+    {
+        return Some(e.clone());
+    }
     let ExprNode::Send { recv: Some(r), method, args, block: None, parenthesized } = &*e.node else {
         return None;
     };

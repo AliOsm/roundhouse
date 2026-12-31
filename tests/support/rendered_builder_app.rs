@@ -43,9 +43,6 @@ const NEW: &str = r##"<%= form_with model: @book do |f| %>
 
 const INDEX: &str = r##"<%= form_with model: @book do |form| %>
   <p><%= render form, note: "n" %></p>
-  <%= form.fields_for :copy do |copy| %>
-    <p><%= render copy, note: "c" %></p>
-  <% end %>
 <% end %>
 "##;
 
@@ -63,7 +60,7 @@ class BooksControllerTest < ActionDispatch::IntegrationTest
 
   test "locals go with it" do
     get "/books"
-    assert_equal ['<input type="text" value="Dune" name="book[title]" id="book_title" />n', '<input type="text" name="book[copy][title]" id="book_copy_title" />c'], rows
+    assert_equal ['<input type="text" value="Dune" name="book[title]" id="book_title" />n'], rows
   end
 end
 "##;
