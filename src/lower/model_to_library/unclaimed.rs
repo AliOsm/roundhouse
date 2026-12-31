@@ -396,6 +396,14 @@ fn calls(
         // warns, as other arities do.
         if recv.is_none() && name == "attribute" {
             if let ExprNode::Send { args, .. } = &*expr.node {
+                if let Some((_, attr, _)) = crate::lower::serialize::json_attribute_decls(model)
+                    .into_iter()
+                    .find(|(span, _, _)| *span == expr.span)
+                    && let Some(col) = schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name == attr))
+                    && crate::lower::column_slot::ColumnSlot::classify(col, model).is_json()
+                {
+                    continue;
+                }
                 if let Some((attr, _)) = crate::lower::column_slot::EncryptedCast::parse_encrypted_attribute_args(args)
                     && let Some(col) = schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name == attr))
                     && crate::lower::column_slot::ColumnSlot::classify(col, model).has_encrypted_cast()
@@ -638,6 +646,7 @@ mod tests {
             enum_defaults: Default::default(),
             enum_validated: Default::default(),
             attribute_defaults: Default::default(),
+            subclass_late_defaults: Default::default(),
             class_attr_defaults: Default::default(),
             lexical_shadows: Vec::new(),
             shares_attributes_with_clones: false,

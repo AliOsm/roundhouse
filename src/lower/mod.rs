@@ -42,6 +42,8 @@ pub mod model_associations;
 pub mod persistence;
 pub mod controller_to_library;
 pub mod fixture_to_library;
+pub(crate) mod asset_host;
+mod importmap_map;
 pub(crate) mod importmap_tags;
 pub mod importmap_to_library;
 pub mod jbuilder_to_library;
@@ -80,6 +82,7 @@ pub mod first_or_create;
 pub mod default_self_recv;
 mod attr_or_assign;
 mod json_or_assign;
+pub(crate) mod association_built;
 mod system_exception;
 mod case_class_narrow;
 pub(crate) mod reset_counters;
@@ -242,6 +245,7 @@ pub mod relation_residue;
 pub mod oj;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ruby_family_gems;
+pub(crate) mod haml_attributes;
 pub(crate) mod ruby_family_url_helpers;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod gem_refusal;
@@ -433,6 +437,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Not with `symbolize_keys`: by then `update!(settings: …)`, which says a merge goes into a JSON column, is taken apart.
     ("deep_merge", &["forwarding_keywords", "params_value_reads"]),
     ("json_or_assign", &[]),
+    ("association_built", &[]),
     // Before the fused rewrites, which key on the plain Hash type this pass leaves on an indifferent hash.
     ("indifferent_access", &[]),
     // Independent send rewrites: one fused tree walk in
@@ -594,6 +599,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("turbo_stream_forms", &[]),
     ("turbo_assertions", &[]),
     ("importmap_tags", &[]),
+    ("importmap_map", &[]),
     ("tag_builder", &["view_helper_proxy"]),
     // Independent rewrites after tag_builder, before kwsplat: one fused
     // controller/library/model walk in `fused::apply_fused_narrow_rewrites`
@@ -1072,6 +1078,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         json_or_assign::apply(app);
     }
     ran!("json_or_assign");
+    if target.has_runtime_relation() {
+        association_built::apply(app);
+    }
+    ran!("association_built");
     diags.extend(indifferent_access::apply_indifferent_access_lowering(app));
     ran!("indifferent_access");
     // Not fused: a local bound to `arel_table` is a whole-body fact, which a per-node rewrite cannot see
@@ -1190,7 +1200,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("relation_difference_materialize");
     defined_ivar_memo::apply_defined_ivar_memo_lowering(app);
     ran!("defined_ivar_memo");
-    sti_subclass_callbacks::apply_sti_subclass_callbacks(app);
+    sti_subclass_callbacks::apply_sti_subclass_callbacks(app, target.has_runtime_relation());
     ran!("sti_subclass_callbacks");
     crate::timings::phase("post-analyze: fused pre-tag rewrites", || {
         fused::apply_fused_pre_tag_rewrites(app, target);
@@ -1212,6 +1222,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("turbo_assertions");
     diags.extend(importmap_tags::apply(app));
     ran!("importmap_tags");
+    diags.extend(importmap_map::apply(app, target));
+    ran!("importmap_map");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));
     ran!("tag_builder");
     crate::timings::phase("post-analyze: fused narrow rewrites", || {
@@ -1242,7 +1254,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("unscope_check");
     inquiry::apply_inquiry_lowering(app);
     ran!("inquiry");
-    has_one_builder::apply_has_one_builder_lowering(app);
+    has_one_builder::apply_has_one_builder_lowering(app, target.has_runtime_relation());
     ran!("has_one_builder");
     config_reader::apply_config_reader_lowering_for(app, target);
     ran!("config_reader");

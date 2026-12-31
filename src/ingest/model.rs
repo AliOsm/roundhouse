@@ -710,6 +710,7 @@ fn ingest_registered_model(
         enum_defaults,
         enum_validated,
         attribute_defaults: IndexMap::new(),
+        subclass_late_defaults: Default::default(),
         class_attr_defaults,
         lexical_shadows: {
             let mut shadows = enum_constants.shadowed_bare_names(&enum_owners, crate::lower::serialize::SHADOWABLE);
@@ -2060,6 +2061,7 @@ pub(super) fn expand_class_body_dsl(
         call,
         file,
         leading_comments,
+        class_consts,
         resolve_constant,
     )? {
         Some(items) => return Ok(Some(ClassBodyExpansion::DelegatedType(items))),
@@ -5365,7 +5367,7 @@ impl ClassConsts {
         None
     }
 
-    fn enum_load_labels(&self, node: &Node<'_>) -> Option<Vec<String>> {
+    pub(super) fn enum_load_labels(&self, node: &Node<'_>) -> Option<Vec<String>> {
         let consumer_offset = node.location().start_offset();
         let can_use_load = match self.first_non_declarative_offset {
             None => true,

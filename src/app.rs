@@ -192,6 +192,11 @@ pub struct App {
     pub views: Vec<View>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_modules: Vec<TestModule>,
+    /// Runtime-provided test helper modules mixed into a reopened Rails test
+    /// base in `test/test_helper.rb` (e.g. `Devise::Test::IntegrationHelpers`,
+    /// `Warden::Test::Helpers`), emitted as `(base_class, module_name)` pairs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_base_runtime_includes: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixtures: Vec<Fixture>,
     /// Body of `db/seeds.rb` as a typed expression (usually a
@@ -306,6 +311,9 @@ pub struct App {
     /// emitted tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_importmaps: Vec<(String, Importmap)>,
+    /// Kept apart from `importmap`, which an app without a `config/importmap.rb` has none of.
+    #[serde(skip)]
+    pub importmap_tables: ImportmapTables,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inertia: Option<InertiaConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1452,6 +1460,17 @@ pub struct Importmap {
     pub pins: Vec<ImportmapPin>,
 }
 
+/// What an `Importmap::Map` the app builds itself looks in, read only by a tree that ships one.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ImportmapTables {
+    /// The app's JavaScript by its path in the source.
+    pub files: Vec<String>,
+    /// Each asset's logical path with its integrity.
+    pub assets: Vec<(String, Option<String>)>,
+    /// Why the integrity algorithm could not be read.
+    pub unread: Option<String>,
+}
+
 /// importmap-rails' `preload:`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1912,6 +1931,7 @@ impl App {
             routes: RouteTable::default(),
             views: Vec::new(),
             test_modules: Vec::new(),
+            test_base_runtime_includes: Vec::new(),
             fixtures: Vec::new(),
             seeds: None,
             seed_helper_spans: Vec::new(),
@@ -1941,6 +1961,7 @@ impl App {
             generated_route_helper_calls: Vec::new(),
             importmap: None,
             engine_importmaps: Vec::new(),
+            importmap_tables: ImportmapTables::default(),
             inertia: None,
             vite_manifest: None,
             stylesheets: Vec::new(),

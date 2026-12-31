@@ -262,6 +262,7 @@ pub fn census(stage: &str, app: &crate::App) {
         gem_loaded_files: _,
         importmap,
         engine_importmaps,
+        importmap_tables,
         inertia,
         vite_manifest,
         stylesheets,
@@ -425,6 +426,7 @@ pub fn census(stage: &str, app: &crate::App) {
         paperclip_bucket,
         shard_resolver_source,
         config_ru_url_map,
+        test_base_runtime_includes: _,
     } = app;
     let mut library_sizes = unit_sizes(library_classes);
     let mut model_sizes = unit_sizes(models);
@@ -455,6 +457,7 @@ pub fn census(stage: &str, app: &crate::App) {
         ("boot_program", live_delta(|| boot_program.clone())),
         ("importmap", live_delta(|| importmap.clone())),
         ("engine_importmaps", live_delta(|| engine_importmaps.clone())),
+        ("importmap_tables", live_delta(|| importmap_tables.clone())),
         ("inertia", live_delta(|| inertia.clone())),
         ("vite_manifest", live_delta(|| vite_manifest.clone())),
         ("stylesheets", live_delta(|| stylesheets.clone())),

@@ -296,6 +296,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             class_attributes: _, noted: _,
             conditional_definitions,
             is_sorbet_generic: _,
+            includes_view_helpers,
         } = match walk_decl_body(block.body(), &owner, file, DeclBodyMode::Instance) {
             Ok(body) => body,
             Err(_) => continue,
@@ -305,6 +306,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
         let opening = LibraryClass {
              ran,
             conditional_definitions,
+            includes_view_helpers,
             ..LibraryClass::new(owner)
         }.with_methods(methods);
         out.push(ClassEvalOpening { start: node.location().start_offset() as u32, phase, opening, bare_constants, rooted_constants });
@@ -1279,13 +1281,14 @@ fn data_block_classes(
         let name = ClassId(Symbol::from(format!("{}::{}", owner.0.as_str(), constant_id_str(&cw.name()))));
         // Not a carried marker: a Data block's `private_class_method :new` names the constructor Data defines.
         let visibility = Visibility::resolve_library(block.body().as_ref(), file, None, Some(&name))?;
-        let DeclBody { includes, mut ran, methods, constants, unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions, is_sorbet_generic: _ } =
+        let DeclBody { includes, mut ran, methods, constants, unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions, is_sorbet_generic: _, includes_view_helpers } =
             walk_decl_body_with_visibility(block.body(), &name, file, DeclBodyMode::Instance, &visibility)?;
         debug_assert!(includes.is_empty() && constants.is_empty() && unknown_calls.is_empty());
         ran.take_walked(constants, includes, unknown_calls);
         out.push(LibraryClass {
              ran,
             conditional_definitions,
+            includes_view_helpers,
             ..LibraryClass::new(name)
         }.with_methods(methods));
     }
@@ -1397,7 +1400,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }
     }
     let visibility = Visibility::resolve_data(body().as_ref(), file, &owner)?;
-    let DeclBody { includes, mut ran, methods, constants, mut unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions, is_sorbet_generic: _ } =
+    let DeclBody { includes, mut ran, methods, constants, mut unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions, is_sorbet_generic: _, includes_view_helpers } =
         walk_decl_body_with_visibility(body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     for call in &mut unknown_calls {
@@ -1416,6 +1419,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
             superclass_of: None,
         }),
         conditional_definitions,
+        includes_view_helpers,
         ..LibraryClass::new(owner)
     }.with_methods(methods)))
 }
@@ -1914,6 +1918,7 @@ pub(super) fn library_class_and_struct_base(
         class_body_calls: _,
         class_attributes: _, noted: _, conditional_definitions,
         is_sorbet_generic,
+        includes_view_helpers,
     } = walk_decl_body(class.body(), &owner, file, DeclBodyMode::Instance)?;
     // Not the write under a superclass: Ruby skips `X = … unless defined?(X)` when the parent holds `X`, which this body cannot see.
     if class.superclass().is_some()
@@ -2026,6 +2031,7 @@ pub(super) fn library_class_and_struct_base(
              ran,
             conditional_definitions,
             is_sorbet_generic,
+            includes_view_helpers,
             ..LibraryClass::new(owner)
         }.with_methods(methods),
         base,
@@ -3532,6 +3538,7 @@ pub(super) fn library_class_from_module_node_with_scope(
         class_body_calls: _,
         class_attributes: _, noted: _, conditional_definitions,
         is_sorbet_generic: _,
+        includes_view_helpers,
     } = walk_decl_body_with_visibility(module.body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     let mut methods = methods;
@@ -3541,6 +3548,7 @@ pub(super) fn library_class_from_module_node_with_scope(
         is_module: true,
          ran,
         conditional_definitions,
+        includes_view_helpers,
         ..LibraryClass::new(owner)
     }.with_methods(methods))
 }
@@ -3891,6 +3899,8 @@ pub(super) struct DeclBody {
     pub(super) conditional_definitions: Vec<crate::dialect::ConditionalDefinitions>,
     /// The body itself says `extend T::Generic` (`LibraryClass::is_sorbet_generic`).
     pub(super) is_sorbet_generic: bool,
+    /// The body included an `ActionView::Helpers::*` marker module (`LibraryClass::includes_view_helpers`).
+    pub(super) includes_view_helpers: bool,
 }
 
 impl DeclBody {
@@ -5923,8 +5933,11 @@ fn walk_decl_body_hosted<'pr>(
                                     // sibling.
                                     let segs: Vec<&str> =
                                         path.iter().map(|p| p.as_str()).collect();
-                                    if crate::ingest::util::is_view_helper_marker_include(&segs)
-                                        || crate::ingest::util::is_serialization_marker_include(&segs)
+                                    if crate::ingest::util::is_view_helper_marker_include(&segs) {
+                                        out.includes_view_helpers = true;
+                                        continue;
+                                    }
+                                    if crate::ingest::util::is_serialization_marker_include(&segs)
                                         || crate::ingest::util::is_concern_marker_include(&segs)
                                     {
                                         continue;

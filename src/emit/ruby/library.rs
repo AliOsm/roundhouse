@@ -279,6 +279,7 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
 
 pub(super) fn emit_library_class_decls_for_target(app: &App, cruby: bool) -> Vec<EmittedFile> {
     let _indexes = install_lookup_indexes(app);
+    let _tracking = UserInputTrackingGuard::install(app);
     let mut lcs: Vec<LibraryClass> = app.library_classes.clone();
     order_openings_by_load(&mut lcs, app);
     // An alias of an ancestor's method is the native `alias_method` here.
@@ -4395,7 +4396,7 @@ fn render_class_method_delegate(
             ));
         }
     }
-    let names: Vec<String> = decls[0].1.iter().map(|p| p.name.as_str().to_string()).collect();
+    let names: Vec<String> = (0..arity).map(|i| format!("__rh_arg_{i}")).collect();
     let sig = names.join(", ");
     let mut call_args = names.clone();
     call_args.push("self".to_string());
@@ -4407,7 +4408,7 @@ fn render_class_method_delegate(
     } else {
         writeln!(out, "    def {name}({sig})").unwrap();
     }
-    out.push_str("      case klass.name\n");
+    out.push_str("      case self.klass.name\n");
     for (model, _) in decls {
         let m = model.0.as_str();
         writeln!(out, "      when \"{m}\" then {m}.{name}({call})").unwrap();
@@ -6310,6 +6311,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
 
     let mut generated: Vec<LibraryClass> = Vec::new();
     let builders = &NamedBuilders::of(&app.sources);
+    let waiting = &crate::lower::association_built::models_with_late_defaults(app);
     for lc in lcs.iter_mut() {
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
         let mut assocs: Vec<(Symbol, ClassId, Symbol, Symbol, Option<Symbol>, Option<Symbol>, crate::dialect::Dependent, Span)> = Vec::new();
@@ -6349,7 +6351,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                 span,
             ));
         }
-        let belongs = belongs_to_builders(model, builders);
+        let belongs = belongs_to_builders(model, builders, waiting);
         if assocs.is_empty() && belongs.is_empty() {
             continue;
         }
@@ -6402,6 +6404,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
             };
             let unstage = unstage_nested(model, n);
             let read = kept_reader(model, &name);
+            let run_line = if waiting.contains(&target) { RUN_BUILT } else { "" };
             let mut src = String::new();
             // Not the model class itself: as Rails' GeneratedAssociationMethods, a module the model includes first, so
             // the model's own def and its concerns override a builder and reach it through `super`.
@@ -6426,6 +6429,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
+                 {run_line}\
                  {inverse_line}\
                  \x20   yield(record) if block_given?\n\
                  \x20   __replace_{n}(record)\n\
@@ -6439,6 +6443,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
+                 {run_line}\
                  {inverse_line}\
                  \x20   yield(record) if block_given?\n\
                  \x20   record.save\n\
@@ -6452,6 +6457,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
+                 {run_line}\
                  {inverse_line}\
                  \x20   yield(record) if block_given?\n\
                  \x20   saved = record.save\n\
@@ -6503,6 +6509,9 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
     lcs.extend(generated);
 }
 
+/// Rails' `build_record` reads what the record changes, which runs its computed defaults (`lower::association_built`).
+const RUN_BUILT: &str = "    record._take_late_defaults\n";
+
 /// The reader a builder of association `name` calls: the generated one, whether or not the model writes its own.
 fn kept_reader(model: &crate::dialect::Model, name: &Symbol) -> String {
     let own = crate::ingest::column_accessors::overridable_readers(model).contains(name)
@@ -6522,7 +6531,7 @@ fn unstage_nested(model: &crate::dialect::Model, n: &str) -> String {
 
 /// A belongs_to's `build_<name>`, `create_<name>`, `create_<name>!`, `reload_<name>` and `reset_<name>`, as modules of
 /// source. The writer holds an unsaved record and the owner's save saves it (`apply_belongs_to_autosave`).
-fn belongs_to_builders(model: &crate::dialect::Model, builders: &NamedBuilders<'_>) -> Vec<(String, Span)> {
+fn belongs_to_builders(model: &crate::dialect::Model, builders: &NamedBuilders<'_>, waiting: &crate::det::HashSet<ClassId>) -> Vec<(String, Span)> {
     use crate::dialect::Association;
     let owner = model.name.0.as_str();
     let mut out: Vec<(Symbol, String, Span)> = Vec::new();
@@ -6536,6 +6545,7 @@ fn belongs_to_builders(model: &crate::dialect::Model, builders: &NamedBuilders<'
         {
             continue;
         }
+        let run_line = if waiting.contains(target) { RUN_BUILT } else { "" };
         let target = target.0.as_str().trim_start_matches("::");
         let unstage = unstage_nested(model, n);
         let read = kept_reader(model, name);
@@ -6543,6 +6553,7 @@ fn belongs_to_builders(model: &crate::dialect::Model, builders: &NamedBuilders<'
             "    merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
              \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
              \x20   record = ::{target}.new(merged)\n\
+             {run_line}\
              \x20   yield(record) if block_given?\n"
         );
         let src = format!(
@@ -8172,7 +8183,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
     let request_nonces = app.rails_application.as_ref().is_some_and(|application| {
         application.methods().any(|m| m.name.as_str() == "content_security_policy_nonce_generator?")
     });
-    hoist_pure_helper_constants_with_nonces(lcs, request_nonces);
+    hoist_pure_helper_constants_with_nonces(lcs, request_nonces, crate::lower::asset_host::named(app));
 }
 
 /// Does this method use `self` as a value, in its body (answered
@@ -15616,6 +15627,167 @@ fn emit_library_class_decl_with_nested(
     emit_library_class_decl_in(lc, app, &app.library_classes, &[], &[], out_path, synthesized_siblings, nested)
 }
 
+fn is_user_input_reader_name(name: &str) -> bool {
+    matches!(name, "read_attribute_before_type_cast" | "attribute_came_from_user?")
+        || (name.len() > "_before_type_cast".len() && name.ends_with("_before_type_cast"))
+        || (name.len() > "_came_from_user?".len() && name.ends_with("_came_from_user?"))
+}
+
+fn expr_uses_user_input_tracking(expr: &Expr) -> bool {
+    fn walk(e: &Expr, found: &mut bool) {
+        if *found {
+            return;
+        }
+        match &*e.node {
+            ExprNode::Send { method, .. } if is_user_input_reader_name(method.as_str()) => {
+                *found = true;
+                return;
+            }
+            ExprNode::Lit { value: Literal::Sym { value } } if is_user_input_reader_name(value.as_str()) => {
+                *found = true;
+                return;
+            }
+            ExprNode::Lit { value: Literal::Str { value } } if is_user_input_reader_name(value.as_str()) => {
+                *found = true;
+                return;
+            }
+            ExprNode::StringInterp { parts } => {
+                for part in parts {
+                    if let crate::expr::InterpPart::Text { value } = part
+                        && (value.contains("_before_type_cast")
+                            || value.contains("_came_from_user?")
+                            || value.contains("read_attribute_before_type_cast")
+                            || value.contains("attribute_came_from_user?"))
+                    {
+                        *found = true;
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |child| walk(child, found));
+    }
+    let mut found = false;
+    walk(expr, &mut found);
+    found
+}
+
+fn program_items_use_user_input_tracking(items: &[crate::app::ProgramItem]) -> bool {
+    for item in items {
+        match item {
+            crate::app::ProgramItem::Statement(expr) => {
+                if expr_uses_user_input_tracking(expr) {
+                    return true;
+                }
+            }
+            crate::app::ProgramItem::Branch { condition, then_items, else_items, .. } => {
+                if expr_uses_user_input_tracking(condition)
+                    || program_items_use_user_input_tracking(then_items)
+                    || program_items_use_user_input_tracking(else_items)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether anything in the app (models, library classes, compiled gems,
+/// controllers, views, helpers, tests, or file programs) reads
+/// `*_before_type_cast`, `*_came_from_user?`,
+/// `read_attribute_before_type_cast`, or `attribute_came_from_user?`
+/// (including through dynamic names). Apps that never read them pay no
+/// emitted writer/initialize tracking overhead.
+pub(crate) fn app_uses_user_input_tracking(app: &App) -> bool {
+    let mut used = false;
+    crate::lower::for_each_emit_body_ref(app, &mut |expr| {
+        if !used && expr_uses_user_input_tracking(expr) {
+            used = true;
+        }
+    });
+    if used {
+        return true;
+    }
+    app.file_programs
+        .iter()
+        .any(|program| program_items_use_user_input_tracking(&program.items))
+}
+
+thread_local! {
+    static USER_INPUT_TRACKING_CACHE: std::cell::RefCell<Option<(usize, bool)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct UserInputTrackingGuard<'a>(
+    Option<(usize, bool)>,
+    std::marker::PhantomData<&'a App>,
+);
+
+impl Drop for UserInputTrackingGuard<'_> {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        USER_INPUT_TRACKING_CACHE.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+impl UserInputTrackingGuard<'_> {
+    pub(crate) fn install(app: &App) -> UserInputTrackingGuard<'_> {
+        let used = app.native_object_extend && app_uses_user_input_tracking(app);
+        Self::install_value(app, used)
+    }
+
+    pub(super) fn install_value(app: &App, used: bool) -> UserInputTrackingGuard<'_> {
+        let key = app as *const App as usize;
+        let previous = USER_INPUT_TRACKING_CACHE.with(|slot| slot.borrow_mut().replace((key, used)));
+        UserInputTrackingGuard(previous, std::marker::PhantomData)
+    }
+}
+
+pub(super) fn user_input_tracking_enabled(app: &App) -> bool {
+    if !app.native_object_extend {
+        return false;
+    }
+    let key = app as *const App as usize;
+    if let Some(cached) = USER_INPUT_TRACKING_CACHE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|(k, used)| (*k == key).then_some(*used))
+    }) {
+        return cached;
+    }
+    app_uses_user_input_tracking(app)
+}
+
+/// Whether `lc` is a table-backed or ActiveRecord::Base-inheriting model class
+/// (excluding tableless `ActiveModel::Model` form objects whose superclass chain
+/// terminates without `ActiveRecord::Base`).
+fn is_active_record_model<'a>(app: &'a App, lc: &LibraryClass) -> Option<&'a crate::dialect::Model> {
+    let model = app.models.iter().find(|m| m.name == lc.name)?;
+    let mut cur = lc.parent.as_ref().or(model.parent.as_ref());
+    let mut hops = 0usize;
+    while let Some(parent) = cur {
+        if parent.0.as_str() == "ActiveRecord::Base" {
+            return Some(model);
+        }
+        hops += 1;
+        if hops > 32 {
+            return None;
+        }
+        let next_lc = app.library_classes.iter().find(|c| &c.name == parent);
+        let next_model = app.models.iter().find(|m| &m.name == parent);
+        if next_lc.is_none() && next_model.is_none() {
+            return app.schema.tables.contains_key(&model.table.0).then_some(model);
+        }
+        cur = next_lc
+            .and_then(|c| c.parent.as_ref())
+            .or_else(|| next_model.and_then(|m| m.parent.as_ref()));
+    }
+    None
+}
+
 /// Render an indented method with named visibility directives that cannot leak
 /// to neighboring definitions. Explicitly public constructor/copy hooks need a
 /// directive too, because Ruby makes those instance methods private by default.
@@ -17342,7 +17514,154 @@ fn emit_library_class_decl_inner(
         if let Some(name) = m.replaced_name() {
             owned.get_or_insert_with(|| m.clone()).name = Symbol::from(name);
         }
-        render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
+        // On CRuby/JRuby, record user-supplied values in synthesized ActiveRecord
+        // column/attribute writers so `attribute_came_from_user?` tracks
+        // same-value assignments (`record.title = record.title`) and
+        // `read_attribute_before_type_cast` reflects subsequent direct writes
+        // (including `nil` and raw input before encryption/casting) while
+        // keeping writer ownership on the model class for direct hydration.
+        // Tableless ActiveModel forms are excluded (they do not inherit
+        // `ActiveRecord::Base`).
+        let ar_model = if user_input_tracking_enabled(app) { is_active_record_model(app, lc) } else { None };
+        let wrap_ar_init = ar_model.is_some()
+            && m.receiver == MethodReceiver::Instance
+            && m.name_span.is_synthetic()
+            && m.name.as_str() == "initialize";
+        if let Some(model) = ar_model
+            && m.receiver == MethodReceiver::Instance
+            && m.name_span.is_synthetic()
+            && m.params.len() == 1
+            && !m.params[0].rest
+            && !m.params[0].from_keyword
+            && !m.params[0].from_kwrest
+            && let Some((col, is_raw_write_super)) = m
+                .name
+                .as_str()
+                .strip_prefix("_write_")
+                .and_then(|s| s.strip_suffix("_raw").or_else(|| s.strip_suffix("_enum")))
+                .filter(|c| !c.is_empty() && !c.starts_with('_'))
+                .map(|c| (c, true))
+                .or_else(|| {
+                    m.name
+                        .as_str()
+                        .strip_suffix('=')
+                        .filter(|c| !c.is_empty() && !c.starts_with('_'))
+                        .map(|c| (c, false))
+                })
+        {
+            let table_has_col = app
+                .schema
+                .tables
+                .get(&model.table.0)
+                .is_some_and(|t| t.columns.iter().any(|c| c.name.as_str() == col));
+            let is_user_writer = is_raw_write_super
+                || (m.kind == crate::dialect::AccessorKind::AttributeWriter
+                    && (!col.ends_with("_raw") || table_has_col))
+                || (m.kind == crate::dialect::AccessorKind::Method && table_has_col);
+            if is_user_writer {
+                let copy = owned.get_or_insert_with(|| m.clone());
+                let param_name = copy.params[0].name.clone();
+                let span = Span::synthetic();
+                let res_sym = Symbol::from("__rh_w");
+                let orig = std::mem::replace(&mut copy.body, Expr::new(span, ExprNode::Lit { value: Literal::Nil }));
+                let mut seq_exprs = match *orig.node {
+                    ExprNode::Seq { exprs } if !exprs.is_empty() => exprs,
+                    _ => vec![orig],
+                };
+                let last = seq_exprs.pop().unwrap();
+                seq_exprs.push(Expr::new(
+                    span,
+                    ExprNode::Assign {
+                        target: LValue::Var { name: res_sym.clone(), id: crate::ident::VarId(0) },
+                        value: last,
+                    },
+                ));
+                seq_exprs.push(Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: None,
+                        method: Symbol::from("_rh_note_user_input"),
+                        args: vec![
+                            Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(col) } }),
+                            Expr::new(span, ExprNode::Var { name: param_name, id: crate::ident::VarId(0) }),
+                        ],
+                        block: None,
+                        parenthesized: true,
+                    },
+                ));
+                seq_exprs.push(Expr::new(span, ExprNode::Var { name: res_sym, id: crate::ident::VarId(0) }));
+                copy.body = Expr::new(span, ExprNode::Seq { exprs: seq_exprs });
+            }
+        } else if ar_model.is_some()
+            && m.receiver == MethodReceiver::Instance
+            && m.name_span.is_synthetic()
+            && m.name.as_str() == "[]="
+            && m.params.len() == 2
+            && !m.params[0].rest
+            && !m.params[1].rest
+        {
+            let copy = owned.get_or_insert_with(|| m.clone());
+            let name_param = copy.params[0].name.clone();
+            let val_param = copy.params[1].name.clone();
+            let span = Span::synthetic();
+            let res_sym = Symbol::from("__rh_w");
+            let orig = std::mem::replace(&mut copy.body, Expr::new(span, ExprNode::Lit { value: Literal::Nil }));
+            let mut seq_exprs = match *orig.node {
+                ExprNode::Seq { exprs } if !exprs.is_empty() => exprs,
+                _ => vec![orig],
+            };
+            let last = seq_exprs.pop().unwrap();
+            seq_exprs.push(Expr::new(
+                span,
+                ExprNode::Assign {
+                    target: LValue::Var { name: res_sym.clone(), id: crate::ident::VarId(0) },
+                    value: last,
+                },
+            ));
+            seq_exprs.push(Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: None,
+                    method: Symbol::from("_rh_note_indexed_user_input"),
+                    args: vec![
+                        Expr::new(span, ExprNode::Var { name: name_param, id: crate::ident::VarId(0) }),
+                        Expr::new(span, ExprNode::Var { name: val_param, id: crate::ident::VarId(0) }),
+                    ],
+                    block: None,
+                    parenthesized: true,
+                },
+            ));
+            seq_exprs.push(Expr::new(span, ExprNode::Var { name: res_sym, id: crate::ident::VarId(0) }));
+            copy.body = Expr::new(span, ExprNode::Seq { exprs: seq_exprs });
+        }
+        if wrap_ar_init {
+            let rendered = super::emit_method(owned.as_ref().unwrap_or(m));
+            let lines: Vec<&str> = rendered.lines().collect();
+            if lines.len() >= 2 && lines.first().is_some_and(|l| l.starts_with("def ")) && lines.last() == Some(&"end") {
+                writeln!(s, "{body_pad}{}", lines[0]).unwrap();
+                writeln!(s, "{body_pad}  __rh_prev_init = ::Fiber[:__rh_in_init]").unwrap();
+                writeln!(s, "{body_pad}  ::Fiber[:__rh_in_init] = self").unwrap();
+                for line in &lines[1..lines.len() - 1] {
+                    if line.is_empty() {
+                        writeln!(s).unwrap();
+                    } else {
+                        writeln!(s, "{body_pad}{line}").unwrap();
+                    }
+                }
+                writeln!(s, "{body_pad}ensure").unwrap();
+                writeln!(s, "{body_pad}  ::Fiber[:__rh_in_init] = __rh_prev_init").unwrap();
+                writeln!(s, "{body_pad}end").unwrap();
+                if matches!(m.visibility, MethodVisibility::Public) {
+                    writeln!(s, "{body_pad}public :initialize").unwrap();
+                } else if matches!(m.visibility, MethodVisibility::Protected) {
+                    writeln!(s, "{body_pad}protected :initialize").unwrap();
+                }
+            } else {
+                render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
+            }
+        } else {
+            render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
+        }
         if super::record_reads::marks_as_written(lc, m) {
             writeln!(s, "{body_pad}alias_method :_attributes_as_written, :attributes").unwrap();
         }
@@ -18317,7 +18636,10 @@ pub(crate) struct LookupIndexes<'a> {
 }
 
 pub(crate) fn install_lookup_indexes(app: &App) -> LookupIndexes<'_> {
-    LookupIndexes { _readers: ConstantReaderIndex::install(app), _names: NameIndex::install(app) }
+    LookupIndexes {
+        _readers: ConstantReaderIndex::install(app),
+        _names: NameIndex::install(app),
+    }
 }
 
 fn install_lookup_indexes_for<'a>(app: &'a App, classes: &'a [LibraryClass]) -> LookupIndexes<'a> {
@@ -20819,6 +21141,7 @@ pub(crate) fn apply_boolean_lowering(lcs: &mut [LibraryClass], app: &App) {
 pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &App) {
     apply_enum_raw_input_lowering(lcs, app);
     apply_string_keyed_attrs_lowering(lcs, app);
+    apply_marshal_of_late_defaults(lcs, app);
     apply_datetime_text_cast_lowering(lcs, app);
     apply_dynamic_human_attribute_name(lcs, app);
     apply_model_filter_attributes(lcs, app);
@@ -21269,10 +21592,19 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
         // reads nothing of a typed params object, nor allocates for the empty Hash a bare record is built from.
         // `attrs = attrs.to_a.reverse.uniq { |k, _| k.to_s }.reverse.to_h { |k, v| [k.to_s.to_sym, v] } if attrs.is_a?(Hash) && attrs.any? { |k, _| k.is_a?(String) }`
         let string_key = send(var("k"), "is_a?", vec![sp_expr(ExprNode::Const { path: vec![Symbol::from("String")] })], None);
+        let in_turn = assigns_given_in_turn(&init.body);
+        let a_hash = send(var("attrs"), "is_a?", vec![sp_expr(ExprNode::Const { path: vec![Symbol::from("Hash")] })], None);
+        // What is assigned in turn is read by name from what `_given_by_symbol` answers for permitted parameters too:
+        // `if !attrs.is_a?(Hash) || attrs.any? { … }`.
+        let (op, left) = if in_turn && init.name.as_str() != "initialize" {
+            (crate::expr::BoolOpKind::Or, sp_expr(ExprNode::Send { recv: Some(a_hash), method: Symbol::from("!"), args: Vec::new(), block: None, parenthesized: false }))
+        } else {
+            (crate::expr::BoolOpKind::And, a_hash)
+        };
         let cond = sp_expr(ExprNode::BoolOp {
-            op: crate::expr::BoolOpKind::And,
+            op,
             surface: crate::expr::BoolOpSurface::Symbol,
-            left: send(var("attrs"), "is_a?", vec![sp_expr(ExprNode::Const { path: vec![Symbol::from("Hash")] })], None),
+            left,
             right: send(var("attrs"), "any?", Vec::new(), Some(block(&["k", "_"], string_key))),
         });
         let pair = sp_expr(ExprNode::Array {
@@ -21284,7 +21616,12 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
         let last_of_each = ["reverse", "uniq", "reverse"].into_iter().fold(send(var("attrs"), "to_a", Vec::new(), None), |pairs, method| {
             send(pairs, method, Vec::new(), (method == "uniq").then(|| block(&["k", "_"], key_text())))
         });
-        let symbolized = send(last_of_each, "to_h", Vec::new(), Some(block(&["k", "v"], pair)));
+        let symbolized = if in_turn {
+            // `_given_by_symbol(attrs)`: the own writer of a name given both ways runs for each value, as Rails runs it.
+            sp_expr(ExprNode::Send { recv: None, method: Symbol::from("_given_by_symbol"), args: vec![var("attrs")], block: None, parenthesized: true })
+        } else {
+            send(last_of_each, "to_h", Vec::new(), Some(block(&["k", "v"], pair)))
+        };
         let assign = sp_expr(ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("attrs") }, value: symbolized });
         let guarded = sp_expr(ExprNode::If { cond, then_branch: assign, else_branch: sp_expr(ExprNode::Lit { value: Literal::Nil }) });
         let body = std::mem::replace(&mut init.body, sp_expr(ExprNode::Lit { value: Literal::Nil }));
@@ -21297,6 +21634,32 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
         };
         }
     }
+}
+
+/// `Marshal` writes a record's ivars, so a default not run yet runs first: each copy would run its own. The runtime's
+/// `respond_to_missing?` does it where the app has no `marshal_dump`; here is each it has, a concern's too.
+fn apply_marshal_of_late_defaults(lcs: &mut [LibraryClass], app: &App) {
+    if !super::expr::carries_body_statements() || crate::lower::association_built::models_with_late_defaults(app).is_empty() {
+        return;
+    }
+    let source = "def marshal_dump\n  _take_late_defaults if ::ActiveRecord::Base === self\n  nil\nend\n";
+    let first = crate::runtime_src::parse_methods(source).expect("`marshal_dump` parses").remove(0).body;
+    for method in lcs.iter_mut().flat_map(|lc| lc.methods_mut()) {
+        if method.receiver != MethodReceiver::Instance || method.name.as_str() != "marshal_dump" {
+            continue;
+        }
+        let mut body = first.clone();
+        let ExprNode::Seq { exprs } = &mut *body.node else { return };
+        exprs[1] = method.body.clone();
+        method.body = body;
+    }
+}
+
+/// Whether a constructor or an update hands each name it was given to its writer in turn (`schema::assign_given_in_turn`).
+fn assigns_given_in_turn(body: &Expr) -> bool {
+    let mut found = matches!(&*body.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "_each_attribute_given" | "_each_attribute_in_turn"));
+    body.node.for_each_child(&mut |child| found = found || assigns_given_in_turn(child));
+    found
 }
 
 /// Ruby-family pre-emit pass: `Model.human_attribute_name(attr)` of an attribute only known when it runs (Devise's

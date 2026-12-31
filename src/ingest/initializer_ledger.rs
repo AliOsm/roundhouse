@@ -383,6 +383,17 @@ const RECOGNIZERS: &[Recognizer] = &[
         reads: |p| super::json_response_config::reads(p.node),
     },
     Recognizer {
+        name: "asset_host (config.asset_host / config.action_controller.asset_host =)",
+        origins: INIT_APP,
+        levels: ANY,
+        // The statement itself, not a line in it: `CarrierWave.configure do |config| … end` holds a `config.asset_host =` too.
+        reads: |p| {
+            let text = p.text.trim_start();
+            let text = text.strip_prefix("Rails.application.").unwrap_or(text);
+            text.starts_with("config.asset_host =") || text.starts_with("config.action_controller.asset_host =")
+        },
+    },
+    Recognizer {
         name: "forgery_protection_verification_strategy",
         origins: INIT_APP,
         levels: ANY,
@@ -1614,6 +1625,14 @@ pub fn ledger<V: Vfs + ?Sized>(
             for (_, verdict) in &mut ledger.verdicts {
                 if matches!(verdict, Verdict::Inert(reason) if *reason == ASSET_VERSION_INERT) {
                     *verdict = Verdict::Consumed("Propshaft asset version");
+                }
+            }
+            // Read with the assets, which report what they cannot read of them.
+            let read = |text: &str| ["config.assets.paths", "config.assets.integrity_hash_algorithm"].iter().any(|setting| text.contains(setting));
+            ledger.findings.retain(|f| !read(&f.statement));
+            for (head, verdict) in &mut ledger.verdicts {
+                if matches!(verdict, Verdict::Unconsumed) && read(head) {
+                    *verdict = Verdict::Consumed("Propshaft asset paths and integrity");
                 }
             }
         }
