@@ -6,7 +6,7 @@
 
 use super::emit_and_run;
 
-const FAQIEH_INITIALIZER: &str = r#"ActiveSupport.on_load :turbo_streams_tag_builder do
+const CUSTOM_ACTIONS_INITIALIZER: &str = r#"ActiveSupport.on_load :turbo_streams_tag_builder do
   def toast(message, type:)
     @view_context.turbo_stream_action_tag(:toast, message: message, type: type)
   end
@@ -22,6 +22,17 @@ const FAQIEH_INITIALIZER: &str = r#"ActiveSupport.on_load :turbo_streams_tag_bui
   def insert_in_order(target, content = nil, order_by:, **rendering, &block)
     template = render_template(target, content, **rendering, &block)
     turbo_stream_action_tag :insert_in_order, target: target, template: template, "order-by": order_by
+  end
+
+  def raw_script
+    "<script>x</script>"
+  end
+
+  def joined_unsafe
+    [
+      turbo_stream_action_tag(:toast, message: "a"),
+      turbo_stream_action_tag(:invalidate, target: "f")
+    ].join
   end
 end
 "#;
@@ -64,7 +75,7 @@ end
 #[test]
 fn custom_actions_end_to_end_controllers_views_prefixes_and_builtins() {
     emit_and_run::real_blog()
-        .write("config/initializers/turbo_streams.rb", FAQIEH_INITIALIZER)
+        .write("config/initializers/turbo_streams.rb", CUSTOM_ACTIONS_INITIALIZER)
         .write("config/initializers/turbo_streams_extra.rb", EXTRA_INITIALIZER)
         .write("lib/custom_stream_actions.rb", CUSTOM_MODULE)
         .edit(
@@ -79,6 +90,9 @@ fn custom_actions_end_to_end_controllers_views_prefixes_and_builtins() {
         get :fallback_mutation
         get :included_actions
         get :formats_check
+        get :unsafe_template
+        get :unsafe_controller
+        get :direct_builders
       end
     end
   end
@@ -131,8 +145,33 @@ fn custom_actions_end_to_end_controllers_views_prefixes_and_builtins() {
         turbo_stream.html_probe("from_rt")
       ]
     end
+
+    def unsafe_template
+    end
+
+    def unsafe_controller
+      render turbo_stream: [
+        turbo_stream.raw_script,
+        turbo_stream.joined_unsafe
+      ]
+    end
+
+    def direct_builders
+      render plain: [
+        Turbo::Streams::TagBuilder.new(view_context).update("x", "y"),
+        Turbo::Streams::TagBuilder.new(helpers).update("x", "y"),
+        Turbo::Streams::TagBuilder.new(ApplicationController.helpers).update("x", "y")
+      ].join("\n")
+    end
   end
 end
+"#,
+        )
+        .write(
+            "app/views/media/segment_notes/unsafe_template.turbo_stream.erb",
+            r#"<%= turbo_stream.raw_script %>
+<%= turbo_stream.joined_unsafe %>
+<%= turbo_stream.toast("Safe", type: :info) %>
 "#,
         )
         .write(
@@ -213,6 +252,27 @@ class MediaSegmentNotesControllerTest < ActionDispatch::IntegrationTest
     tb = Turbo::Streams::TagBuilder.new(Turbo::Streams::ViewContext.new)
     assert_equal %(<turbo-stream message="Broadcast" type="info" action="toast"><template></template></turbo-stream>), tb.toast("Broadcast", type: :info)
   end
+
+  test "plain non-html_safe custom action return is escaped in turbo_stream.erb but raw in controller render" do
+    get unsafe_template_media_segment_notes_url(format: :turbo_stream)
+    assert_equal "text/vnd.turbo-stream.html", response.media_type
+    assert_includes response.body, "&lt;script&gt;x&lt;/script&gt;"
+    refute_includes response.body, "<script>x</script>"
+    assert_includes response.body, %(&lt;turbo-stream message=&quot;a&quot; action=&quot;toast&quot;&gt;&lt;template&gt;&lt;/template&gt;&lt;/turbo-stream&gt;&lt;turbo-stream action=&quot;invalidate&quot; target=&quot;f&quot;&gt;&lt;template&gt;&lt;/template&gt;&lt;/turbo-stream&gt;)
+    assert_includes response.body, %(<turbo-stream message="Safe" type="info" action="toast"><template></template></turbo-stream>)
+
+    get unsafe_controller_media_segment_notes_url(format: :turbo_stream)
+    assert_equal "text/vnd.turbo-stream.html", response.media_type
+    assert_includes response.body, "<script>x</script>"
+    assert_includes response.body, %(<turbo-stream message="a" action="toast"><template></template></turbo-stream><turbo-stream action="invalidate" target="f"><template></template></turbo-stream>)
+  end
+
+  test "direct TagBuilder.new(view_context) and TagBuilder.new(helpers) work without NoMethodError" do
+    get direct_builders_media_segment_notes_url
+    want = %(<turbo-stream action="update" target="x"><template>y</template></turbo-stream>)
+    assert_equal [want, want, want].join("\n"), response.body
+    assert_equal want, Turbo::Streams::TagBuilder.new(ActionView::Base.new).update("x", "y")
+  end
 end
 "##,
         )
@@ -257,6 +317,10 @@ end
             "<section><%= yield %></section>",
         )
         .write(
+            "app/views/layouts/_only_in_layouts.html.erb",
+            "<L><%= yield %></L>",
+        )
+        .write(
             "app/views/articles/_article.html.erb",
             "<article><%= article.title %></article>",
         )
@@ -299,6 +363,10 @@ end
         .write(
             "app/views/items/_outer.html.erb",
             "<section><%= yield %></section>",
+        )
+        .write(
+            "app/views/layouts/_only_in_layouts.html.erb",
+            "<L><%= yield %></L>",
         )
         .write(
             "app/views/articles/_article.html.erb",
@@ -413,10 +481,50 @@ checks = [
     tb.remove_all(".stale"),
     %(<turbo-stream action="remove" targets=".stale"></turbo-stream>)
   ],
+  # 13. Non-String block returns yield nil from capture -> empty template / empty layout yield.
+  [
+    vc.capture { 5 },
+    nil
+  ],
+  [
+    vc.capture { nil },
+    nil
+  ],
+  [
+    tb.replace("row") { 5 },
+    %(<turbo-stream action="replace" target="row"><template></template></turbo-stream>)
+  ],
+  [
+    tb.replace("row", partial: "items/box") { 5 },
+    %(<turbo-stream action="replace" target="row"><template><div class="box" data-t=""></div></template></turbo-stream>)
+  ],
+  # 14. View-level layout: resolves via controller prefixes (NOT layouts/).
+  [
+    vc.render(layout: "box", locals: { t: "p" }) { "X" },
+    %(<div class="box" data-t="p">X</div>)
+  ],
+  [
+    vc.render(partial: "row", layout: "box", locals: { a: 1, t: "p" }),
+    %(<div class="box" data-t="p">ROW:a=1:article=nil</div>)
+  ],
 ]
 
 wrong = checks.each_with_index.reject { |(got, want), _| got == want }
 raise wrong.map { |(got, want), i| "case #{i + 1}: got=#{got.inspect} want=#{want.inspect}" }.join("\n") unless wrong.empty?
+
+# Verify view-level layout: does NOT search layouts/ for block or partial renders.
+[
+  [:layout_block, -> { vc.render(layout: "only_in_layouts") { "X" } }],
+  [:partial_layout, -> { vc.render(partial: "row", layout: "only_in_layouts") }],
+].each do |label, fn|
+  raised = false
+  begin
+    fn.call
+  rescue NameError, NoMethodError
+    raised = true
+  end
+  raise "expected #{label} not to resolve layouts/_only_in_layouts" unless raised
+end
 "##,
         )
         .assert_passes();
@@ -429,8 +537,10 @@ raise wrong.map { |(got, want), i| "case #{i + 1}: got=#{got.inspect} want=#{wan
             r##"
 begin
   require "active_support/all"
+  require "action_dispatch"
   require "action_view"
   require "action_view/testing/resolvers"
+  Mime::Type.register "text/vnd.turbo-stream.html", :turbo_stream unless Mime[:turbo_stream]
   spec = Gem::Specification.find_by_name("turbo-rails")
 rescue Gem::LoadError, LoadError
   puts "SKIP"
@@ -442,16 +552,31 @@ $LOAD_PATH.unshift(File.join(spec.full_gem_path, "app/models"))
 require "turbo/streams/action_helper"
 require "turbo/streams/tag_builder"
 
+Turbo::Streams::TagBuilder.class_eval do
+  def raw_script
+    "<script>x</script>"
+  end
+  def joined_unsafe
+    [turbo_stream_action_tag(:toast, message: "a"), turbo_stream_action_tag(:invalidate, target: "f")].join
+  end
+  def safe_toast
+    turbo_stream_action_tag(:toast, message: "Safe", type: :info)
+  end
+end
+
 resolver = ActionView::FixtureResolver.new(
   "items/_row.html.erb" => "ROW:a=<%= a %>:article=<%= local_assigns[:article].inspect %>",
   "items/_box.html.erb" => "<div class=\"box\" data-t=\"<%= local_assigns[:t] %>\"><%= yield %></div>",
   "items/_outer.html.erb" => "<section><%= yield %></section>",
+  "layouts/_only_in_layouts.html.erb" => "<L><%= yield %></L>",
+  "items/unsafe.turbo_stream.erb" => "<%= turbo_stream.raw_script %>\n<%= turbo_stream.joined_unsafe %>\n<%= turbo_stream.safe_toast %>",
 )
 lookup = ActionView::LookupContext.new([resolver])
 lookup.prefixes = ["items"]
 vc = ActionView::Base.with_empty_template_cache.new(lookup, {}, nil)
 vc.extend(Turbo::Streams::ActionHelper)
 tb = Turbo::Streams::TagBuilder.new(vc)
+vc.define_singleton_method(:turbo_stream) { tb }
 
 target_ri = Object.new
 def target_ri.to_s; "t_ri"; end
@@ -462,9 +587,32 @@ pairs = [
   [tb.replace("row", partial: "items/row", locals: { a: 1 }, article: 2), %(<turbo-stream action="replace" target="row"><template>ROW:a=1:article=nil</template></turbo-stream>)],
   [tb.replace(target_ri, false), %(<turbo-stream action="replace" target="t_ri"><template></template></turbo-stream>)],
   [tb.replace("row", layout: "items/outer", partial: "items/box", locals: { t: "hi" }) { "INNER" }, %(<turbo-stream action="replace" target="row"><template><section>INNER</section></template></turbo-stream>)],
+  [vc.capture { 5 }, nil],
+  [tb.replace("row") { 5 }, %(<turbo-stream action="replace" target="row"><template></template></turbo-stream>)],
+  [tb.replace("row", partial: "items/box") { 5 }, %(<turbo-stream action="replace" target="row"><template><div class="box" data-t=""></div></template></turbo-stream>)],
+  [vc.render(layout: "box", locals: { t: "p" }) { "X" }, %(<div class="box" data-t="p">X</div>)],
+  [vc.render(partial: "row", layout: "box", locals: { a: 1, t: "p" }), %(<div class="box" data-t="p">ROW:a=1:article=nil</div>)],
+  [
+    vc.render(template: "items/unsafe", formats: [:turbo_stream]),
+    "&lt;script&gt;x&lt;/script&gt;\n&lt;turbo-stream message=&quot;a&quot; action=&quot;toast&quot;&gt;&lt;template&gt;&lt;/template&gt;&lt;/turbo-stream&gt;&lt;turbo-stream action=&quot;invalidate&quot; target=&quot;f&quot;&gt;&lt;template&gt;&lt;/template&gt;&lt;/turbo-stream&gt;\n<turbo-stream message=\"Safe\" type=\"info\" action=\"toast\"><template></template></turbo-stream>"
+  ],
+  [tb.raw_script, "<script>x</script>"],
+  [tb.joined_unsafe, %(<turbo-stream message="a" action="toast"><template></template></turbo-stream><turbo-stream action="invalidate" target="f"><template></template></turbo-stream>)],
 ]
 wrong = pairs.reject { |got, want| got == want }
 raise wrong.inspect unless wrong.empty?
+[
+  -> { vc.render(layout: "only_in_layouts") { "X" } },
+  -> { vc.render(partial: "row", layout: "only_in_layouts") },
+].each do |fn|
+  raised = false
+  begin
+    fn.call
+  rescue ActionView::MissingTemplate
+    raised = true
+  end
+  raise "expected ActionView::MissingTemplate for layouts/_only_in_layouts" unless raised
+end
 puts "OK"
 "##,
         ])

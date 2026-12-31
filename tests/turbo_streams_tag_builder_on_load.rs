@@ -227,6 +227,73 @@ end
 }
 
 #[test]
+fn marker_include_before_rooted_include_preserves_rootedness() {
+    let (app, _ingest_diags, analysis_diags) = ingest_and_analyze(&[
+        (
+            "lib/actions.rb",
+            r#"module Actions
+  def from_top(target)
+    turbo_stream_action_tag(:from_top, target: target)
+  end
+end
+"#,
+        ),
+        (
+            "lib/outer/actions.rb",
+            r#"module Outer
+  module Actions
+    def from_outer(target)
+      turbo_stream_action_tag(:from_outer, target: target)
+    end
+  end
+end
+"#,
+        ),
+        (
+            "lib/outer/railtie.rb",
+            r#"module Outer
+  class Railtie < Rails::Railtie
+    initializer "outer.turbo_streams" do
+      ActiveSupport.on_load(:turbo_streams_tag_builder) do
+        include ActionView::Helpers::TagHelper
+        include ActiveSupport::Concern
+        include ::Actions
+      end
+    end
+  end
+end
+"#,
+        ),
+        (
+            "app/controllers/articles_controller.rb",
+            r#"class ArticlesController < ApplicationController
+  def index
+    render turbo_stream: turbo_stream.from_top("box")
+  end
+end
+"#,
+        ),
+    ]);
+
+    let errs = errors_of(&analysis_diags);
+    assert!(
+        errs.is_empty(),
+        "marker include before rooted `include ::Actions` must preserve rootedness: {errs:?}"
+    );
+    let tb = app
+        .library_classes
+        .iter()
+        .find(|lc| lc.name.0.as_str() == "Turbo::Streams::TagBuilder")
+        .expect("expected Turbo::Streams::TagBuilder reopen");
+    let includes: Vec<&str> = tb.includes().map(|i| i.0.as_str()).collect();
+    assert_eq!(
+        includes,
+        vec!["Actions"],
+        "expected rooted `::Actions` to resolve to top-level `Actions`, not `Outer::Actions`"
+    );
+}
+
+#[test]
 fn atomic_block_refusals_emit_errors_carry_nothing_and_no_contradictory_ledger_warning() {
     let cases: &[(&str, &str, Option<(&str, &str)>)] = &[
         (

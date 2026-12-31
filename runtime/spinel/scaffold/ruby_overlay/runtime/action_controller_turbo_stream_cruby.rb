@@ -89,8 +89,9 @@ module Turbo
         # When called with a block and `layout:` (including `TagBuilder#render_template`'s
         # `render(formats: [:html], layout: rendering[:partial], **rendering, &block)`),
         # `layout:` wins over `partial:` and wraps `&block` directly, matching Rails.
+        # View-level `layout:` resolves as a partial over `@prefixes` only (NOT `layouts/`).
         if block && opts[:layout]
-          layout_path = resolve_prefixed_path(opts[:layout].to_s, fmt, allow_layouts_dir: true)
+          layout_path = resolve_prefixed_path(opts[:layout].to_s, fmt)
           layout_locals = opts[:locals].is_a?(Hash) ? opts[:locals].dup : {}
           return render_layout_with_block(layout_path, fmt, layout_locals, &block)
         end
@@ -114,9 +115,9 @@ module Turbo
           clean[:partial] = resolve_prefixed_path(partial_str, fmt)
           wrap_layout = nil
           if clean[:layout] && !clean[:layout].to_s.empty? && !clean.key?(:collection)
-            wrap_layout = resolve_prefixed_path(clean.delete(:layout).to_s, fmt, allow_layouts_dir: true)
+            wrap_layout = resolve_prefixed_path(clean.delete(:layout).to_s, fmt)
           elsif clean[:layout] && !clean[:layout].to_s.empty?
-            clean[:layout] = resolve_prefixed_path(clean[:layout].to_s, fmt, allow_layouts_dir: true)
+            clean[:layout] = resolve_prefixed_path(clean[:layout].to_s, fmt)
           end
           if clean[:spacer_template] && !clean[:spacer_template].to_s.empty?
             clean[:spacer_template] = resolve_prefixed_path(clean[:spacer_template].to_s, fmt)
@@ -155,7 +156,7 @@ module Turbo
         end
 
         if opts.key?(:layout) && opts[:layout]
-          layout_path = resolve_prefixed_path(opts[:layout].to_s, fmt, allow_layouts_dir: true)
+          layout_path = resolve_prefixed_path(opts[:layout].to_s, fmt)
           l_opts = { layout: layout_path, formats: fmt }
           l_opts[:locals] = opts[:locals] if opts[:locals].is_a?(Hash)
           return to_safe_string(
@@ -172,8 +173,10 @@ module Turbo
       end
 
       def capture(*args, &block)
-        return SafeString.new("") unless block
-        SafeString.new(ActionView::ViewHelpers.erb_escape(block.call(*args)))
+        return nil unless block
+        value = block.call(*args)
+        return nil unless value.is_a?(String)
+        SafeString.new(ActionView::ViewHelpers.erb_escape(value))
       end
 
       def dom_id(record, prefix = nil)
@@ -187,31 +190,33 @@ module Turbo
       end
 
       # Lowered layouts and yielding partials receive their yielded body either
-      # via a `:yield_body` parameter (handled directly by `invoke_view_method`)
-      # or via their leading `:req` positional parameter (`record_carries_yield`).
+      # via a `:yield_body` parameter or via their leading `:req` positional
+      # parameter (`record_carries_yield`). Capture through `#capture` so
+      # non-String block return values yield `""` (not `value.to_s`), matching Rails.
       def render_layout_with_block(layout_path, fmt, locals, &block)
         _mod, meth = ActionView::ViewHelpers.resolve_view_method(layout_path, formats: fmt)
         params = meth.parameters
-        captured = false
-        unless params.any? { |_, n| n == :yield_body }
+        captured_body = capture(&block) || SafeString.new("")
+        if params.any? { |_, n| n == :yield_body }
+          unless locals.key?(:yield_body) || locals.key?("yield_body")
+            locals = locals.merge(yield_body: captured_body)
+          end
+        else
           first_req = params.first
           if first_req && first_req[0] == :req
             pname = first_req[1]
             unless locals.key?(pname) || locals.key?(pname.to_s)
-              locals = locals.merge(pname => capture(&block))
-              captured = true
+              locals = locals.merge(pname => captured_body)
             end
           end
         end
-        pass_block = captured ? nil : block
         to_safe_string(
           ActionView::ViewHelpers.render_view_dynamic(
             layout: layout_path,
             locals: locals,
             formats: fmt,
             controller: @controller,
-            context: self,
-            &pass_block
+            context: self
           )
         )
       end
@@ -278,8 +283,13 @@ module Turbo
       include Turbo::Streams::ActionHelper
 
       def initialize(view_context)
-        @view_context = view_context
-        @view_context.formats |= [:html]
+        if view_context.respond_to?(:formats) && view_context.respond_to?(:formats=)
+          @view_context = view_context
+        else
+          ctrl = view_context.respond_to?(:controller) ? view_context.controller : view_context
+          @view_context = ViewContext.new(ctrl)
+        end
+        @view_context.formats = (@view_context.formats || []) | [:html]
       end
 
       def remove(target)

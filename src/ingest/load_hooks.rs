@@ -609,7 +609,8 @@ pub(super) fn tag_builder_statement_ok(stmt: &Node<'_>) -> bool {
 
 /// Collect the rootedness (`::Mod`) of each `include` argument in the same
 /// order `library_class::walk_decl_body_with_visibility` records `includes`
-/// (each `include A, B` iterates its arguments in reverse, matching Ruby).
+/// (each `include A, B` iterates its arguments in reverse, matching Ruby, and
+/// skips the view-helper, serialization, and concern marker includes).
 fn collect_rooted_includes(body: Option<Node<'_>>) -> Vec<bool> {
     let mut out = Vec::new();
     let Some(body) = body else { return out };
@@ -621,7 +622,14 @@ fn collect_rooted_includes(body: Option<Node<'_>>) -> Vec<bool> {
         if let Some(args) = call.arguments() {
             let args: Vec<_> = args.arguments().iter().collect();
             for arg in args.into_iter().rev() {
-                if constant_path_of(&arg).is_some() {
+                if let Some(path) = constant_path_of(&arg) {
+                    let segs: Vec<&str> = path.iter().map(|p| p.as_str()).collect();
+                    if super::util::is_view_helper_marker_include(&segs)
+                        || super::util::is_serialization_marker_include(&segs)
+                        || super::util::is_concern_marker_include(&segs)
+                    {
+                        continue;
+                    }
                     let rooted = arg
                         .as_constant_path_node()
                         .is_some_and(|p| super::util::constant_path_is_rooted(&p));
@@ -697,6 +705,7 @@ pub(super) fn ingest_turbo_streams_tag_builder_call(
     let rooted_includes = collect_rooted_includes(block.body());
     match super::library_class::walk_tag_builder_block(block.body(), file, call_span) {
         Ok(lc) => {
+            debug_assert_eq!(lc.includes().count(), rooted_includes.len());
             PENDING_TAG_BUILDER_BLOCKS.with(|pending| {
                 pending.borrow_mut().push(PendingTagBuilderBlock {
                     lc,

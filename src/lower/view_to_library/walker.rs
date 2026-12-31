@@ -1584,7 +1584,20 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             && ctx.custom_turbo_stream_actions.contains(method.as_str())
         {
             let call = emit_custom_turbo_stream_call(method, sa, block.as_ref(), inner.span, ctx);
-            return vec![accumulator_append_call(call, ctx)];
+            // Real templates (`*.turbo_stream.erb`, `*.html.erb`) escape `<%= ... %>`
+            // output unless it is `html_safe?` (matching Rails ERB, where a custom
+            // action returning a plain String like `"<script>x</script>"` or
+            // `[a, b].join` is escaped while `turbo_stream_action_tag`'s `SafeString`
+            // passes through unescaped — `SafeString#to_s` returns `self`).
+            // Controller `render turbo_stream:` (`stream_calls`) and test helpers
+            // (`test_calls`) stay raw, matching `turbo-rails`'s `:turbo_stream`
+            // renderer (`engine.rb:81-84`).
+            let out = if ctx.resource_dir == "stream_calls" || ctx.resource_dir == "test_calls" {
+                call
+            } else {
+                view_helpers_call("html_escape", vec![coerce_to_s(call)])
+            };
+            return vec![accumulator_append_call(out, ctx)];
         }
         // Recognized the builder but not this spelling. Left in
         // source shape, where `turbo_stream` resolves to nothing, so say
