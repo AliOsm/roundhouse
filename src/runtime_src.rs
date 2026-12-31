@@ -64,7 +64,10 @@ pub(crate) fn parse_module_constant_tables(source: &str, with_owners: bool) -> (
     let mut by_owner = OwnedConstantTypes::default();
     let result = parse(source.as_bytes());
     if result.errors().count() == 0 {
-        walk_constants(&result.node(), "", &mut global, &mut by_owner);
+        let root = result.node();
+        let mut declared_types = crate::det::HashSet::default();
+        collect_declared_types(&root, "", &mut declared_types);
+        walk_constants(&root, "", &declared_types, &mut global, &mut by_owner);
     }
     by_owner.remove(&ClassId(Symbol::from("")));
     if !with_owners {
@@ -271,19 +274,81 @@ fn bare_hash_new_as_literal(value: &mut Expr) {
     }
 }
 
+fn extract_const_path(node: &Node<'_>) -> Option<(bool, String)> {
+    if let Some(read) = node.as_constant_read_node() {
+        let name = std::str::from_utf8(read.name().as_slice()).ok()?;
+        return Some((false, name.to_string()));
+    }
+    if let Some(path) = node.as_constant_path_node() {
+        let name = std::str::from_utf8(path.name()?.as_slice()).ok()?;
+        match path.parent() {
+            None => return Some((true, name.to_string())),
+            Some(parent) => {
+                let (rooted, prefix) = extract_const_path(&parent)?;
+                return Some((rooted, format!("{prefix}::{name}")));
+            }
+        }
+    }
+    None
+}
+
+fn qualify_scope_path(owner: &str, constant_path: &Node<'_>) -> Option<String> {
+    let (rooted, written) = extract_const_path(constant_path)?;
+    Some(if rooted { written } else { join_owner(owner, &written) })
+}
+
+fn collect_declared_types(
+    node: &Node<'_>,
+    owner: &str,
+    declared_types: &mut crate::det::HashSet<String>,
+) {
+    if let Some(program) = node.as_program_node() {
+        for stmt in program.statements().body().iter() {
+            collect_declared_type_from_stmt(&stmt, owner, declared_types);
+        }
+    } else if let Some(stmts) = node.as_statements_node() {
+        for stmt in stmts.body().iter() {
+            collect_declared_type_from_stmt(&stmt, owner, declared_types);
+        }
+    }
+}
+
+fn collect_declared_type_from_stmt(
+    node: &Node<'_>,
+    owner: &str,
+    declared_types: &mut crate::det::HashSet<String>,
+) {
+    if let Some(module) = node.as_module_node() {
+        let Some(nested) = qualify_scope_path(owner, &module.constant_path()) else { return };
+        declared_types.insert(nested.clone());
+        if let Some(body) = module.body() {
+            collect_declared_types(&body, &nested, declared_types);
+        }
+        return;
+    }
+    if let Some(class) = node.as_class_node() {
+        let Some(nested) = qualify_scope_path(owner, &class.constant_path()) else { return };
+        declared_types.insert(nested.clone());
+        if let Some(body) = class.body() {
+            collect_declared_types(&body, &nested, declared_types);
+        }
+    }
+}
+
 fn walk_constants(
     node: &Node<'_>,
     owner: &str,
+    declared_types: &crate::det::HashSet<String>,
     global: &mut ConstantTypes,
     by_owner: &mut OwnedConstantTypes,
 ) {
     if let Some(program) = node.as_program_node() {
         for stmt in program.statements().body().iter() {
-            collect_constant_from_stmt(&stmt, owner, global, by_owner);
+            collect_constant_from_stmt(&stmt, owner, declared_types, global, by_owner);
         }
     } else if let Some(stmts) = node.as_statements_node() {
         for stmt in stmts.body().iter() {
-            collect_constant_from_stmt(&stmt, owner, global, by_owner);
+            collect_constant_from_stmt(&stmt, owner, declared_types, global, by_owner);
         }
     }
 }
@@ -291,29 +356,28 @@ fn walk_constants(
 fn collect_constant_from_stmt(
     node: &Node<'_>,
     owner: &str,
+    declared_types: &crate::det::HashSet<String>,
     global: &mut ConstantTypes,
     by_owner: &mut OwnedConstantTypes,
 ) {
     if let Some(module) = node.as_module_node() {
-        let Ok(name) = std::str::from_utf8(module.name().as_slice()) else { return };
+        let Some(nested) = qualify_scope_path(owner, &module.constant_path()) else { return };
         if let Some(body) = module.body() {
-            let nested = join_owner(owner, name);
-            walk_constants(&body, &nested, global, by_owner);
+            walk_constants(&body, &nested, declared_types, global, by_owner);
         }
         return;
     }
     if let Some(class) = node.as_class_node() {
-        let Ok(name) = std::str::from_utf8(class.name().as_slice()) else { return };
+        let Some(nested) = qualify_scope_path(owner, &class.constant_path()) else { return };
         if let Some(body) = class.body() {
-            let nested = join_owner(owner, name);
-            walk_constants(&body, &nested, global, by_owner);
+            walk_constants(&body, &nested, declared_types, global, by_owner);
         }
         return;
     }
     if let Some(write) = node.as_constant_write_node() {
         let Ok(name) = std::str::from_utf8(write.name().as_slice()) else { return };
         let value = write.value();
-        let ty = type_of_const_literal(&value).or_else(|| {
+        let ty = type_of_const_literal(&value, owner, declared_types).or_else(|| {
             let read = Symbol::from(std::str::from_utf8(value.as_constant_read_node()?.name().as_slice()).ok()?);
             let mut scope = owner;
             loop {
@@ -340,7 +404,11 @@ fn collect_constant_from_stmt(
 /// element types from the first key/value or first array element), with
 /// an optional trailing `.freeze`. Falls back to None for unsupported
 /// shapes — the body-typer's existing fallback still applies.
-fn type_of_const_literal(node: &Node<'_>) -> Option<Ty> {
+fn type_of_const_literal(
+    node: &Node<'_>,
+    owner: &str,
+    declared_types: &crate::det::HashSet<String>,
+) -> Option<Ty> {
     if let Some(ty) = type_of_literal_node(node) {
         return Some(ty);
     }
@@ -349,12 +417,12 @@ fn type_of_const_literal(node: &Node<'_>) -> Option<Ty> {
         let name = std::str::from_utf8(call.name().as_slice()).ok()?;
         if name == "freeze" {
             let inner = call.receiver()?;
-            return type_of_const_literal(&inner);
+            return type_of_const_literal(&inner, owner, declared_types);
         }
         // `1 << 10`, `FLAG_A | FLAG_B`-free integer arithmetic: both
         // operands integer literals (or such arithmetic) is an Integer.
         if matches!(name, "<<" | ">>" | "|" | "&" | "^" | "+" | "-" | "*") {
-            let int = |n: &Node<'_>| matches!(type_of_const_literal(n), Some(Ty::Int));
+            let int = |n: &Node<'_>| matches!(type_of_const_literal(n, owner, declared_types), Some(Ty::Int));
             let recv = call.receiver()?;
             let args: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
             if int(&recv) && args.len() == 1 && int(&args[0]) {
@@ -373,15 +441,32 @@ fn type_of_const_literal(node: &Node<'_>) -> Option<Ty> {
         // typed constant as a literal is, and it is the shape a rule
         // TABLE takes when its entries are objects rather than strings:
         // `surfguard.rb`'s `NAT64_WELL_KNOWN = IPAddr.new("64:ff9b::/96")`.
-        // Without this the constant fell back to
-        // `Class { <THE CONSTANT'S OWN NAME> }` and every predicate
-        // called on it typed as an unresolved variable.
+        // Qualify against same-file module/class declarations so
+        // `ALL = AllType.new` inside `module Mime` types as `Mime::AllType`
+        // while external classes like `IPAddr` stay unqualified.
         if name == "new" {
             let recv = call.receiver()?;
-            let konst = recv.as_constant_read_node()?;
-            let name = std::str::from_utf8(konst.name().as_slice()).ok()?;
+            let (rooted, written) = extract_const_path(&recv)?;
+            let resolved = if rooted {
+                written
+            } else {
+                let mut found = None;
+                let mut scope = owner;
+                loop {
+                    let candidate = join_owner(scope, &written);
+                    if declared_types.contains(&candidate) {
+                        found = Some(candidate);
+                        break;
+                    }
+                    if scope.is_empty() {
+                        break;
+                    }
+                    scope = scope.rsplit_once("::").map_or("", |(outer, _)| outer);
+                }
+                found.unwrap_or(written)
+            };
             return Some(Ty::Class {
-                id: crate::ident::ClassId(crate::ident::Symbol::new(name)),
+                id: crate::ident::ClassId(crate::ident::Symbol::new(&resolved)),
                 args: vec![].into(),
             });
         }
@@ -399,7 +484,7 @@ fn type_of_const_literal(node: &Node<'_>) -> Option<Ty> {
         let key_ty = type_of_literal_node(&assoc.key())?;
         // A table of tables (`ActionCable::INTERNAL`'s `disconnect_reasons`)
         // is typed as deep as its literals go.
-        let value_ty = type_of_const_literal(&assoc.value())?;
+        let value_ty = type_of_const_literal(&assoc.value(), owner, declared_types)?;
         return Some(Ty::Hash {
             key: std::sync::Arc::new(key_ty),
             value: std::sync::Arc::new(value_ty),
@@ -415,7 +500,7 @@ fn type_of_const_literal(node: &Node<'_>) -> Option<Ty> {
         // of objects (`DISALLOWED_IPV4 = [IPAddr.new("0.0.0.0/8"), …]`)
         // types as `Array[IPAddr]` rather than not at all.
         let elem_ty = type_of_literal_node(&first)
-            .or_else(|| type_of_const_literal(&first))?;
+            .or_else(|| type_of_const_literal(&first, owner, declared_types))?;
         return Some(Ty::Array { elem: std::sync::Arc::new(elem_ty) });
     }
     // Regex literal -> Ty::Class { Regexp }. The body-typer's existing
@@ -1866,6 +1951,44 @@ mod tests {
             let own = owners.get(&ClassId(Symbol::from(owner))).expect("owner constants");
             assert!(matches!(own.get(&Symbol::from("COPY")), Some(Ty::Hash { .. })), "{owner}: {own:?}");
         }
+    }
+
+    #[test]
+    fn constructed_constants_qualify_same_file_types_only() {
+        let src = r#"
+module Mime
+  class Type; end
+  class AllType < Type; end
+  ALL = AllType.new
+  QUALIFIED_ALL = Mime::AllType.new
+end
+
+module OpenTelemetry
+  module Trace
+    class Span; end
+    NON_RECORDING_SPAN = Span.new
+  end
+end
+
+module Surfguard
+  NAT64_WELL_KNOWN = IPAddr.new("64:ff9b::/96")
+end
+"#;
+        let (_, owners) = parse_module_constant_tables(src, true);
+        let class_name = |owner: &str, name: &str| {
+            let own = owners.get(&ClassId(Symbol::from(owner))).expect(owner);
+            match own.get(&Symbol::from(name)) {
+                Some(Ty::Class { id, .. }) => id.0.as_str().to_string(),
+                other => panic!("{owner}::{name}: expected Ty::Class, got {other:?}"),
+            }
+        };
+        assert_eq!(class_name("Mime", "ALL"), "Mime::AllType");
+        assert_eq!(class_name("Mime", "QUALIFIED_ALL"), "Mime::AllType");
+        assert_eq!(
+            class_name("OpenTelemetry::Trace", "NON_RECORDING_SPAN"),
+            "OpenTelemetry::Trace::Span"
+        );
+        assert_eq!(class_name("Surfguard", "NAT64_WELL_KNOWN"), "IPAddr");
     }
 
     #[test]

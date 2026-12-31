@@ -2899,6 +2899,7 @@ impl<'a> BodyTyper<'a> {
                                 })
                                 .cloned()
                                 .or_else(|| const_resolution::core_value_constant_type(name.0.as_str()))
+                                .or_else(|| const_resolution::runtime_value_constant_type(name.0.as_str()))
                                 .or_else(|| {
                                     const_resolution::is_core_runtime_namespace(name.0.as_str())
                                         .then(|| Ty::Class { id: name, args: vec![].into() })
@@ -2941,6 +2942,8 @@ impl<'a> BodyTyper<'a> {
                                 })
                                 // A core value (`Math::PI` in a view), which no app or runtime document declares.
                                 .or_else(|| const_resolution::core_value_constant_type(name.0.as_str()))
+                                // A runtime value (`Mime::ALL` in a view), which no indexed Ruby document answers.
+                                .or_else(|| const_resolution::runtime_value_constant_type(name.0.as_str()))
                         };
                         // A typer without the app's constants (a view's second pass, once lowered) keeps the type the
                         // first one gave: `Story::DAYS` is still the Integer it holds, not a class of that name.

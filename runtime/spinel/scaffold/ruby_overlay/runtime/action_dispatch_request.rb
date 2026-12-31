@@ -271,7 +271,7 @@ module ActionDispatch
           @env["CONTENT_TYPE"].to_s
         )
       end
-      if @format.to_s == "*/*"
+      if @format.to_s == "*/*" || @format.to_s == "all"
         return @format_mime = (defined?(Mime::Type::RH_ALL) ? Mime::Type::RH_ALL : Mime::Type.new("*/*", :all))
       end
       @format_mime = Mime::Type.lookup_by_extension(@format.to_s) ||

@@ -13,12 +13,12 @@
 # The Turbo Rails `:turbo_stream` registration is included as well,
 # since the controller runtime already negotiates that format.
 #
-# Only `lookup`, `lookup_by_extension` and `Mime.[]` are implemented;
-# a call beyond them stays an honest gap rather than a method that
-# types and then raises. Absent on purpose: `register` (the table is
-# frozen at port time, so an app cannot add to it), `parse` and the
-# Accept-header machinery, `SET`/`symbols`, and the `===`/`=~`
-# comparison surface.
+# Only `lookup`, `lookup_by_extension`, `Mime.[]`, and `Mime::ALL`
+# (`Mime::AllType`) are implemented; a call beyond them stays an honest
+# gap rather than a method that types and then raises. Absent on purpose:
+# `register` (the table is frozen at port time, so an app cannot add to
+# it), `parse` and the Accept-header machinery, `SET`/`symbols`, and the
+# `===`/`=~` comparison surface.
 module Mime
   class Type
     class InvalidMimeType < StandardError; end
@@ -208,6 +208,10 @@ module Mime
 
     # Rails answers `html?`, `json?`, … through `method_missing` for each registered symbol; spelled out
     # here, which the runtime's typing requires.
+    def all?
+      false
+    end
+
     def atom?
       @symbol == :atom
     end
@@ -419,7 +423,26 @@ module Mime
     end
   end
 
-  def self.[](extension)
-    Mime::Type.lookup_by_extension(extension)
+  class AllType < Type
+    def initialize
+      @string = "*/*"
+      @symbol = nil
+    end
+
+    def all?
+      true
+    end
+
+    def html?
+      true
+    end
+  end
+
+  ALL = AllType.new
+
+  def self.[](type)
+    return type if type.is_a?(Mime::Type)
+    return nil if type.nil?
+    Mime::Type.lookup_by_extension(type)
   end
 end
