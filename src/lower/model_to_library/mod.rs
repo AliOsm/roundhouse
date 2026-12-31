@@ -2293,7 +2293,10 @@ pub(crate) fn reaches_outside(expr: &Expr) -> bool {
     // A value built on the spot (`%w[a b].map`): nothing else holds it.
     fn literal(e: &Expr) -> bool {
         match &*e.node {
-            ExprNode::Lit { .. } | ExprNode::Array { .. } | ExprNode::Hash { .. } => true,
+            ExprNode::Lit { .. } => true,
+            // Not one holding something that was there before (`[Registry].first`).
+            ExprNode::Array { elements, .. } => elements.iter().all(literal),
+            ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| literal(k) && literal(v)),
             ExprNode::Send { recv: Some(r), .. } => literal(r),
             _ => false,
         }

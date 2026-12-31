@@ -85,6 +85,7 @@ fn an_active_model_class_reports_what_it_cannot_run() {
         "  LIST = []\n  def self.bucket(key) = LIST\n  key = :a\n  bucket(key).push(1)\n",
         "  CACHE = {}\n  CACHE[:a], CACHE[:b] = 1, 2\n",
         "  @@n = 1\n",
+        "  [Registry].first.add(self)\n",
         "  if true\n    Registry.add(self)\n  end\n",
     ] {
         let host = format!("class Host\n  include ActiveModel::Model\n{body}end\n");
@@ -105,4 +106,17 @@ fn a_write_to_a_concern_blocks_constant_is_an_error() {
         .emit_with_app(BuildTarget::Ruby);
     let errors: Vec<String> = errors.iter().map(|d| d.render(&app.sources)).collect();
     assert!(errors.iter().any(|e| e.contains("hosted.rb:5")), "{errors:#?}");
+}
+
+/// A top-level Concern's `Registry` is the top-level one, also where the
+/// includer's namespace has its own; the replayed call would name that.
+#[test]
+fn a_concerns_call_that_the_includer_would_answer_differently_is_an_error() {
+    let (_emitted, app, errors) = overlay()
+        .write("app/services/admin/registry.rb", "module Admin\n  class Registry\n    def self.add(owner) = owner\n  end\nend\n")
+        .write("app/models/concerns/hosted.rb", HOSTED)
+        .write("app/models/admin/host.rb", "module Admin\n  class Host\n    include ActiveModel::Model\n    include Hosted\n  end\nend\n")
+        .emit_with_app(BuildTarget::Ruby);
+    let errors: Vec<String> = errors.iter().map(|d| d.render(&app.sources)).collect();
+    assert!(errors.iter().any(|e| e.contains("hosted.rb:4")), "{errors:#?}");
 }
