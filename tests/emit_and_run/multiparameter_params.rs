@@ -84,10 +84,12 @@ class MultiparameterControllerTest < ActionDispatch::IntegrationTest
   # Rails assigns nil here too, which the params text cannot carry for a String.
   test "a String's blank parts are refused before anything changes" do
     article = articles(:one)
+    article.update!(published_on: "2026-01-02")
+    body = article.body
     assert_raises(RuntimeError) do
       patch article_url(article), params: { article: { "body(1)" => "", "published_on(1i)" => "", "published_on(2i)" => "", "published_on(3i)" => "" } }
     end
-    assert_nil article.reload.published_on
+    assert_equal ["2026-01-02", body], [article.reload.published_on.to_s, article.body]
   end
 
   test "blank parts build nil, and a datetime's blank time is midnight" do

@@ -4764,7 +4764,7 @@ fn emit_time_select(args: &[Expr], binding: &FormBuilderBinding, ctx: &ViewCtx) 
     });
     let hidden_attrs = lit_str(if disabled { " disabled=\"disabled\"".to_string() } else { String::new() });
     let name = format!("{}[{field}", binding.model_name);
-    let id = super::field_id(&binding.id_prefix, &binding.model_name, &field);
+    let id = field_id_value(binding, &field);
     let now = send(
         Some(send(Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Time")] })), "current", Vec::new(), None, false)),
         "strftime",
@@ -4786,7 +4786,7 @@ fn emit_time_select(args: &[Expr], binding: &FormBuilderBinding, ctx: &ViewCtx) 
         .unwrap_or_else(|| " : ".to_string());
     let call = view_helpers_call(
         "time_select_html",
-        vec![lit_str(name), lit_str(id), value, now, default_of("hour"), default_of("minute"), attrs, hidden_attrs, lit_str(separator)],
+        vec![lit_str(name), id, value, now, default_of("hour"), default_of("minute"), attrs, hidden_attrs, lit_str(separator)],
     );
     vec![accumulator_append_call(call, ctx)]
 }
@@ -4798,11 +4798,22 @@ fn emit_date_select(args: &[Expr], binding: &FormBuilderBinding, ctx: &ViewCtx) 
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     };
     let name = format!("{}[{field}", binding.model_name);
-    let id = super::field_id(&binding.id_prefix, &binding.model_name, field.as_str());
+    let id = field_id_value(binding, field.as_str());
     let value = send(Some(field_value_read(binding, field, ctx)), "to_s", vec![], None, false);
     let missing = if read.blank || !read.prompts.is_empty() { lit_str(String::new()) } else { today_text() };
     let call = date_select_call(&read, name, id, true, value, missing);
     vec![accumulator_append_call(call, ctx)]
+}
+
+/// A field's id as a value, under a namespace known only at render too.
+fn field_id_value(binding: &FormBuilderBinding, field: &str) -> Expr {
+    match &binding.id_prefix_expr {
+        Some(namespace) => view_helpers_call(
+            "html_escape",
+            vec![view_helpers_call("form_field_id", vec![namespace.clone(), lit_str(binding.model_name.clone()), lit_str(field.to_string())])],
+        ),
+        None => lit_str(super::field_id(&binding.id_prefix, &binding.model_name, field)),
+    }
 }
 
 /// The page's own day, in the app's zone.
@@ -4818,21 +4829,29 @@ pub(super) fn select_date(args: &[Expr], ctx: &ViewCtx) -> Option<Expr> {
         Some(date) => send(Some(date.clone()), "to_s", vec![], None, false),
         None => today_text(),
     };
-    Some(date_select_call(&read, read.prefix.clone(), read.prefix.clone(), false, value, lit_str(String::new())))
+    Some(date_select_call(&read, read.prefix.clone(), lit_str(read.prefix.clone()), false, value, lit_str(String::new())))
 }
 
-fn date_select_call(read: &crate::lower::date_select::DateSelect, name: String, id: String, positional: bool, value: Expr, missing: Expr) -> Expr {
+fn date_select_call(read: &crate::lower::date_select::DateSelect, name: String, id: Expr, positional: bool, value: Expr, missing: Expr) -> Expr {
     let mut attrs = Vec::new();
     append_attr_parts(&mut attrs, &read.html);
     let attrs = if attrs.is_empty() { lit_str(String::new()) } else { string_interp(attrs) };
     let hidden_attrs = lit_str(if read.disabled { " disabled=\"disabled\"".to_string() } else { String::new() });
     let lit = |value: Literal| Expr::new(Span::synthetic(), ExprNode::Lit { value });
-    let year = |given: &Option<Expr>| given.clone().unwrap_or_else(|| lit(Literal::Int { value: 0 }));
+    let year = |given: &Option<Expr>| match given {
+        None => lit(Literal::Int { value: 0 }),
+        Some(given) if matches!(&*given.node, ExprNode::Lit { .. }) || given.ty == Some(crate::ty::Ty::Int) => given.clone(),
+        // Not alone: a bound that is nil as the page renders is the default range's.
+        Some(given) => Expr::new(
+            Span::synthetic(),
+            ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left: given.clone(), right: lit(Literal::Int { value: 0 }) },
+        ),
+    };
     view_helpers_call(
         "date_select_html",
         vec![
             lit_str(name),
-            lit_str(id),
+            id,
             lit(Literal::Bool { value: positional }),
             lit_str(read.layout.clone()),
             value,

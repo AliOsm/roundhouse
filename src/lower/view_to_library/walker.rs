@@ -2884,6 +2884,7 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                             | ViewHelperKind::LinkToIf { .. }
                             | ViewHelperKind::ButtonTo { .. }
                             | ViewHelperKind::ContentTag { .. }
+                            | ViewHelperKind::SelectDate { .. }
                     ) {
                         let mut safe = view_helpers_call("raw", vec![call]);
                         safe.inherit_span(e.span);

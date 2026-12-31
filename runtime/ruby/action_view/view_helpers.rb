@@ -2190,11 +2190,14 @@ module ActionView
     # of the month and `3` of the day, and `a`, `b` and `c` the same as hidden fields. `missing` is shown for no value.
     def self.date_select_html(name, id, positional, layout, value, missing, today, first_year, last_year, months, two_digits, blank, prompts, separator, attrs, hidden_attrs)
       src = value == "" ? missing : value
-      raise("a date select's value #{src} is no date") if src != "" && !digit_shape?(src, "0000-00-00")
       empty = src == ""
-      year = empty ? 1 : src[0, 4].to_s.to_i
-      month = empty ? 0 : src[5, 2].to_s.to_i
-      day = empty ? 0 : src[8, 2].to_s.to_i
+      read = src.split("-")
+      # Not cut at the fourth digit: a year may have more.
+      year = read.length < 3 ? 0 : read[0].to_s.to_i
+      raise("a date select's value #{src} is no date") if !empty && year < 1
+      year = 1 if empty
+      month = empty ? 0 : read[1].to_s.to_i
+      day = empty ? 0 : read[2].to_s.to_i
       # As in Rails: a day nobody picks is the first, which every month has.
       day = 1 if layout.include?("c")
       middle = empty ? today[0, 4].to_s.to_i : year
@@ -2221,7 +2224,9 @@ module ActionView
         else
           out = out + %(<select id="#{input_id}" name="#{input_name}"#{attrs}>\n)
           out = out + %(<option value="" label=" "></option>\n) if blank
-          out = out + %(<option value="">#{html_escape(asked[n - 1].to_s)}</option>\n) if asked.length > 0
+          # Not `asked[n - 1]` alone: empty prompts split into none.
+          prompt = asked.length < n ? "" : asked[n - 1].to_s
+          out = out + %(<option value="">#{html_escape(prompt)}</option>\n) if prompts.length > 0
           if n == 1
             first = first_year == 0 ? middle - 5 : first_year
             last = last_year == 0 ? middle + 5 : last_year
@@ -2251,11 +2256,11 @@ module ActionView
       count = first < last ? last - first : first - last
       raise("There are too many years options to be built. Are you sure you haven't mistyped something? You can provide the :max_years_allowed parameter.") if count > 1000
       out = ""
-      y = first
-      while count >= 0
+      i = 0
+      while i <= count
+        y = first + i * step
         out = out + select_option(y, selected, y.to_s)
-        y += step
-        count -= 1
+        i += 1
       end
       out
     end

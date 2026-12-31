@@ -678,6 +678,13 @@ module Params
     blank
   end
 
+  # The key a mark of `multiparameter_fields` is of.
+  def self.multiparameter_key_of(mark)
+    return mark[0, mark.length - 2].to_s if mark.end_with?("()")
+    return mark[0, mark.length - 3].to_s if mark.end_with?("(!)")
+    mark
+  end
+
   # `unsupported`, but for the blank parts of one of `temporal`, the
   # date, time and datetime columns: Rails assigns those nil.
   def self.multiparameter_refused(fields, unsupported, temporal)
