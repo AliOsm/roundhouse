@@ -261,6 +261,8 @@ module ActiveStorage
   end
 
   class Attached
+    class One = Attached
+    class Many = AttachedMany
     @record_type: String
     @record_id: Integer?
     @name: String

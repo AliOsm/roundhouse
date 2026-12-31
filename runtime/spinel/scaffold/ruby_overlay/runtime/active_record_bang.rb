@@ -866,7 +866,7 @@ module ActiveRecord
         end
       end
 
-      def initialize(record, messages)
+      def initialize(record, messages = [])
         super(messages)
         @record = record
       end
@@ -5127,6 +5127,7 @@ module ActionDispatch
       "ActionController::MissingExactTemplate" => 406,
       "ActionController::InvalidAuthenticityToken" => 422,
       "ActionController::InvalidCrossOriginRequest" => 422,
+      "ActionDispatch::ParamError" => 400,
       "ActionDispatch::Http::Parameters::ParseError" => 400,
       "ActionController::BadRequest" => 400,
       "ActionController::ParameterMissing" => 400,
@@ -5166,4 +5167,27 @@ if defined?(ActiveSupport) && ActiveSupport.respond_to?(:error_detail)
     end
   end
   ActiveSupport.singleton_class.prepend(ActiveSupportErrorDetailOptionsCruby)
+end
+
+if defined?(ActiveModel) && defined?(ActiveRecord::Base::ErrorMessages)
+  ActiveModel.const_set(:Errors, ActiveRecord::Base::ErrorMessages) unless ActiveModel.const_defined?(:Errors, false)
+  ActiveModel.const_set(:Error, ActiveRecord::Base::ErrorMessages::ErrorEntry) unless ActiveModel.const_defined?(:Error, false)
+end
+
+if defined?(ActiveModel::EachValidator)
+  module ActiveModel
+    class EachValidator
+      def validate(record)
+        @attributes.each do |attribute|
+          value = if record.respond_to?(:read_attribute_for_validation)
+            record.read_attribute_for_validation(attribute)
+          else
+            record.public_send(attribute)
+          end
+          next if (value.nil? && @options[:allow_nil]) || (value.blank? && @options[:allow_blank])
+          validate_each(record, attribute, value)
+        end
+      end
+    end
+  end
 end

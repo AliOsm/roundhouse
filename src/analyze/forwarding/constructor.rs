@@ -143,6 +143,7 @@ pub(super) fn index_unmodeled_lookup_mutations(app: &App, index: &mut SourceCont
             hook_targets: Some(&hook_targets),
             class_side_methods: Some(&class_side_methods),
             harmless_on_receiver: None,
+            scalar_on_receiver: None,
             question,
         };
         let lookup_changers = lookup_changing_methods(app, &context);
@@ -605,6 +606,7 @@ fn resolve_mutating_hook_modules(
                     hook_targets: None,
                     class_side_methods: None,
                     harmless_on_receiver: None,
+                    scalar_on_receiver: None,
                     question,
                 };
                 let scan = scan_constructor_mutations(
@@ -676,9 +678,13 @@ fn collect_app_lookup_mutations(
             .flatten();
             // Not a module's: its instance methods become a class's singleton ones when it is extended.
             let self_is_class = method.receiver == MethodReceiver::Class && !class.is_module;
-            let harmless = (method.name.as_str() == "inherited" && method.receiver == MethodReceiver::Class && !class.is_module)
+            let receiver_methods = (method.name.as_str() == "inherited" && method.receiver == MethodReceiver::Class && !class.is_module)
                 .then(|| super::inherited_receiver::harmless_methods(app, index, context, &class.name, method));
-            let context = &ConstructorMutationContext { harmless_on_receiver: harmless.as_ref(), ..*context };
+            let context = &ConstructorMutationContext {
+                harmless_on_receiver: receiver_methods.as_ref().map(|r| &r.harmless),
+                scalar_on_receiver: receiver_methods.as_ref().map(|r| &r.scalar),
+                ..*context
+            };
             scan_in(
                 context,
                 &method.body,
@@ -888,12 +894,27 @@ pub(super) fn scan_constructor_mutations(
     callback_receiver: Option<&Symbol>,
     class_method: Option<&MethodDef>,
 ) -> ConstructorMutationScan {
-    fn receiver_uses_callback(receiver: &Expr, callback_receiver: &Symbol) -> bool {
+    fn receiver_uses_callback(
+        receiver: &Expr,
+        callback_receiver: &Symbol,
+        context: &ConstructorMutationContext<'_>,
+    ) -> bool {
+        // A proven zero-arg built-in `Module`/`Kernel` scalar read (`child.name`,
+        // `child.to_s`, `child.inspect`, `child.object_id`) evaluates to a
+        // String/nil/Integer, so chaining a method on it (`child.name.underscore`)
+        // never dispatches on `child` itself.
+        if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*receiver.node
+            && args.is_empty()
+            && matches!(&*recv.node, ExprNode::Var { name, .. } if name == callback_receiver)
+            && context.scalar_on_receiver.is_some_and(|names| names.contains(method))
+        {
+            return false;
+        }
         match &*receiver.node {
             ExprNode::Var { name, .. } => name == callback_receiver,
             ExprNode::Send {
                 recv: Some(recv), ..
-            } => receiver_uses_callback(recv, callback_receiver),
+            } => receiver_uses_callback(recv, callback_receiver, context),
             _ => false,
         }
     }
@@ -918,13 +939,27 @@ pub(super) fn scan_constructor_mutations(
         recv.is_some_and(|recv| matches!(&*recv.node, ExprNode::Var { name, .. } if name == callback_receiver))
             && context.harmless_on_receiver.is_some_and(|names| names.contains(method))
     }
-    fn contains_callback(expr: &Expr, callback_receiver: &Symbol) -> bool {
+    fn contains_callback(
+        expr: &Expr,
+        callback_receiver: &Symbol,
+        context: &ConstructorMutationContext<'_>,
+    ) -> bool {
         if matches!(&*expr.node, ExprNode::Var { name, .. } if name == callback_receiver) {
             return true;
         }
+        // A proven zero-arg built-in `Module`/`Kernel` scalar read (`child.name`,
+        // `child.to_s`, `child.inspect`, `child.object_id`) evaluates to a
+        // String/nil/Integer rather than passing the class object itself on.
+        if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node
+            && args.is_empty()
+            && matches!(&*recv.node, ExprNode::Var { name, .. } if name == callback_receiver)
+            && context.scalar_on_receiver.is_some_and(|names| names.contains(method))
+        {
+            return false;
+        }
         let mut found = false;
         expr.node
-            .for_each_child(&mut |child| found |= contains_callback(child, callback_receiver));
+            .for_each_child(&mut |child| found |= contains_callback(child, callback_receiver, context));
         found
     }
 
@@ -983,11 +1018,11 @@ pub(super) fn scan_constructor_mutations(
                         && !harmless_on_receiver(recv.as_ref(), method, callback_receiver, context)))
                     && recv
                         .as_ref()
-                        .is_some_and(|recv| receiver_uses_callback(recv, callback_receiver)))
+                        .is_some_and(|recv| receiver_uses_callback(recv, callback_receiver, context)))
                     || (!runs_own_harmless_method(recv.as_ref(), method, callback_receiver, context)
                         && args
                             .iter()
-                            .any(|arg| contains_callback(arg, callback_receiver)))
+                            .any(|arg| contains_callback(arg, callback_receiver, context)))
             });
             if mutates_lookup || mutates_callback_receiver {
                 match recv.as_ref().map(|recv| &*recv.node) {
@@ -1098,6 +1133,8 @@ pub(super) struct ConstructorMutationContext<'a> {
     pub(super) class_side_methods: Option<&'a HashSet<Symbol>>,
     /// The app's methods that leave lookup alone when sent to the callback receiver (`inherited_receiver`).
     pub(super) harmless_on_receiver: Option<&'a HashSet<Symbol>>,
+    /// Proven zero-arg built-in scalar queries on the callback receiver (`inherited_receiver`).
+    pub(super) scalar_on_receiver: Option<&'a HashSet<Symbol>>,
     pub(super) question: Question,
 }
 

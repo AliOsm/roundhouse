@@ -46,7 +46,7 @@ const IMPLICIT: &[&str] = &[
     "process_action", "initialize", "initialize_copy", "initialize_dup", "initialize_clone", "to_s", "to_str", "to_a", "to_ary",
     "to_h", "to_hash", "to_proc", "to_sym", "to_i", "to_int", "to_f", "inspect", "hash", "eql?", "==", "===",
     "<=>", "each", "call", "coerce", "method_missing", "respond_to_missing?", "inherited", "included",
-    "extended", "prepended", "method_added", "freeze", "dup", "clone",
+    "extended", "prepended", "method_added", "freeze", "dup", "clone", "validate", "validate_each",
 ];
 
 /// A call by a name built at run time; the prefix and the suffix the name has follow, split by `\u{1}`.

@@ -1520,10 +1520,18 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
         });
     }
     let files: Vec<(String, Vec<crate::ident::ClassId>)> = app.library_class_files.iter().filter(|(path, _)| path.starts_with("app/components/") || path.contains("/app/components/")).cloned().collect();
+    let mut class_to_file: crate::det::HashMap<crate::ident::ClassId, String> = Default::default();
+    for (path, names) in &files {
+        for class in names {
+            class_to_file.entry(class.clone()).or_insert_with(|| path.clone());
+        }
+    }
+    let mut sidecar_cache: crate::det::HashMap<String, bool> = Default::default();
     for (path, names) in files {
         let Some(file_stem) = path.strip_suffix(".rb") else { continue };
         let file_leaf = file_stem.rsplit_once('/').map_or(file_stem, |(_, n)| n);
         for class in &names {
+            let has_sidecar = component_lineage_has_sidecar_locales(app, vfs, class, &class_to_file, &mut sidecar_cache);
             if renders_as_component(app, class) {
                 // Base.inherited's `child.include Rails.application.routes.url_helpers unless child < url_helpers`, which a
                 // tree's ancestry fixes as it builds (Spinel's): a component under another already has them.
@@ -1542,10 +1550,10 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
                 view_component_slots(app, vfs, &path, class, is_v4);
                 let instance = translations_answered(app, class, crate::dialect::MethodReceiver::Instance);
                 let singleton = translations_answered(app, class, crate::dialect::MethodReceiver::Class);
-                for lc in app.library_classes.iter().filter(|c| &c.name == class) {
-                    for m in lc.methods() {
+                for lc in app.library_classes.iter_mut().filter(|c| &c.name == class) {
+                    for m in lc.methods_mut() {
                         let answered = if m.receiver == crate::dialect::MethodReceiver::Class { &singleton } else { &instance };
-                        report_component_translations(&m.body, answered);
+                        lower_or_report_component_translations(&mut m.body, answered, has_sidecar);
                     }
                 }
             }
@@ -1582,7 +1590,7 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
             let (compiled, map) = crate::erb::compile_erb_mapped(&source);
             let Ok(mut body) = super::expr::ingest_ruby_program(&compiled, &template) else { continue };
             crate::erb::translate_spans(&mut body, &map);
-            report_component_translations(&body, &answered_here);
+            lower_or_report_component_translations(&mut body, &answered_here, has_sidecar);
             // Not its own file's: one outside the app's `app/components` (a gem's) was not registered before the index.
             if late {
                 synthetic_constants(&mut body);
@@ -1662,20 +1670,106 @@ fn translations_answered(app: &App, class: &crate::ident::ClassId, receiver: cra
     answered
 }
 
-fn report_component_translations(body: &Expr, answered: &[&str]) {
-    if let ExprNode::Send { recv: None, method, .. } = &*body.node
+/// Whether `stem` (e.g. `app/components/foo_component`) has any ViewComponent
+/// sidecar locale file (`foo_component.yml`, `foo_component.en.yml`,
+/// `foo_component/foo_component.en.yaml`, etc.).
+fn stem_has_sidecar_locales<V: crate::vfs::Vfs + ?Sized>(
+    vfs: &V,
+    stem: &str,
+    cache: &mut crate::det::HashMap<String, bool>,
+) -> bool {
+    if let Some(&cached) = cache.get(stem) {
+        return cached;
+    }
+    let is_locale_for = |file_name: &str, leaf: &str| {
+        let Some(rest) = file_name.strip_prefix(leaf) else { return false };
+        rest.starts_with('.') && (rest.ends_with(".yml") || rest.ends_with(".yaml"))
+    };
+    let (dir, leaf) = stem.rsplit_once('/').unwrap_or((".", stem));
+    let beside = vfs.read_dir(std::path::Path::new(dir)).ok().is_some_and(|entries| {
+        entries.iter().any(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| is_locale_for(n, leaf)))
+    });
+    let nested = !beside
+        && vfs.is_dir(std::path::Path::new(stem))
+        && vfs.read_dir(std::path::Path::new(stem)).ok().is_some_and(|entries| {
+            entries.iter().any(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| is_locale_for(n, leaf)))
+        });
+    let found = beside || nested;
+    cache.insert(stem.to_string(), found);
+    found
+}
+
+/// Whether `class` or any ancestor component below `ViewComponent::Base` has a
+/// sidecar locale file.
+fn component_lineage_has_sidecar_locales<V: crate::vfs::Vfs + ?Sized>(
+    app: &App,
+    vfs: &V,
+    class: &crate::ident::ClassId,
+    class_to_file: &crate::det::HashMap<crate::ident::ClassId, String>,
+    cache: &mut crate::det::HashMap<String, bool>,
+) -> bool {
+    let mut current = Some(class.clone());
+    for _ in 0..32 {
+        let Some(name) = current else { break };
+        if name.0.as_str() == "ViewComponent::Base" {
+            break;
+        }
+        if let Some(path) = class_to_file.get(&name)
+            && let Some(file_stem) = path.strip_suffix(".rb")
+        {
+            let file_leaf = file_stem.rsplit_once('/').map_or(file_stem, |(_, n)| n);
+            let class_leaf = crate::naming::underscore(name.0.as_str().rsplit("::").next().unwrap_or(name.0.as_str()));
+            let stem = if class_leaf == file_leaf { file_stem.to_string() } else { format!("{file_stem}/{class_leaf}") };
+            if stem_has_sidecar_locales(vfs, &stem, cache) {
+                return true;
+            }
+        }
+        current = app.library_classes.iter().filter(|c| c.name == name).find_map(|c| c.parent.clone());
+    }
+    false
+}
+
+/// A non-relative, non-HTML literal translation key (`"shared.saving"`,
+/// `:cancel`) that bypasses sidecar scoping and HTML-escaping when no sidecar
+/// locale files exist, matching `ViewComponent::Translatable#translate`'s
+/// direct `::I18n.translate` fallback.
+fn plain_global_translation_key(args: &[Expr]) -> bool {
+    let Some(first) = args.first() else { return false };
+    let key = match &*first.node {
+        ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value.as_str(),
+        ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str(),
+        _ => return false,
+    };
+    !key.is_empty()
+        && !key.starts_with('.')
+        && !key.ends_with("_html")
+        && !key.ends_with(".html")
+        && key != "html"
+}
+
+fn lower_or_report_component_translations(body: &mut Expr, answered: &[&str], has_sidecar_locales: bool) {
+    let span = body.span;
+    if let ExprNode::Send { recv, method, args, .. } = &mut *body.node
+        && recv.is_none()
         && matches!(method.as_str(), "t" | "translate")
         && !answered.contains(&method.as_str())
-        && !body.span.is_synthetic()
+        && !span.is_synthetic()
     {
-        super::prism::push(crate::diagnostic::Diagnostic::unsupported(
-            body.span,
-            None,
-            "view_component",
-            "a component's translation (its sidecar locale files read through the gem's I18n backend) is not supported",
-        ));
+        if !has_sidecar_locales && plain_global_translation_key(args) {
+            *recv = Some(Expr::new(
+                crate::span::Span::synthetic(),
+                ExprNode::Const { path: vec![crate::ident::Symbol::from("I18n")] },
+            ));
+        } else {
+            super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                span,
+                None,
+                "view_component",
+                "a component's translation (its sidecar locale files read through the gem's I18n backend) is not supported",
+            ));
+        }
     }
-    body.node.for_each_child(&mut |c| report_component_translations(c, answered));
+    body.node.for_each_child_mut(&mut |c| lower_or_report_component_translations(c, answered, has_sidecar_locales));
 }
 
 fn unsupported_component_macro(call: &ruby_prism::CallNode<'_>) -> Option<&'static str> {

@@ -17,4 +17,9 @@ module ActiveModel
     def initialize: (String message, Object model) -> void
     def model: () -> Object
   end
+
+  module Validations
+    class PresenceValidator < EachValidator
+    end
+  end
 end
