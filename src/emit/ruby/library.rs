@@ -10867,7 +10867,7 @@ fn rewrite_helper_calls(
 /// cannot pick, which ingest reported.
 pub(crate) fn apply_layout_lowering(lcs: &mut [LibraryClass], app: &App, turbo_frame_layout: bool) {
     let layouts = crate::controller_layout::Layouts::new(&app.controllers, &app.views);
-    let closures = crate::lower::view_to_library::view_ivar_closures(&app.views, &app.controllers);
+    let reads = crate::lower::view_to_library::LayoutReads::of(app);
     for lc in lcs.iter_mut() {
         if !layouts.is_controller(lc.name.0.as_str()) {
             continue;
@@ -10880,7 +10880,7 @@ pub(crate) fn apply_layout_lowering(lcs: &mut [LibraryClass], app: &App, turbo_f
         for m in lc.methods_mut() {
             let site = LayoutSite { layouts: &layouts, class: class_name.0.as_str(), method: m.name.as_str(), turbo_frame_layout };
             let mut used_frame_vary = false;
-            rewrite_layout_wrap(&mut m.body, app, &closures, &site, &mut used_frame_vary);
+            rewrite_layout_wrap(&mut m.body, app, &reads, &site, &mut used_frame_vary);
             if used_frame_vary {
                 mark_conditional_get_frame_vary(&mut m.body, &site);
             }
@@ -10966,11 +10966,11 @@ struct LayoutSite<'s, 'a> {
 fn rewrite_layout_wrap(
     expr: &mut Expr,
     app: &App,
-    closures: &crate::det::HashMap<crate::lower::view_to_library::ViewKey, Vec<crate::ident::Symbol>>,
+    reads: &crate::lower::view_to_library::LayoutReads,
     site: &LayoutSite<'_, '_>,
     used_frame_vary: &mut bool,
 ) {
-    expr.node.for_each_child_mut(&mut |c| rewrite_layout_wrap(c, app, closures, site, used_frame_vary));
+    expr.node.for_each_child_mut(&mut |c| rewrite_layout_wrap(c, app, reads, site, used_frame_vary));
     let span = expr.span;
     if matches!(&*expr.node, ExprNode::Send { .. }) && expr.decisions & crate::expr::STRING_IN_LAYOUT != 0 {
         // The layout a `render` of the same view gets, without the response.
@@ -10979,7 +10979,7 @@ fn rewrite_layout_wrap(
         let view = std::mem::replace(expr, Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil }));
         let mut sent =
             Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from("render"), args: vec![view], block: None, parenthesized: true });
-        rewrite_layout_wrap(&mut sent, app, closures, site, used_frame_vary);
+        rewrite_layout_wrap(&mut sent, app, reads, site, used_frame_vary);
         if let ExprNode::Send { args, .. } = *sent.node {
             *expr = args.into_iter().next().expect("the view");
         }
@@ -11207,7 +11207,7 @@ fn rewrite_layout_wrap(
     let explicit_layout = layout_kwarg.is_some();
     let mut wrap = |layout: &crate::controller_layout::Layout, implicit: bool| match layout {
         crate::controller_layout::Layout::Template(name) => {
-            let call = crate::lower::view_to_library::layout_wrap_expr_with(app, closures, name.as_str(), inner.clone())?;
+            let call = crate::lower::view_to_library::layout_wrap_expr_with(app, reads, name.as_str(), inner.clone())?;
             if !explicit_layout && site.turbo_frame_layout && implicit {
                 *used_frame_vary = true;
                 // turbo-rails `Turbo::Frames::FrameRequest`: requests carrying
@@ -17506,8 +17506,8 @@ fn emit_library_class_decl_inner(
         {
             writeln!(s, "{body_pad}def errors").unwrap();
             writeln!(s, "{body_pad}  e = @errors").unwrap();
-            writeln!(s, "{body_pad}  return @errors = ActiveRecord::Base::ErrorMessages.new(self, ActiveRecord::Base::NO_ERROR_MESSAGES) if e.nil?").unwrap();
-            writeln!(s, "{body_pad}  @errors = ActiveRecord::Base::ErrorMessages.new(self, e) if e.instance_of?(Array)").unwrap();
+            writeln!(s, "{body_pad}  return @errors = ActiveRecord::Base::ErrorMessages.new(self, ActiveRecord::Base::NO_ERROR_MESSAGES, record_backed: true) if e.nil?").unwrap();
+            writeln!(s, "{body_pad}  @errors = ActiveRecord::Base::ErrorMessages.new(self, e, record_backed: true) if e.instance_of?(Array)").unwrap();
             writeln!(s, "{body_pad}  @errors").unwrap();
             writeln!(s, "{body_pad}end").unwrap();
             return;
