@@ -70,9 +70,14 @@ fn write(e: &mut Expr, assigned: &HashSet<Symbol>, own: &HashSet<Symbol>) {
     };
     // Nor one of options worked out, which are read later.
     fn names_object(e: &Expr) -> bool {
-        let mut found = matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "object");
-        e.node.for_each_child(&mut |c| found = found || names_object(c));
-        found
+        match &*e.node {
+            ExprNode::Hash { entries, .. } => entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "object")),
+            _ => {
+                let mut found = false;
+                e.node.for_each_child(&mut |c| found = found || names_object(c));
+                found
+            }
+        }
     }
     if args.iter().take(options.end).skip(options.start).any(|arg| !matches!(&*arg.node, ExprNode::Hash { .. }) && names_object(arg)) {
         return;

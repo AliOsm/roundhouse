@@ -732,10 +732,11 @@ fn unmodeled_object_renders(app: &App) -> Vec<Diagnostic> {
             .chain(crate::app::class_ancestors(&parents, class))
             .find_map(|name| app.models.iter().find(|m| m.name.0.as_str() == name))
     };
+    let own = |m: &crate::dialect::MethodDef| m.name.as_str() == "to_partial_path" && m.receiver == crate::dialect::MethodReceiver::Instance;
     let own_path = |class: &str| {
         std::iter::once(class).chain(crate::app::class_ancestors(&parents, class)).any(|name| {
-            app.models.iter().any(|m| m.name.0.as_str() == name && m.methods().any(|m| m.name.as_str() == "to_partial_path"))
-                || app.library_classes.iter().any(|lc| lc.name.0.as_str() == name && lc.methods().any(|m| m.name.as_str() == "to_partial_path"))
+            app.models.iter().any(|m| m.name.0.as_str() == name && m.methods().any(own))
+                || app.library_classes.iter().any(|lc| lc.name.0.as_str() == name && lc.methods().any(own))
         })
     };
     fn visit(app: &App, known: &dyn Fn(&str) -> bool, own_path: &dyn Fn(&str) -> bool, e: &Expr, out: &mut Vec<Diagnostic>) {

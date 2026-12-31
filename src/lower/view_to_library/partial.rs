@@ -700,7 +700,12 @@ fn emit_named_collection_each(
 ) -> Option<Expr> {
     let base = partial.rsplit('/').next().unwrap_or(partial);
     let place = Symbol::from(format!("__at_{}", collection.span.start));
-    let numbered = numbered_locals(as_name.unwrap_or(base), locals, &place, |_| false);
+    let folder = partial.rsplit_once('/').map(|(folder, _)| camelize_path(&snake_case(folder)));
+    let extras = folder.and_then(|folder| {
+        let stem = ctx.partial_stems.stem(&folder, base);
+        ctx.partial_extras.get(&(folder, stem.to_string()))
+    });
+    let numbered = numbered_locals(as_name.unwrap_or(base), locals, &place, |counter| extras.is_some_and(|names| names.iter().any(|n| n == counter)));
     let (var_name, render_call) = named_collection_item_render(partial, as_name, numbered.as_deref().or(locals), ctx)?;
     let mut inner = accumulator_append_call(render_call, ctx);
     if numbered.is_some() {

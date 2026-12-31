@@ -29,6 +29,7 @@ end
 const CONTROLLER: &str = r##"class ShelvesController < ApplicationController
   def index
     @books = Book.order(:title)
+    @recent = Book.order(:title)
   end
 end
 "##;
@@ -42,7 +43,7 @@ const INDEX: &str = r##"<div><%= render partial: "book", collection: @books, loc
 <div><%= content_tag(:u, render(partial: "word", collection: [], as: :item) || "none") %></div>
 <div><%= content_tag(:u, render(partial: "word", collection: ["d"], as: :item) || "none") %></div>
 <div><%= content_tag(:u, render(partial: "word", collection: [], as: :item) || "<none>") %></div>
-<div><%= render partial: "books/book", collection: @books %>!<%= render @books %>!<%= render(@books) || "no books" %></div>
+<div><%= render partial: "books/book", collection: @books %>!<%= render @books %>!<%= render(@books) || "no books" %>!<%= render @recent %></div>
 "##;
 
 const BOOK: &str = r##"<p><%= mark %><%= book_counter + 1 %> <%= book.title %><%= " last" if book_counter + 1 == @books.size %></p>
@@ -64,7 +65,7 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
 
   test "an empty list shows nothing" do
     get "/shelves"
-    assert_equal ["", "!!no books"], [shown.first, shown.last]
+    assert_equal ["", "!!no books!"], [shown.first, shown.last]
   end
 
   WORDS = [
@@ -74,7 +75,7 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
     "<u>none</u>",
     '<u><i class="e">d</i></u>',
     "<u>&lt;none&gt;</u>",
-    "<s>0Dune</s><s>1Emma</s>!<s>0Dune</s><s>1Emma</s>!<s>0Dune</s><s>1Emma</s>"
+    "<s>0Dune</s><s>1Emma</s>!<s>0Dune</s><s>1Emma</s>!<s>0Dune</s><s>1Emma</s>!<s>0Dune</s><s>1Emma</s>"
   ]
 end
 "##;

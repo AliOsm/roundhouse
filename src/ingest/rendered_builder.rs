@@ -48,7 +48,7 @@ fn write(e: &mut Expr, builders: &mut Vec<(Symbol, Option<String>)>) {
             }
             _ => args.push(Expr::new(span, ExprNode::Hash { entries: vec![local], kwargs: true })),
         }
-        return;
+        return args.iter_mut().skip(1).for_each(|c| write(c, builders));
     }
     if let ExprNode::Lambda { .. } = &*e.node {
         return block_of(e, None, builders);
@@ -63,7 +63,8 @@ fn write(e: &mut Expr, builders: &mut Vec<(Symbol, Option<String>)>) {
             Some(_) => None,
             None => Some("form".into()),
         };
-        let given = partial(method.as_str(), args, outer);
+        // Nor one a nested call names: the lowering builds the outer form's class there.
+        let given = partial(method.as_str(), args, outer.clone()).filter(|given| recv.is_none() || outer.as_ref() == Some(given));
         recv.iter_mut().chain(args.iter_mut()).for_each(|c| write(c, builders));
         return block_of(block, given, builders);
     }
