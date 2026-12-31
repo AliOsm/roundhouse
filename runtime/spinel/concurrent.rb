@@ -207,8 +207,9 @@ module Concurrent
   end
 
   class SingleThreadExecutor < ThreadPoolExecutor
-    def initialize(fallback_policy: :discard)
-      super(min_threads: 1, max_threads: 1, fallback_policy: fallback_policy)
+    def initialize(options = {})
+      options.each_key { |name| raise ArgumentError, "unknown keyword: #{name.inspect}" unless name == :fallback_policy }
+      super(min_threads: 1, max_threads: 1, fallback_policy: options.fetch(:fallback_policy, :discard))
     end
   end
 

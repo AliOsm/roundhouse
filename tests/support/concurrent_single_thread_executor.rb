@@ -42,6 +42,10 @@ here.shutdown
 check "caller_runs", here.post { log.push(Thread.current) }, true
 check "in the caller's thread", log.pop.equal?(Thread.current), true
 check "caller_runs, a raise", here.post { raise "boom" }, true
+options = { fallback_policy: :caller_runs }
+from_hash = [Concurrent::SingleThreadExecutor.new({ fallback_policy: :caller_runs }), Concurrent::SingleThreadExecutor.new(options)]
+from_hash.each(&:shutdown)
+check "options in a Hash", from_hash.map { |executor| executor.post { } }, [true, true]
 check "no such policy", refused { Concurrent::SingleThreadExecutor.new(fallback_policy: :retry) }, "ArgumentError"
 
 # The pools that were there before.
