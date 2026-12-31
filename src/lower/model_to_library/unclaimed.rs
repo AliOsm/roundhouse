@@ -47,7 +47,7 @@ pub(crate) struct Unclaimed {
 
 /// The model's class-body statements no pass claims, in body order.
 pub(crate) fn unclaimed_calls(model: &Model, schema: &Schema) -> Vec<Unclaimed> {
-    calls(model, schema, None)
+    calls(model, schema, false, None)
 }
 
 const IN_A_CONDITION: &str = "it is written in a condition of the class body";
@@ -128,6 +128,8 @@ fn in_a_condition(statement: &crate::expr::Expr, out: &mut Vec<Unclaimed>) {
 fn calls(
     model: &Model,
     schema: &Schema,
+    // A plain Ruby class on the model path (`App::is_plain_ruby_model`).
+    plain: bool,
     context: Option<(&ConstResolver, &crate::extensions::Extensions)>,
 ) -> Vec<Unclaimed> {
     use crate::diagnostic::{Diagnostic, Severity};
@@ -136,9 +138,22 @@ fn calls(
 
     for item in &model.body {
         let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
-        // Replayed where the source has it (`ingest::app_extension_calls`),
+        // Run where the source has it (`ingest::app_extension_calls`, `ingest::body_statements`),
         // or a class macro `ingest::class_macros` refused and reports itself.
-        if expr.decisions & crate::expr::REPLAYED_CLASS_BODY != 0 || model.refused_class_macros.contains(&expr.span) {
+        if expr.decisions & crate::expr::RUNS_IN_CLASS_BODY != 0 || model.refused_class_macros.contains(&expr.span) {
+            continue;
+        }
+        // A plain Ruby class's statement that reaches outside it runs as a plain class's does (marked at ingest), or
+        // is reported: nothing on the model path lowers one. Ahead of the diagnostic skip below, as the analyzer's note
+        // on a call it cannot dispatch (`Registry.missing(self)`) is not itself reported.
+        if plain && super::reaches_outside(expr) {
+            let name = match &*expr.node {
+                ExprNode::Send { method, .. } => method.to_string(),
+                _ => "class-body statement".to_string(),
+            };
+            // As `in_a_condition`'s: a gem's condition mostly picks what this app is not.
+            let reason = matches!(&*expr.node, ExprNode::If { .. } | ExprNode::Case { .. }).then(|| IN_A_CONDITION.to_string());
+            out.push(Unclaimed { span: expr.span, name, reason });
             continue;
         }
         // An unresolved `include` and the like carry their own diagnostic.
@@ -494,7 +509,7 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let resolver = app.const_resolver.for_sources(&app.sources);
     for model in &app.models {
-        let mut unclaimed = calls(model, &app.schema, Some((&resolver, &app.extensions)));
+        let mut unclaimed = calls(model, &app.schema, app.is_plain_ruby_model(model), Some((&resolver, &app.extensions)));
         // The ruby family runs these as methods; every other target refuses them itself (each module's `refuse`).
         unclaimed.retain(|call| {
             !model.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
