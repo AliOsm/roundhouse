@@ -18,6 +18,8 @@ pub fn app() -> Overlay {
         .write("app/models/item.rb", &class("Item"))
         // Of no model's: it says nothing of `Post#note_ids`.
         .write("app/models/concerns/margins.rb", "module Margins\n  def note_ids = [\"margin\"]\nend\n")
+        // Below Ruby's own `Monitor`, not below itself or a model.
+        .write("app/services/desks.rb", "require \"monitor\"\n\nmodule Desks\n  class Monitor < Monitor\n  end\nend\n")
         .write("app/models/note.rb", &class("Note"))
         .write("app/models/post.rb", &class("Post"))
         .write("app/models/ranked_post.rb", &class("RankedPost"))
