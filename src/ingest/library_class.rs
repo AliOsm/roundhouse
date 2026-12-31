@@ -8787,13 +8787,15 @@ pub struct ConcernClassMethodSpans {
     /// The module's own `class << self` defs among `methods`: Ruby defines
     /// them on the module itself, which ingest also copies onto includers.
     pub own_singleton: Vec<Span>,
+    /// The `alias` / `alias_method` statements among `methods`.
+    pub aliases: Vec<Span>,
 }
 
 pub fn ingest_concern_class_method_spans(
     source: &[u8],
     file: &str,
 ) -> (Vec<ConcernClassMethodSpans>, HashSet<ClassId>) {
-    fn defs_in(body: Option<ruby_prism::Node<'_>>, file: &str, out: &mut Vec<Span>) {
+    fn defs_in(body: Option<ruby_prism::Node<'_>>, file: &str, out: &mut Vec<Span>, aliases: &mut Vec<Span>) {
         let Some(body) = body else { return };
         let statements = flatten_statements(body);
         let lists = class_attribute_lists(&statements);
@@ -8810,22 +8812,16 @@ pub fn ingest_concern_class_method_spans(
                 if def.receiver().is_none() {
                     out.push(super::util::def_name_span(&def, file));
                 }
-            } else if let Some(call) = stmt.as_call_node()
-                && call.receiver().is_none()
-                && matches!(
-                    constant_id_str(&call.name()).as_ref(),
-                    "attr_reader" | "attr_writer" | "attr_accessor"
-                )
-            {
-                // `attr_reader` / `attr_writer` / `attr_accessor` inside
-                // `class_methods do` / `module ClassMethods` stamp the call
-                // span onto their synthesized class-side accessors so concern
-                // splicing copies them onto includers (e.g. ViewComponent::Cacheable).
-                out.push(Span {
-                    file: super::sources::file_id(file),
-                    start: call.location().start_offset() as u32,
-                    end: call.location().end_offset() as u32,
-                });
+            } else {
+                // Any other statement that defines a method (`alias`, `alias_method`,
+                // `attr_accessor`) gives it the statement's span.
+                let span = super::util::node_span(&stmt, file);
+                out.push(span);
+                if stmt.as_alias_method_node().is_some()
+                    || stmt.as_call_node().is_some_and(|c| constant_id_str(&c.name()) == "alias_method")
+                {
+                    aliases.push(span);
+                }
             }
         }
     }
@@ -8854,11 +8850,12 @@ pub fn ingest_concern_class_method_spans(
         let mut concern_calls = Vec::new();
         let mut has_other_extensions = false;
         let mut own_singleton: Vec<Span> = Vec::new();
+        let mut aliases: Vec<Span> = Vec::new();
         for stmt in flatten_statements(body) {
             if let Some(m) = stmt.as_module_node() {
                 if module_name_path(&m).as_deref() == Some(&["ClassMethods".to_string()]) {
                     has_nested_carrier = true;
-                    defs_in(m.body(), file, &mut spans);
+                    defs_in(m.body(), file, &mut spans, &mut aliases);
                 }
                 continue;
             }
@@ -8890,7 +8887,7 @@ pub fn ingest_concern_class_method_spans(
                     && constant_id_str(&call.name()) == "class_methods"
                 {
                     if let Some(block) = call.block().and_then(|b| b.as_block_node()) {
-                        defs_in(block.body(), file, &mut spans);
+                        defs_in(block.body(), file, &mut spans, &mut aliases);
                     }
                 }
                 // `included do class << self … end; def self.x … end end`:
@@ -8905,7 +8902,7 @@ pub fn ingest_concern_class_method_spans(
                             && sc.expression().as_self_node().is_some()
                             && only_defs(sc.body())
                         {
-                            defs_in(sc.body(), file, &mut spans);
+                            defs_in(sc.body(), file, &mut spans, &mut aliases);
                         } else if let Some(def) = visibility::definition(&inner)
                             && def.receiver().is_some_and(|r| r.as_self_node().is_some())
                         {
@@ -8934,8 +8931,8 @@ pub fn ingest_concern_class_method_spans(
                 // defs so an includer receives them. `module_function`
                 // is not this node and stays on the module.
                 if singleton.expression().as_self_node().is_some() {
-                    defs_in(singleton.body(), file, &mut own_singleton);
-                    defs_in(singleton.body(), file, &mut spans);
+                    defs_in(singleton.body(), file, &mut own_singleton, &mut aliases);
+                    defs_in(singleton.body(), file, &mut spans, &mut aliases);
                     // Except the module's own `def included(base)`: that
                     // hook runs when the module is included and is not
                     // copied onto includers, the same as
@@ -8954,14 +8951,14 @@ pub fn ingest_concern_class_method_spans(
                         // `class << base` inside the hook defines includer
                         // class methods, as in the `def self.included` form.
                         if let Some(singleton_body) = included_hook_class_methods_body(&def, true) {
-                            defs_in(Some(singleton_body), file, &mut spans);
+                            defs_in(Some(singleton_body), file, &mut spans, &mut aliases);
                         }
                     }
                 }
             }
             if let Some(def) = super::visibility::definition(&stmt) {
                 if let Some(singleton_body) = included_hook_class_methods_body(&def, false) {
-                    defs_in(Some(singleton_body), file, &mut spans);
+                    defs_in(Some(singleton_body), file, &mut spans, &mut aliases);
                 }
                 if is_class_methods_bridge(&def, false) {
                     bridges.push(super::util::def_name_span(&def, file));
@@ -8980,6 +8977,7 @@ pub fn ingest_concern_class_method_spans(
                 concern_calls,
                 has_other_extensions,
                 own_singleton,
+                aliases,
             });
         }
     }

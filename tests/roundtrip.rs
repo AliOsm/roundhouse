@@ -262,6 +262,7 @@ fn tiny_blog_round_trips() {
         generated_route_helper_calls: Vec::new(),
         importmap: None,
         engine_importmaps: Vec::new(),
+        importmap_tables: Default::default(),
         inertia: None,
         vite_manifest: None,
         stylesheets: vec![],
