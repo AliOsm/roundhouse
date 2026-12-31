@@ -8741,6 +8741,7 @@ fn gem_declaration_order(app: &App) -> Vec<String> {
         known: &crate::det::HashSet<String>,
         app: &App,
         seen: &mut crate::det::HashSet<String>,
+        out_seen: &mut crate::det::HashSet<String>,
         out: &mut Vec<String>,
     ) {
         if !seen.insert(source.to_string()) {
@@ -8755,13 +8756,13 @@ fn gem_declaration_order(app: &App) -> Vec<String> {
             match item {
                 crate::app::ProgramItem::Require { feature, relative, .. } => {
                     if let Some(target) = resolve_gem_require(known, source, feature, *relative) {
-                        walk(&target, programs, known, app, seen, out);
+                        walk(&target, programs, known, app, seen, out_seen, out);
                     }
                 }
                 crate::app::ProgramItem::Declared(names) => {
                     for name in names {
                         let anchor = crate::emit::ruby::library_file_anchor(name.0.as_str(), app);
-                        if !out.contains(&anchor) {
+                        if out_seen.insert(anchor.clone()) {
                             out.push(anchor);
                         }
                     }
@@ -8775,13 +8776,14 @@ fn gem_declaration_order(app: &App) -> Vec<String> {
             }
         }
         for target in autoloads {
-            walk(&target, programs, known, app, seen, out);
+            walk(&target, programs, known, app, seen, out_seen, out);
         }
     }
     let mut seen = Default::default();
+    let mut out_seen = Default::default();
     let mut out = Vec::new();
     for entry in &app.boot_gem_entries {
-        walk(&normalize_source(entry), &programs, &known, app, &mut seen, &mut out);
+        walk(&normalize_source(entry), &programs, &known, app, &mut seen, &mut out_seen, &mut out);
     }
     out
 }
@@ -12168,12 +12170,14 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
     // Not alphabetical for a gem's files: a class body that runs one of its
     // methods at load (et-orbi's `ZONES_OLSON = TZInfo::Timezone.all...`)
     // needs what the gem's own requires loaded first, as Bundler loads it.
+    let model_set: crate::det::HashSet<&str> = models.iter().map(String::as_str).collect();
     let gem_first: Vec<String> = gem_declaration_order(app)
         .into_iter()
         .map(|anchor| format!("app/{anchor}.rb"))
-        .filter(|path| models.contains(path))
+        .filter(|path| model_set.contains(path.as_str()))
         .collect();
-    models.retain(|path| !gem_first.contains(path));
+    let gem_first_set: crate::det::HashSet<&str> = gem_first.iter().map(String::as_str).collect();
+    models.retain(|path| !gem_first_set.contains(path.as_str()));
     // If model file A splits its class body to `require_relative` model file B
     // (because B reads a constant A defines above the split), A must precede B
     // in `app/models.rb`; loading B first triggers B's top-level require of A,
@@ -12202,10 +12206,12 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         writeln!(body, "require_relative {anchor:?}").unwrap();
     }
 
+    let controller_names: crate::det::HashSet<&crate::ident::ClassId> =
+        app.controllers.iter().map(|c| &c.name).collect();
     let helper_index_owners: std::collections::BTreeSet<_> = app
         .helper_method_index
         .values()
-        .filter(|owner| !app.controllers.iter().any(|c| &c.name == *owner))
+        .filter(|owner| !controller_names.contains(*owner))
         .collect();
     let helper_consts: Vec<String> = app
         .library_classes
@@ -12218,7 +12224,7 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
     let helper_method_owners: Vec<(String, String)> = app
         .helper_method_index
         .iter()
-        .filter(|(_, owner)| !app.controllers.iter().any(|c| &c.name == *owner))
+        .filter(|(_, owner)| !controller_names.contains(*owner))
         .map(|(method, owner)| (method.as_str().to_string(), owner.0.as_str().to_string()))
         .collect::<std::collections::BTreeMap<_, _>>()
         .into_iter()
@@ -12232,7 +12238,7 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         }
     }
     for (method, owner) in &app.helper_method_index {
-        if app.controllers.iter().any(|c| &c.name == owner) {
+        if controller_names.contains(owner) {
             controller_helper_methods
                 .entry(method.as_str().to_string())
                 .or_default()
@@ -13096,6 +13102,8 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "Socket" | "IO::WaitReadable" | "IO::WaitWritable" | "Zlib::Inflate" | "OpenSSL::Digest::MD5"
         | "OpenSSL::X509::Certificate" | "OpenSSL::PKey::RSA" | "OpenSSL::SSL::SSLSocket" | "OpenSSL::SSL::SSLContext"
         | "OpenSSL::ASN1" | "OpenSSL::ASN1::ASN1Data" | "OpenSSL::BN" | "BigDecimal"
+        // `runtime/spinel/concurrent.rb` on spinel, the gem on the ruby family.
+        | "Concurrent::SingleThreadExecutor" | "Concurrent::ScheduledTask"
         // `runtime/ruby/ipaddr.rb` ships to spinel only; no strict runtime list carries it.
         | "IPAddr" | "IPAddr::InvalidAddressError"
         | "JSON::GeneratorError"
@@ -15793,7 +15801,13 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     }
 
     let ((app_files, library_files), route_helpers_rbs) = emit::ruby::route_args::covering_calls(app, || {
-        (emit::ruby::emit_spinel_with_param_binds(app, param_binds, cruby), emit::ruby::emit_library_for_target(app, cruby))
+        let app_files = crate::timings::phase("emit ruby: app files", || {
+            emit::ruby::emit_spinel_with_param_binds(app, param_binds, cruby)
+        });
+        let library_files = crate::timings::phase("emit ruby: library classes", || {
+            emit::ruby::emit_library_for_target(app, cruby)
+        });
+        (app_files, library_files)
     });
     let test_stems = app_test_stems(&app_files);
     files.extend(sort_files(app_files));
@@ -15818,7 +15832,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // reopening `class Judge` to define `Calibration = Data.define(...)`) onto the
     // model's own emitted `.rb`/`.rbs` file instead of letting `dedupe_last_wins`
     // overwrite the lowered model with the parentless reopening.
-    let model_paths: std::collections::HashSet<String> = app
+    let model_paths: crate::det::HashSet<String> = app
         .models
         .iter()
         .flat_map(|m| {
@@ -15831,15 +15845,23 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
             [rb, rbs]
         })
         .collect();
+    let mut model_file_idx: crate::det::HashMap<String, usize> = Default::default();
+    for (idx, (path, _)) in files.iter().enumerate() {
+        if model_paths.contains(path) {
+            model_file_idx.insert(path.clone(), idx);
+        }
+    }
     for (path, content) in sort_files(library_files) {
-        if model_paths.contains(&path)
-            && let Some((_, existing)) = files.iter_mut().rev().find(|(p, _)| p == &path)
-        {
+        if let Some(&idx) = model_file_idx.get(&path) {
+            let existing = &mut files[idx].1;
             if *existing != content {
                 existing.push('\n');
                 existing.push_str(&content);
             }
         } else {
+            if model_paths.contains(&path) {
+                model_file_idx.insert(path.clone(), files.len());
+            }
             files.push((path, content));
         }
     }
@@ -17432,6 +17454,10 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
     };
     let mut eager_requires = Vec::new();
     let mut bundler_requires: Vec<String> = Vec::new();
+    let mut boot_gem_pins: Vec<(String, String)> = Vec::new();
+    if let Some(rack_ver) = lock.release_version_of("rack") {
+        boot_gem_pins.push(("rack".to_string(), rack_ver.to_string()));
+    }
     for gem in needed {
         // Not only a gem that loads by its name: the app's Gemfile can say what Bundler requires for it.
         match lock.gemfile_requires.get(&gem.name) {
@@ -17444,6 +17470,9 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
             None => {}
         }
         let version = gem.version.as_deref();
+        if let Some(v) = lock.release_version_of(&gem.name) {
+            boot_gem_pins.push((gem.name.clone(), v.to_string()));
+        }
         let pinned = match version {
             Some(v) => format!("gem {:?}, \"= {v}\"", gem.name),
             None => format!("gem {:?}", gem.name),
@@ -17474,13 +17503,65 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
     if let Some((_, boot)) = files.iter_mut().find(|(path, _)| path == "boot.rb") {
         eager_requires.sort();
         eager_requires.dedup();
-        let mut requires = eager_requires
-            .iter()
-            .filter(|feature| !boot.contains(&format!("require {feature:?}")))
-            .map(|feature| format!("require {feature:?}\n"))
-            .collect::<String>();
+        let mut requires = String::new();
         bundler_requires.sort();
         bundler_requires.dedup();
+        let has_requires = eager_requires
+            .iter()
+            .any(|feature| !boot.contains(&format!("require {feature:?}")))
+            || !bundler_requires.is_empty();
+        if has_requires {
+            // Activate locked versions of shared transitive gems (e.g. `rack` 2.x vs 3.x)
+            // and eagerly-required runtime gems before `require` so standalone `ruby` runs
+            // (without `bundle exec`) stay on the locked major line when multiple versions
+            // are installed locally.
+            boot_gem_pins.sort();
+            boot_gem_pins.dedup();
+            let pending_pins: Vec<&(String, String)> = boot_gem_pins
+                .iter()
+                .filter(|(name, ver)| {
+                    !boot.contains(&format!("_rh_activate_gem.call({name:?}, {ver:?},"))
+                        && !boot.contains(&format!("gem {name:?}, \"= {ver}\""))
+                })
+                .collect();
+            if !pending_pins.is_empty() {
+                // Verify the full local dependency closure via `Gem::RequestSet` before calling
+                // `gem` so a partially-satisfiable pin cannot leave transitive dependencies
+                // activated after raising and conflict with a later fallback `require`.
+                requires.push_str(
+                    r#"require "rubygems/resolver"
+_rh_activate_gem = lambda do |name, ver, major|
+  ["= #{ver}", *(major ? ["~> #{major}.0"] : [])].each do |req|
+    rs = Gem::RequestSet.new(Gem::Dependency.new(name, req))
+    rs.remote = false
+    specs = rs.resolve(Gem::Resolver::CurrentSet.new)
+    next if specs.any? { |s| (loaded = Gem.loaded_specs[s.name]) && loaded.version != s.version }
+    gem name, req
+    break
+  rescue Gem::LoadError, Gem::UnsatisfiableDependencyError, Gem::Requirement::BadRequirementError
+    next
+  end
+end
+"#,
+                );
+                for (name, ver) in pending_pins {
+                    let major = ver
+                        .split('.')
+                        .next()
+                        .filter(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_digit()));
+                    match major {
+                        Some(m) => requires.push_str(&format!("_rh_activate_gem.call({name:?}, {ver:?}, {m:?})\n")),
+                        None => requires.push_str(&format!("_rh_activate_gem.call({name:?}, {ver:?}, nil)\n")),
+                    }
+                }
+            }
+        }
+        for feature in eager_requires
+            .iter()
+            .filter(|feature| !boot.contains(&format!("require {feature:?}")))
+        {
+            requires.push_str(&format!("require {feature:?}\n"));
+        }
         for name in &bundler_requires {
             requires.push_str(&bundler_require(name));
         }

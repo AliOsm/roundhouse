@@ -459,6 +459,8 @@ mod hstore_records;
 mod attribute_writes;
 #[path = "emit_and_run/late_defaults.rs"]
 mod late_defaults;
+#[path = "emit_and_run/text_writer_given_value.rs"]
+mod text_writer_given_value;
 #[path = "emit_and_run/store_accessor.rs"]
 mod store_accessor;
 #[path = "emit_and_run/rspec_specs.rs"]
@@ -23025,6 +23027,8 @@ mod computed_class_constants;
 mod guarded_absent_constant;
 #[path = "emit_and_run/concurrent_map_default.rs"]
 mod concurrent_map_default;
+#[path = "emit_and_run/concurrent_executors.rs"]
+mod concurrent_executors;
 #[path = "emit_and_run/time_subclass_constructor.rs"]
 mod time_subclass_constructor;
 #[path = "emit_and_run/included_instance_eval_extend.rs"]
