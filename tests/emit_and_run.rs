@@ -24367,6 +24367,8 @@ mod render_layout_choice;
 mod route_protocol;
 #[path = "emit_and_run/render_object.rs"]
 mod render_object;
+#[path = "emit_and_run/render_object_dynamic_locals.rs"]
+mod render_object_dynamic_locals;
 #[path = "support/ordered_options_app.rs"]
 mod ordered_options_app;
 #[path = "emit_and_run/ordered_options.rs"]
