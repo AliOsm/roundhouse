@@ -23736,7 +23736,7 @@ def self._preload_batch_{name}(records)
   end
   variants = {variations}
   records.each do |r|
-    att = ActiveStorage::Attached.new("{owner}".freeze, r.id, "{attr}".freeze, variants)
+    att = ActiveStorage::Attached.new("{owner}".freeze, r.id, "{attr}".freeze, variants, r)
     found = att_ids[r.id]
     if found.nil?
       att._preload_row(0, nil)

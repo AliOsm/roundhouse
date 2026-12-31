@@ -3313,6 +3313,46 @@ impl<'a> BodyTyper<'a> {
                         _ => unknown(),
                     };
                 }
+                if instance_receiver
+                    && id.0.as_str() == "ActiveStorage::VariantTransformations"
+                    && matches!(method.as_str(), "[]" | "fetch")
+                    && block_ret.is_none()
+                    && call_args.len() == 1
+                    && let Some(crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: key } }) =
+                        call_args.first().map(|a| &*a.node)
+                {
+                    let narrowed = match key.as_str() {
+                        "resize_to_limit" | "resize_to_fit" | "resize_to_fill" => {
+                            Some(Ty::Array { elem: std::sync::Arc::new(Ty::Int) })
+                        }
+                        "format" => Some(Ty::Sym),
+                        "saver" => Some(Ty::Class {
+                            id: ClassId(Symbol::from("ActiveStorage::SaverOptions")),
+                            args: vec![].into(),
+                        }),
+                        _ => None,
+                    };
+                    if let Some(ty) = narrowed {
+                        return if method.as_str() == "[]" { union_of(ty, Ty::Nil) } else { ty };
+                    }
+                }
+                if instance_receiver
+                    && id.0.as_str() == "ActiveStorage::SaverOptions"
+                    && matches!(method.as_str(), "[]" | "fetch")
+                    && block_ret.is_none()
+                    && call_args.len() == 1
+                    && let Some(crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: key } }) =
+                        call_args.first().map(|a| &*a.node)
+                {
+                    let narrowed = match key.as_str() {
+                        "strip" => Some(Ty::Bool),
+                        "quality" => Some(Ty::Int),
+                        _ => None,
+                    };
+                    if let Some(ty) = narrowed {
+                        return if method.as_str() == "[]" { union_of(ty, Ty::Nil) } else { ty };
+                    }
+                }
                 if id.0.as_str() == "Jbuilder" {
                     // The class makes a builder, or the JSON of one, where a builder's own `new` or `encode` is a key.
                     if !instance_receiver && matches!(method.as_str(), "new" | "encode") {

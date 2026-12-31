@@ -1102,7 +1102,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("inertia_rails", GemFate::Modeled), // ingest/inertia: render inertia:, inertia_share; runtime action_controller/inertia
     ("invisible_captcha", GemFate::Modeled), // before_action + spam? on subtitle honeypot only
     ("jwt", GemFate::Modeled),         // catalog/gems: JWT; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target
-    ("kaminari", GemFate::Modeled),    // Relation#page / per / paginate; lower/kaminari + runtime/gems/kaminari: Kaminari.paginate_array; ingest/kaminari_views: the paginate helper
+    ("kaminari", GemFate::Modeled),    // Relation#page / per / paginate; lower/kaminari + runtime/gems/kaminari: Kaminari.paginate_array; ingest/kaminari_views: the paginate helper, link_to_next_page and its like
     ("mail", GemFate::Modeled),        // catalog/gems: Mail::Address; ActionMailer
     ("marcel", GemFate::Modeled),      // catalog/gems: Marcel::MimeType (ActiveStorage MIME detector)
     ("mocha", GemFate::Modeled),       // lower/mocha bridge
