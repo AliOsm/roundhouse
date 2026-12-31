@@ -5,9 +5,8 @@ module Kaminari
   class ZeroPerPageOperation < ZeroDivisionError
   end
 
-  def self.paginate_array(array, limit: nil, offset: nil, total_count: nil)
-    size = limit.nil? ? Rails.application.default_per_page : limit.to_s.to_i
-    PaginatableArray.new(array, size, offset.to_s.to_i, total_count, !limit.nil? && !offset.nil?)
+  def self.paginate_array(array, limit: nil, offset: nil, total_count: nil, padding: nil)
+    PaginatableArray.new(array, limit: limit, offset: offset, total_count: total_count, padding: padding)
   end
 
   # Not the gem's Array subclass: Spinel compiles no subclass of a built-in.
@@ -16,13 +15,14 @@ module Kaminari
 
     attr_reader :limit_value, :offset_value
 
-    def initialize(original, limit_value, offset_value, known_total, paged)
+    def initialize(original = [], limit: nil, offset: nil, total_count: nil, padding: nil)
       @original = original
-      @limit_value = limit_value
-      @offset_value = offset_value
-      @known_total = known_total
-      @paged = paged
-      @items = window(original, limit_value, offset_value, known_total)
+      @limit_value = limit.nil? ? Rails.application.default_per_page : limit.to_s.to_i
+      @offset_value = offset.to_s.to_i
+      @known_total = total_count
+      @padding = padding.to_s.to_i
+      @paged = !limit.nil? && !offset.nil?
+      @items = window(original, @limit_value, @offset_value, total_count)
     end
 
     def window(original, limit_value, offset_value, known_total)
@@ -39,12 +39,11 @@ module Kaminari
     end
 
     def limit(num)
-      size = num.nil? ? Rails.application.default_per_page : num.to_s.to_i
-      PaginatableArray.new(@original, size, @offset_value, @known_total, true)
+      PaginatableArray.new(@original, limit: num, offset: @offset_value, total_count: @known_total, padding: @padding)
     end
 
     def offset(num)
-      PaginatableArray.new(@original, @limit_value, num.to_s.to_i, @known_total, true)
+      PaginatableArray.new(@original, limit: @limit_value, offset: num, total_count: @known_total, padding: @padding)
     end
 
     def per(num)
@@ -53,7 +52,14 @@ module Kaminari
       return self unless text.match?(/^\d/)
       size = text.to_i
       return limit(size) if size == 0
-      PaginatableArray.new(@original, size, @offset_value / @limit_value * size, @known_total, true)
+      limit(size).offset(@offset_value / @limit_value * size)
+    end
+
+    def padding(num)
+      paged!("padding")
+      before = num.to_s.to_i
+      raise ArgumentError, "padding must not be negative" if before < 0
+      PaginatableArray.new(@original, limit: @limit_value, offset: @offset_value + before, total_count: @known_total, padding: before)
     end
 
     def total_count
@@ -66,13 +72,16 @@ module Kaminari
       if @limit_value == 0
         raise ZeroPerPageOperation, "The number of total pages was incalculable. Perhaps you called .per(0)?"
       end
-      (total_count + @limit_value - 1) / @limit_value
+      counted = total_count - @padding
+      counted = 0 if counted < 0
+      (counted + @limit_value - 1) / @limit_value
     end
 
     def current_page
       paged!("current_page")
       raise ZeroPerPageOperation, "Current page was incalculable. Perhaps you called .per(0)?" if @limit_value == 0
-      before = @offset_value < 0 ? 0 : @offset_value
+      before = @offset_value - @padding
+      before = 0 if before < 0
       before / @limit_value + 1
     end
 
