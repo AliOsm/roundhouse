@@ -1,0 +1,332 @@
+{
+  "spec/active_hash/relation_spec.rb": {
+    "ActiveHash::Relation#sample return a random element or n random elements": {
+      "kind": "unsupported",
+      "reason": "`sample` takes no number"
+    },
+    "ActiveHash::Relation#pretty_print prints the records": {
+      "kind": "unsupported",
+      "reason": "a relation is printed as an object"
+    }
+  },
+  "spec/enum/enum_spec.rb": {
+    "ActiveHash::Base enum #enum_accessor ensures that values stored in the field specified are unique": {
+      "kind": "out_of_scope",
+      "reason": "two rows of one constant are reported when the app is compiled"
+    },
+    "ActiveHash::Base enum ActiveHash with an enum_accessor set #save resets the constant's value to the updated record": {
+      "kind": "unsupported",
+      "reason": "rows are read when the app is compiled; none is added or removed as it runs"
+    },
+    "ActiveHash::Base enum ActiveHash with an enum_accessor set .create creates constants for new records": {
+      "kind": "unsupported",
+      "reason": "rows are read when the app is compiled; none is added or removed as it runs"
+    },
+    "ActiveHash::Base enum ActiveHash with an enum_accessor set .create doesn't create constants for records missing the enum accessor field": {
+      "kind": "unsupported",
+      "reason": "rows are read when the app is compiled; none is added or removed as it runs"
+    },
+    "ActiveHash::Base enum ActiveHash with an enum_accessor set .delete_all unsets all constants for deleted records": {
+      "kind": "unsupported",
+      "reason": "rows are read when the app is compiled; none is added or removed as it runs"
+    }
+  },
+  "spec/active_yaml/base_spec.rb": {
+    "ActiveYaml::Base.load_path default can execute embedded ruby": {
+      "kind": "unsupported",
+      "reason": "a file with ERB is reported"
+    },
+    "ActiveYaml::Base.load_path erb disabled can execute embedded ruby": {
+      "kind": "unsupported",
+      "reason": "a file with ERB is reported"
+    },
+    "ActiveYaml::Base.delete_all when called before .all causes all to not load data": {
+      "kind": "unsupported",
+      "reason": "rows are read when the app is compiled; none is added or removed as it runs"
+    },
+    "ActiveYaml::Base.delete_all when called after .all clears out the data": {
+      "kind": "unsupported",
+      "reason": "rows are read when the app is compiled; none is added or removed as it runs"
+    },
+    "ActiveYaml::Base.raw_data returns the raw hash data loaded from yaml hash-formatted files": {
+      "kind": "unsupported",
+      "reason": "the rows as the Hashes they were declared with are not kept"
+    },
+    "ActiveYaml::Base.raw_data returns the raw array data loaded from yaml array-formatted files": {
+      "kind": "unsupported",
+      "reason": "the rows as the Hashes they were declared with are not kept"
+    },
+    "ActiveYaml::Base.load_file with array data returns an array of hashes": {
+      "kind": "unsupported",
+      "reason": "the rows as the Hashes they were declared with are not kept"
+    },
+    "ActiveYaml::Base.load_file with hash data returns an array of hashes": {
+      "kind": "unsupported",
+      "reason": "the rows as the Hashes they were declared with are not kept"
+    },
+    "ActiveYaml::Base.load_file with hash data automatically adds the key attribute": {
+      "kind": "unsupported",
+      "reason": "the rows as the Hashes they were declared with are not kept"
+    },
+    "ActiveYaml::Base.load_file with hash data doesn't overwrite the key attribute when specifically listed in the yml file": {
+      "kind": "unsupported",
+      "reason": "the rows as the Hashes they were declared with are not kept"
+    },
+    "ActiveYaml::Base.load_file with hash data uses the root key of the hash if no key attribute is specified": {
+      "kind": "unsupported",
+      "reason": "the rows as the Hashes they were declared with are not kept"
+    },
+    "ActiveYaml::Base multiple files given array files loads data from both files": {
+      "kind": "unsupported",
+      "reason": "`use_multiple_files` is reported"
+    },
+    "ActiveYaml::Base multiple files given hash files loads data from both files": {
+      "kind": "unsupported",
+      "reason": "`use_multiple_files` is reported"
+    },
+    "ActiveYaml::Base multiple files given a hash and an array file raises an exception": {
+      "kind": "unsupported",
+      "reason": "`use_multiple_files` is reported"
+    }
+  },
+  "spec/associations/associations_spec.rb": {
+    "ActiveHash::Base associations #belongs_to with an ActiveHash parent find the correct records": {
+      "kind": "out_of_scope",
+      "reason": "the row's attributes come from the answers of the run itself"
+    }
+  },
+  "spec/active_hash/base_spec.rb": {
+    "ActiveHash Base passes LocalJumpError through in .transaction when no block is given": {
+      "kind": "unsupported",
+      "reason": "`transaction` is not written"
+    },
+    "ActiveHash Base .new yields a block": {
+      "kind": "out_of_scope",
+      "reason": "the example asks for its own class, of which the compiled one is a copy"
+    },
+    "ActiveHash Base .fields defines single finder methods for all combinations of fields": {
+      "kind": "out_of_scope",
+      "reason": "a finder is written for each call the app has, not for each name `respond_to?` may be asked"
+    },
+    "ActiveHash Base .fields defines banged single finder methods for all combinations of fields": {
+      "kind": "out_of_scope",
+      "reason": "a finder is written for each call the app has, not for each name `respond_to?` may be asked"
+    },
+    "ActiveHash Base .fields defines array finder methods for all combinations of fields": {
+      "kind": "out_of_scope",
+      "reason": "a finder is written for each call the app has, not for each name `respond_to?` may be asked"
+    },
+    "ActiveHash Base .fields allows you to pass options to the built-in find_by_* methods (but ignores the hash for now)": {
+      "kind": "unsupported",
+      "reason": "a finder takes no options, which the gem ignores"
+    },
+    "ActiveHash Base .fields allows you to pass options to the custom find_by_* methods (but ignores the hash for now)": {
+      "kind": "unsupported",
+      "reason": "a finder takes no options, which the gem ignores"
+    },
+    "ActiveHash Base .fields blows up if you try to overwrite :attributes": {
+      "kind": "out_of_scope",
+      "reason": "a field with a reserved name is reported when the app is compiled"
+    },
+    "ActiveHash Base .data= populates the object with data and auto-assigns keys": {
+      "kind": "unsupported",
+      "reason": "the rows as the Hashes they were declared with are not kept"
+    },
+    "ActiveHash Base .data= allows each of it's subclasses to have it's own data": {
+      "kind": "unsupported",
+      "reason": "the rows as the Hashes they were declared with are not kept"
+    },
+    "ActiveHash Base .data= marks the class as dirty": {
+      "kind": "out_of_scope",
+      "reason": "`dirty` is how the gem knows to read its rows again, which are part of the program here"
+    },
+    "ActiveHash Base .add marks the class as dirty": {
+      "kind": "out_of_scope",
+      "reason": "`dirty` is how the gem knows to read its rows again, which are part of the program here"
+    },
+    "ActiveHash Base .all returns an empty array if data is nil": {
+      "kind": "unsupported",
+      "reason": "`self.data = nil` is reported"
+    },
+    "ActiveHash Base .all filters the records from a AR-like conditions hash": {
+      "kind": "unsupported",
+      "reason": "`all` takes no conditions"
+    },
+    "ActiveHash Base .reload it reloads cached records": {
+      "kind": "unsupported",
+      "reason": "`reload` is not written"
+    },
+    "ActiveHash Base .where returns a Relation class if conditions are provided": {
+      "kind": "out_of_scope",
+      "reason": "each class has a `Relation` of its own"
+    },
+    "ActiveHash Base .where returns WhereChain class if no conditions are provided": {
+      "kind": "out_of_scope",
+      "reason": "each class has a `Relation` of its own"
+    },
+    "ActiveHash Base .where raises an error if ids aren't unique": {
+      "kind": "out_of_scope",
+      "reason": "two rows of one id are reported when the app is compiled"
+    },
+    "ActiveHash Base .where.not returns a chainable Relation when conditions are passed": {
+      "kind": "out_of_scope",
+      "reason": "each class has a `Relation` of its own"
+    },
+    "ActiveHash Base .where.not returns a chainable relation even if id is given": {
+      "kind": "out_of_scope",
+      "reason": "each class has a `Relation` of its own"
+    },
+    "ActiveHash Base .pluck with the same field name and method name returns the value of the method when the field name is the same as the method name": {
+      "kind": "out_of_scope",
+      "reason": "a method the example defines on the class is not among the declarations its stand-in notes"
+    },
+    "ActiveHash Base .find with :all returns all records": {
+      "kind": "unsupported",
+      "reason": "`find` takes one id or a block"
+    },
+    "ActiveHash Base .find with :first returns the first record": {
+      "kind": "unsupported",
+      "reason": "`find` takes one id or a block"
+    },
+    "ActiveHash Base .find with :first returns the first record that matches the search criteria": {
+      "kind": "unsupported",
+      "reason": "`find` takes one id or a block"
+    },
+    "ActiveHash Base .find with :first returns nil if none matches the search criteria": {
+      "kind": "unsupported",
+      "reason": "`find` takes one id or a block"
+    },
+    "ActiveHash Base .find with 2 arguments returns the record with the given id and ignores the conditions": {
+      "kind": "unsupported",
+      "reason": "`find` takes one id or a block"
+    },
+    "ActiveHash Base .find with an array of ids returns all matching ids": {
+      "kind": "unsupported",
+      "reason": "`find` takes one id or a block"
+    },
+    "ActiveHash Base .find with an array of ids raises ActiveHash::RecordNotFound when id not found": {
+      "kind": "unsupported",
+      "reason": "`find` takes one id or a block"
+    },
+    "ActiveHash Base custom finders find_by_<field_one>_and_<field_two> for fields the class doesn't have raises a NoMethodError": {
+      "kind": "out_of_scope",
+      "reason": "a finder is written for each call the app has, not for each name `respond_to?` may be asked"
+    },
+    "ActiveHash Base custom finders find_by_<field_one>_and_<field_two>! for fields the class doesn't have raises a NoMethodError": {
+      "kind": "out_of_scope",
+      "reason": "a finder is written for each call the app has, not for each name `respond_to?` may be asked"
+    },
+    "ActiveHash Base .exists? with matches for a record argument return true": {
+      "kind": "unsupported",
+      "reason": "`new` takes keywords, not a Hash"
+    },
+    "ActiveHash Base .exists? without matches for a record argument return false": {
+      "kind": "unsupported",
+      "reason": "`new` takes keywords, not a Hash"
+    },
+    "ActiveHash Base #method_missing doesn't blow up if you call a missing dynamic finder when fields haven't been set": {
+      "kind": "out_of_scope",
+      "reason": "a finder is written for each call the app has, not for each name `respond_to?` may be asked"
+    },
+    "ActiveHash Base #attributes returns the hash passed in the initializer": {
+      "kind": "unsupported",
+      "reason": "`attributes` has every field, and `new` takes only the declared ones"
+    },
+    "ActiveHash Base #attributes symbolizes keys": {
+      "kind": "unsupported",
+      "reason": "`attributes` has every field, and `new` takes only the declared ones"
+    },
+    "ActiveHash Base #attributes works with #[]=": {
+      "kind": "unsupported",
+      "reason": "`attributes` has every field, and `new` takes only the declared ones"
+    },
+    "ActiveHash Base auto-discovery of fields doesn't override methods already defined": {
+      "kind": "out_of_scope",
+      "reason": "a method the example defines on the class is not among the declarations its stand-in notes"
+    },
+    "ActiveHash Base using with belongs_to in ActiveRecord should be possible to use it as a parent": {
+      "kind": "out_of_scope",
+      "reason": "its model is on Active Record, which the emitted tree has its own of; tests/emit_and_run/active_hash.rs has the case"
+    },
+    "ActiveHash Base using with belongs_to in ActiveRecord should be possible to use it as a polymorphic parent": {
+      "kind": "out_of_scope",
+      "reason": "its model is on Active Record, which the emitted tree has its own of; tests/emit_and_run/active_hash.rs has the case"
+    },
+    "ActiveHash Base #cache_key should use the class's cache_key and id": {
+      "kind": "unsupported",
+      "reason": "`cache_key` is not written"
+    },
+    "ActiveHash Base #cache_key should use the record's updated_at if present": {
+      "kind": "unsupported",
+      "reason": "`cache_key` is not written"
+    },
+    "ActiveHash Base #cache_key should use \"new\" instead of the id for a new record": {
+      "kind": "unsupported",
+      "reason": "`cache_key` is not written"
+    },
+    "ActiveHash Base #save adds the new object to the data collection": {
+      "kind": "unsupported",
+      "reason": "rows are read when the app is compiled; none is added or removed as it runs"
+    },
+    "ActiveHash Base #save adds the new object to the data collection (2)": {
+      "kind": "unsupported",
+      "reason": "rows are read when the app is compiled; none is added or removed as it runs"
+    },
+    "ActiveHash Base #save marks the class as dirty": {
+      "kind": "out_of_scope",
+      "reason": "`dirty` is how the gem knows to read its rows again, which are part of the program here"
+    },
+    "ActiveHash Base #save it is a no-op if the object has already been added to the collection": {
+      "kind": "unsupported",
+      "reason": "rows are read when the app is compiled; none is added or removed as it runs"
+    },
+    "ActiveHash Base .create adds an auto-incrementing id if the id is nil": {
+      "kind": "unsupported",
+      "reason": "rows are read when the app is compiled; none is added or removed as it runs"
+    },
+    "ActiveHash Base .create does not add auto-incrementing id if the id is present": {
+      "kind": "unsupported",
+      "reason": "rows are read when the app is compiled; none is added or removed as it runs"
+    },
+    "ActiveHash Base .create does not blow up with strings": {
+      "kind": "unsupported",
+      "reason": "rows are read when the app is compiled; none is added or removed as it runs"
+    },
+    "ActiveHash Base .create marks the class as dirty": {
+      "kind": "out_of_scope",
+      "reason": "`dirty` is how the gem knows to read its rows again, which are part of the program here"
+    },
+    "ActiveHash Base #model_name exposes model_name correctly": {
+      "kind": "unsupported",
+      "reason": "a row class has no ActiveModel naming or translation"
+    },
+    "ActiveHash Base .transaction execute the block given to it": {
+      "kind": "unsupported",
+      "reason": "`transaction` is not written"
+    },
+    "ActiveHash Base .transaction swallows ActiveRecord::Rollback errors": {
+      "kind": "unsupported",
+      "reason": "`transaction` is not written"
+    },
+    "ActiveHash Base .transaction passes other errors through": {
+      "kind": "unsupported",
+      "reason": "`transaction` is not written"
+    },
+    "ActiveHash Base .delete_all clears out all record": {
+      "kind": "unsupported",
+      "reason": "rows are read when the app is compiled; none is added or removed as it runs"
+    },
+    "ActiveHash Base .delete_all marks the class as dirty": {
+      "kind": "out_of_scope",
+      "reason": "`dirty` is how the gem knows to read its rows again, which are part of the program here"
+    },
+    "ActiveHash Base .scope when scope body is not a lambda should raise an error": {
+      "kind": "out_of_scope",
+      "reason": "a scope without a lambda is reported when the app is compiled"
+    },
+    "ActiveHash Base ActiveModel::Translation if the locale is set to :ja ": {
+      "kind": "unsupported",
+      "reason": "a row class has no ActiveModel naming or translation"
+    }
+  }
+}
