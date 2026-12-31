@@ -280,6 +280,7 @@ pub mod ivar_yield_helpers;
 mod computed_partials;
 mod yield_partials;
 mod form_partial_record;
+mod render_object_locals;
 mod local_object_defs;
 mod view_defs;
 pub(crate) mod form_record_lists;
