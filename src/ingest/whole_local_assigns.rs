@@ -259,8 +259,9 @@ fn passed_names(app: &App, partial: &str) -> Option<Vec<Symbol>> {
     }
     for controller in &app.controllers {
         let dir = crate::controller_layout::controller_path(controller.name.0.as_str());
-        for method in controller.actions().chain(controller.class_methods()) {
-            sites.read(&method.body, &dir);
+        let actions = controller.actions().map(|action| &action.body);
+        for body in actions.chain(controller.class_methods().map(|method| &method.body)) {
+            sites.read(body, &dir);
         }
     }
     for class in &app.library_classes {
