@@ -3,8 +3,13 @@
 use super::{Form, OWNER, RelationApi, relation_ty};
 use crate::{
     App, ClassId, Symbol, Ty,
-    dialect::{MethodDef, MethodReceiver, Model, Scope},
-    expr::{ArrayStyle, Expr, ExprNode as N},
+    analyze::{ClassInfo, singleton_of, source_finder_classes},
+    det::HashMap,
+    dialect::{MethodDef, MethodReceiver, Model, Param, Scope},
+    expr::{
+        ArrayStyle, CLASS_OBJECT_VALUE, Expr, ExprNode as N, INDEXER_CLASS_QUERY_VALUE,
+        INDEXER_INSTANCE_VALUE, Literal,
+    },
     lower::typing::with_ty,
 };
 use std::sync::Arc;
@@ -24,7 +29,7 @@ impl RelationApi {
             MethodReceiver::Class => app.models.iter().find(|m| m.name == *owner),
             MethodReceiver::Instance => None,
         };
-        Flow { api: self, app, root }.visit(&mut method.body)?;
+        Flow::new(self, app).body(&mut method.params, &mut method.body, Root::Outer(root))?;
         if let Some(sig) = &mut method.signature {
             materialize(sig);
         }
@@ -35,14 +40,14 @@ impl RelationApi {
     /// params as model forwards. Keep rendering and request lowering separate.
     pub fn lower_action(&self, app: &App, source: &Expr) -> Result<Expr, Symbol> {
         let mut body = source.clone();
-        Flow { api: self, app, root: None }.visit(&mut body)?;
+        Flow::new(self, app).visit(&mut body, Root::Outer(None))?;
         Ok(body)
     }
 
     /// Keep a named scope as a call so its receiver and arguments run once.
     pub fn lower_scope(&self, app: &App, model: &Model, source: &Scope) -> Result<Scope, Symbol> {
         let mut scope = source.clone();
-        Flow { api: self, app, root: Some(model) }.visit(&mut scope.body)?;
+        Flow::new(self, app).body(&mut scope.params, &mut scope.body, Root::Outer(Some(model)))?;
         Ok(scope)
     }
 }
@@ -80,15 +85,16 @@ fn materialize(ty: &mut Ty) {
 struct Flow<'a> {
     api: &'a RelationApi,
     app: &'a App,
-    root: Option<&'a Model>,
+    classes: HashMap<ClassId, ClassInfo>,
 }
 
-fn app_method(model: &Model, name: &Symbol) -> bool {
-    model.scopes().any(|s| s.name == *name)
-        || model.methods().any(|m| m.receiver == MethodReceiver::Class && m.name == *name)
+// An unknown block receiver must never fall back to the enclosing model.
+#[derive(Clone, Copy)]
+enum Root<'a> {
+    Outer(Option<&'a Model>),
+    Rebound(Option<&'a Model>),
 }
 
-// Binding runs before the children so dotted markers are still visible.
 // A sequence can carry its result type on just the final expression.
 fn result_type(e: &Expr) -> Option<&Ty> {
     match (&e.ty, &*e.node) {
@@ -108,66 +114,210 @@ fn row_type(ty: &Ty) -> Option<&ClassId> {
     }
 }
 
-impl Flow<'_> {
+impl<'a> Flow<'a> {
+    fn new(api: &'a RelationApi, app: &'a App) -> Self {
+        let classes = source_finder_classes(app, &app.const_resolver.for_sources(&app.sources));
+        Self { api, app, classes }
+    }
+
+    fn body(&self, params: &mut [Param], body: &mut Expr, root: Root<'_>) -> Result<(), Symbol> {
+        for default in params.iter_mut().filter_map(|p| p.default.as_mut()) {
+            self.visit(default, root)?;
+        }
+        self.visit(body, root)
+    }
+
+    fn app_method(&self, model: &Model, method: &Symbol) -> bool {
+        ClassInfo::source_class_method(&self.classes, &model.name, method)
+    }
+
+    // A nominal Article type alone also describes an instance. Only trust
+    // constants and class objects proven by the analyzer.
+    fn model(&self, recv: &Expr) -> Option<&Model> {
+        let ty = result_type(recv);
+        if (recv.decisions & CLASS_OBJECT_VALUE != 0 || singleton_of(ty).is_some())
+            && let Some(Ty::Class { id, .. }) = singleton_of(ty).or(ty)
+        {
+            return self.app.models.iter().find(|m| m.name == *id);
+        }
+        // Scope defaults can reach us before the typer stamps constants.
+        // Match their path, never a value constant's nominal record type.
+        if let N::Const { path } = &*recv.node {
+            let path = path.iter().map(Symbol::as_str).collect::<Vec<_>>().join("::");
+            let name = path.trim_start_matches("::");
+            return self.app.models.iter().find(|m| m.name.0.as_str() == name);
+        }
+        None
+    }
+
     fn query(&self, method: &Symbol, ty: Option<&Ty>) -> bool {
         ty.and_then(row_type).is_some()
             || self.api.0.iter().any(|entry| entry.message == *method)
             || crate::catalog::is_relation_builder_name(method.as_str())
     }
 
-    fn qualify(&self, e: &mut Expr) {
-        let Some(model) = self.root else { return };
-        let N::Send { recv, method, .. } = &mut *e.node else { return };
-        if recv.as_ref().is_none_or(|r| matches!(&*r.node, N::SelfRef))
+    fn qualify(&self, e: &mut Expr, root: Root<'_>) -> Result<(), Symbol> {
+        let N::Send { recv, method, .. } = &mut *e.node else {
+            return Ok(());
+        };
+        // Ingest already qualified some bare model calls with a synthetic
+        // constant. Only that receiver follows a block's new self.
+        let inserted = matches!(root, Root::Rebound(_))
+            && recv
+                .as_ref()
+                .is_some_and(|r| r.span.is_synthetic() && matches!(&*r.node, N::Const { .. }));
+        if (inserted || recv.as_ref().is_none_or(|r| matches!(&*r.node, N::SelfRef)))
             && self.query(method, e.ty.as_ref())
-            && !app_method(model, method)
         {
-            *recv = Some(with_ty(
-                Expr::new(e.span, N::Const { path: model.name.const_path() }),
-                Ty::Class { id: model.name.clone(), args: Default::default() },
-            ));
-        }
-    }
-
-    fn visit(&self, e: &mut Expr) -> Result<(), Symbol> {
-        self.qualify(e);
-        // Consume a dotted marker before descending into the receiver.
-        // An empty where on its own does not return a usable Relation.
-        if let N::Send { recv: Some(recv), method, .. } = &mut *e.node {
-            if self.api.0.iter().any(|entry| entry.message == *method && entry.marker.is_some()) {
-                self.qualify(recv);
+            let model = match root {
+                Root::Outer(None) => return Ok(()),
+                Root::Rebound(None) => return Err(method.clone()),
+                Root::Outer(Some(m)) | Root::Rebound(Some(m)) => m,
+            };
+            if self.app_method(model, method) {
+                if inserted {
+                    *recv = None;
+                }
+            } else {
+                *recv = Some(with_ty(
+                    Expr::new(e.span, N::Const { path: model.name.const_path() }),
+                    Ty::Class { id: model.name.clone(), args: Default::default() },
+                ));
             }
-            self.send(e)?;
-        }
-        let mut result = Ok(());
-        e.node.for_each_child_mut(&mut |child| {
-            if result.is_ok() {
-                result = self.visit(child);
-            }
-        });
-        result?;
-        if let Some(ty) = &mut e.ty {
-            materialize(ty);
-        } else if let N::Seq { exprs } = &*e.node {
-            e.ty = exprs.last().and_then(|last| last.ty.clone());
         }
         Ok(())
     }
 
-    fn forward(&self, recv: &Expr, name: &Symbol) -> Option<&Model> {
-        let N::Const { path } = &*recv.node else { return None };
-        self.app.models.iter().find(|m| m.name.const_path() == *path && !app_method(m, name))
+    fn visit(&self, e: &mut Expr, root: Root<'_>) -> Result<(), Symbol> {
+        self.qualify(e, root)?;
+        if let N::Send { recv: Some(recv), method, args, block, .. } = &mut *e.node {
+            self.receiver(recv, method, root)?;
+            for arg in args {
+                self.visit(arg, root)?;
+            }
+            if let Some(block) = block {
+                if matches!(
+                    method.as_str(),
+                    "instance_eval"
+                        | "instance_exec"
+                        | "class_eval"
+                        | "class_exec"
+                        | "module_eval"
+                        | "module_exec"
+                ) && matches!(&*block.node, N::Lambda { .. })
+                {
+                    // Only the block runs with the new self. An application
+                    // override is an ordinary call and retains lexical self.
+                    let model = self.model(recv);
+                    let inner = if matches!(&*recv.node, N::SelfRef)
+                        || model.is_some_and(|m| self.app_method(m, method))
+                    {
+                        root
+                    } else {
+                        Root::Rebound(model)
+                    };
+                    self.visit(block, inner)?;
+                    if let Root::Rebound(_) = inner
+                        && let N::Lambda { body, .. } = &*block.node
+                        && let Some(ty) = result_type(body)
+                    {
+                        e.ty = Some(ty.clone());
+                    }
+                    if let Some(ty) = &mut e.ty {
+                        materialize(ty);
+                    }
+                    return Ok(());
+                }
+                self.visit(block, root)?;
+            }
+            self.send(e)?;
+        } else {
+            let mut result = Ok(());
+            e.node.for_each_child_mut(&mut |child| {
+                if result.is_ok() {
+                    result = self.visit(child, root);
+                }
+            });
+            result?;
+        }
+        // A rebound block's analyzed sequence may still name the outer
+        // model. Use the corrected last expression, as Ruby does.
+        if let N::Seq { exprs } = &*e.node
+            && (e.ty.is_none() || matches!(root, Root::Rebound(_)))
+            && let Some(ty) = exprs.last().and_then(result_type)
+        {
+            e.ty = Some(ty.clone());
+        }
+        if let Some(ty) = &mut e.ty {
+            materialize(ty);
+        } else if matches!(&*e.node, N::Lit { value: Literal::Int { .. } }) {
+            // The analyzer does not stamp literals in scope defaults.
+            e.ty = Some(Ty::Int);
+        }
+        Ok(())
+    }
+
+    // Bind from the inside out so both untyped defaults and newly qualified
+    // calls supply their result to the next link. A dotted marker is the
+    // exception: leave it intact and visit just its base.
+    fn receiver(&self, recv: &mut Expr, method: &Symbol, root: Root<'_>) -> Result<(), Symbol> {
+        if let N::Send { method: name, args, block: None, .. } = &*recv.node
+            && args.is_empty()
+            && self.api.0.iter().any(|e| e.message == *method && e.marker.as_ref() == Some(name))
+        {
+            self.qualify(recv, root)?;
+            if let N::Send { recv: Some(base), method: name, .. } = &mut *recv.node {
+                self.visit(base, root)?;
+                if let Some(id) = result_type(base).and_then(row_type) {
+                    recv.ty = Some(relation_ty(id));
+                } else if let Some(model) = self.forward(base, name)? {
+                    recv.ty = Some(relation_ty(&model.name));
+                } else if recv.ty.as_ref().and_then(row_type).is_some() {
+                    return Err(name.clone());
+                }
+                return Ok(());
+            }
+        }
+        self.visit(recv, root)
+    }
+
+    fn forward(&self, recv: &Expr, name: &Symbol) -> Result<Option<&Model>, Symbol> {
+        if let Some(model) = self.model(recv) {
+            if ClassInfo::class_method_ownership_unknown(&self.classes, &model.name, name) {
+                return Err(name.clone());
+            }
+            return Ok((!self.app_method(model, name)).then_some(model));
+        }
+        // A branch that mixes models (or a model and nil) cannot select
+        // one forward. Leave ordinary instance methods alone.
+        let is_model = |ty: &Ty| {
+            matches!(singleton_of(Some(ty)).unwrap_or(ty), Ty::Class { id, .. }
+            if self.app.models.iter().any(|m| m.name == *id))
+        };
+        let ambiguous = match result_type(recv) {
+            Some(Ty::Union { variants }) => {
+                variants.iter().any(is_model) && recv.decisions & INDEXER_INSTANCE_VALUE == 0
+            }
+            Some(ty) => recv.decisions & INDEXER_CLASS_QUERY_VALUE != 0 && is_model(ty),
+            None => false,
+        };
+        if ambiguous {
+            return Err(name.clone());
+        }
+        Ok(None)
     }
 
     fn send(&self, e: &mut Expr) -> Result<(), Symbol> {
-        let N::Send { recv: Some(recv), method, .. } = &*e.node else { return Ok(()) };
+        let N::Send { recv: Some(recv), method, .. } = &*e.node else {
+            return Ok(());
+        };
         let model = if let Some(id) = result_type(recv).and_then(row_type) {
             id
         } else if matches!(result_type(recv), Some(Ty::Union { variants }) if variants.iter().any(|v| row_type(v).is_some()))
         {
             return Err(method.clone());
-        } else if let Some(model) = self.forward(recv, method)
-            && self.query(method, e.ty.as_ref())
+        } else if self.query(method, e.ty.as_ref())
+            && let Some(model) = self.forward(recv, method)?
         {
             // The public Relation API also includes instance-only calls
             // such as to_a. Rails decides which ones a model forwards.
@@ -181,16 +331,6 @@ impl Flow<'_> {
             return Ok(());
         };
         let call = self.api.bind(e, model).ok_or_else(|| method.clone())?;
-        // Never consume an application-defined "where" that returns a
-        // Relation, or an unrelated helper with the same spelling.
-        if let Some(marker) = call.marker {
-            let base = call.receiver;
-            if result_type(base).and_then(row_type) != Some(model)
-                && self.forward(base, marker).map(|m| &m.name) != Some(model)
-            {
-                return Err(marker.clone());
-            }
-        }
         let dotted = call.marker.is_some();
         let (name, form, result) = (call.name.clone(), call.form, call.result);
         let N::Send { recv, method, args, .. } = &mut *e.node else { unreachable!() };
