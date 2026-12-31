@@ -933,14 +933,14 @@ end
         "expected absent instance-side component translation key to stay unsupported, got: {missing_instance_t_errors:#?}"
     );
 
-    // 8. On Spinel, `ActiveModel::Validations::PresenceValidator` (direct `validates_with`,
-    //    subclassing, direct instantiation) and `validates_with` on a custom `EachValidator`
-    //    without its own `validate` are reported as unsupported rather than silently passing.
+    // 8. On Spinel, `ActiveModel::Validations::PresenceValidator` (`validates_with` of
+    //    computed attributes, subclassing, direct instantiation) and the same `validates_with` on a custom
+    //    `EachValidator` without its own `validate` are reported as unsupported rather than silently passing.
     let (_, spinel_presence_direct) = emit_and_run::real_blog()
         .edit(
             "app/models/article.rb",
             "class Article < ApplicationRecord",
-            "class Article < ApplicationRecord\n  validates_with ActiveModel::Validations::PresenceValidator, attributes: [:title]",
+            "class Article < ApplicationRecord\n  CHECKED = [:title]\n  validates_with ActiveModel::Validations::PresenceValidator, attributes: CHECKED",
         )
         .emit(BuildTarget::Spinel);
     assert!(
@@ -984,7 +984,7 @@ end
         .edit(
             "app/models/article.rb",
             "class Article < ApplicationRecord",
-            "class Article < ApplicationRecord\n  validates_with CustomEachValidator, attributes: [:title]",
+            "class Article < ApplicationRecord\n  CHECKED = [:title]\n  validates_with CustomEachValidator, attributes: CHECKED",
         )
         .emit(BuildTarget::Spinel);
     assert!(
