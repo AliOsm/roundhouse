@@ -75,8 +75,9 @@ fn call_on_map(e: &mut Expr) -> bool {
 /// `resolver: ApplicationController.helpers` as `resolver: nil`: Spinel has no object for the view helpers, which the map calls itself.
 fn drop_resolver(e: &mut Expr, diags: &mut Vec<Diagnostic>) {
     e.node.for_each_child_mut(&mut |c| drop_resolver(c, diags));
-    let ExprNode::Send { recv: Some(_), method, args, .. } = &mut *e.node else { return };
-    if !matches!(method.as_str(), "to_json" | "digest" | "preloaded_module_paths" | "preloaded_module_packages") {
+    let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *e.node else { return };
+    // Not a class's own `digest(resolver: …)`.
+    if matches!(&*recv.node, ExprNode::Const { .. }) || !matches!(method.as_str(), "to_json" | "digest" | "preloaded_module_paths" | "preloaded_module_packages") {
         return;
     }
     let Some(ExprNode::Hash { entries, .. }) = args.last_mut().map(|a| &mut *a.node) else { return };

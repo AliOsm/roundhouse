@@ -2415,12 +2415,9 @@ fn carried_migrations_use_hstore(fixture: &Path) -> Result<bool, String> {
 /// `Importmap::Map` with what it reads, for a tree whose own code builds one. Not for an engine's `Importmap::Map.new` alone, whose
 /// pins are read at ingest.
 fn ship_importmap_map(files: &mut Vec<(String, String)>, app: &App, cruby: bool) -> Result<(), String> {
-    let builds = files.iter().any(|(p, text)| {
-        p.ends_with(".rb")
-            && !p.starts_with("runtime/")
-            && text.contains("Importmap::Map.new")
-            && [".pin(", ".pin ", ".pin_all_from", ".draw"].iter().any(|call| text.contains(call))
-    });
+    // Not both in one file: a factory can make the map another class pins to.
+    let own = |calls: &[&str]| files.iter().any(|(p, text)| p.ends_with(".rb") && !p.starts_with("runtime/") && calls.iter().any(|call| text.contains(call)));
+    let builds = own(&["Importmap::Map.new"]) && own(&[".pin(", ".pin ", ".pin_all_from"]);
     if !(builds && cruby) {
         files.retain(|(p, _)| p != "runtime/importmap_map_cruby.rb");
     }

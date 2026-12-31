@@ -148,7 +148,7 @@ module Importmap
     def expanded_packages
       expanded = @packages.dup
       @directories.each do |_dir, mapping|
-        root = "#{mapping.dir}/"
+        root = "#{mapping.dir.chomp("/")}/"
         FILES.each do |file|
           next unless file.start_with?(root)
           rel = file[root.length, file.length - root.length].to_s
