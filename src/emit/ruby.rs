@@ -2001,30 +2001,52 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
     // the same gate). Abstract parents like ApplicationRecord have no
     // table → no truncate method → calling it falls through to
     // ActiveRecord::Base and raises NotImplementedError. Skip them.
-    let mut truncate_lines: Vec<String> = app
-        .models
-        .iter()
-        .filter(|m| app.schema.tables.contains_key(&m.table.0))
-        .map(|m| format!("{}._adapter_truncate", m.name.0.as_str()))
-        .collect();
-    // A table with NO model still holds rows a test wrote, and
-    // reloading fixtures on top of them is the same bug the shared list
-    // above exists to prevent. campfire's `message_search_index` is the
-    // case: an fts5 virtual table the app keeps in step by hand
-    // (`Message::Searchable`), so every message insert added a row that
-    // nothing cleared, and the second fixture load hit `constraint
-    // failed` on a rowid it had already used.
-    //
-    // `DELETE FROM` rather than a synthesized `_adapter_truncate`:
-    // there is no model to synthesize it onto, and a virtual table has
-    // no AUTOINCREMENT sequence to reset.
-    let modelled: crate::det::HashSet<&str> =
-        app.models.iter().map(|m| m.table.0.as_str()).collect();
-    for (name, _table) in &app.schema.tables {
-        if !modelled.contains(name.as_str()) {
-            truncate_lines.push(format!("Db.exec(\"DELETE FROM {}\")", name.as_str()));
+    let is_pg_test = crate::emit::shared::schema_sql::Dialect::for_app(app)
+        == crate::emit::shared::schema_sql::Dialect::Postgres;
+    let mut truncate_lines: Vec<String> = if is_pg_test {
+        // PostgreSQL truncates all tables in one round-trip with
+        // `RESTART IDENTITY CASCADE`, avoiding N separate `TRUNCATE` round-trips
+        // per test case and keeping emitted test shims compact.
+        let tables: Vec<String> = app
+            .schema
+            .tables
+            .iter()
+            .filter(|(_, t)| t.view.is_none() && t.virtual_module.is_none())
+            .map(|(name, _)| format!("\"{}\"", name.as_str().replace('"', "\"\"")))
+            .collect();
+        if tables.is_empty() {
+            Vec::new()
+        } else {
+            let sql = format!("TRUNCATE TABLE {} RESTART IDENTITY CASCADE", tables.join(", "));
+            vec![format!("Db.exec({})", expr::ruby_str_literal(&sql))]
         }
-    }
+    } else {
+        let mut lines: Vec<String> = app
+            .models
+            .iter()
+            .filter(|m| app.schema.tables.contains_key(&m.table.0))
+            .map(|m| format!("{}._adapter_truncate", m.name.0.as_str()))
+            .collect();
+        // A table with NO model still holds rows a test wrote, and
+        // reloading fixtures on top of them is the same bug the shared list
+        // above exists to prevent. campfire's `message_search_index` is the
+        // case: an fts5 virtual table the app keeps in step by hand
+        // (`Message::Searchable`), so every message insert added a row that
+        // nothing cleared, and the second fixture load hit `constraint
+        // failed` on a rowid it had already used.
+        //
+        // `DELETE FROM` rather than a synthesized `_adapter_truncate`:
+        // there is no model to synthesize it onto, and a virtual table has
+        // no AUTOINCREMENT sequence to reset.
+        let modelled: crate::det::HashSet<&str> =
+            app.models.iter().map(|m| m.table.0.as_str()).collect();
+        for (name, _table) in &app.schema.tables {
+            if !modelled.contains(name.as_str()) {
+                lines.push(format!("Db.exec(\"DELETE FROM {}\")", name.as_str()));
+            }
+        }
+        lines
+    };
 
     // Test bootstrap. The canonical content (LOAD_PATH wiring,
     // SqliteAdapter setup, RequestDispatch + ActionResponse +
@@ -2848,6 +2870,10 @@ fn render_autorun_shim(
     }
     writeln!(s, "__failed = 0").unwrap();
     writeln!(s, "__skipped = 0").unwrap();
+    if cruby && transactional {
+        writeln!(s, "__fixtures_dirty = true").unwrap();
+        writeln!(s, "__last_clean_write_epoch = nil").unwrap();
+    }
     for tm in &test_methods {
         // Zero-arg `.new` — mirrors Crystal's `@type.new.test_X` shape.
         // Spinel doesn't propagate inherited `Minitest::Test#
@@ -2929,11 +2955,25 @@ fn render_autorun_shim(
             writeln!(s, "}}").unwrap();
             writeln!(s, "begin").unwrap();
             if !reset_lines.is_empty() {
-                writeln!(s, "  FixtureLoader.with_foreign_keys_deferred do").unwrap();
-                for line in reset_lines {
-                    writeln!(s, "    {line}").unwrap();
+                if transactional {
+                    writeln!(s, "  if __fixtures_dirty || (!__last_clean_write_epoch.nil? && defined?(Db) && Db.respond_to?(:_non_txn_write_epoch) && Db._non_txn_write_epoch != __last_clean_write_epoch)").unwrap();
+                    writeln!(s, "    FixtureLoader.with_foreign_keys_deferred do").unwrap();
+                    for line in reset_lines {
+                        writeln!(s, "      {line}").unwrap();
+                    }
+                    writeln!(s, "    end").unwrap();
+                    writeln!(s, "    __fixtures_dirty = false").unwrap();
+                    writeln!(s, "    __last_clean_write_epoch = (defined?(Db) && Db.respond_to?(:_non_txn_write_epoch)) ? Db._non_txn_write_epoch : nil").unwrap();
+                    writeln!(s, "  elsif defined?(FixtureLoader) && FixtureLoader.respond_to?(:clear_caches!)").unwrap();
+                    writeln!(s, "    FixtureLoader.clear_caches!").unwrap();
+                    writeln!(s, "  end").unwrap();
+                } else {
+                    writeln!(s, "  FixtureLoader.with_foreign_keys_deferred do").unwrap();
+                    for line in reset_lines {
+                        writeln!(s, "    {line}").unwrap();
+                    }
+                    writeln!(s, "  end").unwrap();
                 }
-                writeln!(s, "  end").unwrap();
             }
             writeln!(s, "  if __t.respond_to?(:__rh_run_with)").unwrap();
             writeln!(s, "    __t.__rh_run_with(&__run_one)").unwrap();
@@ -2967,6 +3007,12 @@ fn render_autorun_shim(
             writeln!(s, "    puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
             write_failure_origin(&mut s);
             writeln!(s, "  end").unwrap();
+            if transactional {
+                writeln!(s, "ensure").unwrap();
+                writeln!(s, "  if !__ran_txn || !__t.class.use_transactional_tests || (__t.respond_to?(:run) && defined?(TestBase) && __t.method(:run).owner != TestBase) || (!__last_clean_write_epoch.nil? && defined?(Db) && Db.respond_to?(:_non_txn_write_epoch) && Db._non_txn_write_epoch != __last_clean_write_epoch) || (defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?)").unwrap();
+                writeln!(s, "    __fixtures_dirty = true").unwrap();
+                writeln!(s, "  end").unwrap();
+            }
             writeln!(s, "end").unwrap();
         } else {
             if transactional {
