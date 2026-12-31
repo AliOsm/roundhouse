@@ -1484,6 +1484,8 @@ mod cross_class_constants;
 mod regex_literal_hash_guard;
 #[path = "emit_and_run/stdlib_values.rs"]
 mod stdlib_values;
+#[path = "emit_and_run/process_wnohang.rs"]
+mod process_wnohang;
 #[path = "emit_and_run/numericality_allow_nil_blank.rs"]
 mod numericality_allow_nil_blank;
 #[path = "emit_and_run/stdlib_email_regexp.rs"]
