@@ -14414,7 +14414,7 @@ pub(super) fn ingest_importmap_of<V: Vfs + ?Sized>(
     if !hashes {
         pins.iter_mut().for_each(|p| p.integrity = Integrity::None);
     }
-    Ok(Importmap { pins })
+    Ok(Importmap { pins, ..Importmap::default() })
 }
 
 fn has_propshaft<V: Vfs + ?Sized>(vfs: &V, app_dir: &Path) -> bool {
@@ -14478,7 +14478,7 @@ fn pin_options(rest: &[Node<'_>]) -> Option<PinOptions> {
 
 /// Every `*.js` and `*.jsm` under `dir`, at any depth — importmap-rails'
 /// `Dir[path.join("**/*.js{,m}")]`.
-fn collect_js_tree<V: Vfs + ?Sized>(
+pub(super) fn collect_js_tree<V: Vfs + ?Sized>(
     vfs: &V,
     dir: &Path,
     out: &mut Vec<PathBuf>,

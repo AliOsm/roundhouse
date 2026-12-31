@@ -267,6 +267,10 @@ mod importmap_nonce;
 mod importmap_preloads_app;
 #[path = "spinel_toolchain/importmap_preloads.rs"]
 mod importmap_preloads;
+#[path = "support/importmap_map_app.rs"]
+mod importmap_map_app;
+#[path = "spinel_toolchain/importmap_map.rs"]
+mod importmap_map;
 #[path = "support/command_argument_parens_app.rs"]
 mod command_argument_parens_app;
 #[path = "spinel_toolchain/command_argument_parens.rs"]

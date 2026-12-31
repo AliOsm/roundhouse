@@ -1450,6 +1450,12 @@ pub struct ViteChunk {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct Importmap {
     pub pins: Vec<ImportmapPin>,
+    /// What an `Importmap::Map` the app builds itself looks in, read only by a tree that ships one: the app's JavaScript by its path in
+    /// the source, and each asset's logical path with its integrity.
+    #[serde(skip)]
+    pub files: Vec<String>,
+    #[serde(skip)]
+    pub assets: Vec<(String, Option<String>)>,
 }
 
 /// importmap-rails' `preload:`.

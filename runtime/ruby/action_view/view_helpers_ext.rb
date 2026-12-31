@@ -170,6 +170,11 @@ module ActionView
       request.base_url + path
     end
 
+    # Rails' other name for `asset_path`.
+    def self.path_to_asset(source, skip_pipeline: false)
+      asset_path(source, skip_pipeline: skip_pipeline)
+    end
+
     def self.digested_asset_path(source)
       cut = source.length
       query = source.index("?")

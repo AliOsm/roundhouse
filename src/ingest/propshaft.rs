@@ -376,10 +376,7 @@ fn app_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, importmap: bool) -> IngestRe
             }
         }
     }
-    let configured = added_paths(vfs, dir, &[dir.join("config/application.rb")])?;
-    let initializers = dir.join("config/initializers");
-    let initializers = if vfs.is_dir(&initializers) { super::app::read_rb_files(vfs, &initializers)? } else { Vec::new() };
-    let initialized = added_paths(vfs, dir, &initializers)?;
+    let (configured, initialized) = every_added_path(vfs, dir)?;
     // A folder inside another on the list is not a root of its own (`LoadPath#dedup`, by the text of the path).
     let mut whole: Vec<&str> = if importmap { vec!["app/javascript", "vendor/javascript"] } else { Vec::new() };
     whole.extend(configured.iter().chain(&initialized).filter(|f| f.whole).map(|f| f.dir.as_str()));
@@ -417,6 +414,32 @@ fn app_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, importmap: bool) -> IngestRe
     let bare: Vec<String> = bare.iter().filter(|d| is_root(d, &bare)).map(|d| d.to_string()).collect();
     add_folders(vfs, dir, &bare, &mut assets)?;
     Ok(assets)
+}
+
+/// The folders `config/application.rb` adds, and the ones the initializers add.
+fn every_added_path<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<(Vec<Folder>, Vec<Folder>)> {
+    let configured = added_paths(vfs, dir, &[dir.join("config/application.rb")])?;
+    let initializers = dir.join("config/initializers");
+    let initializers = if vfs.is_dir(&initializers) { super::app::read_rb_files(vfs, &initializers)? } else { Vec::new() };
+    Ok((configured, added_paths(vfs, dir, &initializers)?))
+}
+
+/// The JavaScript under the folders assets are served from, by its path in the app, in the order `Dir[…].sort` gives.
+fn script_files<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Vec<String>> {
+    let (configured, initialized) = every_added_path(vfs, dir)?;
+    let mut folders = vec!["app/assets", "lib/assets", "vendor/assets", "app/javascript", "vendor/javascript"];
+    folders.extend(configured.iter().chain(&initialized).map(|f| f.dir.as_str()));
+    let mut files = Vec::new();
+    for folder in folders {
+        let root = dir.join(folder);
+        if vfs.is_dir(&root) {
+            super::app::collect_js_tree(vfs, &root, &mut files)?;
+        }
+    }
+    let mut files: Vec<String> = files.iter().filter_map(|f| Some(f.strip_prefix(dir).ok()?.to_str()?.to_string())).collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 /// One of `config.assets.paths`, `whole` where it is given from the app's root (`Rails.root.join`).
@@ -688,6 +711,12 @@ pub(super) fn ingest<V: Vfs + ?Sized>(
             hash_pins(vfs, dir, &mut map.pins, &assets, &paths)?;
         }
         digest_pins(&mut map.pins, &paths);
+        map.files = script_files(vfs, dir)?;
+        let algorithm = integrity_algorithm(vfs, dir)?;
+        map.assets = assets
+            .iter()
+            .map(|(logical, bytes)| (logical.clone(), algorithm.as_deref().map(|a| integrity(a, &compile(logical, bytes, &paths)))))
+            .collect();
         // Importmap ingest wrote `importmap_json` from the pins as written, which a CSP hash reads; the page renders the
         // digested pins, so the body is written again from them.
         if let Some(rails) = app.rails_application.as_mut() {

@@ -2412,6 +2412,58 @@ fn carried_migrations_use_hstore(fixture: &Path) -> Result<bool, String> {
     Ok(migrations.iter().any(|(_, text)| text.lines().any(|line| !line.trim_start().starts_with('#') && line.contains("hstore"))))
 }
 
+/// `Importmap::Map` with what it reads, for a tree whose own code builds one. Not for an engine's `Importmap::Map.new` alone, whose
+/// pins are read at ingest.
+fn ship_importmap_map(files: &mut Vec<(String, String)>, app: &App, cruby: bool) -> Result<(), String> {
+    let builds = files.iter().any(|(p, text)| {
+        p.ends_with(".rb")
+            && !p.starts_with("runtime/")
+            && text.contains("Importmap::Map.new")
+            && [".pin(", ".pin ", ".pin_all_from", ".draw"].iter().any(|call| text.contains(call))
+    });
+    if !(builds && cruby) {
+        files.retain(|(p, _)| p != "runtime/importmap_map_cruby.rb");
+    }
+    files.retain(|(p, _)| p != "runtime/importmap_map.rbs");
+    if !builds {
+        files.retain(|(p, _)| p != "runtime/importmap_map.rb");
+        return Ok(());
+    }
+    let quote = |s: &str| format!("{s:?}").replace('#', "\\#");
+    let map = app.importmap.as_ref();
+    let listed: Vec<String> = map.into_iter().flat_map(|m| &m.files).map(|f| format!("    {},\n", quote(f))).collect();
+    let hashes: Vec<String> =
+        map.into_iter().flat_map(|m| &m.assets).map(|(path, hash)| format!("    {} => {},\n", quote(path), quote(hash.as_deref().unwrap_or("")))).collect();
+    files.push((
+        "runtime/importmap_tables.rb".to_string(),
+        format!("# frozen_string_literal: true\n\nmodule Importmap\n  FILES = [\n{}  ]\n\n  HASHES = {{\n{}  }}\nend\n", listed.concat(), hashes.concat()),
+    ));
+    files.push(("sig/runtime/importmap_map.rbs".to_string(), crate::runtime_files::read_to_string("runtime/spinel/importmap_map.rbs")?));
+    inject_importmap_map_require(files)
+}
+
+/// Both Spinel and the ruby overlay call this.
+fn inject_importmap_map_require(files: &mut [(String, String)]) -> Result<(), String> {
+    if !files.iter().any(|(p, _)| p == "runtime/importmap_tables.rb") {
+        return Ok(());
+    }
+    let own = files.iter().any(|(p, _)| p == "runtime/importmap_map_cruby.rb");
+    let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else {
+        return Err("boot.rb missing for the import map's require".into());
+    };
+    if boot.contains("require_relative \"runtime/importmap_tables\"") {
+        return Ok(());
+    }
+    let anchor = "require_relative \"runtime/importmap\"\n";
+    let at = boot.find(anchor).ok_or("boot.rb missing the importmap require")?;
+    let mut requires = "require \"json\"\nrequire \"digest\"\nrequire_relative \"runtime/importmap_tables\"\nrequire_relative \"runtime/importmap_map\"\n".to_string();
+    if own {
+        requires.push_str("require_relative \"runtime/importmap_map_cruby\"\n");
+    }
+    boot.insert_str(at + anchor.len(), &requires);
+    Ok(())
+}
+
 /// `boot.rb` requires `runtime/hstore_column` after the JSON-column seam it adds to, only in a tree that ships it.
 /// Both Spinel and the ruby overlay call this.
 fn inject_hstore_column_require(files: &mut [(String, String)]) -> Result<(), String> {
@@ -7790,6 +7842,7 @@ fn ruby_family_runtime_files(
     settle_clock_columns(&mut files, app)?;
     inject_array_column_require(&mut files, app)?;
     inject_hstore_column_require(&mut files)?;
+    inject_importmap_map_require(&mut files)?;
     inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
     // coders over CRuby's Psych.
@@ -15804,6 +15857,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_pagy_demand(&mut files, app)?;
     apply_gem_runtime_demand(&mut files, app)?;
     apply_pay_demand(&mut files, app)?;
+    ship_importmap_map(&mut files, app, cruby)?;
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
     drop_solid_queue_standin(app, &mut files);
@@ -22531,6 +22585,7 @@ mod tests {
                 .iter()
                 .map(|p| crate::app::ImportmapPin::new(*p, *p))
                 .collect(),
+            ..Default::default()
         });
         let mut files = vec![
             ("Makefile".to_string(), makefile),
@@ -22581,6 +22636,7 @@ mod tests {
                 .iter()
                 .map(|p| crate::app::ImportmapPin::new(*p, *p))
                 .collect(),
+            ..Default::default()
         });
         // application's compiled bytes differ from its source (a rewritten RAILS_ASSET_URL); index's do not.
         app.binary_assets = vec![

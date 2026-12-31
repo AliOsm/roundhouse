@@ -22822,6 +22822,10 @@ mod importmap_nonce;
 mod importmap_preloads_app;
 #[path = "emit_and_run/importmap_preloads.rs"]
 mod importmap_preloads;
+#[path = "support/importmap_map_app.rs"]
+mod importmap_map_app;
+#[path = "emit_and_run/importmap_map.rs"]
+mod importmap_map;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]
