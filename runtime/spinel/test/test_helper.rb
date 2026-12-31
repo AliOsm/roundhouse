@@ -3144,9 +3144,9 @@ module RequestDispatch
     rack_env["rack.session"] = @__session ||= ActionDispatch::Session.new
     asked.session = @__session
     @__routed = false
+    @__response = nil
     @__rack_env = nil
     answered = GemMiddleware.around(rack_env) do |env|
-      @__routed = true
       @__rack_env = env
       env.each { |k, v| asked.env[k] = v }
       # Not left at the test's own: a middleware above may have put another session in its place.
@@ -3170,11 +3170,13 @@ module RequestDispatch
             headers: {},
           )
           @response = @__response
+          @__routed = true
           next [404, { "Content-Type" => ActionDispatch::PublicExceptions.content_type(json) }, [@__response.body]]
         end
         raise "No route matches #{method} #{path}"
       end
       if matched.controller == :__rh_rack_endpoint && _rh_dispatch_rack_endpoint(matched, env, method, params, as, headers)
+        @__routed = true
         next [@__response.status, @__response.headers, [@__response.body.to_s]]
       end
       controller = case matched.controller
@@ -3183,19 +3185,48 @@ module RequestDispatch
                    else ActiveStorage::Routes.instantiate_controller(matched.controller)
                    end
       run_controller(controller, matched.action, matched.path_params, matched.req_format, method, wire_method, path, query, params, headers, as, matched.defaults, raw_env)
+      @__routed = true
       [@__response.status, @__response.headers, [@__response.body.to_s]]
     end
-    return @__response if @__routed
-    # A middleware answered before the routes (a throttle's 429): its Rack response is the test's.
+    return @__response if @__routed && !@__response.nil?
+    # A middleware answered before the routes (a throttle's 429 or a caught throw(:warden)):
+    # its Rack response is the test's, including any Set-Cookie writes it emitted.
     status, answer_headers, chunks = answered
     text = +""
     chunks.each { |chunk| text << chunk.to_s }
+    pending_cookies = {}
+    answer_headers.each do |k, v|
+      next unless k.to_s.downcase == "set-cookie"
+      cookie_lines = v.is_a?(Array) ? v : v.to_s.split("\n")
+      cookie_lines.each do |line|
+        parts = line.to_s.split(";")
+        pair = parts[0].to_s
+        eq = pair.index("=")
+        next if eq.nil?
+        cname = pair[0, eq].strip
+        cval = pair[(eq + 1)..-1].to_s.strip
+        next if cname.empty?
+        expired = cval.empty?
+        pi = 1
+        while !expired && pi < parts.length
+          expired = true if parts[pi].strip.downcase == "max-age=0"
+          pi += 1
+        end
+        pending_cookies[cname] = expired ? "" : CgiIo.url_decode(cval)
+      end
+    end
+    unless pending_cookies.empty?
+      carried = @__cookies.nil? ? {} : @__cookies.to_h
+      @__cookies = ActionController::CookieJar.new(accept_cookies(carried, pending_cookies))
+    end
+    response_cookies = ActionController::CookieJar.new(pending_cookies)
+    pending_cookies.each { |k, v| response_cookies.delete(k) if v == "" }
     @__response = ActionResponse.new(
       status: status.to_i,
       body: text,
       location: answer_headers["Location"] || answer_headers["location"],
       flash: ActionDispatch::Flash.new,
-      cookies: ActionController::CookieJar.new({}),
+      cookies: response_cookies,
       content_type: (answer_headers["Content-Type"] || answer_headers["content-type"] || "text/html").to_s,
       headers: answer_headers,
     )
@@ -3488,6 +3519,7 @@ module RequestDispatch
     # Raw query for path-option redirects that keep it — same slot every
     # target's dispatcher seeds (`query_string` on the controller).
     controller.query_string = request_query
+    controller.assign_action_name(action) if controller.respond_to?(:assign_action_name)
     # Same object where module-function helpers reach it, and the
     # controller alongside — mirrors the dispatcher's pair.
     ActionController::Current.request = controller.request

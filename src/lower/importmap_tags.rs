@@ -10,12 +10,13 @@ use crate::span::Span;
 use crate::ty::Ty;
 
 /// What `view_to_library` writes as `ActionView::ViewHelpers.<name>`, the underscore dropped. No app can have a helper of the name.
-pub(crate) const SETTLED: [&str; 6] = [
+pub(crate) const SETTLED: [&str; 7] = [
     "_importmap_tags",
     "_importmap_tags_for",
     "_importmap_json_tag",
+    "_importmap_link_tags",
+    "_importmap_link_tags_for",
     "_importmap_preload_tags",
-    "_importmap_preload_tags_for",
     "_importmap_module_tag",
 ];
 
@@ -33,11 +34,13 @@ pub fn apply(app: &mut App) -> Vec<Diagnostic> {
         .into_iter()
         .filter(|name| !app.library_classes.iter().any(|lc| lc.methods().any(|m| m.name.as_str() == *name)))
         .collect();
+    let asset_host = super::asset_host::named(app);
     let App { views, importmap, engine_importmaps, .. } = app;
     let maps = Maps {
         own: importmap.as_ref().map(|m| m.pins.as_slice()),
         engines: engine_importmaps.iter().map(|(module, map)| (module.as_str(), map.pins.as_slice())).collect(),
         names: own_names,
+        asset_host,
     };
     let mut diags = Vec::new();
     views.iter_mut().for_each(|v| maps.rewrite(&mut v.body, &mut diags));
@@ -48,6 +51,7 @@ struct Maps<'a> {
     own: Option<&'a [ImportmapPin]>,
     engines: Vec<(&'a str, &'a [ImportmapPin])>,
     names: Vec<&'a str>,
+    asset_host: bool,
 }
 
 type Call = (&'static str, Vec<Expr>);
@@ -60,6 +64,10 @@ impl Maps<'_> {
             return;
         }
         match self.settled(method.as_str(), args, e.span) {
+            // The runtime puts the host on every path in the map's JSON, and Rails on none in JSON the page gives.
+            Ok(Some(("_importmap_json_tag", _))) if self.asset_host && !args.is_empty() => {
+                diags.push(Diagnostic::unsupported(e.span, None, method.as_str(), "an import map given as JSON, where the app has an asset host".to_string()));
+            }
             Ok(Some((name, args))) => {
                 *e.node = ExprNode::Send { recv: None, method: Symbol::from(name), args, block: None, parenthesized: true };
             }
@@ -101,8 +109,8 @@ impl Maps<'_> {
                 let entry = positional.first().cloned().unwrap_or_else(|| text("application", span));
                 let json = text(&crate::ingest::app::importmap_json(pins), span);
                 match preloads(pins, &entry)? {
-                    Preloads::Known(paths) => ("_importmap_tags", vec![json, paths, imports(std::slice::from_ref(&entry), span)]),
-                    Preloads::ByEntry(paths, named) => ("_importmap_tags_for", vec![json, paths, named, string(&entry)]),
+                    Preloads::Known(links) => ("_importmap_tags", vec![json, links, imports(std::slice::from_ref(&entry), span)]),
+                    Preloads::ByEntry(links, named) => ("_importmap_tags_for", vec![json, links, named, string(&entry)]),
                 }
             }
             ("javascript_inline_importmap_tag", []) if options.is_empty() => {
@@ -111,8 +119,8 @@ impl Maps<'_> {
             ("javascript_inline_importmap_tag", [json]) if options.is_empty() => ("_importmap_json_tag", vec![string(json)]),
             ("javascript_importmap_module_preload_tags", [] | [_]) if map.is_none() => {
                 match preloads(self.map(positional.first())?, &entry.unwrap_or_else(|| text("application", span)))? {
-                    Preloads::Known(paths) => ("_importmap_preload_tags", vec![paths]),
-                    Preloads::ByEntry(paths, named) => ("_importmap_preload_tags_for", vec![paths, named, string(&entry_of(options))]),
+                    Preloads::Known(links) => ("_importmap_link_tags", vec![links]),
+                    Preloads::ByEntry(links, named) => ("_importmap_link_tags_for", vec![links, named, string(&entry_of(options))]),
                 }
             }
             ("javascript_import_module_tag", names) if options.is_empty() && names.iter().all(one_value) => {
@@ -154,27 +162,28 @@ fn plain(pins: &[ImportmapPin]) -> bool {
     let odd = |s: &str| s.contains(['&', '<', '>', '"', '\'', '\\']);
     !pins.is_empty()
         && pins.iter().enumerate().all(|(i, p)| {
-            p.preload == Preload::Always && !odd(&p.name) && !odd(&p.path) && !pins[..i].iter().any(|before| before.path == p.path)
+            p.preload == Preload::Always && p.integrity.is_none() && !odd(&p.name) && !odd(&p.path) && !pins[..i].iter().any(|before| before.path == p.path)
         })
 }
 
 enum Preloads {
     Known(Expr),
-    /// Every path, and a line `<entry point> <path>` for each it is preloaded for (`*` for all).
+    /// Every link, and a line `<entry point> <link>` for each it is preloaded for (`*` for all).
     ByEntry(Expr, Expr),
 }
 
 fn preloads(pins: &[ImportmapPin], entry: &Expr) -> Result<Preloads, &'static str> {
     let span = entry.span;
+    // By path, as the gem's Hash: one link for two names of one file, in the first one's place and with the last one's integrity.
     let known = |entries: &[&str]| {
-        let mut paths: Vec<&str> = Vec::new();
+        let mut kept: Vec<&ImportmapPin> = Vec::new();
         for pin in pins.iter().filter(|p| p.preloads(entries)) {
-            // One link for two names of one file: the gem keys them by path.
-            if !paths.contains(&pin.path.as_str()) {
-                paths.push(&pin.path);
+            match kept.iter_mut().find(|k| k.path == pin.path) {
+                Some(held) => *held = pin,
+                None => kept.push(pin),
             }
         }
-        Preloads::Known(strings(paths.into_iter().map(|p| text(p, span)).collect(), span))
+        Preloads::Known(strings(kept.into_iter().map(|p| text(&link(p), span)).collect(), span))
     };
     if let Some(name) = literal(entry) {
         return Ok(known(&[&name]));
@@ -191,7 +200,7 @@ fn preloads(pins: &[ImportmapPin], entry: &Expr) -> Result<Preloads, &'static st
         return Err("a pin names the entry points it preloads for, and this entry point is not known to be one String");
     }
     let all = "*".to_string();
-    let mut paths: Vec<&str> = Vec::new();
+    let mut links: Vec<String> = Vec::new();
     let mut named = String::from("\n");
     for pin in pins {
         let names = match &pin.preload {
@@ -199,12 +208,23 @@ fn preloads(pins: &[ImportmapPin], entry: &Expr) -> Result<Preloads, &'static st
             Preload::For(names) if !names.is_empty() => names.as_slice(),
             _ => continue,
         };
-        if !paths.contains(&pin.path.as_str()) {
-            paths.push(&pin.path);
+        if pins.iter().any(|other| other.path == pin.path && other.integrity != pin.integrity) {
+            return Err("two pins of one file differ in `integrity:`, and the entry point is not written out");
         }
-        names.iter().for_each(|name| named.push_str(&format!("{name} {}\n", pin.path)));
+        let link = link(pin);
+        names.iter().for_each(|name| named.push_str(&format!("{name} {link}\n")));
+        if !links.contains(&link) {
+            links.push(link);
+        }
     }
-    Ok(Preloads::ByEntry(strings(paths.into_iter().map(|p| text(p, span)).collect(), span), text(&named, span)))
+    Ok(Preloads::ByEntry(strings(links.iter().map(|l| text(l, span)).collect(), span), text(&named, span)))
+}
+
+/// The rest of a pin's `<link rel="modulepreload" href="`, with a tab where the runtime puts the request's nonce.
+fn link(pin: &ImportmapPin) -> String {
+    let escape = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;");
+    let integrity = pin.integrity.hash().map(|hash| format!(" integrity=\"{}\"", escape(hash))).unwrap_or_default();
+    format!("{}\"\t{integrity}>", escape(&pin.path))
 }
 
 /// Not an Array, which `import "…"` and a path would write as its `inspect`.

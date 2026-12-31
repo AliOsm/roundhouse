@@ -212,6 +212,14 @@ pub(in crate::analyze) fn register(
         Symbol::from("params"),
         Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Str) },
     );
+    action_view.instance_methods.insert(Symbol::from("controller"), Ty::Untyped);
+    action_view.instance_methods.insert(Symbol::from("output_buffer"), Ty::Untyped);
+    action_view.instance_methods.insert(Symbol::from("output_buffer="), Ty::Untyped);
+    action_view.class_methods.insert(Symbol::from("annotate_rendered_view_with_filenames"), Ty::Bool);
+    action_view.class_methods.insert(Symbol::from("annotate_rendered_view_with_filenames="), Ty::Bool);
+    for name in &app.view_visible_controller_methods {
+        action_view.instance_methods.entry(name.clone()).or_insert(Ty::Untyped);
+    }
     // SimpleForm's form builder — same shape as `form_with` but the
     // yielded builder (`f.input`, `f.association`, …) is a SimpleForm
     // class we don't model structurally, so the block param is the
@@ -430,7 +438,7 @@ pub(crate) const VIEW_HELPERS: &[&str] = &[
     // Our own HAML lowering's shortcut-class merge helper
     // (`.g{ class: k }` → `render_attrs({ class: haml_class("g", k)
     // })`, see src/haml.rs) — renders the merged class string.
-    "haml_class", "haml_id",
+    "haml_class", "haml_id", "haml_attrs", "haml_merge", "haml_object",
     // dom / rendering / capture
     "dom_id", "dom_class", "render", "render_to_string", "capture",
     "content_for", "provide", "escape_javascript", "j",

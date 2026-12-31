@@ -5,6 +5,6 @@
 panic	html:concat(s)#attr
 panic	html:concat(s)#block
 panic	html:concat(s)#tag
-panic	html:form_with{}(s)#attr
-panic	html:form_with{}(s)#block
-panic	html:form_with{}(s)#tag
+refused	html:form_with{}(s)#attr
+refused	html:form_with{}(s)#block
+refused	html:form_with{}(s)#tag

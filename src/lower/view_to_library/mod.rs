@@ -2536,8 +2536,9 @@ pub(crate) fn insert_framework_stubs(
         "importmap_tags",
         "importmap_tags_for",
         "importmap_json_tag",
+        "importmap_link_tags",
+        "importmap_link_tags_for",
         "importmap_preload_tags",
-        "importmap_preload_tags_for",
         "importmap_module_tag",
         "csrf_meta_tags",
         "form_authenticity_token",
@@ -7436,6 +7437,10 @@ pub(super) fn rewrite_ivars_to_locals(expr: &Expr, locals: &IvarLocals) -> Expr 
     // A `**opts` argument the keyword lowering made positional stays a
     // splat on the Ruby emit (`expr::ERASED_KEYWORD_SPLAT`).
     out.decisions |= expr.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
+    // A `try` fallback guard stays on its `&&`. The bit shares its value with other node kinds' flags.
+    if matches!(&*expr.node, ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, .. }) {
+        out.decisions |= expr.decisions & crate::expr::TRY_FALLBACK_GUARD;
+    }
     // Not a fresh, untyped node: the i18n lowering's `[]` names and values are typed `Array[String]`
     out.ty = expr.ty.clone();
     out.set_hint(*expr.hint());

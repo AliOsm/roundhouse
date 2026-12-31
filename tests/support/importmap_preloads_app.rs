@@ -9,10 +9,11 @@ pub fn app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
         .write(
             "config/importmap.rb",
-            r##"pin_all_from "app/javascript/widgets", under: "widgets", preload: false
+            r##"enable_integrity!
+pin_all_from "app/javascript/widgets", under: "widgets", preload: false
 pin "application", to: "https://x.dev/old.js"
 pin "application", to: "https://x.dev/app.js?a=1&b=2"
-pin "editor", to: "https://x.dev/editor.js", preload: "admin"
+pin "editor", to: "https://x.dev/editor.js", preload: "admin", integrity: "sha384-abc+/="
 pin "chart", to: "https://x.dev/chart.js", preload: ["admin", "report"]
 pin "never", to: "https://x.dev/never.js", preload: false
 pin "query", to: "query.js?next=https://x.dev", preload: false
@@ -47,7 +48,7 @@ pin 'q"u', to: "data:text/javascript,1", preload: false
 
 class ImportPagesControllerTest < ActionDispatch::IntegrationTest
   APP = %(<link rel="modulepreload" href="https://x.dev/app.js?a=1&amp;b=2">)
-  EDITOR = %(<link rel="modulepreload" href="https://x.dev/editor.js">)
+  EDITOR = %(<link rel="modulepreload" href="https://x.dev/editor.js" integrity="sha384-abc+/=">)
   CHART = %(<link rel="modulepreload" href="https://x.dev/chart.js">)
 
   def part(name, following)
@@ -57,10 +58,11 @@ class ImportPagesControllerTest < ActionDispatch::IntegrationTest
   test "each entry point preloads its own pins" do
     get "/import_pages", params: { entry: "report" }
     map = part("inline", "preload")
-    assert_equal ["application", "editor", "chart", "never", "query", "again", "sym", "q\\\"u", "widgets/both", "widgets", "widgets/special_index"], map.scan(/^    "(.+?)": /).flatten
+    assert_equal ["application", "editor", "chart", "never", "query", "again", "sym", "q\\\"u", "widgets/both", "widgets", "widgets/special_index"], map.split("integrity").first.scan(/^    "(.+?)": /).flatten
     assert_includes map, %("application": "https://x.dev/app.js?a=1&b=2")
     assert_match %r{"widgets/both": "/assets/widgets/both/index[^"/]*\.js"}, map
     assert_includes map, %("query": "/assets/query.js?next=https://x.dev")
+    assert map.end_with?(%(\n  },\n  "integrity": {\n    "https://x.dev/editor.js": "sha384-abc+/="\n  }\n}</script>))
     assert map.start_with?(%(<script type="importmap" data-turbo-track="reload">{))
     assert_equal [map, APP, %(<script type="module">import "application"</script>)].join("\n"), part("default", "admin")
     assert_equal [map, APP, EDITOR, CHART, %(<script type="module">import "admin"</script>)].join("\n"), part("admin", "chosen")

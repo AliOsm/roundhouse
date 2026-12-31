@@ -796,7 +796,25 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     }
     register_stdlib_class(classes, "SolidQueue::Deprecator", &[], &[("warn", Ty::Nil)]);
     // importmap-rails' map object (runtime/spinel/importmap.rb), an engine's `mattr_accessor :importmap` default.
-    register_stdlib_class(classes, "Importmap::Map", &[("new", Ty::Class { id: ClassId(Symbol::from("Importmap::Map")), args: vec![].into() })], &[]);
+    let map = Ty::Class { id: ClassId(Symbol::from("Importmap::Map")), args: vec![].into() };
+    let by_name = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Untyped) };
+    register_stdlib_class(
+        classes,
+        "Importmap::Map",
+        &[("new", map.clone())],
+        &[
+            ("draw", map),
+            ("pin", Ty::Untyped),
+            ("pin_all_from", Ty::Untyped),
+            ("enable_integrity!", Ty::Bool),
+            ("packages", by_name.clone()),
+            ("directories", by_name.clone()),
+            ("to_json", Ty::Str),
+            ("digest", Ty::Str),
+            ("preloaded_module_paths", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
+            ("preloaded_module_packages", by_name),
+        ],
+    );
     // Ruby's `Hash.ruby2_keywords_hash(hash)`: a copy of the Hash, flagged to splat as keywords.
     classes.entry(ClassId(Symbol::from("Hash"))).or_default().class_methods.entry(Symbol::from("ruby2_keywords_hash")).or_insert(
         Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) },

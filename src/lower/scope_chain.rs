@@ -945,6 +945,92 @@ pub fn survey_assoc_class_methods(
             &mut model_demand,
         );
     }
+    // When a public class method `name` is demanded on a relation for at least
+    // one model (e.g. a concern class method like `find_public!(id)`), dynamic
+    // relations such as `policy_scope(OtherModel).find_public!(id)` dispatch
+    // through the generated `Relation#name` delegate on `klass.name`. Propagate
+    // demand to sibling models that declare the same public class method with
+    // identical required-positional-only arity (matching `render_class_method_delegate`),
+    // are not scopes, and are not blocked.
+    {
+        let required_positional_arity = |params: &[crate::dialect::Param]| -> Option<usize> {
+            if params.iter().any(|p| {
+                p.default.is_some()
+                    || p.keyword
+                    || p.rest
+                    || p.forwarding
+                    || p.name.as_str().is_empty()
+            }) {
+                None
+            } else {
+                Some(params.len())
+            }
+        };
+        let mut demanded_arities: HashMap<Symbol, Option<usize>> = HashMap::default();
+        let mut record_arity = |target: &ClassId, mname: &Symbol| {
+            if is_relation_chain_method(mname.as_str())
+                || crate::catalog::is_relation_context_builder(mname.as_str())
+                || scopes.get(target).is_some_and(|s| s.contains_key(mname))
+            {
+                return;
+            }
+            let Some((_, method)) = class_method_owner(&app.models, target, mname) else {
+                return;
+            };
+            if method.visibility == crate::dialect::MethodVisibility::Private {
+                return;
+            }
+            let arity = required_positional_arity(&method.params);
+            demanded_arities
+                .entry(mname.clone())
+                .and_modify(|existing| {
+                    if *existing != arity {
+                        *existing = None;
+                    }
+                })
+                .or_insert(arity);
+        };
+        for (target, mname) in &model_demand {
+            record_arity(target, mname);
+        }
+        for (aname, mname) in &demand {
+            for owner in &app.models {
+                if let Some((target, _)) = assocs.has_many_fk(&owner.name, aname)
+                    && !assocs.is_unseedable(Some(&owner.name), aname)
+                {
+                    record_arity(target, mname);
+                }
+            }
+        }
+        let mut sibling_additions: Vec<(ClassId, Symbol)> = Vec::new();
+        for (mname, arity) in demanded_arities {
+            let Some(arity) = arity else { continue };
+            for model in &app.models {
+                if model_demand.contains(&(model.name.clone(), mname.clone()))
+                    || scopes.get(&model.name).is_some_and(|s| s.contains_key(&mname))
+                {
+                    continue;
+                }
+                let Some((owner_model, method)) = class_method_owner(&app.models, &model.name, &mname) else {
+                    continue;
+                };
+                if method.visibility == crate::dialect::MethodVisibility::Private {
+                    continue;
+                }
+                if required_positional_arity(&method.params) != Some(arity) {
+                    continue;
+                }
+                if matches!(
+                    assoc_scope_shape(method, &owner_model.name, scopes, assocs),
+                    AssocScopeShape::Blocked(_)
+                ) {
+                    continue;
+                }
+                sibling_additions.push((model.name.clone(), mname.clone()));
+            }
+        }
+        model_demand.extend(sibling_additions);
+    }
     // A scope body runs with its relation as the current scope, so a
     // class method it calls at implicit self runs there too: campfire's
     // `scope :last_page, -> { last_page_of(PAGE_SIZE) }`
@@ -1795,6 +1881,8 @@ pub struct AssocRegistry {
     has_many_held: HashSet<(ClassId, Symbol)>,
     /// Of those, the ones whose `create` runs an association callback before the save (`__create_<name>`).
     has_many_called_back: HashSet<(ClassId, Symbol)>,
+    /// The models whose record runs its computed defaults when an association builds it (`lower::association_built`).
+    run_when_built: HashSet<ClassId>,
     /// (model, has_many name, prefix): `<prefix><name>` is a method of the model a call that takes from, or adds to, the
     /// association goes to (`ingest::collection_writes`).
     has_many_writes: HashSet<(ClassId, Symbol, &'static str)>,
@@ -2414,6 +2502,7 @@ impl AssocRegistry {
             has_many_inverse,
             has_many_held,
             has_many_called_back,
+            run_when_built: _,
             has_many_writes,
             through_built,
             has_many_through,
@@ -2814,6 +2903,7 @@ pub fn belongs_to_inverse(models: &[Model], owner: &Model, assoc: &Association) 
 pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
     let resolver = app.const_resolver.for_sources(&app.sources);
     let mut reg = build_assoc_registry(&app.models).with_finder_classes(&crate::analyze::source_finder_classes(app, &resolver));
+    reg.run_when_built = super::association_built::models_with_late_defaults(app);
     reg.stubbed_class_methods = super::arel::collect_stubbed_model_class_methods_for_app(app);
     for model in &app.models {
         for (name, scale) in app.schema.tables.get(&model.table.0).into_iter().flat_map(crate::lower::sum_symbol::decimal_columns) {
@@ -5536,6 +5626,10 @@ fn dispatch_undecided_owner(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> 
             arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Expr { expr: const_expr(expr.span, &class) }, guard: None, body: unread(expr, &read, given, is_alias) });
             continue;
         }
+        // `rewrite` sees the `case` alone.
+        if builds_in_a_list(expr, ctx) {
+            super::association_built::run_defaults(&mut body, &ctx.assocs.run_when_built);
+        }
         answered.push(model);
         arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Expr { expr: const_expr(expr.span, &class) }, guard: None, body });
     }
@@ -5629,13 +5723,14 @@ fn build_association_seed(
         // An owner not saved yet has no `id`: its list is empty
         // (`null_scope?` in Rails), where `fk: nil` would find the rows of
         // nobody. The relation looks at the key it was just given: naming
-        // the owner here would run it once more.
+        // the owner here would run it once more. An `as:` list has the owner's class in another.
+        let owner_keys = std::iter::once(key).chain(type_entry.map(|(column, _)| column)).collect();
         seed = syn(
             span,
             ExprNode::Send {
                 recv: Some(seed),
                 method: Symbol::from("_null_without"),
-                args: vec![key],
+                args: owner_keys,
                 block: None,
                 parenthesized: true,
             },
@@ -7199,7 +7294,24 @@ fn scoped_add(expr: &Expr, ctx: &Ctx) -> Option<(Expr, &'static str, Symbol)> {
     }
 }
 
+/// `list.new(…)` on what is no class: a relation, which is written out as its model's own `new`. Whether it is an
+/// association's, whose record Rails runs the defaults of at once, is not known of a local or a method's answer, so any relation's does.
+fn builds_in_a_list(expr: &Expr, ctx: &Ctx) -> bool {
+    !ctx.assocs.run_when_built.is_empty()
+        && matches!(&*expr.node, ExprNode::Send { recv: Some(list), method, .. }
+            if matches!(method.as_str(), "build" | "new") && !matches!(&*list.node, ExprNode::Const { .. } | ExprNode::SelfRef))
+}
+
 pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
+    let in_a_list = builds_in_a_list(expr, ctx);
+    let model = rewrite_added(expr, ctx, locals);
+    if in_a_list {
+        super::association_built::run_defaults(expr, &ctx.assocs.run_when_built);
+    }
+    model
+}
+
+fn rewrite_added(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
     let Some((owner, prefix, name)) = scoped_add(expr, ctx) else { return rewrite_as_written(expr, ctx, locals) };
     let after_block = expr.decisions & crate::expr::ADDED_AFTER_BLOCK != 0;
     let model = rewrite_as_written(expr, ctx, locals);

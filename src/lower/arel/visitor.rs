@@ -1342,7 +1342,7 @@ pub(crate) fn escape_value(db: &ClassId, val: &Value) -> Expr {
     match val {
         Value::SqlDefault { expr, ty, sql } => Expr::new(Span::synthetic(), ExprNode::If {
             cond: send_to(expr.clone(), "nil?", vec![], true),
-            then_branch: lit_str(format!("({sql})")),
+            then_branch: lit_str(if sql == "DEFAULT" { "DEFAULT".to_string() } else { format!("({sql})") }),
             else_branch: escape_value(db, &Value::Runtime { expr: expr.clone(), ty: *ty }),
         }),
         Value::Runtime { expr, ty } => {
@@ -1594,6 +1594,7 @@ mod tests {
                         array_stored: false,
                         unset_until_assigned: false,
                         collated: false,
+                        serial: false,
                     },
                     Column {
                         name: Symbol::from("title"),
@@ -1614,6 +1615,7 @@ mod tests {
                         array_stored: false,
                         unset_until_assigned: false,
                         collated: false,
+                        serial: false,
                     },
                 ],
                 indexes: vec![],

@@ -800,6 +800,7 @@ mod tests {
                         array_stored: false,
                         unset_until_assigned: false,
                         collated: false,
+                        serial: false,
                     },
                     Column {
                         name: Symbol::from("article_id"),
@@ -820,6 +821,7 @@ mod tests {
                         array_stored: false,
                         unset_until_assigned: false,
                         collated: false,
+                        serial: false,
                     },
                     Column {
                         name: Symbol::from("body"),
@@ -840,6 +842,7 @@ mod tests {
                         array_stored: false,
                         unset_until_assigned: false,
                         collated: false,
+                        serial: false,
                     },
                 ],
                 indexes: vec![],

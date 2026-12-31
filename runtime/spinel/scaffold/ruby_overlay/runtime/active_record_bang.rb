@@ -447,7 +447,15 @@ module ActiveRecord
     alias_method :_shared_assign_attributes_hash, :_assign_attributes_hash if method_defined?(:_assign_attributes_hash) && !method_defined?(:_shared_assign_attributes_hash)
 
     def _assign_attributes_hash(attributes)
-      _shared_assign_attributes_hash(_attributes_given(attributes))
+      given = _attributes_given(attributes)
+      if given.is_a?(Hash)
+        # Of two Hash values given one name, as a String and as a Symbol, Rails assigns the last alone, in the first's place.
+        names = {}
+        hashes = {}
+        given.each { |name, value| hashes[names[name.to_s] ||= name] = value if value.is_a?(Hash) }
+        given = given.reject { |_, value| value.is_a?(Hash) }.merge(hashes) unless hashes.empty?
+      end
+      _shared_assign_attributes_hash(given)
     end
 
     # The Hash of what was given: a permitted `<Resource>Params`, say, is none.
@@ -466,31 +474,100 @@ module ActiveRecord
       attributes
     end
 
+    # Attributes that name one both as a String and as a Symbol. Read by a name they answer the last value; `pairs` has
+    # each name and value in the order given, as Rails assigns them.
+    class GivenTwice < Hash
+      attr_accessor :pairs
+    end
+
+    def _given_by_symbol(attrs)
+      attrs = _attributes_given(attrs)
+      return attrs unless attrs.is_a?(Hash)
+      symbolized = attrs.to_h { |name, value| [name.to_s.to_sym, value] }
+      return symbolized if symbolized.length == attrs.length
+      pairs = attrs.map { |name, value| [name.to_s.to_sym, value] }
+      given = GivenTwice.new.update(symbolized)
+      given.pairs = pairs
+      given
+    end
+
+    # A model with a writer of the app's for a column defines its own.
+    def _columns_written_by_app = []
+
+    # Rails assigns each value that is no Hash in turn, and then the Hash ones, the last of a name's. A name's last value
+    # is read from `given`: an association sets its key there. A value another replaces is left out where no writer of the
+    # app's would be told: Rails does not cast it, and the generated writer might refuse it.
+    def _each_pair_given(given, pairs)
+      last = {}
+      hashes = {}
+      pairs.each_with_index do |(name, value), at|
+        last[name] = at
+        hashes[name] = value if value.is_a?(Hash)
+      end
+      pairs.each_with_index do |(name, value), at|
+        next if value.is_a?(Hash)
+        replaced = last[name] != at || hashes.key?(name)
+        next if replaced && self.class.column_names.include?(name.to_s) && !_columns_written_by_app.include?(name)
+        yield name, last[name] == at ? given[name] : value
+      end
+      hashes.each { |name, value| yield name, value }
+      nil
+    end
+
     # The values of the relation the record is built in first, and then the given ones, a Hash value last, as Rails does.
     # Each name with the Hash that has its value: the two may give one name.
     def _each_attribute_given(attrs)
       given = _attributes_given(attrs)
+      if given.is_a?(GivenTwice)
+        _each_pair_given(given, given.pairs) { |name, value| yield name, { name => value } }
+        return
+      end
       # Rails asks for `each_pair` alone, with a block.
       names = []
       given.each_pair { |name, _value| names << name }
       if given.is_a?(ActiveRecord::Relation::ScopeValues)
         names = given.given || []
         scope = given.scope || given
-        scope.each_key { |name| yield name.to_sym, scope }
+        scope.each_key { |name| yield name.to_s.to_sym, scope }
+        if given.pairs
+          _each_pair_given(given, given.pairs) { |name, value| yield name, { name => value } }
+          _each_owner_key_lost(given, scope) { |name| yield name, scope }
+          return
+        end
       end
       hashes, others = names.partition { |name| given[name].is_a?(Hash) }
       # Not `given`: permitted params keep the names as Strings and read either.
-      others.each { |name| yield name.to_sym, attrs }
-      hashes.each { |name| yield name.to_sym, attrs }
+      others.each { |name| yield name.to_s.to_sym, attrs }
+      hashes.each { |name| yield name.to_s.to_sym, attrs }
+      _each_owner_key_lost(given, scope) { |name| yield name, scope } if scope
       nil
+    end
+
+    # The columns that have the owner of the record's list and that the given values took from it: Rails assigns those
+    # once more (`Association#initialize_attributes`).
+    def _each_owner_key_lost(given, scope)
+      given.owner_keys&.each do |name|
+        value = scope[name]
+        yield name unless value.nil? || instance_variable_get(:"@#{name}") == value
+      end
     end
 
     # A permitted `<Resource>Params` keeps the names as Strings.
     def _each_attribute_in_turn(attrs)
       given = _attributes_given(attrs)
       raise ArgumentError, "When assigning attributes, you must pass a hash as an argument, #{attrs.class} passed." unless given.is_a?(Hash)
-      given.each { |name, value| yield name.to_sym unless value.is_a?(Hash) }
-      given.each { |name, value| yield name.to_sym if value.is_a?(Hash) }
+      if given.is_a?(GivenTwice)
+        # The block reads the value from `attrs`.
+        last = given.dup
+        _each_pair_given(last, given.pairs) do |name, value|
+          attrs[name] = value
+          yield name
+        end
+        attrs.update(last)
+        return
+      end
+      given.each { |name, value| yield name.to_s.to_sym unless value.is_a?(Hash) }
+      given.each { |name, value| yield name.to_s.to_sym if value.is_a?(Hash) }
       nil
     end
 
@@ -1184,10 +1261,23 @@ module ActiveRecord
     # as `_shared_initialize`, so a test can hold the two to the same ivars.
     alias_method :_shared_initialize, :initialize
 
-    def initialize(_attrs = {})
+    class << self
+      attr_accessor :rh_track_user_input
+    end
+    self.rh_track_user_input = false
+
+    def initialize(attrs = EMPTY_ATTRS)
       @id_previously_changed = false
       @persisted = false
       @destroyed = false
+      if Base.rh_track_user_input && attrs.is_a?(Hash) && !attrs.empty? && !attrs.equal?(HYDRATE_ATTRS) && !attrs.equal?(EMPTY_ATTRS)
+        fu = nil
+        attrs.each do |k, v|
+          canon = self.class._resolve_attribute_alias(k.to_s)
+          (fu ||= {})[canon] = v if has_attribute?(canon.to_sym)
+        end
+        @__rh_from_user = fu if fu
+      end
     end
 
     # Accept arbitrary forwarded arguments (`def create_or_update(...); super; end`)
@@ -1300,6 +1390,7 @@ module ActiveRecord
       @__rh_raw_cols = nil
       @__touched_updated_at = nil
       @__unloaded_writes = nil
+      @__rh_from_user = nil
       nil
     end
 
@@ -1310,6 +1401,7 @@ module ActiveRecord
     def _clear_lazy_dirty
       @__rh_raw_row = nil
       @__rh_raw_cols = nil
+      @__rh_from_user = nil
       nil
     end
 
@@ -1809,12 +1901,47 @@ module ActiveRecord
       saved_change_to_attribute(attr_name)
     end
 
+    def _rh_note_user_input(key, value)
+      if ::Fiber[:__rh_in_init].equal?(self)
+        return nil if @__rh_from_user.nil?
+        raw_key = key.is_a?(::Symbol) ? key.name : key.to_s
+        canon = self.class._resolve_attribute_alias(raw_key)
+        return nil unless @__rh_from_user.key?(canon)
+        @__rh_from_user[canon] = value
+        @__rh_noting_set[canon] = true if @__rh_noting_set
+        return nil
+      end
+      raw_key = key.is_a?(::Symbol) ? key.name : key.to_s
+      canon = self.class._resolve_attribute_alias(raw_key)
+      (@__rh_from_user ||= {})[canon] = value
+      @__rh_noting_set[canon] = true if @__rh_noting_set
+      nil
+    end
+
+    def _rh_note_indexed_user_input(key, value)
+      canon = self.class._resolve_attribute_alias(key.to_s)
+      _rh_note_user_input(canon, value) if has_attribute?(canon.to_sym)
+      nil
+    end
+
+    def changed_attribute_names_to_save
+      changes_to_save.keys
+    end
+
+    def attribute_came_from_user?(attr_name)
+      key = self.class._resolve_attribute_alias(attr_name.to_s)
+      return true if @__rh_from_user && @__rh_from_user.key?(key)
+      attribute_changed?(key)
+    end
+
     # Rails' `ActiveModel::AttributeMethods::BeforeTypeCast#read_attribute_before_type_cast`:
-    # returns the raw stored ivar (`@<attr>_raw` for temporal columns, `@<attr>`
-    # for serialized / rich-text columns like `ActionText::RichText#body`, or
-    # `self[attr]` fallback) before type-casting wrappers like `ActionText::Content`.
+    # returns the raw user-supplied value when recorded via `new` / `assign_attributes` /
+    # `write_attribute` / synthesized column setters, falling back to `@<attr>_raw`,
+    # `@<attr>`, or `self[attr]`.
     def read_attribute_before_type_cast(attr_name)
-      key = attr_name.to_s
+      key = self.class._resolve_attribute_alias(attr_name.to_s)
+      return @__rh_from_user[key] if @__rh_from_user && @__rh_from_user.key?(key)
+      __send__(:"_take_late_#{key}") if instance_variable_get(:"@__late_#{key}")
       raw_ivar = :"@#{key}_raw"
       return instance_variable_get(raw_ivar) if instance_variable_defined?(raw_ivar)
       ivar = :"@#{key}"
@@ -1950,11 +2077,13 @@ module ActiveRecord
         if init_params.length >= 2 && init_params[1][1] == :defer_initialize_callbacks
           obj = allocate
           obj.send(:initialize, ActiveRecord::Base::EMPTY_ATTRS, true)
+          obj._drop_late_defaults
           obj.attributes.freeze
         elsif init_params == [[:opt, :attrs]]
           obj = allocate
           obj.define_singleton_method(:after_initialize) { nil }
           obj.send(:initialize, ActiveRecord::Base::EMPTY_ATTRS)
+          obj._drop_late_defaults
           obj.attributes.freeze
         else
           ActiveRecord::Base::EMPTY_ATTRS
@@ -1962,6 +2091,30 @@ module ActiveRecord
       rescue StandardError
         ActiveRecord::Base::EMPTY_ATTRS
       end
+    end
+
+    # A model with an `attribute` default run at its first read defines its own: not run at all, as what a new record's
+    # changes are read against has none of its own.
+    def _drop_late_defaults
+      nil
+    end
+
+    # `Marshal` asks before it writes a record's ivars: each copy would run its own.
+    def respond_to_missing?(name, include_private = false)
+      _take_late_defaults if name == :marshal_dump
+      super
+    end
+
+    # Not left to a read of the frozen record, which could not keep them.
+    def freeze
+      _take_late_defaults
+      super
+    end
+
+    # A clone that shares its original's attributes shares a default that waits too; another would run it once more.
+    def clone(freeze: nil)
+      _take_late_defaults unless respond_to?(:__share_columns)
+      super
     end
 
     SCALAR_DIRTY_KINDS = {
@@ -2139,8 +2292,7 @@ module ActiveRecord
       @__before_last_save = previous
       @__last_saved_attributes = _attributes_snapshot
       _reread_held_columns
-      @__rh_raw_row = nil
-      @__rh_raw_cols = nil
+      _clear_lazy_dirty
       @__touched_updated_at = nil
       @__unloaded_writes = nil
       @__forced_changes = nil
@@ -2537,8 +2689,33 @@ module ActiveRecord
       @__selected_aliases = nil
       @__rh_alias0_key = nil
       @__rh_alias0_val = nil
+      @__rh_from_user = nil
       _rh_set_batch_peers(nil)
       super
+    end
+
+    def _assign_attributes_hash(attributes)
+      return super unless Base.rh_track_user_input && attributes.is_a?(Hash) && !attributes.empty?
+      prev = @__rh_noting_set
+      noted = {}
+      @__rh_noting_set = noted
+      begin
+        res = super
+      ensure
+        @__rh_noting_set = prev
+      end
+      fu = (@__rh_from_user ||= {})
+      attributes.each do |name, value|
+        canon = self.class._resolve_attribute_alias(name.to_s)
+        fu[canon] = value if !noted.key?(canon) && has_attribute?(canon.to_sym)
+      end
+      res
+    end
+
+    def write_attribute(name, value)
+      res = super
+      _rh_note_user_input(name, value) if Base.rh_track_user_input
+      res
     end
 
     def has_attribute?(name)
@@ -2570,6 +2747,15 @@ module ActiveRecord
         unless selected.nil?
           return selected[key] if selected.key?(key)
         end
+        if key.end_with?("_came_from_user?")
+          base = key.delete_suffix("_came_from_user?")
+          canon = self.class._resolve_attribute_alias(base).to_sym
+          return attribute_came_from_user?(base) if has_attribute?(canon)
+        elsif key.end_with?("_before_type_cast")
+          base = key.delete_suffix("_before_type_cast")
+          canon = self.class._resolve_attribute_alias(base).to_sym
+          return read_attribute_before_type_cast(base) if has_attribute?(canon)
+        end
       end
       super
     end
@@ -2578,7 +2764,15 @@ module ActiveRecord
       key = name.is_a?(Symbol) ? name.name : name.to_s
       return true if @__rh_alias0_key == key
       selected = @__selected_aliases
-      (!selected.nil? && selected.key?(key)) || super
+      return true if !selected.nil? && selected.key?(key)
+      if key.end_with?("_came_from_user?")
+        canon = self.class._resolve_attribute_alias(key.delete_suffix("_came_from_user?")).to_sym
+        return true if has_attribute?(canon)
+      elsif key.end_with?("_before_type_cast")
+        canon = self.class._resolve_attribute_alias(key.delete_suffix("_before_type_cast")).to_sym
+        return true if has_attribute?(canon)
+      end
+      super
     end
   end
   Base.prepend(DynamicSelectedAliases)
@@ -4449,6 +4643,7 @@ module ActiveRecord
     end
 
     def inspect
+      _take_late_defaults
       filters = self.class.filter_attributes
       return super if filters.nil? || filters.empty?
       attrs = attributes

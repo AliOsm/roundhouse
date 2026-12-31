@@ -68,7 +68,7 @@ end
         app.library_classes.push(lc);
     }
     Analyzer::new(&app).analyze(&mut app);
-    apply_has_one_builder_lowering(&mut app);
+    apply_has_one_builder_lowering(&mut app, true);
     // Models AND library classes: the explicit-receiver sites live in a
     // library class, the implicit-self one in the model's own body.
     emit_library(&app)

@@ -253,11 +253,12 @@ module ActionView
       ?String entry
     ) -> String
   
-    def self.importmap_tags: (String json, Array[String] preloads, String imports) -> String
-    def self.importmap_tags_for: (String json, Array[String] paths, String named, String entry) -> String
+    def self.importmap_tags: (String json, Array[String] links, String imports) -> String
+    def self.importmap_tags_for: (String json, Array[String] links, String named, String entry) -> String
     def self.importmap_json_tag: (String json) -> String
     def self.importmap_preload_tags: (Array[String] paths) -> String
-    def self.importmap_preload_tags_for: (Array[String] paths, String named, String entry) -> String
+    def self.importmap_link_tags: (Array[String] links) -> String
+    def self.importmap_link_tags_for: (Array[String] links, String named, String entry) -> String
     def self.importmap_module_tag: (String imports) -> String
     def self.importmap_nonce_attr: () -> String
   
@@ -369,6 +370,11 @@ module ActionView
     # Rails' ERB::Util.xml_name_escape on an attribute name (ASCII
     # rule exact; a non-ASCII character becomes "_").
     def self.xml_name_escape: (String name) -> String
+    def self.haml_attrs: (Hash[Symbol, untyped] attrs) -> String
+    def self.haml_merge: (Hash[Symbol, untyped] first, Hash[Symbol, untyped] rest) -> Hash[Symbol, untyped]
+    def self.haml_attr: (String name, untyped v) -> String
+    def self.haml_attr_name: (String name) -> String
+    def self.haml_boolean_attr?: (String name) -> bool
     def self.haml_class: (String static_classes, untyped value) -> String
     def self.haml_id: (String static_id, untyped value) -> String
 

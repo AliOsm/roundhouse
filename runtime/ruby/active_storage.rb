@@ -2199,7 +2199,7 @@ module RouteHelpers
   end
 
   def self.rails_direct_uploads_url
-    rails_direct_uploads_path
+    "#{Rails.application.request_url_protocol}#{Rails.application.request_url_host}#{rails_direct_uploads_path}"
   end
 
   def self.rails_blob_url(model, disposition: nil, only_path: nil)

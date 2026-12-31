@@ -1556,15 +1556,15 @@ module ActionView
     end
 
     # The import map's tags where the call or the map asks for more than `javascript_importmap_tags` above writes: the JSON,
-    # the paths to preload and the `import` lines are the caller's.
-    def self.importmap_tags(json, preloads, imports)
-      importmap_json_tag(json) + "\n" + importmap_preload_tags(preloads) + "\n" + importmap_module_tag(imports)
+    # the links to preload and the `import` lines are the caller's.
+    def self.importmap_tags(json, links, imports)
+      importmap_json_tag(json) + "\n" + importmap_link_tags(links) + "\n" + importmap_module_tag(imports)
     end
 
-    # `named` holds a line for each entry point a path is preloaded for, the entry point and the path, and `*` for all of them.
-    # Not a list beside `paths`: no way to walk two at once emits for every target.
-    def self.importmap_tags_for(json, paths, named, entry)
-      importmap_json_tag(json) + "\n" + importmap_preload_tags_for(paths, named, entry) + "\n" + importmap_module_tag(%(import "#{entry}"))
+    # `named` holds a line for each entry point a link is written for, the entry point and the link, and `*` for all of them.
+    # Not a list beside `links`: no way to walk two at once emits for every target.
+    def self.importmap_tags_for(json, links, named, entry)
+      importmap_json_tag(json) + "\n" + importmap_link_tags_for(links, named, entry) + "\n" + importmap_module_tag(%(import "#{entry}"))
     end
 
     def self.importmap_json_tag(json)
@@ -1576,12 +1576,18 @@ module ActionView
       paths.map { |path| %(<link rel="modulepreload" href="#{attr_escape(path)}") + attr + ">" }.join("\n")
     end
 
-    def self.importmap_preload_tags_for(paths, named, entry)
+    # A pin's links, escaped where they were written; the tab stands for the nonce, which Rails puts before `integrity`.
+    def self.importmap_link_tags(links)
+      attr = importmap_nonce_attr
+      links.map { |link| %(<link rel="modulepreload" href=") + link.gsub("\t", attr) }.join("\n")
+    end
+
+    def self.importmap_link_tags_for(links, named, entry)
       chosen = []
-      paths.each do |path|
-        chosen << path if named.include?("\n#{entry} #{path}\n") || named.include?("\n* #{path}\n")
+      links.each do |link|
+        chosen << link if named.include?("\n#{entry} #{link}\n") || named.include?("\n* #{link}\n")
       end
-      importmap_preload_tags(chosen)
+      importmap_link_tags(chosen)
     end
 
     def self.importmap_module_tag(imports)
@@ -2675,9 +2681,64 @@ module ActionView
       tokens.join(" ")
     end
 
+    # One HAML tag's attributes, as haml 7.5.2 writes them. The names come sorted; a list, a nested Hash and names only the
+    # page knows are for `runtime/gems/haml`, which the strict targets don't load.
+    def self.haml_attrs(attrs)
+      out = ""
+      attrs.each do |k, v|
+        name = k.to_s
+        if v.is_a?(Hash)
+          v.each do |inner_k, inner_v|
+            out = out + haml_attr(k.to_s + "-" + inner_k.to_s.tr("_", "-"), inner_v)
+          end
+        else
+          out = out + haml_attr(name, v)
+        end
+      end
+      out
+    end
+
+    # Not a class or an id in both, which only `runtime/gems/haml` puts together.
+    def self.haml_merge(first, rest)
+      first.merge(rest)
+    end
+
+    def self.haml_attr(given, v)
+      name = haml_attr_name(given)
+      return "" if name == ""
+      return haml_boolean_attr?(name) ? "" : " #{name}=\"\"" if v.nil?
+      if haml_boolean_attr?(name)
+        return "" if v.is_a?(FalseClass)
+        return " #{name}" if v.is_a?(TrueClass)
+      end
+      return " #{name}=\"\"" if v.is_a?(FalseClass) && (name == "class" || name == "id")
+      " #{name}=\"#{attr_escape(v.to_s)}\""
+    end
+
+    # Not as haml writes it where the name would end early: a key is data too, and could open another attribute.
+    def self.haml_attr_name(name)
+      return name unless name.include?(" ") || name.include?(">") || name.include?("\"") || name.include?("'") ||
+                         name.include?("<") || name.include?("/") || name.include?("=") || name.include?("\n") ||
+                         name.include?("\t") || name.include?("\r") || name.include?("\f")
+      xml_name_escape(name)
+    end
+
+    # Haml's own list, which isn't Rails': `download` is there, `nomodule` isn't.
+    def self.haml_boolean_attr?(name)
+      name == "disabled" || name == "readonly" || name == "multiple" || name == "checked" || name == "autobuffer" ||
+        name == "autoplay" || name == "controls" || name == "loop" || name == "selected" || name == "hidden" ||
+        name == "scoped" || name == "async" || name == "defer" || name == "reversed" || name == "ismap" ||
+        name == "seamless" || name == "muted" || name == "required" || name == "autofocus" || name == "novalidate" ||
+        name == "formnovalidate" || name == "open" || name == "pubdate" || name == "itemscope" ||
+        name == "allowfullscreen" || name == "default" || name == "inert" || name == "sortable" ||
+        name == "truespeed" || name == "typemustmatch" || name == "download" ||
+        name == "data" || name == "aria" || name.start_with?("data-") || name.start_with?("aria-")
+    end
+
     # Not without the "_" for an empty value: Haml 7.5.1 leaves out nil and false alone.
     def self.haml_id(static_id, value)
       return static_id if value.nil? || value.is_a?(FalseClass)
+      return value.to_s if static_id == ""
       static_id + "_" + value.to_s
     end
 

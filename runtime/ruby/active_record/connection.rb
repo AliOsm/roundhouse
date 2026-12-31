@@ -230,6 +230,11 @@ module ActiveRecord
     def after_commit(work)
       ActiveRecord::Base._after_commit(work)
     end
+
+    def open?
+      depth = Db._txn_depth
+      depth > 0 && ActiveRecord::Base._txn_parent_joinable?(depth)
+    end
   end
 
   class EnlistedRecord
@@ -751,7 +756,8 @@ module ActiveRecord
 
     def create_or_find_by(conditions, &block)
       refuse_unsaved_owner
-      created = build(conditions)
+      # Not `build` where no association's: the block is given the record as `new` left it.
+      created = list_owner.nil? ? new_in_scope(conditions) : build(conditions)
       begin
         model.transaction(requires_new: true) do
           yield created if block_given?
@@ -766,7 +772,8 @@ module ActiveRecord
 
     def create_or_find_by!(conditions, &block)
       refuse_unsaved_owner
-      created = build(conditions)
+      # Not `build` where no association's: the block is given the record as `new` left it.
+      created = list_owner.nil? ? new_in_scope(conditions) : build(conditions)
       begin
         model.transaction(requires_new: true) do
           yield created if block_given?
@@ -888,6 +895,19 @@ module ActiveRecord
     def _assign_unlisted_attribute(name, value)
       _assign_mass_attribute(name.to_s, value)
       nil
+    end
+
+    # What `new` or `update` was given with the names as Symbols: of a name given as a String too the last stands, in its
+    # own place. The CRuby overlay's keeps both.
+    def _given_by_symbol(attrs)
+      return attrs unless attrs.is_a?(Hash)
+      given = {}
+      attrs.each do |name, value|
+        key = name.to_s.to_sym
+        given.delete(key)
+        given[key] = value
+      end
+      given
     end
 
     # Each name `new` was given, in turn, with the Hash that has its value.
@@ -3046,11 +3066,15 @@ module ActiveRecord
       @_save_halted = false
       saved = false
       refused = false
-      self.class.transaction do
-        _autosave_belongs_to
-        saved = create_or_update
-        refused = !saved
-        raise ActiveRecord::Rollback unless saved
+      begin
+        self.class.transaction do
+          _autosave_belongs_to
+          saved = create_or_update
+          refused = !saved
+          raise ActiveRecord::Rollback unless saved
+        end
+      ensure
+        _take_late_defaults unless saved
       end
       raise RecordNotSaved.new("Failed to save the record", self) if refused
       saved ? true : nil
@@ -3068,18 +3092,24 @@ module ActiveRecord
     def save(validate: true, context: nil)
       status = false
       @_save_halted = false
-      self.class.transaction do
-        begin
-          # Ahead of valid?, as base.rb's save explains.
-          _autosave_belongs_to
-          ok = validate ? (context.nil? ? valid? : valid?(context)) : true
-          status = ok ? create_or_update : false
-        rescue ActiveRecord::RecordInvalid
-          # Rails' save answers false for a RecordInvalid raised inside its transaction (an associated record's save
-          # after the owner's), rolled back. Not one an after_commit raises: the transaction has committed by then.
-          status = false
+      begin
+        self.class.transaction do
+          begin
+            # Ahead of valid?, as base.rb's save explains.
+            _autosave_belongs_to
+            ok = validate ? (context.nil? ? valid? : valid?(context)) : true
+            status = ok ? create_or_update : false
+          rescue ActiveRecord::RecordInvalid
+            # Rails' save answers false for a RecordInvalid raised inside its transaction (an associated record's save
+            # after the owner's), rolled back. Not one an after_commit raises: the transaction has committed by then.
+            status = false
+          end
+          raise ActiveRecord::Rollback unless status
         end
-        raise ActiveRecord::Rollback unless status
+      ensure
+        # Rails puts the attributes back as they were, which runs the defaults still waiting, where a callback raises
+        # too: after the rollback, which would undo what a default writes.
+        _take_late_defaults unless status
       end
       status
     end
@@ -3144,14 +3174,18 @@ module ActiveRecord
     def save_after_validation
       status = false
       @_save_halted = false
-      self.class.transaction do
-        begin
-          _autosave_belongs_to
-          status = create_or_update
-        rescue ActiveRecord::RecordInvalid
-          status = false
+      begin
+        self.class.transaction do
+          begin
+            _autosave_belongs_to
+            status = create_or_update
+          rescue ActiveRecord::RecordInvalid
+            status = false
+          end
+          raise ActiveRecord::Rollback unless status
         end
-        raise ActiveRecord::Rollback unless status
+      ensure
+        _take_late_defaults unless status
       end
       status
     end
@@ -3163,10 +3197,14 @@ module ActiveRecord
     def save_after_validation!
       @_save_halted = false
       status = false
-      self.class.transaction do
-        _autosave_belongs_to
-        status = create_or_update
-        raise ActiveRecord::Rollback unless status
+      begin
+        self.class.transaction do
+          _autosave_belongs_to
+          status = create_or_update
+          raise ActiveRecord::Rollback unless status
+        end
+      ensure
+        _take_late_defaults unless status
       end
       raise RecordNotSaved.new("Failed to save the record", self) unless status
       self
@@ -3204,7 +3242,7 @@ module ActiveRecord
         # Rails stamps `updated_at` only when the save writes something
         # (`should_record_timestamps?`), and with nothing pending the
         # UPDATE itself is skipped.
-        fill_timestamps(false) if stamps_timestamps? && changed?
+        fill_timestamps(false) if stamps_timestamps? && has_changes_to_save?
         _adapter_update
         _enlist_write(1)
         __track_saved_changes(was_new)
@@ -3863,6 +3901,11 @@ module ActiveRecord
 
     # A model with a JSON column defines its own; an update reaches it through `attributes`, which Dirty reads.
     def _settle_held_columns
+      nil
+    end
+
+    # A model with an `attribute` default run at its first read defines its own: each not run yet, run now.
+    def _take_late_defaults
       nil
     end
 

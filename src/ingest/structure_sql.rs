@@ -445,10 +445,17 @@ fn parse_column_def(
     let generated_int4_compatible =
         has_nonportable_int4_source_type(type_phrase).then_some(false);
 
+    let declared_serial = {
+        let (base, _, _) = strip_parens_capture_nums(element_phrase.unwrap_or(type_phrase));
+        let leaf = base.rsplit_once('.').map_or(base.as_str(), |(_, n)| n);
+        !array && matches!(leaf, "serial" | "serial4" | "bigserial" | "serial8")
+    };
+    let serial = declared_serial && default.is_none();
+
     Ok(Some(Column {
         name: Symbol::from(col_name),
         col_type,
-        nullable,
+        nullable: nullable && !declared_serial,
         default,
         default_expression: None,
         legacy_default_persistence: false,
@@ -465,6 +472,7 @@ fn parse_column_def(
         array_stored: false,
         unset_until_assigned: false,
         collated: top_level_words(modifiers).iter().any(|(_, word)| word == "COLLATE"),
+        serial,
     }))
 }
 
@@ -991,6 +999,7 @@ fn handle_alter_column_default(after: &str, words: &[(usize, String)], table_sym
     if col.col_type == ColumnType::Hstore {
         col.default = hstore_default(&after[expr_start..], file, table_sym.as_str(), &col_name)?;
     } else if let Some(value) = try_read_string_literal(after, expr_start) {
+        col.serial = false;
         col.default = if col.array { array_default_json(&value, &col.col_type) } else { Some(value) };
     }
     Ok(())

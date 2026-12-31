@@ -267,6 +267,14 @@ mod importmap_nonce;
 mod importmap_preloads_app;
 #[path = "spinel_toolchain/importmap_preloads.rs"]
 mod importmap_preloads;
+#[path = "support/importmap_map_app.rs"]
+mod importmap_map_app;
+#[path = "spinel_toolchain/importmap_map.rs"]
+mod importmap_map;
+#[path = "support/asset_host_app.rs"]
+mod asset_host_app;
+#[path = "spinel_toolchain/asset_host.rs"]
+mod asset_host;
 #[path = "support/command_argument_parens_app.rs"]
 mod command_argument_parens_app;
 #[path = "spinel_toolchain/command_argument_parens.rs"]
@@ -1201,6 +1209,10 @@ mod sti_subclass_associations;
 mod paginate_array_app;
 #[path = "spinel_toolchain/paginate_array.rs"]
 mod paginate_array;
+#[path = "support/turbo_frame_splat_app.rs"]
+mod turbo_frame_splat_app;
+#[path = "spinel_toolchain/turbo_frame_splat.rs"]
+mod turbo_frame_splat;
 #[path = "support/sti_with_options_app.rs"]
 mod sti_with_options_app;
 #[path = "spinel_toolchain/sti_with_options.rs"]
@@ -2273,6 +2285,10 @@ mod attribute_column_type;
 mod temporal_column_default_app;
 #[path = "spinel_toolchain/temporal_column_default.rs"]
 mod temporal_column_default;
+#[path = "support/haml_forms_app.rs"]
+mod haml_forms_app;
+#[path = "spinel_toolchain/haml_forms.rs"]
+mod haml_forms;
 #[path = "support/haml_attributes_app.rs"]
 mod haml_attributes_app;
 #[path = "spinel_toolchain/haml_attributes.rs"]

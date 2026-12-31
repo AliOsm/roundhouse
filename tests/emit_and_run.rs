@@ -457,6 +457,8 @@ mod hstore_fixtures;
 mod hstore_records;
 #[path = "emit_and_run/attribute_writes.rs"]
 mod attribute_writes;
+#[path = "emit_and_run/late_defaults.rs"]
+mod late_defaults;
 #[path = "emit_and_run/store_accessor.rs"]
 mod store_accessor;
 #[path = "emit_and_run/rspec_specs.rs"]
@@ -1486,6 +1488,8 @@ mod cross_class_constants;
 mod regex_literal_hash_guard;
 #[path = "emit_and_run/stdlib_values.rs"]
 mod stdlib_values;
+#[path = "emit_and_run/process_wnohang.rs"]
+mod process_wnohang;
 #[path = "emit_and_run/numericality_allow_nil_blank.rs"]
 mod numericality_allow_nil_blank;
 #[path = "emit_and_run/stdlib_email_regexp.rs"]
@@ -4967,7 +4971,7 @@ fn builtin_cable_mount_runs_with_supported_sibling_routes() {
     emit_and_run::real_blog()
         .write("app/channels/application_cable/connection.rb", "module ApplicationCable\n  class Connection < ActionCable::Connection::Base\n    def connect\n      reject_unauthorized_connection\n    end\n  end\nend\n")
         .write("app/controllers/widgets_controller.rb", "class WidgetsController < ActionController::Base\n  def index\n    render plain: 'widgets'\n  end\nend\n")
-        .write("config/routes.rb", "Rails.application.routes.draw do\n  get '/widgets', to: 'widgets#index'\n  mount ActionCable.server => '/cable'\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  get '/widgets', to: 'widgets#index'\n  resources(:articles) { resources :comments }\n  mount ActionCable.server => '/cable'\nend\n")
         .run_ruby(r##"
 require "rack"
 require "rack/mock"
@@ -17994,6 +17998,12 @@ mod helper_escaping_app;
 mod errors_by_name_app;
 #[path = "emit_and_run/errors_by_name.rs"]
 mod errors_by_name;
+#[path = "support/turbo_frame_splat_app.rs"]
+mod turbo_frame_splat_app;
+#[path = "emit_and_run/turbo_frame_splat.rs"]
+mod turbo_frame_splat;
+#[path = "emit_and_run/undefined_view_helper.rs"]
+mod undefined_view_helper;
 #[path = "emit_and_run/helper_escaping.rs"]
 mod helper_escaping;
 #[path = "emit_and_run/class_body_unknown_call.rs"]
@@ -22822,6 +22832,14 @@ mod importmap_nonce;
 mod importmap_preloads_app;
 #[path = "emit_and_run/importmap_preloads.rs"]
 mod importmap_preloads;
+#[path = "support/importmap_map_app.rs"]
+mod importmap_map_app;
+#[path = "emit_and_run/importmap_map.rs"]
+mod importmap_map;
+#[path = "support/asset_host_app.rs"]
+mod asset_host_app;
+#[path = "emit_and_run/asset_host.rs"]
+mod asset_host;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]
@@ -23265,6 +23283,8 @@ mod boolop_precedence;
 mod concern_marker_then_copy;
 #[path = "emit_and_run/concern_extend_order.rs"]
 mod concern_extend_order;
+#[path = "emit_and_run/class_methods_aliases.rs"]
+mod class_methods_aliases;
 #[path = "emit_and_run/concern_with_options.rs"]
 mod concern_with_options;
 
@@ -25873,6 +25893,10 @@ mod attribute_column_type;
 mod temporal_column_default_app;
 #[path = "emit_and_run/temporal_column_default.rs"]
 mod temporal_column_default;
+#[path = "support/haml_forms_app.rs"]
+mod haml_forms_app;
+#[path = "emit_and_run/haml_forms.rs"]
+mod haml_forms;
 #[path = "support/haml_attributes_app.rs"]
 mod haml_attributes_app;
 #[path = "emit_and_run/haml_attributes.rs"]
