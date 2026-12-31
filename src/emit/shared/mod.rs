@@ -44,3 +44,15 @@ pub(crate) fn class_param_name(binder: &crate::ty::ClassParams, index: usize) ->
         format!("__RhParam{index}")
     }
 }
+
+/// Before nominal bounds were recognized, the entire constrained
+/// declaration was gradual. Preserve that contract on backends without
+/// class generics, including unbounded siblings in the same declaration.
+/// Plain, unconstrained generics still reach the existing diagnostic.
+pub(crate) fn gradual_bound(ty: &crate::ty::Ty) -> &crate::ty::Ty {
+    use crate::ty::Ty;
+    match ty {
+        Ty::TypeParam { binder, .. } if !binder.upper_bounds.is_empty() => &Ty::Untyped,
+        _ => ty,
+    }
+}
