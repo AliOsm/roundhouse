@@ -5542,6 +5542,7 @@ fn target_files_inner(
     report_spinel_unknown_gem_constants(app, target);
     report_spinel_ported_release(app, target);
     report_spinel_gem_package_settings(app, target);
+    report_spinel_resize_to_fill(app, target);
     report_model_attribute_defaults(app, target);
     report_builtin_aliases(app, target);
     report_dynamic_association_joins(app, target);
@@ -7510,7 +7511,7 @@ fn ruby_family_runtime_files(
     // The image processor over the ruby-vips GEM when the app declares
     // variants (`apply_image_processor_wiring`); the Gemfile line is
     // `apply_runtime_gem_wiring`'s, off the same marker.
-    apply_image_processor_wiring(&mut files)?;
+    apply_image_processor_wiring(&mut files, true)?;
 
     // Same swap as db.rb below: the flat walk picked up BOTH halves of
     // the keyed-digest split, and the CRuby/JRuby trees want the OpenSSL
@@ -14599,6 +14600,56 @@ fn report_spinel_gem_package_settings(app: &App, target: BuildTarget) {
     }
 }
 
+fn report_spinel_resize_to_fill(app: &App, target: BuildTarget) {
+    if !matches!(target, BuildTarget::Spinel) {
+        return;
+    }
+    for model in &app.models {
+        for (span, attr, variant_name) in crate::lower::attached::model_fill_variants(model) {
+            crate::emit::diagnostics::report_unsupported(
+                span,
+                "spinel",
+                "ActiveStorage resize_to_fill variant",
+                format!(
+                    "`{}` on `{}#{}` uses `resize_to_fill:`, which spinel-ruby-vips does not yet support (`crop: :centre`)",
+                    variant_name,
+                    model.name.0.as_str(),
+                    attr.as_str(),
+                ),
+            );
+        }
+    }
+    fn walk_inline_fill(e: &crate::expr::Expr) {
+        if let crate::expr::ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
+            && method.as_str() == "new"
+            && args.len() >= 5
+            && matches!(
+                &*recv.node,
+                crate::expr::ExprNode::Const { path }
+                    if path.len() == 2 && path[0].as_str() == "ActiveStorage" && path[1].as_str() == "Variation"
+            )
+            && matches!(
+                &*args[0].node,
+                crate::expr::ExprNode::Lit { value: crate::expr::Literal::Str { value } } if value.is_empty()
+            )
+            && matches!(
+                &*args[4].node,
+                crate::expr::ExprNode::Lit { value: crate::expr::Literal::Str { value } } if value == "fill"
+            )
+        {
+            crate::emit::diagnostics::report_unsupported(
+                e.span,
+                "spinel",
+                "ActiveStorage resize_to_fill variant",
+                "inline `resize_to_fill:` variant is not yet supported by spinel-ruby-vips (`crop: :centre`)"
+                    .to_string(),
+            );
+        }
+        e.node.for_each_child(&mut walk_inline_fill);
+    }
+    crate::lower::for_each_emit_body_ref(app, &mut walk_inline_fill);
+}
+
 fn apply_gem_packages(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
     const ANCHOR: &str = "require_relative \"runtime/request_hooks\"\n";
     let Some(lock) = app.gem_lock.as_ref() else { return Ok(()) };
@@ -18984,12 +19035,18 @@ fn app_declares_variants(files: &[(String, String)]) -> bool {
 /// the other; the manifest / Gemfile half is each caller's, since the
 /// dependency is spelled differently in each. Same grain as the
 /// bcrypt façade: whole-file, one require anchor either way.
-fn apply_image_processor_wiring(files: &mut [(String, String)]) -> Result<bool, String> {
+fn apply_image_processor_wiring(files: &mut [(String, String)], include_fill: bool) -> Result<bool, String> {
     if !app_declares_variants(files) {
         return Ok(false);
     }
-    let real = crate::runtime_files::read_to_string("runtime/spinel/facades/active_storage_processor_vips.rb")
+    let mut real = crate::runtime_files::read_to_string("runtime/spinel/facades/active_storage_processor_vips.rb")
         .map_err(|e| format!("read runtime/spinel/facades/active_storage_processor_vips.rb: {e}"))?;
+    if include_fill {
+        let fill = crate::runtime_files::read_to_string("runtime/spinel/facades/active_storage_processor_fill_cruby.rb")
+            .map_err(|e| format!("read runtime/spinel/facades/active_storage_processor_fill_cruby.rb: {e}"))?;
+        real.push('\n');
+        real.push_str(&fill);
+    }
     let stub = files
         .iter_mut()
         .find(|(p, _)| p == "runtime/active_storage_processor.rb")
@@ -19381,7 +19438,7 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
     // it below, in the same git form bcrypt uses and for the same
     // reason (matz/spin-index#7 is the registration).
     // An app that draws with vips itself (lobsters' StoryImage) needs the package too.
-    let needs_vips = apply_image_processor_wiring(&mut files)?
+    let needs_vips = apply_image_processor_wiring(&mut files, false)?
         || files.iter().any(|(p, c)| p.starts_with("app/") && p.ends_with(".rb") && names_constant(c, "Vips"));
 
     write_bundled_requires(&mut files);
@@ -23958,6 +24015,26 @@ mod tests {
             !processor.contains("alias_method :"),
             "wrapping the Ruby finder in place re-enters the wrapper on the spinel package:\n{processor}"
         );
+        assert!(
+            !processor.contains("Vips::Image.thumbnail_buffer(data, variation.width, height: variation.height, crop: :centre)"),
+            "spinel processor must omit the CRuby/JRuby transform_fill reopen:\n{processor}"
+        );
+        let mut cruby_files = base(
+            "class User\n  def avatar\n    ActiveStorage::Attached.new(\"User\", @id, \"avatar\", \
+             [ActiveStorage::Variation.new(\"square\", 512, 512, \"webp\", \"fill\", true, 80, nil)], self)\n  end\nend\n",
+        );
+        assert!(apply_image_processor_wiring(&mut cruby_files, true).unwrap());
+        let cruby_processor = get(&cruby_files, "runtime/active_storage_processor.rb");
+        assert!(
+            cruby_processor.contains("Vips::Image.thumbnail_buffer(data, variation.width, height: variation.height, crop: :centre)"),
+            "CRuby/JRuby processor must append transform_fill with crop: :centre:\n{cruby_processor}"
+        );
+        let default_pos = cruby_processor.find("raise NotImplementedError").unwrap();
+        let reopen_pos = cruby_processor.find("Vips::Image.thumbnail_buffer(data, variation.width, height: variation.height, crop: :centre)").unwrap();
+        assert!(
+            reopen_pos > default_pos,
+            "transform_fill reopen must follow the raising default:\n{cruby_processor}"
+        );
         let manifest = get(&with, "spin.toml");
         assert!(manifest.contains("[dependencies]\n"), "{manifest}");
         assert!(
@@ -23971,6 +24048,92 @@ mod tests {
         .unwrap();
         assert_eq!(get(&without, "runtime/active_storage_processor.rb"), "# stub\n");
         assert!(!get(&without, "spin.toml").contains("ruby-vips"));
+    }
+
+    #[test]
+    fn spinel_refuses_resize_to_fill_but_accepts_saver_limit_preprocessed_and_constants() {
+        let schema = r#"ActiveRecord::Schema.define do
+  create_table "videos", force: :cascade do |t|
+    t.string "title"
+  end
+  create_table "active_storage_blobs", force: :cascade do |t|
+    t.string "key", null: false
+    t.string "filename", null: false
+    t.string "content_type"
+    t.text "metadata"
+    t.string "service_name", null: false
+    t.bigint "byte_size", null: false
+    t.string "checksum"
+    t.datetime "created_at", null: false
+  end
+  create_table "active_storage_attachments", force: :cascade do |t|
+    t.string "name", null: false
+    t.string "record_type", null: false
+    t.bigint "record_id", null: false
+    t.bigint "blob_id", null: false
+    t.datetime "created_at", null: false
+  end
+  create_table "active_storage_variant_records", force: :cascade do |t|
+    t.integer "blob_id", null: false
+    t.string "variation_digest", null: false
+  end
+end
+"#;
+        let run_app = |model_src: &str, target: BuildTarget| {
+            let tree = [
+                ("db/schema.rb", schema),
+                (
+                    "app/models/application_record.rb",
+                    "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+                ),
+                ("app/models/video.rb", model_src),
+                ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+            ]
+            .into_iter()
+            .map(|(path, text)| (PathBuf::from(path), text.as_bytes().to_vec()))
+            .collect();
+            let mut app = crate::ingest::ingest_app_from_tree(tree).expect("ingest");
+            crate::session::analyze_and_lower(&mut app);
+            let (_, diags) = emit::diagnostics::scope(|| report_spinel_resize_to_fill(&app, target));
+            diags
+        };
+
+        let fill_model = r#"class Video < ApplicationRecord
+  PLAYER_SIZE = [1280, 720].freeze
+  has_one_attached :thumbnail do |attachable|
+    attachable.variant :player, resize_to_fill: PLAYER_SIZE, format: :webp, saver: { strip: true, quality: 80 }, preprocessed: true
+  end
+
+  def inline_fill
+    thumbnail.variant(resize_to_fill: [100, 100], format: :webp)
+  end
+end
+"#;
+        let spinel_diags = run_app(fill_model, BuildTarget::Spinel);
+        assert_eq!(spinel_diags.len(), 2, "expected declared + inline fill refusals: {spinel_diags:?}");
+        for d in &spinel_diags {
+            assert!(
+                matches!(
+                    &d.kind,
+                    crate::diagnostic::DiagnosticKind::Unsupported { target: Some(t), construct, .. }
+                        if t.as_str() == "spinel" && construct.as_str() == "ActiveStorage resize_to_fill variant"
+                ),
+                "unexpected diagnostic: {d:?}"
+            );
+        }
+        assert!(run_app(fill_model, BuildTarget::Ruby).is_empty());
+
+        let limit_model = r#"class Video < ApplicationRecord
+  CARD_SIZE = [320, 180].freeze
+  has_one_attached :thumbnail do |attachable|
+    attachable.variant :card, resize_to_limit: CARD_SIZE, format: :webp, saver: { strip: true, quality: 80 }, preprocessed: true
+  end
+end
+"#;
+        assert!(
+            run_app(limit_model, BuildTarget::Spinel).is_empty(),
+            "Spinel must accept resize_to_limit + saver + preprocessed + constant dims"
+        );
     }
 
     /// spinel will not resolve `Set` or `StringIO` without the require,

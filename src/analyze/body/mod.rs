@@ -5016,6 +5016,27 @@ impl<'a> BodyTyper<'a> {
                         return Ty::Union { variants: vec![assoc_refl, Ty::Nil].into() };
                     }
                 }
+                if matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
+                    && self.inquirers.is_some()
+                    && block.is_none()
+                    && recv.is_some()
+                    && matches!(method.as_str(), "reflect_on_all_attachments" | "reflect_on_attachment")
+                    && !self.classes.iter().any(|(id, c)| {
+                        id.0.as_str() != "ActiveRecord::Base"
+                            && (c.source_class_methods.contains(method) || c.source_instance_methods.contains(method))
+                    })
+                {
+                    let att_refl = Ty::Class {
+                        id: ClassId(Symbol::from("ActiveStorage::Reflection::HasAttachedReflection")),
+                        args: vec![].into(),
+                    };
+                    if method.as_str() == "reflect_on_all_attachments" {
+                        return Ty::Array { elem: std::sync::Arc::new(att_refl) };
+                    }
+                    if method.as_str() == "reflect_on_attachment" {
+                        return Ty::Union { variants: vec![att_refl, Ty::Nil].into() };
+                    }
+                }
                 // Kernel#proc / Kernel#lambda with a literal block answer
                 // the Proc that block becomes: the value `->(x) { … }` is,
                 // typed the same way, by the block (core `kernel.rbs`:
