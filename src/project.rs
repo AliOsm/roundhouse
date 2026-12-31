@@ -538,7 +538,7 @@ fn controller_state_ivars(files: &mut [(String, String)]) -> Result<(), String> 
 
 /// The builder of a template not written as text, only where a view makes one.
 fn ship_jbuilder(files: &mut Vec<(String, String)>) -> Result<(), String> {
-    if files.iter().any(|(p, text)| p.starts_with("app/views/") && text.contains("Jbuilder.new")) {
+    if files.iter().any(|(p, text)| p.ends_with(".rb") && !p.starts_with("runtime/") && text.contains("Jbuilder.new")) {
         return Ok(());
     }
     files.retain(|(p, _)| p != "runtime/jbuilder.rb");
@@ -7981,6 +7981,7 @@ fn ruby_family_runtime_files(
     apply_ruby_family_controller_autoloads(&mut files, app);
     apply_cruby_test_support(&mut files, app);
     apply_minitest_mock(&mut files);
+    apply_test_caching(&mut files);
     apply_route_table_root(&mut files, app);
     rack_mounts::apply(&mut files, app, true)?;
     apply_cable_strip(&mut files, app)?;
@@ -12475,6 +12476,17 @@ fn apply_cruby_test_support(files: &mut [(String, String)], app: &App) {
     }
 }
 
+/// The harness turns fragment caching off for every test; an app whose `config/environments/test.rb` says otherwise has it its way.
+fn apply_test_caching(files: &mut [(String, String)]) {
+    let set = files.iter().any(|(path, text)| {
+        path == "config/application.rb"
+            && text.split_once("def action_controller_perform_caching").is_some_and(|(_, body)| body.split("\n    def ").next().is_some_and(|b| b.contains("\"test\"")))
+    });
+    if set && let Some((_, helper)) = files.iter_mut().find(|(p, _)| p == "test/test_helper.rb") {
+        *helper = helper.replacen("\nActionController::Base.perform_caching = false\n", "\n", 1);
+    }
+}
+
 /// `require "minitest/mock"`, which a test file names itself and the emitted one does not carry. The ruby tree's alone: Spinel refuses
 /// a file it cannot load, and with it every test beside the one that mocks.
 fn apply_minitest_mock(files: &mut Vec<(String, String)>) {
@@ -16216,6 +16228,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_pay_demand(&mut files, app)?;
     ship_importmap_map(&mut files, app, cruby)?;
     ship_asset_host(&mut files, app)?;
+    apply_test_caching(&mut files);
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
     drop_solid_queue_standin(app, &mut files);

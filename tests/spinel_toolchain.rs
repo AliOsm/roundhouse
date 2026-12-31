@@ -275,6 +275,10 @@ mod importmap_map;
 mod asset_host_app;
 #[path = "spinel_toolchain/asset_host.rs"]
 mod asset_host;
+#[path = "support/jbuilder_forms_app.rs"]
+mod jbuilder_forms_app;
+#[path = "spinel_toolchain/jbuilder_forms.rs"]
+mod jbuilder_forms;
 #[path = "support/command_argument_parens_app.rs"]
 mod command_argument_parens_app;
 #[path = "spinel_toolchain/command_argument_parens.rs"]
