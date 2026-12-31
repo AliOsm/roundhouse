@@ -614,9 +614,9 @@ mod tests {
         add("Shop::Item", "Base");
         add("Mail::Letter", "Root");
         let surface = Surface { registry: &registry, model_parents: HashMap::default() };
-        assert!(below(&surface, &id("Shop::Item"), &id("Snapshot"), 0));
-        assert!(!below(&surface, &id("Mail::Letter"), &id("Snapshot"), 0));
-        assert!(!below(&surface, &id("Shop::Item"), &id("Mail::Root"), 0));
+        assert!(below(&surface, &id("Shop::Item"), &id("Snapshot"), &mut Default::default()));
+        assert!(!below(&surface, &id("Mail::Letter"), &id("Snapshot"), &mut Default::default()));
+        assert!(!below(&surface, &id("Shop::Item"), &id("Mail::Root"), &mut Default::default()));
     }
 
     #[test]
