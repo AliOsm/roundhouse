@@ -12,6 +12,7 @@ const CONTRACT: &str = include_str!("../../runtime/contracts/active_record.rbs")
 pub const METHODS: &str = "
     initialize _start_lists spawn share_lists where where_args! add_condition
     substitute_binds bound_text push_where_cols own_wheres copy_string_list copy_bool_list copy_cols_list
+    ordered_spawn unloaded_spawn order_sql! own_orders key_order
     first first_row row_at one_row to_a load_records unload_records
     select_sql_with projected_sql append_ordered_window cte_prefix from_source
     quoted_table append_join_where rendered_joins append_group_having
@@ -153,7 +154,7 @@ fn specialize(e: &mut Expr) {
     match &mut *e.node {
         N::Ivar { name } if name.as_str() == "table" => e.ty = Some(Ty::Str),
         N::Send { recv, method, args, .. } => {
-            if matches!(method.as_str(), "_table_sql" | "_columns_sql") {
+            if matches!(method.as_str(), "_table_sql" | "_columns_sql" | "primary_key") {
                 e.ty = Some(Ty::Str)
             }
             if method.as_str() == "clone" && recv.is_none() {
