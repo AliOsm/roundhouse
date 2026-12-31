@@ -6,9 +6,18 @@
 //! <%= render partial: "kaminari/short/paginator", locals: { paginator: Kaminari::Helpers::Paginator.new(@loans.total_pages, …) } %>
 //! ```
 //!
+//! The links to the pages beside it (`link_to_next_page`, `prev_page_url`), the `rel` tags and the caption are written the
+//! same way:
+//!
+//! ```erb
+//! <%= link_to_next_page @loans, "More" %>
+//! <%= @loans.next_page ? link_to("More", Kaminari::Helpers.page_url(request.path, …), rel: "next") : nil %>
+//! ```
+//!
 //! The links keep the request's own path, where Rails takes the first route of the action. Left as written, and so
 //! reported: a call outside a template, a theme only known at run time, `views_prefix:`, `template:`, `paginator_class:`, a
-//! `params:` that names another action, and a route with the page or one of those `params:` in its path.
+//! `params:` that names another action, a route with the page or one of those `params:` in its path, a link's block, and
+//! `page_entries_info` with no `entry_name:`, which only the model's class answers.
 //!
 //! The templates are kaminari-core 1.2.2's, under the licence beside them.
 
@@ -80,23 +89,30 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
             .iter()
             .any(|v| !v.name.as_str().starts_with("kaminari/") && calls(&v.body))
     };
-    if !crate::lower::kaminari::locked(app) || !templated(app) {
+    if !crate::lower::kaminari::locked(app) {
         return;
     }
-    let own = Symbol::from("paginate");
-    if app
-        .library_classes
+    let own = |name: &str| {
+        app.library_classes
+            .iter()
+            .any(|lc| lc.is_module && lc.methods().any(|m| m.name.as_str() == name && m.receiver == crate::dialect::MethodReceiver::Instance))
+    };
+    let links: BTreeSet<&str> = LINKS
         .iter()
-        .any(|lc| lc.is_module && lc.methods().any(|m| m.name == own && m.receiver == crate::dialect::MethodReceiver::Instance))
-    {
+        .map(|(name, _)| *name)
+        .filter(|name| app.views.iter().any(|v| names(&v.body, name)) && !own(name))
+        .collect();
+    let paged = templated(app) && !own("paginate");
+    if !paged && links.is_empty() {
         return;
     }
     let Some(mut config) = Config::read(vfs, dir) else {
+        let detail = "Kaminari's settings are not literals the emitted app can take";
         for view in &mut app.views {
-            decline(
-                &mut view.body,
-                "Kaminari's settings are not literals the emitted app can take",
-            );
+            if paged {
+                decline(&mut view.body, detail);
+            }
+            decline_links(&mut view.body, &links, detail);
         }
         return;
     };
@@ -105,6 +121,14 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
         for param in route.path_params {
             config.in_paths.entry(param).or_default().insert(route.controller.0.to_string());
         }
+    }
+    for view in &mut app.views {
+        config.folder = folder_of(view);
+        write_links(&mut view.body, &links, &config);
+        decline_links(&mut view.body, &links, "its options, block or route give what the emitted app can't write the same");
+    }
+    if !paged {
+        return;
     }
     // What the calls of one theme hand its templates beside the gem's own.
     let mut themes: BTreeMap<Option<String>, Theme> = BTreeMap::new();
@@ -333,6 +357,163 @@ fn decline(e: &mut Expr, detail: &str) {
     e.node.for_each_child_mut(&mut |c| decline(c, detail));
 }
 
+fn decline_links(e: &mut Expr, links: &BTreeSet<&str>, detail: &str) {
+    if let Some((name, _)) = link(e, links) {
+        e.diagnostic_mut().get_or_insert(DiagnosticKind::Unsupported {
+            target: None,
+            construct: Symbol::from(name),
+            detail: detail.to_string(),
+        });
+    }
+    e.node.for_each_child_mut(&mut |c| decline_links(c, links, detail));
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Link {
+    /// An anchor to the page before (`false`) or after (`true`).
+    Anchor(bool),
+    Path(bool),
+    Url(bool),
+    Rels,
+    Caption,
+}
+
+const LINKS: &[(&str, Link)] = &[
+    ("link_to_next_page", Link::Anchor(true)),
+    ("link_to_prev_page", Link::Anchor(false)),
+    ("link_to_previous_page", Link::Anchor(false)),
+    ("next_page_path", Link::Path(true)),
+    ("path_to_next_page", Link::Path(true)),
+    ("prev_page_path", Link::Path(false)),
+    ("previous_page_path", Link::Path(false)),
+    ("path_to_prev_page", Link::Path(false)),
+    ("path_to_previous_page", Link::Path(false)),
+    ("next_page_url", Link::Url(true)),
+    ("url_to_next_page", Link::Url(true)),
+    ("prev_page_url", Link::Url(false)),
+    ("previous_page_url", Link::Url(false)),
+    ("url_to_prev_page", Link::Url(false)),
+    ("url_to_previous_page", Link::Url(false)),
+    ("rel_next_prev_link_tags", Link::Rels),
+    ("page_entries_info", Link::Caption),
+];
+
+fn link(e: &Expr, links: &BTreeSet<&str>) -> Option<(&'static str, Link)> {
+    let ExprNode::Send { recv: None, method, args, .. } = &*e.node else {
+        return None;
+    };
+    // `loans_next_page_path` is another name, and a route may be called `next_page`: its helper is given no list.
+    LINKS.iter().find(|(name, _)| *name == method.as_str() && links.contains(name) && !args.is_empty()).copied()
+}
+
+fn write_links(e: &mut Expr, links: &BTreeSet<&str>, config: &Config) {
+    e.node.for_each_child_mut(&mut |c| write_links(c, links, config));
+    if let Some((_, kind)) = link(e, links)
+        && let Some(written) = written_link(e, kind, config)
+    {
+        *e = written;
+    }
+}
+
+fn written_link(e: &Expr, kind: Link, config: &Config) -> Option<Expr> {
+    let ExprNode::Send { args, block: None, .. } = &*e.node else {
+        return None;
+    };
+    let (text, options) = match (kind, args.as_slice()) {
+        (Link::Anchor(_), [_, text, options @ ..]) => (Some(text), options),
+        (Link::Anchor(_), _) => return None,
+        (_, [_, options @ ..]) => (None, options),
+        _ => return None,
+    };
+    let options = match options {
+        [] => Vec::new(),
+        [options] => {
+            let mut read = BTreeMap::new();
+            entries(options, &mut read)?;
+            // In the order they are written, which the tag keeps.
+            let mut order = Vec::new();
+            keys(options, &mut order);
+            order.into_iter().filter_map(|key| read.remove_entry(&key)).collect()
+        }
+        _ => return None,
+    };
+    let read: BTreeMap<String, Expr> = options.iter().cloned().collect();
+    let scope = &args[0];
+    if !plain(scope) || args.iter().any(changes) {
+        return None;
+    }
+    let mut given: Vec<&Expr> = vec![scope];
+    if kind == Link::Caption {
+        let [(key, name)] = options.as_slice() else { return None };
+        if key != "entry_name" || matches!(&*name.node, ExprNode::Lit { value: Literal::Nil } | ExprNode::If { .. }) {
+            return None;
+        }
+        given.push(name);
+        let source = "raw(__given_0.total_pages < 2 \
+            ? t(\"helpers.page_entries_info.one_page.display_entries\", entry_name: __given_1.pluralize(__given_0.size), count: __given_0.total_count) \
+            : t(\"helpers.page_entries_info.more_pages.display_entries\", entry_name: __given_1.pluralize(__given_0.size), first: (__given_0.offset_value || 0) + 1, last: (__given_0.offset_value || 0) + __given_0.to_a.size, total: __given_0.total_count))";
+        return Some(code(source, &given, e.span));
+    }
+    // The gem's tag takes these for its own.
+    if ["theme", "views_prefix", "template", "current_page", "page", "url"].iter().any(|key| read.contains_key(*key)) || !links_known(&read, config) {
+        return None;
+    }
+    let params = match read.get("params") {
+        Some(_) => "__given_1",
+        None => "{}",
+    };
+    let nil = Expr::new(e.span, ExprNode::Lit { value: Literal::Nil });
+    given.push(read.get("params").unwrap_or(&nil));
+    given.push(read.get("param_name").unwrap_or(&nil));
+    let param_name = match read.get("param_name") {
+        Some(name) if matches!(&*name.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } }) => "__given_2".to_string(),
+        Some(_) => format!("(__given_2 || {})", config.param_name),
+        None => config.param_name.clone(),
+    };
+    let path = |next: bool| {
+        let step = if next { "+" } else { "-" };
+        format!("Kaminari::Helpers.page_url(request.path, request.query_parameters, {params}, {param_name}, __given_0.current_page {step} 1)")
+    };
+    let asked = |next: bool| if next { "__given_0.next_page" } else { "__given_0.prev_page" };
+    let source = match kind {
+        Link::Anchor(next) => {
+            given.push(text?);
+            let rel = if next { "next" } else { "prev" };
+            let mut pairs = Vec::new();
+            for (key, value) in options.iter().filter(|(key, _)| !matches!(key.as_str(), "params" | "param_name")) {
+                given.push(value);
+                let n = given.len() - 1;
+                let sure = key != "rel" || matches!(&*value.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } });
+                let value = if sure { format!("__given_{n}") } else { format!("(__given_{n} || {rel:?})") };
+                pairs.push(format!("{key:?}: {value}"));
+            }
+            if !read.contains_key("rel") {
+                pairs.push(format!("rel: {rel:?}"));
+            }
+            format!("({} ? link_to(__given_3, {}, {}) : nil)", asked(next), path(next), pairs.join(", "))
+        }
+        Link::Path(next) => format!("({} ? {} : nil)", asked(next), path(next)),
+        Link::Url(next) => format!("({} ? \"#{{request.base_url}}#{{{}}}\" : nil)", asked(next), path(next)),
+        Link::Rels => {
+            let tag = |next: bool| {
+                let rel = if next { "next" } else { "prev" };
+                format!("#{{{} ? \"<link rel=\\\"{rel}\\\" href=\\\"#{{{}}}\\\">\" : \"\"}}", asked(next), path(next))
+            };
+            format!("raw(\"{}{}\")", tag(true), tag(false))
+        }
+        Link::Caption => return None,
+    };
+    Some(code(&source, &given, e.span))
+}
+
+/// The names of a call's options, as written.
+fn keys(e: &Expr, out: &mut Vec<String>) {
+    match &*e.node {
+        ExprNode::Hash { entries, .. } => out.extend(entries.iter().filter_map(|(key, _)| literal(key))),
+        _ => e.node.for_each_child(&mut |c| keys(c, out)),
+    }
+}
+
 const OPTIONS: &[&str] = &[
     "total_pages",
     "current_page",
@@ -483,61 +664,7 @@ impl Call {
         if !read.keys().all(local) {
             return None;
         }
-        if let Some(params) = read.get("params") {
-            let ExprNode::Hash { entries, .. } = &*params.node else {
-                return None;
-            };
-            // Options of `url_for`, not of the query.
-            let query = |key: &Expr| {
-                literal(key).is_some_and(|key| {
-                    !matches!(
-                        key.as_str(),
-                        "controller"
-                            | "action"
-                            | "host"
-                            | "port"
-                            | "protocol"
-                            | "only_path"
-                            | "anchor"
-                            | "script_name"
-                            | "format"
-                            | "trailing_slash"
-                            | "use_route"
-                            | "subdomain"
-                            | "domain"
-                            | "user"
-                            | "password"
-                            | "original_script_name"
-                            | "params"
-                    )
-                })
-            };
-            if !entries.iter().all(|(key, _)| query(key)) {
-                return None;
-            }
-        }
-        let named = read.get("param_name").and_then(literal);
-        if named.as_deref().is_some_and(|name| !gem_reads(name)) {
-            return None;
-        }
-        let name = named
-            .as_deref()
-            .unwrap_or(config.param_name.trim_matches([':', '"', '\'']));
-        let mut in_path = vec![name.to_string()];
-        // A param given to every link, too: `params: { reader_id: 2 }` changes the path of `/readers/:reader_id/loans`.
-        if let Some(ExprNode::Hash { entries, .. }) = read.get("params").map(|params| &*params.node) {
-            in_path.extend(entries.iter().filter_map(|(key, _)| literal(key)));
-        }
-        let by_another_name = read.contains_key("param_name") && named.is_none();
-        if by_another_name && config.in_paths.values().any(|routed| config.shown.may_be_by(&config.folder, routed)) {
-            return None;
-        }
-        if in_path.iter().any(|name| {
-            config
-                .in_paths
-                .get(name)
-                .is_some_and(|routed| config.shown.may_be_by(&config.folder, routed))
-        }) {
+        if !links_known(&read, config) {
             return None;
         }
         let theme = match read.get("theme") {
@@ -559,6 +686,68 @@ impl Call {
             options: read,
         })
     }
+}
+
+/// Whether the page and the `params:` a call gives are what its links end in, and not part of the path.
+fn links_known(read: &BTreeMap<String, Expr>, config: &Config) -> bool {
+    if let Some(params) = read.get("params") {
+        let ExprNode::Hash { entries, .. } = &*params.node else {
+            return false;
+        };
+        // Options of `url_for`, not of the query.
+        let query = |key: &Expr| {
+            literal(key).is_some_and(|key| {
+                !matches!(
+                    key.as_str(),
+                    "controller"
+                        | "action"
+                        | "host"
+                        | "port"
+                        | "protocol"
+                        | "only_path"
+                        | "anchor"
+                        | "script_name"
+                        | "format"
+                        | "trailing_slash"
+                        | "use_route"
+                        | "subdomain"
+                        | "domain"
+                        | "user"
+                        | "password"
+                        | "original_script_name"
+                        | "params"
+                )
+            })
+        };
+        if !entries.iter().all(|(key, _)| query(key)) {
+            return false;
+        }
+    }
+    let named = read.get("param_name").and_then(literal);
+    if named.as_deref().is_some_and(|name| !gem_reads(name)) {
+        return false;
+    }
+    let name = named
+        .as_deref()
+        .unwrap_or(config.param_name.trim_matches([':', '"', '\'']));
+    let mut in_path = vec![name.to_string()];
+    // A param given to every link, too: `params: { reader_id: 2 }` changes the path of `/readers/:reader_id/loans`.
+    if let Some(ExprNode::Hash { entries, .. }) = read.get("params").map(|params| &*params.node) {
+        in_path.extend(entries.iter().filter_map(|(key, _)| literal(key)));
+    }
+    let by_another_name = read.contains_key("param_name") && named.is_none();
+    if by_another_name && config.in_paths.values().any(|routed| config.shown.may_be_by(&config.folder, routed)) {
+        return false;
+    }
+    if in_path.iter().any(|name| {
+        config
+            .in_paths
+            .get(name)
+            .is_some_and(|routed| config.shown.may_be_by(&config.folder, routed))
+    }) {
+        return false;
+    }
+    true
 }
 
 fn literal(e: &Expr) -> Option<String> {

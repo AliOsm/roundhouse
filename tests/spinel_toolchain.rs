@@ -2096,6 +2096,10 @@ mod view_begin_rescue;
 mod paginate_helper_app;
 #[path = "spinel_toolchain/paginate_helper.rs"]
 mod paginate_helper;
+#[path = "support/page_links_app.rs"]
+mod page_links_app;
+#[path = "spinel_toolchain/page_links.rs"]
+mod page_links;
 #[path = "support/date_input_app.rs"]
 mod date_input_app;
 #[path = "spinel_toolchain/date_input.rs"]

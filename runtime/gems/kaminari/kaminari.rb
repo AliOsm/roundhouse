@@ -145,6 +145,32 @@ module Kaminari
   end
 
   module Helpers
+    def self.page_url(path, query, params, param_name, number)
+      asked = {}
+      query.each { |key, value| asked[key.to_s] = value }
+      %w[authenticity_token commit utf8 _method script_name original_script_name].each { |key| asked.delete(key) }
+      params.each { |key, value| asked[key.to_s] = value }
+      asked = with_page(asked, param_name.to_s.delete("]").split("["), number <= 1 ? nil : number)
+      # As the router drops them, at the top alone.
+      given = {}
+      asked.each { |key, value| given[key] = value unless value.nil? }
+      text = ActiveSupport.to_query(given)
+      text.empty? ? path : "#{path}?#{text}"
+    end
+
+    def self.with_page(params, names, number)
+      out = {}
+      params.each { |key, value| out[key.to_s] = value }
+      name = names[0]
+      if names.length == 1
+        out[name] = number
+      else
+        inner = out[name]
+        out[name] = with_page(inner.is_a?(Hash) ? inner : {}, names[1..], number)
+      end
+      out
+    end
+
     # What the pagination templates ask (`ingest::kaminari_views`): the pages near the one shown, and their links.
     class Paginator
       attr_reader :total_pages, :per_page, :remote, :number, :window, :left, :right
@@ -190,29 +216,7 @@ module Kaminari
       # The link of a tag, which is then the last one shown.
       def url_of(number)
         @gapped = false
-        asked = {}
-        @query.each { |key, value| asked[key.to_s] = value }
-        %w[authenticity_token commit utf8 _method script_name original_script_name].each { |key| asked.delete(key) }
-        @params.each { |key, value| asked[key.to_s] = value }
-        asked = with_page(asked, @param_name.delete("]").split("["), number <= 1 ? nil : number)
-        # As the router drops them, at the top alone.
-        given = {}
-        asked.each { |key, value| given[key] = value unless value.nil? }
-        query = ActiveSupport.to_query(given)
-        query.empty? ? @path : "#{@path}?#{query}"
-      end
-
-      def with_page(params, names, number)
-        out = {}
-        params.each { |key, value| out[key.to_s] = value }
-        name = names[0]
-        if names.length == 1
-          out[name] = number
-        else
-          inner = out[name]
-          out[name] = with_page(inner.is_a?(Hash) ? inner : {}, names[1..], number)
-        end
-        out
+        Helpers.page_url(@path, @query, @params, @param_name, number)
       end
     end
 
