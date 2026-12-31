@@ -16227,10 +16227,20 @@ fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Res
         ("paperclip", crate::ingest::paperclip::used(app)),
         ("lockbox", crate::ingest::lockbox::used(app)),
         ("kaminari", crate::lower::kaminari::called(app)),
+        ("haml", crate::lower::haml_attributes::used(app)),
     ];
     for (gem, _) in gems.into_iter().filter(|(_, used)| *used) {
         let dir = format!("runtime/gems/{gem}");
         crate::runtime_files::walk_into(&dir, &format!("{dir}/"), files)?;
+        // Not after Active Record: it reopens the view helpers, which load later.
+        if gem == "haml" {
+            let (_, text) = files
+                .iter_mut()
+                .find(|(p, _)| p == "runtime/attr_value_text.rb")
+                .ok_or("spinel tree has no runtime/attr_value_text.rb to load haml's attributes after")?;
+            text.push_str("require_relative \"gems/haml/haml\"\n");
+            continue;
+        }
         // After Active Record, which each reads or reopens.
         let (_, active_record) = files
             .iter_mut()
