@@ -2023,16 +2023,19 @@ fn params_field_write(
     field: &Symbol,
     value: Expr,
 ) -> (Symbol, Expr) {
-    if crate::lower::controller_to_library::params::written_scalar_ty(spec, field).is_some()
-        && let Some(col) = table.and_then(|table| table.columns.iter().find(|c| c.name == *field))
+    use crate::lower::controller_to_library::params::{merged_only_ty, written_scalar_ty};
+    let col = table.and_then(|table| table.columns.iter().find(|c| c.name == *field));
+    // A key only a merge writes has no parts from the request.
+    let value = match col {
+        Some(col) if merged_only_ty(spec, field).is_none() => multiparameter_temporal_value(col, field, value),
+        _ => value,
+    };
+    if written_scalar_ty(spec, field).is_some()
+        && let Some(col) = col
         && let Some((setter, value)) = mass_assigned_column(model, col, value.clone())
     {
         return (Symbol::from(setter), value);
     }
-    let value = match table.and_then(|table| table.columns.iter().find(|c| c.name == *field)) {
-        Some(col) => multiparameter_temporal_value(col, field, value),
-        None => value,
-    };
     match table {
         Some(table) if table.columns.iter().any(|c| c.name == *field && temporal_with_app_writer(model, c)) => {
             (Symbol::from(format!("{}=", field.as_str())), value)
