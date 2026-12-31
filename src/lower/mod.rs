@@ -76,6 +76,7 @@ pub mod boolean_cast;
 pub mod where_range_split;
 pub mod params_merge;
 pub mod csv_generate;
+pub mod date_select;
 pub mod duration;
 pub mod and_return;
 pub mod case_lambda;
