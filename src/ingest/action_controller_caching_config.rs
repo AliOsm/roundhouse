@@ -84,7 +84,7 @@ const EAGER_LOAD: Setting = Setting { section: "", key: "eager_load", method: "e
 fn asset_host(value: &Node<'_>, src: &str) -> Result<String, String> {
     let called = value.as_lambda_node().is_some()
         || value.as_call_node().is_some_and(|c| {
-            c.block().is_some() || (super::util::constant_id_str(&c.name()) == "new" && c.receiver().is_some_and(|r| r.as_constant_read_node().is_some()))
+            c.block().is_some() || (super::util::constant_id_str(&c.name()) == "new" && c.receiver().and_then(|r| r.as_constant_read_node()).is_some_and(|r| super::util::constant_id_str(&r.name()) != "String"))
         });
     if called {
         return Err(format!("an asset host that is called for each asset (`{}`)", text(value, src)));

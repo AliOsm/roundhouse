@@ -8,6 +8,7 @@ pub const TEST: &str = "test/controllers/hosted_assets_controller_test.rb";
 pub fn app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
         .write("config/initializers/asset_host.rb", "Rails.application.config.action_controller.asset_host = ENV.fetch(\"ASSET_HOST\", \"https://cdn.dev\")\n")
+        .write("config/importmap.rb", "enable_integrity!\npin \"application\"\npin \"own\", to: \"/own.js\", preload: \"admin\", integrity: \"sha384-abc\"\n")
         .write("app/controllers/hosted_assets_controller.rb", "class HostedAssetsController < ApplicationController\n  layout false\n\n  def index\n    @image = \"/b.png\"\n  end\nend\n")
         .write(
             "app/views/hosted_assets/index.html.erb",
@@ -18,7 +19,9 @@ pub fn app() -> emit_and_run::Overlay {
 [far]<%= image_tag "https://o.dev/a.png" %>
 [css]<%= stylesheet_link_tag "/site" %>
 [js]<%= javascript_include_tag "/site" %>
-[map]<%= javascript_importmap_tags %>
+[map]<%= javascript_importmap_tags "admin" %>
+[script]<%= javascript_path "/app" %>
+[skip]<%= image_path "logo.png", skip_pipeline: true %>
 [end]
 "##,
         )
@@ -41,8 +44,13 @@ class HostedAssetsControllerTest < ActionDispatch::IntegrationTest
     assert_equal %(<img src="https://o.dev/a.png" />), part("far", "css")
     assert_equal %(<link rel="stylesheet" href="https://cdn.dev/site.css" />), part("css", "js")
     assert_equal %(<script src="https://cdn.dev/site.js"></script>), part("js", "map")
-    assert_match %r{"application": "https://cdn\.dev/assets/application[^/"]*\.js"}, part("map", "end")
-    assert_match %r{<link rel="modulepreload" href="https://cdn\.dev/assets/application[^/"]*\.js">}, part("map", "end")
+    assert_match %r{"application": "https://cdn\.dev/assets/application[^/"]*\.js"}, part("map", "script")
+    assert_includes part("map", "script"), %("own": "https://cdn.dev/own.js")
+    assert_includes part("map", "script"), %("integrity": {\n    "https://cdn.dev/own.js": "sha384-abc"\n  })
+    assert_includes part("map", "script"), %(<link rel="modulepreload" href="https://cdn.dev/own.js" integrity="sha384-abc">)
+    assert_equal "https://cdn.dev/app.js", part("script", "skip")
+    assert_equal "https://cdn.dev/images/logo.png", part("skip", "end")
+    assert_match %r{<link rel="modulepreload" href="https://cdn\.dev/assets/application[^/"]*\.js">}, part("map", "script")
   end
 
   test "a host given as the app runs" do
@@ -52,7 +60,7 @@ class HostedAssetsControllerTest < ActionDispatch::IntegrationTest
       get "/hosted_assets"
       assert_equal %(<img src="#{written}/a.png" />), part("image", "ivar")
     end
-    ActionController::Base.asset_host = nil
+    ActionController::Base.asset_host = false
     get "/hosted_assets"
     assert_equal %(<img src="/a.png" />), part("image", "ivar")
     assert_equal "http://www.example.com/a.png", part("url", "far")

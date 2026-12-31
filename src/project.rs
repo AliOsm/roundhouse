@@ -2467,8 +2467,17 @@ fn ship_importmap_map(files: &mut Vec<(String, String)>, app: &App, cruby: bool)
     let quote = |s: &str| format!("{s:?}").replace('#', "\\#");
     let tables = &app.importmap_tables;
     let listed: Vec<String> = tables.files.iter().map(|f| format!("    {},\n", quote(f))).collect();
-    let hashes: Vec<String> =
-        tables.assets.iter().map(|(path, hash)| format!("    {} => {},\n", quote(path), quote(hash.as_deref().unwrap_or("")))).collect();
+    // A gem's own bundle is in no table of the app's.
+    let locked = |gem: &str| app.gem_lock.as_ref().is_some_and(|lock| lock.has(gem));
+    let held: crate::det::HashSet<&str> = tables.assets.iter().map(|(path, _)| path.as_str()).collect();
+    let bundled = GEM_JS_BUNDLES.iter().filter(|(file, gem, _)| locked(gem) && !held.contains(file)).map(|(file, _, _)| *file);
+    let hashes: Vec<String> = tables
+        .assets
+        .iter()
+        .map(|(path, hash)| (path.as_str(), hash.as_deref()))
+        .chain(bundled.map(|path| (path, None)))
+        .map(|(path, hash)| format!("    {} => {},\n", quote(path), quote(hash.unwrap_or(""))))
+        .collect();
     files.push((
         "runtime/importmap_tables.rb".to_string(),
         format!("# frozen_string_literal: true\n\nmodule Importmap\n  FILES = [\n{}  ]\n\n  HASHES = {{\n{}  }}\nend\n", listed.concat(), hashes.concat()),
