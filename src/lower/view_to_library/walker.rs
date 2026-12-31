@@ -2558,7 +2558,16 @@ pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
     // A render of several records, written apart (`rendered_apart`).
     if let ExprNode::Seq { exprs } = &*e.node {
         let (last, before) = exprs.split_last()?;
-        let last = safe_buffer_value(last, ctx)?;
+        // What stands in for a list of none (`rendered_or`) may be text.
+        let either = |last: &Expr| match &*last.node {
+            ExprNode::If { cond, then_branch, else_branch } => {
+                let then_branch = safe_buffer_value(then_branch, ctx)?;
+                let else_branch = safe_buffer_value(else_branch, ctx).unwrap_or_else(|| view_helpers_call("html_escape", vec![coerce_to_s(else_branch.clone())]));
+                Some(Expr { ty: Some(crate::ty::Ty::Str), ..Expr::new(last.span, ExprNode::If { cond: cond.clone(), then_branch, else_branch }) })
+            }
+            _ => None,
+        };
+        let last = safe_buffer_value(last, ctx).or_else(|| either(last))?;
         return Some(Expr { ty: last.ty.clone(), node: Box::new(ExprNode::Seq { exprs: before.iter().cloned().chain([last]).collect() }), ..e.clone() });
     }
     // It escaped its rows itself.

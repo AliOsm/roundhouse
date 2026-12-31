@@ -40,6 +40,7 @@ const INDEX: &str = r##"<div><%= render partial: "book", collection: @books, loc
 <div><%= render(partial: "word", collection: [], as: :item) || "none" %></div>
 <div><%= content_tag(:u, render(partial: "word", collection: [], as: :item) || "none") %></div>
 <div><%= content_tag(:u, render(partial: "word", collection: ["d"], as: :item) || "none") %></div>
+<div><%= content_tag(:u, render(partial: "word", collection: [], as: :item) || "<none>") %></div>
 "##;
 
 const BOOK: &str = r##"<p><%= mark %><%= book_counter + 1 %> <%= book.title %><%= " last" if book_counter + 1 == @books.size %></p>
@@ -69,7 +70,8 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
     '<i class="e">aouter</i><i class="o">bouter</i>',
     "none",
     "<u>none</u>",
-    '<u><i class="e">d</i></u>'
+    '<u><i class="e">d</i></u>',
+    "<u>&lt;none&gt;</u>"
   ]
 end
 "##;

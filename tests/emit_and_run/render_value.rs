@@ -29,6 +29,7 @@ fn a_records_own_path_is_reported() {
         .write("app/controllers/shelves_controller.rb", "class ShelvesController < ApplicationController\n  def index\n    @featured = RareBook.new(title: \"r\")\n  end\nend\n")
         .write("app/views/shelves/index.html.erb", "<p><%= content_tag(:b, render(@featured)) %></p>\n")
         .write("app/views/shelves/index.js.erb", "1\n")
+        .write("app/views/books/_book.html.erb", "<i><%= book.title %></i>\n")
         .write(TEST, "require \"test_helper\"\nclass ShelvesControllerTest < ActionDispatch::IntegrationTest\n  test \"rare\" do\n    get \"/shelves\"\n    assert_equal \"<p><b><u>r</u></b></p>\", response.body[/<p>.*<\\/p>/m].delete(\"\\n\")\n  end\nend\n")
         .run_test(TEST);
     run.assert_passes();
