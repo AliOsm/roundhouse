@@ -382,19 +382,19 @@ end
         "db/schema.rb",
     )
     .expect("non-key serial columns should ingest");
-    let table = schema.tables.get(&Symbol::from("tickets")).expect("tickets table");
+    let table = schema.tables.get(&roundhouse::ident::Symbol::from("tickets")).expect("tickets table");
     let number = table.columns.iter().find(|c| c.name.as_str() == "number").expect("number column");
-    assert_eq!(number.col_type, ColumnType::Integer);
+    assert_eq!(number.col_type, roundhouse::schema::ColumnType::Integer);
     assert!(number.serial);
     assert!(!number.nullable);
 
     let plain = table.columns.iter().find(|c| c.name.as_str() == "plain_seq").expect("plain_seq column");
-    assert_eq!(plain.col_type, ColumnType::BigInt);
+    assert_eq!(plain.col_type, roundhouse::schema::ColumnType::BigInt);
     assert!(plain.serial);
     assert!(!plain.nullable);
 
     let nullable = table.columns.iter().find(|c| c.name.as_str() == "nullable_seq").expect("nullable_seq column");
-    assert_eq!(nullable.col_type, ColumnType::BigInt);
+    assert_eq!(nullable.col_type, roundhouse::schema::ColumnType::BigInt);
     assert!(nullable.serial);
     assert!(nullable.nullable);
 

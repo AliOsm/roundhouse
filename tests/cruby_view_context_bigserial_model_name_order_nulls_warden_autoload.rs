@@ -73,12 +73,9 @@ end
     // - `change_column` type-only preserves `serial`
     // - `change_column_default` clears `serial`
     // - `change_column_null(..., true)` keeps `serial` and emits `DROP NOT NULL`
-    let mig_dir = std::env::temp_dir().join("rh-wave6-serial-mig-test");
-    let _ = std::fs::remove_dir_all(&mig_dir);
-    std::fs::create_dir_all(mig_dir.join("db/migrate")).unwrap();
-    std::fs::write(
-        mig_dir.join("db/migrate/20260101000001_create_tickets.rb"),
-        r#"class CreateTickets < ActiveRecord::Migration[8.0]
+    let mut migrated = roundhouse::schema::Schema::default();
+    roundhouse::ingest::schema::ingest_migration(
+        br#"class CreateTickets < ActiveRecord::Migration[8.0]
   def change
     create_table :tickets do |t|
       t.serial :seq_kept
@@ -88,11 +85,12 @@ end
   end
 end
 "#,
+        "db/migrate/20260101000001_create_tickets.rb",
+        &mut migrated,
     )
-    .unwrap();
-    std::fs::write(
-        mig_dir.join("db/migrate/20260101000002_alter_tickets.rb"),
-        r#"class AlterTickets < ActiveRecord::Migration[8.0]
+    .expect("create_tickets migration");
+    roundhouse::ingest::schema::ingest_migration(
+        br#"class AlterTickets < ActiveRecord::Migration[8.0]
   def change
     change_column :tickets, :seq_kept, :bigint
     change_column_default :tickets, :seq_cleared, 5
@@ -100,10 +98,10 @@ end
   end
 end
 "#,
+        "db/migrate/20260101000002_alter_tickets.rb",
+        &mut migrated,
     )
-    .unwrap();
-    let migrated = roundhouse::ingest::schema::ingest_migrations(&mig_dir.join("db/migrate"))
-        .expect("ingest migrations");
+    .expect("alter_tickets migration");
     let mtable = migrated.tables.get(&roundhouse::ident::Symbol::from("tickets")).expect("tickets");
     let kept = mtable.columns.iter().find(|c| c.name.as_str() == "seq_kept").unwrap();
     let cleared = mtable.columns.iter().find(|c| c.name.as_str() == "seq_cleared").unwrap();
@@ -115,7 +113,6 @@ end
     assert!(mig_pg.contains("\"seq_kept\" bigserial NOT NULL"), "{mig_pg}");
     assert!(mig_pg.contains("\"seq_cleared\" bigint NOT NULL DEFAULT 5"), "{mig_pg}");
     assert!(mig_pg.contains("ALTER TABLE \"tickets\" ALTER COLUMN \"seq_nullable\" DROP NOT NULL"), "{mig_pg}");
-    let _ = std::fs::remove_dir_all(&mig_dir);
 }
 
 #[test]
@@ -229,10 +226,10 @@ class DashboardsControllerTest < ActionDispatch::IntegrationTest
     # View context binds its own controller & request even when Current.controller holds another.
     ctrl_a = DashboardsController.new
     ctrl_a.assign_action_name("alpha")
-    ctrl_a.request = ActionController::Request.new(path: "/alpha")
+    ctrl_a.request = ActionDispatch::Request.for({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/alpha" }, {})
     ctrl_b = DashboardsController.new
     ctrl_b.assign_action_name("beta")
-    ctrl_b.request = ActionController::Request.new(path: "/beta")
+    ctrl_b.request = ActionDispatch::Request.for({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/beta" }, {})
     ActionController::Current.controller = ctrl_a
     ActionController::Current.request = ctrl_a.request
     begin
@@ -258,9 +255,8 @@ class DashboardsControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "middleware throw inside controller returns Rack response and updates cookies" do
-    seen_cookies = []
+    set_cookie_hdr = "mw_flash=need_login; path=/"
     warden_catcher = lambda do |env, &inner|
-      seen_cookies << env["HTTP_COOKIE"]
       caught = catch(:warden) do
         return inner.call(env)
       end
@@ -269,7 +265,7 @@ class DashboardsControllerTest < ActionDispatch::IntegrationTest
         {
           "Location" => "/sign_in",
           "Content-Type" => "text/plain",
-          "Set-Cookie" => "mw_flash=need_login; path=/",
+          "Set-Cookie" => set_cookie_hdr,
         },
         ["redirected:#{caught[:scope]}"],
       ]
@@ -281,9 +277,12 @@ class DashboardsControllerTest < ActionDispatch::IntegrationTest
       assert_equal "/sign_in", response.location
       assert_equal "redirected:user", response.body
       assert_equal "need_login", response.cookies["mw_flash"]
+      assert_equal "need_login", cookies["mw_flash"]
 
+      set_cookie_hdr = "mw_flash=; max-age=0; path=/"
       get "/guarded"
-      assert_equal true, seen_cookies.last.to_s.include?("mw_flash=need_login")
+      assert_equal false, cookies.to_h.key?("mw_flash")
+      assert_equal "", cookies["mw_flash"]
     end
   end
 

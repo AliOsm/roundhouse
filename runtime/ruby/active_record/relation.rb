@@ -1606,16 +1606,16 @@ module ActiveRecord
     end
 
     def reverse_one_order_term(term)
-      t = term.strip
+      t = term.to_s.strip
       upper = t.upcase
-      nulls = nil
+      nulls = ""
       if upper.end_with?(" NULLS FIRST")
         nulls = " NULLS LAST"
-        t = t[0, t.length - 12].strip
+        t = t[0, t.length - 12].to_s.strip
         upper = t.upcase
       elsif upper.end_with?(" NULLS LAST")
         nulls = " NULLS FIRST"
-        t = t[0, t.length - 11].strip
+        t = t[0, t.length - 11].to_s.strip
         upper = t.upcase
       end
       reversed = if upper.end_with?(" DESC")
@@ -1625,7 +1625,7 @@ module ActiveRecord
       else
         "#{t} DESC"
       end
-      nulls ? "#{reversed}#{nulls}" : reversed
+      nulls.empty? ? reversed : "#{reversed}#{nulls}"
     end
 
     # SQLite's ordering of two attribute values: NULL sorts first, then
@@ -2455,37 +2455,38 @@ module ActiveRecord
     # `"beds"."position" DESC`. A term that is already qualified, or that
     # is an expression rather than a column, is kept as written.
     def qualify_order_term(term, table)
-      words = term.split(" ")
-      return term if words.length == 0 || words.length > 4
-      col = words[0]
+      raw = term.to_s
+      words = raw.split(" ")
+      return raw if words.length == 0 || words.length > 4
+      col = words[0].to_s
       qualified = ""
       if col.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
         qualified = "#{table}.#{col}"
       elsif col.match?(/\A"[A-Za-z_][A-Za-z0-9_]*"\z/)
         qualified = "#{ActiveRecord.adapter.quote_column_name(table)}.#{col}"
       else
-        return term
+        return raw
       end
       return qualified if words.length == 1
       idx = 1
-      tail = []
+      out = qualified
       if idx < words.length
-        dir = words[idx].upcase
+        dir_word = words[idx].to_s
+        dir = dir_word.upcase
         if dir == "ASC" || dir == "DESC"
-          tail << words[idx]
+          out = "#{out} #{dir_word}"
           idx += 1
         end
       end
-      if idx + 1 < words.length && words[idx].upcase == "NULLS"
-        pos = words[idx + 1].upcase
+      if idx + 1 < words.length && words[idx].to_s.upcase == "NULLS"
+        pos_word = words[idx + 1].to_s
+        pos = pos_word.upcase
         if pos == "FIRST" || pos == "LAST"
-          tail << words[idx]
-          tail << words[idx + 1]
+          out = "#{out} #{words[idx]} #{pos_word}"
           idx += 2
         end
       end
-      return term unless idx == words.length
-      "#{qualified} #{tail.join(' ')}"
+      idx == words.length ? out : raw
     end
 
     def where_clauses
