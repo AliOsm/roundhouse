@@ -1386,7 +1386,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         }
     }
     // Not a name the caller gives: it may hold that before a capture is assigned to it.
-    let captured_locals = self::walker::captured_locals(&rewritten).into_iter().filter(|name| !locals.iter().any(|l| l == name.as_str())).collect::<Vec<_>>();
+    let captured_locals = self::walker::captured_locals(&rewritten, &lx.app_helper_names).into_iter().filter(|name| !locals.iter().any(|l| l == name.as_str())).collect::<Vec<_>>();
     let mut ctx = ViewCtx {
         in_kept_block: false,
         locals,
@@ -4185,7 +4185,8 @@ pub(crate) fn render_locals_keys(
                     && let RenderPartial::Collection { locals: Some(locals), .. }
                     | RenderPartial::Record { locals: Some(locals), .. }
                     | RenderPartial::Association { locals: Some(locals), .. }
-                    | RenderPartial::TypedCollection { locals: Some(locals), .. } = &rp
+                    | RenderPartial::TypedCollection { locals: Some(locals), .. }
+                    | RenderPartial::TypedRecord { locals: Some(locals), .. } = &rp
                     && let Some(key) = render_partial_key(&rp, dir, stems)
                 {
                     // `render @posts, flag: false` — the object form's
@@ -6279,7 +6280,7 @@ fn render_partial_key(
         | RenderPartial::CollectionNamed { partial, .. } => {
             partial_name_to_key(partial, dir, stems)
         }
-        RenderPartial::TypedCollection { partial, .. } => partial_name_to_key(partial, dir, stems),
+        RenderPartial::TypedCollection { partial, .. } | RenderPartial::TypedRecord { partial, .. } => partial_name_to_key(partial, dir, stems),
         // A full-template render is a render-graph edge like any other:
         // the caller's closure must cover the action view's.
         RenderPartial::Template { name } => template_name_to_key(name, dir),
@@ -8207,6 +8208,11 @@ pub(super) fn walk_counting(body: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
 }
 
 impl FormBuilderBinding {
+    /// No record to read values from: an unnamed form is `form_with url:`'s, but for one given a record (`fields_for "", @book`).
+    pub(super) fn valueless(&self) -> bool {
+        self.recordless || self.model_name.is_empty() && self.model_class.is_none()
+    }
+
     pub(super) fn metadata_class<'a>(&'a self, ctx: &'a ViewCtx) -> Option<&'a str> {
         self.model_class.as_deref().or_else(|| {
             // A nested field prefix is not a model identity. In particular,
@@ -9647,6 +9653,14 @@ impl ViewCtx {
     /// (`author_` for `@author`, see `view_ivar_locals`).
     pub(super) fn renamed_ivar(&self, local: &str) -> Option<&str> {
         self.ivar_locals.iter().find(|(ivar, l)| l.as_str() == local && ivar.as_str() != local).map(|(ivar, _)| ivar.as_str())
+    }
+
+    /// Whether the local `local` is what `@<ivar>` was threaded in as.
+    pub(super) fn reads_ivar(&self, local: &str, ivar: &str) -> bool {
+        match self.renamed_ivar(local) {
+            Some(read) => read == ivar,
+            None => local == ivar && self.ivar_params.iter().any(|x| x == local) && !self.assigned_locals.iter().any(|x| x == local),
+        }
     }
 
     pub(super) fn is_local(&self, n: &str) -> bool {

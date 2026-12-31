@@ -358,6 +358,8 @@ pub enum RenderPartial<'a> {
     /// action view has no record arg), which the render-graph fold
     /// threads into the caller like any other edge.
     Template { name: &'a str },
+    /// `render @featured`, `render @book.shelf`: one record whose class, not the name it is read by, names the partial.
+    TypedRecord { record: &'a Expr, class: String, partial: String, locals: Option<&'a [(Expr, Expr)]> },
 }
 
 /// Recognize a `render ...` call inside an ERB view body. Returns
@@ -418,6 +420,8 @@ pub fn classify_render_partial<'a>(
                         name: arg,
                         ivar: name.as_str(),
                     })
+                } else if let Some(typed) = render_by_class(arg, name.as_str()) {
+                    Some(typed)
                 } else if crate::naming::singularize(name.as_str()) == name.as_str() {
                     // A SINGULAR name renders one record. Rails decides
                     // this at runtime (`to_ary`); the name is what a
@@ -449,6 +453,16 @@ pub fn classify_render_partial<'a>(
             } if sub_args.is_empty()
                 && matches!(&*r.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }) =>
             {
+                // A singular reader's record is no `Association`, whatever names its partial.
+                // Not by the name alone: `series` may answer a list, whose elements may be of no one class.
+                let list = arg.ty.as_ref().is_some_and(|ty| matches!(ty, crate::ty::Ty::Array { .. } | crate::ty::Ty::Tuple { .. } | crate::ty::Ty::Relation { .. }));
+                let one = !list && crate::naming::singularize(m.as_str()) == m.as_str();
+                if let Some(typed) = render_by_class(arg, if one { "" } else { m.as_str() }) {
+                    return Some(typed);
+                }
+                if one {
+                    return Some(RenderPartial::Record { record: arg, name: m.as_str(), locals: None });
+                }
                 Some(RenderPartial::Association {
                     receiver: r,
                     method: m.as_str(),
@@ -482,18 +496,7 @@ pub fn classify_render_partial<'a>(
             // unclassified, the bare `render` reached the emit and called
             // a method no view module has. Only the analyzed type knows
             // the records' class here.
-            ExprNode::Send { .. } => {
-                let Some(crate::ty::Ty::Class { id, .. }) =
-                    arg.ty.as_ref().and_then(|ty| ty.collection_elem())
-                else {
-                    return None;
-                };
-                Some(RenderPartial::TypedCollection {
-                    collection: arg,
-                    partial: model_partial_path(id.0.as_str()),
-                    locals: None,
-                })
-            }
+            ExprNode::Send { .. } => render_by_class(arg, ""),
             _ => None,
         },
         [a, b] => {
@@ -577,8 +580,32 @@ fn classify_object_render_locals<'a>(
         RenderPartial::TypedCollection { collection, partial, .. } => {
             Some(RenderPartial::TypedCollection { collection, partial, locals })
         }
+        RenderPartial::TypedRecord { record, class, partial, .. } => Some(RenderPartial::TypedRecord { record, class, partial, locals }),
         _ => None,
     }
+}
+
+/// `render @recent` of books: Rails asks each record for its partial. `None` where the class isn't known, or `name` names
+/// the same one.
+fn render_by_class<'a>(object: &'a Expr, name: &str) -> Option<RenderPartial<'a>> {
+    use crate::ty::Ty;
+    let ty = object.ty.as_ref()?;
+    if let Some(Ty::Class { id, .. }) = ty.collection_elem() {
+        let partial = model_partial_path(id.0.as_str());
+        return (partial != format!("{name}/{}", crate::naming::singularize(name)))
+            .then_some(RenderPartial::TypedCollection { collection: object, partial, locals: None });
+    }
+    let one = match ty {
+        Ty::Union { variants } => {
+            let mut held = variants.iter().filter(|v| !matches!(v, Ty::Nil));
+            held.next().filter(|_| held.next().is_none())?
+        }
+        one => one,
+    };
+    let Ty::Class { id, .. } = one else { return None };
+    let partial = model_partial_path(id.0.as_str());
+    (partial != format!("{}/{name}", crate::naming::pluralize_snake(name)))
+        .then(|| RenderPartial::TypedRecord { record: object, class: id.0.as_str().to_string(), partial, locals: None })
 }
 
 /// A literal `nil` or `false`.

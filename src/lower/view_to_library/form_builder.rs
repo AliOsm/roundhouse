@@ -350,7 +350,7 @@ fn emit_collection_check_boxes(
     // `_ids` reader) answers by `include?`, nil by false. Read as
     // `Tags::Base#value` reads it, `object.public_send(method)`: the field
     // is a reader (`comment_ids`), not a stored attribute.
-    let record_value = if binding.model_name.is_empty() || binding.recordless {
+    let record_value = if binding.valueless() {
         Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
     } else {
         send(Some(var(binding.record_var.as_str())), field_str, vec![], None, false)
@@ -599,7 +599,7 @@ fn emit_collection_select(
     let is_given = given.is_some();
     let selection = given
         .unwrap_or_else(|| {
-            if binding.model_name.is_empty() || binding.recordless {
+            if binding.valueless() {
                 Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
             } else {
                 let record = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: binding.record_var.clone() });
@@ -958,7 +958,7 @@ fn emit_check_box(
                 else_branch: lit_str(String::new()),
             },
         )
-    } else if multiple && !model_name.is_empty() && !binding.recordless {
+    } else if multiple && !binding.valueless() {
         let current = Symbol::from(format!("rh_checked_in_{field_str}"));
         let read = || Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: current.clone() });
         let bind = Expr::new(Span::synthetic(), ExprNode::Assign {
@@ -1064,7 +1064,7 @@ fn emit_check_box(
 
 /// The value a `multiple: true` field holds. An association's `tag_ids` is a reader and no attribute, so `[]` finds nil.
 fn listed_value_read(binding: &FormBuilderBinding, field: Symbol, ctx: &ViewCtx) -> Expr {
-    if binding.model_name.is_empty() || binding.recordless || !field.as_str().ends_with("_ids") {
+    if binding.valueless() || !field.as_str().ends_with("_ids") {
         return field_value_read(binding, field, ctx);
     }
     let record = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: binding.record_var.clone() });
@@ -3940,6 +3940,10 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
         return refuse("it needs a block that takes the builder alone");
     };
     let [param] = params.as_slice() else { return refuse("it needs a block that takes the builder alone") };
+    // `{ |f| f.text_field :title }` answers its field, where a template's block writes it.
+    let answered = matches!(&*body.node, ExprNode::Send { recv: Some(on), .. } if matches!(&*on.node, ExprNode::Var { name, .. } if name == param))
+        .then(|| super::walker::shown_value(body.clone()));
+    let body = answered.as_ref().unwrap_or(body);
     if !extra_params.is_empty() || !block_locals.is_empty() {
         return refuse("it needs a block that takes the builder alone");
     }
@@ -3954,9 +3958,6 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
         }),
         _ => field_symbol(Some(first)).map(|name| name.as_str().to_string()),
     };
-    if ends.as_deref() == Some("") {
-        return refuse("an empty name is not modeled");
-    }
     // `"cards[]"` is numbered by the record: `cards[7][tag1]`.
     let numbered = ends.and_then(|end| ["[]]", "[]"].into_iter().find(|suffix| end.ends_with(suffix)));
     let class_of = |e: &Expr| match e.ty.as_ref().map(|ty| ty.peel_nilable()) {
@@ -3990,7 +3991,13 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
         _ => field_symbol(Some(first)).is_some_and(|name| name.as_str().contains('[')),
     };
     let any_page_record = worked_out.is_some() && !bracketed && !(ctx.ivar_models.is_empty() && ctx.record_classes.is_empty());
-    if !there && (record.is_none() && worked_out.is_some() || any_page_record || ctx.ivar_models.contains_key(&model_name) || ctx.record_classes.contains_key(&model_name)) {
+    // Where the record is that variable, nil is what Rails finds there too.
+    let reads_it = record.is_some_and(|record| match &*record.node {
+        ExprNode::Ivar { name } => name.as_str() == model_name,
+        ExprNode::Var { name, .. } => ctx.reads_ivar(name.as_str(), &model_name),
+        _ => false,
+    });
+    if !there && !reads_it && (record.is_none() && worked_out.is_some() && !bracketed || any_page_record || ctx.ivar_models.contains_key(&model_name) || ctx.record_classes.contains_key(&model_name)) {
         return refuse("without a record it reads the page's variable of that name, which is not modeled");
     }
     let var = |name: &str| Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
@@ -5332,7 +5339,7 @@ fn push_name_id_parts(
 fn record_value_attr(binding: &FormBuilderBinding, field: &Symbol, ctx: &ViewCtx) -> Expr {
     let kept = binding.metadata_class(ctx).and_then(|class| ctx.kept_empty_columns.get(class)).is_some_and(|s| s.contains(field.as_str()))
         || binding.metadata_class(ctx).and_then(|class| ctx.store_readers.get(class)).is_some_and(|s| s.contains(field.as_str()));
-    let helper = if kept && !binding.model_name.is_empty() && !binding.recordless { "value_attr" } else { "optional_value_attr" };
+    let helper = if kept && !binding.valueless() { "value_attr" } else { "optional_value_attr" };
     view_helpers_call(helper, vec![field_value_read(binding, field.clone(), ctx)])
 }
 
@@ -5341,7 +5348,7 @@ fn record_value_attr(binding: &FormBuilderBinding, field: &Symbol, ctx: &ViewCtx
 /// `optional_value_attr(nil)` then omits the `value=` attr, matching Rails
 /// rendering an empty non-model field).
 fn field_value_read(binding: &FormBuilderBinding, field: Symbol, ctx: &ViewCtx) -> Expr {
-    if binding.model_name.is_empty() || binding.recordless {
+    if binding.valueless() {
         Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
     } else {
         record_field_read(binding, field, ctx)
@@ -6627,7 +6634,7 @@ fn emit_dynamic_form_field(
             ctx,
         )
     };
-    let record_expr = if binding.model_name.is_empty() || binding.recordless {
+    let record_expr = if binding.valueless() {
         Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
     } else {
         Expr::new(

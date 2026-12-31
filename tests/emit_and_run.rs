@@ -18006,6 +18006,22 @@ mod errors_by_name;
 mod turbo_frame_splat_app;
 #[path = "emit_and_run/turbo_frame_splat.rs"]
 mod turbo_frame_splat;
+#[path = "support/render_value_app.rs"]
+mod render_value_app;
+#[path = "emit_and_run/render_value.rs"]
+mod render_value;
+#[path = "support/bare_form_fields_app.rs"]
+mod bare_form_fields_app;
+#[path = "emit_and_run/bare_form_fields.rs"]
+mod bare_form_fields;
+#[path = "support/rendered_builder_app.rs"]
+mod rendered_builder_app;
+#[path = "emit_and_run/rendered_builder.rs"]
+mod rendered_builder;
+#[path = "support/collection_counter_app.rs"]
+mod collection_counter_app;
+#[path = "emit_and_run/collection_counter.rs"]
+mod collection_counter;
 #[path = "emit_and_run/undefined_view_helper.rs"]
 mod undefined_view_helper;
 #[path = "emit_and_run/helper_escaping.rs"]

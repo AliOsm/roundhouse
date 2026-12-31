@@ -10,7 +10,7 @@ use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::expr::{Expr, ExprNode, LValue, Pattern};
 use crate::ty::Ty;
 use crate::ident::{ClassId, Symbol};
-use crate::det::HashMap;
+use crate::det::{HashMap, HashSet};
 
 use super::{ClassInfo, PreloadCoverage};
 use super::preload;
@@ -690,24 +690,87 @@ fn unmodeled_computed_partial_renders(app: &App) -> Vec<Diagnostic> {
 /// (`render_in(view_context)`), which only `lower::renderable` models, for an object typed as answering it. Left alone it was emitted as a bare `render(…)` in the
 /// view's module, which has no such method, so it raised when the page rendered.
 fn unmodeled_object_renders(app: &App) -> Vec<Diagnostic> {
-    use crate::lower::view::classify_render_partial;
-    fn visit(app: &App, e: &Expr, out: &mut Vec<Diagnostic>) {
+    use crate::lower::view::{RenderPartial, classify_render_partial};
+    fn render(e: &Expr) -> Option<RenderPartial<'_>> {
+        let ExprNode::Send { recv: None, method, args, block: None, .. } = &*e.node else { return None };
+        classify_render_partial(None, method.as_str(), args, None, &|_| true, &|_| false)
+    }
+    fn is_list(e: &Expr) -> bool {
+        matches!(
+            render(e),
+            Some(RenderPartial::Collection { .. } | RenderPartial::Association { .. } | RenderPartial::TypedCollection { .. } | RenderPartial::CollectionNamed { .. })
+        )
+    }
+    // Not a local something else is written to as well, which may be what is asked.
+    fn lists_held(e: &Expr, out: &mut HashSet<Symbol>, other: &mut HashSet<Symbol>) {
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } if is_list(value) => _ = out.insert(name.clone()),
+            ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => _ = other.insert(name.clone()),
+            ExprNode::Lambda { params, .. } => other.extend(params.iter().cloned()),
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| lists_held(c, out, other));
+    }
+    // Rails answers nil for a list of none, and the text here is "" then, so it can't be asked whether there was any.
+    fn asked(e: &Expr, held: &HashSet<Symbol>, out: &mut Vec<Diagnostic>) {
+        let is_held = |e: &Expr| matches!(&*e.node, ExprNode::Var { name, .. } if held.contains(name));
+        let question = match &*e.node {
+            ExprNode::If { cond, .. } => (is_held(cond) || is_list(cond)).then_some(cond),
+            ExprNode::BoolOp { op, left, .. } => (is_held(left) || is_list(left) && matches!(op, crate::expr::BoolOpKind::And)).then_some(left),
+            ExprNode::Send { recv: Some(to), method, .. } if matches!(method.as_str(), "nil?" | "!") => (is_held(to) || is_list(to)).then_some(to),
+            _ => None,
+        };
+        if let Some(question) = question {
+            let why = "Rails' `render` of a list answers nil when it is empty, which is not modeled where the answer is asked for; ask the list itself";
+            out.push(Diagnostic::unsupported(question.span, None, "a rendered list as a condition", why));
+        }
+        e.node.for_each_child(&mut |c| asked(c, held, out));
+    }
+    let parents = app.class_parents();
+    let model = |class: &str| {
+        std::iter::once(class)
+            .chain(crate::app::class_ancestors(&parents, class))
+            .find_map(|name| app.models.iter().find(|m| m.name.0.as_str() == name))
+    };
+    let own = |m: &crate::dialect::MethodDef| m.name.as_str() == "to_partial_path" && m.receiver == crate::dialect::MethodReceiver::Instance;
+    let own_path = |class: &str| {
+        std::iter::once(class).chain(crate::app::class_ancestors(&parents, class)).any(|name| {
+            app.models.iter().any(|m| m.name.0.as_str() == name && m.methods().any(own))
+                || app.library_classes.iter().any(|lc| lc.name.0.as_str() == name && lc.methods().any(own))
+        })
+    };
+    fn visit(app: &App, known: &dyn Fn(&str) -> bool, own_path: &dyn Fn(&str) -> bool, e: &Expr, out: &mut Vec<Diagnostic>) {
+        if let Some(RenderPartial::TypedRecord { class, .. }) = render(e)
+            && known(&class)
+            && own_path(&class)
+        {
+            let why = "the record's class writes its own `to_partial_path`, which is not read here; name the partial (`render \"cards/card\", card: @card`)";
+            out.push(Diagnostic::unsupported(e.span, None, "render of a record", why));
+        }
         if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*e.node
             && method.as_str() == "render"
             && crate::lower::renderable::rendered_object(app, e).is_none()
             && !e.span.is_synthetic()
             && let Some(first) = args.first()
-            && matches!(&*first.node, ExprNode::Send { .. } | ExprNode::Const { .. })
-            && classify_render_partial(None, method.as_str(), args, None, &|_| true, &|_| false).is_none()
+            && match render(e) {
+                None => matches!(&*first.node, ExprNode::Send { .. } | ExprNode::Const { .. }),
+                // Not a model's record: its class names no partial of its own.
+                Some(RenderPartial::TypedRecord { class, .. }) => !known(&class),
+                Some(_) => false,
+            }
         {
             let why = "Rails asks the object to render itself (`render_in(view_context)`), and this object is not known to answer it";
             out.push(Diagnostic::unsupported(e.span, None, "render of an object", why));
         }
-        e.node.for_each_child(&mut |c| visit(app, c, out));
+        e.node.for_each_child(&mut |c| visit(app, known, own_path, c, out));
     }
     let mut out = Vec::new();
     for view in &app.views {
-        visit(app, &view.body, &mut out);
+        visit(app, &|class| model(class).is_some(), &own_path, &view.body, &mut out);
+        let (mut held, mut other) = (HashSet::default(), HashSet::default());
+        lists_held(&view.body, &mut held, &mut other);
+        held.retain(|name| !other.contains(name));
+        asked(&view.body, &held, &mut out);
     }
     out
 }
