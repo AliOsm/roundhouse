@@ -1606,6 +1606,14 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     // the `turbo_frame_tag` call itself unresolved.
     if let ExprNode::Send { recv: None, method, args: sa, block, .. } = &*inner.node {
         if method.as_str() == "turbo_frame_tag" && !ctx.is_local("turbo_frame_tag") {
+            // `**attrs` comes here as `attrs`; no frame's id is a Hash.
+            if sa.last().is_some_and(|a| matches!(&*a.node, ExprNode::KeywordSplat { .. }) || !matches!(&*a.node, ExprNode::Hash { .. }) && matches!(a.ty, Some(crate::ty::Ty::Hash { .. })))
+                && let Some(attributes) = super::turbo_frames::splatted_attributes(&frame_args(sa, ctx), &|e| frame_record(e, ctx))
+            {
+                let builder = Expr::new(inner.span, ExprNode::Send { recv: None, method: Symbol::from("tag"), args: Vec::new(), block: None, parenthesized: false });
+                let node = ExprNode::Send { recv: Some(builder), method: Symbol::from("turbo_frame"), args: vec![attributes], block: block.clone(), parenthesized: true };
+                return emit_io_append(&Expr::new(inner.span, node), ctx);
+            }
             if let Some(stmts) = emit_turbo_frame_tag(sa, block.as_ref(), ctx) {
                 return stmts;
             }

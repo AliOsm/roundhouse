@@ -140,6 +140,22 @@ pub(crate) fn frame_open_parts(
     Some(parts)
 }
 
+/// The attributes of `turbo_frame_tag "x", **attrs`, whose names only the page knows: `**attrs.merge(id: "x")`, as
+/// turbo-rails hands its own tag builder. None for a call that names them all.
+///
+/// `args`: as rewritten for the page, which leaves the splat's value alone in its place.
+pub(crate) fn splatted_attributes(args: &[Expr], is_record: &dyn Fn(&Expr) -> bool) -> Option<Expr> {
+    let (last, ids) = args.split_last()?;
+    if ids.iter().any(|id| matches!(&*id.node, ExprNode::Splat { .. } | ExprNode::Hash { .. })) {
+        return None;
+    }
+    let new = |node| Expr::new(last.span, node);
+    let key = new(ExprNode::Lit { value: Literal::Sym { value: crate::ident::Symbol::from("id") } });
+    let id = new(ExprNode::Hash { entries: vec![(key, frame_id(ids, is_record)?)], kwargs: false });
+    let merged = new(ExprNode::Send { recv: Some(last.clone()), method: "merge".into(), args: vec![id], block: None, parenthesized: true });
+    Some(new(ExprNode::KeywordSplat { value: merged }))
+}
+
 /// Split the call Rails' way: a trailing Hash literal is the options,
 /// every leading positional is an id piece.
 fn split_args(args: &[Expr]) -> (&[Expr], Vec<(Expr, Expr)>) {
