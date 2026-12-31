@@ -177,10 +177,15 @@ pub(super) fn mark(app: &mut App) {
             .map(|(n, _)| n.as_str().to_string())
             .collect();
         let check = Check { owner: &name, index: &index, constants: &constants, alias_copies: &alias_copies, singleton: false };
-        for item in &mut model.body {
+        let outward: Vec<bool> = model
+            .body
+            .iter()
+            .map(|item| matches!(item, ModelBodyItem::Unknown { expr, .. } if crate::lower::model_to_library::reaches_outside(expr, model)))
+            .collect();
+        for (item, outward) in model.body.iter_mut().zip(outward) {
             let ModelBodyItem::Unknown { expr, .. } = item else { continue };
             // Not one naming a local of the class body, which a model does not carry.
-            if crate::lower::model_to_library::reaches_outside(expr) && binds_its_locals(expr, &mut Vec::new()) {
+            if outward && binds_its_locals(expr, &mut Vec::new()) {
                 check.mark(expr);
             }
         }

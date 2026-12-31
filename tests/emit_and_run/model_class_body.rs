@@ -139,7 +139,7 @@ puts "ran"
 
 #[test]
 fn an_active_record_model_reports_what_it_cannot_run() {
-    for body in ["  Registry.all << name\n", "  Registry.name_of = name\n", "  @@n = 1\n", "  Registry.add(self.class) if true\n", "  Registry.missing(self)\n", "  if true\n    CACHE = Registry.all\n  end\n"] {
+    for body in ["  Registry.all << name\n", "  Registry.name_of = name\n", "  @@n = 1\n", "  Registry.add(self.class) if true\n", "  Registry.missing(self)\n", "  if true\n    CACHE = Registry.all\n  end\n", "  def self.add(x) = x\n  Gauge.add(1)\n"] {
         let gauge = format!("class Gauge < ApplicationRecord\n  self.table_name = \"articles\"\n{body}end\n");
         let (_emitted, app, errors) = overlay().write("app/models/gauge.rb", &gauge).emit_with_app(BuildTarget::Ruby);
         let errors: Vec<String> = errors.iter().map(|d| d.render(&app.sources)).collect();
@@ -159,4 +159,14 @@ fn a_condition_that_calls_another_object_is_not_itself_reported() {
     assert_eq!(errors("puts 'some'"), Vec::<String>::new());
     let named = errors("positioned_by :position");
     assert!(named.len() == 1 && named[0].contains("positioned_by"), "{named:#?}");
+}
+
+/// A model calls another model's class method.
+#[test]
+fn an_active_record_model_runs_a_call_on_a_model() {
+    overlay()
+        .write("app/models/gauge.rb", "class Gauge < ApplicationRecord\n  self.table_name = \"articles\"\n  def self.all_seen = @all_seen ||= []\n  def self.see(x) = all_seen << x\nend\n")
+        .write("app/models/dial.rb", "class Dial < ApplicationRecord\n  self.table_name = \"articles\"\n  def self.turn(x) = Gauge.see(x)\n  Gauge.see(name)\nend\n")
+        .run_ruby("Dial.name\nGauge.all_seen == [\"Dial\"] || raise(Gauge.all_seen.inspect)\nputs \"ran\"\n")
+        .assert_passes();
 }

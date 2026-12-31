@@ -148,7 +148,8 @@ fn calls(
         // A model's statement that reaches outside it runs as a plain class's does (marked at ingest), or
         // is reported: nothing on the model path lowers one. Ahead of the diagnostic skip below, as the analyzer's note
         // on a call it cannot dispatch (`Registry.missing(self)`) is not itself reported.
-        if super::reaches_outside(expr) {
+        // Another model's `primary_key =` stays as it was: `parse_primary_key_decl` reads only a model's own.
+        if super::reaches_outside(expr, model) && !matches!(&*expr.node, ExprNode::Send { method, .. } if method.as_str() == "primary_key=") {
             // A declaration in a condition is named by itself.
             let before = out.len();
             in_a_condition(expr, &mut out);
