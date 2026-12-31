@@ -3449,7 +3449,8 @@ fn merged_chain_spec<'a>(arg: &Expr, params_specs: &'a ParamsSpecs) -> Option<&'
             _ => None,
         },
         ExprNode::Send { recv: Some(recv), method, block: None, .. } => match method.as_str() {
-            "__rh_reverse_merge" => match_params_helper(recv, &BTreeMap::new(), params_specs),
+            "__rh_reverse_merge" => match_params_helper(recv, &BTreeMap::new(), params_specs)
+                .or_else(|| merged_chain_spec(recv, params_specs)),
             "except" | "slice" | "compact" => merged_chain_spec(recv, params_specs),
             _ => None,
         },
@@ -4006,10 +4007,11 @@ pub(super) fn rewrite_update_to_typed_variant(
         let spec = match_params_helper(&args[0], &helper_specs, params_specs)
             // A chain with merges or defaults written in the call. A receiver
             // known to be something else (another model, a Hash) keeps its
-            // `update`.
+            // `update`, and so does one that may be a Hash: only `update!`
+            // is a record's alone.
             .or_else(|| merged_chain_spec(&args[0], params_specs).filter(|spec| {
                 match recv.ty.as_ref().map(Ty::peel_nilable) {
-                    None | Some(Ty::Untyped | Ty::Var { .. }) => !sources.is_hash(recv),
+                    None | Some(Ty::Untyped | Ty::Var { .. }) => bang,
                     Some(Ty::Class { id, .. }) => has_typed_factory(id.0.as_str(), spec),
                     Some(_) => false,
                 }

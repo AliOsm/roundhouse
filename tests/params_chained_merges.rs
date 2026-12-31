@@ -9,7 +9,8 @@
 //! written in `update` raised too on a model with a `belongs_to`; a helper
 //! that ends in `reverse_merge` still has to reach a finder as a Hash.
 //!
-//! Every answer below is what Rails 8.1.4 gives for the same controller.
+//! Every answer below is what Rails 8.1.4 gives for the same controller, but
+//! those of `a_value_written_over_the_parts_of_a_date_select_is_kept`.
 
 #[path = "support/emit_and_run.rs"]
 mod emit_and_run;
@@ -101,6 +102,12 @@ const CONTROLLER: &str = r##"class NotesController < ApplicationController
     render plain: counts.size.to_s
   end
 
+  def updated_parsed_hash
+    counts = JSON.parse('{"a": 1}')
+    counts.update(params.require(:note).permit(:title).merge(user_id: 7).merge(ip: "1.1"))
+    render plain: counts.size.to_s
+  end
+
   # ANOTHER ACTION
 
   private
@@ -148,6 +155,7 @@ const ANSWERS: &[(&str, &str)] = &[
     ("defaulted_after_nil", r#"["d", nil, 7, nil]"#),
     ("defaulted_date", "7 2020-01-02"),
     ("updated_hash", "4"),
+    ("updated_parsed_hash", "4"),
 ];
 
 fn answers_as_rails(another: &str, answers: &[(&str, &str)]) {
@@ -224,4 +232,179 @@ fn a_date_one_action_merges_is_still_read_from_its_parts_for_the_action_that_per
 "#,
         &[("dated", "2024-05-06"), ("dated_by_server", "2030-01-02")],
     );
+}
+
+/// A key the action asks for makes the params a map of the values: a default
+/// that loses to a merge still runs, once and in its place, and a number
+/// merged over a permitted key is one the client sent as far as `update!` sees.
+#[test]
+fn every_value_is_evaluated_and_assigned_where_the_params_are_asked_for_a_key() {
+    answers_as_rails(
+        r#"  def asked_in_order
+    given = params.require(:note).permit(:title).merge(user_id: 7).reverse_merge(user_id: tick, state: tick.to_s)
+    given.key?(:state)
+    show(Note.new(given))
+  end
+
+  def asked_repeated
+    given = params.require(:note).permit(:title).merge(user_id: tick).merge(user_id: tick + 5).reverse_merge(ip: tick.to_s)
+    given.key?(:ip)
+    show(Note.new(given))
+  end
+
+  def asked_compacted
+    given = params.require(:note).permit(:title).merge(title: nil, user_id: 7).compact.merge(user_id: nil).reverse_merge(title: "d", ip: "i")
+    given.key?(:ip)
+    show(Note.new(given))
+  end
+
+  def numbered
+    given = params.require(:note).permit(:title, :size).merge(size: 7).reverse_merge(ip: "d")
+    given.key?(:size)
+    note = Note.create!(title: "Old", size: 1)
+    note.update!(params.require(:note).permit(:title, :size).merge(size: 7).reverse_merge(ip: "d"))
+    render plain: [note.title, note.size, note.ip].inspect
+  end
+"#,
+        &[
+            ("asked_in_order", r#"["T", "2", 7, nil]"#),
+            ("asked_repeated", r#"["T", nil, 7, "3"]"#),
+            ("asked_compacted", r#"["d", nil, nil, "i"]"#),
+            ("numbered", r#"["T", 7, "d"]"#),
+        ],
+    );
+}
+
+/// A date the action writes or merges over the parts of a date select is not
+/// read as parts. Rails assigns the parts last (`2024-05-06`), which is not
+/// modeled: the server's date stays. The parts written back over themselves
+/// are still parts.
+#[test]
+fn a_value_written_over_the_parts_of_a_date_select_is_kept() {
+    answers_as_rails(
+        r#"  def written_text
+    given = params.require(:note).permit(:title, :due)
+    given[:due] = JSON.parse('["2030-01-02"]')[0]
+    note = Note.create!(title: "Old")
+    note.update!(given)
+    render plain: note.due.to_s
+  end
+
+  def written_date
+    given = params.require(:note).permit(:title, :due)
+    given[:due] = Date.new(2030, 1, 2)
+    note = Note.create!(title: "Old")
+    note.update!(given)
+    render plain: note.due.to_s
+  end
+
+  def written_or_kept
+    given = params.require(:note).permit(:title, :due)
+    given[:due] ||= Date.new(2030, 1, 2)
+    note = Note.create!(title: "Old")
+    note.update!(given)
+    render plain: note.due.to_s
+  end
+
+  def written_from_itself
+    given = params.require(:note).permit(:title, :due)
+    given[:due] = given[:due].presence || Date.new(2030, 1, 2)
+    note = Note.create!(title: "Old")
+    note.update!(given)
+    render plain: note.due.to_s
+  end
+
+  def written_through_a_local
+    given = params.require(:note).permit(:title, :due)
+    due = given[:due].presence || Date.new(2030, 1, 2)
+    given[:due] = due
+    note = Note.create!(title: "Old")
+    note.update!(given)
+    render plain: note.due.to_s
+  end
+
+  def written_on_condition
+    given = params.require(:note).permit(:title, :due)
+    given[:due] = given[:due].present? ? Date.new(2030, 1, 2) : Date.new(2031, 1, 2)
+    note = Note.create!(title: "Old")
+    note.update!(given)
+    render plain: (note.due.year > 2029).to_s
+  end
+
+  def merged_date
+    note = Note.create!(title: "Old")
+    note.update!(params.require(:note).permit(:title, :due).merge(due: Date.new(2030, 1, 2)))
+    render plain: note.due.to_s
+  end
+
+  def merged_text
+    note = Note.create!(title: "Old")
+    note.update!(params.require(:note).permit(:title, :due).merge(due: "2030-01-02"))
+    render plain: note.due.to_s
+  end
+"#,
+        &[
+            ("written_text", "2030-01-02"),
+            ("written_date", "2030-01-02"),
+            ("written_or_kept", "2030-01-02"),
+            ("written_from_itself", "2024-05-06"),
+            ("written_through_a_local", "2024-05-06"),
+            ("written_on_condition", "true"),
+            ("merged_date", "2030-01-02"),
+            ("merged_text", "2030-01-02"),
+        ],
+    );
+}
+
+/// On Spinel only a String counts as sent, so `update!` skipped a number merged
+/// over a permitted key. A date written over the parts of a
+/// date select is kept there too.
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_number_and_a_date_the_server_gives_are_assigned_on_spinel() {
+    emit_and_run::empty_app()
+        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"notes\", force: :cascade do |t|\n    t.string \"title\"\n    t.integer \"size\"\n    t.string \"ip\"\n    t.date \"due\"\n  end\nend\n")
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+        .write("app/models/note.rb", "class Note < ApplicationRecord\nend\n")
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::API\nend\n")
+        .write(
+            "app/controllers/notes_controller.rb",
+            r##"class NotesController < ApplicationController
+  def change
+    note = Note.create!(title: "Old", size: 1)
+    note.update!(note_params) if note_params.key?(:size)
+    render plain: "#{note.title} #{note.size} #{note.ip}"
+  end
+
+  def date
+    given = params.require(:note).permit(:title, :due)
+    given[:due] = "2030-01-02"
+    note = Note.create!(title: "Old")
+    note.update!(given)
+    render plain: "#{note.title} #{note.due}"
+  end
+
+  private
+
+  def note_params
+    params.require(:note).permit(:title, :size).merge(size: 7).reverse_merge(ip: "d")
+  end
+end
+"##,
+        )
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  post \"/change\", to: \"notes#change\"\n  post \"/date\", to: \"notes#date\"\nend\n")
+        .run_spinel_with_db(
+            r##"
+c = NotesController.new
+c.params = { "note" => { "title" => "T", "size" => "3" } }
+c.process_action(:change)
+raise "got #{c.response_body}" unless c.response_body == "T 7 d"
+c = NotesController.new
+c.params = { "note" => { "title" => "T", "due(1i)" => "2024", "due(2i)" => "5", "due(3i)" => "6" } }
+c.process_action(:date)
+raise "got #{c.response_body}" unless c.response_body == "T 2030-01-02"
+puts "assigned"
+"##,
+        )
+        .assert_passes();
 }
