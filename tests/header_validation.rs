@@ -77,6 +77,7 @@ require_relative "runtime/ruby/action_controller/base"
 require_relative "runtime/ruby/action_dispatch/content_security_policy"
 shared_index = ActionController::HeaderStore.instance_method(:index_of)
 shared_build = ActionDispatch::ContentSecurityPolicy.instance_method(:build)
+shared_build_in = ActionDispatch::ContentSecurityPolicy.instance_method(:build_in)
 shared_join = ActionDispatch::ContentSecurityPolicy.instance_method(:join_sources)
 require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/response_headers_cruby"
 raise "lookup not replaced" unless ActionController::HeaderStore.instance_method(:index_of).owner == ActionController::HeaderStoreLookup
@@ -137,6 +138,102 @@ raise "odd source accepted" unless outcome.call { ActionDispatch::ContentSecurit
   raise "dup lost the fast build" unless policy.dup.build == want
   raise "build handed back the same String twice" if !want.empty? && policy.build.equal?(policy.build)
 end
+
+# Parity between shared ContentSecurityPolicy#build_in and CRuby ContentSecurityPolicyBuffer#build_in
+# across boolean directives, raw directives, dynamic markers, and invalid sources.
+check_build_in = lambda do |label, policy, ctl = nil, nonce = nil, nonce_directives = []|
+  want = outcome.call { shared_build_in.bind_call(policy, ctl, nonce, nonce_directives) }
+  got = outcome.call { policy.build_in(ctl, nonce, nonce_directives) }
+  same.call(label, want, got)
+  if want.is_a?(String)
+    dup_got = outcome.call { policy.dup.build_in(ctl, nonce, nonce_directives) }
+    same.call("dup #{label}", want, dup_got)
+  end
+  want
+end
+
+# 1. Boolean directives (alone, ordered with mapped directives, overwritten in place, with nonces)
+bool_policy = ActionDispatch::ContentSecurityPolicy.new
+bool_policy.upgrade_insecure_requests
+bool_policy.default_src :self
+bool_policy.block_all_mixed_content
+bool_policy.sandbox
+got_bool = check_build_in.call("booleans", bool_policy, nil, "abc", ["sandbox", "upgrade-insecure-requests", "default-src"])
+raise "booleans: #{got_bool.inspect}" unless got_bool == "upgrade-insecure-requests; default-src 'self' 'nonce-abc'; block-all-mixed-content; sandbox"
+
+overwrite_policy = ActionDispatch::ContentSecurityPolicy.new
+overwrite_policy.sandbox
+overwrite_policy.default_src :self
+overwrite_policy.sandbox "allow-scripts"
+got_ow = check_build_in.call("sandbox overwrite", overwrite_policy)
+raise "sandbox overwrite: #{got_ow.inspect}" unless got_ow == "sandbox allow-scripts; default-src 'self'"
+
+# 2. Raw directives: Symbol, String + in-place directives[] mutation, and invalid 123 (RuntimeError)
+raw_sym = ActionDispatch::ContentSecurityPolicy.new
+raw_sym.require_sri_for :script, "style"
+raw_sym.sandbox :allow_scripts
+raw_sym.report_uri "/csp-report"
+raise "directives[require-sri-for]" unless raw_sym.directives["require-sri-for"] == ["script", "style"]
+raise "directives[report-uri]" unless raw_sym.directives["report-uri"] == ["/csp-report"]
+raw_sym.directives["report-uri"] << "/csp-report-2"
+got_raw = check_build_in.call("raw directives", raw_sym)
+raise "raw directives: #{got_raw.inspect}" unless got_raw == "require-sri-for script style; sandbox allow_scripts; report-uri /csp-report /csp-report-2"
+
+raw_bad = ActionDispatch::ContentSecurityPolicy.new
+raw_bad.report_uri 123
+raise "raw 123 did not raise RuntimeError" unless check_build_in.call("raw 123", raw_bad) == RuntimeError
+raise "dup raw 123 did not raise RuntimeError" unless outcome.call { raw_bad.dup.build_in(nil, nil, []) } == RuntimeError
+
+raw_bad_sandbox = ActionDispatch::ContentSecurityPolicy.new
+raw_bad_sandbox.sandbox 123
+raise "sandbox 123 did not raise RuntimeError" unless check_build_in.call("sandbox 123", raw_bad_sandbox) == RuntimeError
+
+# 3. Dynamic marker with a controller returning nil, :unsafe_eval, Array, "", false, nested Array
+ctl = Class.new do
+  attr_accessor :val
+  def content_security_policy_source(_index) = @val
+end.new
+[
+  [nil, "script-src 'self'"],
+  [:unsafe_eval, "script-src 'self' 'unsafe-eval'"],
+  [[:self, "https:"], "script-src 'self' 'self' https:"],
+  ["", "script-src 'self' "],
+  ["sha256-abc", "script-src 'self' 'sha256-abc'"],
+  [false, ArgumentError],
+  [[[:self]], ArgumentError],
+].each do |val, expected|
+  ctl.val = val
+  dyn = ActionDispatch::ContentSecurityPolicy.new
+  dyn.script_src :self, ActionDispatch::ContentSecurityPolicy.dynamic_source(0)
+  got_dyn = check_build_in.call("dynamic #{val.inspect}", dyn, ctl, nil, [])
+  raise "dynamic #{val.inspect}: got #{got_dyn.inspect}, want #{expected.inspect}" unless got_dyn == expected
+end
+
+# 4. Invalid sources (InvalidDirectiveError) across static, raw, and dynamic paths, plus encoding edge cases
+["a;b", "a b", "a\tb", "a\nb", "a\u00A0b", "a\u3000b"].each do |bad|
+  inv = ActionDispatch::ContentSecurityPolicy.new
+  inv.default_src bad
+  got_inv = check_build_in.call("invalid static #{bad.inspect}", inv)
+  raise "invalid static #{bad.inspect}: #{got_inv.inspect}" unless got_inv == ActionDispatch::ContentSecurityPolicy::InvalidDirectiveError
+end
+
+inv_raw = ActionDispatch::ContentSecurityPolicy.new
+inv_raw.report_uri "/r; bad"
+raise "invalid raw" unless check_build_in.call("invalid raw", inv_raw) == ActionDispatch::ContentSecurityPolicy::InvalidDirectiveError
+
+ctl.val = "a.com\nX-Evil: 1"
+inv_dyn = ActionDispatch::ContentSecurityPolicy.new
+inv_dyn.default_src ActionDispatch::ContentSecurityPolicy.dynamic_source(0)
+raise "invalid dyn" unless check_build_in.call("invalid dyn", inv_dyn, ctl, nil, []) == ActionDispatch::ContentSecurityPolicy::InvalidDirectiveError
+
+broken_utf8 = ActionDispatch::ContentSecurityPolicy.new
+broken_utf8.default_src "x\xFF".force_encoding("UTF-8")
+raise "broken utf8" unless check_build_in.call("broken utf8", broken_utf8) == ArgumentError
+
+latin_policy = ActionDispatch::ContentSecurityPolicy.new
+latin_policy.default_src latin
+check_build_in.call("latin1 valid", latin_policy)
+
 puts "ALL OK"
 "##;
     let Some(output) = prerequisite::output_of(

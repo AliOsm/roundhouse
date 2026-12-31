@@ -214,3 +214,620 @@ fn a_target_without_the_header_refuses_the_policy() {
         }
     }
 }
+
+/// A concern-declared `content_security_policy` (even with no app initializer) is also refused on non-Ruby targets.
+#[test]
+fn a_target_without_the_header_refuses_a_concern_policy() {
+    use roundhouse::project::BuildTarget;
+    let overlay = || {
+        emit_and_run::empty_app()
+            .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+            .write(
+                "app/controllers/concerns/strict_csp.rb",
+                "module StrictCsp\n  extend ActiveSupport::Concern\n\n  included do\n    content_security_policy do |p|\n      p.default_src :self\n    end\n  end\nend\n",
+            )
+            .write(
+                "app/controllers/pages_controller.rb",
+                "class PagesController < ApplicationController\n  include StrictCsp\n\n  def show\n    render plain: \"ok\"\n  end\nend\n",
+            )
+            .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/page\", to: \"pages#show\"\nend\n")
+            .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n")
+    };
+    for target in [BuildTarget::Typescript, BuildTarget::Crystal, BuildTarget::Python] {
+        let (_emitted, errors) = overlay().emit(target);
+        assert!(
+            errors.iter().any(|e| e.contains("content_security_policy not supported") && e.contains("`PagesController`'s policy")),
+            "{target:?}: {errors:?}"
+        );
+    }
+}
+
+const EXTENDED_POLICY: &str = r#"Rails.application.configure do
+  config.content_security_policy do |policy|
+    policy.default_src :self
+    policy.script_src :self
+  end
+end
+"#;
+
+const EXTENDED_CONCERN_NARROW: &str = r#"module ScriptNarrowing
+  extend ActiveSupport::Concern
+
+  included do
+    content_security_policy if: -> { content_security_policy? } do |policy|
+      if sources = policy.directives["script-src"]
+        policy.directives["script-src"] = sources - ["'self'"] + ["'sha256-narrowed'"]
+      end
+    end
+  end
+end
+"#;
+
+const EXTENDED_CONCERN_APPEND: &str = r#"module EvalExtension
+  extend ActiveSupport::Concern
+
+  included do
+    content_security_policy do |p|
+      p.script_src(*p.script_src, :unsafe_eval)
+    end
+  end
+end
+"#;
+
+const EXTENDED_CONCERN_SCOPED: &str = r#"module ScopedDisable
+  extend ActiveSupport::Concern
+
+  included do
+    content_security_policy false, only: :disabled
+    content_security_policy only: :scoped do |p|
+      p.frame_ancestors :none
+    end
+  end
+end
+"#;
+
+const EXTENDED_CONTROLLERS: &[(&str, &str)] = &[
+    (
+        "app/controllers/disable_all_controller.rb",
+        r#"class DisableAllController < ApplicationController
+  content_security_policy false
+
+  def show
+    render plain: "off"
+  end
+end
+"#,
+    ),
+    (
+        "app/controllers/disable_child_block_controller.rb",
+        r#"class DisableChildBlockController < DisableAllController
+  content_security_policy do |policy|
+    policy.default_src :none
+  end
+
+  def show
+    render plain: "rebuilt"
+  end
+end
+"#,
+    ),
+    (
+        "app/controllers/disable_child_true_controller.rb",
+        r#"class DisableChildTrueController < DisableAllController
+  content_security_policy true
+
+  def show
+    render plain: "still_off"
+  end
+end
+"#,
+    ),
+    (
+        "app/controllers/guarded_disable_controller.rb",
+        r#"class GuardedDisableController < ApplicationController
+  content_security_policy false, only: :only_off
+  content_security_policy false, except: :kept
+  content_security_policy false, if: -> { params[:off] == "1" }
+  content_security_policy false, unless: :keep_csp?
+
+  def only_off = render(plain: "only_off")
+  def kept = render(plain: "kept")
+  def other = render(plain: "other")
+
+  private
+
+  def keep_csp?
+    params[:drop] != "1"
+  end
+end
+"#,
+    ),
+    (
+        "app/controllers/directives_controller.rb",
+        r#"class DirectivesController < ApplicationController
+  content_security_policy only: :full do |policy|
+    @ret_u = policy.upgrade_insecure_requests
+    policy.default_src :self
+    @ret_b = policy.block_all_mixed_content
+    @ret_s = policy.sandbox
+    @ret_sri = policy.require_sri_for(:script, "style")
+    @ret_rep = policy.report_uri("/r1")
+    @read_rep = policy.directives["report-uri"].dup
+    policy.directives["report-uri"] << "/r2"
+    policy.script_src(*policy.script_src, "sha256-abc", "sha1-raw")
+    policy.style_src(*policy.style_src, :unsafe_inline)
+  end
+
+  content_security_policy only: :overwrite_order do |policy|
+    policy.default_src false
+    policy.script_src false
+    policy.sandbox
+    policy.default_src :self
+    policy.sandbox "allow-scripts"
+  end
+
+  content_security_policy only: :empty_policy do |policy|
+    policy.default_src false
+    policy.script_src false
+  end
+
+  content_security_policy only: :bad_raw_report do |policy|
+    policy.report_uri 123
+  end
+
+  content_security_policy only: :bad_raw_sandbox do |policy|
+    policy.sandbox 123
+  end
+
+  content_security_policy only: :clear_sandbox do |policy|
+    policy.sandbox "allow-scripts"
+    policy.sandbox false
+  end
+
+  def full
+    render plain: [@ret_u, @ret_b, @ret_s, @ret_sri, @ret_rep, @read_rep].inspect
+  end
+
+  def overwrite_order = render(plain: "ok")
+  def empty_policy = render(plain: "empty")
+  def bad_raw_report = render(plain: "never")
+  def bad_raw_sandbox = render(plain: "never")
+  def clear_sandbox = render(plain: "cleared")
+end
+"#,
+    ),
+    (
+        "app/controllers/general_blocks_controller.rb",
+        r#"class GeneralBlocksController < ApplicationController
+  rescue_from StandardError do |_e|
+    render plain: "rescued"
+  end
+
+  content_security_policy only: :locals_and_helpers do |policy|
+    extra = extra_hosts.map { |u| "https://#{u}" }
+    if allow_frames?
+      policy.frame_ancestors :self, *extra
+    else
+      policy.frame_ancestors :none
+    end
+  end
+
+  content_security_policy only: :next_guard do |policy|
+    next if params[:skip] == "1"
+    policy.img_src :self, :data
+  end
+
+  content_security_policy false, only: :next_with_false do |policy|
+    next if params[:skip] == "1"
+    policy.img_src :none
+  end
+
+  before_action only: :zero_param_mutation do
+    request.content_security_policy = request.content_security_policy.dup
+  end
+
+  content_security_policy only: :zero_param_mutation do
+    request.content_security_policy.script_src :unsafe_eval
+  end
+
+  content_security_policy only: :nil_restore do |policy|
+    request.content_security_policy = nil
+    policy.img_src :data
+  end
+
+  content_security_policy only: :mid_raise do |policy|
+    policy.default_src :none
+    raise "boom"
+  end
+
+  def locals_and_helpers = render(plain: "ok")
+  def next_guard = render(plain: "ok")
+  def next_with_false = render(plain: "ok")
+  def zero_param_mutation = render(plain: "ok")
+  def nil_restore = render(plain: "ok")
+  def mid_raise = render(plain: "never")
+
+  private
+
+  def extra_hosts
+    ["a.example", "b.example"]
+  end
+
+  def allow_frames?
+    params[:frames] == "1"
+  end
+end
+"#,
+    ),
+    (
+        "app/controllers/dynamic_sources_controller.rb",
+        r#"class DynamicSourcesController < ApplicationController
+  content_security_policy only: :variants do |policy|
+    policy.script_src :self, -> {
+      case params[:mode]
+      when "nil" then nil
+      when "sym" then :unsafe_eval
+      when "arr" then [:self, "https:"]
+      when "empty" then ""
+      when "hash" then "sha256-xyz"
+      when "false" then false
+      when "nested" then [[:self]]
+      else "https://ok.example"
+      end
+    }
+  end
+
+  content_security_policy only: :conditional_lambda do |policy|
+    if params[:dyn] == "1"
+      policy.img_src :self, -> { params[:host] }
+    end
+  end
+
+  def variants = render(plain: "ok")
+  def conditional_lambda = render(plain: "ok")
+end
+"#,
+    ),
+    (
+        "app/controllers/security_rescue_controller.rb",
+        r#"class SecurityRescueController < ApplicationController
+  rescue_from StandardError do |_e|
+    render plain: "rescued"
+  end
+
+  content_security_policy only: :static_bad do |policy|
+    policy.frame_ancestors params[:o]
+  end
+
+  content_security_policy only: :dynamic_bad do |policy|
+    policy.img_src :self, -> { "a.com\nX-Evil: 1" }
+  end
+
+  content_security_policy only: :dynamic_false do |policy|
+    policy.img_src :self, -> { false }
+  end
+
+  def static_bad = render(plain: "ok")
+  def dynamic_bad = render(plain: "ok")
+  def dynamic_false = render(plain: "ok")
+
+  def action_raises
+    raise "action boom"
+  end
+end
+"#,
+    ),
+    (
+        "app/controllers/concern_parent_controller.rb",
+        r#"class ConcernParentController < ApplicationController
+  include EvalExtension
+
+  def show = render(plain: "parent")
+end
+"#,
+    ),
+    (
+        "app/controllers/concern_child_controller.rb",
+        r#"class ConcernChildController < ConcernParentController
+  include EvalExtension
+
+  def show = render(plain: "child")
+end
+"#,
+    ),
+    (
+        "app/controllers/concern_mixed_controller.rb",
+        r#"class ConcernMixedController < ApplicationController
+  include ScriptNarrowing
+  include ScopedDisable
+
+  def normal = render(plain: "normal")
+  def disabled = render(plain: "disabled")
+  def scoped = render(plain: "scoped")
+end
+"#,
+    ),
+];
+
+const EXTENDED_ROUTES: &str = r#"Rails.application.routes.draw do
+  get "/disable_all", to: "disable_all#show"
+  get "/disable_child_block", to: "disable_child_block#show"
+  get "/disable_child_true", to: "disable_child_true#show"
+  get "/guarded/only_off", to: "guarded_disable#only_off"
+  get "/guarded/kept", to: "guarded_disable#kept"
+  get "/guarded/other", to: "guarded_disable#other"
+  get "/dir/full", to: "directives#full"
+  get "/dir/overwrite_order", to: "directives#overwrite_order"
+  get "/dir/empty_policy", to: "directives#empty_policy"
+  get "/dir/bad_raw_report", to: "directives#bad_raw_report"
+  get "/dir/bad_raw_sandbox", to: "directives#bad_raw_sandbox"
+  get "/dir/clear_sandbox", to: "directives#clear_sandbox"
+  get "/gen/locals", to: "general_blocks#locals_and_helpers"
+  get "/gen/next", to: "general_blocks#next_guard"
+  get "/gen/next_false", to: "general_blocks#next_with_false"
+  get "/gen/zero_param", to: "general_blocks#zero_param_mutation"
+  get "/gen/nil_restore", to: "general_blocks#nil_restore"
+  get "/gen/mid_raise", to: "general_blocks#mid_raise"
+  get "/dyn/variants", to: "dynamic_sources#variants"
+  get "/dyn/cond", to: "dynamic_sources#conditional_lambda"
+  get "/sec/static_bad", to: "security_rescue#static_bad"
+  get "/sec/dynamic_bad", to: "security_rescue#dynamic_bad"
+  get "/sec/dynamic_false", to: "security_rescue#dynamic_false"
+  get "/sec/action_raises", to: "security_rescue#action_raises"
+  get "/concern/parent", to: "concern_parent#show"
+  get "/concern/child", to: "concern_child#show"
+  get "/concern/normal", to: "concern_mixed#normal"
+  get "/concern/disabled", to: "concern_mixed#disabled"
+  get "/concern/scoped", to: "concern_mixed#scoped"
+end
+"#;
+
+fn extended_app() -> emit_and_run::Overlay {
+    let mut overlay = emit_and_run::empty_app()
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+        .write("app/controllers/concerns/script_narrowing.rb", EXTENDED_CONCERN_NARROW)
+        .write("app/controllers/concerns/eval_extension.rb", EXTENDED_CONCERN_APPEND)
+        .write("app/controllers/concerns/scoped_disable.rb", EXTENDED_CONCERN_SCOPED)
+        .write("config/application.rb", "require_relative \"boot\"\nrequire \"rails/all\"\n\nmodule Probe\n  class Application < Rails::Application\n    config.load_defaults 8.1\n  end\nend\n")
+        .write("config/initializers/content_security_policy.rb", EXTENDED_POLICY)
+        .write("config/routes.rb", EXTENDED_ROUTES)
+        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n");
+    for (path, content) in EXTENDED_CONTROLLERS {
+        overlay = overlay.write(path, content);
+    }
+    overlay
+}
+
+const EXTENDED_PROBE: &str = r##"
+def probe(path, qs = "")
+  status, headers, body = req(path, qs)
+  key_present = headers.key?("content-security-policy")
+  csp = key_present ? headers["content-security-policy"] : :ABSENT
+  [status, csp, body]
+rescue => e
+  [:RAISE, e.class.name]
+end
+
+cases = [
+  ["disable_all", "/disable_all", ""],
+  ["disable_child_block", "/disable_child_block", ""],
+  ["disable_child_true", "/disable_child_true", ""],
+  ["guarded_only_off", "/guarded/only_off", ""],
+  ["guarded_kept", "/guarded/kept", ""],
+  ["guarded_kept_if_off", "/guarded/kept", "off=1"],
+  ["guarded_kept_unless_drop", "/guarded/kept", "drop=1"],
+  ["guarded_other", "/guarded/other", ""],
+  ["dir_full", "/dir/full", ""],
+  ["dir_overwrite_order", "/dir/overwrite_order", ""],
+  ["dir_empty_policy", "/dir/empty_policy", ""],
+  ["dir_bad_raw_report", "/dir/bad_raw_report", ""],
+  ["dir_bad_raw_sandbox", "/dir/bad_raw_sandbox", ""],
+  ["dir_clear_sandbox", "/dir/clear_sandbox", ""],
+  ["gen_locals_off", "/gen/locals", ""],
+  ["gen_locals_on", "/gen/locals", "frames=1"],
+  ["gen_next_run", "/gen/next", ""],
+  ["gen_next_skip", "/gen/next", "skip=1"],
+  ["gen_next_false_run", "/gen/next_false", ""],
+  ["gen_next_false_skip", "/gen/next_false", "skip=1"],
+  ["gen_zero_param", "/gen/zero_param", ""],
+  ["gen_nil_restore", "/gen/nil_restore", ""],
+  ["gen_mid_raise", "/gen/mid_raise", ""],
+  ["dyn_nil", "/dyn/variants", "mode=nil"],
+  ["dyn_sym", "/dyn/variants", "mode=sym"],
+  ["dyn_arr", "/dyn/variants", "mode=arr"],
+  ["dyn_empty", "/dyn/variants", "mode=empty"],
+  ["dyn_hash", "/dyn/variants", "mode=hash"],
+  ["dyn_false", "/dyn/variants", "mode=false"],
+  ["dyn_nested", "/dyn/variants", "mode=nested"],
+  ["dyn_cond_off", "/dyn/cond", ""],
+  ["dyn_cond_on", "/dyn/cond", "dyn=1&host=https://img.example"],
+  ["sec_static_bad", "/sec/static_bad", "o=a.com;+script-src+*"],
+  ["sec_dynamic_bad", "/sec/dynamic_bad", ""],
+  ["sec_dynamic_false", "/sec/dynamic_false", ""],
+  ["sec_action_raises", "/sec/action_raises", ""],
+  ["concern_parent", "/concern/parent", ""],
+  ["concern_child", "/concern/child", ""],
+  ["concern_normal", "/concern/normal", ""],
+  ["concern_disabled", "/concern/disabled", ""],
+  ["concern_scoped", "/concern/scoped", ""],
+]
+
+cases.each do |label, path, qs|
+  puts "#{label}: #{probe(path, qs).inspect}"
+end
+"##;
+
+const EXTENDED_EXPECTED: &str = r#"disable_all: [200, :ABSENT, "off"]
+disable_child_block: [200, "default-src 'none'", "rebuilt"]
+disable_child_true: [200, :ABSENT, "still_off"]
+guarded_only_off: [200, :ABSENT, "only_off"]
+guarded_kept: [200, "default-src 'self'; script-src 'self'", "kept"]
+guarded_kept_if_off: [200, :ABSENT, "kept"]
+guarded_kept_unless_drop: [200, :ABSENT, "kept"]
+guarded_other: [200, :ABSENT, "other"]
+dir_full: [200, "default-src 'self'; upgrade-insecure-requests; block-all-mixed-content; sandbox; require-sri-for script style; report-uri /r1 /r2; script-src 'self' 'sha256-abc' sha1-raw; style-src 'unsafe-inline'", "[true, true, true, [:script, \"style\"], [\"/r1\", \"/r2\"], [\"/r1\"]]"]
+dir_overwrite_order: [200, "sandbox allow-scripts; default-src 'self'", "ok"]
+dir_empty_policy: [200, "", "empty"]
+dir_bad_raw_report: [:RAISE, "RuntimeError"]
+dir_bad_raw_sandbox: [:RAISE, "RuntimeError"]
+dir_clear_sandbox: [200, "default-src 'self'; script-src 'self'", "cleared"]
+gen_locals_off: [200, "default-src 'self'; script-src 'self'; frame-ancestors 'none'", "ok"]
+gen_locals_on: [200, "default-src 'self'; script-src 'self'; frame-ancestors 'self' https://a.example https://b.example", "ok"]
+gen_next_run: [200, "default-src 'self'; script-src 'self'; img-src 'self' data:", "ok"]
+gen_next_skip: [200, "default-src 'self'; script-src 'self'", "ok"]
+gen_next_false_run: [200, :ABSENT, "ok"]
+gen_next_false_skip: [200, :ABSENT, "ok"]
+gen_zero_param: [200, "default-src 'self'; script-src 'self'", "ok"]
+gen_nil_restore: [200, "default-src 'self'; script-src 'self'; img-src data:", "ok"]
+gen_mid_raise: [200, "default-src 'self'; script-src 'self'", "rescued"]
+dyn_nil: [200, "default-src 'self'; script-src 'self'", "ok"]
+dyn_sym: [200, "default-src 'self'; script-src 'self' 'unsafe-eval'", "ok"]
+dyn_arr: [200, "default-src 'self'; script-src 'self' 'self' https:", "ok"]
+dyn_empty: [200, "default-src 'self'; script-src 'self' ", "ok"]
+dyn_hash: [200, "default-src 'self'; script-src 'self' 'sha256-xyz'", "ok"]
+dyn_false: [:RAISE, "ArgumentError"]
+dyn_nested: [:RAISE, "ArgumentError"]
+dyn_cond_off: [200, "default-src 'self'; script-src 'self'", "ok"]
+dyn_cond_on: [200, "default-src 'self'; script-src 'self'; img-src 'self' https://img.example", "ok"]
+sec_static_bad: [:RAISE, "ActionDispatch::ContentSecurityPolicy::InvalidDirectiveError"]
+sec_dynamic_bad: [:RAISE, "ActionDispatch::ContentSecurityPolicy::InvalidDirectiveError"]
+sec_dynamic_false: [:RAISE, "ArgumentError"]
+sec_action_raises: [200, "default-src 'self'; script-src 'self'", "rescued"]
+concern_parent: [200, "default-src 'self'; script-src 'self' 'unsafe-eval'", "parent"]
+concern_child: [200, "default-src 'self'; script-src 'self' 'unsafe-eval'", "child"]
+concern_normal: [200, "default-src 'self'; script-src 'sha256-narrowed'", "normal"]
+concern_disabled: [200, :ABSENT, "disabled"]
+concern_scoped: [200, "default-src 'self'; script-src 'sha256-narrowed'; frame-ancestors 'none'", "scoped"]
+"#;
+
+#[test]
+fn controller_and_concern_csp_directives_blocks_and_security_match_rails() {
+    let script = format!(
+        r#"def req(path, qs)
+  status, headers, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => qs, "rack.input" => StringIO.new(""))
+  text = +""
+  body.each {{ |part| text << part }}
+  [status, headers, text]
+end
+{EXTENDED_PROBE}"#
+    );
+    let run = extended_app().run_ruby(&script);
+    run.assert_passes();
+    assert!(run.stdout.ends_with(EXTENDED_EXPECTED), "got:\n{}\nexpected:\n{}", run.stdout, EXTENDED_EXPECTED);
+}
+
+#[test]
+fn concern_csp_without_app_initializer_writes_header() {
+    let run = emit_and_run::empty_app()
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+        .write(
+            "app/controllers/concerns/standalone_csp.rb",
+            r#"module StandaloneCsp
+  extend ActiveSupport::Concern
+
+  included do
+    content_security_policy do |p|
+      p.default_src :none
+      p.frame_ancestors :self
+    end
+  end
+end
+"#,
+        )
+        .write(
+            "app/controllers/pages_controller.rb",
+            "class PagesController < ApplicationController\n  include StandaloneCsp\n\n  def show\n    render plain: \"ok\"\n  end\nend\n",
+        )
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/page\", to: \"pages#show\"\nend\n")
+        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n")
+        .run_ruby(
+            r##"status, headers, _body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/page", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+puts "#{status} #{headers["content-security-policy"].inspect}"
+"##,
+        );
+    run.assert_passes();
+    assert!(
+        run.stdout.ends_with("200 \"default-src 'none'; frame-ancestors 'self'\"\n"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn extended_csp_semantics_match_live_rails_oracle() {
+    let helper = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/rails_oracle.rb");
+    let mut controllers_rb = String::new();
+    for (_path, src) in EXTENDED_CONTROLLERS {
+        controllers_rb.push_str(src);
+        controllers_rb.push('\n');
+    }
+    let script = format!(
+        r##"require {helper:?}
+unless RailsOracle.available?("railties", "actionpack", "actionview")
+  warn "skipping extended CSP oracle: #{{RailsOracle.label}} needs railties, actionpack and actionview"
+  exit 77
+end
+RailsOracle.activate("railties", "actionpack", "actionview")
+require "rails"
+require "action_controller/railtie"
+class ExtendedCspOracle < Rails::Application
+  config.load_defaults 8.1
+  config.eager_load = false
+  config.hosts.clear
+  config.logger = Logger.new(File::NULL)
+  config.secret_key_base = "extended-csp-oracle"
+  config.action_dispatch.show_exceptions = :none
+end
+{EXTENDED_POLICY}
+class ApplicationController < ActionController::Base
+end
+{EXTENDED_CONCERN_NARROW}
+{EXTENDED_CONCERN_APPEND}
+{EXTENDED_CONCERN_SCOPED}
+{controllers_rb}
+ExtendedCspOracle.initialize!
+{EXTENDED_ROUTES}
+def req(path, qs)
+  url = qs.empty? ? path : "#{{path}}?#{{qs}}"
+  response = Rack::MockRequest.new(ExtendedCspOracle).get(url)
+  [response.status, response.headers.transform_keys(&:downcase), response.body]
+end
+{EXTENDED_PROBE}"##,
+    );
+    let output = std::process::Command::new("ruby").args(["-e", &script]).output().expect("Rails oracle");
+    if output.status.code() == Some(77) {
+        prerequisite::missing(String::from_utf8_lossy(&output.stderr).trim());
+        return;
+    }
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), EXTENDED_EXPECTED);
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn extended_csp_semantics_match_rails_on_spinel() {
+    let run = extended_app().run_spinel(
+        r##"def dispatch(klass, action, params = {})
+  request = ActionDispatch::Request.new
+  request.request_method = "GET"
+  request.path = "/"
+  request.query_string = ""
+  ActionController::Current.request = request
+  controller = klass.new
+  controller.request = request
+  ActionController::Current.controller = controller
+  controller.request_method = "GET"
+  controller.params = params
+  controller.process_action(action)
+  [controller.headers["Content-Security-Policy"], controller.body]
+end
+puts dispatch(DisableAllController, :show).inspect
+puts dispatch(DisableChildBlockController, :show).inspect
+puts dispatch(ConcernChildController, :show).inspect
+puts dispatch(ConcernMixedController, :scoped).inspect
+"##,
+    );
+    run.assert_passes();
+    let expected = "[nil, \"off\"]\n[\"default-src 'none'\", \"rebuilt\"]\n[\"default-src 'self'; script-src 'self' 'unsafe-eval'\", \"child\"]\n[\"default-src 'self'; script-src 'sha256-narrowed'; frame-ancestors 'none'\", \"scoped\"]\n";
+    assert!(run.stdout.ends_with(expected), "{}", run.stdout);
+}

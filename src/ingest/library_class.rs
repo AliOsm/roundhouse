@@ -9267,11 +9267,11 @@ fn ingest_included_filter_statement(
                 filters.push(f);
             } else if let Some(f) = rescue_from_concern_filter(inner, file) {
                 filters.push(f);
-            } else if let Some(name) = callback_macro_name(inner) {
-                // A callback macro `parse_filter_call` does not model
-                // (`append_before_action`, `self.before_action`, a forgery
-                // declaration with `prepend:` or a custom `store:`) changes
-                // how every includer handles requests.
+            } else if let Some(name) = included_refusal_macro_name(inner) {
+                // A callback or CSP macro `parse_filter_call` / `content_security_policy_filter`
+                // does not model (`append_before_action`, `self.before_action`,
+                // `self.content_security_policy`, a forgery declaration with `prepend:` or a
+                // custom `store:`) changes how every includer handles requests.
                 refusals.push(refusal(format!(
                     "controller concern macro not recognized: `{name}` (its effect is dropped from the output)"
                 )));
@@ -9286,8 +9286,6 @@ fn ingest_included_filter_statement(
                 refusals.push(refusal(format!(
                     "controller concern `{name}` inside another statement is not modelled (its effect is dropped from the output)"
                 )));
-            } else {
-                record_concern_csp_divergence(inner, file);
             }
         }
     }
@@ -9567,14 +9565,14 @@ fn hook_callback_macro(def: &ruby_prism::DefNode<'_>, param: &str) -> Option<&'s
     finder.found
 }
 
-/// A callback macro called from anywhere under `stmt`, not counting the
-/// bodies of methods and classes it defines.
+/// A callback or `content_security_policy` macro called from anywhere under
+/// `stmt`, not counting the bodies of methods and classes it defines.
 fn nested_callback_macro_name(stmt: &Node<'_>) -> Option<&'static str> {
     struct Finder(Option<&'static str>);
     impl<'pr> ruby_prism::Visit<'pr> for Finder {
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
             if self.0.is_none() {
-                self.0 = callback_macro_name(&node.as_node());
+                self.0 = included_refusal_macro_name(&node.as_node());
             }
             ruby_prism::visit_call_node(self, node);
         }
@@ -9650,7 +9648,7 @@ fn conditional_callback_macro_name(stmt: &Node<'_>) -> Option<&'static str> {
     branches
         .into_iter()
         .flat_map(flatten_statements)
-        .find_map(|inner| callback_macro_name(&inner).or_else(|| conditional_callback_macro_name(&inner)))
+        .find_map(|inner| included_refusal_macro_name(&inner).or_else(|| conditional_callback_macro_name(&inner)))
 }
 
 /// A callback macro called receiverless or on `self`; both reach the
@@ -9664,43 +9662,37 @@ fn callback_macro_name(stmt: &Node<'_>) -> Option<&'static str> {
     CONTROLLER_CALLBACK_MACROS.iter().find(|m| **m == name).copied()
 }
 
-/// `content_security_policy if: -> { … } do |policy| … end` inside
-/// `included do`. Rails registers that as a before_action which
-/// `instance_exec`s the block with the request policy. The lowering
-/// inlines a before_action body, so this rewrites the call into that
-/// shape and replaces the `|policy|` parameter with
-/// `request.content_security_policy` (memoized, so the header writer
-/// sees the same object). A bare block of literal directive calls is
-/// not rewritten: `record_concern_csp_divergence` records that shape.
+/// `content_security_policy` called receiverless or on `self`. Kept separate
+/// from `CONTROLLER_CALLBACK_MACROS` because `ActionController::API`,
+/// `ActionController::Metal`, and `ActionMailer::Base` do not answer
+/// `:content_security_policy` in Rails.
+fn csp_macro_name(stmt: &Node<'_>) -> Option<&'static str> {
+    let call = stmt.as_call_node()?;
+    if call.receiver().is_some_and(|r| r.as_self_node().is_none()) {
+        return None;
+    }
+    (constant_id_str(&call.name()) == "content_security_policy").then_some("content_security_policy")
+}
+
+fn included_refusal_macro_name(stmt: &Node<'_>) -> Option<&'static str> {
+    callback_macro_name(stmt).or_else(|| csp_macro_name(stmt))
+}
+
+/// A `content_security_policy` call (with or without a block) inside a
+/// concern's `included do … end` block. Spliced into every including
+/// controller as a `ControllerBodyItem::Unknown` at the `include` site
+/// (just like `rescue_from_concern_filter`), where `controller_csp::expand`
+/// lowers it identically to a controller-body declaration.
 fn content_security_policy_filter(
     stmt: &ruby_prism::Node<'_>,
     file: &str,
 ) -> Option<crate::dialect::Filter> {
     use crate::dialect::{Filter, FilterKind};
     let call = stmt.as_call_node()?;
-    if call.receiver().is_some()
-        || call.block().is_none()
-        || constant_id_str(&call.name()) != "content_security_policy"
-    {
+    if call.receiver().is_some() || constant_id_str(&call.name()) != "content_security_policy" {
         return None;
     }
-    let mut expr = ingest_expr(stmt, file).ok()?;
-    // A bare block of literal directive calls is main's futamura
-    // divergence (`csp_block_is_recognized`): recording it, and not
-    // splicing a filter, is what keeps that route on the lowered app
-    // without claiming a header. Campfire's concern is
-    // `content_security_policy if: -> { … } do |policy|`, which carries
-    // arguments, so it still lowers here.
-    if call.arguments().is_none() {
-        if let crate::expr::ExprNode::Send { block: Some(blk), .. } = &*expr.node {
-            if super::app::csp_block_is_recognized(blk) {
-                return None;
-            }
-        }
-    }
-    if !rewrite_csp_call_to_before_action(&mut expr) {
-        return None;
-    }
+    let expr = ingest_expr(stmt, file).ok()?;
     Some(Filter {
         target_span: crate::span::Span::synthetic(),
         kind: FilterKind::Before,
@@ -9721,57 +9713,6 @@ fn content_security_policy_filter(
         prepend: false,
         forgery_strategy: None,
     })
-}
-
-fn rewrite_csp_call_to_before_action(expr: &mut crate::expr::Expr) -> bool {
-    use crate::expr::ExprNode;
-    let ExprNode::Send { method, block, .. } = &mut *expr.node else {
-        return false;
-    };
-    if method.as_str() != "content_security_policy" {
-        return false;
-    }
-    *method = crate::ident::Symbol::from("before_action");
-    let Some(block) = block else { return false };
-    let ExprNode::Lambda { body, .. } = &mut *block.node else { return false };
-    replace_policy_param(body);
-    true
-}
-
-fn replace_policy_param(expr: &mut crate::expr::Expr) {
-    use crate::expr::ExprNode;
-    if let ExprNode::Var { name, .. } = &*expr.node {
-        if name.as_str() == "policy" {
-            let span = expr.span;
-            *expr = request_content_security_policy(span);
-            return;
-        }
-    }
-    expr.node.for_each_child_mut(&mut |child| replace_policy_param(child));
-}
-
-fn request_content_security_policy(span: crate::span::Span) -> crate::expr::Expr {
-    use crate::expr::{Expr, ExprNode};
-    let request = Expr::new(
-        span,
-        ExprNode::Send {
-            recv: None,
-            method: crate::ident::Symbol::from("request"),
-            args: Vec::new(),
-            block: None,
-            parenthesized: false,
-        },
-    );
-    Expr::new(
-        span,
-        ExprNode::Send {
-            recv: Some(request),
-            method: crate::ident::Symbol::from("content_security_policy"),
-            args: Vec::new(),
-            block: None,
-            parenthesized: false,
-        },
-    )
 }
 
 /// A block-form filter in a concern's `included do` — campfire's
@@ -9851,40 +9792,6 @@ fn rescue_from_concern_filter(stmt: &ruby_prism::Node<'_>, file: &str) -> Option
         prepend: false,
         forgery_strategy: None,
     })
-}
-
-/// A `content_security_policy do |p| … end` statement inside a
-/// concern's `included do` block, read the same way a controller's own
-/// class-body declaration is (`ingest::app::csp_block_is_recognized`) —
-/// INTERIM, rubys/roundhouse#58 CSP option 2: until CSP is modelled, a
-/// block whose directives this ingest can read is a recorded
-/// divergence rather than a silent drop, and never blocks a route (no
-/// item from it is spliced into any includer's body, so there is
-/// nothing here for `routes::plan`'s gap-blocking to attribute to one —
-/// see that module's doc comment on concern-only gaps). A stranger
-/// form is left exactly as every OTHER statement this loop doesn't
-/// recognize: dropped with no gap, unchanged from today.
-fn record_concern_csp_divergence(stmt: &ruby_prism::Node<'_>, file: &str) {
-    let Some(call) = stmt.as_call_node() else { return };
-    // `arguments().is_some()` excludes `content_security_policy only:
-    // :player do … end` — Rails scopes that policy to one action,
-    // which this ingest doesn't model, so it keeps today's (silent)
-    // drop regardless of how plain the block looks.
-    if call.receiver().is_some()
-        || constant_id_str(&call.name()) != "content_security_policy"
-        || call.arguments().is_some()
-        || call.block().is_none()
-    {
-        return;
-    }
-    let Ok(expr) = ingest_expr(stmt, file) else { return };
-    let crate::expr::ExprNode::Send { block: Some(blk), .. } = &*expr.node else { return };
-    if super::app::csp_block_is_recognized(blk) {
-        super::survey::record(&super::IngestError::Unsupported {
-            file: file.to_string(),
-            message: super::app::CSP_DIVERGENCE_MESSAGE.to_string(),
-        });
-    }
 }
 
 /// Model DSL declared inside a concern module's `included do` block —
