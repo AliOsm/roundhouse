@@ -106,20 +106,18 @@ module Concurrent
     # the pool toward `max_threads` rather than queueing on one thread.
     def post(&task)
       raise ArgumentError, "no block given" if task.nil?
-      spawn = false
       refusal = ""
       @lock.synchronize do
         if !@running
           refusal = "pool is shut down"
         elsif @idle == 0 && @live < @max_threads
-          spawn = true
+          # A worker takes this lock before its first task, so `kill` cannot miss it.
+          @workers.push(spawn_worker)
           @live += 1
         elsif @max_queue > 0 && @queue.size >= @max_queue
           refusal = "queue is full"
         end
         @queue.push(task) if refusal.empty?
-        # A worker takes this lock before its first task, so `kill` cannot miss it.
-        @workers.push(spawn_worker) if spawn
       end
       return fall_back(refusal, &task) unless refusal.empty?
       true
