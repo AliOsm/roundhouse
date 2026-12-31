@@ -174,6 +174,8 @@ mod cookie_options_app;
 mod cookie_options;
 #[path = "emit_and_run/turbo_action_helper.rs"]
 mod turbo_action_helper;
+#[path = "emit_and_run/turbo_streams_tag_builder.rs"]
+mod turbo_streams_tag_builder;
 #[path = "emit_and_run/turbo_refresh_streams.rs"]
 mod turbo_refresh_streams;
 #[path = "emit_and_run/test_helper_reopens.rs"]

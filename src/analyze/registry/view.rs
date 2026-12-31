@@ -114,6 +114,67 @@ pub(in crate::analyze) fn register(
         collector,
     );
 
+    // `Turbo::Streams::ViewContext` — the CRuby/JRuby overlay's view context
+    // held in `@view_context` inside `Turbo::Streams::TagBuilder` methods.
+    // Register ONLY the methods the overlay actually implements (no unmodeled
+    // `ActionView::Base` helpers like `tag`, `content_tag`, `link_to`, or `t`).
+    {
+        let mut vc = ClassInfo::default();
+        let ctrl_ty = Ty::Union {
+            variants: vec![
+                Ty::Class {
+                    id: ClassId(Symbol::from("ActionController::Base")),
+                    args: vec![].into(),
+                },
+                Ty::Nil,
+            ]
+            .into(),
+        };
+        let formats_ty = Ty::Array { elem: std::sync::Arc::new(Ty::Sym) };
+        for m in ["turbo_stream_action_tag", "turbo_stream_refresh_tag", "render", "capture", "dom_id"] {
+            vc.instance_methods.insert(Symbol::from(m), Ty::Str);
+        }
+        vc.instance_methods.insert(Symbol::from("formats"), formats_ty.clone());
+        vc.instance_methods.insert(Symbol::from("formats="), formats_ty);
+        vc.instance_methods.insert(Symbol::from("controller"), ctrl_ty);
+        classes.insert(ClassId(Symbol::from("Turbo::Streams::ViewContext")), vc);
+    }
+
+    // `Turbo::Streams::TagBuilder` — built-in stream actions and helpers the
+    // CRuby/JRuby overlay implements. Do NOT register `turbo_stream_dom_id`
+    // (does not exist in real `turbo-rails`; kept on the reserved-name override
+    // refusal list only), `convert_to_turbo_stream_dom_id`, or unmodeled
+    // `ActionView::Base` helpers.
+    {
+        let mut tb = ClassInfo::default();
+        for m in [
+            "turbo_stream_action_tag",
+            "turbo_stream_refresh_tag",
+            "action",
+            "action_all",
+            "render_template",
+            "render_record",
+            "append",
+            "prepend",
+            "replace",
+            "update",
+            "before",
+            "after",
+            "remove",
+            "refresh",
+            "append_all",
+            "prepend_all",
+            "replace_all",
+            "update_all",
+            "before_all",
+            "after_all",
+            "remove_all",
+        ] {
+            tb.instance_methods.insert(Symbol::from(m), Ty::Str);
+        }
+        classes.insert(ClassId(Symbol::from("Turbo::Streams::TagBuilder")), tb);
+    }
+
     // View context — the `self` a view body types against. `form_with`
     // lives here (flat view helpers — `link_to`/`render`/… — will join
     // it); the view loops set this as `self_ty` so implicit-self helper

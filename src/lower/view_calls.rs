@@ -20,7 +20,11 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
     if !matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
         return None;
     }
-    let rendering = app.controllers.iter().flat_map(|c| &c.body).any(|item| body_of(item).is_some_and(renders_stream));
+    let custom_actions = crate::lower::turbo_stream_forms::custom_turbo_stream_actions(&app.library_classes);
+    let allow_custom = matches!(target, BuildTarget::Ruby | BuildTarget::Jruby);
+    let rendering = app.controllers.iter().flat_map(|c| &c.body).any(|item| {
+        body_of(item).is_some_and(|e| renders_stream(e, &custom_actions, allow_custom))
+    });
     if !rendering && !app.test_modules.iter().any(called) {
         return None;
     }
@@ -42,7 +46,11 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
     let mut controllers = std::mem::take(&mut lowered.controllers);
     count = 0;
     for at in 0..controllers.len() {
-        if !controllers[at].body.iter().any(|item| body_of(item).is_some_and(renders_stream)) {
+        if !controllers[at]
+            .body
+            .iter()
+            .any(|item| body_of(item).is_some_and(|e| renders_stream(e, &custom_actions, allow_custom)))
+        {
             continue;
         }
         let (mut own, dirs) = lineage(&app.controllers, at);
@@ -58,7 +66,11 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
             };
             each_stream_value(body, &mut |value| {
                 let stream = |e: &mut Expr| {
-                    if matches!(&*e.node, ExprNode::Send { recv: Some(r), .. } if crate::lower::turbo_stream_forms::is_builder(r)) && !written_by_controllers(e) {
+                    if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
+                        && crate::lower::turbo_stream_forms::is_builder(r)
+                        && !written_by_controllers(e)
+                        && (allow_custom || !custom_actions.contains(method.as_str()))
+                    {
                         extract(e, &host, &forms, &mut lowered, &mut count);
                     }
                 };
@@ -81,9 +93,14 @@ fn body_of(item: &ControllerBodyItem) -> Option<&Expr> {
     }
 }
 
-fn renders_stream(e: &Expr) -> bool {
-    let mut found = matches!(&*e.node, ExprNode::Send { recv: Some(r), .. } if crate::lower::turbo_stream_forms::is_builder(r)) && !written_by_controllers(e);
-    e.node.for_each_child(&mut |c| found = found || renders_stream(c));
+fn renders_stream(e: &Expr, custom_actions: &crate::det::HashSet<String>, allow_custom: bool) -> bool {
+    let mut found = matches!(
+        &*e.node,
+        ExprNode::Send { recv: Some(r), method, .. }
+            if crate::lower::turbo_stream_forms::is_builder(r)
+                && (allow_custom || !custom_actions.contains(method.as_str()))
+    ) && !written_by_controllers(e);
+    e.node.for_each_child(&mut |c| found = found || renders_stream(c, custom_actions, allow_custom));
     found
 }
 
@@ -245,12 +262,18 @@ fn extract(e: &mut Expr, host: &Host, forms: &crate::lower::turbo_stream_forms::
     forms.rewrite_view(&mut view);
     let types = given.values.iter().filter_map(|(name, value)| Some((Symbol::from(name.as_str()), value.ty.clone()?))).collect();
     app.partial_local_types.insert(name.clone(), types);
+    if let Some(dirs) = host.views
+        && !dirs.is_empty()
+    {
+        app.view_lookup_prefixes.insert(name.clone(), dirs.to_vec());
+    }
     app.views.push(view);
     // Left in the test where the template would not answer it either: in the app's tree it would refuse every build.
     let (written, _) = crate::emit::diagnostics::scope(|| crate::lower::lower_view_to_library_class(app.views.last().expect("just pushed"), app));
     if written.methods().any(|m| contains_call(&m.body)) {
         app.views.pop();
         app.partial_local_types.remove(&name);
+        app.view_lookup_prefixes.remove(&name);
         return;
     }
     *count += 1;

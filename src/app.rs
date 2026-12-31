@@ -263,6 +263,12 @@ pub struct App {
     /// The insertions it could not read, reported by analyze.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gem_middleware_refusals: Vec<crate::diagnostic::Diagnostic>,
+    /// Hard refusals for invalid `ActiveSupport.on_load(:turbo_streams_tag_builder)` blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turbo_streams_tag_builder_refusals: Vec<crate::diagnostic::Diagnostic>,
+    /// Controller lookup prefixes attached to synthetic views created by `lower::view_calls`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub view_lookup_prefixes: HashMap<Symbol, Vec<String>>,
     /// The classes ActionMailer's `register_interceptor` and `register_observer` name (`ingest::mail_hooks`).
     #[serde(default, skip_serializing_if = "crate::ingest::mail_hooks::MailHooks::is_empty")]
     pub mail_hooks: crate::ingest::mail_hooks::MailHooks,
@@ -1947,6 +1953,8 @@ impl App {
             shard_resolver_source: None,
             config_ru_url_map: None,
             gem_middleware_refusals: Vec::new(),
+            turbo_streams_tag_builder_refusals: Vec::new(),
+            view_lookup_prefixes: HashMap::default(),
             mail_hooks: Default::default(),
             included_hoist_conflicts: Vec::new(),
             superclass_refusals: Vec::new(),

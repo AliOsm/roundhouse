@@ -416,7 +416,10 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
         crate::lower::view_to_library::partial_call_contracts(views, controllers, library_classes, models);
 
     let mut all_methods: Vec<(Vec<MethodDef>, &Controller)> = Vec::new();
+    let custom_turbo_stream_actions =
+        crate::lower::turbo_stream_forms::custom_turbo_stream_actions(library_classes);
     crate::timings::phase("lower: controllers build", || {
+        rewrites::with_custom_turbo_stream_actions(&custom_turbo_stream_actions, || {
         let mut hook_targets: crate::det::HashMap<(ClassId, String), (String, Option<String>)> =
             crate::det::HashMap::default();
         for controller in controllers {
@@ -454,6 +457,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             all_methods.push((methods, controller));
         }
         subclass_template_hooks(&mut all_methods, controllers, &view_ivars, &partials, &hook_targets);
+        });
     });
 
     let mut classes: crate::det::HashMap<ClassId, crate::analyze::ClassInfo> =
