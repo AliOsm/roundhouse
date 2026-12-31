@@ -99,12 +99,11 @@ puts "doorkeeper passed"
 /// find there (`Errors::…` from a compact `module Doorkeeper::Orm::ActiveRecord::Mixins`; the
 /// `MissingConfigurationBuilderClass` nothing defines is Ruby's NameError, as it raises), the applications
 /// page's sanitizing `simple_format`, and four calls the analysis cannot type.
-const KNOWN_GAPS: [&str; 6] = [
+const KNOWN_GAPS: [&str; 5] = [
     "constant not supported (all targets): Errors::UnableToGenerateToken",
     "constant not supported (all targets): Errors::TokenGeneratorNotFound",
     "no known method `missing_param`",
     "no known method `transform_secret` on nil",
-    "no known method `constantize` on String?",
     "no known method `columns` on Doorkeeper::Application",
 ];
 
