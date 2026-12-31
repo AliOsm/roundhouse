@@ -4757,6 +4757,7 @@ end
     super::inertia::lower_inertia(&mut app);
     super::vite::lower_vite_tags(&mut app);
     super::rendered_builder::rewrite(&mut app);
+    super::render_object_locals::rewrite(&mut app);
     super::collection_counters::rewrite(&mut app);
     super::form_record_lists::specialize_view_locals(&mut app);
     super::form_record_lists::specialize(&mut app);
