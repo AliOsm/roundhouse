@@ -143,7 +143,8 @@ pub(crate) fn frame_open_parts(
 /// The attributes of `turbo_frame_tag "x", **attrs`, whose names only the page knows: `**attrs.merge(id: "x")`, as
 /// turbo-rails hands its own tag builder. None for a call that names them all.
 ///
-/// `args`: as rewritten for the page, which leaves the splat's value alone in its place.
+/// `args`: as rewritten for the page, which leaves the splat's value alone in its place. A `src` or `target` stays where
+/// it is written, where turbo-rails has them last.
 pub(crate) fn splatted_attributes(args: &[Expr], is_record: &dyn Fn(&Expr) -> bool) -> Option<Expr> {
     let (last, ids) = args.split_last()?;
     if ids.iter().any(|id| matches!(&*id.node, ExprNode::Splat { .. } | ExprNode::Hash { .. })) {

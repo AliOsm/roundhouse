@@ -17992,6 +17992,10 @@ mod helper_escaping_app;
 mod errors_by_name_app;
 #[path = "emit_and_run/errors_by_name.rs"]
 mod errors_by_name;
+#[path = "support/turbo_frame_splat_app.rs"]
+mod turbo_frame_splat_app;
+#[path = "emit_and_run/turbo_frame_splat.rs"]
+mod turbo_frame_splat;
 #[path = "emit_and_run/undefined_view_helper.rs"]
 mod undefined_view_helper;
 #[path = "emit_and_run/helper_escaping.rs"]
