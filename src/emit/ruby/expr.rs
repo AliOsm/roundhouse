@@ -460,7 +460,7 @@ pub fn emit_expr(e: &Expr) -> String {
             let is_cheap = matches!(&*left.node, ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef);
             if is_cheap {
                 let call_s = emit_expr(right);
-                return format!("({lhs} && {lhs}.respond_to?({sym}) ? {call_s} : nil)");
+                return format!("(!{lhs}.nil? && {lhs}.respond_to?({sym}) ? {call_s} : nil)");
             }
             let tmp = format!("__rh_try_{}_{}", e.span.start, e.span.end);
             let mut rebound = right.clone();
@@ -471,7 +471,7 @@ pub fn emit_expr(e: &Expr) -> String {
                 );
             }
             let call_s = emit_expr(&rebound);
-            return format!("(({tmp} = {lhs}) && {tmp}.respond_to?({sym}) ? {call_s} : nil)");
+            return format!("(!({tmp} = {lhs}).nil? && {tmp}.respond_to?({sym}) ? {call_s} : nil)");
         }
     }
     // A constant of `X`'s `class << self` lives on its singleton class.

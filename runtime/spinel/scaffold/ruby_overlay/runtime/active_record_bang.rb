@@ -2565,10 +2565,12 @@ module ActiveRecord
         end
         if key.end_with?("_came_from_user?")
           base = key.delete_suffix("_came_from_user?")
-          return attribute_came_from_user?(base) if has_attribute?(base)
+          canon = self.class._resolve_attribute_alias(base).to_sym
+          return attribute_came_from_user?(base) if has_attribute?(canon)
         elsif key.end_with?("_before_type_cast")
           base = key.delete_suffix("_before_type_cast")
-          return read_attribute_before_type_cast(base) if has_attribute?(base)
+          canon = self.class._resolve_attribute_alias(base).to_sym
+          return read_attribute_before_type_cast(base) if has_attribute?(canon)
         end
       end
       super
@@ -2580,9 +2582,11 @@ module ActiveRecord
       selected = @__selected_aliases
       return true if !selected.nil? && selected.key?(key)
       if key.end_with?("_came_from_user?")
-        return true if has_attribute?(key.delete_suffix("_came_from_user?"))
+        canon = self.class._resolve_attribute_alias(key.delete_suffix("_came_from_user?")).to_sym
+        return true if has_attribute?(canon)
       elsif key.end_with?("_before_type_cast")
-        return true if has_attribute?(key.delete_suffix("_before_type_cast"))
+        canon = self.class._resolve_attribute_alias(key.delete_suffix("_before_type_cast")).to_sym
+        return true if has_attribute?(canon)
       end
       super
     end

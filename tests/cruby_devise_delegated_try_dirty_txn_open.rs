@@ -86,6 +86,10 @@ class Entry < ApplicationRecord
     target.try(:id) || target
   end
 
+  def self.try_and(target)
+    target.try(:&, true)
+  end
+
   def raw_secret_score_input
     secret_score_came_from_user? ? secret_score_before_type_cast : nil
   end
@@ -130,6 +134,8 @@ class EntryTest < ActiveSupport::TestCase
     assert_equal 99, Entry.extract_id(99)
     assert_equal [entry.id], Entry.for_entry(entry.id).pluck(:id)
     assert_equal [entry.id], Entry.for_entry(entry).pluck(:id)
+    assert_equal false, Entry.try_and(false)
+    assert_nil Entry.try_and(nil)
   end
 
   test "current_transaction.open? tracks joinable transaction state" do
@@ -198,6 +204,17 @@ class EntryTest < ActiveSupport::TestCase
     assert_equal "via_alias", aliased.read_attribute_before_type_cast(:caption)
     aliased.title = "second"
     assert_equal "second", aliased.read_attribute_before_type_cast(:caption)
+    assert_equal true, aliased.respond_to?(:title_before_type_cast)
+    assert_equal true, aliased.respond_to?(:caption_before_type_cast)
+    assert_equal "second", aliased.public_send("title_before_type_cast")
+
+    # Regression: indexed write (`[]=`) updates before_type_cast consistently
+    # with direct setter and write_attribute.
+    aliased[:title] = "third"
+    assert_equal "third", aliased.public_send("title_before_type_cast")
+    assert_equal "third", aliased.read_attribute_before_type_cast(:title)
+    aliased.write_attribute(:title, "fourth")
+    assert_equal "fourth", aliased.read_attribute_before_type_cast(:title)
 
     aliased.state = "active"
     assert_raises(ArgumentError) { aliased.state = "bogus" }

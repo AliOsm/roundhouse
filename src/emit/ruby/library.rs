@@ -17412,6 +17412,48 @@ fn emit_library_class_decl_inner(
                 seq_exprs.push(Expr::new(span, ExprNode::Var { name: res_sym, id: crate::ident::VarId(0) }));
                 copy.body = Expr::new(span, ExprNode::Seq { exprs: seq_exprs });
             }
+        } else if app.native_object_extend
+            && m.receiver == MethodReceiver::Instance
+            && m.name_span.is_synthetic()
+            && m.name.as_str() == "[]="
+            && m.params.len() == 2
+            && !m.params[0].rest
+            && !m.params[1].rest
+            && app.models.iter().any(|model| model.name == lc.name)
+        {
+            let copy = owned.get_or_insert_with(|| m.clone());
+            let name_param = copy.params[0].name.clone();
+            let val_param = copy.params[1].name.clone();
+            let span = Span::synthetic();
+            let res_sym = Symbol::from("__rh_w");
+            let orig = std::mem::replace(&mut copy.body, Expr::new(span, ExprNode::Lit { value: Literal::Nil }));
+            let mut seq_exprs = match *orig.node {
+                ExprNode::Seq { exprs } if !exprs.is_empty() => exprs,
+                _ => vec![orig],
+            };
+            let last = seq_exprs.pop().unwrap();
+            seq_exprs.push(Expr::new(
+                span,
+                ExprNode::Assign {
+                    target: LValue::Var { name: res_sym.clone(), id: crate::ident::VarId(0) },
+                    value: last,
+                },
+            ));
+            seq_exprs.push(Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: None,
+                    method: Symbol::from("_rh_note_user_input"),
+                    args: vec![
+                        Expr::new(span, ExprNode::Var { name: name_param, id: crate::ident::VarId(0) }),
+                        Expr::new(span, ExprNode::Var { name: val_param, id: crate::ident::VarId(0) }),
+                    ],
+                    block: None,
+                    parenthesized: true,
+                },
+            ));
+            seq_exprs.push(Expr::new(span, ExprNode::Var { name: res_sym, id: crate::ident::VarId(0) }));
+            copy.body = Expr::new(span, ExprNode::Seq { exprs: seq_exprs });
         }
         render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
         if super::record_reads::marks_as_written(lc, m) {
