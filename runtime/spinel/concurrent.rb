@@ -19,19 +19,19 @@
 #
 # ONLY THE SURFACE THE APP AND ITS SUITE REACH IS PORTED — `post`,
 # `shutdown`, `kill`, `wait_for_termination`, `completed_task_count`
-# and the size readers — plus `CyclicBarrier#wait` for the
+# and the size readers — plus `SingleThreadExecutor`, `CyclicBarrier#wait` for the
 # race-condition test, and `Map`'s `[]` / `[]=` / `compute_if_absent` /
 # `clear` / `keys` / `each_pair` and its default block (Mutex+Hash; not the gem's lock-free table). The gem's tuning
-# knobs (`idletime`, the fallback policies other than `:abort`,
-# `min_threads` pre-spawn) are accepted where a caller passes them and
+# knobs (`idletime`, `min_threads` pre-spawn) are accepted where a caller passes them and
 # do nothing: a worker here is a green thread parked on a Queue, which
 # costs nothing to keep.
 #
 # Semantics kept from the gem, because the suite observes them:
 # * A task posted when no worker is idle and the pool is under
 #   `max_threads` spawns a worker; otherwise it queues; a queue at
-#   `max_queue` (when > 0) raises `RejectedExecutionError`, as does a
-#   post after `shutdown`. The `:abort` policy, the gem's default.
+#   `max_queue` (when > 0) refuses it, as does a pool after `shutdown`:
+#   `RejectedExecutionError` under the `:abort` policy, the gem's
+#   default, false under `:discard`, the single thread executor's.
 # * `completed_task_count` counts tasks that RAN, raised or not. The
 #   pool never lets a task's exception escape the worker.
 # * `shutdown` lets queued tasks drain; `kill` drops them and stops the
@@ -53,6 +53,8 @@ module Concurrent
     def initialize(min_threads: 0, max_threads: 8, max_queue: 0, idletime: 60, fallback_policy: :abort)
       @max_threads = max_threads
       @max_queue = max_queue
+      raise ArgumentError, "#{fallback_policy} is not a valid fallback policy" unless [:abort, :discard, :caller_runs].include?(fallback_policy)
+      @fallback_policy = fallback_policy
       @queue = Queue.new
       @lock = Mutex.new
       @workers = []
@@ -89,7 +91,9 @@ module Concurrent
     end
 
     def shutdown?
-      !running?
+      done = false
+      @lock.synchronize { done = !@running && @live == 0 }
+      done
     end
 
     # The gem spawns when no worker is READY — parked on the queue
@@ -97,22 +101,22 @@ module Concurrent
     # own `pop`, so a burst of posts ahead of the first pick-up grows
     # the pool toward `max_threads` rather than queueing on one thread.
     def post(&task)
+      raise ArgumentError, "no block given" if task.nil?
       spawn = false
+      refusal = ""
       @lock.synchronize do
-        raise RejectedExecutionError, "pool is shut down" unless @running
-        if @idle == 0 && @live < @max_threads
+        if !@running
+          refusal = "pool is shut down"
+        elsif @idle == 0 && @live < @max_threads
           spawn = true
           @live += 1
         elsif @max_queue > 0 && @queue.size >= @max_queue
-          raise RejectedExecutionError, "queue is full"
+          refusal = "queue is full"
         end
-        # Value position: the `if` above has no `else`, and with a
-        # raising arm spinel types the join by the first arm alone
-        # (matz/spinel#4464). The block's value is not read.
-        nil
+        @queue.push(task) if refusal.empty?
       end
+      return fall_back(refusal, &task) unless refusal.empty?
       spawn_worker if spawn
-      @queue.push(task)
       true
     end
 
@@ -156,6 +160,17 @@ module Concurrent
 
     private
 
+    def fall_back(refusal, &task)
+      raise RejectedExecutionError, refusal if @fallback_policy == :abort
+      return false if @fallback_policy == :discard
+      begin
+        task.call
+      rescue StandardError
+        nil
+      end
+      true
+    end
+
     def spawn_worker
       t = Thread.new do
         loop do
@@ -171,7 +186,8 @@ module Concurrent
           @lock.synchronize { @completed += 1 }
         end
         @lock.synchronize do
-          @live -= 1
+          # Not below the 0 that `kill` sets.
+          @live -= 1 if @live > 0
           @workers.delete(Thread.current)
         end
       end
@@ -181,8 +197,14 @@ module Concurrent
   end
 
   class FixedThreadPool < ThreadPoolExecutor
-    def initialize(num_threads, max_queue: 0)
-      super(min_threads: num_threads, max_threads: num_threads, max_queue: max_queue)
+    def initialize(num_threads, max_queue: 0, fallback_policy: :abort)
+      super(min_threads: num_threads, max_threads: num_threads, max_queue: max_queue, fallback_policy: fallback_policy)
+    end
+  end
+
+  class SingleThreadExecutor < ThreadPoolExecutor
+    def initialize(fallback_policy: :discard)
+      super(min_threads: 1, max_threads: 1, fallback_policy: fallback_policy)
     end
   end
 

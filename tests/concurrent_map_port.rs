@@ -1,4 +1,4 @@
-//! Pin the Spinel `Concurrent::Map` port under CRuby without the gem.
+//! Pin the Spinel `Concurrent` ports under CRuby without the gem.
 //!
 //! Default `emit_and_run` exercises the ruby-family gem swap. The new
 //! executable logic is `runtime/spinel/concurrent.rb`; load it alone and
@@ -44,4 +44,23 @@ print "OK"
         "stdout={stdout}\nstderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn runs_over_the_port(script: &str) {
+    let out = Command::new("ruby")
+        .args(["-r", "./runtime/spinel/concurrent.rb", script])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("ruby");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn spinel_single_thread_executor_port_runs_under_cruby() {
+    runs_over_the_port("tests/support/concurrent_single_thread_executor.rb");
+}
+
+#[test]
+fn spinel_pool_runs_a_task_when_shutdown_comes_during_post() {
+    runs_over_the_port("tests/support/concurrent_shutdown_during_post.rb");
 }

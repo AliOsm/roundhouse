@@ -1083,11 +1083,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // ONLY the surface the port implements, the IPAddr rule: campfire's
     // `WebPush::Pool` posts, shuts down, kills and waits on its two
     // pools, and its suite reads `completed_task_count`. `FixedThreadPool`
-    // is the same surface — it IS a `ThreadPoolExecutor` in the gem and
+    // (and `SingleThreadExecutor`) is the same surface — it IS a `ThreadPoolExecutor` in the gem and
     // in the port — registered under its own name because the universal
     // `.new` yields `Class { id: <name> }` and the registry has no
     // subclass walk for stdlib entries.
-    for pool in ["Concurrent::ThreadPoolExecutor", "Concurrent::FixedThreadPool"] {
+    for pool in ["Concurrent::ThreadPoolExecutor", "Concurrent::FixedThreadPool", "Concurrent::SingleThreadExecutor"] {
         register_stdlib_class(classes, pool, &[], &[
             ("post", Ty::Bool),
             ("shutdown", Ty::Nil),
