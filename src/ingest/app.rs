@@ -14414,7 +14414,7 @@ pub(super) fn ingest_importmap_of<V: Vfs + ?Sized>(
     if !hashes {
         pins.iter_mut().for_each(|p| p.integrity = Integrity::None);
     }
-    Ok(Importmap { pins, ..Importmap::default() })
+    Ok(Importmap { pins })
 }
 
 fn has_propshaft<V: Vfs + ?Sized>(vfs: &V, app_dir: &Path) -> bool {

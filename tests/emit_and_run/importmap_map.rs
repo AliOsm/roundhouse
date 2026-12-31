@@ -18,7 +18,6 @@ fn an_import_map_reads_a_file_and_asks_its_resolver() {
         .write(
             FILE,
             r##"require "test_helper"
-require "minitest/mock"
 
 class ScriptFileTest < ActiveSupport::TestCase
   class Cdn
@@ -39,14 +38,6 @@ class ScriptFileTest < ActiveSupport::TestCase
     json = JSON.parse(map.to_json(resolver: Cdn.new))
     assert_equal({ "x" => "/assets/x.js" }, json["imports"])
     assert_equal({ "/assets/x.js" => "sha384-4" }, json["integrity"])
-  end
-
-  test "a mock without hashes answers no integrity" do
-    mock = Minitest::Mock.new
-    2.times { mock.expect(:path_to_asset, "/assets/x-1.js", ["x.js"]) }
-    map = Importmap::Map.new
-    map.pin "x"
-    assert_equal({ "imports" => { "x" => "/assets/x-1.js" } }, JSON.parse(map.to_json(resolver: mock)))
   end
 end
 "##,

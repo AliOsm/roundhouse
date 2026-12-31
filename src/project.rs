@@ -2417,7 +2417,10 @@ fn carried_migrations_use_hstore(fixture: &Path) -> Result<bool, String> {
 fn ship_importmap_map(files: &mut Vec<(String, String)>, app: &App, cruby: bool) -> Result<(), String> {
     // Not both in one file: a factory can make the map another class pins to.
     let own = |calls: &[&str]| files.iter().any(|(p, text)| p.ends_with(".rb") && !p.starts_with("runtime/") && calls.iter().any(|call| text.contains(call)));
-    let builds = own(&["Importmap::Map.new"]) && own(&[".pin(", ".pin ", ".pin_all_from"]);
+    let builds = own(&["Importmap::Map.new"]) && own(&[".pin(", ".pin ", ".pin_all_from", "Importmap::Map.new.draw(", ".draw(Rails.root"]);
+    if let Some(why) = app.importmap_tables.unread.as_ref().filter(|_| builds && own(&[".enable_integrity!"])) {
+        return Err(format!("an import map built at run time enables integrity: {why}"));
+    }
     if !(builds && cruby) {
         files.retain(|(p, _)| p != "runtime/importmap_map_cruby.rb");
     }
@@ -2427,10 +2430,10 @@ fn ship_importmap_map(files: &mut Vec<(String, String)>, app: &App, cruby: bool)
         return Ok(());
     }
     let quote = |s: &str| format!("{s:?}").replace('#', "\\#");
-    let map = app.importmap.as_ref();
-    let listed: Vec<String> = map.into_iter().flat_map(|m| &m.files).map(|f| format!("    {},\n", quote(f))).collect();
+    let tables = &app.importmap_tables;
+    let listed: Vec<String> = tables.files.iter().map(|f| format!("    {},\n", quote(f))).collect();
     let hashes: Vec<String> =
-        map.into_iter().flat_map(|m| &m.assets).map(|(path, hash)| format!("    {} => {},\n", quote(path), quote(hash.as_deref().unwrap_or("")))).collect();
+        tables.assets.iter().map(|(path, hash)| format!("    {} => {},\n", quote(path), quote(hash.as_deref().unwrap_or("")))).collect();
     files.push((
         "runtime/importmap_tables.rb".to_string(),
         format!("# frozen_string_literal: true\n\nmodule Importmap\n  FILES = [\n{}  ]\n\n  HASHES = {{\n{}  }}\nend\n", listed.concat(), hashes.concat()),
@@ -7797,7 +7800,7 @@ fn ruby_family_runtime_files(
     apply_controller_dispatch(&mut files, app, true);
     apply_ruby_family_controller_autoloads(&mut files, app);
     apply_cruby_test_support(&mut files);
-    apply_minitest_mock(&mut files, app.gem_lock.as_ref());
+    apply_minitest_mock(&mut files);
     apply_route_table_root(&mut files, app);
     rack_mounts::apply(&mut files, app, true)?;
     apply_cable_strip(&mut files, app)?;
@@ -12217,7 +12220,7 @@ fn apply_cruby_test_support(files: &mut [(String, String)]) {
 
 /// `require "minitest/mock"`, which a test file names itself and the emitted one does not carry. The ruby tree's alone: Spinel refuses
 /// a file it cannot load, and with it every test beside the one that mocks.
-fn apply_minitest_mock(files: &mut Vec<(String, String)>, lock: Option<&crate::gems::Lockfile>) {
+fn apply_minitest_mock(files: &mut Vec<(String, String)>) {
     let mocks = |(path, text): &(String, String)| path.starts_with("test/") && path.ends_with("_test.rb") && text.contains("Minitest::Mock");
     if !files.iter().any(mocks) {
         return;
@@ -12225,9 +12228,8 @@ fn apply_minitest_mock(files: &mut Vec<(String, String)>, lock: Option<&crate::g
     if let Some((_, helper)) = files.iter_mut().find(|(p, _)| p == "test/test_helper.rb") {
         insert_require_line(helper, "require \"minitest/mock\"");
     }
-    // Minitest 6 gave it a gem of its own.
-    let bundled = lock.and_then(|l| l.version_of("minitest")).is_some_and(|v| v.starts_with("5."));
-    declare_test_gems(files, &[if bundled { "minitest" } else { "minitest-mock" }]);
+    // Whatever the app's lock says: the emitted tree runs Minitest 6, which gave it a gem of its own.
+    declare_test_gems(files, &["minitest-mock"]);
 }
 
 /// Rails-dom-testing's `css_select` for a spinel tree that carries the
@@ -22600,7 +22602,6 @@ mod tests {
                 .iter()
                 .map(|p| crate::app::ImportmapPin::new(*p, *p))
                 .collect(),
-            ..Default::default()
         });
         let mut files = vec![
             ("Makefile".to_string(), makefile),
@@ -22651,7 +22652,6 @@ mod tests {
                 .iter()
                 .map(|p| crate::app::ImportmapPin::new(*p, *p))
                 .collect(),
-            ..Default::default()
         });
         // application's compiled bytes differ from its source (a rewritten RAILS_ASSET_URL); index's do not.
         app.binary_assets = vec![
@@ -22741,6 +22741,24 @@ mod tests {
         let ruby = &files.iter().find(|(path, _)| path == "config/application.rb").unwrap().1;
         assert!(ruby.contains(&format!("/assets/{digested}")));
         assert!(!ruby.contains("be38fee9"));
+    }
+
+    /// The require a test file writes itself, for the ruby tree's helper, and the gem it is in.
+    #[test]
+    fn a_test_that_mocks_loads_minitest_mock() {
+        let tree = |test: &str| {
+            let mut files = vec![
+                ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
+                ("test/test_helper.rb".to_string(), "# frozen_string_literal: true\n\nputs 1\n".to_string()),
+                ("test/models/a_test.rb".to_string(), test.to_string()),
+            ];
+            apply_minitest_mock(&mut files);
+            files
+        };
+        let mocks = tree("Minitest::Mock.new\n");
+        assert!(mocks[0].1.contains("gem \"minitest-mock\""), "{}", mocks[0].1);
+        assert!(mocks[1].1.contains("require \"minitest/mock\"\n"), "{}", mocks[1].1);
+        assert!(tree("assert true\n").iter().all(|(_, text)| !text.contains("mock")));
     }
 
     /// A gem's dummy app, or an app of models alone: with no route, the tables held the blog's controllers, and Spinel, which

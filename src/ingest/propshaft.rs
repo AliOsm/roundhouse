@@ -430,8 +430,7 @@ fn script_files<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Vec<String
     let mut folders = vec!["app/assets", "lib/assets", "vendor/assets", "app/javascript", "vendor/javascript"];
     folders.extend(configured.iter().chain(&initialized).map(|f| f.dir.as_str()));
     let mut files = Vec::new();
-    for folder in folders {
-        let root = dir.join(folder);
+    for root in folders.into_iter().map(|f| dir.join(f)).chain(super::engine_config::asset_dirs()) {
         if vfs.is_dir(&root) {
             super::app::collect_js_tree(vfs, &root, &mut files)?;
         }
@@ -727,18 +726,24 @@ pub(super) fn ingest<V: Vfs + ?Sized>(
     let importmap = app.gem_lock.as_ref().is_some_and(|lock| lock.has("importmap-rails"));
     let assets = app_assets(vfs, dir, importmap)?;
     let paths = digested_paths(&assets, &version);
+    if importmap {
+        // Not reported here: only a map that enables integrity reads it, and `hash_pins` reports for the app's own.
+        let (algorithm, unread) = match integrity_algorithm(vfs, dir) {
+            Ok(algorithm) => (algorithm, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        let hash = |logical: &str, bytes: &[u8]| algorithm.as_deref().map(|a| integrity(a, &compile(logical, bytes, &paths)));
+        app.importmap_tables = crate::app::ImportmapTables {
+            files: script_files(vfs, dir)?,
+            assets: assets.iter().map(|(logical, bytes)| (logical.clone(), hash(logical, bytes))).collect(),
+            unread,
+        };
+    }
     if let Some(map) = app.importmap.as_mut() {
         if map.pins.iter().any(|p| p.integrity == Integrity::OfAsset) {
             hash_pins(vfs, dir, &mut map.pins, &assets, &paths)?;
         }
         digest_pins(&mut map.pins, &paths);
-        map.files = script_files(vfs, dir)?;
-        // Not reported here: only a map that enables integrity reads it, and `hash_pins` reports for the app's own.
-        let algorithm = integrity_algorithm(vfs, dir).unwrap_or_default();
-        map.assets = assets
-            .iter()
-            .map(|(logical, bytes)| (logical.clone(), algorithm.as_deref().map(|a| integrity(a, &compile(logical, bytes, &paths)))))
-            .collect();
         // Importmap ingest wrote `importmap_json` from the pins as written, which a CSP hash reads; the page renders the
         // digested pins, so the body is written again from them.
         if let Some(rails) = app.rails_application.as_mut() {

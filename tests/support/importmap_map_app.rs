@@ -18,7 +18,7 @@ pub fn app() -> emit_and_run::Overlay {
       pin "application", preload: false
       pin "far", to: "https://x.dev/far.js"
       pin "nowhere"
-      pin_all_from "app/javascript/widgets/", under: "widgets", preload: "admin"
+      pin_all_from Rails.root.join("app/javascript/widgets/"), under: "widgets", preload: "admin"
     end
   end
 end

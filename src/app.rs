@@ -306,6 +306,9 @@ pub struct App {
     /// emitted tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_importmaps: Vec<(String, Importmap)>,
+    /// Kept apart from `importmap`, which an app without a `config/importmap.rb` has none of.
+    #[serde(skip)]
+    pub importmap_tables: ImportmapTables,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inertia: Option<InertiaConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1450,12 +1453,17 @@ pub struct ViteChunk {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct Importmap {
     pub pins: Vec<ImportmapPin>,
-    /// What an `Importmap::Map` the app builds itself looks in, read only by a tree that ships one: the app's JavaScript by its path in
-    /// the source, and each asset's logical path with its integrity.
-    #[serde(skip)]
+}
+
+/// What an `Importmap::Map` the app builds itself looks in, read only by a tree that ships one.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ImportmapTables {
+    /// The app's JavaScript by its path in the source.
     pub files: Vec<String>,
-    #[serde(skip)]
+    /// Each asset's logical path with its integrity.
     pub assets: Vec<(String, Option<String>)>,
+    /// Why the integrity algorithm could not be read.
+    pub unread: Option<String>,
 }
 
 /// importmap-rails' `preload:`.
@@ -1935,6 +1943,7 @@ impl App {
             generated_route_helper_calls: Vec::new(),
             importmap: None,
             engine_importmaps: Vec::new(),
+            importmap_tables: ImportmapTables::default(),
             inertia: None,
             vite_manifest: None,
             stylesheets: Vec::new(),

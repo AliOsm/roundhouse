@@ -54,19 +54,26 @@ fn take_block(e: &mut Expr) {
         return;
     }
     let ExprNode::Lambda { params, body, .. } = &mut *block.node else { return };
-    if params.is_empty() && call_on_map(body) {
-        params.push(Symbol::from(MAP));
+    match params.as_slice() {
+        [] if call_on_map(body, MAP) => params.push(Symbol::from(MAP)),
+        // `instance_eval` hands the block the map too.
+        [given] => {
+            let given = given.to_string();
+            call_on_map(body, &given);
+        }
+        _ => {}
     }
 }
 
-fn call_on_map(e: &mut Expr) -> bool {
+fn call_on_map(e: &mut Expr, map: &str) -> bool {
     let mut found = false;
-    e.node.for_each_child_mut(&mut |c| found |= call_on_map(c));
+    e.node.for_each_child_mut(&mut |c| found |= call_on_map(c, map));
     let span = e.span;
-    if let ExprNode::Send { recv: recv @ None, method, .. } = &mut *e.node
+    if let ExprNode::Send { recv, method, .. } = &mut *e.node
+        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
         && matches!(method.as_str(), "pin" | "pin_all_from" | "enable_integrity!")
     {
-        *recv = Some(Expr::new(span, ExprNode::Var { id: VarId(0), name: Symbol::from(MAP) }));
+        *recv = Some(Expr::new(span, ExprNode::Var { id: VarId(0), name: Symbol::from(map) }));
         found = true;
     }
     found
