@@ -5633,13 +5633,14 @@ fn build_association_seed(
         // An owner not saved yet has no `id`: its list is empty
         // (`null_scope?` in Rails), where `fk: nil` would find the rows of
         // nobody. The relation looks at the key it was just given: naming
-        // the owner here would run it once more.
+        // the owner here would run it once more. An `as:` list has the owner's class in another.
+        let owner_keys = std::iter::once(key).chain(type_entry.map(|(column, _)| column)).collect();
         seed = syn(
             span,
             ExprNode::Send {
                 recv: Some(seed),
                 method: Symbol::from("_null_without"),
-                args: vec![key],
+                args: owner_keys,
                 block: None,
                 parenthesized: true,
             },

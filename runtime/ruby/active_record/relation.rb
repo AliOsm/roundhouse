@@ -252,8 +252,9 @@ module ActiveRecord
       # association's name (`_inversed_from`); nil for any other relation.
       @inverse_owner = nil
       @inverse_name = nil
-      # The column that has the owner's id.
+      # The columns that have the owner's id and, for `as:`, its class.
       @owner_key = nil
+      @owner_type = nil
       # The owner's own rows of it, when they were loaded, and what the list gives each of its records.
       @list_target = nil
       @list_seeds = @scope_attributes
@@ -2591,8 +2592,9 @@ module ActiveRecord
     # NULL. The key is read off this relation, not off the owner again: an owner
     # that is a call (`Cart.create!.items`) runs once. A key `where` did not
     # record says nothing of the owner.
-    def _null_without(key)
+    def _null_without(key, type = nil)
       @owner_key = key
+      @owner_type = type
       return self unless @scope_attributes.fetch(key, true).nil?
       @unsaved_owner = true
       none!
@@ -5270,19 +5272,18 @@ module ActiveRecord
     def new_in_scope(attributes)
       made = @model.new(scope_attributes.merge(attributes))
       unless list_owner.nil?
-        keep_in_list(made, attributes)
+        keep_owner(made, @owner_key)
+        keep_owner(made, @owner_type)
         made._take_late_defaults
       end
       made
     end
 
-    # The list's own values stand where the record has none, and the owner's id over whatever was given, as Rails assigns
-    # them once more (`Association#initialize_attributes`).
-    def keep_in_list(made, attributes)
-      scope_attributes.each do |name, value|
-        next if value.nil? || !@list_seeds.key?(name) || made[name] == value
-        made[name] = value if name == @owner_key || (made[name].nil? && !attributes.key?(name))
-      end
+    # The list's owner stands over whatever was given, as Rails assigns it once more (`Association#initialize_attributes`).
+    def keep_owner(made, key)
+      return nil if key.nil?
+      value = scope_attributes.fetch(key, nil)
+      made[key] = value unless value.nil? || made[key] == value
       nil
     end
 

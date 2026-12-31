@@ -173,18 +173,16 @@ module ActiveRecord
 
     # The values a scope gives the records built in it. Merged with what a record is given itself, it keeps both: Rails
     # assigns the scope's first, and then the given ones in the order given (`pairs`: where a name is given twice, as a
-    # String and as a Symbol). `list` has those of the owner's list the records are built in, `owner_key` the name of the
-    # owner's id.
+    # String and as a Symbol). `owner_keys` names the columns that have the owner of the list the records are built in.
     class ScopeValues < Hash
-      attr_accessor :scope, :given, :pairs, :list, :owner_key
+      attr_accessor :scope, :given, :pairs, :owner_keys
 
       def merge(*others)
         given = others.first
         return super if others.length != 1 || block_given? || !given.respond_to?(:to_hash)
         merged = ScopeValues.new.update(self)
         merged.scope = self
-        merged.list = list
-        merged.owner_key = owner_key
+        merged.owner_keys = owner_keys
         merged.given = []
         given = given.to_hash
         given.each do |name, value|
@@ -201,10 +199,7 @@ module ActiveRecord
     def scope_attributes
       return @scope_attributes if @scope_attributes.empty?
       values = ScopeValues.new.update(@scope_attributes)
-      unless list_owner.nil?
-        values.list = @list_seeds
-        values.owner_key = @owner_key || @__assoc_fk
-      end
+      values.owner_keys = [@owner_key, @owner_type].compact unless list_owner.nil?
       values
     end
 
@@ -509,10 +504,7 @@ module ActiveRecord
     def first_or_initialize(attrs = nil, &block)
       found = first
       return found unless found.nil?
-      merged = scope_attributes
-      merged = merged.merge(attrs) if attrs.is_a?(Hash)
-      rec = @model.new(merged)
-      rec._take_late_defaults if list_owner
+      rec = new_in_scope(attrs.is_a?(Hash) ? attrs : {})
       yield(rec) if block_given?
       add_in_list(rec)
     end
@@ -1667,8 +1659,8 @@ module ActiveRecord
       @list_seeds = @scope_attributes
       @__assoc_owner = owner
       @__assoc_name = assoc_name
-      @__assoc_fk = fk_col
-      @__assoc_type_col = type_col
+      @owner_key = @__assoc_fk = fk_col
+      @owner_type = @__assoc_type_col = type_col
       @__assoc_type_val = type_val
       self
     end

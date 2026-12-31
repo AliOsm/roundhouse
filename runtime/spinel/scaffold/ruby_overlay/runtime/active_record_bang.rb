@@ -474,7 +474,7 @@ module ActiveRecord
         scope.each_key { |name| yield name.to_s.to_sym, scope }
         if given.pairs
           _each_pair_given(given, given.pairs) { |name, value| yield name, { name => value } }
-          _each_list_value_lost(given, scope) { |name| yield name, scope }
+          _each_owner_key_lost(given, scope) { |name| yield name, scope }
           return
         end
       end
@@ -482,19 +482,16 @@ module ActiveRecord
       # Not `given`: permitted params keep the names as Strings and read either.
       others.each { |name| yield name.to_s.to_sym, attrs }
       hashes.each { |name| yield name.to_s.to_sym, attrs }
-      _each_list_value_lost(given, scope) { |name| yield name, scope } if scope
+      _each_owner_key_lost(given, scope) { |name| yield name, scope } if scope
       nil
     end
 
-    # What the owner's list gives its records and the given values took: the owner's id always, another where the record
-    # has none. Rails assigns those once more (`Association#initialize_attributes`).
-    def _each_list_value_lost(given, scope)
-      return if given.list.nil?
-      given.list.each_key do |name|
+    # The columns that have the owner of the record's list and that the given values took from it: Rails assigns those
+    # once more (`Association#initialize_attributes`).
+    def _each_owner_key_lost(given, scope)
+      given.owner_keys&.each do |name|
         value = scope[name]
-        next if value.nil?
-        held = instance_variable_get(:"@#{name}")
-        yield name if name == given.owner_key ? held != value : held.nil? && !given.given&.include?(name)
+        yield name unless value.nil? || instance_variable_get(:"@#{name}") == value
       end
     end
 

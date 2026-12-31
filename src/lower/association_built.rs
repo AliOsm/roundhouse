@@ -3,13 +3,14 @@
 //! leaves it to the first read or the save (`model_to_library::late_defaults`).
 //!
 //! A `has_many` hands what it builds to the owner's `__hold_lamps` (`__own_lamps` with an add callback, `__build_lamps`
-//! through another), which runs it. A record a nested attributes writer or `build_lamp` makes says so where it is built:
+//! through another), which runs it. `room.lamps << lamp` holds its record by `__keep_lamps`, which does not: Rails reads
+//! nothing of a record it is only given. A record a nested attributes writer or `build_lamp` makes says so where it is built:
 //! `Lamp.new(name: given)._with_defaults`, as does one built with a block or in a narrowed list (`lower::scope_chain`). The
 //! runtime's `build` and the generated `build_<name>` do it themselves.
 
 use crate::App;
 use crate::det::HashSet;
-use crate::dialect::{Association, ModelBodyItem};
+use crate::dialect::{Association, Model, ModelBodyItem};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol, VarId};
 use crate::ty::Ty;
@@ -73,6 +74,11 @@ pub(crate) fn apply(app: &mut App) {
             .filter_map(|m| m.name.as_str().strip_prefix("__nested_")?.strip_suffix("_valid"))
             .map(|name| format!("{name}_attributes="))
             .collect();
+        for name in model.associations().map(|assoc| assoc.name().clone()).collect::<Vec<_>>() {
+            if built.contains(&format!("__hold_{name}")) {
+                keep_what_is_pushed(model, &name, &mut app.rbs_signatures);
+            }
+        }
         for item in &mut model.body {
             let ModelBodyItem::Method { method, .. } = item else { continue };
             let name = method.name.as_str();
@@ -81,9 +87,46 @@ pub(crate) fn apply(app: &mut App) {
             } else if built.iter().any(|n| n == name)
                 && let [record] = method.params.as_slice()
             {
-                take_first(&mut method.body, &record.name);
+                take_first(&mut method.body, Some(&record.name));
             }
         }
+    }
+}
+
+/// `__push_lamps` calls `__keep_lamps`, the list's `__hold_lamps` under a name of its own. A list with an add callback
+/// has one already (`ingest::has_many_hold`).
+fn keep_what_is_pushed(model: &mut Model, name: &Symbol, signatures: &mut crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>) {
+    let (hold, keep) = (Symbol::from(format!("__hold_{name}")), Symbol::from(format!("__keep_{name}")));
+    if model.methods().any(|m| m.name == keep) {
+        return;
+    }
+    let Some(at) = model.body.iter().position(|item| matches!(item, ModelBodyItem::Method { method, .. } if method.name == hold)) else { return };
+    let mut kept = model.body[at].clone();
+    if let ModelBodyItem::Method { method, .. } = &mut kept {
+        method.name = keep.clone();
+    }
+    let push = format!("__push_{name}");
+    for item in &mut model.body {
+        if let ModelBodyItem::Method { method, .. } = item
+            && method.name.as_str() == push
+        {
+            rename_call(&mut method.body, &hold, &keep);
+        }
+    }
+    model.body.insert(at, kept);
+    if let Some(table) = signatures.get_mut(&model.name)
+        && let Some(signature) = table.get(&hold).cloned()
+    {
+        table.insert(keep, signature);
+    }
+}
+
+fn rename_call(e: &mut Expr, from: &Symbol, to: &Symbol) {
+    e.node.for_each_child_mut(&mut |c| rename_call(c, from, to));
+    if let ExprNode::Send { method, .. } = &mut *e.node
+        && method == from
+    {
+        *method = to.clone();
     }
 }
 
@@ -92,19 +135,19 @@ fn run_each(e: &mut Expr, models: &HashSet<ClassId>) {
     run_defaults(e, models);
 }
 
-/// `record._take_late_defaults`
-fn taken(record: &Symbol, span: crate::span::Span) -> Expr {
-    let record = Expr::new(span, ExprNode::Var { id: VarId(0), name: record.clone() });
+/// `record._take_late_defaults`, or the record's own.
+fn taken(record: Option<&Symbol>, span: crate::span::Span) -> Expr {
+    let record = record.map(|name| Expr::new(span, ExprNode::Var { id: VarId(0), name: name.clone() }));
     let mut take = Expr::new(
         span,
-        ExprNode::Send { recv: Some(record), method: Symbol::from("_take_late_defaults"), args: vec![], block: None, parenthesized: false },
+        ExprNode::Send { recv: record, method: Symbol::from("_take_late_defaults"), args: vec![], block: None, parenthesized: false },
     );
     take.ty = Some(Ty::Nil);
     take
 }
 
 /// The same, ahead of `body`.
-fn take_first(body: &mut Expr, record: &Symbol) {
+pub(crate) fn take_first(body: &mut Expr, record: Option<&Symbol>) {
     let ty = body.ty.clone();
     let span = body.span;
     let take = taken(record, span);

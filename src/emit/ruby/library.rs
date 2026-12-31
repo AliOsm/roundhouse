@@ -21329,13 +21329,19 @@ fn apply_marshal_of_late_defaults(lcs: &mut [LibraryClass], app: &App) {
     if waiting.is_empty() {
         return;
     }
+    // One of the app's own may read the ivars itself.
+    for lc in lcs.iter_mut().filter(|lc| waiting.contains(&lc.name)) {
+        for m in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Instance && matches!(m.name.as_str(), "marshal_dump" | "_dump")) {
+            crate::lower::association_built::take_first(&mut m.body, None);
+        }
+    }
     let methods = crate::analyze::SourceMethodIndex::new(app);
     for model in app.models.iter().filter(|model| waiting.contains(&model.name)) {
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else { continue };
-        let own = |names: &[&str]| lc.methods().any(|m| m.receiver == MethodReceiver::Instance && names.contains(&m.name.as_str()));
-        let source = if own(&["marshal_dump", "marshal_load", "_dump"]) {
-            ""
-        } else if methods.instance_method(&model.name, "marshal_dump") {
+        if lc.methods().any(|m| m.receiver == MethodReceiver::Instance && matches!(m.name.as_str(), "marshal_dump" | "marshal_load" | "_dump")) {
+            continue;
+        }
+        let source = if methods.instance_method(&model.name, "marshal_dump") {
             "def marshal_dump\n  _take_late_defaults\n  super\nend\n"
         } else if methods.instance_method(&model.name, "_dump") {
             "def _dump(level)\n  _take_late_defaults\n  super\nend\n"

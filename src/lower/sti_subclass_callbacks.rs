@@ -129,17 +129,10 @@ pub fn apply_sti_subclass_callbacks(app: &mut App, runtime_relation: bool) {
                 None => true,
             });
         }
-        // Not every declaration of a column: Rails' last replaces the earlier ones, whose lambdas never run.
-        let mut last: Vec<(Symbol, Expr)> = Vec::new();
-        for (name, default) in defaults {
-            last.retain(|(n, _)| *n != name);
-            last.push((name, default));
-        }
+        let mut last = last_of_each(defaults);
         // Run at the first read, by the base's own methods.
         if let Some(base) = tables.get(&lc.name).filter(|_| runtime_relation) {
-            let (late, literal): (Vec<_>, Vec<_>) = last.into_iter().partition(|(name, default)| {
-                !matches!(&*default.node, ExprNode::Lit { .. }) && base.waits.contains(name)
-            });
+            let (late, literal): (Vec<_>, Vec<_>) = last.into_iter().partition(|default| waits(default, base));
             last = literal;
             for (name, default) in late {
                 push_late_default(lc, &name, default);
@@ -216,6 +209,21 @@ struct SubclassBase {
     base_writers: crate::det::HashSet<String>,
 }
 
+/// Not every declaration of a column: Rails' last replaces the earlier ones, whose lambdas never run.
+fn last_of_each(defaults: impl IntoIterator<Item = (Symbol, Expr)>) -> Vec<(Symbol, Expr)> {
+    let mut last: Vec<(Symbol, Expr)> = Vec::new();
+    for (name, default) in defaults {
+        last.retain(|(n, _)| *n != name);
+        last.push((name, default));
+    }
+    last
+}
+
+/// Whether a subclass's default runs at the first read.
+fn waits((name, default): &(Symbol, Expr), base: &SubclassBase) -> bool {
+    !matches!(&*default.node, ExprNode::Lit { .. }) && base.waits.contains(name)
+}
+
 /// The bases of the subclasses whose default is to run at the first read, asked before [`apply_sti_subclass_callbacks`]
 /// has written it.
 pub(crate) fn bases_with_late_defaults(app: &App) -> Vec<ClassId> {
@@ -228,11 +236,12 @@ pub(crate) fn bases_with_late_defaults(app: &App) -> Vec<ClassId> {
         .iter()
         .filter_map(|lc| {
             let base = tables.get(&lc.name)?;
-            let late = |call| {
-                subclass_column_default(call, lc.methods(), base)
-                    .is_some_and(|(name, default)| !matches!(&*default.node, ExprNode::Lit { .. }) && base.waits.contains(&name))
-            };
-            lc.calls().any(late).then(|| base.name.clone())
+            // A subclass's own subclass is given no default.
+            if lc.parent.as_ref() != Some(&base.name) {
+                return None;
+            }
+            let defaults = lc.calls().filter_map(|call| subclass_column_default(call, lc.methods(), base));
+            last_of_each(defaults).iter().any(|default| waits(default, base)).then(|| base.name.clone())
         })
         .collect()
 }

@@ -71,6 +71,21 @@ const SCHEMA: &str = r#"  create_table "rooms", force: :cascade do |t|
     t.string "code"
   end
 
+  create_table "stamps", force: :cascade do |t|
+    t.integer "holder_id"
+    t.string "holder_type"
+    t.string "name"
+    t.string "kind"
+    t.datetime "stamped_at"
+  end
+
+  create_table "covers", force: :cascade do |t|
+    t.string "type"
+    t.integer "room_id"
+    t.string "name"
+    t.string "code"
+  end
+
   create_table "bolts", force: :cascade do |t|
     t.string "type"
     t.integer "room_id"
@@ -221,6 +236,32 @@ end
 /// A subclass alone has the default, and its base holds nothing.
 const BOLT: &str = "class Bolt < Badge2\n  attribute :code, default: -> { Log.said(\"code\", \"c\") }\nend\n";
 const BADGE2: &str = "class Badge2 < ApplicationRecord\n  self.table_name = \"bolts\"\n  belongs_to :room, optional: true\nend\n";
+/// A subclass whose last default for the column is no lambda.
+const COVER: &str = "class Cover < ApplicationRecord\n  belongs_to :room, optional: true\nend\n";
+const CAP: &str = "class Cap < Cover\n  attribute :code, default: -> { Log.said(\"cap\", \"c\") }\n  attribute :code, default: \"plain\"\nend\n";
+/// A scope's values, which a record's own writer or a nil given replaces.
+const STAMP: &str = r#"class Stamp < ApplicationRecord
+  belongs_to :holder, polymorphic: true, optional: true
+  default_scope { where(name: "scoped", stamped_at: Time.utc(2020, 1, 1)) }
+
+  def year=(value)
+    self.stamped_at = Time.utc(value, 5, 5)
+  end
+end
+"#;
+/// Reads its ivars itself. Ruby alone: Rails keeps no value in one.
+const DUMPED: &str = r#"class Dumped < ApplicationRecord
+  self.table_name = "lamps"
+  self.inheritance_column = nil
+  attribute :code, default: -> { Log.said("dumped", "d#{Log.count}") }
+
+  def marshal_dump = instance_variables.to_h { |name| [name, instance_variable_get(name)] }
+
+  def marshal_load(values)
+    values.each { |name, value| instance_variable_set(name, value) }
+  end
+end
+"#;
 const ROOM: &str = r#"class Room < ApplicationRecord
   has_one :badge
   has_many :lamps
@@ -230,7 +271,35 @@ const ROOM: &str = r#"class Room < ApplicationRecord
   has_many :gauges
   has_many :wires
   has_many :bolts
-  accepts_nested_attributes_for :bolts
+  has_many :covers
+  has_many :stamps, as: :holder
+  accepts_nested_attributes_for :bolts, :covers
+
+  def self.pushed
+    room = new(gauges: [Gauge.new])
+    room.gauges << Gauge.new
+    room.gauges = room.gauges.to_a + [Gauge.new]
+    room.gauges.length
+  end
+
+  def self.capped = create!(title: "c", covers_attributes: [{ name: "x" }]).covers.map(&:name)
+
+  def stamped(way)
+    stamp =
+      case way
+      when "nil" then stamps.first_or_create!(name: nil)
+      when "narrowed nil" then stamps.where(kind: "k").first_or_create(name: nil)
+      when "writer" then stamps.build(year: 2024)
+      when "narrowed writer" then stamps.where(kind: "k").new(year: 2024)
+      when "created writer" then stamps.where(kind: "k").create(year: 2024)
+      end
+    [stamp.name, stamp.stamped_at.year]
+  end
+
+  def held_by(given)
+    stamp = stamps.where(kind: "k").create(given)
+    [stamp.holder_id == id, stamp.holder_type]
+  end
 
   def built(way)
     list = lamps.where(name: "n")
@@ -361,11 +430,6 @@ Log.taken
   check "run where the list builds it: #{way}", Log.taken, ALL
 end
 check "run ahead of the block", [room.built("block").name, Log.taken], [ALL.join(" "), []]
-"##;
-
-/// What Spinel has no counterpart of: String keys beside Symbols, Dirty of a new record, and records Ruby itself reads.
-const RUBY_CHECKS: &str = r##"wire.update("day" => "2026-01-05")
-check "updated by a String", Wire.find(wire.id).day.to_s, "2026-01-05"
 check "a concern's writer is given what was given", [Gauge.new(score: "1,234").score, Gauge.create!(score: "1,234").reload.score], [1234, 1234]
 gauge = Gauge.create!(score: 1)
 gauge.assign_attributes(score: "2,345")
@@ -375,6 +439,19 @@ check "updated", Gauge.find(gauge.id).score, 3456
 [Gauge.new(size: "", lit: ""), Gauge.create!(size: 1, lit: true).tap { |made| made.update!(size: "", lit: "") }, Gauge.new.tap { |made| made.assign_attributes(size: "", lit: "") }].each do |made|
   check "a blank, by a writer that writes by name", [made.size, made.lit], [nil, nil]
 end
+Log.taken
+check "not run by a new owner's list", [Room.pushed, Log.taken], [3, []]
+check "a default its subclass declares again", [Room.capped, Cap.new.code, Log.taken], [["x"], "plain", []]
+check "a scope's value, nil given", ["nil", "narrowed nil"].map { |way| Room.create!(title: "s").stamped(way) }, [[nil, 2020]] * 2
+check "a scope's value, by a writer", ["writer", "narrowed writer", "created writer"].map { |way| Room.create!(title: "s").stamped(way) }, [["scoped", 2024]] * 3
+check "an `as:` list's owner", [{ holder: nil }, { holder: other }, { holder_id: 0, holder_type: "Wire" }].map { |given| room.held_by(given) }, [[true, "Room"]] * 3
+check "a subclass's writer too", [Dial.new(lit: "0"), Dial.new(lit: 1)].map { |dial| [dial.name, dial.lit] }, [["\"0\"", false], ["1", true]]
+Log.taken
+"##;
+
+/// What Spinel has no counterpart of: String keys beside Symbols, Dirty of a new record, and records Ruby itself reads.
+const RUBY_CHECKS: &str = r##"wire.update("day" => "2026-01-05")
+check "updated by a String", Wire.find(wire.id).day.to_s, "2026-01-05"
 check "no number", [Gauge.new(size: true).size, Gauge.new(size: [1]).size, Gauge.new(size: "4.7").size], [1, nil, 4]
 other = Room.create!(title: "another")
 check "built in an owner's list", [{ room: other }, { room: other, room_id: other.id }, { room_id: other.id, room: nil }, { "room_id" => nil }].map { |given| room.built_in_a_narrowed_list(given) }, [room.id] * 4
@@ -386,8 +463,9 @@ refused = (wire.save rescue $!.message)
 check "a default where the save raised", [refused, Log.taken, (wire.counted(1) rescue $!.message), Log.taken], ["refused", ["room"], "refused", []]
 check "found or created in a list", room.lamps.create_or_find_by(name: "cofb", room_id: other.id).room.equal?(room), true
 check "an unknown name", (Gauge.new(5 => 1) rescue $!.class.name), "ActiveModel::UnknownAttributeError"
+check "an owner's list of its reader's", [room.gauges.where(name: "z").first_or_create!(room_id: 0).room_id, room.gauges.where(name: "zz").first_or_initialize(room_id: 0).room_id, room.stamps.where(kind: "y").first_or_create!(holder_id: 0, holder_type: "Wire").then { |made| [made.holder_id, made.holder_type] }], [room.id, room.id, [room.id, "Room"]]
+check "a String's nil in a scope's list", Room.create!(title: "s").then { |own| [own.stamps.first_or_create!("name" => nil).name, own.stamps.where(kind: "z").first_or_create("name" => nil).name] }, [nil, nil]
 check "a nil association in its owner's list", room.built_without_a_room, [room.id, room.id]
-check "a subclass's writer too", [Dial.new(lit: "0"), Dial.new(lit: 1)].map { |dial| [dial.name, dial.lit] }, [["\"0\"", false], ["1", true]]
 Log.taken
 room.built("through")
 check "run where a list through another builds it", Log.taken, ALL
@@ -474,6 +552,8 @@ check "run by inspect", Log.taken, ALL
 const MARSHAL: &str = r##"Log.taken
 lamp = Marshal.load(Marshal.dump(Lamp.new))
 check "marshalled", [lamp.code, Log.taken], ["c", ALL]
+bytes = Marshal.dump(Dumped.new)
+check "its own marshal_dump", [Marshal.load(bytes).code, Marshal.load(bytes).code, Log.taken], ["d0", "d0", ["dumped"]]
 "##;
 
 fn app() -> Overlay {
@@ -502,12 +582,15 @@ fn app() -> Overlay {
         .write("app/models/dial.rb", DIAL)
         .write("app/models/badge2.rb", BADGE2)
         .write("app/models/bolt.rb", BOLT)
+        .write("app/models/cover.rb", COVER)
+        .write("app/models/cap.rb", CAP)
+        .write("app/models/stamp.rb", STAMP)
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
 }
 
 #[test]
 fn a_computed_default_waits_for_the_first_read() {
-    app().run_ruby(&format!("{CHECKS}{RUBY_CHECKS}{MARSHAL}")).assert_passes();
+    app().write("app/models/dumped.rb", DUMPED).run_ruby(&format!("{CHECKS}{RUBY_CHECKS}{MARSHAL}")).assert_passes();
 }
 
 #[test]
@@ -534,7 +617,7 @@ ActiveRecord::Schema.define do
 class ApplicationRecord < ActiveRecord::Base
   primary_abstract_class
 end
-{LOG}{LINK}{NOTED}{PLATE}{DISH}{NICKED}{NAMING}{HIDDEN}{SIGN}{ARROW}{LAMP}{SPOT}{BADGE}{MARKED}{WIRE}{HEARD}{GAUGE_BASE}{GAUGE}{DIAL}{BADGE2}{BOLT}{ROOM}{CHECKS}{RUBY_CHECKS}"#
+{LOG}{LINK}{NOTED}{PLATE}{DISH}{NICKED}{NAMING}{HIDDEN}{SIGN}{ARROW}{LAMP}{SPOT}{BADGE}{MARKED}{WIRE}{HEARD}{GAUGE_BASE}{GAUGE}{DIAL}{BADGE2}{BOLT}{COVER}{CAP}{STAMP}{ROOM}{CHECKS}{RUBY_CHECKS}"#
     );
     let Some(out) = prerequisite::output_of(std::process::Command::new("ruby").args(["-e", &script])) else {
         return;
