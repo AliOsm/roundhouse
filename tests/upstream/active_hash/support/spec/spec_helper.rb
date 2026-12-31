@@ -90,7 +90,8 @@ module CompiledRows
     # A class that is reported is left as the app wrote it, for which nothing answers: the rest is compiled without it.
     def build(programs)
       app = Dir.mktmpdir("active-hash-rows")
-      at_exit { FileUtils.remove_entry(app) }
+      # Not at exit: the suite's worker leaves by `exit!`.
+      RSpec.configure { |config| config.after(:suite) { FileUtils.remove_entry(app) } }
       log = compile("#{app}/all", programs)
       refusals = log.scan(/(active_hash's `(P\h{32}::\w+)` not read: .*)/).to_h { |why, name| [name, why] }
       return [refusals, load_tree("#{app}/all")] if refusals.empty?

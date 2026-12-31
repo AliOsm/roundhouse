@@ -24,6 +24,18 @@ fn a_class_not_read_is_reported() {
             "class Genre < ActiveHash::Base\n  self.data = [{ id: 1 }, { id: 1 }]\nend\n",
         ),
         (
+            "an id as a number and as text",
+            "class Genre < ActiveHash::Base\n  self.data = [{ id: 1 }, { id: \"1\" }]\nend\n",
+        ),
+        (
+            "a local of the class's body",
+            "class Genre < ActiveHash::Base\n  name = \"Novel\"\n  self.data = [{ id: 1, name: name }]\nend\n",
+        ),
+        (
+            "text with a line's end in it",
+            "class Genre < ActiveHash::Base\n  self.data = [{ id: 1, name: \"No\nvel\" }]\nend\n",
+        ),
+        (
             "a file with ERB",
             "class Genre < ActiveYaml::Base\n  set_root_path \"db/rows\"\nend\n",
         ),

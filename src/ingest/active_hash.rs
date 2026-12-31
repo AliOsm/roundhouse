@@ -7,7 +7,7 @@
 //!   class's body, or a file without ERB. A class that writes them otherwise, or that is given a field no name can be, is
 //!   left as it stands, so what it is asked stays reported.
 //! * `find` takes one id. `find_by_a_and_b` is there where the app calls it.
-//! * Not generated: `insert`, `create`, `delete_all` and `reload` at run time, `or`, `reorder` and `invert_where`.
+//! * Not generated: `insert`, `create`, `delete_all` and `reload` at run time.
 //! * An Active Record's `has_many … through:` one of these classes.
 
 use std::collections::BTreeMap;
@@ -65,8 +65,10 @@ struct Decl {
     /// Its own methods that take nothing, which `pluck` may name.
     answers: Vec<String>,
     records: Vec<Association>,
-    /// Where the class takes the gem's Active Record macros.
-    extended: Option<Range<usize>>,
+    /// Where the class takes the gem's Active Record macros, and what else it takes there.
+    extended: Option<(Range<usize>, String)>,
+    /// The other modules named in the calls that are cut.
+    mixed: String,
     /// The line of a call of the gem's that can't be read.
     refused: Option<usize>,
 }
@@ -89,6 +91,8 @@ pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(
     if !lock.is_some_and(|lock| lock.has(GEM)) {
         return Ok(Vec::new());
     }
+    // Not yet installed here, and a class's file is named by them.
+    crate::naming::install_app_inflections(super::app::ingest_inflections(vfs, dir));
     let mut files = Vec::new();
     for root in ["app", "lib"] {
         super::module_factory::collect_rb(vfs, &dir.join(root), &mut files);
@@ -184,7 +188,7 @@ pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(
             &files[class.file].1,
             &class.decl.cuts,
             class.end,
-            text,
+            format!("{}{text}", class.decl.mixed),
         );
     }
     for class in classes
@@ -199,6 +203,7 @@ pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(
             edits: &mut edits[file],
             text,
             validating: false,
+            scope: Vec::new(),
         };
         sets.visit(&ruby_prism::parse(text.as_bytes()).node());
     }
@@ -303,6 +308,130 @@ fn source<'a>(node: &Node<'_>, text: &'a str) -> &'a str {
     &text[node.location().start_offset()..node.location().end_offset()]
 }
 
+/// The expression as the generated line can hold it, or none where it reads as something else there: a heredoc, a literal
+/// with a line's end in it, a local of the class's body (all but `bound`), a statement whose lines are its syntax.
+fn one_line(node: &Node<'_>, text: &str, bound: &[String]) -> Option<String> {
+    let (start, end) = (node.location().start_offset(), node.location().end_offset());
+    let mut lines = Lines {
+        start,
+        text: &text[start..end],
+        bound: bound.to_vec(),
+        read: Vec::new(),
+        ends: Vec::new(),
+        whole: true,
+    };
+    lines.visit(node);
+    if !lines.whole || lines.read.iter().any(|name| !lines.bound.contains(name)) {
+        return None;
+    }
+    let Lines { text, ends, .. } = lines;
+    if !text.contains('\n') {
+        return Some(text.to_string());
+    }
+    let parsed = ruby_prism::parse(text.as_bytes());
+    let comments: Vec<Range<usize>> = parsed
+        .comments()
+        .map(|c| c.location().start_offset()..c.location().end_offset())
+        .collect();
+    let mut out = String::new();
+    for (at, c) in text.char_indices() {
+        if ends.contains(&at) {
+            out.push(';');
+        }
+        if !comments.iter().any(|comment| comment.contains(&at)) {
+            out.push(if c == '\n' { ' ' } else { c });
+        }
+    }
+    let reads = ruby_prism::parse(out.as_bytes()).errors().next().is_none();
+    reads.then_some(out)
+}
+
+struct Lines<'a> {
+    start: usize,
+    text: &'a str,
+    bound: Vec<String>,
+    read: Vec<String>,
+    /// Where a statement with another after it ends.
+    ends: Vec<usize>,
+    whole: bool,
+}
+
+impl<'pr> Visit<'pr> for Lines<'_> {
+    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+        let spans = source_in(&node, self.start, self.text).contains('\n');
+        if let Some(block) = node.as_block_node() {
+            self.bound.extend(
+                block
+                    .locals()
+                    .iter()
+                    .map(|l| super::util::constant_id_str(&l).to_string()),
+            );
+        } else if let Some(lambda) = node.as_lambda_node() {
+            self.bound.extend(
+                lambda
+                    .locals()
+                    .iter()
+                    .map(|l| super::util::constant_id_str(&l).to_string()),
+            );
+        } else if let Some(body) = node.as_statements_node() {
+            let ends = body
+                .body()
+                .iter()
+                .map(|s| s.location().end_offset() - self.start);
+            let count = body.body().iter().count();
+            self.ends.extend(ends.take(count.saturating_sub(1)));
+        } else if spans
+            && (node.as_if_node().is_some()
+                || node.as_unless_node().is_some()
+                || node.as_while_node().is_some()
+                || node.as_until_node().is_some()
+                || node.as_for_node().is_some()
+                || node.as_case_node().is_some()
+                || node.as_case_match_node().is_some()
+                || node.as_begin_node().is_some()
+                || node.as_def_node().is_some()
+                || node.as_interpolated_string_node().is_some()
+                || node.as_interpolated_symbol_node().is_some()
+                || node.as_interpolated_regular_expression_node().is_some()
+                || node.as_interpolated_x_string_node().is_some())
+        {
+            self.whole = false;
+        }
+        let heredoc = node
+            .as_interpolated_string_node()
+            .and_then(|s| s.opening_loc())
+            .is_some_and(|o| o.as_slice().starts_with(b"<<"));
+        self.whole &= !heredoc;
+    }
+
+    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
+        if let Some(read) = node.as_local_variable_read_node() {
+            let name = super::util::constant_id_str(&read.name()).to_string();
+            // `_1` is its block's.
+            if !name.starts_with('_') || !name[1..].chars().all(|c| c.is_ascii_digit()) {
+                self.read.push(name);
+            }
+            return;
+        }
+        let heredoc = node
+            .as_string_node()
+            .and_then(|s| s.opening_loc())
+            .is_some_and(|o| o.as_slice().starts_with(b"<<"));
+        let literal = node.as_string_node().is_some()
+            || node.as_symbol_node().is_some()
+            || node.as_regular_expression_node().is_some()
+            || node.as_x_string_node().is_some();
+        self.whole &=
+            !heredoc && !(literal && source_in(&node, self.start, self.text).contains('\n'));
+    }
+}
+
+/// The node's text, of the expression that starts at `start`.
+fn source_in<'a>(node: &Node<'_>, start: usize, text: &'a str) -> &'a str {
+    let at = node.location();
+    &text[at.start_offset() - start..at.end_offset() - start]
+}
+
 /// A hash's pairs, each under a literal key a method can be named by.
 fn pairs(node: &Node<'_>, text: &str) -> Option<Vec<(String, String)>> {
     let elements = match (node.as_hash_node(), node.as_keyword_hash_node()) {
@@ -314,12 +443,12 @@ fn pairs(node: &Node<'_>, text: &str) -> Option<Vec<(String, String)>> {
     for element in elements.iter() {
         let pair = element.as_assoc_node()?;
         let key = symbol_or_string_value(&pair.key())?;
-        // `{ name: }` has no value of its own to copy, and a heredoc's text is elsewhere.
-        if pair.value().as_implicit_node().is_some() || source(&pair.value(), text).contains("<<") {
+        // `{ name: }` has no value of its own to copy.
+        if pair.value().as_implicit_node().is_some() {
             return None;
         }
         out.retain(|(known, _)| *known != key);
-        out.push((key, source(&pair.value(), text).to_string()));
+        out.push((key, one_line(&pair.value(), text, &[])?));
     }
     Some(out)
 }
@@ -464,10 +593,22 @@ impl Decl {
                 let params = lambda.parameters();
                 let params = match &params {
                     None => String::new(),
-                    Some(p) => source(&p.as_block_parameters_node()?.parameters()?.as_node(), text)
-                        .to_string(),
+                    Some(p) => {
+                        let written = p.as_block_parameters_node()?.parameters()?.as_node();
+                        let names: Vec<String> = lambda
+                            .locals()
+                            .iter()
+                            .map(|l| super::util::constant_id_str(&l).to_string())
+                            .collect();
+                        one_line(&written, text, &names)?
+                    }
                 };
-                let body = lambda.body().map(|b| source(&b, text).to_string())?;
+                let bound: Vec<String> = lambda
+                    .locals()
+                    .iter()
+                    .map(|l| super::util::constant_id_str(&l).to_string())
+                    .collect();
+                let body = one_line(&lambda.body()?, text, &bound)?;
                 self.scopes
                     .push((symbol_or_string_value(&args[0])?, params, body));
             }
@@ -503,16 +644,30 @@ impl Decl {
             "set_filename" => self.filename = Some(super::util::string_value(args.first()?)?),
             "set_root_path" => self.root = Some(folder(args.first()?)?),
             "include" | "extend" => {
-                let path = args
-                    .first()
-                    .and_then(constant_path_of)
-                    .unwrap_or_default()
-                    .join("::");
-                let path = path.trim_start_matches("::");
-                if path == "ActiveHash::Associations::ActiveRecordExtensions" {
-                    self.extended = Some(at.clone());
+                let path = |arg: &Node<'_>| {
+                    let path = constant_path_of(arg).unwrap_or_default().join("::");
+                    path.trim_start_matches("::").to_string()
+                };
+                let (gems, others): (Vec<&Node<'_>>, Vec<&Node<'_>>) = args
+                    .iter()
+                    .partition(|arg| path(arg).starts_with("ActiveHash::"));
+                if gems.is_empty() {
+                    return Some(false);
                 }
-                return Some(path.starts_with("ActiveHash::"));
+                let others: Vec<&str> = others.iter().map(|arg| source(arg, text)).collect();
+                let kept = if others.is_empty() {
+                    String::new()
+                } else {
+                    format!("{method} {}", others.join(", "))
+                };
+                if gems
+                    .iter()
+                    .any(|arg| path(arg) == "ActiveHash::Associations::ActiveRecordExtensions")
+                {
+                    self.extended = Some((at.clone(), kept.clone()));
+                }
+                self.mixed.push_str(&kept);
+                self.mixed.push('\n');
             }
             "belongs_to_active_hash" | "belongs_to" | "has_many" | "has_one" => {
                 let shortcuts = options.is_some().then(|| shortcuts(args.last()?)).flatten();
@@ -993,7 +1148,7 @@ fn generated(
         format!(
             "new({})",
             row.iter()
-                .map(|(key, value)| format!("{key}: {}", joined(value)))
+                .map(|(key, value)| format!("{key}: {value}"))
                 .collect::<Vec<_>>()
                 .join(", ")
         )
@@ -1168,8 +1323,11 @@ fn combined<'a>(
 ) -> Vec<(String, bool, Vec<String>, bool)> {
     let mut out: Vec<(String, bool, Vec<String>, bool)> = Vec::new();
     for text in files {
-        for (at, _) in text.match_indices(".find_") {
-            let called: String = text[at + 1..]
+        for (at, _) in text.match_indices("find_") {
+            if text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let called: String = text[at..]
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '!'))
                 .collect();
@@ -1200,7 +1358,7 @@ fn combined<'a>(
 fn numbered(rows: Vec<Vec<(String, String)>>) -> Option<Vec<Vec<(String, String)>>> {
     let known = |row: &Vec<(String, String)>| {
         row.iter()
-            .find(|(key, _)| key == "id")
+            .find(|(key, value)| key == "id" && value != "nil")
             .map(|(_, value)| value.clone())
     };
     let mut out: Vec<Vec<(String, String)>> = Vec::new();
@@ -1214,11 +1372,13 @@ fn numbered(rows: Vec<Vec<(String, String)>>) -> Option<Vec<Vec<(String, String)
                     .map(|row| known(row)?.parse::<i64>().ok())
                     .collect::<Option<Vec<_>>>()?;
                 let next = (ids.into_iter().max().unwrap_or(0) + 1).to_string();
+                row.retain(|(key, _)| key != "id");
                 row.push(("id".into(), next.clone()));
                 next
             }
         };
-        // Two of one id raise as the class loads.
+        // Two of one id raise as the class loads, `1` and `"1"` among them.
+        let id = literal_text(&id)?;
         if seen.contains(&id) {
             return None;
         }
@@ -1226,16 +1386,6 @@ fn numbered(rows: Vec<Vec<(String, String)>>) -> Option<Vec<Vec<(String, String)
         out.push(row);
     }
     Some(out)
-}
-
-/// An expression on one line, or as it stands inside parentheses where a line ends in it.
-fn joined(value: &str) -> String {
-    value
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.starts_with('#'))
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn literal_text(value: &str) -> Option<String> {
@@ -1269,10 +1419,14 @@ fn constant(text: &str) -> String {
 
 /// Whether `name` is one of these classes, looked up from inside `class`.
 fn names_held(class: &Class, name: &str, held: &BTreeMap<&str, usize>) -> bool {
-    (0..=class.scope.len())
+    held_from(&class.scope, name, held)
+}
+
+fn held_from(scope: &[String], name: &str, held: &BTreeMap<&str, usize>) -> bool {
+    (0..=scope.len())
         .rev()
         .map(|n| {
-            class.scope[..n]
+            scope[..n]
                 .iter()
                 .map(String::as_str)
                 .chain([name])
@@ -1294,7 +1448,7 @@ fn records(class: &Class, held: &BTreeMap<&str, usize>, edits: &mut Vec<(Range<u
                 association.macro_name.as_str(),
                 "belongs_to_active_hash" | "belongs_to"
             )
-            || (association.macro_name == "belongs_to" && !class.decl.extended.is_none())
+            || (association.macro_name == "belongs_to" && class.decl.extended.is_none())
         {
             continue;
         }
@@ -1323,13 +1477,13 @@ fn records(class: &Class, held: &BTreeMap<&str, usize>, edits: &mut Vec<(Range<u
             && a.options.contains_key("through")
             && names_held(class, &crate::naming::camelize(&source), held)
     };
-    if let Some(at) = class
+    if let Some((at, others)) = class
         .decl
         .extended
         .clone()
         .filter(|_| !class.decl.records.iter().any(through))
     {
-        edits.push((at, String::new()));
+        edits.push((at, others));
     }
 }
 
@@ -1339,9 +1493,24 @@ struct Sets<'a> {
     edits: &'a mut Vec<(Range<usize>, String)>,
     text: &'a str,
     validating: bool,
+    scope: Vec<String>,
 }
 
 impl<'pr> Visit<'pr> for Sets<'_> {
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        let path = constant_path_of(&node.constant_path()).unwrap_or_default();
+        self.scope.push(path.join("::"));
+        ruby_prism::visit_module_node(self, node);
+        self.scope.pop();
+    }
+
+    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
+        let path = constant_path_of(&node.constant_path()).unwrap_or_default();
+        self.scope.push(path.join("::"));
+        ruby_prism::visit_class_node(self, node);
+        self.scope.pop();
+    }
+
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
         if self.validating {
             let at = node.location().start_offset()..node.location().end_offset();
@@ -1351,7 +1520,11 @@ impl<'pr> Visit<'pr> for Sets<'_> {
                 .iter()
                 .any(|key| before.ends_with(key));
             let class = written.split('.').next().unwrap_or_default();
-            if is_set && self.held.contains_key(class.trim_start_matches("::")) {
+            let is_held = match class.strip_prefix("::") {
+                Some(rooted) => self.held.contains_key(rooted),
+                None => held_from(&self.scope, class, self.held),
+            };
+            if is_set && is_held {
                 self.edits.push((at, format!("-> {{ {written} }}")));
                 return;
             }

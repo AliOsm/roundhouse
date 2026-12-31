@@ -22,6 +22,11 @@ pub fn app() -> Overlay {
         .write("app/models/book.rb", BOOK)
         .write("app/models/room.rb", ROOM)
         .write("app/models/desk.rb", DESK)
+        .write("app/models/concerns/printed.rb", "module Printed\n  def printed = \"[#{id}]\"\nend\n")
+        .write("app/models/concerns/counted.rb", "module Counted\n  def held = \"#{count} held\"\nend\n")
+        .write("app/models/card.rb", CARD)
+        .write("app/models/library/colour.rb", COLOUR)
+        .write("app/models/library/stamp.rb", STAMP)
         .write("app/models/library.rb", "module Library\nend\n")
         .write("app/models/library/opening.rb", OPENING)
         .write(
@@ -52,6 +57,11 @@ const ROOM: &str = r##"class Room < ActiveHash::Base
   enum kind: [:quiet, :loud]
   has_one :desk
 
+  scope :wide, -> {
+    where(size: 10..99) # square metres
+      .order(:size)
+  }
+
   LOWEST = where(floor: 1)
 
   scope :on, ->(floor) { where(floor: floor) }
@@ -77,6 +87,35 @@ const DESK: &str = r##"class Desk < ActiveHash::Base
 end
 "##;
 
+// Its shelf is not required, as a `belongs_to` of Active Record's own is.
+const CARD: &str = r##"class Card < ApplicationRecord
+  extend ActiveHash::Associations::ActiveRecordExtensions, Counted
+  belongs_to :shelf
+end
+"##;
+
+const COLOUR: &str = r##"class Library::Colour < ActiveHash::Base
+  include ActiveHash::Associations, Printed
+
+  field :tools, default: {
+    pens: 2, # blue ones
+    "caps" => [1,
+               2]
+  }
+  self.data = [{ id: nil, name: nil, code: "r" }, { name: "Green", code: "g" }]
+
+  def self.green = find_by_name_and_code("Green", "g")
+end
+"##;
+
+const STAMP: &str = r##"module Library
+  class Stamp < ApplicationRecord
+    self.table_name = "stamps"
+    validates :colour_id, inclusion: { in: Colour.ids }
+  end
+end
+"##;
+
 const OPENING: &str = r##"class Library::Opening < YamlRecord
 end
 "##;
@@ -87,6 +126,14 @@ const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
     t.integer "genre_id"
     t.integer "shelf_id"
     t.integer "room_id"
+  end
+
+  create_table "cards", force: :cascade do |t|
+    t.integer "shelf_id"
+  end
+
+  create_table "stamps", force: :cascade do |t|
+    t.integer "colour_id"
   end
 end
 "##;
@@ -264,6 +311,32 @@ class GenreTest < ActiveSupport::TestCase
     assert_equal [:name, :kind, :floor, :size] * 3, Room.field_names
     assert_equal ["lendable", "days", "name", "code", "lendable", "days"], Genre.column_names
     assert_equal [:room_id, :label], Desk.field_names
+  end
+
+  test "a class written over several lines reads as it is written" do
+    assert_equal [6, 4], Room.wide.map(&:id)
+    assert_equal [4], Room.where(floor: 1).wide.where(kind: "quiet").map(&:id)
+    assert_equal({ pens: 2, "caps" => [1, 2] }, Library::Colour.find(1).tools)
+  end
+
+  test "the gem's extension asks for no row" do
+    card = Card.new
+    assert card.valid?
+    assert_equal "0 held", Card.held
+    assert_nil card.shelf
+    card.shelf = Shelf.find(2)
+    assert_equal "South", card.shelf.room
+  end
+
+  test "a row given no id has the next, and a nil is no text" do
+    assert_equal [1, 2], Library::Colour.ids
+    assert_equal ["r"], Library::Colour.where(name: nil).map(&:code)
+    assert_empty Library::Colour.where(name: /^$/)
+    assert_equal 1, Library::Colour.count { |colour| colour.name.nil? }
+    assert_equal "[2]", Library::Colour.green.printed
+    assert_equal ["r0", "g1"], Library::Colour.all.each.with_index.map { |colour, n| "#{colour.code}#{n}" }
+    assert Library::Stamp.new(colour_id: 2).valid?
+    assert_not Library::Stamp.new(colour_id: 9).valid?
   end
 
   test "a file's rows may each have a key" do

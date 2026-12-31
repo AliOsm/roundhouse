@@ -17,7 +17,7 @@ end
 def self.pluck(name, *more) = all.pluck(name, *more)
 def self.pick(name, *more) = all.pick(name, *more)
 def self.ids = rows.map { |row| row.id }
-def self.count = rows.length
+def self.count(&block) = all.count(&block)
 def self.first = rows.first
 def self.last = rows.last
 def self.sample = rows.sample
@@ -65,6 +65,7 @@ class Relation
     found
   end
   def each(&block)
+    return records.each if block.nil?
     records.each(&block)
     self
   end

@@ -104,18 +104,6 @@
       "kind": "out_of_scope",
       "reason": "the example asks for its own class, of which the compiled one is a copy"
     },
-    "ActiveHash Base .fields defines single finder methods for all combinations of fields": {
-      "kind": "out_of_scope",
-      "reason": "a finder is written for each call the app has, not for each name `respond_to?` may be asked"
-    },
-    "ActiveHash Base .fields defines banged single finder methods for all combinations of fields": {
-      "kind": "out_of_scope",
-      "reason": "a finder is written for each call the app has, not for each name `respond_to?` may be asked"
-    },
-    "ActiveHash Base .fields defines array finder methods for all combinations of fields": {
-      "kind": "out_of_scope",
-      "reason": "a finder is written for each call the app has, not for each name `respond_to?` may be asked"
-    },
     "ActiveHash Base .fields allows you to pass options to the built-in find_by_* methods (but ignores the hash for now)": {
       "kind": "unsupported",
       "reason": "a finder takes no options, which the gem ignores"

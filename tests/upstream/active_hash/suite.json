@@ -33,5 +33,6 @@
     "spec/active_yaml/base_spec.rb",
     "spec/associations/associations_spec.rb",
     "spec/enum/enum_spec.rb"
-  ]
+  ],
+  "timeout": 240
 }

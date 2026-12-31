@@ -34,7 +34,7 @@ module ActiveHash
     def self.meets?(value, expected)
       return expected.any? { |one| meets?(value, one) } if expected.is_a?(Array)
       return expected.cover?(value) if expected.is_a?(Range)
-      return expected.match?(value.to_s) if expected.is_a?(Regexp)
+      return !value.nil? && expected.match?(value.to_s) if expected.is_a?(Regexp)
       return expected.nil? if value.nil?
       !expected.nil? && value.to_s == expected.to_s
     end
