@@ -17441,6 +17441,10 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
     };
     let mut eager_requires = Vec::new();
     let mut bundler_requires: Vec<String> = Vec::new();
+    let mut boot_gem_pins: Vec<(String, String)> = Vec::new();
+    if let Some(rack_ver) = lock.release_version_of("rack") {
+        boot_gem_pins.push(("rack".to_string(), rack_ver.to_string()));
+    }
     for gem in needed {
         // Not only a gem that loads by its name: the app's Gemfile can say what Bundler requires for it.
         match lock.gemfile_requires.get(&gem.name) {
@@ -17453,6 +17457,9 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
             None => {}
         }
         let version = gem.version.as_deref();
+        if let Some(v) = lock.release_version_of(&gem.name) {
+            boot_gem_pins.push((gem.name.clone(), v.to_string()));
+        }
         let pinned = match version {
             Some(v) => format!("gem {:?}, \"= {v}\"", gem.name),
             None => format!("gem {:?}", gem.name),
@@ -17483,13 +17490,65 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
     if let Some((_, boot)) = files.iter_mut().find(|(path, _)| path == "boot.rb") {
         eager_requires.sort();
         eager_requires.dedup();
-        let mut requires = eager_requires
-            .iter()
-            .filter(|feature| !boot.contains(&format!("require {feature:?}")))
-            .map(|feature| format!("require {feature:?}\n"))
-            .collect::<String>();
+        let mut requires = String::new();
         bundler_requires.sort();
         bundler_requires.dedup();
+        let has_requires = eager_requires
+            .iter()
+            .any(|feature| !boot.contains(&format!("require {feature:?}")))
+            || !bundler_requires.is_empty();
+        if has_requires {
+            // Activate locked versions of shared transitive gems (e.g. `rack` 2.x vs 3.x)
+            // and eagerly-required runtime gems before `require` so standalone `ruby` runs
+            // (without `bundle exec`) stay on the locked major line when multiple versions
+            // are installed locally.
+            boot_gem_pins.sort();
+            boot_gem_pins.dedup();
+            let pending_pins: Vec<&(String, String)> = boot_gem_pins
+                .iter()
+                .filter(|(name, ver)| {
+                    !boot.contains(&format!("_rh_activate_gem.call({name:?}, {ver:?},"))
+                        && !boot.contains(&format!("gem {name:?}, \"= {ver}\""))
+                })
+                .collect();
+            if !pending_pins.is_empty() {
+                // Verify the full local dependency closure via `Gem::RequestSet` before calling
+                // `gem` so a partially-satisfiable pin cannot leave transitive dependencies
+                // activated after raising and conflict with a later fallback `require`.
+                requires.push_str(
+                    r#"require "rubygems/resolver"
+_rh_activate_gem = lambda do |name, ver, major|
+  ["= #{ver}", *(major ? ["~> #{major}.0"] : [])].each do |req|
+    rs = Gem::RequestSet.new(Gem::Dependency.new(name, req))
+    rs.remote = false
+    specs = rs.resolve(Gem::Resolver::CurrentSet.new)
+    next if specs.any? { |s| (loaded = Gem.loaded_specs[s.name]) && loaded.version != s.version }
+    gem name, req
+    break
+  rescue Gem::LoadError, Gem::UnsatisfiableDependencyError, Gem::Requirement::BadRequirementError
+    next
+  end
+end
+"#,
+                );
+                for (name, ver) in pending_pins {
+                    let major = ver
+                        .split('.')
+                        .next()
+                        .filter(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_digit()));
+                    match major {
+                        Some(m) => requires.push_str(&format!("_rh_activate_gem.call({name:?}, {ver:?}, {m:?})\n")),
+                        None => requires.push_str(&format!("_rh_activate_gem.call({name:?}, {ver:?}, nil)\n")),
+                    }
+                }
+            }
+        }
+        for feature in eager_requires
+            .iter()
+            .filter(|feature| !boot.contains(&format!("require {feature:?}")))
+        {
+            requires.push_str(&format!("require {feature:?}\n"));
+        }
         for name in &bundler_requires {
             requires.push_str(&bundler_require(name));
         }
