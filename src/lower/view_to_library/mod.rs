@@ -1489,9 +1489,9 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         every_stylesheet: {
             let file = |s: &String| if s.ends_with(".css") { s.clone() } else { format!("{s}.css") };
             let mut every = app.asset_tables.sheets.clone();
-            every.extend(app.stylesheets.iter().filter(|s| !app.asset_tables.sheets.contains(s)).cloned());
-            // As ingest ordered them where there is no load path to sort.
-            if !app.asset_tables.sheets.is_empty() {
+            if !every.is_empty() {
+                let held: crate::det::HashSet<String> = every.iter().map(file).collect();
+                every.extend(app.stylesheets.iter().filter(|s| !held.contains(&format!("{s}.css"))).cloned());
                 every.sort_by_key(file);
             }
             every
@@ -8724,7 +8724,7 @@ pub(super) struct ViewCtx {
     /// ...)` expansion: a `:app` symbol arg fans out to one call per
     /// stylesheet, mirroring how Rails' Propshaft resolves `:app`.
     pub(super) stylesheets: Vec<String>,
-    /// `:all`'s, which are the gems' and those outside `app/assets` too.
+    /// `:all`'s, which are the gems' and those outside `app/assets` too; empty for an app without Propshaft.
     pub(super) every_stylesheet: Vec<String>,
     /// The app's rich-text editor is Lexxy — the `lexxy` gem is in its
     /// Gemfile.lock. Rails' `rich_text_area` then renders one

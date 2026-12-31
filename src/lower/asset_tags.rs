@@ -1,5 +1,5 @@
-//! What the asset tags' options and Propshaft's helpers are written as before the views are lowered: `crossorigin: true` by the word
-//! Rails writes for it, and a helper that reads the load path by the module that answers it (`runtime/spinel/propshaft_helper.rb`).
+//! What the asset tags' options and Propshaft's helpers are written as before the views are lowered: an option of `true` by what Rails
+//! writes for it, and a helper that reads the load path by the module that answers it (`runtime/spinel/propshaft_helper.rb`).
 
 use crate::App;
 use crate::build_target::BuildTarget;
@@ -44,20 +44,42 @@ fn rewrite(e: &mut Expr, names: &[&str], unread: &mut impl FnMut(&Expr)) {
         *parenthesized = true;
         return;
     }
-    let Some(ExprNode::Hash { entries, .. }) = args.last_mut().map(|a| &mut *a.node) else { return };
-    for (key, value) in entries {
-        let name = match &*key.node {
-            ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
-            ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
-            _ => continue,
-        };
-        if !matches!(&*value.node, ExprNode::Lit { value: Literal::Bool { value: true } }) {
-            continue;
+    let folder = if method.as_str() == "stylesheet_link_tag" { "/stylesheets/" } else { "/javascripts/" };
+    let Some((options, sources)) = args.split_last_mut() else { return };
+    let ExprNode::Hash { entries, .. } = &mut *options.node else { return };
+    let is_true = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Bool { value: true } });
+    // Of the app's `public/`, and no asset.
+    if let Some(at) = entries.iter().position(|(k, v)| literal(k) == Some("skip_pipeline") && is_true(v)) && sources.iter().all(|s| literal(s).is_some()) {
+        entries.remove(at);
+        for source in sources.iter_mut() {
+            let name = literal(source).unwrap_or_default().to_string();
+            if !name.starts_with('/') && !name.contains("://") {
+                *source = text(&format!("{folder}{name}"), source.span);
+            }
         }
-        match name {
-            "crossorigin" => *value = Expr::new(value.span, ExprNode::Lit { value: Literal::Str { value: "anonymous".into() } }),
-            "integrity" => unread(value),
+    }
+    for (name, value) in entries.iter_mut().filter(|(_, v)| is_true(v)) {
+        match literal(name) {
+            Some("crossorigin") => *value = text("anonymous", value.span),
+            Some("nonce") => {
+                let nonce = ExprNode::Send { recv: None, method: Symbol::from("content_security_policy_nonce"), args: Vec::new(), block: None, parenthesized: false };
+                *value = Expr::new(value.span, nonce);
+            }
+            // A URL has no hash to write, so Propshaft writes none.
+            Some("integrity") if !sources.iter().all(|s| literal(s).is_some_and(|s| s.contains("://") || s.starts_with("//"))) => unread(value),
             _ => {}
         }
     }
+}
+
+fn literal(e: &Expr) -> Option<&str> {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+fn text(value: &str, span: crate::span::Span) -> Expr {
+    Expr::new(span, ExprNode::Lit { value: Literal::Str { value: value.into() } })
 }

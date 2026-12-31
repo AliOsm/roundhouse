@@ -1045,7 +1045,7 @@ fn asset_sources(args: &[Expr]) -> Option<(&[Expr], Option<&Expr>)> {
         _ => (args, None),
     };
     // Not one that may be the options (`"a", attrs`), nor a splat of either.
-    let source = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. }) || matches!(e.ty, Some(crate::ty::Ty::Str));
+    let source = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } } | ExprNode::StringInterp { .. }) || matches!(e.ty, Some(crate::ty::Ty::Str));
     sources.iter().all(source).then_some((sources, opts))
 }
 

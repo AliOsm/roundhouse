@@ -314,6 +314,7 @@ fn compile(logical: &str, bytes: &[u8], paths: &BTreeMap<String, String>) -> Vec
     };
     // Each byte that is no UTF-8 stands as the character of its number in a private plane, and goes back as the byte.
     let text = &readable(bytes);
+    let stray = std::str::from_utf8(bytes).is_err();
     let directory = Path::new(logical)
         .parent()
         .unwrap_or(Path::new(""))
@@ -354,7 +355,8 @@ fn compile(logical: &str, bytes: &[u8], paths: &BTreeMap<String, String>) -> Vec
         })
         .chars()
         .flat_map(|c| match (c as u32).checked_sub(STRAY_BYTE) {
-            Some(byte @ 0x80..=0xFF) => vec![byte as u8],
+            // A file that is UTF-8 throughout may hold the character itself.
+            Some(byte @ 0x80..=0xFF) if stray => vec![byte as u8],
             _ => c.to_string().into_bytes(),
         })
         .collect()

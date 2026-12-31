@@ -872,12 +872,18 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         // that one file, and expanding it would be wrong in the
         // direction that is hard to notice (every stylesheet still
         // arrives, just also the others).
-        AssetTags { helper, sources, opts } => tag_each(helper, sources, *opts),
+        AssetTags { helper, sources, opts } => {
+            // A group first is all Propshaft writes, whatever stands behind it.
+            if let (&"stylesheet_link_tag", ExprNode::Lit { value: Literal::Sym { value } }) = (helper, &*sources[0].node)
+                && let Some(sheets) = group(value.as_str(), ctx)
+            {
+                return tag_each(helper, &sheets, *opts);
+            }
+            tag_each(helper, sources, *opts)
+        }
         StylesheetLinkTag { name, opts } => {
             if let ExprNode::Lit { value: Literal::Sym { value } } = &*name.node {
-                let sheets = if value.as_str() == "all" { &ctx.every_stylesheet } else { &ctx.stylesheets };
-                if !sheets.is_empty() && !ctx.stylesheets.iter().any(|s| s == value.as_str()) {
-                    let sheets: Vec<Expr> = sheets.iter().map(|sheet| lit_str(sheet.clone())).collect();
+                if let Some(sheets) = group(value.as_str(), ctx) {
                     return tag_each("stylesheet_link_tag", &sheets, *opts);
                 }
             }
@@ -901,11 +907,29 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
     }
 }
 
+/// The stylesheets a Symbol stands for. Propshaft's groups are two, and an app may have an `all.css` beside them.
+fn group(name: &str, ctx: &ViewCtx) -> Option<Vec<Expr>> {
+    let sheets = match name {
+        "all" if !ctx.every_stylesheet.is_empty() => &ctx.every_stylesheet,
+        "app" if !ctx.every_stylesheet.is_empty() => &ctx.stylesheets,
+        _ if !ctx.every_stylesheet.is_empty() => return None,
+        _ if ctx.stylesheets.iter().any(|s| s == name) => return None,
+        _ => &ctx.stylesheets,
+    };
+    (!sheets.is_empty()).then(|| sheets.iter().map(|sheet| lit_str(sheet.clone())).collect())
+}
+
 /// One tag for each source, joined as Rails joins them: with a newline, so only the first takes the template's indent.
 fn tag_each(helper: &str, sources: &[Expr], opts: Option<&Expr>) -> Option<Expr> {
     sources
         .iter()
-        .map(|source| view_helpers_call(helper, std::iter::once(source).chain(opts).cloned().collect()))
+        .map(|source| {
+            let source = match &*source.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => lit_str(value.as_str().to_string()),
+                _ => source.clone(),
+            };
+            view_helpers_call(helper, std::iter::once(source).chain(opts.cloned()).collect())
+        })
         .reduce(|tags, tag| {
             let line = send(Some(tags), "+", vec![lit_str("\n".to_string())], None, false);
             send(Some(line), "+", vec![tag], None, false)
