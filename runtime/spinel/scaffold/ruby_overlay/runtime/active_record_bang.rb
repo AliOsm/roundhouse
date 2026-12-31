@@ -2858,7 +2858,8 @@ module ActiveModel
       def cast(value)
         value
       end
-    end unless const_defined?(:Value)
+      alias_method :deserialize, :cast
+    end unless const_defined?(:Value, false)
 
     class Boolean < Value
       require "set"
@@ -2868,38 +2869,85 @@ module ActiveModel
         return nil if value.nil? || value == ""
         !FALSE_VALUES.include?(value)
       end
-    end unless const_defined?(:Boolean)
+      alias_method :deserialize, :cast
+    end unless const_defined?(:Boolean, false)
 
     class Integer < Value
       def cast(value)
         return nil if value.nil? || value == ""
-        value.to_i
+        ActiveSupport.cast_integer(value)
       end
-    end unless const_defined?(:Integer)
+      alias_method :deserialize, :cast
+    end unless const_defined?(:Integer, false)
 
     class Float < Value
       def cast(value)
         return nil if value.nil? || value == ""
-        value.to_f
+        ActiveSupport.cast_float(value)
       end
-    end unless const_defined?(:Float)
+      alias_method :deserialize, :cast
+    end unless const_defined?(:Float, false)
+
+    class Decimal < Value
+      def cast(value)
+        return nil if value.nil? || value == ""
+        ActiveSupport.cast_decimal(value)
+      end
+      alias_method :deserialize, :cast
+    end unless const_defined?(:Decimal, false)
+
+    class Date < Value
+      def cast(value)
+        ActiveSupport.cast_date(value)
+      end
+      alias_method :deserialize, :cast
+    end unless const_defined?(:Date, false)
+
+    class DateTime < Value
+      def cast(value)
+        ActiveSupport.cast_datetime(value)
+      end
+      alias_method :deserialize, :cast
+    end unless const_defined?(:DateTime, false)
 
     class String < Value
       def cast(value)
         return nil if value.nil?
-        value.to_s
+        ActiveSupport.cast_string(value)
       end
-    end unless const_defined?(:String)
+      alias_method :deserialize, :cast
+    end unless const_defined?(:String, false)
 
     def self.lookup(name, **_kwargs)
       case name.to_sym
       when :boolean then Boolean.new
       when :integer then Integer.new
       when :float then Float.new
+      when :decimal then Decimal.new
+      when :date then Date.new
+      when :datetime then DateTime.new
       when :string then String.new
       else Value.new
       end
     end unless respond_to?(:lookup)
+  end
+end
+
+module ActiveSupport
+  class TimeWithZone
+  end unless const_defined?(:TimeWithZone, false)
+end
+
+module ActiveRecord
+  module Type
+    class Date < ActiveModel::Type::Date
+    end unless const_defined?(:Date, false)
+
+    class Float < ActiveModel::Type::Float
+    end unless const_defined?(:Float, false)
+
+    class Decimal < ActiveModel::Type::Decimal
+    end unless const_defined?(:Decimal, false)
   end
 end
 

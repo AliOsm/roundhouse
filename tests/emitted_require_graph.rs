@@ -305,7 +305,12 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
      ActiveRecord::Encryption::Errors::EncryptedContentIntegrity,
      ActiveRecord::Encryption::Errors::KeyProvider,
      ActiveRecord::Associations::Preloader,
+     ActiveModel::Type, ActiveModel::Type::Value, ActiveModel::Type::String,
+     ActiveModel::Type::Integer, ActiveModel::Type::Float, ActiveModel::Type::Decimal,
+     ActiveModel::Type::Date, ActiveModel::Type::DateTime,
      ActiveRecord::Type::String, ActiveRecord::Type::Integer, ActiveRecord::Type::Value,
+     ActiveRecord::Type::Float, ActiveRecord::Type::Decimal, ActiveRecord::Type::Date,
+     ActiveSupport::TimeWithZone,
      ActiveSupport::IsolatedExecutionState, ActiveSupport::Notifications,
      ActiveSupport::Notifications::Event, ActiveSupport::ConfigurationFile,
      ActiveSupport::OrderedOptions, ActiveSupport::Gzip,
@@ -372,8 +377,28 @@ end
             continue;
         }
         if target == BuildTarget::Spinel {
-            assert_eq!(gaps.len(), 6, "{gaps:?}");
-            for name in ["ActiveSupport::ConfigurationFile", "Arel::Nodes::Ordering", "Arel::Nodes::Ascending", "Arel::Nodes::Descending", "Arel::Nodes::Predicate", "Arel::Nodes::Grouping"] {
+            let expected = [
+                "ActiveSupport::ConfigurationFile",
+                "ActiveSupport::TimeWithZone",
+                "ActiveModel::Type",
+                "ActiveModel::Type::Value",
+                "ActiveModel::Type::String",
+                "ActiveModel::Type::Integer",
+                "ActiveModel::Type::Float",
+                "ActiveModel::Type::Decimal",
+                "ActiveModel::Type::Date",
+                "ActiveModel::Type::DateTime",
+                "ActiveRecord::Type::Float",
+                "ActiveRecord::Type::Decimal",
+                "ActiveRecord::Type::Date",
+                "Arel::Nodes::Ordering",
+                "Arel::Nodes::Ascending",
+                "Arel::Nodes::Descending",
+                "Arel::Nodes::Predicate",
+                "Arel::Nodes::Grouping",
+            ];
+            assert_eq!(gaps.len(), expected.len(), "{gaps:?}");
+            for name in expected {
                 assert!(gaps.iter().any(|g| g.message.contains(name)), "{name}: {gaps:?}");
             }
             continue;

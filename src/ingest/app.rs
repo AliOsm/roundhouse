@@ -1678,6 +1678,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         boot_required.iter().chain(&required_lib_files).cloned().collect(),
     ));
     let mut held_aliases: Vec<super::inherited_alias::Held> = Vec::new();
+    let mut pending_lib_helper_methods: Vec<(Vec<crate::ident::ClassId>, Vec<crate::ident::Symbol>)> = Vec::new();
     for (sub, support_dir, entries) in support_batches {
         let sub = sub.as_str();
         for entry in entries {
@@ -1968,6 +1969,17 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                         app.concern_included_redefs.entry(id).or_default().push(name);
                     }
                     concern_enums.extend(append_concern_items(&mut app, scan, |_| true));
+                    let helper_names = ingest_helper_method_names(&source);
+                    if !helper_names.is_empty() {
+                        let declarers: Vec<crate::ident::ClassId> = app.library_classes[start..]
+                            .iter()
+                            .filter(|lc| lc.is_module)
+                            .map(|lc| lc.name.clone())
+                            .collect();
+                        if !declarers.is_empty() {
+                            pending_lib_helper_methods.push((declarers, helper_names));
+                        }
+                    }
                 }
                 Err(err) => record_library_ingest_failure(&mut app, &path_str, &err),
             }
@@ -3012,6 +3024,92 @@ end
         }
     }
     rename_colliding_struct_bases(&mut app, &initializer_defined);
+    // Register `helper_method` declarations from lib/ and source-gem concerns
+    // (such as Pundit::Authorization's `helper_method :policy, :pundit_user`)
+    // only for modules actually included/prepended into at least one controller
+    // (transitively), so unused gem modules never pollute view-visible helpers.
+    if !pending_lib_helper_methods.is_empty() {
+        let known_modules: crate::det::HashSet<String> = app
+            .library_classes
+            .iter()
+            .map(|lc| lc.name.0.as_str().trim_start_matches("::").to_string())
+            .collect();
+        let push_lexical = |owner: &str, included: &str, queue: &mut Vec<String>| {
+            if let Some(rooted) = included.strip_prefix("::") {
+                queue.push(rooted.to_string());
+                return;
+            }
+            let mut scope = owner.trim_start_matches("::");
+            while !scope.is_empty() {
+                let cand = format!("{scope}::{included}");
+                if known_modules.contains(&cand) {
+                    queue.push(cand);
+                    return;
+                }
+                scope = scope.rsplit_once("::").map_or("", |(prefix, _)| prefix);
+            }
+            queue.push(included.to_string());
+        };
+        let controller_names: crate::det::HashSet<String> = app
+            .controllers
+            .iter()
+            .map(|c| c.name.0.as_str().trim_start_matches("::").to_string())
+            .collect();
+        let mut reachable_modules: crate::det::HashSet<String> = Default::default();
+        let mut queue: Vec<String> = Vec::new();
+        for c in &app.controllers {
+            for item in &c.body {
+                if let crate::dialect::ControllerBodyItem::Unknown { expr, .. } = item
+                    && let crate::expr::ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+                    && matches!(method.as_str(), "include" | "prepend")
+                {
+                    for arg in args {
+                        if let crate::expr::ExprNode::Const { path } = &*arg.node {
+                            let joined: String = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+                            if !joined.is_empty() {
+                                push_lexical(c.name.0.as_str(), &joined, &mut queue);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for m in &app.module_mixins {
+            if controller_names.contains(m.target.as_str().trim_start_matches("::")) {
+                queue.push(m.module.as_str().trim_start_matches("::").to_string());
+            }
+        }
+        while let Some(mod_name) = queue.pop() {
+            if !reachable_modules.insert(mod_name.clone()) {
+                continue;
+            }
+            for lc in app
+                .library_classes
+                .iter()
+                .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == mod_name)
+            {
+                for inc in lc.includes() {
+                    push_lexical(lc.name.0.as_str(), inc.0.as_str(), &mut queue);
+                }
+            }
+            for mixin in app
+                .module_mixins
+                .iter()
+                .filter(|m| m.target.as_str().trim_start_matches("::") == mod_name)
+            {
+                queue.push(mixin.module.as_str().trim_start_matches("::").to_string());
+            }
+        }
+        for (declarers, names) in pending_lib_helper_methods {
+            let active: Vec<crate::ident::ClassId> = declarers
+                .into_iter()
+                .filter(|d| reachable_modules.contains(d.0.as_str().trim_start_matches("::")))
+                .collect();
+            if !active.is_empty() {
+                app.declare_helper_methods(names, &active);
+            }
+        }
+    }
 
     let mut model_files = Vec::new();
     for root in &roots {

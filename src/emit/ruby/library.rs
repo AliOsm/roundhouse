@@ -10409,18 +10409,43 @@ fn rewrite_helper_calls(
             *expr = crate::lower::view::pluralize_helper_call(args.pop().unwrap(), word, plural);
             return;
         }
-        if let ExprNode::Send { recv: Some(r), method, .. } = &mut *expr.node {
+        if let ExprNode::Send { recv: Some(r), method, args, block, .. } = &mut *expr.node {
             let bare_helpers = matches!(&*r.node,
                 ExprNode::Send { recv: None, method: h, args, block: None, .. }
                     if h.as_str() == "helpers" && args.is_empty());
             if bare_helpers {
-                let path = match index.get(method) {
-                    Some(module) => module.0.as_str().split("::").map(Symbol::from).collect(),
-                    // A route helper the view context answers (`helpers.images_path` in a component).
-                    None if route_helpers.contains(method) => vec![Symbol::from("RouteHelpers")],
-                    None => view_helpers_path(),
-                };
-                *r.node = ExprNode::Const { path };
+                let span = r.span;
+                if let Some(module) = index.get(method) {
+                    let path = module.0.as_str().split("::").map(Symbol::from).collect();
+                    *r.node = ExprNode::Const { path };
+                } else if route_helpers.contains(method) {
+                    *r.node = ExprNode::Const { path: vec![Symbol::from("RouteHelpers")] };
+                } else if matches!(method.as_str(), "request" | "controller") && args.is_empty() && block.is_none() {
+                    *r.node = ExprNode::Const {
+                        path: vec![Symbol::from("ActionController"), Symbol::from("Current")],
+                    };
+                } else if (matches!(
+                    method.as_str(),
+                    "cookies" | "session" | "flash" | "params" | "controller_path" | "controller_name" | "action_name"
+                ) && args.is_empty()
+                    && block.is_none())
+                    || view_visible.contains(method)
+                {
+                    *r.node = ExprNode::Send {
+                        recv: Some(Expr::new(
+                            span,
+                            ExprNode::Const {
+                                path: vec![Symbol::from("ActionController"), Symbol::from("Current")],
+                            },
+                        )),
+                        method: Symbol::from("controller"),
+                        args: vec![],
+                        block: None,
+                        parenthesized: false,
+                    };
+                } else {
+                    *r.node = ExprNode::Const { path: view_helpers_path() };
+                }
             }
         }
     }

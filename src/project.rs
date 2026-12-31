@@ -12965,6 +12965,19 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     // `runtime/ruby/active_job.rb`.
     "ActiveJob::EnqueueError",
     "ActiveJob::Continuable",
+    // Ruby/JRuby overlay (`active_record_bang.rb`).
+    "ActiveModel::Type",
+    "ActiveModel::Type::Value",
+    "ActiveModel::Type::String",
+    "ActiveModel::Type::Integer",
+    "ActiveModel::Type::Float",
+    "ActiveModel::Type::Decimal",
+    "ActiveModel::Type::Date",
+    "ActiveModel::Type::DateTime",
+    "ActiveRecord::Type::Float",
+    "ActiveRecord::Type::Decimal",
+    "ActiveRecord::Type::Date",
+    "ActiveSupport::TimeWithZone",
 ];
 
 /// Availability policy for class/module *values* that inference
@@ -12977,10 +12990,23 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
 fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'static str> {
     // Spinel recognizes GeneratorError only as a literal rescue name.
     if target == "spinel" {
-        // The Arel ordering and predicate nodes live on the CRuby overlay (`arel_predicates.rb`).
+        // The Arel ordering/predicate nodes and ActiveModel/ActiveRecord overlay type classes
+        // live on the Ruby/JRuby overlay (`arel_predicates.rb`, `active_record_bang.rb`).
         if matches!(
             name,
             "ActiveSupport::ConfigurationFile"
+                | "ActiveSupport::TimeWithZone"
+                | "ActiveModel::Type"
+                | "ActiveModel::Type::Value"
+                | "ActiveModel::Type::String"
+                | "ActiveModel::Type::Integer"
+                | "ActiveModel::Type::Float"
+                | "ActiveModel::Type::Decimal"
+                | "ActiveModel::Type::Date"
+                | "ActiveModel::Type::DateTime"
+                | "ActiveRecord::Type::Float"
+                | "ActiveRecord::Type::Decimal"
+                | "ActiveRecord::Type::Date"
                 | "Arel::Nodes::Ordering"
                 | "Arel::Nodes::Ascending"
                 | "Arel::Nodes::Descending"
