@@ -7937,8 +7937,9 @@ fn virtual_writer_fields(model: &Model, table: &Table) -> std::collections::BTre
 }
 
 /// The writer `attributes=` calls for `col` and the value it hands it: the
-/// column's public writer, with `value` cast as ActiveModel casts it for
-/// the column whatever its type. `None` for a private hand-written writer,
+/// column's public writer, with `value` as given where the app wrote it and
+/// otherwise cast as ActiveModel casts it for the column whatever its type.
+/// `None` for a private hand-written writer,
 /// which `attributes=` does not reach.
 fn mass_assigned_column(model: &Model, col: &Column, value: Expr) -> Option<(String, Expr)> {
     let setter = format!("{}=", col.name.as_str());
@@ -8012,13 +8013,24 @@ fn active_support_cast(col: &Column, value: Expr) -> Expr {
 }
 
 /// Whether `col` has a writer of the app's, in the model or in what its records have besides, that is handed the value as
-/// it was given. The generated writer such a one ends in casts a number or a boolean itself on the Ruby family, but not a
-/// String, and Spinel's takes a value of the column's type.
-fn app_writer_casts_below(model: &Model, col: &Column) -> bool {
+/// it was given, and the generated one that stores what it hands on (`super`, `_write_<col>_raw`) casts it. A text's
+/// casts on Ruby and JRuby alone, and not a primary key's.
+pub(crate) fn app_writer_casts_below(model: &Model, col: &Column) -> bool {
+    use crate::schema::ColumnType;
+    let text = || {
+        let slot = ColumnSlot::classify(col, model);
+        !crate::emit::ruby::expr::spinel_app_emit_enabled()
+            && !col.primary_key
+            && matches!(col.col_type, ColumnType::String { .. } | ColumnType::Text)
+            && (app_defines_writer(model, &col.name) || !super::writes_over_parents(&model.name))
+            // A coder's text or a ciphertext: its writer makes that of what it is given.
+            && !slot.is_json()
+            && slot.encrypt_value(nil_lit()).is_none()
+    };
     reads_decimals()
         && !col.array
         && !model.enums.contains_key(&col.name)
-        && matches!(ty_of_column(&col.col_type), Ty::Int | Ty::Float | Ty::Bool)
+        && (matches!(ty_of_column(&col.col_type), Ty::Int | Ty::Float | Ty::Bool) || text())
         && (app_defines_writer(model, &col.name) || super::has_writer_elsewhere(&model.name, Some(&col.name)))
 }
 
