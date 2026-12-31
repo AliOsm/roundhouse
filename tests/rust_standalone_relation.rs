@@ -61,9 +61,56 @@ fn the_read_is_lazy_and_executes_the_same_statements_as_ruby() {
 #[test]
 #[ignore = "builds a standalone Cargo project for scalar hash reads and runs SQLite"]
 fn scalar_conditions_and_grouped_negation() {
-    let dir = scratch::dir("standalone-hash-read");
     let source = roundhouse::emit::rust::emit_hash_relation_library().unwrap();
     let driver = include_str!("../examples/standalone_relation/hash_driver.rs");
+    run_hash_driver("standalone-hash-read", &source, driver, true);
+}
+
+#[test]
+#[ignore = "builds a standalone Cargo project with serde_json"]
+fn hash_membership_borrows_a_key_even_when_the_block_also_stores_it() {
+    let source = br#"
+class Membership
+  def self.probe(source, other)
+    source.each { |key, value| other.include?(key) }
+    nil
+  end
+  def self.intersection(source, other)
+    result = {}
+    source.each { |key, value| result[key] = value if other.include?(key) }
+    result
+  end
+  def self.allowed(source, names)
+    source.each { |key, value| names.include?(key) }
+    nil
+  end
+end
+"#;
+    let rbs = r#"
+class Membership
+  def self.probe: (Hash[String, untyped] source, Hash[String, untyped] other) -> nil
+  def self.intersection: (Hash[String, untyped] source, Hash[String, untyped] other) -> Hash[String, untyped]
+  def self.allowed: (Hash[String, untyped] source, Array[String] names) -> nil
+end
+"#;
+    let classes = roundhouse::runtime_src::parse_library_with_rbs(source, rbs, "membership.rb").unwrap();
+    let rust = roundhouse::emit::rust::emit_library_classes(&classes).unwrap();
+    let driver = r#"
+fn main() {
+    use serde_json::json;
+    use std::collections::HashMap;
+    let source = HashMap::from([("a".to_string(), json!(1)), ("b".to_string(), json!(2))]);
+    let other = HashMap::from([("b".to_string(), json!(3))]);
+    Membership::probe(source.clone(), other.clone());
+    Membership::allowed(source.clone(), vec!["a".to_string()]);
+    assert_eq!(Membership::intersection(source, other), HashMap::from([("b".to_string(), json!(2))]));
+}
+"#;
+    run_hash_driver("hash-membership", &rust, driver, false);
+}
+
+fn run_hash_driver(name: &str, source: &str, driver: &str, seed: bool) {
+    let dir = scratch::dir(name);
     std::fs::write(dir.join("main.rs"), format!("{source}\n{driver}")).unwrap();
     std::fs::write(
         dir.join("Cargo.toml"),
@@ -80,9 +127,11 @@ serde_json = "1"
 "#,
     )
     .unwrap();
-    run(Command::new("sqlite3")
-        .current_dir(&dir)
-        .args(["entries.db", include_str!("../examples/standalone_relation/seed.sql")]));
+    if seed {
+        run(Command::new("sqlite3")
+            .current_dir(&dir)
+            .args(["entries.db", include_str!("../examples/standalone_relation/seed.sql")]));
+    }
     run(Command::new("cargo").current_dir(&dir).args([
         "run",
         "--offline",

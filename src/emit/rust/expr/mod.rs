@@ -948,7 +948,11 @@ fn item_passed_by_value(body: &Expr, param: &str) -> bool {
     {
         return true;
     }
-    if let ExprNode::Send { method, args, .. } = &*body.node
+    if let ExprNode::Send { recv, method, args, .. } = &*body.node
+        // Hash#include? probes a borrowed key. Array#include? compares an owned item.
+        && !(method.as_str() == "include?"
+            && matches!(recv.as_ref().and_then(|r| r.ty.as_ref()).map(crate::Ty::peel_nilable),
+                Some(crate::Ty::Hash { .. })))
         && args.iter().any(|arg| {
             matches!(&*arg.node, ExprNode::Var { name, .. } if name.as_str() == param)
                 && (matches!(method.as_str(), "[]=" | "<<" | "push" | "include?")
