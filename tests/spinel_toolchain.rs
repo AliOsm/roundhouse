@@ -1225,6 +1225,10 @@ mod bare_form_fields;
 mod rendered_builder_app;
 #[path = "spinel_toolchain/rendered_builder.rs"]
 mod rendered_builder;
+#[path = "support/option_marks_app.rs"]
+mod option_marks_app;
+#[path = "spinel_toolchain/option_marks.rs"]
+mod option_marks;
 #[path = "support/collection_counter_app.rs"]
 mod collection_counter_app;
 #[path = "spinel_toolchain/collection_counter.rs"]

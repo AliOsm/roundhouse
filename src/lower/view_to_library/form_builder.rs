@@ -560,6 +560,8 @@ fn emit_collection_check_boxes(
 
 /// Around a `selected:` read at render, in the choices `emit_collection_select` hands on: a list or nil is told apart there.
 const GIVEN_SELECTION: &str = "rh_given_selection";
+/// `(selected, disabled, whether disabled is a list)` where a select's choices name both.
+const MARKED_OPTIONS: &str = "rh_marked_options";
 
 /// `form.collection_select :winner_id, users, :id, :name, options,
 /// html_options` as Rails' `Tags::CollectionSelect` renders it: a
@@ -2021,8 +2023,11 @@ fn helper_owned_selection(
     select_multiple: bool,
     field_str: &str,
     norm_binds: &mut Vec<Expr>,
-) -> (Option<Expr>, bool) {
-    match sel {
+) -> Option<(Option<Expr>, bool)> {
+    if let Some(ExprNode::Hash { entries, .. }) = sel.as_ref().map(|e| &*e.node) {
+        return marked_options(entries, field_str, norm_binds);
+    }
+    Some(match sel {
         None => (None, false),
         Some(e) => match &*e.node {
             ExprNode::Lit { value: Literal::Nil } => (None, false),
@@ -2033,7 +2038,49 @@ fn helper_owned_selection(
             }
             _ => (Some(e), select_multiple),
         },
+    })
+}
+
+/// `options_for_select(list, selected: "a", disabled: ["b"])`. None for what Rails takes besides values, a lambda say.
+fn marked_options(entries: &[(Expr, Expr)], field_str: &str, norm_binds: &mut Vec<Expr>) -> Option<(Option<Expr>, bool)> {
+    let (mut selected, mut disabled) = (None, None);
+    let mut given = Vec::new();
+    for (key, value) in entries {
+        let called = matches!(&*value.node, ExprNode::Lambda { .. } | ExprNode::MethodRef { .. })
+            || matches!(&*value.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if matches!(method.as_str(), "lambda" | "proc"));
+        if called {
+            return None;
+        }
+        let key = str_or_sym_lit(key)?;
+        // Not the expression itself, which the reads below ask for more than once.
+        let value = if matches!(&*value.node, ExprNode::Lit { .. }) {
+            value.clone()
+        } else {
+            let name = Symbol::from(format!("rh_{key}_given_{field_str}"));
+            let mut read = Expr::new(value.span, ExprNode::Var { id: VarId(0), name: name.clone() });
+            read.ty = value.ty.clone();
+            given.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign { target: crate::expr::LValue::Var { id: VarId(0), name }, value: value.clone() },
+            ));
+            read
+        };
+        match key.as_str() {
+            "selected" => selected = Some(value),
+            "disabled" => disabled = Some(value),
+            _ => return None,
+        }
     }
+    norm_binds.extend(given);
+    let mut read = |value: Option<Expr>, name: String| match value {
+        Some(value) => normalize_explicit_selected(value, &name, norm_binds),
+        None => (None, false),
+    };
+    let (selected, listed) = read(selected, field_str.to_string());
+    let (disabled, off) = read(disabled, format!("{field_str}_disabled"));
+    let Some(disabled) = disabled else { return Some((selected, listed)) };
+    let off = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: off } });
+    Some((Some(send(None, MARKED_OPTIONS, vec![selected.unwrap_or_else(super::nil_lit), disabled, off], None, true)), listed))
 }
 
 fn emit_select_options(
@@ -2052,7 +2099,7 @@ fn emit_select_options(
         ExprNode::Send { recv: None, method, args, block: None, .. }
             if method.as_str() == "options_for_select" && !args.is_empty() =>
         {
-            let (sel, mult) = helper_owned_selection(args.get(1).cloned(), multiple, field_str, &mut sel_setup);
+            let (sel, mult) = helper_owned_selection(args.get(1).cloned(), multiple, field_str, &mut sel_setup)?;
             (args[0].clone(), sel, mult)
         }
         ExprNode::Send { recv: None, method, args, block: None, .. }
@@ -2060,7 +2107,7 @@ fn emit_select_options(
         {
             let names: Vec<String> = args[1..5].iter().map(str_or_sym_lit).collect::<Option<_>>()?;
             let [group, label, value, text] = names.as_slice() else { return None };
-            let (sel, mult) = helper_owned_selection(args.get(5).cloned(), multiple, field_str, &mut sel_setup);
+            let (sel, mult) = helper_owned_selection(args.get(5).cloned(), multiple, field_str, &mut sel_setup)?;
             let (setup, expr) = grouped_collection_options(&args[0], [group, label, value, text], sel, blank, mult, field_str, ctx);
             sel_setup.extend(setup);
             return Some((sel_setup, expr));
@@ -2072,7 +2119,7 @@ fn emit_select_options(
             else {
                 return None;
             };
-            let (sel, mult) = helper_owned_selection(args.get(3).cloned(), multiple, field_str, &mut sel_setup);
+            let (sel, mult) = helper_owned_selection(args.get(3).cloned(), multiple, field_str, &mut sel_setup)?;
             let (mut setup, expr) = collection_options(
                 &args[0],
                 &v,
@@ -2132,7 +2179,7 @@ fn emit_select_options(
         ExprNode::Array { elements, .. } if !elements.is_empty() && elements.iter().all(|e| option_group(e).is_some()) => {
             let entries = elements.iter().filter_map(option_group).collect();
             let hash = Expr::new(container.span, ExprNode::Hash { entries, kwargs: false });
-            emit_select_options(&hash, selected.clone().unwrap_or_else(super::nil_lit), false, &blank, multiple, scalar_current, field_str, ctx)?
+            emit_select_options(&hash, selected.clone().unwrap_or_else(super::nil_lit), false, &blank, multiple, false, field_str, ctx)?
         }
         // Fully literal array — static options.
         ExprNode::Array { elements, .. }
@@ -2319,7 +2366,7 @@ fn push_static_option(
 ) {
     parts.push(InterpPart::Text { value: "<option".to_string() });
     if let Some(sel) = selected {
-        parts.push(selected_attr_part(sel.clone(), lit_str(value.to_string()), multiple));
+        push_marks(parts, sel, lit_str(value.to_string()), multiple);
     }
     parts.push(InterpPart::Text {
         value: format!(
@@ -2342,7 +2389,7 @@ fn push_dynamic_option(
 ) {
     parts.push(InterpPart::Text { value: "<option".to_string() });
     if let Some(sel) = selected {
-        parts.push(selected_attr_part(sel.clone(), value.clone(), multiple));
+        push_marks(parts, sel, value.clone(), multiple);
     }
     parts.push(InterpPart::Text { value: " value=\"".to_string() });
     parts.push(InterpPart::Expr { expr: view_helpers_call("html_escape", vec![value]) });
@@ -2395,11 +2442,25 @@ fn is_escape_call(e: &Expr) -> bool {
     }
 }
 
+fn push_marks(parts: &mut Vec<InterpPart>, selected: &Expr, value: Expr, multiple: bool) {
+    let ExprNode::Send { recv: None, method, args, .. } = &*selected.node else {
+        return parts.push(option_mark("selected", selected.clone(), value, multiple));
+    };
+    let (MARKED_OPTIONS, [selected, disabled, off]) = (method.as_str(), args.as_slice()) else {
+        return parts.push(option_mark("selected", selected.clone(), value, multiple));
+    };
+    if !matches!(&*selected.node, ExprNode::Lit { value: Literal::Nil }) {
+        parts.push(option_mark("selected", selected.clone(), value.clone(), multiple));
+    }
+    let listed = matches!(&*off.node, ExprNode::Lit { value: Literal::Bool { value: true } });
+    parts.push(option_mark("disabled", disabled.clone(), value, listed));
+}
+
 /// ` selected="selected"` when `sel.to_s == value.to_s` — or, for a
 /// `multiple: true` select, when the selected ARRAY includes the value
 /// (Rails marks every member; lobsters' tags picker selects against
 /// `story.tags_a`).
-fn selected_attr_part(sel: Expr, value: Expr, multiple: bool) -> InterpPart {
+fn option_mark(name: &str, sel: Expr, value: Expr, multiple: bool) -> InterpPart {
     let cond = if multiple {
         send(Some(sel), "include?", vec![to_s(value)], None, false)
     } else {
@@ -2410,7 +2471,7 @@ fn selected_attr_part(sel: Expr, value: Expr, multiple: bool) -> InterpPart {
             Span::synthetic(),
             ExprNode::If {
                 cond,
-                then_branch: lit_str(" selected=\"selected\"".to_string()),
+                then_branch: lit_str(format!(" {name}=\"{name}\"")),
                 else_branch: lit_str(String::new()),
             },
         ),
