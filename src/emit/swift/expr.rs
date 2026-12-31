@@ -640,7 +640,7 @@ fn coerce_for_prop(prop_camel: &str, value: &Expr, val: String) -> String {
     // even when the lowerer has stamped the slot's `Ty` (which is exactly
     // why it inserted no `Cast` for this soft target).
     let surface_untrusted = is_map_read_shape(value)
-        || match value.ty.as_ref() {
+        || match value.ty.as_ref().map(crate::emit::shared::gradual_bound) {
             None => true,
             Some(t) => t.is_unknown(),
         };
