@@ -151,6 +151,8 @@ pub mod to_json;
 pub mod number_to_fs;
 pub mod attribute_aliases;
 pub mod presence_in;
+pub mod shared_relation;
+mod specialize;
 pub mod relation_ivar_materialize;
 pub mod records_to_relation_arg;
 pub mod save_without_validation;

@@ -761,6 +761,10 @@ fn unmodeled_object_renders(app: &App) -> Vec<Diagnostic> {
             Some(RenderPartial::Collection { .. } | RenderPartial::Association { .. } | RenderPartial::TypedCollection { .. } | RenderPartial::CollectionNamed { .. })
         )
     }
+    // `render(…) || "none"` is lowered over what was rendered, but not where the records come from a cache.
+    fn is_cached(e: &Expr) -> bool {
+        matches!(render(e), Some(RenderPartial::CollectionNamed { cached, cached_key, .. }) if cached || cached_key.is_some())
+    }
     // Not a local something else is written to as well, which may be what is asked.
     fn lists_held(e: &Expr, out: &mut HashSet<Symbol>, other: &mut HashSet<Symbol>) {
         match &*e.node {
@@ -775,8 +779,8 @@ fn unmodeled_object_renders(app: &App) -> Vec<Diagnostic> {
     fn asked(e: &Expr, held: &HashSet<Symbol>, out: &mut Vec<Diagnostic>) {
         let is_held = |e: &Expr| matches!(&*e.node, ExprNode::Var { name, .. } if held.contains(name));
         let question = match &*e.node {
-            ExprNode::If { cond, .. } => (is_held(cond) || is_list(cond)).then_some(cond),
-            ExprNode::BoolOp { op, left, .. } => (is_held(left) || is_list(left) && matches!(op, crate::expr::BoolOpKind::And)).then_some(left),
+            ExprNode::If { cond, .. } | ExprNode::While { cond, .. } => (is_held(cond) || is_list(cond)).then_some(cond),
+            ExprNode::BoolOp { op, left, .. } => (is_held(left) || is_list(left) && (matches!(op, crate::expr::BoolOpKind::And) || is_cached(left))).then_some(left),
             ExprNode::Send { recv: Some(to), method, .. } if matches!(method.as_str(), "nil?" | "!") => (is_held(to) || is_list(to)).then_some(to),
             _ => None,
         };

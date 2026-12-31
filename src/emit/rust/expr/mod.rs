@@ -939,6 +939,50 @@ fn with_native_loop<R>(active: bool, f: impl FnOnce() -> R) -> R {
     result
 }
 
+// A borrowed iterator element cannot be stored in an output container
+// or passed to an owned Value parameter. Do not change the borrow mode
+// for calls on the element itself (in particular, mutation of model rows).
+fn item_passed_by_value(body: &Expr, param: &str) -> bool {
+    if let ExprNode::Assign { target: crate::expr::LValue::Index { index, .. }, value } = &*body.node
+        && [index, value].iter().any(|e| matches!(&*e.node, ExprNode::Var { name, .. } if name.as_str() == param))
+    {
+        return true;
+    }
+    // A captured Value is cloned inside a nested iterator. Match its owned
+    // representation on either side of equality (no Value == &Value impl).
+    if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*body.node
+        && matches!(method.as_str(), "==" | "!=")
+        && matches!(&*recv.node, ExprNode::Var { name, .. } if name.as_str() == param)
+        && recv.ty.as_ref().is_some_and(super::ty::rust_value_shaped)
+        && args.first().and_then(|arg| arg.ty.as_ref()).is_some_and(super::ty::rust_value_shaped)
+    {
+        return true;
+    }
+    if let ExprNode::Send { recv, method, args, .. } = &*body.node
+        // Hash#include? probes a borrowed key. Array#include? compares an owned item.
+        && !(method.as_str() == "include?"
+            && matches!(recv.as_ref().and_then(|r| r.ty.as_ref()).map(crate::Ty::peel_nilable),
+                Some(crate::Ty::Hash { .. })))
+        && args.iter().any(|arg| {
+            matches!(&*arg.node, ExprNode::Var { name, .. } if name.as_str() == param)
+                && (matches!(method.as_str(), "[]=" | "<<" | "push" | "include?")
+                    || arg
+                        .ty
+                        .as_ref()
+                        .is_some_and(super::ty::rust_value_shaped))
+        })
+    {
+        return true;
+    }
+    if matches!(&*body.node, ExprNode::Lambda { .. }) {
+        return false;
+    }
+    let mut found = false;
+    body.node
+        .for_each_child(&mut |child| found = found || item_passed_by_value(child, param));
+    found
+}
+
 // Like initialize itself, a loop discards its body's value on each
 // iteration. A predicate or a strict lambda still consumes its result.
 fn emit_iteration_body(body: &Expr) -> String {
@@ -1218,9 +1262,22 @@ fn emit_expr_inner(e: &Expr) -> String {
                         let recv_s = emit_expr(r);
                         let k = params[0].as_str();
                         let v = params[1].as_str();
-                        let body_s = block_body(body);
+                        let mut body_s = block_body(body);
+                        if let Some(crate::ty::Ty::Hash { key, value }) = r.ty.as_ref()
+                            && super::ty::rust_value_shaped(value)
+                        {
+                            if item_passed_by_value(body, v) {
+                                body_s = format!("let {v} = {v}.clone();\n{body_s}");
+                            }
+                            if matches!(**key, crate::ty::Ty::Str | crate::ty::Ty::Sym)
+                                && item_passed_by_value(body, k)
+                            {
+                                body_s = format!("let {k} = {k}.clone();\n{body_s}");
+                            }
+                        }
                         let closure = if body_s.contains('\n') {
-                            format!("|({k}, {v})| {{\n{}\n}}", indent(&body_s, 1))
+                            let end = if body_s.trim_end().ends_with(';') { "" } else { ";" };
+                            format!("|({k}, {v})| {{\n{}{end}\n}}", indent(&body_s, 1))
                         } else {
                             // Trailing `;` on the body so the closure
                             // produces `()`. `.for_each` requires

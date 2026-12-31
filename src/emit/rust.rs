@@ -350,6 +350,65 @@ pub(crate) const MODEL_SHIM_INSTANCE_METHODS: &[&str] = &[
     "id_previously_changed?", "attribute_previously_was",
 ];
 
+// Rust owns the copied collection elements. A block parameter is
+// borrowed by each(), irrespective of its spelling in the Ruby source.
+fn own_read_inputs(e: &mut crate::expr::Expr, borrowed: &[crate::Symbol]) {
+    use crate::{
+        Ty,
+        expr::{Expr, ExprNode as N},
+    };
+    if let N::Lambda { params, body, .. } = &mut *e.node {
+        own_read_inputs(body, params);
+        return;
+    }
+    e.node.for_each_child_mut(&mut |child| own_read_inputs(child, borrowed));
+    if let N::Send { recv, method, args, .. } = &mut *e.node {
+        if method.as_str() == "clone" && recv.is_none() {
+            *recv = Some(Expr::new(e.span, N::SelfRef))
+        }
+        // Copy borrowed inputs at owned parameter and list boundaries.
+        for arg in args {
+            if matches!(&*arg.node, N::Ivar { .. })
+                && matches!(arg.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Str | Ty::Array { .. }))
+                || (method.as_str() == "<<"
+                    && matches!(&*arg.node, N::Var { name, .. } if borrowed.contains(name)))
+            {
+                let old = arg.clone();
+                *arg.node = N::Send {
+                    recv: Some(old),
+                    method: "clone".into(),
+                    args: vec![],
+                    block: None,
+                    parenthesized: true,
+                };
+            }
+        }
+    }
+}
+
+/// Compile the standalone read contract.
+pub fn emit_relation_library() -> Result<String, String> {
+    emit_prepared_relation(crate::lower::shared_relation::prepare()?)
+}
+
+/// Include flat hash reads for callers with schema-checked scalar values.
+pub fn emit_hash_relation_library() -> Result<String, String> {
+    emit_prepared_relation(crate::lower::shared_relation::prepare_hash()?)
+}
+
+pub(crate) fn emit_prepared_relation(mut relation: crate::dialect::LibraryClass) -> Result<String, String> {
+    use crate::lower::shared_relation::CONTRACT;
+    for m in relation.methods_mut() {
+        own_read_inputs(&mut m.body, &[]);
+    }
+    let (code, diagnostics) =
+        super::diagnostics::scope(|| emit_library_classes_with_imports(&[relation], CONTRACT));
+    if !diagnostics.is_empty() {
+        return Err(format!("{diagnostics:?}"));
+    }
+    code
+}
+
 pub fn emit(app: &App) -> Vec<EmittedFile> {
     // Wedge 2b: route-bearing apps get a real `src/main.rs` that
     // boots tokio + axum and calls `server::start(router::router(),
