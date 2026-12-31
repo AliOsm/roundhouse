@@ -118,9 +118,10 @@ module Concurrent
           refusal = "queue is full"
         end
         @queue.push(task) if refusal.empty?
+        # A worker takes this lock before its first task, so `kill` cannot miss it.
+        @workers.push(spawn_worker) if spawn
       end
       return fall_back(refusal, &task) unless refusal.empty?
-      spawn_worker if spawn
       true
     end
 
@@ -176,7 +177,7 @@ module Concurrent
     end
 
     def spawn_worker
-      t = Thread.new do
+      Thread.new do
         loop do
           @lock.synchronize { @idle += 1 }
           task = @queue.pop
@@ -195,8 +196,6 @@ module Concurrent
           @workers.delete(Thread.current)
         end
       end
-      @lock.synchronize { @workers.push(t) }
-      nil
     end
   end
 

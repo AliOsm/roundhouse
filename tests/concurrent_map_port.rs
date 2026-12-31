@@ -61,8 +61,8 @@ fn spinel_single_thread_executor_port_runs_under_cruby() {
 }
 
 #[test]
-fn spinel_pool_runs_a_task_when_shutdown_comes_during_post() {
-    runs_over_the_port("tests/support/concurrent_shutdown_during_post.rb");
+fn spinel_pool_ends_when_shutdown_or_kill_comes_during_post() {
+    runs_over_the_port("tests/support/concurrent_end_during_post.rb");
 }
 
 #[test]
