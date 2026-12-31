@@ -70,7 +70,6 @@ class Relation
     self
   end
   def where(conditions = :chain)
-    # Not the gem's own chain, a second type every `where(…)` would answer: `not` is the relation's here.
     return self if conditions == :chain
     add(conditions, false, Relation.new(@conditions, @keys, @from))
   end

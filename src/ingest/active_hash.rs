@@ -22,6 +22,7 @@ use super::{IngestError, IngestResult};
 
 const GEM: &str = "active_hash";
 const BASE: &str = include_str!("active_hash/base.rb");
+// Its `where` has no chain of its own as the gem's has, a second type every `where(…)` would answer: `not` is the relation's.
 const ROWS: &str = include_str!("active_hash/rows.rb");
 const PARENTS: [(&str, Source); 3] = [
     ("ActiveHash::Base", Source::Class),
