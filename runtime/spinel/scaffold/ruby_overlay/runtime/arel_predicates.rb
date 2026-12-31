@@ -196,7 +196,7 @@ module Arel
       if parsed
         base_distinct = parsed.key?("SELECT DISTINCT")
         base_proj = parsed["SELECT DISTINCT"] || parsed["SELECT"]
-        cols = @projections.empty? ? base_proj : @projections.map { |p| p.respond_to?(:to_sql) ? p.to_sql : p.to_s }.join(", ")
+        cols = [base_proj, *@projections.map { |p| p.respond_to?(:to_sql) ? p.to_sql : p.to_s }].join(", ")
         sql = (@distinct || base_distinct) ? +"SELECT DISTINCT #{cols}" : +"SELECT #{cols}"
         from_sql = if !@from.nil?
           @from.respond_to?(:to_sql) ? @from.to_sql : @from.to_s

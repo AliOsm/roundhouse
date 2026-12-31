@@ -316,8 +316,10 @@ class RecordTest < ActiveSupport::TestCase
     t = Record.arel_table
     skipped = Arel::SelectManager.new(t).project(t[:id]).order(t[:id]).skip(1)
     assert_equal [[r2.id]], Record.connection.select_rows(skipped)
-    filtered = Record.all.arel.where(t[:id].eq(r2.id)).project(t[:id])
+    filtered = Record.select(:id).arel.where(t[:id].eq(r2.id))
     assert_equal [[r2.id]], Record.connection.select_rows(filtered)
+    also = Record.select(:id).arel.where(t[:id].eq(r2.id)).project(Arel.sql("7"))
+    assert_equal [[r2.id, 7]], Record.connection.select_rows(also)
     replaced_from = Record.where(id: r2.id).select(:id).arel.from(t)
     assert_equal [[r2.id]], Record.connection.select_rows(replaced_from)
     u = Arel::Nodes::UnionAll.new(
