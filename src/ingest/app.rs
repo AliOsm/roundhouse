@@ -3877,7 +3877,6 @@ end
     app.vite_manifest = super::vite::read_manifest(vfs, dir);
     let vite_digest = app.vite_manifest.as_ref().map(|m| m.digest.clone());
     app.inertia = super::inertia::load_inertia_config(vfs, dir, vite_digest.as_deref())?;
-    app.pagy = super::pagy::load_settings(vfs, dir)?;
 
     // An engine's initializers run at boot as the host's do, and the boot
     // program takes their top-level constant writes
@@ -3897,6 +3896,10 @@ end
             }
         }
     }
+
+    // After engine initializers are registered so any diagnostic span points
+    // to a registered file, and before `sources::snapshot()` below.
+    app.pagy = super::pagy::load_settings(vfs, dir, &path_gems)?;
 
     // A component's sidecar template, whose `call` view_component_templates compiles after the drain.
     for template in component_templates(vfs, &dir.join("app/components")) {

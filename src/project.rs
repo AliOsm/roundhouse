@@ -1404,7 +1404,7 @@ fn report_body_statements(app: &App, target: BuildTarget) {
             && (matches!(&*call.node, ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str().starts_with('$'))
                 || (!ruby_library_emit && (class_side_write(call) || crate::ingest::singleton_mixins::mixed_in(call).is_some())))
     };
-    // A library class's body, and a model's: only a plain Ruby one has statements marked so there.
+    // A library class's body, and a model's.
     let in_classes = app.library_classes.iter().flat_map(|lc| lc.calls().map(move |call| (&lc.name, call)));
     let in_models = app.models.iter().flat_map(|m| m.body.iter().filter_map(move |item| match item {
         crate::dialect::ModelBodyItem::Unknown { expr, .. } => Some((&m.name, expr)),
@@ -16321,8 +16321,18 @@ fn apply_pagy_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(),
         if let Some(mode) = app.pagy.overflow.as_deref() {
             src.push_str(&format!("\nPagy.overflow = :{mode}\n"));
         }
-        if let Some(limit) = app.pagy.limit {
+        if let Some(limit) = app.pagy.default_limit {
             src.push_str(&format!("\nPagy.default_limit = {limit}\n"));
+        }
+    } else if locked && !before_43 && let Some((_, src)) = files.iter_mut().find(|(p, _)| p == "runtime/action_controller/pagy.rb") {
+        if let Some(limit) = app.pagy.options_limit {
+            src.push_str(&format!("\nPagy.default_limit = {limit}\n"));
+        }
+        if crate::ingest::pagy_clamp_offset(app) {
+            src.push_str("\nPagy.clamp_offset = true\n");
+        }
+        if crate::ingest::pagy_floor_countless_page(app) {
+            src.push_str("\nPagy.floor_countless_page = true\n");
         }
     }
     Ok(())
@@ -17588,14 +17598,24 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
                 requires.push_str(
                     r#"require "rubygems/resolver"
 _rh_activate_gem = lambda do |name, ver, major|
+  return if Gem.loaded_specs.key?(name)
+  set = Gem::Resolver::CurrentSet.new
+  def set.find_all(req)
+    if (loaded = Gem.loaded_specs[req.name])
+      spec = Gem::Resolver::InstalledSpecification.new(self, loaded)
+      req.matches_spec?(spec) ? [spec] : []
+    else
+      super
+    end
+  end
   ["= #{ver}", *(major ? ["~> #{major}.0"] : [])].each do |req|
     rs = Gem::RequestSet.new(Gem::Dependency.new(name, req))
     rs.remote = false
-    specs = rs.resolve(Gem::Resolver::CurrentSet.new)
+    specs = rs.resolve(set)
     next if specs.any? { |s| (loaded = Gem.loaded_specs[s.name]) && loaded.version != s.version }
     gem name, req
     break
-  rescue Gem::LoadError, Gem::UnsatisfiableDependencyError, Gem::Requirement::BadRequirementError
+  rescue Gem::LoadError, Gem::DependencyError, Gem::Requirement::BadRequirementError
     next
   end
 end

@@ -726,6 +726,10 @@ pub struct BodyTyper<'a> {
     /// dynamic `x.as_json` on an untyped receiver is not flagged as an
     /// unsupported ActiveSupport `Object#as_json` extension.
     app_defines_as_json: bool,
+    /// Per-controller Pagy 43 `def pagy` wrapper signature classification.
+    pagy_wrappers: Option<&'a HashMap<ClassId, super::PagyWrapperKind>>,
+    /// Default Pagy 43 page size (`Pagy::OPTIONS[:limit]` or 20).
+    pagy_default_limit: i64,
     /// Methods whose value is an ActiveSupport inquirer (see
     /// [`crate::analyze::inquiry`]); empty for the bare constructor,
     /// which the runtime-source typer and tests use.
@@ -1038,6 +1042,8 @@ impl<'a> BodyTyper<'a> {
             ractor_lowered: false,
             native_object_extend: false,
             app_defines_as_json: false,
+            pagy_wrappers: None,
+            pagy_default_limit: 20,
             inquirers: None,
             i18n: None,
             helper_modules: None,
@@ -1318,6 +1324,16 @@ impl<'a> BodyTyper<'a> {
 
     pub(super) fn with_app_defines_as_json(mut self, defines: bool) -> Self {
         self.app_defines_as_json = defines;
+        self
+    }
+
+    pub(super) fn with_pagy(
+        mut self,
+        wrappers: &'a HashMap<ClassId, super::PagyWrapperKind>,
+        default_limit: i64,
+    ) -> Self {
+        self.pagy_wrappers = Some(wrappers);
+        self.pagy_default_limit = default_limit;
         self
     }
 

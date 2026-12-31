@@ -998,12 +998,12 @@ mod instance_extend;
 mod class_configuration;
 #[path = "support/class_body_calls.rs"]
 mod class_body_calls_contract;
-#[path = "emit_and_run/active_model_class_body.rs"]
-mod active_model_class_body;
 #[path = "emit_and_run/class_body_calls.rs"]
 mod class_body_calls;
 #[path = "emit_and_run/class_body_state.rs"]
 mod class_body_state;
+#[path = "emit_and_run/model_class_body.rs"]
+mod model_class_body;
 #[path = "support/dry_initializer.rs"]
 mod dry_initializer;
 #[path = "support/runtime_block_signature.rs"]
@@ -25852,6 +25852,8 @@ mod helper_method_scope;
 mod alias_after_private_app;
 #[path = "emit_and_run/alias_after_private.rs"]
 mod alias_after_private;
+#[path = "emit_and_run/inline_visibility_attr_accessors.rs"]
+mod inline_visibility_attr_accessors;
 
 #[path = "support/prepended_own_def_app.rs"]
 mod prepended_own_def_app;
