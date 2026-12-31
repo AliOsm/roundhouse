@@ -93,7 +93,8 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
         return;
     }
     let own = |name: &str| {
-        app.library_classes
+        let method = Symbol::from(name);
+        app.helper_method_index.contains_key(&method) || app.view_visible_controller_methods.contains(&method) || app.library_classes
             .iter()
             .any(|lc| lc.is_module && lc.methods().any(|m| m.name.as_str() == name && m.receiver == crate::dialect::MethodReceiver::Instance))
     };
@@ -261,7 +262,7 @@ impl ShownFrom {
             // `render @shelves` shows `shelves/_shelf` from anywhere, and what it renders.
             let one = crate::naming::singularize(folder.rsplit('/').next().unwrap_or(&folder));
             let file = view.name.as_str().rsplit('/').next().unwrap_or_default();
-            if file.split('.').next() == Some(&format!("_{one}")) && (calls(&view.body) || names(&view.body, "render")) {
+            if file.split('.').next() == Some(&format!("_{one}")) && (calls(&view.body) || names(&view.body, "render") || LINKS.iter().any(|(name, _)| names(&view.body, name))) {
                 shown.named_anywhere.extend(own);
             }
         }

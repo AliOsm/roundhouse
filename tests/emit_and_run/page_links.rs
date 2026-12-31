@@ -26,6 +26,36 @@ end
         .assert_passes();
 }
 
+/// So is a controller's.
+#[test]
+fn a_helper_method_of_the_name_is_called() {
+    let controller = "class ShelvesController < ApplicationController\n  helper_method :next_page_path\n\n  def names\n    @names = Kaminari.paginate_array([1, 2]).page(1).per(5)\n  end\n\n  private\n\n  def next_page_path(list)\n    \"/own/#{list.length}\"\n  end\nend\n";
+    let test = "require \"test_helper\"\n\nclass ShelvesControllerTest < ActionDispatch::IntegrationTest\n  test \"the controller's own\" do\n    get \"/shelves/names\"\n    assert_equal \"/own/2\", response.body.strip\n  end\nend\n";
+    app()
+        .write("app/controllers/shelves_controller.rb", controller)
+        .write("app/views/shelves/index.html.erb", "x")
+        .write("app/views/shelves/names.html.erb", "<%= next_page_path(@names) %>\n")
+        .write(TEST, test)
+        .run_test(TEST)
+        .assert_passes();
+}
+
+/// `render @book_shelves` shows the partial from any page, one with the page in its path among them.
+#[test]
+fn a_link_in_a_collection_s_partial_is_reported_where_a_path_holds_the_page() {
+    let routes = "Rails.application.routes.draw do\n  get \"/shelves/names\", to: \"shelves#names\"\n  get \"/shelves\", to: \"shelves#index\"\n  get \"/desks/:page\", to: \"desks#index\"\nend\n";
+    let desks = "class DesksController < ApplicationController\n  def index\n    @listed = BookShelf.page(params[:page])\n  end\nend\n";
+    let (_emitted, errors) = app()
+        .write("config/routes.rb", routes)
+        .write("app/controllers/book_shelves_controller.rb", "class BookShelvesController < ApplicationController\nend\n")
+        .write("app/controllers/desks_controller.rb", desks)
+        .write("app/views/desks/index.html.erb", "<%= render @listed %>\n")
+        .write("app/views/book_shelves/_book_shelf.html.erb", "<%= link_to_next_page @listed, \"On\" %>\n")
+        .write(TEST, "")
+        .emit(BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("link_to_next_page")), "{errors:#?}");
+}
+
 #[test]
 fn a_link_not_known_here_is_reported() {
     for (name, call) in [

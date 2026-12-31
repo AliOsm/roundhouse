@@ -59,6 +59,8 @@ module Kaminari
       paged!("padding")
       before = num.to_s.to_i
       raise ArgumentError, "padding must not be negative" if before < 0
+      # Not the answer's alone: the gem counts it off the page it was asked of, too.
+      @padding = before
       PaginatableArray.new(@original, limit: @limit_value, offset: @offset_value + before, total_count: @known_total, padding: before)
     end
 
