@@ -25814,6 +25814,8 @@ mod helper_method_scope;
 mod alias_after_private_app;
 #[path = "emit_and_run/alias_after_private.rs"]
 mod alias_after_private;
+#[path = "emit_and_run/inline_visibility_attr_accessors.rs"]
+mod inline_visibility_attr_accessors;
 
 #[path = "support/prepended_own_def_app.rs"]
 mod prepended_own_def_app;
