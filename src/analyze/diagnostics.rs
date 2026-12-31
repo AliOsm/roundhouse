@@ -141,6 +141,30 @@ fn form_builders_chosen_at_render(app: &App) -> Vec<Diagnostic> {
     out
 }
 
+/// `permitted.slice("due(1i)")`: the lowered params hold the one date its parts make.
+fn date_parts_by_name(app: &App) -> Vec<Diagnostic> {
+    fn part(e: &Expr) -> bool {
+        matches!(&*e.node, ExprNode::Lit { value: crate::expr::Literal::Str { value } }
+            if value.strip_suffix(')').and_then(|v| v.rsplit_once('(')).is_some_and(|(name, n)| {
+                let digits = n.trim_end_matches(['i', 'f']);
+                !name.is_empty() && !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+            }))
+    }
+    fn visit(e: &Expr, out: &mut Vec<Diagnostic>) {
+        if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
+            && matches!(method.as_str(), "slice" | "except")
+            && !matches!(recv.ty, Some(Ty::Hash { .. }))
+            && args.iter().any(part)
+        {
+            out.push(Diagnostic::unsupported(e.span, None, "date parts", format!("`{method}` of a date's parts by their names: the params hold the date the parts make")));
+        }
+        e.node.for_each_child(&mut |c| visit(c, out));
+    }
+    let mut out = Vec::new();
+    crate::lower::for_each_hook_body_ref(app, &mut |body| visit(body, &mut out));
+    out
+}
+
 fn unlowered_date_selects(app: &App) -> Vec<Diagnostic> {
     fn visit(app: &App, e: &Expr, out: &mut Vec<Diagnostic>) {
         if let ExprNode::Send { recv: None, method, args, .. } = &*e.node
@@ -1875,6 +1899,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(attribute_macro_refusals(app));
     out.extend(unlowered_form_builder_calls(app));
     out.extend(unlowered_date_selects(app));
+    out.extend(date_parts_by_name(app));
     out.extend(form_builders_chosen_at_render(app));
     out.extend(unlowered_current_page(app));
     out.extend(helper_stylesheet_link_tags(app));

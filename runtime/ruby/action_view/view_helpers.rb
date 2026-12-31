@@ -2202,50 +2202,58 @@ module ActionView
       day = 1 if layout.include?("c")
       middle = empty ? today[0, 4].to_s.to_i : year
       shown = html_escape(name)
-      labels = months.split("|")
-      asked = prompts.split("|")
+      first = first_year == 0 ? middle - 5 : first_year
+      last = last_year == 0 ? middle + 5 : last_year
+      # One loop to a method: Elixir's emit takes no more.
+      years = layout.include?("1") ? year_options(first, last, empty ? 0 : year) : ""
+      month_rows = month_options(months.split("|"), month)
+      days = day_options(two_digits, day)
+      shown_parts = ""
       out = ""
-      seen = false
       i = 0
       while i < layout.length
         part = layout[i, 1].to_s
-        if part == "1" || part == "2" || part == "3"
-          out = out + separator if seen
-          seen = true
-        end
-        n = part == "1" || part == "a" ? 1 : (part == "2" || part == "b" ? 2 : 3)
+        out = out + separator if shown_parts != "" && "123".include?(part)
+        shown_parts = shown_parts + part if "123".include?(part)
+        n = "1a".include?(part) ? 1 : ("2b".include?(part) ? 2 : 3)
+        held = n == 1 ? year : (n == 2 ? month : day)
+        rows = n == 1 ? years : (n == 2 ? month_rows : days)
         field = n == 1 ? "year" : (n == 2 ? "month" : "day")
         input_name = positional ? "#{shown}(#{n}i)]" : "#{shown}[#{field}]"
         input_id = positional ? "#{id}_#{n}i" : "#{id}_#{field}"
-        if part == "a" || part == "b" || part == "c"
-          held = n == 1 ? year : (n == 2 ? month : day)
-          held = 1 if held == 0
-          out = out + %(<input type="hidden" id="#{input_id}" name="#{input_name}" value="#{held}" autocomplete="off"#{hidden_attrs} />\n)
+        if "123".include?(part)
+          out = out + %(<select id="#{input_id}" name="#{input_name}"#{attrs}>\n) + date_select_first(blank, prompts, n) + rows + "</select>\n"
         else
-          out = out + %(<select id="#{input_id}" name="#{input_name}"#{attrs}>\n)
-          out = out + %(<option value="" label=" "></option>\n) if blank
-          # Not `asked[n - 1]` alone: empty prompts split into none.
-          prompt = asked.length < n ? "" : asked[n - 1].to_s
-          out = out + %(<option value="">#{html_escape(prompt)}</option>\n) if prompts.length > 0
-          if n == 1
-            first = first_year == 0 ? middle - 5 : first_year
-            last = last_year == 0 ? middle + 5 : last_year
-            out = out + year_options(first, last, empty ? 0 : year)
-          elsif n == 2
-            m = 1
-            while m <= 12
-              out = out + select_option(m, month, labels[m - 1].to_s)
-              m += 1
-            end
-          else
-            d = 1
-            while d <= 31
-              out = out + select_option(d, day, two_digits && d < 10 ? "0#{d}" : d.to_s)
-              d += 1
-            end
-          end
-          out = out + "</select>\n"
+          out = out + %(<input type="hidden" id="#{input_id}" name="#{input_name}" value="#{held == 0 ? 1 : held}" autocomplete="off"#{hidden_attrs} />\n)
         end
+        i += 1
+      end
+      out
+    end
+
+    def self.date_select_first(blank, prompts, part)
+      out = blank ? %(<option value="" label=" "></option>\n) : ""
+      return out if prompts == ""
+      asked = prompts.split("|")
+      # Not `asked[part - 1]` alone: empty prompts split into none.
+      out + %(<option value="">#{html_escape(asked.length < part ? "" : asked[part - 1].to_s)}</option>\n)
+    end
+
+    def self.month_options(labels, selected)
+      out = ""
+      i = 0
+      while i < 12
+        out = out + select_option(i + 1, selected, labels[i].to_s)
+        i += 1
+      end
+      out
+    end
+
+    def self.day_options(two_digits, selected)
+      out = ""
+      i = 1
+      while i <= 31
+        out = out + select_option(i, selected, two_digits && i < 10 ? "0#{i}" : i.to_s)
         i += 1
       end
       out

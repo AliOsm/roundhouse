@@ -42,3 +42,11 @@ fn another_locale_is_reported_where_its_words_are_shown() {
     assert!(emitted("f.date_select :due").iter().any(|e| e.contains("date_select")));
     assert!(!emitted("f.date_select :due, order: [:year, :month, :day], use_month_numbers: true").iter().any(|e| e.contains("date_select")));
 }
+
+/// Rails keeps a date's parts apart, so `slice("due(1i)")` holds one of them.
+#[test]
+fn a_date_cut_by_its_parts_is_reported() {
+    let controller = "class LoansController < ApplicationController\n  def index\n  end\n\n  def new\n    @loan = Loan.new\n  end\n\n  def create\n    loan = Loan.create!(params.require(:loan).permit(:due, :back).slice(\"due(1i)\", \"due(2i)\", \"due(3i)\"))\n    render plain: loan.due.to_s\n  end\nend\n";
+    let (_emitted, errors) = app().write("app/controllers/loans_controller.rb", controller).write(TEST, "").emit(BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("date parts")), "{errors:#?}");
+}

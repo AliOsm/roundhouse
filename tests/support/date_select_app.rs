@@ -45,9 +45,7 @@ const CONTROLLER: &str = r##"class LoansController < ApplicationController
   end
 
   def create
-    asked = params.require(:loan).permit(:due, :back)
-    asked = asked.slice("due(1i)", "due(2i)", "due(3i)", "back(1i)", "back(2i)", "back(3i)") if params[:cut]
-    loan = Loan.create!(asked)
+    loan = Loan.create!(params.require(:loan).permit(:due, :back))
     render plain: "#{loan.due}|#{loan.back}"
   end
 end
@@ -160,8 +158,6 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
 
   test "the parts come back as a date" do
     post "/loans", params: { loan: { "due(1i)" => "2026", "due(2i)" => "5", "due(3i)" => "4", "back(1i)" => "", "back(2i)" => "", "back(3i)" => "" } }
-    assert_equal "2026-05-04|", response.body
-    post "/loans", params: { cut: "1", loan: { "due(1i)" => "2026", "due(2i)" => "5", "due(3i)" => "4", "back(1i)" => "", "back(2i)" => "", "back(3i)" => "" } }
     assert_equal "2026-05-04|", response.body
   end
 end
