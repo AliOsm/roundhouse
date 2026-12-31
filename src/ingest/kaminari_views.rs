@@ -8,7 +8,7 @@
 //!
 //! The links keep the request's own path, where Rails takes the first route of the action. Left as written, and so
 //! reported: a call outside a template, a theme only known at run time, `views_prefix:`, `template:`, `paginator_class:`, a
-//! `params:` that names another action, and a route with the page in its path.
+//! `params:` that names another action, and a route with the page or one of those `params:` in its path.
 //!
 //! The templates are kaminari-core 1.2.2's, under the licence beside them.
 
@@ -147,9 +147,6 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
                 };
                 app.views.push(view);
             }
-            let Some(view) = app.views.iter().find(|v| v.name.as_str() == file) else {
-                return false;
-            };
             // Not the one asked for alone: a locale's own (`_paginator.en`) may show other tags.
             if name == "paginator" {
                 let localized = format!("{file}.");
@@ -190,13 +187,16 @@ fn folder_of(view: &View) -> String {
         .to_string()
 }
 
-/// Which controllers may show a template: those of the folder it is under, and the classes below them, unless anything
-/// else names that folder.
+/// Which controllers may show a template: those of the folder it is under, the classes below them, and those of each
+/// folder that names it.
 #[derive(Default)]
 struct ShownFrom {
     /// The controllers of each folder that has one.
     of: BTreeMap<String, BTreeSet<String>>,
-    named_elsewhere: BTreeSet<String>,
+    /// The folders whose controller or templates name one of a folder's.
+    named_by: BTreeMap<String, BTreeSet<String>>,
+    /// The folders named where no one controller's name is: a layout, a helper, a concern.
+    named_anywhere: BTreeSet<String>,
     /// A render of a name only known at run time: it may be any template.
     any: bool,
 }
@@ -230,7 +230,7 @@ impl ShownFrom {
             let one = crate::naming::singularize(folder.rsplit('/').next().unwrap_or(&folder));
             let file = view.name.as_str().rsplit('/').next().unwrap_or_default();
             if file.split('.').next() == Some(&format!("_{one}")) && (calls(&view.body) || names(&view.body, "render")) {
-                shown.named_elsewhere.extend(own);
+                shown.named_anywhere.extend(own);
             }
         }
         let methods = app.library_classes.iter().flat_map(|lc| lc.methods()).chain(app.models.iter().flat_map(|m| m.methods()));
@@ -252,8 +252,10 @@ impl ShownFrom {
 
     fn name(&mut self, text: &str, from: Option<&str>) {
         if let Some(owner) = text.rsplit_once('/').and_then(|(folder, _)| self.owner(folder)) {
-            if from != Some(owner.as_str()) {
-                self.named_elsewhere.insert(owner);
+            match from {
+                Some(from) if from == owner => {}
+                Some(from) => drop(self.named_by.entry(owner).or_default().insert(from.to_string())),
+                None => drop(self.named_anywhere.insert(owner)),
             }
         }
     }
@@ -284,10 +286,18 @@ impl ShownFrom {
 
     /// Whether a controller `routed` names may show a template of `folder`, for all this can tell.
     fn may_be_by(&self, folder: &str, routed: &BTreeSet<String>) -> bool {
-        match self.owner(folder) {
-            None => true,
-            Some(owner) => self.any || self.named_elsewhere.contains(&owner) || self.of[&owner].iter().any(|c| routed.contains(c)),
+        let Some(owner) = self.owner(folder).filter(|_| !self.any) else { return true };
+        let (mut seen, mut next) = (BTreeSet::new(), vec![&owner]);
+        while let Some(folder) = next.pop() {
+            if !seen.insert(folder) {
+                continue;
+            }
+            if self.named_anywhere.contains(folder) || self.of[folder].iter().any(|c| routed.contains(c)) {
+                return true;
+            }
+            next.extend(self.named_by.get(folder).into_iter().flatten());
         }
+        false
     }
 }
 

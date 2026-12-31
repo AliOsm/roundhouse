@@ -59,6 +59,34 @@ end
         .assert_passes();
 }
 
+/// The other tags of a theme, a locale's paginator, and an option that answers once. The test passes on Rails 8.1.4 with
+/// kaminari 1.2.2.
+#[test]
+fn a_page_after_a_gap_a_locale_s_paginator_and_an_option_read_once() {
+    let test = r##"require "test_helper"
+
+class ShelvesControllerTest < ActionDispatch::IntegrationTest
+  test "each page knows what is before it" do
+    100.times { |n| Shelf.create!(name: "s#{n}") }
+    get "/shelves/list", params: { page: 6 }
+    assert_equal "1:false 2:false - 5:true 6:false 7:false - ", response.body[/<u>(.*?)<\/u>/m, 1].gsub(/\s+/, " ").lstrip
+    assert_equal ["/shelves/list?page=7"], response.body[/<s>.*<\/s>/m].scan(/href="([^"]*)"/).flatten
+  end
+end
+"##;
+    app()
+        .write("app/views/shelves/list.html.erb", "<% widths = [2, 9] %><%= paginate @names, theme: \"gaps\", window: 1, left: widths.shift %><%= paginate @names, theme: \"near\" %>\n")
+        .write("app/views/kaminari/gaps/_paginator.html.erb", "<%= paginator.render do %><u><% each_page do |page| %><% if page.display_tag? %><%= page_tag page %><% elsif !page.was_truncated? %><%= gap_tag %><% end %><% end %></u><% end %>\n")
+        .write("app/views/kaminari/gaps/_page.html.erb", "<%= page %>:<%= page.was_truncated? %>\n")
+        .write("app/views/kaminari/gaps/_gap.html.erb", "-\n")
+        .write("app/views/kaminari/near/_paginator.html.erb", "<%= paginator.render do %><s>none</s><% end %>\n")
+        .write("app/views/kaminari/near/_paginator.en.html.erb", "<%= paginator.render do %><s><%= next_page_tag %></s><% end %>\n")
+        .write("app/views/kaminari/near/_next_page.html.erb", "<%= link_to \"on\", url %>\n")
+        .write(TEST, test)
+        .run_test(TEST)
+        .assert_passes();
+}
+
 fn refused(app: Overlay) {
     let (_emitted, errors) = app.write(TEST, "").emit(BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("paginate")), "{errors:#?}");
@@ -100,6 +128,38 @@ fn a_route_with_the_page_in_its_path_is_reported() {
     for controller in ["shelves", "lists", "small_shelves"] {
         refused(with_page_in_a_path_of(controller));
     }
+}
+
+/// Each way another controller comes to show the page's template, whichever of the routes is read first.
+#[test]
+fn a_route_with_the_page_in_its_path_is_reported_where_another_controller_shows_the_link() {
+    let readers = |body: &str| with_page_in_a_path_of("readers").write("app/controllers/readers_controller.rb", &format!("class ReadersController < ApplicationController\n{body}end\n"));
+    refused(readers("  def index\n    render \"readers/shown\"\n  end\n").write("app/views/readers/shown.html.erb", "<%= render template: \"shelves/index\" %>\n"));
+    refused(readers("  layout \"plain\"\n\n  def index\n    render html: \"\"\n  end\n").write("app/views/layouts/plain.html.erb", "<%= yield %><%= render \"shelves/index\" %>\n"));
+    refused(readers("  include ListsShelves\n\n  def index\n    @shelves = Shelf.page(params[:page])\n    listed\n  end\n")
+        .write("app/controllers/concerns/lists_shelves.rb", "module ListsShelves\n  extend ActiveSupport::Concern\n\n  def listed\n    render template: \"shelves/index\"\n  end\nend\n"));
+    refused(readers("  def index\n    @shelves = Shelf.page(params[:page])\n    render template: params[:template]\n  end\n"));
+    refused(with_page_in_a_path_of("readers").write("app/views/shelves/_shelf.html.erb", "<%= paginate shelf.near.page(1) %>\n"));
+}
+
+/// A param every link is given changes the path of a route that has it there.
+#[test]
+fn a_param_of_the_path_is_reported() {
+    refused(
+        app()
+            .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/readers/:reader_id/shelves\", to: \"shelves#index\"\n  get \"/shelves/short\", to: \"shelves#short\"\n  get \"/shelves/list\", to: \"shelves#list\"\nend\n")
+            .write("app/views/shelves/index.html.erb", "<%= paginate @shelves, params: { reader_id: 2 } %>\n"),
+    );
+}
+
+/// `local_assigns` tells a local not given from one given nil, and the call that gives fewer hands it nil.
+#[test]
+fn a_theme_that_asks_which_locals_it_has_is_reported_where_the_calls_differ() {
+    refused(
+        app()
+            .write("app/views/kaminari/short/_next_page.html.erb", "<%= local_assigns.key?(:label) ? label : \"next\" %>\n")
+            .write("app/views/shelves/index.html.erb", "<%= paginate @shelves, theme: \"short\" %>\n"),
+    );
 }
 
 #[test]
