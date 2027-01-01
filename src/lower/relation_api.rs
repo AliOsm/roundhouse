@@ -29,6 +29,7 @@ pub enum Form {
     Order,
     SameModel,
     Column,
+    IntegerColumn,
     Projection,
 }
 
@@ -122,11 +123,12 @@ fn order_term(arg: &Expr) -> bool {
 
 // select(:id) quotes the literal name. Only pluck can substitute a
 // differently named primary key on tables without an id column.
-fn stored_column(app: &crate::App, owner: &ClassId, arg: &Expr) -> bool {
-    let N::Lit { value: Literal::Sym { value } } = &*arg.node else { return false };
-    app.models.iter().find(|m| m.name == *owner)
-        .and_then(|m| app.schema.tables.get(&m.table.0))
-        .is_some_and(|table| table.columns.iter().any(|c| c.name == *value))
+fn stored_column(app: &crate::App, owner: &ClassId, arg: &Expr) -> Option<Ty> {
+    let N::Lit { value: Literal::Sym { value } } = &*arg.node else { return None };
+    let model = app.models.iter().find(|m| m.name == *owner)?;
+    let table = app.schema.tables.get(&model.table.0)?;
+    let column = table.columns.iter().find(|c| c.name == *value)?;
+    Some(super::model_to_library::ty_of_column_read(column))
 }
 
 // A projection reads the stored column, not a possibly overridden Ruby
@@ -230,6 +232,13 @@ impl RelationApi {
                 {
                     (message.clone(), None, Form::Column)
                 }
+                [PUBLIC, "integer_column"]
+                    if *sig.ret.peel_nilable() == Ty::Int
+                        && matches!(params, [p] if p.kind == ParamKind::Required
+                            && accepts(&p.ty, |t| *t == Ty::Sym)) =>
+                {
+                    (message.clone(), None, Form::IntegerColumn)
+                }
                 [PUBLIC, "projection"]
                     if projection
                         && matches!(params, [p]
@@ -304,8 +313,11 @@ impl RelationApi {
                     (Form::Order, args) => !args.is_empty() && args.iter().all(order_term),
                     (Form::SameModel, [arg]) => arg.ty == Some(relation_ty(model)),
                     (Form::Column, [arg]) => {
-                        app.is_some_and(|app| stored_column(app, model, arg))
+                        app.and_then(|app| stored_column(app, model, arg)).is_some()
                     }
+                    (Form::IntegerColumn, [arg]) => app
+                        .and_then(|app| stored_column(app, model, arg))
+                        .is_some_and(|ty| *ty.peel_nilable() == Ty::Int),
                     (Form::Projection, _) => app.is_some(),
                     (Form::Bound, [sql, binds @ ..]) => {
                         matches!(&*sql.node, N::Lit { value: Literal::Str { .. } })

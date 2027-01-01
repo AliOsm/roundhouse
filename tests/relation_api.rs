@@ -105,6 +105,8 @@ fn no_binding_for_helpers_wrong_shapes_or_nonempty_markers() {
         r#"rows.where("id = ?", key) { 1 }"#,
         "rows.or",
         "rows.or(key)",
+        "rows.minimum(:id)",
+        "rows.sum_integer(:id)",
         "rows.or(rows, rows)",
         "rows.or(rows) { 1 }",
         "rows.order(:id, key)",
@@ -161,6 +163,9 @@ fn incompatible_or_ambiguous_exports_are_rejected() {
         "%a{roundhouse:public relation}\n def one: (Relation[M]) -> M",
         "%a{roundhouse:public column}\n def one: (*String) -> Relation[M]",
         "%a{roundhouse:public column}\n def one: (*Symbol) -> Array[M]",
+        "%a{roundhouse:public integer_column}\n def one: (String) -> Integer",
+        "%a{roundhouse:public integer_column}\n def one: (*Symbol) -> Integer",
+        "%a{roundhouse:public integer_column}\n def one: (Symbol) -> String",
         "%a{roundhouse:public unknown}\n def one: () -> M",
     ] {
         let source = format!("class ActiveRecord::Relation[M]\n {decl}\nend");

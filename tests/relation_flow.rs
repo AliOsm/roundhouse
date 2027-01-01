@@ -853,3 +853,44 @@ fn select_requires_the_physical_column_name_even_for_a_custom_primary_key() {
     assert_eq!(lower("absent").unwrap_err().as_str(), "select");
     send(&lower("ids").unwrap().body, "pluck", "Array[Integer?]");
 }
+
+#[test]
+fn integer_aggregates_keep_empty_set_nullability_and_require_a_stored_integer() {
+    let app = analyze(
+        r#"
+      def stats(ids)
+        rows = Article.where(id: ids)
+        [rows.sum(:group_id), rows.minimum(:group_id), rows.maximum(:id)]
+      end
+      def absent; Article.all.minimum(:absent); end
+      def dynamic(col); Article.all.maximum(col); end
+      def raw; Article.all.minimum("id + 1"); end
+      def boolean; Article.all.maximum(:lol); end
+      def grouped; Article.group(:id).minimum(:group_id); end
+    "#,
+        "",
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    let read = lower("stats").unwrap();
+    let N::Seq { exprs } = &*read.body.node else { panic!() };
+    let N::Array { elements, .. } = &*exprs[1].node else { panic!() };
+    assert_eq!(print_ty(exprs[1].ty.as_ref().unwrap()), "Array[Integer?]");
+    for (i, (name, ty)) in
+        [("sum_integer", "Integer"), ("minimum", "Integer?"), ("maximum", "Integer?")]
+            .into_iter()
+            .enumerate()
+    {
+        let receiver = send(&elements[i], name, ty);
+        assert_eq!(print_ty(receiver.ty.as_ref().unwrap()), ROWS);
+    }
+    for (name, rejected) in [
+        ("absent", "minimum"),
+        ("dynamic", "maximum"),
+        ("raw", "minimum"),
+        ("boolean", "maximum"),
+        ("grouped", "group"),
+    ] {
+        assert_eq!(lower(name).unwrap_err().as_str(), rejected, "{name}");
+    }
+}

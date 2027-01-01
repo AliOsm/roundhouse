@@ -79,6 +79,9 @@ fn check_reads(exports: &str) -> Result<(), String> {
         "none",
         "or",
         "select",
+        "sum_integer",
+        "minimum",
+        "maximum",
         "pluck",
     ];
     assert_eq!(methods.len(), reads.len());
@@ -156,7 +159,8 @@ fn check_reads(exports: &str) -> Result<(), String> {
             "model" | "klass" => ("Class", "ActiveRecord::ModelDescriptor[M]"),
             "first" | "take" | "second" | "last" | "find_by" => ("ActiveRecord::Base?", "M?"),
             "pluck" => ("Array[untyped]", "Array[untyped]"),
-            "count" => ("Integer", "Integer"),
+            "count" | "sum_integer" => ("Integer", "Integer"),
+            "minimum" | "maximum" => ("untyped", "Integer?"),
             "exists?" => ("bool", "bool"),
             "to_a" => ("Array[ActiveRecord::Base]", "Array[M]"),
             _ => ("ActiveRecord::Relation", "ActiveRecord::Relation[M]"),

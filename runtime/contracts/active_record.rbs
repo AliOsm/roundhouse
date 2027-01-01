@@ -60,6 +60,13 @@ module ActiveRecord
     def or: (Relation[M] other) -> Relation[M]
     %a{roundhouse:public column}
     def select: (*(String | Symbol) specs) -> Relation[M]
+    # Ungrouped integer columns only. Empty sets have no extrema.
+    %a{roundhouse:public integer_column}
+    def sum_integer: (String | Symbol expr) -> Integer
+    %a{roundhouse:public integer_column}
+    def minimum: (String | Symbol expr) -> Integer?
+    %a{roundhouse:public integer_column}
+    def maximum: (String | Symbol expr) -> Integer?
     %a{roundhouse:public projection}
     def pluck: (*(String | Symbol | Arel::Nodes::SqlLiteral) cols) -> Array[untyped]
   end

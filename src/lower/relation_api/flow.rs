@@ -282,6 +282,16 @@ impl<'a> Flow<'a> {
             });
             result?;
         }
+        // A list of Relation results may have been typed before binding
+        // supplied the terminal types. Keep nil in a mixed sum/extrema list.
+        if let N::Array { elements, .. } = &*e.node
+            && elements.iter().all(|v| matches!(&*v.node, N::Send { recv: Some(r), .. }
+                if result_type(r).and_then(row_type).is_some()))
+            && let Some(types) = elements.iter().map(result_type).collect::<Option<Vec<_>>>()
+            && let Some(elem) = types.into_iter().cloned().reduce(crate::analyze::union_of)
+        {
+            e.ty = Some(Ty::Array { elem: elem.into() });
+        }
         // A rebound block's analyzed sequence may still name the outer
         // model. Use the corrected last expression, as Ruby does.
         if let N::Seq { exprs } = &*e.node
