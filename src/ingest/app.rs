@@ -4845,6 +4845,8 @@ end
     // its subclasses too; before the macros, which read the result.
     super::tableless_inheritance::inherit_tableless_parents(&mut app);
     super::tableless_inheritance::inherit_abstract_parent_validations(&mut app);
+    super::tableless_inheritance::inherit_abstract_parent_queries(&mut app);
+    crate::lower::sti_scope::inherit_class_queries(&mut app);
     for model in &mut app.models {
         crate::dialect::replace_validation_callbacks(&mut model.body);
     }
@@ -10677,7 +10679,7 @@ fn answers_callback_macro(app: &App, name: &crate::ident::ClassId) -> bool {
     false
 }
 
-pub(super) fn calls_super(e: &crate::expr::Expr) -> bool {
+pub(crate) fn calls_super(e: &crate::expr::Expr) -> bool {
     let mut found = matches!(&*e.node, crate::expr::ExprNode::Super { .. });
     e.node.for_each_child(&mut |c| found |= calls_super(c));
     found
@@ -10687,13 +10689,13 @@ pub(super) fn defaults_call_super(action: &crate::dialect::Action) -> bool {
     action.opt_params.iter().map(|(_, default)| default).chain(action.kw_params.iter().filter_map(|(_, default)| default.as_ref())).any(calls_super)
 }
 
-fn calls_bare_super(e: &crate::expr::Expr) -> bool {
+pub(crate) fn calls_bare_super(e: &crate::expr::Expr) -> bool {
     let mut found = matches!(&*e.node, crate::expr::ExprNode::Super { args: None, .. });
     e.node.for_each_child(&mut |c| found |= calls_bare_super(c));
     found
 }
 
-fn redirect_class_super(
+pub(crate) fn redirect_class_super(
     e: &mut crate::expr::Expr,
     target: &crate::ident::Symbol,
     forwarded: &[crate::expr::Expr],

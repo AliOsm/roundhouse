@@ -1201,6 +1201,10 @@ mod inserted_rows_result_app;
 mod inserted_rows_result;
 #[path = "support/stdlib_singleton.rs"]
 mod stdlib_singleton_contract;
+#[path = "support/inherited_class_queries.rs"]
+mod inherited_class_queries_app;
+#[path = "spinel_toolchain/inherited_class_queries.rs"]
+mod inherited_class_queries;
 #[path = "spinel_toolchain/sti_has_many.rs"]
 mod sti_has_many;
 #[path = "support/sti_repeated_app.rs"]
