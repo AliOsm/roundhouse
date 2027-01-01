@@ -9557,8 +9557,18 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     // A block-form filter goes back to being what a
                     // controller's own is: an `Unknown` item holding the
                     // call, which `block_form_filter` lowers and
-                    // `build_sourced_filter_chain` chains.
-                    let crate::expr::ExprNode::Send { method, .. } = &*call.node else { continue };
+                    // `build_sourced_filter_chain` chains. Guarded concern
+                    // `content_security_policy` calls arrive wrapped in an
+                    // `ExprNode::If` so `controller_csp` can decide them
+                    // against each includer's inheritance chain.
+                    let method = match &*call.node {
+                        crate::expr::ExprNode::Send { method, .. } => method,
+                        crate::expr::ExprNode::If { then_branch, .. } => {
+                            let crate::expr::ExprNode::Send { method, .. } = &*then_branch.node else { continue };
+                            method
+                        }
+                        _ => continue,
+                    };
                     // A concern a superclass has runs its block there
                     // alone: registered here again, its handler would go
                     // ahead of the superclass's own (or run a CSP block twice).
@@ -11451,6 +11461,25 @@ fn refuse_unread_filter_guards(app: &App) -> super::IngestResult<()> {
 /// `check --continue` lists it and the coverage note names it. Filters
 /// were typed at ingest, concern-exported macros were expanded above,
 /// and block-form filters carry a block, so none of those reach here.
+fn contains_csp_class_call(expr: &crate::expr::Expr) -> bool {
+    if expr.nested_def().is_some() {
+        return false;
+    }
+    if let crate::expr::ExprNode::Send { recv, method, .. } = &*expr.node
+        && method.as_str() == "content_security_policy"
+        && recv.as_ref().is_none_or(|r| matches!(&*r.node, crate::expr::ExprNode::SelfRef))
+    {
+        return true;
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |child| {
+        if !found && contains_csp_class_call(child) {
+            found = true;
+        }
+    });
+    found
+}
+
 fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::det::HashSet<crate::ident::ClassId>) {
     use crate::ControllerBodyItem;
     use crate::expr::ExprNode;
@@ -11473,11 +11502,35 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
                 .map(|s| s.path.clone())
                 .unwrap_or_else(|| controller.name.0.as_str().to_string())
         };
+        let controller_file = if !controller.parent_span.is_synthetic() {
+            Some(file_of(controller.parent_span.file))
+        } else {
+            controller
+                .actions()
+                .find(|a| !a.name_span.is_synthetic())
+                .map(|a| file_of(a.name_span.file))
+        };
         let mut scope_consts = super::controller::ScopeConsts::for_controller(controller);
         for item in &controller.body {
             let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
             super::controller::record_expr_scope_const(expr, Some(&controller.name), &mut scope_consts);
             let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node else {
+                if let ExprNode::Send { recv: Some(r), method, .. } = &*expr.node
+                    && matches!(&*r.node, ExprNode::SelfRef)
+                    && method.as_str() == "content_security_policy"
+                {
+                    report(
+                        expr.span,
+                        controller_file.clone().unwrap_or_else(|| file_of(expr.span.file)),
+                        "controller class-body macro not recognized: `content_security_policy` (its effect is dropped from the output)".to_string(),
+                    );
+                } else if !matches!(&*expr.node, ExprNode::Send { .. }) && contains_csp_class_call(expr) {
+                    report(
+                        expr.span,
+                        controller_file.clone().unwrap_or_else(|| file_of(expr.span.file)),
+                        "controller class-body `content_security_policy` under a condition is not modelled (its effect is dropped from the output)".to_string(),
+                    );
+                }
                 continue;
             };
             let unread_rescue = method.as_str() == "rescue_from" && !super::rescue_from_lists::reads(expr);

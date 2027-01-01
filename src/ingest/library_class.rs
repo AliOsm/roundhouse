@@ -9438,6 +9438,8 @@ fn ingest_included_filter_statement(
                 for stmt in guarded {
                     ingest_included_filter_statement(&stmt, file, filters, module, refusals);
                 }
+            } else if let Some(guarded) = csp_respond_to_guard(inner, file) {
+                filters.extend(guarded);
             } else if let Some(f) = content_security_policy_filter(inner, file) {
                 filters.push(f);
             } else if let Some(f) = block_form_concern_filter(inner, file) {
@@ -9857,6 +9859,85 @@ fn csp_macro_name(stmt: &Node<'_>) -> Option<&'static str> {
         return None;
     }
     (constant_id_str(&call.name()) == "content_security_policy").then_some("content_security_policy")
+}
+
+/// Statements under `if respond_to?(:content_security_policy)` (modifier or
+/// block form, with no `else`/`elsif`) in an `included` block whose entire
+/// body consists of receiverless `content_security_policy` calls. Unlike
+/// `controller_callback_guarded_body`, this keeps the `if` guard intact so
+/// `controller_csp` decides it per including controller (`ActionController::API`
+/// and `ActionController::Metal` do not answer `:content_security_policy`).
+fn csp_respond_to_guard(
+    stmt: &ruby_prism::Node<'_>,
+    file: &str,
+) -> Option<Vec<crate::dialect::Filter>> {
+    use crate::dialect::{Filter, FilterKind};
+    use crate::expr::{Expr, ExprNode, Literal};
+    let if_node = stmt.as_if_node()?;
+    if if_node.subsequent().is_some() {
+        return None;
+    }
+    let predicate = if_node.predicate().as_call_node()?;
+    if predicate.receiver().is_some_and(|r| r.as_self_node().is_none())
+        || predicate.block().is_some()
+        || constant_id_str(&predicate.name()) != "respond_to?"
+    {
+        return None;
+    }
+    let args: Vec<_> = predicate.arguments()?.arguments().iter().collect();
+    let [arg] = args.as_slice() else { return None };
+    if symbol_value(arg).as_deref() != Some("content_security_policy") {
+        return None;
+    }
+    let stmts = if_node.statements().map(|s| flatten_statements(s.as_node())).unwrap_or_default();
+    if stmts.is_empty() {
+        return None;
+    }
+    if !stmts.iter().all(|s| {
+        s.as_call_node().is_some_and(|call| {
+            call.receiver().is_none() && constant_id_str(&call.name()) == "content_security_policy"
+        })
+    }) {
+        return None;
+    }
+    let cond = ingest_expr(&predicate.as_node(), file).ok()?;
+    let if_span = super::util::node_span(stmt, file);
+    let mut out = Vec::with_capacity(stmts.len());
+    for inner in stmts {
+        let then_branch = ingest_expr(&inner, file).ok()?;
+        let guarded_expr = Expr::new(
+            if_span,
+            ExprNode::If {
+                cond: cond.clone(),
+                then_branch,
+                else_branch: Expr::new(
+                    crate::span::Span::synthetic(),
+                    ExprNode::Lit { value: Literal::Nil },
+                ),
+            },
+        );
+        out.push(Filter {
+            target_span: crate::span::Span::synthetic(),
+            kind: FilterKind::Before,
+            target: crate::ident::Symbol::from("__block__"),
+            from_concern: None,
+            only: Vec::new(),
+            except: Vec::new(),
+            only_style: crate::expr::ArrayStyle::default(),
+            except_style: crate::expr::ArrayStyle::default(),
+            if_cond: None,
+            unless_cond: None,
+            if_cond_expr: None,
+            unless_cond_expr: None,
+            unread_guard: false,
+            unread_options: false,
+            only_present: false,
+            block: Some(guarded_expr),
+            prepend: false,
+            forgery_strategy: None,
+        });
+    }
+    Some(out)
 }
 
 fn included_refusal_macro_name(stmt: &Node<'_>) -> Option<&'static str> {

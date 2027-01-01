@@ -902,3 +902,191 @@ puts get_flags("admin=1").inspect
 [200, nil, \"off\"]\n";
     assert!(run.stdout.ends_with(expected), "got:\n{}\nexpected:\n{}", run.stdout, expected);
 }
+
+const GUARDED_CONCERN: &str = r#"module GuardedCspConcern
+  extend ActiveSupport::Concern
+
+  included do
+    content_security_policy(false) if respond_to?(:content_security_policy)
+  end
+end
+"#;
+
+const GUARDED_CONTROLLERS: &[(&str, &str)] = &[
+    (
+        "app/controllers/base_guarded_controller.rb",
+        r#"class BaseGuardedController < ActionController::Base
+  include GuardedCspConcern
+
+  def show
+    render plain: "base"
+  end
+end
+"#,
+    ),
+    (
+        "app/controllers/api_guarded_controller.rb",
+        r#"class ApiGuardedController < ActionController::API
+  include GuardedCspConcern
+
+  def show
+    render plain: "api"
+  end
+end
+"#,
+    ),
+    (
+        "app/controllers/api_csp_guarded_controller.rb",
+        r#"class ApiCspGuardedController < ActionController::API
+  include ActionController::ContentSecurityPolicy
+  include GuardedCspConcern
+
+  def show
+    render plain: "api-csp"
+  end
+end
+"#,
+    ),
+    (
+        "app/controllers/build_and_clone_controller.rb",
+        r##"class BuildAndCloneController < ActionController::Base
+  def show
+    orig = ActionDispatch::ContentSecurityPolicy.new
+    orig.script_src :self, +"https://cdn.example"
+    orig.report_uri +"/csp-report"
+    copy = orig.clone
+    if (s = copy.directives["script-src"]) && (v = s[1])
+      v << "/mutated"
+    end
+    if (r = copy.directives["report-uri"]) && (u = r[0])
+      u << "/mutated"
+    end
+    render plain: "#{orig.build(self)}|#{copy.build(self)}"
+  end
+end
+"##,
+    ),
+];
+
+const GUARDED_ROUTES: &str = r#"Rails.application.routes.draw do
+  get "/base_guarded", to: "base_guarded#show"
+  get "/api_guarded", to: "api_guarded#show"
+  get "/api_csp_guarded", to: "api_csp_guarded#show"
+  get "/build_and_clone", to: "build_and_clone#show"
+end
+"#;
+
+const GUARDED_EXPECTED: &str = "/base_guarded => 200 nil \"base\"\n\
+/api_guarded => 200 \"default-src 'self'\" \"api\"\n\
+/api_csp_guarded => 200 nil \"api-csp\"\n\
+/build_and_clone => 200 \"default-src 'self'\" \"script-src 'self' https://cdn.example; report-uri /csp-report|script-src 'self' https://cdn.example/mutated; report-uri /csp-report/mutated\"\n";
+
+/// A concern's `content_security_policy(false) if respond_to?(:content_security_policy)`
+/// disables CSP on `ActionController::Base` and on `ActionController::API` that
+/// explicitly includes `ActionController::ContentSecurityPolicy`, while leaving
+/// a plain `ActionController::API` controller's global CSP header intact.
+/// Also verifies `policy.build(self)` and `clone` String-mutation isolation
+/// against both emitted Ruby and live Rails.
+#[test]
+fn guarded_csp_concern_and_build_clone_match_rails() {
+    let mut overlay = emit_and_run::empty_app()
+        .write("config/application.rb", "require_relative \"boot\"\nrequire \"rails/all\"\n\nmodule Probe\n  class Application < Rails::Application\n    config.load_defaults 8.1\n  end\nend\n")
+        .write(
+            "config/initializers/content_security_policy.rb",
+            "Rails.application.configure do\n  config.content_security_policy do |policy|\n    policy.default_src :self\n  end\nend\n",
+        )
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+        .write("app/controllers/concerns/guarded_csp_concern.rb", GUARDED_CONCERN)
+        .write("config/routes.rb", GUARDED_ROUTES)
+        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n");
+    for (path, src) in GUARDED_CONTROLLERS {
+        overlay = overlay.write(path, src);
+    }
+
+    let run = overlay.run_ruby(
+        r##"%w[/base_guarded /api_guarded /api_csp_guarded /build_and_clone].each do |path|
+  status, headers, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+  text = +""
+  body.each { |part| text << part }
+  puts "#{path} => #{status} #{headers["content-security-policy"].inspect} #{text.inspect}"
+end
+"##,
+    );
+    run.assert_passes();
+    assert!(run.stdout.ends_with(GUARDED_EXPECTED), "got:\n{}\nexpected:\n{}", run.stdout, GUARDED_EXPECTED);
+
+    let helper = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/rails_oracle.rb");
+    let mut controllers_rb = String::new();
+    for (_path, src) in GUARDED_CONTROLLERS {
+        controllers_rb.push_str(src);
+        controllers_rb.push('\n');
+    }
+    let script = format!(
+        r##"require {helper:?}
+unless RailsOracle.available?("railties", "actionpack", "actionview")
+  warn "skipping guarded CSP oracle: #{{RailsOracle.label}} needs railties, actionpack and actionview"
+  exit 77
+end
+RailsOracle.activate("railties", "actionpack", "actionview")
+require "rails"
+require "action_controller/railtie"
+class GuardedCspOracle < Rails::Application
+  config.load_defaults 8.1
+  config.eager_load = false
+  config.hosts.clear
+  config.logger = Logger.new(File::NULL)
+  config.secret_key_base = "guarded-csp-oracle"
+  config.action_dispatch.show_exceptions = :none
+  config.content_security_policy do |policy|
+    policy.default_src :self
+  end
+end
+{GUARDED_CONCERN}
+{controllers_rb}
+GuardedCspOracle.initialize!
+GuardedCspOracle.routes.draw do
+  get "/base_guarded", to: "base_guarded#show"
+  get "/api_guarded", to: "api_guarded#show"
+  get "/api_csp_guarded", to: "api_csp_guarded#show"
+  get "/build_and_clone", to: "build_and_clone#show"
+end
+%w[/base_guarded /api_guarded /api_csp_guarded /build_and_clone].each do |path|
+  r = Rack::MockRequest.new(GuardedCspOracle).get(path)
+  puts "#{{path}} => #{{r.status}} #{{r.headers["content-security-policy"].inspect}} #{{r.body.inspect}}"
+end
+"##,
+    );
+    let output = std::process::Command::new("ruby").args(["-e", &script]).output().expect("Rails oracle");
+    if output.status.code() == Some(77) {
+        prerequisite::missing(String::from_utf8_lossy(&output.stderr).trim());
+        return;
+    }
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), GUARDED_EXPECTED);
+}
+
+/// An app with no app-wide policy and no block-synthesized CSP — only a guarded
+/// `content_security_policy(false)` (as in `ViewComponent::PreviewActions`) —
+/// emits cleanly on non-Ruby targets without raising an Error.
+#[test]
+fn a_target_without_the_header_allows_pure_disable_only_csp() {
+    use roundhouse::project::BuildTarget;
+    let overlay = || {
+        emit_and_run::empty_app()
+            .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+            .write("app/controllers/concerns/guarded_csp_concern.rb", GUARDED_CONCERN)
+            .write(
+                "app/controllers/preview_controller.rb",
+                "class PreviewController < Rails::ApplicationController\n  include GuardedCspConcern\n\n  def show\n    render plain: \"preview\"\n  end\nend\n",
+            )
+            .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/preview\", to: \"preview#show\"\nend\n")
+            .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n")
+    };
+    for target in [BuildTarget::Typescript, BuildTarget::Crystal, BuildTarget::Python] {
+        let (_emitted, errors) = overlay().emit(target);
+        assert!(
+            !errors.iter().any(|e| e.contains("content_security_policy")),
+            "{target:?} should not refuse pure-disable CSP: {errors:?}"
+        );
+    }
+}

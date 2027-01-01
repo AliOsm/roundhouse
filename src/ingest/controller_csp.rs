@@ -6,8 +6,8 @@
 //! when the middleware/header writer builds the header. Any declaration this pass cannot safely lower stays as an
 //! `Unknown` controller body item and is reported honestly by `report_unrecognized_controller_macros`.
 
-use crate::det::HashSet;
-use crate::dialect::{Action, Controller, ControllerBodyItem, Filter, FilterKind, RenderTarget};
+use crate::det::{HashMap, HashSet};
+use crate::dialect::{Action, Controller, ControllerBodyItem, Filter, FilterKind, LibraryClass, RenderTarget};
 use crate::effect::EffectSet;
 use crate::expr::{
     Arm, Expr, ExprNode, InterpPart, LValue, Literal, OpAssignOp, Pattern,
@@ -20,12 +20,167 @@ use super::controller::{FilterGuards, restructure_next_in_block};
 
 const TEMP_CSP: &str = "__rh_csp";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CspSupport {
+    True,
+    False,
+    Unknown,
+}
+
+fn compute_csp_support(app: &crate::App) -> Vec<CspSupport> {
+    let controllers: HashMap<&str, &Controller> = app
+        .controllers
+        .iter()
+        .map(|c| (c.name.0.as_str().trim_start_matches("::"), c))
+        .collect();
+    let mut libraries: HashMap<&str, Vec<&LibraryClass>> = HashMap::default();
+    for lc in &app.library_classes {
+        libraries
+            .entry(lc.name.0.as_str().trim_start_matches("::"))
+            .or_default()
+            .push(lc);
+    }
+
+    let modules_include_csp = |initial: Vec<String>| -> bool {
+        let mut seen: HashSet<String> = HashSet::default();
+        let mut work = initial;
+        while let Some(name) = work.pop() {
+            let norm = name.trim_start_matches("::");
+            if norm == "ActionController::ContentSecurityPolicy" {
+                return true;
+            }
+            if !seen.insert(norm.to_string()) {
+                continue;
+            }
+            if let Some(parts) = libraries.get(norm) {
+                for lc in parts {
+                    for inc in lc.include_entries() {
+                        work.push(inc.module.0.as_str().to_string());
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    let controller_direct_includes = |c: &Controller| -> Vec<String> {
+        let mut out = Vec::new();
+        for item in &c.body {
+            let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
+            let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+            if method.as_str() != "include" {
+                continue;
+            }
+            for arg in args {
+                if let ExprNode::Const { path } = &*arg.node {
+                    out.push(crate::analyze::mixin_path_id(path).0.as_str().to_string());
+                }
+            }
+        }
+        out
+    };
+
+    app.controllers
+        .iter()
+        .map(|controller| {
+            let mut cur: Option<&str> = Some(controller.name.0.as_str().trim_start_matches("::"));
+            let mut seen: HashSet<&str> = HashSet::default();
+            while let Some(name) = cur {
+                if !seen.insert(name) {
+                    return CspSupport::Unknown;
+                }
+                match name {
+                    "ActionController::Base" | "Rails::ApplicationController" => {
+                        return CspSupport::True;
+                    }
+                    "ActionController::API" | "ActionController::Metal" => {
+                        return CspSupport::False;
+                    }
+                    _ => {}
+                }
+                let ctrl = controllers.get(name).copied();
+                let parts = libraries.get(name);
+                if ctrl.is_none() && parts.is_none() {
+                    return CspSupport::Unknown;
+                }
+                let mut direct_includes = Vec::new();
+                if let Some(c) = ctrl {
+                    direct_includes.extend(controller_direct_includes(c));
+                }
+                if let Some(parts) = parts {
+                    for lc in parts {
+                        for inc in lc.include_entries() {
+                            direct_includes.push(inc.module.0.as_str().to_string());
+                        }
+                    }
+                }
+                if modules_include_csp(direct_includes) {
+                    return CspSupport::True;
+                }
+                cur = ctrl
+                    .and_then(|c| c.parent.as_ref().map(|p| p.0.as_str().trim_start_matches("::")))
+                    .or_else(|| {
+                        parts.and_then(|ps| {
+                            ps.iter().find_map(|lc| {
+                                lc.parent.as_ref().map(|p| p.0.as_str().trim_start_matches("::"))
+                            })
+                        })
+                    });
+            }
+            CspSupport::Unknown
+        })
+        .collect()
+}
+
+/// Matches `content_security_policy(...) if respond_to?(:content_security_policy)`
+/// (modifier or block form, with no `else`/`elsif`).
+fn extract_guarded_csp_call(expr: &Expr) -> Option<&Expr> {
+    let ExprNode::If { cond, then_branch, else_branch } = &*expr.node else {
+        return None;
+    };
+    let no_else = match &*else_branch.node {
+        ExprNode::Lit { value: Literal::Nil } => else_branch.span.is_synthetic(),
+        ExprNode::Seq { exprs } => exprs.is_empty() && else_branch.span.is_synthetic(),
+        _ => false,
+    };
+    if !no_else {
+        return None;
+    }
+    let ExprNode::Send { recv, method, args, block: None, .. } = &*cond.node else {
+        return None;
+    };
+    if method.as_str() != "respond_to?" {
+        return None;
+    }
+    if recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)) {
+        return None;
+    }
+    let [arg] = args.as_slice() else { return None };
+    let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node else {
+        return None;
+    };
+    if value.as_str() != "content_security_policy" {
+        return None;
+    }
+    let inner = match &*then_branch.node {
+        ExprNode::Seq { exprs } if exprs.len() == 1 => &exprs[0],
+        _ => then_branch,
+    };
+    match &*inner.node {
+        ExprNode::Send { recv: None, method, .. } if method.as_str() == "content_security_policy" => {
+            Some(inner)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn expand(app: &mut crate::App) {
+    let supports = compute_csp_support(app);
     let mut next_source = 0usize;
     let mut next_method = 0usize;
     let mut any = false;
-    for controller in &mut app.controllers {
-        any |= expand_controller(controller, &mut next_source, &mut next_method);
+    for (controller, support) in app.controllers.iter_mut().zip(supports) {
+        any |= expand_controller(controller, support, &mut next_source, &mut next_method);
     }
     // Rails' middleware writes the header on every response of a request with a policy. Every controller is marked,
     // not only those a block names: the header write is a no-op where the request has none.
@@ -55,16 +210,30 @@ struct ParsedCsp {
 /// Whether the controller declares any expanded `content_security_policy`.
 fn expand_controller(
     controller: &mut Controller,
+    csp_support: CspSupport,
     next_source: &mut usize,
     next_method: &mut usize,
 ) -> bool {
     let mut blocks: Vec<ParsedCsp> = Vec::new();
+    let mut removals: Vec<usize> = Vec::new();
     let mut arms: Vec<(usize, Expr)> = Vec::new();
     for (at, item) in controller.body.iter().enumerate() {
         let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
+        let target_expr = if let Some(inner) = extract_guarded_csp_call(expr) {
+            match csp_support {
+                CspSupport::True => inner,
+                CspSupport::False => {
+                    removals.push(at);
+                    continue;
+                }
+                CspSupport::Unknown => continue,
+            }
+        } else {
+            expr
+        };
         let mut local_arms = Vec::new();
         let mut source_index = *next_source;
-        let Some(mut parsed) = read(expr, &mut source_index, &mut local_arms) else { continue };
+        let Some(mut parsed) = read(target_expr, &mut source_index, &mut local_arms) else { continue };
         *next_source = source_index;
         arms.extend(local_arms);
         parsed.at = at;
@@ -72,12 +241,14 @@ fn expand_controller(
         *next_method += 1;
         blocks.push(parsed);
     }
-    if blocks.is_empty() {
-        return false;
-    }
 
-    let first_span = blocks[0].span;
-    let mut synthesized_actions: Vec<Action> = Vec::with_capacity(blocks.len() + usize::from(!arms.is_empty()));
+    let had_blocks = !blocks.is_empty();
+    let mut synthesized_actions: Vec<Action> = if had_blocks {
+        Vec::with_capacity(blocks.len() + usize::from(!arms.is_empty()))
+    } else {
+        Vec::new()
+    };
+    let first_span = blocks.first().map(|b| b.span);
 
     for block in blocks {
         let filter = build_filter(&block);
@@ -96,7 +267,17 @@ fn expand_controller(
         }
     }
 
-    if !arms.is_empty() {
+    for at in removals.into_iter().rev() {
+        controller.body.remove(at);
+    }
+
+    if !had_blocks {
+        return false;
+    }
+
+    if let Some(first_span) = first_span
+        && !arms.is_empty()
+    {
         let mut source_body = build_source_dispatch_body(arms);
         source_body.inherit_span(first_span);
         let mut params = Row::closed();

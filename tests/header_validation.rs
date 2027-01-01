@@ -209,6 +209,24 @@ end.new
   raise "dynamic #{val.inspect}: got #{got_dyn.inspect}, want #{expected.inspect}" unless got_dyn == expected
 end
 
+# 3b. `build(context, nonce, nonce_directives)` forwarding + `dup`/`clone` String-mutation isolation
+ctl.val = :unsafe_eval
+build_pol = ActionDispatch::ContentSecurityPolicy.new
+build_pol.script_src :self, ActionDispatch::ContentSecurityPolicy.dynamic_source(0)
+raise "build(ctl)" unless build_pol.build(ctl) == "script-src 'self' 'unsafe-eval'"
+raise "build(ctl, nonce, dirs)" unless build_pol.build(ctl, "n1", ["script-src"]) == "script-src 'self' 'unsafe-eval' 'nonce-n1'"
+
+orig = ActionDispatch::ContentSecurityPolicy.new
+orig.script_src :self, +"https://cdn.example"
+orig.report_uri +"/csp-report"
+orig.require_sri_for :script, +"style"
+copied = orig.clone
+copied.directives["script-src"][1] << "/x"
+copied.directives["report-uri"][0] << "/x"
+copied.directives["require-sri-for"][1] << "/x"
+raise "orig script-src mutated: #{orig.build.inspect}" unless orig.build == "script-src 'self' https://cdn.example; report-uri /csp-report; require-sri-for script style"
+raise "copied mutated mismatch: #{copied.build.inspect}" unless copied.build == "script-src 'self' https://cdn.example/x; report-uri /csp-report/x; require-sri-for script style/x"
+
 # 4. Invalid sources (InvalidDirectiveError) across static, raw, and dynamic paths, plus encoding edge cases
 ["a;b", "a b", "a\tb", "a\nb", "a\u00A0b", "a\u3000b"].each do |bad|
   inv = ActionDispatch::ContentSecurityPolicy.new

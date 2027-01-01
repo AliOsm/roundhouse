@@ -94,7 +94,7 @@ module ActionDispatch
       while j < m
         item = raw[j]
         if item.is_a?(String)
-          str_vals << item
+          str_vals << item.to_s
         elsif item.is_a?(Symbol)
           all_strings = false
           str_vals << item.to_s
@@ -202,7 +202,7 @@ module ActionDispatch
         if source.start_with?("sha256-") || source.start_with?("sha384-") || source.start_with?("sha512-")
           "'" + source + "'"
         else
-          source
+          source.to_s
         end
       else
         raise ArgumentError, "Invalid content security policy source: " + source.inspect
@@ -359,8 +359,8 @@ module ActionDispatch
       set_raw_directive("report-uri", [uri])
     end
 
-    def build
-      build_in(nil, nil, [])
+    def build(context = nil, nonce = nil, nonce_directives = nil)
+      build_in(context, nonce, nonce_directives.nil? ? [] : nonce_directives)
     end
 
     # A source a controller's `content_security_policy` block gave as a lambda: Rails runs it in the controller as it
@@ -421,9 +421,10 @@ module ActionDispatch
       out
     end
 
-    def resolve_dynamic_source(index, controller, out)
+    def resolve_dynamic_source(index, controller)
+      out = []
       resolved = controller.content_security_policy_source(index)
-      return nil if resolved.nil?
+      return out if resolved.nil?
       if resolved.is_a?(Array)
         j = 0
         m = resolved.length
@@ -434,7 +435,7 @@ module ActionDispatch
       else
         out << apply_mapping_value(resolved)
       end
-      nil
+      out
     end
 
     def resolve_sources(list, controller)
@@ -446,7 +447,14 @@ module ActionDispatch
         item = list[i]
         source = item.to_s
         if source.start_with?(DYNAMIC_PREFIX) && !controller.nil?
-          resolve_dynamic_source(dynamic_source_index(source), controller, out)
+          added = resolve_dynamic_source(dynamic_source_index(source), controller)
+          k = 0
+          al = added.length
+          while k < al
+            elem = added[k]
+            out << elem unless elem.nil?
+            k += 1
+          end
         else
           out << source
         end
@@ -463,9 +471,16 @@ module ActionDispatch
         item = list[i]
         if item.is_a?(String)
           if item.start_with?(DYNAMIC_PREFIX) && !controller.nil?
-            resolve_dynamic_source(dynamic_source_index(item), controller, out)
+            added = resolve_dynamic_source(dynamic_source_index(item), controller)
+            k = 0
+            al = added.length
+            while k < al
+              elem = added[k]
+              out << elem unless elem.nil?
+              k += 1
+            end
           else
-            out << item
+            out << item.to_s
           end
         elsif item.is_a?(Symbol)
           out << item.to_s
@@ -484,7 +499,7 @@ module ActionDispatch
       while j < m
         item = raw[j]
         expected = if item.is_a?(String)
-          item
+          item.to_s
         elsif item.is_a?(Symbol)
           item.to_s
         else
@@ -501,7 +516,8 @@ module ActionDispatch
       i = 0
       n = list.length
       while i < n
-        out << list[i]
+        item = list[i]
+        out << (item.is_a?(String) ? item.dup : item)
         i += 1
       end
       out
@@ -561,7 +577,7 @@ module ActionDispatch
       n = list.length
       while i < n
         item = list[i]
-        out << item.to_s unless item.nil?
+        out << (item.is_a?(String) ? item.to_s.dup : item.to_s) unless item.nil?
         i += 1
       end
       out

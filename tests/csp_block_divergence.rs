@@ -489,11 +489,66 @@ end
   extend ActiveSupport::Concern
 
   included do
-    if respond_to?(:content_security_policy)
+    if Rails.env.production?
       content_security_policy do |policy|
         policy.default_src :self
       end
     end
+  end
+end
+"#,
+        ),
+        (
+            "concern-guard-with-else",
+            "controller concern `content_security_policy` under a condition is not modelled",
+            r#"module CspSetup
+  extend ActiveSupport::Concern
+
+  included do
+    if respond_to?(:content_security_policy)
+      content_security_policy false
+    else
+      before_action :noop
+    end
+  end
+end
+"#,
+        ),
+        (
+            "concern-guard-mixed-body",
+            "controller concern `before_action` under a condition is not modelled",
+            r#"module CspSetup
+  extend ActiveSupport::Concern
+
+  included do
+    if respond_to?(:content_security_policy)
+      before_action :noop
+      content_security_policy false
+    end
+  end
+end
+"#,
+        ),
+        (
+            "concern-guard-two-args",
+            "controller concern `content_security_policy` under a condition is not modelled",
+            r#"module CspSetup
+  extend ActiveSupport::Concern
+
+  included do
+    content_security_policy(false) if respond_to?(:content_security_policy, true)
+  end
+end
+"#,
+        ),
+        (
+            "concern-guard-unless",
+            "controller concern `content_security_policy` under a condition is not modelled",
+            r#"module CspSetup
+  extend ActiveSupport::Concern
+
+  included do
+    content_security_policy(false) unless respond_to?(:content_security_policy)
   end
 end
 "#,
@@ -682,5 +737,91 @@ end
     assert!(
         allowed_stderr.contains("whole-route: 1 GET action(s) served by the lowered app; 0 left to Rails"),
         "{allowed_stderr}"
+    );
+}
+
+#[test]
+fn guarded_csp_concern_on_unknown_root_and_controller_conditionals_record_gaps() {
+    let guarded_concern = r#"module GuardedCsp
+  extend ActiveSupport::Concern
+
+  included do
+    content_security_policy(false) if respond_to?(:content_security_policy)
+  end
+end
+"#;
+
+    // On ActionController::Base (via ApplicationController), the guarded call lowers cleanly.
+    let base_stderr = run_futamura_survey(
+        "guarded-concern-base",
+        &[
+            ("app/controllers/concerns/guarded_csp.rb", guarded_concern),
+            (
+                "app/controllers/widgets_controller.rb",
+                r#"class WidgetsController < ApplicationController
+  include GuardedCsp
+
+  def index
+    @name = "hi"
+  end
+end
+"#,
+            ),
+        ],
+    );
+    assert!(
+        base_stderr.contains("whole-route: 1 GET action(s) served by the lowered app; 0 left to Rails"),
+        "{base_stderr}"
+    );
+
+    // On an unknown root class, the guarded call cannot be decided and records a gap instead of silently dropping.
+    let unknown_root_stderr = run_futamura_survey(
+        "guarded-concern-unknown-root",
+        &[
+            ("app/controllers/concerns/guarded_csp.rb", guarded_concern),
+            (
+                "app/controllers/widgets_controller.rb",
+                r#"class WidgetsController < UnknownCustomBase
+  include GuardedCsp
+
+  def index
+    @name = "hi"
+  end
+end
+"#,
+            ),
+        ],
+    );
+    assert!(
+        unknown_root_stderr.contains("controller class-body `content_security_policy` under a condition is not modelled"),
+        "{unknown_root_stderr}"
+    );
+    assert!(
+        unknown_root_stderr.contains("whole-route: 0 GET action(s) served by the lowered app; 1 left to Rails"),
+        "{unknown_root_stderr}"
+    );
+
+    // Controller-body conditional `content_security_policy` also records a gap instead of silently dropping.
+    let ctrl_cond_stderr = run_futamura_survey(
+        "controller-body-conditional-csp",
+        &[(
+            "app/controllers/widgets_controller.rb",
+            r#"class WidgetsController < ApplicationController
+  content_security_policy false if Rails.env.test?
+
+  def index
+    @name = "hi"
+  end
+end
+"#,
+        )],
+    );
+    assert!(
+        ctrl_cond_stderr.contains("controller class-body `content_security_policy` under a condition is not modelled"),
+        "{ctrl_cond_stderr}"
+    );
+    assert!(
+        ctrl_cond_stderr.contains("whole-route: 0 GET action(s) served by the lowered app; 1 left to Rails"),
+        "{ctrl_cond_stderr}"
     );
 }

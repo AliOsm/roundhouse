@@ -52,14 +52,14 @@ module ActionDispatch
     def plugin_types: (*untyped types) -> Array[untyped]?
     def require_sri_for: (*untyped types) -> Array[untyped]?
     def report_uri: (untyped uri) -> Array[untyped]
-    def build: () -> String
+    def build: (?ActionController::Base? context, ?String? nonce, ?Array[String]? nonce_directives) -> String
     DYNAMIC_PREFIX: String
     def self.dynamic_source: (Integer index) -> String
     def dynamic_source_index: (String source) -> Integer
     def validate_source: (String directive, String source) -> nil
     def validate_sources: (String directive, Array[String] list) -> Array[String]
     def build_in: (ActionController::Base? controller, String? nonce, Array[String] nonce_directives) -> String
-    def resolve_dynamic_source: (Integer index, ActionController::Base controller, Array[String] out) -> nil
+    def resolve_dynamic_source: (Integer index, ActionController::Base controller) -> Array[String]
     def resolve_sources: (Array[String]? list, ActionController::Base? controller) -> Array[String]
     def resolve_raw_sources: (Array[untyped] list, ActionController::Base? controller) -> Array[String]
     def raw_synced?: (Array[untyped] raw, Array[String]? vals) -> bool
