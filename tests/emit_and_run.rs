@@ -709,6 +709,10 @@ mod auto_source_gem;
 mod gem_autoload_helper_contract;
 #[path = "emit_and_run/gem_autoload_helper.rs"]
 mod gem_autoload_helper;
+#[path = "support/gem_requires_gem.rs"]
+mod gem_requires_gem_contract;
+#[path = "emit_and_run/gem_requires_gem.rs"]
+mod gem_requires_gem;
 #[path = "support/gem_method_require.rs"]
 mod gem_method_require_contract;
 #[path = "emit_and_run/gem_method_require.rs"]
@@ -26172,6 +26176,10 @@ mod delegate_class;
 mod plain_attr_app;
 #[path = "emit_and_run/plain_attr.rs"]
 mod plain_attr;
+#[path = "support/delegated_alias_app.rs"]
+mod delegated_alias_app;
+#[path = "emit_and_run/delegated_alias.rs"]
+mod delegated_alias;
 #[path = "support/reopened_mixins_app.rs"]
 mod reopened_mixins_app;
 #[path = "emit_and_run/reopened_mixins.rs"]
@@ -26196,6 +26204,10 @@ mod argument_packets;
 mod frozen_hash_int_subscripts;
 #[path = "emit_and_run/enum_constants_required_ignored_lib.rs"]
 mod enum_constants_required_ignored_lib;
+#[path = "support/useragent_version_port_app.rs"]
+mod useragent_version_port_app;
+#[path = "emit_and_run/useragent_version_port.rs"]
+mod useragent_version_port;
 #[path = "emit_and_run/redis_client.rs"]
 mod redis_client;
 #[path = "emit_and_run/arel_infix_and_math.rs"]

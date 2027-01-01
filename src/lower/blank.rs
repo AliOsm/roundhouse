@@ -658,7 +658,15 @@ fn classify(ty: Option<&Ty>, defs: &AppDefinitions) -> Grounding {
             let raw = id.0.as_str();
             let last = raw.rsplit("::").next().unwrap_or(raw);
             let trimmed = raw.trim_start_matches("::");
-            if defs.own_predicate.contains(last)
+            if trimmed == "UserAgent::Version" {
+                // `UserAgent::Version#nil?` returns true for blank strings
+                // while `UserAgent::Version#blank?` is Rails' `Object#blank?`
+                // (`false`). Checked BEFORE `own_predicate` / `own_empty`
+                // (keyed by last segment) so an app class like
+                // `Catalog::Version` defining `empty?` or `blank?` cannot
+                // hijack `UserAgent::Version`.
+                Runtime
+            } else if defs.own_predicate.contains(last)
                 || matches!(trimmed, "ActionText::Content" | "ActionText::RichText" | "ActionText::EncryptedRichText" | "Paperclip::Attachment")
             {
                 // `ActionText::Content#blank?` and `ActionText::RichText#blank?`
@@ -677,7 +685,7 @@ fn classify(ty: Option<&Ty>, defs: &AppDefinitions) -> Grounding {
                 // Folding either to never-blank would render
                 // errors_for-style guards unconditionally.
                 Container { nilable: false, whitespace: false }
-            } else if last == "ParamValue" || matches!(raw.trim_start_matches("::"), "Object" | "BasicObject") {
+            } else if last == "ParamValue" || matches!(trimmed, "Object" | "BasicObject") {
                 // Not a fold nor the method: a request value is a string, a hash or an array,
                 // and `Object` / `BasicObject` is Ruby's top type (e.g. a sentinel default
                 // `UNCHANGED = Object.new.freeze` on a parameter callers also pass `nil` or `""`
@@ -1699,5 +1707,64 @@ fn unlowered(expr: &Expr, recv_ty: Option<&Ty>, method: &str, reason: &str) -> D
             "`{method}` on receiver typed {recv_ty:?} left as dynamic dispatch ({reason}) — \
              the CRuby overlay serves it at runtime; AOT/strict targets cannot compile it"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_defs() -> AppDefinitions {
+        AppDefinitions {
+            own_predicate: HashSet::default(),
+            own_empty: HashSet::default(),
+            records: HashSet::default(),
+            nil_overridden: HashSet::default(),
+            blank_dispatch: HashSet::default(),
+            present_dispatch: HashSet::default(),
+            held_unset: HashSet::default(),
+            current_attributes: HashSet::default(),
+            runtime_strings: false,
+            asks_compact_blank_at_runtime: false,
+        }
+    }
+
+    #[test]
+    fn user_agent_version_routes_to_runtime_even_when_app_version_defines_empty_or_blank() {
+        let mut defs = empty_defs();
+        // Simulate an app class `Catalog::Version` defining `empty?` and
+        // another `App::Version` defining `blank?`: both insert `"Version"`
+        // into the last-segment sets, which must not hijack `UserAgent::Version`.
+        defs.own_empty.insert("Version".to_string());
+        defs.own_predicate.insert("Version".to_string());
+
+        let version_ty = Ty::Class {
+            id: ClassId(Symbol::from("UserAgent::Version")),
+            args: vec![].into(),
+        };
+        let rooted_version_ty = Ty::Class {
+            id: ClassId(Symbol::from("::UserAgent::Version")),
+            args: vec![].into(),
+        };
+        let nullable_version_ty = Ty::Union {
+            variants: vec![version_ty.clone(), Ty::Nil].into(),
+        };
+        let catalog_version_ty = Ty::Class {
+            id: ClassId(Symbol::from("Catalog::Version")),
+            args: vec![].into(),
+        };
+
+        assert!(matches!(classify(Some(&version_ty), &defs), Grounding::Runtime));
+        assert!(matches!(classify(Some(&rooted_version_ty), &defs), Grounding::Runtime));
+        assert!(matches!(classify(Some(&nullable_version_ty), &defs), Grounding::Runtime));
+        assert!(matches!(classify(Some(&catalog_version_ty), &defs), Grounding::OwnDispatch));
+
+        defs.own_predicate.clear();
+        assert!(matches!(classify(Some(&version_ty), &defs), Grounding::Runtime));
+        assert!(matches!(classify(Some(&nullable_version_ty), &defs), Grounding::Runtime));
+        assert!(matches!(
+            classify(Some(&catalog_version_ty), &defs),
+            Grounding::Container { nilable: false, whitespace: false }
+        ));
     }
 }
