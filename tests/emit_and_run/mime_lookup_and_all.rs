@@ -12,9 +12,9 @@ const CONTROLLER: &str = r##"class MimeProbesController < ApplicationController
   def html_or_all
     fmt = request.format
     if request.get? && (request.format.html? || request.format == Mime::ALL)
-      render plain: "accepted:#{request.format == Mime::ALL}:#{request.format.html?}:#{fmt.html?}:#{fmt.to_s}"
+      render plain: "accepted:#{request.format == Mime::ALL}:#{request.format.html?}:#{fmt.html?}:#{fmt.to_s}:#{fmt.symbol.inspect}"
     else
-      render plain: "rejected:#{request.format == Mime::ALL}:#{request.format.html?}:#{fmt.html?}:#{fmt.to_s}", status: :not_acceptable
+      render plain: "rejected:#{request.format == Mime::ALL}:#{request.format.html?}:#{fmt.html?}:#{fmt.to_s}:#{fmt.symbol.inspect}", status: :not_acceptable
     end
   end
 
@@ -37,7 +37,7 @@ const HELPER: &str = r##"module MimeProbesHelper
 end
 "##;
 
-const VIEW: &str = "all_html=<%= Mime::ALL.html? %>|fmt_all=<%= request.format == Mime::ALL %>|fmt_html=<%= request.format.html? %>|fmt_str=<%= request.format.to_s %>|json=<%= Mime[:json].to_s %>|helper=<%= mime_all_tag %>\n";
+const VIEW: &str = "all_html=<%= Mime::ALL.html? %>|fmt_all=<%= request.format == Mime::ALL %>|fmt_html=<%= request.format.html? %>|fmt_str=<%= request.format.to_s %>|fmt_sym=<%= request.format.symbol.inspect %>|json=<%= Mime[:json].to_s %>|helper=<%= mime_all_tag %>\n";
 
 const MODEL_METHODS: &str = r##"
   def self.mime_lookup_probe
@@ -69,25 +69,25 @@ class MimeProbesControllerTest < ActionDispatch::IntegrationTest
   test "request.format.html? || request.format == Mime::ALL across Accept headers" do
     get "/mime_probes/html_or_all", headers: { "Accept" => "text/html" }
     assert_response :success
-    assert_equal "accepted:false:true:true:text/html", response.body
+    assert_equal "accepted:false:true:true:text/html::html", response.body
 
     get "/mime_probes/html_or_all", headers: { "Accept" => "*/*" }
     assert_response :success
-    assert_equal "accepted:true:false:false:*/*", response.body
+    assert_equal "accepted:true:false:false:*/*:nil", response.body
 
     get "/mime_probes/html_or_all", headers: { "Accept" => "application/json" }
     assert_response :not_acceptable
-    assert_equal "rejected:false:false:false:application/json", response.body
+    assert_equal "rejected:false:false:false:application/json::json", response.body
   end
 
   test "erb view renders Mime::ALL and request.format == Mime::ALL" do
     get "/mime_probes/show", headers: { "Accept" => "text/html" }
     assert_response :success
-    assert_includes response.body, "all_html=true|fmt_all=false|fmt_html=true|fmt_str=text/html|json=application/json|helper=*/*:true:false"
+    assert_includes response.body, "all_html=true|fmt_all=false|fmt_html=true|fmt_str=text/html|fmt_sym=:html|json=application/json|helper=*/*:true:false"
 
     get "/mime_probes/show", headers: { "Accept" => "*/*" }
     assert_response :success
-    assert_includes response.body, "all_html=true|fmt_all=true|fmt_html=false|fmt_str=*/*|json=application/json|helper=*/*:true:false"
+    assert_includes response.body, "all_html=true|fmt_all=true|fmt_html=false|fmt_str=*/*|fmt_sym=nil|json=application/json|helper=*/*:true:false"
   end
 end
 "##;
@@ -128,8 +128,11 @@ raise "Mime[:unknown]" unless Mime[:unknown].nil?
 raise "Mime[nil]" unless Mime[nil].nil?
 raise "Mime[:all]" unless Mime[:all].nil?
 raise "Mime['*/*']" unless Mime["*/*"].nil?
-raise "Mime[Mime[:json]] identity" unless Mime[json].equal?(json)
+raise "Mime[Mime[:json]] equality" unless Mime[json] == json
 raise "Mime[Mime::ALL] identity" unless Mime[Mime::ALL].equal?(Mime::ALL)
+raise "Mime[lookup('*/*')].all?" unless Mime[star].all? == false
+raise "Mime[lookup('*/*')].html?" unless Mime[star].html? == false
+raise "Mime[lookup('*/*')] equality" unless Mime[star] == star
 
 probe = Article.mime_lookup_probe
 expected = ["application/json", "application/json", true, true, "application/json", "*/*", "*/*", true, true, false]
@@ -159,14 +162,14 @@ def rack_get(path, accept = :omit)
 end
 
 [
-  ["*/*",                    200, "accepted:true:false:false:*/*"],
-  ["*/*;q=0.8",              200, "accepted:true:false:false:*/*"],
-  ["text/html",              200, "accepted:false:true:true:text/html"],
-  [:omit,                    200, "accepted:false:true:true:text/html"],
-  ["",                       200, "accepted:false:true:true:text/html"],
-  ["text/html, */*",         200, "accepted:false:true:true:text/html"],
-  ["*/*;q=0.5, text/html",   200, "accepted:false:true:true:text/html"],
-  ["application/json",       406, "rejected:false:false:false:application/json"],
+  ["*/*",                    200, "accepted:true:false:false:*/*:nil"],
+  ["*/*;q=0.8",              200, "accepted:true:false:false:*/*:nil"],
+  ["text/html",              200, "accepted:false:true:true:text/html::html"],
+  [:omit,                    200, "accepted:false:true:true:text/html::html"],
+  ["",                       200, "accepted:false:true:true:text/html::html"],
+  ["text/html, */*",         200, "accepted:false:true:true:text/html::html"],
+  ["*/*;q=0.5, text/html",   200, "accepted:false:true:true:text/html::html"],
+  ["application/json",       406, "rejected:false:false:false:application/json::json"],
 ].each do |accept, want_status, want_body|
   status, _headers, body = rack_get("/mime_probes/html_or_all", accept)
   raise "html_or_all (#{accept.inspect}): got #{[status, body].inspect}, want #{[want_status, want_body].inspect}" unless status == want_status && body == want_body
@@ -174,9 +177,9 @@ end
 
 # Implicit view rendering preserves default html template lookup while exposing `request.format == Mime::ALL`.
 [
-  ["*/*",       "all_html=true|fmt_all=true|fmt_html=false|fmt_str=*/*|json=application/json|helper=*/*:true:false"],
-  ["text/html", "all_html=true|fmt_all=false|fmt_html=true|fmt_str=text/html|json=application/json|helper=*/*:true:false"],
-  [:omit,       "all_html=true|fmt_all=false|fmt_html=true|fmt_str=text/html|json=application/json|helper=*/*:true:false"],
+  ["*/*",       "all_html=true|fmt_all=true|fmt_html=false|fmt_str=*/*|fmt_sym=nil|json=application/json|helper=*/*:true:false"],
+  ["text/html", "all_html=true|fmt_all=false|fmt_html=true|fmt_str=text/html|fmt_sym=:html|json=application/json|helper=*/*:true:false"],
+  [:omit,       "all_html=true|fmt_all=false|fmt_html=true|fmt_str=text/html|fmt_sym=:html|json=application/json|helper=*/*:true:false"],
 ].each do |accept, want_fragment|
   status, _headers, body = rack_get("/mime_probes/show", accept)
   raise "show (#{accept.inspect}): status=#{status} body=#{body.inspect}" unless status == 200 && body.include?(want_fragment)
@@ -267,13 +270,13 @@ fn mime_lookup_and_all_production_dispatcher_spinel() {
     let server = super::native_http::Server::start(&tree);
 
     for (headers, want_status, want_body) in [
-        (&[("Accept", "*/*")][..], 200u16, "accepted:true:false:false:*/*"),
-        (&[("Accept", "*/*;q=0.8")][..], 200, "accepted:true:false:false:*/*"),
-        (&[("Accept", "text/html")][..], 200, "accepted:false:true:true:text/html"),
-        (&[][..], 200, "accepted:false:true:true:text/html"),
-        (&[("Accept", "text/html, */*")][..], 200, "accepted:false:true:true:text/html"),
-        (&[("Accept", "*/*;q=0.5, text/html")][..], 200, "accepted:false:true:true:text/html"),
-        (&[("Accept", "application/json")][..], 406, "rejected:false:false:false:application/json"),
+        (&[("Accept", "*/*")][..], 200u16, "accepted:true:false:false:*/*:nil"),
+        (&[("Accept", "*/*;q=0.8")][..], 200, "accepted:true:false:false:*/*:nil"),
+        (&[("Accept", "text/html")][..], 200, "accepted:false:true:true:text/html::html"),
+        (&[][..], 200, "accepted:false:true:true:text/html::html"),
+        (&[("Accept", "text/html, */*")][..], 200, "accepted:false:true:true:text/html::html"),
+        (&[("Accept", "*/*;q=0.5, text/html")][..], 200, "accepted:false:true:true:text/html::html"),
+        (&[("Accept", "application/json")][..], 406, "rejected:false:false:false:application/json::json"),
     ] {
         let res = server.get_with_headers("/mime_probes/html_or_all", headers);
         assert_eq!(
@@ -287,7 +290,7 @@ fn mime_lookup_and_all_production_dispatcher_spinel() {
     let show_all = server.get_with_headers("/mime_probes/show", &[("Accept", "*/*")]);
     assert_eq!(show_all.status, 200, "{}", server.log());
     assert!(
-        show_all.body.contains("all_html=true|fmt_all=true|fmt_html=false|fmt_str=*/*|json=application/json|helper=*/*:true:false"),
+        show_all.body.contains("all_html=true|fmt_all=true|fmt_html=false|fmt_str=*/*|fmt_sym=nil|json=application/json|helper=*/*:true:false"),
         "show (*/*): {}\n{}",
         show_all.body,
         server.log()
@@ -296,7 +299,7 @@ fn mime_lookup_and_all_production_dispatcher_spinel() {
     let show_omitted = server.get("/mime_probes/show");
     assert_eq!(show_omitted.status, 200, "{}", server.log());
     assert!(
-        show_omitted.body.contains("all_html=true|fmt_all=false|fmt_html=true|fmt_str=text/html|json=application/json|helper=*/*:true:false"),
+        show_omitted.body.contains("all_html=true|fmt_all=false|fmt_html=true|fmt_str=text/html|fmt_sym=:html|json=application/json|helper=*/*:true:false"),
         "show (omitted Accept): {}\n{}",
         show_omitted.body,
         server.log()

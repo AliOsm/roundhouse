@@ -350,6 +350,40 @@ fn app_defined_mime_all_shadows_runtime_constant_in_ruby_and_erb() {
     let mut erb_tys = Vec::new();
     collect_const_types(&view.body, "ALL", &mut erb_tys);
     assert_eq!(erb_tys, vec![Some(Ty::Str)], "erb Mime::ALL must resolve to app's String");
+
+    // Re-typing a lowered view (second pass without `typed_constants`) must
+    // preserve the app's `Ty::Str` rather than overwriting it with `Mime::AllType`.
+    let (lowered_app, lowered_diags) = analyze_and_lower(entries);
+    let lowered_errs = errors(&lowered_diags);
+    assert!(
+        lowered_errs.is_empty(),
+        "lowered app-defined Mime::ALL should not error: {lowered_errs:#?}"
+    );
+    let lowered_view = lowered_app
+        .views
+        .iter()
+        .find(|v| v.name.as_str() == "probes/index")
+        .expect("lowered probes/index view");
+    let mut lowered_erb_tys = Vec::new();
+    collect_const_types(&lowered_view.body, "ALL", &mut lowered_erb_tys);
+    assert_eq!(
+        lowered_erb_tys,
+        vec![Some(Ty::Str)],
+        "lowered view body Mime::ALL must stay app's String"
+    );
+    let lowered_view_class =
+        roundhouse::lower::view_to_library::lower_view_to_library_class(lowered_view, &lowered_app);
+    let lowered_index = lowered_view_class
+        .methods()
+        .find(|m| m.name.as_str() == "index")
+        .expect("lowered Views::Probes.index");
+    let mut retyped_tys = Vec::new();
+    collect_const_types(&lowered_index.body, "ALL", &mut retyped_tys);
+    assert_eq!(
+        retyped_tys,
+        vec![Some(Ty::Str)],
+        "second-pass view_to_library Mime::ALL must keep app's String"
+    );
 }
 
 #[test]

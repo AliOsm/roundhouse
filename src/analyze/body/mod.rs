@@ -2982,14 +2982,18 @@ impl<'a> BodyTyper<'a> {
                                 })
                                 // A core value (`Math::PI` in a view), which no app or runtime document declares.
                                 .or_else(|| const_resolution::core_value_constant_type(name.0.as_str()))
-                                // A runtime value (`Mime::ALL` in a view), which no indexed Ruby document answers.
-                                .or_else(|| const_resolution::runtime_value_constant_type(name.0.as_str()))
                         };
                         // A typer without the app's constants (a view's second pass, once lowered) keeps the type the
                         // first one gave: `Story::DAYS` is still the Integer it holds, not a class of that name.
                         let value = value.or_else(|| match (&self.typed_constants, &expr.ty) {
                             (None, Some(ty)) if !matches!(ty, Ty::Var { .. }) => Some(ty.clone()),
                             _ => None,
+                        });
+                        // A runtime value (`Mime::ALL` in a view), after the first pass's answer so an app's own constant keeps shadowing it once lowered.
+                        let value = value.or_else(|| {
+                            (path.len() > 1)
+                                .then(|| const_resolution::runtime_value_constant_type(written_class_id(path).0.as_str()))
+                                .flatten()
                         });
                         // Otherwise retain the written class path, but
                         // never guess another class by its suffix.

@@ -441,8 +441,16 @@ module Mime
 
   ALL = AllType.new
 
+  # Returns an equal `Mime::Type` rather than the caller's object on Spinel
+  # (and on CRuby for unregistered types) so Spinel keeps the return type
+  # concrete (`Mime::Type?`) instead of widening it via `return type`.
+  # Known gap: a hand-built invalid `Mime::Type.new("garbage")` raises
+  # `InvalidMimeType` via `lookup`.
   def self.[](type)
-    return type if type.is_a?(Mime::Type)
+    if type.is_a?(Mime::Type)
+      return ALL if type.is_a?(Mime::AllType)
+      return Mime::Type.lookup(type.to_s)
+    end
     return nil if type.nil?
     Mime::Type.lookup_by_extension(type)
   end

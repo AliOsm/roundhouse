@@ -281,7 +281,7 @@ module ActionDispatch
       # `RH_ALL` here (matching `runtime/ruby/action_dispatch/request.rb`), whereas
       # Rails returns `Mime::NullType`.
       if @format.to_s == "*/*" || @format.to_s == "all"
-        return @format_mime = (defined?(Mime::Type::RH_ALL) ? Mime::Type::RH_ALL : Mime::Type.new("*/*", :all))
+        return @format_mime = (defined?(Mime::Type::RH_ALL) ? Mime::Type::RH_ALL : Mime::Type.new("*/*", nil))
       end
       @format_mime = Mime::Type.lookup_by_extension(@format.to_s) ||
                      (defined?(Mime::Type::RH_HTML) ? Mime::Type::RH_HTML : Mime::Type.new("text/html", :html))
@@ -805,7 +805,7 @@ if defined?(Mime::Type) && Mime::Type.const_defined?(:CANONICAL, false) && Mime:
       end
 
       RH_HTML = RH_BY_CANONICAL["text/html"] || new("text/html", :html).freeze
-      RH_ALL = new("*/*", :all).freeze
+      RH_ALL = new("*/*", nil).freeze
 
       def self.lookup(string)
         canonical = CANONICAL[string]
