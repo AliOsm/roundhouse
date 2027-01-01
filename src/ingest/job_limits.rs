@@ -12,6 +12,16 @@ pub fn declaration(lc: &LibraryClass) -> Option<&Expr> {
     lc.calls().filter(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "limits_concurrency")).last()
 }
 
+/// Whether the app writes one anywhere, a concern's hook or a helper of the class included.
+pub fn written(app: &App) -> bool {
+    fn sent(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str() == "limits_concurrency");
+        e.node.for_each_child(&mut |c| found = found || sent(c));
+        found
+    }
+    app.library_classes.iter().any(|lc| lc.calls().any(sent) || lc.methods().any(|m| sent(&m.body)))
+}
+
 pub(super) fn expand(app: &mut App) {
     if app.solid_queue.is_empty() {
         return;
@@ -69,17 +79,22 @@ fn source(call: &Expr) -> Option<String> {
 /// The parameters, what the job passes for them, and the body: the gem runs a Proc on the job with its arguments.
 fn parameter(value: &Expr) -> Option<(Vec<String>, Vec<String>, String)> {
     match &*value.node {
-        ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } } | ExprNode::StringInterp { .. } => {
+        ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } } => {
             Some((Vec::new(), Vec::new(), format!("({}).to_s", crate::emit::ruby::expr::emit_expr(value))))
         }
+        // Not `"#{name}/nightly"`: it is the class that evaluates it, once.
+        ExprNode::StringInterp { .. } => None,
         ExprNode::Lambda { params, rest_param, extra_params, block_param: None, body, .. } => {
             let mut names: Vec<String> = params.iter().map(|p| p.as_str().to_string()).collect();
             let mut given: Vec<String> = (0..names.len()).map(|i| format!("arguments[{i}]")).collect();
+            let mut position = names.len();
             let unread = |name: &str| name.is_empty() || !mentions(body, name);
             if rest_param.as_ref().is_some_and(|r| !unread(r.as_str())) {
                 return None;
             }
             for p in extra_params {
+                let at = position;
+                position += usize::from(!p.keyword && !p.rest && !p.forwarding);
                 let nil = p.default.as_ref().is_none_or(|d| matches!(&*d.node, ExprNode::Lit { value: Literal::Nil }));
                 if unread(p.name.as_str()) {
                     continue;
@@ -93,7 +108,7 @@ fn parameter(value: &Expr) -> Option<(Vec<String>, Vec<String>, String)> {
                     if p.default.is_some() { return None }
                     format!("arguments[-1][:{}]", p.name.as_str())
                 } else {
-                    format!("arguments[{}]", names.len() - 1)
+                    format!("arguments[{at}]")
                 });
             }
             Some((names, given, crate::emit::ruby::expr::emit_expr(body)))

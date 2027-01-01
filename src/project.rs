@@ -2558,12 +2558,8 @@ fn unread_job_limits(app: &App) -> Vec<crate::span::Span> {
 /// What `solid_queue_store.rb` asks of a job's limit, by its class's name.
 fn job_limits_source(app: &App, flavor: Option<RubyFlavor>) -> String {
     use crate::emit::ruby::expr::ruby_str_literal;
-    let jobs = if flavor.is_some() {
-        app.library_classes.iter().filter(|lc| crate::ingest::job_limits::declaration(lc).is_some()).map(|lc| lc.name.0.as_str().to_string()).collect()
-    } else {
-        crate::lower::job_instances::limited(app)
-    };
-    let any = !jobs.is_empty();
+    let jobs = if flavor.is_some() { Default::default() } else { crate::lower::job_instances::limited(app) };
+    let any = if flavor.is_some() { crate::ingest::job_limits::written(app) } else { !jobs.is_empty() };
     let answers = |method: &str, own: &str, otherwise: &str| {
         let body = if !any {
             format!("    {otherwise}\n")

@@ -334,19 +334,20 @@ module SolidQueueStore
         end
       end
       return nil if json == ""
+      settled = false
       begin
         job = JSON.parse(json)
         job["provider_job_id"] = id
         # For a `retry_on`, whose job waits under the same key.
         job["concurrency_key"] = key unless key == ""
         Db.with_connection { ActiveJob::Base.execute(job) }
-        finish(id)
+        settled = finish(id)
       rescue Exception => e
         warn "[job] a queued job raised: " + e.message
         trace = e.backtrace
-        fail_with(id, e.class.name.to_s, e.message, trace.nil? ? "[]" : JSON.generate(trace))
+        settled = fail_with(id, e.class.name.to_s, e.message, trace.nil? ? "[]" : JSON.generate(trace))
       end
-      unblock(json, key) unless key == ""
+      unblock(json, key) if settled && key != ""
       nil
     end
 
@@ -364,11 +365,12 @@ module SolidQueueStore
 
     # Once: a claim that another process has failed or released since is not this one's to settle.
     def settle(id)
+      held = []
       @connection.transaction do
         held = @connection.rows("DELETE FROM \"solid_queue_claimed_executions\" WHERE \"job_id\" = #{id} RETURNING \"id\"")
         yield if held.length > 0
       end
-      nil
+      held.length > 0
     end
 
     # This process among `solid_queue_processes`, entered again where another has pruned it.
@@ -398,7 +400,8 @@ module SolidQueueStore
           @connection.rows("SELECT \"job_id\" FROM \"solid_queue_claimed_executions\" WHERE \"process_id\" = #{row[0].to_i}").each { |claimed| lost.push([claimed[0].to_i, row[1].to_s]) }
         end
       end
-      lost.each { |claimed| fail_with(claimed[0].to_i, "SolidQueue::Processes::ProcessPrunedError", "Process was found dead and pruned (last heartbeat at: #{claimed[1]} UTC)", "[]") }
+      # Not the slot of a claim that another process has failed since: it gave that back.
+      lost = lost.select { |claimed| fail_with(claimed[0].to_i, "SolidQueue::Processes::ProcessPrunedError", "Process was found dead and pruned (last heartbeat at: #{claimed[1]} UTC)", "[]") }
       lost.each do |claimed|
         held = []
         @connection.transaction { held = @connection.rows("SELECT \"arguments\", COALESCE(\"concurrency_key\", '') FROM \"solid_queue_jobs\" WHERE \"id\" = #{claimed[0].to_i}", 2) }

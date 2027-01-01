@@ -270,7 +270,7 @@ module ActiveJob
           @exception_executions = retry_state[:exception_executions].dup if retry_state[:exception_executions].is_a?(Hash)
         end
       end
-      @arguments = kwargs.empty? ? args : (args + [kwargs])
+      @arguments = kwargs.empty? ? args : (args + [Hash.ruby2_keywords_hash(kwargs)])
       @_rh_arguments_hydrated_from = :explicit
       @executions = 1 if @executions.nil? || @executions == 0
       @exception_executions = {} if @exception_executions.nil?
@@ -298,12 +298,12 @@ module ActiveJob
             args = deser
             kwargs = {}
           end
-          @arguments = kwargs.empty? ? args : (args + [kwargs])
+          @arguments = kwargs.empty? ? args : (args + [Hash.ruby2_keywords_hash(kwargs)])
           @_rh_arguments_hydrated_from = :explicit
         elsif enqueued
           args = args.map { |a| ActiveJob.rh_deserialize_enqueued_arg(a) }
           kwargs = kwargs.transform_values { |v| ActiveJob.rh_deserialize_enqueued_arg(v) } unless kwargs.empty?
-          @arguments = kwargs.empty? ? args : (args + [kwargs])
+          @arguments = kwargs.empty? ? args : (args + [Hash.ruby2_keywords_hash(kwargs)])
           @_rh_arguments_hydrated_from = :explicit
         end
         if exec_data.is_a?(Hash)
@@ -739,6 +739,8 @@ module ActiveJob
           if deser_payload_failed && claimed_meta["arguments"].is_a?(Array)
             merged["arguments"] = claimed_meta["arguments"]
           end
+          # What limits it may have changed as it ran.
+          merged["concurrency_key"] = job.concurrency_key if merged.key?("concurrency_key") && !deser_payload_failed
           serialized_retry = merged
         end
         retry_proc = -> {
