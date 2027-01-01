@@ -323,9 +323,9 @@ module Rack
     end
 
     # `String#encoding` is not in the cross-target string kernel; isolate it here
-    # so invalid-byte diagnostics report `s.encoding` (e.g. `UTF-8`, `US-ASCII`).
+    # so invalid-byte diagnostics report `s.encoding.name` (e.g. `UTF-8`, `US-ASCII`).
     def self.encoding_name(s)
-      s.encoding.to_s
+      s.encoding.name.to_s
     end
 
     # Rack's `unescape`, `URI.decode_www_form_component`: `+` as a space, `%XX`
@@ -361,7 +361,7 @@ module Rack
 
     # Spinel-only boundary: custom separator `d` outside `nil` / `"&"` / `";"` / `";,"`
     # splits on the literal ASCII characters of `d` rather than compiling `/[#{d}]/n`.
-    # Empty, non-ASCII, or regex character-class metacharacters (`-`, `^`, `\`, `[`, `]`)
+    # Empty, non-ASCII, or regex character-class metacharacters (`-`, `^`, `\`, `[`, `]`, `&&`)
     # fail loudly instead of silently diverging from Rack.
     def self.validate_query_separator(d)
       raise RegexpError, "empty char-class: /[]/" if d.empty?
@@ -370,7 +370,7 @@ module Rack
       while i < n
         b = d.getbyte(i)
         raise ArgumentError, "unsupported non-ASCII query separator (#{d.inspect})" if b >= 128
-        if b == 45 || b == 94 || b == 92 || b == 91 || b == 93
+        if b == 45 || b == 94 || b == 92 || b == 91 || b == 93 || (b == 38 && i + 1 < n && d.getbyte(i + 1) == 38)
           raise ArgumentError, "unsupported regex metacharacter in query separator (#{d.inspect})"
         end
         i += 1
@@ -428,13 +428,14 @@ module Rack
 
     # Shared pre-pass matching Rack 3.2's error-checking order:
     # 1. bytesize limit (4 MiB) -> QueryLimitError
-    # 2. encoding validity on raw `qs` -> InvalidParameterError
-    # 3. separator validation & literal split + leading ASCII space strip
-    # 4. parameter count limit (4096) -> QueryLimitError
+    # 2. separator validation -> RegexpError / ArgumentError
+    # 3. encoding validity on raw `qs` -> InvalidParameterError
+    # 4. literal split + leading ASCII space strip
+    # 5. parameter count limit (4096) -> QueryLimitError
     def self.prepare_query_pairs(qs, d)
       raise QueryParser::QueryLimitError, "total query size exceeds limit (4194304)" if qs.bytesize > 4194304
-      raise QueryParser::InvalidParameterError, "invalid byte sequence in #{encoding_name(qs)}" unless qs.valid_encoding?
       sep = d.nil? ? "&" : validate_query_separator(d)
+      raise QueryParser::InvalidParameterError, "invalid byte sequence in #{encoding_name(qs)}" unless qs.valid_encoding?
       pairs = split_query_pairs(qs, sep, 4097)
       i = 0
       while i < pairs.length
@@ -535,7 +536,7 @@ module Rack
     end
 
     def self.param_type_error(expected, got, key)
-      QueryParser::ParameterTypeError.new("expected #{expected} (got #{got.class.name}) for param `#{key}'")
+      QueryParser::ParameterTypeError.new("expected #{expected} (got #{got.class.name.to_s}) for param `#{key}'")
     end
 
     def self.has_key_path?(hash, key)

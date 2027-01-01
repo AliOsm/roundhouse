@@ -161,8 +161,8 @@ fn rack_query_parser_construction_methods_and_subclassing_are_refused() {
         ]);
         let errors = error_messages(&app);
         assert!(
-            !errors.is_empty(),
-            "{label}: expected analyze-time refusal for Rack::QueryParser misuse, got zero errors"
+            errors.iter().any(|e| e.contains("Rack::QueryParser")),
+            "{label}: expected analyze-time refusal mentioning Rack::QueryParser, got {errors:?}"
         );
     }
 
@@ -174,9 +174,10 @@ fn rack_query_parser_construction_methods_and_subclassing_are_refused() {
             "class BadController < ActionController::Base\n  def show\n    k = Rack::QueryParser\n    k.new(Hash, 32)\n  end\nend\n",
         ),
     ]);
+    let ctrl_errors = error_messages(&ctrl_app);
     assert!(
-        !error_messages(&ctrl_app).is_empty(),
-        "expected controller aliased Rack::QueryParser.new to be refused"
+        ctrl_errors.iter().any(|e| e.contains("Rack::QueryParser")),
+        "expected controller aliased Rack::QueryParser.new refusal mentioning Rack::QueryParser, got {ctrl_errors:?}"
     );
 }
 

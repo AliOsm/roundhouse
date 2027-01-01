@@ -153,11 +153,17 @@ class RackUtilsTest < Minitest::Test
     assert_equal "invalid byte sequence in US-ASCII", bad_ascii.message
   end
 
+  def test_empty_separator_raises_regexp_error_even_on_invalid_utf8
+    bad_utf8 = "\xFF".dup.force_encoding("UTF-8")
+    assert_raises(RegexpError) { Rack::Utils.parse_query(bad_utf8, "") }
+    assert_raises(RegexpError) { Rack::Utils.parse_nested_query(bad_utf8, "") }
+  end
+
   def test_custom_separator_refusals_fail_loudly
     assert_raises(RegexpError) { Rack::Utils.parse_query("a=1", "") }
     assert_raises(RegexpError) { Rack::Utils.parse_nested_query("a=1", "") }
 
-    ["\u00e9", "a-c", "^&", "\\d", "[a]", "a]"].each do |bad_sep|
+    ["\u00e9", "a-c", "^&", "\\d", "[a]", "a]", "&&", ";&&;", "a&&b"].each do |bad_sep|
       err_q = assert_raises(ArgumentError) { Rack::Utils.parse_query("a=1", bad_sep) }
       refute_kind_of Rack::QueryParser::InvalidParameterError, err_q, bad_sep.inspect
 
