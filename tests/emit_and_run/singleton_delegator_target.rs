@@ -81,3 +81,14 @@ fn a_later_declaration_wins_over_an_earlier_one() {
         .run_ruby("w = Wrap.new([1], \"xx\")\ngot = [w.size, w.count, w.empty?, w.first]\nraise got.inspect unless got == [2, 2, false, :below]\nputs \"passed\"\n");
     run.assert_passes();
 }
+
+#[test]
+fn a_target_set_beside_another_value_forwards() {
+    let run = emit_and_run::empty_app()
+        .write(
+            "app/services/desk.rb",
+            "require \"forwardable\"\n\nclass DeskConfig < Hash\n  def strategies(*names)\n    self[:names] = names unless names.empty?\n    self[:names]\n  end\nend\n\nclass DeskManager\n  attr_accessor :config\n\n  def initialize\n    @config = DeskConfig.new\n  end\nend\n\nclass Desk\n  extend Forwardable\n\n  attr_reader :manager, :config\n  def_delegators :config, :strategies\n\n  def initialize(manager)\n    @manager, @config = manager, manager.config.dup\n  end\nend\n",
+        )
+        .run_ruby("d = Desk.new(DeskManager.new)\nd.strategies(:a, :b)\nraise d.strategies.inspect unless d.strategies == [:a, :b] && d.manager.config.empty?\nputs \"passed\"\n");
+    run.assert_passes();
+}

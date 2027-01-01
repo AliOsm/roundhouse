@@ -44,6 +44,40 @@ pub(super) fn stub_unasked_classes(app: &mut App) {
     }
 }
 
+/// jwt's key classes collect themselves (`def self.inherited(klass) = ::JWT::JWK.classes << klass`) and a loop over the list asks each
+/// `klass.const_defined?('KTYS')`. No type here says an element is a class, so the loop asks that first; it always is one.
+pub(super) fn guard_collected_classes(app: &mut App) {
+    let from_gem: Vec<bool> = app.library_classes.iter().map(|c| {
+        c.name.0.as_str() == "JWT::JWK" && c.methods().any(|m| app.source_path(m.name_span.file).is_some_and(super::absence_guards::is_source_gem_path))
+    }).collect();
+    for (lc, _) in app.library_classes.iter_mut().zip(from_gem).filter(|(_, gem)| *gem) {
+        for m in lc.methods_mut().filter(|m| m.name.as_str() == "generate_mappings") {
+            guard_const_defined(&mut m.body);
+        }
+    }
+}
+
+fn guard_const_defined(e: &mut Expr) {
+    if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
+        && method.as_str() == "const_defined?"
+        && matches!(&*recv.node, ExprNode::Var { .. })
+    {
+        let span = e.span;
+        let class = Expr::new(span, ExprNode::Const { path: vec![crate::ident::Symbol::from("Class")] });
+        let is_class = Expr::new(span, ExprNode::Send {
+            recv: Some(recv.clone()),
+            method: crate::ident::Symbol::from("is_a?"),
+            args: vec![class],
+            block: None,
+            parenthesized: true,
+        });
+        let asked = e.clone();
+        *e = Expr::new(span, ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: crate::expr::BoolOpSurface::Symbol, left: is_class, right: asked });
+        return;
+    }
+    e.node.for_each_child_mut(&mut guard_const_defined);
+}
+
 /// What the evaluator does with a call on the routing mapper in place of recording it.
 pub(super) enum RouterCall {
     /// Runs the call's block as though the call were not there.

@@ -5182,11 +5182,7 @@ impl<'a> BodyTyper<'a> {
                             && self.has_singleton_class(ctx.self_ty.as_ref(), ctx.class_side, method)))))
                     && !self.owns_operator(recv_ty.as_ref(), method, class_object_receiver) {
                     let class_object = class_object_receiver
-                        || (send::is_module_query(method) && recv.as_ref().is_some_and(|r| self.answers_module_queries(r, recv_ty.as_ref(), ctx)))
-                        // Only a module has these, so an untyped receiver is one or raises; a name known here is one Spinel finds.
-                        || (matches!(method.as_str(), "const_defined?" | "const_get")
-                            && matches!(recv_ty, Some(Ty::Untyped | Ty::Var { .. }))
-                            && matches!(args.as_slice(), [name] if matches!(&*name.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })));
+                        || (send::is_module_query(method) && recv.as_ref().is_some_and(|r| self.answers_module_queries(r, recv_ty.as_ref(), ctx)));
                     if class_object && send::is_module_query(method) {
                         expr.decisions |= crate::expr::MODULE_QUERY;
                     }
@@ -7048,13 +7044,9 @@ fn empty_container_ty_uninformative(e: &Expr) -> bool {
 /// Anything else yields `None` (no usable signal — leave the target
 /// unbound rather than guess).
 pub(crate) fn multiassign_target_ty(rhs: &Expr, index: usize) -> Option<Ty> {
-    // Plain reads and literals have positional evidence that the Array union
-    // loses. Computed elements can rebind a later read, and splats move slots;
-    // both retain the conservative type-based fallback.
+    // Not past an element that assigns, which rebinds a later read, or a splat, which moves the slots.
     if let ExprNode::Array { elements, .. } = &*rhs.node {
-        if elements.iter().all(|e| matches!(&*e.node,
-            ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef | ExprNode::Const { .. } | ExprNode::Lit { .. }))
-        {
+        if !elements.iter().any(|e| matches!(&*e.node, ExprNode::Splat { .. }) || assigns_within(e)) {
             return Some(elements.get(index).map(|e| {
                 let ty = e.ty.clone().unwrap_or_else(unknown);
                 // A runtime class has a kind, but no proven named singleton.
@@ -7065,6 +7057,12 @@ pub(crate) fn multiassign_target_ty(rhs: &Expr, index: usize) -> Option<Ty> {
         }
     }
     multiassign_type_target_ty(&rhs.ty, index)
+}
+
+fn assigns_within(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Assign { .. } | ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. });
+    e.node.for_each_child(&mut |c| found = found || assigns_within(c));
+    found
 }
 
 fn multiassign_type_target_ty(rhs: &Option<Ty>, index: usize) -> Option<Ty> {
