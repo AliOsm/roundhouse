@@ -3687,6 +3687,20 @@ fn drop_followed_autoload_registrations(module: &ruby_prism::ModuleNode<'_>, met
 /// because ingesting a statement records what it cannot express. A direct
 /// `@@x = …` and a call on `@@x` itself have their own rules in the walk.
 /// `cvars` is whether the class runs `@@` statements; a model does not.
+fn source_names(stmt: &ruby_prism::Node<'_>, method: &[u8]) -> bool {
+    struct Found<'a>(&'a [u8], bool);
+    impl<'pr> ruby_prism::Visit<'pr> for Found<'_> {
+        fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) {}
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            self.1 = self.1 || (node.receiver().is_none() && node.name().as_slice() == self.0);
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+    let mut found = Found(method, false);
+    ruby_prism::Visit::visit(&mut found, stmt);
+    found.1
+}
+
 pub(super) fn runs_for_state(stmt: &ruby_prism::Node<'_>, cvars: bool) -> bool {
     use crate::lower::model_to_library::{METHOD_BODY_CALLS, PLAIN_CALLS};
     struct Found(bool);
@@ -5155,6 +5169,11 @@ fn walk_decl_body_hosted<'pr>(
             let mut expr = ingest_expr(&call, file)?;
             expr.decisions |= crate::expr::REPLAYED_CLASS_BODY;
             out.unknown_calls.push(expr);
+            continue;
+        }
+        // Left to the class body, as the ruby family runs it: dropped, the jobs would run with no limit and nothing said.
+        if (statement.as_if_node().is_some() || statement.as_unless_node().is_some()) && source_names(&statement, b"limits_concurrency") {
+            out.unknown_calls.push(ingest_expr(&statement, file)?);
             continue;
         }
         if statement.as_if_node().is_some() || statement.as_unless_node().is_some() {

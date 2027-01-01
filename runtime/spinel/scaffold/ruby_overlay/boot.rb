@@ -407,6 +407,7 @@ require_relative "runtime/solid_queue_runner"
 if defined?(ActiveJob::SolidQueueRetryState) && defined?(ActiveJob::Base) && ActiveJob::Base.respond_to?(:execute)
   ActiveJob::Base.singleton_class.prepend(ActiveJob::SolidQueueRetryState) unless ActiveJob::Base.singleton_class.ancestors.include?(ActiveJob::SolidQueueRetryState)
 end
+JobRegistry.singleton_class.prepend(ActiveJob::UnplannedJobs) if defined?(JobRegistry) && (defined?(SolidQueueStore) || defined?(SolidQueueRunner))
 require_relative "runtime/integration_session_cruby"
 # Rails 8.1.4's full ActionController::Head options hash is a Ruby-family
 # feature; strict non-Ruby targets keep the bounded shared implementation.

@@ -299,6 +299,10 @@ mod propshaft_tags;
 mod cached_times;
 #[path = "support/solid_cache_app.rs"]
 mod solid_cache_app;
+#[path = "support/bulk_jobs_and_touch.rs"]
+mod bulk_jobs_and_touch_app;
+#[path = "spinel_toolchain/bulk_jobs_and_touch.rs"]
+mod bulk_jobs_and_touch;
 #[path = "support/solid_queue_store_app.rs"]
 mod solid_queue_store_app;
 #[path = "spinel_toolchain/solid_cache.rs"]
@@ -1251,6 +1255,10 @@ mod sti_subclass_associations;
 mod paginate_array_app;
 #[path = "spinel_toolchain/paginate_array.rs"]
 mod paginate_array;
+#[path = "support/paginate_limits_app.rs"]
+mod paginate_limits_app;
+#[path = "spinel_toolchain/paginate_limits.rs"]
+mod paginate_limits;
 #[path = "support/turbo_frame_splat_app.rs"]
 mod turbo_frame_splat_app;
 #[path = "spinel_toolchain/turbo_frame_splat.rs"]

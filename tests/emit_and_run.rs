@@ -22894,6 +22894,10 @@ mod propshaft_tags_app;
 mod propshaft_tags;
 #[path = "support/solid_cache_app.rs"]
 mod solid_cache_app;
+#[path = "support/bulk_jobs_and_touch.rs"]
+mod bulk_jobs_and_touch_app;
+#[path = "emit_and_run/bulk_jobs_and_touch.rs"]
+mod bulk_jobs_and_touch;
 #[path = "support/solid_queue_store_app.rs"]
 mod solid_queue_store_app;
 #[path = "emit_and_run/solid_cache.rs"]
@@ -24357,6 +24361,10 @@ mod conditional_model_declaration;
 mod paginate_array_app;
 #[path = "emit_and_run/paginate_array.rs"]
 mod paginate_array;
+#[path = "support/paginate_limits_app.rs"]
+mod paginate_limits_app;
+#[path = "emit_and_run/paginate_limits.rs"]
+mod paginate_limits;
 #[path = "emit_and_run/concern_class_settings.rs"]
 mod concern_class_settings;
 #[path = "emit_and_run/load_time_constants.rs"]

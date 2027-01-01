@@ -263,7 +263,7 @@ end
 "#,
         )
         .write(
-            "db/migrate/20261201000001_create_minutes.rb",
+            "db/migrate/20991201000001_create_minutes.rb",
             r#"class CreateMinutes < ActiveRecord::Migration[8.1]
   def change
     create_table :minutes do |t|
@@ -285,7 +285,7 @@ end
 "#,
         )
         .write(
-            "db/migrate/20261201000002_alter_minutes.rb",
+            "db/migrate/20991201000002_alter_minutes.rb",
             r#"class AlterMinutes < ActiveRecord::Migration[8.1]
   disable_ddl_transaction!
 
@@ -318,7 +318,7 @@ Dir.mktmpdir do |dir|
   end
 end
 
-raise "missing version header:\n#{dumped}" unless dumped.include?("define(version: 2026_12_01_000002)")
+raise "missing version header:\n#{dumped}" unless dumped.include?("define(version: 2099_12_01_000002)")
 raise "missing decimal precision/scale:\n#{dumped}" unless dumped.include?('t.decimal "hours", precision: 5, scale: 2, default: "1.5", null: false')
 raise "missing json default:\n#{dumped}" unless dumped.include?('t.json "meta", default: {}, null: false')
 raise "missing expression index:\n#{dumped}" unless dumped.include?('t.index "lower(title)", name: "index_minutes_on_lower_title", unique: true')
