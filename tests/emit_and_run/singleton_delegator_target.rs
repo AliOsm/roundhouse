@@ -57,3 +57,16 @@ fn a_class_body_call_types_the_parameters_it_passes() {
     let rbs = std::fs::read_to_string(tree.join("app/models/algo.rbs")).unwrap();
     assert!(rbs.contains("attr_reader maker: untyped"), "{rbs}");
 }
+
+#[test]
+fn a_delegator_to_a_value_of_no_known_class_forwards_every_name() {
+    let run = emit_and_run::empty_app()
+        .write(
+            "app/services/shelf.rb",
+            "require \"forwardable\"\n\nclass Shelf\n  include Enumerable\n  extend Forwardable\n\n  def_delegators :@books, :each, :size, :dig, :[]\n  def_delegator :@books, :push, :add\n  def_delegators :pages, :fetch\n  alias length size\n\n  def initialize(books)\n    @books = case books\n             when nil then []\n             else books\n             end\n  end\n\n  def pages\n    { a: 1 }\n  end\nend\n",
+        )
+        .run_ruby(
+            "s = Shelf.new([3, 1, 2])\ns.add(9)\ngot = [s.size, s.length, s.sort, s.dig(0), s[1], s.map { |n| n * 2 }, s.fetch(:a), s.fetch(:b, 7), s.fetch(:c) { |k| k.to_s }, Shelf.new(nil).to_a]\nraise got.inspect unless got == [4, 4, [1, 2, 3, 9], 3, 1, [6, 2, 4, 18], 1, 7, \"c\", []]\nputs \"passed\"\n",
+        );
+    run.assert_passes();
+}
