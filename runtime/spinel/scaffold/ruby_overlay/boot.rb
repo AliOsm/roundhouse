@@ -802,9 +802,10 @@ rh_helper_routes = Module.new do
       unless guard[guard_key]
         guard[guard_key] = true
         begin
+          helper_methods_map = defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_controller_helper_methods) ? ActionController::Base.rh_controller_helper_methods : nil
           if _rh_controller_helper_allowed?(ctrl, name)
             return kwargs.empty? ? ctrl.send(name, *args, &block) : ctrl.send(name, *args, **kwargs, &block)
-          elsif ctrl.respond_to?(name) && !Object.method_defined?(name)
+          elsif !(helper_methods_map && helper_methods_map.key?(name.to_s)) && ctrl.respond_to?(name) && !Object.method_defined?(name)
             return kwargs.empty? ? ctrl.public_send(name, *args, &block) : ctrl.public_send(name, *args, **kwargs, &block)
           end
         ensure
@@ -816,6 +817,7 @@ rh_helper_routes = Module.new do
   end
 
   def respond_to_missing?(name, include_private = false)
+    return super if Thread.current[:__rh_scanning_helper_modules]
     if defined?(RouteHelpers)
       return true if (name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)
       return true if name.end_with?("_url") && RouteHelpers.respond_to?(:"#{name[0..-5]}_path")
@@ -828,8 +830,9 @@ rh_helper_routes = Module.new do
       unless guard[guard_key]
         guard[guard_key] = true
         begin
+          helper_methods_map = defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_controller_helper_methods) ? ActionController::Base.rh_controller_helper_methods : nil
           return true if _rh_controller_helper_allowed?(ctrl, name)
-          return true if ctrl.respond_to?(name) && !Object.method_defined?(name)
+          return true if !(helper_methods_map && helper_methods_map.key?(name.to_s)) && ctrl.respond_to?(name) && !Object.method_defined?(name)
         ensure
           guard.delete(guard_key)
         end
@@ -859,8 +862,8 @@ end
 if defined?(::ViewComponent::Base)
   rh_view_component_helpers = Module.new do
     %i[
-      tag safe_join raw h link_to button_to sanitize simple_format
-      image_tag form_tag label_tag hidden_field_tag text_field_tag text_area_tag
+      tag safe_join raw h link_to button_to sanitize
+      image_tag label_tag hidden_field_tag text_field_tag text_area_tag
       select_tag check_box_tag radio_button_tag submit_tag button_tag
     ].each do |helper_name|
       define_method(helper_name) do |*args, **kwargs, &block|
@@ -875,6 +878,22 @@ if defined?(::ViewComponent::Base)
           result
         end
       end
+    end
+
+    def simple_format(text, html_options = {}, options = {})
+      ActionView::ViewHelpers.simple_format_text(text, html_options, options)
+    end
+
+    def form_tag(url_for_options = {}, options = {}, **kwargs, &block)
+      opts = options.is_a?(Hash) ? options.dup : {}
+      opts.merge!(kwargs) unless kwargs.empty?
+      result = if block
+        body = capture(&block)
+        ActionView::ViewHelpers.form_tag(url_for_options, opts) { body }
+      else
+        ActionView::ViewHelpers.form_tag(url_for_options, opts)
+      end
+      result.is_a?(String) && !result.is_a?(SafeString) ? SafeString.new(result) : result
     end
 
     %i[
@@ -963,7 +982,7 @@ if defined?(::ViewComponent::Translatable)
     HTML_SAFE_KEY_RE = /(?:_|\b)html\z/
     RESERVED_I18N_KEYS = %i[
       locale scope default raise throw cascade fallback separator
-      deep_interpolation count exception_handler
+      deep_interpolation skip_interpolation count exception_handler
     ].freeze
 
     def translate(key = nil, **options)

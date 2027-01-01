@@ -212,8 +212,33 @@ class SampleBadgeTest < ViewComponent::TestCase
     assert_selector("span.badge.dot") { assert_no_selector(".missing") }
     assert_selector("span.badge.dot") { assert_text("Ready") }
     assert_selector("span.badge.dot") { assert_no_text("Absent") }
-    assert_raises(Minitest::Assertion) { assert_no_selector("span.badge.dot") { assert_no_selector(".missing") } }
-    assert_raises(Minitest::Assertion) { assert_no_selector("span.badge.dot") { assert_text("Ready") } }
+    nested_ran = false
+    err = assert_raises(Minitest::Assertion) do
+      assert_no_selector("span.badge.dot") do
+        nested_ran = true
+        assert_no_selector(".missing")
+      end
+    end
+    assert nested_ran
+    assert_includes err.message, "expected no element matching \"span.badge.dot\""
+
+    nested_ran = false
+    err = assert_raises(Minitest::Assertion) do
+      assert_no_selector("span.badge.dot") do
+        nested_ran = true
+        assert_text("Ready")
+      end
+    end
+    assert nested_ran
+    assert_includes err.message, "expected no element matching \"span.badge.dot\""
+
+    render_inline("<div class=\"target\">Inside</div><p>Outside</p>")
+    assert_selector(".target") { assert_text("Inside") }
+    assert_selector(".target") { assert_no_text("Outside") }
+    scoped_err = assert_raises(Minitest::Assertion) { assert_selector(".target") { assert_text("Outside") } }
+    assert_includes scoped_err.message, "expected text \"Outside\""
+
+    render_inline(SampleBadge.new(label: "Ready", dot: true))
     assert_raises(Minitest::Assertion) { assert_selector("span.badge.dot") { false } }
     assert_raises(Minitest::Assertion) { assert_selector "span.missing" }
     assert_raises(Minitest::Assertion) { assert_no_selector "span.badge.dot", count: 1 }

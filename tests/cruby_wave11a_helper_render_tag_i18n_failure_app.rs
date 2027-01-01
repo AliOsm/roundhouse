@@ -331,6 +331,12 @@ chip_inst = SampleChipComponent.new("T")
 raise "component content_tag should be html_safe inside safe_join" unless chip_inst.safe_join([chip_inst.content_tag(:span, "Ready")]) == "<span>Ready</span>"
 raise "component block content_tag failed" unless chip_inst.content_tag(:div, class: "box") { "body" } == '<div class="box">body</div>'
 raise "component block content_tag with concat failed" unless chip_inst.content_tag(:div) { chip_inst.concat(chip_inst.tag.span("buf")) } == "<div><span>buf</span></div>"
+sf_html = chip_inst.simple_format("hello", class: "lead")
+raise "component simple_format failed: #{sf_html.inspect}" unless sf_html == '<p class="lead">hello</p>' && sf_html.html_safe?
+escaped_form = chip_inst.safe_join([chip_inst.form_tag("/search", method: :get) { "<img src=x onerror=alert(1)>" }])
+raise "component form_tag must escape plain block text: #{escaped_form.inspect}" unless escaped_form.include?("&lt;img src=x onerror=alert(1)&gt;") && !escaped_form.include?("<img ")
+safe_form = chip_inst.safe_join([chip_inst.form_tag("/search", method: :get) { chip_inst.tag.span("ok") }])
+raise "component form_tag must preserve safe markup: #{safe_form.inspect}" unless safe_form.include?("<span>ok</span>") && safe_form.include?("<form ")
 raise "component class_names should stay plain String" if chip_inst.class_names("a", "b").html_safe?
 raise "ViewHelpers.capture non-String should return empty" unless ActionView::ViewHelpers.capture { 1 } == "" && ActionView::ViewHelpers.capture { [1, 2] } == ""
 raise "component capture non-String should return empty" unless chip_inst.capture { 1 } == "" && chip_inst.capture { [1, 2] } == ""
@@ -338,6 +344,10 @@ raise "component capture buffer should win over non-String return" unless chip_i
 raise "component global t failed" unless chip_inst.t("components.chip.global_label", name: "Ada") == "Global Ada"
 html_t = chip_inst.t("components.chip.global_html", name: "A < B & C")
 raise "component _html t should escape once and be html_safe: #{html_t.inspect}" unless html_t == "<strong>A &lt; B &amp; C</strong>" && html_t.html_safe?
+html_t_interp = chip_inst.t("components.chip.global_html", name: "Ada", skip_interpolation: false)
+raise "component _html t with skip_interpolation: false must still interpolate: #{html_t_interp.inspect}" unless html_t_interp == "<strong>Ada</strong>" && html_t_interp.html_safe?
+html_t_skip = chip_inst.t("components.chip.global_html", name: "Ada", skip_interpolation: true)
+raise "component _html t with skip_interpolation: true must skip interpolation: #{html_t_skip.inspect}" unless html_t_skip == "<strong>%{name}</strong>" && html_t_skip.html_safe?
 raise "component relative t failed" unless chip_inst.t(".scoped_label") == "Scoped label"
 raise "component class t failed" unless SampleChipComponent.t(".scoped_label") == "Scoped label"
 

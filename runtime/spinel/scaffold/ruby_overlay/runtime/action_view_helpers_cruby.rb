@@ -1161,24 +1161,6 @@ module ActionView
     end
 
     module ViewHelpersCaptureBuffer
-      def capture(*args, &block)
-        return "" unless block_given?
-        buf = ActionView::OutputBuffer.new
-        value = ActionView::ViewHelpers._rh_with_capture_buffer(buf) { yield(*args) }
-        written = buf.to_s
-        if !written.empty?
-          SafeString.new(written)
-        elsif value.is_a?(String)
-          if value.respond_to?(:html_safe?) && value.html_safe?
-            value.is_a?(SafeString) ? value : SafeString.new(value.to_s)
-          else
-            SafeString.new(ActionView::ViewHelpers.html_escape(value))
-          end
-        else
-          SafeString.new("")
-        end
-      end
-
       def concat(value)
         stack = Thread.current[:__rh_capture_buffers]
         if stack && !stack.empty?
@@ -1951,12 +1933,22 @@ if defined?(ActionView::Base)
         return true if _rh_controller_helper_allowed?(name)
         owner = ActionController::Base.rh_helper_method_owners[key]
         return true if owner && owner.respond_to?(name)
-        return true if ActionController::Base.rh_helper_modules.any? { |mod| mod.respond_to?(name) }
+        return true if _rh_helper_module_for(name)
         return true if @controller && !ActionController::Base.rh_controller_helper_methods.key?(key) && @controller.respond_to?(name)
         return true if ActionView::ViewHelpers.respond_to?(name)
         _rh_ensure_route_helpers
         return true if defined?(RouteHelpers) && RouteHelpers.respond_to?(name)
         super
+      end
+
+      def _rh_helper_module_for(name)
+        prev = Thread.current[:__rh_scanning_helper_modules]
+        Thread.current[:__rh_scanning_helper_modules] = true
+        begin
+          ActionController::Base.rh_helper_modules.find { |mod| mod.respond_to?(name) }
+        ensure
+          Thread.current[:__rh_scanning_helper_modules] = prev
+        end
       end
 
       def _rh_controller_helper_allowed?(name)
@@ -1992,10 +1984,9 @@ if defined?(ActionView::Base)
         if owner && owner.respond_to?(name)
           return _rh_with_current_controller { kwargs.empty? ? owner.public_send(name, *args, &block) : owner.public_send(name, *args, **kwargs, &block) }
         end
-        ActionController::Base.rh_helper_modules.each do |mod|
-          if mod.respond_to?(name)
-            return _rh_with_current_controller { kwargs.empty? ? mod.public_send(name, *args, &block) : mod.public_send(name, *args, **kwargs, &block) }
-          end
+        mod = _rh_helper_module_for(name)
+        if mod
+          return _rh_with_current_controller { kwargs.empty? ? mod.public_send(name, *args, &block) : mod.public_send(name, *args, **kwargs, &block) }
         end
         if @controller && !ActionController::Base.rh_controller_helper_methods.key?(key) && @controller.respond_to?(name)
           return _rh_with_current_controller { kwargs.empty? ? @controller.public_send(name, *args, &block) : @controller.public_send(name, *args, **kwargs, &block) }
@@ -2027,7 +2018,7 @@ if defined?(ActionView::Base)
           yield
         end
       end
-      private :_rh_controller_helper_allowed?, :_rh_ensure_route_helpers, :_rh_dispatch_view_helper, :_rh_with_current_controller
+      private :_rh_controller_helper_allowed?, :_rh_helper_module_for, :_rh_ensure_route_helpers, :_rh_dispatch_view_helper, :_rh_with_current_controller
 
       @_rh_form_with_observed = false
 
@@ -2114,10 +2105,15 @@ module ActionController
           return kwargs.empty? ? owner.public_send(name, *args, &block) : owner.public_send(name, *args, **kwargs, &block)
         end
         if ActionController::Base.respond_to?(:rh_helper_modules)
-          ActionController::Base.rh_helper_modules.each do |mod|
-            if mod.respond_to?(name)
-              return kwargs.empty? ? mod.public_send(name, *args, &block) : mod.public_send(name, *args, **kwargs, &block)
-            end
+          prev_scan = Thread.current[:__rh_scanning_helper_modules]
+          Thread.current[:__rh_scanning_helper_modules] = true
+          matched_mod = begin
+            ActionController::Base.rh_helper_modules.find { |mod| mod.respond_to?(name) }
+          ensure
+            Thread.current[:__rh_scanning_helper_modules] = prev_scan
+          end
+          if matched_mod
+            return kwargs.empty? ? matched_mod.public_send(name, *args, &block) : matched_mod.public_send(name, *args, **kwargs, &block)
           end
         end
       end

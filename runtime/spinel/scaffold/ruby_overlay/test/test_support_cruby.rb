@@ -2366,13 +2366,24 @@ module ViewComponent
     end
     alias_method :refute_selector, :assert_no_selector
 
+    def _rh_active_page
+      if @html_document
+        html = @html_document.respond_to?(:to_html) ? @html_document.to_html : rendered_content
+        ViewComponent::RoundhouseRenderedPage.new(@html_document, html)
+      else
+        page
+      end
+    end
+
     def assert_text(expected, exact: false)
-      _rh_fail_assertion("expected text #{expected.inspect} in:\n#{rendered_content}") unless page.has_text?(expected, exact: exact)
+      target = _rh_active_page
+      _rh_fail_assertion("expected text #{expected.inspect} in:\n#{target.to_html}") unless target.has_text?(expected, exact: exact)
       true
     end
 
     def assert_no_text(expected, exact: false)
-      _rh_fail_assertion("expected no text #{expected.inspect} in:\n#{rendered_content}") unless page.has_no_text?(expected, exact: exact)
+      target = _rh_active_page
+      _rh_fail_assertion("expected no text #{expected.inspect} in:\n#{target.to_html}") unless target.has_no_text?(expected, exact: exact)
       true
     end
     alias_method :refute_text, :assert_no_text
