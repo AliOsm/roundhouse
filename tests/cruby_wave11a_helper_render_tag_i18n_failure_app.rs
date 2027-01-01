@@ -1,0 +1,376 @@
+//! Regressions for CRuby runtime & overlay parity:
+//! 1. App `*Helper` modules support `render` (ViewComponent `#render_in` and
+//!    partials) and delegate unknown calls to `ActionView::ViewHelpers` and the
+//!    live `ActionController::Current.controller` (public methods and declared
+//!    `helper_method`s) with reentrancy protection.
+//! 2. `ActionView::TagBuilder#attributes` renders leading-space-free html-safe
+//!    attribute strings; `ActionView::Base` exposes `#render` and `#capture`;
+//!    `ViewComponent::Base` mixes in standard `ActionView::Helpers` (`tag`,
+//!    `content_tag`, `safe_join`, `concat`, `capture`, etc.).
+//! 3. CRuby `I18n.t` / `translate_any` / `subtree_translation` lazy-load
+//!    `config/locales/**/*.yml` when resolving opaque YAML Arrays and
+//!    Hash-with-Array subtrees, returning deep-duped Symbol-keyed structures.
+//! 4. `Main.dispatch_core_inner` updates `request_format` from Accept
+//!    negotiation via `assign_request_format` even when a controller (such as
+//!    `Devise::FailureApp`) defines `protected def request_format`.
+//! 5. `ActiveRecord::Base.unscope_parts` forwards class-level `Model.unscope(:order)`
+//!    calls to `all.unscope_parts`.
+
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+
+#[test]
+fn helper_render_viewcomponent_tag_i18n_metal_format_and_unscope_parts() {
+    let run = emit_and_run::real_blog()
+        .write(
+            "config/locales/en.yml",
+            r#"en:
+  guide:
+    how:
+      - - "Step 1"
+        - "Upload"
+      - - "Step 2"
+        - "Review"
+    tips:
+      - icon: read
+        title: "Read carefully"
+      - icon: check
+        title: "Double check"
+    flag_false: false
+  criteria:
+    ownership:
+      description: "Own %{area}"
+      manifesto: false
+      pillars:
+        - title: "P1"
+          body: "Act like an owner"
+  lazy_primary:
+    item: "Primary leaf"
+  lazy_fallback:
+    item:
+      - "Fallback array"
+  components:
+    chip:
+      global_label: "Global %{name}"
+      global_html: "<strong>%{name}</strong>"
+  sample_chip_component:
+    scoped_label: "Scoped label"
+"#,
+        )
+        .write(
+            "app/lib/view_component/base.rb",
+            r#"module ViewComponent
+  module Translatable
+    def translate(key = nil, **options)
+      raise NotImplementedError, "roundhouse: component translations are not supported"
+    end
+
+    def t(key = nil, **options)
+      raise NotImplementedError, "roundhouse: component translations are not supported"
+    end
+  end
+
+  class Base
+    include Translatable
+
+    def self.config
+      {}
+    end
+
+    def self.__vc_compile
+      nil
+    end
+
+    def self.registered_slots
+      @registered_slots ||= {}
+    end
+
+    def self.registered_slots=(v)
+      @registered_slots = v
+    end
+
+    def self.__vc_provided_collection_parameter
+      nil
+    end
+
+    def self.with_collection_parameter(_p)
+      nil
+    end
+
+    def self.identifier
+      @identifier
+    end
+
+    def self.identifier=(v)
+      @identifier = v
+    end
+
+    def self.virtual_path
+      @virtual_path
+    end
+
+    def self.virtual_path=(v)
+      @virtual_path = v
+    end
+
+    def self.__vc_i18n_scope
+      name ? ActiveSupport::Inflector.underscore(name).tr("/", ".") : nil
+    end
+
+    def self.translate(key = nil, **options)
+      raise NotImplementedError, "roundhouse: component translations are not supported"
+    end
+
+    def self.t(key = nil, **options)
+      raise NotImplementedError, "roundhouse: component translations are not supported"
+    end
+
+    def initialize
+    end
+
+    def render_in(view_context, &block)
+      @view_context = view_context
+      @__vc_original_view_context = view_context
+      @output_buffer = ActionView::OutputBuffer.new
+      @__vc_content = block ? view_context.capture(&block) : nil
+      call
+    end
+
+    def view_context
+      @view_context
+    end
+
+    def output_buffer
+      @output_buffer
+    end
+
+    def content
+      @__vc_content
+    end
+
+    def render(options = {}, args = {}, &block)
+      if block
+        @__vc_original_view_context.render(options, args) do
+          out = capture(&block)
+          @__vc_original_view_context.capture { out }
+        end
+      else
+        @__vc_original_view_context.render(options, args)
+      end
+    end
+
+    def capture(*args, &block)
+      old = @output_buffer
+      @output_buffer = view_context.output_buffer if view_context
+      super
+    ensure
+      @output_buffer = old
+    end
+  end
+end
+"#,
+        )
+        .write(
+            "app/lib/sample_chip_component.rb",
+            r#"class SampleChipComponent < ViewComponent::Base
+  def initialize(label, active = "main")
+    @label = label
+    @active = active
+  end
+
+  def call
+    attrs = tag.attributes(
+      data: { controller: "tabs", tabs_active_value: @active, skipped: nil },
+      class: ["chip", "active"],
+      disabled: true,
+      hidden: false
+    )
+    inner = safe_join([content_tag(:span, @label), content].compact, " ")
+    SafeString.new("<div #{ActionView::ViewHelpers.html_escape(attrs.to_s)}>#{inner}</div>")
+  end
+end
+"#,
+        )
+        .write(
+            "app/lib/nested_wrapper_component.rb",
+            r#"class NestedWrapperComponent < ViewComponent::Base
+  def initialize(label)
+    @label = label
+  end
+
+  def call
+    rendered = render(SampleChipComponent.new(@label, "nested")) do
+      concat("extra")
+    end
+    tag.section(rendered, class: "wrap")
+  end
+end
+"#,
+        )
+        .write(
+            "app/lib/metal_failure_probe.rb",
+            r#"class MetalFailureProbe < ActionController::Metal
+  def self.call(env)
+    @respond ||= action(:respond)
+    @respond.call(env)
+  end
+
+  def respond
+    if request_format == :json
+      self.status = 401
+      self.content_type = "application/json"
+      self.response_body = '{"error":"unauthorized"}'
+    else
+      redirect_to "/sign_in"
+    end
+  end
+
+  def request_format
+    @request_format ||= request.format&.ref
+  end
+  protected :request_format
+end
+"#,
+        )
+        .write(
+            "app/helpers/badge_render_helper.rb",
+            r#"module BadgeRenderHelper
+  def render_chip(label)
+    (render SampleChipComponent.new(label)).html_safe
+  end
+
+  def render_card_partial(title)
+    render partial: "articles/mini_card", locals: { title: title }
+  end
+
+  def read_policy_scope_via_controller
+    policy_scope_label
+  end
+end
+"#,
+        )
+        .write(
+            "app/views/articles/_mini_card.html.erb",
+            r#"<aside class="mini-card"><%= title %></aside>"#,
+        )
+        .write(
+            "app/controllers/wave11a_probes_controller.rb",
+            r#"class Wave11aProbesController < ApplicationController
+  helper_method :policy_scope_label
+
+  def show
+    render plain: "ok"
+  end
+
+  private
+
+  def policy_scope_label
+    "scoped-from-controller"
+  end
+end
+"#,
+        )
+        .write(
+            "app/lib/unscope_probe.rb",
+            r#"class UnscopeProbe
+  def self.titles_unscoped
+    Article.unscope(:order).where(title: "Alpha").map(&:title)
+  end
+end
+"#,
+        )
+        .run_ruby(
+            r##"
+# 1. Helper module `render` (ViewComponent + partial) + ViewHelpers + controller helper_method delegation
+ctrl = Wave11aProbesController.new
+ActionController::Current.controller = ctrl
+begin
+  chip_html = BadgeRenderHelper.render_chip("Ready")
+  raise "expected safe chip html, got #{chip_html.inspect}" unless chip_html.html_safe?
+  raise "tag.attributes double-escaped or malformed: #{chip_html.inspect}" unless chip_html.include?('data-controller="tabs"') && chip_html.include?('data-tabs-active-value="main"') && chip_html.include?('class="chip active"') && chip_html.include?('disabled="disabled"') && !chip_html.include?("hidden=") && !chip_html.include?("&quot;")
+  raise "expected span label in chip: #{chip_html.inspect}" unless chip_html.include?("<span>Ready</span>")
+
+  card_html = BadgeRenderHelper.render_card_partial("Card Title")
+  raise "expected partial html, got #{card_html.inspect}" unless card_html.include?('<aside class="mini-card">Card Title</aside>')
+
+  # ViewHelpers delegation on helper module
+  input_html = BadgeRenderHelper.public_send(:hidden_field_tag, "token", "abc")
+  raise "expected ViewHelpers delegation on helper, got #{input_html.inspect}" unless input_html.include?('name="token"') && input_html.include?('value="abc"')
+
+  # Controller private helper_method delegation on helper module
+  scoped = BadgeRenderHelper.read_policy_scope_via_controller
+  raise "expected controller helper_method delegation, got #{scoped.inspect}" unless scoped == "scoped-from-controller"
+
+  # Unknown method on helper module must still raise NoMethodError (no infinite recursion)
+  raised_missing = false
+  begin
+    BadgeRenderHelper.definitely_nonexistent_helper_xyz
+  rescue NoMethodError
+    raised_missing = true
+  end
+  raise "expected NoMethodError for unknown helper method" unless raised_missing
+ensure
+  ActionController::Current.controller = nil
+end
+
+# 2. Nested ViewComponent `render` + `capture` + `concat` + empty `tag.attributes` + `Translatable#t`
+empty_attrs = ActionView::TagBuilder.new.attributes(nil)
+raise "expected empty SafeString for nil attrs" unless empty_attrs == "" && empty_attrs.html_safe?
+nested_html = NestedWrapperComponent.new("Inner").render_in(ActionView::Base.new).to_s
+raise "expected nested wrapper html, got #{nested_html.inspect}" unless nested_html.include?('<section class="wrap">') && nested_html.include?('data-tabs-active-value="nested"') && nested_html.include?("<span>Inner</span> extra")
+chip_inst = SampleChipComponent.new("T")
+raise "component global t failed" unless chip_inst.t("components.chip.global_label", name: "Ada") == "Global Ada"
+html_t = chip_inst.t("components.chip.global_html", name: "A < B & C")
+raise "component _html t should escape once and be html_safe: #{html_t.inspect}" unless html_t == "<strong>A &lt; B &amp; C</strong>" && html_t.html_safe?
+raise "component relative t failed" unless chip_inst.t(".scoped_label") == "Scoped label"
+raise "component class t failed" unless SampleChipComponent.t(".scoped_label") == "Scoped label"
+
+# 3. CRuby I18n opaque YAML Arrays & Hash-with-Array subtrees + deep dup + lazy_scope precedence
+how = I18n.translate_runtime("guide.how", {}, "", false, false)
+raise "expected array of pairs for guide.how, got #{how.inspect}" unless how == [["Step 1", "Upload"], ["Step 2", "Review"]]
+
+tips = I18n.translate_runtime("guide.tips", {}, "", false, false)
+raise "expected symbolized array of hashes for guide.tips, got #{tips.inspect}" unless tips == [{ icon: "read", title: "Read carefully" }, { icon: "check", title: "Double check" }]
+tips[0][:title] << " mutated"
+tips_again = I18n.translate_runtime("guide.tips", {}, "", false, false)
+raise "I18n YAML cache was mutated: #{tips_again.inspect}" unless tips_again[0][:title] == "Read carefully"
+
+crit = I18n.translate_any("criteria.ownership", { area: "Team" }, "", false, false)
+raise "expected symbolized Hash with Array & bool, got #{crit.inspect}" unless crit[:description] == "Own Team" && crit[:manifesto] == false && crit[:pillars] == [{ title: "P1", body: "Act like an owner" }]
+
+flag_false = I18n.translate_runtime("guide.flag_false", {}, "", false, false)
+raise "expected false boolean, got #{flag_false.inspect}" unless flag_false == false
+
+lazy_val = I18n.translate_runtime(".item", {}, "lazy_primary\u001clazy_fallback", false, false)
+raise "primary leaf must win over fallback opaque array, got #{lazy_val.inspect}" unless lazy_val == "Primary leaf"
+
+missing_nil = I18n.translate_runtime("guide.does_not_exist", { default: nil }, "", false, false)
+raise "expected nil default for missing key, got #{missing_nil.inspect}" unless missing_nil.nil?
+
+# 4. ActionController::Metal endpoint with protected `request_format` negotiates Accept: application/json -> 401
+json_status, json_headers, json_body = MetalFailureProbe.call({
+  "REQUEST_METHOD" => "PATCH",
+  "PATH_INFO" => "/protected",
+  "HTTP_ACCEPT" => "application/json",
+  "CONTENT_TYPE" => "application/json",
+})
+raise "expected 401 for JSON Accept on MetalFailureProbe, got #{json_status} #{json_headers.inspect} #{json_body.inspect}" unless json_status == 401
+
+html_status, html_headers, _html_body = MetalFailureProbe.call({
+  "REQUEST_METHOD" => "GET",
+  "PATH_INFO" => "/protected",
+  "HTTP_ACCEPT" => "text/html,application/xhtml+xml,*/*;q=0.8",
+})
+raise "expected 302 for HTML Accept on MetalFailureProbe, got #{html_status} #{html_headers.inspect}" unless html_status == 302
+
+# 5. ActiveRecord::Base.unscope_parts class-level forwarding
+Article.create!(title: "Alpha", body: "Body long enough for validation")
+titles = UnscopeProbe.titles_unscoped
+raise "expected ['Alpha'] from Article.unscope(:order), got #{titles.inspect}" unless titles == ["Alpha"]
+
+puts "wave11a_all_ok"
+"##,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("wave11a_all_ok"), "{}", run.stdout);
+}

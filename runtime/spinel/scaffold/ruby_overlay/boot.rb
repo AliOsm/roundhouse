@@ -714,28 +714,54 @@ require_relative "app/models"
 require_relative "app/views"
 ActionView::ViewDynamicRender.install_on(Views) if defined?(Views)
 # In Rails, helper modules included into a view context can dynamically invoke
-# route helpers (e.g. `public_send("#{prefix}_memory_#{tab}_path", ...)`).
-# Delegate unknown `*_path` / `*_url` singleton calls on app helper modules to
-# `RouteHelpers` on CRuby.
-if defined?(RouteHelpers)
-  rh_helper_routes = Module.new do
-    def current_page?(*args, **kwargs, &block)
-      ActionView::ViewHelpers.current_page?(*args, **kwargs, &block)
-    end
+# route helpers (e.g. `public_send("#{prefix}_memory_#{tab}_path", ...)`),
+# render partials/components, call `ActionView::ViewHelpers`, and call
+# controller methods / declared `helper_method`s.
+rh_helper_routes = Module.new do
+  def current_page?(*args, **kwargs, &block)
+    ActionView::ViewHelpers.current_page?(*args, **kwargs, &block)
+  end
 
-    def t(*args, **kwargs, &block)
-      ActionView::ViewHelpers.t(*args, **kwargs, &block)
-    end
-    alias_method :translate, :t
+  def t(*args, **kwargs, &block)
+    ActionView::ViewHelpers.t(*args, **kwargs, &block)
+  end
+  alias_method :translate, :t
 
-    def l(*args, **kwargs)
-      ActionView::ViewHelpers.l(*args, **kwargs)
-    end
-    alias_method :localize, :l
+  def l(*args, **kwargs)
+    ActionView::ViewHelpers.l(*args, **kwargs)
+  end
+  alias_method :localize, :l
 
-    def method_missing(name, *args, **kwargs, &block)
+  def render(options = nil, locals_arg = nil, **kwargs, &block)
+    ctx = defined?(ActionView::Base) ? ActionView::Base.new : nil
+    if ctx && defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller) &&
+       ctx.respond_to?(:controller=)
+      ctx.controller = ActionController::Current.controller
+    end
+    ActionView::ViewHelpers.render_view_dynamic(options, locals_arg, context: ctx, **kwargs, &block)
+  end
+
+  def _rh_controller_helper_allowed?(ctrl, name)
+    return false unless ctrl && ctrl.respond_to?(name, true)
+    return false unless defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_controller_helper_methods)
+    declarers = ActionController::Base.rh_controller_helper_methods[name.to_s]
+    return false unless declarers
+    return true if declarers == true
+    declarers.any? do |entry|
+      if entry.is_a?(String)
+        ctrl.class.ancestors.any? { |a| a.name == entry }
+      elsif entry.is_a?(Module)
+        ctrl.is_a?(entry)
+      else
+        false
+      end
+    end
+  end
+
+  def method_missing(name, *args, **kwargs, &block)
+    if defined?(RouteHelpers)
       if (name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)
-        RouteHelpers.public_send(name, *args, **kwargs, &block)
+        return RouteHelpers.public_send(name, *args, **kwargs, &block)
       elsif name.end_with?("_url")
         path_name = :"#{name[0..-5]}_path"
         if RouteHelpers.respond_to?(path_name)
@@ -757,33 +783,173 @@ if defined?(RouteHelpers)
           return path if kwargs[:only_path]
           proto = protocol.to_s.sub(%r{://\z}, "")
           origin = port ? "#{proto}://#{host}:#{port}" : "#{proto}://#{host}"
-          "#{origin}#{path}"
-        else
-          super
+          return "#{origin}#{path}"
         end
-      else
-        super
+      end
+    end
+    if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(name)
+      return kwargs.empty? ? ActionView::ViewHelpers.public_send(name, *args, &block) : ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
+    end
+    ctrl = defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller) ? ActionController::Current.controller : nil
+    if ctrl
+      guard = (Thread.current[:__rh_helper_delegate_guard] ||= {})
+      guard_key = [object_id, name]
+      unless guard[guard_key]
+        guard[guard_key] = true
+        begin
+          if _rh_controller_helper_allowed?(ctrl, name)
+            return kwargs.empty? ? ctrl.send(name, *args, &block) : ctrl.send(name, *args, **kwargs, &block)
+          elsif ctrl.respond_to?(name) && !Object.method_defined?(name)
+            return kwargs.empty? ? ctrl.public_send(name, *args, &block) : ctrl.public_send(name, *args, **kwargs, &block)
+          end
+        ensure
+          guard.delete(guard_key)
+        end
+      end
+    end
+    super
+  end
+
+  def respond_to_missing?(name, include_private = false)
+    if defined?(RouteHelpers)
+      return true if (name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)
+      return true if name.end_with?("_url") && RouteHelpers.respond_to?(:"#{name[0..-5]}_path")
+    end
+    return true if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(name)
+    ctrl = defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller) ? ActionController::Current.controller : nil
+    if ctrl
+      guard = (Thread.current[:__rh_helper_delegate_guard] ||= {})
+      guard_key = [object_id, name]
+      unless guard[guard_key]
+        guard[guard_key] = true
+        begin
+          return true if _rh_controller_helper_allowed?(ctrl, name)
+          return true if ctrl.respond_to?(name) && !Object.method_defined?(name)
+        ensure
+          guard.delete(guard_key)
+        end
+      end
+    end
+    super
+  end
+end
+mod_name = Module.instance_method(:name)
+ObjectSpace.each_object(Module) do |mod|
+  next if mod.is_a?(Class) || mod.frozen?
+  mname = mod_name.bind_call(mod)
+  next unless mname && mname.end_with?("Helper") &&
+    !mname.start_with?("ActionView::", "ActionController::", "ActiveSupport::", "ActiveRecord::")
+  begin
+    mod.extend(rh_helper_routes)
+  rescue FrozenError
+    nil
+  end
+end
+
+# Rails' `ViewComponent::Base` mixes in standard `ActionView::Helpers` so
+# components can call `tag`, `content_tag`, `safe_join`, `link_to`, `concat`,
+# `capture` (`super` from `ViewComponent::Base#capture`), etc. directly in
+# `#call` and compiled templates. Include a module so ViewComponent's own
+# methods take precedence and `super` resolves naturally.
+if defined?(::ViewComponent::Base)
+  rh_view_component_helpers = Module.new do
+    %i[
+      tag content_tag safe_join raw h link_to button_to class_names token_list
+      sanitize strip_tags simple_format truncate pluralize dom_id current_page?
+      image_tag form_tag label_tag hidden_field_tag text_field_tag text_area_tag
+      select_tag check_box_tag radio_button_tag submit_tag button_tag
+      number_with_delimiter number_to_currency number_to_percentage
+      number_to_human number_to_human_size time_ago_in_words
+      distance_of_time_in_words l localize
+    ].each do |helper_name|
+      define_method(helper_name) do |*args, **kwargs, &block|
+        if kwargs.empty?
+          ActionView::ViewHelpers.public_send(helper_name, *args, &block)
+        else
+          ActionView::ViewHelpers.public_send(helper_name, *args, **kwargs, &block)
+        end
       end
     end
 
-    def respond_to_missing?(name, include_private = false)
-      return true if (name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)
-      return true if name.end_with?("_url") && RouteHelpers.respond_to?(:"#{name[0..-5]}_path")
-      super
+    def concat(value)
+      buf = respond_to?(:output_buffer) ? output_buffer : nil
+      if buf
+        buf << value
+        buf
+      else
+        ActionView::ViewHelpers.html_escape(value)
+      end
+    end
+
+    def capture(*args, &block)
+      return "" unless block_given?
+      prev_buf = @output_buffer
+      buf = ActionView::OutputBuffer.new
+      @output_buffer = buf
+      value = nil
+      begin
+        value = ActionView::ViewHelpers._rh_with_capture_buffer(buf) { yield(*args) }
+      ensure
+        @output_buffer = prev_buf
+      end
+      written = buf.to_s
+      if !written.empty?
+        SafeString.new(written)
+      elsif value.nil?
+        SafeString.new("")
+      elsif value.respond_to?(:html_safe?) && value.html_safe?
+        value.is_a?(SafeString) ? value : SafeString.new(value.to_s)
+      else
+        SafeString.new(ActionView::ViewHelpers.html_escape(value.to_s))
+      end
     end
   end
-  mod_name = Module.instance_method(:name)
-  ObjectSpace.each_object(Module) do |mod|
-    next if mod.is_a?(Class) || mod.frozen?
-    mname = mod_name.bind_call(mod)
-    next unless mname && mname.end_with?("Helper") &&
-      !mname.start_with?("ActionView::", "ActionController::", "ActiveSupport::", "ActiveRecord::")
-    begin
-      mod.extend(rh_helper_routes)
-    rescue FrozenError
-      nil
+  ::ViewComponent::Base.include(rh_view_component_helpers)
+end
+if defined?(::ViewComponent::Translatable)
+  rh_view_component_translatable = Module.new do
+    HTML_SAFE_KEY_RE = /(?:_|\b)html\z/
+    RESERVED_I18N_KEYS = %i[
+      locale scope default raise throw cascade fallback separator
+      deep_interpolation count exception_handler
+    ].freeze
+
+    def translate(key = nil, **options)
+      return nil if key.nil?
+      key_str = key.to_s
+      html_safe_key = key_str.match?(HTML_SAFE_KEY_RE)
+      opts = options.dup
+      if html_safe_key
+        opts.each do |k, v|
+          next if RESERVED_I18N_KEYS.include?(k)
+          next if v.is_a?(Numeric)
+          opts[k] = ActionView::ViewHelpers.h(v)
+        end
+      end
+      res = if key_str.start_with?(".")
+        scope_base = if respond_to?(:__vc_i18n_scope)
+          __vc_i18n_scope
+        elsif self.class.respond_to?(:__vc_i18n_scope)
+          self.class.__vc_i18n_scope
+        end
+        return super if scope_base.nil? || scope_base.to_s.empty?
+        opts[:scope] = opts.key?(:scope) ? [*Array(opts[:scope]), scope_base] : scope_base
+        ActionView::ViewHelpers.t(key_str.delete_prefix("."), **opts)
+      else
+        ActionView::ViewHelpers.t(key, **opts)
+      end
+      if html_safe_key && res.is_a?(String) && !res.html_safe?
+        SafeString.new(res)
+      elsif html_safe_key && res.is_a?(Array)
+        res.map { |el| el.is_a?(String) && !el.html_safe? ? SafeString.new(el) : el }
+      else
+        res
+      end
     end
+    alias_method :t, :translate
   end
+  ::ViewComponent::Translatable.prepend(rh_view_component_translatable)
+  ::ViewComponent::Base.singleton_class.prepend(rh_view_component_translatable) if defined?(::ViewComponent::Base)
 end
 
 if defined?(ActionController::Base) && !ActionController::Base.respond_to?(:logger=)
@@ -915,8 +1081,98 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
       @__rh_cruby_i18n_catalog = { leaves: leaves, nodes: nodes, order: order, empties: empties, chains: chains, opaque: opaque }
     end
 
-    def _rh_cruby_subtree_hash(full, loc)
-      return nil if full.nil? || full.empty?
+    def _rh_cruby_symbolize_i18n(val)
+      case val
+      when Hash
+        val.each_with_object({}) { |(k, v), acc| acc[k.is_a?(String) ? k.to_sym : k] = _rh_cruby_symbolize_i18n(v) }
+      when Array
+        val.map { |item| _rh_cruby_symbolize_i18n(item) }
+      else
+        val
+      end
+    end
+
+    def _rh_cruby_deep_merge_i18n(target, source)
+      return target unless source.is_a?(Hash)
+      source.each do |k, v|
+        if target[k].is_a?(Hash) && v.is_a?(Hash)
+          _rh_cruby_deep_merge_i18n(target[k], v)
+        else
+          target[k] = v
+        end
+      end
+      target
+    end
+
+    def _rh_cruby_deep_dup_i18n(val)
+      case val
+      when Hash
+        val.each_with_object({}) { |(k, v), acc| acc[k] = _rh_cruby_deep_dup_i18n(v) }
+      when Array
+        val.map { |item| _rh_cruby_deep_dup_i18n(item) }
+      when String
+        val.dup
+      else
+        val
+      end
+    end
+
+    def _rh_cruby_i18n_yaml_store
+      return @__rh_cruby_i18n_yaml_store if @__rh_cruby_i18n_yaml_store
+      require "yaml" unless defined?(YAML)
+      store = {}
+      locales_dir = File.join(Rails.root.to_s, "config", "locales")
+      if Dir.exist?(locales_dir)
+        Dir.glob(File.join(locales_dir, "**", "*.{yml,yaml}")).sort.each do |file|
+          begin
+            parsed = YAML.safe_load(File.read(file), aliases: true, permitted_classes: [Symbol, Date, Time])
+          rescue StandardError
+            parsed = nil
+          end
+          next unless parsed.is_a?(Hash)
+          _rh_cruby_deep_merge_i18n(store, _rh_cruby_symbolize_i18n(parsed))
+        end
+      end
+      @__rh_cruby_i18n_yaml_store = store
+    end
+
+    def _rh_cruby_yaml_lookup(loc, full)
+      node = _rh_cruby_i18n_yaml_store[loc.to_sym]
+      return [false, nil] unless node.is_a?(Hash)
+      full.split(".").each do |seg|
+        return [false, nil] unless node.is_a?(Hash)
+        sym = seg.to_sym
+        return [false, nil] unless node.key?(sym)
+        node = node[sym]
+      end
+      [true, _rh_cruby_deep_dup_i18n(node)]
+    end
+
+    I18N_RESERVED_OPTIONS = %i[
+      locale scope default raise throw cascade fallback separator
+      deep_interpolation skip_interpolation fallback_in_progress
+      fallback_original_locale format object resolve count exception_handler
+    ].freeze
+
+    def _rh_cruby_interpolate_structured(val, options, html = false)
+      return val unless options.is_a?(Hash) && !options[:skip_interpolation] &&
+                        options.keys.any? { |k| !I18N_RESERVED_OPTIONS.include?(k) }
+      case val
+      when String
+        respond_to?(:interpolate_runtime) ? interpolate_runtime(val, options, html) : val
+      when Array
+        val.map { |item| _rh_cruby_interpolate_structured(item, options, html) }
+      when Hash
+        val.each_with_object({}) { |(k, v), acc| acc[k] = _rh_cruby_interpolate_structured(v, options, html) }
+      else
+        val
+      end
+    end
+
+    def _rh_cruby_subtree_hash(full_or_candidates, loc, include_opaque: false)
+      candidates = full_or_candidates.is_a?(Array) ? full_or_candidates : [full_or_candidates]
+      candidates = candidates.reject { |c| c.nil? || c.empty? }
+      return nil if candidates.empty?
       cat = _rh_cruby_i18n_catalog
       leaves = cat[:leaves]
       nodes = cat[:nodes]
@@ -924,10 +1180,30 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
       sep = "\u001C"
       env = Rails.env.to_s
       chain = cat[:chains]["#{env}#{sep}#{loc}"] || cat[:chains]["#{sep}#{loc}"] || [loc]
-      first = chain.find { |l| leaves.key?("#{l}.#{full}") || opaque.key?("#{l}.#{full}") || nodes.key?("#{l}.#{full}") }
+      first = nil
+      matched_full = nil
+      chain.each do |l|
+        candidates.each do |cand|
+          at_cand = "#{l}.#{cand}"
+          if leaves.key?(at_cand) || opaque.key?(at_cand) || nodes.key?(at_cand)
+            first = l
+            matched_full = cand
+            break
+          end
+        end
+        break if first
+      end
       return nil unless first
-      at = "#{first}.#{full}"
-      return nil unless nodes.key?(at) && !leaves.key?(at) && !opaque.key?(at) && !opaque.keys.any? { |k| k.start_with?("#{at}.") }
+      at = "#{first}.#{matched_full}"
+      return nil if leaves.key?(at)
+      has_opaque = opaque.key?(at) || opaque.keys.any? { |k| k.start_with?("#{at}.") }
+      if has_opaque
+        return nil unless include_opaque || nodes.key?(at)
+        found, val = _rh_cruby_yaml_lookup(first, matched_full)
+        return val if found && !val.nil?
+        return nil
+      end
+      return nil unless nodes.key?(at)
       prefix = "#{at}."
       empties = cat[:empties]
       tree = {}
@@ -963,13 +1239,13 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
       else
         "en"
       end
-      tree = _rh_cruby_subtree_hash(key.to_s, loc)
+      tree = _rh_cruby_subtree_hash(key.to_s, loc, include_opaque: true)
       return tree unless tree.nil?
       super
     end
 
     def translate_runtime(key, options, lazy_scope, in_view, raises)
-      if options[:count].nil?
+      if options.is_a?(Hash) && options[:count].nil?
         loc = if options.key?(:locale) && respond_to?(:locale_name)
           locale_name(options[:locale])
         elsif options.key?(:locale) && !options[:locale].nil?
@@ -982,12 +1258,22 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
           "en"
         end
         scope = respond_to?(:scope_text) ? scope_text(options[:scope]) : options[:scope].to_s
-        name = key.to_s
-        name = lazy_scope + name if name.start_with?(".") && !lazy_scope.empty?
-        raw = scope.empty? ? name : "#{scope}.#{name}"
-        full = raw.split(".").reject(&:empty?).join(".")
-        tree = _rh_cruby_subtree_hash(full, loc)
-        return tree unless tree.nil?
+        raw_name = key.to_s
+        candidates = []
+        if raw_name.start_with?(".") && !lazy_scope.empty?
+          parts = lazy_scope.split("\u001c", 2)
+          primary_scope = parts[0].to_s
+          fallback_scope = parts[1].to_s
+          candidates << (scope.empty? ? "#{primary_scope}#{raw_name}" : "#{scope}.#{primary_scope}#{raw_name}")
+          candidates << (scope.empty? ? "#{fallback_scope}#{raw_name}" : "#{scope}.#{fallback_scope}#{raw_name}") unless fallback_scope.empty?
+        else
+          candidates << (scope.empty? ? raw_name : "#{scope}.#{raw_name}")
+        end
+        normalized = candidates.map { |raw| raw.split(".").reject(&:empty?).join(".") }
+        val = _rh_cruby_subtree_hash(normalized, loc, include_opaque: true)
+        unless val.nil?
+          return _rh_cruby_interpolate_structured(val, options)
+        end
       end
       super
     end

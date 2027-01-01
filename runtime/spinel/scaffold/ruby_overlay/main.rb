@@ -395,10 +395,10 @@ module Main
     req_ext = explicit_format.empty? && !matched.req_format.nil? ? matched.req_format.to_s : explicit_format
     controller.request.format = req_ext unless req_ext.empty?
     if explicit_format.empty? && matched.req_format.nil? &&
-       controller.respond_to?(:request_format) && controller.respond_to?(:request_format=) &&
-       controller.request_format == :html
+       request_format == :html && controller.respond_to?(:assign_request_format)
       first_accepted = controller.accepted_format_names.first
-      controller.request_format = ActionDispatch::MimeNegotiation.format_symbol(first_accepted.to_s, :html)
+      resolved_format = ActionDispatch::MimeNegotiation.format_symbol(first_accepted.to_s, :html)
+      controller.assign_request_format(resolved_format) if resolved_format != :html
     end
     # Not read back from the controller: Devise's FailureApp delegates `flash` to the request.
     controller.request.flash = flash

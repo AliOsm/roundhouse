@@ -1146,6 +1146,49 @@ module ActionView
         entries << button_to_param_entry(prefix.to_s, entries.length, value)
       end
     end
+    # CRuby capture buffer stack so `concat(...)` called inside `capture`
+    # (including ViewComponent blocks lowered to `ActionView::ViewHelpers.concat`)
+    # appends to the active capture buffer while outside-capture calls keep
+    # raising the shared runtime's error.
+    def self._rh_with_capture_buffer(buf)
+      stack = (Thread.current[:__rh_capture_buffers] ||= [])
+      stack.push(buf)
+      begin
+        yield
+      ensure
+        stack.pop
+      end
+    end
+
+    module ViewHelpersCaptureBuffer
+      def capture(*args, &block)
+        return "" unless block_given?
+        buf = ActionView::OutputBuffer.new
+        value = ActionView::ViewHelpers._rh_with_capture_buffer(buf) { yield(*args) }
+        written = buf.to_s
+        if !written.empty?
+          SafeString.new(written)
+        elsif value.nil?
+          SafeString.new("")
+        elsif value.respond_to?(:html_safe?) && value.html_safe?
+          value.is_a?(SafeString) ? value : SafeString.new(value.to_s)
+        else
+          SafeString.new(ActionView::ViewHelpers.html_escape(value.to_s))
+        end
+      end
+
+      def concat(value)
+        stack = Thread.current[:__rh_capture_buffers]
+        if stack && !stack.empty?
+          buf = stack.last
+          buf << value
+          buf
+        else
+          super
+        end
+      end
+    end
+    ActionView::ViewHelpers.singleton_class.prepend(ViewHelpersCaptureBuffer) if defined?(ActionView::ViewHelpers)
   end
 
   # Mixed into every `Views::*` module on CRuby so runtime `render(...)`
@@ -1175,6 +1218,11 @@ module ActionView
   # calls in CRuby helpers and `ActionView::TestCase`.
   class TagBuilder
     VOID_ELEMENTS = %w[area base br col embed hr img input link meta param source track wbr].freeze
+
+    def attributes(attrs = nil)
+      return SafeString.new("") unless attrs.is_a?(Hash) && !attrs.empty?
+      SafeString.new(ActionView::ViewHelpers.render_attrs(attrs).lstrip)
+    end
 
     def method_missing(name, content = nil, **attrs, &block)
       tag_name = ActionView::ViewHelpers.content_tag_name(name.to_s)
@@ -1837,6 +1885,33 @@ if defined?(ActionView::Base)
 
       def output_buffer=(buf)
         @output_buffer = buf
+      end
+
+      def render(options = nil, locals_arg = nil, **kwargs, &block)
+        ActionView::ViewHelpers.render_view_dynamic(options, locals_arg, controller: @controller, context: self, **kwargs, &block)
+      end
+
+      def capture(*args, &block)
+        return "" unless block_given?
+        prev_buf = @output_buffer
+        buf = ActionView::OutputBuffer.new
+        @output_buffer = buf
+        value = nil
+        begin
+          value = ActionView::ViewHelpers._rh_with_capture_buffer(buf) { yield(*args) }
+        ensure
+          @output_buffer = prev_buf
+        end
+        written = buf.to_s
+        if !written.empty?
+          SafeString.new(written)
+        elsif value.nil?
+          SafeString.new("")
+        elsif value.respond_to?(:html_safe?) && value.html_safe?
+          value.is_a?(SafeString) ? value : SafeString.new(value.to_s)
+        else
+          SafeString.new(ActionView::ViewHelpers.html_escape(value.to_s))
+        end
       end
 
       def t(*args, **kwargs, &block)
