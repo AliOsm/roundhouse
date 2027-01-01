@@ -15,6 +15,7 @@ pub(crate) fn file_of(path: &str, gem: &str, version: &str) -> bool {
 }
 
 pub(super) struct SourceGem {
+    name: String,
     pub mount: PathBuf,
     installed: PathBuf,
     files: BTreeSet<PathBuf>,
@@ -59,6 +60,12 @@ impl SourceGem {
 pub(super) struct AppFeatures {
     required: BTreeSet<String>,
     autoloaded: BTreeSet<String>,
+}
+
+impl AppFeatures {
+    pub(super) fn require(&mut self, features: impl IntoIterator<Item = String>) {
+        self.required.extend(features);
+    }
 }
 
 pub(super) fn scan_app_features<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> AppFeatures {
@@ -114,7 +121,7 @@ pub(super) fn resolve_with<V: Vfs + ?Sized>(
         // Not only what the gem requires: the app's own `require "devise/orm/active_record"` loads that file of the gem too.
         let lib = installed.join("lib");
         let held = |features: &BTreeSet<String>| -> Vec<String> {
-            features.iter().filter(|f| vfs.exists(&lib.join(format!("{f}.rb")))).cloned().collect()
+            features.iter().filter(|f| in_lib(f) && vfs.exists(&lib.join(format!("{f}.rb")))).cloned().collect()
         };
         let mut extra = held(&app_features.required);
         // Nor only what a literal require names: the observed boot loads a file whose path the gem builds (aasm's `require_persistence`).
@@ -138,9 +145,92 @@ pub(super) fn resolve_with<V: Vfs + ?Sized>(
         }
         let Reached { files, at_boot, reserved, engine } = reached;
         let lazy = files.iter().filter(|f| !at_boot.contains(*f) && !engine.contains(*f)).cloned().collect();
-        gems.push(SourceGem { mount: dir.join(MOUNT).join(format!("{name}-{version}")), installed, files, lazy, reserved, spinel_only: false });
+        gems.push(SourceGem { name: name.clone(), mount: dir.join(MOUNT).join(format!("{name}-{version}")), installed, files, lazy, reserved, spinel_only: false });
     }
     Ok(gems)
+}
+
+/// Is `feature` a path that stays below the `lib/` it is joined to?
+// Not an absolute one: `Path::join` drops the `lib/` before it, and a file of the host read as the gem's own.
+fn in_lib(feature: &str) -> bool {
+    Path::new(feature).components().all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+/// Adds to each of `gems` the files another of them requires, and what those reach.
+// Not what a gem's own entry reaches alone: google-apis-core's is an empty module, its files left to the gems that use it.
+pub(super) fn reach_across<V: Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Option<&Lockfile>, gems: &mut [SourceGem]) {
+    let Some(lock) = lock.filter(|_| gems.len() > 1) else { return };
+    let file_of = |feature: &str| Path::new("lib").join(format!("{feature}.rb"));
+    // Not a framework gem's mounted models: nothing of its `lib/` is carried.
+    let carries_lib: Vec<bool> = gems.iter().map(|gem| gem.files.iter().any(|rel| rel.starts_with("lib"))).collect();
+    let mut owners: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut walked = BTreeSet::new();
+    // Not asked twice: a file a native `require` keeps out never joins `files`.
+    let mut asked = BTreeSet::new();
+    let mut native: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    loop {
+        let mut wanted: BTreeMap<(usize, bool), Vec<String>> = BTreeMap::new();
+        let mut named: Vec<(usize, String)> = Vec::new();
+        for (at, gem) in gems.iter().enumerate() {
+            for rel in &gem.files {
+                let boot = !gem.lazy.contains(rel);
+                if !walked.insert((at, rel.clone(), boot)) {
+                    continue;
+                }
+                let Ok(text) = vfs.read_to_string(&gem.installed.join(rel)) else { continue };
+                if !text.contains("require") && !text.contains("autoload") {
+                    continue;
+                }
+                let text = super::ruby_conditions::settled_for(&text, gem.spinel_only).unwrap_or(text);
+                for load in loads(&text).loads.into_iter().filter(|load| !load.relative) {
+                    let feature = load.feature.trim_end_matches(".rb").to_string();
+                    if !in_lib(&feature) {
+                        continue;
+                    }
+                    let held = owners.entry(feature.clone()).or_insert_with(|| {
+                        (0..gems.len()).filter(|i| carries_lib[*i] && vfs.exists(&gems[*i].installed.join(file_of(&feature)))).collect()
+                    });
+                    // Its own file first, which its walk has followed.
+                    if held.contains(&at) {
+                        continue;
+                    }
+                    let Some(&owner) = held.first() else { continue };
+                    // Not only within one gem: Zeitwerk defers to any `.rb` path's autoload, whether or not the file is read.
+                    if boot && load.feature.ends_with(".rb") && let Some(constant) = &load.constant {
+                        named.push((owner, constant.clone()));
+                    }
+                    let boot = boot && load.constant.is_none() && load.method.is_none();
+                    let rel = file_of(&feature);
+                    let reached = gems[owner].files.contains(&rel) && !(boot && gems[owner].lazy.contains(&rel));
+                    if !reached && asked.insert((owner, boot, feature.clone())) {
+                        wanted.entry((owner, boot)).or_default().push(feature);
+                    }
+                }
+            }
+        }
+        for (owner, constant) in named {
+            gems[owner].reserved.insert(constant);
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        for ((owner, boot), features) in wanted {
+            let gem = &mut gems[owner];
+            let native = native.entry(owner).or_insert_with(|| native_features(vfs, &crate::i18n::gems::gem_roots(vfs, dir), lock, &gem.name));
+            let Ok(more) = required_files(vfs, &gem.installed, &gem.name, Some(&features), &|feature| native.contains(feature)) else { continue };
+            for rel in more.files {
+                if boot && more.at_boot.contains(&rel) {
+                    gem.lazy.remove(&rel);
+                } else if !gem.files.contains(&rel) {
+                    gem.lazy.insert(rel.clone());
+                }
+                gem.files.insert(rel);
+            }
+            if boot {
+                gem.reserved.extend(more.reserved);
+            }
+        }
+    }
 }
 
 /// A framework gem's record models, mounted from its installed source when
@@ -169,6 +259,7 @@ pub(super) fn framework_models<V: Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Optio
         }
     }
     (!files.is_empty()).then(|| SourceGem {
+        name: name.to_string(),
         mount: dir.join(MOUNT).join(format!("{name}-{version}")),
         installed,
         files,
@@ -1421,6 +1512,35 @@ require \"#{dir}/gone\"
         // Each autoloaded, from a path with no `.rb`, which Zeitwerk reads as a feature name is.
         let lazy: Vec<_> = gems[0].lazy.iter().map(|p| p.display().to_string()).collect();
         assert_eq!(lazy, vec!["lib/widgets/codec/json.rb", "lib/widgets/codec/oj.rb"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_path_autoload_of_another_gems_file_reserves_its_constant() {
+        let root = std::env::temp_dir().join(format!("rh-source-gems-autoload-across-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |path: &str, text: &str| {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        };
+        write("app/.bundle/config", "---\nBUNDLE_PATH: \"vendor/bundle\"\n");
+        let gems = "app/vendor/bundle/ruby/3.4.0/gems";
+        write(
+            &format!("{gems}/shelves-1.0/lib/shelves.rb"),
+            "module Shelf\n  autoload :Box, \"shelf/box.rb\"\n  autoload :Card, \"shelf/card\"\nend\n",
+        );
+        write(&format!("{gems}/boxes-1.0/lib/boxes.rb"), "module Boxes; end\n");
+        write(&format!("{gems}/boxes-1.0/lib/shelf/box.rb"), "module Shelf; class Box; end; end\n");
+        write(&format!("{gems}/boxes-1.0/lib/shelf/card.rb"), "module Shelf; class Card; end; end\n");
+        let lock = Lockfile::parse("GEM\n  remote: https://rubygems.org/\n  specs:\n    boxes (1.0)\n    shelves (1.0)\n\nDEPENDENCIES\n  boxes\n  shelves\n");
+        let dir = root.join("app");
+        let vfs = crate::vfs::FsVfs::new();
+        let mut gems = resolve(&vfs, &dir, Some(&lock), &["boxes".to_string(), "shelves".to_string()]).unwrap();
+        reach_across(&vfs, &dir, Some(&lock), &mut gems);
+        let reserved: Vec<&String> = gems.iter().flat_map(|gem| gem.reserved()).collect();
+        assert_eq!(reserved, ["Shelf::Box"]);
+        assert!(!gems[0].loaded_at_boot(&gems[0].mount.join("lib/shelf/box.rb")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -71,7 +71,8 @@ fn refused(path: &str, source: &str) {
 /// `Struct.new(*KEYS)` reads `KEYS` only as a frozen literal the body writes
 /// once: written again (`KEYS += …`, Ruby's members are `[:left, :right]`)
 /// or changed in place through another name (Ruby's are `[:right]`), the
-/// literal is not what `Struct.new` reads.
+/// literal is not what `Struct.new` reads. `class ::Gizmo` in the body writes
+/// the same `KEYS`; `class Gizmo` there is `Gizmo::Gizmo`, with its own.
 #[test]
 fn a_splat_of_a_constant_written_again_or_changed_through_another_name_is_refused() {
     refused(
@@ -82,6 +83,16 @@ fn a_splat_of_a_constant_written_again_or_changed_through_another_name_is_refuse
         "app/models/gizmo.rb",
         "class Gizmo\n  KEYS = [:left]\n  OTHER = KEYS\n  OTHER.replace([:right])\n\n  Pair = Struct.new(*KEYS) do\n    def both = members\n  end\nend\n",
     );
+    let inside = |class: &str| {
+        format!(
+            "class Gizmo\n  KEYS = %i[left].freeze\n\n  {class}\n    KEYS = %i[right].freeze\n  end\n\n  Pair = Struct.new(*KEYS) do\n    def both = members\n  end\nend\n"
+        )
+    };
+    refused("app/models/gizmo.rb", &inside("class ::Gizmo"));
+    emit_and_run::real_blog()
+        .write("app/models/gizmo.rb", &inside("class Gizmo"))
+        .run_ruby("got = Gizmo::Pair.new(1).both\nraise got.inspect unless got == [:left]\n")
+        .assert_passes();
 }
 
 /// A Struct member is not an instance variable in Ruby: an `initialize` that

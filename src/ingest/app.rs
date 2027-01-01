@@ -992,6 +992,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             auto_sourced.push(gem.clone());
         }
     }
+    super::source_gems::reach_across(vfs, dir, lock.as_ref(), &mut source_gems);
     // One walk of an unchanging tree: remember what each path answered.
     let cached_vfs = crate::vfs::CachedVfs::new(vfs);
     let framework_libs = super::source_gems::framework_libs(vfs, dir, lock.as_ref());
@@ -4939,7 +4940,6 @@ end
     // concern (before the splice carries both to the includer) or on
     // the controller that called it directly.
     super::allow_browser::lower_allow_browser(&mut app);
-    super::controller_csp::expand(&mut app);
     super::rate_limit::lower_rate_limit(&mut app, rate_limit_stores.clone(), &const_resolver.for_sources(&sources), &sources);
     // The concern that wraps the pagy gem's `pagy` in a bounds check.
     super::pagy::lower_pagy(&mut app)?;
@@ -5009,6 +5009,7 @@ end
     super::render_gaps::report(&app);
     // After the splice: a concern's `included do` may add one.
     super::controller_etag::expand(&mut app);
+    super::controller_csp::expand(&mut app);
     super::rescue_from_lists::expand(&mut app);
     super::delegate_missing::expand(&mut app);
     // After the splice and the macros: a concern's action, or one a macro synthesizes, gates its permit too.
@@ -9632,12 +9633,22 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     // A block-form filter goes back to being what a
                     // controller's own is: an `Unknown` item holding the
                     // call, which `block_form_filter` lowers and
-                    // `build_sourced_filter_chain` chains.
-                    let crate::expr::ExprNode::Send { method, .. } = &*call.node else { continue };
+                    // `build_sourced_filter_chain` chains. Guarded concern
+                    // `content_security_policy` calls arrive wrapped in an
+                    // `ExprNode::If` so `controller_csp` can decide them
+                    // against each includer's inheritance chain.
+                    let method = match &*call.node {
+                        crate::expr::ExprNode::Send { method, .. } => method,
+                        crate::expr::ExprNode::If { then_branch, .. } => {
+                            let crate::expr::ExprNode::Send { method, .. } = &*then_branch.node else { continue };
+                            method
+                        }
+                        _ => continue,
+                    };
                     // A concern a superclass has runs its block there
                     // alone: registered here again, its handler would go
-                    // ahead of the superclass's own.
-                    if method.as_str() == "rescue_from" && hooked_above.contains(module) {
+                    // ahead of the superclass's own (or run a CSP block twice).
+                    if matches!(method.as_str(), "rescue_from" | "content_security_policy") && hooked_above.contains(module) {
                         continue;
                     }
                     filters.push((*at, module.clone(), ControllerBodyItem::Unknown {
@@ -11483,11 +11494,11 @@ pub(super) const CSP_DIRECTIVES: &[&str] = &[
     "img_src",
     "manifest_src",
     "media_src",
-    "navigate_to",
     "object_src",
     "plugin_types",
     "prefetch_src",
     "report_uri",
+    "require_sri_for",
     "require_trusted_types_for",
     "sandbox",
     "script_src",
@@ -11500,54 +11511,6 @@ pub(super) const CSP_DIRECTIVES: &[&str] = &[
     "upgrade_insecure_requests",
     "worker_src",
 ];
-
-/// The message `csp_block_is_unrecognized`'s SENDER (`report_unrecognized_
-/// controller_macros` below) records for a `content_security_policy` block
-/// this module cannot read — kept as a constant so
-/// `project::futamura_whole_route`'s gap filter and this recorder can't
-/// drift apart. See that filter's doc comment for why the message, not the
-/// `IngestError` variant, is what tells the two kinds of record apart: both
-/// are `IngestError::Unsupported`, and only one of them blocks a route.
-pub(crate) const CSP_DIVERGENCE_MESSAGE: &str =
-    "content_security_policy: not emitted, the lowered app sends no CSP header";
-
-/// Is `blk` a `content_security_policy` block roundhouse can read well
-/// enough to know it does nothing but build a policy object — every
-/// statement a direct call on the block's own parameter, naming a known
-/// CSP directive, with symbol/string/simple-literal arguments? Rails'
-/// directive builders are themselves not modelled (the lowered app sends
-/// no `Content-Security-Policy` header either way — tracked as a
-/// TEMPORARY divergence on rubys/roundhouse#58 until CSP is modelled), so
-/// this is never about faithfully building the policy; it's about telling
-/// a block this predictable (no conditionals, no dynamic nonce generator,
-/// no method-call argument) apart from one that might be doing something
-/// this ingest gap would otherwise hide without a trace.
-pub(crate) fn csp_block_is_recognized(blk: &crate::expr::Expr) -> bool {
-    use crate::expr::ExprNode;
-    let ExprNode::Lambda { params, rest_param, block_param, extra_params, body, .. } = &*blk.node
-    else {
-        return false;
-    };
-    if rest_param.is_some() || block_param.is_some() || !extra_params.is_empty() {
-        return false;
-    }
-    let [p] = params.as_slice() else { return false };
-    fn stmt_ok(stmt: &crate::expr::Expr, param: &crate::ident::Symbol) -> bool {
-        use crate::expr::ExprNode;
-        let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*stmt.node
-        else {
-            return false;
-        };
-        let ExprNode::Var { name, .. } = &*recv.node else { return false };
-        name == param
-            && CSP_DIRECTIVES.contains(&method.as_str())
-            && args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { .. }))
-    }
-    match &*body.node {
-        ExprNode::Seq { exprs } => exprs.iter().all(|s| stmt_ok(s, p)),
-        _ => stmt_ok(body, p),
-    }
-}
 
 fn refuse_unread_filter_guards(app: &App) -> super::IngestResult<()> {
     let mut reported = crate::det::HashSet::default();
@@ -11574,6 +11537,25 @@ fn refuse_unread_filter_guards(app: &App) -> super::IngestResult<()> {
 /// `check --continue` lists it and the coverage note names it. Filters
 /// were typed at ingest, concern-exported macros were expanded above,
 /// and block-form filters carry a block, so none of those reach here.
+fn contains_csp_class_call(expr: &crate::expr::Expr) -> bool {
+    if expr.nested_def().is_some() {
+        return false;
+    }
+    if let crate::expr::ExprNode::Send { recv, method, .. } = &*expr.node
+        && method.as_str() == "content_security_policy"
+        && recv.as_ref().is_none_or(|r| matches!(&*r.node, crate::expr::ExprNode::SelfRef))
+    {
+        return true;
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |child| {
+        if !found && contains_csp_class_call(child) {
+            found = true;
+        }
+    });
+    found
+}
+
 fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::det::HashSet<crate::ident::ClassId>) {
     use crate::ControllerBodyItem;
     use crate::expr::ExprNode;
@@ -11596,11 +11578,35 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
                 .map(|s| s.path.clone())
                 .unwrap_or_else(|| controller.name.0.as_str().to_string())
         };
+        let controller_file = if !controller.parent_span.is_synthetic() {
+            Some(file_of(controller.parent_span.file))
+        } else {
+            controller
+                .actions()
+                .find(|a| !a.name_span.is_synthetic())
+                .map(|a| file_of(a.name_span.file))
+        };
         let mut scope_consts = super::controller::ScopeConsts::for_controller(controller);
         for item in &controller.body {
             let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
             super::controller::record_expr_scope_const(expr, Some(&controller.name), &mut scope_consts);
             let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node else {
+                if let ExprNode::Send { recv: Some(r), method, .. } = &*expr.node
+                    && matches!(&*r.node, ExprNode::SelfRef)
+                    && method.as_str() == "content_security_policy"
+                {
+                    report(
+                        expr.span,
+                        controller_file.clone().unwrap_or_else(|| file_of(expr.span.file)),
+                        "controller class-body macro not recognized: `content_security_policy` (its effect is dropped from the output)".to_string(),
+                    );
+                } else if !matches!(&*expr.node, ExprNode::Send { .. }) && contains_csp_class_call(expr) {
+                    report(
+                        expr.span,
+                        controller_file.clone().unwrap_or_else(|| file_of(expr.span.file)),
+                        "controller class-body `content_security_policy` under a condition is not modelled (its effect is dropped from the output)".to_string(),
+                    );
+                }
                 continue;
             };
             let unread_rescue = method.as_str() == "rescue_from" && !super::rescue_from_lists::reads(expr);
@@ -11649,31 +11655,6 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
                         .is_some()
                         || super::controller::next_restructure_refusal(expr)));
                 if claimed {
-                    continue;
-                }
-                // INTERIM (rubys/roundhouse#58, CSP option 2): a BARE
-                // `content_security_policy do |p| … end` whose
-                // directives this ingest can read is a recorded
-                // DIVERGENCE, not a blocking gap — see
-                // `csp_block_is_recognized` and
-                // `CSP_DIVERGENCE_MESSAGE`. `args.is_empty()` excludes
-                // `content_security_policy only: :player do …`: Rails
-                // scopes that policy to one action, which this ingest
-                // does not model at all (every action on the
-                // controller would wrongly get the same policy, or
-                // none), so it keeps today's gap regardless of how
-                // plain the block is. Anything stranger (a dynamic
-                // directive, conditionals, other code in the block)
-                // also keeps today's gap below, unchanged.
-                if method.as_str() == "content_security_policy"
-                    && args.is_empty()
-                    && block.as_ref().is_some_and(csp_block_is_recognized)
-                {
-                    // The policy is the runtime's own by decision, so the survey alone lists it.
-                    survey::record(&IngestError::Unsupported {
-                        file: file_of(expr.span.file),
-                        message: CSP_DIVERGENCE_MESSAGE.to_string(),
-                    });
                     continue;
                 }
                 report(
@@ -22691,6 +22672,7 @@ fn extract_config_shard_resolver(
                 construct: "shard_resolver".to_string(),
                 detail: "config.active_record.shard_resolver is set under a condition or more than once, and the emitted application would take the first as it stands".to_string(),
                 warning: false,
+                spinel_and_ruby: false,
             }),
         );
     }
@@ -23199,6 +23181,7 @@ fn extract_config_shard_resolver(
                     "config.active_record.shard_resolver captures lexical binding `{var}` that cannot be preserved"
                 ),
                 warning: false,
+                spinel_and_ruby: false,
             }),
         );
     }
@@ -23366,6 +23349,7 @@ fn extract_config_ru_url_map(
                                     "config.ru Rack::URLMap references lexical binding `{var}` that cannot be preserved"
                                 ),
                                 warning: false,
+                                spinel_and_ruby: false,
                             }),
                         );
                     }

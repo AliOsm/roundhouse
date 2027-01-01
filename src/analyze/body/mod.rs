@@ -2939,6 +2939,7 @@ impl<'a> BodyTyper<'a> {
                                 })
                                 .cloned()
                                 .or_else(|| const_resolution::core_value_constant_type(name.0.as_str()))
+                                .or_else(|| const_resolution::runtime_value_constant_type(name.0.as_str()))
                                 .or_else(|| {
                                     const_resolution::is_core_runtime_namespace(name.0.as_str())
                                         .then(|| Ty::Class { id: name, args: vec![].into() })
@@ -2987,6 +2988,12 @@ impl<'a> BodyTyper<'a> {
                         let value = value.or_else(|| match (&self.typed_constants, &expr.ty) {
                             (None, Some(ty)) if !matches!(ty, Ty::Var { .. }) => Some(ty.clone()),
                             _ => None,
+                        });
+                        // A runtime value (`Mime::ALL` in a view), after the first pass's answer so an app's own constant keeps shadowing it once lowered.
+                        let value = value.or_else(|| {
+                            (path.len() > 1)
+                                .then(|| const_resolution::runtime_value_constant_type(written_class_id(path).0.as_str()))
+                                .flatten()
                         });
                         // Otherwise retain the written class path, but
                         // never guess another class by its suffix.
@@ -5024,9 +5031,17 @@ impl<'a> BodyTyper<'a> {
                     && matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
                     && matches!(recv_ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Errors")
                     && block.is_none()
-                    && crate::lower::errors_add::import_grounds(method.as_str(), args, &|id| self.classes.get(id).is_some_and(|c| c.table.is_some()))
                 {
-                    return crate::lower::errors_index::error_array_ty();
+                    if crate::lower::errors_add::import_grounds(method.as_str(), args, &|id| self.classes.get(id).is_some_and(|c| c.table.is_some())) {
+                        return crate::lower::errors_index::error_array_ty();
+                    }
+                    if crate::lower::errors_add::is_standalone_errors_arg(method.as_str(), args) {
+                        return if method.as_str() == "merge!" {
+                            Ty::Class { id: ClassId(Symbol::from("ActiveModel::Errors")), args: vec![].into() }
+                        } else {
+                            crate::lower::errors_index::error_array_ty()
+                        };
+                    }
                 }
                 if method.as_str() == "[]"
                     && matches!(dispatched, Ty::Var { .. } | Ty::Untyped)

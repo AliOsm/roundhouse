@@ -208,11 +208,13 @@ fn anonymous_keywords_and_runtime_guards_are_honest_target_boundaries() {
             // method body it is not a gate there; in a constant initializer,
             // which runs while the program loads, it still is.
             // So too for `defined?(@@missing)`.
+            // Spinel keeps a global of the program's own as Ruby does, but not a write of `$stdout`.
             // Spinel carries class variables as Ruby does (its test/class_var_* suite).
             if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby)
                 || (matches!(target, BuildTarget::Spinel)
                     && (construct == "anonymous keyword forwarding"
                         || construct.starts_with("class variable")
+                        || source.contains("$rh_")
                         || source.contains("def call; defined?(@@missing)")
                         || source.contains("def self.call; defined?(MissingPr197)")))
             {

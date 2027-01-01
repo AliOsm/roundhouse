@@ -11,8 +11,10 @@
 //! So each round's movement is watched per entry, and an entry that
 //! oscillates is pinned to the join of the values it moves between:
 //!
-//! - moved back to the value it held before its last move (a 2-cycle):
-//!   the join of the two;
+//! - moved back [`RETURNS`] times to the value it held before its last
+//!   move (a 2-cycle): the join of the two. Not at the first: a round can
+//!   type a call wrongly while its receiver is still unknown, and the
+//!   next round takes that back;
 //! - moved in [`STREAK`] consecutive rounds, or [`MOVES_SLACK`] more
 //!   rounds than that in all (a longer cycle, or a recursive type that
 //!   the size bound reshapes each round, or every other round, without it
@@ -42,6 +44,9 @@ use super::{body, fixpoint_bound};
 /// Consecutive rounds an entry may move before it is widened. A fact
 /// travelling down a call chain moves each entry on it once or twice.
 const STREAK: usize = 4;
+
+/// Moves back to the value before the last that make a 2-cycle, fewer than [`STREAK`] so that it is joined uncut.
+const RETURNS: usize = 2;
 
 /// Containers a widened entry keeps.
 const WIDEN_DEPTH: usize = 4;
@@ -79,6 +84,8 @@ struct Track<T> {
     streak: usize,
     /// Every move it has made.
     moves: usize,
+    /// The moves that went back to `before`.
+    returns: usize,
     /// The join it is pinned to, and the depth it is cut to if widened.
     pinned: Option<(T, Option<usize>)>,
 }
@@ -241,6 +248,7 @@ impl<K: Clone + Eq + std::hash::Hash, V: Joinable> Entries<K, V> {
                 last: 0,
                 streak: 0,
                 moves: 0,
+                returns: 0,
                 pinned: None,
             });
             track.streak = if track.last + 1 == seen {
@@ -250,7 +258,8 @@ impl<K: Clone + Eq + std::hash::Hash, V: Joinable> Entries<K, V> {
             };
             track.last = seen;
             track.moves += 1;
-            let back = &track.before == value;
+            track.returns += usize::from(&track.before == value);
+            let back = track.returns >= RETURNS && &track.before == value;
             let depth = widen_depth(track.streak.max(track.moves.saturating_sub(MOVES_SLACK)));
             let pinned_depth = track.pinned.as_ref().map(|(_, d)| *d);
             // Not pinned again at the depth it already has: only a 2-cycle
@@ -414,13 +423,23 @@ mod tests {
             Ty::Int,
             nilable(Ty::Int),
             Ty::Int,
+            nilable(Ty::Int),
         ]);
-        assert_eq!(held[0], nilable(Ty::Int));
+        assert_eq!(held[..2], [nilable(Ty::Int), Ty::Int]);
         assert_eq!(
-            held[1..],
+            held[2..],
             [nilable(Ty::Int), nilable(Ty::Int), nilable(Ty::Int)]
         );
         assert_eq!((entries.cycles, entries.widened), (1, 0));
+    }
+
+    // A round typed a call as another class's method of the name, and the next took it back.
+    #[test]
+    fn an_entry_taking_back_one_rounds_arm_is_not_pinned() {
+        let hash = Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) };
+        let (held, entries) = rounds(&[Ty::Str, body::union_of(Ty::Str, hash), Ty::Str, Ty::Str, Ty::Str]);
+        assert_eq!(held[1..], [Ty::Str, Ty::Str, Ty::Str]);
+        assert_eq!((entries.cycles, entries.widened), (0, 0));
     }
 
     // A fact arriving down a long call chain answers one more unknown arm each round, more rounds in a row than a

@@ -28,7 +28,7 @@ mod decimal_columns;
 mod frozen_literals;
 mod inverse_seating;
 mod library;
-pub(crate) use library::{is_view_helper_element, is_view_helper_markup};
+pub(crate) use view_helpers::{is_view_helper_element, is_view_helper_markup};
 mod par_render;
 pub(crate) use library::{install_lookup_indexes, UserInputTrackingGuard};
 pub(crate) use library::app_presents_time_zoned;
@@ -46,6 +46,7 @@ pub mod shake;
 mod shared;
 pub mod source_markers;
 mod type_hints;
+mod view_helpers;
 
 /// Render a `Ty` to its RBS string form (`String`, `Array[Comment]`,
 /// `Article`, `Integer?`). Re-exported for non-emit consumers — e.g. the
@@ -963,6 +964,7 @@ fn lower_controllers_for_spinel_slice(
             concern_spliced_actions: Some(&app.concern_spliced_actions),
             // Not `has`: its railtie runs only where Bundler requires it.
             jbuilder_loaded: app.gem_lock.as_ref().map(|lock| lock.loads_in_production("jbuilder")),
+            app_defines_fields: Some(crate::lower::view_to_library::app_defines_fields_helper(app)),
         },
         Some(&relation_arg_slots),
     );

@@ -1049,13 +1049,35 @@ impl<'a> BodyTyper<'a> {
                 }
             }
         }
-        // `fields_for "loan[cards][0]", card do |f|` on nothing: the stock builder, over the record given, or the one its
-        // first argument is.
-        if method.as_str() == "fields_for"
+        // `fields_for "loan[cards][0]", card do |f|` or `fields :scope, model: card do |f|`
+        // on nothing: the stock builder, over the record given, or the one its
+        // first argument (or `model:` keyword for `fields`) is.
+        // Skip `fields` when the application defines its own `fields` helper so
+        // its block parameter keeps the helper's yield type.
+        let app_defined_fields = method.as_str() == "fields"
+            && self.classes().get(&ClassId(Symbol::from("ActionView::Base"))).is_some_and(|av| {
+                av.source_instance_methods.contains(method)
+                    || av.includes.iter().any(|m| {
+                        self.classes()
+                            .get(m)
+                            .is_some_and(|c| c.source_instance_methods.contains(method))
+                    })
+            });
+        if matches!(method.as_str(), "fields_for" | "fields")
+            && !app_defined_fields
             && recv_ty.is_none_or(|ty| matches!(ty, Ty::Class { id, .. } if id.0.as_str() == "ActionView::Base"))
             && let Some(name) = params.first()
         {
-            let record = args.get(1).filter(|a| !matches!(&*a.node, ExprNode::Hash { .. })).or(args.first());
+            let record = if method.as_str() == "fields" {
+                args.iter().find_map(|a| match &*a.node {
+                    ExprNode::Hash { entries, .. } => entries.iter().find_map(|(k, v)| {
+                        matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "model").then_some(v)
+                    }),
+                    _ => None,
+                })
+            } else {
+                args.get(1).filter(|a| !matches!(&*a.node, ExprNode::Hash { .. })).or(args.first())
+            };
             let record = record.and_then(|r| r.ty.as_ref()).map(super::narrowing::remove_nil).filter(|ty| matches!(ty, Ty::Class { .. }));
             let id = ClassId(Symbol::from("ActionView::Helpers::FormBuilder"));
             new_ctx.local_bindings.insert(name.clone(), Ty::Class { id, args: record.into_iter().collect() });
@@ -1404,6 +1426,9 @@ impl<'a> BodyTyper<'a> {
         // A Promise's `then` yields its value, not the Promise (Kernel's).
         if method.as_str() == "then" && let Some(value) = crate::analyze::promise::value_of(recv_ty) {
             return Some(vec![value.clone()]);
+        }
+        if matches!(method.as_str(), "with" | "then") && let Some(held) = crate::analyze::pool::held_by(recv_ty) {
+            return Some(vec![held.clone()]);
         }
         if matches!(recv_ty, Ty::Class { id, .. } if id.0.as_str() == PARAM_VALUE) {
             return match method.as_str() {
@@ -2451,6 +2476,22 @@ impl<'a> BodyTyper<'a> {
                 _ => {}
             }
         }
+        if let Some(held) = recv_ty.and_then(crate::analyze::pool::held_by) {
+            match method.as_str() {
+                "with" | "then" => return block_ret.cloned().unwrap_or(Ty::Untyped),
+                "checkout" => return held.clone(),
+                _ => {}
+            }
+        }
+        if method.as_str() == "new"
+            && !instance_receiver
+            && let Some(Ty::Class { id, .. }) = recv_ty
+            && id.0.as_str() == crate::analyze::pool::CLASS
+            && self.classes().contains_key(&ClassId(Symbol::from("ConnectionPool::PoolShuttingDownError")))
+            && let Some(held) = block_ret
+        {
+            return crate::analyze::pool::of(held.clone());
+        }
         // A model class's own `create` / `create!` of an Array of attribute Hashes, unless the app defines it.
         if !instance_receiver
             && creates_rows(method, args)
@@ -2513,6 +2554,7 @@ impl<'a> BodyTyper<'a> {
         if let Some(Ty::Class { id, .. }) = recv_ty {
             if id.0.as_str() == "ActiveModel::Errors"
                 && crate::lower::errors_index::ERROR_ITERATORS.contains(&method.as_str())
+                && (method.as_str() != "partition" || block_ret.is_some())
                 && !self.classes().get(id).is_some_and(|c| c.instance_methods.contains_key(method))
             {
                 let as_array = Ty::Array {
@@ -2829,8 +2871,32 @@ impl<'a> BodyTyper<'a> {
         if let Some(t) = self.block_value_return(recv_ty, method, block_ret) {
             return t;
         }
-        if method.as_str() == "transaction"
+        let source_defined_class_method = |ty: Option<&Ty>, name: &Symbol| {
+            let Some(Ty::Class { id, .. }) = ty else { return false };
+            let mut current = Some(id.clone());
+            for _ in 0..32 {
+                let Some(cid) = current else { break };
+                let Some(cls) = self.classes().get(&cid) else { break };
+                if cls.source_class_methods.contains(name)
+                    || cls.includes.iter().any(|m| {
+                        self.classes()
+                            .get(m)
+                            .is_some_and(|c| c.source_class_methods.contains(name))
+                    })
+                {
+                    return true;
+                }
+                current = cls.parent.clone();
+            }
+            false
+        };
+        if matches!(method.as_str(), "transaction" | "while_preventing_writes")
             && matches!(recv_ty, Some(Ty::Class { .. }))
+            && (method.as_str() == "transaction"
+                || (!instance_receiver
+                    && !source_defined_class_method(recv_ty, method)
+                    && (self.is_model_class(recv_ty)
+                        || matches!(recv_ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveRecord::Base"))))
         {
             if let Some(ret) = block_ret {
                 if !matches!(ret, Ty::Var { .. }) {
@@ -3655,6 +3721,12 @@ impl<'a> BodyTyper<'a> {
                 if method.as_str() == "new"
                     && self.classes().get(id).is_some_and(|c| c.is_module && c.source_class_methods.is_empty() && c.source_instance_methods.is_empty())
                 {
+                    return unknown();
+                }
+                // `Rack::QueryParser` is registered for its error hierarchy only;
+                // block universal `.new` so even aliased `k = Rack::QueryParser; k.new(...)`
+                // stays refused alongside `diagnostics::query_parser_uses`.
+                if method.as_str() == "new" && id.0.as_str() == "Rack::QueryParser" {
                     return unknown();
                 }
                 if method.as_str() == "new" {
