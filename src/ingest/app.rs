@@ -981,12 +981,6 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         && (vfs.exists(&dir.join("db/queue_schema.rb")) || primary_schema_has(vfs, dir, named_schema.primary.as_ref(), "solid_queue_jobs")))
         .then(|| super::source_gems::framework_models(vfs, dir, lock.as_ref(), "solid_queue"))
         .flatten();
-    if solid_queue_models.is_none() && has_jobs(vfs, dir) && effective_queue_adapter(vfs, dir).as_deref() == Some("solid_queue") {
-        let detail = "its jobs wait in the process that sends them, not in solid_queue's tables: a restart loses them, and no other process runs them";
-        let mut d = crate::diagnostic::Diagnostic::unsupported(crate::span::Span::synthetic(), None, "solid_queue", detail.to_string());
-        d.severity = crate::diagnostic::Severity::Warning;
-        super::prism::push(d);
-    }
     let solid_queue_root = solid_queue_models.as_ref().and_then(|gem| gem.mount.strip_prefix(dir).ok().map(|m| m.join("app")));
     source_gems.extend(solid_queue_models);
     // Not fatal for an automatic one: the gem stays a reported boundary, as it was.
@@ -4542,6 +4536,21 @@ end
     if app.gem_lock.as_ref().is_some_and(|lock| lock.has("solid_cache")) {
         let has_table = |name: &str| app.schema.tables.keys().any(|table| table.as_str() == name);
         app.solid_cache = super::solid_cache::read(vfs, dir, &app.databases, &has_table);
+    }
+    if !app.models.iter().any(|m| m.name.0.as_str() == "SolidQueue::Job") && has_jobs(vfs, dir) {
+        // ApplicationJob's own adapter is every environment's.
+        let own = application_job_queue_adapter(vfs, dir);
+        let every = own.as_ref().is_some_and(|o| o.as_deref() == Some("solid_queue"));
+        if every || own.is_none_or(|o| o == read_queue_adapter(vfs, dir)) {
+            let has_table = |name: &str| app.schema.tables.keys().any(|table| table.as_str() == name);
+            let (configs, refused) = super::solid_queue::read(vfs, dir, &app.databases, every, jobs_say(vfs, dir, "limits_concurrency"), &has_table);
+            app.solid_queue = configs;
+            for why in refused {
+                let mut d = crate::diagnostic::Diagnostic::unsupported(crate::span::Span::synthetic(), None, "solid_queue", why);
+                d.severity = crate::diagnostic::Severity::Warning;
+                super::prism::push(d);
+            }
+        }
     }
     // The after_initialize callbacks (read before the source snapshot):
     // applied once every library class exists, so a reopen finds its module.
@@ -21868,6 +21877,16 @@ fn has_jobs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
         })
 }
 
+/// Whether a line of `app/jobs` starts with `word`.
+fn jobs_say<V: Vfs + ?Sized>(vfs: &V, dir: &Path, word: &str) -> bool {
+    let jobs = dir.join("app/jobs");
+    vfs.is_dir(&jobs)
+        && read_rb_files(vfs, &jobs)
+            .unwrap_or_default()
+            .iter()
+            .any(|file| vfs.read(file).is_ok_and(|text| String::from_utf8_lossy(&text).lines().any(|line| line.trim_start().starts_with(word))))
+}
+
 /// Whether the app's own code, or a source gem's, writes `SolidQueue::`, or a call that solid_queue sends to its records.
 fn names_solid_queue<V: Vfs + ?Sized>(vfs: &V, dir: &Path, source_gems: &[super::source_gems::SourceGem]) -> bool {
     let mut dirs: Vec<PathBuf> = ["app", "lib", "config"].iter().map(|d| dir.join(d)).collect();
@@ -21916,6 +21935,10 @@ fn read_queue_adapter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<String> {
 /// before ingest: ApplicationJob's own literal `self.queue_adapter =`, the
 /// last one winning, over the config files'.
 fn effective_queue_adapter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<String> {
+    application_job_queue_adapter(vfs, dir).unwrap_or_else(|| read_queue_adapter(vfs, dir))
+}
+
+fn application_job_queue_adapter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<Option<String>> {
     let mut set: Option<Option<String>> = None;
     if let Ok(source) = vfs.read(&dir.join("app/jobs/application_job.rb")) {
         let parsed = super::prism::parse_silent(&source);
@@ -21940,7 +21963,7 @@ fn effective_queue_adapter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<Strin
             }
         }
     }
-    set.unwrap_or_else(|| read_queue_adapter(vfs, dir))
+    set
 }
 
 /// `self.queue_adapter = :name` in `ApplicationJob`'s class body. Rails

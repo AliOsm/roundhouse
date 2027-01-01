@@ -581,6 +581,9 @@ pub struct App {
     /// The environments whose `Rails.cache` is solid_cache's store.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub solid_cache: Vec<SolidCacheConfig>,
+    /// The environments whose jobs are kept in solid_queue's tables, for an app that carries none of its models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub solid_queue: Vec<SolidQueueConfig>,
     /// Model names whose attachment sgid the app resolves even when
     /// its SIGNATURE fails — campfire's `%w[ User ]`, read by
     /// [`crate::ingest::on_load_reopen`] from the `from_node` reopen
@@ -2038,6 +2041,7 @@ impl App {
             cable_redis: None,
             cable_solid: None,
             solid_cache: Vec::new(),
+            solid_queue: Vec::new(),
             attachable_unsigned_models: Vec::new(),
             pending_attachment_on_load: Vec::new(),
             load_hook_class_macros: Vec::new(),
@@ -2336,6 +2340,17 @@ pub struct SolidCacheConfig {
     pub max_size: i64,
     pub max_entries: i64,
     pub batch: i64,
+}
+
+/// One environment's solid_queue: where its tables are, and what config/queue.yml and config/recurring.yml ask of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SolidQueueConfig {
+    pub env: String,
+    /// The SQLite file of the database `config.solid_queue.connects_to` names; `None` for the app's own.
+    pub database_file: Option<String>,
+    pub threads: i64,
+    /// The period and offset, in seconds, of a recurring task that runs `SolidQueue::Job.clear_finished_in_batches`.
+    pub clears_finished: Option<(f64, f64)>,
 }
 
 /// `config/cable.yml`'s production `adapter: solid_cable` settings, as
