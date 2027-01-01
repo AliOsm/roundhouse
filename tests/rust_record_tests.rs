@@ -281,8 +281,8 @@ fn nullable_belongs_to_round_trips_with_and_without_query_optimization() {
 use app::{db::{Db, setup_test_db}, models::{Article, Link, Note, Tag}, schema_sql::CREATE_TABLES};
 fn main() {
     setup_test_db(CREATE_TABLES);
-    Db::exec("INSERT INTO articles (id, title) VALUES (7, 'post')");
-    Db::exec("INSERT INTO notes (id, article_id) VALUES (1, NULL), (2, 7), (3, 99)");
+    Db::exec("INSERT INTO articles (id, title) VALUES (0, 'zero'), (7, 'post')");
+    Db::exec("INSERT INTO notes (id, article_id) VALUES (1, NULL), (2, 7), (3, 99), (4, 0)");
     Db::exec("INSERT INTO tags (id, article_id) VALUES (1, 7)");
     Db::exec("INSERT INTO links (id, article_id) VALUES (1, 7)");
     let mut note = Note::find(1);
@@ -293,6 +293,10 @@ fn main() {
     assert!(!note.valid_pred());
     assert_eq!(Note::find(2).article().unwrap().id(), 7);
     assert!(Note::find(3).article().is_none());
+    let mut imported = Note::find(4);
+    assert_eq!(imported.article_id(), Some(0));
+    assert_eq!(imported.article().unwrap().id(), 0);
+    assert!(imported.valid_pred());
     note.set_index("article_id", 7);
     assert_eq!(note.article_id(), Some(7));
     note.set_article(None);
@@ -308,6 +312,9 @@ fn main() {
     let link = Link::find(1);
     assert_eq!(link.article_id(), 7);
     assert_eq!(link.article().unwrap().id(), 7);
+    let mut cleared = link;
+    cleared.set_article(None);
+    assert!(cleared.article().is_none());
 }
 "#).unwrap();
         let output = Command::new("cargo").args(["run", "--quiet", "--bin", "association"])

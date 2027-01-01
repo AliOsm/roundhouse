@@ -440,8 +440,13 @@ pub(super) fn push_validate_method(
                             classes: polymorphic_targets.iter().map(|t| t.0.as_str().to_string()).collect(),
                         }
                     };
+                    // A stored zero is a valid key when the slot can hold nil.
+                    let nil_slot = held.as_ref().or_else(|| {
+                        (!*polymorphic && super::associations::nullable_integer_key(table, foreign_key))
+                            .then_some(foreign_key)
+                    });
                     let mut check =
-                        inline_belongs_to_check(model_msgs, name, foreign_key, held.as_ref(), source);
+                        inline_belongs_to_check(model_msgs, name, foreign_key, nil_slot, source);
                     let by_key = imported.then(|| {
                         let mut message = model_msgs.error(foreign_key.as_str(), "required", &Default::default());
                         message.kind = "blank".to_string();
@@ -2293,7 +2298,7 @@ fn inline_belongs_to_check(
     msgs: Messages,
     assoc_name: &Symbol,
     foreign_key: &Symbol,
-    held: Option<&Symbol>,
+    nil_slot: Option<&Symbol>,
     source: PresenceSource,
 ) -> Expr {
     let fk_ivar = ivar(foreign_key);
@@ -2312,8 +2317,8 @@ fn inline_belongs_to_check(
     let mut message = msgs.error(assoc_name.as_str(), "required", &Default::default());
     message.kind = "blank".to_string();
     let push_err = errors_push(assoc_name.as_str(), message);
-    // A held key's slot is nil until assigned, so it needs no 0 sentinel.
-    let unset = match held {
+    // Held and nullable integer slots both distinguish nil from zero.
+    let unset = match nil_slot {
         Some(storage) => send(ivar(storage), "nil?", vec![]),
         None => bool_op(BoolOpKind::Or, nil_check, zero_check),
     };

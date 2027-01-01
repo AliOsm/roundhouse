@@ -227,6 +227,15 @@ fn held_key(table: Option<&crate::schema::Table>, foreign_key: &Symbol) -> bool 
     table.is_some_and(|t| t.columns.iter().any(|c| c.name == *foreign_key && c.unset_until_assigned))
 }
 
+// A nullable integer has a real absence marker. Zero may identify a
+// stored record. A held key instead exposes a scalar through its reader.
+pub(super) fn nullable_integer_key(table: Option<&crate::schema::Table>, key: &Symbol) -> bool {
+    table.and_then(|t| t.columns.iter().find(|c| c.name == *key)).is_some_and(|c| {
+        c.nullable && !c.unset_until_assigned && !c.primary_key && !c.array_stored
+            && super::ty_of_column(&c.col_type) == Ty::Int
+    })
+}
+
 pub(super) fn push_association_methods(
     methods: &mut Vec<MethodDef>,
     model: &Model,
@@ -530,6 +539,7 @@ pub(super) fn push_association_methods(
                 // the writer must still be able to clear the raw slot.
                 let held = held_key(table, foreign_key);
                 let mut key = Expr::new(Span::synthetic(), ExprNode::Ivar { name: foreign_key.clone() });
+                let nil_only = nullable_integer_key(table, foreign_key);
                 if !keeps_nil && !held {
                     key.ty = table.and_then(|t| t.columns.iter().find(|c| c.name == *foreign_key))
                         .map(super::ty_of_column_slot)
@@ -543,7 +553,9 @@ pub(super) fn push_association_methods(
                     crate::lower::scope_chain::association_primary_key(models, target, primary_key.as_ref());
                 let scope = belongs_to_scope(scope.as_ref(), std::slice::from_ref(&assoc_pk), runtime_relation, span, owner, name);
                 let lookup = scoped_find(target, key, &assoc_pk, &scope);
-                methods.push(synth_belongs_to_reader(owner, name, target, foreign_key, sentinel.clone(), keeps_nil, lookup));
+                methods.push(synth_belongs_to_reader(
+                    owner, name, target, foreign_key, (!nil_only).then(|| sentinel.clone()), keeps_nil, lookup,
+                ));
                 // Rails provides the writer alongside the reader
                 // (`comment.story = obj` stores the foreign key). A
                 // custom writer in the model body must win (Rails: the
@@ -2164,51 +2176,32 @@ fn synth_belongs_to_reader(
     name: &Symbol,
     target: &ClassId,
     foreign_key: &Symbol,
-    sentinel: Expr,
+    sentinel: Option<Expr>,
     keeps_nil: bool,
     lookup: Expr,
 ) -> MethodDef {
-    // def article
-    //   @article_id == 0 ? nil : Article.find_by(id: @article_id)
-    // end
-    // with the scope as `scoped_find` applies it.
-    // (`== ""` when the referenced key is a string — `fk_sentinel`.)
-    let cond = Expr::new(
+    let check = |method: &str, args| Expr::new(
         Span::synthetic(),
         ExprNode::Send {
-            recv: Some(Expr::new(
-                Span::synthetic(),
-                ExprNode::Ivar { name: foreign_key.clone() },
-            )),
-            method: Symbol::from("=="),
-            args: vec![sentinel],
+            recv: Some(Expr::new(Span::synthetic(), ExprNode::Ivar { name: foreign_key.clone() })),
+            method: Symbol::from(method),
+            args,
             block: None,
             parenthesized: false,
         },
     );
-    // `@article_id.nil? || @article_id == 0` where the writer keeps nil.
-    let cond = if keeps_nil {
-        let nil = Expr::new(
-            Span::synthetic(),
-            ExprNode::Send {
-                recv: Some(Expr::new(Span::synthetic(), ExprNode::Ivar { name: foreign_key.clone() })),
-                method: Symbol::from("nil?"),
-                args: vec![],
-                block: None,
-                parenthesized: false,
-            },
-        );
-        Expr::new(
+    let cond = match sentinel {
+        None => check("nil?", vec![]),
+        Some(value) if !keeps_nil => check("==", vec![value]),
+        Some(value) => Expr::new(
             Span::synthetic(),
             ExprNode::BoolOp {
                 op: crate::expr::BoolOpKind::Or,
                 surface: crate::expr::BoolOpSurface::Symbol,
-                left: nil,
-                right: cond,
+                left: check("nil?", vec![]),
+                right: check("==", vec![value]),
             },
-        )
-    } else {
-        cond
+        ),
     };
 
     let body = Expr::new(
