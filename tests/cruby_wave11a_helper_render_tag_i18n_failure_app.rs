@@ -381,6 +381,24 @@ raise "component relative t failed" unless chip_inst.t(".scoped_label") == "Scop
 raise "component class t failed" unless SampleChipComponent.t(".scoped_label") == "Scoped label"
 
 # 3. CRuby I18n opaque YAML Arrays & Hash-with-Array subtrees + deep dup + lazy_scope precedence
+# Also verify missing optional Rails gems (`Gem::MissingSpecError < LoadError`) do not abort YAML store construction.
+if defined?(Gem::Specification)
+  I18n.instance_variable_set(:@__rh_cruby_i18n_yaml_store, nil)
+  orig_find = Gem::Specification.method(:find_by_name)
+  Gem::Specification.define_singleton_method(:find_by_name) do |name, *args|
+    raise Gem::MissingSpecError.new(name, Gem::Requirement.default)
+  end
+  begin
+    how_missing_gem = I18n.translate_runtime("guide.how", {}, "", false, false)
+    raise "expected YAML store to survive Gem::MissingSpecError, got #{how_missing_gem.inspect}" unless how_missing_gem == [["Step 1", "Upload"], ["Step 2", "Review"]]
+    day_names_missing_gem = I18n.translate_runtime("date.day_names", {}, "", false, false)
+    raise "expected bundled date.day_names when Rails gems are missing, got #{day_names_missing_gem.inspect}" unless day_names_missing_gem.is_a?(Array) && day_names_missing_gem[0] == "Sunday"
+  ensure
+    Gem::Specification.define_singleton_method(:find_by_name, orig_find)
+    I18n.instance_variable_set(:@__rh_cruby_i18n_yaml_store, nil)
+  end
+end
+
 how = I18n.translate_runtime("guide.how", {}, "", false, false)
 raise "expected array of pairs for guide.how, got #{how.inspect}" unless how == [["Step 1", "Upload"], ["Step 2", "Review"]]
 

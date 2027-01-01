@@ -1254,7 +1254,7 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
             spec = Gem::Specification.find_by_name(gem_name)
             file = File.join(spec.full_gem_path, rel_path)
             _rh_cruby_merge_yaml_file(store, file) if File.file?(file)
-          rescue StandardError
+          rescue StandardError, LoadError
             nil
           end
         end
