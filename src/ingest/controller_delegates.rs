@@ -95,14 +95,15 @@ fn action_of(m: MethodDef) -> Action {
         fields.insert(p.name.clone(), crate::ty::Ty::Var { var: crate::ident::TyVar(0) });
     }
     params.fields = fields.into();
+    let rest = |keyword: bool| m.params.iter().find(|p| p.rest && p.keyword == keyword).map(|p| p.name.clone());
     Action {
         name: m.name,
         params,
         opt_params: Vec::new(),
         kw_params: Vec::new(),
-        kwrest_param: None,
+        kwrest_param: rest(true),
         block_param: m.block_param.as_ref().map(|b| b.name.clone()),
-        rest_param: None,
+        rest_param: rest(false),
         anonymous_formal: None,
         name_span: crate::span::Span::synthetic(),
         body: m.body,
