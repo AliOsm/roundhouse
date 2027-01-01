@@ -72,6 +72,7 @@ pub(super) struct DelegateEligibility<'a> {
     class_shapes: Option<&'a HashMap<String, Option<usize>>>,
     app_calls: Option<&'a CallsWithArguments>,
     yielders: &'a [&'a str],
+    any_shape: bool,
     visibility_cache: HashMap<crate::span::FileId, HashMap<usize, MethodVisibility>>,
 }
 
@@ -95,6 +96,7 @@ impl<'a> DelegateEligibility<'a> {
             class_shapes: None,
             app_calls: None,
             yielders: &[],
+            any_shape: false,
             visibility_cache: HashMap::default(),
         }
     }
@@ -115,15 +117,22 @@ impl<'a> DelegateEligibility<'a> {
         self
     }
 
+    /// For a class whose unexpanded declaration is lost: a name called in no one shape takes whatever it is given.
+    pub(super) fn with_any_shape(mut self, any_shape: bool) -> Self {
+        self.any_shape = any_shape;
+        self
+    }
+
     /// `(block, arity, all)` of an instance forwarder: the shape its class's own calls give it, widened where a call
     /// elsewhere in the app passes what that shape does not take.
     fn instance_shape(&self, name: &str, method: &str, target: &str) -> Option<(bool, usize, bool)> {
+        let signed = method.ends_with('=') || super::operator_forwarder("", method).is_some() || matches!(method, "!" | "~" | "+@" | "-@");
         // Not widened where the class's own calls give no shape: the declaration stays one, which a view's helpers
         // (`delegate :tag, to: :context`) are lowered from.
-        let own = self.call_shape(name, method, false)?;
+        let Some(own) = self.call_shape(name, method, false) else { return (self.any_shape && !signed).then_some((false, 0, true)) };
         let fixed = Some((own.0, own.1, false));
         let Some(calls) = self.app_calls.and_then(|calls| calls.get(name)) else { return fixed };
-        if method.ends_with('=') || super::operator_forwarder("", method).is_some() || matches!(method, "!" | "~" | "+@" | "-@") {
+        if signed {
             return fixed;
         }
         // Not `each` and the methods Enumerable gives a block: some class of the app always calls one with an argument,

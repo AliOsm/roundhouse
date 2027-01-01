@@ -689,6 +689,7 @@ fn expand_delegates_with(
         &[],
         implicit_block,
         nil_errors,
+        false,
         app_calls,
     );
     // By identity: two calls may be written at one place.
@@ -712,6 +713,7 @@ pub(super) fn expand_delegates<'a, C: std::borrow::Borrow<Expr>>(
     sources: &[crate::span::SourceFile],
     implicit_block: &[&str],
     nil_errors: bool,
+    any_shape: bool,
     app_calls: &declarations::CallsWithArguments,
 ) -> Vec<MethodDef> {
     let own: Vec<&MethodDef> = methods.clone().collect();
@@ -737,7 +739,8 @@ pub(super) fn expand_delegates<'a, C: std::borrow::Borrow<Expr>>(
     )
     .with_class_called_with_args(&class_called_with_args)
     .with_class_shapes(class_shapes)
-    .with_app_calls(app_calls, implicit_block);
+    .with_app_calls(app_calls, implicit_block)
+    .with_any_shape(any_shape);
     let delegates = take_delegate_decls_from_calls(unknown_calls, &mut eligibility);
     if delegates.is_empty() {
         return Vec::new();

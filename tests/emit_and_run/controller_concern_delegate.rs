@@ -35,3 +35,11 @@ fn a_controllers_delegate_takes_what_its_target_does() {
         .run_test("test/controllers/articles_controller_test.rb")
         .assert_passes();
 }
+
+/// Called in no one shape, the declaration was dropped and the call raised NoMethodError, with nothing reported.
+#[test]
+fn a_controllers_delegate_is_called_in_every_shape() {
+    super::controller_delegate_shapes_app::app()
+        .run_test("test/controllers/articles_controller_test.rb")
+        .assert_passes();
+}

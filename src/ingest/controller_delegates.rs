@@ -52,6 +52,7 @@ pub(super) fn expand(app: &mut App) {
             sources,
             &[],
             false,
+            true,
             &app_calls,
         );
         if forwarders.is_empty() {
