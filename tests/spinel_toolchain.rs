@@ -2594,3 +2594,7 @@ mod rubyzip_forms;
 mod useragent_version_port_app;
 #[path = "spinel_toolchain/useragent_version_port.rs"]
 mod useragent_version_port;
+#[path = "support/forwarded_anonymous_rest_app.rs"]
+mod forwarded_anonymous_rest_app;
+#[path = "spinel_toolchain/forwarded_anonymous_rest.rs"]
+mod forwarded_anonymous_rest;

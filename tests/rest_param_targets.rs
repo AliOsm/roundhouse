@@ -145,14 +145,14 @@ fn the_ruby_family_does_not_report_what_it_renders() {
     }
 }
 
-/// The rest itself is carried; what has no slot is still refused, not
-/// dropped: positionals after it, and an anonymous `*` the body forwards
-/// (ingest would read the bare splat as `*nil`).
+/// The rest itself is carried (including a forwarded anonymous `*`); what
+/// has no slot is still refused, not dropped: positionals after the rest
+/// and `**nil` (even alongside a forwarded anonymous `*`).
 #[test]
 fn a_controller_formal_without_a_slot_is_refused_rather_than_dropped() {
     for (def, message) in [
         ("def pick(first, *rest, last)", "required parameters after a positional rest on a controller method"),
-        ("def pick(*)\n    Array(*)", "anonymous positional rest is not retained"),
+        ("def pick(*, **nil)\n    Array(*)", "the no-keywords constraint is not retained"),
         ("def pick(**nil)", "the no-keywords constraint is not retained"),
     ] {
         let controller = format!(
@@ -169,9 +169,32 @@ fn gauges(app: &roundhouse::App) -> &roundhouse::dialect::Controller {
     app.controllers.iter().find(|c| c.name.0.as_str() == "GaugesController").expect("GaugesController")
 }
 
+fn body_splats_local(expr: &roundhouse::expr::Expr, expected: &str) -> bool {
+    let mut found = false;
+    fn walk(e: &roundhouse::expr::Expr, expected: &str, found: &mut bool) {
+        if *found {
+            return;
+        }
+        if let roundhouse::expr::ExprNode::Splat { value } = &*e.node
+            && let roundhouse::expr::ExprNode::Var { name, .. } = &*value.node
+            && name.as_str() == expected
+        {
+            *found = true;
+            return;
+        }
+        e.node.for_each_child(&mut |child| walk(child, expected, found));
+    }
+    walk(expr, expected, &mut found);
+    found
+}
+
 #[test]
 fn a_controller_rest_parameter_is_carried() {
-    for (def, rest) in [("def pick(*keys)", "keys"), ("def pick(*)", "__anon_rest_")] {
+    for (def, rest, expects_splat) in [
+        ("def pick(*keys)", "keys", false),
+        ("def pick(*)", "__anon_rest_", false),
+        ("def pick(*)\n    Array(*)", "__anon_rest_", true),
+    ] {
         let controller = format!(
             "class GaugesController < ApplicationController\n  def index\n    @out = pick(:a, :b, :c)\n  end\n\n  private\n\n  {def}\n    \"picked\"\n  end\nend\n"
         );
@@ -180,6 +203,13 @@ fn a_controller_rest_parameter_is_carried() {
         let pick = gauges(&app).actions().find(|a| a.name.as_str() == "pick").expect("pick");
         let carried = pick.rest_param.as_ref().map(|r| r.as_str().to_string()).unwrap_or_default();
         assert!(carried.starts_with(rest), "`{def}`: rest {:?}", pick.rest_param);
+        if expects_splat {
+            assert!(
+                body_splats_local(&pick.body, &carried),
+                "`{def}`: expected ExprNode::Splat reading `{carried}` in {:?}",
+                pick.body
+            );
+        }
     }
 }
 

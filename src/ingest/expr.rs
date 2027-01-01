@@ -15,9 +15,9 @@ use super::util::{
 use super::{IngestError, IngestResult};
 
 thread_local! {
-    /// The name the enclosing library method bound its forwarded anonymous
-    /// `*` to (`forwarding::Formals::forwarded_rest_name`); a bare `*` in
-    /// its body reads it.
+    /// The name the enclosing method bound its forwarded anonymous `*` to
+    /// (`forwarding::Formals::forwarded_rest_name`); a bare `*` in its
+    /// optional keyword defaults or body reads it.
     static ANONYMOUS_REST: std::cell::RefCell<Option<Symbol>> = const { std::cell::RefCell::new(None) };
 }
 

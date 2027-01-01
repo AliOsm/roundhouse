@@ -5,6 +5,8 @@
 mod scratch;
 #[path = "support/emit_and_run.rs"]
 mod emit_and_run;
+#[path = "support/forwarded_anonymous_rest_app.rs"]
+mod forwarded_anonymous_rest_app;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1490,4 +1492,464 @@ fn a_packet_only_ruby_binds_is_refused_by_the_strict_targets() {
             );
         }
     }
+}
+
+#[test]
+fn model_forwarded_anonymous_rest_binds_and_runs_as_ruby() {
+    let model_methods = r#"
+  def dispatch(kind, *args)
+    [kind, args]
+  end
+
+  def notify(kind, *)
+    dispatch(kind, *)
+  end
+
+  def self.notify_all(kind, *)
+    new.dispatch(kind, *)
+  end
+
+  def inner(*args, **opts, &blk)
+    [args, opts, blk&.call]
+  end
+
+  def pass(*, **, &)
+    inner(*, **, &)
+  end
+
+  def wrap(*args)
+    [:base, *args]
+  end
+
+  def count(*args)
+    args.length
+  end
+
+  def with_block(*)
+    [1].map { count(*) }
+  end
+
+  def collect(*args)
+    args
+  end
+
+  def destruct((a, b), *)
+    collect(a, b, *)
+  end
+
+  def with_post(*, last)
+    collect(*, last)
+  end
+
+  def with_kw_default(*, k: [*])
+    k
+  end
+
+  def destruct_kw((a, b), *, k: [*])
+    [a, b, k]
+  end
+
+  def with_pattern(*)
+    case [1, 2]; in [1, *] then :ok; end
+  end
+
+  def with_multi_assign(*)
+    a, * = [1, 2]
+    a
+  end
+"#;
+    let subclass = r#"class FeaturedArticle < Article
+  def wrap(*)
+    super(*)
+  end
+end
+"#;
+    let script = r#"
+a = Article.new
+p a.notify(:info, 1, 2)
+p Article.notify_all(:warn, 3, 4)
+p a.pass(1, 2, x: 3) { :ok }
+p FeaturedArticle.new.wrap(7, 8)
+p a.with_block(1, 2)
+p a.destruct([1, 2], 3, 4)
+p a.with_post(1, 2, 3)
+p a.with_kw_default(1, 2)
+p a.destruct_kw([1, 2], 3, 4)
+p a.with_pattern(9, 10)
+p a.with_multi_assign(9, 10)
+"#;
+    let native_src = format!("class Article\n{model_methods}\nend\n{subclass}\n{script}");
+    let native = Command::new("ruby").args(["-e", &native_src]).output().unwrap();
+    assert!(native.status.success(), "{}", String::from_utf8_lossy(&native.stderr));
+    let expected = String::from_utf8_lossy(&native.stdout).into_owned();
+    assert_eq!(
+        expected,
+        "[:info, [1, 2]]\n[:warn, [3, 4]]\n[[1, 2], {x: 3}, :ok]\n[:base, 7, 8]\n[2]\n[1, 2, 3, 4]\n[1, 2, 3]\n[1, 2]\n[1, 2, [3, 4]]\n:ok\n1\n"
+    );
+
+    let mut app = ingest_app_from_tree(HashMap::from([
+        (
+            PathBuf::from("app/models/article.rb"),
+            format!("class Article < ApplicationRecord\n{model_methods}\nend\n").into_bytes(),
+        ),
+        (
+            PathBuf::from("app/models/featured_article.rb"),
+            subclass.as_bytes().to_vec(),
+        ),
+    ]))
+    .expect("ingest");
+    Analyzer::new(&app).analyze(&mut app);
+    let errors: Vec<_> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error && d.message.contains("anonymous positional rest"))
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let run = emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            &format!("class Article < ApplicationRecord\n{model_methods}\n"),
+        )
+        .write("app/models/featured_article.rb", subclass)
+        .run_ruby(script);
+    run.assert_passes();
+    assert_eq!(run.stdout, expected);
+}
+
+#[test]
+fn controller_forwarded_anonymous_rest_runs_through_rack() {
+    let base = r#"class BaseForwardController < ApplicationController
+  private
+
+  def inherited_wrap(*parts)
+    ["base", *parts].join(":")
+  end
+end
+"#;
+    let controller = r##"class ForwardingController < BaseForwardController
+  def show
+    render plain: [
+      forward_tag("t", "a", "b"),
+      forward_all("x", "y", k: 3) { "blk" },
+      with_kw_default("m", "n").join("+"),
+      inherited_wrap("p", "q"),
+      with_block("u", "v").join(",")
+    ].join("|")
+  end
+
+  private
+
+  def forward_tag(tag, *)
+    render_parts(tag, *)
+  end
+
+  def forward_all(*, **, &)
+    target(*, **, &)
+  end
+
+  def with_kw_default(*, k: [*])
+    k
+  end
+
+  def inherited_wrap(*)
+    super(*)
+  end
+
+  def with_block(*)
+    [1].map { render_parts(*) }
+  end
+
+  def render_parts(*parts)
+    parts.join("-")
+  end
+
+  def target(*parts, **opts, &blk)
+    "#{parts.join("-")}:#{opts[:k]}:#{blk&.call}"
+  end
+end
+"##;
+    let test = r#"require "test_helper"
+
+class ForwardingControllerTest < ActionDispatch::IntegrationTest
+  test "controller helpers and overrides forward anonymous rest" do
+    get "/forwarding"
+    assert_response :success
+    assert_equal "t-a-b|x-y:3:blk|m+n|base:p:q|u-v", response.body
+  end
+end
+"#;
+
+    let mut app = ingest_app_from_tree(HashMap::from([
+        (
+            PathBuf::from("app/controllers/application_controller.rb"),
+            b"class ApplicationController < ActionController::Base\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/base_forward_controller.rb"),
+            base.as_bytes().to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/forwarding_controller.rb"),
+            controller.as_bytes().to_vec(),
+        ),
+        (
+            PathBuf::from("config/routes.rb"),
+            b"Rails.application.routes.draw do\n  get \"/forwarding\", to: \"forwarding#show\"\nend\n".to_vec(),
+        ),
+    ]))
+    .expect("ingest");
+    Analyzer::new(&app).analyze(&mut app);
+    let errors: Vec<_> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+
+    emit_and_run::real_blog()
+        .write("app/controllers/base_forward_controller.rb", base)
+        .write("app/controllers/forwarding_controller.rb", controller)
+        .edit(
+            "config/routes.rb",
+            "  root \"articles#index\"\n",
+            "  root \"articles#index\"\n  get \"/forwarding\", to: \"forwarding#show\"\n",
+        )
+        .write("test/controllers/forwarding_controller_test.rb", test)
+        .run_test("test/controllers/forwarding_controller_test.rb")
+        .assert_passes();
+}
+
+#[test]
+fn before_action_forwarding_anonymous_rest_and_defaults_runs_cleanly() {
+    let controller = r##"class FilterRestController < ApplicationController
+  before_action :prepare
+  before_action :prepare_kw
+  before_action :prepare_opt
+
+  def show
+    render plain: "#{@recorded}|#{@seen}|#{@default_ran}|#{@opt_ran}"
+  end
+
+  private
+
+  def prepare(*)
+    @recorded = record(*)
+  end
+
+  def prepare_kw(*, k: [*])
+    @seen = "k=#{k.length}"
+  end
+
+  def prepare_opt(_unused = mark_default)
+    @opt_ran = true
+  end
+
+  def mark_default
+    @default_ran = true
+  end
+
+  def record(*items)
+    "n=#{items.length}"
+  end
+end
+"##;
+    let test = r#"require "test_helper"
+
+class FilterRestControllerTest < ActionDispatch::IntegrationTest
+  test "before_action targets forwarding rest or carrying defaults run without NameError" do
+    get "/filter_rest"
+    assert_response :success
+    assert_equal "n=0|k=0|true|true", response.body
+  end
+end
+"#;
+
+    emit_and_run::real_blog()
+        .write("app/controllers/filter_rest_controller.rb", controller)
+        .edit(
+            "config/routes.rb",
+            "  root \"articles#index\"\n",
+            "  root \"articles#index\"\n  get \"/filter_rest\", to: \"filter_rest#show\"\n",
+        )
+        .write("test/controllers/filter_rest_controller_test.rb", test)
+        .run_test("test/controllers/filter_rest_controller_test.rb")
+        .assert_passes();
+}
+
+#[test]
+fn no_keywords_takes_precedence_over_forwarded_anonymous_rest() {
+    use roundhouse::dialect::UnsupportedFormal;
+
+    // Library class
+    let lib_src = "class Probe; def f(*, **nil); g(*); end; def g(*a); a; end; end";
+    let lc = roundhouse::ingest::ingest_library_class(lib_src.as_bytes(), "probe.rb")
+        .expect("library class ingests")
+        .expect("one class");
+    let lib_f = lc.methods().find(|m| m.name.as_str() == "f").expect("f");
+    assert_eq!(lib_f.unsupported_formals, Some(UnsupportedFormal::NoKeywords));
+    let lib_errors: Vec<_> = diagnose(&analyzed(lib_src))
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error && d.message.contains("no-keywords"))
+        .collect();
+    assert!(!lib_errors.is_empty(), "expected no-keywords error on library class");
+
+    // Model
+    let model_src = "class Article < ApplicationRecord; def f(*, **nil); g(*); end; def g(*a); a; end; end";
+    let model = roundhouse::ingest::ingest_model(
+        model_src.as_bytes(),
+        "article.rb",
+        &Default::default(),
+        &Default::default(),
+    )
+    .expect("model ingests")
+    .expect("one model");
+    let model_f = model.methods().find(|m| m.name.as_str() == "f").expect("f");
+    assert_eq!(model_f.unsupported_formals, Some(UnsupportedFormal::NoKeywords));
+    let mut model_app = ingest_app_from_tree(HashMap::from([(
+        PathBuf::from("app/models/article.rb"),
+        model_src.as_bytes().to_vec(),
+    )]))
+    .expect("ingest");
+    Analyzer::new(&model_app).analyze(&mut model_app);
+    let model_errors: Vec<_> = diagnose(&model_app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error && d.message.contains("no-keywords"))
+        .collect();
+    assert!(!model_errors.is_empty(), "expected no-keywords error on model");
+
+    // Controller
+    let ctrl_src = "class ProbeController < ApplicationController; def f(*, **nil); g(*); end; def g(*a); a; end; end";
+    let err = roundhouse::ingest::ingest_controller(ctrl_src.as_bytes(), "probe_controller.rb")
+        .expect_err("controller must refuse **nil even beside forwarded *");
+    assert!(
+        err.to_string().contains("the no-keywords constraint is not retained"),
+        "{err}"
+    );
+}
+
+#[test]
+fn library_keyword_defaults_forward_anonymous_rest_and_isolate_nested_defs() {
+    let source = "class Probe\n  def g(*a); a; end\n  def kw_array(*, k: [*]); k; end\n  def kw_call(*, k: g(*)); k; end\nend";
+    let script = "p Probe.new.kw_array(1, 2); p Probe.new.kw_call(3, 4); p Probe.new.kw_array(1, k: :override)";
+    native_result(source, script, "[1, 2]\n[3, 4]\n:override\n");
+    let app = analyzed(source);
+    let errors: Vec<_> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let run = emit_and_run::real_blog()
+        .write("app/lib/probe.rb", source)
+        .run_ruby(script);
+    run.assert_passes();
+    assert_eq!(run.stdout, "[1, 2]\n[3, 4]\n:override\n");
+
+    // A nested `def`'s own keyword default must bind its own anonymous rest,
+    // never the enclosing `def`'s `ANONYMOUS_REST`.
+    let nested_src = "class Probe\n  def outer(*)\n    g(*)\n    def inner(*, k: [*])\n      k\n    end\n  end\nend";
+    let lc = roundhouse::ingest::ingest_library_class(nested_src.as_bytes(), "probe.rb")
+        .expect("ingest")
+        .expect("Probe");
+    let outer = lc.methods().find(|m| m.name.as_str() == "outer").expect("outer");
+    let outer_rest = outer.params.iter().find(|p| p.rest).expect("outer rest").name.clone();
+    fn find_nested_def<'a>(e: &'a roundhouse::expr::Expr) -> Option<&'a roundhouse::dialect::MethodDef> {
+        if let Some(m) = e.nested_def() {
+            return Some(m);
+        }
+        let mut found = None;
+        e.node.for_each_child(&mut |c| {
+            if found.is_none() {
+                found = find_nested_def(c);
+            }
+        });
+        found
+    }
+    let inner = find_nested_def(&outer.body).expect("nested def");
+    let inner_rest = inner.params.iter().find(|p| p.rest).expect("inner rest").name.clone();
+    assert_ne!(outer_rest, inner_rest, "inner must have its own rest name");
+    let k_default = inner
+        .params
+        .iter()
+        .find(|p| p.name.as_str() == "k")
+        .and_then(|p| p.default.as_ref())
+        .expect("k default");
+    fn splat_var_names(e: &roundhouse::expr::Expr, out: &mut Vec<String>) {
+        if let roundhouse::expr::ExprNode::Splat { value } = &*e.node
+            && let roundhouse::expr::ExprNode::Var { name, .. } = &*value.node
+        {
+            out.push(name.as_str().to_string());
+        }
+        e.node.for_each_child(&mut |c| splat_var_names(c, out));
+    }
+    let mut vars = Vec::new();
+    splat_var_names(k_default, &mut vars);
+    assert_eq!(vars, vec![inner_rest.as_str().to_string()]);
+}
+
+#[test]
+fn strict_targets_report_forwarded_anonymous_rest_on_models_and_controllers() {
+    use roundhouse::project::{BuildTarget, target_files};
+
+    let tree: HashMap<PathBuf, Vec<u8>> = HashMap::from([
+        (
+            PathBuf::from("db/schema.rb"),
+            b"ActiveRecord::Schema.define do\n  create_table \"notes\", force: :cascade do |t|\n    t.string \"body\"\n  end\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/models/application_record.rb"),
+            b"class ApplicationRecord < ActiveRecord::Base\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/models/note.rb"),
+            b"class Note < ApplicationRecord\n  def relay(*)\n    sink(*)\n  end\n  def sink(*a)\n    a.length\n  end\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/application_controller.rb"),
+            b"class ApplicationController < ActionController::Base\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/notes_controller.rb"),
+            b"class NotesController < ApplicationController\n  def index\n    @n = pass(1, 2)\n  end\n  private\n  def pass(*)\n    Array(*)\n  end\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("config/routes.rb"),
+            b"Rails.application.routes.draw do\n  get \"/notes\", to: \"notes#index\"\nend\n".to_vec(),
+        ),
+    ]);
+    for target in [BuildTarget::Typescript, BuildTarget::Rust, BuildTarget::Go] {
+        let mut app = ingest_app_from_tree(tree.clone()).expect("ingest");
+        roundhouse::session::analyze_and_lower(&mut app);
+        let (_, diags) = roundhouse::emit::diagnostics::scope(|| {
+            let _ = target_files(&app, std::path::Path::new("."), target);
+        });
+        let rest_diags: Vec<String> = diags
+            .iter()
+            .map(roundhouse::diagnostic::Diagnostic::to_string)
+            .filter(|d| d.contains("rest parameter"))
+            .collect();
+        assert!(
+            rest_diags.iter().any(|d| d.contains("`*` on `relay`")),
+            "{target:?}: expected model rest diagnostic, got {rest_diags:?}"
+        );
+        assert!(
+            rest_diags.iter().any(|d| d.contains("`*` on `pass`")),
+            "{target:?}: expected controller rest diagnostic, got {rest_diags:?}"
+        );
+    }
+}
+
+#[test]
+fn forwarded_anonymous_rest_runs_on_ruby_and_emits_for_spinel() {
+    let run = forwarded_anonymous_rest_app::app().run_ruby(forwarded_anonymous_rest_app::SCRIPT);
+    run.assert_passes();
+    assert!(
+        run.stdout.contains("forwarded anonymous rest passed"),
+        "{}",
+        run.stdout
+    );
+
+    // Also verify the exact shared Spinel app emits cleanly for BuildTarget::Spinel.
+    let (_emitted, errors) =
+        forwarded_anonymous_rest_app::app().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "Spinel emit errors: {errors:?}");
 }
