@@ -19346,7 +19346,10 @@ fn replayed_class_body_calls_in<'a>(lc: &'a LibraryClass, app: &App, classes: Cl
         && is_active_job_subclass(lc, app, classes)
     {
         picked.extend(lc.calls().filter(|call| {
-            (matches!(&*call.node, ExprNode::If { .. }) && crate::ingest::job_limits::sent(call)) || matches!(
+            (matches!(&*call.node, ExprNode::If { .. }) && crate::ingest::job_limits::sent(call))
+                // Kept only where a declaration here reads it.
+                || matches!(&*call.node, ExprNode::Assign { target: LValue::Var { .. }, .. })
+                || matches!(
                 &*call.node,
                 ExprNode::Send { recv: None, method, .. }
                     if matches!(
@@ -20179,7 +20182,7 @@ fn app_partial_call_contracts(
     app: &App,
 ) -> std::rc::Rc<crate::det::HashMap<(String, String), crate::lower::view_to_library::PartialCallContract>> {
     crate::app_answers::of(app, "partial call contracts", || {
-        crate::lower::view_to_library::partial_call_contracts(&app.views, &app.controllers, &app.library_classes, &app.models)
+        crate::lower::view_to_library::partial_call_contracts_for_app(app)
     })
 }
 

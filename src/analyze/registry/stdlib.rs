@@ -1486,6 +1486,21 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         classes.entry(ClassId(Symbol::from(exc))).or_default().parent =
             Some(ClassId(Symbol::from(parent)));
     }
+    // `Arel::Visitors::UnsupportedVisitError` (`arel_predicates.rb` on the
+    // Ruby/JRuby overlay): inherits directly from `StandardError` in Rails
+    // (not `Arel::ArelError`), raised when `InfixOperation#to_sql` visits an
+    // unsupported scalar operand.
+    classes.entry(ClassId(Symbol::from("Arel::Visitors"))).or_default().is_module = true;
+    register_stdlib_class(
+        classes,
+        "Arel::Visitors::UnsupportedVisitError",
+        &[],
+        &exception_surface,
+    );
+    classes
+        .entry(ClassId(Symbol::from("Arel::Visitors::UnsupportedVisitError")))
+        .or_default()
+        .parent = Some(ClassId(Symbol::from("StandardError")));
     // `rescue Errno::ENOENT` / `Errno::EIO`: every Errno class that both
     // CRuby (on every POSIX platform) and Spinel's runtime define. The
     // lookup is by exact name, so the family is registered whole.

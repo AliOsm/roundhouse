@@ -2526,16 +2526,19 @@ fn settle_rubyzip_2(files: &mut [(String, String)]) -> Result<(), String> {
 /// Which jobs the ruby family is not to queue in solid_queue's tables for want of a typed payload.
 fn name_jobs_kept_elsewhere(files: &mut [(String, String)], app: &App) -> Result<(), String> {
     const NONE: &str = "  KEPT_ELSEWHERE = [].freeze\n";
-    let names: Vec<String> = crate::lower::job_payload::kept_elsewhere(app).iter().map(|job| format!("{job:?}")).collect();
-    if names.is_empty() {
-        return Ok(());
-    }
+    const COMPILED: &str = "  COMPILED_PERFORM_LATER = nil\n";
+    let list = |jobs: Vec<&str>| jobs.iter().map(|job| format!("{job:?}")).collect::<Vec<_>>().join(", ");
     let (_, text) = files
         .iter_mut()
         .rfind(|(p, _)| p == "runtime/active_job_cruby.rb")
         .ok_or("runtime/active_job_cruby.rb missing for the jobs kept elsewhere")?;
     let at = text.find(NONE).ok_or("runtime/active_job_cruby.rb lost KEPT_ELSEWHERE")?;
-    text.replace_range(at..at + NONE.len(), &format!("  KEPT_ELSEWHERE = [{}].freeze\n", names.join(", ")));
+    text.replace_range(at..at + NONE.len(), &format!("  KEPT_ELSEWHERE = [{}].freeze\n", list(crate::lower::job_payload::kept_elsewhere(app))));
+    let at = text.find(COMPILED).ok_or("runtime/active_job_cruby.rb lost COMPILED_PERFORM_LATER")?;
+    text.replace_range(
+        at..at + COMPILED.len(),
+        &format!("  COMPILED_PERFORM_LATER = [{}].freeze\n", list(crate::lower::job_payload::compiled_perform_later(app))),
+    );
     Ok(())
 }
 
@@ -7650,9 +7653,10 @@ const HTTP_STUB_WEBMOCK_DELEGATE: &str = r##"# `HttpStub` over the real WebMock 
 module HttpStub
   def self.stub(verb, url, status, body, headers)
     require "webmock"
-    WebMock.stub_request(verb.downcase.to_sym, url)
-      .to_return(status: status, body: body, headers: headers)
-    nil
+    stub = WebMock.stub_request(verb.downcase.to_sym, url)
+    # No response was named: one written after this is the first.
+    return stub if status == 0
+    stub.to_return(status: status, body: body, headers: headers)
   end
 
   # `.with(body: hash_including(expected))`, handed back to the gem's
@@ -7661,10 +7665,7 @@ module HttpStub
     require "webmock"
     require "json"
     extend WebMock::API unless singleton_class.include?(WebMock::API)
-    WebMock.stub_request(verb.downcase.to_sym, url)
-      .with(body: hash_including(JSON.parse(expected_json)))
-      .to_return(status: status, body: body, headers: headers)
-    nil
+    stub(verb, url, status, body, headers).with(body: hash_including(JSON.parse(expected_json)))
   end
 
   def self.allow_net_connect(hosts)
@@ -13465,6 +13466,13 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "Arel::Nodes::Descending",
     "Arel::Nodes::Predicate",
     "Arel::Nodes::Grouping",
+    "Arel::Nodes::InfixOperation",
+    "Arel::Nodes::Addition",
+    "Arel::Nodes::Subtraction",
+    "Arel::Nodes::Multiplication",
+    "Arel::Nodes::Division",
+    "Arel::Visitors",
+    "Arel::Visitors::UnsupportedVisitError",
     "ActiveModel::UnknownAttributeError",
     "ActiveModel::Validations::PresenceValidator",
     // `runtime/ruby/active_record/connection_not_established.rb`,
@@ -13574,6 +13582,13 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
                 | "ActiveRecord::Type::Date"
                 | "Arel::Nodes::Predicate"
                 | "Arel::Nodes::Grouping"
+                | "Arel::Nodes::InfixOperation"
+                | "Arel::Nodes::Addition"
+                | "Arel::Nodes::Subtraction"
+                | "Arel::Nodes::Multiplication"
+                | "Arel::Nodes::Division"
+                | "Arel::Visitors"
+                | "Arel::Visitors::UnsupportedVisitError"
         ) {
             return Some("ruby_family_runtime_constant");
         }
@@ -14092,6 +14107,16 @@ fn report_class_first_or(expr: &crate::expr::Expr, target: &str) {
         "first_or_create on a model class",
         format!("`{}` called on the class is the Ruby runtime's; the {target} runtime ships none", method.as_str()),
     );
+}
+
+fn ty_has_arel_receiver(ty: Option<&crate::ty::Ty>) -> bool {
+    match ty {
+        Some(crate::ty::Ty::Class { id, .. }) => id.0.as_str().starts_with("Arel::"),
+        Some(crate::ty::Ty::Union { variants }) => {
+            variants.iter().any(|v| ty_has_arel_receiver(Some(v)))
+        }
+        _ => false,
+    }
 }
 
 fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
@@ -14885,6 +14910,45 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 target,
                 "pagy",
                 format!("the pagy gem's `{method}` is only available on the ruby family and spinel"),
+            );
+        }
+        // `Arel::Math` arithmetic (`+`, `-`, `*`, `/`) lives on the Ruby/JRuby
+        // overlay (`arel_predicates.rb`) and involves no constant reference, so
+        // `report_unavailable_class_value` never sees `table[:col] + 1`. Refuse
+        // it on Spinel and every strict target.
+        if !matches!(target, "ruby" | "jruby")
+            && !expr.span.is_synthetic()
+            && let crate::expr::ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node
+            && matches!(method.as_str(), "+" | "-" | "*" | "/")
+            && recv.decisions & crate::expr::RESOLVED_OPERATOR_RECEIVER != 0
+            && ty_has_arel_receiver(recv.ty.as_ref())
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "arel_math",
+                format!("Arel arithmetic (`{method}`) is only available on the ruby family"),
+            );
+        }
+        // Compound arithmetic with an Arel operand (`total += table[:b]`) routes
+        // through the same overlay-only `Arel::Math` operator at runtime.
+        if !matches!(target, "ruby" | "jruby")
+            && !expr.span.is_synthetic()
+            && let crate::expr::ExprNode::OpAssign { op, value, .. } = &*expr.node
+            && let Some(op_sym) = match op {
+                crate::expr::OpAssignOp::Add => Some("+="),
+                crate::expr::OpAssignOp::Sub => Some("-="),
+                crate::expr::OpAssignOp::Mul => Some("*="),
+                crate::expr::OpAssignOp::Div => Some("/="),
+                _ => None,
+            }
+            && (ty_has_arel_receiver(value.ty.as_ref()) || ty_has_arel_receiver(expr.ty.as_ref()))
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "arel_math",
+                format!("Arel arithmetic (`{op_sym}`) is only available on the ruby family"),
             );
         }
         // Kernel#` is the backtick / `%x` shell-out. The ruby family and
@@ -16663,6 +16727,9 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_makefile_asset_list(&mut files, app);
     apply_makefile_stylesheet_list(&mut files, app);
     apply_test_gem_wiring(&mut files, app.gem_lock.as_ref());
+    if !cruby {
+        ship_webmock(&mut files, app.gem_lock.as_ref())?;
+    }
     apply_spinel_sql_functions(&mut files, app)?;
     apply_pagination_demand(&mut files)?;
     apply_pagy_demand(&mut files, app)?;
@@ -17141,6 +17208,43 @@ fn patch_webmock_api_include(helper: &mut String) {
     helper.insert_str(at, "  include WebMock::API\n");
 }
 
+/// `WebMock::API` called bare in a test body: `webmock/minitest` and `webmock/rspec` mix it in, so the gem has no name there.
+const WEBMOCK_CALLS: [&str; 7] =
+    ["stub_request(", "stub_http_request(", "a_request(", "assert_requested", "assert_not_requested", "refute_requested", "remove_request_stub("];
+
+fn is_test_body(path: &str) -> bool {
+    path.starts_with("test/") && path.ends_with(".rb") && path != "test/test_helper.rb" && path != "test/test_support_cruby.rb"
+}
+
+/// Whether a test calls WebMock by name, or bare in an app whose lock has the gem (another's helper may have the name).
+fn calls_webmock(files: &[(String, String)], lock: Option<&crate::gems::Lockfile>) -> bool {
+    let bare = lock.is_some_and(|l| l.has("webmock"));
+    files.iter().filter(|(p, _)| is_test_body(p)).any(|(_, c)| {
+        c.contains("WebMock.") || c.contains("WebMock::") || (bare && WEBMOCK_CALLS.iter().any(|call| c.contains(call)))
+    })
+}
+
+/// `runtime/gems/webmock` on Spinel, which has no gem to load. Not for a suite `lower::webmock` read whole: its table does.
+fn ship_webmock(files: &mut Vec<(String, String)>, lock: Option<&crate::gems::Lockfile>) -> Result<(), String> {
+    if !calls_webmock(files, lock) {
+        return Ok(());
+    }
+    crate::runtime_files::walk_into("runtime/gems/webmock", "runtime/gems/webmock/", files)?;
+    let (_, helper) = files.iter_mut().find(|(p, _)| p == "test/test_helper.rb").ok_or("spinel: no test/test_helper.rb")?;
+    const GEM: &str = "require \"webmock/minitest\"\n";
+    if !helper.contains(GEM) {
+        return Err("spinel: test_helper.rb lost its `require \"webmock/minitest\"`".to_string());
+    }
+    *helper = helper.replacen(GEM, "", 1);
+    // After the stub slots, whose `HttpStub` it takes over.
+    let slot = crate::lower::webmock::stub_requires();
+    if !helper.contains(&slot) {
+        return Err("spinel: test_helper.rb lost its require of runtime/http_stub".to_string());
+    }
+    *helper = helper.replacen(&slot, &format!("{slot}require_relative \"../runtime/gems/webmock/net_http\"\n"), 1);
+    Ok(())
+}
+
 /// Test-only gems the APP's own suite reaches for, which our emitted
 /// `test/test_helper.rb` drops by construction: that file is our shim,
 /// not the app's, so every `require` the app's helper made is gone.
@@ -17214,6 +17318,10 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
 
     let mut needed: Vec<(&str, &str)> = Vec::new();
     for (marker, gem, entry) in TEST_GEMS {
+        if gem == "webmock" && calls_webmock(files, lock) {
+            needed.push((gem, entry));
+            continue;
+        }
         let demanded = files.iter().any(|(p, c)| {
             p.starts_with("test/")
                 && p.ends_with(".rb")

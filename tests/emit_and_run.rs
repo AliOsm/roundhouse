@@ -25856,6 +25856,8 @@ gem_reader!(a_rooted_name_is_the_view_context_beside_a_shadow, memoized_reader::
 mod handed_values;
 #[path = "emit_and_run/written_forms.rs"]
 mod written_forms;
+#[path = "emit_and_run/webmock_api.rs"]
+mod webmock_api;
 #[path = "emit_and_run/view_constant_duration.rs"]
 mod view_constant_duration;
 #[path = "emit_and_run/bang_statement.rs"]
@@ -26189,6 +26191,8 @@ mod enum_constants_required_ignored_lib;
 mod useragent_version_port_app;
 #[path = "emit_and_run/useragent_version_port.rs"]
 mod useragent_version_port;
+#[path = "emit_and_run/arel_infix_and_math.rs"]
+mod arel_infix_and_math;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
