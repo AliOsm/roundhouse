@@ -726,6 +726,10 @@ pub struct BodyTyper<'a> {
     /// dynamic `x.as_json` on an untyped receiver is not flagged as an
     /// unsupported ActiveSupport `Object#as_json` extension.
     app_defines_as_json: bool,
+    /// Per-controller Pagy 43 `def pagy` wrapper signature classification.
+    pagy_wrappers: Option<&'a HashMap<ClassId, super::PagyWrapperKind>>,
+    /// Default Pagy 43 page size (`Pagy::OPTIONS[:limit]` or 20).
+    pagy_default_limit: i64,
     /// Methods whose value is an ActiveSupport inquirer (see
     /// [`crate::analyze::inquiry`]); empty for the bare constructor,
     /// which the runtime-source typer and tests use.
@@ -1038,6 +1042,8 @@ impl<'a> BodyTyper<'a> {
             ractor_lowered: false,
             native_object_extend: false,
             app_defines_as_json: false,
+            pagy_wrappers: None,
+            pagy_default_limit: 20,
             inquirers: None,
             i18n: None,
             helper_modules: None,
@@ -1318,6 +1324,16 @@ impl<'a> BodyTyper<'a> {
 
     pub(super) fn with_app_defines_as_json(mut self, defines: bool) -> Self {
         self.app_defines_as_json = defines;
+        self
+    }
+
+    pub(super) fn with_pagy(
+        mut self,
+        wrappers: &'a HashMap<ClassId, super::PagyWrapperKind>,
+        default_limit: i64,
+    ) -> Self {
+        self.pagy_wrappers = Some(wrappers);
+        self.pagy_default_limit = default_limit;
         self
     }
 
@@ -1750,18 +1766,35 @@ impl<'a> BodyTyper<'a> {
         {
             return None;
         }
-        let ExprNode::StringInterp { parts } = &*recv.node else { return None };
         // An interpolation is a hole that may stand for any text, `::` and "" included, not one constant segment.
         let mut pieces: Vec<Option<String>> = Vec::new();
-        for part in parts {
-            match part {
-                crate::expr::InterpPart::Text { value } => match pieces.last_mut() {
-                    Some(Some(text)) => text.push_str(value),
-                    _ => pieces.push(Some(value.clone())),
-                },
-                crate::expr::InterpPart::Expr { .. } => pieces.push(None),
+        fn read(name: &Expr, pieces: &mut Vec<Option<String>>) {
+            let text = |value: &str, pieces: &mut Vec<Option<String>>| match pieces.last_mut() {
+                Some(Some(text)) => text.push_str(value),
+                _ => pieces.push(Some(value.to_string())),
+            };
+            match &*name.node {
+                ExprNode::StringInterp { parts } => {
+                    for part in parts {
+                        match part {
+                            crate::expr::InterpPart::Text { value } => text(value, pieces),
+                            crate::expr::InterpPart::Expr { .. } => pieces.push(None),
+                        }
+                    }
+                }
+                ExprNode::Lit { value: crate::expr::Literal::Str { value } } => text(value, pieces),
+                ExprNode::Send { recv: Some(left), method, args, block: None, .. } if method.as_str() == "+" && args.len() == 1 => {
+                    read(left, pieces);
+                    read(&args[0], pieces);
+                }
+                _ => pieces.push(None),
             }
         }
+        // Not a lone literal: that name is one constant, which the lookup of a plain literal settles.
+        if !matches!(&*recv.node, ExprNode::StringInterp { .. } | ExprNode::Send { .. }) {
+            return None;
+        }
+        read(recv, &mut pieces);
         if !pieces.iter().any(|p| p.as_ref().is_some_and(|t| t.chars().any(|c| c.is_ascii_alphanumeric()))) {
             return None;
         }
@@ -5375,12 +5408,19 @@ impl<'a> BodyTyper<'a> {
 
             ExprNode::Case { scrutinee, arms } => {
                 self.analyze_expr(scrutinee, ctx);
-                let mut branch_tys = Vec::new();
                 for arm in arms.iter_mut() {
-                    let pred = if let crate::expr::Pattern::Expr { expr: class } = &mut arm.pattern
+                    if let crate::expr::Pattern::Expr { expr: class } = &mut arm.pattern
                         && matches!(&*class.node, ExprNode::Const { .. })
                     {
                         self.analyze_expr(class, ctx);
+                    }
+                }
+                self.drop_redundant_time_with_zone_arms(arms);
+                let mut branch_tys = Vec::new();
+                for arm in arms.iter_mut() {
+                    let pred = if let crate::expr::Pattern::Expr { expr: class } = &arm.pattern
+                        && matches!(&*class.node, ExprNode::Const { .. })
+                    {
                         let reader = |name: &Symbol| self.self_attribute_ty(name, ctx);
                         (self.is_class_object(class, ctx)
                             && !self.owns_operator(class.ty.as_ref(), &Symbol::from("==="), true)).then(|| {
@@ -10486,6 +10526,91 @@ fn time_parse_ty(recv: &Expr, method: &Symbol, args: &[Expr]) -> Option<Ty> {
 }
 
 impl BodyTyper<'_> {
+    /// `when ActiveSupport::TimeWithZone, Time` shares one arm for both names:
+    /// Roundhouse represents zoned times as `Time`, so when `ActiveSupport::TimeWithZone`
+    /// is unmodeled (not an app-defined class) and shares a `when` clause with Ruby's
+    /// `Time` (separated only by pure constant/literal patterns), drop the redundant
+    /// `TimeWithZone` arm so `when Time` handles both without inventing an empty
+    /// `ActiveSupport::TimeWithZone` class. Standalone uses (`is_a?`, a `when` arm of
+    /// its own) remain unresolved errors.
+    fn drop_redundant_time_with_zone_arms(&self, arms: &mut Vec<crate::expr::Arm>) {
+        let is_unmodeled_twz = |arm: &crate::expr::Arm| -> bool {
+            if arm.guard.is_some() {
+                return false;
+            }
+            let crate::expr::Pattern::Expr { expr } = &arm.pattern else {
+                return false;
+            };
+            let ExprNode::Const { path } = &*expr.node else {
+                return false;
+            };
+            if written_class_id(path).0.as_str() != "ActiveSupport::TimeWithZone" {
+                return false;
+            }
+            matches!(expr.ty.as_ref(), Some(Ty::Var { .. }))
+                || (expr.decisions & crate::expr::RESOLVED_CLASS_REF == 0
+                    && matches!(
+                        expr.ty.as_ref(),
+                        Some(Ty::Class { id, args }) if args.is_empty() && id.0.as_str() == "ActiveSupport::TimeWithZone"
+                    )
+                    && !self.classes().contains_key(&ClassId(Symbol::from("ActiveSupport::TimeWithZone"))))
+        };
+        let is_ruby_time = |arm: &crate::expr::Arm| -> bool {
+            if arm.guard.is_some() {
+                return false;
+            }
+            let crate::expr::Pattern::Expr { expr } = &arm.pattern else {
+                return false;
+            };
+            let ExprNode::Const { path } = &*expr.node else {
+                return false;
+            };
+            if written_class_id(path).0.as_str() != "Time" {
+                return false;
+            }
+            crate::expr::ExprCold::diagnostic(&expr.cold).is_none()
+                && matches!(
+                    expr.ty.as_ref(),
+                    Some(Ty::Class { id, args }) if args.is_empty() && id.0.as_str() == "Time"
+                )
+        };
+        let is_pure_pattern = |arm: &crate::expr::Arm| -> bool {
+            match &arm.pattern {
+                crate::expr::Pattern::Lit { .. } => true,
+                crate::expr::Pattern::Expr { expr } => matches!(&*expr.node, ExprNode::Const { .. }),
+                _ => false,
+            }
+        };
+        let same_when_arm = |a: &crate::expr::Arm, b: &crate::expr::Arm| -> bool {
+            a.guard.is_none()
+                && b.guard.is_none()
+                && a.body.span == b.body.span
+                && a.body == b.body
+        };
+
+        let mut drop_indices = Vec::new();
+        for (i, arm) in arms.iter().enumerate() {
+            if !is_unmodeled_twz(arm) {
+                continue;
+            }
+            let has_sibling_time = arms.iter().enumerate().any(|(j, other)| {
+                if j == i || !is_ruby_time(other) || !same_when_arm(arm, other) {
+                    return false;
+                }
+                let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                arms[lo + 1..hi]
+                    .iter()
+                    .all(|mid| same_when_arm(arm, mid) && is_pure_pattern(mid))
+            });
+            if has_sibling_time {
+                drop_indices.push(i);
+            }
+        }
+        for i in drop_indices.into_iter().rev() {
+            arms.remove(i);
+        }
+    }
+
     // A declared constructor can return another class. Only the default
     // Class#new operation promises an instance of the receiving class.
     fn defines_class_method(&self, ty: Option<&Ty>, name: &str) -> bool {
@@ -10855,6 +10980,9 @@ pub(crate) fn resolve_declared_type(
                 let raw = id.0.as_str();
                 let rooted = raw.starts_with("::");
                 let trimmed = raw.trim_start_matches("::");
+                if trimmed == "ActiveSupport::TimeWithZone" && resolve_id(id).is_none() {
+                    return Ty::Time;
+                }
                 for suffix in ["::PrivateRelation", "::PrivateAssociationRelation", "::PrivateCollectionProxy"] {
                     if let Some(owner_str) = trimmed.strip_suffix(suffix)
                         && !owner_str.is_empty()

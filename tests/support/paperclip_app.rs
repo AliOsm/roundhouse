@@ -25,8 +25,9 @@ pub(crate) fn app() -> emit_and_run::Overlay {
         )
         .write(
             "app/models/scan.rb",
-            "class Scan < ApplicationRecord\n  scan_styles = { thumb: \"100x100>\" }\n  scan_path = \"/#{\"base\"}/:attachment/:style/:hash.:extension\"\n  has_attached_file :photo, styles: scan_styles, path: scan_path, url: \"/f/:hash.:extension\"\nend\n",
+            "class Scan < ApplicationRecord\n  scan_styles = { thumb: \"100x100>\" }\n  scan_root = Bin.root\n  scan_path = \"/#{scan_root}/:attachment/:style/:hash.:extension\"\n  has_attached_file :photo, styles: scan_styles, path: scan_path, url: \"/f/:hash.:extension\"\nend\n",
         )
+        .write("app/models/bin.rb", "class Bin\n  def self.root = \"base\"\nend\n")
         .write(
             "app/models/upload.rb",
             "class Upload < ApplicationRecord\n  LIMIT = 40\n  has_attached_file :photo\n  validates_attachment_content_type :photo, content_type: /\\Aimage\\/.*\\Z/\n  validates_attachment_size :photo, less_than: LIMIT, unless: :huge?\n  validates_attachment_size :photo, in: 1..10.kilobytes, message: \"is no size\", if: -> { huge? }\n\n  def huge?\n    photo_file_name == \"huge.png\"\n  end\nend\n",

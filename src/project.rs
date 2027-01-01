@@ -538,7 +538,7 @@ fn controller_state_ivars(files: &mut [(String, String)]) -> Result<(), String> 
 
 /// The builder of a template not written as text, only where a view makes one.
 fn ship_jbuilder(files: &mut Vec<(String, String)>) -> Result<(), String> {
-    if files.iter().any(|(p, text)| p.starts_with("app/views/") && text.contains("Jbuilder.new")) {
+    if files.iter().any(|(p, text)| p.ends_with(".rb") && !p.starts_with("runtime/") && text.contains("Jbuilder.new")) {
         return Ok(());
     }
     files.retain(|(p, _)| p != "runtime/jbuilder.rb");
@@ -1404,7 +1404,7 @@ fn report_body_statements(app: &App, target: BuildTarget) {
             && (matches!(&*call.node, ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str().starts_with('$'))
                 || (!ruby_library_emit && (class_side_write(call) || crate::ingest::singleton_mixins::mixed_in(call).is_some())))
     };
-    // A library class's body, and a model's: only a plain Ruby one has statements marked so there.
+    // A library class's body, and a model's.
     let in_classes = app.library_classes.iter().flat_map(|lc| lc.calls().map(move |call| (&lc.name, call)));
     let in_models = app.models.iter().flat_map(|m| m.body.iter().filter_map(move |item| match item {
         crate::dialect::ModelBodyItem::Unknown { expr, .. } => Some((&m.name, expr)),
@@ -1828,6 +1828,37 @@ fn report_block_render_partials(app: &App, target: BuildTarget) {
     }
     for view in &app.views {
         visit(&view.body, app.unreachable_views.contains(&view.name), target, &app.yield_specialized);
+    }
+}
+
+/// Strict-locals `**kwrest` (`<%# locals: (..., **attrs) %>`) is supported
+/// only on the Ruby-family view targets (`Blog | Ruby | Jruby | Spinel |
+/// Futamura`). Refuse it explicitly on all other targets.
+fn report_strict_kwrest_partials(app: &App, target: BuildTarget) {
+    if matches!(
+        target,
+        BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Futamura
+    ) {
+        return;
+    }
+    for view in &app.views {
+        if view.strict_kwrest.is_none() {
+            continue;
+        }
+        let mut d = crate::diagnostic::Diagnostic::unsupported(
+            view.body.span,
+            Some(crate::ident::Symbol::from(target.as_str())),
+            "strict locals **kwrest",
+            format!(
+                "`{}` declares strict locals `**kwrest`, which target `{}` does not support",
+                view.name.as_str(),
+                target.as_str(),
+            ),
+        );
+        if app.unreachable_views.contains(&view.name) {
+            d.severity = crate::diagnostic::Severity::Warning;
+        }
+        emit::diagnostics::push(d);
     }
 }
 
@@ -4042,6 +4073,89 @@ fn report_family_only_includes(app: &App, target: BuildTarget) {
     }
 }
 
+/// Custom `Turbo::Streams::TagBuilder` actions registered via
+/// `ActiveSupport.on_load(:turbo_streams_tag_builder)` run on the CRuby/JRuby
+/// overlay only. Refuse both the reopens and any view/controller calls on every
+/// other target (evaluated outside `view_calls`'s diagnostic-discarding scope).
+fn report_turbo_streams_tag_builder(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby) {
+        return;
+    }
+    let tb_name = crate::ingest::load_hooks::TURBO_STREAMS_TAG_BUILDER_CLASS;
+    for lc in app.library_classes.iter().filter(|c| c.name.0.as_str() == tb_name) {
+        let span = lc
+            .methods()
+            .next()
+            .map(|m| m.name_span)
+            .or_else(|| lc.include_spans().next().copied())
+            .unwrap_or(lc.parent_span);
+        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+            span,
+            Some(crate::ident::Symbol::from(target.as_str())),
+            "ActiveSupport.on_load(:turbo_streams_tag_builder)",
+            format!(
+                "custom `{tb_name}` extensions via `ActiveSupport.on_load(:turbo_streams_tag_builder)` \
+                 are only supported on the CRuby and JRuby targets"
+            ),
+        ));
+    }
+    let custom = crate::lower::turbo_stream_forms::custom_turbo_stream_actions(&app.library_classes);
+    if custom.is_empty() {
+        return;
+    }
+    fn walk_calls(
+        expr: &crate::expr::Expr,
+        custom: &crate::det::HashSet<String>,
+        target: BuildTarget,
+    ) {
+        if let crate::expr::ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node
+            && custom.contains(method.as_str())
+        {
+            let is_tb = crate::lower::turbo_stream_forms::is_builder(recv)
+                || matches!(&*recv.node, crate::expr::ExprNode::Var { name, .. } if name.as_str() == "turbo_stream")
+                || matches!(
+                    &recv.ty,
+                    Some(crate::ty::Ty::Class { id, .. })
+                        if id.0.as_str() == crate::ingest::load_hooks::TURBO_STREAMS_TAG_BUILDER_CLASS
+                );
+            if is_tb {
+                crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+                    expr.span,
+                    Some(crate::ident::Symbol::from(target.as_str())),
+                    "turbo_stream custom action",
+                    format!(
+                        "`turbo_stream.{}` is a custom `Turbo::Streams::TagBuilder` action, \
+                         which is only supported on the CRuby and JRuby targets",
+                        method.as_str()
+                    ),
+                ));
+            }
+        }
+        expr.node.for_each_child(&mut |child| walk_calls(child, custom, target));
+    }
+    for controller in &app.controllers {
+        for action in controller.actions() {
+            walk_calls(&action.body, &custom, target);
+        }
+        for method in controller.class_methods() {
+            walk_calls(&method.body, &custom, target);
+        }
+    }
+    for view in &app.views {
+        walk_calls(&view.body, &custom, target);
+    }
+    for model in &app.models {
+        for method in model.methods() {
+            walk_calls(&method.body, &custom, target);
+        }
+    }
+    for lc in app.library_classes.iter().filter(|c| c.name.0.as_str() != tb_name) {
+        for method in lc.methods() {
+            walk_calls(&method.body, &custom, target);
+        }
+    }
+}
+
 fn report_ruby_only_sends(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby
         | BuildTarget::Spinel | BuildTarget::Roda) {
@@ -5459,6 +5573,7 @@ fn target_files_inner(
     report_tzinfo_reads(app, target);
     report_seed_helpers(app, target);
     report_block_render_partials(app, target);
+    report_strict_kwrest_partials(app, target);
     report_current_page_calls(app, target);
     report_view_request_reads(app, target);
     report_time_tag_calls(app, target);
@@ -5528,6 +5643,7 @@ fn target_files_inner(
     report_self_bindings(app, target);
     report_ruby_only_sends(app, target);
     report_family_only_includes(app, target);
+    report_turbo_streams_tag_builder(app, target);
     report_reader_overrides(app, target);
     report_untranslated_spaceship(app, target);
     report_core_calls(app, target);
@@ -7865,6 +7981,7 @@ fn ruby_family_runtime_files(
     apply_ruby_family_controller_autoloads(&mut files, app);
     apply_cruby_test_support(&mut files, app);
     apply_minitest_mock(&mut files);
+    apply_test_caching(&mut files);
     apply_route_table_root(&mut files, app);
     rack_mounts::apply(&mut files, app, true)?;
     apply_cable_strip(&mut files, app)?;
@@ -10628,15 +10745,25 @@ fn apply_job_registry_locate(files: &mut [(String, String)], app: &App) {
     if !calls_arguments_deserialize(app) && app.job_plans.is_empty() {
         return;
     }
-    let mut generated = format!("{HEAD}  def self.locate(model_name, id)\n    case model_name\n");
     // Not a model with neither a table nor its own `self.find` (MissionControl::Jobs::RecurringTask): Rails' locator raises for it too.
     let finds = |m: &crate::dialect::Model| {
         !m.attributes.fields.is_empty()
             || m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Method { method, .. }
                 if method.name.as_str() == "find" && method.receiver == crate::dialect::MethodReceiver::Class))
     };
-    for model in app.models.iter().filter(|m| finds(m) && !crate::lower::model_to_library::markers::is_abstract_class(m)) {
-        let name = model.name.0.as_str();
+    let locatable: Vec<&str> = app
+        .models
+        .iter()
+        .filter(|m| finds(m) && !crate::lower::model_to_library::markers::is_abstract_class(m))
+        .map(|m| m.name.0.as_str())
+        .collect();
+    // Ruby 4.0 rejects a `case` with no `when`/`in` clause; leave the scaffold's
+    // direct `raise NameError` body in place when no model is locatable.
+    if locatable.is_empty() {
+        return;
+    }
+    let mut generated = format!("{HEAD}  def self.locate(model_name, id)\n    case model_name\n");
+    for name in locatable {
         generated.push_str(&format!(
             "    when \"{name}\"\n      {name}.find(GlobalID::Locator.cast_id(id))\n"
         ));
@@ -12236,6 +12363,16 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         for declarer in declarers {
             entry.insert(declarer.0.as_str().to_string());
         }
+        match crate::ingest::helper_method_scope::Exposing::of(app, method).controllers() {
+            Some(indices) => {
+                for &idx in indices {
+                    entry.insert(app.controllers[idx].name.0.as_str().to_string());
+                }
+            }
+            None => {
+                entry.insert(crate::ingest::helper_method_scope::EVERY_CONTROLLER.to_string());
+            }
+        }
     }
     for (method, owner) in &app.helper_method_index {
         if controller_names.contains(owner) {
@@ -12346,6 +12483,17 @@ fn apply_cruby_test_support(files: &mut [(String, String)], app: &App) {
                 helper.push_str(&stmt);
             }
         }
+    }
+}
+
+/// The harness turns fragment caching off for every test; an app whose `config/environments/test.rb` says otherwise has it its way.
+fn apply_test_caching(files: &mut [(String, String)]) {
+    let set = files.iter().any(|(path, text)| {
+        path == "config/application.rb"
+            && text.split_once("def action_controller_perform_caching").is_some_and(|(_, body)| body.split("\n    def ").next().is_some_and(|b| b.contains("\"test\"")))
+    });
+    if set && let Some((_, helper)) = files.iter_mut().find(|(p, _)| p == "test/test_helper.rb") {
+        *helper = helper.replacen("\nActionController::Base.perform_caching = false\n", "\n", 1);
     }
 }
 
@@ -12880,6 +13028,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::InvalidAuthenticityToken",
     "ActionController::InvalidCrossOriginRequest",
     "ActionController::RoutingError",
+    "ActionDispatch::ParamError",
     "ActionDispatch::Http::Parameters::ParseError",
     "AbstractController::ActionNotFound",
     "ActionView::MissingTemplate",
@@ -12899,12 +13048,15 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "Arel::Nodes::Not",
     "Arel::Nodes::Case",
     "Arel::Nodes::NamedFunction",
+    "Arel::Nodes::True",
+    "Arel::Nodes::False",
     "Arel::Nodes::Ordering",
     "Arel::Nodes::Ascending",
     "Arel::Nodes::Descending",
     "Arel::Nodes::Predicate",
     "Arel::Nodes::Grouping",
     "ActiveModel::UnknownAttributeError",
+    "ActiveModel::Validations::PresenceValidator",
     // `runtime/ruby/active_record/connection_not_established.rb`,
     // `encryption_errors.rb` and `stale_object_error.rb`. A rescue of
     // ConnectionNotEstablished catches the two children. Strict targets
@@ -12927,6 +13079,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     // lowerer; these two classes are the ruby-family casters.
     "ActiveRecord::Type::String",
     "ActiveRecord::Type::Integer",
+    "ActiveRecord::Type::DateTime",
     "ActiveRecord::Type::Value",
     // Thread-local state and the notification fan-out. ruby family and
     // spinel, required from rails.rb. ConfigurationFile parses YAML and is
@@ -12944,6 +13097,8 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     // resolves its enclosing namespace as a value, which needs the same
     // runtime availability policy as the error itself.
     "ActiveStorage::Analyzer",
+    "ActiveStorage::Attached::One",
+    "ActiveStorage::Attached::Many",
     "ActiveStorage::Analyzer::NullAnalyzer",
     "ActiveStorage::Transformers",
     "ActiveStorage::Transformers::Transformer",
@@ -12965,6 +13120,18 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     // `runtime/ruby/active_job.rb`.
     "ActiveJob::EnqueueError",
     "ActiveJob::Continuable",
+    // Ruby/JRuby overlay (`active_record_bang.rb`).
+    "ActiveModel::Type",
+    "ActiveModel::Type::Value",
+    "ActiveModel::Type::String",
+    "ActiveModel::Type::Integer",
+    "ActiveModel::Type::Float",
+    "ActiveModel::Type::Decimal",
+    "ActiveModel::Type::Date",
+    "ActiveModel::Type::DateTime",
+    "ActiveRecord::Type::Float",
+    "ActiveRecord::Type::Decimal",
+    "ActiveRecord::Type::Date",
 ];
 
 /// Availability policy for class/module *values* that inference
@@ -12977,10 +13144,24 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
 fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'static str> {
     // Spinel recognizes GeneratorError only as a literal rescue name.
     if target == "spinel" {
-        // The Arel ordering and predicate nodes live on the CRuby overlay (`arel_predicates.rb`).
+        // The Arel ordering/predicate nodes (`arel_predicates.rb`) and
+        // ActiveModel/ActiveRecord overlay classes (`active_record_bang.rb`)
+        // live on the Ruby/JRuby overlay.
         if matches!(
             name,
             "ActiveSupport::ConfigurationFile"
+                | "ActiveModel::Validations::PresenceValidator"
+                | "ActiveModel::Type"
+                | "ActiveModel::Type::Value"
+                | "ActiveModel::Type::String"
+                | "ActiveModel::Type::Integer"
+                | "ActiveModel::Type::Float"
+                | "ActiveModel::Type::Decimal"
+                | "ActiveModel::Type::Date"
+                | "ActiveModel::Type::DateTime"
+                | "ActiveRecord::Type::Float"
+                | "ActiveRecord::Type::Decimal"
+                | "ActiveRecord::Type::Date"
                 | "Arel::Nodes::Ordering"
                 | "Arel::Nodes::Ascending"
                 | "Arel::Nodes::Descending"
@@ -16081,6 +16262,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_pay_demand(&mut files, app)?;
     ship_importmap_map(&mut files, app, cruby)?;
     ship_asset_host(&mut files, app)?;
+    apply_test_caching(&mut files);
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
     drop_solid_queue_standin(app, &mut files);
@@ -16302,8 +16484,18 @@ fn apply_pagy_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(),
         if let Some(mode) = app.pagy.overflow.as_deref() {
             src.push_str(&format!("\nPagy.overflow = :{mode}\n"));
         }
-        if let Some(limit) = app.pagy.limit {
+        if let Some(limit) = app.pagy.default_limit {
             src.push_str(&format!("\nPagy.default_limit = {limit}\n"));
+        }
+    } else if locked && !before_43 && let Some((_, src)) = files.iter_mut().find(|(p, _)| p == "runtime/action_controller/pagy.rb") {
+        if let Some(limit) = app.pagy.options_limit {
+            src.push_str(&format!("\nPagy.default_limit = {limit}\n"));
+        }
+        if crate::ingest::pagy_clamp_offset(app) {
+            src.push_str("\nPagy.clamp_offset = true\n");
+        }
+        if crate::ingest::pagy_floor_countless_page(app) {
+            src.push_str("\nPagy.floor_countless_page = true\n");
         }
     }
     Ok(())
@@ -17569,14 +17761,24 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
                 requires.push_str(
                     r#"require "rubygems/resolver"
 _rh_activate_gem = lambda do |name, ver, major|
+  return if Gem.loaded_specs.key?(name)
+  set = Gem::Resolver::CurrentSet.new
+  def set.find_all(req)
+    if (loaded = Gem.loaded_specs[req.name])
+      spec = Gem::Resolver::InstalledSpecification.new(self, loaded)
+      req.matches_spec?(spec) ? [spec] : []
+    else
+      super
+    end
+  end
   ["= #{ver}", *(major ? ["~> #{major}.0"] : [])].each do |req|
     rs = Gem::RequestSet.new(Gem::Dependency.new(name, req))
     rs.remote = false
-    specs = rs.resolve(Gem::Resolver::CurrentSet.new)
+    specs = rs.resolve(set)
     next if specs.any? { |s| (loaded = Gem.loaded_specs[s.name]) && loaded.version != s.version }
     gem name, req
     break
-  rescue Gem::LoadError, Gem::UnsatisfiableDependencyError, Gem::Requirement::BadRequirementError
+  rescue Gem::LoadError, Gem::DependencyError, Gem::Requirement::BadRequirementError
     next
   end
 end

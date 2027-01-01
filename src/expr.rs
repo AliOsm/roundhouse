@@ -320,6 +320,13 @@ pub fn ractor_shareable_proc_block(e: &Expr) -> Option<&Expr> {
         .then_some(block)
 }
 
+/// Every name a block binds for its body: its parameters of each kind and its block locals.
+pub fn lambda_names(expr: &Expr, mut each: impl FnMut(&Symbol)) {
+    if let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } = &*expr.node {
+        params.iter().chain(rest_param).chain(extra_params.iter().map(|p| &p.name)).chain(block_param).chain(block_locals).for_each(&mut each);
+    }
+}
+
 /// Whether `expr` is a [`SELF_BINDING`] cast.
 pub fn is_self_binding(expr: &Expr) -> bool {
     expr.decisions & SELF_BINDING != 0

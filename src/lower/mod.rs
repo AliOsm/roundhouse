@@ -46,6 +46,7 @@ pub(crate) mod asset_host;
 mod importmap_map;
 pub(crate) mod importmap_tags;
 pub mod importmap_to_library;
+pub(crate) mod jbuilder_forms;
 pub mod jbuilder_to_library;
 pub mod library_extras;
 pub mod model_to_library;
@@ -151,6 +152,8 @@ pub mod to_json;
 pub mod number_to_fs;
 pub mod attribute_aliases;
 pub mod presence_in;
+pub mod shared_relation;
+mod specialize;
 pub mod relation_ivar_materialize;
 pub mod records_to_relation_arg;
 pub mod save_without_validation;
@@ -601,6 +604,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("turbo_assertions", &[]),
     ("importmap_tags", &[]),
     ("importmap_map", &[]),
+    ("jbuilder_forms", &[]),
     ("tag_builder", &["view_helper_proxy"]),
     // Independent rewrites after tag_builder, before kwsplat: one fused
     // controller/library/model walk in `fused::apply_fused_narrow_rewrites`
@@ -1225,6 +1229,9 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("importmap_tags");
     diags.extend(importmap_map::apply(app, target));
     ran!("importmap_map");
+    diags.extend(jbuilder_to_library::built::apply(app, target));
+    jbuilder_forms::apply(app, target);
+    ran!("jbuilder_forms");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));
     ran!("tag_builder");
     crate::timings::phase("post-analyze: fused narrow rewrites", || {

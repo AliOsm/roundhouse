@@ -121,10 +121,13 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<(App, Vec<Diag
                 locals: crate::ty::Row::default(),
                 body: method.body.clone(),
                 strict_locals: None,
+                strict_kwrest: None,
+                header_strict_locals: Vec::new(),
                 analysis_only: false,
                 broadcast_locals: Vec::new(),
                 any_record: false,
                 jbuilder: false,
+                synthetic_view_call: false,
             });
             lowered.helper_views.insert(view.clone(), method);
         }
@@ -251,7 +254,7 @@ fn view_scopes(app: &App) -> Vec<HashSet<Symbol>> {
         .iter()
         .map(|view| {
             let mut scope: HashSet<Symbol> = HashSet::default();
-            scope.extend(view.strict_locals.iter().flatten().map(|p| p.name.clone()));
+            scope.extend(view.strict_local_names().cloned());
             let (dir, base) = split_view_name(view.name.as_str());
             if !base.starts_with('_') {
                 let module = if dir.is_empty() { String::new() } else { camelize_path(&snake_case(dir)) };

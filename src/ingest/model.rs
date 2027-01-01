@@ -365,6 +365,7 @@ fn ingest_registered_model(
                 continue;
             }
             let definition = visibility::definition(&statement).map(|d| d.as_node());
+            let inline_acc = visibility::inline_accessor(&statement).map(|(_, c)| c);
             // `Visibility` and the table-name declaration know the model's
             // statements by their offsets in the model's file, which a spliced
             // statement's offsets (into its initializer) can equal. A spliced
@@ -375,8 +376,14 @@ fn ingest_registered_model(
                 report_hook_statement(hook, file, &statement, class_name.as_str(), &err);
                 continue;
             }
-            let stmt = definition.as_ref().unwrap_or(&statement);
-            if stmt.as_def_node().is_none() && statement.as_call_node().is_some_and(|c| visibility::marker(&c)) {
+            if let Some(inner) = &inline_acc && inner.arguments().is_none() {
+                note_end(&mut prev_end, spliced, &statement);
+                continue;
+            }
+            let inline_acc_node = inline_acc.map(|c| c.as_node());
+            let is_inline = definition.is_some() || inline_acc_node.is_some();
+            let stmt = definition.as_ref().or(inline_acc_node.as_ref()).unwrap_or(&statement);
+            if !is_inline && statement.as_call_node().is_some_and(|c| visibility::marker(&c)) {
                 note_end(&mut prev_end, spliced, &statement);
                 let is_inherited = visibility.names_inherited(&statement);
                 if is_inherited
@@ -3990,6 +3997,37 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint<'_> {
         }
         ruby_prism::visit_call_node(self, node);
     }
+    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+        {
+            self.taint_root(&recv);
+        }
+        ruby_prism::visit_index_operator_write_node(self, node);
+    }
+    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+        {
+            self.taint_root(&recv);
+        }
+        ruby_prism::visit_index_or_write_node(self, node);
+    }
+    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+        {
+            self.taint_root(&recv);
+        }
+        ruby_prism::visit_index_and_write_node(self, node);
+    }
+    fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
+        let recv = node.receiver();
+        if !self.names_boot_namespace(&recv) {
+            self.taint_root(&recv);
+        }
+        ruby_prism::visit_index_target_node(self, node);
+    }
     fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
         self.escape(&node.value());
         ruby_prism::visit_local_variable_write_node(self, node);
@@ -4268,6 +4306,11 @@ pub(super) struct ClassConsts {
     /// are never read. For `inclusion: { in: NAME.keys }` and
     /// `inclusion: { in: NAME }` (`Hash#include?` is `key?`).
     pub(super) hash_keys: crate::det::HashMap<String, Vec<Literal>>,
+    /// `NAME = { title: 120, body: 500 }.freeze` (or an alias of one):
+    /// strict ASCII-safe literal keys mapped to `Some(i64)` for exact integer
+    /// values and `None` for non-integer values, for `NAME[:key]` and
+    /// `NAME.fetch(:key)` integer subscript folding.
+    pub(super) hash_int_entries: crate::det::HashMap<String, Vec<(Literal, Option<i64>)>>,
     /// `NAME = { K => "a", … }`: folded literal values of an untainted Hash
     /// constant, for `NAME.values` in `enum` and `inclusion:`.
     hash_values: crate::det::HashMap<String, Vec<Literal>>,
@@ -4287,6 +4330,11 @@ pub(super) struct ClassConsts {
     /// (`label = H.fetch(k)`). Kept out of `hash_keys` until `import`
     /// confirms app-wide key taint (and reflection / write counts) agrees.
     element_hash_keys: crate::det::HashMap<String, Vec<Literal>>,
+    /// Frozen Hash integer entries for constants whose only local taint is an
+    /// element read (`limit = MAX_LENGTHS[:title]`). Kept out of
+    /// `hash_int_entries` until `promote_element_hash_keys` / `import_foreign`
+    /// confirms app-wide immutability via `owner_immutable_constant`.
+    pub(super) element_hash_int_entries: crate::det::HashMap<String, Vec<(Literal, Option<i64>)>>,
     /// Lists derived directly from an `element_hash_keys` constant's `.keys`
     /// (`KINDS = DEFAULTS.keys.freeze`), promoted alongside `DEFAULTS` once
     /// `promote_element_hash_keys` verifies app-wide key safety.
@@ -4816,7 +4864,10 @@ impl ClassConsts {
                 if let Some(keys) = self.hash_keys_of(&value) {
                     self.element_hash_keys.insert(name.clone(), keys);
                 } else if let Some((source, keys)) = self.element_keys_list_of(&value) {
-                    self.element_key_lists.insert(name, (source, keys));
+                    self.element_key_lists.insert(name.clone(), (source, keys));
+                }
+                if let Some(entries) = self.frozen_hash_int_entries_of(&value) {
+                    self.element_hash_int_entries.insert(name, entries);
                 }
             }
             return;
@@ -4831,6 +4882,7 @@ impl ClassConsts {
         let list = self.list(&value);
         let range = self.range(&value);
         let keys = self.hash_keys_of(&value);
+        let hash_int_entries = self.frozen_hash_int_entries_of(&value);
         let hvals = self.hash_values_of(&value);
         let hflat = self.hash_flat_values_of(&value);
         let atom = self.atom(&value);
@@ -4872,6 +4924,9 @@ impl ClassConsts {
                 self.frozen_hash_keys.insert(name.clone());
             }
             self.hash_keys.insert(name.clone(), keys);
+        }
+        if let Some(entries) = hash_int_entries {
+            self.hash_int_entries.insert(name.clone(), entries);
         }
         if let Some(vals) = hvals {
             self.hash_values.insert(name.clone(), vals);
@@ -4992,6 +5047,108 @@ impl ClassConsts {
                 && call.receiver().is_some_and(|r| self.hash_keys_of(&r).is_some());
         }
         const_key(node).is_some_and(|key| self.frozen_hash_keys.contains(&key))
+    }
+
+    /// Extract `(key, Option<i64>)` entries from a proven-frozen Hash constant
+    /// initializer: either an alias to a constant already in `self.hash_int_entries`
+    /// or a `<HashNode>.freeze` literal (unwrapping parentheses and redundant
+    /// `.freeze` calls).
+    ///
+    /// Like Roundhouse's existing `Hash#keys`, `Hash#values`, and `Array#include?`
+    /// folds, this assumes core `Hash#[]` and `Hash#fetch` are not globally
+    /// monkey-patched (`class Hash`, `Hash.prepend`/`include`/`class_eval`) or
+    /// altered via Ruby `using` refinements.
+    fn frozen_hash_int_entries_of(&self, node: &Node<'_>) -> Option<Vec<(Literal, Option<i64>)>> {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.frozen_hash_int_entries_of(&inner);
+        }
+        if let Some(key) = const_key(node) {
+            return self.hash_int_entries.get(&key).cloned();
+        }
+        let call = node.as_call_node()?;
+        if constant_id_str(&call.name()) != "freeze"
+            || call.arguments().is_some()
+            || call.block().is_some()
+            || call.is_safe_navigation()
+        {
+            return None;
+        }
+        let mut recv = call.receiver()?;
+        loop {
+            if let Some(inner) = single_parenthesized(&recv) {
+                recv = inner;
+                continue;
+            }
+            if let Some(inner_call) = recv.as_call_node()
+                && constant_id_str(&inner_call.name()) == "freeze"
+                && inner_call.arguments().is_none()
+                && inner_call.block().is_none()
+                && !inner_call.is_safe_navigation()
+            {
+                recv = inner_call.receiver()?;
+                continue;
+            }
+            break;
+        }
+        if let Some(key) = const_key(&recv) {
+            return self.hash_int_entries.get(&key).cloned();
+        }
+        let hash = recv.as_hash_node()?;
+        let mut entries: Vec<(Literal, Option<i64>)> = Vec::new();
+        for element in hash.elements().iter() {
+            let assoc = element.as_assoc_node()?;
+            let key = strict_hash_int_key(&assoc.key())?;
+            let val = self.int_expr(&assoc.value()).and_then(|v| i64::try_from(v).ok());
+            if let Some(existing) = entries.iter_mut().find(|(k, _)| *k == key) {
+                existing.1 = val;
+            } else {
+                entries.push((key, val));
+            }
+        }
+        entries.iter().any(|(_, v)| v.is_some()).then_some(entries)
+    }
+
+    /// Fold `CONST[:key]` and 1-arg blockless `CONST.fetch(:key)` on a
+    /// proven-frozen Hash constant with integer values.
+    ///
+    /// Like Roundhouse's existing `Hash#keys`, `Hash#values`, and `Array#include?`
+    /// folds, this assumes core `Hash#[]` and `Hash#fetch` are not globally
+    /// monkey-patched (`class Hash`, `Hash.prepend`/`include`/`class_eval`) or
+    /// altered via Ruby `using` refinements.
+    fn hash_int_lookup(&self, node: &Node<'_>) -> Option<i64> {
+        let call = node.as_call_node()?;
+        if call.block().is_some() || call.is_safe_navigation() {
+            return None;
+        }
+        if !matches!(constant_id_str(&call.name()), "[]" | "fetch") {
+            return None;
+        }
+        let args: Vec<Node<'_>> = call.arguments()?.arguments().iter().collect();
+        let [arg] = args.as_slice() else { return None };
+        if arg.as_splat_node().is_some() || arg.as_keyword_hash_node().is_some() {
+            return None;
+        }
+        let mut recv = call.receiver()?;
+        loop {
+            if let Some(inner) = single_parenthesized(&recv) {
+                recv = inner;
+                continue;
+            }
+            if let Some(inner_call) = recv.as_call_node()
+                && constant_id_str(&inner_call.name()) == "freeze"
+                && inner_call.arguments().is_none()
+                && inner_call.block().is_none()
+                && !inner_call.is_safe_navigation()
+            {
+                recv = inner_call.receiver()?;
+                continue;
+            }
+            break;
+        }
+        let const_name = const_key(&recv)?;
+        let entries = self.hash_int_entries.get(&const_name)?;
+        let key = strict_hash_int_key(arg)?;
+        entries.iter().find_map(|(k, v)| (*k == key).then_some(*v)).flatten()
     }
     /// A list of literals the class body can fold: an array literal
     /// (`%w[…]`, `%i[…]`, `[…]`) whose every element is a literal, folded atom
@@ -5529,7 +5686,9 @@ impl ClassConsts {
         self.frozen_hash_keys.extend(other.frozen_hash_keys);
         self.ranges.extend(other.ranges);
         self.hash_keys.extend(other.hash_keys);
+        self.hash_int_entries.extend(other.hash_int_entries);
         self.element_hash_keys.extend(other.element_hash_keys);
+        self.element_hash_int_entries.extend(other.element_hash_int_entries);
         self.integers.extend(other.integers);
         self.from_union.extend(other.from_union);
         self.changed_lists.extend(other.changed_lists);
@@ -5591,6 +5750,16 @@ impl ClassConsts {
                 self.lists.insert(name.clone(), keys.clone());
             }
         }
+        for (name, entries) in &self.element_hash_int_entries {
+            if self.hash_int_entries.contains_key(name) {
+                continue;
+            }
+            if let Some((owner, _, _)) = constants.owner_immutable_constant(name, owners)
+                && Some(owner.as_str()) == own
+            {
+                self.hash_int_entries.insert(name.clone(), entries.clone());
+            }
+        }
     }
 
     pub(super) fn import_foreign(&mut self, stmts: &[Node<'_>], constants: &enum_constants::EnumConstants, owners: &[String]) {
@@ -5640,6 +5809,7 @@ impl ClassConsts {
                 || self.lists.contains_key(&key)
                 || self.ranges.contains_key(&key)
                 || self.hash_keys.contains_key(&key)
+                || self.hash_int_entries.contains_key(&key)
                 || self.regexes.contains_key(&key)
                 || self.integers.contains_key(&key)
             {
@@ -5666,6 +5836,9 @@ impl ClassConsts {
                 }
                 if let Some(value) = table.hash_keys.get(&member) {
                     self.hash_keys.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.hash_int_entries.get(&member) {
+                    self.hash_int_entries.insert(key.clone(), value.clone());
                 }
                 if let Some(value) = table.integers.get(&member) {
                     self.integers.insert(key.clone(), *value);
@@ -5723,6 +5896,13 @@ impl ClassConsts {
                     {
                         self.hash_keys.insert(key.clone(), value.clone());
                         self.frozen_hash_keys.insert(key.clone());
+                    }
+                    if let Some(value) = table
+                        .hash_int_entries
+                        .get(&member)
+                        .or_else(|| table.element_hash_int_entries.get(&member))
+                    {
+                        self.hash_int_entries.insert(key.clone(), value.clone());
                     }
                     if let Some(value) = table.ranges.get(&member) {
                         self.ranges.insert(key.clone(), value.clone());
@@ -5983,6 +6163,9 @@ impl ClassConsts {
             if constant_id_str(&call.name()) == "freeze" && call.arguments().is_none() {
                 return self.scalar(&call.receiver()?);
             }
+            if let Some(value) = self.hash_int_lookup(node) {
+                return Some(Literal::Int { value });
+            }
             return None;
         }
         if let Some(s) = string_value(node).or_else(|| symbol_value(node)) {
@@ -6064,6 +6247,9 @@ impl ClassConsts {
         }
         if let Some(key) = const_key(node) {
             return self.integers.get(&key).copied();
+        }
+        if let Some(n) = self.hash_int_lookup(node) {
+            return Some(i128::from(n));
         }
         let call = node.as_call_node()?;
         if call.block().is_some() {
@@ -6180,6 +6366,64 @@ fn mapped_literals(call: &ruby_prism::CallNode<'_>, list: Vec<Literal>) -> Optio
             _ => None,
         })
         .collect()
+}
+
+/// Strict Ruby-`eql?` ASCII-safe literal key helper for frozen Hash constant
+/// integer subscript folding.
+///
+/// Accepts ONLY direct literal atoms (unwrapping parentheses and zero-arg
+/// blockless `.freeze` calls):
+/// - `SymbolNode` / `StringNode`: requires `unescaped().is_ascii()` so keys
+///   hash identically across all ASCII-compatible Ruby encodings (avoiding both
+///   invalid-UTF-8 replacement collisions and `# encoding: binary` vs UTF-8
+///   mismatches across or within files).
+/// - `IntegerNode`, `FloatNode` (`-0.0 == 0.0` in Rust `f64` `PartialEq`,
+///   matching Ruby `eql?`; `Literal::Int` != `Literal::Float`, matching
+///   `1.eql?(1.0) == false`), `TrueNode`, `FalseNode`, `NilNode`.
+///
+/// Refuses everything else — including `CallNode`s like `10.minutes`
+/// (Duration keys must never collapse into Integer keys), `ConstantReadNode` /
+/// `ConstantPathNode` (Class/Module keys), and dynamic expressions.
+fn strict_hash_int_key(node: &Node<'_>) -> Option<Literal> {
+    if let Some(inner) = single_parenthesized(node) {
+        return strict_hash_int_key(&inner);
+    }
+    if let Some(call) = node.as_call_node() {
+        if constant_id_str(&call.name()) == "freeze"
+            && call.arguments().is_none()
+            && call.block().is_none()
+            && !call.is_safe_navigation()
+        {
+            return strict_hash_int_key(&call.receiver()?);
+        }
+        return None;
+    }
+    if let Some(s) = node.as_string_node() {
+        let bytes = s.unescaped();
+        return bytes
+            .is_ascii()
+            .then(|| Literal::Str { value: std::str::from_utf8(bytes).unwrap().to_string() });
+    }
+    if let Some(s) = node.as_symbol_node() {
+        let bytes = s.unescaped();
+        return bytes
+            .is_ascii()
+            .then(|| Literal::Sym { value: Symbol::from(std::str::from_utf8(bytes).unwrap()) });
+    }
+    if let Some(i) = node.as_integer_node() {
+        return Some(Literal::Int { value: super::util::integer_i64(&i.value())? });
+    }
+    if let Some(f) = node.as_float_node() {
+        let value = f.value();
+        return (!value.is_nan()).then_some(Literal::Float { value });
+    }
+    if node.as_true_node().is_some() {
+        return Some(Literal::Bool { value: true });
+    }
+    if node.as_false_node().is_some() {
+        return Some(Literal::Bool { value: false });
+    }
+    node.as_nil_node().is_some().then_some(Literal::Nil)
 }
 
 /// The bare labels of a `%i[…]` / `%w[…]` array (optionally `.freeze`d).

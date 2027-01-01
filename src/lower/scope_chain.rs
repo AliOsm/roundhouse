@@ -4613,7 +4613,7 @@ const SCOPED_TERMINALS: &[&str] = &[
 ];
 
 /// A call a block's own receiver answers (`[1, 2].instance_exec { take(1) }`), not the class the block is written in.
-fn rebinds_self(method: &str) -> bool {
+pub(crate) fn rebinds_self(method: &str) -> bool {
     matches!(method, "instance_eval" | "instance_exec" | "class_eval" | "class_exec" | "module_eval" | "module_exec")
 }
 

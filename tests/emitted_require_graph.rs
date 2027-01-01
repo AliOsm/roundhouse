@@ -291,9 +291,11 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
   def surface
     [Arel::Nodes, Arel::Nodes::Node, Arel::Nodes::SqlLiteral, Arel::Nodes::Quoted,
      Arel::Nodes::Not, Arel::Nodes::Case, Arel::Nodes::NamedFunction,
+     Arel::Nodes::True, Arel::Nodes::False,
      Arel::Nodes::Ordering, Arel::Nodes::Ascending, Arel::Nodes::Descending, Arel::Nodes::Predicate,
      Arel::Nodes::Grouping,
      ActiveModel::UnknownAttributeError,
+     ActiveModel::Validations::PresenceValidator,
      ActiveRecord::ConnectionFailed, ActiveRecord::ConnectionTimeoutError,
      ActiveRecord::NoDatabaseError,
      ActiveRecord::StaleObjectError,
@@ -305,10 +307,15 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
      ActiveRecord::Encryption::Errors::EncryptedContentIntegrity,
      ActiveRecord::Encryption::Errors::KeyProvider,
      ActiveRecord::Associations::Preloader,
-     ActiveRecord::Type::String, ActiveRecord::Type::Integer, ActiveRecord::Type::Value,
+     ActiveModel::Type, ActiveModel::Type::Value, ActiveModel::Type::String,
+     ActiveModel::Type::Integer, ActiveModel::Type::Float, ActiveModel::Type::Decimal,
+     ActiveModel::Type::Date, ActiveModel::Type::DateTime,
+     ActiveRecord::Type::String, ActiveRecord::Type::Integer, ActiveRecord::Type::DateTime, ActiveRecord::Type::Value,
+     ActiveRecord::Type::Float, ActiveRecord::Type::Decimal, ActiveRecord::Type::Date,
      ActiveSupport::IsolatedExecutionState, ActiveSupport::Notifications,
      ActiveSupport::Notifications::Event, ActiveSupport::ConfigurationFile,
      ActiveSupport::OrderedOptions, ActiveSupport::Gzip,
+     ActiveStorage::Attached::One, ActiveStorage::Attached::Many,
      ActiveStorage::Analyzer, ActiveStorage::Analyzer::NullAnalyzer,
      ActiveStorage::Transformers, ActiveStorage::Transformers::Transformer,
      ActiveStorage::Transformers::ImageProcessingTransformer,
@@ -323,6 +330,7 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
      ActiveStorage::Transformers::ImageProcessingTransformer::UnsupportedImageProcessingMethod,
      ActiveStorage::Transformers::ImageProcessingTransformer::UnsupportedImageProcessingArgument,
      ActiveJob::EnqueueError, ActiveJob::Continuable,
+     ActionDispatch::ParamError,
      ActionDispatch::Http::Parameters::ParseError,
      ActionController::Redirecting::UnsafeRedirectError, ActionController::Redirecting::OpenRedirectError,
      ActionController::Redirecting::PathRelativeRedirectError,
@@ -372,8 +380,28 @@ end
             continue;
         }
         if target == BuildTarget::Spinel {
-            assert_eq!(gaps.len(), 6, "{gaps:?}");
-            for name in ["ActiveSupport::ConfigurationFile", "Arel::Nodes::Ordering", "Arel::Nodes::Ascending", "Arel::Nodes::Descending", "Arel::Nodes::Predicate", "Arel::Nodes::Grouping"] {
+            let expected = [
+                "ActiveSupport::ConfigurationFile",
+                "ActiveModel::Validations::PresenceValidator",
+                "ActiveModel::Type",
+                "ActiveModel::Type::Value",
+                "ActiveModel::Type::String",
+                "ActiveModel::Type::Integer",
+                "ActiveModel::Type::Float",
+                "ActiveModel::Type::Decimal",
+                "ActiveModel::Type::Date",
+                "ActiveModel::Type::DateTime",
+                "ActiveRecord::Type::Float",
+                "ActiveRecord::Type::Decimal",
+                "ActiveRecord::Type::Date",
+                "Arel::Nodes::Ordering",
+                "Arel::Nodes::Ascending",
+                "Arel::Nodes::Descending",
+                "Arel::Nodes::Predicate",
+                "Arel::Nodes::Grouping",
+            ];
+            assert_eq!(gaps.len(), expected.len(), "{gaps:?}");
+            for name in expected {
                 assert!(gaps.iter().any(|g| g.message.contains(name)), "{name}: {gaps:?}");
             }
             continue;
