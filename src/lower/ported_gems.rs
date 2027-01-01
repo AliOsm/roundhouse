@@ -160,7 +160,7 @@ mod tests {
         let signatures = crate::rbs::parse_app_signatures(include_str!("../analyze/registry/redis.rbs")).expect("redis.rbs");
         for (class, methods) in signatures {
             for method in methods.keys().filter(|m| m.as_str() != "initialize") {
-                assert_ne!(answers(0, class.0.as_str(), false, method.as_str()), Some(false), "{class:?}#{method}");
+                assert_eq!(answers(0, class.0.as_str(), false, method.as_str()), Some(true), "{class:?}#{method}");
             }
         }
         for (port, class, signatures) in [
@@ -170,7 +170,7 @@ mod tests {
         ] {
             for (_, methods) in crate::rbs::parse_app_signatures(signatures).expect("signatures").into_iter().filter(|(c, _)| ["Redis", class].contains(&c.0.as_str())) {
                 for method in methods.keys().filter(|m| !["initialize", "dup"].contains(&m.as_str())) {
-                    assert_ne!(answers(port, class, false, method.as_str()), Some(false), "{class}#{method}");
+                    assert_eq!(answers(port, class, false, method.as_str()), Some(true), "{class}#{method}");
                 }
             }
         }

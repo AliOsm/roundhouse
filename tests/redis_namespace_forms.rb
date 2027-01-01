@@ -73,6 +73,8 @@ named.set("x", 2)
 show "a name that changes", raw.mget("t1:x", "t2:x")
 show "a Symbol", [Redis::Namespace.new(:sym, redis: raw).set("k", 1), raw.get("sym:k")]
 show "as it is", [ns.getdel("outside"), raw.get("outside"), ns.dbsize == raw.dbsize]
+ns.rpush("popq", ["1", "2"])
+show "a hash of options", [ns.blpop("popq", { timeout: 1 }), ns.brpop("popq", { timeout: 1 }), ns.blpop("popq", { timeout: 1 })]
 class Tenant
   def call
     "t3"

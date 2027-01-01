@@ -19904,9 +19904,12 @@ module ActionMailer\n  module Delivery\n    def self.deliver(method, mail, smtp_
 const ACTION_MAILER_DELIVERY_STUB_RBS: &str = "module ActionMailer\n  module Delivery\n\
     def self.deliver: (Symbol method, Message mail, Hash[Symbol, untyped] smtp_settings) -> bot\n  end\nend\n";
 
-/// The app's own module of a gem's name, which the port's class could not be loaded beside.
-fn declares_module(files: &[(String, String)], name: &str) -> bool {
-    files.iter().any(|(p, c)| !p.starts_with("runtime/") && p.ends_with(".rb") && c.lines().any(|line| line.strip_prefix("module ") == Some(name)))
+/// The app's own module, or class under another superclass, of a gem's name: the port's class could not be loaded beside it.
+fn declares_its_own(files: &[(String, String)], name: &str) -> bool {
+    files.iter().any(|(p, c)| !p.starts_with("runtime/") && p.ends_with(".rb") && c.lines().any(|line| {
+            line.strip_prefix("module ") == Some(name)
+                || line.strip_prefix("class ").and_then(|rest| rest.split_once('<')).is_some_and(|(class, _)| class.trim_end() == name)
+        }))
 }
 
 fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, String> {
@@ -20201,7 +20204,7 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
     let names_redis = files
         .iter()
         .any(|(p, c)| ["app/", "lib/", "config/", "db/", "test/"].iter().any(|dir| p.starts_with(dir)) && p.ends_with(".rb") && names_constant(c, "Redis"))
-        && !declares_module(&files, "Redis");
+        && !declares_its_own(&files, "Redis");
     if names_redis {
         crate::runtime_files::walk_into("runtime/gems/redis", "runtime/gems/redis/", &mut files)?;
         let (_, active_record) = files
@@ -20219,7 +20222,7 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
     let names_pool = files
         .iter()
         .any(|(p, c)| ["app/", "lib/", "config/", "db/", "test/"].iter().any(|dir| p.starts_with(dir)) && p.ends_with(".rb") && names_constant(c, "ConnectionPool"))
-        && !declares_module(&files, "ConnectionPool");
+        && !declares_its_own(&files, "ConnectionPool");
     if names_pool {
         crate::runtime_files::walk_into("runtime/gems/connection_pool", "runtime/gems/connection_pool/", &mut files)?;
         let (_, active_record) = files
