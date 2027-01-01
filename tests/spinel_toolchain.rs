@@ -299,6 +299,10 @@ mod propshaft_tags;
 mod cached_times;
 #[path = "support/solid_cache_app.rs"]
 mod solid_cache_app;
+#[path = "support/bulk_jobs_and_touch.rs"]
+mod bulk_jobs_and_touch_app;
+#[path = "spinel_toolchain/bulk_jobs_and_touch.rs"]
+mod bulk_jobs_and_touch;
 #[path = "support/solid_queue_store_app.rs"]
 mod solid_queue_store_app;
 #[path = "spinel_toolchain/solid_cache.rs"]

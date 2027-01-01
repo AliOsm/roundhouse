@@ -836,6 +836,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         base.class_methods.entry(Symbol::from("log_arguments=")).or_insert(Ty::Nil);
     }
     {
+        let jobs = classes.entry(ClassId(Symbol::from("ActiveJob"))).or_default();
+        jobs.is_module = true;
+        jobs.class_methods.entry(Symbol::from("perform_all_later")).or_insert(Ty::Nil);
+    }
+    {
         let delivery = classes.entry(ClassId(Symbol::from("ActionMailer::MailDeliveryJob"))).or_default();
         delivery.parent = Some(ClassId(Symbol::from("ActiveJob::Base")));
     }
@@ -856,7 +861,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("serialize", Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Untyped) }),
             ("run_callbacks", Ty::Untyped),
             ("enqueue_error", opt(Ty::Class { id: ClassId(Symbol::from("ActiveJob::EnqueueError")), args: vec![].into() })),
-            ("concurrency_key", Ty::Nil),
+            ("concurrency_key", opt(Ty::Str)),
+            ("concurrency_key_of", Ty::Str),
             // Not the job's own type or nil: an aborted enqueue answers false.
             ("enqueue", Ty::Untyped),
         ] {

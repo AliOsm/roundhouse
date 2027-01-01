@@ -2073,12 +2073,13 @@ evaluate, at run time) gets no wrapper, and each call to its
   environment on the adapter, the database `config.solid_queue.connects_to`
   names (or the app's own), and `runtime/spinel/solid_queue_store.rb` writes, claims
   and settles the gem's rows itself, so a Rails process can send or run the
-  same jobs. One process of the server runs them, on `config/queue.yml`'s
-  number of threads. SQLite alone, and on JRuby the app's own database alone;
-  what is not carried is warned of and waits in the process. Not modeled:
-  concurrency controls (a job with a key, which only a Rails process writes,
-  is left to it), a worker's list of queues, `priority:` at the call, and on
-  Spinel `retry_on` (the job is failed, in `solid_queue_failed_executions`).
+  same jobs. One process of the server runs them, on the threads and
+  queues of `config/queue.yml`'s workers. SQLite alone, and on JRuby the app's own database alone;
+  what is not carried is warned of and waits in the process. `limits_concurrency`
+  is kept with the gem's semaphores and blocked executions; Spinel, which
+  replays no class body, has it from `ingest::job_limits`. Not modeled:
+  `priority:` at the call, and on Spinel `retry_on` (the job is failed, in
+  `solid_queue_failed_executions`).
 - **The worker role writes no job metrics.** The same build runs the pushed
   jobs as `./app sidekiq` (spinel) or `ruby sidekiq.rb` (ruby, jruby),
   a Sidekiq 8.1 server process with BasicFetch

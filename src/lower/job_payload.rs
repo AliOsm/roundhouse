@@ -1267,6 +1267,23 @@ fn fallback_spans(app: &App, plan: &JobPlan) -> Vec<crate::span::Span> {
 }
 
 /// A literal adapter set on this exact job, across its reopenings.
+/// The jobs solid_queue's tables are not to keep: one with an adapter of its own, or a `perform_later` of its own.
+pub(crate) fn kept_elsewhere(app: &App) -> Vec<&str> {
+    let names: BTreeSet<&str> = app
+        .library_classes
+        .iter()
+        .filter(|lc| !lc.is_module)
+        .filter(|lc| {
+            let up = ancestry(app, lc);
+            let job = up.last().and_then(|top| top.parent.as_ref()).is_some_and(|p| p.0.as_str().trim_start_matches("::") == "ActiveJob::Base");
+            let adapter = || up.iter().find_map(|up| job_adapter(app, up.name.0.as_str()));
+            job && (!app.job_plans.iter().any(|plan| plan.job == lc.name.0.as_str()) || adapter().is_some_and(|adapter| adapter != "solid_queue"))
+        })
+        .map(|lc| lc.name.0.as_str())
+        .collect();
+    names.into_iter().collect()
+}
+
 pub(super) fn job_adapter(app: &App, name: &str) -> Option<String> {
     for lc in app.library_classes.iter().rev().filter(|lc| lc.name.0.as_str() == name) {
         for call in lc.calls().rev() {
