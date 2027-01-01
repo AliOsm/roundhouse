@@ -43,6 +43,9 @@ impl<M> ModelDescriptor<M> {
     fn decode_plucked(&self, _name: impl AsRef<str>, value: Option<i64>) -> Option<i64> {
         value
     }
+    fn schema_columns(&self) -> Vec<String> {
+        ["id", "title", "subtitle", "published", "rank", "order", "a.b"].map(String::from).to_vec()
+    }
     fn primary_key(&self) -> String {
         "id".into()
     }
@@ -248,4 +251,10 @@ fn main() {
     assert_eq!(read(by_order.pluck_projection_sql(vec![order.clone()])), [0, 2]);
     let qualified = articles.group(vec!["entries.order".into()]).order_sql(&articles.column_order("order", "ASC"));
     assert_eq!(read(qualified.pluck_projection_sql(vec![order])), [0, 2]);
+
+    // A real column containing a dot wins over qualifier parsing.
+    read(r#"ALTER TABLE entries ADD COLUMN "a.b" INTEGER"#.into());
+    read(r#"UPDATE entries SET "a.b" = rank"#.into());
+    let dotted = articles.group(vec!["a.b".into()]).order_sql(&articles.column_order("a.b", "ASC"));
+    assert_eq!(read(dotted.pluck_projection_sql(vec![articles.qualified_column_sql("a.b")])), [0, 2]);
 }

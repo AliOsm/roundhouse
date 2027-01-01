@@ -540,6 +540,12 @@ fn type_model_reads(e: &mut Expr) {
     match &*e.node {
         N::Ivar { name } if name.as_str() == "distinct" => *e = super::typing::lit_bool(false),
         N::Ivar { name } if name.as_str() == "table" => e.ty = Some(Ty::Str),
+        N::Send { recv: Some(model), method, args, block: None, .. }
+            if method.as_str() == "schema_columns" && args.is_empty()
+                && matches!(&*model.node, N::Ivar { name } if name.as_str() == "model") =>
+        {
+            e.ty = Some(Ty::Array { elem: Ty::Sym.into() });
+        }
         N::Send { method, .. } if matches!(method.as_str(), "_table_sql" | "_columns_sql" | "primary_key") => {
             e.ty = Some(Ty::Str)
         }

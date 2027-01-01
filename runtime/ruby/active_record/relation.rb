@@ -1790,10 +1790,15 @@ module ActiveRecord
       spawn.group_parts!(parts)
     end
 
-    # A qualified symbol names a table (or FROM alias) and a column.
-    # Quoting both as one identifier would group by a constant on SQLite.
+    # Rails looks up the whole name before interpreting a dot as a
+    # qualifier. A stored :"a.b" and an alias-qualified :"i.category"
+    # therefore need different quoting.
     def group_column_sql(column)
-      column.include?(".") ? quote_qualified_ident(column) : aggregate_column(column)
+      if column.include?(".") && !@model.schema_columns.include?(column.to_sym)
+        quote_qualified_ident(column)
+      else
+        aggregate_column(column)
+      end
     end
 
     def group_parts!(parts)
@@ -4045,7 +4050,7 @@ module ActiveRecord
         names << name
         selects << "#{group} AS #{name}"
       end
-      col_sql = group_column_sql(column)
+      col_sql = column.include?(".") ? quote_qualified_ident(column) : aggregate_column(column)
       selects << "#{function}(#{col_sql}) AS value"
       selects.unshift(@select_sql) if @havings.length > 0 && !@select_sql.nil?
       scoped = reselect(selects.join(", "))
