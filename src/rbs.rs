@@ -303,6 +303,7 @@ pub(crate) fn import_arities(source: &str) -> Result<crate::det::HashMap<ClassId
 /// Collect selected annotations alongside their signatures in the ordinary
 /// sidecar walk, preserving class parameters and lexically scoped aliases.
 pub(crate) struct AnnotatedMethod {
+    pub required_block: bool,
     pub name: Symbol,
     pub signature: Ty,
     pub annotation: String,
@@ -743,7 +744,13 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
                             if !matches!(method.kind(), MethodDefinitionKind::Instance) {
                                 return Err(format!("{tag} requires an instance method: {name}"));
                             }
+                            let required_block = method.overloads().iter().any(|node| {
+                                matches!(node, Node::MethodDefinitionOverload(o)
+                                    if matches!(o.method_type(), Node::MethodType(t)
+                                        if t.block().is_some_and(|b| b.required())))
+                            });
                             selected.methods.push(AnnotatedMethod {
+                                required_block,
                                 name: name.clone(), signature: ty.clone(), annotation: text.as_str().into(),
                                 class_arity: binder.as_ref().map_or(0, |b| b.names.len()),
                             });

@@ -1215,6 +1215,21 @@ fn emit_expr_inner(e: &Expr) -> String {
                     return format!("{value}.{predicate}()");
                 }
             }
+            if method.as_str() == "any?"
+                && args.is_empty()
+                && let (Some(r), Some(b)) = (recv, block)
+                && matches!(r.ty, Some(crate::Ty::Array { .. }))
+                && current_emit_ctx().is_some_and(|c| c.bound_library)
+                && let ExprNode::Lambda { params, body, .. } = &*b.node
+                && params.len() == 1
+                && body.ty == Some(crate::Ty::Bool)
+            {
+                return format!(
+                    "{}.iter().any({})",
+                    emit_expr(r),
+                    literal::emit_closure(params, body, false)
+                );
+            }
             // `recv.each { ... }` on Hash / Vec — Ruby returns the
             // receiver after iterating; Rust has no `each` method on
             // these types. Emit as `.iter().for_each(...)` (Hash) /
@@ -1687,6 +1702,15 @@ fn emit_expr_inner(e: &Expr) -> String {
         // renders it as `serde_json::Value` at the param site —
         // `value.as(i64)` then needs `.as_i64().unwrap()`.
         ExprNode::Cast { value, target_ty } => {
+            if current_emit_ctx().is_some_and(|c| c.bound_library)
+                && matches!(target_ty, crate::ty::Ty::Array{elem} if **elem==crate::ty::Ty::Untyped)
+                && value.ty.as_ref().is_some_and(super::ty::rust_value_shaped)
+            {
+                return format!(
+                    "({}).as_array().expect(\"expected array\").clone()",
+                    emit_expr(value)
+                );
+            }
             // Narrowing a nilable to its scalar (`Cast(@col, Int)` where
             // `@col` is `Option<i64>`): the IR only emits this where a
             // preceding `!nil?` conjunct guarantees the value, and `&&`

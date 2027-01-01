@@ -37,12 +37,20 @@ pub fn emit_library_classes_with_imports(
     classes: &[crate::dialect::LibraryClass],
     imports: &str,
 ) -> Result<String, String> {
+    emit_imported(classes, imports, false)
+}
+fn emit_imported(
+    classes: &[crate::dialect::LibraryClass],
+    imports: &str,
+    bound_library: bool,
+) -> Result<String, String> {
     let mut classes = classes.to_vec();
     let registry = decide::str_color::build_registry(&classes, &[]);
     decide::str_color::color_classes(&mut classes, &registry);
     crate::analyze::mutates_self::propagate(&mut classes);
     decide::decide_classes(&mut classes);
     let mut ctx = collect_global_class_methods(&[], None, None, &[], &[], &[], &classes);
+    ctx.bound_library = bound_library;
     if !imports.is_empty() {
         // Rust's generic registry uses short names. Reserve plain imports too,
         // otherwise they can silently acquire another class's type arguments.
@@ -370,7 +378,7 @@ fn own_read_inputs(e: &mut crate::expr::Expr, borrowed: &[crate::Symbol]) {
         for arg in args {
             if matches!(&*arg.node, N::Ivar { .. })
                 && matches!(arg.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Str | Ty::Array { .. }))
-                || (method.as_str() == "<<"
+                || (matches!(method.as_str(), "<<" | "escape_value")
                     && matches!(&*arg.node, N::Var { name, .. } if borrowed.contains(name)))
             {
                 let old = arg.clone();
@@ -402,7 +410,7 @@ pub(crate) fn emit_prepared_relation(mut relation: crate::dialect::LibraryClass)
         own_read_inputs(&mut m.body, &[]);
     }
     let (code, diagnostics) =
-        super::diagnostics::scope(|| emit_library_classes_with_imports(&[relation], CONTRACT));
+        super::diagnostics::scope(|| emit_imported(&[relation], CONTRACT, true));
     if !diagnostics.is_empty() {
         return Err(format!("{diagnostics:?}"));
     }

@@ -18,8 +18,9 @@ pub(super) enum Fact {
     String,
     Integer,
     Zero,
-    Integers,
-    IntegerOrNil,
+    Scalar,
+    ScalarList,
+    ScalarOrNil,
     NonScalarClass,
 }
 
@@ -32,6 +33,11 @@ pub(super) struct Facts {
     input: fn(&Expr) -> Option<Fact>,
 }
 
+fn scalar(ty: &Ty) -> bool {
+    matches!(ty, Ty::Int | Ty::Str)
+        || matches!(ty,Ty::Union{variants} if variants.iter().all(|v| matches!(v,Ty::Int | Ty::Str)))
+}
+
 impl Facts {
     pub fn new(method: &MethodDef, input: fn(&Expr) -> Option<Fact>) -> Self {
         let mut locals = HashMap::default();
@@ -41,7 +47,8 @@ impl Facts {
                     Ty::Bool => Boolean,
                     Ty::Int => Integer,
                     Ty::Str => String,
-                    Ty::Array { elem } if **elem == Ty::Int => Integers,
+                    Ty::Array { elem } if scalar(elem) => ScalarList,
+                    t if scalar(t) => Scalar,
                     _ => continue,
                 };
                 locals.insert(p.name.clone(), fact);
@@ -67,8 +74,12 @@ impl Facts {
                 (BoolOpKind::And, Bool(false)) => Some(Bool(false)),
                 (BoolOpKind::Or, Bool(true)) => Some(Bool(true)),
                 (_, Bool(_)) => self.value(right),
-                (BoolOpKind::And, Boolean) if self.value(right) == Some(Bool(false)) => Some(Bool(false)),
-                (BoolOpKind::And, Boolean) if self.value(right) == Some(Bool(true)) => Some(Boolean),
+                (BoolOpKind::And, Boolean) if self.value(right) == Some(Bool(false)) => {
+                    Some(Bool(false))
+                }
+                (BoolOpKind::And, Boolean) if self.value(right) == Some(Bool(true)) => {
+                    Some(Boolean)
+                }
                 _ => None,
             },
             N::Send { recv: Some(r), method, args, block: None, .. } => {
@@ -80,7 +91,7 @@ impl Facts {
                     },
                     ("nil?", []) => match self.value(r)? {
                         Nil => Some(Bool(true)),
-                        IntegerOrNil => None,
+                        ScalarOrNil => None,
                         _ => Some(Bool(false)),
                     },
                     (">", [n]) if self.value(r) == Some(Zero) && self.value(n) == Some(Zero) => {
@@ -88,15 +99,20 @@ impl Facts {
                     }
                     ("empty?", []) if self.value(r) == Some(EmptyList) => Some(Bool(true)),
                     ("[]", [i])
-                        if self.value(r) == Some(Integers)
-                            && matches!(&*i.node, N::Lit { value: Literal::Int { .. } } | N::Var { .. })
+                        if self.value(r) == Some(ScalarList)
+                            && matches!(
+                                &*i.node,
+                                N::Lit { value: Literal::Int { .. } } | N::Var { .. }
+                            )
                             && i.ty == Some(Ty::Int) =>
                     {
-                        Some(IntegerOrNil)
+                        Some(ScalarOrNil)
                     }
                     ("is_a?", [class])
-                        if matches!(self.value(r)?, String | Integer | Zero | IntegerOrNil)
-                            && (self.input)(class) == Some(NonScalarClass) =>
+                        if matches!(
+                            self.value(r)?,
+                            String | Integer | Zero | Scalar | ScalarOrNil
+                        ) && (self.input)(class) == Some(NonScalarClass) =>
                     {
                         Some(Bool(false))
                     }
@@ -114,8 +130,12 @@ impl Facts {
                             && let N::Lit { value: Literal::Int { value } } = &*n.node =>
                     {
                         match self.value(items)? {
-                            EmptyList if *value == 0 => Some(Bool(method.as_str() == "==")),
-                            Integers => Some(Boolean),
+                            EmptyList => Some(Bool(if method.as_str() == "==" {
+                                *value == 0
+                            } else {
+                                *value < 0
+                            })),
+                            ScalarList => Some(Boolean),
                             _ => None,
                         }
                     }
@@ -146,7 +166,7 @@ impl Facts {
         while i < exprs.len() {
             self.fold(&mut exprs[i]);
             match &*exprs[i].node {
-                N::Return { .. } => {
+                _ if returns(&exprs[i]) => {
                     exprs.truncate(i + 1);
                     break;
                 }
@@ -205,6 +225,15 @@ impl Facts {
             inner.locals.clear();
         }
         e.node.for_each_child_mut(&mut |child| inner.clone().fold(child));
+    }
+}
+
+// A folded guard can leave a whole sequence ending in return.
+fn returns(e: &Expr) -> bool {
+    match &*e.node {
+        N::Return { .. } => true,
+        N::Seq { exprs } => exprs.last().is_some_and(returns),
+        _ => false,
     }
 }
 
