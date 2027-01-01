@@ -316,6 +316,11 @@ fn alias_call(call: &Expr) -> Option<(MethodReceiver, &str, &str)> {
     Some((receiver, symbol(to)?, symbol(from)?))
 }
 
+/// The `(new, old)` names of an alias of an instance method.
+pub(super) fn alias_names(call: &Expr) -> Option<(&str, &str)> {
+    alias_call(call).filter(|(receiver, ..)| *receiver == MethodReceiver::Instance).map(|(_, to, from)| (to, from))
+}
+
 fn symbol(arg: &Expr) -> Option<&str> {
     match &*arg.node {
         ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),

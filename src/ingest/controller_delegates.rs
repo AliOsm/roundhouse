@@ -4,6 +4,11 @@ use crate::dialect::{Action, ControllerBodyItem, LibraryClass, MethodDef, Method
 use crate::expr::{Expr, ExprNode};
 
 pub(super) fn expand(app: &mut App) {
+    let declares = |item: &ControllerBodyItem| matches!(item, ControllerBodyItem::Unknown { expr, .. } if super::delegate::is_delegate_declaration(expr));
+    if !app.controllers.iter().any(|controller| controller.body.iter().any(declares)) {
+        return;
+    }
+    let app_calls = super::delegate::declarations::calls_in_app(app);
     let App { controllers, sources, .. } = app;
     for controller in controllers.iter_mut() {
         let delegates: Vec<Expr> = controller
@@ -47,6 +52,7 @@ pub(super) fn expand(app: &mut App) {
             sources,
             &[],
             false,
+            &app_calls,
         );
         if forwarders.is_empty() {
             continue;
