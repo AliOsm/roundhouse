@@ -951,6 +951,21 @@ fn emit_case(
     arms: &[crate::expr::Arm],
     result_ty: Option<&Ty>,
 ) -> String {
+    let go_ret = super::ty::go_ty_stub(result_ty);
+    let switch = emit_switch(ctx, scrutinee, arms, || ctx.closure_scope(go_case_zero(result_ty)));
+    let mut out = format!("func() {go_ret} {{\n{switch}");
+    // Not after a default when every arm returns: `go vet` fails on the unreachable statement
+    let defaults = arms.iter().any(|a| !matches!(a.pattern, crate::expr::Pattern::Lit { .. }));
+    let leaves = if ctx.void_method { always_leaves } else { always_returns };
+    if !(defaults && arms.iter().all(|a| leaves(&a.body))) {
+        out.push_str(&format!("\treturn {}\n", go_case_zero(result_ty)));
+    }
+    out.push_str("}()");
+    out
+}
+
+/// The `switch` of a `case`, each arm in a scope of its own.
+fn emit_switch(ctx: &EmitCtx, scrutinee: &Expr, arms: &[crate::expr::Arm], arm_scope: impl Fn() -> EmitCtx) -> String {
     let scrutinee_s = emit_expr(ctx, scrutinee);
     // Not the pointer: Go compares it with no literal, and the boxed value matches a `when` only when present
     let boxed = nullable_read_go_ty(scrutinee).and_then(|ptr| any_helper(&ptr));
@@ -958,8 +973,7 @@ fn emit_case(
         Some(any) => format!("{any}({scrutinee_s})"),
         None => scrutinee_s,
     };
-    let go_ret = super::ty::go_ty_stub(result_ty);
-    let mut out = format!("func() {go_ret} {{\n\tswitch {scrutinee_s} {{\n");
+    let mut out = format!("\tswitch {scrutinee_s} {{\n");
     // Use the tail-aware return emitter for each arm body so Assign
     // tails (Article#OpSet's `case :id then @id = value` shape) emit
     // as `self.ID = converted; return self.ID` rather than the
@@ -967,8 +981,7 @@ fn emit_case(
     // as an expression). Each arm gets a fresh ctx scope so sibling
     // `:=` declarations don't leak across cases.
     for arm in arms {
-        let arm_ctx = ctx.closure_scope(go_case_zero(result_ty));
-        let body_s = emit_return_body(&arm_ctx, &arm.body);
+        let body_s = emit_return_body(&arm_scope(), &arm.body);
         match &arm.pattern {
             crate::expr::Pattern::Lit { value } => {
                 let pat_s = match value {
@@ -989,14 +1002,20 @@ fn emit_case(
         }
     }
     out.push_str("\t}\n");
-    // Not after a default when every arm returns: `go vet` fails on the unreachable statement
-    let defaults = arms.iter().any(|a| !matches!(a.pattern, crate::expr::Pattern::Lit { .. }));
-    let leaves = if ctx.void_method { always_leaves } else { always_returns };
-    if !(defaults && arms.iter().all(|a| leaves(&a.body))) {
-        out.push_str(&format!("\treturn {}\n", go_case_zero(result_ty)));
-    }
-    out.push_str("}()");
     out
+}
+
+/// Whether `e` leaves the loop around it with `break`.
+fn breaks_loop(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Break { .. } => true,
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => false,
+        _ => {
+            let mut found = false;
+            e.node.for_each_child(&mut |c| found |= breaks_loop(c));
+            found
+        }
+    }
 }
 
 /// As `always_returns`, in a void method: a value there returns nothing.
@@ -4109,11 +4128,20 @@ pub(super) fn emit_block_body(ctx: &EmitCtx, e: &Expr) -> String {
     raw.lines().map(|l| format!("\t{l}")).collect::<Vec<_>>().join("\n")
 }
 
-/// `emit_expr` where nothing reads the value: a `case` keeps the arms of a
-/// void method, and what Go takes for no statement is assigned to `_`.
+/// `emit_expr` where nothing reads the value: a `case` in a void method is a
+/// plain `switch`, and what Go takes for no statement is assigned to `_`.
 fn emit_discarded(ctx: &EmitCtx, e: &Expr) -> String {
     match &*e.node {
+        // Not in a closure: an arm's `return` leaves the method. A `break` would leave the `switch` instead of its loop.
+        ExprNode::Case { scrutinee, arms } if ctx.void_method && !arms.iter().any(|arm| breaks_loop(&arm.body)) => {
+            emit_switch(ctx, scrutinee, arms, || ctx.enter_scope()).trim().to_string()
+        }
         ExprNode::Case { scrutinee, arms } => emit_case(ctx, scrutinee, arms, e.ty.as_ref()),
+        // A class is a type in Go, and no value.
+        ExprNode::Const { path } => match class_constant(path) {
+            Some((ident, _)) => format!("_ = {ident}"),
+            None => format!("_ = (*{})(nil)", path.iter().map(|s| s.as_str()).collect::<String>()),
+        },
         ExprNode::Seq { exprs } => exprs.iter().map(|sub| emit_discarded(ctx, sub)).collect::<Vec<_>>().join("; "),
         ExprNode::Ivar { .. } => format!("_ = {}", emit_expr(ctx, e)),
         // `!a` only runs `a`, and Go negates no pointer.
@@ -4150,7 +4178,7 @@ fn reads_own_field(ctx: &EmitCtx, method: &str) -> bool {
     !ctx.in_class_method
         && !methods.contains(method)
         && !ctx.declared.borrow().contains(method)
-        && ALL_MODEL_FIELDS.with(|c| c.borrow().iter().any(|(m, field)| field == method && super::library::sanitize_type_name(m) == *class))
+        && ALL_MODEL_FIELDS.with(|c| c.borrow().iter().any(|(m, field)| field == method.trim_end_matches('?') && super::library::sanitize_type_name(m) == *class))
 }
 
 /// Whether Go text is a value that is no statement: `a + b`, `len(x)`,
@@ -4169,11 +4197,11 @@ fn is_bare_value(text: &str) -> bool {
     {
         return false;
     }
-    if matches!(outline.as_str(), "true" | "false") || words.any(|w| OPERATORS.contains(&w)) || outline.starts_with(['!', '-', '*', '&', '"', '[']) || outline.ends_with([']', '}', '"']) {
+    if matches!(outline.as_str(), "true" | "false") || words.any(|w| OPERATORS.contains(&w)) || outline.starts_with(['!', '-', '*', '&']) || outline.ends_with([']', '}', '"']) {
         return true;
     }
     outline.strip_suffix("()").is_some_and(|callee| {
-        NO_CALLS.contains(&callee) || callee.ends_with('.') || (callee.ends_with('}') && !callee.starts_with("func("))
+        NO_CALLS.contains(&callee) || callee.ends_with('.') || (callee.starts_with('[') && !callee.contains('.')) || (callee.ends_with('}') && !callee.starts_with("func("))
     })
 }
 
@@ -4242,6 +4270,8 @@ mod bare_value_tests {
             "len(self.Tags()) == 0",
             "int64(len([]int64{1, 2}))",
             "self.Tags()[0]",
+            "[]int64{1}",
+            "[]byte(name)",
             "self.Yes() && self.Save()",
             "(self.Name != nil && *self.Name == \"x\")",
             "map[string]int64{\"a\": 1}",
@@ -4256,6 +4286,7 @@ mod bare_value_tests {
             "self.OpGet(\"saved\")",
             "self.Look()",
             "(*x).Look()",
+            "[]*Record{record}[0].MarkPersistedBang()",
             "fmt.Println(a + b)",
             "func() *string {\n\treturn a + b // isn't\n}()",
             "saved := self.Yes() && self.Save()",
@@ -5106,7 +5137,8 @@ thread_local! {
 pub(super) fn set_class_constants(classes: &[&crate::dialect::LibraryClass], readers: &[&crate::dialect::LibraryClass]) {
     fn reads(e: &Expr, scope: &str, out: &mut HashSet<String>) {
         if let ExprNode::Const { path } = &*e.node {
-            let full = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+            let segments = crate::lower::rooted_constants::const_segments(path);
+            let full = segments.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
             out.insert(format!("{scope}::{full}"));
             out.insert(full);
         }
@@ -5155,8 +5187,10 @@ pub(super) fn enter_constant_scope(class: &str) {
 }
 
 pub(super) fn class_constant(path: &[crate::ident::Symbol]) -> Option<(String, String)> {
-    let full = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
-    let scoped = CONSTANT_SCOPE.with(|c| format!("{}::{full}", c.borrow()));
+    let segments = crate::lower::rooted_constants::const_segments(path);
+    let full = segments.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+    // Not in the class's own scope for `::A`, which starts at the top level.
+    let scoped = CONSTANT_SCOPE.with(|c| if segments.len() == path.len() { format!("{}::{full}", c.borrow()) } else { full.clone() });
     CLASS_CONSTANTS.with(|c| {
         let c = c.borrow();
         let found = c.iter().find(|(k, ..)| *k == scoped).or_else(|| c.iter().find(|(k, ..)| *k == full));
@@ -5209,7 +5243,7 @@ pub(super) fn set_all_model_fields(fields: Vec<(String, String)>) {
 /// the model defines over it.
 fn reads_model_field(recv: &Expr, method: &str) -> bool {
     recv_model_id(recv).is_some_and(|id| {
-        !recv_model_defines(recv, method) && ALL_MODEL_FIELDS.with(|c| c.borrow().iter().any(|(m, field)| m == id.0.as_str() && field == method))
+        !recv_model_defines(recv, method) && ALL_MODEL_FIELDS.with(|c| c.borrow().iter().any(|(m, field)| m == id.0.as_str() && field == method.trim_end_matches('?')))
     })
 }
 

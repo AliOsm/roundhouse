@@ -2695,7 +2695,7 @@ fn next_as_return(e: &mut Expr, operand: bool, in_loop: bool) {
         ExprNode::Splat { .. } => Expr::new(v.span, ExprNode::Array { elements: vec![v.clone()], style: crate::expr::ArrayStyle::Brackets }),
         _ => v,
     });
-    let value = value.filter(|v| !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Const { .. } | ExprNode::Var { .. } | ExprNode::SelfRef));
+    let value = value.filter(|v| !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::SelfRef));
     let span = e.span;
     let leave = |value| Expr::new(span, ExprNode::Return { value });
     let nil = Expr::new(span, ExprNode::Lit { value: Literal::Nil });

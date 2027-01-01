@@ -347,6 +347,7 @@ true init validation validation2 first value lambda break and each1 each3 create
 #[test]
 fn a_callback_that_leaves_early_is_valid_on_strict_targets() {
     let model = r#"class Parent < ApplicationRecord
+  SKIP = "skip"
   attr_accessor :token
   before_save -> { self.note = "changed"; return if locked }
   before_save -> { return if locked }
@@ -355,12 +356,13 @@ fn a_callback_that_leaves_early_is_valid_on_strict_targets() {
   before_validation -> { self.rename; return if locked }
   before_validation { self.note = "valid" }
   after_validation -> { self.rename; if locked then return else puts("x") end }
-  after_save -> { return name if locked; return name == "x" if note; return id + 1 if visibility; return id if name; return !locked if updated_at; return [1, 2].count if name; return name.to_s if note; return token if name; return Parent if note; return id.nil? if name; next *([id] if id > 0) if locked; look }
+  after_save -> { return name if locked; return name == "x" if note; return id + 1 if visibility; return id if name; return !locked if updated_at; return [1, 2].count if name; return name.to_s if note; return token if name; return Parent if note; return ::Parent::SKIP if name; return id.nil? if name; return errors if note; return persisted? if name; next *([id] if id > 0) if locked; look }
   after_create -> { self.rename; locked or return look }
   after_update { self.rename; (locked and next look) or look }
   after_validation { self.rename; (locked and next look) or look; self.note = "x" }
   before_validation(prepend: true) { self.rename; next *[name] if locked }
   before_create { self.note = "a"; next if locked; if name then stamp; look end; look }
+  after_destroy { case name when "skip" then next else look end; self.note = "after" }
 
   def rename
     return if locked
@@ -444,10 +446,12 @@ end
     let go = roundhouse::emit::go::emit(&app);
     let helper = method(&go, "child.go", "CallbackChild0() {", "\n}\n\nfunc ");
     assert!(helper.contains("for ") && !helper.contains("return "), "{helper}");
-    for name in ["CallbackChild1() {", "CallbackChild2() {"] {
-        let helper = method(&go, "child.go", name, "\n}\n\nfunc ");
-        assert!(helper.lines().all(|line| line.trim() != "return") && !helper.contains("append(out, return"), "{helper}");
-        assert!(!helper.contains("return self.Bump"), "{helper}");
+    let helper = method(&go, "child.go", "CallbackChild1() {", "\n}\n\nfunc ");
+    assert!(helper.lines().all(|line| line.trim() != "return") && !helper.contains("append(out, return"), "{helper}");
+    // A `case` nothing reads is no closure: an exit in it leaves the callback.
+    for (file, name) in [("child.go", "CallbackChild2() {"), ("parent.go", "CallbackParent10() {")] {
+        let helper = method(&go, file, name, "\n}\n\nfunc ");
+        assert!(helper.contains("switch ") && helper.lines().any(|line| line.trim() == "return") && !helper.contains("func()"), "{helper}");
     }
     // A `case` read as a value answers it, in a method with no result too.
     let helper = method(&go, "child.go", "CallbackChild3() {", "\n}\n\nfunc ");
@@ -455,8 +459,9 @@ end
     // A value is no statement there.
     let helper = method(&go, "parent.go", "CallbackParent4() {", "\n}\n\nfunc ");
     assert!(helper.contains("self.Look()") && helper.contains("_ = self.ID\n") && helper.contains("_ = self.Token\n"), "{helper}");
-    // Go negates no pointer, and a model's name is no value.
-    assert!(!helper.contains("!(self.Locked)") && !helper.contains("Parent"), "{helper}");
+    assert!(helper.contains("_ = self.Errors\n") && helper.contains("_ = self.Persisted\n"), "{helper}");
+    // Go negates no pointer, and a model's name is a type.
+    assert!(!helper.contains("!(self.Locked)") && helper.contains("_ = (*Parent)(nil)\n") && helper.contains("_ = Parent_SKIP\n"), "{helper}");
     let statement = |line: &str| line.is_empty() || ["_ = ", "if ", "}", "return", "self.Look()"].iter().any(|start| line.starts_with(start));
     assert!(helper.lines().all(|line| statement(line.trim())), "{helper}");
 }
