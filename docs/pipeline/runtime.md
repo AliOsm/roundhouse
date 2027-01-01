@@ -2479,8 +2479,16 @@ ordinary schema columns (not the primary key) and literal types must fit
 the column; this pass does not cast attributes. The lookup retains every
 predicate. On a miss, the concrete constructor receives a typed literal
 Hash of the scope defaults and the explicit conditions (which win), so
-supported constructor callbacks (block-form `after_initialize`, or an
-instance `after_initialize` method) see the initialized attributes. A
+supported constructor callbacks (an `after_initialize` with a symbol or a
+block and, on the Ruby family, one with a lambda or on an abstract
+class above the model, or an instance `after_initialize` method) see the
+initialized attributes. A lambda and an abstract class's callback stay
+unrun, with no error, on the other targets, and where app code may
+replace the model's constructor or that of a class below it: its own `new` or `initialize`, or a mixin
+whose hook the analysis cannot follow (`included` with `class_eval`,
+`url_helpers`), also one in `ApplicationRecord`. The callback waits for
+an initialization block where the record is made from the class itself;
+made through an association or a relation, it runs before the block. A
 directly attached single-parameter initialization block runs only for a
 new record, before validation/save; an existing match is returned
 without yielding. Supported positions are a statement, a local or
@@ -2511,8 +2519,8 @@ Outside the find-or-create subset, each with an explicit error:
   block arguments);
 - effectful attribute or index assignment targets.
 
-Symbol-form `after_initialize` callbacks are not yet lowered and keep a
-model out of this path. Blockless non-bang lowering and the runtime
+An `after_initialize` whose argument is none of these forms is reported
+and keeps a model out of this path. Blockless non-bang lowering and the runtime
 association finders are unchanged. An argument shape the
 plain-constructor rewrite does not admit — a positional value, a splat —
 is left alone and still raises.

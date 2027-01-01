@@ -4035,12 +4035,6 @@ fn synth_column_dirty_pred(owner: &ClassId, col: &Column, name: Symbol) -> Metho
     }
 }
 
-/// True when the model's body declares an `after_initialize` hook —
-/// as a block-form callback (Unknown item, possibly concern-spliced;
-/// lobsters' Token concern) or its own `def after_initialize`. Gates
-/// the hook-call tails in `synth_initialize` and the hydration
-/// factories, so hook-free models (the whole blog fixture) emit
-/// nothing new on any target.
 /// The synthesized `initialize`'s second parameter, true when the caller runs the initialization callbacks itself.
 pub(crate) const DEFER_INITIALIZE_CALLBACKS: &str = "defer_initialize_callbacks";
 
@@ -4062,7 +4056,44 @@ pub(crate) fn factory_defers_callbacks(models: &[Model], model: &Model) -> bool 
             })
 }
 
+/// The models and classes whose `new` may run app code ahead of the synthesized `initialize`, or in its place: it need
+/// not take `HYDRATE_ATTRS` or a second argument.
+pub(crate) fn constructed_by_the_app(app: &crate::app::App) -> crate::det::HashSet<ClassId> {
+    let aliased = app.models.iter().filter(|m| m.body.iter().any(|item| {
+        matches!(item, crate::dialect::ModelBodyItem::Alias { new, .. } if new.as_str() == "initialize")
+    })).map(|m| m.name.clone());
+    // An initializer's `include` or `prepend` of a module that constructs, or may: one with modules of its own, or that
+    // the app does not define.
+    let constructs = |module: &Symbol| {
+        app.library_classes.iter().find(|lc| &lc.name.0 == module)
+            .is_none_or(|lc| lc.includes().next().is_some() || lc.methods().any(|m| matches!(m.name.as_str(), "initialize" | "new")))
+    };
+    let mixed_in = app.module_mixins.iter()
+        .filter(|mixin| constructs(&mixin.module))
+        .map(|mixin| ClassId(mixin.target.clone()));
+    crate::analyze::forwarding::constructor_contracts(app).into_keys().chain(aliased).chain(mixed_in).collect()
+}
+
+/// The models above `model`, the nearest first.
+pub(crate) fn ancestors<'a>(models: &'a [Model], model: &'a Model) -> impl Iterator<Item = &'a Model> {
+    std::iter::successors(Some(model), move |m| m.parent.as_ref().and_then(|parent| models.iter().find(|a| &a.name == parent)))
+        .skip(1)
+        .take(models.len())
+}
+
+/// True when the model runs an `after_initialize` hook: one of its own
+/// (`declares_own_after_initialize`) or one it is marked for
+/// (`mark_after_initialize`). Gates
+/// the hook-call tails in `synth_initialize` and the hydration
+/// factories, so hook-free models (the whole blog fixture) emit
+/// nothing new on any target.
 pub(crate) fn model_declares_after_initialize(model: &Model) -> bool {
+    model.runs_after_initialize || declares_own_after_initialize(model)
+}
+
+/// Whether the model's own body declares one as a symbol or a block
+/// (possibly concern-spliced; lobsters' Token concern) or as a method.
+pub(crate) fn declares_own_after_initialize(model: &Model) -> bool {
     use crate::dialect::ModelBodyItem;
     model.body.iter().any(|item| match item {
         ModelBodyItem::Method { method, .. } => {
@@ -4079,6 +4110,81 @@ pub(crate) fn model_declares_after_initialize(model: &Model) -> bool {
         }
         _ => false,
     })
+}
+
+fn is_the_hook(m: &MethodDef) -> bool {
+    m.receiver == MethodReceiver::Instance && m.name.as_str() == "after_initialize"
+}
+
+/// Whether the module, or one it includes, defines a method `after_initialize`.
+fn brings_the_hook(app: &crate::app::App, module: &ClassId, depth: usize) -> bool {
+    depth > 0 && app.library_classes.iter().filter(|lc| &lc.name == module).any(|lc| {
+        lc.methods().any(is_the_hook) || lc.includes().any(|id| brings_the_hook(app, id, depth - 1))
+    })
+}
+
+/// Mark the models that run an `after_initialize` callback beside the forms `declares_own_after_initialize` names: a
+/// lambda of their own, and one an abstract class above them registers. On the Ruby family alone: a Rust struct or an
+/// Elixir module has no method of its parent's, and the constructor of a strict target cannot run the hook. Not below
+/// a class with a table whose own constructor runs it, nor an abstract class itself, which no record is built from. Not
+/// a record of Active Storage's or Action Text's, which are not the app's `ApplicationRecord`, whatever parent ingest
+/// gave them. Not one whose `new` is the app's (`constructed_by_the_app`), nor the base of a class whose constructor or
+/// `def after_initialize` is: a loaded record would go through them. The callback stays unrun there. Not one way: one
+/// `App` may be lowered for several targets.
+pub(crate) fn mark_after_initialize(app: &mut crate::app::App, ruby_family: bool) {
+    use super::markers::{block_callback_shape, is_abstract_class};
+    use crate::dialect::ModelBodyItem;
+    let registers = |m: &Model| m.body.iter().any(|item| match item {
+        ModelBodyItem::Unknown { expr, .. } => block_callback_shape(expr).is_some_and(|shape| shape.hook_name == "after_initialize"),
+        ModelBodyItem::Callback { callback, .. } => callback.hook == crate::dialect::CallbackHook::AfterInitialize,
+        _ => false,
+    });
+    let given_a_lambda = |m: &Model| registers(m) && !declares_own_after_initialize(m);
+    let above = |m: &Model| ancestors(&app.models, m).any(registers);
+    let named_it = |item: &ModelBodyItem| match item {
+        ModelBodyItem::Method { method, .. } => is_the_hook(method),
+        ModelBodyItem::Alias { new, .. } => new.as_str() == "after_initialize",
+        _ => false,
+    };
+    // A method of the hook's name, in the model, a class above it or a module of theirs, would be taken for it. And a
+    // symbol registered again replaces the one above in Rails, with its conditions, where the chain would run both.
+    let muddled = |m: &Model| {
+        let chain = || std::iter::once(m).chain(ancestors(&app.models, m));
+        let mut targets: crate::det::HashSet<&Symbol> = Default::default();
+        let modules = |m: &Model| [crate::analyze::model_includes(m), crate::analyze::model_prepends(m)].concat();
+        chain().any(|m| m.body.iter().any(named_it))
+            || chain().flat_map(modules).any(|id| brings_the_hook(app, &id, 8))
+            || !chain().flat_map(|m| m.callbacks())
+                .filter(|c| c.hook == crate::dialect::CallbackHook::AfterInitialize)
+                .flat_map(|c| &c.targets)
+                .all(|target| targets.insert(target))
+    };
+    let runs_it = |m: &Model| {
+        app.schema.tables.contains_key(&m.table.0)
+            && (declares_own_after_initialize(m) || (!is_abstract_class(m) && (given_a_lambda(m) || above(m))))
+    };
+    let of_rails = |m: &Model| m.parent_span.is_synthetic() || m.name.0.as_str().starts_with("ActionText::");
+    let mut marks: Vec<bool> = app.models.iter().map(|model| {
+        ruby_family
+            && !is_abstract_class(model)
+            && (given_a_lambda(model) || (!of_rails(model) && above(model)))
+            && !muddled(model)
+            && !ancestors(&app.models, model).any(runs_it)
+    }).collect();
+    if marks.contains(&true) {
+        let by_the_app = constructed_by_the_app(app);
+        let parent_of = |name: &ClassId| app.library_classes.iter().find(|c| &c.name == name).and_then(|c| c.parent.as_ref());
+        let above_one: crate::det::HashSet<&ClassId> = app.library_classes.iter()
+            .filter(|lc| by_the_app.contains(&lc.name) || lc.methods().any(is_the_hook) || lc.includes().any(|id| brings_the_hook(app, id, 8)))
+            .flat_map(|lc| std::iter::successors(lc.parent.as_ref(), |name| parent_of(name)).take(app.library_classes.len()))
+            .collect();
+        for (model, mark) in app.models.iter().zip(&mut marks) {
+            *mark &= !by_the_app.contains(&model.name) && !above_one.contains(&model.name);
+        }
+    }
+    for (model, mark) in app.models.iter_mut().zip(marks) {
+        model.runs_after_initialize = mark;
+    }
 }
 
 /// `self.<writer>(<lookup>) unless <lookup>.nil?` — the guarded

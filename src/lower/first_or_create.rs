@@ -12,6 +12,7 @@
 //!   if _rec.nil?
 //!     _rec = Model.new
 //!     _rec.k = v
+//!     _rec.after_initialize # where `new` left it to this (Ruby family)
 //!     _rec.save            # first_or_create only
 //!   end
 //!   <original consumer of the value>
@@ -70,15 +71,15 @@ fn hook_flags(models: &[crate::dialect::Model], model: &crate::dialect::Model) -
         crate::dialect::ModelBodyItem::Method { method, .. }
             if method.receiver == crate::dialect::MethodReceiver::Instance && method.name.as_str() == name));
     // Not a private or protected `def after_initialize`: the factory calls the hook on the record from the caller's scope, which both refuse.
-    let private_hook = model.body.iter().any(|item| matches!(item,
+    let private_hook = |model: &crate::dialect::Model| model.body.iter().any(|item| matches!(item,
         crate::dialect::ModelBodyItem::Method { method, .. }
             if method.receiver == crate::dialect::MethodReceiver::Instance && method.name.as_str() == "after_initialize"
                 && method.visibility != crate::dialect::MethodVisibility::Public));
-    let other_hook = defines(model, "initialize") || private_hook
-        || std::iter::successors(model.parent.as_ref().and_then(|p| models.iter().find(|m| &m.name == p)), |model| {
-            model.parent.as_ref().and_then(|parent| models.iter().find(|m| &m.name == parent))
-        }).take(models.len()).any(|ancestor| defines(ancestor, "initialize")
-            || crate::lower::model_to_library::schema::model_declares_after_initialize(ancestor));
+    // An abstract class's callback runs where the model's own does, and can wait as that one.
+    let marked = model.runs_after_initialize;
+    let other_hook = defines(model, "initialize") || private_hook(model)
+        || crate::lower::model_to_library::schema::ancestors(models, model).any(|ancestor| defines(ancestor, "initialize")
+            || if marked { private_hook(ancestor) } else { crate::lower::model_to_library::schema::model_declares_after_initialize(ancestor) });
     (initialization_hook, other_hook, own_hook)
 }
 
@@ -92,7 +93,73 @@ pub(crate) fn deferring_models(app: &App) -> crate::det::HashSet<ClassId> {
     app.models.iter().filter(|model| defers_initialize_callbacks(&app.models, model)).map(|model| model.name.clone()).collect()
 }
 
-pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::Diagnostic> {
+/// What is known of a second argument to `new`, for the models that defer and the classes below them.
+#[derive(Default)]
+pub(crate) struct FlagTakers {
+    /// The constructor is the one this compiler writes, and takes the flag.
+    pub(crate) takes: crate::det::HashSet<ClassId>,
+    /// It does not, or the app's `new` or `initialize` has no room for it.
+    pub(crate) refuses: crate::det::HashSet<ClassId>,
+}
+
+pub(crate) fn flag_takers(app: &App) -> FlagTakers {
+    use crate::analyze::forwarding::ConstructorContract;
+    use crate::dialect::MethodReceiver;
+    let mut out = FlagTakers { takes: deferring_models(app), refuses: Default::default() };
+    if out.takes.is_empty() {
+        return out;
+    }
+    let constructors = crate::analyze::forwarding::constructor_contracts(app);
+    for model in &app.models {
+        if matches!(constructors.get(&model.name), Some(ConstructorContract::CustomNew(Some(new))) if !takes_two(new)) {
+            out.takes.remove(&model.name);
+            out.refuses.insert(model.name.clone());
+        }
+    }
+    loop {
+        let known = out.takes.len() + out.refuses.len();
+        for lc in &app.library_classes {
+            if out.takes.contains(&lc.name) || out.refuses.contains(&lc.name) {
+                continue;
+            }
+            let Some(parent) = &lc.parent else { continue };
+            let own = |name: &str| lc.methods().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name);
+            // The constructor `sti_subclass_callbacks` wrote.
+            let written = own("initialize").filter(|m| m.name_span.is_synthetic());
+            let flagged = written.is_some_and(|m| {
+                m.params.iter().any(|p| p.name.as_str() == crate::lower::model_to_library::schema::DEFER_INITIALIZE_CALLBACKS)
+            });
+            let refuses = match (written, constructors.get(&lc.name)) {
+                (Some(_), _) => !flagged,
+                (None, Some(ConstructorContract::CustomNew(Some(m)) | ConstructorContract::Initialize(m))) => !takes_two(m),
+                (None, _) => own("initialize").is_some_and(|m| !takes_two(m)),
+            };
+            let plain = flagged || (written.is_none() && !constructors.contains_key(&lc.name));
+            if refuses && (out.takes.contains(parent) || out.refuses.contains(parent)) {
+                out.refuses.insert(lc.name.clone());
+            // Not a method of the subclass's in the hook's place, which Rails never calls.
+            } else if plain && out.takes.contains(parent) && own("after_initialize").is_none() {
+                out.takes.insert(lc.name.clone());
+            }
+        }
+        if out.takes.len() + out.refuses.len() == known {
+            return out;
+        }
+    }
+}
+
+/// Whether a `new` or `initialize` can be called with a second argument.
+fn takes_two(method: &crate::dialect::MethodDef) -> bool {
+    method.params.iter().any(|p| p.forwarding || (p.rest && !p.keyword)) || method.params.iter().filter(|p| !p.keyword).count() > 1
+}
+
+pub fn apply_first_or_create_lowering(app: &mut App, runtime_relation: bool) -> Vec<crate::diagnostic::Diagnostic> {
+    // The hook of these waits for the attributes `inline` writes after `new`. Not where that `new` may be the app's.
+    let mut waiting = if runtime_relation { flag_takers(app).takes } else { Default::default() };
+    if !waiting.is_empty() {
+        let by_the_app = crate::lower::model_to_library::schema::constructed_by_the_app(app);
+        waiting.retain(|name| !by_the_app.contains(name));
+    }
     let models = app.models.iter().map(|model| {
         let primary_key = model.primary_key.clone().unwrap_or_else(|| Symbol::from("id"));
         let mut fields: crate::det::HashMap<_, _> = model.attributes.fields.iter().filter(|(key, _)| **key != primary_key)
@@ -111,7 +178,8 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
         let unsupported_initializer = model.body.iter().any(|item| matches!(item,
             crate::dialect::ModelBodyItem::Unknown { expr, .. }
                 if matches!(&*expr.node, ExprNode::Send { recv: None, method, block: None, .. }
-                    if method.as_str() == "after_initialize")));
+                    if method.as_str() == "after_initialize")
+                    && !(model.runs_after_initialize && crate::lower::model_to_library::markers::block_callback_shape(expr).is_some())));
         let (initialization_hook, other_hook, own_hook) = hook_flags(&app.models, model);
         let lists = model.associations().filter_map(|assoc| match assoc {
             crate::dialect::Association::HasMany { name, foreign_key, through, scope, .. } =>
@@ -133,7 +201,7 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
             let stmt = body.clone();
             *body = Expr::new(stmt.span, ExprNode::Seq { exprs: vec![stmt] });
         }
-        rewrite(body, &models);
+        rewrite(body, &models, &waiting);
         ledger_scoped_creations(body, &models, diagnostics);
     };
     super::for_each_hook_body(app, &mut |body| claim(body, &mut diagnostics));
@@ -152,7 +220,7 @@ fn is_claimable_stmt(e: &Expr) -> bool {
     }
 }
 
-fn rewrite(expr: &mut Expr, models: &ModelColumns) {
+fn rewrite(expr: &mut Expr, models: &ModelColumns, waiting: &crate::det::HashSet<ClassId>) {
     // A one-statement branch is a statement position too. Give the inline
     // statements a Seq just as a one-statement method body gets above.
     let wrap = |body: &mut Expr| {
@@ -174,7 +242,7 @@ fn rewrite(expr: &mut Expr, models: &ModelColumns) {
         }
         _ => {}
     }
-    expr.node.for_each_child_mut(&mut |child| rewrite(child, models));
+    expr.node.for_each_child_mut(&mut |child| rewrite(child, models, waiting));
     let ExprNode::Seq { exprs } = &mut *expr.node else { return };
     for e in exprs {
         if let Some(model) = scoped_statement_model(e, models) {
@@ -221,7 +289,7 @@ fn rewrite(expr: &mut Expr, models: &ModelColumns) {
             }
             _ => continue,
         };
-        let mut stmts = inline(&send_expr, save);
+        let mut stmts = inline(&send_expr, save, waiting);
         let span = send_expr.span;
         let rec_read = Expr::new(span, ExprNode::Var { id: VarId(0), name: Symbol::from("_rec") });
         stmts.push(match reassign {
@@ -329,7 +397,7 @@ fn claims(e: &Expr) -> Option<bool> {
     ok.then_some(save)
 }
 
-fn inline(e: &Expr, save: bool) -> Vec<Expr> {
+fn inline(e: &Expr, save: bool, waiting: &crate::det::HashSet<ClassId>) -> Vec<Expr> {
     let span = e.span;
     let ExprNode::Send { recv: Some(r), .. } = &*e.node else { unreachable!() };
     let ExprNode::Send { recv: Some(model), args: wargs, .. } = &*r.node else { unreachable!() };
@@ -357,6 +425,7 @@ fn inline(e: &Expr, save: bool) -> Vec<Expr> {
         let ty = match m {
             "first" => Ty::Union { variants: vec![record.clone(), Ty::Nil].into() },
             "new" => record.clone(),
+            "after_initialize" => Ty::Nil,
             _ => Ty::Bool,
         };
         typed(
@@ -382,11 +451,33 @@ fn inline(e: &Expr, save: bool) -> Vec<Expr> {
         },
     );
 
+    let mut new = send(model.clone(), "new");
+    let Ty::Class { id, .. } = &record else { unreachable!() };
+    // Not with a list or a range, which Rails does not give the new record.
+    fn several(ty: &Ty) -> bool {
+        match ty {
+            Ty::Array { .. } | Ty::Relation { .. } => true,
+            Ty::Class { id, .. } => id.0.as_str() == "Range",
+            // Not where it may be one value: a request parameter is text or a list by its type.
+            Ty::Union { variants } => {
+                variants.iter().any(several) && variants.iter().all(|v| matches!(v, Ty::Nil) || several(v))
+            }
+            _ => false,
+        }
+    }
+    let several = |v: &Expr| matches!(&*v.node, ExprNode::Array { .. } | ExprNode::Range { .. }) || v.ty.as_ref().is_some_and(several);
+    let waits = waiting.contains(id) && !entries.iter().any(|(_, v)| several(v));
+    if waits && let ExprNode::Send { args, parenthesized, .. } = &mut *new.node {
+        let none = Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) };
+        args.push(typed(Expr::new(span, ExprNode::Hash { entries: vec![], kwargs: false }), none));
+        args.push(typed(Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }), Ty::Bool));
+        *parenthesized = true;
+    }
     let mut build = vec![Expr::new(
         span,
         ExprNode::Assign {
             target: LValue::Var { id: VarId(0), name: Symbol::from("_rec") },
-            value: send(model.clone(), "new"),
+            value: new,
         },
     )];
     for (k, v) in entries {
@@ -400,6 +491,9 @@ fn inline(e: &Expr, save: bool) -> Vec<Expr> {
                 value: v.clone(),
             },
         ));
+    }
+    if waits {
+        build.push(send(rec(()), "after_initialize"));
     }
     if save {
         build.push(send(rec(()), "save"));

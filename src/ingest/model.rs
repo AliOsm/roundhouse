@@ -738,6 +738,7 @@ fn ingest_registered_model(
         shares_attributes_with_clones: false,
         imported_by_gem: false,
         commit_callbacks_reversed: false,
+        runs_after_initialize: false,
         suppressed_broadcasts: Vec::new(),
         singleton_coders: Vec::new(),
         span: Span {

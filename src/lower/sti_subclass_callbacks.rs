@@ -85,6 +85,7 @@ pub fn apply_sti_subclass_callbacks(app: &mut App, runtime_relation: bool) {
     let sti: crate::det::HashSet<ClassId> =
         crate::lower::sti_bases(app).into_keys().collect();
     let tables = subclass_tables(app);
+    let deferring = if runtime_relation { deferring_constructors(app) } else { Default::default() };
     let mut waiting: Vec<(ClassId, Symbol)> = Vec::new();
     for lc in &mut app.library_classes {
         // An STI subclass is a library class whose parent IS a model.
@@ -92,7 +93,8 @@ pub fn apply_sti_subclass_callbacks(app: &mut App, runtime_relation: bool) {
             // Not left to the constructor it inherits, which stamps its parent's name (#2261).
             if sti.contains(&lc.name) {
                 let parent = lc.parent.clone();
-                synthesize_initialize(lc, true, parent.as_ref(), &[]);
+                let defers = deferring.contains(&lc.name);
+                synthesize_initialize(lc, true, parent.as_ref(), &[], defers);
             }
             continue;
         }
@@ -139,12 +141,42 @@ pub fn apply_sti_subclass_callbacks(app: &mut App, runtime_relation: bool) {
                 waiting.push((base.name.clone(), name));
             }
         }
-        synthesize_initialize(lc, sti.contains(&lc.name), None, &last);
+        let defers = deferring.contains(&lc.name);
+        synthesize_initialize(lc, sti.contains(&lc.name), None, &last, defers);
     }
     for (base, column) in waiting {
         if let Some(model) = app.models.iter_mut().find(|m| m.name == base) {
             model.subclass_late_defaults.insert(column);
         }
+    }
+}
+
+/// The models and their subclasses whose constructor can leave the `after_initialize` callbacks to its caller
+/// (`model_to_library::schema::DEFER_INITIALIZE_CALLBACKS`), down to the first one where the app's own code may stand
+/// between the two.
+fn deferring_constructors(app: &App) -> crate::det::HashSet<ClassId> {
+    let mut out: crate::det::HashSet<ClassId> = app.models.iter()
+        .filter(|m| {
+            crate::lower::model_to_library::schema::model_declares_after_initialize(m)
+                && app.schema.tables.contains_key(&m.table.0)
+                && app.library_classes.iter().any(|lc| lc.parent.as_ref() == Some(&m.name))
+        })
+        .map(|m| m.name.clone())
+        .collect();
+    if out.is_empty() {
+        return out;
+    }
+    let by_the_app = crate::lower::model_to_library::schema::constructed_by_the_app(app);
+    out.retain(|name| !by_the_app.contains(name));
+    loop {
+        let below: Vec<ClassId> = app.library_classes.iter()
+            .filter(|lc| !out.contains(&lc.name) && lc.parent.as_ref().is_some_and(|p| out.contains(p)) && !by_the_app.contains(&lc.name))
+            .map(|lc| lc.name.clone())
+            .collect();
+        if below.is_empty() {
+            return out;
+        }
+        out.extend(below);
     }
 }
 
@@ -199,7 +231,8 @@ struct SubclassBase {
     /// A `default_scope` literal (it stays above the subclass's default) or a base default that is not a literal
     /// (a literal of the subclass's would be written and then replaced by it): the declaration stays reported.
     held: crate::det::HashSet<Symbol>,
-    /// The base runs `after_initialize`, which would see the base's value before the subclass's.
+    /// The base declares its own `after_initialize`, which would see the base's value before the subclass's on a strict
+    /// target. Not one it is only marked for: on the Ruby family the subclass's constructor runs it last.
     after_initialize: bool,
     /// A constructor of the base's or of another of its subclasses, written by the app: hydration passes
     /// `HYDRATE_ATTRS` to every `new` of the hierarchy once a subclass default exists, which such a constructor may not
@@ -263,7 +296,7 @@ fn subclass_tables(app: &App) -> crate::det::HashMap<ClassId, SubclassBase> {
             held.extend(
                 model.attribute_defaults.iter().filter(|(_, d)| !matches!(&*d.node, ExprNode::Lit { .. })).map(|(c, _)| c.clone()),
             );
-            let after_initialize = crate::lower::model_to_library::schema::model_declares_after_initialize(model);
+            let after_initialize = crate::lower::model_to_library::schema::declares_own_after_initialize(model);
             let is_initialize = |m: &crate::dialect::MethodDef| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance;
             let own_constructor = model.methods().any(is_initialize)
                 || app.library_classes.iter().any(|lc| lc.parent.as_ref() == Some(&base) && lc.methods().any(is_initialize));
@@ -331,9 +364,12 @@ fn folded(call: &Expr) -> Option<(&'static str, Vec<Symbol>)> {
 /// `stamped` is the STI subclass this one extends, whose own constructor has written its name by then: that name counts
 /// as unset too, unless `attrs` names a type.
 ///
+/// `defers`: the parent's constructor can leave the `after_initialize` callbacks to this one, which runs them last: Rails'
+/// see the subclass's name and its defaults.
+///
 /// Declines when the subclass writes its own `initialize` — a
 /// hand-written constructor is somebody else's contract.
-fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool, stamped: Option<&ClassId>, defaults: &[(Symbol, Expr)]) {
+fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool, stamped: Option<&ClassId>, defaults: &[(Symbol, Expr)], defers: bool) {
     if (!stamp_type && defaults.is_empty()) || lc.methods().any(|m| m.name.as_str() == "initialize") {
         return;
     }
@@ -395,7 +431,17 @@ fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool
             or(unset, and(is_parents, not_given))
         }
     };
-    let mut exprs = vec![syn(ExprNode::Super { args: Some(vec![attrs_ref()]), block: None })];
+    let bool_lit = |value: bool| syn(ExprNode::Lit { value: Literal::Bool { value } });
+    let hydrating = || {
+        let hydrate = syn(ExprNode::Const { path: ["ActiveRecord", "Base", "HYDRATE_ATTRS"].map(Symbol::from).to_vec() });
+        send(attrs_ref(), "equal?", vec![hydrate])
+    };
+    let defer = Symbol::from(crate::lower::model_to_library::schema::DEFER_INITIALIZE_CALLBACKS);
+    let mut super_args = vec![attrs_ref()];
+    if defers {
+        super_args.push(bool_lit(true));
+    }
+    let mut exprs = vec![syn(ExprNode::Super { args: Some(super_args), block: None })];
     if stamp_type {
         exprs.push(syn(ExprNode::If {
             cond: unset,
@@ -405,12 +451,11 @@ fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool
     }
     // A record read back keeps its row; one built from attributes that name the column keeps what they say.
     for (name, default) in defaults {
-        let hydrate = syn(ExprNode::Const { path: ["ActiveRecord", "Base", "HYDRATE_ATTRS"].map(Symbol::from).to_vec() });
         let given = |key: Literal| send(attrs_ref(), "key?", vec![syn(ExprNode::Lit { value: key })]);
         let skip = syn(ExprNode::BoolOp {
             op: crate::expr::BoolOpKind::Or,
             surface: crate::expr::BoolOpSurface::default(),
-            left: send(attrs_ref(), "equal?", vec![hydrate]),
+            left: hydrating(),
             right: syn(ExprNode::BoolOp {
                 op: crate::expr::BoolOpKind::Or,
                 surface: crate::expr::BoolOpSurface::default(),
@@ -424,6 +469,26 @@ fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool
             else_branch: send(syn(ExprNode::SelfRef), &format!("{}=", name.as_str()), vec![default.clone()]),
         }));
     }
+    let param = |name: Symbol, default: Expr| crate::dialect::Param {
+        name,
+        default: Some(default),
+        keyword: false,
+        rest: false,
+        forwarding: false,
+        from_keyword: false,
+        from_kwrest: false,
+    };
+    let mut params = vec![param(attrs.clone(), syn(ExprNode::Hash { entries: Vec::new(), kwargs: false }))];
+    if defers {
+        let deferred = syn(ExprNode::Var { id: crate::ident::VarId(0), name: defer.clone() });
+        let run = ExprNode::Send { recv: None, method: Symbol::from("after_initialize"), args: vec![], block: None, parenthesized: false };
+        exprs.push(syn(ExprNode::If {
+            cond: or(hydrating(), deferred),
+            then_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+            else_branch: syn(run),
+        }));
+        params.push(param(defer, bool_lit(false)));
+    }
     let body = syn(ExprNode::Seq { exprs });
     lc.add_overridable_methods([
         crate::dialect::MethodDef {
@@ -433,15 +498,7 @@ fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool
             name_span: crate::span::Span::synthetic(),
             name: Symbol::from("initialize"),
             receiver: crate::dialect::MethodReceiver::Instance,
-            params: vec![crate::dialect::Param {
-                name: attrs,
-                default: Some(syn(ExprNode::Hash { entries: Vec::new(), kwargs: false })),
-                keyword: false,
-                rest: false,
-                forwarding: false,
-            from_keyword: false,
-            from_kwrest: false,
-            }],
+            params,
             body,
             signature: None,
             effects: crate::effect::EffectSet::default(),
