@@ -1,3 +1,4 @@
+# frozen_string_literal: true
 # Loaded by the test helper alone: the app's own binary must reach the network whatever its tests stub.
 require_relative "webmock"
 require_relative "../../net_http"

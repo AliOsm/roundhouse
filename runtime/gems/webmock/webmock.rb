@@ -1,3 +1,4 @@
+# frozen_string_literal: true
 # WebMock 3.41 for a target with no gem to load: `Net::HTTP#request` asks `HttpStub.answer` before it opens a socket.
 require "json"
 require "pathname"
