@@ -196,6 +196,7 @@ mod acts_as_votable;
 mod closure_tree;
 mod discard;
 pub(crate) mod delayed_job;
+mod active_hash;
 pub(crate) mod audited;
 pub(crate) mod lockbox;
 mod to_param_macro;

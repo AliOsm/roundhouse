@@ -1005,6 +1005,8 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         if dumped { primary_schema_has(&factory_vfs, dir, named_schema.primary.as_ref(), "audits") } else { migrated_schema_has(&factory_vfs, dir, "audits") }
     });
     factory_vfs.files.extend(audits);
+    let rows = super::active_hash::model_files(&factory_vfs, dir, lock.as_ref())?;
+    factory_vfs.files.extend(rows);
     let (alias_vfs, file_alias_uses) = super::file_alias::resolve(&factory_vfs, dir, &app_roots(&factory_vfs, dir, &path_gems));
     let vfs = &alias_vfs;
     let engine_config_libs: Vec<PathBuf> = std::iter::once(dir.join("lib")).chain(path_gems.iter().map(|gem| gem.join("lib"))).collect();

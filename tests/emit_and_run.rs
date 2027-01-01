@@ -875,6 +875,10 @@ mod job_rest_params;
 mod regexp_constants;
 #[path = "emit_and_run/upsert.rs"]
 mod upsert;
+#[path = "support/active_hash_app.rs"]
+mod active_hash_app;
+#[path = "emit_and_run/active_hash.rs"]
+mod active_hash;
 #[path = "support/activerecord_import_app.rs"]
 mod activerecord_import_app;
 #[path = "emit_and_run/activerecord_import.rs"]
