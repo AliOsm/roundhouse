@@ -489,8 +489,20 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
         // (action bodies render `Views.*`).
         let controllers_enabled = !app.controllers.is_empty();
         if controllers_enabled {
-            let model_extras: Vec<(crate::ident::ClassId, crate::analyze::ClassInfo)> =
+            let mut model_extras: Vec<(crate::ident::ClassId, crate::analyze::ClassInfo)> =
                 model_registry.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            // A factory without the initialization callbacks, beside the one
+            // that runs them, is not for a controller: a callback answers the
+            // changed record, which only the model's own class rebinds
+            // (`mutation_to_struct_return`).
+            for (_, info) in &mut model_extras {
+                let all = info.class_methods.clone();
+                info.class_methods.retain(|name, sig| {
+                    let Some(rest) = name.as_str().strip_prefix("from_deferred_") else { return true };
+                    // A `DeferredItemsController`'s own factory takes another class.
+                    all.get(&crate::ident::Symbol::from(format!("from_{rest}"))) != Some(&*sig)
+                });
+            }
             // Drop `includes(:assoc)` eager-loads for now (pass an EMPTY
             // association graph): the assoc-graph path inlines a second
             // cursor-drain + a preload-grouping `each` per `includes`,
