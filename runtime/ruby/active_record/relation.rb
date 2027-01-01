@@ -4103,10 +4103,13 @@ module ActiveRecord
         end
       end
       column = expression if column.nil?
-      if column.start_with?("\"") && column.end_with?("\"")
+      # A single quoted identifier may contain dots and escaped quotes.
+      # Never decode a qualified pair like "alias"."column" as one name.
+      if column.match?(/\A"(?:[^"]|"")+"\z/)
         column = column[1...-1].gsub("\"\"", "\"")
+      elsif !column.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
+        return nil
       end
-      return nil unless column.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
       candidate = column.to_sym
       @model.schema_columns.include?(candidate) ? candidate : nil
     end
