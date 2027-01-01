@@ -36,6 +36,13 @@ const SCHEMA: &str = "ActiveRecord::Schema.define do
   create_table :plain_items do |t|
     t.string :title
   end
+  create_table :made_items do |t|
+    t.string :title
+  end
+  create_table :sealed_items do |t|
+    t.string :title
+    t.integer :user_id
+  end
 end
 ";
 
@@ -60,6 +67,7 @@ end
 
 const USER: &str = "class User < ApplicationRecord
   has_many :items
+  has_many :sealed_items
   has_many :greeted_items, class_name: \"Item\", before_add: :greet
 
   def greet(item)
@@ -105,6 +113,35 @@ const PLAIN_ITEM: &str = "class PlainItem < ApplicationRecord
 
   def self.new(attrs = {})
     super(attrs)
+  end
+end
+";
+
+// Nor does the `new` of the module it extends.
+const MADE_ITEM: &str = "class MadeItem < ApplicationRecord
+  extend MadeItemMaker
+  after_initialize { self.title ||= \"none\" }
+end
+";
+
+const MADE_ITEM_MAKER: &str = "module MadeItemMaker
+  def new(attrs = {})
+    super(attrs)
+  end
+end
+";
+
+// Only its writer is public.
+const SEALED_ITEM: &str = "class SealedItem < ApplicationRecord
+  belongs_to :user, optional: true
+  after_initialize { self.title ||= \"none\" }
+
+  def owned_by?(user) = user_id == user.id
+
+  private
+
+  def user_id
+    super
   end
 end
 ";
@@ -159,6 +196,17 @@ const CONTROLLER: &str = r##"class NotesController < ApplicationController
     render plain: [item.title, item.valid?].inspect
   end
 
+  def extended_new
+    @item = MadeItem.new(made_item_params)
+    render plain: @item.title
+  end
+
+  def sealed
+    @user = User.create!(name: "U")
+    @item = @user.sealed_items.build(sealed_item_params)
+    render plain: [@item.title, @item.owned_by?(@user)].inspect
+  end
+
   def own_new
     PlainItem.create!(plain_item_params)
     render plain: PlainItem.last.title
@@ -172,6 +220,14 @@ const CONTROLLER: &str = r##"class NotesController < ApplicationController
 
   def sized_item_params
     params.require(:sized_item).permit(:title, :size)
+  end
+
+  def made_item_params
+    params.require(:made_item).permit(:title)
+  end
+
+  def sealed_item_params
+    params.require(:sealed_item).permit(:title)
   end
 
   def plain_item_params
@@ -209,6 +265,8 @@ const ANSWERS: &[(&str, &str, &str)] = &[
     ("sized", "sized_item[size]=abc", r#"["none", false]"#),
     ("sized", "sized_item[size]=3", r#"["none", true]"#),
     ("item_made", "item[title]=Abc", "owned Abc"),
+    ("extended_new", "made_item[title]=Abc", "Abc"),
+    ("sealed", "sealed_item[title]=Abc", r#"["Abc", true]"#),
     ("own_new", "plain_item[title]=Abc", "Abc"),
 ];
 
@@ -226,6 +284,9 @@ fn app(verb: &str) -> emit_and_run::Overlay {
         .write("app/models/item_maker.rb", ITEM_MAKER)
         .write("app/models/plain_item.rb", PLAIN_ITEM)
         .write("app/models/sized_item.rb", SIZED_ITEM)
+        .write("app/models/made_item.rb", MADE_ITEM)
+        .write("app/models/made_item_maker.rb", MADE_ITEM_MAKER)
+        .write("app/models/sealed_item.rb", SEALED_ITEM)
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::API\nend\n")
         .write("app/controllers/notes_controller.rb", CONTROLLER)
         .write("config/routes.rb", &format!("Rails.application.routes.draw do\n{routes}end\n"))
