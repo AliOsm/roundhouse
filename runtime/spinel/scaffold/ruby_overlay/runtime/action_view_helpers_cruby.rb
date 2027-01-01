@@ -1168,12 +1168,14 @@ module ActionView
         written = buf.to_s
         if !written.empty?
           SafeString.new(written)
-        elsif value.nil?
-          SafeString.new("")
-        elsif value.respond_to?(:html_safe?) && value.html_safe?
-          value.is_a?(SafeString) ? value : SafeString.new(value.to_s)
+        elsif value.is_a?(String)
+          if value.respond_to?(:html_safe?) && value.html_safe?
+            value.is_a?(SafeString) ? value : SafeString.new(value.to_s)
+          else
+            SafeString.new(ActionView::ViewHelpers.html_escape(value))
+          end
         else
-          SafeString.new(ActionView::ViewHelpers.html_escape(value.to_s))
+          SafeString.new("")
         end
       end
 
@@ -1905,12 +1907,14 @@ if defined?(ActionView::Base)
         written = buf.to_s
         if !written.empty?
           SafeString.new(written)
-        elsif value.nil?
-          SafeString.new("")
-        elsif value.respond_to?(:html_safe?) && value.html_safe?
-          value.is_a?(SafeString) ? value : SafeString.new(value.to_s)
+        elsif value.is_a?(String)
+          if value.respond_to?(:html_safe?) && value.html_safe?
+            value.is_a?(SafeString) ? value : SafeString.new(value.to_s)
+          else
+            SafeString.new(ActionView::ViewHelpers.html_escape(value))
+          end
         else
-          SafeString.new(ActionView::ViewHelpers.html_escape(value.to_s))
+          SafeString.new("")
         end
       end
 

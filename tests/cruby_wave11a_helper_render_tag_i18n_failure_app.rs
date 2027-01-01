@@ -209,7 +209,7 @@ end
         )
         .write(
             "app/lib/metal_failure_probe.rb",
-            r#"class MetalFailureProbe < ActionController::Metal
+            r##"class MetalFailureProbe < ActionController::Metal
   def self.call(env)
     @respond ||= action(:respond)
     @respond.call(env)
@@ -219,9 +219,9 @@ end
     if request_format == :json
       self.status = 401
       self.content_type = "application/json"
-      self.response_body = '{"error":"unauthorized"}'
+      self.response_body = "{\"error\":\"unauthorized\",\"req_format\":\"#{request.format&.ref}\"}"
     else
-      redirect_to "/sign_in"
+      redirect_to "/sign_in?fmt=#{request.format&.ref}"
     end
   end
 
@@ -230,7 +230,7 @@ end
   end
   protected :request_format
 end
-"#,
+"##,
         )
         .write(
             "app/helpers/badge_render_helper.rb",
@@ -241,6 +241,10 @@ end
 
   def render_card_partial(title)
     render partial: "articles/mini_card", locals: { title: title }
+  end
+
+  def render_inline_title
+    render inline: "<p><%= @assigned_title %></p>"
   end
 
   def read_policy_scope_via_controller
@@ -293,6 +297,11 @@ begin
   card_html = BadgeRenderHelper.render_card_partial("Card Title")
   raise "expected partial html, got #{card_html.inspect}" unless card_html.include?('<aside class="mini-card">Card Title</aside>')
 
+  # Helper inline ERB render sees active controller ivars
+  ctrl.instance_variable_set(:@assigned_title, "Assigned title")
+  inline_html = BadgeRenderHelper.render_inline_title
+  raise "expected inline html with controller assign, got #{inline_html.inspect}" unless inline_html.include?("<p>Assigned title</p>")
+
   # ViewHelpers delegation on helper module
   input_html = BadgeRenderHelper.public_send(:hidden_field_tag, "token", "abc")
   raise "expected ViewHelpers delegation on helper, got #{input_html.inspect}" unless input_html.include?('name="token"') && input_html.include?('value="abc"')
@@ -319,6 +328,13 @@ raise "expected empty SafeString for nil attrs" unless empty_attrs == "" && empt
 nested_html = NestedWrapperComponent.new("Inner").render_in(ActionView::Base.new).to_s
 raise "expected nested wrapper html, got #{nested_html.inspect}" unless nested_html.include?('<section class="wrap">') && nested_html.include?('data-tabs-active-value="nested"') && nested_html.include?("<span>Inner</span> extra")
 chip_inst = SampleChipComponent.new("T")
+raise "component content_tag should be html_safe inside safe_join" unless chip_inst.safe_join([chip_inst.content_tag(:span, "Ready")]) == "<span>Ready</span>"
+raise "component block content_tag failed" unless chip_inst.content_tag(:div, class: "box") { "body" } == '<div class="box">body</div>'
+raise "component block content_tag with concat failed" unless chip_inst.content_tag(:div) { chip_inst.concat(chip_inst.tag.span("buf")) } == "<div><span>buf</span></div>"
+raise "component class_names should stay plain String" if chip_inst.class_names("a", "b").html_safe?
+raise "ViewHelpers.capture non-String should return empty" unless ActionView::ViewHelpers.capture { 1 } == "" && ActionView::ViewHelpers.capture { [1, 2] } == ""
+raise "component capture non-String should return empty" unless chip_inst.capture { 1 } == "" && chip_inst.capture { [1, 2] } == ""
+raise "component capture buffer should win over non-String return" unless chip_inst.capture { chip_inst.concat("kept"); 1 } == "kept"
 raise "component global t failed" unless chip_inst.t("components.chip.global_label", name: "Ada") == "Global Ada"
 html_t = chip_inst.t("components.chip.global_html", name: "A < B & C")
 raise "component _html t should escape once and be html_safe: #{html_t.inspect}" unless html_t == "<strong>A &lt; B &amp; C</strong>" && html_t.html_safe?
@@ -355,6 +371,33 @@ json_status, json_headers, json_body = MetalFailureProbe.call({
   "CONTENT_TYPE" => "application/json",
 })
 raise "expected 401 for JSON Accept on MetalFailureProbe, got #{json_status} #{json_headers.inspect} #{json_body.inspect}" unless json_status == 401
+
+# Accept list with unsupported first entry + json fallback aligns request.format as JSON too
+fallback_status, fallback_headers, fallback_body = MetalFailureProbe.call({
+  "REQUEST_METHOD" => "PATCH",
+  "PATH_INFO" => "/protected",
+  "HTTP_ACCEPT" => "application/x-unknown, application/json;q=0.9",
+})
+fallback_str = fallback_body.respond_to?(:join) ? fallback_body.join : fallback_body.to_s
+raise "expected 401 + json request.format for fallback JSON Accept, got #{fallback_status} #{fallback_headers.inspect} #{fallback_str.inspect}" unless fallback_status == 401 && fallback_str.include?('"req_format":"json"')
+
+# Explicit ?format=html query param pins format and must not be overwritten by Accept: application/json
+pinned_status, pinned_headers, _pinned_body = MetalFailureProbe.call({
+  "REQUEST_METHOD" => "GET",
+  "PATH_INFO" => "/protected",
+  "QUERY_STRING" => "format=html",
+  "HTTP_ACCEPT" => "application/x-unknown, application/json;q=0.9",
+})
+raise "expected 302 + html request.format for explicit ?format=html even with JSON Accept, got #{pinned_status} #{pinned_headers.inspect}" unless pinned_status == 302 && pinned_headers["location"].to_s.include?("fmt=html")
+
+# Router-pinned path format (e.g. /protected.html -> path_params["format"] = "html") also stays pinned
+path_pinned_status, path_pinned_headers, _path_pinned_body = MetalFailureProbe.call({
+  "REQUEST_METHOD" => "GET",
+  "PATH_INFO" => "/protected.html",
+  "roundhouse.path_params" => { "format" => "html" },
+  "HTTP_ACCEPT" => "application/x-unknown, application/json;q=0.9",
+})
+raise "expected 302 + html request.format for router-pinned format even with JSON Accept, got #{path_pinned_status} #{path_pinned_headers.inspect}" unless path_pinned_status == 302 && path_pinned_headers["location"].to_s.include?("fmt=html")
 
 html_status, html_headers, _html_body = MetalFailureProbe.call({
   "REQUEST_METHOD" => "GET",

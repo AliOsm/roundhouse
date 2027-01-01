@@ -209,6 +209,11 @@ class SampleBadgeTest < ViewComponent::TestCase
     assert_equal true, page.has_no_selector?("span.badge.dot") { false }
     assert_no_selector "span.badge.dot", count: 2
     assert_no_selector("span.badge.dot") { false }
+    assert_selector("span.badge.dot") { assert_no_selector(".missing") }
+    assert_selector("span.badge.dot") { assert_text("Ready") }
+    assert_selector("span.badge.dot") { assert_no_text("Absent") }
+    assert_raises(Minitest::Assertion) { assert_no_selector("span.badge.dot") { assert_no_selector(".missing") } }
+    assert_raises(Minitest::Assertion) { assert_no_selector("span.badge.dot") { assert_text("Ready") } }
     assert_raises(Minitest::Assertion) { assert_selector("span.badge.dot") { false } }
     assert_raises(Minitest::Assertion) { assert_selector "span.missing" }
     assert_raises(Minitest::Assertion) { assert_no_selector "span.badge.dot", count: 1 }

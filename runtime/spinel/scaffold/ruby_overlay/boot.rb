@@ -733,12 +733,17 @@ rh_helper_routes = Module.new do
   alias_method :localize, :l
 
   def render(options = nil, locals_arg = nil, **kwargs, &block)
+    ctrl = defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller) ? ActionController::Current.controller : nil
     ctx = defined?(ActionView::Base) ? ActionView::Base.new : nil
-    if ctx && defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller) &&
-       ctx.respond_to?(:controller=)
-      ctx.controller = ActionController::Current.controller
+    if ctx && ctrl
+      ctx.controller = ctrl if ctx.respond_to?(:controller=)
+      ctrl.instance_variables.each do |ivar|
+        next if ivar == :@__rh_controller || ivar == :@_rh_erbout || ivar == :@output_buffer
+        next if ctx.instance_variable_defined?(ivar)
+        ctx.instance_variable_set(ivar, ctrl.instance_variable_get(ivar))
+      end
     end
-    ActionView::ViewHelpers.render_view_dynamic(options, locals_arg, context: ctx, **kwargs, &block)
+    ActionView::ViewHelpers.render_view_dynamic(options, locals_arg, controller: ctrl, context: ctx, **kwargs, &block)
   end
 
   def _rh_controller_helper_allowed?(ctrl, name)
@@ -854,10 +859,26 @@ end
 if defined?(::ViewComponent::Base)
   rh_view_component_helpers = Module.new do
     %i[
-      tag content_tag safe_join raw h link_to button_to class_names token_list
-      sanitize strip_tags simple_format truncate pluralize dom_id current_page?
+      tag safe_join raw h link_to button_to sanitize simple_format
       image_tag form_tag label_tag hidden_field_tag text_field_tag text_area_tag
       select_tag check_box_tag radio_button_tag submit_tag button_tag
+    ].each do |helper_name|
+      define_method(helper_name) do |*args, **kwargs, &block|
+        result = if kwargs.empty?
+          ActionView::ViewHelpers.public_send(helper_name, *args, &block)
+        else
+          ActionView::ViewHelpers.public_send(helper_name, *args, **kwargs, &block)
+        end
+        if result.is_a?(String) && !result.is_a?(SafeString)
+          SafeString.new(result)
+        else
+          result
+        end
+      end
+    end
+
+    %i[
+      class_names token_list strip_tags truncate pluralize dom_id current_page?
       number_with_delimiter number_to_currency number_to_percentage
       number_to_human number_to_human_size time_ago_in_words
       distance_of_time_in_words l localize
@@ -867,6 +888,35 @@ if defined?(::ViewComponent::Base)
           ActionView::ViewHelpers.public_send(helper_name, *args, &block)
         else
           ActionView::ViewHelpers.public_send(helper_name, *args, **kwargs, &block)
+        end
+      end
+    end
+
+    def content_tag(name, content_or_options = nil, options = nil, escape = true, &block)
+      if block
+        opts = content_or_options.is_a?(Hash) ? content_or_options : {}
+        escape_flag = (options == false || escape == false) ? false : true
+        if !escape_flag
+          prev_buf = @output_buffer
+          buf = ActionView::OutputBuffer.new
+          @output_buffer = buf
+          value = begin
+            ActionView::ViewHelpers._rh_with_capture_buffer(buf) { yield }
+          ensure
+            @output_buffer = prev_buf
+          end
+          written = buf.to_s
+          body = !written.empty? ? written : (value.is_a?(String) ? value : "")
+        else
+          body = capture(&block)
+        end
+        SafeString.new(ActionView::ViewHelpers.content_tag_html(name, body.to_s, opts))
+      else
+        opts = options.is_a?(Hash) ? options : {}
+        if !escape || ActionView::ViewHelpers.html_safe_value?(content_or_options)
+          SafeString.new(ActionView::ViewHelpers.content_tag_html(name, content_or_options.to_s, opts))
+        else
+          SafeString.new(ActionView::ViewHelpers.content_tag(name, content_or_options, opts))
         end
       end
     end
@@ -895,12 +945,14 @@ if defined?(::ViewComponent::Base)
       written = buf.to_s
       if !written.empty?
         SafeString.new(written)
-      elsif value.nil?
-        SafeString.new("")
-      elsif value.respond_to?(:html_safe?) && value.html_safe?
-        value.is_a?(SafeString) ? value : SafeString.new(value.to_s)
+      elsif value.is_a?(String)
+        if value.respond_to?(:html_safe?) && value.html_safe?
+          value.is_a?(SafeString) ? value : SafeString.new(value.to_s)
+        else
+          SafeString.new(ActionView::ViewHelpers.html_escape(value))
+        end
       else
-        SafeString.new(ActionView::ViewHelpers.html_escape(value.to_s))
+        SafeString.new("")
       end
     end
   end

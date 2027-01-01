@@ -2362,15 +2362,18 @@ module ViewComponent
         found >= 1
       end
       _rh_fail_assertion("expected no element matching #{selector.inspect}#{text ? " with text #{text.inspect}" : ""}, found #{found} in:\n#{rendered_content}") if matched
+      true
     end
     alias_method :refute_selector, :assert_no_selector
 
     def assert_text(expected, exact: false)
       _rh_fail_assertion("expected text #{expected.inspect} in:\n#{rendered_content}") unless page.has_text?(expected, exact: exact)
+      true
     end
 
     def assert_no_text(expected, exact: false)
       _rh_fail_assertion("expected no text #{expected.inspect} in:\n#{rendered_content}") unless page.has_no_text?(expected, exact: exact)
+      true
     end
     alias_method :refute_text, :assert_no_text
   end unless const_defined?(:TestCase, false)
