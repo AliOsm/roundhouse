@@ -82,11 +82,306 @@ class RackUtilsTest < Minitest::Test
 
   def test_every_query_parses_as_rack_does
     QUERIES.each { |query, params| assert_equal params, Rack::Utils.parse_query(query), query.inspect }
+    # Leading spaces are stripped from every pair, including pair 0.
+    assert_equal({ "a" => "1", "b" => "2" }, Rack::Utils.parse_query(" a=1& b=2"))
+    assert_equal({ "a" => "1", "b" => "2" }, Rack::Utils.parse_query("  a=1&  b=2&   "))
+    assert_equal({ "a" => "1" }, Rack::Utils.parse_query("   &a=1"))
+    assert_equal({ "" => "1" }, Rack::Utils.parse_query(" =1"))
+    # Custom separators (`COMMON_SEP` and literal ASCII char sets).
+    assert_equal({ "a" => "1", "b" => "2", "c" => "3" }, Rack::Utils.parse_query("a=1; b=2;c=3", ";"))
+    assert_equal({ "a" => "1", "b" => "2", "c" => "3" }, Rack::Utils.parse_query("a=1; b=2, c=3", ";,"))
+    assert_equal({ "a" => "1", "b" => "2", "c" => "3" }, Rack::Utils.parse_query("a=1| b=2|c=3", "|"))
+    assert_equal({}, Rack::Utils.parse_query("", ""))
+    assert_equal({}, Rack::Utils.parse_query(nil, ""))
+    # Valid BINARY strings are accepted; decoded values are UTF-8.
+    bin_parsed = Rack::Utils.parse_query("a=\xFF".b)
+    assert_equal ["a"], bin_parsed.keys
+    assert_equal [255], bin_parsed["a"].bytes
+    assert_equal Encoding::UTF_8, bin_parsed["a"].encoding
   end
 
-  def test_a_percent_without_two_hex_digits_is_an_argument_error
-    error = assert_raises(ArgumentError) { Rack::Utils.parse_query("a=%4") }
+  def test_a_percent_without_two_hex_digits_is_an_invalid_parameter_error
+    error = assert_raises(Rack::QueryParser::InvalidParameterError) { Rack::Utils.parse_query("a=%4") }
+    assert_kind_of ArgumentError, error
+    assert_kind_of Rack::BadRequest, error
     assert_equal "invalid %-encoding (%4)", error.message
+  end
+
+  def test_parse_query_unescaper_block_skips_nil_values_and_wraps_argument_error
+    seen = []
+    parsed = Rack::Utils.parse_query("k&j=2&m=") do |s|
+      seen << s
+      s.upcase
+    end
+    assert_equal({ "K" => nil, "J" => "2", "M" => "" }, parsed)
+    assert_equal ["k", "j", "2", "m", ""], seen
+
+    err = assert_raises(Rack::QueryParser::InvalidParameterError) do
+      Rack::Utils.parse_query("a=1") { |_| raise ArgumentError, "bad block" }
+    end
+    assert_equal "bad block", err.message
+  end
+
+  def test_parse_query_limits_and_invalid_encoding
+    assert_raises(Rack::QueryParser::QueryLimitError) do
+      Rack::Utils.parse_query("a" * 4_194_305)
+    end
+    assert_equal 1, Rack::Utils.parse_query(("a=1&" * 4096).chop).size
+    over = assert_raises(Rack::QueryParser::QueryLimitError) do
+      Rack::Utils.parse_query(("a=1&" * 4097).chop)
+    end
+    assert_equal "total number of query parameters (4097) exceeds limit (4096)", over.message
+
+    trailing = assert_raises(Rack::QueryParser::QueryLimitError) do
+      Rack::Utils.parse_query("a=1&" * 4096)
+    end
+    assert_equal "total number of query parameters (4097) exceeds limit (4096)", trailing.message
+
+    custom_over = assert_raises(Rack::QueryParser::QueryLimitError) do
+      Rack::Utils.parse_query(("a=1;b=2," * 2050).chop, ";,")
+    end
+    assert_equal "total number of query parameters (4100) exceeds limit (4096)", custom_over.message
+
+    bad_utf8 = assert_raises(Rack::QueryParser::InvalidParameterError) do
+      Rack::Utils.parse_query("a=\xFF".dup.force_encoding("UTF-8"))
+    end
+    assert_equal "invalid byte sequence in UTF-8", bad_utf8.message
+
+    bad_ascii = assert_raises(Rack::QueryParser::InvalidParameterError) do
+      Rack::Utils.parse_query("a=\xFF".dup.force_encoding("US-ASCII"))
+    end
+    assert_equal "invalid byte sequence in US-ASCII", bad_ascii.message
+  end
+
+  def test_custom_separator_refusals_fail_loudly
+    assert_raises(RegexpError) { Rack::Utils.parse_query("a=1", "") }
+    assert_raises(RegexpError) { Rack::Utils.parse_nested_query("a=1", "") }
+
+    ["\u00e9", "a-c", "^&", "\\d", "[a]", "a]"].each do |bad_sep|
+      err_q = assert_raises(ArgumentError) { Rack::Utils.parse_query("a=1", bad_sep) }
+      refute_kind_of Rack::QueryParser::InvalidParameterError, err_q, bad_sep.inspect
+
+      err_n = assert_raises(ArgumentError) { Rack::Utils.parse_nested_query("a=1", bad_sep) }
+      refute_kind_of Rack::QueryParser::InvalidParameterError, err_n, bad_sep.inspect
+    end
+  end
+
+  def test_status_code_matches_rack
+    assert_equal 200, Rack::Utils.status_code(200)
+    assert_equal 200, Rack::Utils.status_code("200")
+    assert_equal 404, Rack::Utils.status_code("404")
+    assert_equal 404, Rack::Utils.status_code(404.9)
+    assert_equal 0, Rack::Utils.status_code("not_found")
+    assert_equal 0, Rack::Utils.status_code(nil)
+    assert_equal 200, Rack::Utils.status_code(:ok)
+    assert_equal 404, Rack::Utils.status_code(:not_found)
+    assert_equal 422, Rack::Utils.status_code(:unprocessable_entity)
+    assert_equal 422, Rack::Utils.status_code(:unprocessable_content)
+    assert_equal 413, Rack::Utils.status_code(:payload_too_large)
+    assert_equal 413, Rack::Utils.status_code(:content_too_large)
+    assert_equal 509, Rack::Utils.status_code(:bandwidth_limit_exceeded)
+    assert_equal 510, Rack::Utils.status_code(:not_extended)
+
+    err = assert_raises(ArgumentError) { Rack::Utils.status_code(:bogus) }
+    assert_equal "Unrecognized status code :bogus", err.message
+  end
+
+  def test_unescape_encoding_and_percent_errors
+    assert_equal "a b", Rack::Utils.unescape("a+b")
+    assert_equal "\u3042", Rack::Utils.unescape("%E3%81%82")
+    assert_equal "", Rack::Utils.unescape("")
+
+    raw_utf8 = assert_raises(ArgumentError) do
+      Rack::Utils.unescape("\xFF".dup.force_encoding("UTF-8"))
+    end
+    refute_kind_of Rack::QueryParser::InvalidParameterError, raw_utf8
+    assert_equal "invalid byte sequence in UTF-8", raw_utf8.message
+
+    raw_ascii = assert_raises(ArgumentError) do
+      Rack::Utils.unescape("\xFF".dup.force_encoding("US-ASCII"))
+    end
+    refute_kind_of Rack::QueryParser::InvalidParameterError, raw_ascii
+    assert_equal "invalid byte sequence in US-ASCII", raw_ascii.message
+
+    bin = Rack::Utils.unescape("\xFF".b)
+    assert_equal [255], bin.bytes
+    assert_equal Encoding::UTF_8, bin.encoding
+    refute bin.valid_encoding?
+
+    pct = Rack::Utils.unescape("%ff")
+    assert_equal [255], pct.bytes
+    assert_equal Encoding::UTF_8, pct.encoding
+    refute pct.valid_encoding?
+
+    bad_pct = assert_raises(ArgumentError) { Rack::Utils.unescape("%4") }
+    refute_kind_of Rack::QueryParser::InvalidParameterError, bad_pct
+    assert_equal "invalid %-encoding (%4)", bad_pct.message
+
+    bad_hex = assert_raises(ArgumentError) { Rack::Utils.unescape("%zz") }
+    refute_kind_of Rack::QueryParser::InvalidParameterError, bad_hex
+    assert_equal "invalid %-encoding (%zz)", bad_hex.message
+  end
+
+  NESTED_QUERIES = [
+    ["", {}],
+    [nil, {}],
+    ["=", {}],
+    ["=1", {}],
+    ["a=", { "a" => "" }],
+    ["a", { "a" => nil }],
+    ["a=1&b=2", { "a" => "1", "b" => "2" }],
+    [" a[b]=1& c[d]=2", { "a" => { "b" => "1" }, "c" => { "d" => "2" } }],
+    ["&&a=1&&", { "a" => "1" }],
+    ["   &a=1", { "a" => "1" }],
+    [" =1", {}],
+    ["a[]", { "a" => [nil] }],
+    ["a[]=", { "a" => [""] }],
+    ["a[]=1&a[]=2", { "a" => ["1", "2"] }],
+    ["a[b][]=1&a[b][]=2", { "a" => { "b" => ["1", "2"] } }],
+    ["a[][b]=1&a[][c]=2&a[][b]=3", { "a" => [{ "b" => "1", "c" => "2" }, { "b" => "3" }] }],
+    ["a[][b][c]=1&a[][b][d]=2&a[][b][c]=3", { "a" => [{ "b" => { "c" => "1", "d" => "2" } }, { "b" => { "c" => "3" } }] }],
+    ["a[][b][]=1&a[][b][]=2", { "a" => [{ "b" => ["1", "2"] }] }],
+    ["a[][]=1", { "a" => [["1"]] }],
+    ["a[][]=1&a[][]=2", { "a" => [["1"], ["2"]] }],
+    ["a[][]=1&a[][b]=2", { "a" => [["1"], { "b" => "2" }] }],
+    ["a[][b]=1&a[][]=2", { "a" => [{ "b" => "1" }] }],
+    ["a[][][b]=1&a[][][c]=2", { "a" => [{ "[]" => { "b" => "1", "c" => "2" } }] }],
+    ["a[][][]=1", { "a" => [{ "[]" => ["1"] }] }],
+    ["a&a[]=1", { "a" => ["1"] }],
+    ["a&a[b]=1", { "a" => { "b" => "1" } }],
+    ["a[=1", { "a[" => "1" }],
+    ["[a]=1", { "[a]" => "1" }],
+    ["[]=1", { "[]" => "1" }],
+    ["[[foo]]=1", { "[" => { "foo" => { "]" => "1" } } }],
+    ["[a][b]=1", { "[a]" => { "b" => "1" } }],
+    ["[][a]=1", { "[]" => { "a" => "1" } }],
+    ["a[[b]]=1", { "a" => { "[b" => { "]" => "1" } } }],
+    ["a[]]=1", { "a" => [{ "]" => "1" }] }],
+    ["a[[]]=1", { "a" => { "[" => { "]" => "1" } } }],
+    ["a[b=1", { "a" => { "[b" => "1" } }],
+    ["a[]b=1", { "a" => [{ "b" => "1" }] }],
+    ["a[b]c=1", { "a" => { "b" => { "c" => "1" } } }],
+    ["a[][%FF]=1", { "a" => [{ "\xFF".dup.force_encoding("UTF-8") => "1" }] }],
+    ["a[][%FF]=1&a[][b]=2", { "a" => [{ "\xFF".dup.force_encoding("UTF-8") => "1", "b" => "2" }] }],
+  ].freeze
+
+  def test_parse_nested_query_matrix_matches_rack
+    NESTED_QUERIES.each do |query, expected|
+      assert_equal expected, Rack::Utils.parse_nested_query(query), query.inspect
+    end
+    assert_equal(
+      { "a" => { "x" => "1", "y" => "2" }, "b" => ["3"] },
+      Rack::Utils.parse_nested_query("a[x]=1; a[y]=2, b[]=3", ";,")
+    )
+    assert_equal(
+      { "a" => { "x" => "1", "y" => "2" } },
+      Rack::Utils.parse_nested_query("a[x]=1|a[y]=2", "|")
+    )
+  end
+
+  def test_parse_nested_query_depth_and_type_conflicts
+    # Depth 31 succeeds; depth 32 raises QueryLimitError (ParamsTooDeepError).
+    deep_ok = Rack::Utils.parse_nested_query("a" + "[b]" * 31 + "=1")
+    assert_kind_of Hash, deep_ok["a"]
+
+    err_depth = assert_raises(Rack::QueryParser::QueryLimitError) do
+      Rack::Utils.parse_nested_query("a" + "[b]" * 32 + "=1")
+    end
+    assert_kind_of Rack::QueryParser::ParamsTooDeepError, err_depth
+    assert_kind_of RangeError, err_depth
+    assert_kind_of Rack::BadRequest, err_depth
+
+    # `[]` pairs step two brackets per level, so 32 and 63 succeed while 64 raises.
+    assert_kind_of Array, Rack::Utils.parse_nested_query("a" + "[]" * 32 + "=1")["a"]
+    assert_kind_of Array, Rack::Utils.parse_nested_query("a" + "[]" * 63 + "=1")["a"]
+    assert_raises(Rack::QueryParser::QueryLimitError) do
+      Rack::Utils.parse_nested_query("a" + "[]" * 64 + "=1")
+    end
+
+    ["a=1&a[b]=2", "a[]=1&a[b]=2", "a[b]=1&a[]=2", "a=1&a[]=2", "a[b][]=1&a[b][c]=2", "a[b]=1&a[b][]=2"].each do |qs|
+      err = assert_raises(Rack::QueryParser::ParameterTypeError, qs) do
+        Rack::Utils.parse_nested_query(qs)
+      end
+      assert_kind_of TypeError, err
+      assert_kind_of Rack::BadRequest, err
+    end
+  end
+
+  def test_parse_nested_query_error_ordering_and_key_path_utf8
+    # Pair-by-pair decode & normalize ordering:
+    assert_raises(Rack::QueryParser::ParameterTypeError) do
+      Rack::Utils.parse_nested_query("a=1&a[b]=2&c=%4")
+    end
+
+    err_pct_first = assert_raises(Rack::QueryParser::InvalidParameterError) do
+      Rack::Utils.parse_nested_query("c=%4&a=1&a[b]=2")
+    end
+    assert_equal "invalid %-encoding (%4)", err_pct_first.message
+
+    # Raw invalid UTF-8 check runs immediately after bytesize, before pair limit and decoding:
+    [
+      "a=1&a[b]=2&c=\xFF",
+      "a" + "[b]" * 32 + "=1&c=\xFF",
+      "\xFF" + "&a" * 5000,
+      "a=%4&b=\xFF",
+    ].each do |raw|
+      qs = raw.dup.force_encoding("UTF-8")
+      err = assert_raises(Rack::QueryParser::InvalidParameterError, qs.bytes.take(20).inspect) do
+        Rack::Utils.parse_nested_query(qs)
+      end
+      assert_equal "invalid byte sequence in UTF-8", err.message
+    end
+
+    # Bytesize check still precedes raw invalid UTF-8:
+    assert_raises(Rack::QueryParser::QueryLimitError) do
+      Rack::Utils.parse_nested_query(("\xFF" + "a" * 4_194_305).dup.force_encoding("UTF-8"))
+    end
+
+    # Param count limit precedes pair decoding:
+    assert_raises(Rack::QueryParser::QueryLimitError) do
+      Rack::Utils.parse_nested_query("a=%4" + "&b=1" * 4100)
+    end
+
+    # Valid BINARY encoding proceeds to normalization:
+    assert_raises(Rack::QueryParser::ParameterTypeError) do
+      Rack::Utils.parse_nested_query("a=1&a[b]=2&c=\xFF".b)
+    end
+
+    # `has_key_path?` invalid UTF-8 surfaces as InvalidParameterError:
+    ["a[][b]=1&a[][%FF]=2", "a[][%FF]=1&a[][%FF]=2", "a[][%FF][]=1&a[][%FF][]=2"].each do |qs|
+      err = assert_raises(Rack::QueryParser::InvalidParameterError, qs) do
+        Rack::Utils.parse_nested_query(qs)
+      end
+      assert_equal "invalid byte sequence in UTF-8", err.message
+    end
+  end
+
+  def test_query_parser_error_hierarchy_and_utils_aliases
+    assert_instance_of Class, Rack::QueryParser
+
+    pt = Rack::QueryParser::ParameterTypeError.new("type")
+    assert_kind_of TypeError, pt
+    assert_kind_of Rack::BadRequest, pt
+
+    ip = Rack::QueryParser::InvalidParameterError.new("invalid")
+    assert_kind_of ArgumentError, ip
+    assert_kind_of Rack::BadRequest, ip
+
+    ql = Rack::QueryParser::QueryLimitError.new("limit")
+    assert_kind_of RangeError, ql
+    assert_kind_of Rack::BadRequest, ql
+
+    assert_same Rack::QueryParser::QueryLimitError, Rack::QueryParser::ParamsTooDeepError
+    assert_same Rack::QueryParser::ParameterTypeError, Rack::Utils::ParameterTypeError
+    assert_same Rack::QueryParser::InvalidParameterError, Rack::Utils::InvalidParameterError
+    assert_same Rack::QueryParser::ParamsTooDeepError, Rack::Utils::ParamsTooDeepError
+  end
+
+  def test_secure_compare
+    assert Rack::Utils.secure_compare("secret", "secret")
+    assert Rack::Utils.secure_compare("", "")
+    refute Rack::Utils.secure_compare("secret", "secreT")
+    refute Rack::Utils.secure_compare("secret", "short")
   end
 
   def test_params_build_the_query_rack_does

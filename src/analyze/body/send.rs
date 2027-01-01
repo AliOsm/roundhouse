@@ -3657,6 +3657,12 @@ impl<'a> BodyTyper<'a> {
                 {
                     return unknown();
                 }
+                // `Rack::QueryParser` is registered for its error hierarchy only;
+                // block universal `.new` so even aliased `k = Rack::QueryParser; k.new(...)`
+                // stays refused alongside `diagnostics::query_parser_uses`.
+                if method.as_str() == "new" && id.0.as_str() == "Rack::QueryParser" {
+                    return unknown();
+                }
                 if method.as_str() == "new" {
                     match id.0.as_str() {
                         "Hash" => {

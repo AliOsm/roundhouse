@@ -22934,10 +22934,17 @@ mod route_record_to_param;
 mod module_factory;
 #[path = "support/rack_escape_html.rs"]
 mod rack_escape_html;
+#[path = "support/rack_utils_port.rs"]
+mod rack_utils_port;
 
 #[test]
 fn rack_escape_html_runs_with_the_rack_gem() {
     rack_escape_html::app().run_ruby(rack_escape_html::ASSERTIONS).assert_passes();
+}
+
+#[test]
+fn rack_utils_port_runs_with_the_rack_gem() {
+    rack_utils_port::app().run_ruby(rack_utils_port::ASSERTIONS).assert_passes();
 }
 
 #[path = "emit_and_run/spinel_unknown_gem.rs"]

@@ -13379,6 +13379,11 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "Rack::Utils" | "Rack::BodyProxy" | "Rack::BadRequest" | "Rack::Multipart"
         | "Rack::Multipart::Error" | "Rack::Multipart::BoundaryTooLongError"
         | "Rack::Multipart::MultipartPartLimitError" | "Rack::Multipart::MultipartTotalPartLimitError"
+        | "Rack::QueryParser"
+        | "Rack::QueryParser::ParameterTypeError" | "Rack::QueryParser::InvalidParameterError"
+        | "Rack::QueryParser::QueryLimitError" | "Rack::QueryParser::ParamsTooDeepError"
+        | "Rack::Utils::ParameterTypeError" | "Rack::Utils::InvalidParameterError"
+        | "Rack::Utils::ParamsTooDeepError"
         // `runtime/spinel/rubyzip.rb` on spinel, the rubyzip gem on the ruby family.
         | "Zip" | "Zip::File" | "Zip::Entry" | "Zip::EntryInputStream" | "Zip::InputStream"
         | "Zip::BufferIO" | "Zip::OutputStream"
