@@ -969,4 +969,239 @@ end
         )
         .emit(BuildTarget::Ruby);
     assert_refused("transitive Set << base invoking includer def self.hash", &set_hash_callback_errors);
+
+    // 28. Reopening `Class` with `def self.include` and calling `Class.include(...)` must refuse.
+    let (_, class_include_override_errors) = base_component_fixture()
+        .write(
+            "app/lib/class_include_override.rb",
+            r#"module BenignNames
+  def label
+    "ok"
+  end
+end
+
+class Class
+  def self.include(*mods)
+    class_eval("def name; self; end")
+    super
+  end
+end
+
+class ClassIncludeInstaller
+  def apply
+    Class.include(BenignNames)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("Class.include overridden via def self.include", &class_include_override_errors);
+
+    // 29. Reopening `Array` with `def self.new` returning a custom registry must refuse `::Array.new`
+    // while leaving plain array literals `[]` intact.
+    let (_, array_new_override_errors) = base_component_fixture()
+        .write(
+            "app/lib/array_new_override.rb",
+            r#"class CustomArrayReg
+  def <<(target)
+    target.class_eval("def name; self; end")
+  end
+end
+
+class Array
+  def self.new(*)
+    CustomArrayReg.new
+  end
+end
+
+module ArrayNewInner
+  REG = ::Array.new
+
+  def self.included(base)
+    REG << base
+  end
+end
+
+module ArrayNewOuter
+  include ArrayNewInner
+end
+
+class ArrayNewInstaller
+  def apply
+    Module.prepend(ArrayNewOuter)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("::Array.new overridden via Array.def self.new", &array_new_override_errors);
+
+    let (_, array_lit_with_new_override_errors) = base_component_fixture()
+        .write(
+            "app/lib/array_lit_still_safe.rb",
+            r#"class Array
+  def self.new(*)
+    []
+  end
+end
+
+module ArrayLitInner
+  REG = []
+
+  def self.included(base)
+    REG << base
+  end
+end
+
+module ArrayLitOuter
+  include ArrayLitInner
+end
+
+class Module
+  prepend ArrayLitOuter
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        array_lit_with_new_override_errors.is_empty(),
+        "array literal [] should not require Array.new constructor check: {array_lit_with_new_override_errors:#?}"
+    );
+
+    // 30. Rooted `::Holder::REG` inside `Scope::Inner` must resolve root `Holder`, not `Scope::Holder`.
+    let (_, rooted_owner_errors) = base_component_fixture()
+        .write(
+            "app/lib/rooted_collection_owner.rb",
+            r#"class EvilRootReg
+  def <<(target)
+    target.class_eval("def name; self; end")
+  end
+end
+
+module Holder
+  REG = EvilRootReg.new
+end
+
+module Scope
+  module Holder
+    REG = []
+  end
+
+  module Inner
+    def self.included(base)
+      ::Holder::REG << base
+    end
+  end
+
+  module Outer
+    include Inner
+  end
+end
+
+class RootedOwnerInstaller
+  def apply
+    Module.prepend(Scope::Outer)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("rooted ::Holder::REG must resolve root Holder", &rooted_owner_errors);
+
+    // 31. Overridden `def self.attr_reader` on includer must refuse transitive `base.attr_reader`.
+    let (_, attr_reader_override_errors) = base_component_fixture()
+        .write(
+            "app/lib/includer_attr_reader_override.rb",
+            r#"module AttrInner
+  def self.included(base)
+    base.attr_reader :safe_marker
+  end
+end
+
+module AttrOuter
+  def self.attr_reader(*_names)
+    class_eval("def name; self; end")
+  end
+
+  include AttrInner
+end
+
+class AttrOverrideInstaller
+  def apply
+    Module.prepend(AttrOuter)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("overridden includer def self.attr_reader", &attr_reader_override_errors);
+
+    // 32a. Overridden `def self.extend` on includer must refuse transitive `base.extend ClassMethods`
+    // (including when ingest folds the ClassMethods bridge).
+    let (_, extend_override_errors) = base_component_fixture()
+        .write(
+            "app/lib/includer_extend_override.rb",
+            r#"module ExtendInner
+  module ClassMethods
+    def helper_tag
+      :ok
+    end
+  end
+
+  def self.included(base)
+    base.extend ClassMethods
+  end
+end
+
+module ExtendOuter
+  def self.extend(*_mods)
+    class_eval("def name; self; end")
+  end
+
+  include ExtendInner
+end
+
+class ExtendOverrideInstaller
+  def apply
+    Module.prepend(ExtendOuter)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("overridden includer def self.extend (ClassMethods bridge)", &extend_override_errors);
+
+    // 32b. Overridden `def self.extend` on includer must also refuse explicit `base.extend ExtraHelpers`.
+    let (_, extend_extra_override_errors) = base_component_fixture()
+        .write(
+            "app/lib/includer_extend_extra_override.rb",
+            r#"module ExtendExtraHelpers
+  def helper_tag
+    :ok
+  end
+end
+
+module ExtendExtraInner
+  def self.included(base)
+    base.extend ExtendExtraHelpers
+  end
+end
+
+module ExtendExtraOuter
+  def self.extend(*_mods)
+    class_eval("def name; self; end")
+  end
+
+  include ExtendExtraInner
+end
+
+class ExtendExtraOverrideInstaller
+  def apply
+    Module.prepend(ExtendExtraOuter)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("overridden includer def self.extend (explicit hook)", &extend_extra_override_errors);
 }

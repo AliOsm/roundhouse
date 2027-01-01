@@ -48,6 +48,14 @@ pub(super) fn scalar_lookup_changing_methods(
         if !is_scalar(mixin.target.as_str()) {
             continue;
         }
+        let op = match mixin.kind {
+            MixinKind::Prepend => "prepend",
+            MixinKind::Include => "include",
+        };
+        if !includer_meta_op_unmodified(app, Some(mixin.target.as_str()), op) {
+            dynamic_scalar = true;
+            break;
+        }
         match known_mixin_methods(app, mixin.module.as_str(), mixin.kind == MixinKind::Prepend, false) {
             Some(defined) => {
                 for m in defined {
@@ -66,6 +74,12 @@ pub(super) fn scalar_lookup_changing_methods(
         for class in super::classes(app) {
             if is_scalar(class.name.0.as_str()) {
                 if !class.conditional_definitions.is_empty() {
+                    dynamic_scalar = true;
+                    break;
+                }
+                if class.includes().next().is_some()
+                    && !includer_meta_op_unmodified(app, Some(class.name.0.as_str()), "include")
+                {
                     dynamic_scalar = true;
                     break;
                 }
@@ -97,7 +111,10 @@ pub(super) fn scalar_lookup_changing_methods(
                     break;
                 }
                 for method in class.methods() {
-                    if is_core_lifecycle_callback(method.name.as_str()) || method.name.as_str() == "method_missing" {
+                    if is_core_lifecycle_callback(method.name.as_str())
+                        || method.name.as_str() == "method_missing"
+                        || is_core_meta_op(method.name.as_str())
+                    {
                         dynamic_scalar = true;
                         break;
                     }
@@ -258,8 +275,15 @@ pub(super) fn harmless_methods(
 fn core_answers(app: &App, index: &SourceContractIndex<'_>, context: &ConstructorMutationContext<'_>, name: &Symbol) -> bool {
     let core = |target: &str| CLASS_ANCESTORS.contains(&target.trim_start_matches("::"));
     let mut touched = app.module_mixins.iter().any(|mixin| {
-        core(mixin.target.as_str())
-            && !known_mixin_methods(app, mixin.module.as_str(), mixin.kind == MixinKind::Prepend, true)
+        if !core(mixin.target.as_str()) {
+            return false;
+        }
+        let op = match mixin.kind {
+            MixinKind::Prepend => "prepend",
+            MixinKind::Include => "include",
+        };
+        !core_meta_op_unmodified(app, op)
+            || !known_mixin_methods(app, mixin.module.as_str(), mixin.kind == MixinKind::Prepend, true)
                 .is_some_and(|defined| !defined.contains(name))
     }) || super::classes(app).any(|class| {
         class
@@ -314,6 +338,261 @@ fn is_core_lifecycle_callback(name: &str) -> bool {
     )
 }
 
+/// Ruby meta-operations that this analysis accepts as built-in primitives
+/// (`include`, `prepend`, `extend`, visibility modifiers, `attr_*`, `alias_method`,
+/// `send`, constructors). Overriding any of these on `CLASS_ANCESTORS` invalidates
+/// reasoning that assumes their built-in behavior.
+fn is_core_meta_op(name: &str) -> bool {
+    matches!(
+        name,
+        "include"
+            | "prepend"
+            | "extend"
+            | "private"
+            | "public"
+            | "protected"
+            | "module_function"
+            | "private_class_method"
+            | "public_class_method"
+            | "undef_method"
+            | "remove_method"
+            | "alias_method"
+            | "define_method"
+            | "define_singleton_method"
+            | "attr"
+            | "attr_reader"
+            | "attr_writer"
+            | "attr_accessor"
+            | "mattr_reader"
+            | "mattr_writer"
+            | "mattr_accessor"
+            | "cattr_reader"
+            | "cattr_writer"
+            | "cattr_accessor"
+            | "thread_mattr_reader"
+            | "thread_mattr_writer"
+            | "thread_mattr_accessor"
+            | "thread_cattr_reader"
+            | "thread_cattr_writer"
+            | "thread_cattr_accessor"
+            | "send"
+            | "public_send"
+            | "__send__"
+            | "class_eval"
+            | "module_eval"
+            | "instance_eval"
+            | "eval"
+            | "new"
+            | "allocate"
+    )
+}
+
+/// Whether `op` has not been overridden, aliased, or mixed in on any of
+/// `CLASS_ANCESTORS` (`Object`, `Module`, `Class`, `Kernel`, `BasicObject`).
+fn core_meta_op_unmodified(app: &App, op: &str) -> bool {
+    let mut visited: HashSet<String> = HashSet::default();
+    let mut queue: Vec<String> = CLASS_ANCESTORS.iter().map(|s| (*s).to_string()).collect();
+
+    while let Some(cur) = queue.pop() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        let is_core = CLASS_ANCESTORS.contains(&cur.as_str());
+        let matches_cur = |k: &ClassId| k.0.as_str().trim_start_matches("::") == cur;
+        for (owner, pruned) in &app.pruned_concern_methods {
+            if !matches_cur(owner) {
+                continue;
+            }
+            if pruned.iter().any(|(_, m)| {
+                m.as_str() == op || m.as_str() == "method_missing" || is_core_lifecycle_callback(m.as_str())
+            }) {
+                return false;
+            }
+        }
+        let decls: Vec<&LibraryClass> = app
+            .library_classes
+            .iter()
+            .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == cur)
+            .collect();
+        if !is_core && decls.is_empty() {
+            return false;
+        }
+        for lc in decls {
+            if !lc.conditional_definitions.is_empty() {
+                return false;
+            }
+            if lc.methods().any(|m| {
+                m.name.as_str() == op
+                    || m.name.as_str() == "method_missing"
+                    || (is_core && is_core_lifecycle_callback(m.name.as_str()))
+            }) {
+                return false;
+            }
+            for inc in lc.includes() {
+                let Some(targets) = resolve_module_candidates(app, Some(lc), inc.0.as_str(), true) else {
+                    return false;
+                };
+                queue.extend(targets);
+            }
+            for call in lc.calls() {
+                if let ExprNode::Send { recv, method, args, block, .. } = &*call.node {
+                    if block.is_some() {
+                        return false;
+                    }
+                    let cname = method.as_str();
+                    if recv.is_none() && matches!(cname, "include" | "prepend" | "extend") {
+                        for arg in args {
+                            if matches!(&*arg.node, ExprNode::SelfRef) {
+                                continue;
+                            }
+                            let Some(raw) = spelling(arg) else { return false };
+                            let Some(targets) = resolve_module_candidates(app, Some(lc), &raw, false) else {
+                                return false;
+                            };
+                            queue.extend(targets);
+                        }
+                    } else if recv.is_none() && cname == "alias_method" {
+                        let Some(lit) = args.first().and_then(literal_method_name) else {
+                            return false;
+                        };
+                        if lit == op || lit == "method_missing" || is_core_lifecycle_callback(lit) {
+                            return false;
+                        }
+                    } else if recv.is_none()
+                        && matches!(cname, "private" | "public" | "protected" | "module_function" | "undef_method" | "remove_method")
+                    {
+                        if args.iter().any(|a| literal_method_name(a).is_none_or(|lit| lit == op || lit == "method_missing")) {
+                            return false;
+                        }
+                    } else if recv.is_none() && matches!(cname, "freeze") && args.is_empty() {
+                        // benign
+                    } else if is_core {
+                        return false;
+                    }
+                } else if is_core {
+                    return false;
+                }
+            }
+        }
+        for mixin in &app.module_mixins {
+            if mixin.target.as_str().trim_start_matches("::") == cur {
+                queue.push(mixin.module.as_str().trim_start_matches("::").to_string());
+            }
+        }
+    }
+    true
+}
+
+/// Whether calling meta-operation `op` (e.g. `attr_reader`, `extend`, `include`,
+/// `prepend`, visibility) on `includer_name` (or on a `CLASS_ANCESTORS` receiver when
+/// `includer_name` is `None`) provably dispatches to Ruby's built-in operation.
+fn includer_meta_op_unmodified(app: &App, includer_name: Option<&str>, op: &str) -> bool {
+    if !core_meta_op_unmodified(app, op) {
+        return false;
+    }
+    let Some(target) = includer_name.map(|s| s.trim_start_matches("::")) else {
+        return true;
+    };
+    let matches_target = |k: &ClassId| k.0.as_str().trim_start_matches("::") == target;
+    for (owner, pruned) in &app.pruned_concern_methods {
+        if matches_target(owner)
+            && pruned.iter().any(|(r, m)| {
+                *r == MethodReceiver::Class && (m.as_str() == op || m.as_str() == "method_missing")
+            })
+        {
+            return false;
+        }
+    }
+    let is_builtin = CLASS_ANCESTORS.contains(&target) || SCALAR_RESULT_CLASSES.contains(&target);
+    let decls: Vec<&LibraryClass> = app
+        .library_classes
+        .iter()
+        .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == target)
+        .collect();
+    if decls.is_empty() {
+        return is_builtin;
+    }
+    let mut extended_mods: Vec<String> = Vec::new();
+    for lc in &decls {
+        if !lc.conditional_definitions.is_empty() {
+            return false;
+        }
+        if lc.methods().any(|m| {
+            m.receiver == MethodReceiver::Class
+                && (m.name.as_str() == op || m.name.as_str() == "method_missing")
+        }) {
+            return false;
+        }
+        for call in lc.calls() {
+            if let ExprNode::Send { recv, method, args, block, .. } = &*call.node {
+                if block.is_some() {
+                    return false;
+                }
+                let cname = method.as_str();
+                if recv.is_none() && cname == "extend" {
+                    for arg in args {
+                        if matches!(&*arg.node, ExprNode::SelfRef) {
+                            extended_mods.push(target.to_string());
+                            continue;
+                        }
+                        let Some(raw) = spelling(arg) else { return false };
+                        if raw.trim_start_matches("::") == "ActiveSupport::Concern" {
+                            continue;
+                        }
+                        let Some(targets) = resolve_module_candidates(app, Some(lc), &raw, false) else {
+                            return false;
+                        };
+                        if targets.is_empty() {
+                            return false;
+                        }
+                        extended_mods.extend(targets);
+                    }
+                } else if recv.is_none()
+                    && matches!(cname, "define_singleton_method" | "class_eval" | "module_eval" | "instance_eval" | "eval" | "send" | "public_send" | "__send__")
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    let cm = format!("{target}::ClassMethods");
+    if app.library_classes.iter().any(|lc| lc.name.0.as_str().trim_start_matches("::") == cm) {
+        extended_mods.push(cm);
+    }
+    let mut ext_visited: HashSet<String> = HashSet::default();
+    while let Some(em) = extended_mods.pop() {
+        if !ext_visited.insert(em.clone()) {
+            continue;
+        }
+        let em_decls: Vec<&LibraryClass> = app
+            .library_classes
+            .iter()
+            .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == em)
+            .collect();
+        if em_decls.is_empty() {
+            return false;
+        }
+        for lc in em_decls {
+            if !lc.conditional_definitions.is_empty() {
+                return false;
+            }
+            if lc.methods().any(|m| {
+                m.receiver == MethodReceiver::Instance
+                    && (m.name.as_str() == op || m.name.as_str() == "method_missing")
+            }) {
+                return false;
+            }
+            for inc in lc.includes() {
+                let Some(targets) = resolve_module_candidates(app, Some(lc), inc.0.as_str(), true) else {
+                    return false;
+                };
+                extended_mods.extend(targets);
+            }
+        }
+    }
+    true
+}
+
 /// Whether reopening a core class (`Object`, `Module`, `Class`, `Kernel`, `BasicObject`)
 /// directly in source provably leaves `name` and `method_missing` intact.
 fn core_reopening_preserves_method(app: &App, class: &LibraryClass, name: &Symbol) -> bool {
@@ -324,7 +603,11 @@ fn core_reopening_preserves_method(app: &App, class: &LibraryClass, name: &Symbo
         m.name == *name
             || m.name.as_str() == "method_missing"
             || is_core_lifecycle_callback(m.name.as_str())
+            || is_core_meta_op(m.name.as_str())
     }) {
+        return false;
+    }
+    if class.includes().next().is_some() && !core_meta_op_unmodified(app, "include") {
         return false;
     }
     for inc in class.includes() {
@@ -439,6 +722,40 @@ fn unshadowed_builtin_collection_const(app: &App, enclosing_lc: &LibraryClass, n
     true
 }
 
+/// Whether calling `<class_name>.new` on built-in `Array` or `Set` provably
+/// invokes Ruby's built-in constructor (not a custom `def self.new`, `allocate`,
+/// or `initialize` override on `Array`/`Set` or `CLASS_ANCESTORS`).
+fn builtin_collection_constructor_unmodified(app: &App, class_name: &str) -> bool {
+    if !core_meta_op_unmodified(app, "new") || !core_meta_op_unmodified(app, "allocate") {
+        return false;
+    }
+    if app
+        .module_mixins
+        .iter()
+        .any(|m| m.target.as_str().trim_start_matches("::") == class_name)
+    {
+        return false;
+    }
+    for lc in &app.library_classes {
+        if lc.name.0.as_str().trim_start_matches("::") != class_name {
+            continue;
+        }
+        if !lc.conditional_definitions.is_empty()
+            || lc.includes().next().is_some()
+            || lc.calls().next().is_some()
+        {
+            return false;
+        }
+        if lc.methods().any(|m| {
+            matches!(m.name.as_str(), "new" | "allocate" | "initialize" | "method_missing")
+                || is_core_lifecycle_callback(m.name.as_str())
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether an expression directly constructs an unshadowed built-in `Array` or
 /// `Set` (`[]`, `Array.new`, `Set.new`) without side effects.
 fn builtin_collection_init_kind(
@@ -457,23 +774,24 @@ fn builtin_collection_init_kind(
             if method.as_str() == "new" && args.is_empty() =>
         {
             let raw = spelling(r)?;
-            if let Some(rooted) = raw.strip_prefix("::") {
+            let kind = if let Some(rooted) = raw.strip_prefix("::") {
                 match rooted {
-                    "Array" => Some(CollectionKind::Array),
-                    "Set" => Some(CollectionKind::Set),
+                    "Array" => Some((CollectionKind::Array, "Array")),
+                    "Set" => Some((CollectionKind::Set, "Set")),
                     _ => None,
                 }
             } else {
                 match raw.as_str() {
                     "Array" if unshadowed_builtin_collection_const(app, enclosing_lc, "Array") => {
-                        Some(CollectionKind::Array)
+                        Some((CollectionKind::Array, "Array"))
                     }
                     "Set" if unshadowed_builtin_collection_const(app, enclosing_lc, "Set") => {
-                        Some(CollectionKind::Set)
+                        Some((CollectionKind::Set, "Set"))
                     }
                     _ => None,
                 }
-            }
+            };
+            kind.and_then(|(k, name)| builtin_collection_constructor_unmodified(app, name).then_some(k))
         }
         _ => None,
     }
@@ -790,15 +1108,18 @@ fn known_mixin_methods(
     check_class_methods: bool,
 ) -> Option<HashSet<Symbol>> {
     let mut visited: HashSet<String> = HashSet::default();
-    let mut queue: Vec<(String, bool)> = vec![(module_name.trim_start_matches("::").to_string(), true)];
+    let mut visited_edges: HashSet<(String, Option<String>)> = HashSet::default();
+    let mut queue: Vec<(String, bool, Option<String>)> =
+        vec![(module_name.trim_start_matches("::").to_string(), true, None)];
     let mut defined: HashSet<Symbol> = HashSet::default();
     let mut uses_set_insert = false;
     let mut extended_targets: HashSet<String> = HashSet::default();
 
-    while let Some((cur, is_direct)) = queue.pop() {
-        if !visited.insert(cur.clone()) {
+    while let Some((cur, is_direct, includer)) = queue.pop() {
+        if !visited_edges.insert((cur.clone(), includer.clone())) {
             continue;
         }
+        let first_visit = visited.insert(cur.clone());
         if app.models.iter().any(|m| m.name.0.as_str().trim_start_matches("::") == cur)
             || app.controllers.iter().any(|c| c.name.0.as_str().trim_start_matches("::") == cur)
         {
@@ -828,26 +1149,28 @@ fn known_mixin_methods(
             return None;
         }
 
-        for (owner, pruned) in &app.pruned_concern_methods {
-            if !matches_cur(owner) {
-                continue;
-            }
-            for (receiver, name) in pruned {
-                match receiver {
-                    MethodReceiver::Instance => {
-                        if name.as_str() == "method_missing"
-                            || (check_class_methods && is_core_lifecycle_callback(name.as_str()))
-                        {
-                            return None;
-                        }
-                        defined.insert(name.clone());
-                    }
-                    MethodReceiver::Class => {
-                        if name.as_str() == "method_missing" || is_core_lifecycle_callback(name.as_str()) {
-                            return None;
-                        }
-                        if check_class_methods {
+        if first_visit {
+            for (owner, pruned) in &app.pruned_concern_methods {
+                if !matches_cur(owner) {
+                    continue;
+                }
+                for (receiver, name) in pruned {
+                    match receiver {
+                        MethodReceiver::Instance => {
+                            if name.as_str() == "method_missing"
+                                || (check_class_methods && is_core_lifecycle_callback(name.as_str()))
+                            {
+                                return None;
+                            }
                             defined.insert(name.clone());
+                        }
+                        MethodReceiver::Class => {
+                            if name.as_str() == "method_missing" || is_core_lifecycle_callback(name.as_str()) {
+                                return None;
+                            }
+                            if check_class_methods {
+                                defined.insert(name.clone());
+                            }
                         }
                     }
                 }
@@ -877,7 +1200,8 @@ fn known_mixin_methods(
                             // A transitively included module's `self.included(base)` already ran on its
                             // immediate includer `M` when `M` was defined; verify neither its parameter
                             // defaults nor its body can define arbitrary instance methods on `M` (and
-                            // verify any modules it extends have no unsafe `extended` hooks).
+                            // verify any modules it extends or macros it invokes on `base` resolve to
+                            // unmodified built-in operations).
                             let hook_ok = method
                                 .params
                                 .iter()
@@ -887,6 +1211,7 @@ fn known_mixin_methods(
                                     hook_body_preserves_instance_methods(
                                         app,
                                         lc,
+                                        includer.as_deref(),
                                         expr,
                                         check_class_methods,
                                         &mut queue,
@@ -911,33 +1236,53 @@ fn known_mixin_methods(
                     }
                 }
             }
-            for inc in lc.includes() {
-                let Some(targets) = resolve_module_candidates(app, Some(lc), inc.0.as_str(), true) else {
+            if first_visit {
+                if lc.includes().next().is_some()
+                    && (!includer_meta_op_unmodified(app, Some(cur.as_str()), "include")
+                        || !includer_meta_op_unmodified(app, Some(cur.as_str()), "extend"))
+                {
                     return None;
-                };
-                for target in targets {
-                    queue.push((target, false));
                 }
-            }
-            for call in lc.calls() {
-                if !check_module_body_call(app, lc, call, &mut queue, &mut defined) {
-                    return None;
+                for inc in lc.includes() {
+                    let Some(targets) = resolve_module_candidates(app, Some(lc), inc.0.as_str(), true) else {
+                        return None;
+                    };
+                    for target in targets {
+                        queue.push((target, false, Some(cur.clone())));
+                    }
+                }
+                for call in lc.calls() {
+                    if !check_module_body_call(app, lc, call, &mut queue, &mut defined) {
+                        return None;
+                    }
                 }
             }
         }
-        for mixin in &app.module_mixins {
-            if mixin.target.as_str().trim_start_matches("::") == cur {
-                queue.push((mixin.module.as_str().trim_start_matches("::").to_string(), false));
+        if first_visit {
+            for mixin in &app.module_mixins {
+                if mixin.target.as_str().trim_start_matches("::") == cur {
+                    if !includer_meta_op_unmodified(app, Some(cur.as_str()), "include")
+                        || !includer_meta_op_unmodified(app, Some(cur.as_str()), "prepend")
+                        || !includer_meta_op_unmodified(app, Some(cur.as_str()), "extend")
+                    {
+                        return None;
+                    }
+                    queue.push((
+                        mixin.module.as_str().trim_start_matches("::").to_string(),
+                        false,
+                        Some(cur.clone()),
+                    ));
+                }
             }
-        }
-        if check_class_methods {
-            let class_methods_mod = format!("{cur}::ClassMethods");
-            if app
-                .library_classes
-                .iter()
-                .any(|lc| lc.name.0.as_str().trim_start_matches("::") == class_methods_mod)
-            {
-                queue.push((class_methods_mod, false));
+            if check_class_methods {
+                let class_methods_mod = format!("{cur}::ClassMethods");
+                if app
+                    .library_classes
+                    .iter()
+                    .any(|lc| lc.name.0.as_str().trim_start_matches("::") == class_methods_mod)
+                {
+                    queue.push((class_methods_mod, false, Some(cur.clone())));
+                }
             }
         }
     }
@@ -1175,9 +1520,10 @@ fn check_module_body_call(
     app: &App,
     enclosing_lc: &LibraryClass,
     call: &Expr,
-    queue: &mut Vec<(String, bool)>,
+    queue: &mut Vec<(String, bool, Option<String>)>,
     defined: &mut HashSet<Symbol>,
 ) -> bool {
+    let enclosing_name = enclosing_lc.name.0.as_str().trim_start_matches("::");
     match &*call.node {
         ExprNode::Assign { target: LValue::Attr { recv, name }, value }
             if matches!(&*recv.node, ExprNode::SelfRef) =>
@@ -1198,7 +1544,10 @@ fn check_module_body_call(
             }
             match m {
                 "include" | "prepend" => {
-                    if args.is_empty() {
+                    if args.is_empty()
+                        || !includer_meta_op_unmodified(app, Some(enclosing_name), m)
+                        || !includer_meta_op_unmodified(app, Some(enclosing_name), "extend")
+                    {
                         return false;
                     }
                     for arg in args {
@@ -1207,19 +1556,23 @@ fn check_module_body_call(
                             return false;
                         };
                         for target in targets {
-                            queue.push((target, false));
+                            queue.push((target, false, Some(enclosing_name.to_string())));
                         }
                     }
                     true
                 }
                 "extend" => {
                     !args.is_empty()
+                        && includer_meta_op_unmodified(app, Some(enclosing_name), "extend")
                         && args.iter().all(|arg| {
                             matches!(&*arg.node, ExprNode::SelfRef)
                                 || spelling(arg).is_some_and(|s| s.trim_start_matches("::") == "ActiveSupport::Concern")
                         })
                 }
                 "alias_method" => {
+                    if !includer_meta_op_unmodified(app, Some(enclosing_name), "alias_method") {
+                        return false;
+                    }
                     let Some(new_name) = args.first().and_then(literal_method_name) else { return false };
                     if new_name == "method_missing" {
                         return false;
@@ -1228,6 +1581,9 @@ fn check_module_body_call(
                     true
                 }
                 "private" | "public" | "protected" | "module_function" | "undef_method" | "remove_method" => {
+                    if !includer_meta_op_unmodified(app, Some(enclosing_name), m) {
+                        return false;
+                    }
                     for arg in args {
                         let Some(lit) = literal_method_name(arg) else { return false };
                         if lit == "method_missing" {
@@ -1242,7 +1598,8 @@ fn check_module_body_call(
                 | "cattr_reader" | "cattr_writer" | "cattr_accessor"
                 | "thread_mattr_reader" | "thread_mattr_writer" | "thread_mattr_accessor"
                 | "thread_cattr_reader" | "thread_cattr_writer" | "thread_cattr_accessor" => {
-                    record_attr_names(m, args, defined)
+                    includer_meta_op_unmodified(app, Some(enclosing_name), m)
+                        && record_attr_names(m, args, defined)
                 }
                 "freeze" if args.is_empty() => true,
                 _ => false,
@@ -1397,7 +1754,12 @@ fn verified_collection_kind(
             {
                 return None;
             }
-            if let Some((owner_raw, seg)) = trimmed.rsplit_once("::") {
+            if let Some((owner_raw, seg)) = raw.rsplit_once("::") {
+                if owner_raw.is_empty() {
+                    // Single-segment rooted constant (`::REG`): top-level on Object,
+                    // never lexical on `enclosing_lc`.
+                    return const_collection_kind("Object", seg);
+                }
                 let targets = resolve_module_candidates(app, Some(enclosing_lc), owner_raw, false)?;
                 if targets.is_empty() {
                     return None;
@@ -1514,9 +1876,10 @@ fn verified_collection_kind(
 fn hook_body_preserves_instance_methods(
     app: &App,
     enclosing_lc: &LibraryClass,
+    includer_name: Option<&str>,
     expr: &Expr,
     check_class_methods: bool,
-    queue: &mut Vec<(String, bool)>,
+    queue: &mut Vec<(String, bool, Option<String>)>,
     defined: &mut HashSet<Symbol>,
     uses_set_insert: &mut bool,
     extended_targets: &mut HashSet<String>,
@@ -1530,6 +1893,7 @@ fn hook_body_preserves_instance_methods(
             hook_body_preserves_instance_methods(
                 app,
                 enclosing_lc,
+                includer_name,
                 e,
                 check_class_methods,
                 queue,
@@ -1543,6 +1907,7 @@ fn hook_body_preserves_instance_methods(
                 && hook_body_preserves_instance_methods(
                     app,
                     enclosing_lc,
+                    includer_name,
                     v,
                     check_class_methods,
                     queue,
@@ -1555,6 +1920,7 @@ fn hook_body_preserves_instance_methods(
             hook_body_preserves_instance_methods(
                 app,
                 enclosing_lc,
+                includer_name,
                 e,
                 check_class_methods,
                 queue,
@@ -1564,16 +1930,25 @@ fn hook_body_preserves_instance_methods(
             )
         }),
         ExprNode::If { cond, then_branch, else_branch } => {
-            hook_body_preserves_instance_methods(app, enclosing_lc, cond, check_class_methods, queue, defined, uses_set_insert, extended_targets)
-                && hook_body_preserves_instance_methods(app, enclosing_lc, then_branch, check_class_methods, queue, defined, uses_set_insert, extended_targets)
-                && hook_body_preserves_instance_methods(app, enclosing_lc, else_branch, check_class_methods, queue, defined, uses_set_insert, extended_targets)
+            hook_body_preserves_instance_methods(app, enclosing_lc, includer_name, cond, check_class_methods, queue, defined, uses_set_insert, extended_targets)
+                && hook_body_preserves_instance_methods(app, enclosing_lc, includer_name, then_branch, check_class_methods, queue, defined, uses_set_insert, extended_targets)
+                && hook_body_preserves_instance_methods(app, enclosing_lc, includer_name, else_branch, check_class_methods, queue, defined, uses_set_insert, extended_targets)
         }
         ExprNode::BoolOp { left, right, .. } => {
-            hook_body_preserves_instance_methods(app, enclosing_lc, left, check_class_methods, queue, defined, uses_set_insert, extended_targets)
-                && hook_body_preserves_instance_methods(app, enclosing_lc, right, check_class_methods, queue, defined, uses_set_insert, extended_targets)
+            hook_body_preserves_instance_methods(app, enclosing_lc, includer_name, left, check_class_methods, queue, defined, uses_set_insert, extended_targets)
+                && hook_body_preserves_instance_methods(app, enclosing_lc, includer_name, right, check_class_methods, queue, defined, uses_set_insert, extended_targets)
         }
         ExprNode::Send { recv, method, args, block: None, .. } => {
             let m = method.as_str();
+            let target_owner = |r: &Option<Expr>| -> Option<Option<&str>> {
+                match r.as_ref().map(|e| &*e.node) {
+                    None | Some(ExprNode::SelfRef) => {
+                        Some(Some(enclosing_lc.name.0.as_str().trim_start_matches("::")))
+                    }
+                    Some(ExprNode::Var { .. }) => Some(includer_name),
+                    _ => None,
+                }
+            };
             if matches!(
                 m,
                 "attr" | "attr_reader" | "attr_writer" | "attr_accessor"
@@ -1582,13 +1957,14 @@ fn hook_body_preserves_instance_methods(
                     | "thread_mattr_reader" | "thread_mattr_writer" | "thread_mattr_accessor"
                     | "thread_cattr_reader" | "thread_cattr_writer" | "thread_cattr_accessor"
             ) {
-                let recv_ok = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::Var { .. } | ExprNode::SelfRef));
-                recv_ok
+                let Some(owner) = target_owner(recv) else { return false };
+                includer_meta_op_unmodified(app, owner, m)
                     && record_attr_names(m, args, defined)
                     && args.iter().all(|a| {
                         hook_body_preserves_instance_methods(
                             app,
                             enclosing_lc,
+                            includer_name,
                             a,
                             check_class_methods,
                             queue,
@@ -1598,8 +1974,8 @@ fn hook_body_preserves_instance_methods(
                         )
                     })
             } else if m == "extend" {
-                let recv_ok = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::Var { .. } | ExprNode::SelfRef));
-                if !recv_ok || args.is_empty() {
+                let Some(owner) = target_owner(recv) else { return false };
+                if args.is_empty() || !includer_meta_op_unmodified(app, owner, "extend") {
                     return false;
                 }
                 for arg in args {
@@ -1616,7 +1992,7 @@ fn hook_body_preserves_instance_methods(
                         }
                         extended_targets.insert(resolved.clone());
                         if check_class_methods {
-                            queue.push((resolved, false));
+                            queue.push((resolved, false, owner.map(str::to_string)));
                         }
                     }
                 }
@@ -1631,6 +2007,7 @@ fn hook_body_preserves_instance_methods(
                 hook_body_preserves_instance_methods(
                     app,
                     enclosing_lc,
+                    includer_name,
                     &args[0],
                     check_class_methods,
                     queue,
@@ -1657,6 +2034,9 @@ fn record_safe_class_body_call(
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else {
         return false;
     };
+    if !core_meta_op_unmodified(app, method.as_str()) {
+        return false;
+    }
     let mut emit_name = |sym: Symbol| {
         if filter.is_none_or(|f| f.contains(&sym)) {
             out.insert(sym);
@@ -1869,24 +2249,30 @@ fn acts_on_core_method(app: &App, root: &Expr, expr: &Expr, protected_name: &Sym
             if block.is_some() {
                 true
             } else if let Some((eff_method, eff_args)) = unwrap_send(method.as_str(), args) {
-                match eff_method {
-                    "include" | "prepend" if !eff_args.is_empty() => {
-                        let is_prepend = eff_method == "prepend";
-                        !eff_args.iter().all(|arg| {
-                            spelling(arg).is_some_and(|m| {
-                                known_mixin_methods(app, &m, is_prepend, true)
-                                    .is_some_and(|defined| !defined.contains(protected_name))
+                let dispatch_ok = core_meta_op_unmodified(app, eff_method)
+                    && (method.as_str() == eff_method || core_meta_op_unmodified(app, method.as_str()));
+                if !dispatch_ok {
+                    true
+                } else {
+                    match eff_method {
+                        "include" | "prepend" if !eff_args.is_empty() => {
+                            let is_prepend = eff_method == "prepend";
+                            !eff_args.iter().all(|arg| {
+                                spelling(arg).is_some_and(|m| {
+                                    known_mixin_methods(app, &m, is_prepend, true)
+                                        .is_some_and(|defined| !defined.contains(protected_name))
+                                })
                             })
-                        })
+                        }
+                        "private" | "public" | "protected" | "private_class_method" | "public_class_method"
+                            if !eff_args.is_empty() =>
+                        {
+                            !eff_args.iter().all(|arg| {
+                                literal_method_name(arg).is_some_and(|lit| lit != protected_name.as_str() && lit != "method_missing")
+                            })
+                        }
+                        _ => true,
                     }
-                    "private" | "public" | "protected" | "private_class_method" | "public_class_method"
-                        if !eff_args.is_empty() =>
-                    {
-                        !eff_args.iter().all(|arg| {
-                            literal_method_name(arg).is_some_and(|lit| lit != protected_name.as_str() && lit != "method_missing")
-                        })
-                    }
-                    _ => true,
                 }
             } else {
                 true
@@ -1923,37 +2309,43 @@ fn check_acts_on_classes_for_scalar(
             if block.is_some() {
                 false
             } else if let Some((eff_method, eff_args)) = unwrap_send(method.as_str(), args) {
-                match eff_method {
-                    "include" | "prepend" if !eff_args.is_empty() => {
-                        let is_prepend = eff_method == "prepend";
-                        let mut all_ok = true;
-                        for arg in eff_args {
-                            let Some(m) = spelling(arg) else {
-                                all_ok = false;
-                                break;
-                            };
-                            let Some(defined) = known_mixin_methods(app, &m, is_prepend, false) else {
-                                all_ok = false;
-                                break;
-                            };
-                            for sym in defined {
-                                if app_methods.contains(&sym) {
-                                    out.insert(sym);
+                let dispatch_ok = core_meta_op_unmodified(app, eff_method)
+                    && (method.as_str() == eff_method || core_meta_op_unmodified(app, method.as_str()));
+                if !dispatch_ok {
+                    false
+                } else {
+                    match eff_method {
+                        "include" | "prepend" if !eff_args.is_empty() => {
+                            let is_prepend = eff_method == "prepend";
+                            let mut all_ok = true;
+                            for arg in eff_args {
+                                let Some(m) = spelling(arg) else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                let Some(defined) = known_mixin_methods(app, &m, is_prepend, false) else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                for sym in defined {
+                                    if app_methods.contains(&sym) {
+                                        out.insert(sym);
+                                    }
                                 }
                             }
+                            all_ok
                         }
-                        all_ok
-                    }
-                    "private" | "public" | "protected" | "private_class_method" | "public_class_method"
-                        if !eff_args.is_empty() =>
-                    {
-                        eff_args.iter().all(|arg| {
-                            literal_method_name(arg).is_some_and(|lit| {
-                                lit != "method_missing" && !app_methods.contains(&Symbol::from(lit))
+                        "private" | "public" | "protected" | "private_class_method" | "public_class_method"
+                            if !eff_args.is_empty() =>
+                        {
+                            eff_args.iter().all(|arg| {
+                                literal_method_name(arg).is_some_and(|lit| {
+                                    lit != "method_missing" && !app_methods.contains(&Symbol::from(lit))
+                                })
                             })
-                        })
+                        }
+                        _ => false,
                     }
-                    _ => false,
                 }
             } else {
                 false
