@@ -72,6 +72,12 @@ pub fn apply_spliced_concern_body_prune(app: &mut App) {
     if !app.concern_class_side_spans.is_empty() {
         let spans = &app.concern_class_side_spans;
         for lc in app.library_classes.iter_mut().filter(|lc| lc.is_module) {
+            for m in lc.methods().filter(|m| m.receiver == MethodReceiver::Class && spans.contains(&m.name_span)) {
+                app.pruned_concern_methods
+                    .entry(lc.name.clone())
+                    .or_default()
+                    .insert((MethodReceiver::Class, m.name.clone()));
+            }
             lc.retain_methods(|m| !(m.receiver == MethodReceiver::Class && spans.contains(&m.name_span)));
         }
     }
@@ -118,6 +124,12 @@ pub fn apply_spliced_concern_body_prune(app: &mut App) {
             .filter(|m| matches!(m.receiver, MethodReceiver::Instance))
             .map(|m| m.name.clone())
             .collect();
+        if !pruned.is_empty() {
+            let entry = app.pruned_concern_methods.entry(lc.name.clone()).or_default();
+            for name in &pruned {
+                entry.insert((MethodReceiver::Instance, name.clone()));
+            }
+        }
         lc.retain_methods(|m| !matches!(m.receiver, MethodReceiver::Instance));
         lc.retain_calls(|call| !decorates(call, &pruned));
     }

@@ -1,0 +1,394 @@
+//! Regressions for `inherited(child)` scalar class-read provenance (`child.name`)
+//! when unrelated gems/libraries mix known source modules into `Object`/`Module`/`String`,
+//! adjust visibility of unrelated methods via `Object.send(:private, ...)`, or bind a
+//! strictly read-only local alias (`owner ||= Object`) used only for truthiness and
+//! `const_get`/`const_defined?` — while still refusing every unsound mutation or escape.
+
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+
+use roundhouse::project::BuildTarget;
+
+fn base_component_fixture() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .write(
+            "app/lib/component_base.rb",
+            r#"class ComponentBase
+  def self.virtual_path
+    @virtual_path
+  end
+
+  def self.virtual_path=(value)
+    @virtual_path = value
+  end
+
+  def self.inherited(child)
+    child.virtual_path = child.name ? child.name.underscore : nil
+    super
+  end
+end
+"#,
+        )
+        .write(
+            "app/lib/badge_widget.rb",
+            r##"class BadgeWidget < ComponentBase
+  def initialize(label:, size: :md)
+    @label = label
+    @size = size
+  end
+
+  def render_text
+    "#{@label}:#{@size}"
+  end
+end
+"##,
+        )
+        .write(
+            "app/lib/badge_caller.rb",
+            r#"class BadgeCaller
+  def self.make
+    BadgeWidget.new(label: "hi", size: :lg)
+  end
+end
+
+class UnrelatedThing
+  def name
+    public_send(@reader)
+  end
+
+  def underscore
+    public_send(@reader)
+  end
+end
+"#,
+        )
+}
+
+#[test]
+fn core_answers_survives_known_safe_mixins_visibility_sends_and_readonly_aliases() {
+    let run = base_component_fixture()
+        .write(
+            "app/lib/safe_block_ext.rb",
+            r#"module SafeBlockExt
+  def safe_run
+    yield
+  end
+  alias_method :safe_alias, :safe_run
+end
+"#,
+        )
+        .write(
+            "app/lib/freezeable_mixin.rb",
+            r#"module FreezeableMixin
+  mattr_reader :tracked, default: []
+
+  def self.included(base)
+    FreezeableMixin.tracked << base
+    base.extend ClassMethods
+    base.thread_mattr_accessor :guard_enabled, default: true
+  end
+
+  module ClassMethods
+    def guard_summary
+      "ok"
+    end
+  end
+end
+"#,
+        )
+        .write(
+            "app/lib/core_guards.rb",
+            r#"module CoreObjectGuard
+  extend ActiveSupport::Concern
+  include FreezeableMixin
+  self.guard_enabled = false
+
+  class_methods do
+    def safe_const_lookup(name)
+      const_get(name)
+    end
+  end
+
+  private
+
+  def guard_check?
+    false
+  end
+end
+
+module CoreModuleGuard
+  extend ActiveSupport::Concern
+
+  def safe_module_hook
+    :ok
+  end
+end
+
+module CoreStringGuard
+  extend ActiveSupport::Concern
+  include FreezeableMixin
+  self.guard_enabled = false
+
+  def safe_tag
+    self
+  end
+end
+
+class CoreGuardInstaller
+  def install_all
+    Object.prepend(CoreObjectGuard)
+    Module.prepend(CoreModuleGuard)
+    String.prepend(CoreStringGuard)
+    Object.send(:private, :safe_run, :safe_alias)
+  end
+end
+"#,
+        )
+        .write(
+            "app/lib/const_lookup_probe.rb",
+            r#"class ConstLookupProbe
+  def self.resolve(first, nesting)
+    owner = nesting.find { |ns| ns.const_defined?(first, false) }
+    owner ||= Object if Object.const_defined?(first)
+    return nil unless owner
+
+    owner.const_get(first)
+  end
+end
+"#,
+        )
+        .write(
+            "app/lib/object_reopen.rb",
+            "class Object\n  include SafeBlockExt\nend\n",
+        )
+        .run_ruby(
+            r#"
+w = BadgeCaller.make
+raise "render failed: #{w.render_text}" unless w.render_text == "hi:lg"
+raise "virtual_path failed: #{BadgeWidget.virtual_path.inspect}" unless BadgeWidget.virtual_path == "badge_widget"
+puts "core_answers_safe_ok"
+"#,
+        );
+    let kw_errors: Vec<_> = run
+        .errors
+        .iter()
+        .filter(|e| e.contains("constructor keyword arguments"))
+        .collect();
+    assert!(
+        kw_errors.is_empty(),
+        "expected safe core mixins, visibility sends, and read-only aliases to keep constructor keyword arguments modeled, got: {kw_errors:#?}"
+    );
+    assert!(
+        run.stdout.contains("core_answers_safe_ok"),
+        "probe failed:\nstdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
+fn core_answers_still_refuses_unsound_core_mutations_and_escaping_aliases() {
+    let assert_refused = |label: &str, errors: &[String]| {
+        assert!(
+            errors.iter().any(|e| e.contains("constructor keyword arguments")),
+            "expected {label} to refuse constructor keyword arguments, got: {errors:#?}"
+        );
+    };
+
+    // 1a. Prepending a module overriding `name` onto Object in a method must refuse.
+    let (_, override_method_errors) = base_component_fixture()
+        .write(
+            "app/lib/name_hijack.rb",
+            r#"module NameHijack
+  def name
+    "hijacked"
+  end
+end
+
+class NameHijackInstaller
+  def apply
+    Object.prepend(NameHijack)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("Object.prepend(NameHijack) in method", &override_method_errors);
+
+    // 1b. Reopening Object to prepend a module overriding `name` must refuse.
+    let (_, override_reopen_errors) = base_component_fixture()
+        .write(
+            "app/lib/name_hijack.rb",
+            r#"module NameHijack
+  def name
+    "hijacked"
+  end
+end
+
+class Object
+  prepend NameHijack
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("class Object; prepend NameHijack; end", &override_reopen_errors);
+
+    // 2. Visibility send targeting `:name` must refuse.
+    let (_, vis_errors) = base_component_fixture()
+        .write(
+            "app/lib/vis_hijack.rb",
+            r#"class VisHijack
+  def hide_name
+    Module.send(:private, :name)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("Module.send(:private, :name)", &vis_errors);
+
+    // 3. Escaping local alias (`owner = Object; owner`) must refuse.
+    let (_, alias_errors) = base_component_fixture()
+        .write(
+            "app/lib/alias_escape.rb",
+            r#"class AliasEscape
+  def self.leak
+    owner = Object
+    owner
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("escaping local alias owner = Object", &alias_errors);
+
+    // 4. Transitive `self.included(base)` calling `define_method` must refuse.
+    let (_, hook_errors) = base_component_fixture()
+        .write(
+            "app/lib/evil_hook_mixin.rb",
+            r#"module EvilHookHelper
+  def self.included(base)
+    base.define_method(:name) { "evil" }
+  end
+end
+
+module EvilOuterMixin
+  include EvilHookHelper
+
+  def unrelated
+    1
+  end
+end
+
+class EvilInstaller
+  def apply
+    Object.prepend(EvilOuterMixin)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("transitive self.included define_method", &hook_errors);
+
+    // 5. Known mixin defining a lookup-changing `underscore` on String must refuse.
+    let (_, scalar_mixin_errors) = base_component_fixture()
+        .write(
+            "app/lib/evil_string_mixin.rb",
+            r#"module EvilStringMixin
+  def underscore
+    public_send(@reader)
+  end
+end
+
+class String
+  include EvilStringMixin
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("class String; include EvilStringMixin; end", &scalar_mixin_errors);
+
+    // 6. Visibility send on Object naming a lookup-changing app method (`:underscore`) must refuse.
+    let (_, scalar_vis_errors) = base_component_fixture()
+        .write(
+            "app/lib/scalar_vis.rb",
+            r#"class ScalarVis
+  def hide
+    Object.send(:private, :underscore)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("Object.send(:private, :underscore)", &scalar_vis_errors);
+
+    // 7. Unknown mixin onto String must refuse.
+    let (_, unknown_mixin_errors) = base_component_fixture()
+        .write(
+            "app/lib/unknown_string_mixin.rb",
+            r#"class UnknownStringInstaller
+  def apply
+    String.prepend(UnknownExternalMixin)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("String.prepend(UnknownExternalMixin)", &unknown_mixin_errors);
+
+    // 8a. ActiveSupport::Concern `module ClassMethods` defining `name` included into Object must refuse.
+    let (_, concern_cm_errors) = base_component_fixture()
+        .write(
+            "app/lib/concern_cm_hijack.rb",
+            r#"module ConcernCmHijack
+  extend ActiveSupport::Concern
+
+  module ClassMethods
+    def name
+      "hijacked_class_method"
+    end
+  end
+
+  def harmless
+    :ok
+  end
+end
+
+class ConcernCmInstaller
+  def apply
+    Object.include(ConcernCmHijack)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("Object.include(ConcernCmHijack) with ClassMethods#name", &concern_cm_errors);
+
+    // 8b. ActiveSupport::Concern `class_methods do` defining `name` prepended onto Object must refuse.
+    let (_, concern_cm_prepend_errors) = base_component_fixture()
+        .write(
+            "app/lib/concern_cm_prepend_hijack.rb",
+            r#"module ConcernCmPrependHijack
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def name
+      "hijacked_prepended_class_method"
+    end
+  end
+
+  def harmless
+    :ok
+  end
+end
+
+class ConcernCmPrependInstaller
+  def apply
+    Object.prepend(ConcernCmPrependHijack)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("Object.prepend(ConcernCmPrependHijack) with class_methods#name", &concern_cm_prepend_errors);
+}
