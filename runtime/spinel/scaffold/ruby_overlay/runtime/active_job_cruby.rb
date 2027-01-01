@@ -421,6 +421,8 @@ module ActiveJob
     end
   end
 
+  KEPT_ELSEWHERE = [].freeze
+
   # Prepended onto `JobRegistry.singleton_class`, for a job that `rh_unplanned?` queued: its class is found as Rails finds it, among the jobs alone.
   module UnplannedJobs
     def accepts?(job_class, args)
@@ -447,7 +449,7 @@ module ActiveJob
 
     def rh_unplanned(job_class)
       klass = Object.const_get(job_class.to_s)
-      klass.is_a?(Class) && klass < ActiveJob::Base && !respond_to?(klass.rh_payload_method_name) ? klass : nil
+      klass.is_a?(Class) && klass < ActiveJob::Base && !respond_to?(klass.rh_payload_method_name) && !KEPT_ELSEWHERE.include?(klass.name) ? klass : nil
     rescue NameError
       nil
     end
@@ -574,9 +576,9 @@ module ActiveJob
       rh_has_lifecycle_hooks? || (defined?(SolidQueueStore) && !concurrency_key.nil?) || rh_unplanned?(args, kwargs)
     end
 
-    # A job whose calls the compiler typed no payload from: solid_queue's tables keep it all the same where its arguments can be written.
+    # Not every job the registry lacks: one with an adapter or a `perform_later` of its own is not queue's to keep.
     def rh_unplanned?(args, kwargs)
-      return false if JobRegistry.respond_to?(rh_payload_method_name)
+      return false if JobRegistry.respond_to?(rh_payload_method_name) || KEPT_ELSEWHERE.include?(name)
       return false unless defined?(SolidQueueRunner) || (defined?(SolidQueueStore) && SolidQueueStore.current)
       ActiveJob::Arguments.serialize(kwargs.empty? ? args : [*args, Hash.ruby2_keywords_hash(kwargs)])
       true

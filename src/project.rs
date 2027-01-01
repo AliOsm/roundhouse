@@ -2514,6 +2514,22 @@ fn ship_solid_cache(files: &mut Vec<(String, String)>, app: &App, flavor: Option
 }
 
 /// An app's jobs in solid_queue's tables, where an environment is on the adapter and the app carries none of its models.
+/// Which jobs the ruby family is not to queue in solid_queue's tables for want of a typed payload.
+fn name_jobs_kept_elsewhere(files: &mut [(String, String)], app: &App) -> Result<(), String> {
+    const NONE: &str = "  KEPT_ELSEWHERE = [].freeze\n";
+    let names: Vec<String> = crate::lower::job_payload::kept_elsewhere(app).iter().map(|job| format!("{job:?}")).collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let (_, text) = files
+        .iter_mut()
+        .rfind(|(p, _)| p == "runtime/active_job_cruby.rb")
+        .ok_or("runtime/active_job_cruby.rb missing for the jobs kept elsewhere")?;
+    let at = text.find(NONE).ok_or("runtime/active_job_cruby.rb lost KEPT_ELSEWHERE")?;
+    text.replace_range(at..at + NONE.len(), &format!("  KEPT_ELSEWHERE = [{}].freeze\n", names.join(", ")));
+    Ok(())
+}
+
 fn ship_solid_queue_store(files: &mut Vec<(String, String)>, app: &App, flavor: Option<RubyFlavor>) -> Result<(), String> {
     use crate::emit::ruby::expr::ruby_str_literal;
     const PATH: &str = "runtime/solid_queue_store.rb";
@@ -8293,6 +8309,7 @@ fn ruby_family_runtime_files(
     inject_propshaft_helper_require(&mut files)?;
     ship_solid_cache(&mut files, app, Some(flavor))?;
     ship_solid_queue_store(&mut files, app, Some(flavor))?;
+    name_jobs_kept_elsewhere(&mut files, app)?;
     inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
     // coders over CRuby's Psych.
