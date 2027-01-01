@@ -1697,7 +1697,10 @@ fn every_runtime_method_body_concretely_typed() {
     // value is of a class the inference has not seen, as in the branch of an `if` that asks the same.
     // MEASURED 1728 with `touch_at` (connection.rb), +6: a splat hands it names and lists of them, and `time:` is a Time, a Date,
     // text or nil.
-    const CEILING: usize = 1728;
+    // MEASURED 1729 with `ActionDispatch::Request#filtered_path` (action_dispatch/request.rb), +1: `filter_query_pair` stores an untyped
+    // query value into `pair` so it keeps the `Hash[String, untyped]` shape `ParameterFilter#filter` expects on Spinel; `filtered_path`
+    // and `filtered_query_string` add none, and `parameter_filter_list` moves the existing override site out of `filtered_parameters`.
+    const CEILING: usize = 1729;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

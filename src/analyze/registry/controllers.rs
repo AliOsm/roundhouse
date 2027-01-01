@@ -385,7 +385,7 @@ pub(in crate::analyze) fn register(
         let mut request = ClassInfo::default();
         let str_or_nil = || Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
         for m in [
-            "user_agent", "remote_ip", "ip", "url", "original_url", "fullpath", "path",
+            "user_agent", "remote_ip", "ip", "url", "original_url", "fullpath", "filtered_path", "path",
             "host", "host_with_port", "domain", "protocol", "scheme", "port_string",
             "request_method", "method", "raw_post", "request_id=", "base_url",
             "script_name", "path_info", "query_string", "media_type",

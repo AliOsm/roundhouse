@@ -27,7 +27,7 @@ module Shop
   end
 end
 "##)
-        .write("config/initializers/filter_parameter_logging.rb", "Rails.application.config.filter_parameters += [:passw, :name, /secret/]\n")
+        .write("config/initializers/filter_parameter_logging.rb", "Rails.application.config.filter_parameters += [:passw, :name, \"token\", /secret/]\n")
         .write("app/controllers/application_controller.rb", r##"class ApplicationController < ActionController::API
 end
 "##)
@@ -70,6 +70,10 @@ end
 
   def filtered
     render json: { logged: request.filtered_parameters }
+  end
+
+  def filtered_path_probe
+    render plain: "#{request.filtered_path}|#{request.filtered_path != request.fullpath}"
   end
 
   def config_filtered
@@ -138,6 +142,7 @@ end
   get "/trinkets/admins", to: "trinkets#admins"
   post "/trinkets/staged", to: "trinkets#staged"
   post "/trinkets/filtered", to: "trinkets#filtered"
+  get "/trinkets/filtered_path", to: "trinkets#filtered_path_probe"
   get "/trinkets/config_filtered", to: "trinkets#config_filtered"
   get "/trinkets/plural_kind", to: "trinkets#plural_kind"
   get "/trinkets/inflected_kind", to: "trinkets#inflected_kind"
@@ -194,6 +199,31 @@ fn api_parity_round4_fixes_run_on_spinel() {
         filtered.body,
         r#"{"logged":{"trinket":{"name":"[FILTERED]","password":"[FILTERED]","size":"3"},"controller":"trinkets","action":"filtered"}}"#,
         "filtered_parameters:\n{}",
+        server.log()
+    );
+
+    let fp_empty = server.get("/trinkets/filtered_path");
+    assert_eq!(
+        (fp_empty.status, fp_empty.body.as_str()),
+        (200, "/trinkets/filtered_path|false"),
+        "filtered_path empty:\n{}",
+        server.log()
+    );
+    let fp_unfiltered = server.get("/trinkets/filtered_path?page=2&sort=asc");
+    assert_eq!(
+        (fp_unfiltered.status, fp_unfiltered.body.as_str()),
+        (200, "/trinkets/filtered_path?page=2&sort=asc|false"),
+        "filtered_path unfiltered:\n{}",
+        server.log()
+    );
+    let fp_masked = server.get("/trinkets/filtered_path?password&passw=1&token=t1;my_secret=a=b&page=2");
+    assert_eq!(
+        (fp_masked.status, fp_masked.body.as_str()),
+        (
+            200,
+            "/trinkets/filtered_path?password&passw=[FILTERED]&token=[FILTERED];my_secret=[FILTERED]&page=2|true"
+        ),
+        "filtered_path masked:\n{}",
         server.log()
     );
 
