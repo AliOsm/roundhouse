@@ -804,8 +804,12 @@ module ActiveJob
           # What limits it may have changed as it ran.
           merged["concurrency_key"] = job.concurrency_key if merged.key?("concurrency_key") && !deser_payload_failed
           serialized_retry = merged
-        elsif serialized_retry.is_a?(Hash) && rh_store && !(key = job.concurrency_key).nil?
-          serialized_retry["concurrency_key"] = key
+        elsif serialized_retry.is_a?(Hash) && rh_store && queue_adapter_name == "solid_queue" && !_rh_hold_for_test_adapter?
+          ran_on = job.queue_name
+          job.queue_name = handler[:queue].to_s if handler[:queue]
+          key = job.concurrency_key
+          job.queue_name = ran_on
+          serialized_retry["concurrency_key"] = key unless key.nil?
         end
         retry_proc = -> {
           retried = new

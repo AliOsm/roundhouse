@@ -137,7 +137,8 @@ fn a_queue_that_cannot_be_read_is_said_to_stay_in_the_process() {
 fn a_job_with_entry_points_of_its_own_is_kept_and_run() {
     own_database()
         .write("app/jobs/loud_job.rb", "class LoudJob < ApplicationJob\n  def self.perform_later(title)\n    super(title.upcase)\n  end\n\n  def perform(title)\n    Article.create!(title: title, body: \"written by a job\")\n  end\nend\n")
-        .write("app/models/louds.rb", "class Louds\n  def self.send_one\n    LoudJob.perform_later(\"compiled\")\n  end\nend\n")
+        .write("app/jobs/quiet_job.rb", "class QuietJob < LoudJob\n  def perform(title)\n    Article.create!(title: title, body: \"written by a job\")\n  end\nend\n")
+        .write("app/models/louds.rb", "class Louds\n  def self.send_one\n    LoudJob.perform_later(\"compiled\")\n  end\n\n  def self.send_set\n    QuietJob.set(queue: :urgent).perform_later(\"as it is\")\n  end\nend\n")
         .run_ruby(
             r##"
 SEEN = []
@@ -170,18 +171,19 @@ class InlineRetryJob < ApplicationJob
   end
 end
 class LimitedRetryJob < ApplicationJob
-  limits_concurrency key: ->(name) { name }
-  retry_on ArgumentError, wait: 3600, attempts: 3
+  limits_concurrency key: ->(name) { queue_name + name }
+  retry_on ArgumentError, wait: 3600, attempts: 3, queue: :retry
   def perform(name) = raise(ArgumentError)
 end
 try("compiled") { Louds.send_one; [store.drain, failed.call, Article.order(:id).last.title] }
+try("set") { Louds.send_set; [db.get_first_value("SELECT class_name || ' ' || queue_name FROM solid_queue_jobs ORDER BY id DESC LIMIT 1"), store.drain, Article.order(:id).last.title] }
 try("queue") { QueueNameJob.set(queue: :special).perform_now }
 try("custom") { CustomJob.perform_later("x") }
 try("polite") { PoliteJob.perform_later(Object.new); [store.drain, Article.order(:id).last.title] }
 before = db.get_first_value("SELECT COUNT(*) FROM solid_queue_jobs")
 try("inline") { InlineRetryJob.perform_later(title: "x"); ActiveJob.drain; [InlineRetryJob::RUNS, db.get_first_value("SELECT COUNT(*) FROM solid_queue_jobs") - before] }
 try("limited") { LimitedRetryJob.perform_now("x"); db.get_first_value("SELECT concurrency_key FROM solid_queue_jobs ORDER BY id DESC LIMIT 1") }
-want = ['compiled: [1, 0, "COMPILED"]', 'queue: "special"', 'custom: "custom x"', 'polite: [1, "normalized"]', "inline: [[1, 2], 0]", 'limited: "LimitedRetryJob/x"']
+want = ['compiled: [1, 0, "COMPILED"]', 'set: ["QuietJob urgent", 1, "as it is"]', 'queue: "special"', 'custom: "custom x"', 'polite: [1, "normalized"]', "inline: [[1, 2], 0]", 'limited: "LimitedRetryJob/retryx"']
 raise SEEN.join("\n") unless SEEN == want
 "##,
         )
@@ -190,10 +192,10 @@ raise SEEN.join("\n") unless SEEN == want
 
 #[test]
 fn a_limit_that_reads_a_local_of_the_class_body_is_not_read_on_spinel() {
-    const JOB: &str = "class LocalKeyJob < ApplicationJob\n  prefix = \"p\"\n  limits_concurrency key: ->(name) { prefix + name }\n\n  def perform(name)\n    name\n  end\nend\n";
+    const JOB: &str = "class LocalKeyJob < ApplicationJob\n  stem = \"p\"\n  prefix = stem + \"-\"\n  limits_concurrency key: ->(name) { prefix + name }\n\n  def perform(name)\n    name\n  end\nend\n";
     let app = || own_database().write("app/jobs/local_key_job.rb", JOB).write("app/models/local_key.rb", "class LocalKey\n  def self.go\n    LocalKeyJob.perform_later(\"m\")\n  end\nend\n");
     app()
-        .run_ruby("LocalKey.go\ndb = SQLite3::Database.new(\"storage/queue.sqlite3\")\nkey = db.get_first_value(\"SELECT concurrency_key FROM solid_queue_jobs\")\nraise key.inspect unless key == \"LocalKeyJob/pm\"\n")
+        .run_ruby("LocalKey.go\ndb = SQLite3::Database.new(\"storage/queue.sqlite3\")\nkey = db.get_first_value(\"SELECT concurrency_key FROM solid_queue_jobs\")\nraise key.inspect unless key == \"LocalKeyJob/p-m\"\n")
         .assert_passes();
     let warnings = app().emit_warnings(roundhouse::project::BuildTarget::Spinel);
     assert_eq!(warnings.iter().filter(|w| w.to_string().contains("this declaration is not read")).count(), 1, "{warnings:#?}");

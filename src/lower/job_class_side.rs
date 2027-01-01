@@ -527,8 +527,10 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
 
         let span = perform.body.span;
         let mut wrappers: Vec<crate::dialect::MethodDef> = Vec::new();
+        // `set(…).perform_later` is the job object's to enqueue, past a `perform_later` the app wrote.
+        let only_with = !is_worker && class_side.contains("perform_later") && scheduled.jobs.contains(lc.name.0.as_str());
         for &entry in entries {
-            if class_side.contains(entry) {
+            if class_side.contains(entry) && !(only_with && entry == "perform_later") {
                 continue;
             }
             let mut keywords: Vec<(Expr, Expr)> = Vec::new();
@@ -864,6 +866,9 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
             if let Some(later) = wrappers.iter().find(|w| w.name.as_str() == "perform_later") {
                 wrappers.push(perform_later_with(later));
             }
+        }
+        if only_with {
+            wrappers.retain(|w| w.name.as_str() != "perform_later");
         }
         // `perform_async_with(at, queue, retry, shape, argc, args)`,
         // for a worker an enqueue was folded into under `:sidekiq`.

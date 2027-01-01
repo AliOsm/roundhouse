@@ -24,10 +24,11 @@ pub fn sent(e: &Expr) -> bool {
 
 /// The declarations of a class that no method was written from, one behind a condition included.
 pub fn unread(lc: &LibraryClass) -> Vec<crate::span::Span> {
-    let read = lc.methods().any(|m| m.name.as_str() == LIMIT);
+    if lc.methods().any(|m| m.name.as_str() == LIMIT) {
+        return Vec::new();
+    }
     lc.calls()
         .filter(|call| sent(call))
-        .filter(|call| !read || !plain(call))
         .map(|call| call.span)
         .collect()
 }
@@ -42,8 +43,8 @@ pub(super) fn expand(app: &mut App) {
         return;
     }
     for lc in app.library_classes.iter_mut().filter(|lc| !lc.is_module) {
-        // One of them behind a condition may be the one that stands.
-        if lc.calls().any(|call| sent(call) && !plain(call)) {
+        // The last one stands, and one behind a condition may not have run.
+        if lc.calls().filter(|call| sent(call)).last().is_some_and(|call| !plain(call)) {
             continue;
         }
         let Some(source) = declaration(lc).and_then(source) else { continue };

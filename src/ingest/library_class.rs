@@ -5071,7 +5071,7 @@ fn walk_decl_body_hosted<'pr>(
     let mut mixed_in = false;
     let const_locals = constant_body_locals(&statements);
     let unkept = unkept_locals(&statements, true);
-    let declaration_locals: HashSet<Vec<u8>> = statements
+    let mut declaration_locals: HashSet<Vec<u8>> = statements
         .iter()
         .filter(|s| {
             s.as_call_node()
@@ -5079,6 +5079,12 @@ fn walk_decl_body_hosted<'pr>(
         })
         .flat_map(body_locals_named)
         .collect();
+    // Those of a local it reads too, back to the first.
+    for s in statements.iter().rev() {
+        if s.as_local_variable_write_node().is_some_and(|w| declaration_locals.contains(w.name().as_slice())) {
+            declaration_locals.extend(body_locals_named(s));
+        }
+    }
     // `extend self` closing the body (auto_html's `TagHelper`) reaches the defs above it: Ruby looks a singleton method up when it is called.
     // Those defs keep their instance form (the module may be included as well) and gain a class-method copy; the defs
     // below the line took the class-method form alone before this and still do.
