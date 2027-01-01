@@ -2305,6 +2305,10 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
                 && !matches!(side, Some(crate::dialect::MethodReceiver::Instance));
             collect_prevent_writes_queries(body, in_model_class_method, &model_names, &mut out);
         });
+        // Views and test modules belong to no class, so a receiverless call there is not a model class method.
+        crate::lower::for_each_view_and_test_body_ref(app, &mut |body| {
+            collect_prevent_writes_queries(body, false, &model_names, &mut out);
+        });
     }
     out.extend(crate::lower::model_to_library::encrypts_diagnostics(app));
     out.extend(crate::lower::model_to_library::unrolled_loop_diagnostics(app));

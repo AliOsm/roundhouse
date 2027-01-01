@@ -2538,7 +2538,7 @@ mod tests {
     /// real-blog with `gems` installed under `vendor/bundle` and locked as
     /// the app's dependencies, `edits` applied, analyzed and lowered as
     /// the Spinel emit sees it.
-    fn spinel_app(gems: &[(&str, &[&str])], files: &[(&str, &str)], edits: &[(&str, &str, &str)]) -> App {
+    fn unshaken_spinel_app(gems: &[(&str, &[&str])], files: &[(&str, &str)], edits: &[(&str, &str, &str)]) -> App {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
             "roundhouse-gem-shake-{}-{}",
@@ -2566,8 +2566,13 @@ mod tests {
             edit(&dir, path, find, replace);
         }
         let (app, _) = crate::ingest::prism::scope(|| crate::ingest::ingest_app(&dir));
-        let mut app = app.expect("ingest the gem fixture");
+        let app = app.expect("ingest the gem fixture");
         let _ = std::fs::remove_dir_all(&dir);
+        app
+    }
+
+    fn spinel_app(gems: &[(&str, &[&str])], files: &[(&str, &str)], edits: &[(&str, &str, &str)]) -> App {
+        let mut app = unshaken_spinel_app(gems, files, edits);
         crate::session::analyze_and_lower_for(&mut app, BuildTarget::Spinel);
         app
     }
@@ -2908,10 +2913,11 @@ mod tests {
 
     #[test]
     fn expanded_validates_with_fileless_body_not_shadowed_by_unrouted_gem_controller() {
-        let mut app = spinel_app(
+        let mut app = unshaken_spinel_app(
             &[("vcheck (1.0)", &[])],
             &[
-                ("vcheck-1.0/lib/vcheck.rb", "require \"vcheck/validator\"\n"),
+                ("vcheck-1.0/lib/vcheck.rb", "require \"vcheck/engine\"\nrequire \"vcheck/validator\"\n"),
+                ("vcheck-1.0/lib/vcheck/engine.rb", "module Vcheck\n  class Engine < ::Rails::Engine\n  end\nend\n"),
                 (
                     "vcheck-1.0/lib/vcheck/validator.rb",
                     "module Vcheck\n  class DeadHelper\n    def self.ping\n      :dead\n    end\n  end\n\n  class FooValidator < ActiveModel::EachValidator\n    def validate_each(record, attr, val)\n      record.errors.add(attr, :invalid) if val.blank?\n    end\n  end\nend\n",
@@ -2930,33 +2936,36 @@ mod tests {
         // Simulate a fileless (`FileId(0)`) synthesized action on the unrouted gem controller
         // whose byte range overlaps the `<validates_with>` method expanded on `Article`.
         let synth_span = crate::span::Span { file: FileId(0), start: 1, end: 500 };
-        if let Some(ctrl) = app.controllers.iter_mut().find(|c| c.name.0.as_str() == "Vcheck::UnusedController") {
-            let dead_call = crate::expr::Expr::new(
-                synth_span,
-                ExprNode::Send {
-                    recv: Some(crate::expr::Expr::new(
-                        synth_span,
-                        ExprNode::Const { path: vec![crate::ident::Symbol::from("Vcheck"), crate::ident::Symbol::from("DeadHelper")] },
-                    )),
-                    method: crate::ident::Symbol::from("ping"),
-                    args: vec![],
-                    block: None,
-                    parenthesized: false,
-                },
-            );
-            let mut template = ctrl
-                .body
-                .iter()
-                .find(|item| matches!(item, crate::dialect::ControllerBodyItem::Action { .. }))
-                .expect("UnusedController has show action")
-                .clone();
-            if let crate::dialect::ControllerBodyItem::Action { action, .. } = &mut template {
-                action.name = crate::ident::Symbol::from("synthesized_preview");
-                action.name_span = synth_span;
-                action.body = dead_call;
-            }
-            ctrl.body.push(template);
+        let ctrl = app
+            .controllers
+            .iter_mut()
+            .find(|c| c.name.0.as_str() == "Vcheck::UnusedController")
+            .expect("Vcheck::UnusedController must exist in unshaken fixture");
+        let dead_call = crate::expr::Expr::new(
+            synth_span,
+            ExprNode::Send {
+                recv: Some(crate::expr::Expr::new(
+                    synth_span,
+                    ExprNode::Const { path: vec![crate::ident::Symbol::from("Vcheck"), crate::ident::Symbol::from("DeadHelper")] },
+                )),
+                method: crate::ident::Symbol::from("ping"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let mut template = ctrl
+            .body
+            .iter()
+            .find(|item| matches!(item, crate::dialect::ControllerBodyItem::Action { .. }))
+            .expect("UnusedController has show action")
+            .clone();
+        if let crate::dialect::ControllerBodyItem::Action { action, .. } = &mut template {
+            action.name = crate::ident::Symbol::from("synthesized_preview");
+            action.name_span = synth_span;
+            action.body = dead_call;
         }
+        ctrl.body.push(template);
         // Expand `validates_with` before shaking, matching `session::analyze_and_lower_for`.
         let diags = crate::ingest::validates_with::expand(&mut app, crate::build_target::BuildTarget::Ruby);
         assert!(diags.is_empty(), "unexpected validates_with diags: {diags:#?}");

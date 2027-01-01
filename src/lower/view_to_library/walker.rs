@@ -4020,7 +4020,7 @@ pub(super) fn shown_value(value: Expr) -> Expr {
 /// (`_buf = …`) somewhere, at its top level or inside the control flow it
 /// starts with (`<% if … %>…<% end %>`, an `each`, a `case`), which
 /// `walk_body` walks as it walks the rest.
-fn block_body_is_template(body: &Expr) -> bool {
+pub(super) fn block_body_is_template(body: &Expr) -> bool {
     if matches!(&*body.node,
         ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str() == "_buf")
     {

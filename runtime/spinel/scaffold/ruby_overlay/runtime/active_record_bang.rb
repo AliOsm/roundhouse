@@ -1124,7 +1124,7 @@ module ActiveRecord
 
       def merge!(other)
         return self if equal?(other)
-        if other.respond_to?(:_error_entries)
+        if other.respond_to?(:_error_entries, true)
           other.send(:_error_entries).each do |e|
             optless = e.respond_to?(:optionless) ? e.optionless : true
             _append_error_detail(e.attribute.to_s, _detail_type(e), e.message.dup, optless)

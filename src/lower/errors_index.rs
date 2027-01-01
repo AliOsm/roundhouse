@@ -54,20 +54,50 @@ pub fn apply_errors_index_lowering(app: &mut App) -> Vec<Diagnostic> {
 
 pub fn apply_errors_index_lowering_for(app: &mut App, target: crate::build_target::BuildTarget) -> Vec<Diagnostic> {
     let keep_to_a = target == crate::build_target::BuildTarget::Ruby;
+    let mut owners: crate::det::HashSet<String> = app.models.iter().map(|m| m.name.0.to_string()).collect();
+    owners.insert("ActiveRecord::Base".to_string());
+    for lc in &app.library_classes {
+        if lc.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "error_details") {
+            owners.insert(lc.name.0.to_string());
+        }
+    }
+    loop {
+        let mut added = false;
+        for lc in &app.library_classes {
+            if !owners.contains(lc.name.0.as_str())
+                && lc.parent.as_ref().is_some_and(|s| owners.contains(s.0.as_str()))
+            {
+                owners.insert(lc.name.0.to_string());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
     let mut diags = Vec::new();
-    super::for_each_owned_hook_body(app, &mut |_, body| rewrite_body(body, keep_to_a, &mut diags));
-    super::for_each_test_body(app, &mut |body| rewrite_body(body, keep_to_a, &mut diags));
+    super::for_each_owned_hook_body(app, &mut |owner, body| {
+        let self_has = owner.is_some_and(|id| owners.contains(id.0.as_str()));
+        rewrite_body(body, keep_to_a, self_has, &owners, &mut diags);
+    });
+    super::for_each_test_body(app, &mut |body| rewrite_body(body, keep_to_a, false, &owners, &mut diags));
     for view in &mut app.views {
-        rewrite_body(&mut view.body, keep_to_a, &mut diags);
+        rewrite_body(&mut view.body, keep_to_a, false, &owners, &mut diags);
     }
     diags
 }
 
-fn rewrite_body(body: &mut Expr, keep_to_a: bool, diags: &mut Vec<Diagnostic>) {
+fn rewrite_body(
+    body: &mut Expr,
+    keep_to_a: bool,
+    self_has_error_details: bool,
+    error_details_owners: &crate::det::HashSet<String>,
+    diags: &mut Vec<Diagnostic>,
+) {
     rewrite(body, keep_to_a, diags);
     rewrite_whole_messages(body);
     read_errors(body, diags);
-    iterate_details(body, diags);
+    iterate_details(body, self_has_error_details, error_details_owners, diags);
 }
 
 /// What `errors` answers through Enumerable, over its `ActiveModel::Error`s.
@@ -155,7 +185,8 @@ fn match_read(expr: &Expr) -> Option<Expr> {
     }
     let span = expr.span;
     let (field, kind) = where_args(args)?;
-    let on_field = send(span, send(span, error.clone(), "attribute", vec![], Ty::Str), "==", vec![field], Ty::Bool);
+    let attr_str = send(span, send(span, error.clone(), "attribute", vec![], Ty::Str), "to_s", vec![], Ty::Str);
+    let on_field = send(span, attr_str, "==", vec![field], Ty::Bool);
     let Some((symbolic, kind)) = kind else { return Some(on_field) };
     let mut typed = send(span, error.clone(), "symbolic", vec![], Ty::Bool);
     if !symbolic {
@@ -183,22 +214,37 @@ fn reads_again(e: &Expr) -> bool {
 /// Standalone `ActiveModel::Errors#errors` / `#partition` on a non-record
 /// receiver (e.g. a parameter or narrowed local) is answered by CRuby's
 /// `RecordErrors` overlay and refused for other targets.
-fn iterate_details(expr: &mut Expr, diags: &mut Vec<Diagnostic>) {
-    expr.node.for_each_child_mut(&mut |c| iterate_details(c, diags));
+fn iterate_details(
+    expr: &mut Expr,
+    self_has_error_details: bool,
+    error_details_owners: &crate::det::HashSet<String>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    expr.node.for_each_child_mut(&mut |c| iterate_details(c, self_has_error_details, error_details_owners, diags));
     let error = crate::ident::ClassId(Symbol::from("ActiveModel::Error"));
     let entry = crate::ident::ClassId(Symbol::from(DETAILS_ENTRY));
     let detail = crate::ident::ClassId(Symbol::from("ActiveRecord::ErrorDetail"));
     if let Some(ty) = &expr.ty {
         expr.ty = Some(ty.rebind_class(&error, &detail).rebind_class(&entry, &detail));
     }
+    let owner_has_details = |owner: &Option<Expr>| match owner.as_ref() {
+        None => self_has_error_details,
+        Some(recv) if matches!(&*recv.node, ExprNode::SelfRef) => self_has_error_details,
+        Some(recv) => matches!(
+            recv.ty.as_ref().map(Ty::peel_nilable),
+            Some(Ty::Class { id, .. }) if error_details_owners.contains(id.0.as_str())
+        ),
+    };
     let ExprNode::Send { recv: Some(reader), method, args, block, .. } = &mut *expr.node else { return };
     if method.as_str() == "errors" && args.is_empty() && block.is_none() {
         if is_model_errors_read(reader) {
             let ExprNode::Send { recv: owner, .. } = &*reader.node else { unreachable!("an errors reader") };
-            let mut details = super::errors_add::error_details(owner.clone(), expr.span);
-            details.ty = expr.ty.clone();
-            *expr = details;
-            return;
+            if owner_has_details(owner) {
+                let mut details = super::errors_add::error_details(owner.clone(), expr.span);
+                details.ty = expr.ty.clone();
+                *expr = details;
+                return;
+            }
         }
         if matches!(reader.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Errors") {
             diags.push(Diagnostic::unsupported(
@@ -213,7 +259,11 @@ fn iterate_details(expr: &mut Expr, diags: &mut Vec<Diagnostic>) {
     if !ERROR_ITERATORS.contains(&method.as_str()) {
         return;
     }
-    if !is_model_errors_read(reader) {
+    let lowers_reader = is_model_errors_read(reader) && (method.as_str() != "partition" || {
+        let ExprNode::Send { recv: owner, .. } = &*reader.node else { unreachable!("an errors reader") };
+        owner_has_details(owner)
+    });
+    if !lowers_reader {
         if method.as_str() == "partition"
             && matches!(reader.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Errors")
         {

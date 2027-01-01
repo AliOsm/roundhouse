@@ -105,6 +105,14 @@ end
     end
   end
 
+  def self.split_standalone_match(errs)
+    if errs.is_a?(ActiveModel::Errors)
+      errs.partition { |err| err.match?(:code) }
+    else
+      [[], []]
+    end
+  end
+
   def self.copy_from(target, source_errs)
     if source_errs.is_a?(ActiveModel::Errors)
       target.errors.copy!(source_errs)
@@ -115,6 +123,21 @@ end
     if source_errs.is_a?(ActiveModel::Errors)
       target.errors.merge!(source_errs)
     end
+  end
+end
+
+class ErrorProxy
+  def initialize(item)
+    @item = item
+  end
+
+  def errors
+    @item.errors
+  end
+
+  def self.read_forwarded_errors(item)
+    proxy = new(item)
+    proxy.errors.errors
   end
 end
 "#,
@@ -148,6 +171,8 @@ end
 <div class="captured"><%= sections %></div>
 <div class="model-only"><%= fields model: @item do |f| %><%= f.text_field :code %><% end %></div>
 <div class="scope-only"><%= fields :filter do |f| %><%= f.text_field :q %><% end %></div>
+<div class="str-block"><%= fields(:inline_str) { |f| "hello <tag>" } %></div>
+<div class="int-block"><%= fields(:inline_int) { |f| 42 } %></div>
 "#,
         )
 }
@@ -192,6 +217,21 @@ raise "standalone errors types: #{standalone_entries.map(&:type).inspect}" unles
 sa_code, sa_other = ErrorHelpers.split_standalone(src.errors)
 raise "split_standalone failed" unless sa_code.map(&:attribute) == [:code] && sa_other.map(&:attribute) == [:note]
 
+match_code, match_other = ErrorHelpers.split_standalone_match(src.errors)
+raise "split_standalone_match failed: #{match_code.map(&:attribute).inspect}" unless match_code.map(&:attribute) == [:code] && match_other.map(&:attribute) == [:note]
+
+# Forwarding proxy class without `error_details` keeps `proxy.errors.errors` working on CRuby.
+proxy_entries = ErrorProxy.read_forwarded_errors(src)
+raise "proxy.errors.errors failed: #{proxy_entries.map(&:attribute).inspect}" unless proxy_entries.map(&:attribute) == [:code, :note]
+
+# Raw `<<` appends (without ErrorDetail) are preserved by copy! and merge! via private `_error_entries`.
+raw_src = Item.new(code: "ok")
+raw_src.errors.add(:code, "bad")
+raw_src.errors << "manual failure"
+raw_dst = Item.new(code: "ok")
+ErrorHelpers.copy_from(raw_dst, raw_src.errors)
+raise "copy! dropped raw << message: #{raw_dst.errors.full_messages.inspect}" unless raw_dst.errors.full_messages.include?("manual failure") && raw_dst.errors[:code] == ["bad"]
+
 dst = Item.new(code: "ok")
 dst.errors.add(:base, "old error")
 copied = ErrorHelpers.copy_from(dst, src.errors)
@@ -220,6 +260,8 @@ raise "missing profile[code] in captured fields: #{html}" unless html.include?('
 raise "missing profile[note] from partial: #{html}" unless html.include?('name="profile[note]"') && html.include?('value="hello"')
 raise "missing model-only item[code]: #{html}" unless html.include?('name="item[code]"')
 raise "missing scope-only filter[q]: #{html}" unless html.include?('name="filter[q]"')
+raise "missing escaped string-returning fields block: #{html}" unless html.include?('<div class="str-block">hello &lt;tag&gt;</div>')
+raise "non-string fields block should render empty: #{html}" unless html.include?('<div class="int-block"></div>')
 
 puts "wave11b_ok"
 "#,
@@ -243,15 +285,22 @@ fn single_db_prevent_writes_and_standalone_errors_refuse_honestly_off_supported_
         PathBuf::from("app/models/item.rb"),
         b"class Item < ApplicationRecord\n  def self.check_guard\n    ActiveRecord::Base.while_preventing_writes do\n      ActiveRecord::Base.current_preventing_writes\n    end\n  end\nend\n".to_vec(),
     );
+    tree.insert(
+        PathBuf::from("app/views/items/status.html.erb"),
+        b"<%= Item.current_preventing_writes %>\n".to_vec(),
+    );
     let base_app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
 
-    // Check mode (no target): both while_preventing_writes and current_preventing_writes stay refused.
+    // Check mode (no target): both while_preventing_writes and current_preventing_writes stay refused (including in ERB views).
     let mut check_app = base_app.clone();
     let mut check_diags = roundhouse::session::analyze_and_lower(&mut check_app);
     check_diags.extend(roundhouse::analyze::diagnose(&check_app));
     let check_msgs: Vec<String> = check_diags.iter().map(ToString::to_string).collect();
     assert!(check_msgs.iter().any(|m| m.contains("while_preventing_writes")), "{check_msgs:#?}");
-    assert!(check_msgs.iter().any(|m| m.contains("current_preventing_writes")), "{check_msgs:#?}");
+    assert!(
+        check_msgs.iter().filter(|m| m.contains("current_preventing_writes")).count() >= 2,
+        "expected current_preventing_writes refusal in both model and ERB view: {check_msgs:#?}"
+    );
 
     // JRuby and Go keep the refusals; Spinel and Ruby drop them.
     for target in [BuildTarget::Jruby, BuildTarget::Go] {
@@ -332,5 +381,21 @@ fn single_db_prevent_writes_and_standalone_errors_refuse_honestly_off_supported_
     assert!(
         errors.iter().any(|e| e.contains("`fields` outside a form")),
         "expected unsupported option refusal for fields: {errors:#?}"
+    );
+
+    // `fields(model: ...)` without an explicit scope when model may be nil is refused honestly.
+    let (_emitted, nil_errors) = build_app()
+        .write(
+            "app/controllers/items_controller.rb",
+            "class ItemsController < ApplicationController\n  def edit\n    @item = Item.find_by(id: params[:id])\n  end\nend\n",
+        )
+        .write(
+            "app/views/items/edit.html.erb",
+            "<%= fields model: @item do |f| %><%= f.text_field :code %><% end %>\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        nil_errors.iter().any(|e| e.contains("without a scope may be nil")),
+        "expected nilable model without scope refusal for fields: {nil_errors:#?}"
     );
 }

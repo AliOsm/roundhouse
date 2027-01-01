@@ -4028,12 +4028,72 @@ pub(super) fn emit_formless_fields(span: Span, args: &[Expr], block: &Expr, ctx:
         normalized.push(scope.clone());
     }
     if let Some(record) = model {
+        // Without an explicit scope, Rails 8.1 omits the name prefix when
+        // `model:` evaluates to nil (e.g. `code` instead of `item[code]`).
+        // Since the compiled form scope is static, require a non-nil class.
+        if positional.is_empty() && !matches!(record.ty.as_ref(), Some(crate::ty::Ty::Class { .. })) {
+            return refuse("`model:` without a scope may be nil, where Rails omits the field name prefix");
+        }
         normalized.push(record.clone());
     }
     if normalized.is_empty() {
         return refuse("it needs a scope or `model:`");
     }
-    emit_formless_fields_for(span, &normalized, block, ctx)
+    // Non-ERB blocks (e.g. `fields(:profile) { |f| "hello" }` or `{ |f| 5 }`)
+    // return their value instead of appending to `_buf`; wrap the tail so
+    // `walk_body` emits string returns and drops non-string values like Rails' `capture`.
+    let mut wrapped_block: Option<Expr> = None;
+    if let ExprNode::Lambda { params, extra_params, rest_param: None, block_param: None, block_locals, body, .. } = &*block.node
+        && params.len() == 1
+        && extra_params.is_empty()
+        && block_locals.is_empty()
+        && !super::walker::block_body_is_template(body)
+    {
+        let mut cloned = block.clone();
+        if let ExprNode::Lambda { body, .. } = &mut *cloned.node {
+            let last = match &mut *body.node {
+                ExprNode::Seq { exprs } => exprs.last_mut(),
+                _ => Some(body),
+            };
+            if let Some(last) = last
+                && !matches!(&*last.node, ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Return { .. })
+            {
+                let lspan = last.span;
+                let content = std::mem::replace(last, Expr::new(lspan, ExprNode::Seq { exprs: vec![] }));
+                let literal = matches!(&*content.node, ExprNode::Lit { value } if !matches!(value, Literal::Str { .. }));
+                let no_text = literal
+                    || matches!(
+                        &content.ty,
+                        Some(crate::ty::Ty::Int | crate::ty::Ty::Float | crate::ty::Ty::Bool | crate::ty::Ty::Sym | crate::ty::Ty::Nil)
+                    );
+                if no_text {
+                    let buf = Expr::new(lspan, ExprNode::Var { id: VarId(0), name: Symbol::from("_buf") });
+                    let empty = Expr::new(lspan, ExprNode::Lit { value: Literal::Str { value: String::new() } });
+                    let append = Expr::new(
+                        lspan,
+                        ExprNode::Assign {
+                            target: super::LValue::Var { id: VarId(0), name: Symbol::from("_buf") },
+                            value: Expr::new(
+                                lspan,
+                                ExprNode::Send { recv: Some(buf), method: Symbol::from("+"), args: vec![empty], block: None, parenthesized: false },
+                            ),
+                        },
+                    );
+                    let dropped = (!literal).then(|| {
+                        Expr::new(
+                            lspan,
+                            ExprNode::Assign { target: super::LValue::Var { id: VarId(0), name: Symbol::from("rh_dropped") }, value: content },
+                        )
+                    });
+                    *last.node = ExprNode::Seq { exprs: dropped.into_iter().chain([append]).collect() };
+                } else {
+                    *last = super::walker::shown_value(content);
+                }
+                wrapped_block = Some(cloned);
+            }
+        }
+    }
+    emit_formless_fields_for(span, &normalized, wrapped_block.as_ref().unwrap_or(block), ctx)
 }
 
 /// `fields_for "loan[cards_attributes][#{i}]", card do |f|` outside a form: fields named for the name, over the record.
