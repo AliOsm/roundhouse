@@ -12,8 +12,9 @@ use crate::expr::{Expr, ExprNode};
 use crate::ty::Ty;
 
 /// (root constant, gem, the port).
-const PORTS: [(&str, &str, &str); 2] = [
-    ("Redis", "redis", include_str!("../../runtime/gems/redis/redis.rb")),
+const PORTS: [(&str, &str, &str); 3] = [
+    ("Redis", "redis", concat!(include_str!("../../runtime/gems/redis/redis.rb"), include_str!("../../runtime/gems/redis/namespace.rb"))),
+    ("ConnectionPool", "connection_pool", include_str!("../../runtime/gems/connection_pool/connection_pool.rb")),
     ("Zip", "rubyzip", include_str!("../../runtime/spinel/rubyzip.rb")),
 ];
 
@@ -162,13 +163,25 @@ mod tests {
                 assert_ne!(answers(0, class.0.as_str(), false, method.as_str()), Some(false), "{class:?}#{method}");
             }
         }
+        for (port, class, signatures) in [
+            (0, "Redis::Namespace", include_str!("../analyze/registry/redis.rbs")),
+            (0, "Redis::Namespace", include_str!("../analyze/registry/redis_namespace.rbs")),
+            (1, "ConnectionPool", include_str!("../analyze/registry/connection_pool.rbs")),
+        ] {
+            for (_, methods) in crate::rbs::parse_app_signatures(signatures).expect("signatures").into_iter().filter(|(c, _)| ["Redis", class].contains(&c.0.as_str())) {
+                for method in methods.keys().filter(|m| !["initialize", "dup"].contains(&m.as_str())) {
+                    assert_ne!(answers(port, class, false, method.as_str()), Some(false), "{class}#{method}");
+                }
+            }
+        }
+        assert_eq!(answers(1, "ConnectionPool", true, "wrap"), Some(false));
         assert_eq!(answers(0, "Redis", false, "xadd"), Some(false));
         assert_eq!(answers(0, "Redis::PipelinedConnection", false, "incr"), Some(true));
-        assert_eq!(answers(1, "Zip::File", false, "map"), Some(true));
-        assert_eq!(answers(1, "Zip::File", false, "get_output_stream"), Some(true));
+        assert_eq!(answers(2, "Zip::File", false, "map"), Some(true));
+        assert_eq!(answers(2, "Zip::File", false, "get_output_stream"), Some(true));
         assert_eq!(answers(0, "Redis", true, "incr"), Some(false));
-        assert_eq!(answers(1, "Zip::File", true, "open"), Some(true));
-        assert_eq!(answers(1, "Zip::Entry", false, "between?"), Some(true));
-        assert_eq!(answers(1, "Zip::File", false, "nope"), Some(false));
+        assert_eq!(answers(2, "Zip::File", true, "open"), Some(true));
+        assert_eq!(answers(2, "Zip::Entry", false, "between?"), Some(true));
+        assert_eq!(answers(2, "Zip::File", false, "nope"), Some(false));
     }
 }

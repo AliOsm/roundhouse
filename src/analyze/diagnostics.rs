@@ -2787,6 +2787,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(app.included_hoist_conflicts.iter().cloned());
     out.extend(app.superclass_refusals.iter().cloned());
     cache_store_uses(app, &mut out);
+    query_parser_uses(app, &mut out);
     out.extend(app.current_attribute_refusals.iter().cloned());
     out.extend(app.gem_route_gaps.iter().cloned());
     out.extend(app.sitemap_gaps.iter().cloned());
@@ -2838,6 +2839,38 @@ fn cache_store_uses(app: &App, out: &mut Vec<Diagnostic>) {
                 if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["ActiveSupport", "Cache", "Store"]))
         {
             out.push(Diagnostic::unsupported(e.span, None, format!("{NAME}.{method}"), "the runtime has the class's name to ask for, not its own methods"));
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    crate::lower::for_each_emit_body_ref(app, &mut |body| walk(body, out));
+}
+
+/// `Rack::QueryParser` is registered for its error hierarchy (`ParameterTypeError`,
+/// `InvalidParameterError`, `QueryLimitError`, `ParamsTooDeepError`): the Spinel runtime
+/// carries those exception classes, not the parser's constructor or methods, so constructing,
+/// calling parser methods on, or subclassing `Rack::QueryParser` is refused conservatively
+/// across all targets (mirroring `cache_store_uses`).
+fn query_parser_uses(app: &App, out: &mut Vec<Diagnostic>) {
+    const NAME: &str = "Rack::QueryParser";
+    for class in &app.library_classes {
+        if class.parent.as_ref().is_some_and(|p| p.0.as_str().trim_start_matches("::") == NAME) {
+            let detail = format!("`{}` inherits {NAME}, whose parser methods the runtime does not have", class.name.0.as_str());
+            out.push(Diagnostic::unsupported(class.parent_span, None, "superclass", detail));
+        }
+    }
+    fn walk(e: &Expr, out: &mut Vec<Diagnostic>) {
+        if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
+            && !matches!(method.as_str(), "===" | "==" | "name" | "to_s")
+            && (matches!(&*recv.node, ExprNode::Const { path }
+                if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["Rack", "QueryParser"]))
+                || matches!(&recv.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == NAME))
+        {
+            out.push(Diagnostic::unsupported(
+                e.span,
+                None,
+                format!("{NAME}.{method}"),
+                "the runtime has the class's error hierarchy, not its parser methods",
+            ));
         }
         e.node.for_each_child(&mut |c| walk(c, out));
     }
