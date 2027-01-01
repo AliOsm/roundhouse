@@ -1517,7 +1517,7 @@ pub fn ingest_model_value_classes(source: &[u8], file: &str, outer: &str) -> Vec
 /// anything is written. Not when the body writes `X` again: the constant is then the last one written.
 fn kept_struct_class(statement: &ruby_prism::Node<'_>, enclosing: &[ruby_prism::Node<'_>], owner: &ClassId, file: &str) -> Option<Vec<LibraryClass>> {
     let spec = struct_constant(statement, enclosing).filter(|spec| spec.body.is_none())?;
-    let mut bindings = ConstantBindings { name: spec.name.as_str(), count: 0 };
+    let mut bindings = ConstantBindings { name: spec.name.as_str(), count: 0, nested: false };
     for stmt in enclosing {
         ruby_prism::Visit::visit(&mut bindings, stmt);
     }
@@ -3089,7 +3089,7 @@ fn struct_constant<'pr>(stmt: &ruby_prism::Node<'pr>, enclosing: &[ruby_prism::N
 
 /// Whether `statements` declare the constant `name` directly: `X = …` in any form, `class X` or `module X`.
 fn declares_constant(statements: &[ruby_prism::Node<'_>], name: &str) -> bool {
-    let mut bindings = ConstantBindings { name, count: 0 };
+    let mut bindings = ConstantBindings { name, count: 0, nested: false };
     for stmt in statements {
         ruby_prism::Visit::visit(&mut bindings, stmt);
     }
@@ -3125,7 +3125,7 @@ fn splatted_members(name: &str, at: usize, enclosing: &[ruby_prism::Node<'_>]) -
     if !frozen_literal_ahead {
         return None;
     }
-    let mut bindings = ConstantBindings { name, count: 0 };
+    let mut bindings = ConstantBindings { name, count: 0, nested: false };
     for stmt in enclosing {
         ruby_prism::Visit::visit(&mut bindings, stmt);
     }
@@ -3137,10 +3137,13 @@ fn splatted_members(name: &str, at: usize, enclosing: &[ruby_prism::Node<'_>]) -
 
 /// How many times a body binds the constant `name`, in any form: `X = …`,
 /// `X += …`, `X ||= …`, `X &&= …`, a multiple assignment's `X, Y = …`, and a
-/// path write whose last segment is `name` (`self::X = …`).
+/// path write whose last segment is `name` (`self::X = …`). In a class or module written inside the body, `X = …` and
+/// `self::X = …` bind that one's constant and do not count; a path from another constant (`Ticket::X = …`) does.
+/// `class ::Ticket` and `class Outer::Ticket` can reopen the class of this body, so the writes in them count.
 struct ConstantBindings<'n> {
     name: &'n str,
     count: usize,
+    nested: bool,
 }
 
 impl ConstantBindings<'_> {
@@ -3158,15 +3161,39 @@ impl ConstantBindings<'_> {
             .or_else(|| node.as_constant_path_or_write_node().map(|n| n.target()))
             .or_else(|| node.as_constant_path_and_write_node().map(|n| n.target()))
             .or_else(|| node.as_constant_path_operator_write_node().map(|n| n.target()))
-            .and_then(|t| t.name())
-            .or_else(|| node.as_constant_path_target_node().and_then(|t| t.name()));
-        if bare.or(path).is_some_and(|n| constant_id_str(&n) == self.name) {
+            .map(|t| (t.parent(), t.name()))
+            .or_else(|| node.as_constant_path_target_node().map(|t| (t.parent(), t.name())));
+        let (own, name) = match path {
+            Some((parent, name)) => (parent.is_some_and(|p| p.as_self_node().is_some()), name),
+            None => (true, bare),
+        };
+        if !(self.nested && own) && name.is_some_and(|n| constant_id_str(&n) == self.name) {
             self.count += 1;
         }
+    }
+
+    fn within(&mut self, nested: bool, body: Option<ruby_prism::Node<'_>>) {
+        let outer = std::mem::replace(&mut self.nested, nested);
+        if let Some(body) = body {
+            ruby_prism::Visit::visit(self, &body);
+        }
+        self.nested = outer;
     }
 }
 
 impl<'pr> ruby_prism::Visit<'pr> for ConstantBindings<'_> {
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        if let Some(superclass) = node.superclass() {
+            self.visit(&superclass);
+        }
+        self.within(node.constant_path().as_constant_read_node().is_some(), node.body());
+    }
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        self.within(node.constant_path().as_constant_read_node().is_some(), node.body());
+    }
+    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+        self.within(true, node.body());
+    }
     fn visit_branch_node_enter(&mut self, node: ruby_prism::Node<'pr>) {
         self.binding(&node);
     }
@@ -9478,17 +9505,19 @@ fn ingest_included_filter_statement(
                 for stmt in guarded {
                     ingest_included_filter_statement(&stmt, file, filters, module, refusals);
                 }
+            } else if let Some(guarded) = csp_respond_to_guard(inner, file) {
+                filters.extend(guarded);
             } else if let Some(f) = content_security_policy_filter(inner, file) {
                 filters.push(f);
             } else if let Some(f) = block_form_concern_filter(inner, file) {
                 filters.push(f);
             } else if let Some(f) = rescue_from_concern_filter(inner, file) {
                 filters.push(f);
-            } else if let Some(name) = callback_macro_name(inner) {
-                // A callback macro `parse_filter_call` does not model
-                // (`append_before_action`, `self.before_action`, a forgery
-                // declaration with `prepend:` or a custom `store:`) changes
-                // how every includer handles requests.
+            } else if let Some(name) = included_refusal_macro_name(inner) {
+                // A callback or CSP macro `parse_filter_call` / `content_security_policy_filter`
+                // does not model (`append_before_action`, `self.before_action`,
+                // `self.content_security_policy`, a forgery declaration with `prepend:` or a
+                // custom `store:`) changes how every includer handles requests.
                 refusals.push(refusal(format!(
                     "controller concern macro not recognized: `{name}` (its effect is dropped from the output)"
                 )));
@@ -9503,8 +9532,6 @@ fn ingest_included_filter_statement(
                 refusals.push(refusal(format!(
                     "controller concern `{name}` inside another statement is not modelled (its effect is dropped from the output)"
                 )));
-            } else {
-                record_concern_csp_divergence(inner, file);
             }
         }
     }
@@ -9744,8 +9771,8 @@ fn decided_hook_guard_body<'pr>(stmt: &Node<'pr>, param: &str, in_eval: bool) ->
     Some(if_node.statements().map(|s| flatten_statements(s.as_node())).unwrap_or_default())
 }
 
-/// A callback macro a hook registers on `base`, however it is spelled,
-/// including through `send`.
+/// A callback or `content_security_policy` macro a hook registers on `base`,
+/// however it is spelled, including through `send`.
 fn hook_callback_macro(def: &ruby_prism::DefNode<'_>, param: &str) -> Option<&'static str> {
     struct Finder<'a> {
         param: &'a str,
@@ -9756,11 +9783,19 @@ fn hook_callback_macro(def: &ruby_prism::DefNode<'_>, param: &str) -> Option<&'s
             if self.found.is_none() {
                 let on_param = receiver_is_local(node.receiver(), self.param);
                 let name = constant_id_str(&node.name());
-                let macro_named = |name: &str| CONTROLLER_CALLBACK_MACROS.iter().find(|m| **m == name).copied();
+                let macro_named = |name: &str| {
+                    CONTROLLER_CALLBACK_MACROS
+                        .iter()
+                        .find(|m| **m == name)
+                        .copied()
+                        .or_else(|| {
+                            (name == "content_security_policy").then_some("content_security_policy")
+                        })
+                };
                 self.found = if on_param {
                     macro_named(name)
                 } else {
-                    callback_macro_name(&node.as_node())
+                    included_refusal_macro_name(&node.as_node())
                 };
                 if self.found.is_none()
                     && (on_param || node.receiver().is_none_or(|r| r.as_self_node().is_some()))
@@ -9784,14 +9819,14 @@ fn hook_callback_macro(def: &ruby_prism::DefNode<'_>, param: &str) -> Option<&'s
     finder.found
 }
 
-/// A callback macro called from anywhere under `stmt`, not counting the
-/// bodies of methods and classes it defines.
+/// A callback or `content_security_policy` macro called from anywhere under
+/// `stmt`, not counting the bodies of methods and classes it defines.
 fn nested_callback_macro_name(stmt: &Node<'_>) -> Option<&'static str> {
     struct Finder(Option<&'static str>);
     impl<'pr> ruby_prism::Visit<'pr> for Finder {
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
             if self.0.is_none() {
-                self.0 = callback_macro_name(&node.as_node());
+                self.0 = included_refusal_macro_name(&node.as_node());
             }
             ruby_prism::visit_call_node(self, node);
         }
@@ -9867,7 +9902,7 @@ fn conditional_callback_macro_name(stmt: &Node<'_>) -> Option<&'static str> {
     branches
         .into_iter()
         .flat_map(flatten_statements)
-        .find_map(|inner| callback_macro_name(&inner).or_else(|| conditional_callback_macro_name(&inner)))
+        .find_map(|inner| included_refusal_macro_name(&inner).or_else(|| conditional_callback_macro_name(&inner)))
 }
 
 /// A callback macro called receiverless or on `self`; both reach the
@@ -9881,43 +9916,116 @@ fn callback_macro_name(stmt: &Node<'_>) -> Option<&'static str> {
     CONTROLLER_CALLBACK_MACROS.iter().find(|m| **m == name).copied()
 }
 
-/// `content_security_policy if: -> { … } do |policy| … end` inside
-/// `included do`. Rails registers that as a before_action which
-/// `instance_exec`s the block with the request policy. The lowering
-/// inlines a before_action body, so this rewrites the call into that
-/// shape and replaces the `|policy|` parameter with
-/// `request.content_security_policy` (memoized, so the header writer
-/// sees the same object). A bare block of literal directive calls is
-/// not rewritten: `record_concern_csp_divergence` records that shape.
+/// `content_security_policy` called receiverless or on `self`. Kept separate
+/// from `CONTROLLER_CALLBACK_MACROS` because `ActionController::API`,
+/// `ActionController::Metal`, and `ActionMailer::Base` do not answer
+/// `:content_security_policy` in Rails.
+fn csp_macro_name(stmt: &Node<'_>) -> Option<&'static str> {
+    let call = stmt.as_call_node()?;
+    if call.receiver().is_some_and(|r| r.as_self_node().is_none()) {
+        return None;
+    }
+    (constant_id_str(&call.name()) == "content_security_policy").then_some("content_security_policy")
+}
+
+/// Statements under `if respond_to?(:content_security_policy)` (modifier or
+/// block form, with no `else`/`elsif`) in an `included` block whose entire
+/// body consists of receiverless `content_security_policy` calls. Unlike
+/// `controller_callback_guarded_body`, this keeps the `if` guard intact so
+/// `controller_csp` decides it per including controller (`ActionController::API`
+/// and `ActionController::Metal` do not answer `:content_security_policy`).
+fn csp_respond_to_guard(
+    stmt: &ruby_prism::Node<'_>,
+    file: &str,
+) -> Option<Vec<crate::dialect::Filter>> {
+    use crate::dialect::{Filter, FilterKind};
+    use crate::expr::{Expr, ExprNode, Literal};
+    let if_node = stmt.as_if_node()?;
+    if if_node.subsequent().is_some() {
+        return None;
+    }
+    let predicate = if_node.predicate().as_call_node()?;
+    if predicate.receiver().is_some_and(|r| r.as_self_node().is_none())
+        || predicate.block().is_some()
+        || constant_id_str(&predicate.name()) != "respond_to?"
+    {
+        return None;
+    }
+    let args: Vec<_> = predicate.arguments()?.arguments().iter().collect();
+    let [arg] = args.as_slice() else { return None };
+    if symbol_value(arg).as_deref() != Some("content_security_policy") {
+        return None;
+    }
+    let stmts = if_node.statements().map(|s| flatten_statements(s.as_node())).unwrap_or_default();
+    if stmts.is_empty() {
+        return None;
+    }
+    if !stmts.iter().all(|s| {
+        s.as_call_node().is_some_and(|call| {
+            call.receiver().is_none() && constant_id_str(&call.name()) == "content_security_policy"
+        })
+    }) {
+        return None;
+    }
+    let cond = ingest_expr(&predicate.as_node(), file).ok()?;
+    let if_span = super::util::node_span(stmt, file);
+    let mut out = Vec::with_capacity(stmts.len());
+    for inner in stmts {
+        let then_branch = ingest_expr(&inner, file).ok()?;
+        let guarded_expr = Expr::new(
+            if_span,
+            ExprNode::If {
+                cond: cond.clone(),
+                then_branch,
+                else_branch: Expr::new(
+                    crate::span::Span::synthetic(),
+                    ExprNode::Lit { value: Literal::Nil },
+                ),
+            },
+        );
+        out.push(Filter {
+            target_span: crate::span::Span::synthetic(),
+            kind: FilterKind::Before,
+            target: crate::ident::Symbol::from("__block__"),
+            from_concern: None,
+            only: Vec::new(),
+            except: Vec::new(),
+            only_style: crate::expr::ArrayStyle::default(),
+            except_style: crate::expr::ArrayStyle::default(),
+            if_cond: None,
+            unless_cond: None,
+            if_cond_expr: None,
+            unless_cond_expr: None,
+            unread_guard: false,
+            unread_options: false,
+            only_present: false,
+            block: Some(guarded_expr),
+            prepend: false,
+            forgery_strategy: None,
+        });
+    }
+    Some(out)
+}
+
+fn included_refusal_macro_name(stmt: &Node<'_>) -> Option<&'static str> {
+    callback_macro_name(stmt).or_else(|| csp_macro_name(stmt))
+}
+
+/// A `content_security_policy` call (with or without a block) inside a
+/// concern's `included do … end` block. Spliced into every including
+/// controller as a `ControllerBodyItem::Unknown` at the `include` site
+/// (just like `rescue_from_concern_filter`), where `controller_csp::expand`
+/// lowers it identically to a controller-body declaration.
 fn content_security_policy_filter(
     stmt: &ruby_prism::Node<'_>,
     file: &str,
 ) -> Option<crate::dialect::Filter> {
     use crate::dialect::{Filter, FilterKind};
     let call = stmt.as_call_node()?;
-    if call.receiver().is_some()
-        || call.block().is_none()
-        || constant_id_str(&call.name()) != "content_security_policy"
-    {
+    if call.receiver().is_some() || constant_id_str(&call.name()) != "content_security_policy" {
         return None;
     }
-    let mut expr = ingest_expr(stmt, file).ok()?;
-    // A bare block of literal directive calls is main's futamura
-    // divergence (`csp_block_is_recognized`): recording it, and not
-    // splicing a filter, is what keeps that route on the lowered app
-    // without claiming a header. Campfire's concern is
-    // `content_security_policy if: -> { … } do |policy|`, which carries
-    // arguments, so it still lowers here.
-    if call.arguments().is_none() {
-        if let crate::expr::ExprNode::Send { block: Some(blk), .. } = &*expr.node {
-            if super::app::csp_block_is_recognized(blk) {
-                return None;
-            }
-        }
-    }
-    if !rewrite_csp_call_to_before_action(&mut expr) {
-        return None;
-    }
+    let expr = ingest_expr(stmt, file).ok()?;
     Some(Filter {
         target_span: crate::span::Span::synthetic(),
         kind: FilterKind::Before,
@@ -9938,57 +10046,6 @@ fn content_security_policy_filter(
         prepend: false,
         forgery_strategy: None,
     })
-}
-
-fn rewrite_csp_call_to_before_action(expr: &mut crate::expr::Expr) -> bool {
-    use crate::expr::ExprNode;
-    let ExprNode::Send { method, block, .. } = &mut *expr.node else {
-        return false;
-    };
-    if method.as_str() != "content_security_policy" {
-        return false;
-    }
-    *method = crate::ident::Symbol::from("before_action");
-    let Some(block) = block else { return false };
-    let ExprNode::Lambda { body, .. } = &mut *block.node else { return false };
-    replace_policy_param(body);
-    true
-}
-
-fn replace_policy_param(expr: &mut crate::expr::Expr) {
-    use crate::expr::ExprNode;
-    if let ExprNode::Var { name, .. } = &*expr.node {
-        if name.as_str() == "policy" {
-            let span = expr.span;
-            *expr = request_content_security_policy(span);
-            return;
-        }
-    }
-    expr.node.for_each_child_mut(&mut |child| replace_policy_param(child));
-}
-
-fn request_content_security_policy(span: crate::span::Span) -> crate::expr::Expr {
-    use crate::expr::{Expr, ExprNode};
-    let request = Expr::new(
-        span,
-        ExprNode::Send {
-            recv: None,
-            method: crate::ident::Symbol::from("request"),
-            args: Vec::new(),
-            block: None,
-            parenthesized: false,
-        },
-    );
-    Expr::new(
-        span,
-        ExprNode::Send {
-            recv: Some(request),
-            method: crate::ident::Symbol::from("content_security_policy"),
-            args: Vec::new(),
-            block: None,
-            parenthesized: false,
-        },
-    )
 }
 
 /// A block-form filter in a concern's `included do` — campfire's
@@ -10068,40 +10125,6 @@ fn rescue_from_concern_filter(stmt: &ruby_prism::Node<'_>, file: &str) -> Option
         prepend: false,
         forgery_strategy: None,
     })
-}
-
-/// A `content_security_policy do |p| … end` statement inside a
-/// concern's `included do` block, read the same way a controller's own
-/// class-body declaration is (`ingest::app::csp_block_is_recognized`) —
-/// INTERIM, rubys/roundhouse#58 CSP option 2: until CSP is modelled, a
-/// block whose directives this ingest can read is a recorded
-/// divergence rather than a silent drop, and never blocks a route (no
-/// item from it is spliced into any includer's body, so there is
-/// nothing here for `routes::plan`'s gap-blocking to attribute to one —
-/// see that module's doc comment on concern-only gaps). A stranger
-/// form is left exactly as every OTHER statement this loop doesn't
-/// recognize: dropped with no gap, unchanged from today.
-fn record_concern_csp_divergence(stmt: &ruby_prism::Node<'_>, file: &str) {
-    let Some(call) = stmt.as_call_node() else { return };
-    // `arguments().is_some()` excludes `content_security_policy only:
-    // :player do … end` — Rails scopes that policy to one action,
-    // which this ingest doesn't model, so it keeps today's (silent)
-    // drop regardless of how plain the block looks.
-    if call.receiver().is_some()
-        || constant_id_str(&call.name()) != "content_security_policy"
-        || call.arguments().is_some()
-        || call.block().is_none()
-    {
-        return;
-    }
-    let Ok(expr) = ingest_expr(stmt, file) else { return };
-    let crate::expr::ExprNode::Send { block: Some(blk), .. } = &*expr.node else { return };
-    if super::app::csp_block_is_recognized(blk) {
-        super::survey::record(&super::IngestError::Unsupported {
-            file: file.to_string(),
-            message: super::app::CSP_DIVERGENCE_MESSAGE.to_string(),
-        });
-    }
 }
 
 /// Model DSL declared inside a concern module's `included do` block —

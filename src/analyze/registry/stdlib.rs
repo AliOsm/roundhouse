@@ -1865,11 +1865,32 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("to_s", Ty::Str), ("to_str", Ty::Str), ("inspect", Ty::Str),
         ("ref", Ty::Union { variants: vec![Ty::Sym, Ty::Str].into() }),
         ("hash", Ty::Int), ("==", Ty::Bool), ("eql?", Ty::Bool),
+        ("all?", Ty::Bool),
     ]);
     // `html?`, `json?`, …: one predicate per registered symbol, as `runtime/ruby/mime.rb` spells them out.
     for format in MIME_PREDICATES {
         classes.entry(ClassId(Symbol::from("Mime::Type"))).or_default().instance_methods.insert(Symbol::from(format!("{format}?")), Ty::Bool);
     }
+    register_stdlib_class(classes, "Mime::AllType", &[], &[]);
+    classes
+        .entry(ClassId(Symbol::from("Mime::AllType")))
+        .or_default()
+        .parent = Some(ClassId(Symbol::from("Mime::Type")));
+    register_stdlib_class(
+        classes,
+        "Mime",
+        &[(
+            "[]",
+            Ty::Union {
+                variants: vec![mime_type.clone(), Ty::Nil].into(),
+            },
+        )],
+        &[],
+    );
+    classes
+        .entry(ClassId(Symbol::from("Mime")))
+        .or_default()
+        .is_module = true;
     // `URI.parse` can return scheme-specific classes beyond HTTP/HTTPS;
     // keep it gradual while class guards recover the readers below.
     register_stdlib_class(classes, "URI", &[

@@ -264,6 +264,33 @@ pub(in crate::analyze) fn register_lockbox(classes: &mut HashMap<ClassId, ClassI
     }
 }
 
+/// redis-rb's client, what its blocks are given, and its errors.
+pub(in crate::analyze) fn register_redis(classes: &mut HashMap<ClassId, ClassInfo>) {
+    const RBS: &str = include_str!("redis.rbs");
+    let class = |name: &str| ClassId(Symbol::from(name));
+    for (name, methods) in crate::rbs::parse_app_signatures(RBS).expect("redis.rbs parses") {
+        classes.entry(name).or_default().instance_methods.extend(methods);
+    }
+    let redis = classes.entry(class("Redis")).or_default();
+    redis.constants.insert(Symbol::from("VERSION"), Ty::Str);
+    for (name, parent) in [
+        ("BaseError", "StandardError"),
+        ("CommandError", "Redis::BaseError"),
+        ("PermissionError", "Redis::CommandError"),
+        ("WrongTypeError", "Redis::CommandError"),
+        ("OutOfMemoryError", "Redis::CommandError"),
+        ("NoScriptError", "Redis::CommandError"),
+        ("BaseConnectionError", "Redis::BaseError"),
+        ("CannotConnectError", "Redis::BaseConnectionError"),
+        ("ConnectionError", "Redis::BaseConnectionError"),
+        ("TimeoutError", "Redis::BaseConnectionError"),
+        ("SubscriptionError", "Redis::BaseError"),
+        ("FutureNotReady", "RuntimeError"),
+    ] {
+        classes.entry(class(&format!("Redis::{name}"))).or_default().parent = Some(class(parent));
+    }
+}
+
 /// kaminari's `paginate_array` and the page of a loaded Array it answers, as the shipped runtime declares them.
 pub(in crate::analyze) fn register_kaminari(classes: &mut HashMap<ClassId, ClassInfo>) {
     const RBS: &str = include_str!("../../../runtime/gems/kaminari/kaminari.rbs");
