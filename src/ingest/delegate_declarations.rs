@@ -71,6 +71,7 @@ pub(super) struct DelegateEligibility<'a> {
     sources: &'a [crate::span::SourceFile],
     class_shapes: Option<&'a HashMap<String, Option<usize>>>,
     app_calls: Option<&'a CallsWithArguments>,
+    yielders: &'a [&'a str],
     visibility_cache: HashMap<crate::span::FileId, HashMap<usize, MethodVisibility>>,
 }
 
@@ -93,6 +94,7 @@ impl<'a> DelegateEligibility<'a> {
             sources,
             class_shapes: None,
             app_calls: None,
+            yielders: &[],
             visibility_cache: HashMap::default(),
         }
     }
@@ -107,8 +109,9 @@ impl<'a> DelegateEligibility<'a> {
         self
     }
 
-    pub(super) fn with_app_calls(mut self, calls: &'a CallsWithArguments) -> Self {
+    pub(super) fn with_app_calls(mut self, calls: &'a CallsWithArguments, yielders: &'a [&'a str]) -> Self {
         self.app_calls = Some(calls);
+        self.yielders = yielders;
         self
     }
 
@@ -121,6 +124,11 @@ impl<'a> DelegateEligibility<'a> {
         let fixed = Some((own.0, own.1, false));
         let Some(calls) = self.app_calls.and_then(|calls| calls.get(name)) else { return fixed };
         if method.ends_with('=') || super::operator_forwarder("", method).is_some() || matches!(method, "!" | "~" | "+@" | "-@") {
+            return fixed;
+        }
+        // Not `each` and the methods Enumerable gives a block: some class of the app always calls one with an argument,
+        // and a collection whose `each` takes anything has no element type.
+        if own.0 && self.yielders.contains(&name) {
             return fixed;
         }
         // Not by the name alone where the target is an association: another class's method of that name takes them too.

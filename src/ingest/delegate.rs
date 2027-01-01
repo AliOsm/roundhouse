@@ -737,7 +737,7 @@ pub(super) fn expand_delegates<'a, C: std::borrow::Borrow<Expr>>(
     )
     .with_class_called_with_args(&class_called_with_args)
     .with_class_shapes(class_shapes)
-    .with_app_calls(app_calls);
+    .with_app_calls(app_calls, implicit_block);
     let delegates = take_delegate_decls_from_calls(unknown_calls, &mut eligibility);
     if delegates.is_empty() {
         return Vec::new();
