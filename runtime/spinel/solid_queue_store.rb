@@ -131,10 +131,12 @@ module SolidQueueStore
   STOP = 5.0
 
   class Store
-    def initialize(connection, threads, clears_finished)
+    # `clear_every` and `clear_offset` are when its recurring task clears what finished, 0.0 for no such task.
+    def initialize(connection, threads, clear_every, clear_offset)
       @connection = connection
       @threads = threads
-      @clears_finished = clears_finished
+      @clear_every = clear_every
+      @clear_offset = clear_offset
       @process_id = 0
       @owner = 0
       @running = 0
@@ -143,7 +145,7 @@ module SolidQueueStore
       @lock = Mutex.new
     end
 
-    # `SolidQueue::Job.enqueue`: the job, and where it waits. `at` is epoch seconds, 0.0 for at once.
+    # `SolidQueue::Job.enqueue`: the job, and where it waits; its id. `at` is epoch seconds, 0.0 for at once.
     def enqueue(at, queue, json)
       job = JSON.parse(json)
       now = Time.now
@@ -152,6 +154,7 @@ module SolidQueueStore
       job["scheduled_at"] = time.utc.iso8601(9)
       priority = job["priority"].to_i
       columns = "#{quote(queue)}, #{priority}"
+      id = 0
       @connection.transaction do
         id = @connection.rows(
           "INSERT INTO \"solid_queue_jobs\" (\"queue_name\", \"priority\", \"class_name\", \"arguments\", \"active_job_id\", \"scheduled_at\", \"created_at\", \"updated_at\") " \
@@ -164,7 +167,7 @@ module SolidQueueStore
         end
       end
       @awake = true
-      nil
+      id
     end
 
     # `ScheduledExecution.dispatch_next_batch`. Not a job with a concurrency key, which only a Rails process writes and can count.
@@ -337,7 +340,7 @@ module SolidQueueStore
     def work_loop
       next_poll = 0.0
       next_beat = 0.0
-      next_clear = 0.0
+      next_clear = next_clearing
       until @stopping
         now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         begin
@@ -346,9 +349,9 @@ module SolidQueueStore
             prune
             next_beat = now + HEARTBEAT
           end
-          if @clears_finished && now >= next_clear
+          if @clear_every > 0.0 && Time.now.to_f >= next_clear
+            next_clear = next_clearing
             clear_finished
-            next_clear = now + 3600.0
           end
           if @awake || now >= next_poll
             @awake = false
@@ -362,6 +365,11 @@ module SolidQueueStore
         end
         sleep(0.05)
       end
+    end
+
+    def next_clearing
+      return 0.0 unless @clear_every > 0.0
+      ((Time.now.to_f - @clear_offset) / @clear_every).floor * @clear_every + @clear_offset + @clear_every
     end
 
     def hand_out

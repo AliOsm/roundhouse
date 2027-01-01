@@ -1010,7 +1010,7 @@ module ActiveJob
           at = @scheduled_at ? @scheduled_at.to_f : 0.0
           queue = @queue_name.to_s
           json = JSON.generate(serialized)
-          push = -> { store.enqueue(at, queue, json) }
+          push = -> { @provider_job_id = store.enqueue(at, queue, json) }
           if JobRegistry.respond_to?(:enqueues_after_commit?) && JobRegistry.enqueues_after_commit?(job_name)
             ActiveRecord::Base._after_commit(push)
           else

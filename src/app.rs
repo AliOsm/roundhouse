@@ -2341,8 +2341,8 @@ pub struct SolidQueueConfig {
     /// The SQLite file of the database `config.solid_queue.connects_to` names; `None` for the app's own.
     pub database_file: Option<String>,
     pub threads: i64,
-    /// Whether a recurring task runs `SolidQueue::Job.clear_finished_in_batches`.
-    pub clears_finished: bool,
+    /// The period and offset, in seconds, of a recurring task that runs `SolidQueue::Job.clear_finished_in_batches`.
+    pub clears_finished: Option<(f64, f64)>,
 }
 
 /// `config/cable.yml`'s production `adapter: solid_cable` settings, as

@@ -2508,16 +2508,23 @@ fn ship_solid_queue_store(files: &mut Vec<(String, String)>, app: &App, flavor: 
         .filter(|c| flavor != Some(RubyFlavor::JRuby) || c.database_file.is_none())
         .map(|c| {
             let connection = c.database_file.as_ref().map_or("AppConnection.new".to_string(), |file| format!("Connection.new({})", ruby_str_literal(file)));
-            format!("    return Store.new({connection}, {}, {}) if env == {}\n", c.threads, c.clears_finished, ruby_str_literal(&c.env))
+            let (every, offset) = c.clears_finished.unwrap_or((0.0, 0.0));
+            format!("    return Store.new({connection}, {}, {every:?}, {offset:?}) if env == {}\n", c.threads, ruby_str_literal(&c.env))
         })
         .collect();
     if stores.is_empty() {
         files.retain(|(p, _)| p != PATH);
         return Ok(());
     }
+    // Only beside the file that enqueues a job object (`apply_job_instances`), whose two methods these are.
+    const INSTANCES: &str = "\nmodule ActiveJob\n  def self.keeps_jobs\n    !SolidQueueStore.current.nil?\n  end\n\n  def self.enqueue_job_object(job, at, queue, json)\n    store = SolidQueueStore.current\n    if store.nil?\n      enqueue_payload_at_on(at, queue, json)\n    else\n      job.provider_job_id = store.enqueue(at, queue, json)\n    end\n    nil\n  end\nend\n";
+    let instances = files.iter().any(|(p, _)| p == "runtime/active_job_enqueue.rb");
     let (_, text) = files.iter_mut().find(|(p, _)| p == PATH).ok_or("ship_solid_queue_store: no runtime/solid_queue_store.rb")?;
     text.truncate(text.find(HEAD).unwrap_or(text.len()));
     text.push_str(&format!("{HEAD}module SolidQueueStore\n  def self.configured\n    env = Rails.env.to_s\n{stores}    nil\n  end\nend\n"));
+    if instances {
+        text.push_str(INSTANCES);
+    }
     const REQUIRE: &str = "require_relative \"runtime/solid_queue_store\"\n";
     const ANCHOR: &str = "require_relative \"runtime/solid_queue_standin\"\n";
     let (_, boot) = files.iter_mut().find(|(p, _)| p == "boot.rb").ok_or("ship_solid_queue_store: no boot.rb")?;

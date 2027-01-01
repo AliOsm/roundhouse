@@ -14,8 +14,8 @@ use crate::vfs::Vfs;
 /// solid_queue's own default.
 const THREADS: i64 = 3;
 
-/// `every`: ApplicationJob's own adapter is solid_queue, whatever an environment sets.
-pub fn read<V: Vfs + ?Sized>(vfs: &V, dir: &Path, databases: &[Database], every: bool, tables: &dyn Fn(&str) -> bool) -> (Vec<SolidQueueConfig>, Vec<String>) {
+/// `every`: ApplicationJob's own adapter is solid_queue, whatever an environment sets. `limits`: a job declares `limits_concurrency`.
+pub fn read<V: Vfs + ?Sized>(vfs: &V, dir: &Path, databases: &[Database], every: bool, limits: bool, tables: &dyn Fn(&str) -> bool) -> (Vec<SolidQueueConfig>, Vec<String>) {
     let mut envs: Vec<String> = databases.iter().map(|d| d.env.clone()).collect();
     envs.dedup();
     let (mut out, mut refused) = (Vec::new(), Vec::new());
@@ -33,6 +33,10 @@ pub fn read<V: Vfs + ?Sized>(vfs: &V, dir: &Path, databases: &[Database], every:
         }
         let setting: Vec<&str> = lines().filter(|l| l.contains("config.solid_queue.")).collect();
         match config(vfs, dir, &env, &setting, databases, tables) {
+            Ok(config) if limits => {
+                refused.push(format!("`limits_concurrency` is not carried: in {env} the server runs its jobs one at a time, in any order of their keys, and discards none"));
+                out.push(SolidQueueConfig { threads: 1, ..config });
+            }
             Ok(config) => out.push(config),
             Err(why) => refused.push(format!(
                 "{why}: in {env} its jobs wait in the process that sends them, not in solid_queue's tables, so a restart loses them, and no other process runs them"
@@ -87,8 +91,11 @@ fn config<V: Vfs + ?Sized>(
         .and_then(|s| s.get("workers")?.as_sequence().map(|workers| workers.iter().filter_map(|w| w.get("threads")?.as_i64()).sum::<i64>()))
         .filter(|n| *n > 0)
         .unwrap_or(THREADS);
-    let clears_finished = section("config/recurring.yml").is_some_and(|s| {
-        s.as_mapping().is_some_and(|tasks| tasks.values().any(|t| t.get("command").and_then(Value::as_str).is_some_and(clears)))
+    let clears_finished = section("config/recurring.yml").and_then(|s| {
+        s.as_mapping()?
+            .values()
+            .find(|t| t.get("command").and_then(Value::as_str).is_some_and(clears))
+            .and_then(|t| super::recurring_schedule::every(t.get("schedule")?.as_str()?).ok())
     });
     Ok(SolidQueueConfig { env: env.to_string(), database_file, threads, clears_finished })
 }
