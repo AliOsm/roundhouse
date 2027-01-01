@@ -7808,6 +7808,10 @@ fn rewrite_local_assigns_to_locals_with_map(
                     }
                 }
             }
+            ExprNode::Lambda { .. } => crate::expr::lambda_names(e, |name| {
+                writes.insert(name.as_str().to_string());
+                all_vars.insert(name.as_str().to_string());
+            }),
             _ => {}
         }
         e.node.for_each_child(&mut |c| collect_local_assigns_and_writes(c, la_keys, writes, all_vars));
@@ -8135,6 +8139,11 @@ fn classify_local_assigns_read(expr: &Expr) -> Option<LocalAssignsRead> {
         return None;
     }
     match (method.as_str(), args.as_slice(), block) {
+        // Not a String key, which the Hash of locals has none of.
+        ("dig", [key], None) => match &*key.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(LocalAssignsRead::Index(value.as_str().to_string())),
+            _ => None,
+        },
         ("[]" | "fetch", [key], None) => Some(LocalAssignsRead::Index(literal_local_key(key)?)),
         ("key?" | "has_key?" | "include?", [key], None) => {
             Some(LocalAssignsRead::Key(literal_local_key(key)?))

@@ -285,6 +285,7 @@ mod render_object_locals;
 mod local_object_defs;
 mod view_defs;
 pub(crate) mod form_record_lists;
+mod whole_local_assigns;
 pub mod time_tag;
 mod visibility;
 

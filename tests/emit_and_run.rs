@@ -823,6 +823,10 @@ mod integer_query_find_by;
 mod constantize_anywhere_app;
 #[path = "emit_and_run/constantize_anywhere.rs"]
 mod constantize_anywhere;
+#[path = "support/local_assigns_app.rs"]
+mod local_assigns_app;
+#[path = "emit_and_run/local_assigns.rs"]
+mod local_assigns;
 #[path = "emit_and_run/interpolated_constantize.rs"]
 mod interpolated_constantize;
 #[path = "emit_and_run/multi_constant_calls.rs"]

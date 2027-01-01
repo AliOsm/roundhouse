@@ -783,6 +783,10 @@ mod interpolated_constantize_app;
 mod constantize_anywhere_app;
 #[path = "spinel_toolchain/constantize_anywhere.rs"]
 mod constantize_anywhere;
+#[path = "support/local_assigns_app.rs"]
+mod local_assigns_app;
+#[path = "spinel_toolchain/local_assigns.rs"]
+mod local_assigns;
 #[path = "spinel_toolchain/interpolated_constantize.rs"]
 mod interpolated_constantize;
 #[path = "support/controller_reader_overrides_app.rs"]
