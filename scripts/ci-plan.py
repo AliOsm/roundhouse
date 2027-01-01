@@ -190,6 +190,7 @@ SPINEL_TESTS = [
     "params_chained_merges",
     "params_merge_date_parts",
     "has_many_create_hash_var_spinel",
+    "after_initialize_typed_params",
 ]
 # Inputs of the Sidekiq push gate (tests/sidekiq_push.rs): the files its
 # driver loads beside it.
@@ -217,6 +218,14 @@ SIDEKIQ_LIVE_INPUTS = (SIDEKIQ_WORKER_INPUTS - {"runtime/spinel/sidekiq_redis.rb
     "tests/sidekiq_worker_live.rs",
     "runtime/spinel/sidekiq/redis_cable.rb",
     "tests/redis_cable_live.rs",
+    "runtime/gems/connection_pool/connection_pool.rb",
+    "runtime/gems/redis/namespace.rb",
+    "runtime/gems/redis/redis.rb",
+    "tests/redis_forms.expected",
+    "tests/redis_forms.rb",
+    "tests/redis_forms.rs",
+    "tests/redis_namespace_forms.expected",
+    "tests/redis_namespace_forms.rb",
     "tests/redis_cable/rails.json",
 }
 # Seconds each suite took in spinel-framework (main run 38936441376, its
@@ -781,7 +790,7 @@ def native_coverage(path):
         "tests/emit_and_run/net_http_patch.rs",
     }:
         suites.add("net_http_exceptions")
-    if path in {"tests/spinel_net_http_transport.rb", "tests/spinel_net_http_stream.rb", "tests/spinel_net_http_raise.rb"}:
+    if path in {"tests/spinel_net_http_transport.rb", "tests/spinel_net_http_stream.rb", "tests/spinel_net_http_raise.rb", "tests/webmock_forms.rb"} or path.startswith("runtime/gems/webmock/"):
         suites.add("spinel_net_http_start")
     if path.startswith("tests/spinel_stream_error") or path in {
         "tests/support/server_check_io.rb",

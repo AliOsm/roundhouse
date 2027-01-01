@@ -31,6 +31,7 @@ pub(crate) mod assoc_pluck;
 mod enum_raw_input;
 pub(crate) use enum_raw_input::{generated_reads, raw_input_columns, roda_generated_reads};
 mod body;
+pub(crate) use body::ENUMERABLE_METHODS;
 pub(crate) use body::some_operands_take_it;
 mod class_configuration;
 mod class_state;
@@ -87,6 +88,7 @@ mod parallel;
 mod inferred_types;
 pub mod inquiry;
 pub mod indifferent;
+pub mod pool;
 pub mod promise;
 pub(crate) mod hash_keys;
 pub use inferred_types::inferred_types;
@@ -536,6 +538,13 @@ impl Analyzer {
             // `Base.uncached`), and its value is the block's, as
             // `transaction`'s is.
             cls.class_methods.insert(Symbol::from("uncached"), Ty::Untyped);
+            // Write-guard scopes on a single database are answered by the
+            // Spinel and CRuby runtimes; other targets keep the refusal in
+            // `analyze::database_identity` / `analyze::diagnostics`.
+            if is_ar_model {
+                cls.class_methods.insert(Symbol::from("while_preventing_writes"), Ty::Untyped);
+                cls.class_methods.insert(Symbol::from("current_preventing_writes"), Ty::Bool);
+            }
             // Inherited from Base in a routed app (below); a view's call on the connection class resolves here.
             for (method, ty) in ROUTED_SCOPE_METHODS.iter().filter(|_| app.database_routes.is_some()) {
                 cls.class_methods.insert(Symbol::from(*method), ty.clone());
@@ -1394,6 +1403,14 @@ impl Analyzer {
         // ActiveRecord::AdapterInterface contract, and the Arel node family —
         // see `registry::ar`.
         registry::ar::register(&mut classes);
+        // Single-database write-guard methods on ActiveRecord::Base are carried
+        // by the Spinel and CRuby runtimes; non-Spinel/Ruby targets refuse them
+        // via `analyze::database_identity` / `analyze::diagnostics`.
+        {
+            let base = classes.entry(ClassId(Symbol::from("ActiveRecord::Base"))).or_default();
+            base.class_methods.entry(Symbol::from("while_preventing_writes")).or_insert(Ty::Untyped);
+            base.class_methods.entry(Symbol::from("current_preventing_writes")).or_insert(Ty::Bool);
+        }
         // Role and shard switching on the literal Base, which only a routed
         // app's runtime answers; any other app keeps the refusal of an
         // unknown Base method.
@@ -1413,6 +1430,15 @@ impl Analyzer {
         }
         if crate::ingest::lockbox::used(app) {
             registry::ar::register_lockbox(&mut classes);
+        }
+        if app.gem_lock.as_ref().is_some_and(|lock| lock.has("redis")) && !app.defines_root("Redis") {
+            registry::ar::register_redis(&mut classes);
+        }
+        if app.gem_lock.as_ref().is_some_and(|lock| lock.has("redis-namespace")) && !app.defines_root("Redis") {
+            registry::ar::register_redis_namespace(&mut classes);
+        }
+        if app.gem_lock.as_ref().is_some_and(|lock| lock.has("connection_pool")) && !app.defines_root(pool::CLASS) {
+            registry::ar::register_connection_pool(&mut classes);
         }
         if crate::lower::kaminari::locked(app) {
             registry::ar::register_kaminari(&mut classes);
@@ -9247,7 +9273,9 @@ impl Analyzer {
                     } else {
                         LooseArgs::default()
                     };
-                    let kw_tys = SiteKeywords { group, keys, splat, anonymous_forward, forwarded, loose };
+                    let plain = |a: &Expr| !matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::ForwardArgs);
+                    let positional = args[..args.len() - usize::from(group)].iter().all(plain).then(|| args.len() - usize::from(group));
+                    let kw_tys = SiteKeywords { group, positional, keys, splat, anonymous_forward, forwarded, loose };
                     // `Klass.new(a, b)` hands its arguments to
                     // `initialize` — that is all `Class#new` does with
                     // them — so the site is evidence for the
@@ -9285,7 +9313,7 @@ impl Analyzer {
                     let from = caller.filter(|_| on_self && !via_helper_index).cloned();
                     for class_id in recv_classes {
                         if let Some(sent) = sent.as_ref().filter(|_| !sent_to_elements && !self.defines_source_method(&class_id, method, site_recv)) {
-                            out.push((class_id.clone(), sent.clone(), arg_tys[1..].to_vec(), SiteKeywords { loose: kw_tys.loose.sent(), ..kw_tys.clone() }, site_recv, from.clone()));
+                            out.push((class_id.clone(), sent.clone(), arg_tys[1..].to_vec(), SiteKeywords { loose: kw_tys.loose.sent(), positional: kw_tys.positional.map(|n| n.saturating_sub(1)), ..kw_tys.clone() }, site_recv, from.clone()));
                         }
                         if record_initialize
                             && !self.data_factories_without_custom_initialize.contains(&class_id)
@@ -11900,7 +11928,7 @@ fn scope_tail_materializing_sibling(
 /// hit the depth cap. Only a chain that terminates in a class with no
 /// superclass at all — `class Search`, `class Opengraph::Location` —
 /// answers NO.
-fn descends_from_active_record(
+pub(super) fn descends_from_active_record(
     start: &ClassId,
     parents: &HashMap<&ClassId, Option<&ClassId>>,
 ) -> bool {
@@ -12798,17 +12826,17 @@ impl<'a> GuessedSites<'a> {
         if unknown.is_empty() || !app.pins_unresolved_params {
             return out;
         }
-        let mut defining: HashMap<&Symbol, Vec<&ClassId>> = HashMap::default();
+        let mut defining: HashMap<&Symbol, Vec<(&ClassId, &crate::dialect::MethodDef)>> = HashMap::default();
         for lc in &app.library_classes {
             // Not a private method: a call with a receiver never reaches one (MissionControl's private `offset(executions_or_jobs)` took the Integer of `executions_or_jobs.offset(offset_value)`).
             for m in lc.methods().filter(|m| m.receiver == MethodReceiver::Instance && m.visibility != crate::dialect::MethodVisibility::Private) {
-                defining.entry(&m.name).or_default().push(&lc.name);
+                defining.entry(&m.name).or_default().push((&lc.name, m));
             }
         }
         let mut seen: HashMap<(&Symbol, SiteRecv, u64), Vec<usize>> = HashMap::default();
-        let mut kept: Vec<(&Vec<&ClassId>, Vec<&SendSite>)> = Vec::new();
+        let mut kept: Vec<(Vec<&ClassId>, Vec<&SendSite>)> = Vec::new();
         for &site in unknown {
-            let Some(classes) = defining.get(&site.1) else { continue };
+            let Some(defs) = defining.get(&site.1) else { continue };
             let bucket = seen.entry((&site.1, site.4, site_shape_hash(site))).or_default();
             if let Some(&i) = bucket.iter().find(|&&i| kept[i].1[0].2 == site.2 && kept[i].1[0].3.passes_as(&site.3)) {
                 if !site.3.forwarded.is_empty() {
@@ -12817,10 +12845,11 @@ impl<'a> GuessedSites<'a> {
                 continue;
             }
             bucket.push(kept.len());
-            kept.push((classes, vec![site]));
+            // Not a method the call would raise ArgumentError from: it is some other class's the call is made on.
+            kept.push((defs.iter().filter(|(_, m)| takes_count(m, &site.3)).map(|(class, _)| *class).collect(), vec![site]));
         }
         let mut junctions = 0;
-        for (classes, sites) in kept {
+        for (classes, sites) in kept.into_iter().filter(|(classes, _)| !classes.is_empty()) {
             let mut site = std::borrow::Cow::Borrowed(sites[0]);
             if sites.iter().any(|s| s.3.forwarded != sites[0].3.forwarded) {
                 let mut met: Vec<(usize, (ParamKey, usize))> = Vec::new();
@@ -12838,7 +12867,7 @@ impl<'a> GuessedSites<'a> {
                 }
                 site.to_mut().3.forwarded = met;
             }
-            out.distinct.push((classes.clone(), site));
+            out.distinct.push((classes, site));
         }
         out
     }
@@ -12854,6 +12883,23 @@ impl<'a> GuessedSites<'a> {
     }
 }
 
+/// Could `method` be called with as many arguments as the site passes?
+fn takes_count(method: &crate::dialect::MethodDef, site: &SiteKeywords) -> bool {
+    use crate::ty::ParamKind;
+    let Some(positional) = site.positional else { return true };
+    // Not counted where a pass has made a keyword positional: the source's own list is gone.
+    if method.params.iter().any(|p| p.from_keyword) {
+        return true;
+    }
+    let count = |wanted: fn(&ParamKind) -> bool| method.params.iter().filter(|p| wanted(&p.ty_kind())).count();
+    let required = count(|k| matches!(k, ParamKind::Required));
+    let most = if count(|k| matches!(k, ParamKind::Rest)) > 0 { usize::MAX } else { required + count(|k| matches!(k, ParamKind::Optional)) };
+    let keywords = count(|k| matches!(k, ParamKind::Keyword { .. } | ParamKind::KeywordRest)) > 0;
+    let fits = |n: usize| (required..=most).contains(&n);
+    // Keywords given to a method that takes none are one more Hash, or nothing where a `**` is empty.
+    fits(positional) && (keywords || !site.group || site.keys.is_empty() || site.splat.is_some()) || !keywords && site.group && fits(positional + 1)
+}
+
 /// A hash of a site's argument and keyword types for bucketing repeats;
 /// equal sites hash equal, and a bucket is still compared exactly.
 fn site_shape_hash(site: &SendSite) -> u64 {
@@ -12863,7 +12909,7 @@ fn site_shape_hash(site: &SendSite) -> u64 {
         fixpoint_check::type_hash(t).hash(&mut h);
     }
     let kw = &site.3;
-    (kw.group, kw.anonymous_forward).hash(&mut h);
+    (kw.group, kw.positional, kw.anonymous_forward).hash(&mut h);
     for (k, t) in &kw.keys {
         k.as_str().hash(&mut h);
         fixpoint_check::type_hash(t).hash(&mut h);
@@ -14610,6 +14656,8 @@ fn called_targets(caller: &ClassId, sites: &[SendSite]) -> Vec<(ClassId, Symbol)
 struct SiteKeywords {
     /// The last argument is the keyword group (`k: v` or `**splat`).
     group: bool,
+    /// How many arguments are positional, where no splat or forwarded list hides the count.
+    positional: Option<usize>,
     /// Its `key: value` pairs, by name; empty when any key is not a
     /// literal symbol (a `**splat` included).
     keys: Vec<(Symbol, Ty)>,
@@ -14628,7 +14676,7 @@ struct SiteKeywords {
 impl SiteKeywords {
     /// Not `==`: which of the caller's parameters an argument is says nothing of what the callee takes.
     fn passes_as(&self, other: &Self) -> bool {
-        let of = |k: &Self| (k.group, k.anonymous_forward);
+        let of = |k: &Self| (k.group, k.positional, k.anonymous_forward);
         of(self) == of(other)
             && self.keys == other.keys
             && self.splat == other.splat
@@ -17760,7 +17808,7 @@ mod guessed_receiver_site_tests {
     use super::*;
 
     fn unknown_site(name: &str, args: Vec<Ty>, recv: SiteRecv) -> SendSite {
-        (unknown_receiver(), Symbol::from(name), args, SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false, forwarded: Vec::new(), loose: LooseArgs::default() }, recv, None)
+        (unknown_receiver(), Symbol::from(name), args, SiteKeywords { group: false, positional: None, keys: Vec::new(), splat: None, anonymous_forward: false, forwarded: Vec::new(), loose: LooseArgs::default() }, recv, None)
     }
 
     #[test]
@@ -18026,10 +18074,10 @@ mod site_cache_tests {
     #[test]
     fn called_targets_skips_self_unknown_and_repeats() {
         let site = |class: &str, method: &str| -> SendSite {
-            (ClassId(Symbol::from(class)), Symbol::from(method), Vec::new(), SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false, forwarded: Vec::new(), loose: LooseArgs::default() }, SiteRecv::Instance, None)
+            (ClassId(Symbol::from(class)), Symbol::from(method), Vec::new(), SiteKeywords { group: false, positional: None, keys: Vec::new(), splat: None, anonymous_forward: false, forwarded: Vec::new(), loose: LooseArgs::default() }, SiteRecv::Instance, None)
         };
         let caller = ClassId(Symbol::from("A"));
-        let sites = vec![site("A", "own"), site("B", "go"), site("B", "go"), site("C", "go"), (unknown_receiver(), Symbol::from("x"), Vec::new(), SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false, forwarded: Vec::new(), loose: LooseArgs::default() }, SiteRecv::Instance, None)];
+        let sites = vec![site("A", "own"), site("B", "go"), site("B", "go"), site("C", "go"), (unknown_receiver(), Symbol::from("x"), Vec::new(), SiteKeywords { group: false, positional: None, keys: Vec::new(), splat: None, anonymous_forward: false, forwarded: Vec::new(), loose: LooseArgs::default() }, SiteRecv::Instance, None)];
         let targets = called_targets(&caller, &sites);
         assert_eq!(targets, [(ClassId(Symbol::from("B")), Symbol::from("go")), (ClassId(Symbol::from("C")), Symbol::from("go"))]);
     }

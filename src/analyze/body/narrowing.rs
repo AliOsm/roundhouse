@@ -71,10 +71,10 @@ pub(super) enum NarrowPred {
     /// when false (either may have failed). `a || b`: both are false when
     /// false, nothing certain when true. Negation swaps the two lists.
     Compound { if_true: Vec<NarrowPred>, if_false: Vec<NarrowPred> },
-    /// `x.nil?` or `x == nil` — true in then, false in else.
-    IsNil(VarKey),
-    /// `!x.nil?` or `x != nil` — false in then, true in else.
-    IsNotNil(VarKey),
+    /// `x.nil?` (`via_eq: false`) or `x == nil` (`via_eq: true`) — true in then, false in else.
+    IsNil { key: VarKey, via_eq: bool },
+    /// `!x.nil?` (`via_eq: false`) or `x != nil` (`via_eq: true`) — false in then, true in else.
+    IsNotNil { key: VarKey, via_eq: bool },
     /// `x.is_a?(T)` — narrow to T in then, remove T from union in else.
     IsA(VarKey, Ty),
     /// `!x.is_a?(T)` — inverse.
@@ -136,14 +136,14 @@ pub(super) fn extract_narrowing_with(cond: &Expr, probe: &Probe) -> Option<Narro
         }
         ExprNode::Send { recv: Some(target), method, args, .. } => {
             match (method.as_str(), args.as_slice()) {
-                ("nil?", []) => var_key(target).map(NarrowPred::IsNil),
+                ("nil?", []) => var_key(target).map(|key| NarrowPred::IsNil { key, via_eq: false }),
                 ("present?", []) => var_key(target).map(NarrowPred::IsPresent),
                 ("blank?", []) => var_key(target).map(NarrowPred::IsBlank),
                 ("==", [arg]) if is_nil_lit(arg) => {
-                    var_key(target).map(NarrowPred::IsNil)
+                    var_key(target).map(|key| NarrowPred::IsNil { key, via_eq: true })
                 }
                 ("!=", [arg]) if is_nil_lit(arg) => {
-                    var_key(target).map(NarrowPred::IsNotNil)
+                    var_key(target).map(|key| NarrowPred::IsNotNil { key, via_eq: true })
                 }
                 ("is_a?" | "kind_of?" | "instance_of?", [arg]) => {
                     let key = var_key(target)?;
@@ -235,8 +235,8 @@ fn negate_pred(p: NarrowPred) -> NarrowPred {
         NarrowPred::Compound { if_true, if_false } => {
             NarrowPred::Compound { if_true: if_false, if_false: if_true }
         }
-        NarrowPred::IsNil(k) => NarrowPred::IsNotNil(k),
-        NarrowPred::IsNotNil(k) => NarrowPred::IsNil(k),
+        NarrowPred::IsNil { key, via_eq } => NarrowPred::IsNotNil { key, via_eq },
+        NarrowPred::IsNotNil { key, via_eq } => NarrowPred::IsNil { key, via_eq },
         NarrowPred::IsA(k, t) => NarrowPred::IsNotA(k, t),
         NarrowPred::IsNotA(k, t) => NarrowPred::IsA(k, t),
         NarrowPred::IsTruthy(k) => NarrowPred::IsFalsy(k),
@@ -369,9 +369,14 @@ fn class_name_to_ty(name: &Symbol, core: bool, path: &[Symbol]) -> Ty {
     }
 }
 
-pub(super) fn apply_narrowing(ctx: &Ctx, pred: &NarrowPred, then_branch: bool) -> Ctx {
+pub(super) fn apply_narrowing(
+    ctx: &Ctx,
+    pred: &NarrowPred,
+    then_branch: bool,
+    classes: &crate::det::HashMap<ClassId, super::ClassInfo>,
+) -> Ctx {
     let mut new_ctx = ctx.clone();
-    narrowings(pred, then_branch, &mut |key, narrow| {
+    narrowings(pred, then_branch, classes, &mut |key, narrow| {
         narrow_binding(&mut new_ctx, key, |current| narrow(current))
     });
     if let NarrowPred::IsA(VarKey::Local(name), Ty::Class { id, .. }) | NarrowPred::IsNotA(VarKey::Local(name), Ty::Class { id, .. }) = pred
@@ -389,10 +394,11 @@ pub(super) fn apply_narrowing(ctx: &Ctx, pred: &NarrowPred, then_branch: bool) -
 pub(super) fn narrow_locals(
     pred: &NarrowPred,
     then_branch: bool,
+    classes: &crate::det::HashMap<ClassId, super::ClassInfo>,
     current: &dyn Fn(&Symbol) -> Option<Ty>,
 ) -> crate::det::HashMap<Symbol, Ty> {
     let mut out = crate::det::HashMap::default();
-    narrowings(pred, then_branch, &mut |key, narrow| {
+    narrowings(pred, then_branch, classes, &mut |key, narrow| {
         if let VarKey::Local(name) = key {
             if let Some(ty) = out.get(name).cloned().or_else(|| current(name)) {
                 out.insert(name.clone(), narrow(&ty));
@@ -404,19 +410,25 @@ pub(super) fn narrow_locals(
 
 /// Each variable `pred` narrows on one side, in order, with the function
 /// from its type before to its type after.
-fn narrowings(pred: &NarrowPred, then_branch: bool, f: &mut dyn FnMut(&VarKey, &dyn Fn(&Ty) -> Ty)) {
+fn narrowings(
+    pred: &NarrowPred,
+    then_branch: bool,
+    classes: &crate::det::HashMap<ClassId, super::ClassInfo>,
+    f: &mut dyn FnMut(&VarKey, &dyn Fn(&Ty) -> Ty),
+) {
     match pred {
         NarrowPred::Compound { if_true, if_false } => {
             for p in if then_branch { if_true } else { if_false } {
-                narrowings(p, true, f);
+                narrowings(p, true, classes, f);
             }
         }
-        NarrowPred::IsNil(k) | NarrowPred::IsNotNil(k) => {
-            let is_is_nil = matches!(pred, NarrowPred::IsNil(_));
+        NarrowPred::IsNil { key: k, via_eq } | NarrowPred::IsNotNil { key: k, via_eq } => {
+            let is_is_nil = matches!(pred, NarrowPred::IsNil { .. });
             let narrow_to_nil = is_is_nil == then_branch;
+            let via_eq = *via_eq;
             f(k, &|current| {
                 if narrow_to_nil {
-                    Ty::Nil
+                    narrow_to_nil_ty(current, via_eq, classes)
                 } else {
                     remove_nil(current)
                 }
@@ -489,6 +501,100 @@ fn narrow_binding<F: FnOnce(&Ty) -> Ty>(ctx: &mut Ctx, key: &VarKey, f: F) {
     if let Some(current) = bindings.get(name).cloned() {
         let narrowed = f(&current);
         bindings.insert(name.clone(), narrowed);
+    }
+}
+
+/// Whether `ty` can validly answer `true` to `.nil?` (`via_eq == false`) or
+/// `== nil` (`via_eq == true`) at runtime without being `NilClass`.
+///
+/// Only `UserAgent::Version` (a ported value whose `#nil?` / `#== nil` return
+/// `true` for blank strings) and `app_declared` classes/modules defining
+/// `nil?` (for `.nil?`) or `==` / `nil?` (for `== nil`) opt in, walking
+/// `parent` and `includes` up to 32 hops.
+fn may_answer_nil(
+    ty: &Ty,
+    via_eq: bool,
+    classes: &crate::det::HashMap<ClassId, super::ClassInfo>,
+) -> bool {
+    match ty {
+        Ty::Nil => true,
+        Ty::Class { id, .. } => {
+            let nil_q = Symbol::from("nil?");
+            let eq = Symbol::from("==");
+            let mut queue = std::collections::VecDeque::from([(id.clone(), 0usize)]);
+            let mut seen: crate::det::HashSet<ClassId> = Default::default();
+            while let Some((cur, depth)) = queue.pop_front() {
+                if depth > 32 || !seen.insert(cur.clone()) {
+                    continue;
+                }
+                let trimmed = cur.0.as_str().trim_start_matches("::");
+                if trimmed == "UserAgent::Version" {
+                    return true;
+                }
+                let info = classes.get(&cur).or_else(|| {
+                    (trimmed != cur.0.as_str())
+                        .then(|| classes.get(&ClassId(Symbol::from(trimmed))))
+                        .flatten()
+                });
+                if let Some(info) = info {
+                    if info.app_declared {
+                        let defines_nil = info.instance_methods.contains_key(&nil_q)
+                            || info.source_instance_methods.contains(&nil_q);
+                        let defines_eq = via_eq
+                            && (info.instance_methods.contains_key(&eq)
+                                || info.source_instance_methods.contains(&eq));
+                        if defines_nil || defines_eq {
+                            return true;
+                        }
+                    }
+                    if depth < 32 {
+                        if let Some(parent) = &info.parent {
+                            queue.push_back((parent.clone(), depth + 1));
+                        }
+                        for inc in &info.includes {
+                            queue.push_back((inc.clone(), depth + 1));
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn collect_nil_variants(
+    ty: &Ty,
+    via_eq: bool,
+    classes: &crate::det::HashMap<ClassId, super::ClassInfo>,
+    out: &mut Vec<Ty>,
+) {
+    match ty {
+        Ty::Union { variants } => {
+            for v in variants {
+                collect_nil_variants(v, via_eq, classes, out);
+            }
+        }
+        other if may_answer_nil(other, via_eq, classes) => {
+            if !out.contains(other) {
+                out.push(other.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn narrow_to_nil_ty(
+    current: &Ty,
+    via_eq: bool,
+    classes: &crate::det::HashMap<ClassId, super::ClassInfo>,
+) -> Ty {
+    let mut kept = Vec::new();
+    collect_nil_variants(current, via_eq, classes, &mut kept);
+    if kept.is_empty() {
+        Ty::Nil
+    } else {
+        super::union_many(kept)
     }
 }
 

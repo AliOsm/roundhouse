@@ -64,8 +64,8 @@ end
 module ActionDispatch
   module ContentSecurityPolicyBuffer
     # The header in one buffer: the shared body's `out = out + …` builds a new String for every piece, four per
-    # directive (Campfire's policy: 12 per response, on every page and /up). The same pieces in the same order,
-    # each dynamic source and the nonce resolved as there.
+    # directive. The same pieces in the same order, each boolean directive, raw directive, dynamic source,
+    # validation and nonce resolved as in the shared runtime.
     def build_in(controller, nonce, nonce_directives)
       n = @names.length
       return "" if n == 0
@@ -74,9 +74,20 @@ module ActionDispatch
       while i < n
         out << "; " if i > 0
         name = @names[i].to_s
-        out << name << " " << join_sources(resolve_sources(@values[i], controller))
-        # `+` takes a nonce through `to_str` and refuses anything else; `<<` would write an Integer as a character.
-        out << " 'nonce-" << (nonce.is_a?(String) ? nonce : +"" + nonce) << "'" if !nonce.nil? && nonce_directives.include?(name)
+        if @is_bool[i]
+          out << name
+        else
+          vals = @values[i]
+          resolved = if @is_raw[i] && raw_synced?(@raw_values[i], vals)
+            resolve_raw_sources(@raw_values[i], controller)
+          else
+            resolve_sources(vals, controller)
+          end
+          validate_sources(name, resolved)
+          out << name << " " << join_sources(resolved)
+          # `+` takes a nonce through `to_str` and refuses anything else; `<<` would write an Integer as a character.
+          out << " 'nonce-" << (nonce.is_a?(String) ? nonce : +"" + nonce) << "'" if !nonce.nil? && nonce_directives.include?(name)
+        end
         i += 1
       end
       out

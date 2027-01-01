@@ -1,0 +1,283 @@
+class Redis
+  def initialize: (?untyped options, **untyped) -> void
+  def id: () -> String
+  def close: () -> nil
+  def disconnect!: () -> nil
+  def connected?: () -> bool
+  def connection: () -> Hash[Symbol, untyped]
+  def with: [T] () { (Redis) -> T } -> T
+  def pipelined: (?exception: untyped) { (Redis::PipelinedConnection) -> untyped } -> Array[untyped]
+  def multi: () { (Redis::PipelinedConnection) -> untyped } -> Array[untyped]?
+  def watch: (*untyped keys) ?{ (Redis) -> untyped } -> untyped
+  def unwatch: () -> String
+  def script: (untyped subcommand, *untyped args) -> untyped
+  def mapped_mget: (*untyped keys) -> Hash[untyped, String?]
+  def mapped_hmget: (untyped key, *untyped fields) -> Hash[untyped, String?]
+  def blpop: (*untyped keys, ?timeout: untyped) -> Array[String]?
+  def brpop: (*untyped keys, ?timeout: untyped) -> Array[String]?
+  def scan: (untyped cursor, ?match: untyped, ?count: untyped, ?type: untyped) -> [String, Array[String]]
+  def sscan: (untyped key, untyped cursor, ?match: untyped, ?count: untyped) -> [String, Array[String]]
+  def hscan: (untyped key, untyped cursor, ?match: untyped, ?count: untyped) -> [String, Array[[String, String]]]
+  def zscan: (untyped key, untyped cursor, ?match: untyped, ?count: untyped) -> [String, Array[[String, Float]]]
+  def scan_each: (?match: untyped, ?count: untyped, ?type: untyped) ?{ (String) -> untyped } -> Array[String]
+  def sscan_each: (untyped key, ?match: untyped, ?count: untyped) ?{ (String) -> untyped } -> Array[String]
+  def hscan_each: (untyped key, ?match: untyped, ?count: untyped) ?{ ([String, String]) -> untyped } -> Array[[String, String]]
+  def zscan_each: (untyped key, ?match: untyped, ?count: untyped) ?{ ([String, Float]) -> untyped } -> Array[[String, Float]]
+  def subscribe: (*untyped channels) { (Redis::Subscription) -> untyped } -> nil
+  def psubscribe: (*untyped patterns) { (Redis::Subscription) -> untyped } -> nil
+  def subscribed?: () -> bool
+  def unsubscribe: (*untyped channels) -> nil
+  def punsubscribe: (*untyped patterns) -> nil
+  def call: (*untyped command) -> untyped
+  def ping: (?untyped message) -> String
+  def echo: (untyped value) -> String
+  def select: (untyped db) -> String
+  def flushdb: (?untyped options) -> String
+  def flushall: (?untyped options) -> String
+  def dbsize: () -> Integer
+  def info: (?untyped section) -> Hash[String, untyped]
+  def set: (untyped key, untyped value, ?ex: untyped, ?px: untyped, ?exat: untyped, ?pxat: untyped, ?nx: untyped, ?xx: untyped, ?keepttl: untyped, ?get: untyped) -> (String | bool)?
+  def get: (untyped key) -> String?
+  def setex: (untyped key, untyped ttl, untyped value) -> String
+  def psetex: (untyped key, untyped ttl, untyped value) -> String
+  def setnx: (untyped key, untyped value) -> bool
+  def getset: (untyped key, untyped value) -> String?
+  def getdel: (untyped key) -> String?
+  def getex: (untyped key, ?ex: untyped, ?px: untyped, ?exat: untyped, ?pxat: untyped, ?persist: untyped) -> String?
+  def incr: (untyped key) -> Integer
+  def incrby: (untyped key, untyped by) -> Integer
+  def incrbyfloat: (untyped key, untyped by) -> Float
+  def decr: (untyped key) -> Integer
+  def decrby: (untyped key, untyped by) -> Integer
+  def append: (untyped key, untyped value) -> Integer
+  def strlen: (untyped key) -> Integer
+  def getrange: (untyped key, untyped first, untyped last) -> String
+  def setrange: (untyped key, untyped offset, untyped value) -> Integer
+  def mset: (*untyped args) -> String
+  def mapped_mset: (untyped hash) -> String
+  def msetnx: (*untyped args) -> bool
+  def mget: (*untyped keys) -> Array[String?]
+  def setbit: (untyped key, untyped offset, untyped value) -> Integer
+  def getbit: (untyped key, untyped offset) -> Integer
+  def bitcount: (untyped key, ?untyped first, ?untyped last) -> Integer
+  def del: (*untyped keys) -> Integer
+  def unlink: (*untyped keys) -> Integer
+  def exists: (*untyped keys) -> Integer
+  def exists?: (*untyped keys) -> bool
+  def expire: (untyped key, untyped seconds, ?nx: untyped, ?xx: untyped, ?gt: untyped, ?lt: untyped) -> bool
+  def pexpire: (untyped key, untyped milliseconds, ?nx: untyped, ?xx: untyped, ?gt: untyped, ?lt: untyped) -> bool
+  def expireat: (untyped key, untyped time, ?nx: untyped, ?xx: untyped, ?gt: untyped, ?lt: untyped) -> bool
+  def persist: (untyped key) -> bool
+  def ttl: (untyped key) -> Integer
+  def pttl: (untyped key) -> Integer
+  def type: (untyped key) -> String
+  def rename: (untyped from, untyped to) -> String
+  def renamenx: (untyped from, untyped to) -> bool
+  def keys: (?untyped pattern) -> Array[String]
+  def randomkey: () -> String?
+  def lpush: (untyped key, untyped value) -> Integer
+  def rpush: (untyped key, untyped value) -> Integer
+  def lpushx: (untyped key, untyped value) -> Integer
+  def rpushx: (untyped key, untyped value) -> Integer
+  def lpop: (untyped key, ?untyped count) -> untyped
+  def rpop: (untyped key, ?untyped count) -> untyped
+  def llen: (untyped key) -> Integer
+  def lindex: (untyped key, untyped index) -> String?
+  def lrange: (untyped key, untyped first, untyped last) -> Array[String]
+  def ltrim: (untyped key, untyped first, untyped last) -> String
+  def lrem: (untyped key, untyped count, untyped value) -> Integer
+  def lset: (untyped key, untyped index, untyped value) -> String
+  def linsert: (untyped key, untyped where, untyped pivot, untyped value) -> Integer
+  def rpoplpush: (untyped from, untyped to) -> String?
+  def lmove: (untyped from, untyped to, untyped where_from, untyped where_to) -> String?
+  def sadd: (untyped key, *untyped members) -> Integer
+  def sadd?: (untyped key, *untyped members) -> bool
+  def srem: (untyped key, *untyped members) -> Integer
+  def srem?: (untyped key, *untyped members) -> bool
+  def smembers: (untyped key) -> Array[String]
+  def sismember: (untyped key, untyped member) -> bool
+  def smismember: (untyped key, *untyped members) -> Array[bool]
+  def scard: (untyped key) -> Integer
+  def spop: (untyped key, ?untyped count) -> untyped
+  def srandmember: (untyped key, ?untyped count) -> untyped
+  def smove: (untyped from, untyped to, untyped member) -> bool
+  def sinter: (*untyped keys) -> Array[String]
+  def sunion: (*untyped keys) -> Array[String]
+  def sdiff: (*untyped keys) -> Array[String]
+  def sinterstore: (untyped destination, *untyped keys) -> Integer
+  def sunionstore: (untyped destination, *untyped keys) -> Integer
+  def sdiffstore: (untyped destination, *untyped keys) -> Integer
+  def hset: (untyped key, *untyped attrs) -> Integer
+  def hsetnx: (untyped key, untyped field, untyped value) -> bool
+  def hmset: (untyped key, *untyped attrs) -> String
+  def mapped_hmset: (untyped key, untyped hash) -> String
+  def hget: (untyped key, untyped field) -> String?
+  def hmget: (untyped key, *untyped fields) -> Array[String?]
+  def hgetall: (untyped key) -> Hash[String, String]
+  def hdel: (untyped key, *untyped fields) -> Integer
+  def hlen: (untyped key) -> Integer
+  def hkeys: (untyped key) -> Array[String]
+  def hvals: (untyped key) -> Array[String]
+  def hexists: (untyped key, untyped field) -> bool
+  def hincrby: (untyped key, untyped field, untyped by) -> Integer
+  def hincrbyfloat: (untyped key, untyped field, untyped by) -> Float
+  def zadd: (untyped key, *untyped args, ?nx: untyped, ?xx: untyped, ?lt: untyped, ?gt: untyped, ?ch: untyped, ?incr: untyped) -> (Float? | Integer | bool)
+  def zincrby: (untyped key, untyped by, untyped member) -> Float
+  def zrem: (untyped key, untyped member) -> (Integer | bool)
+  def zscore: (untyped key, untyped member) -> Float?
+  def zmscore: (untyped key, *untyped members) -> Array[Float?]
+  def zcard: (untyped key) -> Integer
+  def zcount: (untyped key, untyped min, untyped max) -> Integer
+  def zrank: (untyped key, untyped member) -> Integer?
+  def zrevrank: (untyped key, untyped member) -> Integer?
+  def zrange: (untyped key, untyped first, untyped last, ?byscore: untyped, ?by_score: untyped, ?bylex: untyped, ?by_lex: untyped, ?rev: untyped, ?limit: untyped, ?withscores: untyped, ?with_scores: untyped) -> (Array[String] | Array[[String, Float]])
+  def zrevrange: (untyped key, untyped first, untyped last, ?withscores: untyped, ?with_scores: untyped) -> (Array[String] | Array[[String, Float]])
+  def zrangebyscore: (untyped key, untyped min, untyped max, ?withscores: untyped, ?with_scores: untyped, ?limit: untyped) -> (Array[String] | Array[[String, Float]])
+  def zrevrangebyscore: (untyped key, untyped max, untyped min, ?withscores: untyped, ?with_scores: untyped, ?limit: untyped) -> (Array[String] | Array[[String, Float]])
+  def zremrangebyscore: (untyped key, untyped min, untyped max) -> Integer
+  def zremrangebyrank: (untyped key, untyped first, untyped last) -> Integer
+  def zpopmin: (untyped key, ?untyped count) -> (Array[[String, Float]] | [String, Float]?)
+  def zpopmax: (untyped key, ?untyped count) -> (Array[[String, Float]] | [String, Float]?)
+  def zunionstore: (untyped destination, untyped keys, ?weights: untyped, ?aggregate: untyped) -> Integer
+  def zinterstore: (untyped destination, untyped keys, ?weights: untyped, ?aggregate: untyped) -> Integer
+  def pfadd: (untyped key, untyped member) -> bool
+  def pfcount: (*untyped keys) -> Integer
+  def publish: (untyped channel, untyped message) -> Integer
+  def eval: (untyped script, *untyped args, ?keys: untyped, ?argv: untyped) -> untyped
+  def evalsha: (untyped sha, *untyped args, ?keys: untyped, ?argv: untyped) -> untyped
+end
+
+class Redis::PipelinedConnection
+  def pipelined: () { (Redis::PipelinedConnection) -> untyped } -> untyped
+  def multi: () { (Redis::PipelinedConnection) -> untyped } -> untyped
+  def call: (*untyped command) -> Redis::Future
+  def ping: (?untyped message) -> Redis::Future
+  def echo: (untyped value) -> Redis::Future
+  def select: (untyped db) -> Redis::Future
+  def flushdb: (?untyped options) -> Redis::Future
+  def flushall: (?untyped options) -> Redis::Future
+  def dbsize: () -> Redis::Future
+  def info: (?untyped section) -> Redis::Future
+  def set: (untyped key, untyped value, ?ex: untyped, ?px: untyped, ?exat: untyped, ?pxat: untyped, ?nx: untyped, ?xx: untyped, ?keepttl: untyped, ?get: untyped) -> Redis::Future
+  def get: (untyped key) -> Redis::Future
+  def setex: (untyped key, untyped ttl, untyped value) -> Redis::Future
+  def psetex: (untyped key, untyped ttl, untyped value) -> Redis::Future
+  def setnx: (untyped key, untyped value) -> Redis::Future
+  def getset: (untyped key, untyped value) -> Redis::Future
+  def getdel: (untyped key) -> Redis::Future
+  def getex: (untyped key, ?ex: untyped, ?px: untyped, ?exat: untyped, ?pxat: untyped, ?persist: untyped) -> Redis::Future
+  def incr: (untyped key) -> Redis::Future
+  def incrby: (untyped key, untyped by) -> Redis::Future
+  def incrbyfloat: (untyped key, untyped by) -> Redis::Future
+  def decr: (untyped key) -> Redis::Future
+  def decrby: (untyped key, untyped by) -> Redis::Future
+  def append: (untyped key, untyped value) -> Redis::Future
+  def strlen: (untyped key) -> Redis::Future
+  def getrange: (untyped key, untyped first, untyped last) -> Redis::Future
+  def setrange: (untyped key, untyped offset, untyped value) -> Redis::Future
+  def mset: (*untyped args) -> Redis::Future
+  def mapped_mset: (untyped hash) -> Redis::Future
+  def msetnx: (*untyped args) -> Redis::Future
+  def mget: (*untyped keys) -> Redis::Future
+  def setbit: (untyped key, untyped offset, untyped value) -> Redis::Future
+  def getbit: (untyped key, untyped offset) -> Redis::Future
+  def bitcount: (untyped key, ?untyped first, ?untyped last) -> Redis::Future
+  def del: (*untyped keys) -> Redis::Future
+  def unlink: (*untyped keys) -> Redis::Future
+  def exists: (*untyped keys) -> Redis::Future
+  def exists?: (*untyped keys) -> Redis::Future
+  def expire: (untyped key, untyped seconds, ?nx: untyped, ?xx: untyped, ?gt: untyped, ?lt: untyped) -> Redis::Future
+  def pexpire: (untyped key, untyped milliseconds, ?nx: untyped, ?xx: untyped, ?gt: untyped, ?lt: untyped) -> Redis::Future
+  def expireat: (untyped key, untyped time, ?nx: untyped, ?xx: untyped, ?gt: untyped, ?lt: untyped) -> Redis::Future
+  def persist: (untyped key) -> Redis::Future
+  def ttl: (untyped key) -> Redis::Future
+  def pttl: (untyped key) -> Redis::Future
+  def type: (untyped key) -> Redis::Future
+  def rename: (untyped from, untyped to) -> Redis::Future
+  def renamenx: (untyped from, untyped to) -> Redis::Future
+  def keys: (?untyped pattern) -> Redis::Future
+  def randomkey: () -> Redis::Future
+  def lpush: (untyped key, untyped value) -> Redis::Future
+  def rpush: (untyped key, untyped value) -> Redis::Future
+  def lpushx: (untyped key, untyped value) -> Redis::Future
+  def rpushx: (untyped key, untyped value) -> Redis::Future
+  def lpop: (untyped key, ?untyped count) -> Redis::Future
+  def rpop: (untyped key, ?untyped count) -> Redis::Future
+  def llen: (untyped key) -> Redis::Future
+  def lindex: (untyped key, untyped index) -> Redis::Future
+  def lrange: (untyped key, untyped first, untyped last) -> Redis::Future
+  def ltrim: (untyped key, untyped first, untyped last) -> Redis::Future
+  def lrem: (untyped key, untyped count, untyped value) -> Redis::Future
+  def lset: (untyped key, untyped index, untyped value) -> Redis::Future
+  def linsert: (untyped key, untyped where, untyped pivot, untyped value) -> Redis::Future
+  def rpoplpush: (untyped from, untyped to) -> Redis::Future
+  def lmove: (untyped from, untyped to, untyped where_from, untyped where_to) -> Redis::Future
+  def sadd: (untyped key, *untyped members) -> Redis::Future
+  def sadd?: (untyped key, *untyped members) -> Redis::Future
+  def srem: (untyped key, *untyped members) -> Redis::Future
+  def srem?: (untyped key, *untyped members) -> Redis::Future
+  def smembers: (untyped key) -> Redis::Future
+  def sismember: (untyped key, untyped member) -> Redis::Future
+  def smismember: (untyped key, *untyped members) -> Redis::Future
+  def scard: (untyped key) -> Redis::Future
+  def spop: (untyped key, ?untyped count) -> Redis::Future
+  def srandmember: (untyped key, ?untyped count) -> Redis::Future
+  def smove: (untyped from, untyped to, untyped member) -> Redis::Future
+  def sinter: (*untyped keys) -> Redis::Future
+  def sunion: (*untyped keys) -> Redis::Future
+  def sdiff: (*untyped keys) -> Redis::Future
+  def sinterstore: (untyped destination, *untyped keys) -> Redis::Future
+  def sunionstore: (untyped destination, *untyped keys) -> Redis::Future
+  def sdiffstore: (untyped destination, *untyped keys) -> Redis::Future
+  def hset: (untyped key, *untyped attrs) -> Redis::Future
+  def hsetnx: (untyped key, untyped field, untyped value) -> Redis::Future
+  def hmset: (untyped key, *untyped attrs) -> Redis::Future
+  def mapped_hmset: (untyped key, untyped hash) -> Redis::Future
+  def hget: (untyped key, untyped field) -> Redis::Future
+  def hmget: (untyped key, *untyped fields) -> Redis::Future
+  def hgetall: (untyped key) -> Redis::Future
+  def hdel: (untyped key, *untyped fields) -> Redis::Future
+  def hlen: (untyped key) -> Redis::Future
+  def hkeys: (untyped key) -> Redis::Future
+  def hvals: (untyped key) -> Redis::Future
+  def hexists: (untyped key, untyped field) -> Redis::Future
+  def hincrby: (untyped key, untyped field, untyped by) -> Redis::Future
+  def hincrbyfloat: (untyped key, untyped field, untyped by) -> Redis::Future
+  def zadd: (untyped key, *untyped args, ?nx: untyped, ?xx: untyped, ?lt: untyped, ?gt: untyped, ?ch: untyped, ?incr: untyped) -> Redis::Future
+  def zincrby: (untyped key, untyped by, untyped member) -> Redis::Future
+  def zrem: (untyped key, untyped member) -> Redis::Future
+  def zscore: (untyped key, untyped member) -> Redis::Future
+  def zmscore: (untyped key, *untyped members) -> Redis::Future
+  def zcard: (untyped key) -> Redis::Future
+  def zcount: (untyped key, untyped min, untyped max) -> Redis::Future
+  def zrank: (untyped key, untyped member) -> Redis::Future
+  def zrevrank: (untyped key, untyped member) -> Redis::Future
+  def zrange: (untyped key, untyped first, untyped last, ?byscore: untyped, ?by_score: untyped, ?bylex: untyped, ?by_lex: untyped, ?rev: untyped, ?limit: untyped, ?withscores: untyped, ?with_scores: untyped) -> Redis::Future
+  def zrevrange: (untyped key, untyped first, untyped last, ?withscores: untyped, ?with_scores: untyped) -> Redis::Future
+  def zrangebyscore: (untyped key, untyped min, untyped max, ?withscores: untyped, ?with_scores: untyped, ?limit: untyped) -> Redis::Future
+  def zrevrangebyscore: (untyped key, untyped max, untyped min, ?withscores: untyped, ?with_scores: untyped, ?limit: untyped) -> Redis::Future
+  def zremrangebyscore: (untyped key, untyped min, untyped max) -> Redis::Future
+  def zremrangebyrank: (untyped key, untyped first, untyped last) -> Redis::Future
+  def zpopmin: (untyped key, ?untyped count) -> Redis::Future
+  def zpopmax: (untyped key, ?untyped count) -> Redis::Future
+  def zunionstore: (untyped destination, untyped keys, ?weights: untyped, ?aggregate: untyped) -> Redis::Future
+  def zinterstore: (untyped destination, untyped keys, ?weights: untyped, ?aggregate: untyped) -> Redis::Future
+  def pfadd: (untyped key, untyped member) -> Redis::Future
+  def pfcount: (*untyped keys) -> Redis::Future
+  def publish: (untyped channel, untyped message) -> Redis::Future
+  def eval: (untyped script, *untyped args, ?keys: untyped, ?argv: untyped) -> Redis::Future
+  def evalsha: (untyped sha, *untyped args, ?keys: untyped, ?argv: untyped) -> Redis::Future
+end
+
+class Redis::Future
+  def value: () -> untyped
+end
+
+class Redis::Subscription
+  def subscribe: () { (String, Integer) -> untyped } -> untyped
+  def message: () { (String, String) -> untyped } -> untyped
+  def unsubscribe: () { (String, Integer) -> untyped } -> untyped
+  def psubscribe: () { (String, Integer) -> untyped } -> untyped
+  def pmessage: () { (String, String, String) -> untyped } -> untyped
+  def punsubscribe: () { (String, Integer) -> untyped } -> untyped
+end

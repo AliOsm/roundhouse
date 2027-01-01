@@ -60,7 +60,7 @@ fn const_name(e: &Expr) -> Option<String> {
 fn each_body<'a>(app: &'a App, f: &mut impl FnMut(Option<&crate::ident::ClassId>, &Expr)) {
     crate::lower::for_each_owned_hook_body_ref(app, f);
     for tm in &app.test_modules {
-        for body in tm.tests.iter().map(|t| &t.body).chain(tm.setup.iter()).chain(tm.helpers.iter().map(|h| &h.body)) {
+        for body in tm.tests.iter().map(|t| &t.body).chain(tm.setup.iter()).chain(tm.helpers.iter().map(|h| &h.body)).chain(tm.helpers.iter().flat_map(|h| h.params.iter().filter_map(|p| p.default.as_ref()))) {
             f(None, body);
         }
     }

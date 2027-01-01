@@ -312,6 +312,7 @@ func main() {\n\
         // field-or-method choice: a view's 0-arg read of another record's
         // method is a call only when the type has it as a method.
         expr::set_all_model_methods(model_go_methods(&lowered_models));
+        expr::set_all_model_fields(model_go_fields(&lowered_models, units.iter().flat_map(|u| u.classes.iter()).find(|c| c.name.0.as_str() == "ActiveRecord::Base")));
 
         // Controllers are lowered next so we can build the variadic-
         // ctor registry across the full set (runtime + models +
@@ -321,13 +322,19 @@ func main() {\n\
         let model_extras: Vec<(crate::ident::ClassId, crate::analyze::ClassInfo)> =
             model_registry.into_iter().collect();
         let assocs = crate::lower::model_associations::compute_association_graph(app);
-        let controller_lcs = crate::lower::controller_to_library::lower_controllers_with_arel_views_and_assocs(
+        let route_slugs = crate::lower::route_slugs::RouteSlugs::of(app);
+        let controller_lcs = crate::lower::controller_to_library::lower_controllers_with_arel_views_assocs_and_routes(
             &app.controllers,
             model_extras.clone(),
-            Some(&app.schema),
-            &app.views,
-            &assocs,
-            crate::lower::route_slugs::RouteSlugs::of(app).as_ref(),
+            crate::lower::controller_to_library::LowerControllerOptions {
+                schema: Some(&app.schema),
+                views: &app.views,
+                assocs: &assocs,
+                route_id_segments: route_slugs.as_ref().map(|slugs| &slugs.segments),
+                route_slugs: route_slugs.as_ref(),
+                app_defines_fields: Some(crate::lower::view_to_library::app_defines_fields_helper(app)),
+                ..Default::default()
+            },
         );
         // Pass the lowered models as the callee-registry extras so
         // cross-class calls like `Post.find(params[:id])` in a
@@ -1339,6 +1346,25 @@ fn model_go_methods(models: &[crate::dialect::LibraryClass]) -> Vec<(String, Str
             parent = p.parent.as_ref().and_then(|q| by_name.get(q.0.as_str()));
         }
         out.extend(names.into_iter().map(|m| (lc.name.0.as_str().to_string(), m)));
+    }
+    out
+}
+
+/// `(Model path, field)` for every field a model's Go struct has: its own,
+/// its parent models' and the runtime `base`'s.
+fn model_go_fields(models: &[crate::dialect::LibraryClass], base: Option<&crate::dialect::LibraryClass>) -> Vec<(String, String)> {
+    let by_name: crate::det::HashMap<&str, &crate::dialect::LibraryClass> =
+        models.iter().map(|lc| (lc.name.0.as_str(), lc)).collect();
+    let base_fields = base.map(library::emitted_fields).unwrap_or_default();
+    let mut out = Vec::new();
+    for lc in models {
+        out.extend(base_fields.iter().map(|f| (lc.name.0.as_str().to_string(), f.clone())));
+        let mut seen = std::collections::BTreeSet::new();
+        let mut class = Some(lc);
+        while let Some(c) = class.filter(|c| seen.insert(c.name.0.as_str())) {
+            out.extend(library::emitted_fields(c).into_iter().map(|f| (lc.name.0.as_str().to_string(), f)));
+            class = c.parent.as_ref().and_then(|p| by_name.get(p.0.as_str()).copied());
+        }
     }
     out
 }

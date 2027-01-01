@@ -1695,9 +1695,20 @@ fn every_runtime_method_body_concretely_typed() {
     // or nil, and which one decides whether it is written.
     // MEASURED 1722 with `Integer#cast`'s `value.to_i` (active_record/types.rb), +1: past `return nil unless value.respond_to?(:to_i)` the
     // value is of a class the inference has not seen, as in the branch of an `if` that asks the same.
+    // MEASURED 1731 on `Rack::Utils.parse_nested_query` & `&unescaper` (rack_utils.rb 1 -> 11, +10 on main's 1721):
+    // `parse_nested_query` builds arbitrarily nested Hashes/Arrays (`Hash[String, untyped]`),
+    // `parse_query`'s `&unescaper` yields caller-defined values, `encoding_name` reads `String#encoding.name`,
+    // and `param_type_error` reports the conflicting value's class name.
     // MEASURED 1728 with `touch_at` (connection.rb), +6: a splat hands it names and lists of them, and `time:` is a Time, a Date,
     // text or nil.
-    const CEILING: usize = 1728;
+    // MEASURED 1750 with `UserAgent::Version` (user_agent.rb), +22: its polymorphic boundary parameters
+    // (`initialize`, `eql?`, `==`, `<=>`, `<`, `<=`, `>`, `>=`, `between?`, `compare_or_raise`, `cmperr_target`)
+    // accept any Ruby value (`Version`, `String`, `nil`, `ParamValue`, or non-comparable types raising `ArgumentError`),
+    // matching `Mime::Type#==`/`eql?` and `ActiveSupport::Duration` comparisons.
+    // MEASURED 1732 with `ActionDispatch::ContentSecurityPolicy` full directive API and dynamic source mapping (+4 in
+    // action_dispatch/content_security_policy.rb over main 671c482d1's 1728): `apply_mapping_value` and `report_uri` accept
+    // arbitrary source values to map Symbols/Strings or reject invalid values as Rails does. The ceiling is the measure.
+    const CEILING: usize = 1763;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

@@ -572,11 +572,32 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // partial read out as `no known method parse on Class {
     // UserAgent }`.
     let user_agent_ty = Ty::Class { id: ClassId(Symbol::from("UserAgent")), args: vec![].into() };
+    let user_agent_version_ty = Ty::Class { id: ClassId(Symbol::from("UserAgent::Version")), args: vec![].into() };
     register_stdlib_class(classes, "UserAgent", &[
         ("parse", user_agent_ty.clone()),
     ], &[
         ("browser", Ty::Str), ("platform", Ty::Str), ("version", Ty::Str),
-        ("os", Ty::Str),
+        ("os", Ty::Str), ("bot?", Ty::Bool),
+    ]);
+    // `UserAgent::Version` matches `runtime/ruby/user_agent.rbs` verbatim.
+    // `clamp` is intentionally omitted (unsupported); `!=` resolves via
+    // `universal_method`.
+    register_stdlib_class(classes, "UserAgent::Version", &[
+        ("new", user_agent_version_ty),
+    ], &[
+        ("nil?", Ty::Bool),
+        ("to_a", Ty::Array { elem: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Int, Ty::Str].into() }) }),
+        ("to_str", Ty::Str),
+        ("to_s", Ty::Str),
+        ("inspect", Ty::Str),
+        ("eql?", Ty::Bool),
+        ("==", Ty::Bool),
+        ("<=>", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        ("<", Ty::Bool),
+        ("<=", Ty::Bool),
+        (">", Ty::Bool),
+        (">=", Ty::Bool),
+        ("between?", Ty::Bool),
     ]);
     register_stdlib_class(classes, "PlatformAgent", &[], &[
         ("browser", Ty::Str), ("version", Ty::Str), ("os", Ty::Str),
@@ -1029,11 +1050,34 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     let q_pair = Ty::Tuple {
         elems: vec![Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }, Ty::Float].into(),
     };
+    let query_val = Ty::Union {
+        variants: vec![
+            Ty::Str,
+            Ty::Array { elem: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }) },
+            Ty::Nil,
+        ]
+        .into(),
+    };
+    let parsed_query = Ty::Hash {
+        key: std::sync::Arc::new(Ty::Str),
+        value: std::sync::Arc::new(query_val),
+    };
+    let nested_query = Ty::Hash {
+        key: std::sync::Arc::new(Ty::Str),
+        value: std::sync::Arc::new(Ty::Untyped),
+    };
     register_stdlib_class(classes, "Rack::Utils", &[
+        ("status_code", Ty::Int),
         ("q_values", Ty::Array { elem: std::sync::Arc::new(q_pair) }),
         ("select_best_encoding", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
         ("unescape_path", Ty::Str),
         ("escape_html", Ty::Str),
+        ("escape", Ty::Str),
+        ("unescape", Ty::Str),
+        ("parse_query", parsed_query),
+        ("parse_nested_query", nested_query),
+        ("build_query", Ty::Str),
+        ("secure_compare", Ty::Bool),
     ], &[]);
     // `Rack::BodyProxy`, ported into `runtime/ruby/rack_body_proxy.rb` (the rack gem's own on the ruby family): the
     // body a middleware hands up, its block run once the server closes it.
@@ -1379,11 +1423,27 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("Rack::Multipart::Error", "StandardError"),
         ("Rack::Multipart::MultipartPartLimitError", "Errno::EMFILE"),
         ("Rack::Multipart::MultipartTotalPartLimitError", "StandardError"),
+        // rack 3.2's `Rack::QueryParser` error classes (each includes `Rack::BadRequest`)
+        // and Rack's standard `Rack::Utils::*` aliases. Registered as class entries rather
+        // than `Rack::Utils.constants` so `rescue`, `is_a?` narrowing (`const_to_ty`), and
+        // subclassing all resolve cleanly without redundant constant-table duplication.
+        ("Rack::QueryParser::ParameterTypeError", "TypeError"),
+        ("Rack::QueryParser::InvalidParameterError", "ArgumentError"),
+        ("Rack::QueryParser::QueryLimitError", "RangeError"),
+        ("Rack::QueryParser::ParamsTooDeepError", "Rack::QueryParser::QueryLimitError"),
+        ("Rack::Utils::ParameterTypeError", "Rack::QueryParser::ParameterTypeError"),
+        ("Rack::Utils::InvalidParameterError", "Rack::QueryParser::InvalidParameterError"),
+        ("Rack::Utils::ParamsTooDeepError", "Rack::QueryParser::QueryLimitError"),
     ] {
         register_stdlib_class(classes, exc, &[], &exception_surface);
         classes.entry(ClassId(Symbol::from(exc))).or_default().parent =
             Some(ClassId(Symbol::from(parent)));
     }
+    // `Rack::QueryParser` — class owning Rack 3's query-parser error hierarchy.
+    // Kept with `is_module = false` (a class in Rack) and `gem_boundary = false`
+    // (avoiding the `via_undeclared` subclass escape hatch); constructing or
+    // subclassing it is refused in `diagnostics::query_parser_uses` and `send.rs`.
+    classes.entry(ClassId(Symbol::from("Rack::QueryParser"))).or_default();
     // `Rack::BadRequest` — marker module included by Rack 3's multipart and
     // query-parser errors (`rescue Rack::BadRequest => error`).
     register_stdlib_class(classes, "Rack::BadRequest", &[], &exception_surface);
@@ -1405,6 +1465,13 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         "Rack::Multipart::BoundaryTooLongError",
         "Rack::Multipart::MultipartPartLimitError",
         "Rack::Multipart::MultipartTotalPartLimitError",
+        "Rack::QueryParser::ParameterTypeError",
+        "Rack::QueryParser::InvalidParameterError",
+        "Rack::QueryParser::QueryLimitError",
+        "Rack::QueryParser::ParamsTooDeepError",
+        "Rack::Utils::ParameterTypeError",
+        "Rack::Utils::InvalidParameterError",
+        "Rack::Utils::ParamsTooDeepError",
     ] {
         classes
             .entry(ClassId(Symbol::from(exc)))
@@ -1465,6 +1532,21 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         classes.entry(ClassId(Symbol::from(exc))).or_default().parent =
             Some(ClassId(Symbol::from(parent)));
     }
+    // `Arel::Visitors::UnsupportedVisitError` (`arel_predicates.rb` on the
+    // Ruby/JRuby overlay): inherits directly from `StandardError` in Rails
+    // (not `Arel::ArelError`), raised when `InfixOperation#to_sql` visits an
+    // unsupported scalar operand.
+    classes.entry(ClassId(Symbol::from("Arel::Visitors"))).or_default().is_module = true;
+    register_stdlib_class(
+        classes,
+        "Arel::Visitors::UnsupportedVisitError",
+        &[],
+        &exception_surface,
+    );
+    classes
+        .entry(ClassId(Symbol::from("Arel::Visitors::UnsupportedVisitError")))
+        .or_default()
+        .parent = Some(ClassId(Symbol::from("StandardError")));
     // `rescue Errno::ENOENT` / `Errno::EIO`: every Errno class that both
     // CRuby (on every POSIX platform) and Spinel's runtime define. The
     // lookup is by exact name, so the family is registered whole.
@@ -1829,11 +1911,32 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("to_s", Ty::Str), ("to_str", Ty::Str), ("inspect", Ty::Str),
         ("ref", Ty::Union { variants: vec![Ty::Sym, Ty::Str].into() }),
         ("hash", Ty::Int), ("==", Ty::Bool), ("eql?", Ty::Bool),
+        ("all?", Ty::Bool),
     ]);
     // `html?`, `json?`, …: one predicate per registered symbol, as `runtime/ruby/mime.rb` spells them out.
     for format in MIME_PREDICATES {
         classes.entry(ClassId(Symbol::from("Mime::Type"))).or_default().instance_methods.insert(Symbol::from(format!("{format}?")), Ty::Bool);
     }
+    register_stdlib_class(classes, "Mime::AllType", &[], &[]);
+    classes
+        .entry(ClassId(Symbol::from("Mime::AllType")))
+        .or_default()
+        .parent = Some(ClassId(Symbol::from("Mime::Type")));
+    register_stdlib_class(
+        classes,
+        "Mime",
+        &[(
+            "[]",
+            Ty::Union {
+                variants: vec![mime_type.clone(), Ty::Nil].into(),
+            },
+        )],
+        &[],
+    );
+    classes
+        .entry(ClassId(Symbol::from("Mime")))
+        .or_default()
+        .is_module = true;
     // `URI.parse` can return scheme-specific classes beyond HTTP/HTTPS;
     // keep it gradual while class guards recover the readers below.
     register_stdlib_class(classes, "URI", &[
@@ -2102,13 +2205,31 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         let zip_out = Ty::Class { id: ClassId(Symbol::from("Zip::OutputStream")), args: vec![].into() };
         let str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
 
-        register_stdlib_class(classes, "Zip", &[], &[]);
+        let time = Ty::Class { id: ClassId(Symbol::from("Time")), args: vec![].into() };
+        let strs = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+        let entries = Ty::Array { elem: std::sync::Arc::new(zip_entry.clone()) };
+        let int_or_nil = Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() };
+
+        let mut settings = vec![("default_compression", Ty::Int), ("default_compression=", Ty::Int)];
+        for (reader, writer) in [
+            ("on_exists_proc", "on_exists_proc="),
+            ("continue_on_exists_proc", "continue_on_exists_proc="),
+            ("sort_entries", "sort_entries="),
+            ("unicode_names", "unicode_names="),
+            ("write_zip64_support", "write_zip64_support="),
+            ("warn_invalid_date", "warn_invalid_date="),
+            ("case_insensitive_match", "case_insensitive_match="),
+            ("validate_entry_sizes", "validate_entry_sizes="),
+        ] {
+            settings.extend([(reader, Ty::Bool), (writer, Ty::Bool)]);
+        }
+        register_stdlib_class(classes, "Zip", &settings, &[]);
         classes.entry(ClassId(Symbol::from("Zip"))).or_default().is_module = true;
 
-        for exc in ["Zip::Error", "Zip::CompressionMethodError", "Zip::EntryNameError"] {
+        for exc in ZIP_ERRORS {
             register_stdlib_class(classes, exc, &[], &exception_surface);
-            if exc != "Zip::Error" {
-                classes.entry(ClassId(Symbol::from(exc))).or_default().parent =
+            if *exc != "Zip::Error" {
+                classes.entry(ClassId(Symbol::from(*exc))).or_default().parent =
                     Some(ClassId(Symbol::from("Zip::Error")));
             }
         }
@@ -2118,6 +2239,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ], &[
             ("write", Ty::Int),
             ("<<", zip_buf.clone()),
+            ("print", Ty::Nil),
+            ("puts", Ty::Nil),
+            ("printf", Ty::Nil),
+            ("binmode", zip_buf.clone()),
+            ("flush", zip_buf.clone()),
             ("string", Ty::Str),
             ("bytesize", Ty::Int),
             ("size", Ty::Int),
@@ -2132,6 +2258,16 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
 
         register_stdlib_class(classes, "Zip::EntryInputStream", &[], &[
             ("read", str_or_nil.clone()),
+            ("sysread", str_or_nil.clone()),
+            ("gets", str_or_nil.clone()),
+            ("readline", Ty::Str),
+            ("readlines", strs.clone()),
+            ("each_line", yielding(Ty::Untyped, Ty::Str)),
+            ("lineno", Ty::Int),
+            ("pos", Ty::Int),
+            ("size", Ty::Int),
+            ("rewind", Ty::Int),
+            ("eof", Ty::Bool),
             ("eof?", Ty::Bool),
             ("close", Ty::Nil),
             ("closed?", Ty::Bool),
@@ -2144,45 +2280,106 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ], &[
             ("get_next_entry", Ty::Union { variants: vec![zip_entry.clone(), Ty::Nil].into() }),
             ("read", str_or_nil.clone()),
+            ("sysread", str_or_nil.clone()),
+            ("gets", str_or_nil.clone()),
+            ("readlines", strs),
+            ("each_line", yielding(Ty::Untyped, Ty::Str)),
             ("eof?", Ty::Bool),
             ("rewind", Ty::Int),
             ("close", Ty::Nil),
             ("closed?", Ty::Bool),
         ]);
 
-        register_stdlib_class(classes, "Zip::Entry", &[], &[
+        register_stdlib_class(classes, "Zip::Entry", &[("new", zip_entry.clone())], &[
             ("name", Ty::Str),
+            ("name=", Ty::Str),
+            ("to_s", Ty::Str),
+            ("comment", Ty::Str),
+            ("comment=", Ty::Str),
             ("size", Ty::Int),
             ("compressed_size", Ty::Int),
             ("crc", Ty::Int),
             ("compression_method", Ty::Int),
+            ("compression_method=", Ty::Int),
+            ("compression_level", Ty::Int),
+            ("time", time.clone()),
+            ("time=", time.clone()),
+            ("mtime", time.clone()),
+            ("mtime=", time),
+            ("unix_perms", int_or_nil),
+            ("unix_perms=", Ty::Untyped),
             ("ftype", Ty::Sym),
             ("directory?", Ty::Bool),
             ("file?", Ty::Bool),
             ("symlink?", Ty::Bool),
-            ("get_input_stream", yielding(Ty::Untyped, zip_in)),
+            ("encrypted?", Ty::Bool),
+            ("name_is_directory?", Ty::Bool),
+            ("name_safe?", Ty::Bool),
+            ("parent_as_string", str_or_nil),
+            ("get_input_stream", yielding(Ty::Untyped, zip_in.clone())),
+            ("extract", yielding(zip_entry.clone(), zip_entry.clone())),
+            ("set_extra_attributes_on_path", Ty::Untyped),
         ]);
 
         register_stdlib_class(classes, "Zip::File", &[
             ("new", zip_file.clone()),
             ("open", yielding(Ty::Untyped, zip_file.clone())),
+            ("open_buffer", yielding(Ty::Untyped, zip_file.clone())),
+            ("foreach", yielding(Ty::Untyped, zip_entry.clone())),
+            ("count_entries", Ty::Int),
+            ("extract_all", Ty::Untyped),
+            ("add_recursive", Ty::Untyped),
         ], &[
-            ("entries", Ty::Array { elem: std::sync::Arc::new(zip_entry.clone()) }),
-            ("each", yielding(zip_file, zip_entry.clone())),
-            ("find_entry", Ty::Union { variants: vec![zip_entry, Ty::Nil].into() }),
+            ("name", Ty::Str),
+            ("to_s", Ty::Str),
+            ("comment", Ty::Str),
+            ("comment=", Ty::Str),
+            ("size", Ty::Int),
+            ("entries", entries.clone()),
+            ("each", yielding(entries.clone(), zip_entry.clone())),
+            ("glob", yielding(entries, zip_entry.clone())),
+            ("find_entry", Ty::Union { variants: vec![zip_entry.clone(), Ty::Nil].into() }),
+            ("get_entry", zip_entry.clone()),
+            ("get_input_stream", yielding(Ty::Untyped, zip_in)),
+            ("get_output_stream", yielding(Ty::Untyped, zip_buf.clone())),
             ("read", Ty::Str),
-            ("close", Ty::Nil),
+            ("add", Ty::Untyped),
+            ("add_stored", Ty::Untyped),
+            ("add_recursive", zip_file.clone()),
+            ("mkdir", Ty::Untyped),
+            ("remove", Ty::Untyped),
+            ("rename", Ty::Untyped),
+            ("replace", Ty::Untyped),
+            ("extract", yielding(Ty::Untyped, zip_entry.clone())),
+            ("extract_all", yielding(zip_file, zip_entry.clone())),
+            ("commit", Ty::Untyped),
+            ("commit_required?", Ty::Bool),
+            ("write_buffer", zip_buf.clone()),
+            ("restore_ownership=", Ty::Bool),
+            ("restore_permissions=", Ty::Bool),
+            ("restore_times=", Ty::Bool),
+            ("close", Ty::Untyped),
         ]);
+        let file = classes.entry(ClassId(Symbol::from("Zip::File"))).or_default();
+        file.includes.push(ClassId(Symbol::from("Enumerable")));
+        file.each_forwards_block = true;
 
         register_stdlib_class(classes, "Zip::OutputStream", &[
             ("new", zip_out.clone()),
             ("open", yielding(Ty::Untyped, zip_out.clone())),
-            ("write_buffer", yielding(zip_buf, zip_out.clone())),
+            ("write_buffer", yielding(zip_buf.clone(), zip_out.clone())),
         ], &[
-            ("put_next_entry", Ty::Nil),
+            ("put_next_entry", zip_entry),
             ("write", Ty::Int),
             ("<<", zip_out),
-            ("close", Ty::Nil),
+            ("print", Ty::Nil),
+            ("puts", Ty::Untyped),
+            ("printf", Ty::Nil),
+            ("putc", Ty::Untyped),
+            ("comment", Ty::Str),
+            ("comment=", Ty::Str),
+            ("close", Ty::Untyped),
+            ("close_buffer", zip_buf),
         ]);
     }
     // `IO` / `Process` / `Timeout` — Campfire tip names these as Consts
@@ -2720,6 +2917,11 @@ fn register_application_surface(rails_cls: &mut ClassInfo, classes: &mut HashMap
     // Read as a module, not the runtime's class: only `key_len` is served, so an encryptor of the app's own (`.new(key)`) is reported.
     classes.entry(ClassId(Symbol::from("ActiveSupport::MessageEncryptor"))).or_default().is_module = true;
 }
+
+pub(crate) const ZIP_ERRORS: &[&str] = &[
+    "Zip::Error", "Zip::CompressionMethodError", "Zip::DecompressionError", "Zip::DestinationExistsError",
+    "Zip::DestinationFileExistsError", "Zip::EntryExistsError", "Zip::EntryNameError", "Zip::EntrySizeError",
+];
 
 fn register_stdlib_class(
     classes: &mut HashMap<ClassId, ClassInfo>,

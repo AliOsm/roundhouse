@@ -102,11 +102,20 @@ mod helper_method_params_app;
 mod helper_method_params;
 #[path = "support/rack_escape_html.rs"]
 mod rack_escape_html;
+#[path = "support/rack_utils_port.rs"]
+mod rack_utils_port;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn rack_escape_html_runs_with_the_shared_port() {
     rack_escape_html::app().run_spinel_slim(&[], rack_escape_html::ASSERTIONS).assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn rack_utils_port_runs_with_the_shared_port() {
+    // Full Spinel boot so `ActionController.symbol_status_code` is compiled alongside `Rack::Utils`.
+    rack_utils_port::app().run_spinel(rack_utils_port::ASSERTIONS).assert_passes();
 }
 
 #[path = "spinel_toolchain/rack_mounts.rs"]
@@ -1319,6 +1328,10 @@ mod auto_source_gem;
 mod gem_autoload_helper_contract;
 #[path = "spinel_toolchain/gem_autoload_helper.rs"]
 mod gem_autoload_helper;
+#[path = "support/gem_requires_gem.rs"]
+mod gem_requires_gem_contract;
+#[path = "spinel_toolchain/gem_requires_gem.rs"]
+mod gem_requires_gem;
 #[path = "support/gem_method_require.rs"]
 mod gem_method_require_contract;
 #[path = "spinel_toolchain/gem_method_require.rs"]
@@ -2532,6 +2545,10 @@ mod variant_templates;
 mod plain_attr_app;
 #[path = "spinel_toolchain/plain_attr.rs"]
 mod plain_attr;
+#[path = "support/delegated_alias_app.rs"]
+mod delegated_alias_app;
+#[path = "spinel_toolchain/delegated_alias.rs"]
+mod delegated_alias;
 #[path = "support/reopened_mixins_app.rs"]
 mod reopened_mixins_app;
 #[path = "spinel_toolchain/reopened_mixins.rs"]
@@ -2551,3 +2568,9 @@ mod token_for_include;
 
 #[path = "spinel_toolchain/view_compact_blank.rs"]
 mod view_compact_blank;
+#[path = "spinel_toolchain/rubyzip_forms.rs"]
+mod rubyzip_forms;
+#[path = "support/useragent_version_port_app.rs"]
+mod useragent_version_port_app;
+#[path = "spinel_toolchain/useragent_version_port.rs"]
+mod useragent_version_port;

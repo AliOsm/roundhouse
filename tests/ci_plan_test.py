@@ -451,6 +451,10 @@ class Routing(unittest.TestCase):
             "tests/sidekiq_push_live/reader.rb",
             "runtime/spinel/sidekiq/redis_cable.rb",
             "tests/redis_cable_live/driver.rb",
+            "runtime/gems/redis/redis.rb",
+            "runtime/gems/connection_pool/connection_pool.rb",
+            "tests/redis_forms.rb",
+            "tests/redis_namespace_forms.rb",
         ]:
             with self.subTest(path=path):
                 plan = ci.select([path])
@@ -1421,6 +1425,8 @@ class Routing(unittest.TestCase):
             "runtime/spinel/http_stub.rbs": "spinel_net_http_start",
             "runtime/spinel/tcp_socket_stub.rb": "spinel_net_http_start",
             "runtime/spinel/tcp_socket_stub.rbs": "spinel_net_http_start",
+            "runtime/gems/webmock/webmock.rb": "spinel_net_http_start",
+            "tests/webmock_forms.rb": "spinel_net_http_start",
             "tests/spinel_net_http_stream.rb": "spinel_net_http_start",
             "tests/spinel_net_http_raise.rb": "spinel_net_http_start",
             "tests/spinel_net_http_transport.rb": "spinel_net_http_start",
