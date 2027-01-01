@@ -67,6 +67,8 @@ fn an_app_that_never_names_redis_ships_none_of_it() {
     let (spinel, _) = real_blog().emit(BuildTarget::Spinel);
     assert!(!spinel.join("runtime/gems/redis/redis.rb").exists());
     assert!(!read(&spinel, "spin.toml").contains("spinel-redis"));
+    let (ruby, _) = real_blog().emit(BuildTarget::Ruby);
+    assert!(!read(&ruby, "runtime/gem_facades.rb").contains("\"redis\""));
 }
 
 #[test]

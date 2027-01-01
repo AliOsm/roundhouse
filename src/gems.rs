@@ -154,6 +154,7 @@ pub(crate) const DEMAND_REQUIRES: &[(&str, &str, &str)] = &[
     ("net/http/persistent", "Net::HTTP::Persistent", "net-http-persistent"),
     ("web-push", "WebPush", "web-push"),
     ("zip", "Zip", "rubyzip"),
+    ("redis", "Redis", "redis"),
     ("marcel", "Marcel", "marcel"),
     ("faraday", "Faraday", "faraday"),
     // Not their own constants: `request :retry` names none.
