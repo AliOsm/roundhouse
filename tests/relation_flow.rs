@@ -1444,6 +1444,51 @@ fn the_batch_proxy_cannot_escape_or_drop_its_options() {
 }
 
 #[test]
+fn batch_and_transaction_filters_must_start_with_a_framework_call() {
+    for name in ["where", "where_not"] {
+        let custom = format!("def self.{name}(conditions); Article.all.limit(1); end");
+        for (local, parent) in [(custom.as_str(), ""), ("", custom.as_str())] {
+            let app = analyze_app(
+                &format!(r#"
+                  {local}
+                  def purge
+                    Article.{name}(lol: true).in_batches(of: 2).delete_all
+                  end
+                  def chained
+                    Article.{name}(lol: true).where(group_id: 1).in_batches(of: 2).delete_all
+                  end
+                  def apply
+                    Article.transaction {{ Article.{name}(lol: true).update_all(group_id: 1) }}
+                  end
+                "#),
+                "",
+                "",
+                parent,
+            );
+            let owner = &article(&app).name;
+            let api = api();
+            let lower = |method_name| api.lower_method(&app, owner, method(&app, method_name));
+            for query in ["purge", "chained"] {
+                assert_eq!(lower(query).unwrap_err().as_str(), "in_batches", "{name} in {query}");
+            }
+            let bound = lower("apply").unwrap();
+            assert!(
+                api.write_transaction(&app, owner, &bound.body).is_none(),
+                "accepted {name} as a transaction filter"
+            );
+        }
+    }
+
+    let app = analyze(
+        "def self.where_not(args); Article.all.limit(1); end
+         def purge; Article.where(lol: true).in_batches(of: 2).delete_all; end",
+        "",
+    );
+    let bound = api().lower_method(&app, &article(&app).name, method(&app, "purge")).unwrap();
+    send(send(&bound.body, "delete_all", "Integer"), "in_batches", ROWS);
+}
+
+#[test]
 fn transaction_candidates_keep_the_owner_order_and_explicit_rollback() {
     let api = api();
     for rollback in [false, true] {

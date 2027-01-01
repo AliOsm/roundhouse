@@ -66,8 +66,8 @@ impl RelationApi {
         if &flow.forward(recv, method).ok()??.name != owner {
             return None;
         }
-        let tx = super::writes::transaction(block, owner, &flow.resolver, |base| {
-            flow.model(base).is_some_and(|model| &model.name == owner)
+        let tx = super::writes::transaction(block, owner, &flow.resolver, |base, filter| {
+            matches!(flow.forward(base, filter), Ok(Some(model)) if &model.name == owner)
         })?;
         // A bare raise can be an application method. The statement API
         // does not retain the enclosing method side, so check both sides.
@@ -302,8 +302,8 @@ impl<'a> Flow<'a> {
                 && self.api.0.iter().any(|entry| entry.message == *method && entry.form == Form::Batch)
                 && let Some(model) = result_type(recv).and_then(row_type)
             {
-                if !super::writes::filtered(recv, model, |base| {
-                    self.model(base).is_some_and(|m| &m.name == model)
+                if !super::writes::filtered(recv, model, |base, filter| {
+                    matches!(self.forward(base, filter), Ok(Some(m)) if &m.name == model)
                 }) {
                     return Err(method.clone());
                 }

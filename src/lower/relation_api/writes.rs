@@ -2,7 +2,7 @@
 //! metadata, column codecs and the values in every original filter.
 use super::{identifier, literal_map, relation_ty};
 use crate::{
-    App, ClassId, Ty,
+    App, ClassId, Symbol, Ty,
     analyze::ConstResolver,
     expr::{Expr, ExprNode as N, Literal},
 };
@@ -16,9 +16,12 @@ pub struct WriteTransaction<'a> {
 
 // Paging an already windowed or joined relation requires a different cursor.
 // Require the original model and a nonempty chain of literal filter maps.
-pub(super) fn filtered(mut rows: &Expr, model: &ClassId, owns: impl Fn(&Expr) -> bool) -> bool {
+pub(super) fn filtered(
+    mut rows: &Expr,
+    model: &ClassId,
+    owns: impl Fn(&Expr, &Symbol) -> bool,
+) -> bool {
     let relation = relation_ty(model);
-    let mut filter = false;
     while let N::Send {
         recv: Some(base),
         method,
@@ -33,10 +36,14 @@ pub(super) fn filtered(mut rows: &Expr, model: &ClassId, owns: impl Fn(&Expr) ->
         {
             return false;
         }
-        filter = true;
+        // Only the first filter is a class call. A model override can
+        // return a windowed relation even when its result type is unchanged.
+        if matches!(&*base.node, N::Const { .. }) {
+            return owns(base, method);
+        }
         rows = base;
     }
-    filter && matches!(&*rows.node, N::Const { .. }) && owns(rows)
+    false
 }
 
 fn rollback(e: &Expr, resolver: &ConstResolver) -> bool {
@@ -75,7 +82,7 @@ pub(super) fn transaction<'a>(
     block: &'a Expr,
     model: &ClassId,
     resolver: &ConstResolver,
-    owns: impl Fn(&Expr) -> bool,
+    owns: impl Fn(&Expr, &Symbol) -> bool,
 ) -> Option<WriteTransaction<'a>> {
     let N::Lambda {
         params,
