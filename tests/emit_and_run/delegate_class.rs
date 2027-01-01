@@ -22,6 +22,16 @@ fn a_target_that_does_not_make_the_class_reports_it() {
 }
 
 #[test]
+fn a_refusal_that_ends_the_emit_does_not_hide_it() {
+    let (_, errors) = app()
+        .write("config/initializers/limits.rb", "SHELF_LIMIT = 3\n")
+        .write("app/services/today.rb", "class Today\n  def day = Date.today\nend\n")
+        .emit(BuildTarget::Rust);
+    assert!(errors.iter().any(|e| e.contains("Date")), "{errors:#?}");
+    assert!(errors.iter().any(|e| e.contains("`BookList` inherits from")), "{errors:#?}");
+}
+
+#[test]
 fn a_class_nothing_defines_is_reported() {
     // Without a lockfile any gem may define it, and nothing is reported.
     let (_, errors) = app()

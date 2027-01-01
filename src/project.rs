@@ -5605,6 +5605,7 @@ fn target_files_inner(
     report_aws_s3(app, target);
     report_typed_store(app, target);
     report_rust_session(app, target);
+    report_delegate_classes(app, target);
     report_controller_layouts(app, target);
     // Snapshot the optional measurement override at the target boundary. The
     // lowerers receive a value; they never consult process-global environment.
@@ -5636,7 +5637,6 @@ fn target_files_inner(
     report_time_tag_calls(app, target);
     report_unemitted_library_classes(app, target);
     report_relation_class_calls(app, target);
-    report_delegate_classes(app, target);
     report_typescript_error_class(app, target);
     report_typescript_enumerable(app, target);
     report_replayed_class_bodies(app, target);
