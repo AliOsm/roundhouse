@@ -49,6 +49,7 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
     let unknown_gem = app.gem_lock.as_ref().is_some_and(|lock| lock.dependencies.iter().any(|gem| crate::gems::fate_of(gem) == crate::gems::GemFate::Unknown));
     let superclasses = app.library_classes.iter().filter_map(|class| {
         let parent = class.parent.as_ref()?.0.as_str();
+        let parent = delegate_target(parent).unwrap_or(parent);
         let name = class.name.0.as_str();
         // Not the class itself: Ruby looks its superclass up before the class is open.
         let around = name.rsplit_once("::").map_or("", |(outer, _)| outer);
@@ -83,6 +84,11 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
             )
         });
     superclasses.chain(mixins).collect()
+}
+
+/// What a superclass written `DelegateClass(Const)` names.
+pub(crate) fn delegate_target(parent: &str) -> Option<&str> {
+    parent.strip_prefix("DelegateClass(")?.strip_suffix(')')
 }
 
 /// `name` as `class` may mean it: at the top level, and in each namespace around.

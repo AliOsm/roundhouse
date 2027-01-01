@@ -26129,6 +26129,14 @@ mod permit_constants;
 mod variant_templates_app;
 #[path = "emit_and_run/variant_templates.rs"]
 mod variant_templates;
+#[path = "support/delegate_class_app.rs"]
+mod delegate_class_app;
+#[path = "emit_and_run/delegate_class.rs"]
+mod delegate_class;
+#[path = "support/reopened_mixins_app.rs"]
+mod reopened_mixins_app;
+#[path = "emit_and_run/reopened_mixins.rs"]
+mod reopened_mixins;
 #[path = "support/controller_response_forms_app.rs"]
 mod controller_response_forms_app;
 #[path = "emit_and_run/controller_response_forms.rs"]

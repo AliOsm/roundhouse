@@ -365,6 +365,8 @@ fn render_class(
         let last = segments[depth - 1];
         let pad = "  ".repeat(depth - 1);
         match lc.parent.as_ref() {
+            // `DelegateClass(Const)` names a class RBS has no name for.
+            Some(p) if crate::analyze::delegate_target(p.0.as_str()).is_some() => writeln!(s, "{pad}class {last}").unwrap(),
             Some(p) => writeln!(s, "{pad}class {last} < {}", type_name(p.0.as_str(), &segments[..depth - 1])).unwrap(),
             None if lc.data_define().is_some() => writeln!(s, "{pad}class {last} < ::Data").unwrap(),
             None => writeln!(s, "{pad}class {last}").unwrap(),
