@@ -79,7 +79,7 @@ fn active_hashs_specs_match_their_ledger() {
     let Some(output) = upstream_suite(&["active_hash"]) else { return };
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "{text}");
-    assert!(text.contains("spec/active_hash/base_spec.rb: 177/232 pass"), "{text}");
+    assert!(text.contains("spec/active_hash/base_spec.rb: 179/232 pass"), "{text}");
 }
 
 #[test]

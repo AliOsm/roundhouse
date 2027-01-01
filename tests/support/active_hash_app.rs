@@ -36,6 +36,7 @@ pub fn app() -> Overlay {
         .write("app/models/library/closing.rb", "class Library::Closing < YamlRecord\n  field :hour\nend\n")
         .write("db/fixtures/library/closings.yml", "")
         .write("app/models/coded_record.rb", CODED)
+        .write("app/models/grade.rb", GRADE)
         .write("app/models/drawer.rb", "class Drawer < CodedRecord\n  def told = secret\n\n  private\n\n  def secret = \"s#{id}\"\nend\n")
         .write("db/fixtures/drawers.yml", "- id: 1\n  answer: 'yes'\n  name: Pens\n  shelfmark: 18446744073709551615\n  weight: 1.5e+2\n")
         .write("Gemfile.lock", LOCK)
@@ -184,6 +185,34 @@ end
 const YAMLRECORD: &str = r##"class YamlRecord < ActiveYaml::Base
   set_root_path Rails.root.join("db/fixtures")
   include ActiveHash::Associations
+end
+"##;
+
+const GRADE: &str = r##"class Grade < ActiveHash::Base
+  self.data = [
+    { "id" => 1, name: "First", marks: ["a", "b"], force: true },
+    *(1..3).map do |n|
+      {
+        id: 10 + n,
+        name: "step_#{n}", # counted
+        rank: 100 + (n * 2),
+        label: "no. #{n}".upcase,
+      }
+    end,
+    *["x", "y"].map { |code| { name: code, rank: nil } },
+  ]
+  add name: "Late"
+
+  scope :ranked, -> { where.not(rank: nil) }
+
+  def self.name_of(rank)
+    row = data.find { |given| given[:rank] == rank }
+    row&.dig(:name)
+  end
+
+  def self.marked = self.data.flat_map { |row| row[:marks] || [] }.sort
+
+  def self.names_of(ids) = ranked.where(id: ids).map(&:name).sort_by(&:downcase)
 end
 "##;
 
@@ -382,6 +411,22 @@ class GenreTest < ActiveSupport::TestCase
     assert_equal 6, book.room_id
     book.place = nil
     assert_nil book.place_floor
+  end
+
+  test "rows made by a map, the hashes given, and what each row has" do
+    assert_equal [1, 11, 12, 13, 14, 15, 16], Grade.ids
+    assert_equal ["First", "step_1", "step_2", "step_3", "x", "y", "Late"], Grade.pluck(:name)
+    assert_equal [106, "NO. 3"], [Grade.find(13).rank, Grade.find(13).label]
+    assert_equal 6, Grade.data.length
+    assert_equal [1, 11, 12, 13, 14, 15], Grade.data.pluck(:id)
+    assert_equal({ name: "y", rank: nil, id: 15 }, Grade.data.last)
+    assert_equal ["step_2", nil, ["a", "b"]], [Grade.name_of(104), Grade.name_of(1), Grade.marked]
+    assert_equal ["step_1", "step_3"], Grade.names_of([13, 11, 1])
+    assert_equal [true, false, true], [Grade.first.attributes.key?(:force), Grade.last.attributes.key?(:force), Grade.find(15).attributes.key?(:rank)]
+    assert_equal({ id: 11, name: "step_1", rank: 102, label: "NO. 1" }, Grade.find(11).attributes)
+    late = Grade.last
+    late.rank = 7
+    assert_equal({ name: "Late", id: 16, rank: 7 }, late.attributes)
   end
 end
 "##;

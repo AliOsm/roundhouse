@@ -116,14 +116,6 @@
       "kind": "out_of_scope",
       "reason": "a field with a reserved name is reported when the app is compiled"
     },
-    "ActiveHash Base .data= populates the object with data and auto-assigns keys": {
-      "kind": "unsupported",
-      "reason": "the rows as the Hashes they were declared with are not kept"
-    },
-    "ActiveHash Base .data= allows each of it's subclasses to have it's own data": {
-      "kind": "unsupported",
-      "reason": "the rows as the Hashes they were declared with are not kept"
-    },
     "ActiveHash Base .data= marks the class as dirty": {
       "kind": "out_of_scope",
       "reason": "`dirty` is how the gem knows to read its rows again, which are part of the program here"
