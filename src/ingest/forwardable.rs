@@ -66,13 +66,15 @@ pub fn lower_forwardable(app: &mut crate::App) {
             };
             let target = target.and_then(|k| resolve(&app.library_classes, &lc.name, &k));
             // A name the target lacks stays a send nothing answers, as Ruby's forwarder raises NoMethodError when called.
-            // Nor one the class writes itself: a `def` of the name is below the declaration far more often than above it.
+            // Nor one a `def` below the declaration writes over; one above it goes, as Ruby's does.
             let pairs: Vec<(String, String)> = decl
                 .2
                 .into_iter()
                 .filter(|(method, name)| match target {
                     Some(target) => defines(target, method),
-                    None => !lc.methods().any(|m| m.receiver == side && m.name.as_str() == name),
+                    None => !lc.methods().any(|m| {
+                        m.receiver == side && m.name.as_str() == name && (m.name_span.file != call.span.file || m.name_span.start > call.span.start)
+                    }),
                 })
                 .collect();
             if pairs.is_empty() {
@@ -96,6 +98,7 @@ pub fn lower_forwardable(app: &mut crate::App) {
             continue;
         }
         let lc = &mut app.library_classes[i];
+        lc.retain_methods(|m| !methods.iter().any(|new| new.name == m.name && new.receiver == m.receiver));
         lc.remove_calls(&taken);
         generated.push((i, methods));
     }
@@ -117,10 +120,11 @@ fn name_of(e: &Expr) -> Option<String> {
     }
 }
 
-/// The ivar `name` is forwarded to, where `e` declares an instance's forwarder of that name and target method alike.
-pub(super) fn target_of(e: &Expr, name: &str) -> Option<String> {
-    let (side, ivar, pairs) = declaration(e)?;
-    (side == MethodReceiver::Instance && pairs.iter().any(|(method, under)| method == name && under == name)).then_some(ivar)
+/// The target and its method that `name` is forwarded to, where `e` declares an instance's forwarder of that name.
+pub(super) fn target_of(e: &Expr, name: &str) -> Option<(String, String)> {
+    let (side, target, pairs) = declaration(e)?;
+    let (method, _) = pairs.into_iter().rev().find(|(_, under)| under == name)?;
+    (side == MethodReceiver::Instance).then_some((target, method))
 }
 
 /// The side the forwarders land on, the target ivar, and `(method, name)` pairs.

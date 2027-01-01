@@ -5731,7 +5731,7 @@ fn walk_decl_body_hosted<'pr>(
                 // One of Forwardable's, which the alias copies: the same forwarder under the new name.
                 if receiver == MethodReceiver::Instance
                     && !visibility.changes_undefined(to.as_str())
-                    && let Some(target) = out.unknown_calls.iter().rev().find_map(|call| super::forwardable::target_of(call, from.as_str()))
+                    && let Some((target, method)) = out.unknown_calls.iter().rev().find_map(|call| super::forwardable::target_of(call, from.as_str()))
                 {
                     let span = Span {
                         file: super::sources::file_id(file),
@@ -5742,7 +5742,7 @@ fn walk_decl_body_hosted<'pr>(
                     out.unknown_calls.push(crate::expr::Expr::new(span, crate::expr::ExprNode::Send {
                         recv: None,
                         method: Symbol::from("def_delegator"),
-                        args: vec![sym(&target), sym(&from), sym(&to)],
+                        args: vec![sym(&target), sym(&method), sym(&to)],
                         block: None,
                         parenthesized: false,
                     }));

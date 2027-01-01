@@ -70,3 +70,14 @@ fn a_delegator_to_a_value_of_no_known_class_forwards_every_name() {
         );
     run.assert_passes();
 }
+
+#[test]
+fn a_later_declaration_wins_over_an_earlier_one() {
+    let run = emit_and_run::empty_app()
+        .write(
+            "app/services/wrap.rb",
+            "require \"forwardable\"\n\nclass Wrap\n  extend Forwardable\n\n  def empty? = :own\n  def_delegators :@a, :size, :empty?, :first\n  def_delegator :@b, :length, :size\n  alias count size\n\n  def first = :below\n\n  def initialize(a, b)\n    @a = a\n    @b = b\n  end\nend\n",
+        )
+        .run_ruby("w = Wrap.new([1], \"xx\")\ngot = [w.size, w.count, w.empty?, w.first]\nraise got.inspect unless got == [2, 2, false, :below]\nputs \"passed\"\n");
+    run.assert_passes();
+}

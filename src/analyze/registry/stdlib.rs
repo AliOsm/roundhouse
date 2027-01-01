@@ -1420,6 +1420,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("OpenSSL::PKey::PKeyError", "OpenSSL::OpenSSLError"),
         ("OpenSSL::PKey::ECError", "OpenSSL::PKey::PKeyError"),
         ("OpenSSL::PKey::EC::Point::Error", "OpenSSL::OpenSSLError"),
+        ("OpenSSL::HMACError", "OpenSSL::OpenSSLError"),
         ("OpenSSL::Digest::DigestError", "OpenSSL::OpenSSLError"),
         ("OpenSSL::KDF::KDFError", "OpenSSL::OpenSSLError"),
         ("OpenSSL::Cipher::CipherError", "OpenSSL::OpenSSLError"),

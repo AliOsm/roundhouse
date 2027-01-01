@@ -1335,7 +1335,9 @@ impl<'a> Gems<'a> {
                     None | Some(ExprNode::SelfRef) => self.ancestors(name).iter().filter(|a| *a != name && self.names.contains(*a)).cloned().collect(),
                     Some(ExprNode::Const { path }) => {
                         let written = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
-                        self.resolve(Some(name), &written).into_iter().collect()
+                        // (`::Registry` is the top level's, whatever the class is nested in)
+                        let rooted = path.first().is_some_and(|p| p.as_str().is_empty());
+                        self.resolve((!rooted).then_some(name.as_str()), &written).into_iter().collect()
                     }
                     _ => continue,
                 };

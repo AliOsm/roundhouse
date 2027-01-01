@@ -129,6 +129,10 @@ const CORE_VALUE_CONSTS: &[(&str, &str, fn() -> Ty)] = &[
     // The openssl library's on the ruby family, spinel's
     // `packages/openssl` (same values) on spinel.
     ("OpenSSL::SSL", "VERIFY_NONE", || Ty::Int),
+    ("OpenSSL", "VERSION", || Ty::Str),
+    ("OpenSSL", "OPENSSL_VERSION", || Ty::Str),
+    ("OpenSSL", "OPENSSL_LIBRARY_VERSION", || Ty::Str),
+    ("OpenSSL", "OPENSSL_VERSION_NUMBER", || Ty::Int),
     ("OpenSSL::SSL", "VERIFY_PEER", || Ty::Int),
     // ActionMailer's SMTP `openssl_verify_mode` names (runtime/ruby/action_mailer_delivery.rb).
     ("OpenSSL::SSL", "VERIFY_FAIL_IF_NO_PEER_CERT", || Ty::Int),
