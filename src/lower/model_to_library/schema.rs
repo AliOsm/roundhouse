@@ -1390,7 +1390,7 @@ pub(super) fn push_schema_methods(
     // lobsters emits.)
 
     // def initialize(attrs = {}); super(); per-column self.col = attrs[:col] [|| 0 for id]; end
-    methods.push(synth_initialize(owner, table, model, &inherited_belongs_to(model, models, table), through_joins, runtime_relation, skips_defaults, cruby_target));
+    methods.push(synth_initialize(owner, table, model, &inherited_belongs_to(model, models, table, runtime_relation), through_joins, runtime_relation, skips_defaults, cruby_target));
 
     // def id; @identifier; end / def id=(value); @identifier = value; end
     // — when the key column is not called `id` and the table has no
@@ -4257,7 +4257,7 @@ fn guard_unless_nil(lookup: Expr, action: Expr) -> Expr {
 }
 
 /// Not only the model's own: Rails routes `new(job: record)` through an ancestor's `belongs_to` writer too.
-fn inherited_belongs_to(model: &Model, models: &[Model], table: &Table) -> Vec<Association> {
+fn inherited_belongs_to(model: &Model, models: &[Model], table: &Table, runtime_relation: super::RuntimeRelation) -> Vec<Association> {
     let mut seen: crate::det::HashSet<Symbol> = model.associations().map(|a| a.name().clone()).collect();
     let mut visited: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
     let mut out = Vec::new();
@@ -4268,7 +4268,11 @@ fn inherited_belongs_to(model: &Model, models: &[Model], table: &Table) -> Vec<A
         }
         let Some(ancestor) = models.iter().find(|m| m.name == id) else { break };
         for assoc in ancestor.associations() {
-            let Association::BelongsTo { foreign_key, polymorphic: false, .. } = assoc else { continue };
+            let Association::BelongsTo { foreign_key, polymorphic, .. } = assoc else { continue };
+            // A polymorphic one only where the constructor assigns it.
+            if *polymorphic && runtime_relation != super::RuntimeRelation::Present {
+                continue;
+            }
             if table.columns.iter().any(|c| &c.name == foreign_key) && seen.insert(assoc.name().clone()) {
                 out.push(assoc.clone());
             }
@@ -4345,6 +4349,8 @@ fn synth_initialize(
             ));
         }
     };
+    // The columns that start at a value of their own.
+    let mut defaulted: Vec<Symbol> = Vec::new();
     for col in &table.columns {
         // Before the run it may stand in is closed.
         if let Some(start) = computed_default.take() {
@@ -4430,6 +4436,9 @@ fn synth_initialize(
             },
         };
         let has_default = schema_default.is_some();
+        if has_default {
+            defaulted.push(col.name.clone());
+        }
         let nullable = matches!(super::ty_of_column_slot(col), Ty::Union { .. })
             && (schema_default.is_none() || matches!(scoped, Some(crate::expr::Literal::Nil)));
         let default = schema_default.clone().unwrap_or_else(|| default_literal_for_ty(&col_ty));
@@ -4819,21 +4828,15 @@ fn synth_initialize(
         close_run(&mut stmts, start);
     }
     // After the columns' own statements, which may write one not given, and before what `in_turn` assigns.
-    for col in late {
+    for &col in &late {
         let loaded = with_ty(bool_send(var_ref(attrs.clone()), "equal?", hydrate_attrs_const()), Ty::Bool);
         let given = with_ty(bool_send(var_ref(attrs.clone()), "key?", lit_sym(col.name.clone())), Ty::Bool);
         let or = |left: Expr, right: Expr| {
             with_ty(Expr::new(Span::synthetic(), ExprNode::BoolOp { op: BoolOpKind::Or, surface: BoolOpSurface::Symbol, left, right }), Ty::Bool)
         };
         // `new(room: nil)` gives the key too, which the statement for the association below skips.
-        let by_association = model.associations().filter(|assoc| match assoc {
-            Association::BelongsTo { name, foreign_key, polymorphic, foreign_type, .. } => {
-                *foreign_key == col.name
-                    || *polymorphic && foreign_type.as_ref().map_or_else(|| format!("{name}_type"), |t| t.to_string()) == col.name.as_str()
-            }
-            _ => false,
-        });
-        let given = by_association
+        let given = model.associations().chain(inherited.iter())
+            .filter(|assoc| belongs_to_writes(assoc, &col.name))
             .map(|assoc| with_ty(bool_send(var_ref(attrs.clone()), "key?", lit_sym(assoc.name().clone())), Ty::Bool))
             .fold(or(loaded, given), or);
         stmts.push(super::late_defaults::raise_flag(col, given));
@@ -4850,6 +4853,38 @@ fn synth_initialize(
                 ExprNode::Assign { target: LValue::Var { id: VarId(0), name: hydrating.clone() }, value: test },
             ),
         );
+    }
+
+    // An association given as nil takes the key's default away; the statements below skip a nil.
+    if runtime_relation == super::RuntimeRelation::Present && !in_turn {
+        for (assoc, own) in model.associations().map(|a| (a, true)).chain(inherited.iter().map(|a| (a, false))) {
+            let Association::BelongsTo { name, foreign_key, polymorphic, polymorphic_targets, .. } = assoc else { continue };
+            let writer = Symbol::from(format!("{}=", name.as_str()));
+            let written: Vec<&Column> = table.columns.iter().filter(|c| belongs_to_writes(assoc, &c.name)).collect();
+            if (*polymorphic && (!own || polymorphic_targets.is_empty()))
+                || super::associations::model_defines_instance_method(model, &writer)
+                || !written.iter().any(|c| defaulted.contains(&c.name))
+            {
+                continue;
+            }
+            let given = |name: &Symbol| with_ty(bool_send(var_ref(attrs.clone()), "key?", lit_sym(name.clone())), Ty::Bool);
+            let and = |left: Expr, right: Expr| {
+                with_ty(Expr::new(Span::synthetic(), ExprNode::BoolOp { op: BoolOpKind::And, surface: BoolOpSurface::Symbol, left, right }), Ty::Bool)
+            };
+            let value = Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: Some(var_ref(attrs.clone())), method: Symbol::from("[]"), args: vec![lit_sym(name.clone())], block: None, parenthesized: false },
+            );
+            let as_nil = and(given(name), with_ty(no_arg_send(value, "nil?"), Ty::Bool));
+            let cond = written.iter().fold(as_nil, |cond, c| and(cond, with_ty(no_arg_send(given(&c.name), "!"), Ty::Bool)));
+            // One a class above declares by its key, as below: that class's writer does not know how this one stores it.
+            let method = if own { writer } else { Symbol::from(format!("{}=", foreign_key.as_str())) };
+            let clear = Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: Some(self_ref()), method, args: vec![nil_lit()], block: None, parenthesized: false },
+            );
+            stmts.push(Expr::new(Span::synthetic(), ExprNode::If { cond, then_branch: clear, else_branch: nil_lit() }));
+        }
     }
 
     // Association-object keys: `Username.new(user: some_user)` — Rails
@@ -4897,6 +4932,33 @@ fn synth_initialize(
     let source = if in_turn { given.clone() } else { attrs.clone() };
     // A parent's, which `_assign_mass_attribute` does not know where the model has no writer of its own for it.
     let mut apart: Vec<(Symbol, Expr)> = Vec::new();
+    // A polymorphic one through the writer that class has for it, as the model's own above; a nil too, which takes the key and
+    // the type off.
+    for assoc in inherited {
+        let Association::BelongsTo { name, polymorphic: true, polymorphic_targets, .. } = assoc else { continue };
+        let writer = Symbol::from(format!("{}=", name.as_str()));
+        if polymorphic_targets.is_empty() || (in_turn && super::associations::model_defines_instance_method(model, &writer)) {
+            continue;
+        }
+        let value = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send { recv: Some(var_ref(source.clone())), method: Symbol::from("[]"), args: vec![lit_sym(name.clone())], block: None, parenthesized: false },
+        );
+        let assign = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send { recv: Some(self_ref()), method: writer, args: vec![value], block: None, parenthesized: false },
+        );
+        if in_turn {
+            // That writer does not know of a default of this model's that waits for the first read.
+            let mut body: Vec<Expr> =
+                late.iter().filter(|col| belongs_to_writes(assoc, &col.name)).map(|col| super::late_defaults::set_flag(&col.name, false)).collect();
+            body.push(assign);
+            apart.push((name.clone(), seq(body)));
+        } else {
+            let given = with_ty(bool_send(var_ref(source.clone()), "key?", lit_sym(name.clone())), Ty::Bool);
+            stmts.push(Expr::new(Span::synthetic(), ExprNode::If { cond: given, then_branch: assign, else_branch: nil_lit() }));
+        }
+    }
     for assoc in model.associations().filter(|_| !in_turn).chain(inherited.iter()) {
         if let Association::BelongsTo { name, target, foreign_key, polymorphic: false, .. } = assoc
         {
@@ -4943,8 +5005,10 @@ fn synth_initialize(
             if !in_turn {
                 stmts.push(guard_unless_nil(lookup, fk_assign));
             } else if !super::associations::model_defines_instance_method(model, &Symbol::from(format!("{}=", name.as_str()))) {
-                // Rails takes the association off for a nil.
-                let nullable = table.columns.iter().any(|c| c.name == *foreign_key && matches!(super::ty_of_column_slot(c), Ty::Union { .. }));
+                // Rails takes the association off for a nil. Not through a writer of the app's for a key that may not be nil:
+                // Rails does not call it, and it may not take a nil.
+                let takes_nil = !(app_defines_writer(model, foreign_key) || super::has_writer_elsewhere(&model.name, Some(foreign_key)))
+                    || table.columns.iter().any(|c| c.name == *foreign_key && matches!(super::ty_of_column_slot(c), Ty::Union { .. }));
                 let cleared = Expr::new(
                     Span::synthetic(),
                     ExprNode::Send {
@@ -4957,7 +5021,7 @@ fn synth_initialize(
                 );
                 let is_nil = with_ty(no_arg_send(lookup, "nil?"), Ty::Bool);
                 let cond = with_ty(no_arg_send(is_nil, "!"), Ty::Bool);
-                let else_branch = if nullable { cleared } else { nil_lit() };
+                let else_branch = if takes_nil { cleared } else { nil_lit() };
                 apart.push((name.clone(), Expr::new(Span::synthetic(), ExprNode::If { cond, then_branch: fk_assign, else_branch })));
             }
         }
@@ -7363,7 +7427,7 @@ fn overrides_default(model: &Model, col: &Column, has_default: bool, cruby_targe
 
 /// Whether giving `new` this `belongs_to` writes the column: its foreign
 /// key, or a polymorphic one's type.
-fn belongs_to_writes(assoc: &Association, column: &Symbol) -> bool {
+pub(crate) fn belongs_to_writes(assoc: &Association, column: &Symbol) -> bool {
     let Association::BelongsTo { name, foreign_key, polymorphic, foreign_type, .. } = assoc else { return false };
     foreign_key == column
         || (*polymorphic

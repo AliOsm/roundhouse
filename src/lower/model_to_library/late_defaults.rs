@@ -85,7 +85,7 @@ fn assign(name: Symbol, value: Expr) -> Expr {
     with_ty(Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name }, value }), ty)
 }
 
-fn set_flag(column: &Symbol, value: bool) -> Expr {
+pub(super) fn set_flag(column: &Symbol, value: bool) -> Expr {
     assign(flag_name(column), crate::lower::typing::lit_bool(value))
 }
 

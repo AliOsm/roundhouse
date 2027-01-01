@@ -2537,7 +2537,10 @@ Outside the find-or-create subset, each with an explicit error:
 An `after_initialize` whose argument is none of these forms is reported
 and keeps a model out of this path. On the Ruby family the other blockless
 `find_or_create_by` and `find_or_initialize_by` calls on a model whose
-callback runs hand `new` the conditions, so the callback sees them.
+callback runs hand `new` the conditions, so the callback sees them. There an
+association given as `nil` leaves its key without the default, as Rails does,
+except a required key of an inherited one which the model, a concern or a
+subclass of it writes itself.
 `first_or_create` and `first_or_initialize` after a `where` are left to the
 runtime relation, which also hands them to `new`, without the lists and
 ranges. With a key that is a `belongs_to` with its own `primary_key:` they are

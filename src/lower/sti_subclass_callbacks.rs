@@ -94,7 +94,7 @@ pub fn apply_sti_subclass_callbacks(app: &mut App, runtime_relation: bool) {
             if sti.contains(&lc.name) {
                 let parent = lc.parent.clone();
                 let defers = deferring.contains(&lc.name);
-                synthesize_initialize(lc, true, parent.as_ref(), &[], defers);
+                synthesize_initialize(lc, true, parent.as_ref(), &[], &[], defers);
             }
             continue;
         }
@@ -142,7 +142,8 @@ pub fn apply_sti_subclass_callbacks(app: &mut App, runtime_relation: bool) {
             }
         }
         let defers = deferring.contains(&lc.name);
-        synthesize_initialize(lc, sti.contains(&lc.name), None, &last, defers);
+        let belongs_to = tables.get(&lc.name).filter(|_| runtime_relation).map_or(&[][..], |base| base.belongs_to.as_slice());
+        synthesize_initialize(lc, sti.contains(&lc.name), None, &last, belongs_to, defers);
     }
     for (base, column) in waiting {
         if let Some(model) = app.models.iter_mut().find(|m| m.name == base) {
@@ -240,6 +241,8 @@ struct SubclassBase {
     own_constructor: bool,
     /// The base's own writers (`def title=`): the subclass default would run through them, which Rails does not.
     base_writers: crate::det::HashSet<String>,
+    /// The base's associations and those it inherits, the nearest of a name.
+    belongs_to: Vec<crate::dialect::Association>,
 }
 
 /// Not every declaration of a column: Rails' last replaces the earlier ones, whose lambdas never run.
@@ -311,7 +314,14 @@ fn subclass_tables(app: &App) -> crate::det::HashMap<ClassId, SubclassBase> {
                 .filter(|col| crate::lower::model_to_library::late_defaults::waits(model, col))
                 .map(|col| col.name.clone())
                 .collect();
-            Some((sub, SubclassBase { name: base, waits, table, enums: model.enums.clone(), held, after_initialize, own_constructor, base_writers }))
+            let mut named = crate::det::HashSet::default();
+            let belongs_to = std::iter::once(model)
+                .chain(crate::lower::model_to_library::schema::ancestors(&app.models, model))
+                .flat_map(|m| m.associations())
+                .filter(|assoc| named.insert(assoc.name()))
+                .cloned()
+                .collect();
+            Some((sub, SubclassBase { name: base, waits, table, enums: model.enums.clone(), held, after_initialize, own_constructor, base_writers, belongs_to }))
         })
         .collect()
 }
@@ -364,12 +374,14 @@ fn folded(call: &Expr) -> Option<(&'static str, Vec<Symbol>)> {
 /// `stamped` is the STI subclass this one extends, whose own constructor has written its name by then: that name counts
 /// as unset too, unless `attrs` names a type.
 ///
+/// `belongs_to`: the associations whose key, given by one of them, takes no default.
+///
 /// `defers`: the parent's constructor can leave the `after_initialize` callbacks to this one, which runs them last: Rails'
 /// see the subclass's name and its defaults.
 ///
 /// Declines when the subclass writes its own `initialize` — a
 /// hand-written constructor is somebody else's contract.
-fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool, stamped: Option<&ClassId>, defaults: &[(Symbol, Expr)], defers: bool) {
+fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool, stamped: Option<&ClassId>, defaults: &[(Symbol, Expr)], belongs_to: &[crate::dialect::Association], defers: bool) {
     if (!stamp_type && defaults.is_empty()) || lc.methods().any(|m| m.name.as_str() == "initialize") {
         return;
     }
@@ -449,20 +461,18 @@ fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool
             else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
         }));
     }
-    // A record read back keeps its row; one built from attributes that name the column keeps what they say.
+    // A record read back keeps its row; one built from attributes that name the column, or the association whose key it is,
+    // keeps what they say.
     for (name, default) in defaults {
         let given = |key: Literal| send(attrs_ref(), "key?", vec![syn(ExprNode::Lit { value: key })]);
-        let skip = syn(ExprNode::BoolOp {
-            op: crate::expr::BoolOpKind::Or,
-            surface: crate::expr::BoolOpSurface::default(),
-            left: hydrating(),
-            right: syn(ExprNode::BoolOp {
-                op: crate::expr::BoolOpKind::Or,
-                surface: crate::expr::BoolOpSurface::default(),
-                left: given(Literal::Sym { value: name.clone() }),
-                right: given(Literal::Str { value: name.as_str().to_string() }),
-            }),
-        });
+        let associations = belongs_to.iter()
+            .filter(|assoc| crate::lower::model_to_library::schema::belongs_to_writes(assoc, name))
+            .map(|assoc| assoc.name());
+        let named = associations.fold(
+            or(given(Literal::Sym { value: name.clone() }), given(Literal::Str { value: name.as_str().to_string() })),
+            |named, key| or(named, or(given(Literal::Sym { value: key.clone() }), given(Literal::Str { value: key.as_str().to_string() }))),
+        );
+        let skip = or(hydrating(), named);
         exprs.push(syn(ExprNode::If {
             cond: skip,
             then_branch: syn(ExprNode::Lit { value: Literal::Nil }),

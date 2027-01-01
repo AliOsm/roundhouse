@@ -5627,6 +5627,12 @@ pub(crate) fn apply_belongs_to_memoization(lcs: &mut [LibraryClass], app: &App) 
 
     for lc in lcs.iter_mut() {
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
+        let columns = app.schema.tables.get(&model.table.0).map_or(&[][..], |table| table.columns.as_slice());
+        // Not where a key is stored in another form than it is read in: an association's writer may leave it in either.
+        let slot = |key: &Symbol| {
+            let slot = crate::lower::column_slot::ColumnSlot::classify(columns.iter().find(|c| &c.name == key)?, model);
+            slot.coerced_reader().is_none().then(|| slot.storage_name())
+        };
         // A polymorphic association is keyed by TWO columns — the row's
         // `<assoc>_type` picks the class the reader queries — so a write
         // to either one invalidates the kept target.
@@ -5653,13 +5659,34 @@ pub(crate) fn apply_belongs_to_memoization(lcs: &mut [LibraryClass], app: &App) 
                 ensure_cache_guard(lc, &name);
             }
             memoize_reader(lc, &name, true);
-            invalidate_on_fk_write(lc, &name, &fk);
+            invalidate_on_fk_write(lc, &name, &fk, slot(&fk).as_ref());
             if let Some(type_col) = &type_col {
-                invalidate_on_fk_write(lc, &name, type_col);
+                invalidate_on_fk_write(lc, &name, type_col, slot(type_col).as_ref());
             }
             invalidate_on_assoc_write(lc, &name, &fk);
             if type_col.is_some() {
                 reset_on_reload(lc, &name);
+            }
+        }
+        // One a class above declares is read and written there; its key is written here.
+        let mut named: crate::det::HashSet<&Symbol> = model.associations().map(|a| a.name()).collect();
+        for assoc in crate::lower::model_to_library::schema::ancestors(&app.models, model).flat_map(|m| m.associations()) {
+            if !named.insert(assoc.name()) {
+                continue;
+            }
+            let Association::BelongsTo { name, .. } = assoc else { continue };
+            // None where `slot` names none for one of them: its reader would not find the record again.
+            let keys: Option<Vec<(&Symbol, Symbol)>> = columns
+                .iter()
+                .filter(|c| crate::lower::model_to_library::schema::belongs_to_writes(assoc, &c.name))
+                .map(|c| Some((&c.name, slot(&c.name)?)))
+                .collect();
+            let keys = keys.unwrap_or_default();
+            for (key, slot) in &keys {
+                invalidate_on_fk_write(lc, name, key, Some(slot));
+            }
+            if !keys.is_empty() {
+                reset_on_reload(lc, name);
             }
         }
         // Also memoize direct `has_one` readers on persisted records (unsaved
@@ -5871,13 +5898,13 @@ fn invalidate_on_assoc_write(lc: &mut LibraryClass, name: &Symbol, fk: &Symbol) 
 /// `write_attribute`). Rails' reader compares the key with the one it loaded
 /// the target under (`stale_state`), so writing the key the target already
 /// has keeps it: a has_one writer's inverse, then its key, holds.
-fn invalidate_on_fk_write(lc: &mut LibraryClass, name: &Symbol, fk: &Symbol) {
+fn invalidate_on_fk_write(lc: &mut LibraryClass, name: &Symbol, fk: &Symbol, slot: Option<&Symbol>) {
     let writer = Symbol::from(format!("{}=", fk.as_str()));
     if let Some(m) = lc
         .methods_mut()
         .find(|m| m.name == writer && m.receiver == MethodReceiver::Instance)
     {
-        m.body = keep_target_unless_key_changes(&m.body, name, fk);
+        m.body = keep_target_unless_key_changes(&m.body, name, fk, slot);
     }
     let Some(index) = lc
         .methods_mut()
@@ -5893,7 +5920,7 @@ fn invalidate_on_fk_write(lc: &mut LibraryClass, name: &Symbol, fk: &Symbol) {
                 _ => false,
             };
             if matches_fk {
-                arm.body = keep_target_unless_key_changes(&arm.body, name, fk);
+                arm.body = keep_target_unless_key_changes(&arm.body, name, fk, slot);
             }
         }
     }
@@ -5901,15 +5928,18 @@ fn invalidate_on_fk_write(lc: &mut LibraryClass, name: &Symbol, fk: &Symbol) {
 
 /// `was = <fk>; begin <write> ensure @<name>_loaded = <fk> == was && @<name>_loaded end`.
 ///
-/// The key is read through its reader: a held column stores under
-/// `@<fk>_raw` (`read_held_columns_through_readers`), so `@<fk>` would read
-/// nil on both sides. The reset is an `ensure`, so a custom writer that
+/// The key is read from `slot`, where its column stores it: a reader of the
+/// app's may write the key. Through the reader where the caller names none.
+/// The reset is an `ensure`, so a custom writer that
 /// returns early still drops a stale target, and the write's own answer
 /// stays the method's (`x.author_id = 3` is 3).
-fn keep_target_unless_key_changes(write: &Expr, name: &Symbol, fk: &Symbol) -> Expr {
+fn keep_target_unless_key_changes(write: &Expr, name: &Symbol, fk: &Symbol, slot: Option<&Symbol>) -> Expr {
     let span = write.span;
     let was = Symbol::from(format!("__rh_{}_was", fk.as_str()));
     let fk_read = || {
+        if let Some(slot) = slot {
+            return Expr::new(span, ExprNode::Ivar { name: slot.clone() });
+        }
         Expr::new(
             span,
             ExprNode::Send {

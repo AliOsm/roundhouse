@@ -27,6 +27,14 @@ const SCHEMA: &str = "ActiveRecord::Schema.define do
     t.string :owner_type
     t.integer :owner_id
   end
+  create_table :gifts do |t|
+    t.string :name
+    t.string :account
+    t.integer :user_id, default: 7
+    t.integer :giver_id, null: false, default: 8
+    t.string :owner_type, default: \"Item\"
+    t.integer :owner_id, default: 9
+  end
 end
 ";
 
@@ -146,6 +154,84 @@ const PARCEL: &str = "class Parcel < ApplicationRecord
   self.table_name = \"notes\"
   serialize :body, coder: JSON
   after_initialize -> { step(title.to_s + body.inspect) }
+end
+";
+
+const LINKED: &str = "class Linked < ApplicationRecord
+  self.abstract_class = true
+  belongs_to :user, optional: true
+  belongs_to :owner, polymorphic: true, optional: true
+end
+";
+
+// The keys have defaults.
+const GIFT: &str = "class Gift < Linked
+  belongs_to :giver, class_name: \"User\", optional: true
+  belongs_to :owner, polymorphic: true, optional: true
+  after_initialize -> { step([user_id, giver_id, owner_type, owner_id, account].inspect) }
+end
+";
+
+const TREAT: &str = "class Treat < Gift
+  attribute :user_id, default: 5
+end
+";
+
+const MEMBER: &str = "class Member < Linked
+  self.table_name = \"gifts\"
+  after_initialize -> { self.name ||= user.name if user }
+
+  def user_id
+    super || (self.user_id = nil)
+  end
+end
+";
+
+// The same for an association of its own, with the reader in a concern.
+const HOLDER: &str = "class Holder < ApplicationRecord
+  include Keyed
+  self.table_name = \"gifts\"
+  belongs_to :user, optional: true
+  after_initialize -> { self.account = name }
+end
+";
+
+const KEYED: &str = "module Keyed
+  extend ActiveSupport::Concern
+
+  def user_id
+    self.user_id = 5 if super == 7 && name == \"W\"
+    super
+  end
+end
+";
+
+// Its default waits for the first read, which is the callback's.
+const PRIZE: &str = "class Prize < Linked
+  self.table_name = \"gifts\"
+  attribute :user_id, default: -> { User.none.count + 40 }
+  after_initialize { self.name ||= \"prize\" if user_id }
+end
+";
+
+// The same with a writer of its own, which has the attributes assigned in the order they are given.
+const COUPON: &str = "class Coupon < Linked
+  self.table_name = \"gifts\"
+  attribute :user_id, default: -> { User.none.count + 40 }
+  attribute :owner_id, default: -> { User.none.count + 50 }
+  after_initialize { self.name ||= \"coupon\" if user_id && owner_id }
+
+  def account=(value)
+    super(value.to_s.upcase)
+  end
+end
+";
+
+// Has an association of the name of a column of `Gift`'s.
+const VISIT: &str = "class Visit < ApplicationRecord
+  self.table_name = \"tags\"
+  belongs_to :account, class_name: \"User\", foreign_key: :code, primary_key: :name, optional: true
+  after_initialize -> { step(code.to_s) }
 end
 ";
 
@@ -303,11 +389,96 @@ const CONTROLLER: &str = r##"class NotesController < ApplicationController
     render plain: [tag.code, tag.owner_type, tag.owner_id == user.id, tag.id == same.id].inspect
   end
 
+  # The column holds text, whatever it is given.
+  def tag_found_or_created_of_symbol
+    name = :sym
+    tag = Tag.find_or_create_by(name: name)
+    show_tag(tag)
+  end
+
   def tag_first_or_created_of_owner
     user = User.create!(name: "U")
     tag = Tag.where(name: "own", owner: user).first_or_create
     same = Tag.where(name: "own", owner: user).first_or_create
     render plain: [tag.code, tag.owner_type, tag.owner_id == user.id, tag.id == same.id].inspect
+  end
+
+  # An association given as nil has no key, whatever its default.
+  def gift_found_or_new
+    none = User.find_by(name: "none")
+    gift = Gift.find_or_initialize_by(user: nil)
+    other = Gift.find_or_initialize_by(giver: none, owner: nil)
+    first = Gift.where(user: none).first_or_initialize
+    show_steps([gift, other, first])
+  end
+
+  def gift_found_or_created
+    none = User.find_by(name: "none")
+    gift = Gift.find_or_create_by(user: none)
+    same = Gift.find_or_create_by(user: nil)
+    render plain: [gift.user_id, gift.steps, gift.id == same.id].inspect
+  end
+
+  def treat_found_or_new
+    user = User.create!(name: "U")
+    treat = Treat.find_or_initialize_by(user: user)
+    other = Treat.find_or_initialize_by(user: nil)
+    render plain: [treat.user_id == user.id, other.user_id, Treat.new.user_id].inspect
+  end
+
+  def prize_found_or_created
+    user = User.create!(name: "U")
+    prize = Prize.find_or_create_by(user: user)
+    same = Prize.find_or_create_by(user: user)
+    render plain: [prize.user_id == user.id, prize.name, prize.id == same.id].inspect
+  end
+
+  # The callback has read the association by then.
+  def member_moved
+    user = User.create!(name: "A")
+    other = User.create!(name: "B")
+    member = Member.new(user: user)
+    named = member.name
+    member.user_id = nil
+    member.save!
+    moved = Member.new(user: user)
+    moved.user_id = other.id
+    render plain: [named, Member.find(member.id).user_id, moved.user.name].inspect
+  end
+
+  def holder_found_or_created
+    user = User.create!(name: "U")
+    holder = Holder.find_or_create_by(name: "W", user: user)
+    same = Holder.find_or_create_by(name: "W", user: user)
+    render plain: [holder.user_id == user.id, holder.account, holder.id == same.id].inspect
+  end
+
+  def member_of_owner
+    user = User.create!(name: "U")
+    member = Member.find_or_create_by(owner: user)
+    same = Member.find_or_create_by(owner: user)
+    none = Member.new(owner: nil)
+    render plain: [member.owner_type, member.owner_id == user.id, member.id == same.id, none.owner_type, none.owner_id].inspect
+  end
+
+  def coupon_created
+    user = User.create!(name: "U")
+    coupon = Coupon.find(Coupon.create!(user: user, account: "a").id)
+    other = Coupon.find(Coupon.create!(user: nil).id)
+    owned = Coupon.find(Coupon.create!(owner: user).id)
+    render plain: [coupon.user_id == user.id, coupon.account, other.user_id, Coupon.new.user_id, owned.owner_id == user.id].inspect
+  end
+
+  def gift_first_of_accounts
+    accounts = ["a", "b"]
+    gift = Gift.where(account: accounts).first_or_initialize
+    show_steps([gift])
+  end
+
+  def visit_first_or_new
+    user = User.create!(name: "U")
+    visit = Visit.where(account: user).first_or_initialize
+    show_steps([visit])
   end
 
   def tag_first_or_new_nested
@@ -372,6 +543,10 @@ const CONTROLLER: &str = r##"class NotesController < ApplicationController
     render plain: [item.type, item.title, item.label, item.steps].inspect
   end
 
+  def show_steps(records)
+    render plain: records.map { |record| record.steps }.join(", ")
+  end
+
   def show_tag(tag)
     render plain: [tag.name, tag.code, tag.steps].inspect
   end
@@ -424,9 +599,20 @@ const ANSWERS: &[(&str, &str, &str)] = &[
     ("tag_first_or_new_given", "name=vwx", r#"["vwx", "VWX", "app "]"#),
     ("tag_first_or_new_given", "name[]=a&name[]=b", r#"[nil, "", "app "]"#),
     ("tag_found_or_created_of_owner", "", r#"["OWN", "User", true, true]"#),
+    ("tag_found_or_created_of_symbol", "", r#"["sym", "SYM", "app "]"#),
     ("tag_first_or_created_of_owner", "", r#"["OWN", "User", true, true]"#),
     ("tag_first_or_new_nested", "tag[name]=stu", r#"["stu", "STU", "app "]"#),
     ("tag_first_or_new_nested", "tag[name][]=a&tag[name][]=b", r#"[nil, "", "app "]"#),
+    ("gift_found_or_new", "", r#"app [nil, 8, "Item", 9, nil] , app [7, nil, nil, nil, nil] , app [nil, 8, "Item", 9, nil] "#),
+    ("gift_found_or_created", "", r#"[nil, "app [nil, 8, \"Item\", 9, nil] ", true]"#),
+    ("treat_found_or_new", "", "[true, nil, 5]"),
+    ("prize_found_or_created", "", r#"[true, "prize", true]"#),
+    ("member_moved", "", r#"["A", nil, "B"]"#),
+    ("holder_found_or_created", "", r#"[true, "W", true]"#),
+    ("member_of_owner", "", r#"["User", true, true, nil, nil]"#),
+    ("coupon_created", "", r#"[true, "A", nil, 40, true]"#),
+    ("gift_first_of_accounts", "", r#"app [7, 8, "Item", 9, nil] "#),
+    ("visit_first_or_new", "", "app U "),
     ("tag_built", "tag[name]=abc", r#"["abc", "ABC", "app "]"#),
     ("tag_built", "tag[name]=raw", r#"["raw", nil, "app "]"#),
 ];
@@ -454,6 +640,15 @@ fn app(verb: &str) -> emit_and_run::Overlay {
         .write("app/models/sketch.rb", SKETCH)
         .write("app/models/basket.rb", BASKET)
         .write("app/models/parcel.rb", PARCEL)
+        .write("app/models/linked.rb", LINKED)
+        .write("app/models/gift.rb", GIFT)
+        .write("app/models/treat.rb", TREAT)
+        .write("app/models/member.rb", MEMBER)
+        .write("app/models/holder.rb", HOLDER)
+        .write("app/models/concerns/keyed.rb", KEYED)
+        .write("app/models/prize.rb", PRIZE)
+        .write("app/models/coupon.rb", COUPON)
+        .write("app/models/visit.rb", VISIT)
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  skip_forgery_protection\nend\n")
         .write("app/controllers/notes_controller.rb", CONTROLLER)
         .write("config/routes.rb", &format!("Rails.application.routes.draw do\n{routes}end\n"))
@@ -473,7 +668,7 @@ bad = []
 "##,
     );
     for (action, sent, want) in ANSWERS {
-        probe.push_str("[Note, User, Item, Tag].each(&:delete_all)\n");
+        probe.push_str("[Note, User, Item, Tag, Gift].each(&:delete_all)\n");
         probe.push_str(&format!("got = post(\"/{action}\", \"{sent}\")\nbad << \"{action} {sent}: #{{got}}\" unless got == %q({want})\n"));
     }
     probe.push_str("raise bad.join(\"\\n\") unless bad.empty?\nputs \"ALL OK\"\n");
@@ -563,6 +758,42 @@ end
     assert!(!calls("app/models/active_storage/attachment.rb"));
 }
 
+/// The association writes its encrypted key in plain text, the key's own writer encrypts it. A model's own association
+/// compares what the key's reader answers for both, an inherited one compares nothing and decrypts nothing.
+#[test]
+fn an_encrypted_key_is_written_after_its_association() {
+    let key = "k".repeat(32);
+    let key = key.as_str();
+    emit_and_run::empty_app()
+        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table :teams do |t|\n    t.string :slug\n  end\n  create_table :members do |t|\n    t.string :team_key\n  end\nend\n")
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+        .write("app/models/team.rb", "class Team < ApplicationRecord\nend\n")
+        .write("app/models/member.rb", "class Member < ApplicationRecord\n  belongs_to :team, foreign_key: :team_key, primary_key: :slug, optional: true\n  encrypts :team_key, support_unencrypted_data: true\nend\n")
+        .write("app/models/linked.rb", "class Linked < ApplicationRecord\n  self.abstract_class = true\n  belongs_to :team, foreign_key: :team_key, primary_key: :slug, optional: true\nend\n")
+        .write("app/models/guest.rb", "class Guest < Linked\n  self.table_name = \"members\"\n  encrypts :team_key\nend\n")
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .run_ruby_env(
+            r#"Schema.statements.each { |sql| Db.exec(sql) }
+team = Team.create!(slug: "s1")
+member = Member.new(team: team)
+member.team_key = "s1"
+raise "the key it has" unless member.team.equal?(team)
+member.team_key = nil
+raise "no key" unless member.team.nil?
+guest = Guest.new
+guest.team = team
+guest.team_key = "s2"
+raise "another key" unless guest.team_key == "s2""#,
+            &[
+                ("ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY", key),
+                ("ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY", key),
+                ("ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT", key),
+            ],
+        )
+        .assert_passes();
+}
+
 /// A Rust struct and an Elixir module have no method of their parent's to call, and their constructors cannot run a hook.
 #[test]
 fn a_strict_target_gets_no_new_callback() {
@@ -612,6 +843,12 @@ got = answer(:rental_bare, {})
 raise "rental_bare #{got}" unless got == %q(["Rental", nil, "rented", "app Rentalrented "])
 got = answer(:tag_built, { "tag" => { "name" => "abc" } })
 raise "tag_built #{got}" unless got == %q(["abc", "ABC", "app "])
+got = answer(:member_moved, {})
+raise "member_moved #{got}" unless got == %q(["A", nil, "B"])
+got = answer(:holder_found_or_created, {})
+raise "holder_found_or_created #{got}" unless got == %q([true, "W", true])
+got = answer(:coupon_created, {})
+raise "coupon_created #{got}" unless got == %q([true, "A", nil, 40, true])
 puts "inherited"
 "##,
         )
