@@ -12,6 +12,34 @@ class UserAgentToken
 end
 
 class UserAgent
+  class Version
+    @str: String
+    @nil: bool
+    @sequences: Array[Integer | String]
+    @comparable: bool
+
+    def initialize: (?untyped obj) -> void
+    def nil?: () -> bool
+    def to_a: () -> Array[Integer | String]
+    def to_str: () -> String
+    def to_s: () -> String
+    def inspect: () -> String
+    def eql?: (untyped other) -> bool
+    def ==: (untyped other) -> bool
+    def <=>: (untyped other) -> (Integer | nil)
+    def <: (untyped other) -> bool
+    def <=: (untyped other) -> bool
+    def >: (untyped other) -> bool
+    def >=: (untyped other) -> bool
+    def between?: (untyped min, untyped max) -> bool
+
+    private
+
+    def parse_sequences: (String str, bool comparable) -> Array[Integer | String]
+    def compare_or_raise: (untyped other) -> Integer
+    def cmperr_target: (untyped other) -> String
+  end
+
   MATCHER: Regexp
   DEFAULT_USER_AGENT: String
   GECKO_BROWSERS: Array[String]
@@ -47,7 +75,6 @@ class UserAgent
   def comment_match: (Regexp pattern) -> String
   def bot?: () -> bool
   def self.version_below?: (String reported, String floor) -> bool
-  def self.version_sequence: (String str) -> Array[String]
 end
 
 class PlatformAgent
