@@ -365,8 +365,8 @@ fn emit_form_inline(
         }
     });
 
-    // A form_for record is often a helper (Devise's `resource`), which a local of its name would not call.
-    let record_local = find_kwarg_local_name(args).filter(|name| form_for.is_none() || ctx.locals.iter().any(|l| l == name));
+    // A record is often a helper (Devise's `resource`, `current_reader`), which a local of its name would not call.
+    let record_local = find_kwarg_local_name(args).filter(|name| ctx.is_local(name) || (form_for.is_none() && !ctx.app_helper_names.contains(name)));
 
     let synth_record = format!("{}_record", form_param.as_str());
     let Some(mut comps) = classify_form_with_components(args, ctx, &synth_record) else {
@@ -491,6 +491,13 @@ fn emit_form_inline(
                     value: comps.model.clone(),
                 },
             ));
+            // Not the helper again for the method and the action: one that answers another record each time would mix two.
+            if find_kwarg_local_name(args).is_some_and(|name| ctx.app_helper_names.contains(&name)) {
+                let mut held = comps.model.clone();
+                *held.node = ExprNode::Var { id: VarId(0), name: Symbol::from(synth.as_str()) };
+                read_held(&mut comps.method, &comps.model, &held);
+                read_held(&mut comps.action, &comps.model, &held);
+            }
             Symbol::from(synth)
         }
     };
@@ -2948,6 +2955,16 @@ fn calls_unexpanded(body: &Expr, form_param: &str, overridden: &crate::det::Hash
     }
     walk(body, form_param, overridden, &mut found);
     found
+}
+
+/// Each copy of `record` in `e` as a read of the local `held` it is in. Not a call the template writes again, which
+/// stands at another place.
+fn read_held(e: &mut Expr, record: &Expr, held: &Expr) {
+    if e.span == record.span && e.node == record.node {
+        *e = held.clone();
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| read_held(c, record, held));
 }
 
 fn find_kwarg_local_name(args: &[Expr]) -> Option<String> {

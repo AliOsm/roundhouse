@@ -25485,6 +25485,18 @@ mod class_variable_beside_class_attribute;
 mod route_files_contract;
 #[path = "emit_and_run/route_files.rs"]
 mod route_files;
+#[path = "support/helper_form_record_app.rs"]
+mod helper_form_record_app;
+#[path = "emit_and_run/helper_form_record.rs"]
+mod helper_form_record;
+#[path = "support/written_partial_names_app.rs"]
+mod written_partial_names_app;
+#[path = "emit_and_run/written_partial_names.rs"]
+mod written_partial_names;
+#[path = "support/field_of_many_columns_app.rs"]
+mod field_of_many_columns_app;
+#[path = "emit_and_run/field_of_many_columns.rs"]
+mod field_of_many_columns;
 #[path = "support/through_scopes_app.rs"]
 mod through_scopes_app;
 #[path = "emit_and_run/through_scopes.rs"]
