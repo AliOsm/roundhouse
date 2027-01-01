@@ -1,9 +1,8 @@
 # frozen_string_literal: true
-# CRuby-only Arel predicates, comparisons, aggregates, CASE expressions,
-# subquery aliases, and ordering nodes (`attr.eq(v)`, `attr.gt(other)`,
+# CRuby-only Arel predicates, comparisons, aggregates, CASE expressions
+# and subquery aliases (`attr.eq(v)`, `attr.gt(other)`,
 # `attr.matches(pattern)`, `attr.in([ids])`, `Arel.star.count.eq(1)`,
-# `Arel::Nodes::Case.new(col).when(v).then(r)`, `rel.arel.as("alias")`,
-# `Arel::Nodes::Ascending.new(attr).nulls_first`).
+# `Arel::Nodes::Case.new(col).when(v).then(r)`, `rel.arel.as("alias")`).
 #
 # Lives on the CRuby overlay, not shared runtime/ruby/active_record/
 # arel.rb: these nodes hand their SQL text on as Strings other nodes
@@ -417,14 +416,6 @@ module Arel
       @qualified.rpartition(".").last
     end
 
-    def asc
-      Nodes::Ascending.new(self)
-    end
-
-    def desc
-      Nodes::Descending.new(self)
-    end
-
     def sum
       Nodes::NamedFunction.new("SUM", [self])
     end
@@ -611,40 +602,6 @@ module Arel
         end
         text = "#{text} ELSE #{@fallback}" unless @fallback.nil?
         "#{text} END"
-      end
-    end
-
-    # `Ascending.new(attr).nulls_first` — an ORDER BY term. `expr` is the
-    # node it orders by, as in Rails' Arel::Nodes::Unary, so a reader of
-    # `relation.order_values` can ask which column a term sorts on.
-    class Ordering < Node
-      attr_reader :expr
-
-      def initialize(expr)
-        @expr = expr
-        @nulls = ""
-      end
-
-      def nulls_first
-        @nulls = " NULLS FIRST"
-        self
-      end
-
-      def nulls_last
-        @nulls = " NULLS LAST"
-        self
-      end
-    end
-
-    class Ascending < Ordering
-      def to_s
-        "#{@expr} ASC#{@nulls}"
-      end
-    end
-
-    class Descending < Ordering
-      def to_s
-        "#{@expr} DESC#{@nulls}"
       end
     end
 

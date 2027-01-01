@@ -251,6 +251,14 @@ mod aasm;
 mod route_redirect_location_app;
 #[path = "spinel_toolchain/route_redirect_location.rs"]
 mod route_redirect_location;
+#[path = "support/written_partial_names_app.rs"]
+mod written_partial_names_app;
+#[path = "spinel_toolchain/written_partial_names.rs"]
+mod written_partial_names;
+#[path = "support/field_of_many_columns_app.rs"]
+mod field_of_many_columns_app;
+#[path = "spinel_toolchain/field_of_many_columns.rs"]
+mod field_of_many_columns;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "spinel_toolchain/nested_record_form.rs"]
@@ -2498,6 +2506,10 @@ mod reopened_mixins;
 mod controller_response_forms_app;
 #[path = "spinel_toolchain/controller_response_forms.rs"]
 mod controller_response_forms;
+#[path = "support/request_mixin_gem_app.rs"]
+mod request_mixin_gem_app;
+#[path = "spinel_toolchain/request_mixin_gem.rs"]
+mod request_mixin_gem;
 #[path = "support/token_for_include_app.rs"]
 mod token_for_include_app;
 #[path = "spinel_toolchain/token_for_include.rs"]

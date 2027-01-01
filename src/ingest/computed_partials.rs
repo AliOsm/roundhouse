@@ -57,10 +57,12 @@ pub(super) fn dispatch(app: &mut App) {
             .rsplit_once('/')
             .and_then(|(d, b)| b.strip_prefix('_').map(|b| format!("{d}/{b}")));
         let local_aliases = collect_local_assign_aliases(&view.body);
+        let written = written_values(&view.body);
         let local_ctx = LocalPartialCtx {
             self_partial: self_partial.as_deref(),
             passed_locals: &passed_locals,
             local_aliases: &local_aliases,
+            written: &written,
         };
         rewrite(&mut view.body, &dir, &partials, &helpers, &local_ctx);
     }
@@ -70,6 +72,7 @@ struct LocalPartialCtx<'a> {
     self_partial: Option<&'a str>,
     passed_locals: &'a crate::det::HashMap<(String, String), Vec<(String, String)>>,
     local_aliases: &'a crate::det::HashMap<String, String>,
+    written: &'a crate::det::HashMap<Symbol, Vec<Expr>>,
 }
 
 fn resolve_partial_name(name: &str, dir: &str) -> String {
@@ -200,6 +203,11 @@ fn rewrite(
         *exprs = out;
         return;
     }
+    // The one statement of a block's or a branch's body.
+    if let Some(exprs) = dispatched(e, dir, partials, helpers, local_ctx) {
+        *e.node = ExprNode::Seq { exprs };
+        return;
+    }
     e.node.for_each_child_mut(&mut |c| rewrite(c, dir, partials, helpers, local_ctx));
 }
 
@@ -227,7 +235,7 @@ fn dispatched(
         return Some(stmts);
     }
     let computed = computed_partial(rendered)?;
-    let pool = pool(computed, dir, partials, helpers)?;
+    let pool = pool(computed, dir, partials, helpers, local_ctx.written)?;
     let span = e.span;
     // Not the computed call again in the error: a helper with an effect would run twice.
     let local = Symbol::from(format!("__partial_name_{}", span.start));
@@ -252,19 +260,27 @@ fn dispatched(
     Some(vec![bind, Expr::new(span, ExprNode::Case { scrutinee: read, arms })])
 }
 
-/// The `partial:` value of a block-less `render(partial: …)` whose name is neither a literal nor a variable (the forms
-/// the view lowering already reads).
+/// The `partial:` value of a block-less `render(partial: …)`, or the local of a `render name, …`, whose name is
+/// neither a literal nor an ivar (the forms the view lowering already reads).
 fn computed_partial(rendered: &Expr) -> Option<&Expr> {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*rendered.node else { return None };
-    if method.as_str() != "render" || args.len() != 1 {
+    if method.as_str() != "render" {
         return None;
     }
-    let ExprNode::Hash { entries, .. } = &*args[0].node else { return None };
+    // `render kind, book: book`: `pool` answers for a String only, never for the record `render book` shows.
+    if let [name, locals @ ..] = args.as_slice()
+        && matches!(&*name.node, ExprNode::Var { .. })
+        && (locals.is_empty() || matches!(locals, [l] if matches!(&*l.node, ExprNode::Hash { .. })))
+    {
+        return Some(name);
+    }
+    let [options] = args.as_slice() else { return None };
+    let ExprNode::Hash { entries, .. } = &*options.node else { return None };
     let (_, value) = entries.iter().find(|(k, _)| is_sym(k, "partial"))?;
     if !entries.iter().all(|(k, _)| is_sym(k, "partial") || is_sym(k, "locals")) {
         return None;
     }
-    (!matches!(&*value.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. })).then_some(value)
+    (!matches!(&*value.node, ExprNode::Lit { .. } | ExprNode::Ivar { .. })).then_some(value)
 }
 
 fn is_sym(k: &Expr, name: &str) -> bool {
@@ -428,8 +444,15 @@ fn dispatched_local_partial(
 
 /// The partials `computed` can name, each as the helper spells it and as the render resolves it, or `None` when
 /// some value it may take is not a spelling read here.
-fn pool(computed: &Expr, dir: &str, partials: &[String], helpers: &crate::det::HashMap<Symbol, Expr>) -> Option<Vec<(String, String)>> {
+fn pool(
+    computed: &Expr,
+    dir: &str,
+    partials: &[String],
+    helpers: &crate::det::HashMap<Symbol, Expr>,
+    written: &crate::det::HashMap<Symbol, Vec<Expr>>,
+) -> Option<Vec<(String, String)>> {
     let values = match &*computed.node {
+        ExprNode::Var { name, .. } => written.get(name)?.iter().collect(),
         ExprNode::StringInterp { .. } => vec![computed],
         ExprNode::Send { recv: None, method, block: None, .. } => {
             let body = helpers.get(method)?;
@@ -444,7 +467,7 @@ fn pool(computed: &Expr, dir: &str, partials: &[String], helpers: &crate::det::H
     for value in values {
         let names: Vec<(String, String)> = match &*value.node {
             ExprNode::Lit { value: Literal::Str { value } } => {
-                let resolved = if value.contains('/') { value.clone() } else { format!("{dir}/{value}") };
+                let resolved = if value.contains('/') { from_root(value).to_string() } else { format!("{dir}/{value}") };
                 partials.iter().filter(|p| **p == resolved).map(|p| (value.clone(), p.clone())).collect()
             }
             ExprNode::StringInterp { parts } => {
@@ -456,10 +479,16 @@ fn pool(computed: &Expr, dir: &str, partials: &[String], helpers: &crate::det::H
                     Some(InterpPart::Text { value }) if parts.len() > 1 => value.as_str(),
                     _ => "",
                 };
+                let under = from_root(head);
+                let slash = &head[..head.len() - under.len()];
+                // `"/#{…}"` names no directory: every partial of the app would be an arm.
+                if !under.contains('/') {
+                    return None;
+                }
                 partials
                     .iter()
-                    .filter(|p| p.len() >= head.len() + tail.len() && p.starts_with(head.as_str()) && p.ends_with(tail))
-                    .map(|p| (p.clone(), p.clone()))
+                    .filter(|p| p.len() >= under.len() + tail.len() && p.starts_with(under) && p.ends_with(tail))
+                    .map(|p| (format!("{slash}{p}"), p.clone()))
                     .collect()
             }
             _ => return None,
@@ -471,6 +500,160 @@ fn pool(computed: &Expr, dir: &str, partials: &[String], helpers: &crate::det::H
         }
     }
     (!pool.is_empty()).then_some(pool)
+}
+
+/// `/books/row` is `books/row`: Rails joins the name to each view path.
+fn from_root(name: &str) -> &str {
+    name.strip_prefix('/').unwrap_or(name)
+}
+
+/// Each local of a template whose every value is written out there, with those values: `kind = big ? "wide" : "slim"`,
+/// and the parameter of a block over a list of Strings (`%w[one two].each do |kind|`, the list in a local or not).
+fn written_values(body: &Expr) -> crate::det::HashMap<Symbol, Vec<Expr>> {
+    // The names a pattern binds are not collected below.
+    if matches_a_pattern(body) {
+        return Default::default();
+    }
+    let mut lists: crate::det::HashMap<Symbol, Option<Vec<Expr>>> = Default::default();
+    collect_lists(body, &mut lists);
+    let mut values: crate::det::HashMap<Symbol, Option<Vec<Expr>>> = Default::default();
+    collect_values(body, &lists, &mut values);
+    values.into_iter().filter_map(|(name, values)| Some((name, values?))).collect()
+}
+
+fn matches_a_pattern(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::CaseMatch { .. } | ExprNode::MatchRequired { .. } | ExprNode::MatchPredicate { .. });
+    e.node.for_each_child(&mut |c| found = found || matches_a_pattern(c));
+    found
+}
+
+fn string_list(e: &Expr) -> Option<Vec<Expr>> {
+    match &*e.node {
+        ExprNode::Array { elements, .. } => elements
+            .iter()
+            .all(|x| matches!(&*x.node, ExprNode::Lit { value: Literal::Str { .. } }))
+            .then(|| elements.clone()),
+        ExprNode::Send { recv: Some(list), method, args, block: None, .. } if method.as_str() == "freeze" && args.is_empty() => string_list(list),
+        _ => None,
+    }
+}
+
+/// The locals assigned one list of Strings and only read after that; `None` for any other local.
+fn collect_lists(e: &Expr, lists: &mut crate::det::HashMap<Symbol, Option<Vec<Expr>>>) {
+    match &*e.node {
+        ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+            let list = if lists.contains_key(name) { None } else { string_list(value) };
+            lists.insert(name.clone(), list);
+            collect_lists(value, lists);
+        }
+        ExprNode::Send { recv: Some(recv), method, args, block, .. } if matches!(&*recv.node, ExprNode::Var { .. }) && reads_a_list(method.as_str()) => {
+            args.iter().chain(block).for_each(|c| collect_lists(c, lists));
+        }
+        ExprNode::Var { name, .. } => {
+            lists.insert(name.clone(), None);
+        }
+        _ => {
+            assigned_otherwise(e, &mut |name| {
+                lists.insert(name.clone(), None);
+            });
+            // A block's own name shadows a list of that name.
+            crate::expr::lambda_names(e, |name| {
+                lists.insert(name.clone(), None);
+            });
+            e.node.for_each_child(&mut |c| collect_lists(c, lists));
+        }
+    }
+}
+
+fn reads_a_list(method: &str) -> bool {
+    matches!(method, "each" | "each_with_index" | "include?" | "index" | "size" | "length" | "count" | "any?" | "empty?" | "join")
+}
+
+fn collect_values(
+    e: &Expr,
+    lists: &crate::det::HashMap<Symbol, Option<Vec<Expr>>>,
+    values: &mut crate::det::HashMap<Symbol, Option<Vec<Expr>>>,
+) {
+    let mut taken = |name: &Symbol, more: Option<Vec<Expr>>| {
+        let known = values.entry(name.clone()).or_insert_with(|| Some(Vec::new()));
+        match more {
+            Some(more) => known.iter_mut().for_each(|k| k.extend(more.iter().cloned())),
+            None => *known = None,
+        }
+    };
+    match &*e.node {
+        ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+            // Another name for the same String, which a change through either one shows in both.
+            if let ExprNode::Var { name: other, .. } = &*value.node {
+                taken(other, None);
+            }
+            let mut out = Vec::new();
+            // A `return` in the value leaves the template, and assigns nothing.
+            taken(name, returned(value, &mut out).filter(|()| !contains_return(value)).map(|()| out.into_iter().cloned().collect()));
+        }
+        ExprNode::Send { recv, method, block: Some(block), .. } => {
+            let list = recv.as_ref().and_then(|recv| iterated(recv, method.as_str())).and_then(|list| match &*list.node {
+                ExprNode::Var { name, .. } => lists.get(name).cloned().flatten(),
+                _ => string_list(list),
+            });
+            let element = match &*block.node {
+                ExprNode::Lambda { params, .. } => params.first(),
+                _ => None,
+            };
+            crate::expr::lambda_names(block, |name| taken(name, if element == Some(name) { list.clone() } else { None }));
+        }
+        ExprNode::Lambda { .. } => {}
+        _ => assigned_otherwise(e, &mut |name| taken(name, None)),
+    }
+    // A string changed in place (`kind << "x"`) is no longer the one written.
+    if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
+        && let ExprNode::Var { name, .. } = &*recv.node
+        && (method.as_str().ends_with('!') || matches!(method.as_str(), "<<" | "concat" | "replace" | "prepend" | "insert" | "clear" | "[]=" | "force_encoding"))
+    {
+        taken(name, None);
+    }
+    let block = match &*e.node {
+        ExprNode::Send { block, .. } => block.as_ref(),
+        _ => None,
+    };
+    // `->(kind) { … }` is called with what its callers pass.
+    e.node.for_each_child(&mut |c| {
+        if !block.is_some_and(|b| std::ptr::eq(b, c)) {
+            crate::expr::lambda_names(c, |name| taken(name, None));
+        }
+    });
+    e.node.for_each_child(&mut |c| collect_values(c, lists, values));
+}
+
+/// What `list.each`, `list.each_with_index` and `list.each.with_index` go over.
+fn iterated<'a>(recv: &'a Expr, method: &str) -> Option<&'a Expr> {
+    match (method, &*recv.node) {
+        ("with_index", ExprNode::Send { recv: Some(list), method, args, block: None, .. }) if method.as_str() == "each" && args.is_empty() => Some(list),
+        ("each" | "each_with_index", _) => Some(recv),
+        _ => None,
+    }
+}
+
+/// The locals `e` itself sets by any way but `name = value` and a block's parameters.
+fn assigned_otherwise(e: &Expr, each: &mut dyn FnMut(&Symbol)) {
+    match &*e.node {
+        ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => each(name),
+        // `kind[0..] = "x"` changes the String itself.
+        ExprNode::Assign { target: LValue::Index { recv, .. }, .. } | ExprNode::OpAssign { target: LValue::Index { recv, .. }, .. } => {
+            if let ExprNode::Var { name, .. } = &*recv.node {
+                each(name);
+            }
+        }
+        ExprNode::MultiAssign { targets, .. } => {
+            for target in targets {
+                if let LValue::Var { name, .. } = target {
+                    each(name);
+                }
+            }
+        }
+        ExprNode::BeginRescue { rescues, .. } => rescues.iter().filter_map(|r| r.binding.as_ref()).for_each(each),
+        _ => {}
+    }
 }
 
 /// The values of `return`s before the body's last statement; `None` past a `return` whose value is not read here.

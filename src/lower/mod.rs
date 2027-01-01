@@ -187,6 +187,7 @@ pub mod sum_symbol;
 pub mod values_at_splat;
 pub mod request_index;
 pub mod arel_attribute;
+pub mod relation_api;
 pub mod relation_class_calls;
 pub mod exclude_predicate;
 pub mod in_predicate;
@@ -1338,7 +1339,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("create_rows");
     diags.extend(create_block::apply_create_block_inline_for(app, target.has_runtime_relation()));
     ran!("create_block");
-    diags.extend(params_merge::apply_params_merge_lowering(app));
+    diags.extend(params_merge::apply_params_merge_lowering(app, target));
     ran!("params_merge");
     params_permit::apply_keyed_calls_on_parameters(app);
     ran!("params_keyed_calls");

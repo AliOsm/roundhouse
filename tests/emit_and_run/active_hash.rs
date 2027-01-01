@@ -13,7 +13,19 @@ fn a_class_not_read_is_reported() {
     for (why, class) in [
         (
             "rows worked out",
-            "class Genre < ActiveHash::Base\n  self.data = (1..3).map { |n| { id: n } }\nend\n",
+            "class Genre < ActiveHash::Base\n  self.data = Dir[\"*.txt\"].map { |path| { id: path } }\nend\n",
+        ),
+        (
+            "a row for each of a number not known here",
+            "class Genre < ActiveHash::Base\n  self.data = [*(1..LAST).map { |n| { id: n } }]\nend\n",
+        ),
+        (
+            "a map that works each row out in steps",
+            "class Genre < ActiveHash::Base\n  self.data = (1..3).map do |n|\n    name = n.to_s\n    { id: n, name: name }\n  end\nend\n",
+        ),
+        (
+            "an id that is not a number's sum or a text",
+            "class Genre < ActiveHash::Base\n  self.data = (1..3).map { |n| { id: rand(n) } }\nend\n",
         ),
         (
             "a key that names no method",

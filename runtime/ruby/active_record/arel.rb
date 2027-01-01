@@ -112,6 +112,14 @@ module Arel
     def not_in(subquery)
       "#{@qualified} NOT IN (#{subquery.to_sql})"
     end
+
+    def asc
+      Nodes::Ascending.new(self)
+    end
+
+    def desc
+      Nodes::Descending.new(self)
+    end
   end
 
   # SQL AST as text. A node renders itself with `to_s` / `to_sql`;
@@ -335,6 +343,46 @@ module Arel
         end
         text = "#{text} ELSE #{@fallback}" unless @fallback.nil?
         "#{text} END"
+      end
+    end
+
+    # `Ascending.new(attr).nulls_first` — an ORDER BY term. `expr` is the
+    # node it orders by, as in Rails' Arel::Nodes::Unary, so a reader of
+    # `relation.order_values` can ask which column a term sorts on.
+    class Ordering < Node
+      attr_reader :expr
+
+      def initialize(expr, nulls = "")
+        @expr = expr
+        @nulls = nulls
+      end
+    end
+
+    class Ascending < Ordering
+      def nulls_first
+        Ascending.new(@expr, " NULLS FIRST")
+      end
+
+      def nulls_last
+        Ascending.new(@expr, " NULLS LAST")
+      end
+
+      def to_s
+        "#{@expr} ASC#{@nulls}"
+      end
+    end
+
+    class Descending < Ordering
+      def nulls_first
+        Descending.new(@expr, " NULLS FIRST")
+      end
+
+      def nulls_last
+        Descending.new(@expr, " NULLS LAST")
+      end
+
+      def to_s
+        "#{@expr} DESC#{@nulls}"
       end
     end
 

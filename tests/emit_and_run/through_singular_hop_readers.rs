@@ -151,9 +151,9 @@ end
 "##;
 
 const SCOPED_SOURCES: &str = r##"class Event < ApplicationRecord
-  belongs_to :venue, -> { where(open: true) }
-  has_one :poster, -> { where(title: "tonight") }
-  has_many :tickets, -> { where(seat: "a1") }
+  belongs_to :venue, -> { where(open: true).limit(1) }
+  has_one :poster, -> { where(title: "tonight").limit(1) }
+  has_many :tickets, -> { where(seat: "a1").limit(1) }
 end
 "##;
 
@@ -219,9 +219,8 @@ fn a_keyed_source_or_an_autosaving_through_is_unsupported() {
     assert!(errors.iter().any(|e| e.contains("through_autosave") && e.contains("Usher.venue")), "{errors:?}");
 }
 
-/// The reader applies the through's own scope and its hop's, not its
-/// source's, which Rails applies: a scoped source is an error, not a
-/// reader that answers the rows its scope leaves out.
+/// A source's scope that is more than conditions and an order is an
+/// error, not a reader that answers the rows its scope leaves out.
 #[test]
 fn a_through_over_a_scoped_source_is_unsupported() {
     let (_emitted, errors) = app()
