@@ -56,7 +56,7 @@ module SolidCache
           db.execute(sql) unless sql.empty?
           db.execute("COMMIT")
         rescue StandardError
-          db.execute("ROLLBACK")
+          db.execute("ROLLBACK") if db.transaction_active?
           raise
         end
       end
@@ -224,8 +224,7 @@ module SolidCache
       locked(key) do |held|
         stored = held.nil? || held.expired?
         stored ? entry.dump : ""
-      end
-      stored
+      end && stored
     end
 
     def fetch(name, options = nil)
@@ -326,7 +325,7 @@ module SolidCache
     end
 
     def increment_str(key, amount, ttl)
-      adjust(row_key(key, nil), amount, due(ttl))
+      adjust(row_key(key, nil), amount, due(ttl)).to_i
     end
 
     # `SolidCache::Entry.expire`: the oldest rows, where they are past `max_age` or the cache is over its size.
@@ -425,6 +424,14 @@ module SolidCache
         held[row[0]] = entry unless entry.nil?
       end
       held
+    rescue SQLite3::BusyException => e
+      busy("read", e)
+      {}
+    end
+
+    # A cache that another process holds is a miss, not the request's error.
+    def busy(method, error)
+      $stderr.puts("SolidCacheStore: #{method} failed: #{error.class}: #{error.message}")
     end
 
     def upsert(pairs)
@@ -438,11 +445,17 @@ module SolidCache
       @connection.run(upsert(pairs))
       track(pairs.size)
       true
+    rescue SQLite3::BusyException => e
+      busy("write", e)
+      false
     end
 
     def delete_rows(keys)
       hashes = keys.map { |key| key_hash(key) }.join(", ")
       @connection.delete("DELETE FROM \"solid_cache_entries\" WHERE \"key_hash\" IN (#{hashes})")
+    rescue SQLite3::BusyException => e
+      busy("delete", e)
+      0
     end
 
     # The block is given the entry held, and answers the bytes to keep, `""` for none.
@@ -453,12 +466,16 @@ module SolidCache
         bytes.empty? ? "" : upsert([[key, bytes]])
       end
       track(1)
+      true
+    rescue SQLite3::BusyException => e
+      busy("write", e)
+      false
     end
 
     # A count keeps the expiry it began with.
     def adjust(key, amount, expires_at)
       count = amount
-      locked(key) do |held|
+      kept = locked(key) do |held|
         if held.nil? || held.expired?
           Entry.new(count, expires_at, "").dump
         else
@@ -466,7 +483,7 @@ module SolidCache
           Entry.new(count, held.expires_at, "").dump
         end
       end
-      count
+      kept ? count : nil
     end
 
     # Twice as many rows are looked at as are written, a batch at a time, so the cache shrinks while there is something to delete.
