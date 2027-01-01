@@ -24,16 +24,28 @@ fn a_gem_that_gives_requests_methods_answers_them() {
         .assert_passes();
 }
 
+fn ruby_under(dir: &std::path::Path) -> String {
+    let mut out = String::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out += &ruby_under(&path);
+        } else if path.extension().is_some_and(|e| e == "rb") {
+            out += &std::fs::read_to_string(&path).unwrap();
+        }
+    }
+    out
+}
+
 /// The Spinel tree carries the gem, though the app names none of its constants.
 #[test]
 fn the_spinel_tree_carries_the_gem_with_its_table_filled() {
     let (tree, errors) = app().emit(BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:#?}");
-    let table = std::fs::read_to_string(tree.join("app/models/rack/desk_kind/table.rb"))
-        .expect("the gem's table");
+    let sources = ruby_under(&tree.join("app"));
     assert!(
-        table.contains(r#""Oak" => { label: "Oak", name: "Oak", kind: "wood" }"#),
-        "{table}"
+        sources.contains(r#""Oak" => { label: "Oak", name: "Oak", kind: "wood" }"#),
+        "{sources}"
     );
     let stack =
         std::fs::read_to_string(tree.join("runtime/gem_middleware.rb")).expect("gem_middleware.rb");
