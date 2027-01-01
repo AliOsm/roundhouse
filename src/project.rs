@@ -2513,6 +2513,71 @@ fn ship_solid_cache(files: &mut Vec<(String, String)>, app: &App, flavor: Option
     Ok(())
 }
 
+/// An app's jobs in solid_queue's tables, where an environment is on the adapter and the app carries none of its models.
+fn ship_solid_queue_store(files: &mut Vec<(String, String)>, app: &App, flavor: Option<RubyFlavor>) -> Result<(), String> {
+    use crate::emit::ruby::expr::ruby_str_literal;
+    const PATH: &str = "runtime/solid_queue_store.rb";
+    const HEAD: &str = "\n# >>> generated: the queue's store\n";
+    // JRuby has no sqlite3 gem to open a second database with (`report_solid_queue_store`).
+    let stores: String = app
+        .solid_queue
+        .iter()
+        .filter(|c| flavor != Some(RubyFlavor::JRuby) || c.database_file.is_none())
+        .map(|c| {
+            let connection = c.database_file.as_ref().map_or("AppConnection.new".to_string(), |file| format!("Connection.new({})", ruby_str_literal(file)));
+            let (every, offset) = c.clears_finished.unwrap_or((0.0, 0.0));
+            format!("    return Store.new({connection}, {}, {every:?}, {offset:?}) if env == {}\n", c.threads, ruby_str_literal(&c.env))
+        })
+        .collect();
+    if stores.is_empty() {
+        files.retain(|(p, _)| p != PATH);
+        return Ok(());
+    }
+    // Only beside the file that enqueues a job object (`apply_job_instances`), whose two methods these are.
+    const INSTANCES: &str = "\nmodule ActiveJob\n  def self.keeps_jobs\n    !SolidQueueStore.current.nil?\n  end\n\n  def self.enqueue_job_object(job, at, queue, json)\n    store = SolidQueueStore.current\n    if store.nil?\n      enqueue_payload_at_on(at, queue, json)\n    else\n      job.provider_job_id = store.enqueue(at, queue, json)\n    end\n    nil\n  end\nend\n";
+    let instances = files.iter().any(|(p, _)| p == "runtime/active_job_enqueue.rb");
+    let (_, text) = files.iter_mut().find(|(p, _)| p == PATH).ok_or("ship_solid_queue_store: no runtime/solid_queue_store.rb")?;
+    text.truncate(text.find(HEAD).unwrap_or(text.len()));
+    text.push_str(&format!("{HEAD}module SolidQueueStore\n  def self.configured\n    env = Rails.env.to_s\n{stores}    nil\n  end\nend\n"));
+    if instances {
+        text.push_str(INSTANCES);
+    }
+    const REQUIRE: &str = "require_relative \"runtime/solid_queue_store\"\n";
+    const ANCHOR: &str = "require_relative \"runtime/solid_queue_standin\"\n";
+    let (_, boot) = files.iter_mut().find(|(p, _)| p == "boot.rb").ok_or("ship_solid_queue_store: no boot.rb")?;
+    if !boot.contains(REQUIRE) {
+        let at = boot.find(ANCHOR).ok_or("boot.rb has no runtime/solid_queue_standin require")?;
+        boot.insert_str(at + ANCHOR.len(), REQUIRE);
+    }
+    if flavor.is_none() {
+        const START: &str = "    Rails.application.start_recurring_tasks if first\n";
+        let (_, main) = files.iter_mut().find(|(p, _)| p == "main.rb").ok_or("ship_solid_queue_store: no main.rb")?;
+        if !main.contains("SolidQueueStore.start") {
+            let at = main.find(START).ok_or("main.rb lost its start_recurring_tasks")?;
+            main.insert_str(at, "    SolidQueueStore.start if first\n");
+        }
+    }
+    Ok(())
+}
+
+fn report_solid_queue_store(app: &App, target: BuildTarget) {
+    let carried = |c: &crate::app::SolidQueueConfig| match target {
+        BuildTarget::Ruby | BuildTarget::Spinel | BuildTarget::Blog | BuildTarget::Futamura => true,
+        BuildTarget::Jruby => c.database_file.is_none(),
+        _ => false,
+    };
+    for config in app.solid_queue.iter().filter(|c| !carried(c)) {
+        let mut d = crate::diagnostic::Diagnostic::unsupported(
+            crate::span::Span::synthetic(),
+            Some(crate::ident::Symbol::from(target.as_str())),
+            "solid_queue",
+            format!("in {} its jobs wait in the process that sends them, not in solid_queue's tables: a restart loses them", config.env),
+        );
+        d.severity = crate::diagnostic::Severity::Warning;
+        crate::emit::diagnostics::push(d);
+    }
+}
+
 fn report_solid_cache(app: &App, target: BuildTarget) {
     let carried = |c: &crate::app::SolidCacheConfig| match target {
         BuildTarget::Ruby | BuildTarget::Spinel | BuildTarget::Blog | BuildTarget::Futamura => true,
@@ -5741,6 +5806,7 @@ fn target_files_inner(
     report_hstore_columns(app, target);
     report_asset_host(app, target);
     report_solid_cache(app, target);
+    report_solid_queue_store(app, target);
     report_serialized_hstore_columns(app, target);
     report_forgery_protection(app, target);
     if !matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura) {
@@ -8148,6 +8214,7 @@ fn ruby_family_runtime_files(
     inject_asset_host_require(&mut files)?;
     inject_propshaft_helper_require(&mut files)?;
     ship_solid_cache(&mut files, app, Some(flavor))?;
+    ship_solid_queue_store(&mut files, app, Some(flavor))?;
     inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
     // coders over CRuby's Psych.
@@ -16383,6 +16450,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     ship_asset_host(&mut files, app)?;
     ship_propshaft_helper(&mut files, app)?;
     ship_solid_cache(&mut files, app, None)?;
+    ship_solid_queue_store(&mut files, app, None)?;
     apply_test_caching(&mut files);
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
