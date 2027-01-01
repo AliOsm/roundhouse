@@ -13463,6 +13463,13 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "Arel::Nodes::Descending",
     "Arel::Nodes::Predicate",
     "Arel::Nodes::Grouping",
+    "Arel::Nodes::InfixOperation",
+    "Arel::Nodes::Addition",
+    "Arel::Nodes::Subtraction",
+    "Arel::Nodes::Multiplication",
+    "Arel::Nodes::Division",
+    "Arel::Visitors",
+    "Arel::Visitors::UnsupportedVisitError",
     "ActiveModel::UnknownAttributeError",
     "ActiveModel::Validations::PresenceValidator",
     // `runtime/ruby/active_record/connection_not_established.rb`,
@@ -13572,6 +13579,13 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
                 | "ActiveRecord::Type::Date"
                 | "Arel::Nodes::Predicate"
                 | "Arel::Nodes::Grouping"
+                | "Arel::Nodes::InfixOperation"
+                | "Arel::Nodes::Addition"
+                | "Arel::Nodes::Subtraction"
+                | "Arel::Nodes::Multiplication"
+                | "Arel::Nodes::Division"
+                | "Arel::Visitors"
+                | "Arel::Visitors::UnsupportedVisitError"
         ) {
             return Some("ruby_family_runtime_constant");
         }
@@ -14090,6 +14104,16 @@ fn report_class_first_or(expr: &crate::expr::Expr, target: &str) {
         "first_or_create on a model class",
         format!("`{}` called on the class is the Ruby runtime's; the {target} runtime ships none", method.as_str()),
     );
+}
+
+fn ty_has_arel_receiver(ty: Option<&crate::ty::Ty>) -> bool {
+    match ty {
+        Some(crate::ty::Ty::Class { id, .. }) => id.0.as_str().starts_with("Arel::"),
+        Some(crate::ty::Ty::Union { variants }) => {
+            variants.iter().any(|v| ty_has_arel_receiver(Some(v)))
+        }
+        _ => false,
+    }
 }
 
 fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
@@ -14883,6 +14907,45 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 target,
                 "pagy",
                 format!("the pagy gem's `{method}` is only available on the ruby family and spinel"),
+            );
+        }
+        // `Arel::Math` arithmetic (`+`, `-`, `*`, `/`) lives on the Ruby/JRuby
+        // overlay (`arel_predicates.rb`) and involves no constant reference, so
+        // `report_unavailable_class_value` never sees `table[:col] + 1`. Refuse
+        // it on Spinel and every strict target.
+        if !matches!(target, "ruby" | "jruby")
+            && !expr.span.is_synthetic()
+            && let crate::expr::ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node
+            && matches!(method.as_str(), "+" | "-" | "*" | "/")
+            && recv.decisions & crate::expr::RESOLVED_OPERATOR_RECEIVER != 0
+            && ty_has_arel_receiver(recv.ty.as_ref())
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "arel_math",
+                format!("Arel arithmetic (`{method}`) is only available on the ruby family"),
+            );
+        }
+        // Compound arithmetic with an Arel operand (`total += table[:b]`) routes
+        // through the same overlay-only `Arel::Math` operator at runtime.
+        if !matches!(target, "ruby" | "jruby")
+            && !expr.span.is_synthetic()
+            && let crate::expr::ExprNode::OpAssign { op, value, .. } = &*expr.node
+            && let Some(op_sym) = match op {
+                crate::expr::OpAssignOp::Add => Some("+="),
+                crate::expr::OpAssignOp::Sub => Some("-="),
+                crate::expr::OpAssignOp::Mul => Some("*="),
+                crate::expr::OpAssignOp::Div => Some("/="),
+                _ => None,
+            }
+            && (ty_has_arel_receiver(value.ty.as_ref()) || ty_has_arel_receiver(expr.ty.as_ref()))
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "arel_math",
+                format!("Arel arithmetic (`{op_sym}`) is only available on the ruby family"),
             );
         }
         // Kernel#` is the backtick / `%x` shell-out. The ruby family and
