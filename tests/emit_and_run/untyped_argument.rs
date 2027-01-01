@@ -85,3 +85,45 @@ fn what_a_default_or_a_nested_module_settles_is_kept() {
     assert_lines(app(), "app/models/nested_base.rbs", &["def label: (String value)"]);
     assert_lines(app(), "app/models/inner_label.rbs", &["def label: (untyped value)"]);
 }
+
+/// `400 * rate` is the Float an untyped `rate` makes it, so no declaration says Integer of it or of what holds it.
+#[test]
+fn arithmetic_on_an_untyped_operand_ships_untyped() {
+    let app = emit_and_run::real_blog()
+        .write(
+            "app/models/rate_probe.rb",
+            r##"class RateProbe
+  attr_reader :cents, :total, :count, :left
+
+  def initialize(cents, rate)
+    @cents = cents
+    @total = 400 * rate
+    @count = 400 * 2
+    left = 10 - rate
+    @left = left
+  end
+
+  def scaled(rate) = RateProbe.new(cents * rate, rate)
+  def twice = total * 2
+  def thrice = @total * 3
+  def known_twice = @count * 2
+  def self.make = RateProbe.new(400, 1)
+  def self.of(rate) = 5 * rate
+end
+"##,
+        );
+    assert_lines(
+        app,
+        "app/models/rate_probe.rbs",
+        &[
+            "attr_reader cents: untyped",
+            "attr_reader total: untyped",
+            "attr_reader left: untyped",
+            "def twice: () -> untyped",
+            "def thrice: () -> untyped",
+            "def self.of: (untyped rate) -> untyped",
+            "attr_reader count: Integer",
+            "def known_twice: () -> Integer",
+        ],
+    );
+}
