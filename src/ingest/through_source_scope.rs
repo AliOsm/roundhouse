@@ -22,15 +22,8 @@ pub(super) fn fold(app: &mut App) {
                 let Some((source_model, source)) = source_of(model, &app.models, assoc) else {
                     continue;
                 };
-                // The source waits for its own source.
-                let waits = source_of(source_model, &app.models, source).is_some_and(|(_, inner)| scope_of(inner).is_some())
-                    && !app.models.iter().position(|m| m.name == source_model.name).is_some_and(|at| {
-                        source_model
-                            .body
-                            .iter()
-                            .rposition(|b| matches!(b, ModelBodyItem::Association { assoc, .. } if assoc.name() == source.name()))
-                            .is_some_and(|k| folded.contains(&(at, k)))
-                    });
+                // The source waits for its own source, however far back the scope is.
+                let waits = unread_behind(source_model, source, &app.models, &folded);
                 if waits {
                     continue;
                 }
@@ -61,6 +54,28 @@ pub(super) fn fold(app: &mut App) {
             }
         }
     }
+}
+
+/// Whether a scope behind `assoc`, which goes through too, is still to be folded into it.
+fn unread_behind(model: &Model, assoc: &Association, models: &[Model], folded: &crate::det::HashSet<(usize, usize)>) -> bool {
+    let (mut at, mut assoc) = (model, assoc);
+    for _ in 0..models.len() {
+        let Some((source_model, source)) = source_of(at, models, assoc) else { return false };
+        let done = models.iter().position(|m| m.name == at.name).is_some_and(|i| {
+            at.body
+                .iter()
+                .rposition(|b| matches!(b, ModelBodyItem::Association { assoc: a, .. } if a.name() == assoc.name()))
+                .is_some_and(|j| folded.contains(&(i, j)))
+        });
+        if done {
+            return false;
+        }
+        if scope_of(source).is_some() {
+            return true;
+        }
+        (at, assoc) = (source_model, source);
+    }
+    false
 }
 
 /// The source association of a through association, and the model that declares it.

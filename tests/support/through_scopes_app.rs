@@ -56,12 +56,15 @@ const LIBRARY: &str = r##"class Library < ApplicationRecord
   has_many :shelves
   has_many :books, through: :shelves
   has_many :titled_books, -> { order(:title) }, through: :shelves, source: :books
+  has_many :short_readers, through: :shelves
 end
 "##;
 
 const SHELF: &str = r##"class Shelf < ApplicationRecord
   belongs_to :library
   has_many :books, -> { where(lost: false).order(:rank) }
+  has_many :all_books, class_name: "Book"
+  has_many :short_readers, -> { where.not(name: "Bob") }, through: :all_books, source: :seen_readers
 end
 "##;
 
@@ -70,7 +73,9 @@ const BOOK: &str = r##"class Book < ApplicationRecord
   has_many :loans, -> { running.order(days: :desc) }
   has_many :readers, through: :loans
   has_many :ann_readers, -> { where(name: "Ann") }, through: :loans, source: :reader
+  has_many :odd_readers, -> { where(name: "a INNER JOIN b") }, through: :loans, source: :reader
   has_many :all_loans, class_name: "Loan"
+  has_many :seen_readers, through: :all_loans, source: :reader
   has_many :all_readers, through: :all_loans, source: :any_reader
 end
 "##;
@@ -122,6 +127,12 @@ class LibraryTest < ActiveSupport::TestCase
     assert_equal [9, 3], @first.loans.map(&:days)
   end
 
+  test "a scope two sources back" do
+    library = stock
+    assert_equal ["Ann", "Ann"], library.short_readers.map(&:name)
+    assert_equal ["Ann"], Shelf.first.short_readers.map(&:name)
+  end
+
   test "a belongs_to source" do
     stock
     assert_equal ["Ann"], @first.readers.map(&:name)
@@ -147,6 +158,9 @@ class LibraryTest < ActiveSupport::TestCase
     stock
     assert_equal ["Ada", "Gone", "Zen", "Zen"], Book.left_outer_joins(:readers).order(:title).map(&:title)
     assert_equal ["Gone"], Book.left_joins(:all_readers).where(readers: { id: nil }).map(&:title)
+    assert_equal 0, Book.left_joins(:odd_readers).where.not(readers: { id: nil }).count
+    @first.all_loans.first.reader.update!(name: "a INNER JOIN b")
+    assert_equal 1, Book.left_joins(:odd_readers).where.not(readers: { id: nil }).count
   end
 end
 "##;

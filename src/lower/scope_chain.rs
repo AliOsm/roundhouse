@@ -6335,7 +6335,14 @@ fn single_join_sql(
     ctx: &Ctx,
 ) -> Option<(String, Option<String>)> {
     // A through association's second join too: an INNER one there drops the rows the first kept.
-    let tail = ctx.assocs.join_tail(model, assoc)?.replace(" INNER JOIN ", &format!(" {kind} "));
+    let tail = ctx.assocs.join_tail(model, assoc)?;
+    // Not in a quoted value of a condition: every other piece between quotes.
+    let tail = tail
+        .split('\'')
+        .enumerate()
+        .map(|(i, piece)| if i % 2 == 0 { piece.replace(" INNER JOIN ", &format!(" {kind} ")) } else { piece.to_string() })
+        .collect::<Vec<_>>()
+        .join("'");
     let target_table = ctx.assocs.assoc_table(model, assoc).map(|s| s.as_str().to_string());
     let from_table = ctx.assocs.table_for(model);
     let from_ref = parent_alias.unwrap_or(&from_table);
