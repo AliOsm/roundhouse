@@ -312,6 +312,7 @@ func main() {\n\
         // field-or-method choice: a view's 0-arg read of another record's
         // method is a call only when the type has it as a method.
         expr::set_all_model_methods(model_go_methods(&lowered_models));
+        expr::set_all_model_fields(model_go_fields(&lowered_models, units.iter().flat_map(|u| u.classes.iter()).find(|c| c.name.0.as_str() == "ActiveRecord::Base")));
 
         // Controllers are lowered next so we can build the variadic-
         // ctor registry across the full set (runtime + models +
@@ -1345,6 +1346,25 @@ fn model_go_methods(models: &[crate::dialect::LibraryClass]) -> Vec<(String, Str
             parent = p.parent.as_ref().and_then(|q| by_name.get(q.0.as_str()));
         }
         out.extend(names.into_iter().map(|m| (lc.name.0.as_str().to_string(), m)));
+    }
+    out
+}
+
+/// `(Model path, field)` for every field a model's Go struct has: its own,
+/// its parent models' and the runtime `base`'s.
+fn model_go_fields(models: &[crate::dialect::LibraryClass], base: Option<&crate::dialect::LibraryClass>) -> Vec<(String, String)> {
+    let by_name: crate::det::HashMap<&str, &crate::dialect::LibraryClass> =
+        models.iter().map(|lc| (lc.name.0.as_str(), lc)).collect();
+    let base_fields = base.map(library::emitted_fields).unwrap_or_default();
+    let mut out = Vec::new();
+    for lc in models {
+        out.extend(base_fields.iter().map(|f| (lc.name.0.as_str().to_string(), f.clone())));
+        let mut seen = std::collections::BTreeSet::new();
+        let mut class = Some(lc);
+        while let Some(c) = class.filter(|c| seen.insert(c.name.0.as_str())) {
+            out.extend(library::emitted_fields(c).into_iter().map(|f| (lc.name.0.as_str().to_string(), f)));
+            class = c.parent.as_ref().and_then(|p| by_name.get(p.0.as_str()).copied());
+        }
     }
     out
 }

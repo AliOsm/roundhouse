@@ -391,6 +391,11 @@ pub(super) fn emitted_instance_methods(class: &LibraryClass) -> Vec<String> {
     names
 }
 
+/// The Ruby names of the fields `class`'s Go struct has.
+pub(super) fn emitted_fields(class: &LibraryClass) -> Vec<String> {
+    collect_fields(class.methods(), &class.nullable_columns).into_iter().map(|f| f.ruby_name).collect()
+}
+
 /// Collect the names of real (non-attr) instance methods on a
 /// class. Class methods are excluded because implicit-self calls to
 /// them inside another method body route through the bare-fn path
@@ -1211,6 +1216,7 @@ fn emit_method(
         in_module_singleton: false,
         self_methods: Some(std::rc::Rc::clone(self_methods)),
         return_ty,
+        closure_return: None,
         is_ar_class,
         current_pkg: "v2",
     };
@@ -1807,6 +1813,7 @@ fn emit_module_singleton_method(class_name: &str, m: &MethodDef) -> String {
         // in the self-method registry.
         self_methods: None,
         return_ty,
+        closure_return: None,
         // Module-singletons (ActiveRecord, ApplicationCable, …) are
         // not AR-instance classes — Q1 dispatch peepholes don't fire.
         is_ar_class: false,
