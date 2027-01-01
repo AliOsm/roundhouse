@@ -48,6 +48,10 @@ fn read(source: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(source.len());
     let mut done = 0;
     for (at, text) in bodies.edits {
+        // Inside a statement already replaced.
+        if at.start < done {
+            continue;
+        }
         out.extend_from_slice(&source[done..at.start]);
         out.extend_from_slice(text.as_bytes());
         out.extend(source[at.clone()].iter().filter(|b| **b == b'\n'));
@@ -223,6 +227,12 @@ mod tests {
             assert_eq!(read(&format!("class M\n  module_eval do\n    {block}\n  end\nend\n")), None, "{block}");
         }
         assert_eq!(read("class M\n  Other.module_eval do\n    a = 1\n    const_set(:A, a)\n  end\nend\n"), None);
+    }
+
+    #[test]
+    fn a_statement_replaced_whole_keeps_no_edit_inside_it() {
+        let source = "class Q\n  extend(Gem::Deprecate) do\n    class N\n      module_eval do\n        a = 1\n        const_set(:A, a)\n      end\n    end\n  end\nend\n";
+        assert!(!read(source).unwrap().contains("Deprecate"));
     }
 
     #[test]
