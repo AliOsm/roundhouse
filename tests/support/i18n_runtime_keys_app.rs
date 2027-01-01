@@ -25,6 +25,7 @@ pub fn app() -> emit_and_run::Overlay {
         )
 }
 
+#[allow(dead_code)]
 pub const SCRIPT: &str = r##"got = Article.lookup_with("probe.greetings", "Ada")
 raise "greetings #{got.inspect}" unless got == ["Hi Ada", "Bye", "Lit %{not-a-key}", "Pad    Ada!"]
 raw = Article.lookup_raw("probe.greetings", "Ada")

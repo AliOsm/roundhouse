@@ -465,7 +465,11 @@ module ActiveRecord
     # the memos here (rather than duplicating that same call list) keeps
     # them invalidated together by construction.
     def unload_records
-      @records = @null ? [] : nil
+      if @null
+        @records = []
+      else
+        @records = nil
+      end
       @cache_keys = nil
       @cache_versions = nil
     end
@@ -2546,7 +2550,7 @@ module ActiveRecord
     end
 
     def none!
-      own_lists
+      # push_where_cols takes ownership of all three predicate lists.
       unload_records
       push_where_cols("(1 = 0)", [], true)
       @none = true
@@ -3624,7 +3628,15 @@ module ActiveRecord
     end
 
     def key_order(direction)
-      "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(@model.primary_key)} #{direction}"
+      column_order(@model.primary_key, direction)
+    end
+
+    def column_order(name, direction)
+      "#{qualified_column_sql(name)} #{direction}"
+    end
+
+    def qualified_column_sql(name)
+      "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(name)}"
     end
 
     # The rows of a key or of several, as `where(primary_key => key)` writes them.
@@ -4715,7 +4727,7 @@ module ActiveRecord
       raw_projections.each_with_index do |col_sql, index|
         projections << (unambiguous ? col_sql : "#{col_sql} AS v#{index}")
       end
-      rows = ActiveRecord.adapter.select_rows(projected_sql(projections.join(", "), @distinct, @orders))
+      rows = ActiveRecord.adapter.select_rows(pluck_projection_sql(projections))
       if columns.length == 1
         col0 = columns[0]
         cast0 = schema_group_column(col0.to_s)
@@ -4776,6 +4788,10 @@ module ActiveRecord
       rest.match?(/\A([A-Za-z0-9_]+\.|"[A-Za-z0-9_]+"\.)?([A-Za-z0-9_]+|"[A-Za-z0-9_]+")\z/)
     end
 
+    def pluck_projection_sql(projections)
+      projected_sql(projections.join(", "), @distinct, @orders)
+    end
+
     # One `pluck` column as SQL.
     def pluck_column_sql(col)
       name = sql_ident(col)
@@ -4821,7 +4837,7 @@ module ActiveRecord
           expected += 1
         end
       end
-      rows = ActiveRecord.adapter.select_rows(projected_sql(projections.join(", "), @distinct, @orders))
+      rows = ActiveRecord.adapter.select_rows(pluck_projection_sql(projections))
       rows.map do |row|
         values = []
         row.each do |name, value|
@@ -6192,9 +6208,11 @@ module ActiveRecord
     end
 
     def bounds_predicate(qcol, lower, upper, exclusive)
+      bounds_sql(qcol, range_bound_sql(lower), range_bound_sql(upper), exclusive)
+    end
+
+    def bounds_sql(qcol, lo, hi, exclusive)
       op = exclusive ? "<" : "<="
-      lo = range_bound_sql(lower)
-      hi = range_bound_sql(upper)
       if lo.nil?
         return "1=1" if hi.nil?
         return "#{qcol} #{op} #{hi}"

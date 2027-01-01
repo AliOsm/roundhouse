@@ -12,7 +12,7 @@ pub(crate) const CONTRACT: &str = include_str!("../../runtime/contracts/active_r
 pub const METHODS: &str = "
     initialize _start_lists spawn share_lists where where_args! add_condition
     substitute_binds bound_text push_where_cols own_wheres copy_string_list copy_bool_list copy_cols_list
-    ordered_spawn unloaded_spawn order_sql! own_orders key_order
+    ordered_spawn unloaded_spawn order_sql! own_orders key_order column_order qualified_column_sql
     first first_row row_at one_row to_a load_records unload_records
     select_sql_with projected_sql append_ordered_window cte_prefix from_source
     quoted_table append_join_where rendered_joins append_group_having
@@ -27,7 +27,6 @@ use super::specialize::{Fact, Facts};
 // and scoped models. Validate the storage assumptions against the actual
 // library before applying any of them, including in the standalone build.
 const DEFAULTS: &[(&str, Fact)] = &[
-    ("null", Fact::Bool(false)),
     ("readonly", Fact::Bool(false)),
     ("select_sql", Fact::Nil),
     ("from", Fact::Nil),
@@ -90,22 +89,29 @@ fn visit(e: &Expr, f: &mut impl FnMut(&Expr)) {
     e.node.for_each_child(&mut |c| visit(c, f));
 }
 
+// Windowed reads can change @null through none and @offset through offset.
+const FIXED: &[(&str, Fact)] = &[("null", Fact::Bool(false)), ("offset", Fact::Nil)];
+
+fn fixed_field(name: &str) -> Option<Fact> {
+    FIXED.iter().find(|(field, _)| *field == name).map(|(_, fact)| *fact)
+}
+
 fn fixed_read(e: &Expr) -> Option<Fact> {
-    match &*e.node {
-        N::Ivar { name } if name.as_str() == "offset" => Some(Fact::Nil),
-        _ => input(e),
+    if let N::Ivar { name } = &*e.node {
+        fixed_field(name.as_str()).or_else(|| input(e))
+    } else {
+        input(e)
     }
 }
 
 fn check_inputs(relation: &LibraryClass, window: bool) -> Result<(), String> {
-    let invariant = |name: &str| {
-        if !window && name == "offset" { Some(Fact::Nil) } else { invariant(name) }
-    };
+    let invariant =
+        |name: &str| invariant(name).or_else(|| if window { None } else { fixed_field(name) });
     let mut pending: std::collections::BTreeSet<_> =
         DEFAULTS.iter().map(|(name, _)| *name).collect();
     pending.insert("model");
     if !window {
-        pending.insert("offset");
+        pending.extend(FIXED.iter().map(|(name, _)| *name));
     }
     let mut lists = false;
     for m in relation.methods() {
@@ -276,6 +282,11 @@ fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Resul
                 return;
             }
             N::Send { method, .. }
+                if method.as_str() == "mark_null!" && m.name.as_str() == "none!" =>
+            {
+                return;
+            }
+            N::Send { method, .. }
                 if matches!(
                     method.as_str(),
                     "_sti_type_names"
@@ -376,7 +387,8 @@ fn prepare_source(source: &str) -> Result<LibraryClass, String> {
 }
 
 const WINDOW: &str = "
-    order_sql limit limit! offset offset! take second find_nth
+    order_sql reorder_sql clear_ordering reordered! limit limit! offset offset! take second find_nth
+    none none! mark_null! null_relation? pluck_projection_sql bounds_sql
     last last_n loaded_tail reverse_order_term reverse_one_order_term
     count count_rows capped_limit windowed_count bound_count_sql exists? probe_existence bound_exists_sql
 ";

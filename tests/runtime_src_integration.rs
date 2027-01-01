@@ -1693,11 +1693,13 @@ fn every_runtime_method_body_concretely_typed() {
     // permitted parameters, and a list's own value is of its column's class.
     // MEASURED 1721 with `haml_attrs` and `haml_merge` (view_helpers.rb), +10: an attribute's value is a String, a number, true, false
     // or nil, and which one decides whether it is written.
-    // MEASURED 1729 on `Rack::Utils.parse_nested_query` & `&unescaper` (rack_utils.rb 1 -> 9, +8):
+    // MEASURED 1722 with `Integer#cast`'s `value.to_i` (active_record/types.rb), +1: past `return nil unless value.respond_to?(:to_i)` the
+    // value is of a class the inference has not seen, as in the branch of an `if` that asks the same.
+    // MEASURED 1729 on `Rack::Utils.parse_nested_query` & `&unescaper` (rack_utils.rb 1 -> 9, +8 on main's 1721):
     // `parse_nested_query` builds arbitrarily nested Hashes/Arrays (`Hash[String, untyped]`),
     // `parse_query`'s `&unescaper` yields caller-defined values, `encoding_name` reads `String#encoding`,
     // and `param_type_error` reports the conflicting value's class name.
-    const CEILING: usize = 1729;
+    const CEILING: usize = 1730;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
