@@ -16,7 +16,8 @@ pub fn app() -> emit_and_run::Overlay {
         .write("app/views/desks/_form.html.erb", "<% if current_reader.errors.any? %>bad<% end %><%= form_with model: current_reader, url: \"/x\" do |form| %><%= form.text_field :name %><%= form.fields_for :loans do |l| %><%= l.text_field :title %><% end %><% end %>\n")
         .write("app/views/desks/local.html.erb", "<%= render \"own\", current_reader: Reader.new(name: \"Own\") %>\n")
         .write("app/views/desks/_own.html.erb", "<%= form_with model: current_reader, url: \"/x\" do |f| %><%= f.text_field :name %><%= f.submit %><% end %>\n")
-        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/page\", to: \"desks#page\"\n  get \"/partial\", to: \"desks#partial\"\n  get \"/local\", to: \"desks#local\"\nend\n")
+        .write("app/views/desks/once.html.erb", "<%= form_with model: next_reader, url: \"/x\" do |f| %><%= f.submit %><% end %>\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/page\", to: \"desks#page\"\n  get \"/partial\", to: \"desks#partial\"\n  get \"/local\", to: \"desks#local\"\n  get \"/once\", to: \"desks#once\"\nend\n")
         .write("test/controllers/desks_controller_test.rb", TEST)
 }
 
@@ -32,10 +33,15 @@ end
 "##;
 
 const BASE: &str = r##"class ApplicationController < ActionController::Base
-  helper_method :current_reader
+  helper_method :current_reader, :next_reader
 
   def current_reader
     @current_reader ||= Reader.first
+  end
+
+  def next_reader
+    @asked = @asked.to_i + 1
+    @asked == 1 ? Reader.first : Reader.new(name: "Other")
   end
 end
 "##;
@@ -48,6 +54,9 @@ const DESKS: &str = r##"class DesksController < ApplicationController
   end
 
   def local
+  end
+
+  def once
   end
 end
 "##;
@@ -70,6 +79,13 @@ class DesksControllerTest < ActionDispatch::IntegrationTest
     refute_includes response.body, "bad"
     assert_includes response.body, "<input type=\"text\" value=\"Ann\" name=\"reader[name]\" id=\"reader_name\""
     assert_includes response.body, "<input type=\"text\" value=\"Dune\" name=\"reader[loans_attributes][0][title]\" id=\"reader_loans_attributes_0_title\""
+  end
+
+  test "a helper that answers another record each time is asked once" do
+    Reader.create!(name: "Ann")
+    get "/once"
+    assert_includes response.body, "<input type=\"hidden\" name=\"_method\" value=\"patch\""
+    assert_includes response.body, "value=\"Update Reader\""
   end
 
   test "a local of the helper's name is the one read" do

@@ -80,6 +80,9 @@ fn assigns(e: &Expr, local: &Symbol) -> bool {
     let mut found = match &*e.node {
         ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => is(target),
         ExprNode::MultiAssign { targets, .. } => targets.iter().any(is),
+        ExprNode::BeginRescue { rescues, .. } => rescues.iter().any(|r| r.binding.as_ref() == Some(local)),
+        // What a pattern binds is not looked at: any may be this name.
+        ExprNode::CaseMatch { .. } | ExprNode::MatchRequired { .. } | ExprNode::MatchPredicate { .. } => true,
         _ => false,
     };
     e.node.for_each_child(&mut |c| found = found || assigns(c, local));

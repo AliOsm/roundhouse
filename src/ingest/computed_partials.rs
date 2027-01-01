@@ -522,7 +522,7 @@ fn written_values(body: &Expr) -> crate::det::HashMap<Symbol, Vec<Expr>> {
 }
 
 fn matches_a_pattern(e: &Expr) -> bool {
-    let mut found = matches!(&*e.node, ExprNode::CaseMatch { .. });
+    let mut found = matches!(&*e.node, ExprNode::CaseMatch { .. } | ExprNode::MatchRequired { .. } | ExprNode::MatchPredicate { .. });
     e.node.for_each_child(&mut |c| found = found || matches_a_pattern(c));
     found
 }
@@ -579,6 +579,10 @@ fn collect_values(
     };
     match &*e.node {
         ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+            // Another name for the same String, which a change through either one shows in both.
+            if let ExprNode::Var { name: other, .. } = &*value.node {
+                taken(other, None);
+            }
             let mut out = Vec::new();
             // A `return` in the value leaves the template, and assigns nothing.
             taken(name, returned(value, &mut out).filter(|()| !contains_return(value)).map(|()| out.into_iter().cloned().collect()));
@@ -620,6 +624,12 @@ fn iterated<'a>(recv: &'a Expr, method: &str) -> Option<&'a Expr> {
 fn assigned_otherwise(e: &Expr, each: &mut dyn FnMut(&Symbol)) {
     match &*e.node {
         ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => each(name),
+        // `kind[0..] = "x"` changes the String itself.
+        ExprNode::Assign { target: LValue::Index { recv, .. }, .. } | ExprNode::OpAssign { target: LValue::Index { recv, .. }, .. } => {
+            if let ExprNode::Var { name, .. } = &*recv.node {
+                each(name);
+            }
+        }
         ExprNode::MultiAssign { targets, .. } => {
             for target in targets {
                 if let LValue::Var { name, .. } = target {
