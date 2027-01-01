@@ -3125,6 +3125,7 @@ fn splatted_members(name: &str, at: usize, enclosing: &[ruby_prism::Node<'_>]) -
 /// `X += …`, `X ||= …`, `X &&= …`, a multiple assignment's `X, Y = …`, and a
 /// path write whose last segment is `name` (`self::X = …`). In a class or module written inside the body, `X = …` and
 /// `self::X = …` bind that one's constant and do not count; a path from another constant (`Ticket::X = …`) does.
+/// `class ::Ticket` and `class Outer::Ticket` can reopen the class of this body, so the writes in them count.
 struct ConstantBindings<'n> {
     name: &'n str,
     count: usize,
@@ -3157,8 +3158,8 @@ impl ConstantBindings<'_> {
         }
     }
 
-    fn within(&mut self, body: Option<ruby_prism::Node<'_>>) {
-        let outer = std::mem::replace(&mut self.nested, true);
+    fn within(&mut self, nested: bool, body: Option<ruby_prism::Node<'_>>) {
+        let outer = std::mem::replace(&mut self.nested, nested);
         if let Some(body) = body {
             ruby_prism::Visit::visit(self, &body);
         }
@@ -3171,13 +3172,13 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstantBindings<'_> {
         if let Some(superclass) = node.superclass() {
             self.visit(&superclass);
         }
-        self.within(node.body());
+        self.within(node.constant_path().as_constant_read_node().is_some(), node.body());
     }
     fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        self.within(node.body());
+        self.within(node.constant_path().as_constant_read_node().is_some(), node.body());
     }
     fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        self.within(node.body());
+        self.within(true, node.body());
     }
     fn visit_branch_node_enter(&mut self, node: ruby_prism::Node<'pr>) {
         self.binding(&node);

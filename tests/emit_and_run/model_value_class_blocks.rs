@@ -260,8 +260,14 @@ fn a_models_struct_constant_without_a_block_is_the_class_it_defines() {
         assert!(matches!(errors.as_slice(), [error] if error.contains("no known method `width` on Ticket::Span")), "{within} {write}: {errors:?}");
     }
     nested("class Nested", "Span = \"nested\"", "Span.new(5).low").run_ruby("raise Ticket.top.inspect unless Ticket.top == 5\n").assert_passes();
-    let errors = nested("class Nested", "Ticket::Span = \"written again\"", "Span.upcase").check_errors();
-    assert!(!errors.iter().any(|e| e.contains("Ticket::Span")), "{errors:?}");
+    for (within, write) in [
+        ("class Nested", "Ticket::Span = \"written again\""),
+        ("class ::Ticket", "Span = \"written again\""),
+        ("module ::Nested", "Span = \"another\""),
+    ] {
+        let errors = nested(within, write, "Span.upcase").check_errors();
+        assert!(!errors.iter().any(|e| e.contains("Ticket::Span")), "{within} {write}: {errors:?}");
+    }
 }
 
 /// Ruby's own Struct: it is a Hash key by its members, which a class with their readers is not.
