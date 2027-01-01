@@ -2949,7 +2949,7 @@ pub(crate) fn ported_runtime_constants() -> &'static crate::det::HashSet<String>
 
 /// Is a modeled gem compiled from its source on Spinel where it is installed? One whose façade only raises.
 pub(crate) fn compiles_over_its_model(gem: &str) -> bool {
-    stub_facade_namespaces().contains(&namespace_of(gem))
+    matches!(gem, "rqrcode" | "rqrcode_core") || stub_facade_namespaces().contains(&namespace_of(gem))
 }
 
 /// Top-level namespaces whose façade in `runtime/ruby/gem_facades.rb`

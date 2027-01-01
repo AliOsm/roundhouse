@@ -20117,7 +20117,15 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
     // Nayuki's qrcodegen in carried C, byte-identical to the gem — and it
     // carries its encoder, so unlike ruby-vips it asks nothing of the
     // machine. Manifest below, git form (matz/spin-index#8).
-    let needs_rqrcode = files
+    // Not where the installed gem is compiled in from its source, which answers more than the package does.
+    let compiles_rqrcode = files.iter().any(|(p, _)| p == "app/models/rqrcode/qrcode.rb");
+    if compiles_rqrcode {
+        if let Some((_, facade)) = files.iter_mut().find(|(p, _)| p == "runtime/rqrcode_facade.rb") {
+            *facade = "# rqrcode is compiled from its source, in app/models/rqrcode.\n".to_string();
+        }
+        files.retain(|(p, _)| p != "runtime/rqrcode_facade.rbs");
+    }
+    let needs_rqrcode = !compiles_rqrcode && files
         .iter()
         .any(|(p, c)| p.starts_with("app/") && p.ends_with(".rb") && c.contains("RQRCode::"));
     if needs_rqrcode {
