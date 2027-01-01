@@ -269,8 +269,62 @@ fn walk(
         // A reload guard around its own declaration (`class Part … end
         // unless defined?(Part)`), which the class reader admits as the
         // declaration: its signatures are read, though it may not run.
+        // Where the class is there already it does not, and what was
+        // defined before still holds, so a method defined before keeps a
+        // signature only where the guarded one agrees with it, as a branch
+        // that not every path takes.
         if let Some(declaration) = super::util::self_guarded_body(statement, None) {
-            walk(std::slice::from_ref(&declaration), scope.map(|name| (name, nesting_matches)), in_singleton_class, aliases, rbs_aliases, out, abstracts, sides, unsettled, source);
+            let before: HashMap<(ClassId, Symbol), Vec<String>> = DEF_LEXICAL.with(|d| d.borrow().clone());
+            let mut guarded_out: HashMap<ClassId, HashMap<Symbol, Ty>> = HashMap::default();
+            let mut guarded = Unsettled::default();
+            let ((), spellings) = crate::rbs::collect_spellings(|| {
+                walk(std::slice::from_ref(&declaration), scope.map(|name| (name, nesting_matches)), in_singleton_class, aliases, rbs_aliases, &mut guarded_out, abstracts, sides, &mut guarded, source)
+            });
+            let mut keys: Vec<(ClassId, Symbol)> = guarded.defined.iter().cloned().collect();
+            keys.extend(guarded_out.iter().flat_map(|(owner, methods)| methods.keys().map(|name| (owner.clone(), name.clone()))));
+            keys.sort_by(|a, b| (a.0.0.as_str(), a.1.as_str()).cmp(&(b.0.0.as_str(), b.1.as_str())));
+            keys.dedup();
+            for key in keys {
+                let (owner, name) = (key.0.clone(), key.1.clone());
+                let spelled = spellings.get(&owner).and_then(|methods| methods.get(&name)).cloned().unwrap_or_default();
+                let ty = guarded_out
+                    .get(&owner)
+                    .and_then(|methods| methods.get(&name))
+                    .cloned()
+                    .filter(|_| !guarded.contains(&key) && !crate::rbs::ambiguous(&spelled));
+                let earlier = unsettled.defined.contains(&key);
+                let keep = ty.as_ref().is_some_and(|ty| {
+                    !earlier
+                        || (!unsettled.contains(&key)
+                            && out.get(&owner).and_then(|methods| methods.get(&name)).is_some_and(|seen| {
+                                let same_scope = before.get(&key).is_some_and(|seen| Some(seen) == def_lexical(&key).as_ref());
+                                seen == ty && crate::rbs::spelled_as_filed(&owner, &name, &spelled, same_scope)
+                            }))
+                });
+                match ty.filter(|_| keep) {
+                    Some(ty) => {
+                        let matches = spelled.values().next().map_or(nesting_matches, |(_, m)| *m);
+                        crate::rbs::file_spellings(&owner, &name, spelled, matches);
+                        out.entry(owner).or_default().insert(name, ty);
+                        if !earlier {
+                            match guarded.from_branch.remove(&key) {
+                                Some(branch) => unsettled.settle_in_branch(key, branch.holder),
+                                None => unsettled.remove(&key),
+                            }
+                        }
+                    }
+                    None => {
+                        if let Some(lexical) = before.get(&key) {
+                            DEF_LEXICAL.with(|d| d.borrow_mut().insert(key.clone(), lexical.clone()));
+                        }
+                        crate::rbs::file_spellings(&owner, &name, Default::default(), nesting_matches);
+                        if let Some(methods) = out.get_mut(&owner) {
+                            methods.remove(&name);
+                        }
+                        unsettled.insert(key);
+                    }
+                }
+            }
             pending = None;
             continue;
         }
@@ -285,7 +339,7 @@ fn walk(
                         in_lexical(name.clone(), || collect_struct_properties(&statements, &name, class_nesting, out, sides, unsettled));
                     }
                     if superclass.as_deref() == Some("T::Enum") {
-                        collect_enum_surface(&statements, &name, out, sides, unsettled);
+                        collect_enum_surface(&statements, &name, class_nesting, out, sides, unsettled);
                     }
                     // `Name = T.type_alias { … }` in this body names a
                     // TYPE, and a `sig` below it refers to that name.
@@ -760,16 +814,23 @@ fn collect_struct_properties(
 fn collect_enum_surface(
     statements: &[Node<'_>],
     class_name: &str,
+    nesting_matches: bool,
     out: &mut HashMap<ClassId, HashMap<Symbol, Ty>>,
     sides: &mut MethodSides<'_>,
     unsettled: &mut Unsettled,
 ) {
     // The enum defines `serialize` on its instances, `deserialize` and
     // `values` on the class, whatever the reader makes of its members.
+    // Until the members say what they return, what was read for these
+    // names before no longer holds.
     for (method, singleton) in [("serialize", false), ("deserialize", true), ("values", true)] {
         let key = (ClassId(Symbol::new(class_name)), Symbol::new(method));
         let entry = sides.defined.entry(key.clone()).or_default();
         if singleton { entry.1 = true } else { entry.0 = true }
+        crate::rbs::file_spellings(&key.0, &key.1, Default::default(), nesting_matches);
+        if let Some(methods) = out.get_mut(&key.0) {
+            methods.remove(&key.1);
+        }
         unsettled.insert(key);
     }
     let mut value_ty: Option<Ty> = None;
