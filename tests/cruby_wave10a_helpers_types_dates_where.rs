@@ -489,3 +489,532 @@ puts "custom_twz_ok"
     run.assert_passes();
     assert!(run.stdout.contains("custom_twz_ok"), "{}", run.stdout);
 }
+
+fn disjunctive_twz_positive_overlay() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .write(
+            "app/lib/twz_or_probe.rb",
+            r#"class TwzOrProbe
+  def initialize(ts)
+    @ts = ts
+  end
+
+  def self.guard_omit(value)
+    return :omit unless value.is_a?(Time) || value.is_a?(DateTime) || value.is_a?(ActiveSupport::TimeWithZone)
+    :keep
+  end
+
+  def self.direct_bool(value)
+    value.is_a?(Time) || value.is_a?(DateTime) || value.is_a?(ActiveSupport::TimeWithZone)
+  end
+
+  def self.reversed_pair(value)
+    value.is_a?(ActiveSupport::TimeWithZone) || value.is_a?(Time)
+  end
+
+  def self.reversed_with_datetime(value)
+    value.is_a?(ActiveSupport::TimeWithZone) || value.is_a?(DateTime) || value.is_a?(Time)
+  end
+
+  def self.right_paren(value)
+    value.is_a?(Time) || (value.is_a?(DateTime) || value.is_a?(ActiveSupport::TimeWithZone))
+  end
+
+  def self.reversed_right_paren(value)
+    value.is_a?(ActiveSupport::TimeWithZone) || (value.is_a?(DateTime) || value.is_a?(Time))
+  end
+
+  def self.word_or(value)
+    value.is_a?(ActiveSupport::TimeWithZone) or value.is_a?(Time)
+  end
+
+  def self.kind_of_pair(value)
+    value.kind_of?(ActiveSupport::TimeWithZone) || value.kind_of?(Time)
+  end
+
+  def self.mixed_kind_of(value)
+    value.is_a?(Time) || value.kind_of?(ActiveSupport::TimeWithZone)
+  end
+
+  def self.duplicate_twz(value)
+    value.is_a?(ActiveSupport::TimeWithZone) || value.is_a?(ActiveSupport::TimeWithZone) || value.is_a?(Time)
+  end
+
+  def self.duplicate_twz_around_datetime(value)
+    value.is_a?(ActiveSupport::TimeWithZone) || value.is_a?(DateTime) || value.is_a?(ActiveSupport::TimeWithZone) || value.is_a?(Time)
+  end
+
+  def self.rooted_pair(value)
+    value.is_a?(::ActiveSupport::TimeWithZone) || value.is_a?(::Time)
+  end
+
+  def ivar_temporal?
+    @ts.is_a?(ActiveSupport::TimeWithZone) || @ts.is_a?(Time)
+  end
+
+  def self_temporal?
+    is_a?(ActiveSupport::TimeWithZone) || self.is_a?(Time)
+  end
+end
+
+module CustomTwzSpace
+  module ActiveSupport
+    class TimeWithZone
+    end
+  end
+
+  class RootedFoldProbe
+    def self.rooted_temporal?(value)
+      value.is_a?(::ActiveSupport::TimeWithZone) || value.is_a?(Time)
+    end
+
+    def self.lexical_temporal?(value)
+      value.is_a?(ActiveSupport::TimeWithZone) || value.is_a?(Time)
+    end
+  end
+end
+"#,
+        )
+}
+
+const DISJUNCTIVE_TWZ_POSITIVE_SCRIPT: &str = r#"
+t = Time.utc(2026, 5, 1, 12, 0, 0)
+dt = DateTime.new(2026, 5, 1, 12, 0, 0)
+d = Date.new(2026, 5, 1)
+
+raise "guard_omit(Time)" unless TwzOrProbe.guard_omit(t) == :keep
+raise "guard_omit(DateTime)" unless TwzOrProbe.guard_omit(dt) == :keep
+raise "guard_omit(Date)" unless TwzOrProbe.guard_omit(d) == :omit
+raise "guard_omit(String)" unless TwzOrProbe.guard_omit("nope") == :omit
+raise "guard_omit(nil)" unless TwzOrProbe.guard_omit(nil) == :omit
+
+raise "direct_bool(Time)" unless TwzOrProbe.direct_bool(t) == true
+raise "direct_bool(DateTime)" unless TwzOrProbe.direct_bool(dt) == true
+raise "direct_bool(Date)" unless TwzOrProbe.direct_bool(d) == false
+raise "direct_bool(String)" unless TwzOrProbe.direct_bool("nope") == false
+raise "direct_bool(nil)" unless TwzOrProbe.direct_bool(nil) == false
+
+raise "reversed_pair(Time)" unless TwzOrProbe.reversed_pair(t) == true
+raise "reversed_pair(String)" unless TwzOrProbe.reversed_pair("nope") == false
+raise "reversed_with_datetime(Time)" unless TwzOrProbe.reversed_with_datetime(t) == true
+raise "reversed_with_datetime(DateTime)" unless TwzOrProbe.reversed_with_datetime(dt) == true
+raise "reversed_with_datetime(Date)" unless TwzOrProbe.reversed_with_datetime(d) == false
+
+raise "right_paren(Time)" unless TwzOrProbe.right_paren(t) == true
+raise "right_paren(DateTime)" unless TwzOrProbe.right_paren(dt) == true
+raise "right_paren(String)" unless TwzOrProbe.right_paren("nope") == false
+raise "reversed_right_paren(Time)" unless TwzOrProbe.reversed_right_paren(t) == true
+raise "reversed_right_paren(DateTime)" unless TwzOrProbe.reversed_right_paren(dt) == true
+raise "reversed_right_paren(String)" unless TwzOrProbe.reversed_right_paren("nope") == false
+
+raise "word_or(Time)" unless TwzOrProbe.word_or(t) == true
+raise "word_or(String)" unless TwzOrProbe.word_or("nope") == false
+raise "kind_of_pair(Time)" unless TwzOrProbe.kind_of_pair(t) == true
+raise "kind_of_pair(String)" unless TwzOrProbe.kind_of_pair("nope") == false
+raise "mixed_kind_of(Time)" unless TwzOrProbe.mixed_kind_of(t) == true
+raise "mixed_kind_of(String)" unless TwzOrProbe.mixed_kind_of("nope") == false
+
+raise "duplicate_twz(Time)" unless TwzOrProbe.duplicate_twz(t) == true
+raise "duplicate_twz(String)" unless TwzOrProbe.duplicate_twz("nope") == false
+raise "duplicate_twz_around_datetime(Time)" unless TwzOrProbe.duplicate_twz_around_datetime(t) == true
+raise "duplicate_twz_around_datetime(DateTime)" unless TwzOrProbe.duplicate_twz_around_datetime(dt) == true
+raise "duplicate_twz_around_datetime(String)" unless TwzOrProbe.duplicate_twz_around_datetime("nope") == false
+
+raise "rooted_pair(Time)" unless TwzOrProbe.rooted_pair(t) == true
+raise "rooted_pair(String)" unless TwzOrProbe.rooted_pair("nope") == false
+
+raise "ivar_temporal?(Time)" unless TwzOrProbe.new(t).ivar_temporal? == true
+raise "ivar_temporal?(String)" unless TwzOrProbe.new("nope").ivar_temporal? == false
+raise "self_temporal?" unless TwzOrProbe.new(t).self_temporal? == false
+
+custom_twz = CustomTwzSpace::ActiveSupport::TimeWithZone.new
+raise "rooted_temporal?(Time)" unless CustomTwzSpace::RootedFoldProbe.rooted_temporal?(t) == true
+raise "rooted_temporal?(custom_twz)" unless CustomTwzSpace::RootedFoldProbe.rooted_temporal?(custom_twz) == false
+raise "lexical_temporal?(custom_twz)" unless CustomTwzSpace::RootedFoldProbe.lexical_temporal?(custom_twz) == true
+raise "lexical_temporal?(Time)" unless CustomTwzSpace::RootedFoldProbe.lexical_temporal?(t) == true
+raise "lexical_temporal?(String)" unless CustomTwzSpace::RootedFoldProbe.lexical_temporal?("nope") == false
+
+puts "disjunctive_twz_ok"
+"#;
+
+#[test]
+fn disjunctive_time_with_zone_folds_with_sibling_time_cruby() {
+    // Include a `Time` subclass exercising implicit/explicit `self` on CRuby only
+    // (kept out of the Spinel variant).
+    let run = disjunctive_twz_positive_overlay()
+        .write(
+            "app/lib/custom_time_subclass.rb",
+            r#"class CustomTime < Time
+  def temporal?
+    is_a?(Time) || is_a?(ActiveSupport::TimeWithZone)
+  end
+
+  def temporal_mixed_self?
+    is_a?(ActiveSupport::TimeWithZone) || self.is_a?(Time)
+  end
+end
+"#,
+        )
+        .run_ruby(&format!(
+            "{DISJUNCTIVE_TWZ_POSITIVE_SCRIPT}\nct = CustomTime.utc(2026, 5, 1, 12, 0, 0)\nraise \"CustomTime#temporal?\" unless ct.temporal? == true\nraise \"CustomTime#temporal_mixed_self?\" unless ct.temporal_mixed_self? == true\nputs \"custom_time_self_ok\"\n"
+        ));
+    run.assert_passes();
+    assert!(run.stdout.contains("disjunctive_twz_ok"), "{}", run.stdout);
+    assert!(run.stdout.contains("custom_time_self_ok"), "{}", run.stdout);
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn disjunctive_time_with_zone_folds_with_sibling_time_spinel() {
+    let run = disjunctive_twz_positive_overlay().run_spinel(DISJUNCTIVE_TWZ_POSITIVE_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("disjunctive_twz_ok"), "{}", run.stdout);
+}
+
+#[test]
+fn disjunctive_time_with_zone_refuses_unsafe_shapes() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "instance_of_pair",
+            r#"class TwzNegProbe
+  def self.check(x)
+    x.instance_of?(Time) || x.instance_of?(ActiveSupport::TimeWithZone)
+  end
+end
+"#,
+        ),
+        (
+            "different_receivers",
+            r#"class TwzNegProbe
+  def self.check(a, b)
+    a.is_a?(Time) || b.is_a?(ActiveSupport::TimeWithZone)
+  end
+end
+"#,
+        ),
+        (
+            "different_receiver_in_between",
+            r#"class TwzNegProbe
+  def self.check(x, y)
+    x.is_a?(ActiveSupport::TimeWithZone) || y.is_a?(Date) || x.is_a?(Time)
+  end
+end
+"#,
+        ),
+        (
+            "scalar_value_const_in_between",
+            r#"class TwzNegProbe
+  NUM = 7
+
+  def self.check(x)
+    x.is_a?(ActiveSupport::TimeWithZone) || x.is_a?(NUM) || x.is_a?(Time)
+  end
+end
+"#,
+        ),
+        (
+            "class_typed_instance_value_const_in_between",
+            r#"class TwzFoo
+end
+
+class TwzNegProbe
+  DEFAULT_FOO = TwzFoo.new
+
+  def self.check(x)
+    x.is_a?(ActiveSupport::TimeWithZone) || x.is_a?(DEFAULT_FOO) || x.is_a?(Time)
+  end
+end
+"#,
+        ),
+        (
+            "no_time_sibling",
+            r#"class TwzNegProbe
+  def self.check(x)
+    x.is_a?(DateTime) || x.is_a?(ActiveSupport::TimeWithZone)
+  end
+end
+"#,
+        ),
+        (
+            "impure_defined_method_receiver",
+            r#"class TwzNegProbe
+  def self.fetch
+    Time.utc(2026, 5, 1)
+  end
+
+  def self.check
+    fetch.is_a?(Time) || fetch.is_a?(ActiveSupport::TimeWithZone)
+  end
+end
+"#,
+        ),
+        (
+            "impure_side_effect_in_between",
+            r#"class TwzNegProbe
+  def self.side_effect
+    false
+  end
+
+  def self.check(x)
+    x.is_a?(ActiveSupport::TimeWithZone) || side_effect || x.is_a?(Time)
+  end
+end
+"#,
+        ),
+        (
+            "nil_literal_in_between",
+            r#"class TwzNegProbe
+  def self.check(x)
+    x.is_a?(ActiveSupport::TimeWithZone) || nil || x.is_a?(Time)
+  end
+end
+"#,
+        ),
+        (
+            "lexically_shadowed_time_class",
+            r#"module ShadowTimeClass
+  class Time
+  end
+
+  class Probe
+    def self.check(x)
+      x.is_a?(Time) || x.is_a?(ActiveSupport::TimeWithZone)
+    end
+  end
+end
+"#,
+        ),
+        (
+            "lexically_shadowed_time_value",
+            r#"module ShadowTimeValue
+  Time = 7
+
+  class Probe
+    def self.check(x)
+      x.is_a?(Time) || x.is_a?(ActiveSupport::TimeWithZone)
+    end
+  end
+end
+"#,
+        ),
+    ];
+
+    for (label, source) in cases {
+        let (_, errors) = emit_and_run::real_blog()
+            .write("app/lib/twz_neg_probe.rb", source)
+            .emit(BuildTarget::Ruby);
+        assert!(
+            errors.iter().any(|e| e.contains("ActiveSupport::TimeWithZone")),
+            "case `{label}` must NOT fold and must report ActiveSupport::TimeWithZone error; got: {errors:#?}"
+        );
+    }
+}
+
+#[test]
+fn time_with_zone_preserves_user_defined_value_constants_in_ruby_and_erb() {
+    // Finding 1: top-level dynamic value constant `ActiveSupport::TimeWithZone = Helper.target_class`
+    // (untyped in pass 1 and unindexed in ERB views) must NOT be folded away in either `||` or
+    // `case`/`when`, on Ruby target (not Spinel due to active_support_core_ext.rb).
+    let run = emit_and_run::real_blog()
+        .write(
+            "app/lib/twz_dynamic_value.rb",
+            r#"class DynamicTwzTarget
+end
+
+class DynamicTwzHelper
+  def self.target_class
+    DynamicTwzTarget
+  end
+end
+
+module ActiveSupport
+  TimeWithZone = DynamicTwzHelper.target_class
+end
+
+class DynamicTwzProbe
+  def self.or_check(val)
+    val.is_a?(ActiveSupport::TimeWithZone) || val.is_a?(Time)
+  end
+
+  def self.case_check(val)
+    case val
+    when ActiveSupport::TimeWithZone, Time
+      "matched"
+    else
+      "other"
+    end
+  end
+end
+
+module LexicalValueTwzSpace
+  class Target
+  end
+
+  def self.target
+    Target
+  end
+
+  module ActiveSupport
+    TimeWithZone = LexicalValueTwzSpace.target
+  end
+
+  class Matcher
+    def self.or_check(val)
+      val.is_a?(ActiveSupport::TimeWithZone) || val.is_a?(Time)
+    end
+  end
+end
+"#,
+        )
+        .write(
+            "app/controllers/twz_probes_controller.rb",
+            r#"class TwzProbesController < ApplicationController
+  def show
+    @val = params["kind"] == "target" ? DynamicTwzTarget.new : (params["kind"] == "time" ? Time.utc(2026, 5, 1) : "nope")
+    render :show
+  end
+end
+"#,
+        )
+        .write(
+            "app/views/twz_probes/show.html.erb",
+            "<%= (@val.is_a?(ActiveSupport::TimeWithZone) || @val.is_a?(Time)) ? 'or:yes' : 'or:no' %>|<%= case @val when ActiveSupport::TimeWithZone, Time then 'case:yes' else 'case:no' end %>\n",
+        )
+        .edit(
+            "config/routes.rb",
+            "root \"articles#index\"",
+            "root \"articles#index\"\n  get \"/twz_probe\", to: \"twz_probes#show\"",
+        )
+        .run_ruby(
+            r#"
+target = DynamicTwzTarget.new
+t = Time.utc(2026, 5, 1)
+
+raise "top-level or_check(target)" unless DynamicTwzProbe.or_check(target) == true
+raise "top-level or_check(Time)" unless DynamicTwzProbe.or_check(t) == true
+raise "top-level or_check(nope)" unless DynamicTwzProbe.or_check("nope") == false
+
+raise "top-level case_check(target)" unless DynamicTwzProbe.case_check(target) == "matched"
+raise "top-level case_check(Time)" unless DynamicTwzProbe.case_check(t) == "matched"
+raise "top-level case_check(nope)" unless DynamicTwzProbe.case_check("nope") == "other"
+
+lex_target = LexicalValueTwzSpace::Target.new
+raise "lexical or_check(target)" unless LexicalValueTwzSpace::Matcher.or_check(lex_target) == true
+raise "lexical or_check(Time)" unless LexicalValueTwzSpace::Matcher.or_check(t) == true
+raise "lexical or_check(nope)" unless LexicalValueTwzSpace::Matcher.or_check("nope") == false
+
+status_t, _h1, body_t = Main.run_rack({
+  "REQUEST_METHOD" => "GET",
+  "PATH_INFO" => "/twz_probe",
+  "QUERY_STRING" => "kind=target",
+  "rack.input" => StringIO.new("")
+})
+html_t = body_t.each.to_a.join
+raise "view target failed: status=#{status_t} body=#{html_t.inspect}" unless status_t == 200 && html_t.include?("or:yes|case:yes")
+
+status_n, _h2, body_n = Main.run_rack({
+  "REQUEST_METHOD" => "GET",
+  "PATH_INFO" => "/twz_probe",
+  "QUERY_STRING" => "kind=nope",
+  "rack.input" => StringIO.new("")
+})
+html_n = body_n.each.to_a.join
+raise "view nope failed: status=#{status_n} body=#{html_n.inspect}" unless status_n == 200 && html_n.include?("or:no|case:no")
+
+puts "dynamic_twz_preserved_ok"
+"#,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("dynamic_twz_preserved_ok"), "{}", run.stdout);
+
+    // Verify emitted Ruby files (both the library class and the view) still contain
+    // both the `||` and `case`/`when` references to `ActiveSupport::TimeWithZone`.
+    let mut probe_src = None;
+    let mut view_src = None;
+    let mut stack = vec![run.emitted.join("app")];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(src) = std::fs::read_to_string(&path) {
+                    if src.contains("class DynamicTwzProbe") {
+                        probe_src = Some((path.clone(), src.clone()));
+                    }
+                    if src.contains("or:yes") && src.contains("case:yes") {
+                        view_src = Some((path, src));
+                    }
+                }
+            }
+        }
+    }
+    let (probe_path, probe_src) =
+        probe_src.expect("expected emitted file defining DynamicTwzProbe");
+    assert!(
+        probe_src.matches("ActiveSupport::TimeWithZone").count() >= 2,
+        "expected emitted {} to keep ActiveSupport::TimeWithZone in both || and case/when:\n{probe_src}",
+        probe_path.display()
+    );
+    let (view_path, view_src) =
+        view_src.expect("expected emitted view file rendering twz_probes/show");
+    assert!(
+        view_src.matches("ActiveSupport::TimeWithZone").count() >= 2,
+        "expected emitted view {} to keep ActiveSupport::TimeWithZone in both || and case/when:\n{view_src}",
+        view_path.display()
+    );
+}
+
+#[test]
+fn disjunctive_time_with_zone_skips_fold_when_app_overrides_is_a_or_kind_of() {
+    // Finding 3: each custom override lives in its OWN isolated real_blog() overlay so it
+    // does not contaminate other tests, and must cause the `||` fold to be skipped.
+    let overrides: &[(&str, &str)] = &[
+        (
+            "def_is_a",
+            r#"class CustomProxy
+  def is_a?(_klass)
+    false
+  end
+end
+"#,
+        ),
+        (
+            "define_method_is_a",
+            r#"class CustomDefineProxy
+  define_method(:is_a?) { |_klass| false }
+end
+"#,
+        ),
+        (
+            "alias_method_kind_of",
+            r#"class CustomAliasProxy
+  def fake_kind?(_klass)
+    false
+  end
+
+  alias_method :kind_of?, :fake_kind?
+end
+"#,
+        ),
+    ];
+
+    for (label, proxy_src) in overrides {
+        let (_, errors) = emit_and_run::real_blog()
+            .write("app/lib/custom_proxy.rb", proxy_src)
+            .write(
+                "app/lib/twz_guard_probe.rb",
+                r#"class TwzGuardProbe
+  def self.temporal?(x)
+    x.is_a?(Time) || x.is_a?(ActiveSupport::TimeWithZone)
+  end
+end
+"#,
+            )
+            .emit(BuildTarget::Ruby);
+        assert!(
+            errors.iter().any(|e| e.contains("ActiveSupport::TimeWithZone")),
+            "override `{label}` must disable the || fold and report ActiveSupport::TimeWithZone error; got: {errors:#?}"
+        );
+    }
+}
