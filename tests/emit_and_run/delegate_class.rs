@@ -23,12 +23,21 @@ fn a_target_that_does_not_make_the_class_reports_it() {
 
 #[test]
 fn a_refusal_that_ends_the_emit_does_not_hide_it() {
-    let (_, errors) = app()
-        .write("config/initializers/limits.rb", "SHELF_LIMIT = 3\n")
-        .write("app/services/today.rb", "class Today\n  def day = Date.today\nend\n")
-        .emit(BuildTarget::Rust);
-    assert!(errors.iter().any(|e| e.contains("Date")), "{errors:#?}");
-    assert!(errors.iter().any(|e| e.contains("`BookList` inherits from")), "{errors:#?}");
+    // Not the overlay's emit: it panics on a refusal of the whole target.
+    let tree = [
+        ("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n"),
+        ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ("app/services/book_list.rb", "class BookList < DelegateClass(::Array)\nend\n"),
+        ("app/services/shelf_limit.rb", "SHELF_LIMIT = 3\n"),
+    ]
+    .map(|(path, source)| (std::path::PathBuf::from(path), source.as_bytes().to_vec()));
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree.into_iter().collect()).expect("ingest");
+    roundhouse::session::analyze_and_lower_for(&mut app, BuildTarget::Rust);
+    let (files, found) = roundhouse::emit::diagnostics::scope(|| {
+        roundhouse::project::target_files(&app, std::path::Path::new("fixtures/tiny-blog"), BuildTarget::Rust)
+    });
+    assert!(files.is_err(), "nothing ended the emit");
+    assert!(found.iter().any(|d| d.message.contains("`BookList` inherits from")), "{found:#?}");
 }
 
 #[test]
