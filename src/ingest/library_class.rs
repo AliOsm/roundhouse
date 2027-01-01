@@ -5071,6 +5071,20 @@ fn walk_decl_body_hosted<'pr>(
     let mut mixed_in = false;
     let const_locals = constant_body_locals(&statements);
     let unkept = unkept_locals(&statements, true);
+    let mut declaration_locals: HashSet<Vec<u8>> = statements
+        .iter()
+        .filter(|s| {
+            s.as_call_node()
+                .is_some_and(|c| c.receiver().is_none() && matches!(constant_id_str(&c.name()), "limits_concurrency" | "retry_on" | "discard_on"))
+        })
+        .flat_map(body_locals_named)
+        .collect();
+    // Those of a local it reads too, back to the first.
+    for s in statements.iter().rev() {
+        if s.as_local_variable_write_node().is_some_and(|w| declaration_locals.contains(w.name().as_slice())) {
+            declaration_locals.extend(body_locals_named(s));
+        }
+    }
     // `extend self` closing the body (auto_html's `TagHelper`) reaches the defs above it: Ruby looks a singleton method up when it is called.
     // Those defs keep their instance form (the module may be included as well) and gain a class-method copy; the defs
     // below the line took the class-method form alone before this and still do.
@@ -5169,6 +5183,13 @@ fn walk_decl_body_hosted<'pr>(
             let mut expr = ingest_expr(&call, file)?;
             expr.decisions |= crate::expr::REPLAYED_CLASS_BODY;
             out.unknown_calls.push(expr);
+            continue;
+        }
+        // A job's declaration reads it where the ruby family replays the two.
+        if let Some(write) = statement.as_local_variable_write_node()
+            && declaration_locals.contains(write.name().as_slice())
+        {
+            out.unknown_calls.push(ingest_expr(&statement, file)?);
             continue;
         }
         // Left to the class body, as the ruby family runs it: dropped, the jobs would run with no limit and nothing said.
