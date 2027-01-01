@@ -3076,6 +3076,22 @@ module RequestDispatch
     if as == :turbo_stream && headers.keys.none? { |k| env_key(k.to_s) == "HTTP_ACCEPT" }
       headers = headers.merge("HTTP_ACCEPT" => "text/vnd.turbo-stream.html,text/html")
     end
+    # Rails' `ActionDispatch::RequestEncoder::JsonEncoder` (`as: :json`):
+    # sends JSON (on body-bearing methods) and accepts JSON unless the caller
+    # overrides `Accept` or `Content-Type` in `headers:` / `env:`. Setting them
+    # before `GemMiddleware.around(rack_env)` ensures middleware (such as
+    # Devise's `FailureApp`) negotiates `:json` and answers 401 rather than 302.
+    if as == :json
+      if headers.keys.none? { |k| env_key(k.to_s) == "HTTP_ACCEPT" } &&
+         raw_env.keys.none? { |k| k.to_s == "HTTP_ACCEPT" }
+        headers = headers.merge("HTTP_ACCEPT" => "application/json")
+      end
+      if method != "GET" && method != "HEAD" &&
+         headers.keys.none? { |k| env_key(k.to_s) == "CONTENT_TYPE" } &&
+         raw_env.keys.none? { |k| k.to_s == "CONTENT_TYPE" }
+        headers = headers.merge("CONTENT_TYPE" => "application/json")
+      end
+    end
     require_relative "../config/routes"
     # Controllers load on demand (the CRuby target's routes.rb no longer
     # eager-requires them; they're lazy-loaded at dispatch). The blog's

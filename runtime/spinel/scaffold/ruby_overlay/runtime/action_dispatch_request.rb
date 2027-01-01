@@ -264,12 +264,18 @@ module ActionDispatch
     def format
       return @format_mime unless @format_mime.nil?
       if @format.nil?
-        @format = ActionDispatch::MimeNegotiation.format_name(
-          @params["format"].to_s,
-          @env["HTTP_ACCEPT"].to_s,
-          @env["HTTP_X_REQUESTED_WITH"].to_s,
-          @env["CONTENT_TYPE"].to_s
-        )
+        ext = @params["format"].to_s
+        accept = @env["HTTP_ACCEPT"].to_s
+        xhr = @env["HTTP_X_REQUESTED_WITH"].to_s
+        content_type = @env["CONTENT_TYPE"].to_s
+        if ext.empty? && !ActionDispatch::MimeNegotiation.should_apply_vary_header?(accept, xhr, content_type, false)
+          last_seg = path_info.to_s.split("/", -1).last.to_s
+          if !last_seg.empty? && !last_seg.end_with?(".") && last_seg.include?(".")
+            cand = last_seg.split(".", -1).last.to_s
+            ext = cand if !cand.empty? && !Mime::Type.lookup_by_extension(cand).nil?
+          end
+        end
+        @format = ActionDispatch::MimeNegotiation.format_name(ext, accept, xhr, content_type)
       end
       if @format.to_s == "*/*"
         return @format_mime = (defined?(Mime::Type::RH_ALL) ? Mime::Type::RH_ALL : Mime::Type.new("*/*", :all))
