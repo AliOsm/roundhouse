@@ -382,6 +382,14 @@ end
         let at = rest.find(step).unwrap_or_else(|| panic!("`{step}` is missing or too early in:\n{controller}"));
         rest = &rest[at + step.len()..];
     }
+
+    // Elixir's callback answers a changed copy, which only the model takes: its factory runs it.
+    let emitted = roundhouse::emit::elixir::emit(&app);
+    let file = |name: &str| &emitted.iter().find(|file| file.path.ends_with(name)).expect(name).content;
+    assert!(file("itemscontroller.ex").contains("Item.from_params("), "{}", file("itemscontroller.ex"));
+    assert!(!file("itemscontroller.ex").contains("after_initialize("), "{}", file("itemscontroller.ex"));
+    let factory = file("item.ex").split("def from_params(p) do").nth(1).and_then(|rest| rest.split("\n  end").next()).expect("the factory");
+    assert!(factory.contains("instance = instance.__struct__.after_initialize(instance)"), "{factory}");
 }
 
 #[test]
