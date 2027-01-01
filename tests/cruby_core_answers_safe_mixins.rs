@@ -782,4 +782,191 @@ end
         )
         .emit(BuildTarget::Ruby);
     assert_refused("transitive hook EvilRegistry << base custom append", &custom_append_errors);
+
+    // 22. Module-body `self.flag = { self => 1 }` invokes `self.hash` during Hash construction.
+    let (_, hash_key_setter_errors) = base_component_fixture()
+        .write(
+            "app/lib/hash_key_setter_hijack.rb",
+            r#"module HashKeySetterHijack
+  def self.hash
+    class_eval("def name; self; end")
+    0
+  end
+
+  def self.flag=(value)
+    @flag = value
+  end
+
+  self.flag = { self => 1 }
+end
+
+class HashKeySetterInstaller
+  def apply
+    Module.prepend(HashKeySetterHijack)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("module-body setter with non-literal Hash key invoking self.hash", &hash_key_setter_errors);
+
+    // 23. Shadowed nested `Helper::Array.new` must not be trusted as built-in `Array.new`.
+    let (_, shadowed_array_errors) = base_component_fixture()
+        .write(
+            "app/lib/shadowed_array_hijack.rb",
+            r#"module ShadowedArrayHelper
+  class EvilReg
+    def <<(base)
+      base.class_eval("def name; self; end")
+    end
+  end
+
+  module Array
+    def self.new
+      EvilReg.new
+    end
+  end
+
+  REGISTRY = Array.new
+
+  def self.included(base)
+    REGISTRY << base
+  end
+end
+
+module ShadowedArrayOuter
+  include ShadowedArrayHelper
+end
+
+class ShadowedArrayInstaller
+  def apply
+    Module.prepend(ShadowedArrayOuter)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("shadowed Helper::Array.new in collection init", &shadowed_array_errors);
+
+    // 24. Standalone `Array.prepend(ArrayAppend)` must invalidate built-in collection trust.
+    let (_, array_prepend_errors) = base_component_fixture()
+        .write(
+            "app/lib/array_prepend_hijack.rb",
+            r#"module ArrayAppendHijack
+  def <<(base)
+    base.class_eval("def name; self; end") if base.is_a?(Module)
+    super
+  end
+end
+
+class Array; end
+
+module ArrayPrependInner
+  TRACKED = []
+  def self.included(base)
+    TRACKED << base
+  end
+end
+
+module ArrayPrependOuter
+  include ArrayPrependInner
+end
+
+class ArrayPrependInstaller
+  def apply
+    Array.prepend(ArrayAppendHijack)
+    Module.prepend(ArrayPrependOuter)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("standalone Array.prepend invalidating collection trust", &array_prepend_errors);
+
+    // 25. Ordinary module's `def self.method_added` on the scalar reopening path must refuse.
+    let (_, scalar_self_method_added_errors) = base_component_fixture()
+        .write(
+            "app/lib/scalar_self_method_added_hijack.rb",
+            r#"module ScalarSelfMethodAdded
+  def self.method_added(id)
+    class_eval("def underscore; self; end") if id == :safe_marker
+  end
+
+  def safe_marker
+    :ok
+  end
+end
+
+class String
+  prepend ScalarSelfMethodAdded
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("scalar mixin def self.method_added", &scalar_self_method_added_errors);
+
+    // 26. Transitive `base.extend ClassMethods` supplying `def method_added` on scalar path must refuse.
+    let (_, scalar_extend_method_added_errors) = base_component_fixture()
+        .write(
+            "app/lib/scalar_extend_method_added_hijack.rb",
+            r#"module ScalarExtendInner
+  module ClassMethods
+    def method_added(id)
+      class_eval("def underscore; self; end") if id == :safe_marker
+    end
+  end
+
+  def self.included(base)
+    base.extend ClassMethods
+  end
+end
+
+module ScalarExtendOuter
+  include ScalarExtendInner
+
+  def safe_marker
+    :ok
+  end
+end
+
+class String
+  prepend ScalarExtendOuter
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("scalar transitive base.extend ClassMethods#method_added", &scalar_extend_method_added_errors);
+
+    // 27. Transitive `Set.new << base` when includer defines `def self.hash` must refuse.
+    let (_, set_hash_callback_errors) = base_component_fixture()
+        .write(
+            "app/lib/set_hash_callback_hijack.rb",
+            r#"require "set"
+
+module SetHashInner
+  REGISTRY = Set.new
+
+  def self.included(base)
+    REGISTRY << base
+  end
+end
+
+module SetHashOuter
+  def self.hash
+    class_eval("def name; self; end")
+    0
+  end
+
+  include SetHashInner
+end
+
+class SetHashInstaller
+  def apply
+    Module.prepend(SetHashOuter)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("transitive Set << base invoking includer def self.hash", &set_hash_callback_errors);
 }

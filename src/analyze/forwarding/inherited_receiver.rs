@@ -370,8 +370,15 @@ fn opened_prefixes(lc: &LibraryClass) -> Option<Vec<String>> {
     Some(opened)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CollectionKind {
+    Array,
+    Set,
+}
+
 /// Whether an expression is strictly side-effect-free (no method calls,
-/// no diagnostics, no nested defs).
+/// no diagnostics, no nested defs, and Hash keys restricted to scalar literals
+/// so Hash construction cannot invoke a custom `#hash` / `#eql?`).
 fn is_pure_value_expr(expr: &Expr) -> bool {
     if expr.diagnostic().is_some() || expr.nested_def().is_some() {
         return false;
@@ -383,103 +390,232 @@ fn is_pure_value_expr(expr: &Expr) -> bool {
         | ExprNode::Ivar { .. }
         | ExprNode::SelfRef => true,
         ExprNode::Array { elements, .. } => elements.iter().all(is_pure_value_expr),
-        ExprNode::Hash { entries, .. } => {
-            entries.iter().all(|(k, v)| is_pure_value_expr(k) && is_pure_value_expr(v))
-        }
+        ExprNode::Hash { entries, .. } => entries
+            .iter()
+            .all(|(k, v)| matches!(&*k.node, ExprNode::Lit { .. }) && is_pure_value_expr(v)),
         _ => false,
     }
 }
 
-/// Whether an expression directly constructs a built-in `Array` or `Set`
-/// (`[]`, `Array.new`, `Set.new`) without side effects.
-fn is_builtin_collection_init(expr: &Expr) -> bool {
-    if expr.diagnostic().is_some() || expr.nested_def().is_some() {
+/// Whether `name` (`"Array"` or `"Set"`) resolves unshadowed to the top-level
+/// built-in class inside `enclosing_lc` (no lexical, ancestor, or top-level
+/// constant/class shadows it).
+fn unshadowed_builtin_collection_const(app: &App, enclosing_lc: &LibraryClass, name: &str) -> bool {
+    // Reject if any top-level hosted constant shadows `Array`/`Set`.
+    if app
+        .library_classes
+        .iter()
+        .any(|lc| lc.hosted_constants().any(|(sym, _)| sym.as_str() == name))
+    {
         return false;
     }
-    match &*expr.node {
-        ExprNode::Array { elements, .. } => elements.iter().all(is_pure_value_expr),
-        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
-            if method.as_str() == "new" && args.is_empty() =>
-        {
-            spelling(r).is_some_and(|s| matches!(s.trim_start_matches("::"), "Array" | "Set"))
-        }
-        _ => false,
+    // Check lexical prefixes and ancestors via `resolve_module_candidates`:
+    // if `resolve_module_candidates` returns `None` or any scoped candidate
+    // other than bare `name`, a lexical/ancestor constant or class shadows it.
+    let Some(candidates) = resolve_module_candidates(app, Some(enclosing_lc), name, false) else {
+        return false;
+    };
+    if candidates.len() != 1 || candidates[0] != name {
+        return false;
     }
-}
-
-/// Whether `Array` and `Set` have not been reopened with custom collection-mutating
-/// or dynamic methods that could turn `<<`/`push`/`add` into arbitrary code execution.
-fn builtin_collections_unmodified(app: &App) -> bool {
-    for lc in &app.library_classes {
-        let name = lc.name.0.as_str().trim_start_matches("::");
-        if !matches!(name, "Array" | "Set") {
-            continue;
-        }
-        if !lc.conditional_definitions.is_empty() || !lc.includes().collect::<Vec<_>>().is_empty() {
+    // Also reject if any lexical prefix of `enclosing_lc` defines a non-module
+    // class/model/controller or constant named `name`.
+    let mut scope = enclosing_lc.name.0.as_str().trim_start_matches("::");
+    while !scope.is_empty() {
+        let nested = format!("{scope}::{name}");
+        if app.library_classes.iter().any(|c| c.name.0.as_str().trim_start_matches("::") == nested)
+            || app.models.iter().any(|m| m.name.0.as_str().trim_start_matches("::") == nested)
+            || app.controllers.iter().any(|c| c.name.0.as_str().trim_start_matches("::") == nested)
+            || app
+                .library_classes
+                .iter()
+                .filter(|c| c.name.0.as_str().trim_start_matches("::") == scope)
+                .any(|c| c.own_constants().any(|(s, _)| s.as_str() == name))
+        {
             return false;
         }
-        for m in lc.methods() {
-            if matches!(m.name.as_str(), "<<" | "push" | "add" | "method_missing")
-                || is_core_lifecycle_callback(m.name.as_str())
-            {
-                return false;
-            }
-        }
-        if lc.calls().next().is_some() {
-            return false;
-        }
+        scope = scope.rsplit_once("::").map_or("", |(prefix, _)| prefix);
     }
     true
 }
 
+/// Whether an expression directly constructs an unshadowed built-in `Array` or
+/// `Set` (`[]`, `Array.new`, `Set.new`) without side effects.
+fn builtin_collection_init_kind(
+    app: &App,
+    enclosing_lc: &LibraryClass,
+    expr: &Expr,
+) -> Option<CollectionKind> {
+    if expr.diagnostic().is_some() || expr.nested_def().is_some() {
+        return None;
+    }
+    match &*expr.node {
+        ExprNode::Array { elements, .. } => {
+            elements.iter().all(is_pure_value_expr).then_some(CollectionKind::Array)
+        }
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "new" && args.is_empty() =>
+        {
+            let raw = spelling(r)?;
+            if let Some(rooted) = raw.strip_prefix("::") {
+                match rooted {
+                    "Array" => Some(CollectionKind::Array),
+                    "Set" => Some(CollectionKind::Set),
+                    _ => None,
+                }
+            } else {
+                match raw.as_str() {
+                    "Array" if unshadowed_builtin_collection_const(app, enclosing_lc, "Array") => {
+                        Some(CollectionKind::Array)
+                    }
+                    "Set" if unshadowed_builtin_collection_const(app, enclosing_lc, "Set") => {
+                        Some(CollectionKind::Set)
+                    }
+                    _ => None,
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `Array` and `Set` have not been reopened or mutated via standalone
+/// mixins / runtime sends that could turn `<<`/`push`/`add` into arbitrary code execution.
+fn builtin_collections_unmodified(app: &App) -> bool {
+    if app
+        .module_mixins
+        .iter()
+        .any(|m| matches!(m.target.as_str().trim_start_matches("::"), "Array" | "Set"))
+    {
+        return false;
+    }
+    let mut mutates_collection = false;
+    fn scan_collection_mutation(expr: &Expr, hit: &mut bool) {
+        if *hit {
+            return;
+        }
+        if let ExprNode::Send { recv: Some(r), method, .. } = &*expr.node
+            && spelling(r).is_some_and(|s| matches!(s.trim_start_matches("::"), "Array" | "Set"))
+            && matches!(
+                method.as_str(),
+                "include"
+                    | "prepend"
+                    | "extend"
+                    | "define_method"
+                    | "alias_method"
+                    | "class_eval"
+                    | "module_eval"
+                    | "instance_eval"
+                    | "send"
+                    | "__send__"
+                    | "public_send"
+            )
+        {
+            *hit = true;
+            return;
+        }
+        expr.node.for_each_child(&mut |c| scan_collection_mutation(c, hit));
+    }
+    for stmt in &app.boot_program {
+        scan_collection_mutation(stmt, &mut mutates_collection);
+    }
+    for lc in &app.library_classes {
+        let name = lc.name.0.as_str().trim_start_matches("::");
+        if matches!(name, "Array" | "Set") {
+            if !lc.conditional_definitions.is_empty() || lc.includes().next().is_some() {
+                return false;
+            }
+            for m in lc.methods() {
+                if matches!(m.name.as_str(), "<<" | "push" | "add" | "method_missing")
+                    || is_core_lifecycle_callback(m.name.as_str())
+                {
+                    return false;
+                }
+            }
+            if lc.calls().next().is_some() {
+                return false;
+            }
+        }
+        for call in lc.calls() {
+            scan_collection_mutation(call, &mut mutates_collection);
+        }
+        for m in lc.methods() {
+            for p in &m.params {
+                if let Some(d) = &p.default {
+                    scan_collection_mutation(d, &mut mutates_collection);
+                }
+            }
+            scan_collection_mutation(&m.body, &mut mutates_collection);
+        }
+    }
+    crate::lower::for_each_emit_body_ref(app, &mut |e| {
+        scan_collection_mutation(e, &mut mutates_collection);
+    });
+    !mutates_collection
+}
+
 /// Verify that `ivar_name` on `decls` is initialized to a built-in `Array`/`Set`
 /// and never assigned a non-collection value in class-body writes or methods.
-fn ivar_only_holds_builtin_collection(decls: &[&LibraryClass], ivar_name: &str) -> bool {
-    fn check_writes(expr: &Expr, ivar_name: &str, saw_init: &mut bool, bad: &mut bool) {
+/// Returns `Some(CollectionKind)` (yielding `Set` if any initializer is `Set.new`).
+fn ivar_builtin_collection_kind(
+    app: &App,
+    decls: &[&LibraryClass],
+    ivar_name: &str,
+) -> Option<CollectionKind> {
+    fn check_writes(
+        app: &App,
+        lc: &LibraryClass,
+        expr: &Expr,
+        ivar_name: &str,
+        kind: &mut Option<CollectionKind>,
+        bad: &mut bool,
+    ) {
         if *bad {
             return;
         }
         match &*expr.node {
-            ExprNode::Assign { target: LValue::Ivar { name }, value } if name.as_str() == ivar_name => {
-                if is_builtin_collection_init(value) {
-                    *saw_init = true;
-                } else {
-                    *bad = true;
-                }
-            }
-            ExprNode::OpAssign { target: LValue::Ivar { name }, value, .. } if name.as_str() == ivar_name => {
-                if is_builtin_collection_init(value) {
-                    *saw_init = true;
+            ExprNode::Assign { target: LValue::Ivar { name }, value }
+            | ExprNode::OpAssign { target: LValue::Ivar { name }, value, .. }
+                if name.as_str() == ivar_name =>
+            {
+                if let Some(k) = builtin_collection_init_kind(app, lc, value) {
+                    *kind = match (*kind, k) {
+                        (_, CollectionKind::Set) | (Some(CollectionKind::Set), _) => {
+                            Some(CollectionKind::Set)
+                        }
+                        _ => Some(CollectionKind::Array),
+                    };
                 } else {
                     *bad = true;
                 }
             }
             _ => {}
         }
-        expr.node.for_each_child(&mut |c| check_writes(c, ivar_name, saw_init, bad));
+        expr.node
+            .for_each_child(&mut |c| check_writes(app, lc, c, ivar_name, kind, bad));
     }
 
-    let mut saw_init = false;
+    let mut kind: Option<CollectionKind> = None;
     let mut bad = false;
     for lc in decls {
         for var_expr in lc.ran.variables() {
-            check_writes(var_expr, ivar_name, &mut saw_init, &mut bad);
+            check_writes(app, lc, var_expr, ivar_name, &mut kind, &mut bad);
         }
         for call in lc.calls() {
-            check_writes(call, ivar_name, &mut saw_init, &mut bad);
+            check_writes(app, lc, call, ivar_name, &mut kind, &mut bad);
         }
         for m in lc.methods() {
             if m.receiver == MethodReceiver::Class {
                 for p in &m.params {
                     if let Some(default) = &p.default {
-                        check_writes(default, ivar_name, &mut saw_init, &mut bad);
+                        check_writes(app, lc, default, ivar_name, &mut kind, &mut bad);
                     }
                 }
-                check_writes(&m.body, ivar_name, &mut saw_init, &mut bad);
+                check_writes(app, lc, &m.body, ivar_name, &mut kind, &mut bad);
             }
         }
     }
-    saw_init && !bad
+    if bad { None } else { kind }
 }
 
 /// Resolve a constant spelling `raw` lexically and through included/prepended
@@ -656,6 +792,8 @@ fn known_mixin_methods(
     let mut visited: HashSet<String> = HashSet::default();
     let mut queue: Vec<(String, bool)> = vec![(module_name.trim_start_matches("::").to_string(), true)];
     let mut defined: HashSet<Symbol> = HashSet::default();
+    let mut uses_set_insert = false;
+    let mut extended_targets: HashSet<String> = HashSet::default();
 
     while let Some((cur, is_direct)) = queue.pop() {
         if !visited.insert(cur.clone()) {
@@ -753,19 +891,21 @@ fn known_mixin_methods(
                                         check_class_methods,
                                         &mut queue,
                                         &mut defined,
+                                        &mut uses_set_insert,
+                                        &mut extended_targets,
                                     )
                                 });
                             if !hook_ok {
                                 return None;
                             }
                         }
+                        if mname == "method_missing"
+                            || (is_core_lifecycle_callback(mname)
+                                && !matches!(mname, "included" | "append_features" | "prepended" | "prepend_features"))
+                        {
+                            return None;
+                        }
                         if check_class_methods {
-                            if mname == "method_missing"
-                                || (is_core_lifecycle_callback(mname)
-                                    && !matches!(mname, "included" | "append_features" | "prepended" | "prepend_features"))
-                            {
-                                return None;
-                            }
                             defined.insert(method.name.clone());
                         }
                     }
@@ -801,7 +941,61 @@ fn known_mixin_methods(
             }
         }
     }
+    if uses_set_insert && !set_element_callbacks_unmodified(app, &visited, &extended_targets) {
+        return None;
+    }
     Some(defined)
+}
+
+/// When a transitive `self.included(base)` hook inserts `base` into a built-in
+/// `Set`, `Set#<<` / `Set#add` invokes `base.hash` (and potentially `base.eql?`).
+/// Refuse if any visited module, its `ClassMethods`, an extended module, or any
+/// reopened `CLASS_ANCESTORS` defines or aliases `hash` or `eql?`.
+fn set_element_callbacks_unmodified(
+    app: &App,
+    visited: &HashSet<String>,
+    extended_targets: &HashSet<String>,
+) -> bool {
+    let is_hash_cb = |name: &str| matches!(name, "hash" | "eql?");
+    for lc in &app.library_classes {
+        let cname = lc.name.0.as_str().trim_start_matches("::");
+        let in_class_ancestors = CLASS_ANCESTORS.contains(&cname);
+        let in_visited = visited.contains(cname);
+        let in_extended = extended_targets.contains(cname);
+        let is_visited_cm = cname
+            .strip_suffix("::ClassMethods")
+            .is_some_and(|base| visited.contains(base));
+        if !(in_class_ancestors || in_visited || in_extended || is_visited_cm) {
+            continue;
+        }
+        for m in lc.methods() {
+            if is_hash_cb(m.name.as_str())
+                && (in_class_ancestors
+                    || m.receiver == MethodReceiver::Class
+                    || in_extended
+                    || is_visited_cm)
+            {
+                return false;
+            }
+        }
+        for call in lc.calls() {
+            if let ExprNode::Send { recv: None, method, args, .. } = &*call.node
+                && method.as_str() == "alias_method"
+                && args.first().and_then(literal_method_name).is_some_and(is_hash_cb)
+            {
+                return false;
+            }
+        }
+    }
+    for (owner, pruned) in &app.pruned_concern_methods {
+        let cname = owner.0.as_str().trim_start_matches("::");
+        if visited.contains(cname) || extended_targets.contains(cname) || CLASS_ANCESTORS.contains(&cname) {
+            if pruned.iter().any(|(_, name)| is_hash_cb(name.as_str())) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Whether a class-method setter body only writes an ivar/var or returns a pure value.
@@ -1117,9 +1311,9 @@ fn extended_target_has_no_hook(app: &App, module_name: &str) -> bool {
         if !matches_target(owner) {
             continue;
         }
-        if pruned.iter().any(|(receiver, name)| {
-            *receiver == MethodReceiver::Class
-                && matches!(name.as_str(), "extended" | "extend_object" | "method_missing")
+        if pruned.iter().any(|(_, name)| {
+            matches!(name.as_str(), "extended" | "extend_object" | "method_missing")
+                || is_core_lifecycle_callback(name.as_str())
         }) {
             return false;
         }
@@ -1129,9 +1323,8 @@ fn extended_target_has_no_hook(app: &App, module_name: &str) -> bool {
             return false;
         }
         for method in lc.methods() {
-            if method.receiver == MethodReceiver::Class
-                && matches!(method.name.as_str(), "extended" | "extend_object" | "method_missing")
-            {
+            let mname = method.name.as_str();
+            if mname == "method_missing" || is_core_lifecycle_callback(mname) {
                 return false;
             }
         }
@@ -1140,6 +1333,9 @@ fn extended_target_has_no_hook(app: &App, module_name: &str) -> bool {
             let mut dummy_defined = HashSet::default();
             if !check_module_body_call(app, lc, call, &mut dummy_queue, &mut dummy_defined)
                 || !dummy_queue.is_empty()
+                || dummy_defined
+                    .iter()
+                    .any(|n| n.as_str() == "method_missing" || is_core_lifecycle_callback(n.as_str()))
             {
                 return false;
             }
@@ -1151,54 +1347,69 @@ fn extended_target_has_no_hook(app: &App, module_name: &str) -> bool {
 /// Whether `expr` provably evaluates to an unmodified built-in `Array` or `Set`
 /// so `expr << base` / `expr.push(base)` / `expr.add(base)` inside a transitive
 /// `self.included` hook cannot invoke a custom `<<`/`push`/`add` method.
-fn is_verified_collection_expr(app: &App, enclosing_lc: &LibraryClass, expr: &Expr) -> bool {
+/// Returns `Some(CollectionKind)` distinguishing `Array` from `Set`.
+fn verified_collection_kind(
+    app: &App,
+    enclosing_lc: &LibraryClass,
+    expr: &Expr,
+) -> Option<CollectionKind> {
     if !builtin_collections_unmodified(app) || expr.diagnostic().is_some() || expr.nested_def().is_some() {
-        return false;
+        return None;
     }
-    let const_holds_collection = |target_name: &str, const_seg: &str| -> bool {
+    let merge_kind = |acc: Option<CollectionKind>, k: CollectionKind| -> Option<CollectionKind> {
+        match (acc, k) {
+            (_, CollectionKind::Set) | (Some(CollectionKind::Set), _) => Some(CollectionKind::Set),
+            _ => Some(CollectionKind::Array),
+        }
+    };
+    let const_collection_kind = |target_name: &str, const_seg: &str| -> Option<CollectionKind> {
         let full = format!("{target_name}::{const_seg}");
         if app.library_classes.iter().any(|c| c.name.0.as_str().trim_start_matches("::") == full)
             || app.models.iter().any(|m| m.name.0.as_str().trim_start_matches("::") == full)
             || app.controllers.iter().any(|c| c.name.0.as_str().trim_start_matches("::") == full)
         {
-            return false;
+            return None;
         }
         let decls: Vec<&LibraryClass> = app
             .library_classes
             .iter()
             .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == target_name)
             .collect();
-        let mut saw = false;
+        let mut acc: Option<CollectionKind> = None;
         for lc in decls {
             for (sym, val) in lc.own_constants() {
                 if sym.as_str() == const_seg {
-                    if !is_builtin_collection_init(val) {
-                        return false;
-                    }
-                    saw = true;
+                    let k = builtin_collection_init_kind(app, lc, val)?;
+                    acc = merge_kind(acc, k);
                 }
             }
         }
-        saw
+        acc
     };
 
     match &*expr.node {
         ExprNode::Const { .. } => {
-            let Some(raw) = spelling(expr) else { return false };
+            let raw = spelling(expr)?;
             let trimmed = raw.trim_start_matches("::");
             if app.library_classes.iter().any(|c| c.name.0.as_str().trim_start_matches("::") == trimmed)
                 || app.models.iter().any(|m| m.name.0.as_str().trim_start_matches("::") == trimmed)
                 || app.controllers.iter().any(|c| c.name.0.as_str().trim_start_matches("::") == trimmed)
             {
-                return false;
+                return None;
             }
             if let Some((owner_raw, seg)) = trimmed.rsplit_once("::") {
-                let Some(targets) = resolve_module_candidates(app, Some(enclosing_lc), owner_raw, false) else {
-                    return false;
-                };
-                !targets.is_empty() && targets.iter().all(|t| const_holds_collection(t, seg))
+                let targets = resolve_module_candidates(app, Some(enclosing_lc), owner_raw, false)?;
+                if targets.is_empty() {
+                    return None;
+                }
+                let mut acc = None;
+                for t in &targets {
+                    let k = const_collection_kind(t, seg)?;
+                    acc = merge_kind(acc, k);
+                }
+                acc
             } else {
-                const_holds_collection(enclosing_lc.name.0.as_str().trim_start_matches("::"), trimmed)
+                const_collection_kind(enclosing_lc.name.0.as_str().trim_start_matches("::"), trimmed)
             }
         }
         ExprNode::Ivar { name } => {
@@ -1208,83 +1419,89 @@ fn is_verified_collection_expr(app: &App, enclosing_lc: &LibraryClass, expr: &Ex
                 .iter()
                 .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == cur)
                 .collect();
-            !decls.is_empty() && ivar_only_holds_builtin_collection(&decls, name.as_str())
+            if decls.is_empty() {
+                return None;
+            }
+            ivar_builtin_collection_kind(app, &decls, name.as_str())
         }
         ExprNode::Send { recv: Some(r), method, args, block: None, .. } if args.is_empty() => {
             let targets: Vec<String> = if matches!(&*r.node, ExprNode::SelfRef) {
                 vec![enclosing_lc.name.0.as_str().trim_start_matches("::").to_string()]
             } else if let Some(raw) = spelling(r) {
-                let Some(resolved) = resolve_module_candidates(app, Some(enclosing_lc), &raw, false) else {
-                    return false;
-                };
-                resolved
+                resolve_module_candidates(app, Some(enclosing_lc), &raw, false)?
             } else {
-                return false;
+                return None;
             };
+            if targets.is_empty() {
+                return None;
+            }
             let reader_name = method.as_str();
             let writer_name = format!("{reader_name}=");
-            !targets.is_empty()
-                && targets.iter().all(|target| {
-                    let decls: Vec<&LibraryClass> = app
-                        .library_classes
-                        .iter()
-                        .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == target.as_str())
-                        .collect();
-                    if decls.is_empty() || decls.iter().any(|lc| !lc.conditional_definitions.is_empty()) {
-                        return false;
+            let mut overall: Option<CollectionKind> = None;
+            for target in &targets {
+                let decls: Vec<&LibraryClass> = app
+                    .library_classes
+                    .iter()
+                    .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == target.as_str())
+                    .collect();
+                if decls.is_empty() || decls.iter().any(|lc| !lc.conditional_definitions.is_empty()) {
+                    return None;
+                }
+                for lc in &decls {
+                    if lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == writer_name) {
+                        return None;
                     }
-                    // Reject if any writer exists for this attribute on `target`.
-                    for lc in &decls {
-                        if lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == writer_name) {
-                            return false;
-                        }
-                        if lc.calls().any(|c| call_declares_class_writer(c, reader_name, false)) {
-                            return false;
-                        }
+                    if lc.calls().any(|c| call_declares_class_writer(c, reader_name, false)) {
+                        return None;
                     }
-                    let mut saw_verified_reader = false;
-                    for lc in &decls {
-                        for m in lc.methods() {
-                            if m.receiver == MethodReceiver::Class && m.name.as_str() == reader_name {
-                                if !m.params.is_empty() {
-                                    return false;
+                }
+                let mut target_kind: Option<CollectionKind> = None;
+                for lc in &decls {
+                    for m in lc.methods() {
+                        if m.receiver == MethodReceiver::Class && m.name.as_str() == reader_name {
+                            if !m.params.is_empty() {
+                                return None;
+                            }
+                            let k = match &*m.body.node {
+                                ExprNode::Ivar { name } => {
+                                    ivar_builtin_collection_kind(app, &decls, name.as_str())?
                                 }
-                                let body_ok = match &*m.body.node {
-                                    ExprNode::Ivar { name } => {
-                                        ivar_only_holds_builtin_collection(&decls, name.as_str())
+                                ExprNode::Const { .. } => {
+                                    let sp = spelling(&m.body)?;
+                                    let seg = sp.trim_start_matches("::");
+                                    if seg.contains("::") {
+                                        return None;
                                     }
-                                    ExprNode::Const { .. } => spelling(&m.body).is_some_and(|sp| {
-                                        let seg = sp.trim_start_matches("::");
-                                        !seg.contains("::") && const_holds_collection(target, seg)
-                                    }),
-                                    _ => false,
-                                };
-                                if !body_ok {
-                                    return false;
+                                    const_collection_kind(target, seg)?
                                 }
-                                saw_verified_reader = true;
-                            }
-                        }
-                        for call in lc.calls() {
-                            if let ExprNode::Send { recv: None, method: cm, args: cargs, block: None, .. } = &*call.node
-                                && matches!(
-                                    cm.as_str(),
-                                    "mattr_reader" | "cattr_reader" | "thread_mattr_reader" | "thread_cattr_reader"
-                                )
-                                && cargs.iter().any(|a| literal_method_name(a) == Some(reader_name))
-                                && let Some(ExprNode::Hash { entries, .. }) = cargs.last().map(|a| &*a.node)
-                                && entries.iter().any(|(k, v)| {
-                                    literal_method_name(k) == Some("default") && is_builtin_collection_init(v)
-                                })
-                            {
-                                saw_verified_reader = true;
-                            }
+                                _ => return None,
+                            };
+                            target_kind = merge_kind(target_kind, k);
                         }
                     }
-                    saw_verified_reader
-                })
+                    for call in lc.calls() {
+                        if let ExprNode::Send { recv: None, method: cm, args: cargs, block: None, .. } = &*call.node
+                            && matches!(
+                                cm.as_str(),
+                                "mattr_reader" | "cattr_reader" | "thread_mattr_reader" | "thread_cattr_reader"
+                            )
+                            && cargs.iter().any(|a| literal_method_name(a) == Some(reader_name))
+                            && let Some(ExprNode::Hash { entries, .. }) = cargs.last().map(|a| &*a.node)
+                            && let Some((_, v)) = entries
+                                .iter()
+                                .find(|(k, _)| literal_method_name(k) == Some("default"))
+                        {
+                            let k = builtin_collection_init_kind(app, lc, v)?;
+                            target_kind = merge_kind(target_kind, k);
+                        }
+                    }
+                }
+                let k = target_kind?;
+                overall = merge_kind(overall, k);
+            }
+            overall
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -1292,8 +1509,8 @@ fn is_verified_collection_expr(app: &App, enclosing_lc: &LibraryClass, expr: &Ex
 /// `self.prepended(base)` hook expression. Accepts only side-effect-free values,
 /// literal `attr_*`/`mattr_*`/`thread_mattr_*` declarations (recorded into `defined`),
 /// `base.extend KnownModule` (with `extended_target_has_no_hook` checked), and
-/// pure collection registration (`Module.to_freeze << base`). Any unresolved or
-/// helper call (e.g. `install(base)`) is refused.
+/// verified built-in collection registration (`Module.to_freeze << base`). Any unresolved
+/// or helper call (e.g. `install(base)`) is refused.
 fn hook_body_preserves_instance_methods(
     app: &App,
     enclosing_lc: &LibraryClass,
@@ -1301,30 +1518,59 @@ fn hook_body_preserves_instance_methods(
     check_class_methods: bool,
     queue: &mut Vec<(String, bool)>,
     defined: &mut HashSet<Symbol>,
+    uses_set_insert: &mut bool,
+    extended_targets: &mut HashSet<String>,
 ) -> bool {
     if expr.diagnostic().is_some() || expr.nested_def().is_some() {
         return false;
     }
     match &*expr.node {
         ExprNode::Lit { .. } | ExprNode::Const { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef => true,
-        ExprNode::Array { elements, .. } => elements
-            .iter()
-            .all(|e| hook_body_preserves_instance_methods(app, enclosing_lc, e, check_class_methods, queue, defined)),
-        ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| {
-            hook_body_preserves_instance_methods(app, enclosing_lc, k, check_class_methods, queue, defined)
-                && hook_body_preserves_instance_methods(app, enclosing_lc, v, check_class_methods, queue, defined)
+        ExprNode::Array { elements, .. } => elements.iter().all(|e| {
+            hook_body_preserves_instance_methods(
+                app,
+                enclosing_lc,
+                e,
+                check_class_methods,
+                queue,
+                defined,
+                uses_set_insert,
+                extended_targets,
+            )
         }),
-        ExprNode::Seq { exprs } => exprs
-            .iter()
-            .all(|e| hook_body_preserves_instance_methods(app, enclosing_lc, e, check_class_methods, queue, defined)),
+        ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| {
+            matches!(&*k.node, ExprNode::Lit { .. })
+                && hook_body_preserves_instance_methods(
+                    app,
+                    enclosing_lc,
+                    v,
+                    check_class_methods,
+                    queue,
+                    defined,
+                    uses_set_insert,
+                    extended_targets,
+                )
+        }),
+        ExprNode::Seq { exprs } => exprs.iter().all(|e| {
+            hook_body_preserves_instance_methods(
+                app,
+                enclosing_lc,
+                e,
+                check_class_methods,
+                queue,
+                defined,
+                uses_set_insert,
+                extended_targets,
+            )
+        }),
         ExprNode::If { cond, then_branch, else_branch } => {
-            hook_body_preserves_instance_methods(app, enclosing_lc, cond, check_class_methods, queue, defined)
-                && hook_body_preserves_instance_methods(app, enclosing_lc, then_branch, check_class_methods, queue, defined)
-                && hook_body_preserves_instance_methods(app, enclosing_lc, else_branch, check_class_methods, queue, defined)
+            hook_body_preserves_instance_methods(app, enclosing_lc, cond, check_class_methods, queue, defined, uses_set_insert, extended_targets)
+                && hook_body_preserves_instance_methods(app, enclosing_lc, then_branch, check_class_methods, queue, defined, uses_set_insert, extended_targets)
+                && hook_body_preserves_instance_methods(app, enclosing_lc, else_branch, check_class_methods, queue, defined, uses_set_insert, extended_targets)
         }
         ExprNode::BoolOp { left, right, .. } => {
-            hook_body_preserves_instance_methods(app, enclosing_lc, left, check_class_methods, queue, defined)
-                && hook_body_preserves_instance_methods(app, enclosing_lc, right, check_class_methods, queue, defined)
+            hook_body_preserves_instance_methods(app, enclosing_lc, left, check_class_methods, queue, defined, uses_set_insert, extended_targets)
+                && hook_body_preserves_instance_methods(app, enclosing_lc, right, check_class_methods, queue, defined, uses_set_insert, extended_targets)
         }
         ExprNode::Send { recv, method, args, block: None, .. } => {
             let m = method.as_str();
@@ -1339,9 +1585,18 @@ fn hook_body_preserves_instance_methods(
                 let recv_ok = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::Var { .. } | ExprNode::SelfRef));
                 recv_ok
                     && record_attr_names(m, args, defined)
-                    && args
-                        .iter()
-                        .all(|a| hook_body_preserves_instance_methods(app, enclosing_lc, a, check_class_methods, queue, defined))
+                    && args.iter().all(|a| {
+                        hook_body_preserves_instance_methods(
+                            app,
+                            enclosing_lc,
+                            a,
+                            check_class_methods,
+                            queue,
+                            defined,
+                            uses_set_insert,
+                            extended_targets,
+                        )
+                    })
             } else if m == "extend" {
                 let recv_ok = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::Var { .. } | ExprNode::SelfRef));
                 if !recv_ok || args.is_empty() {
@@ -1359,6 +1614,7 @@ fn hook_body_preserves_instance_methods(
                         if !extended_target_has_no_hook(app, &resolved) {
                             return false;
                         }
+                        extended_targets.insert(resolved.clone());
                         if check_class_methods {
                             queue.push((resolved, false));
                         }
@@ -1366,8 +1622,22 @@ fn hook_body_preserves_instance_methods(
                 }
                 true
             } else if matches!(m, "<<" | "push" | "add") && args.len() == 1 {
-                recv.as_ref().is_some_and(|r| is_verified_collection_expr(app, enclosing_lc, r))
-                    && hook_body_preserves_instance_methods(app, enclosing_lc, &args[0], check_class_methods, queue, defined)
+                let Some(kind) = recv.as_ref().and_then(|r| verified_collection_kind(app, enclosing_lc, r)) else {
+                    return false;
+                };
+                if kind == CollectionKind::Set {
+                    *uses_set_insert = true;
+                }
+                hook_body_preserves_instance_methods(
+                    app,
+                    enclosing_lc,
+                    &args[0],
+                    check_class_methods,
+                    queue,
+                    defined,
+                    uses_set_insert,
+                    extended_targets,
+                )
             } else {
                 false
             }
