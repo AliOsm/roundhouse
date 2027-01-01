@@ -329,7 +329,7 @@ from this fixture:
 - **`:memory:` SQLite loses everything on process exit.** Used by
   tests, which configure it explicitly. `make run` (single-shot CGI)
   and the server's unset-`DATABASE_PATH` default both now open
-  `storage/development.sqlite3`; pass `DATABASE_PATH=:memory:` for an
+  `storage/development.sqlite3`; pass `BLOG_DB= DATABASE_PATH=:memory:` for an
   ephemeral run.
 - **No transactions, no foreign-key enforcement at DB level**, no
   prepared-statement caching, no connection pooling. The application

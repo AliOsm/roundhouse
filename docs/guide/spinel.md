@@ -88,7 +88,8 @@ fast as gcc on it, and `spin` honors `CC`.
 The binary serves on `:3000` (`PORT`, or `-p`), with Action Cable at
 `/cable`, reading the SQLite file `DATABASE_PATH`
 names (unset, the one `config/database.yml` names for `RAILS_ENV`, else
-`storage/development.sqlite3`) and the prebuilt static assets under `static/`. Its server is a green
+`storage/development.sqlite3`; `BLOG_DB`, the older name, still wins
+over it) and the prebuilt static assets under `static/`. Its server is a green
 thread per connection over Spinel's own network layer, scheduled on
 one OS worker per core; `SPINEL_WORKERS=N` caps the worker count.
 `./build/bin/<app> --help` lists the flags. `--workers N` preforks N

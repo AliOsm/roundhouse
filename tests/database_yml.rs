@@ -77,12 +77,13 @@ fn each_environment_names_its_main_database() {
     assert!(!boot.contains("production_cache"), "{boot}");
 }
 
-fn spinel_tree(module: &str) -> Vec<(String, String)> {
+fn named_tree(module: &str, target: BuildTarget) -> Vec<(String, String)> {
     let application = format!("require \"rails/all\"\nmodule {module}\n  class Application < Rails::Application\n  end\nend\n");
     let tree: HashMap<PathBuf, Vec<u8>> = [
         ("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table :entries do |t|\n    t.string :title\n  end\nend\n"),
         ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
         ("config/application.rb", application.as_str()),
+        ("config/database.yml", "development:\n  adapter: sqlite3\n  database: /home/robin/blog.sqlite3\nproduction:\n  adapter: sqlite3\n  database: /srv/build/blog\n"),
         ("app/models/entry.rb", "class Entry < ActiveRecord::Base\nend\n"),
     ]
     .into_iter()
@@ -90,14 +91,14 @@ fn spinel_tree(module: &str) -> Vec<(String, String)> {
     .collect();
     let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
     let _ = roundhouse::session::analyze_and_lower(&mut app);
-    roundhouse::project::target_files(&app, Path::new("."), BuildTarget::Spinel).expect("Spinel project")
+    roundhouse::project::target_files(&app, Path::new("."), target).expect("project")
 }
 
 /// The binary, its compile root and the README carry the app's name, not the blog fixture's.
 #[test]
 fn the_spinel_program_is_named_after_the_app() {
     for (module, name) in [("Ledger", "ledger"), ("MyShop", "my_shop"), ("Test", "test_app"), ("RealBlog", "blog")] {
-        let files = spinel_tree(module);
+        let files = named_tree(module, BuildTarget::Spinel);
         let get = |path: &str| files.iter().find(|(p, _)| p == path).map(|(_, c)| c.as_str()).unwrap_or_else(|| panic!("{module}: no {path}"));
         let roots: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).filter(|p| p.starts_with("bin/")).collect();
         assert_eq!(roots, [format!("bin/{name}.rb")], "{module}");
@@ -107,9 +108,11 @@ fn the_spinel_program_is_named_after_the_app() {
         assert!(makefile.contains(&format!("\tcp build/bin/{name} $@")), "{module}:\n{makefile}");
         assert!(get("README.md").contains(&format!("./build/bin/{name}\n")), "{module}");
         assert!(get("e2e/playwright.config.js").contains(&format!("./build/bin/{name}'")), "{module}");
+        // The app's own paths are not the program's name.
+        assert!(get("boot.rb").contains("\"/home/robin/blog.sqlite3\"") && get("boot.rb").contains("\"/srv/build/blog\""), "{module}");
         if name != "blog" {
             for path in ["Makefile", "README.md", "SPECIMEN.md", "main.rb", "boot.rb"] {
-                let left = get(path).lines().find(|l| l.contains("bin/blog") || l.contains("build/blog") || l.contains("(BUILD)/blog"));
+                let left = get(path).lines().filter(|l| path != "boot.rb" || l.starts_with('#')).find(|l| l.contains("bin/blog") || l.contains("build/blog") || l.contains("(BUILD)/blog"));
                 assert_eq!(left, None, "{module}: {path}");
             }
             assert!(get("README.md").contains(&format!("serves `{name}` on")), "{module}");

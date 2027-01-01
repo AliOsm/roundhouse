@@ -1086,7 +1086,7 @@ module Main
         puts "  OS workers per process: one per core; SPINEL_WORKERS=N caps it"
         puts "  TEP_SERVER=fiber runs the fiber-per-connection server instead"
         puts "    (HTTP only, one thread; the measurement lane, matz/spinel#4306)"
-        puts "  SQLite file: DATABASE_PATH env, else config/database.yml for RAILS_ENV, else storage/development.sqlite3"
+        puts "  SQLite file: DATABASE_PATH env (BLOG_DB, the older name, wins), else config/database.yml for RAILS_ENV, else storage/development.sqlite3"
         puts "  db:migrate runs pending migrations; db:prepare sets up a new"
         puts "    database (the schema and its versions, then newer migrations)"
         puts "    or migrates an existing one"
