@@ -422,11 +422,15 @@ module ActiveJob
     end
 
     def perform_now(*args, **kwargs)
-      @job_class.perform_now(*args, **kwargs)
+      job = kwargs.empty? ? @job_class.new(*args) : @job_class.new(*args, **kwargs)
+      job.set(@options)
+      kwargs.empty? ? job.perform(*args) : job.perform(*args, **kwargs)
     end
   end
 
   KEPT_ELSEWHERE = [].freeze
+  # The jobs whose `perform_later` the compiler wrote. Nil where no compiler filled it in.
+  COMPILED_PERFORM_LATER = nil
 
   # Prepended onto `JobRegistry.singleton_class`, for a job that `rh_unplanned?` queued: its class is found as Rails finds it, among the jobs alone.
   module UnplannedJobs
@@ -454,7 +458,7 @@ module ActiveJob
 
     def rh_unplanned(job_class)
       klass = Object.const_get(job_class.to_s)
-      klass.is_a?(Class) && klass < ActiveJob::Base && !respond_to?(klass.rh_payload_method_name) && !KEPT_ELSEWHERE.include?(klass.name) ? klass : nil
+      klass.is_a?(Class) && klass < ActiveJob::Base && !respond_to?(klass.rh_payload_method_name) ? klass : nil
     rescue NameError
       nil
     end
@@ -733,7 +737,9 @@ module ActiveJob
     end
 
     def rh_enqueue_solid_queue_retry(queue_name, at, next_exec, next_exc_execs, args, kwargs, serialized_retry = nil, deser_payload_failed: false)
-      store = rh_store
+      # Not every job an app with the tables has: one with another adapter retries where that one runs it.
+      return false if queue_adapter_name == "inline"
+      store = queue_adapter_name == "solid_queue" ? rh_store : nil
       return false unless (store || defined?(SolidQueue::Job)) && defined?(JobRegistry) && ActiveJob.respond_to?(:enqueue_payload_on)
       data = if deser_payload_failed && serialized_retry.is_a?(Hash) && serialized_retry["arguments"].is_a?(Array)
         serialized_retry.dup.merge("job_class" => name.to_s)
@@ -803,6 +809,15 @@ module ActiveJob
           # What limits it may have changed as it ran.
           merged["concurrency_key"] = job.concurrency_key if merged.key?("concurrency_key") && !deser_payload_failed
           serialized_retry = merged
+        elsif serialized_retry.is_a?(Hash) && rh_store && queue_adapter_name == "solid_queue" && !_rh_hold_for_test_adapter?
+          ran_on = job.queue_name
+          job.queue_name = handler[:queue].to_s if handler[:queue]
+          begin
+            key = job.concurrency_key
+          ensure
+            job.queue_name = ran_on
+          end
+          serialized_retry["concurrency_key"] = key unless key.nil?
         end
         retry_proc = -> {
           retried = new
@@ -1086,6 +1101,8 @@ module ActiveJob
         klass = self.class
         job_name = klass.name.to_s
         if !klass._rh_hold_for_test_adapter? && klass.queue_adapter_name == "solid_queue" && (store = klass.rh_store)
+          # Not left to `serialize`, which takes what it cannot write as JSON's own.
+          ActiveJob::Arguments.serialize(@arguments) if @arguments.is_a?(Array)
           ActiveJob.record_performed(job_name)
           at = @scheduled_at ? @scheduled_at.to_f : 0.0
           queue = @queue_name.to_s
@@ -1214,6 +1231,11 @@ module ActiveJob
   class Base
     attr_accessor :exception_executions
     attr_writer :executions
+
+    def queue_name
+      @queue_name ||= self.class.rh_declared_queue
+    end
+
     singleton_class.prepend(ActiveJob::ClassErrorHandling)
     prepend ActiveJob::ConcurrencyControls
 
@@ -1341,10 +1363,6 @@ module ActiveJob
     end
 
     def self.rh_enqueue_with(options, args, kwargs)
-      # Here and not as the payload is written, which takes what it cannot write as JSON's own.
-      if !_rh_hold_for_test_adapter? && queue_adapter_name == "solid_queue" && rh_store
-        ActiveJob::Arguments.serialize(kwargs.empty? ? args : [*args, Hash.ruby2_keywords_hash(kwargs)])
-      end
       job = kwargs.empty? ? new(*args) : new(*args, **kwargs)
       job.instance_variable_set(:@_rh_raw_args, args)
       job.instance_variable_set(:@_rh_raw_kwargs, kwargs)
@@ -1358,12 +1376,16 @@ module ActiveJob
     def self.singleton_method_added(meth)
       super
       return if @_rh_wrapping_perform_later
+      # An app's own entry point is run as it is written.
+      return if meth == :perform_later && !COMPILED_PERFORM_LATER.nil? && !COMPILED_PERFORM_LATER.include?(name)
       if meth == :perform_later && self != ActiveJob::Base && !singleton_class.method_defined?(:__rh_raw_perform_later, false)
         @_rh_wrapping_perform_later = true
         begin
           singleton_class.alias_method :__rh_raw_perform_later, :perform_later
+          written_for = self
           define_singleton_method(:perform_later) do |*args, **kwargs|
-            if !_rh_hold_for_test_adapter? && ActiveJob.takes_payloads && !rh_enqueues_object?(args, kwargs) &&
+            # Not for a child that gets here by `super`: the payload names this class.
+            if equal?(written_for) && !_rh_hold_for_test_adapter? && ActiveJob.takes_payloads && !rh_enqueues_object?(args, kwargs) &&
                instance_method(:serialize).owner == ActiveJob::ConcurrencyControls
               return kwargs.empty? ? __rh_raw_perform_later(*args) : __rh_raw_perform_later(*args, **kwargs)
             end
