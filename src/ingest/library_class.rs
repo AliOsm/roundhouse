@@ -4312,7 +4312,7 @@ fn conditional_definitions(
                 continue;
             }
             if let Some((_, call)) = visibility::conditional_accessor(&stmt) {
-                let kw = constant_id_str(&call.name());
+                let kw = super::util::accessor_keyword(&call);
                 let name_span = super::util::node_span(&stmt, file);
                 for arg in call.arguments().into_iter().flat_map(|a| a.arguments().iter()) {
                     let Some(name) = super::util::symbol_or_string_value(&arg) else { continue };
@@ -4726,7 +4726,7 @@ fn reject_conditional_accessor(node: &ruby_prism::Node<'_>, file: &str) -> Inges
                     .is_some_and(|call| {
                         call.receiver().is_none()
                             && matches!(
-                                constant_id_str(&call.name()),
+                                super::util::accessor_keyword(&call),
                                 "attr_reader"
                                     | "attr_writer"
                                     | "attr_accessor"
@@ -4960,8 +4960,8 @@ fn walk_decl_body_hosted<'pr>(
                 && call.receiver().is_none_or(|r| r.as_self_node().is_some())
             {
                 let args: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
-                match constant_id_str(&call.name()) {
-                    "attr_reader" | "attr_accessor" => names.extend(args.iter().filter_map(|a| symbol_value(a))),
+                match super::util::accessor_keyword(&call) {
+                    "attr_reader" | "attr_accessor" => names.extend(args.iter().filter_map(|a| super::util::symbol_or_string_value(a))),
                     "define_method" | "alias_method" => names.extend(args.first().and_then(|a| symbol_value(a))),
                     _ => {}
                 }
@@ -5763,7 +5763,7 @@ fn walk_decl_body_hosted<'pr>(
             // before `.include(Rails.application.routes.url_helpers)`),
             // and it means the body's own self, exactly as the bare form.
             if call.receiver().is_none_or(|r| r.as_self_node().is_some()) {
-                let kw = constant_id_str(&call.name());
+                let kw = super::util::accessor_keyword(&call);
                 // `class_methods do … end` — ActiveSupport::Concern's
                 // class-side block: its defs become class methods of
                 // every includer (`Account.find_local!`). Capture them
@@ -6098,7 +6098,7 @@ fn walk_decl_body_hosted<'pr>(
                         let mut unread_splat = false;
                         if let Some(args) = call.arguments() {
                             for arg in args.arguments().iter() {
-                                if let Some(s) = symbol_value(&arg) {
+                                if let Some(s) = super::util::symbol_or_string_value(&arg) {
                                     names.push(Symbol::from(s));
                                 } else if is_identified_by {
                                     unread_splat = true;

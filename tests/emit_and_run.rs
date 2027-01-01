@@ -26149,6 +26149,10 @@ mod variant_templates;
 mod delegate_class_app;
 #[path = "emit_and_run/delegate_class.rs"]
 mod delegate_class;
+#[path = "support/plain_attr_app.rs"]
+mod plain_attr_app;
+#[path = "emit_and_run/plain_attr.rs"]
+mod plain_attr;
 #[path = "support/reopened_mixins_app.rs"]
 mod reopened_mixins_app;
 #[path = "emit_and_run/reopened_mixins.rs"]
