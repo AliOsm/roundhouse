@@ -578,6 +578,9 @@ pub struct App {
     /// Puma worker makes reaches the sockets of the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cable_solid: Option<CableSolidConfig>,
+    /// The environments whose `Rails.cache` is solid_cache's store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub solid_cache: Vec<SolidCacheConfig>,
     /// Model names whose attachment sgid the app resolves even when
     /// its SIGNATURE fails — campfire's `%w[ User ]`, read by
     /// [`crate::ingest::on_load_reopen`] from the `from_node` reopen
@@ -1596,7 +1599,7 @@ impl App {
     /// The classes of the `X = Struct.new(…)` constants the models' bodies keep.
     pub fn struct_constants_kept(&self) -> crate::det::HashSet<ClassId> {
         let structs: crate::det::HashSet<&ClassId> = self.library_classes.iter()
-            .filter(|c| matches!(c.origin, Some(crate::dialect::LibraryClassOrigin::StructConstant { .. })))
+            .filter(|c| matches!(c.origin, Some(crate::dialect::LibraryClassOrigin::StructConstant { kept: true, .. })))
             .map(|c| &c.name)
             .collect();
         self.models.iter()
@@ -2027,6 +2030,7 @@ impl App {
             sidekiq_worker: SidekiqWorkerDefaults::default(),
             cable_redis: None,
             cable_solid: None,
+            solid_cache: Vec::new(),
             attachable_unsigned_models: Vec::new(),
             pending_attachment_on_load: Vec::new(),
             load_hook_class_macros: Vec::new(),
@@ -2310,6 +2314,20 @@ impl SidekiqRedisConfig {
 pub struct CableRedisConfig {
     pub url: RedisSetting,
     pub channel_prefix: String,
+}
+
+/// One environment's solid_cache store: config/cache.yml's settings of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SolidCacheConfig {
+    pub env: String,
+    /// The SQLite file of the database it names; `None` for the app's own.
+    pub database_file: Option<String>,
+    pub namespace: String,
+    /// -1 is no limit, here and in the next two.
+    pub max_age: i64,
+    pub max_size: i64,
+    pub max_entries: i64,
+    pub batch: i64,
 }
 
 /// `config/cable.yml`'s production `adapter: solid_cable` settings, as

@@ -56,6 +56,17 @@ class ArelNodesTest < Minitest::Test
     assert_equal "COUNT(CASE WHEN active = 1 THEN 1 ELSE NULL END)", fn.to_s
   end
 
+  def test_a_column_orders_and_places_its_nulls
+    column = Arel::Table.new("notes").attribute(:admitted_at)
+    last = column.desc
+    assert_equal "notes.admitted_at DESC NULLS LAST", last.nulls_last.to_s
+    assert_equal "notes.admitted_at DESC", last.to_s
+    assert_equal "notes.admitted_at DESC NULLS FIRST", last.nulls_first.to_s
+    assert_equal "notes.admitted_at ASC NULLS FIRST", column.asc.nulls_first.to_s
+    assert_equal "notes.admitted_at ASC NULLS LAST", column.asc.nulls_last.to_s
+    assert_equal "rank > 1 ORDER BY notes.admitted_at ASC", Arel.sql("rank > ? ORDER BY :term", 1, term: column.asc).to_s
+  end
+
   def test_unmatched_binds_are_refused
     assert_raises(Arel::BindError) { Arel.sql("id = ?", 1, 2) }
     assert_raises(Arel::BindError) { Arel.sql("id = ? AND label = ?", 1) }

@@ -169,6 +169,7 @@ pub mod invisible_captcha;
 pub mod generated_helpers;
 pub mod jbuilder;
 mod jbuilder_defaults;
+mod solid_cache;
 mod lexical_constants;
 pub mod library_class;
 mod top_level_mixins;

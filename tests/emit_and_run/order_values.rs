@@ -4,8 +4,7 @@
 //! Rails' QueryMethods hold them. A list read back from `order_values`
 //! orders a relation again the same way.
 //! The probe's expected values are ActiveRecord 8.1.4's answers. CRuby
-//! only: the ordering nodes live in the CRuby overlay's Arel, and Spinel
-//! reports `Arel::Nodes::Ordering` as unsupported.
+//! only: `order_values` lives in the CRuby overlay's Relation.
 
 use super::emit_and_run;
 

@@ -5204,6 +5204,11 @@ fn net_http_client_surface_dispatches() {
     "control".bogus_never_registered
     response.code
   end
+
+  def reach(host)
+    Net::HTTP.start(host, 443, use_ssl: true, max_retries: 0) { |http| http.request(Net::HTTP::Get.new("/")) }
+    Net::HTTP.new(host, 80).start { |http| http.request(Net::HTTP::Get.new("/")) }
+  end
 end
 "#,
         ),
@@ -5218,7 +5223,7 @@ end
          assertions below would be vacuous; failures = {failures:?}",
     );
 
-    for name in ["use_ssl=", "open_timeout=", "read_timeout=", "body=", "request", "code"] {
+    for name in ["use_ssl=", "open_timeout=", "read_timeout=", "body=", "request", "code", "start"] {
         assert!(
             !failures.iter().any(|f| f == name),
             "`{name}` is implemented by BOTH lanes' net/http and must dispatch; \

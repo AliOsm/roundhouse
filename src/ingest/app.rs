@@ -4472,6 +4472,10 @@ end
     }
     super::propshaft::ingest(vfs, dir, &mut app)?;
     app.jbuilder_defaults = super::jbuilder_defaults::read(vfs, dir)?;
+    if app.gem_lock.as_ref().is_some_and(|lock| lock.has("solid_cache")) {
+        let has_table = |name: &str| app.schema.tables.keys().any(|table| table.as_str() == name);
+        app.solid_cache = super::solid_cache::read(vfs, dir, &app.databases, &has_table);
+    }
     // The after_initialize callbacks (read before the source snapshot):
     // applied once every library class exists, so a reopen finds its module.
     super::after_initialize::apply(&mut app, callbacks)?;
