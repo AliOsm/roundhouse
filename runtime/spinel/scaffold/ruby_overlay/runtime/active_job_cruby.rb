@@ -270,7 +270,7 @@ module ActiveJob
           @exception_executions = retry_state[:exception_executions].dup if retry_state[:exception_executions].is_a?(Hash)
         end
       end
-      @arguments = kwargs.empty? ? args : (args + [kwargs])
+      @arguments = kwargs.empty? ? args : (args + [Hash.ruby2_keywords_hash(kwargs)])
       @_rh_arguments_hydrated_from = :explicit
       @executions = 1 if @executions.nil? || @executions == 0
       @exception_executions = {} if @exception_executions.nil?
@@ -298,12 +298,12 @@ module ActiveJob
             args = deser
             kwargs = {}
           end
-          @arguments = kwargs.empty? ? args : (args + [kwargs])
+          @arguments = kwargs.empty? ? args : (args + [Hash.ruby2_keywords_hash(kwargs)])
           @_rh_arguments_hydrated_from = :explicit
         elsif enqueued
           args = args.map { |a| ActiveJob.rh_deserialize_enqueued_arg(a) }
           kwargs = kwargs.transform_values { |v| ActiveJob.rh_deserialize_enqueued_arg(v) } unless kwargs.empty?
-          @arguments = kwargs.empty? ? args : (args + [kwargs])
+          @arguments = kwargs.empty? ? args : (args + [Hash.ruby2_keywords_hash(kwargs)])
           @_rh_arguments_hydrated_from = :explicit
         end
         if exec_data.is_a?(Hash)
@@ -393,7 +393,8 @@ module ActiveJob
           execs = job_data["executions"]
           exc_execs = job_data["exception_executions"]
           Fiber[:rh_job_retry_state] = {
-            executions: execs.nil? ? nil : execs.to_i,
+            # The runs before this one, which Rails counts as it starts to perform.
+            executions: execs.nil? ? nil : execs.to_i + 1,
             exception_executions: exc_execs.is_a?(Hash) ? exc_execs : nil
           }
         end
@@ -402,6 +403,55 @@ module ActiveJob
     ensure
       Fiber[:rh_job_retry_state] = prev_retry
       Fiber[:rh_executing_job_data] = prev_job_data
+    end
+  end
+
+  class ConfiguredJob
+    def initialize(job_class, options)
+      @job_class = job_class
+      @options = options
+    end
+
+    def perform_later(*args, **kwargs)
+      @job_class.rh_enqueue_with(@options, args, kwargs)
+    end
+
+    def perform_now(*args, **kwargs)
+      @job_class.perform_now(*args, **kwargs)
+    end
+  end
+
+  KEPT_ELSEWHERE = [].freeze
+
+  # Prepended onto `JobRegistry.singleton_class`, for a job that `rh_unplanned?` queued: its class is found as Rails finds it, among the jobs alone.
+  module UnplannedJobs
+    def accepts?(job_class, args)
+      super || rh_unplanned(job_class) != nil
+    end
+
+    def perform(job_class, args, job_data = nil)
+      return true if super
+      klass = rh_unplanned(job_class)
+      return false if klass.nil?
+      data = job_data || { "job_class" => job_class, "arguments" => args }
+      prev_data = Fiber[:rh_executing_job_data]
+      prev_raw = Fiber[:rh_deserialize_raw_serialized_args]
+      Fiber[:rh_executing_job_data] = data
+      Fiber[:rh_deserialize_raw_serialized_args] = true
+      begin
+        klass.new.perform
+      ensure
+        Fiber[:rh_executing_job_data] = prev_data
+        Fiber[:rh_deserialize_raw_serialized_args] = prev_raw
+      end
+      true
+    end
+
+    def rh_unplanned(job_class)
+      klass = Object.const_get(job_class.to_s)
+      klass.is_a?(Class) && klass < ActiveJob::Base && !respond_to?(klass.rh_payload_method_name) && !KEPT_ELSEWHERE.include?(klass.name) ? klass : nil
+    rescue NameError
+      nil
     end
   end
 
@@ -519,6 +569,21 @@ module ActiveJob
       named, rest = written.partition { |_, _, cb, _| cb[:filter].is_a?(Symbol) }
       written = rest + named.group_by { |_, kind, cb, _| [kind, cb[:filter]] }.map { |_, same| same.max_by(&:last) }
       written.sort_by(&:first).map { |_, kind, cb| [kind, cb] }
+    end
+
+    # A limit's key is the job object's to answer.
+    def rh_enqueues_object?(args, kwargs)
+      rh_has_lifecycle_hooks? || (defined?(SolidQueueStore) && !concurrency_key.nil?) || rh_unplanned?(args, kwargs)
+    end
+
+    # Not every job the registry lacks: one with an adapter or a `perform_later` of its own is not queue's to keep.
+    def rh_unplanned?(args, kwargs)
+      return false if JobRegistry.respond_to?(rh_payload_method_name) || KEPT_ELSEWHERE.include?(name)
+      return false unless defined?(SolidQueueRunner) || (defined?(SolidQueueStore) && SolidQueueStore.current)
+      ActiveJob::Arguments.serialize(kwargs.empty? ? args : [*args, Hash.ruby2_keywords_hash(kwargs)])
+      true
+    rescue ActiveJob::SerializationError
+      false
     end
 
     def rh_has_lifecycle_hooks?
@@ -658,22 +723,22 @@ module ActiveJob
       :"payload_#{name.to_s.gsub('::', '__').gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase}"
     end
 
-    # Not for a job whose arguments no payload carries: its Proc waits in the process.
     def rh_store
-      return nil unless defined?(SolidQueueStore) && JobRegistry.respond_to?(rh_payload_method_name)
-      SolidQueueStore.current
+      defined?(SolidQueueStore) ? SolidQueueStore.current : nil
     end
 
     def rh_enqueue_solid_queue_retry(queue_name, at, next_exec, next_exc_execs, args, kwargs, serialized_retry = nil, deser_payload_failed: false)
       store = rh_store
       return false unless (store || defined?(SolidQueue::Job)) && defined?(JobRegistry) && ActiveJob.respond_to?(:enqueue_payload_on)
-      return false unless kwargs.empty?
       data = if deser_payload_failed && serialized_retry.is_a?(Hash) && serialized_retry["arguments"].is_a?(Array)
         serialized_retry.dup.merge("job_class" => name.to_s)
       else
         meth = rh_payload_method_name
-        return false unless JobRegistry.respond_to?(meth)
-        raw = JobRegistry.public_send(meth, *args)
+        raw = if kwargs.empty? && JobRegistry.respond_to?(meth)
+          JobRegistry.public_send(meth, *args)
+        else
+          ActiveJob::Payload.build(name.to_s, queue_name, JSON.generate(ActiveJob::Arguments.serialize(kwargs.empty? ? args : [*args, Hash.ruby2_keywords_hash(kwargs)])))
+        end
         parsed = JSON.parse(raw)
         if serialized_retry.is_a?(Hash)
           serialized_retry.each do |k, v|
@@ -683,7 +748,7 @@ module ActiveJob
         end
         parsed
       end
-      data["executions"] = next_exec
+      data["executions"] = next_exec - 1
       data["exception_executions"] = next_exc_execs
       data["queue_name"] = queue_name
       data["scheduled_at"] = Time.at(at).utc.iso8601(9)
@@ -730,6 +795,8 @@ module ActiveJob
           if deser_payload_failed && claimed_meta["arguments"].is_a?(Array)
             merged["arguments"] = claimed_meta["arguments"]
           end
+          # What limits it may have changed as it ran.
+          merged["concurrency_key"] = job.concurrency_key if merged.key?("concurrency_key") && !deser_payload_failed
           serialized_retry = merged
         end
         retry_proc = -> {
@@ -1009,8 +1076,12 @@ module ActiveJob
           ActiveJob.record_performed(job_name)
           at = @scheduled_at ? @scheduled_at.to_f : 0.0
           queue = @queue_name.to_s
-          json = JSON.generate(serialized)
-          push = -> { @provider_job_id = store.enqueue(at, queue, json) }
+          key = concurrency_key
+          json = JSON.generate(key.nil? ? serialized : serialized.merge("concurrency_key" => key))
+          push = lambda do
+            id = store.enqueue(at, queue, json)
+            @provider_job_id = id if id > 0
+          end
           if JobRegistry.respond_to?(:enqueues_after_commit?) && JobRegistry.enqueues_after_commit?(job_name)
             ActiveRecord::Base._after_commit(push)
           else
@@ -1080,8 +1151,10 @@ module ActiveJob
 
     def retry_job(options = {})
       placed = [@scheduled_at, @queue_name, @priority, @executions]
-      # Not the count so far, as Rails writes it: the try that takes the payload here does not add its own.
-      @executions = executions.to_i + 1
+      # Not the count so far where no table keeps the job: the try that takes its payload in the process does not add its own.
+      adapter = self.class.queue_adapter_name
+      kept = !self.class._rh_hold_for_test_adapter? && (adapter == "solid_queue" ? !self.class.rh_store.nil? || defined?(SolidQueueRunner) : adapter != "inline" && defined?(SolidQueueRunner))
+      @executions = executions.to_i + 1 unless kept
       enqueue(options.slice(:wait, :wait_until, :queue, :priority))
     ensure
       @scheduled_at, @queue_name, @priority, @executions = placed
@@ -1245,6 +1318,30 @@ module ActiveJob
       job
     end
 
+    # For a job that the compiler did not see, as one written inside a test class; the others get their own.
+    def self.perform_later(*args, **kwargs)
+      rh_enqueue_with({}, args, kwargs)
+    end
+
+    def self.set(options = {})
+      ActiveJob::ConfiguredJob.new(self, options)
+    end
+
+    def self.rh_enqueue_with(options, args, kwargs)
+      # Here and not as the payload is written, which takes what it cannot write as JSON's own.
+      if !_rh_hold_for_test_adapter? && queue_adapter_name == "solid_queue" && rh_store
+        ActiveJob::Arguments.serialize(kwargs.empty? ? args : [*args, Hash.ruby2_keywords_hash(kwargs)])
+      end
+      job = kwargs.empty? ? new(*args) : new(*args, **kwargs)
+      job.instance_variable_set(:@_rh_raw_args, args)
+      job.instance_variable_set(:@_rh_raw_kwargs, kwargs)
+      job.enqueue(options)
+    end
+
+    def self.perform_now(*args, **kwargs)
+      kwargs.empty? ? new(*args).perform(*args) : new(*args, **kwargs).perform(*args, **kwargs)
+    end
+
     def self.singleton_method_added(meth)
       super
       return if @_rh_wrapping_perform_later
@@ -1253,7 +1350,7 @@ module ActiveJob
         begin
           singleton_class.alias_method :__rh_raw_perform_later, :perform_later
           define_singleton_method(:perform_later) do |*args, **kwargs|
-            if !_rh_hold_for_test_adapter? && ActiveJob.takes_payloads && !rh_has_lifecycle_hooks? &&
+            if !_rh_hold_for_test_adapter? && ActiveJob.takes_payloads && !rh_enqueues_object?(args, kwargs) &&
                instance_method(:serialize).owner == ActiveJob::ConcurrencyControls
               return kwargs.empty? ? __rh_raw_perform_later(*args) : __rh_raw_perform_later(*args, **kwargs)
             end
@@ -1270,7 +1367,7 @@ module ActiveJob
         begin
           singleton_class.alias_method :__rh_raw_perform_later_with, :perform_later_with
           define_singleton_method(:perform_later_with) do |at, queue, *args, **kwargs|
-            if !_rh_hold_for_test_adapter? && ActiveJob.takes_payloads && !rh_has_lifecycle_hooks? &&
+            if !_rh_hold_for_test_adapter? && ActiveJob.takes_payloads && !rh_enqueues_object?(args, kwargs) &&
                instance_method(:serialize).owner == ActiveJob::ConcurrencyControls
               return kwargs.empty? ? __rh_raw_perform_later_with(at, queue, *args) : __rh_raw_perform_later_with(at, queue, *args, **kwargs)
             end
