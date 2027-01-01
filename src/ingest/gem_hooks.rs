@@ -63,7 +63,8 @@ fn guard_const_defined(e: &mut Expr) {
         && matches!(&*recv.node, ExprNode::Var { .. })
     {
         let span = e.span;
-        let class = Expr::new(span, ExprNode::Const { path: vec![crate::ident::Symbol::from("Class")] });
+        let mut class = Expr::new(span, ExprNode::Const { path: vec![crate::ident::Symbol::from("Class")] });
+        class.decisions |= crate::expr::GENERATED_CONST_REF;
         let is_class = Expr::new(span, ExprNode::Send {
             recv: Some(recv.clone()),
             method: crate::ident::Symbol::from("is_a?"),
