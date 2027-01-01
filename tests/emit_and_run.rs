@@ -25481,6 +25481,10 @@ mod class_variable_beside_class_attribute;
 mod route_files_contract;
 #[path = "emit_and_run/route_files.rs"]
 mod route_files;
+#[path = "support/through_scopes_app.rs"]
+mod through_scopes_app;
+#[path = "emit_and_run/through_scopes.rs"]
+mod through_scopes;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "emit_and_run/marked_for_destruction.rs"]
