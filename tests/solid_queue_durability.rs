@@ -137,6 +137,7 @@ fn native_app() -> emit_and_run::Overlay {
             concat!(
                 "class Enqueues\n",
                 "  def self.serializable\n    PayloadJob.set(queue: :slow).perform_later(7)\n  end\n",
+                "  def self.hour_later\n    PayloadJob.set(wait: 1.hour).perform_later(8)\n  end\n",
                 "  def self.early\n    EarlyJob.perform_later(7)\n  end\n",
                 "  def self.late\n    LateJob.perform_later(7)\n  end\n",
                 "  def self.inline\n    InlineJob.perform_later({ value: 1 })\n  end\n",
@@ -159,6 +160,13 @@ raise "no durable job" unless SolidQueue::Job.where(class_name: "PayloadJob").co
 raise "a Proc was queued" unless ActiveJob::PENDING.empty?
 raise "not performed" unless ActiveJob.drain == 1
 raise "not finished" unless SolidQueue::Job.where.not(finished_at: nil).count == 1
+Enqueues.hour_later
+raise "not scheduled" unless SolidQueue::ScheduledExecution.count == 1 && ActiveJob::PENDING.empty?
+raise "due already" unless SolidQueue::ScheduledExecution.due.count == 0
+raise "run early" unless ActiveJob.drain == 0
+SolidQueue::ScheduledExecution.update_all(scheduled_at: Time.now - 1)
+raise "not dispatched" unless SolidQueue::ScheduledExecution.dispatch_next_batch(100) == 1
+raise "not run when due" unless ActiveJob.drain == 1 && SolidQueue::Job.where.not(finished_at: nil).count == 2
 puts "durable job performed"
 "#);
     run.assert_passes();

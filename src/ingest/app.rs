@@ -21763,12 +21763,16 @@ fn primary_schema_has<V: Vfs + ?Sized>(vfs: &V, dir: &Path, named: Option<&Resul
     has
 }
 
-/// Whether `app/jobs` holds a job beside the class they share.
+/// Whether `app/jobs` holds a job on the app's adapter, beside the class they share.
 fn has_jobs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
     let jobs = dir.join("app/jobs");
     vfs.is_dir(&jobs)
         && read_rb_files(vfs, &jobs).unwrap_or_default().iter().any(|file| {
-            file.file_name().is_some_and(|name| name != "application_job.rb") && vfs.read(file).is_ok_and(|text| text.windows(11).any(|w| w == b"def perform"))
+            file.file_name().is_some_and(|name| name != "application_job.rb") && vfs.read(file).is_ok_and(|text| {
+                let has = |needle: &[u8]| text.windows(needle.len()).any(|w| w == needle);
+                // Not one with an adapter of its own: `:inline` and `:test` leave nothing waiting.
+                has(b"def perform") && !has(b"queue_adapter")
+            })
         })
 }
 
