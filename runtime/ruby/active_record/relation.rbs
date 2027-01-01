@@ -461,6 +461,8 @@ module ActiveRecord
     def key_model: () -> Base
     def key_table: () -> String
     def key_sql: () -> String
+    def column_order: (String name, String direction) -> String
+    def qualified_column_sql: (String name) -> String
     def key_order: (String direction) -> String
     def key_condition: (untyped key) -> String
     def key_list_condition: (Array[Integer | String | nil] keys) -> String
@@ -565,6 +567,7 @@ module ActiveRecord
     # lowerer monomorphizing per call site from the schema.
     # `ids` is Array[Integer] for integer-key apps; string/uuid apps
     # widen it via `project::widen_key_contract` (#310).
+    def pluck_projection_sql: (Array[String] projections) -> String
     def pluck: (*(String | Symbol | Arel::Nodes::SqlLiteral) cols) -> Array[untyped]
     def pluck_column_sql: (String | Symbol col) -> String
     def pluck_sql: (Array[String | Symbol | Arel::Nodes::SqlLiteral] cols) -> Array[untyped]
@@ -627,6 +630,7 @@ module ActiveRecord
     def holds_hash?: (Array[Hash[String | Symbol, untyped] | Base | String | Integer | Float | bool | nil] vals) -> bool
     def hash_list_predicate: (String col, String qcol, Array[Hash[String | Symbol, untyped] | Base | String | Integer | Float | bool | nil] vals) -> String
     def range_predicate: (String qcol, untyped range) -> String
+    def bounds_sql: (String qcol, String? lo, String? hi, bool exclusive) -> String
     def bounds_predicate: (String qcol, Time | Date | String | Integer | Float | nil lower, Time | Date | String | Integer | Float | nil upper, bool exclusive) -> String
     def range_bound_sql: (untyped bound) -> String?
     def array_with_ranges_predicate: (String qcol, Array[untyped] vals) -> String

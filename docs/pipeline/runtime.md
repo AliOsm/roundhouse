@@ -2068,6 +2068,18 @@ evaluate, at run time) gets no wrapper, and each call to its
   an Object argument can still execute/be held where Rails raises SerializationError.
   An app carrying Solid Queue's record models uses its SQL runner:
   payloads go to `solid_queue_jobs`, and the drain claims those records.
+  An app on Solid Queue that names none of its classes, as Rails' template
+  leaves it, carries no such model: `ingest::solid_queue` reads, for each
+  environment on the adapter, the database `config.solid_queue.connects_to`
+  names (or the app's own), and `runtime/spinel/solid_queue_store.rb` writes, claims
+  and settles the gem's rows itself, so a Rails process can send or run the
+  same jobs. One process of the server runs them, on the threads and
+  queues of `config/queue.yml`'s workers. SQLite alone, and on JRuby the app's own database alone;
+  what is not carried is warned of and waits in the process. `limits_concurrency`
+  is kept with the gem's semaphores and blocked executions; Spinel, which
+  replays no class body, has it from `ingest::job_limits`. Not modeled:
+  `priority:` at the call, and on Spinel `retry_on` (the job is failed, in
+  `solid_queue_failed_executions`).
 - **The worker role writes no job metrics.** The same build runs the pushed
   jobs as `./app sidekiq` (spinel) or `ruby sidekiq.rb` (ruby, jruby),
   a Sidekiq 8.1 server process with BasicFetch
@@ -2156,8 +2168,8 @@ evaluate, at run time) gets no wrapper, and each call to its
   until a drain releases it (`promote_due`): the Spinel server's job
   loop each poll, the CRuby drain thread when it wakes for the soonest
   one. A job held for COMMIT keeps its time. A scheduled job does not
-  survive a restart, including under solid_queue's SQL runner, where
-  it reaches the tables only when due. Clearing a queue
+  survive a restart, unless solid_queue's tables hold it
+  (`solid_queue_scheduled_executions`). Clearing a queue
   (`SolidQueue::Queue#clear`) clears the jobs waiting for it too, on the
   in-process stand-in; under the SQL runner the gem's own `clear` reads
   only the tables, so a job still waiting in process for its time

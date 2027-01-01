@@ -981,12 +981,6 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         && (vfs.exists(&dir.join("db/queue_schema.rb")) || primary_schema_has(vfs, dir, named_schema.primary.as_ref(), "solid_queue_jobs")))
         .then(|| super::source_gems::framework_models(vfs, dir, lock.as_ref(), "solid_queue"))
         .flatten();
-    if solid_queue_models.is_none() && has_jobs(vfs, dir) && effective_queue_adapter(vfs, dir).as_deref() == Some("solid_queue") {
-        let detail = "its jobs wait in the process that sends them, not in solid_queue's tables: a restart loses them, and no other process runs them";
-        let mut d = crate::diagnostic::Diagnostic::unsupported(crate::span::Span::synthetic(), None, "solid_queue", detail.to_string());
-        d.severity = crate::diagnostic::Severity::Warning;
-        super::prism::push(d);
-    }
     let solid_queue_root = solid_queue_models.as_ref().and_then(|gem| gem.mount.strip_prefix(dir).ok().map(|m| m.join("app")));
     source_gems.extend(solid_queue_models);
     // Not fatal for an automatic one: the gem stays a reported boundary, as it was.
@@ -1333,14 +1327,18 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     // package under `lib/`, or in whatever the app adds to its
     // autoload paths. Collected before anything is classified, so a
     // model in either tree resolves against a base in either tree.
+    let mut support_batches: Vec<(String, PathBuf, Vec<PathBuf>)> = Vec::new();
     for sub in support_roots(vfs, dir, &roots, &path_gems, &lib_ignores, &pushed_roots) {
-        let support_dir = dir.join(sub.as_str());
+        let support_dir = dir.join(&sub);
         if !vfs.is_dir(&support_dir) {
             continue;
         }
         let Ok(entries) = read_rb_files(vfs, &support_dir) else { continue };
+        support_batches.push((sub, support_dir, entries));
+    }
+    for (sub, _, entries) in &support_batches {
         for entry in entries {
-            let Ok(source) = vfs.read(&entry) else { continue };
+            let Ok(source) = vfs.read(entry) else { continue };
             table_prefixes.extend(super::model::ingest_table_name_prefixes(
                 &source,
                 &entry.display().to_string(),
@@ -1349,9 +1347,9 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             class_prefixes.extend(super::model::ingest_class_table_prefixes(&source, &entry.display().to_string()));
             model_bases.record(&source, &mut base_pairs);
             model_bases.record_tableless(&source);
-            if sub != "lib" || !ignored_lib_file(&entry) {
+            if sub != "lib" || !ignored_lib_file(entry) {
                 enum_constants.record(&source, &entry.display().to_string());
-                enum_input_files.insert(entry);
+                enum_input_files.insert(entry.clone());
             }
         }
     }
@@ -1360,10 +1358,46 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     for (module, prefix) in isolated_prefixes {
         table_prefixes.entry(module).or_insert(prefix);
     }
+    // Hoist `boot_required_files` so it runs once (avoiding duplicate survey
+    // records) and follow the full transitive require closure from boot files
+    // through all in-app files (including non-ignored autoloaded `lib/`
+    // intermediates) so boot-reachable ignored/out-of-root files stay in
+    // `boot_files` / `boot_taint` rather than being admitted as enum inputs.
+    let root_dirs: Vec<PathBuf> = roots.iter().map(|root| dir.join(root)).collect();
+    let boot_required = boot_required_files(vfs, dir);
+    let mut boot_files = boot_source_files(vfs, dir, &enum_input_files)?;
+    let boot_seeds: Vec<PathBuf> = boot_files.iter().chain(&boot_required).cloned().collect();
+    for entry in walk_required_files(vfs, dir, boot_seeds, &ignored_lib_file, &root_dirs, true) {
+        if !enum_input_files.contains(&entry) {
+            boot_files.push(entry);
+        }
+    }
+    boot_files.sort();
+    boot_files.dedup();
+    let boot_file_set: crate::det::HashSet<PathBuf> = boot_files.iter().cloned().collect();
+    // Ignored `lib/` (and out-of-root) files explicitly required by models or
+    // autoloaded support files load with them and define shared constants
+    // before model DSLs expand. Admit them before `record_boot_files` so boot
+    // initializers observe their namespaces and value constants.
+    let model_required_lib_files = walk_required_files(
+        vfs,
+        dir,
+        enum_input_files.iter().cloned().collect(),
+        &ignored_lib_file,
+        &root_dirs,
+        false,
+    );
+    for entry in model_required_lib_files {
+        if enum_input_files.contains(&entry) || boot_file_set.contains(&entry) {
+            continue;
+        }
+        let Ok(source) = vfs.read(&entry) else { continue };
+        enum_constants.record_required_lib(&source, &entry.display().to_string());
+        enum_input_files.insert(entry);
+    }
     // What runs at boot, before models load and routes are drawn: a
     // constant an initializer appends to, replaces or reassigns has that
     // value when a validation or a constraint reads it, not the input's.
-    let boot_files = boot_source_files(vfs, dir, &enum_input_files)?;
     let mut boot_sources: Vec<(Vec<u8>, String)> = Vec::new();
     for file in &boot_files {
         if let Some(text) = read_or_ledger(vfs, file)? {
@@ -1375,12 +1409,31 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         .map(|(text, path)| (text.as_slice(), path.as_str()))
         .collect();
     enum_constants.record_boot_files(&boot_refs);
+    // Compute the full set of required ignored `lib/` (and out-of-root) files
+    // once and reuse `support_batches`, `boot_required`, and
+    // `required_lib_files` when ingesting library classes below.
+    let mut app_files: Vec<PathBuf> = boot_required.clone();
+    for root in &root_dirs {
+        let Ok(entries) = read_rb_files(vfs, root) else { continue };
+        app_files.extend(entries.into_iter().filter(|entry| {
+            !entry.strip_prefix(root).is_ok_and(|rel| {
+                rel.components().next().is_some_and(|c| c.as_os_str() == "assets" || c.as_os_str() == "javascript")
+            })
+        }));
+    }
+    for (_, _, entries) in &support_batches {
+        app_files.extend(entries.iter().filter(|entry| !ignored_lib_file(entry)).cloned());
+    }
+    if let Ok(all_boot_sources) = boot_source_files(vfs, dir, &crate::det::HashSet::default()) {
+        app_files.extend(all_boot_sources);
+    }
+    let required_lib_files = required_ignored_lib_files(vfs, dir, app_files, &ignored_lib_file);
     // Controllers and helpers are read after the models, too late for a list one of them appends to: a validation has copied it by then.
     let changeable = enum_constants.unfrozen_list_names();
     if !changeable.is_empty() {
-        for root in &roots {
+        for root in &root_dirs {
             for sub in ["controllers", "helpers"] {
-                let tree = dir.join(root).join(sub);
+                let tree = root.join(sub);
                 if !vfs.is_dir(&tree) {
                     continue;
                 }
@@ -1392,6 +1445,25 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                 }
             }
         }
+    }
+    // Non-model-required ignored `lib/` files (e.g. files required only by
+    // controllers or helpers) are not admitted as inputs, but can still mutate
+    // unfrozen lists or rebind existing constants (including frozen ones).
+    // Keep the rebinding scan outside `!changeable.is_empty()` so frozen
+    // constant rebindings are caught even when the app has zero unfrozen lists.
+    for entry in &required_lib_files {
+        if enum_input_files.contains(entry) || boot_file_set.contains(entry) {
+            continue;
+        }
+        let Ok(source) = vfs.read(entry) else { continue };
+        if !changeable.is_empty()
+            && changeable
+                .iter()
+                .any(|name| source.windows(name.len()).any(|at| at == name.as_bytes()))
+        {
+            enum_constants.record_ignored_lib_list_changes(&source, &changeable);
+        }
+        enum_constants.record_foreign_rebindings(&source);
     }
     enum_constants.finish();
     model_bases.resolve_abstract_bases(&enum_constants, &mut base_pairs);
@@ -1408,14 +1480,9 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             model_bases.record_concrete(&source, &entry.display().to_string());
         }
     }
-    for sub in support_roots(vfs, dir, &roots, &path_gems, &lib_ignores, &pushed_roots) {
-        let support_dir = dir.join(sub.as_str());
-        if !vfs.is_dir(&support_dir) {
-            continue;
-        }
-        let Ok(entries) = read_rb_files(vfs, &support_dir) else { continue };
+    for (_, _, entries) in &support_batches {
         for entry in entries {
-            let Ok(source) = vfs.read(&entry) else { continue };
+            let Ok(source) = vfs.read(entry) else { continue };
             model_bases.record_concrete(&source, &entry.display().to_string());
         }
     }
@@ -1651,34 +1718,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     let gem_libs: Vec<PathBuf> = path_gems.iter().map(|gem| gem.join("lib")).collect();
     app.boot_gem_entries = boot_gem_entries(vfs, dir, lock.as_ref(), &path_gems);
     let mut support_seen: crate::det::HashSet<PathBuf> = crate::det::HashSet::default();
-    let boot_required = boot_required_files(vfs, dir);
     let before_rails = required_before_rails(vfs, dir);
-    let mut support_batches: Vec<(String, PathBuf, Vec<PathBuf>)> = Vec::new();
-    for sub in support_roots(vfs, dir, &roots, &path_gems, &lib_ignores, &pushed_roots) {
-        let support_dir = dir.join(&sub);
-        if !vfs.is_dir(&support_dir) {
-            continue;
-        }
-        let Ok(entries) = read_rb_files(vfs, &support_dir) else { continue };
-        support_batches.push((sub, support_dir, entries));
-    }
-    let mut app_files: Vec<PathBuf> = boot_required.clone();
-    for root in &roots {
-        let root = dir.join(root);
-        let Ok(entries) = read_rb_files(vfs, &root) else { continue };
-        app_files.extend(entries.into_iter().filter(|entry| {
-            !entry.strip_prefix(&root).is_ok_and(|rel| {
-                rel.components().next().is_some_and(|c| c.as_os_str() == "assets" || c.as_os_str() == "javascript")
-            })
-        }));
-    }
-    for (_, _, entries) in &support_batches {
-        app_files.extend(entries.iter().filter(|entry| !ignored_lib_file(entry)).cloned());
-    }
-    if let Ok(boot_sources) = boot_source_files(vfs, dir, &crate::det::HashSet::default()) {
-        app_files.extend(boot_sources);
-    }
-    let required_lib_files = required_ignored_lib_files(vfs, dir, app_files, &ignored_lib_file);
     let required_lib_set: crate::det::HashSet<PathBuf> = required_lib_files.iter().cloned().collect();
     // Last, so a file a support root already reached is ingested once.
     support_batches.push((
@@ -3202,6 +3242,21 @@ end
             .map(|(text, path)| (text.as_slice(), path.as_str()))
             .collect();
         route_inputs.record_boot_files(&route_boot_refs);
+        let route_changeable = route_inputs.unfrozen_list_names();
+        for entry in &required_lib_files {
+            if enum_input_files.contains(entry) || boot_file_set.contains(entry) {
+                continue;
+            }
+            let Ok(source) = vfs.read(entry) else { continue };
+            if !route_changeable.is_empty()
+                && route_changeable
+                    .iter()
+                    .any(|name| source.windows(name.len()).any(|at| at == name.as_bytes()))
+            {
+                route_inputs.record_ignored_lib_list_changes(&source, &route_changeable);
+            }
+            route_inputs.record_foreign_rebindings(&source);
+        }
         route_inputs.finish();
         let mut drawn = Vec::new();
         let rack_scan = literal_rack_apps(&app, dir, || {
@@ -4482,6 +4537,21 @@ end
         let has_table = |name: &str| app.schema.tables.keys().any(|table| table.as_str() == name);
         app.solid_cache = super::solid_cache::read(vfs, dir, &app.databases, &has_table);
     }
+    if !app.models.iter().any(|m| m.name.0.as_str() == "SolidQueue::Job") && has_jobs(vfs, dir) {
+        // ApplicationJob's own adapter is every environment's.
+        let own = application_job_queue_adapter(vfs, dir);
+        let every = own.as_ref().is_some_and(|o| o.as_deref() == Some("solid_queue"));
+        if every || own.is_none_or(|o| o == read_queue_adapter(vfs, dir)) {
+            let has_table = |name: &str| app.schema.tables.keys().any(|table| table.as_str() == name);
+            let (configs, refused) = super::solid_queue::read(vfs, dir, &app.databases, every, &has_table);
+            app.solid_queue = configs;
+            for why in refused {
+                let mut d = crate::diagnostic::Diagnostic::unsupported(crate::span::Span::synthetic(), None, "solid_queue", why);
+                d.severity = crate::diagnostic::Severity::Warning;
+                super::prism::push(d);
+            }
+        }
+    }
     // The after_initialize callbacks (read before the source snapshot):
     // applied once every library class exists, so a reopen finds its module.
     super::after_initialize::apply(&mut app, callbacks)?;
@@ -4784,6 +4854,8 @@ end
     // its subclasses too; before the macros, which read the result.
     super::tableless_inheritance::inherit_tableless_parents(&mut app);
     super::tableless_inheritance::inherit_abstract_parent_validations(&mut app);
+    super::tableless_inheritance::inherit_abstract_parent_queries(&mut app);
+    crate::lower::sti_scope::inherit_class_queries(&mut app);
     for model in &mut app.models {
         crate::dialect::replace_validation_callbacks(&mut model.body);
     }
@@ -4801,6 +4873,7 @@ end
     super::paperclip::expand(&mut app, vfs, dir);
     // After the splice: `include Discard::Model` can arrive through a concern.
     super::discard::expand_discard_models(&mut app)?;
+    super::kaminari_limits::expand(&mut app, vfs, dir)?;
     super::closure_tree::expand(&mut app)?;
     super::lockbox::expand(&mut app)?;
     super::parent_changed::expand(&mut app);
@@ -4841,6 +4914,7 @@ end
     super::extend_splice::splice_load_hook_extended_calls(&mut app);
     super::model_callbacks::expand_model_callbacks(&mut app);
     super::model_callbacks::expand_job_callbacks(&mut app);
+    super::job_limits::expand(&mut app);
     // After the macros: an expanded `has_ancestry` is what writes the `extend`.
     super::extend_splice::splice_sole_extended_modules(&mut app);
     super::included_extend::splice_included_extends(&mut app);
@@ -10626,7 +10700,7 @@ fn answers_callback_macro(app: &App, name: &crate::ident::ClassId) -> bool {
     false
 }
 
-pub(super) fn calls_super(e: &crate::expr::Expr) -> bool {
+pub(crate) fn calls_super(e: &crate::expr::Expr) -> bool {
     let mut found = matches!(&*e.node, crate::expr::ExprNode::Super { .. });
     e.node.for_each_child(&mut |c| found |= calls_super(c));
     found
@@ -10636,13 +10710,13 @@ pub(super) fn defaults_call_super(action: &crate::dialect::Action) -> bool {
     action.opt_params.iter().map(|(_, default)| default).chain(action.kw_params.iter().filter_map(|(_, default)| default.as_ref())).any(calls_super)
 }
 
-fn calls_bare_super(e: &crate::expr::Expr) -> bool {
+pub(crate) fn calls_bare_super(e: &crate::expr::Expr) -> bool {
     let mut found = matches!(&*e.node, crate::expr::ExprNode::Super { args: None, .. });
     e.node.for_each_child(&mut |c| found |= calls_bare_super(c));
     found
 }
 
-fn redirect_class_super(
+pub(crate) fn redirect_class_super(
     e: &mut crate::expr::Expr,
     target: &crate::ident::Symbol,
     forwarded: &[crate::expr::Expr],
@@ -16152,19 +16226,24 @@ pub(super) fn literal_rails_root_require(call: &ruby_prism::CallNode<'_>) -> Opt
 /// symbolic link. Files under already-walked or non-library roots (`app/`,
 /// non-ignored `lib/`, `config/`, `db/`, `test/`, `spec/`, `vendor/`) are left
 /// to the walks that handle them.
-pub(super) fn required_ignored_lib_files<V: Vfs + ?Sized>(
+fn walk_required_files<V: Vfs + ?Sized>(
     vfs: &V,
     dir: &Path,
-    app_files: Vec<PathBuf>,
+    seeds: Vec<PathBuf>,
     ignored_lib_file: &dyn Fn(&Path) -> bool,
+    extra_excluded_roots: &[PathBuf],
+    traverse_all_in_app: bool,
 ) -> Vec<PathBuf> {
     let lib = dir.join("lib");
     let excluded_roots = ["app", "lib", "config", "db", "test", "spec", "vendor"].map(|name| dir.join(name));
+    let non_app_roots = ["test", "spec", "vendor"].map(|name| dir.join(name));
     let mut out: Vec<PathBuf> = Vec::new();
-    let mut pending = app_files;
+    let mut out_set: crate::det::HashSet<PathBuf> = Default::default();
+    let mut pending = seeds;
     pending.sort();
     pending.dedup();
     let initial_files: crate::det::HashSet<PathBuf> = pending.iter().cloned().collect();
+    let mut visited: crate::det::HashSet<PathBuf> = initial_files.clone();
     while let Some(file) = pending.pop() {
         let Ok(source) = vfs.read(&file) else { continue };
         if !source.windows(7).any(|w| w == b"require") {
@@ -16187,24 +16266,48 @@ pub(super) fn required_ignored_lib_files<V: Vfs + ?Sized>(
             if target.extension().is_none() {
                 target.set_extension("rb");
             }
+            if !target.extension().is_some_and(|e| e == "rb")
+                || !vfs.exists(&target)
+                || vfs.is_dir(&target)
+                || path_has_symlink_component(vfs, dir, &target)
+            {
+                continue;
+            }
             let eligible = ignored_lib_file(&target)
                 || (allow_outside_lib
                     && !initial_files.contains(&target)
-                    && !excluded_roots.iter().any(|root| target.starts_with(root)));
-            if target.extension().is_some_and(|e| e == "rb")
-                && eligible
-                && !out.contains(&target)
-                && vfs.exists(&target)
-                && !vfs.is_dir(&target)
-                && !path_has_symlink_component(vfs, dir, &target)
-            {
+                    && !excluded_roots
+                        .iter()
+                        .chain(extra_excluded_roots.iter())
+                        .any(|root| target.starts_with(root)));
+            if traverse_all_in_app {
+                if !non_app_roots.iter().any(|root| target.starts_with(root)) {
+                    if visited.insert(target.clone()) {
+                        pending.push(target.clone());
+                    }
+                    if eligible && out_set.insert(target.clone()) {
+                        out.push(target);
+                    }
+                }
+            } else if eligible && out_set.insert(target.clone()) {
                 out.push(target.clone());
-                pending.push(target);
+                if visited.insert(target.clone()) {
+                    pending.push(target);
+                }
             }
         }
     }
     out.sort();
     out
+}
+
+pub(super) fn required_ignored_lib_files<V: Vfs + ?Sized>(
+    vfs: &V,
+    dir: &Path,
+    app_files: Vec<PathBuf>,
+    ignored_lib_file: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    walk_required_files(vfs, dir, app_files, ignored_lib_file, &[], false)
 }
 
 /// An app file loads at boot; the gem files it requires load with it.
@@ -21804,6 +21907,10 @@ fn read_queue_adapter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<String> {
 /// before ingest: ApplicationJob's own literal `self.queue_adapter =`, the
 /// last one winning, over the config files'.
 fn effective_queue_adapter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<String> {
+    application_job_queue_adapter(vfs, dir).unwrap_or_else(|| read_queue_adapter(vfs, dir))
+}
+
+fn application_job_queue_adapter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<Option<String>> {
     let mut set: Option<Option<String>> = None;
     if let Ok(source) = vfs.read(&dir.join("app/jobs/application_job.rb")) {
         let parsed = super::prism::parse_silent(&source);
@@ -21828,7 +21935,7 @@ fn effective_queue_adapter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<Strin
             }
         }
     }
-    set.unwrap_or_else(|| read_queue_adapter(vfs, dir))
+    set
 }
 
 /// `self.queue_adapter = :name` in `ApplicationJob`'s class body. Rails

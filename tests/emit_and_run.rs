@@ -1286,6 +1286,10 @@ mod before_commit_app;
 mod before_commit;
 #[path = "emit_and_run/sti_global_id.rs"]
 mod sti_global_id;
+#[path = "support/inherited_class_queries.rs"]
+mod inherited_class_queries_app;
+#[path = "emit_and_run/inherited_class_queries.rs"]
+mod inherited_class_queries;
 #[path = "emit_and_run/sti_has_many.rs"]
 mod sti_has_many;
 #[path = "support/sti_repeated_app.rs"]
@@ -22890,8 +22894,16 @@ mod propshaft_tags_app;
 mod propshaft_tags;
 #[path = "support/solid_cache_app.rs"]
 mod solid_cache_app;
+#[path = "support/bulk_jobs_and_touch.rs"]
+mod bulk_jobs_and_touch_app;
+#[path = "emit_and_run/bulk_jobs_and_touch.rs"]
+mod bulk_jobs_and_touch;
+#[path = "support/solid_queue_store_app.rs"]
+mod solid_queue_store_app;
 #[path = "emit_and_run/solid_cache.rs"]
 mod solid_cache;
+#[path = "emit_and_run/solid_queue_store.rs"]
+mod solid_queue_store;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]
@@ -24349,6 +24361,10 @@ mod conditional_model_declaration;
 mod paginate_array_app;
 #[path = "emit_and_run/paginate_array.rs"]
 mod paginate_array;
+#[path = "support/paginate_limits_app.rs"]
+mod paginate_limits_app;
+#[path = "emit_and_run/paginate_limits.rs"]
+mod paginate_limits;
 #[path = "emit_and_run/concern_class_settings.rs"]
 mod concern_class_settings;
 #[path = "emit_and_run/load_time_constants.rs"]
@@ -25840,6 +25856,8 @@ gem_reader!(a_rooted_name_is_the_view_context_beside_a_shadow, memoized_reader::
 mod handed_values;
 #[path = "emit_and_run/written_forms.rs"]
 mod written_forms;
+#[path = "emit_and_run/webmock_api.rs"]
+mod webmock_api;
 #[path = "emit_and_run/view_constant_duration.rs"]
 mod view_constant_duration;
 #[path = "emit_and_run/bang_statement.rs"]
@@ -26141,6 +26159,10 @@ mod variant_templates;
 mod delegate_class_app;
 #[path = "emit_and_run/delegate_class.rs"]
 mod delegate_class;
+#[path = "support/plain_attr_app.rs"]
+mod plain_attr_app;
+#[path = "emit_and_run/plain_attr.rs"]
+mod plain_attr;
 #[path = "support/reopened_mixins_app.rs"]
 mod reopened_mixins_app;
 #[path = "emit_and_run/reopened_mixins.rs"]
@@ -26163,6 +26185,8 @@ mod read_local_names;
 mod argument_packets;
 #[path = "emit_and_run/frozen_hash_int_subscripts.rs"]
 mod frozen_hash_int_subscripts;
+#[path = "emit_and_run/enum_constants_required_ignored_lib.rs"]
+mod enum_constants_required_ignored_lib;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]

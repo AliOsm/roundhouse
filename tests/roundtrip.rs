@@ -196,6 +196,8 @@ fn tiny_blog_round_trips() {
         class_method_factory_aot_attrs: Vec::new(),
         cable_solid: None,
         solid_cache: Vec::new(),
+        solid_queue: Vec::new(),
+        kaminari_limits: Default::default(),
         native_library_keywords: false,
         partial_rows: false,
         native_data_super_keywords: false,

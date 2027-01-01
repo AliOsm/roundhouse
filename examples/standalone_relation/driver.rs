@@ -9,7 +9,8 @@ impl ActiveRecord {
     fn escape_value(&self, n: i64) -> String {
         n.to_string()
     }
-    fn quote_column_name(&self, name: String) -> String {
+    fn quote_column_name(&self, name: impl AsRef<str>) -> String {
+        let name = name.as_ref();
         format!("\"{}\"", name.replace('"', "\"\""))
     }
 }

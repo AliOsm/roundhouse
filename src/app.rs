@@ -581,6 +581,12 @@ pub struct App {
     /// The environments whose `Rails.cache` is solid_cache's store.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub solid_cache: Vec<SolidCacheConfig>,
+    /// The environments whose jobs are kept in solid_queue's tables, for an app that carries none of its models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub solid_queue: Vec<SolidQueueConfig>,
+    /// What kaminari's own relation methods read, for an app that limits its pages.
+    #[serde(default, skip_serializing_if = "KaminariLimits::is_empty")]
+    pub kaminari_limits: KaminariLimits,
     /// Model names whose attachment sgid the app resolves even when
     /// its SIGNATURE fails — campfire's `%w[ User ]`, read by
     /// [`crate::ingest::on_load_reopen`] from the `from_node` reopen
@@ -2038,6 +2044,8 @@ impl App {
             cable_redis: None,
             cable_solid: None,
             solid_cache: Vec::new(),
+            solid_queue: Vec::new(),
+            kaminari_limits: KaminariLimits::default(),
             attachable_unsigned_models: Vec::new(),
             pending_attachment_on_load: Vec::new(),
             load_hook_class_macros: Vec::new(),
@@ -2336,6 +2344,37 @@ pub struct SolidCacheConfig {
     pub max_size: i64,
     pub max_entries: i64,
     pub batch: i64,
+}
+
+/// Kaminari's `config.max_per_page` and `config.max_pages`, and where a model declares a limit of its own.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KaminariLimits {
+    /// Ruby text: a number, or an expression over ENV, which the emitted app reads as it starts.
+    pub max_per_page: Option<String>,
+    pub max_pages: Option<String>,
+    pub declared: Vec<crate::span::Span>,
+}
+
+impl KaminariLimits {
+    pub fn is_empty(&self) -> bool {
+        self.max_per_page.is_none() && self.max_pages.is_none() && self.declared.is_empty()
+    }
+}
+
+/// One environment's solid_queue: where its tables are, and what config/queue.yml and config/recurring.yml ask of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SolidQueueConfig {
+    pub env: String,
+    /// The SQLite file of the database `config.solid_queue.connects_to` names; `None` for the app's own.
+    pub database_file: Option<String>,
+    /// config/queue.yml's workers: the queues each reads, in order, and its threads.
+    pub workers: Vec<(Vec<String>, i64)>,
+    /// The period and offset, in seconds, of a recurring task that runs `SolidQueue::Job.clear_finished_in_batches`.
+    pub clears_finished: Option<(f64, f64)>,
+    /// `config.solid_queue.preserve_finished_jobs`.
+    pub preserves_finished: bool,
+    /// `config.solid_queue.clear_finished_jobs_after`, in seconds.
+    pub clears_after: f64,
 }
 
 /// `config/cable.yml`'s production `adapter: solid_cable` settings, as
