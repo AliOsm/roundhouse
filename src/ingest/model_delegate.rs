@@ -24,6 +24,7 @@ pub(crate) fn lower_model_delegates(app: &mut crate::App) {
         return;
     }
 
+    let app_calls = super::delegate::declarations::calls_in_app(app);
     let mut params_specs =
         crate::lower::controller_to_library::params::collect_specs(&app.controllers);
     params_specs.mark_file_fields(&app.models);
@@ -192,6 +193,7 @@ pub(crate) fn lower_model_delegates(app: &mut crate::App) {
                 &app.sources,
                 &[],
                 false,
+                &app_calls,
             );
             if generated.is_empty() {
                 continue;

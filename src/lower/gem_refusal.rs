@@ -30,7 +30,7 @@ pub(crate) struct Refusal<'a> {
 /// Whether the application itself declares the top-level constant `root`
 /// (as a class, module, or model), taking precedence over a gem catalog entry.
 pub(crate) fn app_defines_root(app: &App, root: &str) -> bool {
-    known_names(app).contains(root)
+    app.defines_root(root)
 }
 
 /// Whether any emit body, superclass, or `include` names the root constant.

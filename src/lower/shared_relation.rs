@@ -577,6 +577,13 @@ fn type_model_reads(e: &mut Expr, input: fn(&Expr) -> Option<Fact>) {
             }
         }
         N::Ivar { name } if name.as_str() == "table" => e.ty = Some(Ty::Str),
+        N::Ivar { name } if name.as_str() == "joins" => e.ty = Some(Ty::Array { elem: Ty::Str.into() }),
+        N::Send { recv: Some(model), method, args, block: None, .. }
+            if method.as_str() == "_join_tail" && args.len() == 1
+                && matches!(&*model.node, N::Ivar { name } if name.as_str() == "model") =>
+        {
+            e.ty = Some(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() });
+        }
         N::Send { recv: Some(model), method, args, block: None, .. }
             if method.as_str() == "schema_columns" && args.is_empty()
                 && matches!(&*model.node, N::Ivar { name } if name.as_str() == "model") =>
@@ -689,6 +696,9 @@ fn prepare_source(source: &str) -> Result<LibraryClass, String> {
 }
 
 const WINDOW: &str = "
+    joins left_joins left_outer_joins joins_specs! joins_with_kind! association_join_tail join_fragment_for
+    where_missing where_associated predicate_column_sql
+    own_joins append_join_clauses! split_join_clauses normalize_join_kind join_already_present?
     group group_parts! group_column_sql quote_qualified_ident own_groups from_names_table? having having_args! own_havings
     or or! own_lists take_query_lists copy_symbol_list copy_scope_attributes
     merge_reference_names! reference_names own_references where_clauses common_seeds scope_attributes
@@ -760,7 +770,7 @@ fn prepare_library(source: &str, contract: Contract) -> Result<LibraryClass, Str
             write::prepare_update(m)?;
             continue;
         }
-        if window && matches!(m.name.as_str(), "reselect" | "select_specs!" | "format_select_specs"
+        if window && matches!(m.name.as_str(), "predicate_column_sql" | "association_join_tail" | "reselect" | "select_specs!" | "format_select_specs"
             | "extreme" | "extreme_cast_column" | "cast_schema_value") {
             m.visibility = crate::dialect::MethodVisibility::Private;
         }

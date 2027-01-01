@@ -71,6 +71,169 @@ class UserAgentToken
 end
 
 class UserAgent
+  # `useragent` 0.16.11's `UserAgent::Version`, ported inside
+  # `runtime/ruby/user_agent.rb` so Ruby, JRuby, and Spinel share one typed
+  # implementation. Comparison operators are spelled out directly rather than
+  # mixing in `Comparable`, and bare `Version` is used inside `class UserAgent`
+  # so runtime-source analysis resolves every narrowed receiver concretely.
+  class Version
+    def initialize(obj = nil)
+      if obj.is_a?(Version)
+        @str = obj.to_str
+      elsif obj.is_a?(String)
+        @str = obj
+      elsif obj.is_a?(NilClass)
+        @str = ""
+      else
+        raise ArgumentError, "invalid value for Version: #{obj.inspect}"
+      end
+
+      if @str.match?(/^\s*$/)
+        @nil = true
+        @sequences = parse_sequences("", false)
+        @comparable = false
+      elsif @str.match?(/^\d+$/) || @str.match?(/^\d+\./)
+        @nil = false
+        @sequences = parse_sequences(@str, true)
+        @comparable = true
+      else
+        @nil = false
+        @sequences = parse_sequences(@str, false)
+        @comparable = false
+      end
+    end
+
+    def nil?
+      @nil
+    end
+
+    def to_a
+      @sequences.dup
+    end
+
+    def to_str
+      @str.dup
+    end
+
+    def to_s
+      to_str
+    end
+
+    def inspect
+      "#<UserAgent::Version #{to_s}>"
+    end
+
+    def eql?(other)
+      other.is_a?(Version) && to_s == other.to_s
+    end
+
+    def ==(other)
+      if other.is_a?(Version)
+        eql?(other)
+      elsif other.is_a?(String)
+        eql?(Version.new(other))
+      elsif other.is_a?(NilClass)
+        nil?
+      else
+        false
+      end
+    end
+
+    def <=>(other)
+      if other.is_a?(Version)
+        if @comparable
+          left = to_a
+          right = other.to_a
+          i = 0
+          while i < 6
+            raw_a = left[i]
+            a = raw_a.nil? ? 0 : raw_a
+            raw_b = right[i]
+            b = raw_b.nil? ? 0 : raw_b
+            if a.is_a?(String) && b.is_a?(Integer)
+              return -1
+            elsif a.is_a?(Integer) && b.is_a?(String)
+              return 1
+            elsif a.is_a?(Integer) && b.is_a?(Integer)
+              return -1 if a < b
+              return 1 if a > b
+            elsif a.is_a?(String) && b.is_a?(String)
+              return -1 if a < b
+              return 1 if a > b
+            end
+            i += 1
+          end
+          0
+        elsif to_s == other.to_s
+          0
+        else
+          -1
+        end
+      elsif other.is_a?(String)
+        self <=> Version.new(other)
+      elsif other.is_a?(NilClass)
+        self <=> Version.new(nil)
+      else
+        nil
+      end
+    end
+
+    def <(other)
+      compare_or_raise(other) < 0
+    end
+
+    def <=(other)
+      compare_or_raise(other) <= 0
+    end
+
+    def >(other)
+      compare_or_raise(other) > 0
+    end
+
+    def >=(other)
+      compare_or_raise(other) >= 0
+    end
+
+    def between?(min, max)
+      self >= min && self <= max
+    end
+
+    private
+      def parse_sequences(str, comparable)
+        out = []
+        if comparable
+          str.scan(/\d+|[A-Za-z][0-9A-Za-z-]*$/).each do |part|
+            out << (part.match?(/\A\d+\z/) ? part.to_i : part)
+          end
+        elsif !str.empty?
+          out << str
+        end
+        out
+      end
+
+      def compare_or_raise(other)
+        c = self <=> other
+        if c.nil?
+          raise ArgumentError, "comparison of UserAgent::Version with #{cmperr_target(other)} failed"
+        else
+          c
+        end
+      end
+
+      def cmperr_target(other)
+        if other.is_a?(Integer)
+          other >= -4611686018427387904 && other <= 4611686018427387903 ? other.inspect : other.class.to_s
+        else
+          klass = other.class.to_s
+          if klass == "Float" || klass == "Symbol" || klass == "TrueClass" || klass == "FalseClass" || klass == "NilClass"
+            other.inspect
+          else
+            klass
+          end
+        end
+      end
+  end
+
   # `useragent`'s own MATCHER, with its `^` written `\A` (a user-agent
   # header is one line) and the outer alternation made non-capturing so
   # the comment is group 3.
@@ -444,67 +607,10 @@ class UserAgent
     app.product.include?("bot")
   end
 
-  # `Version#<=>` for the one question `allow_browser` asks — is the
-  # reported version below the floor — over the gem's `Version` model:
-  # a version is comparable when it starts with digits, and then it is
-  # the sequence of its `\d+` runs plus a trailing alphabetic tag
-  # (`121.0`, `17.2`, `4.0b2`); a run compares numerically, a tag
-  # sorts below any number, and a missing run is 0. A version that is
-  # not comparable — blank, or `Version/Unknown` — is below nothing:
-  # the gem's `<` on it raises, and Rails only reaches the comparison
-  # after `version.to_s.present?`, so a non-numeric report lands here
-  # and the honest answer to "below the floor?" is no.
+  # `Version#<` for the question `allow_browser` asks — is the reported
+  # version below the floor — delegated directly to `UserAgent::Version`.
   def self.version_below?(reported, floor)
-    a = version_sequence(reported)
-    b = version_sequence(floor)
-    return false if a.empty? || b.empty?
-    i = 0
-    while i < a.length || i < b.length
-      x = i < a.length ? a[i] : "0"
-      y = i < b.length ? b[i] : "0"
-      x_num = x.match?(/\A\d+\z/)
-      y_num = y.match?(/\A\d+\z/)
-      if x_num && y_num
-        return true if x.to_i < y.to_i
-        return false if x.to_i > y.to_i
-      elsif x_num
-        return false
-      elsif y_num
-        return true
-      else
-        return true if x < y
-        return false if x > y
-      end
-      i += 1
-    end
-    false
-  end
-
-  # The gem's `str.scan(/\d+|[A-Za-z][0-9A-Za-z-]*$/)` for a comparable
-  # version, empty for one that is not. A hand scan rather than `scan`:
-  # the runs are digits or a single trailing tag, and a loop over the
-  # bytes is a shape every target's emit answers.
-  def self.version_sequence(str)
-    return [] unless str.match?(/\A\d+(\.|\z)/)
-    parts = []
-    run = ""
-    i = 0
-    while i < str.length
-      ch = str[i, 1]
-      if ch >= "0" && ch <= "9"
-        run = run + ch
-      else
-        parts << run unless run.empty?
-        run = ""
-        if ch.match?(/[A-Za-z]/)
-          parts << str[i..].to_s
-          return parts
-        end
-      end
-      i += 1
-    end
-    parts << run unless run.empty?
-    parts
+    Version.new(reported) < Version.new(floor)
   end
 
   # `OperatingSystems.normalize_os` — the Windows table first, then the
