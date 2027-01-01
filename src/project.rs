@@ -7427,9 +7427,10 @@ const HTTP_STUB_WEBMOCK_DELEGATE: &str = r##"# `HttpStub` over the real WebMock 
 module HttpStub
   def self.stub(verb, url, status, body, headers)
     require "webmock"
-    WebMock.stub_request(verb.downcase.to_sym, url)
-      .to_return(status: status, body: body, headers: headers)
-    nil
+    stub = WebMock.stub_request(verb.downcase.to_sym, url)
+    # A chain read only as far as its head goes on from here, and its responses come after the default one.
+    return stub if status == 200 && body == "" && headers.empty?
+    stub.to_return(status: status, body: body, headers: headers)
   end
 
   # `.with(body: hash_including(expected))`, handed back to the gem's
@@ -7438,10 +7439,7 @@ module HttpStub
     require "webmock"
     require "json"
     extend WebMock::API unless singleton_class.include?(WebMock::API)
-    WebMock.stub_request(verb.downcase.to_sym, url)
-      .with(body: hash_including(JSON.parse(expected_json)))
-      .to_return(status: status, body: body, headers: headers)
-    nil
+    stub(verb, url, status, body, headers).with(body: hash_including(JSON.parse(expected_json)))
   end
 
   def self.allow_net_connect(hosts)
@@ -16437,6 +16435,9 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_makefile_asset_list(&mut files, app);
     apply_makefile_stylesheet_list(&mut files, app);
     apply_test_gem_wiring(&mut files, app.gem_lock.as_ref());
+    if !cruby {
+        ship_webmock(&mut files, app.gem_lock.as_ref())?;
+    }
     apply_spinel_sql_functions(&mut files, app)?;
     apply_pagination_demand(&mut files)?;
     apply_pagy_demand(&mut files, app)?;
@@ -16898,6 +16899,43 @@ fn patch_webmock_api_include(helper: &mut String) {
     helper.insert_str(at, "  include WebMock::API\n");
 }
 
+/// `WebMock::API` called bare in a test body: `webmock/minitest` and `webmock/rspec` mix it in, so the gem has no name there.
+const WEBMOCK_CALLS: [&str; 7] =
+    ["stub_request(", "stub_http_request(", "a_request(", "assert_requested", "assert_not_requested", "refute_requested", "remove_request_stub("];
+
+fn is_test_body(path: &str) -> bool {
+    path.starts_with("test/") && path.ends_with(".rb") && path != "test/test_helper.rb" && path != "test/test_support_cruby.rb"
+}
+
+/// Whether a test calls WebMock by name, or bare in an app whose lock has the gem (another's helper may have the name).
+fn calls_webmock(files: &[(String, String)], lock: Option<&crate::gems::Lockfile>) -> bool {
+    let bare = lock.is_some_and(|l| l.has("webmock"));
+    files.iter().filter(|(p, _)| is_test_body(p)).any(|(_, c)| {
+        c.contains("WebMock.") || c.contains("WebMock::") || (bare && WEBMOCK_CALLS.iter().any(|call| c.contains(call)))
+    })
+}
+
+/// `runtime/gems/webmock` on Spinel, which has no gem to load. Not for a suite `lower::webmock` read whole: its table does.
+fn ship_webmock(files: &mut Vec<(String, String)>, lock: Option<&crate::gems::Lockfile>) -> Result<(), String> {
+    if !calls_webmock(files, lock) {
+        return Ok(());
+    }
+    crate::runtime_files::walk_into("runtime/gems/webmock", "runtime/gems/webmock/", files)?;
+    let (_, helper) = files.iter_mut().find(|(p, _)| p == "test/test_helper.rb").ok_or("spinel: no test/test_helper.rb")?;
+    const GEM: &str = "require \"webmock/minitest\"\n";
+    if !helper.contains(GEM) {
+        return Err("spinel: test_helper.rb lost its `require \"webmock/minitest\"`".to_string());
+    }
+    *helper = helper.replacen(GEM, "", 1);
+    // After the stub slots, whose `HttpStub` it takes over.
+    let slot = crate::lower::webmock::stub_requires();
+    if !helper.contains(&slot) {
+        return Err("spinel: test_helper.rb lost its require of runtime/http_stub".to_string());
+    }
+    *helper = helper.replacen(&slot, &format!("{slot}require_relative \"../runtime/gems/webmock/net_http\"\n"), 1);
+    Ok(())
+}
+
 /// Test-only gems the APP's own suite reaches for, which our emitted
 /// `test/test_helper.rb` drops by construction: that file is our shim,
 /// not the app's, so every `require` the app's helper made is gone.
@@ -16971,6 +17009,10 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
 
     let mut needed: Vec<(&str, &str)> = Vec::new();
     for (marker, gem, entry) in TEST_GEMS {
+        if gem == "webmock" && calls_webmock(files, lock) {
+            needed.push((gem, entry));
+            continue;
+        }
         let demanded = files.iter().any(|(p, c)| {
             p.starts_with("test/")
                 && p.ends_with(".rb")

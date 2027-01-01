@@ -25848,6 +25848,8 @@ gem_reader!(a_rooted_name_is_the_view_context_beside_a_shadow, memoized_reader::
 mod handed_values;
 #[path = "emit_and_run/written_forms.rs"]
 mod written_forms;
+#[path = "emit_and_run/webmock_api.rs"]
+mod webmock_api;
 #[path = "emit_and_run/view_constant_duration.rs"]
 mod view_constant_duration;
 #[path = "emit_and_run/bang_statement.rs"]
