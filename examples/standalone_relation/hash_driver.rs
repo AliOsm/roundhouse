@@ -98,6 +98,16 @@ fn main() {
     assert_eq!(articles.exclude_subquery(matches, vec![]).to_a(), [8]);
     assert_eq!(ranked.order_sql("id ASC").to_a(), [7, 9]);
     let id = articles.qualified_column_sql("id");
+    // Two entries have rank zero. Distinct must survive the handoff and
+    // further composition without affecting the original relation.
+    let rank = articles.qualified_column_sql("rank");
+    let order = articles.column_order("rank", "ASC");
+    let mut unique = articles.distinct();
+    assert_eq!(read(unique.order_sql(&order).pluck_projection_sql(vec![rank.clone()])), [0, 2]);
+    assert_eq!(read(articles.order_sql(&order).pluck_projection_sql(vec![rank])), [0, 0, 2]);
+    assert_eq!(unique.count(), 3);
+    assert_eq!(unique.limit(2).count(), 2);
+    assert!(unique.exists_pred());
     let desc = articles.column_order("id", "DESC");
     let mut groups = articles.group(vec!["rank".into()]).order_sql(&articles.column_order("rank", "ASC"));
     let grouped = |r: &Relation<i64>| read(r.pluck_projection_sql(vec!["rank".into()]));

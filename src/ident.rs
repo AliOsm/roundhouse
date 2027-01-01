@@ -120,3 +120,14 @@ impl fmt::Display for TableRef {
         self.0.fmt(f)
     }
 }
+
+/// A global variable of the program's own (`$redis`), which is a name for a value and nothing more: one Ruby defines
+/// (`$stdout`, `$VERBOSE`, `$,`) changes what the interpreter does when it is written.
+pub fn is_plain_global(name: &str) -> bool {
+    name.strip_prefix('$').is_some_and(|rest| {
+        rest.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+            && rest.len() > 1
+            && !matches!(rest, "stdin" | "stdout" | "stderr")
+    })
+}
+

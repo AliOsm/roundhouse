@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use super::super::EmittedFile;
 use super::frozen_literals::CoreChanges;
+use super::view_helpers::{Runtime, is_framework_view_helper, is_view_helper_element, is_view_helper_markup, text_helper};
 use crate::App;
 use crate::dialect::{AccessorKind, LibraryClass, LibraryClassOrigin, MethodDef, MethodReceiver, MethodVisibility};
 use crate::expr::{Expr, ExprNode, LValue, Literal, Pattern};
@@ -9054,163 +9055,6 @@ fn push_helper_ivar_readers(
     }
 }
 
-/// Framework view helpers callable from a helper/model body that the
-/// view-template classifier (which runs only on views) never reaches —
-/// plus bare calls in view bodies the classifier has no kind for (it
-/// handles a fixed set; the rest fall through to this pass). They
-/// resolve to `ActionView::ViewHelpers.<name>`. Grown as GET / surfaces
-/// each one: asset helpers (`avatar_img` → `image_tag` → `image_path`),
-/// then the date helpers + `content_tag` (`time_ago_in_words_label`
-/// calls both bare).
-fn is_framework_view_helper(name: &str) -> bool {
-    matches!(
-        name,
-        "image_tag"
-            | "favicon_link_tag"
-            // pagy9.rb's `Pagy::Frontend#pagy_url_for`, shipped only for an app locking a pagy before 43.
-            | "pagy_url_for"
-            // `include ActionView::RecordIdentifier` brings `dom_id`
-            // (below) and its sibling `dom_class` into non-view classes.
-            | "dom_class"
-            | "image_path"
-            // The general asset helper beside the image one — same
-            // body, and campfire asks it for an mp3.
-            | "asset_path"
-            | "image_url"
-            // The absolute form of `asset_path`, beside `image_url`. An
-            // app helper's own `asset_url` still wins: the helper index
-            // is asked first, as `helper :all` mixes app helpers in above
-            // ActionView's.
-            | "asset_url"
-            | "path_to_javascript"
-            | "javascript_path"
-            | "javascript_include_tag"
-            | "javascript_tag"
-            | "number_with_precision"
-            | "number_with_delimiter"
-            | "number_to_currency"
-            | "number_to_human"
-            | "number_to_human_size"
-            | "number_to_percentage"
-            | "number_to_phone"
-            | "fragment_name_with_digest"
-            | "content_security_policy_nonce"
-            | "class_names"
-            | "token_list"
-            | "turbo_frame_request?"
-            | "turbo_frame_request_id"
-            | "label_tag"
-            | "l"
-            | "localize"
-            | "url_for"
-            // `polymorphic_url(record, only_path: true)` — beside
-            // `url_for`, which is the same question asked of a value
-            // the lowerings could answer statically. campfire's
-            // `BroadcastsHelper` asks it of an Active Storage
-            // representation, so the runtime member it now resolves to
-            // is a raising stub; unqualified it was a bare call NOTHING
-            // defines, which stops a strict build outright.
-            | "polymorphic_url"
-            // `polymorphic_url(record, only_path: true)` — beside
-            // `url_for`, which is the same question asked of a value
-            // the lowerings could answer statically. campfire's
-            // `BroadcastsHelper` asks it of an Active Storage
-            // representation, so the runtime member it now resolves to
-            // is a raising stub; unqualified it was a bare call NOTHING
-            // defined, which stops a strict build outright.
-            | "submit_tag"
-            // `link_to_if cond, name, url, opts` — `link_to` behind a
-            // condition, the name escaped bare otherwise. campfire's
-            // link-preview partial links the title only when the
-            // preview kept an href (`web_url` drops a non-web one).
-            | "link_to_if"
-            // The bare (builder-less) hidden field, beside its
-            // `label_tag`/`submit_tag` siblings in the same overlay
-            // file. campfire's quick-boost forms carry the emoji this
-            // way, one per reaction on every message.
-            | "hidden_field_tag"
-            | "check_box_tag"
-            | "radio_button_tag"
-            | "text_field_tag"
-            | "password_field_tag"
-            | "file_field_tag"
-            | "email_field_tag"
-            | "number_field_tag"
-            | "search_field_tag"
-            | "telephone_field_tag"
-            | "tel_field_tag"
-            | "url_field_tag"
-            | "date_field_tag"
-            | "time_field_tag"
-            | "datetime_local_field_tag"
-            | "month_field_tag"
-            | "week_field_tag"
-            | "color_field_tag"
-            | "range_field_tag"
-            | "text_area_tag"
-            | "select_tag"
-            | "options_for_select"
-            | "grouped_options_for_select"
-            | "options_from_collection_for_select"
-            // Rails' array-of-fragments concat. campfire's
-            // `current_user_meta_tags` builds the two `<meta>` tags the
-            // page's `<head>` needs and joins them with it.
-            | "safe_join"
-            | "form_tag"
-            // Blockless `form_with` written in a HELPER body. The view
-            // walker macro-inlines every `form_with` a TEMPLATE writes;
-            // a helper module has no accumulator to splice into and its
-            // options are a runtime value, so the call fell through
-            // unqualified — a bare name nothing defines. Under CRuby
-            // that was `undefined method 'form_with' for module
-            // FormsHelper`; under spinel the helper's whole body failed
-            // to compile and the LINKER stopped on the caller's
-            // reference to the vanished symbol. Same hole and same
-            // answer as `polymorphic_url` above.
-            | "form_with"
-            | "current_page?"
-            | "content_tag"
-            | "time_ago_in_words"
-            | "distance_of_time_in_words"
-            | "distance_of_time_in_words_to_now"
-            | "raw"
-            | "link_to"
-            // campfire's user page links the address with a bare
-            // `mail_to @user.email_address`. The VIEW classifier has no
-            // kind for it, so it falls through to this pass like the
-            // rest of the flat helpers.
-            | "mail_to"
-            | "content_for?"
-            | "capture"
-            | "concat"
-            // Every campfire message row is built by `MessagesHelper
-            // .message_tag`, which opens with `dom_id(message)`. The
-            // VIEW classifier has always known `dom_id`; a helper body
-            // never reached it, and the bare call raised NoMethodError
-            // — inside a `rescue Exception` that hid which call it was.
-            | "dom_id"
-            // `ActionView::Helpers::SanitizeHelper`, included into a
-            // MODEL — campfire's `Opengraph::Metadata` calls
-            // `sanitize(strip_tags(title))` on its own attributes. Both
-            // were registry-known (analyze types them) and had no
-            // runtime member to dispatch to until
-            // view_helpers_ext.rb grew them; the bare calls emitted
-            // bare, and the surviving `include` named a namespace no
-            // target ships.
-            | "sanitize"
-            | "strip_tags"
-            // `h` — Rails' escape alias, and `auto_link` beside it.
-            // campfire's `message_presentation` is one expression built
-            // from both: `auto_link h(ContentFilters…apply(message.body
-            // .body)), html: { target: "_blank" }`. Unqualified, each
-            // was a NoMethodError inside that method's own `rescue
-            // Exception`, which returns "" — so every message rendered
-            // an EMPTY BODY, with no diagnostic anywhere.
-            | "h"
-            | "auto_link"
-    )
-}
-
 /// Strip one trailing `.to_s` (the view walker's `coerce_to_s` wrap) so
 /// the safe-call check sees the helper call itself.
 fn strip_to_s(e: &Expr) -> &Expr {
@@ -9601,115 +9445,6 @@ fn answers_markup(e: &Expr, app: &App) -> bool {
     // A model's `.html_safe` is erased (`lower::html_safe`), which recorded the method.
     matches!(&r.ty, Some(crate::ty::Ty::Class { id, .. })
         if app.html_safe_method_owners.contains(&(id.0.as_str().to_string(), method.as_str().to_string())))
-}
-
-/// The framework helpers beside the elements whose answer Rails marks safe.
-pub(crate) fn is_view_helper_markup(method: &str) -> bool {
-    matches!(
-        method,
-        "auto_link" | "sanitize" | "sanitize_with" | "sanitize_allowing" | "sanitize_action_text_content" | "simple_format"
-            | "highlight" | "strip_tags" | "csrf_meta_tags" | "csp_meta_tag" | "javascript_importmap_tags"
-            | "turbo_stream_from" | "tag" | "tag_html" | "content_tag_pre" | "time_select_html" | "date_select_html" | "image_tag_around"
-            | "button_to_html" | "render_yield" | "get_yield" | "get_slot" | "html_escape" | "escape_once" | "cdata_section"
-    )
-}
-
-/// Action View's helpers an app helper calls bare that `is_framework_view_helper` does not list: the runtime's name
-/// for each, and whether the shared runtime has it (else the CRuby overlay's `action_view_text_helpers_cruby.rb`).
-/// `Runtime::None` is a name the analyzer types that nothing answers yet: reported, where the page used to raise.
-fn text_helper(name: &str) -> Option<(&'static str, Runtime)> {
-    use Runtime::{None as Unanswered, Overlay, Shared};
-    Some(match name {
-        "truncate" => ("truncate", Shared),
-        "word_wrap" => ("word_wrap", Shared),
-        "escape_javascript" | "j" => ("escape_javascript", Shared),
-        // Not `simple_format`: the shared one is the template lowering's, with the wrapper's tag second.
-        "simple_format" => ("simple_format_text", Overlay),
-        "highlight" => ("highlight", Overlay),
-        "excerpt" => ("excerpt", Overlay),
-        "cycle" => ("cycle", Overlay),
-        "current_cycle" => ("current_cycle", Overlay),
-        "reset_cycle" => ("reset_cycle", Overlay),
-        "to_sentence" => ("to_sentence", Overlay),
-        "escape_once" | "html_escape_once" => ("escape_once", Shared),
-        "cdata_section" => ("cdata_section", Shared),
-        "json_escape" => ("json_escape", Shared),
-        "strip_links" => ("strip_links", Overlay),
-        "link_to_unless" => ("link_to_unless", Overlay),
-        "favicon_link_tag" => ("favicon_link_tag", Overlay),
-        "audio_tag" => ("audio_tag", Overlay),
-        "video_tag" => ("video_tag", Overlay),
-        "auto_discovery_link_tag" => ("auto_discovery_link_tag", Overlay),
-        "field_set_tag" => ("field_set_tag", Overlay),
-        "option_groups_from_collection_for_select" => ("option_groups_from_collection_for_select", Overlay),
-        "stylesheet_path" => ("stylesheet_href", Shared),
-        "action_cable_meta_tag" => ("", Unanswered),
-        "collection_select" => ("", Unanswered),
-        "link_to_unless_current" => ("", Unanswered),
-        "preload_link_tag" => ("", Unanswered),
-        "sanitize_css" => ("", Unanswered),
-        "time_zone_options_for_select" => ("", Unanswered),
-        _ => return None,
-    })
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Runtime {
-    Shared,
-    Overlay,
-    None,
-}
-
-/// The framework helpers that answer an element (a safe buffer), not text.
-pub(crate) fn is_view_helper_element(method: &str) -> bool {
-    matches!(
-        method,
-            "raw" | "link_to" | "link_to_if" | "link_to_raw" | "content_tag_html" | "button_to" | "button_to_raw" | "mail_to" | "image_tag" | "favicon_link_tag" | "content_tag"
-                | "javascript_include_tag" | "javascript_tag" | "label_tag" | "submit_tag" | "form_tag" | "form_with"
-                // The rest of FormTagHelper — the BUILDER-LESS field
-                // tags, which return an element exactly the way
-                // `label_tag` and `submit_tag` beside them do. Listed
-                // as a set rather than one at a time because the
-                // dividing line is not which one an app happened to
-                // reach: a helper that returns an ELEMENT is safe, a
-                // helper that returns TEXT (`truncate`, `dom_id`,
-                // `time_ago_in_words`) is not, and every name here is
-                // on the element side. `hidden_field_tag` is how the
-                // omission surfaced: campfire's quick boosts carry
-                // their emoji in one, eight per message, and the
-                // escape shipped `&lt;input …&gt;` — 320 inputs Rails
-                // renders and the room page did not, with the forms
-                // around them all present and correct.
-                | "hidden_field_tag"
-                | "text_field_tag"
-                | "password_field_tag"
-                | "text_area_tag"
-                | "check_box_tag"
-                | "radio_button_tag"
-                | "select_tag"
-                | "select_tag_html"
-                | "button_tag"
-                | "field_set_tag"
-                | "file_field_tag"
-                | "email_field_tag"
-                | "number_field_tag"
-                | "search_field_tag"
-                | "telephone_field_tag"
-                | "tel_field_tag"
-                | "url_field_tag"
-                | "date_field_tag"
-                | "time_field_tag"
-                | "datetime_local_field_tag"
-                | "month_field_tag"
-                | "week_field_tag"
-                | "color_field_tag"
-                | "range_field_tag"
-                // The `<option>` builders, same rule.
-                | "options_for_select"
-                | "options_from_collection_for_select"
-                | "grouped_options_for_select"
-                | "time_zone_options_for_select"
-    )
 }
 
 /// A `link_to` label or `content_tag` content Rails holds as a safe buffer: a framework element, or an app helper
@@ -17188,6 +16923,7 @@ fn emit_library_class_decl_inner(
                 )
             ),
             (true, None) => format!("class {seg}"),
+            (false, _) if crate::gems::GEM_CLASSES.contains(&qualified.as_str()) && !app.defines_root(segments[0]) => format!("class {seg}"),
             (false, _) => format!("module {seg}"),
         }
     };
