@@ -347,6 +347,7 @@ true init validation validation2 first value lambda break and each1 each3 create
 #[test]
 fn a_callback_that_leaves_early_is_valid_on_strict_targets() {
     let model = r#"class Parent < ApplicationRecord
+  attr_accessor :token
   before_save -> { self.note = "changed"; return if locked }
   before_save -> { return if locked }
   before_update :rename, :look
@@ -354,7 +355,7 @@ fn a_callback_that_leaves_early_is_valid_on_strict_targets() {
   before_validation -> { self.rename; return if locked }
   before_validation { self.note = "valid" }
   after_validation -> { self.rename; if locked then return else puts("x") end }
-  after_save -> { return name if locked; return name == "x" if note; look }
+  after_save -> { return name if locked; return name == "x" if note; return id + 1 if visibility; return id if name; return !locked if updated_at; return [1, 2].count if name; return name.to_s if note; return token if name; return Parent if note; return id.nil? if name; next *([id] if id > 0) if locked; look }
   after_create -> { self.rename; locked or return look }
   after_update { self.rename; (locked and next look) or look }
   after_validation { self.rename; (locked and next look) or look; self.note = "x" }
@@ -451,7 +452,11 @@ end
     // A `case` read as a value answers it, in a method with no result too.
     let helper = method(&go, "child.go", "CallbackChild3() {", "\n}\n\nfunc ");
     assert!(helper.contains("return 5"), "{helper}");
-    // A column's value is no statement there.
+    // A value is no statement there.
     let helper = method(&go, "parent.go", "CallbackParent4() {", "\n}\n\nfunc ");
-    assert!(helper.contains("self.Look()") && helper.lines().all(|line| !line.trim().starts_with("self.Name")), "{helper}");
+    assert!(helper.contains("self.Look()") && helper.contains("_ = self.ID\n") && helper.contains("_ = self.Token\n"), "{helper}");
+    // Go negates no pointer, and a model's name is no value.
+    assert!(!helper.contains("!(self.Locked)") && !helper.contains("Parent"), "{helper}");
+    let statement = |line: &str| line.is_empty() || ["_ = ", "if ", "}", "return", "self.Look()"].iter().any(|start| line.starts_with(start));
+    assert!(helper.lines().all(|line| statement(line.trim())), "{helper}");
 }

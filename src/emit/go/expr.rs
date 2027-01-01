@@ -4115,14 +4115,160 @@ fn emit_discarded(ctx: &EmitCtx, e: &Expr) -> String {
     match &*e.node {
         ExprNode::Case { scrutinee, arms } => emit_case(ctx, scrutinee, arms, e.ty.as_ref()),
         ExprNode::Seq { exprs } => exprs.iter().map(|sub| emit_discarded(ctx, sub)).collect::<Vec<_>>().join("; "),
-        ExprNode::Ivar { .. } | ExprNode::Array { .. } => format!("_ = {}", emit_expr(ctx, e)),
-        ExprNode::Send { recv: Some(_), method, args, block: None, .. }
-            if args.len() == 1 && matches!(method.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=") =>
-        {
-            format!("_ = {}", emit_expr(ctx, e))
+        ExprNode::Ivar { .. } => format!("_ = {}", emit_expr(ctx, e)),
+        // `!a` only runs `a`, and Go negates no pointer.
+        ExprNode::Send { recv: Some(a), method, args, .. } if method.as_str() == "!" && args.is_empty() => match &*a.node {
+            ExprNode::Var { .. } => format!("_ = {}", emit_expr(ctx, a)),
+            _ => emit_discarded(ctx, a),
+        },
+        ExprNode::Send { .. } | ExprNode::BoolOp { .. } | ExprNode::StringInterp { .. } | ExprNode::Array { .. } | ExprNode::Hash { .. } => {
+            let s = emit_expr(ctx, e);
+            if reads_field(ctx, e) || is_bare_value(&s) { format!("_ = {s}") } else { s }
         }
-        ExprNode::Send { args, block: None, .. } if args.is_empty() && nullable_read_go_ty(e).is_some() => format!("_ = {}", emit_expr(ctx, e)),
         _ => emit_expr(ctx, e),
+    }
+}
+
+/// A model's field, or a conversion of one that may print the field alone.
+fn reads_field(ctx: &EmitCtx, e: &Expr) -> bool {
+    let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return false };
+    let method = method.as_str();
+    args.is_empty()
+        && match recv {
+            Some(recv) => {
+                reads_model_field(recv, method)
+                    || nullable_read_go_ty(e).is_some()
+                    || (matches!(method, "to_s" | "to_str" | "to_i" | "to_f") && reads_field(ctx, recv))
+            }
+            None => reads_own_field(ctx, method),
+        }
+}
+
+/// Whether a bare `method` reads a field of the model being emitted.
+fn reads_own_field(ctx: &EmitCtx, method: &str) -> bool {
+    let (Some(class), Some(methods)) = (&ctx.class_name, &ctx.self_methods) else { return false };
+    !ctx.in_class_method
+        && !methods.contains(method)
+        && !ctx.declared.borrow().contains(method)
+        && ALL_MODEL_FIELDS.with(|c| c.borrow().iter().any(|(m, field)| field == method && super::library::sanitize_type_name(m) == *class))
+}
+
+/// Whether Go text is a value that is no statement: `a + b`, `len(x)`,
+/// `x[0]`. A call is a statement, and so is an assignment. A lone name is
+/// left to the caller, as the text does not say what it names.
+fn is_bare_value(text: &str) -> bool {
+    const OPERATORS: [&str; 18] =
+        ["+", "-", "*", "/", "%", "==", "!=", "<", ">", "<=", ">=", "&&", "||", "&", "|", "^", "<<", ">>"];
+    const NO_CALLS: [&str; 15] = [
+        "", "any", "append", "bool", "byte", "cap", "float64", "int", "int32", "int64", "len", "make", "new", "rune", "string",
+    ];
+    let Some(outline) = outline(text.trim()) else { return false };
+    let mut words = outline.split_whitespace();
+    if words.clone().any(|w| w.ends_with('=') && !OPERATORS.contains(&w))
+        || matches!(words.next(), Some("if" | "for" | "switch" | "select" | "return" | "var" | "defer" | "go"))
+    {
+        return false;
+    }
+    if matches!(outline.as_str(), "true" | "false") || words.any(|w| OPERATORS.contains(&w)) || outline.starts_with(['!', '-', '*', '&', '"', '[']) || outline.ends_with([']', '}', '"']) {
+        return true;
+    }
+    outline.strip_suffix("()").is_some_and(|callee| {
+        NO_CALLS.contains(&callee) || callee.ends_with('.') || (callee.ends_with('}') && !callee.starts_with("func("))
+    })
+}
+
+/// Go text with what its brackets and strings hold left out: `f(a + b)` is
+/// `f()`. `None` for more than one statement.
+fn outline(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '`' | '\'' => {
+                loop {
+                    match chars.next()? {
+                        '\\' if c != '`' => {
+                            chars.next();
+                        }
+                        end if end == c => break,
+                        _ => {}
+                    }
+                }
+                if depth == 0 {
+                    out.push_str("\"\"");
+                }
+            }
+            '/' if matches!(chars.peek(), Some('/' | '*')) => {
+                if depth == 0 {
+                    return None;
+                }
+                if chars.next() == Some('/') {
+                    chars.by_ref().find(|c| *c == '\n');
+                } else {
+                    while !(chars.next()? == '*' && chars.peek() == Some(&'/')) {}
+                    chars.next();
+                }
+            }
+            '(' | '[' | '{' => {
+                if depth == 0 {
+                    out.push(c);
+                }
+                depth += 1;
+            }
+            ')' | ']' | '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    out.push(c);
+                }
+            }
+            '\n' | ';' if depth == 0 => return None,
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(out)
+}
+
+#[cfg(test)]
+mod bare_value_tests {
+    use super::is_bare_value;
+
+    #[test]
+    fn a_value_is_told_from_a_statement() {
+        for value in [
+            "self.ID + 1",
+            "!(self.Locked)",
+            "len(self.Tags()) == 0",
+            "int64(len([]int64{1, 2}))",
+            "self.Tags()[0]",
+            "self.Yes() && self.Save()",
+            "(self.Name != nil && *self.Name == \"x\")",
+            "map[string]int64{\"a\": 1}",
+            "\"a(\"",
+            "x.(string)",
+            "false",
+            "func() *string {\n\treturn nil // isn't\n}() == nil",
+        ] {
+            assert!(is_bare_value(value), "{value}");
+        }
+        for statement in [
+            "self.OpGet(\"saved\")",
+            "self.Look()",
+            "(*x).Look()",
+            "fmt.Println(a + b)",
+            "func() *string {\n\treturn a + b // isn't\n}()",
+            "saved := self.Yes() && self.Save()",
+            "self.Fine = a == b",
+            "m[\"a\"] = 1",
+            "total += 1",
+            "_ = self.ID",
+            "if a == b {\n\tf()\n}",
+            "f()\ng() + 1",
+            "self.Name",
+        ] {
+            assert!(!is_bare_value(statement), "{statement}");
+        }
     }
 }
 
@@ -5048,6 +5194,23 @@ fn raised_error_class(ctx: &EmitCtx, path: &[crate::ident::Symbol]) -> Option<St
 
 pub(super) fn set_all_nullable_columns(columns: Vec<(String, String, String)>) {
     ALL_NULLABLE_COLUMNS.with(|c| *c.borrow_mut() = columns);
+}
+
+thread_local! {
+    /// `(Model path, field)` for every field a model's struct has.
+    static ALL_MODEL_FIELDS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn set_all_model_fields(fields: Vec<(String, String)>) {
+    ALL_MODEL_FIELDS.with(|c| *c.borrow_mut() = fields);
+}
+
+/// Whether `recv.method` reads a field off the struct, and not by a reader
+/// the model defines over it.
+fn reads_model_field(recv: &Expr, method: &str) -> bool {
+    recv_model_id(recv).is_some_and(|id| {
+        !recv_model_defines(recv, method) && ALL_MODEL_FIELDS.with(|c| c.borrow().iter().any(|(m, field)| m == id.0.as_str() && field == method))
+    })
 }
 
 thread_local! {

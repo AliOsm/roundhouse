@@ -391,6 +391,11 @@ pub(super) fn emitted_instance_methods(class: &LibraryClass) -> Vec<String> {
     names
 }
 
+/// The Ruby names of the fields `class`'s Go struct has.
+pub(super) fn emitted_fields(class: &LibraryClass) -> Vec<String> {
+    collect_fields(class.methods(), &class.nullable_columns).into_iter().map(|f| f.ruby_name).collect()
+}
+
 /// Collect the names of real (non-attr) instance methods on a
 /// class. Class methods are excluded because implicit-self calls to
 /// them inside another method body route through the bare-fn path

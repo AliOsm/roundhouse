@@ -2689,12 +2689,13 @@ fn next_as_return(e: &mut Expr, operand: bool, in_loop: bool) {
         ExprNode::Return { value } => Some(value.clone()),
         _ => return,
     };
-    // `return *list`: a splat is no statement, its list is.
+    // `return *list`: a splat is no statement, its list is. Not an object, whose own `to_a` runs.
     let value = value.map(|v| match &*v.node {
-        ExprNode::Splat { value } => value.clone(),
+        ExprNode::Splat { value } if !may_be_an_object(value) => value.clone(),
+        ExprNode::Splat { .. } => Expr::new(v.span, ExprNode::Array { elements: vec![v.clone()], style: crate::expr::ArrayStyle::Brackets }),
         _ => v,
     });
-    let value = value.filter(|v| !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::SelfRef));
+    let value = value.filter(|v| !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Const { .. } | ExprNode::Var { .. } | ExprNode::SelfRef));
     let span = e.span;
     let leave = |value| Expr::new(span, ExprNode::Return { value });
     let nil = Expr::new(span, ExprNode::Lit { value: Literal::Nil });
@@ -2703,6 +2704,21 @@ fn next_as_return(e: &mut Expr, operand: bool, in_loop: bool) {
         Some(value) => seq(vec![value, leave(nil)]),
         None => leave(nil),
     };
+}
+
+/// Whether `*e` may call a `to_a` the app defines.
+fn may_be_an_object(e: &Expr) -> bool {
+    let is_object = |ty: &Ty| matches!(ty, Ty::Class { .. } | Ty::SelfInstance | Ty::Untyped | Ty::Var { .. });
+    match &*e.node {
+        ExprNode::Array { .. } | ExprNode::Hash { .. } | ExprNode::Lit { .. } | ExprNode::StringInterp { .. } => false,
+        ExprNode::Seq { exprs } => exprs.last().is_some_and(may_be_an_object),
+        ExprNode::If { then_branch, else_branch, .. } => may_be_an_object(then_branch) || may_be_an_object(else_branch),
+        _ => match e.ty.as_ref() {
+            Some(Ty::Union { variants }) => variants.iter().any(is_object),
+            Some(ty) => is_object(ty),
+            None => true,
+        },
+    }
 }
 
 /// A statement `a and next b` is `if a`, and `a or next b` is its `else`: what leaves the callback is then a statement too.
