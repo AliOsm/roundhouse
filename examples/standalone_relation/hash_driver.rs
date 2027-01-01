@@ -121,7 +121,7 @@ fn main() {
     assert_eq!(articles.offset(1).sum_integer("id"), 0);
     assert_eq!(articles.none().sum_integer("id"), 0);
     assert_eq!(articles.count(), 3);
-    assert!(groups.pluck_projection_sql(vec!["rank".into()]).contains("GROUP BY entries.rank"));
+    assert!(groups.pluck_projection_sql(vec!["rank".into()]).contains(r#"GROUP BY "entries"."rank""#));
     let mut ranked = articles.order_sql(&articles.column_order("id", "ASC"));
     let mut replaced = ranked.reorder_sql(&desc);
     assert_eq!(read(replaced.pluck_projection_sql(vec![id.clone()])), [9, 8, 7]);
@@ -238,4 +238,11 @@ fn main() {
     assert_eq!(a.references, ["a"]);
     assert_eq!(combined.scope_attributes, filter(&[("rank", json!(1))]));
     assert_eq!(a.scope_attributes.len(), 2);
+
+    // A symbol can name a SQL keyword. Execute the grouped read so a
+    // missing quote fails at SQLite's parser.
+    read(r#"ALTER TABLE entries ADD COLUMN "order" INTEGER"#.into());
+    read(r#"UPDATE entries SET "order" = rank"#.into());
+    let by_order = articles.group(vec!["order".into()]).order_sql(&articles.column_order("order", "ASC"));
+    assert_eq!(read(by_order.pluck_projection_sql(vec![articles.qualified_column_sql("order")])), [0, 2]);
 }

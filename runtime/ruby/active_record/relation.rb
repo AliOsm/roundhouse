@@ -1792,16 +1792,11 @@ module ActiveRecord
 
     def group_parts!(parts)
       unload_records
-      # Symbols qualify against this relation's table (Rails renders
-      # `GROUP BY "tags"."id"`), so a grouped column stays unambiguous
-      # once a join brings in a second table carrying the same column
-      # name. Raw strings (expressions, pre-qualified columns) ride
-      # verbatim. Bare where the FROM source is not this table, as in
-      # `aggregate_column`.
-      owner = from_names_table? ? "#{@table}." : ""
+      # Quote symbol columns against the current source, just as for
+      # calculations. Strings remain caller-supplied SQL expressions.
       own_groups
       parts.each do |p|
-        @groups << (p.is_a?(Symbol) ? "#{owner}#{p}" : p.to_s)
+        @groups << (p.is_a?(Symbol) ? aggregate_column(p.to_s) : p.to_s)
       end
       self
     end
