@@ -129,7 +129,7 @@ fn class_of(recv: &Expr) -> Option<String> {
 }
 
 pub fn unported_calls(app: &App) -> Vec<Diagnostic> {
-    let ported: Vec<usize> = (0..PORTS.len()).filter(|i| !super::gem_refusal::app_defines_root(app, PORTS[*i].0)).collect();
+    let ported: Vec<usize> = (0..PORTS.len()).filter(|i| !app.defines_root(PORTS[*i].0)).collect();
     fn walk(e: &Expr, ported: &[usize], out: &mut Vec<Diagnostic>) {
         if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
             && let Some(class) = class_of(recv)
