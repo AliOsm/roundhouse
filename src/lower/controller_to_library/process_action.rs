@@ -1439,7 +1439,7 @@ fn rewrite_process_action_super(
     }
 }
 
-fn expr_reads_local(expr: &Expr, target: &Symbol) -> bool {
+pub(super) fn expr_reads_local(expr: &Expr, target: &Symbol) -> bool {
     let mut found = false;
     fn walk_lv_reads(lv: &crate::expr::LValue, target: &Symbol, found: &mut bool) {
         match lv {

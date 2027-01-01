@@ -581,7 +581,15 @@ fn ingest_controller_body_item(
         // here rather than dropped: a dropped formal emits a `def` the
         // call sites no longer match.
         let formals = super::forwarding::parse(&def);
-        if let Some(formal) = formals.unsupported {
+        let unsupported_formals = match formals.unsupported {
+            Some(crate::dialect::UnsupportedFormal::AnonymousRest)
+                if formals.forwarded_rest_name.is_some() =>
+            {
+                None
+            }
+            other => other,
+        };
+        if let Some(formal) = unsupported_formals {
             return Err(IngestError::Unsupported {
                 file: file.to_string(),
                 message: format!("controller method parameter declaration: {}", formal.description()),
@@ -596,7 +604,10 @@ fn ingest_controller_body_item(
         }
         let action_name = constant_id_str(&def.name()).to_string();
         let body_expr = match def.body() {
-            Some(b) => ingest_expr(&b, file)?,
+            Some(b) => super::expr::with_anonymous_rest(
+                formals.forwarded_rest_name.clone(),
+                || ingest_expr(&b, file),
+            )?,
             None => {
                 // Empty `def show; end` — no body node to take a span
                 // from; use the def's own span so downstream synthesis
@@ -651,7 +662,7 @@ fn ingest_controller_body_item(
                     let name = Symbol::from(constant_id_str(&op.name()));
                     let default = super::expr::bind_destructured_locals_in_default(
                         &pn,
-                        ingest_expr(&op.value(), file)?,
+                        super::expr::with_anonymous_rest(None, || ingest_expr(&op.value(), file))?,
                     );
                     opt_params.push((name, default));
                 }
@@ -668,7 +679,10 @@ fn ingest_controller_body_item(
                     let name = Symbol::from(constant_id_str(&opt.name()));
                     let default = super::expr::bind_destructured_locals_in_default(
                         &pn,
-                        ingest_expr(&opt.value(), file)?,
+                        super::expr::with_anonymous_rest(
+                            formals.forwarded_rest_name.clone(),
+                            || ingest_expr(&opt.value(), file),
+                        )?,
                     );
                     kw_params.push((name, Some(default)));
                 }
@@ -676,9 +690,12 @@ fn ingest_controller_body_item(
             if let Some(rest) = pn.rest().and_then(|r| r.as_rest_parameter_node()) {
                 rest_param = match rest.name() {
                     Some(n) => Some(Symbol::from(constant_id_str(&n))),
-                    // An unforwarded `*` (a forwarded one was refused
-                    // above): see `forwarding`'s module doc.
-                    None => formals.anonymous_rest_name.clone(),
+                    // An anonymous `*`, forwarded or not: see `forwarding`'s
+                    // module doc.
+                    None => formals
+                        .anonymous_rest_name
+                        .clone()
+                        .or_else(|| formals.forwarded_rest_name.clone()),
                 };
             }
             if let Some(krest) = pn.keyword_rest() {

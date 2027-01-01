@@ -2583,6 +2583,11 @@ fn own_skipped_before_targets(controller: &Controller) -> crate::det::HashSet<Sy
 /// (`own_skipped_before_targets`): the preamble applies the skip's
 /// `only:`/`except:`/`if:` (`narrow`), and a splice would run the
 /// filter regardless (#2687).
+///
+/// Nor a filter whose method depends on its own formal parameters
+/// (`filter_uses_formals`): splicing copies the body into an action
+/// without the target's parameter list, which would leave any formal
+/// read unbound (`NameError`) or drop side-effecting defaults.
 fn filter_is_spliceable(f: &Filter, privs: &[Action], own_skipped: &crate::det::HashSet<Symbol>) -> bool {
     !f.prepend
         && !filter_is_guarded(f)
@@ -2590,7 +2595,25 @@ fn filter_is_spliceable(f: &Filter, privs: &[Action], own_skipped: &crate::det::
         && !privs
             .iter()
             .find(|a| a.name == f.target)
-            .is_some_and(|a| crate::lower::model_to_library::contains_return(&a.body) || calls_super(&a.body))
+            .is_some_and(|a| {
+                crate::lower::model_to_library::contains_return(&a.body)
+                    || calls_super(&a.body)
+                    || filter_uses_formals(a)
+            })
+}
+
+/// Does a filter target depend on its own formal parameters (anonymous
+/// forwarding, optional/keyword defaults, or any body read of a formal)?
+fn filter_uses_formals(a: &Action) -> bool {
+    if a.anonymous_formal.is_some()
+        || !a.opt_params.is_empty()
+        || a.kw_params.iter().any(|(_, d)| d.is_some())
+    {
+        return true;
+    }
+    action_formals(a)
+        .iter()
+        .any(|name| process_action::expr_reads_local(&a.body, name))
 }
 
 /// May this controller's own filters be inlined into its action bodies

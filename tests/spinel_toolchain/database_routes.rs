@@ -158,6 +158,15 @@ fn a_write_skips_closed_held_snapshots_after_reconfigure() {
     assert_shard_report(contract::REFRESH_REOPEN_SCRIPT, contract::REFRESH_REOPEN_EXPECTED);
 }
 
+/// `post.tags << tag` and the rest open their transaction on the models' own database: `ActiveRecord::Base`, on another, refuses one.
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn a_has_many_through_list_is_written_on_its_shard() {
+    let run = contract::lists_app().run_spinel(&format!("{}{}", contract::BOOT, contract::LISTS_SCRIPT));
+    run.assert_passes();
+    assert_eq!(run.stdout, contract::lists_expected(), "{}", run.stderr);
+}
+
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn a_shared_named_schema_supports_a_primary_default_writer() {

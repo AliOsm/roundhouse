@@ -1,19 +1,21 @@
-//! What app code takes out of a has_many: `delete(record)`, `destroy(record)`, `clear` and `delete_all`, and for a plain
-//! `through:` one `destroy_all` and `<<` as well.
+//! What app code takes out of a has_many: `delete(record)`, `destroy(record)`, `clear` and `delete_all`.
 //!
 //! Rails 8.1.4 removes per `dependent:`. A direct has_many destroys (`:destroy`, except for `delete_all` and `clear`,
 //! which only delete), deletes (`:delete_all`) or else nulls the key of the records. A `through:` one removes the rows of
 //! the join, and never the records themselves. The reader answers an Array or a relation of the records, whose own
 //! `delete`, `clear` and `delete_all` mean something else: nothing in the table, or the records' rows deleted.
 //!
+//! Of a `through:` one only `delete` and `destroy` are here: its reader is a relation, which knows the list it is
+//! (`Relation#joined_list?`) and empties it itself, by the same method of the owner (`emit::ruby::list_writes`).
+//!
 //! On the ruby family each has_many app code does this to, by name, gets the methods it calls, after its declaration;
 //! `lower::scope_chain` routes the calls there.
 
 use std::collections::BTreeSet;
 
-use super::has_many_hold::{PlainJoin, plain_join};
+use super::has_many_hold::{counter_column, plain_join};
 use crate::app::App;
-use crate::dialect::{Association, CounterCache, Dependent, Model, ModelBodyItem};
+use crate::dialect::{Association, Dependent, Model, ModelBodyItem};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
 use crate::ty::{FnTy, Param, ParamKind, Ty};
@@ -22,13 +24,11 @@ use crate::ty::{FnTy, Param, ParamKind, Ty};
 pub(crate) const DELETE: &str = "__delete_from_";
 pub(crate) const DESTROY: &str = "__destroy_from_";
 pub(crate) const DELETE_ALL: &str = "__delete_all_from_";
-pub(crate) const DESTROY_ALL: &str = "__destroy_all_from_";
-pub(crate) const APPEND: &str = "__append_to_";
 pub(crate) const CLEAR: &str = "__clear_from_";
 /// `delete` and `destroy` given ids, which Rails looks up in the association.
 pub(crate) const DELETE_IDS: &str = "__delete_ids_from_";
 pub(crate) const DESTROY_IDS: &str = "__destroy_ids_from_";
-pub(crate) const ALL: [&str; 8] = [DELETE, DESTROY, DELETE_ALL, DESTROY_ALL, APPEND, CLEAR, DELETE_IDS, DESTROY_IDS];
+pub(crate) const ALL: [&str; 6] = [DELETE, DESTROY, DELETE_ALL, CLEAR, DELETE_IDS, DESTROY_IDS];
 
 /// The generated method a call on an association goes to.
 pub(crate) fn method_for(call: &str, args: usize) -> Option<&'static str> {
@@ -37,8 +37,6 @@ pub(crate) fn method_for(call: &str, args: usize) -> Option<&'static str> {
         ("destroy", 1..) => Some(DESTROY),
         ("delete_all", 0) => Some(DELETE_ALL),
         ("clear", 0) => Some(CLEAR),
-        ("destroy_all", 0) => Some(DESTROY_ALL),
-        ("<<", 1) | ("push" | "append" | "concat", 1..) => Some(APPEND),
         _ => None,
     }
 }
@@ -48,20 +46,10 @@ fn called(app: &App) -> BTreeSet<(String, &'static str)> {
     fn walk(e: &Expr, out: &mut BTreeSet<(String, &'static str)>) {
         if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node
             && let Some(prefix) = method_for(method.as_str(), args.len())
+            && let ExprNode::Send { method: name, args, .. } = &*recv.node
+            && args.is_empty()
         {
-            // `tags << a << b` appends both to `tags`.
-            let mut base = recv;
-            while prefix == APPEND
-                && let ExprNode::Send { recv: Some(inner), method, .. } = &*base.node
-                && method.as_str() == "<<"
-            {
-                base = inner;
-            }
-            if let ExprNode::Send { method: name, args, .. } = &*base.node
-                && args.is_empty()
-            {
-                out.insert((name.as_str().to_string(), prefix));
-            }
+            out.insert((name.as_str().to_string(), prefix));
         }
         e.node.for_each_child(&mut |c| walk(c, out));
     }
@@ -90,25 +78,20 @@ fn called(app: &App) -> BTreeSet<(String, &'static str)> {
     out
 }
 
-/// The column a `belongs_to` of `on` keeps of the records whose `foreign_key` names their owner.
-fn counter(on: &Model, foreign_key: &Symbol) -> Option<String> {
-    let cache = on.associations().find_map(|a| match a {
-        Association::BelongsTo { foreign_key: fk, counter_cache: Some(cache), .. } if fk == foreign_key => Some(cache),
+/// The column of the owner that counts the records whose `foreign_key` names it.
+fn counter(on: &Model, foreign_key: &Symbol) -> Option<Symbol> {
+    let counts = on.associations().filter_map(|a| match a {
+        Association::BelongsTo { foreign_key: fk, counter_cache, .. } if fk == foreign_key => Some(counter_column(on, counter_cache)),
         _ => None,
-    })?;
-    Some(match cache {
-        CounterCache::Default => format!("{}_count", on.table.0.as_str()),
-        CounterCache::Column(column) => column.as_str().to_string(),
-    })
+    });
+    // One with no counter, on the same key, takes none away.
+    counts.flatten().last()
 }
 
 /// The source of the methods of a direct has_many.
 fn direct(model: &Model, assoc: &Association, target: &Model) -> Option<String> {
-    let Association::HasMany { name: n, foreign_key: fk, through: None, as_interface, primary_key: None, dependent, scope, .. } = assoc
-    else {
-        return None;
-    };
-    let (owner, t) = (model.name.0.as_str(), target.name.0.as_str());
+    let Association::HasMany { name: n, foreign_key: fk, through: None, as_interface, dependent, scope, .. } = assoc else { return None };
+    let (owner, t, key) = (model.name.0.as_str(), target.name.0.as_str(), assoc.owner_key());
     let nulled = match as_interface {
         Some(i) => format!("update_all({fk}: nil, {i}_type: nil)"),
         None => format!("update_all({fk}: nil)"),
@@ -132,11 +115,13 @@ fn direct(model: &Model, assoc: &Association, target: &Model) -> Option<String> 
     };
     // Not `{n}.delete_all`, which is routed here.
     let all = match (scope, as_interface) {
-        (None, Some(i)) => format!("{t}.where({fk}: id, {i}_type: \"{owner}\")"),
-        (None, None) => format!("{t}.where({fk}: id)"),
+        (None, Some(i)) => format!("{t}.where({fk}: {key}, {i}_type: \"{owner}\")"),
+        (None, None) => format!("{t}.where({fk}: {key})"),
         _ if composite => format!("{n}.where.not({fk}: nil)"),
         _ => format!("{n}.where.not(id: nil)"),
     };
+    // An owner without its key has no rows: not those with no key either, which the reader leaves out too.
+    let unkeyed = if key.as_str() == "id" { "new_record?".to_string() } else { format!("{key}.nil?") };
     // What the owner holds unsaved leaves it too.
     let held = model.methods().any(|m| m.name.as_str() == format!("__hold_{n}"));
     let (drop, drop_all) = if held {
@@ -150,72 +135,33 @@ fn direct(model: &Model, assoc: &Association, target: &Model) -> Option<String> 
     Some(format!(
         "  def {DELETE}{n}(records)\n    rows = records.reject {{ |record| record.new_record? }}\n    unless rows.empty?\n{remove}    end\n{drop}    @{n}_loaded = false\n    records\n  end\n\n  \
          def {DESTROY}{n}(records)\n    {owner}.transaction do\n      records.each {{ |record| record.destroy! unless record.new_record? }}\n    end\n{drop}    @{n}_loaded = false\n    records\n  end\n\n  \
-         def {DELETE_ALL}{n}\n{drop_all}    @{n}_loaded = false\n    return 0 if new_record?\n    removed = {all}.{bulk}\n{count}    removed\n  end\n\n{}",
-        shared(n)
+         def {DELETE_ALL}{n}\n{drop_all}    @{n}_loaded = false\n    return 0 if {unkeyed}\n    removed = {all}.{bulk}\n{count}    removed\n  end\n\n  \
+         def {CLEAR}{n}\n    {DELETE_ALL}{n}\n    {n}\n  end\n\n{}",
+        by_ids(n)
     ))
 }
 
-/// The methods written over the others. `clear` answers the association, where `delete_all` counts.
-fn shared(n: &Symbol) -> String {
+/// The methods written over the others, for `delete` and `destroy` given ids. (`clear` answers the association, where
+/// `delete_all` counts.)
+fn by_ids(n: &Symbol) -> String {
     format!(
-        "  def {CLEAR}{n}\n    {DELETE_ALL}{n}\n    {n}\n  end\n\n  \
-         def {DELETE_IDS}{n}(ids)\n    {DELETE}{n}({n}.find(ids))\n  end\n\n  \
+        "  def {DELETE_IDS}{n}(ids)\n    {DELETE}{n}({n}.find(ids))\n  end\n\n  \
          def {DESTROY_IDS}{n}(ids)\n    {DESTROY}{n}({n}.find(ids))\n  end\n"
     )
 }
 
-/// The source of the methods of a `through:` has_many: the rows of the join go, or come.
-fn through(model: &Model, snapshot: &[Model], assoc: &Association, target: &Model, keyless_table: &dyn Fn(&Symbol) -> bool) -> Option<String> {
-    let Association::HasMany { name: n, dependent, .. } = assoc else { return None };
-    let PlainJoin { hop, join, owner_fk, interface, source_fk, .. } = plain_join(snapshot, model, assoc)?;
-    let (owner, t, j) = (model.name.0.as_str(), target.name.0.as_str(), join.0.as_str());
-    let join_model = snapshot.iter().find(|m| m.name == join)?;
-    let (typed, set_type) = match &interface {
-        Some(i) => (format!(", {i}_type: \"{owner}\""), format!("          join.{i}_type = \"{owner}\"\n")),
-        None => (String::new(), String::new()),
-    };
-    let rows = format!("{j}.where({owner_fk}: id{typed}, {source_fk}: ids)");
-    // What each record counts of the join falls when its row goes or no longer names it; the owner's, only when the row goes.
-    let (counted, source_count) = match counter(join_model, &source_fk) {
-        // By the rows there are, not the records given: one may be linked twice, or not at all.
-        Some(column) => (
-            format!("      counted = {rows}.pluck(:{source_fk})\n"),
-            format!("      counted.each {{ |one| {t}.update_counters(one, {column}: -1) }}\n"),
-        ),
-        None => (String::new(), String::new()),
-    };
-    let mut counts = source_count.clone();
-    if let Some(column) = counter(join_model, &owner_fk) {
-        counts.push_str(&format!("      increment!(:{column}, -removed) unless removed == 0\n"));
-    }
-    let bulk = match dependent {
-        Dependent::Nullify => format!("{counted}      {rows}.update_all({source_fk}: nil)\n{source_count}"),
-        _ => format!("{counted}      removed = {rows}.delete_all\n{counts}"),
-    };
-    // A row with no `id` cannot be destroyed by itself, and has no callbacks of the app's to run.
-    let keyless = join.0.as_str().contains(super::habtm::JOIN_MARK) || (keyless_table(&join_model.table.0) && join_model.primary_key.is_none() && crate::lower::composite_key::declared(join_model).is_none());
-    let destroyed = if keyless { bulk.clone() } else { format!("      {rows}.destroy_all\n") };
-    let remove = if matches!(dependent, Dependent::Destroy) { destroyed.clone() } else { bulk.clone() };
-    // What `build` staged leaves with the others, or the next save would write it (`ingest::has_many_hold`).
-    let staged = if model.methods().any(|m| m.name.as_str() == format!("__build_{n}")) {
-        format!("      @__built_{n} = @__built_{n}.reject {{ |one| records.any? {{ |record| record.equal?(one) }} }} unless @__built_{n}.nil?\n")
-    } else {
-        String::new()
-    };
-    let unstage_all = if staged.is_empty() { String::new() } else { format!("    @__built_{n} = nil\n") };
-    let method = |prefix: &str, remove: &str| {
+/// The source of the methods of a `through:` has_many: the rows that join the records to the owner go, as
+/// `emit::ruby::list_writes` has the owner write them.
+fn through(model: &Model, snapshot: &[Model], assoc: &Association) -> Option<String> {
+    let Association::HasMany { name: n, .. } = assoc else { return None };
+    plain_join(snapshot, model, assoc)?;
+    let owner = model.name.0.as_str();
+    let method = |prefix: &str, how: &str| {
         format!(
-            "  def {prefix}{n}(records)\n    if new_record?\n      self.{n} = {n}.to_a.reject {{ |one| records.any? {{ |record| record.equal?(one) || (!record.new_record? && record.id == one.id) }} }}\n    else\n      ids = records.reject {{ |record| record.new_record? }}.map {{ |record| record.id }}\n{remove}{staged}      @{n}_loaded = false\n      @{hop}_loaded = false\n    end\n    records\n  end\n\n"
+            "  def {prefix}{n}(records)\n    ids = records.reject {{ |record| record.new_record? }}.map {{ |record| record.id }}\n    {owner}.transaction {{ _leave_list(:{n}, records, ids, :{how}) }}\n    records\n  end\n\n"
         )
     };
-    let delete = method(DELETE, &remove);
-    let destroy = method(DESTROY, &destroyed);
-    Some(format!(
-        "{delete}{destroy}  def {DELETE_ALL}{n}\n    records = {n}.to_a\n{unstage_all}    if new_record?\n      self.{n} = []\n    else\n      ids = records.map {{ |record| record.id }}\n{bulk}      @{n}_loaded = false\n      @{hop}_loaded = false\n    end\n    records.length\n  end\n\n  \
-         def {DESTROY_ALL}{n}\n    removed = {DESTROY}{n}({n}.to_a)\n{unstage_all}    removed\n  end\n\n  \
-         def {APPEND}{n}(records)\n    if new_record?\n      self.{n} = {n}.to_a + records\n      return {n}.to_a\n    end\n    saved = true\n    {owner}.transaction do\n      records.each do |record|\n        if (record.new_record? || record.changed?) && !record.save\n          saved = false\n        else\n          join = {j}.new\n          join.{owner_fk} = id\n{set_type}          join.{source_fk} = record.id\n          join.save!\n        end\n      end\n      raise ActiveRecord::Rollback unless saved\n    end\n    @{n}_loaded = false\n    @{hop}_loaded = false\n    return nil unless saved\n    {n}.to_a\n  end\n\n{}",
-        shared(n)
-    ))
+    Some(format!("{}{}{}", method(DELETE, "delete"), method(DESTROY, "destroy"), by_ids(n)))
 }
 
 /// After `has_many_hold::expand`, whose held records leave with the others.
@@ -225,8 +171,6 @@ pub(crate) fn expand(app: &mut App) {
         return;
     }
     let snapshot = app.models.clone();
-    let schema = &app.schema;
-    let keyless_table = |name: &Symbol| schema.tables.get(name).is_some_and(|t| t.known_keyless && !t.columns.iter().any(|c| c.primary_key));
     let mut signatures: Vec<(ClassId, Symbol, Ty)> = Vec::new();
     for model in &mut app.models {
         let mut inserts: Vec<(usize, Vec<ModelBodyItem>)> = Vec::new();
@@ -242,11 +186,7 @@ pub(crate) fn expand(app: &mut App) {
             }
             // Only an app model: a gem's has no table this can name.
             let Some(target_model) = snapshot.iter().find(|m| &m.name == target) else { continue };
-            let source = if hop.is_some() {
-                through(model, &snapshot, assoc, target_model, &keyless_table)
-            } else {
-                direct(model, assoc, target_model)
-            };
+            let source = if hop.is_some() { through(model, &snapshot, assoc) } else { direct(model, assoc, target_model) };
             let Some(source) = source else { continue };
             let Some(mut items) = super::validates_with::ingest_source(&format!("class Generated\n{source}end\n"), &model.name) else { continue };
             // Not the ones nothing calls, except what those called call.
@@ -257,7 +197,6 @@ pub(crate) fn expand(app: &mut App) {
                         || (prefix == DELETE_IDS && has(DELETE))
                         || (prefix == DESTROY_IDS && has(DESTROY))
                         || (prefix == DELETE_ALL && has(CLEAR))
-                        || (prefix == DESTROY && has(DESTROY_ALL))
                 })
             };
             items.retain(|item| matches!(item, ModelBodyItem::Method { method, .. } if wanted(method.name.as_str())));
@@ -269,7 +208,6 @@ pub(crate) fn expand(app: &mut App) {
                     Some(DELETE_ALL) => Ty::Int,
                     // The reader's own.
                     Some(CLEAR) => Ty::Untyped,
-                    Some(APPEND) => Ty::Union { variants: vec![records.clone(), Ty::Nil].into() },
                     _ => records.clone(),
                 };
                 let given = match has_prefix(method.name.as_str(), n) {
@@ -281,6 +219,17 @@ pub(crate) fn expand(app: &mut App) {
                     model.name.clone(),
                     method.name.clone(),
                     Ty::Fn(Box::new(FnTy { params: params.into(), block: None, ret: ret.into(), effects: Default::default() })),
+                ));
+            }
+            if hop.is_some() {
+                // The runtime's (`connection.rb`), which the analyzer does not read. One for every list of the model.
+                let several = || Ty::Array { elem: Ty::Untyped.into() };
+                let given = [("name", Ty::Sym), ("records", several()), ("ids", several()), ("how", Ty::Sym)];
+                let params = given.map(|(name, ty)| Param { name: Symbol::from(name), ty: ty.into(), kind: ParamKind::Required }).to_vec();
+                signatures.push((
+                    model.name.clone(),
+                    Symbol::from("_leave_list"),
+                    Ty::Fn(Box::new(FnTy { params: params.into(), block: None, ret: Ty::Int.into(), effects: Default::default() })),
                 ));
             }
             inserts.push((index + 1, items));

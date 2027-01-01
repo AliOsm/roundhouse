@@ -7264,7 +7264,8 @@ pub(crate) fn apply_through_assoc_lowering(lcs: &mut [LibraryClass], app: &App) 
                 let unset_key = crate::lower::model_to_library::fk_sentinel(model, &edge.owner_attr);
                 through_one_reader_body(name, &edge.owner_attr, unset_key, relation)
             } else {
-                through_reader_body(name, relation)
+                let holds = model.methods().any(|m| m.name.as_str() == format!("__hold_{name}"));
+                through_reader_body(name, relation, holds)
             };
         }
     }
@@ -7621,8 +7622,9 @@ fn through_owner_type_predicate(table: &str, as_interface: &Option<Symbol>, owne
 /// what Rails does to a loaded relation.
 ///
 /// The relation knows whose list it is (`_inversed_from`): it creates
-/// only while its owner is saved.
-fn through_reader_body(name: &Symbol, relation: Expr) -> Expr {
+/// only while its owner is saved. After its rows come the records the
+/// owner holds for its save, when it `holds` any (`ingest::has_many_hold`).
+fn through_reader_body(name: &Symbol, relation: Expr, holds: bool) -> Expr {
     let span = Span::synthetic;
     // Last in the chain, after any scope graft: the scope's conditions
     // belong to the QUERY, and this hands the finished relation the
@@ -7646,7 +7648,7 @@ fn through_reader_body(name: &Symbol, relation: Expr) -> Expr {
             parenthesized: true,
         },
     );
-    Expr::new(
+    let listed = Expr::new(
         span(),
         ExprNode::Send {
             recv: Some(preloaded),
@@ -7655,6 +7657,19 @@ fn through_reader_body(name: &Symbol, relation: Expr) -> Expr {
                 Expr::new(span(), ExprNode::SelfRef),
                 Expr::new(span(), ExprNode::Lit { value: Literal::Sym { value: name.clone() } }),
             ],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    if !holds {
+        return listed;
+    }
+    Expr::new(
+        span(),
+        ExprNode::Send {
+            recv: Some(listed),
+            method: Symbol::from("_with_held"),
+            args: vec![Expr::new(span(), ExprNode::Ivar { name: Symbol::from(format!("__held_{name}")) })],
             block: None,
             parenthesized: true,
         },
