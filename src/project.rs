@@ -6207,7 +6207,77 @@ fn target_files_inner(
         let files = ensure_static_assets(files, target, app);
         ensure_e2e(files, target)
     };
-    Ok(with_sidekiq_readme(ensure_readme(files, target), target, app))
+    let mut files = with_sidekiq_readme(ensure_readme(files, target), target, app);
+    if target == BuildTarget::Spinel {
+        name_program_after_app(&mut files, app);
+    }
+    Ok(files)
+}
+
+/// What the Spinel binary and its compile root are called: `GlobalID.app`'s name with underscores (`MyApp` → `my_app`),
+/// or the scaffold's `blog` where the app names no `Rails::Application`.
+fn program_name(app: &App) -> String {
+    let named = app.rails_application.iter().flat_map(|c| c.methods()).find(|m| m.name.as_str() == "global_id_app");
+    let name = match named.map(|m| &*m.body.node) {
+        Some(crate::expr::ExprNode::Lit { value: crate::expr::Literal::Str { value } }) => value.replace('-', "_"),
+        _ => String::new(),
+    };
+    match name.as_str() {
+        // Not `real_blog`: the published archive and its instructions run `build/bin/blog`.
+        "" | "real_blog" => SCAFFOLD_PROGRAM.to_string(),
+        // Not the bare name: `build/test` and `build/bin` are directories, and `cp` would put the binary inside.
+        "test" | "bin" => format!("{name}_app"),
+        _ if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => name,
+        _ => SCAFFOLD_PROGRAM.to_string(),
+    }
+}
+
+const SCAFFOLD_PROGRAM: &str = "blog";
+
+/// `line` with the scaffold's program paths (`build/bin/blog`, `bin/blog.rb`, `build/blog`, `$(BUILD)/blog`) renamed.
+fn rename_program(line: &str, name: &str) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find("/blog") {
+        let (head, tail) = (&rest[..at], &rest[at + "/blog".len()..]);
+        // Not a longer path's piece: a Makefile lists the app's own files (`cabin/blog`, `build/blog.css`).
+        let dir = ["bin", "build", "$(BUILD)"].iter().any(|d| head.strip_suffix(d).is_some_and(|before| !before.ends_with(word)));
+        let after = tail.strip_prefix(".rb").unwrap_or(tail);
+        let ends = !after.starts_with(|c| word(c) || c == '/')
+            && !after.strip_prefix('.').is_some_and(|extension| extension.starts_with(word));
+        out.push_str(head);
+        out.push('/');
+        out.push_str(if dir && ends { name } else { SCAFFOLD_PROGRAM });
+        rest = tail;
+    }
+    out + rest
+}
+
+/// Put the app's name where the scaffold's own files say `blog`.
+fn name_program_after_app(files: &mut [(String, String)], app: &App) {
+    // A list, not every file: an app's own source may say `bin/blog`.
+    const NAMING: &[&str] =
+        &["Makefile", "README.md", "SPECIMEN.md", "main.rb", "boot.rb", "bin/blog.rb", "e2e/playwright.config.js"];
+    let name = program_name(app);
+    if name == SCAFFOLD_PROGRAM {
+        return;
+    }
+    for (path, content) in files.iter_mut().filter(|(p, _)| NAMING.contains(&p.as_str())) {
+        // Not a Ruby file's code: boot.rb holds the app's own database paths (`/home/robin/blog.sqlite3`).
+        let comments_only = path.ends_with(".rb");
+        *content = content
+            .split_inclusive('\n')
+            .map(|line| if comments_only && !line.trim_start().starts_with('#') { line.to_string() } else { rename_program(line, &name) })
+            .collect();
+        if path == "README.md" {
+            *content = content.replace("Running it serves the blog on", &format!("Running it serves `{name}` on"));
+        }
+        if path == "bin/blog.rb" {
+            *path = format!("bin/{name}.rb");
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
 }
 
 /// Targets whose archives ship the Playwright e2e suite under `e2e/`
@@ -9322,7 +9392,7 @@ fn apply_postgresql_tree(files: &mut Vec<(String, String)>, app: &App, target: R
             ("    path = Main.default_db_path\n", SERVER_POSTGRESQL),
             (CONNECT_SQLITE, &connect_postgresql),
             (
-                "        puts \"  SQLite file: BLOG_DB env, else config/database.yml for RAILS_ENV, else storage/development.sqlite3\"\n",
+                "        puts \"  SQLite file: DATABASE_PATH env (BLOG_DB, the older name, wins), else config/database.yml for RAILS_ENV, else storage/development.sqlite3\"\n",
                 "        puts \"  PostgreSQL: DATABASE_URL env, else libpq's PG* variables\"\n",
             ),
         ],
@@ -24191,6 +24261,20 @@ mod tests {
              require_relative \"fixtures/articles\"\n\
              require \"stringio\"\n"
         );
+    }
+
+    #[test]
+    fn only_the_programs_own_paths_are_renamed() {
+        for (line, renamed) in [
+            ("build: $(BUILD)/blog\n", "build: $(BUILD)/ledger\n"),
+            ("$(BUILD)/blog: bin/blog.rb x", "$(BUILD)/ledger: bin/ledger.rb x"),
+            ("# `build/bin/blog`, copied to `build/blog`.", "# `build/bin/ledger`, copied to `build/ledger`."),
+            ("./build/bin/blog\n", "./build/bin/ledger\n"),
+            ("cabin/blog admin/blog", "cabin/blog admin/blog"),
+            ("app/build/blog.css build/blog_posts.js bin/blog/x", "app/build/blog.css build/blog_posts.js bin/blog/x"),
+        ] {
+            assert_eq!(super::rename_program(line, "ledger"), renamed);
+        }
     }
 
     /// The full reshaping on a synthetic miniature of the spinel set:
