@@ -292,6 +292,53 @@ end
     assert!(out.contains("context.link_to(__delegate_arg0, __delegate_arg1)"), "got:\n{out}");
 }
 
+/// One whose own calls pass keywords and a block has no shape of its own, and a view's helpers are lowered from the
+/// declaration (campfire's `Messages::AttachmentPresentation`). A call of the name elsewhere is no reason to write it out.
+#[test]
+fn a_call_elsewhere_does_not_write_out_a_delegation_to_a_view_context() {
+    let helper = r#"class Filter
+  attr_reader :context
+
+  def initialize(context:) = @context = context
+
+  def render
+    link_to("/books", class: "card") { tag.div("Emma", class: "title") }
+  end
+
+  private
+    delegate :tag, :link_to, to: :context
+end
+"#;
+    let of = |files| {
+        let app = ingest_app_from_tree(files).expect("ingest");
+        ruby::emit_library(&app).iter().find(|f| f.path.ends_with("filter.rb")).map(|f| f.content.clone()).expect("filter.rb")
+    };
+    let alone = of(tree(helper));
+    let mut files = tree(helper);
+    files.insert(
+        PathBuf::from("app/services/desk.rb"),
+        b"class Desk\n  def label(printer)\n    [printer.link_to(1, 2, 3), printer.tag(:book)]\n  end\nend\n".to_vec(),
+    );
+    let beside = of(files);
+    assert_eq!(alone, beside);
+    assert!(!beside.contains("*__args"), "got:\n{beside}");
+}
+
+/// mission_control-jobs' `Queues`, beside another class whose `each` takes an argument.
+#[test]
+fn an_each_called_with_an_argument_elsewhere_still_yields_in_an_enumerable() {
+    let mut files = tree("class Filter\n  include Enumerable\n\n  attr_reader :cards\n\n  delegate :each, :size, to: :cards\n\n  def initialize(cards) = @cards = cards\nend\n");
+    files.insert(
+        PathBuf::from("app/services/desk.rb"),
+        b"class Desk\n  def label(drawer)\n    drawer.each(2) { |card| card }\n    drawer.size(3)\n  end\nend\n".to_vec(),
+    );
+    let app = ingest_app_from_tree(files).expect("ingest");
+    let out = ruby::emit_library(&app).iter().find(|f| f.path.ends_with("filter.rb")).map(|f| f.content.clone()).expect("filter.rb");
+    assert!(!out.contains("def each(*"), "got:\n{out}");
+    // A name no Enumerable method has is widened as elsewhere.
+    assert!(out.contains("def size(*__args"), "got:\n{out}");
+}
+
 #[test]
 fn a_delegate_to_methods_with_required_or_optional_arguments_is_left_alone() {
     let mut files = tree("");

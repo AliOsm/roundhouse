@@ -282,10 +282,10 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
             if batch.is_empty() {
                 break;
             }
-            let features_ref = app_features.get_or_insert_with(|| super::source_gems::scan_app_features(vfs, dir));
             let mut next_wave: Vec<String> = Vec::new();
             for owner in &batch {
                 let Some(deps) = lock.spec_deps.get(owner.as_str()) else { continue };
+                let features_ref = app_features.get_or_insert_with(|| super::source_gems::scan_app_features(vfs, dir));
                 let Ok(resolved) = super::source_gems::resolve_with(vfs, dir, lock, &roots, features_ref, std::slice::from_ref(owner), true) else {
                     continue;
                 };
@@ -296,6 +296,8 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
                         scan_gem_refs(&text, &mut gem_consts, &mut gem_requires);
                     }
                 }
+                // Not the gem's entry alone for a dependency walked next: what this one requires of it loads too.
+                features_ref.require(gem_requires.iter().cloned());
                 let mut try_admit_dep = |path: &str, is_required: bool| {
                     if !is_required && ported.contains(path) {
                         return;

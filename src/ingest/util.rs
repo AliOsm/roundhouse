@@ -1322,7 +1322,7 @@ pub(super) fn slice_has_blank_line(bytes: &[u8], from: usize, to: usize) -> bool
 /// request, which means it takes the whole tree's boot with it, not one
 /// route. It contributes nothing either way: every member the app calls
 /// through it is qualified to `ActionView::ViewHelpers.<name>` at emit
-/// (`emit::ruby::library::is_framework_view_helper`).
+/// (`emit::ruby::view_helpers`).
 ///
 /// `ActionView::RecordIdentifier` is the same story for `dom_id` /
 /// `dom_class`: models, presenters and broadcasters mix it in to name a

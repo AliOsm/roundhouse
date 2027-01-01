@@ -29,12 +29,10 @@
 //! in the same file, so that declaration stays in `LibraryClass::calls`,
 //! visible, exactly as it is today.
 //!
-//! The limitation that leaves: a declaration in a BASE class whose only
-//! argument-passing callers are subclasses reads as zero-arg here.
-//! campfire has no such case — `ActionText::Content::Filter`'s
-//! `fragment` is a reader on both sides — and closing it properly means
-//! the arity coming from the TARGET's own signature rather than from
-//! call sites.
+//! A call elsewhere in the app that passes what those calls do not (from a
+//! subclass, from outside, or through an alias) widens the forwarder to one
+//! that hands on all it is given (`instance_shape`), which the strict targets
+//! report.
 
 #[path = "delegate_declarations.rs"]
 pub(crate) mod declarations;
@@ -455,6 +453,10 @@ fn lower_library_class_delegates(
         expr.node.for_each_child(&mut |child| found |= raises_no_method_error(child));
         found
     }
+    if !app.library_classes.iter().any(|lc| lc.calls().any(is_delegate_declaration)) {
+        return;
+    }
+    let app_calls = declarations::calls_in_app(app);
     let methods: Vec<_> = app.library_classes.iter().flat_map(|class| class.methods().map(move |method| (&class.name, method)))
         .chain(app.models.iter().flat_map(|model| model.methods().map(move |method| (&model.name, method)))).collect();
     let query_delegates: crate::det::HashSet<_> = app.library_classes.iter().filter(|class| class.calls().any(declarations::declares_query_override)).map(|class| &class.name)
@@ -520,14 +522,14 @@ fn lower_library_class_delegates(
             if !lc.calls().any(fixed) {
                 continue;
             }
-            let methods = expand_delegates_with(lc, false, concern_class_shapes.get(&lc.name), fixed);
+            let methods = expand_delegates_with(lc, false, concern_class_shapes.get(&lc.name), &app_calls, fixed);
             if !methods.is_empty() {
                 generated.push((i, methods));
             }
             continue;
         }
         let is_enumerable = enumerable.contains(&lc.name);
-        let methods = expand_delegates_with(lc, is_enumerable, None, |_| true);
+        let methods = expand_delegates_with(lc, is_enumerable, None, &app_calls, |_| true);
         if !methods.is_empty() {
             generated.push((i, methods));
         }
@@ -601,7 +603,8 @@ fn record_synthesis_failure(delegates: &[Delegation], diags: &[crate::diagnostic
 /// with the result).
 pub(crate) fn expand_delegates_in_class(lc: &mut LibraryClass) -> Vec<MethodDef> {
     let enumerable = lc.includes().any(|m| m.0.as_str() == "Enumerable");
-    expand_delegates_with(lc, enumerable, None, |_| true)
+    // No app to read: `controller_delegates` and `lower_delegates` have expanded what an app's calls widen.
+    expand_delegates_with(lc, enumerable, None, &declarations::CallsWithArguments::default(), |_| true)
 }
 
 fn delegate_target_class(value: &Expr, resolver: &crate::analyze::ConstResolver) -> Option<crate::ident::ClassId> {
@@ -664,6 +667,7 @@ fn expand_delegates_with(
     lc: &mut LibraryClass,
     enumerable: bool,
     class_shapes: Option<&crate::det::HashMap<String, Option<usize>>>,
+    app_calls: &declarations::CallsWithArguments,
     only: impl Fn(&Expr) -> bool,
 ) -> Vec<MethodDef> {
     // Enumerable calls `each` with a block, a call no source site of the class shows; a delegate replacing one of
@@ -685,6 +689,7 @@ fn expand_delegates_with(
         &[],
         implicit_block,
         nil_errors,
+        app_calls,
     );
     // By identity: two calls may be written at one place.
     let consumed: Vec<usize> = lc.calls().enumerate()
@@ -707,6 +712,7 @@ pub(super) fn expand_delegates<'a, C: std::borrow::Borrow<Expr>>(
     sources: &[crate::span::SourceFile],
     implicit_block: &[&str],
     nil_errors: bool,
+    app_calls: &declarations::CallsWithArguments,
 ) -> Vec<MethodDef> {
     let own: Vec<&MethodDef> = methods.clone().collect();
     let mut called_with_args = names_called_with_arguments(methods.clone(), additional_method_bodies);
@@ -730,7 +736,8 @@ pub(super) fn expand_delegates<'a, C: std::borrow::Borrow<Expr>>(
         sources,
     )
     .with_class_called_with_args(&class_called_with_args)
-    .with_class_shapes(class_shapes);
+    .with_class_shapes(class_shapes)
+    .with_app_calls(app_calls, implicit_block);
     let delegates = take_delegate_decls_from_calls(unknown_calls, &mut eligibility);
     if delegates.is_empty() {
         return Vec::new();

@@ -709,6 +709,10 @@ mod auto_source_gem;
 mod gem_autoload_helper_contract;
 #[path = "emit_and_run/gem_autoload_helper.rs"]
 mod gem_autoload_helper;
+#[path = "support/gem_requires_gem.rs"]
+mod gem_requires_gem_contract;
+#[path = "emit_and_run/gem_requires_gem.rs"]
+mod gem_requires_gem;
 #[path = "support/gem_method_require.rs"]
 mod gem_method_require_contract;
 #[path = "emit_and_run/gem_method_require.rs"]
@@ -22946,10 +22950,17 @@ mod route_record_to_param;
 mod module_factory;
 #[path = "support/rack_escape_html.rs"]
 mod rack_escape_html;
+#[path = "support/rack_utils_port.rs"]
+mod rack_utils_port;
 
 #[test]
 fn rack_escape_html_runs_with_the_rack_gem() {
     rack_escape_html::app().run_ruby(rack_escape_html::ASSERTIONS).assert_passes();
+}
+
+#[test]
+fn rack_utils_port_runs_with_the_rack_gem() {
+    rack_utils_port::app().run_ruby(rack_utils_port::ASSERTIONS).assert_passes();
 }
 
 #[path = "emit_and_run/spinel_unknown_gem.rs"]
@@ -26169,6 +26180,10 @@ mod delegate_class;
 mod plain_attr_app;
 #[path = "emit_and_run/plain_attr.rs"]
 mod plain_attr;
+#[path = "support/delegated_alias_app.rs"]
+mod delegated_alias_app;
+#[path = "emit_and_run/delegated_alias.rs"]
+mod delegated_alias;
 #[path = "support/reopened_mixins_app.rs"]
 mod reopened_mixins_app;
 #[path = "emit_and_run/reopened_mixins.rs"]

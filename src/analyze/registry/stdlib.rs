@@ -1029,11 +1029,34 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     let q_pair = Ty::Tuple {
         elems: vec![Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }, Ty::Float].into(),
     };
+    let query_val = Ty::Union {
+        variants: vec![
+            Ty::Str,
+            Ty::Array { elem: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }) },
+            Ty::Nil,
+        ]
+        .into(),
+    };
+    let parsed_query = Ty::Hash {
+        key: std::sync::Arc::new(Ty::Str),
+        value: std::sync::Arc::new(query_val),
+    };
+    let nested_query = Ty::Hash {
+        key: std::sync::Arc::new(Ty::Str),
+        value: std::sync::Arc::new(Ty::Untyped),
+    };
     register_stdlib_class(classes, "Rack::Utils", &[
+        ("status_code", Ty::Int),
         ("q_values", Ty::Array { elem: std::sync::Arc::new(q_pair) }),
         ("select_best_encoding", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
         ("unescape_path", Ty::Str),
         ("escape_html", Ty::Str),
+        ("escape", Ty::Str),
+        ("unescape", Ty::Str),
+        ("parse_query", parsed_query),
+        ("parse_nested_query", nested_query),
+        ("build_query", Ty::Str),
+        ("secure_compare", Ty::Bool),
     ], &[]);
     // `Rack::BodyProxy`, ported into `runtime/ruby/rack_body_proxy.rb` (the rack gem's own on the ruby family): the
     // body a middleware hands up, its block run once the server closes it.
@@ -1379,11 +1402,27 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("Rack::Multipart::Error", "StandardError"),
         ("Rack::Multipart::MultipartPartLimitError", "Errno::EMFILE"),
         ("Rack::Multipart::MultipartTotalPartLimitError", "StandardError"),
+        // rack 3.2's `Rack::QueryParser` error classes (each includes `Rack::BadRequest`)
+        // and Rack's standard `Rack::Utils::*` aliases. Registered as class entries rather
+        // than `Rack::Utils.constants` so `rescue`, `is_a?` narrowing (`const_to_ty`), and
+        // subclassing all resolve cleanly without redundant constant-table duplication.
+        ("Rack::QueryParser::ParameterTypeError", "TypeError"),
+        ("Rack::QueryParser::InvalidParameterError", "ArgumentError"),
+        ("Rack::QueryParser::QueryLimitError", "RangeError"),
+        ("Rack::QueryParser::ParamsTooDeepError", "Rack::QueryParser::QueryLimitError"),
+        ("Rack::Utils::ParameterTypeError", "Rack::QueryParser::ParameterTypeError"),
+        ("Rack::Utils::InvalidParameterError", "Rack::QueryParser::InvalidParameterError"),
+        ("Rack::Utils::ParamsTooDeepError", "Rack::QueryParser::QueryLimitError"),
     ] {
         register_stdlib_class(classes, exc, &[], &exception_surface);
         classes.entry(ClassId(Symbol::from(exc))).or_default().parent =
             Some(ClassId(Symbol::from(parent)));
     }
+    // `Rack::QueryParser` — class owning Rack 3's query-parser error hierarchy.
+    // Kept with `is_module = false` (a class in Rack) and `gem_boundary = false`
+    // (avoiding the `via_undeclared` subclass escape hatch); constructing or
+    // subclassing it is refused in `diagnostics::query_parser_uses` and `send.rs`.
+    classes.entry(ClassId(Symbol::from("Rack::QueryParser"))).or_default();
     // `Rack::BadRequest` — marker module included by Rack 3's multipart and
     // query-parser errors (`rescue Rack::BadRequest => error`).
     register_stdlib_class(classes, "Rack::BadRequest", &[], &exception_surface);
@@ -1405,6 +1444,13 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         "Rack::Multipart::BoundaryTooLongError",
         "Rack::Multipart::MultipartPartLimitError",
         "Rack::Multipart::MultipartTotalPartLimitError",
+        "Rack::QueryParser::ParameterTypeError",
+        "Rack::QueryParser::InvalidParameterError",
+        "Rack::QueryParser::QueryLimitError",
+        "Rack::QueryParser::ParamsTooDeepError",
+        "Rack::Utils::ParameterTypeError",
+        "Rack::Utils::InvalidParameterError",
+        "Rack::Utils::ParamsTooDeepError",
     ] {
         classes
             .entry(ClassId(Symbol::from(exc)))
