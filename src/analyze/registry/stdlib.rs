@@ -836,6 +836,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         base.class_methods.entry(Symbol::from("log_arguments=")).or_insert(Ty::Nil);
     }
     {
+        let jobs = classes.entry(ClassId(Symbol::from("ActiveJob"))).or_default();
+        jobs.is_module = true;
+        jobs.class_methods.entry(Symbol::from("perform_all_later")).or_insert(Ty::Nil);
+    }
+    {
         let delivery = classes.entry(ClassId(Symbol::from("ActionMailer::MailDeliveryJob"))).or_default();
         delivery.parent = Some(ClassId(Symbol::from("ActiveJob::Base")));
     }

@@ -21605,6 +21605,10 @@ fn apply_datetime_text_cast_lowering(lcs: &mut [LibraryClass], app: &App) {
         for m in lc.methods_mut() {
             let params = m.name_span.is_synthetic() && matches!(m.params.as_slice(), [p] if p.name.as_str() == "p");
             cast_datetime_text(&mut m.body, &columns, params);
+            // A required column's too: `created_at = ActiveSupport.db_now` hands it text, which Spinel refuses of a `Time`.
+            if m.receiver == MethodReceiver::Instance && m.name.as_str().strip_suffix('=').is_some_and(|c| columns.contains_key(&Symbol::from(c))) {
+                widen_cast_writer_signature(m);
+            }
         }
     }
 }

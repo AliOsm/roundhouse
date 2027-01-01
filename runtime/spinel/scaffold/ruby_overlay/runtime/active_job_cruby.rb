@@ -119,6 +119,11 @@ module ActiveJob
     nil
   end
 
+  def self.perform_all_later(*jobs)
+    jobs.flatten.each { |job| job.enqueue_in_bulk }
+    nil
+  end
+
   def self.wake_drainer
     return nil unless @serving
     start_drainer if @drain_pid != Process.pid
@@ -980,7 +985,7 @@ module ActiveJob
 
     def _rh_run_job_callbacks(stage, &core)
       chain = self.class.rh_callbacks_as_written(stage)
-      return core.call if chain.empty?
+      return core.call if chain.empty? || (stage == :enqueue && @_rh_in_bulk)
 
       res = nil
       halted = false
@@ -1016,6 +1021,14 @@ module ActiveJob
 
     def run_callbacks(kind, &core)
       %i[enqueue perform].include?(kind) ? _rh_run_job_callbacks(kind, &core) : super
+    end
+
+    def enqueue_in_bulk
+      @_rh_in_bulk = true
+      enqueue
+      nil
+    ensure
+      @_rh_in_bulk = false
     end
 
     def enqueue(options = {})

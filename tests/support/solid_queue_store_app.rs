@@ -111,7 +111,7 @@ pub fn limited() -> emit_and_run::Overlay {
         .write("app/jobs/worker.rb", "class Worker < ApplicationJob\n  limits_concurrency to: 2, key: ->(name) { @tag = name; name }, group: ->(*) { @tag.upcase }, on_conflict: :discard\n\n  def perform(name)\n    Article.create!(title: name, body: \"written by a job\")\n  end\nend\n")
         .write(
             "app/models/limits.rb",
-            "class Limits\n  def self.workers\n    Worker.perform_later(\"w\")\n    Worker.perform_later(\"w\")\n    Worker.perform_later(\"w\")\n  end\n\n  def self.discarded\n    PathJob.perform_later(\"/1\")\n    PathJob.perform_later(\"/1\")\n    PathJob.perform_later(\"/2\")\n  end\n\n  def self.cards\n    article = Article.create!(title: \"A\", body: \"a body long enough\")\n    CardJob.perform_later(article)\n    CardJob.perform_later(article)\n    CardJob.perform_later(article)\n    article.id\n  end\n\n  def self.named\n    NamedJob.perform_later(name: \"n\", loud: true)\n    NamedJob.perform_later(name: \"n\")\n    ChildJob.perform_later(name: \"n\")\n    NamedJob.set(wait: 1.hour).perform_later(name: \"n\")\n  end\nend\n",
+            "class Limits\n  def self.bulk\n    ActiveJob.perform_all_later(%w[/b /b /c].map { |path| PathJob.new(path) })\n  end\n\n  def self.workers\n    Worker.perform_later(\"w\")\n    Worker.perform_later(\"w\")\n    Worker.perform_later(\"w\")\n  end\n\n  def self.discarded\n    PathJob.perform_later(\"/1\")\n    PathJob.perform_later(\"/1\")\n    PathJob.perform_later(\"/2\")\n  end\n\n  def self.cards\n    article = Article.create!(title: \"A\", body: \"a body long enough\")\n    CardJob.perform_later(article)\n    CardJob.perform_later(article)\n    CardJob.perform_later(article)\n    article.id\n  end\n\n  def self.named\n    NamedJob.perform_later(name: \"n\", loud: true)\n    NamedJob.perform_later(name: \"n\")\n    ChildJob.perform_later(name: \"n\")\n    NamedJob.set(wait: 1.hour).perform_later(name: \"n\")\n  end\nend\n",
         )
 }
 
@@ -142,6 +142,9 @@ check("inherited", Article.order(:id).to_a.last(2).map(&:title).sort, ["child n"
 Limits.workers
 check("a job named Worker", column.call("SELECT concurrency_key FROM solid_queue_jobs WHERE class_name = 'Worker'"), "W/w W/w")
 check("workers ran", store.drain, 2)
+Limits.bulk
+check("sent together", column.call("SELECT concurrency_key FROM solid_queue_jobs WHERE class_name = 'PathJob'"), "PathJob//b PathJob//c")
+check("sent together ran", [store.drain, count.call("failed_executions")], [2, 1])
 
 # A slot that was never given back is free once its duration has passed.
 db.execute("UPDATE solid_queue_semaphores SET value = 0, expires_at = '2026-01-01 00:00:00.000000'")
