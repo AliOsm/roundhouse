@@ -953,6 +953,8 @@ end
   def show
     orig = ActionDispatch::ContentSecurityPolicy.new
     orig.script_src :self, +"https://cdn.example"
+    orig.style_src :self
+    orig.img_src :self
     orig.report_uri +"/csp-report"
     copy = orig.clone
     if (s = copy.directives["script-src"]) && (v = s[1])
@@ -961,7 +963,7 @@ end
     if (r = copy.directives["report-uri"]) && (u = r[0])
       u << "/mutated"
     end
-    render plain: "#{orig.build(self)}|#{copy.build(self)}"
+    render plain: "#{orig.build(self)}|#{copy.build(self)}|#{orig.build(self, "abc")}|#{orig.build(nil, "abc")}"
   end
 end
 "##,
@@ -979,7 +981,7 @@ end
 const GUARDED_EXPECTED: &str = "/base_guarded => 200 nil \"base\"\n\
 /api_guarded => 200 \"default-src 'self'\" \"api\"\n\
 /api_csp_guarded => 200 nil \"api-csp\"\n\
-/build_and_clone => 200 \"default-src 'self'\" \"script-src 'self' https://cdn.example; report-uri /csp-report|script-src 'self' https://cdn.example/mutated; report-uri /csp-report/mutated\"\n";
+/build_and_clone => 200 \"default-src 'self'\" \"script-src 'self' https://cdn.example; style-src 'self'; img-src 'self'; report-uri /csp-report|script-src 'self' https://cdn.example/mutated; style-src 'self'; img-src 'self'; report-uri /csp-report/mutated|script-src 'self' https://cdn.example 'nonce-abc'; style-src 'self' 'nonce-abc'; img-src 'self'; report-uri /csp-report|script-src 'self' https://cdn.example 'nonce-abc'; style-src 'self' 'nonce-abc'; img-src 'self'; report-uri /csp-report\"\n";
 
 /// A concern's `content_security_policy(false) if respond_to?(:content_security_policy)`
 /// disables CSP on `ActionController::Base` and on `ActionController::API` that

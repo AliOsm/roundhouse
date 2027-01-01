@@ -360,7 +360,7 @@ module ActionDispatch
     end
 
     def build(context = nil, nonce = nil, nonce_directives = nil)
-      build_in(context, nonce, nonce_directives.nil? ? [] : nonce_directives)
+      build_in(context, nonce, nonce_directives.nil? ? ["script-src", "style-src"] : nonce_directives)
     end
 
     # A source a controller's `content_security_policy` block gave as a lambda: Rails runs it in the controller as it

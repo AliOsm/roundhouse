@@ -213,8 +213,17 @@ end
 ctl.val = :unsafe_eval
 build_pol = ActionDispatch::ContentSecurityPolicy.new
 build_pol.script_src :self, ActionDispatch::ContentSecurityPolicy.dynamic_source(0)
-raise "build(ctl)" unless build_pol.build(ctl) == "script-src 'self' 'unsafe-eval'"
-raise "build(ctl, nonce, dirs)" unless build_pol.build(ctl, "n1", ["script-src"]) == "script-src 'self' 'unsafe-eval' 'nonce-n1'"
+build_pol.style_src :self
+build_pol.img_src :self
+raise "build(ctl)" unless build_pol.build(ctl) == "script-src 'self' 'unsafe-eval'; style-src 'self'; img-src 'self'"
+raise "build(ctl, nonce)" unless build_pol.build(ctl, "abc") == "script-src 'self' 'unsafe-eval' 'nonce-abc'; style-src 'self' 'nonce-abc'; img-src 'self'"
+raise "build(ctl, nonce, dirs)" unless build_pol.build(ctl, "n1", ["script-src"]) == "script-src 'self' 'unsafe-eval' 'nonce-n1'; style-src 'self'; img-src 'self'"
+
+static_nonce_pol = ActionDispatch::ContentSecurityPolicy.new
+static_nonce_pol.script_src :self
+static_nonce_pol.style_src :self
+static_nonce_pol.img_src :self
+raise "build(nil, nonce)" unless static_nonce_pol.build(nil, "abc") == "script-src 'self' 'nonce-abc'; style-src 'self' 'nonce-abc'; img-src 'self'"
 
 orig = ActionDispatch::ContentSecurityPolicy.new
 orig.script_src :self, +"https://cdn.example"
