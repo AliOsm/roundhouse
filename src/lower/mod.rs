@@ -1339,7 +1339,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("create_rows");
     diags.extend(create_block::apply_create_block_inline_for(app, target.has_runtime_relation()));
     ran!("create_block");
-    diags.extend(params_merge::apply_params_merge_lowering(app));
+    diags.extend(params_merge::apply_params_merge_lowering(app, target));
     ran!("params_merge");
     params_permit::apply_keyed_calls_on_parameters(app);
     ran!("params_keyed_calls");
