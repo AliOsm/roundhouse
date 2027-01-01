@@ -38,7 +38,7 @@ const CONCERN: &str = "module Pagination
 end
 ";
 
-const VIEW: &str = "<% if @pagy.last > 1 %>\n  <%== @pagy.series_nav %>\n<% end %>\n<%= @pagy.info_tag %>\n<p><%= @pagy.count %> / <%= @pagy.page %> / <%= @pagy.limit %> / <%= @pagy.next %></p>\n<% @articles.each do |article| %>\n  <%= article.title %>\n<% end %>\n";
+const VIEW: &str = "<% if @pagy.last > 1 %>\n  <%== @pagy.series_nav %>\n<% end %>\n<%= @pagy.info_tag %>\n<p><%= @pagy.count %> / <%= @pagy.page %> / <%= @pagy.limit %> / <%= @pagy.in %> / <%= @pagy.next %></p>\n<% @articles.each do |article| %>\n  <%= article.title %>\n<% end %>\n";
 
 fn tree(lock: Option<&str>, extra: &[(&str, &str)]) -> HashMap<PathBuf, Vec<u8>> {
     let mut files: Vec<(String, String)> = vec![
@@ -160,7 +160,6 @@ fn the_pagy_object_offers_what_the_runtime_models_and_nothing_else() {
     // Not on the object: refused as an unknown method on Pagy.
     for (view_line, method) in [
         ("<%= @pagy.page_url(:next) %>", "page_url"),
-        ("<%= @pagy.in %>", "in"),
         ("<%= @pagy.options %>", "options"),
         ("<%== @pagy.series_nav_js %>", "series_nav_js"),
     ] {
@@ -173,7 +172,7 @@ fn the_pagy_object_offers_what_the_runtime_models_and_nothing_else() {
         );
     }
     // On the object but taking no arguments here: refused, not ignored.
-    for view_line in ["<%== @pagy.series_nav(id: \"nav\") %>", "<%== @pagy.info_tag(item_name: \"posts\") %>"] {
+    for view_line in ["<%== @pagy.series_nav(id: \"nav\") %>", "<%== @pagy.info_tag(item_name: \"posts\") %>", "<%= @pagy.in(1) %>"] {
         let view = format!("{VIEW}{view_line}\n");
         let (path, src) = articles_controller(call);
         let errs = errors(tree(Some(LOCK), &[(path, src.as_str()), ("app/views/articles/index.html.erb", view.as_str())]));
