@@ -66,6 +66,7 @@ fn input(e: &Expr) -> Option<Fact> {
         {
             Some(Fact::Bool(false))
         }
+        N::Ivar { name } if name.as_str() == "distinct" => Some(Fact::Boolean),
         N::Ivar { name } => invariant(name.as_str()),
         N::Const { path }
             if matches!(path.as_slice(), [name]
@@ -423,7 +424,7 @@ fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Resul
     visit(&m.body, &mut |e| {
         let reason = match &*e.node {
             N::Var { name, .. } if Some(name) == removed.as_ref() => "use of a removed argument",
-            N::Ivar { name } if input(e).is_some_and(|f| name.as_str() != "null" || f != Fact::Boolean) => name.as_str(),
+            N::Ivar { name } if input(e).is_some_and(|f| f != Fact::Boolean) => name.as_str(),
             N::Send { method, .. } if (method.as_str() == "select_specs!" && m.name.as_str() != "reselect")
                 || (method.as_str() == "reselect" && m.name.as_str() != "extreme")
                 || (matches!(m.name.as_str(), "extreme" | "extreme_cast_column" | "cast_schema_value")
