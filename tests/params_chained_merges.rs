@@ -133,6 +133,30 @@ const CONTROLLER: &str = r##"class NotesController < ApplicationController
     params.require(:note).permit(:title).reverse_merge(state: "draft")
   end
 
+  def early_params
+    return { "title" => "own" } if params[:note]
+    params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7)
+  end
+
+  def overridden_params = params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7)
+
+  def aliased_params = params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7)
+
+  def without_title(given)
+    given = params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7) if given.nil?
+    given.except(:title)
+  end
+
+  def guarded_params
+    return {} if params[:note].blank?
+    params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7)
+  end
+
+  def unless_given
+    return nil unless params[:note]
+    params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7)
+  end
+
   def merged_params
     params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7)
   end
@@ -173,8 +197,18 @@ fn answers_as_rails(another: &str, answers: &[(&str, &str)]) {
 fn answers_as_rails_but(another: &str, answers: &[(&str, &str)], differ: &[(&str, &str)]) {
     let answers: Vec<(&str, &str)> = ANSWERS.iter().chain(answers).copied().collect();
     let app = |verb: &str| {
-        let routes: String = answers.iter().map(|(action, _)| format!("  {verb} \"/{action}\", to: \"notes#{action}\"\n")).collect();
-        emit_and_run::empty_app()
+        // `own_…` is asked of the subclass.
+        let controller = |action: &str| if action.starts_with("own_") { "own_notes" } else { "notes" };
+        let routes: String =
+            answers.iter().map(|(action, _)| format!("  {verb} \"/{action}\", to: \"{}#{action}\"\n", controller(action))).collect();
+        let mut app = emit_and_run::empty_app();
+        if routes.contains("own_notes#") {
+            app = app.write(
+                "app/controllers/own_notes_controller.rb",
+                "class OwnNotesController < NotesController\n  private\n\n  def overridden_params = { \"title\" => \"own\" }\n\n  def own_params = { \"title\" => \"own\" }\n  alias_method :aliased_params, :own_params\nend\n",
+            );
+        }
+        app
             .write("db/schema.rb", SCHEMA)
             .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
             .write("app/models/user.rb", "class User < ApplicationRecord\nend\n")
@@ -366,6 +400,36 @@ fn the_steps_after_a_reverse_merge_are_taken_in_order() {
     show(Note.new(given.except(:user_id, :ip)))
   end
 
+  def removed_from_a_hash_returned_early = render(plain: early_params.except(:title).to_h.inspect)
+
+  def own_removed = render(plain: overridden_params.except(:title).to_h.inspect)
+
+  def own_removed_through_an_alias = render(plain: aliased_params.except(:title).to_h.inspect)
+
+  def removed_from_a_parameter = render(plain: without_title({ "title" => "own" }).inspect)
+
+  def removed_from_a_matched_hash
+    given = params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7)
+    case { own: { "title" => "own" } }
+    in { own: given }
+      render plain: given.except(:title).inspect
+    end
+  end
+
+  def removed_behind_a_guard = render(plain: [guarded_params.except(:user_id), unless_given.except(:user_id)].map { |h| h.to_h.keys.map(&:to_s).sort }.inspect)
+
+  def removed_in_a_block_of_its_own
+    given = params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7)
+    kept = []
+    [{ "title" => "block" }].each { |given = nil| kept << given.except(:title) }
+    render plain: [given.keys.size, kept].inspect
+  end
+
+  def compacted_parts
+    ["due(1i)", "due(2i)", "due(3i)"].each { |part| params[:note][part] = nil }
+    render plain: params.require(:note).permit(:title, :due).reverse_merge(ip: "i").compact.to_h.keys.sort.inspect
+  end
+
   def sliced_the_last_merge = show(Note.new(params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7).merge(user_id: 8).slice(:title, :user_id)))
 
   def sliced_over_the_client
@@ -418,6 +482,14 @@ fn the_steps_after_a_reverse_merge_are_taken_in_order() {
             ("removed_after_a_compact", r#"["T", "d", nil, nil]"#),
             ("removed_from_a_helper_in_a_local", r#"["T", "d", nil, nil]"#),
             ("removed_from_two_merges_in_a_local", r#"["T", "d", nil, nil]"#),
+            ("removed_from_a_hash_returned_early", r#"{"title" => "own"}"#),
+            ("own_removed", r#"{"title" => "own"}"#),
+            ("own_removed_through_an_alias", r#"{"title" => "own"}"#),
+            ("removed_from_a_parameter", r#"{"title" => "own"}"#),
+            ("removed_from_a_matched_hash", r#"{"title" => "own"}"#),
+            ("removed_behind_a_guard", r#"[["state", "title"], ["state", "title"]]"#),
+            ("removed_in_a_block_of_its_own", r#"[3, [{"title" => "block"}]]"#),
+            ("compacted_parts", r#"["ip", "title"]"#),
             ("sliced_the_last_merge", r#"["T", nil, 8, nil]"#),
             ("sliced_over_the_client", r#"["T", nil, 7, nil]"#),
             ("sliced_a_nil_over_the_client", r#"["T", nil, nil, nil]"#),

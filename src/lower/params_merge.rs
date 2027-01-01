@@ -75,10 +75,12 @@ use crate::ident::{ClassId, Symbol, VarId};
 use crate::span::Span;
 use crate::ty::{FnTy, Ty};
 
+use super::controller_to_library::{alias_methods, descendants};
 use super::controller_to_library::params::{
-    body_tail, collect_specs, helper_spec_map, model_from_params_name, params_source_class, reverse_merge_class, ParamsSpec,
+    collect_specs, helper_spec_map, model_from_params_name, params_source_class, reverse_merge_class, ParamsSpec,
     ParamsSpecs,
 };
+use super::html_safe::every_return;
 
 /// `(callee class, method, parameter index)`.
 type BindKey = (Symbol, Symbol, usize);
@@ -818,7 +820,8 @@ const RUNTIME_ATTRS_SLOTS: &[&str] = &[
 ];
 
 fn convert_attributes_assignments(app: &mut App, specs: &ParamsSpecs, ruby: bool) {
-    for controller in &mut app.controllers {
+    let redefined: Vec<_> = app.controllers.iter().map(|c| redefined_methods(c, &app.controllers)).collect();
+    for (controller, redefined) in app.controllers.iter_mut().zip(&redefined) {
         let actions: Vec<crate::dialect::Action> = controller.actions().cloned().collect();
         let mut helpers: BTreeMap<Symbol, ClassId> = helper_spec_map(&actions, specs)
             .into_iter()
@@ -842,7 +845,8 @@ fn convert_attributes_assignments(app: &mut App, specs: &ParamsSpecs, ruby: bool
             convert_attributes_in(&mut action.body, &helpers, specs);
         }
         if ruby {
-            filter_merged_hashes(controller, &helpers, specs);
+            helpers.retain(|name, _| !redefined.contains(name));
+            filter_merged_hashes(controller, redefined, &helpers, specs);
         }
     }
 }
@@ -944,9 +948,24 @@ impl MergedHashes<'_> {
     }
 }
 
-/// See [`MergedHashes`].
+/// The controller's methods a call may not reach, as the name is defined
+/// again: by a subclass, a later `def` or an alias.
+fn redefined_methods(controller: &crate::dialect::Controller, all: &[crate::dialect::Controller]) -> BTreeSet<Symbol> {
+    let mut names = BTreeSet::new();
+    let mut again: BTreeSet<Symbol> =
+        controller.actions().filter(|action| !names.insert(action.name.clone())).map(|action| action.name.clone()).collect();
+    again.extend(alias_methods(controller).map(|(alias, ..)| alias));
+    for below in descendants(controller, all) {
+        again.extend(below.actions().map(|action| action.name.clone()));
+        again.extend(alias_methods(below).map(|(alias, ..)| alias));
+    }
+    again
+}
+
+/// See [`MergedHashes`]. `redefined`: see [`redefined_methods`].
 fn filter_merged_hashes(
     controller: &mut crate::dialect::Controller,
+    redefined: &BTreeSet<Symbol>,
     helpers: &BTreeMap<Symbol, ClassId>,
     specs: &ParamsSpecs,
 ) {
@@ -954,7 +973,11 @@ fn filter_merged_hashes(
     let merges = MergedHashes { helpers, specs, methods: &none, locals: BTreeSet::new() };
     let methods: BTreeSet<Symbol> = controller
         .actions()
-        .filter(|action| merges.holds(body_tail(&action.body)))
+        .filter(|action| !redefined.contains(&action.name))
+        .filter(|action| {
+            every_return(&action.body, &|value| merges.holds(value) || is_nothing(value))
+                && !every_return(&action.body, &is_nothing)
+        })
         .map(|action| action.name.clone())
         .collect();
     let merges = MergedHashes { methods: &methods, ..merges };
@@ -962,7 +985,20 @@ fn filter_merged_hashes(
         let crate::dialect::ControllerBodyItem::Action { action, .. } = item else {
             continue;
         };
-        let (mut held, mut other) = (BTreeSet::new(), BTreeSet::new());
+        let mut held = BTreeSet::new();
+        // The locals something else is written to as well.
+        let mut other: BTreeSet<Symbol> = action
+            .params
+            .fields
+            .keys()
+            .chain(action.opt_params.iter().map(|(name, _)| name))
+            .chain(action.kw_params.iter().map(|(name, _)| name))
+            .chain(&action.rest_param)
+            .chain(&action.kwrest_param)
+            .chain(&action.block_param)
+            .cloned()
+            .collect();
+        let mut matched = Vec::new();
         walk(&action.body, &mut |e| match &*e.node {
             ExprNode::Assign { target: LValue::Var { name, .. }, value } if merges.holds(value) => {
                 held.insert(name.clone());
@@ -981,11 +1017,29 @@ fn filter_merged_hashes(
                     }
                 }
             }
-            ExprNode::Lambda { params, .. } => other.extend(params.iter().cloned()),
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } => {
+                other.extend(params.iter().chain(rest_param).chain(block_param).chain(block_locals).cloned());
+                other.extend(extra_params.iter().map(|param| param.name.clone()));
+            }
+            ExprNode::CaseMatch { arms, .. } => arms.iter().for_each(|arm| arm.pattern.bound_names(&mut matched)),
+            ExprNode::MatchPredicate { pattern, .. } | ExprNode::MatchRequired { pattern, .. } => {
+                pattern.bound_names(&mut matched);
+            }
             _ => {}
         });
+        other.extend(matched);
         let locals = held.difference(&other).cloned().collect();
         MergedHashes { helpers, specs, methods: &methods, locals }.name_keys_as_held(&mut action.body);
+    }
+}
+
+/// `nil` or `{}`, as a guard returns it (`return {} if params[:note].blank?`):
+/// an `except` answers the same on it with either spelling of a key.
+fn is_nothing(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Nil } => true,
+        ExprNode::Hash { entries, .. } => entries.is_empty(),
+        _ => false,
     }
 }
 

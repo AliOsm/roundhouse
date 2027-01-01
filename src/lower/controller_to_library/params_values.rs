@@ -91,9 +91,17 @@ pub(super) fn compact_method(spec: &ParamsSpec) -> MethodDef {
         .iter()
         .map(|field| format!("    nils.push({:?}) if @{}.nil?\n", field.as_str(), super::params::slot_name(field).as_str()))
         .collect();
+    // The parts of a multiparameter value (`due(1i)`) are keys of their own.
+    let parts = if spec.has_permitted_values() {
+        "    @__rh_permitted_values.each { |key, value| nils.push(key) if value.nil? }\n"
+    } else {
+        ""
+    };
     // Starts with a name no field has, so that the list is one of Strings.
-    let source = format!("class {owner}\n  def compact\n    nils = [\"\"]\n{nils}    self.except(*nils)\n  end\nend\n");
-    let signatures = format!("class {owner}\n  def compact: () -> {owner}\nend\n");
+    let source = format!("class {owner}\n  def compact\n    nils = [\"\"]\n{nils}{parts}    self.except(*nils)\n  end\nend\n");
+    let signatures = format!(
+        "class {owner}\n  @__rh_permitted_values: Hash[String, Roundhouse::ParamValue]\n  def compact: () -> {owner}\nend\n"
+    );
     let mut method = crate::runtime_src::parse_library_with_rbs(source.as_bytes(), &signatures, "<params_compact>")
         .expect("params compact template")
         .into_iter().flat_map(|class| class.into_methods())

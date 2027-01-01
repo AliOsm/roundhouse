@@ -2541,7 +2541,7 @@ pub(crate) fn reverse_merge_class(expr: &Expr, specs: &ParamsSpecs) -> Option<Cl
 
 /// The expression a body returns: the last statement, through nested Seqs
 /// and an explicit `return`.
-pub(crate) fn body_tail(body: &Expr) -> &Expr {
+pub(super) fn body_tail(body: &Expr) -> &Expr {
     match &*body.node {
         ExprNode::Seq { exprs } if !exprs.is_empty() => body_tail(&exprs[exprs.len() - 1]),
         ExprNode::Return { value } => body_tail(value),
