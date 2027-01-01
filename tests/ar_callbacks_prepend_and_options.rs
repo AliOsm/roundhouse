@@ -283,6 +283,8 @@ const EARLY_EXIT_MODEL: &str = r#"class Parent < ApplicationRecord
   before_save -> { return if name == "skip"; EVENTS << "lambda" }
   before_save -> { break if name != "c"; EVENTS << "break" }
   before_save { name == "c" and next EVENTS << "and"; EVENTS << "or" if %w[c halt].include?(name) }
+  before_save { (name == "c" and next EVENTS << "nested") or (name == "b" and EVENTS << "other"); EVENTS << "after" if %w[b c halt].include?(name) }
+  before_save -> { rows = [1, 0, 2]; while (row = rows.shift); (row > 0 or (name == "b" and return) or next) and EVENTS << "row#{row}"; end }
   before_save { |parent| next unless parent.name == "skip"; EVENTS << "record" }
   before_save(prepend: true) { next if name == "skip"; EVENTS << "first" }
   before_save { [1, 2, 3].each { |n| next if n == 2; EVENTS << "each#{n}" } }
@@ -333,15 +335,15 @@ events { Parent.new(name: "c", note: "n").save }
 
 /// What Rails 8.1.4 prints for the probe.
 const EARLY_EXIT_ANSWERS: &str = "nil
-true init validation validation2 first save lambda each1 each3 created public last
-true init validation2 record each1 each3 created last
-false init validation validation2 first save lambda or each1 each3
-true validation2 record each1 each3 last
-true validation2 first lambda each1 each3 update public last
+true init validation validation2 first save lambda row1 row2 each1 each3 created public last
+true init validation2 row1 row2 record each1 each3 created last
+false init validation validation2 first save lambda or after row1 row2 each1 each3
+true validation2 row1 row2 record each1 each3 last
+true validation2 first lambda other after row1 each1 each3 update public last
 false
-true validation2 record each1 each3 last
+true validation2 row1 row2 record each1 each3 last
 true
-true init validation validation2 first value lambda break and each1 each3 created last";
+true init validation validation2 first value lambda break and nested row1 row2 each1 each3 created last";
 
 /// A strict target's text for a model whose callbacks leave early.
 #[test]
@@ -356,13 +358,14 @@ fn a_callback_that_leaves_early_is_valid_on_strict_targets() {
   before_validation -> { self.rename; return if locked }
   before_validation { self.note = "valid" }
   after_validation -> { self.rename; if locked then return else puts("x") end }
-  after_save -> { return name if locked; return name == "x" if note; return id + 1 if visibility; return id if name; return !locked if updated_at; return [1, 2].count if name; return name.to_s if note; return token if name; return Parent if note; return ::Parent::SKIP if name; return id.nil? if name; return errors if note; return persisted? if name; next *([id] if id > 0) if locked; look }
+  after_save -> { return name if locked; return name == "x" if note; return id + 1 if visibility; return id if name; return !locked if updated_at; return [1, 2].count if name; return name.to_s if note; return token if name; return Parent if note; return ::Parent::SKIP if name; return String if note; return id.nil? if name; return errors if note; return persisted? if name; next *([id] if id > 0) if locked; look }
   after_create -> { self.rename; locked or return look }
   after_update { self.rename; (locked and next look) or look }
   after_validation { self.rename; (locked and next look) or look; self.note = "x" }
   before_validation(prepend: true) { self.rename; next *[name] if locked }
   before_create { self.note = "a"; next if locked; if name then stamp; look end; look }
   after_destroy { case name when "skip" then next else look end; self.note = "after" }
+  after_destroy -> { self.rename; (locked and return) or look; self.note = "x" }
 
   def rename
     return if locked
@@ -426,7 +429,7 @@ end
     assert_eq!(helper.lines().filter(|line| line.trim() == "record").count(), 2, "{helper}");
 
     // Nor does an early exit after `and` or `or`, or one with a list, lose the change.
-    for (hook, helper) in [("after_create", 5), ("after_update", 6), ("after_validation", 7), ("before_validation", 8)] {
+    for (hook, helper) in [("after_create", 5), ("after_update", 6), ("after_validation", 7), ("before_validation", 8), ("after_destroy", 11)] {
         let text = method(&elixir, "parent.ex", &format!("def _callback_parent_{helper}(record) do"), "\n  end");
         assert!(text.contains("record = rename(record)") && !text.contains("nil") && !text.contains("not supported") && !text.contains("{record,"), "{text}");
         assert!(text.trim_end().ends_with("record") || text.trim_end().ends_with("end"), "{text}");
@@ -453,6 +456,13 @@ end
         let helper = method(&go, file, name, "\n}\n\nfunc ");
         assert!(helper.contains("switch ") && helper.lines().any(|line| line.trim() == "return") && !helper.contains("func()"), "{helper}");
     }
+    // An exit in an operand of an operand is a guard, and the other operand comes after it.
+    for (name, before) in [("CallbackParent6() {", "self.Look()"), ("CallbackParent7() {", "self.Look()"), ("CallbackParent11() {", "if self.Locked {")] {
+        let helper = method(&go, "parent.go", name, "\n}\n\nfunc ");
+        let lines: Vec<&str> = helper.split(['\n', ';']).map(str::trim).filter(|line| !line.is_empty()).collect();
+        let exit = lines.iter().position(|line| *line == "return").unwrap_or_else(|| panic!("{helper}"));
+        assert!(!helper.contains("||") && lines[exit - 1] == before && lines[exit..].contains(&"self.Look()"), "{helper}");
+    }
     // A `case` read as a value answers it, in a method with no result too.
     let helper = method(&go, "child.go", "CallbackChild3() {", "\n}\n\nfunc ");
     assert!(helper.contains("return 5"), "{helper}");
@@ -461,7 +471,7 @@ end
     assert!(helper.contains("self.Look()") && helper.contains("_ = self.ID\n") && helper.contains("_ = self.Token\n"), "{helper}");
     assert!(helper.contains("_ = self.Errors\n") && helper.contains("_ = self.Persisted\n"), "{helper}");
     // Go negates no pointer, and a model's name is a type.
-    assert!(!helper.contains("!(self.Locked)") && helper.contains("_ = (*Parent)(nil)\n") && helper.contains("_ = Parent_SKIP\n"), "{helper}");
+    assert!(!helper.contains("!(self.Locked)") && helper.contains("_ = (*Parent)(nil)\n") && helper.contains("_ = Parent_SKIP\n") && !helper.contains("String)"), "{helper}");
     let statement = |line: &str| line.is_empty() || ["_ = ", "if ", "}", "return", "self.Look()"].iter().any(|start| line.starts_with(start));
     assert!(helper.lines().all(|line| statement(line.trim())), "{helper}");
 }

@@ -2721,25 +2721,33 @@ fn may_be_an_object(e: &Expr) -> bool {
     }
 }
 
-/// A statement `a and next b` is `if a`, and `a or next b` is its `else`: what leaves the callback is then a statement too.
+/// A statement `a and next b` is `if a`, and `(a and next b) or c` that guard with `c` after it: what leaves the callback
+/// is then a statement too, in an operand at any depth. Not with an exit of a loop beside it: TypeScript's `next`
+/// statement leaves the method.
 fn exits_as_conditions(e: &mut Expr, in_loop: bool) {
-    let guard = match &*e.node {
-        ExprNode::BoolOp { op, left, right, .. } if leaves_early(right, in_loop) => {
-            let nil = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil });
-            // Not `!a`: a strict target negates only a boolean.
-            let (then_branch, else_branch) = match op {
-                BoolOpKind::And => (right.clone(), nil),
-                BoolOpKind::Or => (nil, right.clone()),
-            };
-            Some(ExprNode::If { cond: left.clone(), then_branch, else_branch })
-        }
-        _ => None,
-    };
-    if let Some(guard) = guard {
-        *e = Expr::new(e.span, guard);
+    if let ExprNode::BoolOp { op, left, right, .. } = &*e.node
+        && leaves_early(e, in_loop)
+        && !(in_loop && leaves_loop(e))
+    {
+        let nil = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil });
+        let (truthy, falsy) = match op {
+            BoolOpKind::And => (right.clone(), nil),
+            BoolOpKind::Or => (nil, right.clone()),
+        };
+        *e = seq(decide(left, truthy, falsy));
     }
     match &mut *e.node {
-        ExprNode::Seq { exprs } => exprs.iter_mut().for_each(|e| exits_as_conditions(e, in_loop)),
+        ExprNode::Seq { exprs } => {
+            exprs.iter_mut().for_each(|e| exits_as_conditions(e, in_loop));
+            // Not a sequence in a sequence: Elixir takes the statements after a guard as its `else`.
+            *exprs = std::mem::take(exprs)
+                .into_iter()
+                .flat_map(|mut e| match &mut *e.node {
+                    ExprNode::Seq { exprs } => std::mem::take(exprs),
+                    _ => vec![e],
+                })
+                .collect();
+        }
         ExprNode::If { then_branch, else_branch, .. } => {
             exits_as_conditions(then_branch, in_loop);
             exits_as_conditions(else_branch, in_loop);
@@ -2754,6 +2762,79 @@ fn exits_as_conditions(e: &mut Expr, in_loop: bool) {
             }
         }
         _ => {}
+    }
+}
+
+/// The statements of `if cond then truthy else falsy`, where an operand of `cond` may leave the callback.
+fn decide(cond: &Expr, truthy: Expr, falsy: Expr) -> Vec<Expr> {
+    match &*cond.node {
+        ExprNode::BoolOp { op, left, right, .. } if leaves_early(cond, false) => match op {
+            BoolOpKind::And => {
+                let then = seq(decide(right, truthy, falsy.clone()));
+                decide(left, then, falsy)
+            }
+            BoolOpKind::Or => {
+                let otherwise = seq(decide(right, truthy.clone(), falsy));
+                decide(left, truthy, otherwise)
+            }
+        },
+        // `a and return` is an `if` by now.
+        ExprNode::If { cond: test, then_branch, else_branch } if leaves_early(cond, false) => {
+            let then = seq(decide(then_branch, truthy.clone(), falsy.clone()));
+            let otherwise = seq(decide(else_branch, truthy, falsy));
+            decide(test, then, otherwise)
+        }
+        ExprNode::Seq { exprs } if exprs.is_empty() || leaves_early(cond, false) => match exprs.split_last() {
+            Some((last, before)) => before.iter().cloned().chain(decide(last, truthy, falsy)).collect(),
+            None => vec![falsy],
+        },
+        ExprNode::Lit { value: Literal::Nil } => vec![falsy],
+        _ if always_exits(cond) => vec![cond.clone()],
+        _ => {
+            let nil = || Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil });
+            let [truthy, falsy] = [truthy, falsy].map(|e| if is_nil(&e) { nil() } else { e });
+            // Not `!cond`: a strict target negates only a boolean.
+            let (then_branch, else_branch, rest) = if always_exits(&truthy) && !is_nil(&falsy) {
+                (truthy, nil(), Some(falsy))
+            } else if always_exits(&falsy) && !is_nil(&truthy) {
+                (nil(), falsy, Some(truthy))
+            } else {
+                (truthy, falsy, None)
+            };
+            let guard = Expr::new(cond.span, ExprNode::If { cond: cond.clone(), then_branch, else_branch });
+            std::iter::once(guard).chain(rest).collect()
+        }
+    }
+}
+
+/// Whether a `next` or `break` in `e` is one of the loop around it.
+fn leaves_loop(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Next { .. } | ExprNode::Break { .. } => return true,
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => return false,
+        _ => {}
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || leaves_loop(c));
+    found
+}
+
+/// Whether `e` is a `nil`, alone or as a sequence of nothing else.
+fn is_nil(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Nil } => true,
+        ExprNode::Seq { exprs } => exprs.iter().all(is_nil),
+        _ => false,
+    }
+}
+
+/// Whether nothing runs after the statement `e`.
+fn always_exits(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Return { .. } | ExprNode::Next { .. } | ExprNode::Break { .. } => true,
+        ExprNode::Seq { exprs } => exprs.iter().any(always_exits),
+        ExprNode::If { then_branch, else_branch, .. } => always_exits(then_branch) && always_exits(else_branch),
+        _ => false,
     }
 }
 

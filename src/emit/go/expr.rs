@@ -4137,9 +4137,10 @@ fn emit_discarded(ctx: &EmitCtx, e: &Expr) -> String {
             emit_switch(ctx, scrutinee, arms, || ctx.enter_scope()).trim().to_string()
         }
         ExprNode::Case { scrutinee, arms } => emit_case(ctx, scrutinee, arms, e.ty.as_ref()),
-        // A class is a type in Go, and no value.
+        // A class is a type in Go, and no value; one of Ruby's own is not even that.
         ExprNode::Const { path } => match class_constant(path) {
             Some((ident, _)) => format!("_ = {ident}"),
+            None if crate::gems::is_core_constant(&path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).collect::<Vec<_>>()) => String::new(),
             None => format!("_ = (*{})(nil)", path.iter().map(|s| s.as_str()).collect::<String>()),
         },
         ExprNode::Seq { exprs } => exprs.iter().map(|sub| emit_discarded(ctx, sub)).collect::<Vec<_>>().join("; "),
