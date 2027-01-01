@@ -399,7 +399,7 @@ fn parameter_defaults_are_prepared_on_the_copy_and_checked_before_the_body() {
       def read(row = Article.where("id = ?", 1).first); row; end
       def ordered(row: Article.order(:id).second); row; end
       def bad(row: Article.order(:id, :lol)); row; end
-      scope :lookup, ->(rows = where("id = ?", 1)) { rows }
+      scope :lookup, ->(rows = where("id = ? AND title = ?", 1, "O'Hare")) { rows }
       scope :bad_lookup, ->(rows = Article.order(:id, :lol)) { rows }
     "#,
         "",

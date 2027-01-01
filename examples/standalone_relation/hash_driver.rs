@@ -100,6 +100,8 @@ fn main() {
     let mut window = ascending.offset(1).limit(1);
     assert_eq!(window.first(), Some(8));
     assert_eq!(window.second(), None);
+    assert_eq!(ascending.limit(i64::MIN).second(), None);
+    assert_eq!(ascending.limit(2).second(), Some(8));
     assert_eq!(window.last(), Some(8));
     assert_eq!(window.count(), 1);
     assert!(window.exists_pred());

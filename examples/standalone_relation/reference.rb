@@ -60,5 +60,7 @@ raise unless ordered.last.start_with?("8|")
 raise unless ordered.first.start_with?("7|")
 raise unless sibling.last.start_with?("7|")
 raise unless ordered.offset(1).second.nil?
+raise unless ordered.limit(-(2**63)).second.nil?
+raise unless ordered.limit(2).second.start_with?("8|")
 raise unless ordered.limit(1).bound_exists_sql(2).end_with?("LIMIT 1")
 raise unless ordered.offset(1).bound_exists_sql(2).end_with?("LIMIT 2 OFFSET 1")

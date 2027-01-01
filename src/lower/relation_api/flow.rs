@@ -292,9 +292,13 @@ impl<'a> Flow<'a> {
         }
         if let Some(ty) = &mut e.ty {
             materialize(ty);
-        } else if matches!(&*e.node, N::Lit { value: Literal::Int { .. } }) {
+        } else if let N::Lit { value } = &*e.node {
             // The analyzer does not stamp literals in scope defaults.
-            e.ty = Some(Ty::Int);
+            e.ty = match value {
+                Literal::Int { .. } => Some(Ty::Int),
+                Literal::Str { .. } => Some(Ty::Str),
+                _ => None,
+            };
         }
         Ok(())
     }

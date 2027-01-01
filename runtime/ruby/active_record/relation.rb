@@ -3569,16 +3569,14 @@ module ActiveRecord
     def find_nth(index)
       loaded = @records
       return row_at(loaded, index) unless loaded.nil?
-      limit = 1
       cap = @limit
       unless cap.nil?
-        limit = cap - index if cap - index < limit
+        return nil if cap <= index
       end
-      return nil if limit <= 0
       start = @offset
       rel = ordered_spawn
       rel.offset!(start.nil? ? index : start + index)
-      rel.limit!(limit)
+      rel.limit!(1)
       rows = rel.to_a
       rows.length == 0 ? nil : rows[0]
     end
