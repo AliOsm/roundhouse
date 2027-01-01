@@ -2673,16 +2673,43 @@ fn callback_owner_tag(class: &str) -> String {
     out
 }
 
-/// A block's `next`, which leaves the block, is the `return` of the method it becomes; not one of a loop or inner block.
-fn next_as_return(e: &mut Expr) {
-    match &*e.node {
-        ExprNode::Lambda { .. } | ExprNode::While { .. } => {}
-        ExprNode::Next { value } => {
-            let value = value.clone().unwrap_or_else(|| Expr::new(e.span, ExprNode::Lit { value: Literal::Nil }));
-            *e = Expr::new(e.span, ExprNode::Return { value });
-        }
-        _ => e.node.for_each_child_mut(&mut next_as_return),
+/// A block's `next`, or a lambda's `break`, which leaves it, is the `return` of the method it becomes; not one of a loop
+/// or inner block. Nothing reads that method's value, and a strict target's answers none: a value is only run, except a
+/// splat and an `operand` of `and`, `or` or `rescue`, where a statement of its own has no place.
+fn next_as_return(e: &mut Expr, operand: bool) {
+    if matches!(&*e.node, ExprNode::Lambda { .. } | ExprNode::While { .. }) {
+        return;
     }
+    let inner = operand || matches!(&*e.node, ExprNode::BoolOp { .. } | ExprNode::RescueModifier { .. });
+    e.node.for_each_child_mut(&mut |c| next_as_return(c, inner));
+    let value = match &*e.node {
+        ExprNode::Next { value } | ExprNode::Break { value } => value.clone(),
+        ExprNode::Return { value } => Some(value.clone()),
+        _ => return,
+    };
+    let value = value.filter(|v| !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::SelfRef));
+    let span = e.span;
+    let leave = |value| Expr::new(span, ExprNode::Return { value });
+    let nil = Expr::new(span, ExprNode::Lit { value: Literal::Nil });
+    *e = match value {
+        Some(value) if operand || matches!(&*value.node, ExprNode::Splat { .. }) => leave(value),
+        Some(value) => seq(vec![value, leave(nil)]),
+        None => leave(nil),
+    };
+}
+
+/// Whether a callback's body may leave it early: a `return`, or a `next` or `break` that is not one of a loop or inner
+/// block.
+fn leaves_early(e: &Expr, nested: bool) -> bool {
+    let nested = match &*e.node {
+        ExprNode::Return { .. } => return true,
+        ExprNode::Next { .. } | ExprNode::Break { .. } if !nested => return true,
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => true,
+        _ => nested,
+    };
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || leaves_early(c, nested));
+    found
 }
 
 fn is_transaction_hook(hook: &str) -> bool {
@@ -3526,11 +3553,14 @@ fn push_block_callback(
         }
 
         let lifecycles = lifecycle_hooks(hook_name);
-        if lifecycles.iter().any(|h| is_transaction_hook(h)) {
+        let transaction = lifecycles.iter().any(|h| is_transaction_hook(h));
+        if transaction || leaves_early(&lambda_body, false) {
             // Not inlined into the lifecycle's hook: its locals would meet the other callbacks', and a `return` would skip them.
-            let prefix = format!("__commit_callback{}_", callback_owner_tag(model.name.0.as_str()));
+            // One underscore: Elixir does not take a changed record from a call to a `__` name.
+            let kind = if transaction { "__commit_callback" } else { "_callback" };
+            let prefix = format!("{kind}{}_", callback_owner_tag(model.name.0.as_str()));
             let mut lambda_body = lambda_body;
-            next_as_return(&mut lambda_body);
+            next_as_return(&mut lambda_body, false);
             // Not a count of the prefix: a method the model writes may already hold the next number.
             let name = (0..)
                 .map(|n| Symbol::from(format!("{prefix}{n}")))
@@ -3568,7 +3598,11 @@ fn push_block_callback(
                         parenthesized: false,
                     },
                 );
-                fold_callback(methods, model, hook, call);
+                if transaction {
+                    fold_callback(methods, model, hook, call);
+                } else {
+                    fold_into_or_push_at(methods, model, hook, call, prepend, Some(fn_sig(vec![], Ty::Nil)));
+                }
             }
             return;
         }

@@ -268,3 +268,77 @@ puts "OK"
     run.assert_passes();
     assert_eq!(run.stdout.trim(), "OK", "stderr: {}", run.stderr);
 }
+
+const EARLY_EXIT_MODEL: &str = r#"class Parent < ApplicationRecord
+  EVENTS = []
+
+  after_initialize { next if name.nil?; EVENTS << "init" }
+  before_validation(on: :create) { next if name == "skip"; EVENTS << "validation" }
+  before_validation { EVENTS << "validation2" }
+  before_save do
+    next false if name == "skip"
+    next (next if name == "b"; EVENTS << "value") if note == "n"
+    EVENTS << "save"
+  end
+  before_save -> { return if name == "skip"; EVENTS << "lambda" }
+  before_save -> { break if name != "c"; EVENTS << "break" }
+  before_save { name == "c" and next EVENTS << "and"; EVENTS << "or" if %w[c halt].include?(name) }
+  before_save { |parent| next unless parent.name == "skip"; EVENTS << "record" }
+  before_save(prepend: true) { next if name == "skip"; EVENTS << "first" }
+  before_save { [1, 2, 3].each { |n| next if n == 2; EVENTS << "each#{n}" } }
+  before_create { next if name == "skip"; throw :abort if name == "halt" }
+  after_create :created
+  before_update { next if name == "skip"; EVENTS << "update" }
+  after_save(if: -> { visibility == "public" }) { next if name == "skip"; EVENTS << "public" }
+  after_save { EVENTS << "last" }
+  before_destroy { next if name == "skip"; throw :abort }
+
+  def created
+    EVENTS << "created"
+  end
+end
+"#;
+
+/// A `next`, or a lambda's `return`, leaves its own callback and not the ones declared after it.
+#[test]
+fn a_callback_that_leaves_early_does_not_skip_the_next_ones() {
+    let run = emit_and_run::empty_app()
+        .write("db/schema.rb", SCHEMA)
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+        .write("app/models/parent.rb", EARLY_EXIT_MODEL)
+        .run_ruby(EARLY_EXIT_PROBE);
+    assert!(run.errors.is_empty(), "emit errors: {:#?}", run.errors);
+    run.assert_passes();
+    assert_eq!(run.stdout.trim(), EARLY_EXIT_ANSWERS, "stderr: {}", run.stderr);
+}
+
+const EARLY_EXIT_PROBE: &str = r#"
+def events
+  Parent::EVENTS.clear
+  answer = yield
+  puts [answer, *Parent::EVENTS].join(" ")
+end
+events { Parent.new.name.inspect }
+events { Parent.new(name: "a", visibility: "public").save }
+events { Parent.new(name: "skip", visibility: "public").save }
+events { Parent.new(name: "halt").save }
+skipped = Parent.find_by!(name: "skip")
+events { skipped.update(note: "n") }
+events { skipped.update(name: "b") }
+events { skipped.destroy ? true : false }
+events { skipped.update(name: "skip") }
+events { skipped.destroy ? true : false }
+events { Parent.new(name: "c", note: "n").save }
+"#;
+
+/// What Rails 8.1.4 prints for the probe.
+const EARLY_EXIT_ANSWERS: &str = "nil
+true init validation validation2 first save lambda each1 each3 created public last
+true init validation2 record each1 each3 created last
+false init validation validation2 first save lambda or each1 each3
+true validation2 record each1 each3 last
+true validation2 first lambda each1 each3 update public last
+false
+true validation2 record each1 each3 last
+true
+true init validation validation2 first value lambda break and each1 each3 created last";
