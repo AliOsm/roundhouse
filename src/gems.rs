@@ -73,6 +73,9 @@ pub(crate) const GEM_PACKAGES: &[GemPackage] = &[
 /// variants never emits this call.
 pub(crate) const VARIATION_MARKER: &str = "ActiveStorage::Variation.new(";
 
+/// Classes of gems, which an app's own `module Redis::Keys` reopens as such: `module Redis` around it would be a TypeError.
+pub(crate) const GEM_CLASSES: &[&str] = &["Redis", "Redis::Namespace", "ConnectionPool"];
+
 /// The gems a ruby-family tree guarded-requires, written once. All but
 /// the runtime's own two wait for the app to have them (`DEMAND_REQUIRES`).
 ///

@@ -7,9 +7,13 @@ fn read(tree: &std::path::Path, path: &str) -> String {
     std::fs::read_to_string(tree.join(path)).expect(path)
 }
 
-fn app(body: &str) -> Overlay {
+fn locked() -> Overlay {
     real_blog()
         .edit("Gemfile.lock", "  specs:\n", "  specs:\n    redis (5.4.1)\n      redis-client (>= 0.22.0)\n    redis-client (0.25.2)\n      connection_pool\n")
+}
+
+fn app(body: &str) -> Overlay {
+    locked()
         .write("app/models/counter.rb", &format!("class Counter\n  def self.redis\n    @redis ||= Redis.new(url: ENV.fetch(\"REDIS_URL\", \"redis://localhost:1/1\"), reconnect_attempts: 0)\n  end\n\n{body}end\n"))
 }
 
@@ -57,7 +61,7 @@ fn an_apps_redis_calls_are_typed_and_ship_what_runs_them() {
 
 #[test]
 fn seeds_alone_may_name_redis() {
-    let (spinel, errors) = real_blog().write("db/seeds.rb", "Redis.new(reconnect_attempts: 0).set(\"a\", 1)\n").emit(BuildTarget::Spinel);
+    let (spinel, errors) = locked().write("db/seeds.rb", "Redis.new(reconnect_attempts: 0).set(\"a\", 1)\n").emit(BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:#?}");
     assert!(spinel.join("runtime/gems/redis/redis.rb").exists());
 }
@@ -116,4 +120,26 @@ fn a_pool_types_its_block_by_what_it_holds() {
     assert!(facades.contains("\"redis-namespace\"") && facades.contains("\"connection_pool\""), "{facades}");
     let (_, errors) = pooled().write("app/models/store.rb", store).emit(BuildTarget::Spinel);
     assert!(errors.iter().any(|e| e.contains("`Redis` has no `xadd`")), "the block's own object is known: {errors:#?}");
+}
+
+#[test]
+fn a_module_of_the_apps_under_the_gems_class_reopens_it_as_one() {
+    let (ruby, errors) = locked()
+        .write("lib/redis/keys.rb", "module Redis::Keys\n  LOCK = \"LOCK\".freeze\nend\n")
+        .write("app/models/lock.rb", "class Lock\n  def self.key = Redis::Keys::LOCK\nend\n")
+        .emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let keys = read(&ruby, "app/models/redis/keys.rb");
+    assert!(keys.contains("class Redis\n  module Keys"), "`module Redis` is a TypeError once the gem is loaded:\n{keys}");
+}
+
+#[test]
+fn a_constant_through_an_include_is_read_under_a_namespace_no_file_declares() {
+    real_blog()
+        .write("app/models/conv/names.rb", "module Conv::Names\n  LOCK = \"LOCK\".freeze\nend\n")
+        .write("app/models/conv/store.rb", "module Conv::Store\n  include Conv::Names\nend\n")
+        .write("app/models/conv/keys.rb", "class Conv::Keys\n  def lock = Conv::Store::LOCK\nend\n")
+        .write("test/models/conv_keys_test.rb", "require \"test_helper\"\n\nclass ConvKeysTest < ActiveSupport::TestCase\n  test \"the key\" do\n    assert_equal \"LOCK\", Conv::Keys.new.lock\n  end\nend\n")
+        .run_test("test/models/conv_keys_test.rb")
+        .assert_passes();
 }

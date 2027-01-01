@@ -411,6 +411,7 @@ fn core_value_type(name: &str) -> Option<Ty> {
 }
 
 const CORE_URI: &str = "roundhouse-core:rbs";
+const IMPLICIT_URI: &str = "roundhouse-implicit:namespaces";
 const RUNTIME_URI_PREFIX: &str = "roundhouse-runtime:";
 
 #[cfg_attr(feature = "memory-census", derive(Clone))]
@@ -1130,6 +1131,7 @@ impl ConstResolverTask {
 /// Ruby core RBS, never from fabricated suffix aliases. App sources keep
 /// their paths as URIs so answers map back to their file IDs.
 fn index_sources(sources: &[SourceFile]) -> Graph {
+    let implicit = implicit_namespaces(sources);
     let mut documents = vec![Document {
         uri_prefix: CORE_URI,
         path: "",
@@ -1155,7 +1157,63 @@ fn index_sources(sources: &[SourceFile]) -> Graph {
                 language: LanguageId::Ruby,
             }),
     );
+    if !implicit.is_empty() {
+        documents.push(Document { uri_prefix: IMPLICIT_URI, path: "", text: &implicit, language: LanguageId::Ruby });
+    }
     index_documents(&documents)
+}
+
+/// Adds the last name of each `class`, `module` and assigned constant; answers the header names written at the left margin.
+fn defined_last_names<'a>(text: &'a str, defined: &mut HashSet<&'a str>) -> Vec<&'a str> {
+    let mut headers = Vec::new();
+    for line in text.lines() {
+        let code = line.trim_start();
+        let Some(rest) = code.strip_prefix("module ").or_else(|| code.strip_prefix("class ")) else {
+            if code.starts_with(|c: char| c.is_ascii_uppercase())
+                && let Some((name, _)) = code.split_once('=')
+            {
+                defined.insert(name.trim_end());
+            }
+            continue;
+        };
+        let name = rest.trim_start().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).next().unwrap_or("");
+        defined.insert(name.rsplit("::").next().unwrap_or(name));
+        if code.len() == line.len() {
+            headers.push(name);
+        }
+    }
+    headers
+}
+
+/// The namespaces above an app's `module Store::Keys` that none of its files declares: Zeitwerk makes one of a directory,
+/// a gem defines another. Under an undeclared one, Rubydex follows no `include`, so a constant read through it is lost.
+fn implicit_namespaces(sources: &[SourceFile]) -> String {
+    static RUNTIME: std::sync::LazyLock<HashSet<&'static str>> = std::sync::LazyLock::new(|| {
+        let mut defined = HashSet::default();
+        defined_last_names(core_rbs(), &mut defined);
+        for (_, text) in crate::runtime_files::ruby_sources() {
+            defined_last_names(text, &mut defined);
+        }
+        defined
+    });
+    let mut defined: HashSet<&str> = HashSet::default();
+    let mut nested: std::collections::BTreeSet<&str> = Default::default();
+    for source in sources.iter().filter(|source| is_indexed(source)) {
+        let headers = defined_last_names(&source.text, &mut defined);
+        nested.extend(headers.into_iter().filter(|name| !name.starts_with("::") && name.contains("::")));
+    }
+    let mut out = String::new();
+    let mut made: HashSet<&str> = HashSet::default();
+    for name in nested {
+        for (at, _) in name.match_indices("::") {
+            let namespace = &name[..at];
+            let last = namespace.rsplit("::").next().unwrap_or(namespace);
+            if !defined.contains(last) && !RUNTIME.contains(last) && made.insert(namespace) {
+                out.push_str(&format!("module {namespace}\nend\n"));
+            }
+        }
+    }
+    out
 }
 
 /// Rubydex resolves names, ownership, and lexical scope. Keep only its
