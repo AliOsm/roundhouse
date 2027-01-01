@@ -393,7 +393,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
     params_specs.mark_file_fields(models);
     params_specs.carry_nested(carry_nested_params, true);
     params_specs.set_preserve_nil_index(preserve_nil_params_index);
-    self::typed_update::mark_model_resources(&mut params_specs, models, schema);
+    self::typed_update::mark_model_resources(&mut params_specs, models, schema, &extras);
     let params_lcs = self::params::synthesize_params_classes(&params_specs);
     // What `@parent.<assoc>.build` / `.find` expand to: the same
     // declarations the typed association seed reads.
