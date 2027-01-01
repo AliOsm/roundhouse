@@ -355,6 +355,11 @@ fn a_callback_that_leaves_early_is_valid_on_strict_targets() {
   before_validation { self.note = "valid" }
   after_validation -> { self.rename; if locked then return else puts("x") end }
   after_save -> { return name if locked; return name == "x" if note; look }
+  after_create -> { self.rename; locked or return look }
+  after_update { self.rename; (locked and next look) or look }
+  after_validation { self.rename; (locked and next look) or look; self.note = "x" }
+  before_validation(prepend: true) { self.rename; next *[name] if locked }
+  before_create { self.note = "a"; next if locked; if name then stamp; look end; look }
 
   def rename
     return if locked
@@ -416,6 +421,19 @@ end
     // Each exit answers the record, one that ends in another value too.
     let helper = method(&elixir, "parent.ex", "def _callback_parent_3(record) do", "\n  end");
     assert_eq!(helper.lines().filter(|line| line.trim() == "record").count(), 2, "{helper}");
+
+    // Nor does an early exit after `and` or `or`, or one with a list, lose the change.
+    for (hook, helper) in [("after_create", 5), ("after_update", 6), ("after_validation", 7), ("before_validation", 8)] {
+        let text = method(&elixir, "parent.ex", &format!("def _callback_parent_{helper}(record) do"), "\n  end");
+        assert!(text.contains("record = rename(record)") && !text.contains("nil") && !text.contains("not supported") && !text.contains("{record,"), "{text}");
+        assert!(text.trim_end().ends_with("record") || text.trim_end().ends_with("end"), "{text}");
+        let text = method(&elixir, "parent.ex", &format!("def {hook}(record) do"), "\n  end");
+        assert!(text.contains(&format!("record = _callback_parent_{helper}(record)")), "{text}");
+    }
+
+    // So does a call that answers the record and a value, in one branch of an `if`.
+    let helper = method(&elixir, "parent.ex", "def _callback_parent_9(record) do", "\n  end");
+    assert!(helper.contains("record = if ") && helper.contains("{record, _} = stamp(record)"), "{helper}");
 
     // The parent's callbacks do not run there yet: that is reported, and not left out.
     let hook = method(&elixir, "child.ex", "def before_save(record) do", "\n  end");

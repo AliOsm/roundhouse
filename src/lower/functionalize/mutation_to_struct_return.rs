@@ -102,7 +102,7 @@ pub fn compute_registry(methods: &[MethodDef]) -> Registry {
         {
             continue;
         }
-        if returns_genuine_value(&m.body) {
+        if returns_genuine_value(&m.body) && !is_moved_block(m) {
             reg.dual_return.insert(m.name.to_string());
         } else {
             reg.record_returning.insert(m.name.to_string());
@@ -163,7 +163,7 @@ pub fn compute_registry(methods: &[MethodDef]) -> Registry {
                 && should_thread(m)
                 && !reg.dual_return.contains(&name)
                 && !reg.record_returning.contains(&name)
-                && !has_value_return(&m.body)
+                && (is_moved_block(m) || !has_value_return(&m.body))
                 && calls_a_mutator(&m.body, &reg)
             {
                 reg.record_returning.insert(name);
@@ -179,13 +179,19 @@ pub fn compute_registry(methods: &[MethodDef]) -> Registry {
 
 /// A lifecycle hook, or the method a callback's block was moved to.
 fn runs_callbacks(m: &MethodDef) -> bool {
-    use crate::lower::model_to_library::{BLOCK_CALLBACK_PREFIX, RUNTIME_CALLBACK_HOOKS};
+    crate::lower::model_to_library::RUNTIME_CALLBACK_HOOKS.contains(&m.name.as_str()) || is_moved_block(m)
+}
+
+/// The method a callback's block was moved to, whose value nobody reads.
+fn is_moved_block(m: &MethodDef) -> bool {
     let name = m.name.as_str();
     // Not by the prefix alone: a controller's own `_callback_allowed` answers a value.
     let numbered = || name.rsplit('_').next().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     let answers_nothing = || matches!(&m.signature, Some(Ty::Fn(f)) if matches!(*f.ret, Ty::Nil));
-    RUNTIME_CALLBACK_HOOKS.contains(&name)
-        || (m.name_span.is_synthetic() && name.starts_with(BLOCK_CALLBACK_PREFIX) && numbered() && answers_nothing())
+    m.name_span.is_synthetic()
+        && name.starts_with(crate::lower::model_to_library::BLOCK_CALLBACK_PREFIX)
+        && numbered()
+        && answers_nothing()
 }
 
 fn calls_super(e: &Expr) -> bool {
@@ -235,7 +241,7 @@ pub fn transform_method(mut m: MethodDef, reg: &Registry) -> MethodDef {
     // so emit a `{record, value}` tuple (callers destructure it). Also
     // covers a method the registry classified dual by PROPAGATION (its
     // tail is a dual self-call, e.g. `update` ending in `save`).
-    if (mutates_record(&m.body) && returns_genuine_value(&m.body))
+    if (mutates_record(&m.body) && returns_genuine_value(&m.body) && !is_moved_block(&m))
         || reg.is_own_dual(m.name.as_str())
     {
         // Emit a `{record, value}` tuple: thread `record` through the

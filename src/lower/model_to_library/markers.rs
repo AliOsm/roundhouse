@@ -18,7 +18,7 @@
 use crate::dialect::{AccessorKind, MethodDef, MethodReceiver, Model, ModelBodyItem, Param, Touch};
 use crate::schema::Schema;
 use crate::effect::EffectSet;
-use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::expr::{BoolOpKind, Expr, ExprNode, LValue, Literal};
 use crate::ident::{Symbol, VarId};
 use crate::span::Span;
 use crate::ty::Ty;
@@ -2674,9 +2674,9 @@ fn callback_owner_tag(class: &str) -> String {
 }
 
 /// A block's `next`, or a lambda's `break`, which leaves it, is the `return` of the method it becomes; not one of a loop
-/// or inner block. Nothing reads that method's value, and a strict target's answers none: a value is only run, except a
-/// splat and an `operand` of `and`, `or` or `rescue`, where a statement of its own has no place. In a loop only a `return`
-/// leaves the callback.
+/// or inner block. Nothing reads that method's value, and a strict target's answers none: a value is only run, except for
+/// an `operand` of `and`, `or` or `rescue`, where a statement of its own has no place. In a loop only a `return` leaves
+/// the callback.
 fn next_as_return(e: &mut Expr, operand: bool, in_loop: bool) {
     if matches!(&*e.node, ExprNode::Lambda { .. }) {
         return;
@@ -2689,15 +2689,56 @@ fn next_as_return(e: &mut Expr, operand: bool, in_loop: bool) {
         ExprNode::Return { value } => Some(value.clone()),
         _ => return,
     };
+    // `return *list`: a splat is no statement, its list is.
+    let value = value.map(|v| match &*v.node {
+        ExprNode::Splat { value } => value.clone(),
+        _ => v,
+    });
     let value = value.filter(|v| !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::SelfRef));
     let span = e.span;
     let leave = |value| Expr::new(span, ExprNode::Return { value });
     let nil = Expr::new(span, ExprNode::Lit { value: Literal::Nil });
     *e = match value {
-        Some(value) if operand || matches!(&*value.node, ExprNode::Splat { .. }) => leave(value),
+        Some(value) if operand => leave(value),
         Some(value) => seq(vec![value, leave(nil)]),
         None => leave(nil),
     };
+}
+
+/// A statement `a and next b` is `if a`, and `a or next b` is its `else`: what leaves the callback is then a statement too.
+fn exits_as_conditions(e: &mut Expr, in_loop: bool) {
+    let guard = match &*e.node {
+        ExprNode::BoolOp { op, left, right, .. } if leaves_early(right, in_loop) => {
+            let nil = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil });
+            // Not `!a`: a strict target negates only a boolean.
+            let (then_branch, else_branch) = match op {
+                BoolOpKind::And => (right.clone(), nil),
+                BoolOpKind::Or => (nil, right.clone()),
+            };
+            Some(ExprNode::If { cond: left.clone(), then_branch, else_branch })
+        }
+        _ => None,
+    };
+    if let Some(guard) = guard {
+        *e = Expr::new(e.span, guard);
+    }
+    match &mut *e.node {
+        ExprNode::Seq { exprs } => exprs.iter_mut().for_each(|e| exits_as_conditions(e, in_loop)),
+        ExprNode::If { then_branch, else_branch, .. } => {
+            exits_as_conditions(then_branch, in_loop);
+            exits_as_conditions(else_branch, in_loop);
+        }
+        ExprNode::Case { arms, .. } => arms.iter_mut().for_each(|arm| exits_as_conditions(&mut arm.body, in_loop)),
+        ExprNode::While { body, .. } => exits_as_conditions(body, true),
+        ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
+            exits_as_conditions(body, in_loop);
+            rescues.iter_mut().for_each(|rescue| exits_as_conditions(&mut rescue.body, in_loop));
+            for branch in [else_branch, ensure].into_iter().flatten() {
+                exits_as_conditions(branch, in_loop);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Whether a callback's body may leave it early: a `return`, or a `next` or `break` that is not one of a loop or inner
@@ -3565,6 +3606,7 @@ fn push_block_callback(
             let kind = if transaction { "__commit_callback" } else { "_callback" };
             let prefix = format!("{kind}{}_", callback_owner_tag(model.name.0.as_str()));
             let mut lambda_body = lambda_body;
+            exits_as_conditions(&mut lambda_body, false);
             next_as_return(&mut lambda_body, false, false);
             // Not a count of the prefix: a method the model writes may already hold the next number.
             let name = (0..)
