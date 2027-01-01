@@ -1132,6 +1132,7 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
     }
     let mut emitted_wildcard = false;
     let stored = !app.solid_queue.is_empty();
+    let generated = compiled_perform_later(app);
     for lc in lcs.iter_mut() {
         let own_name = lc.name.0.as_str().to_string();
         if matches!(job_adapter(app, &own_name).as_deref(), Some("inline" | "test")) { continue; }
@@ -1161,8 +1162,14 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
                 }
             }
         }
+        // Not a `perform_later` the app wrote, for which only `set(…)`'s entry point was generated.
+        let entry = match generated.contains(&own_name.as_str()) {
+            true => "perform_later",
+            false if plan.fallback.is_some() => "perform_later_with",
+            false => continue,
+        };
         let Some(wrapper) = lc.methods_mut().find(|m| {
-            m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "perform_later"
+            m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == entry
         }) else {
             continue;
         };

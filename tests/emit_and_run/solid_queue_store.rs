@@ -137,8 +137,8 @@ fn a_queue_that_cannot_be_read_is_said_to_stay_in_the_process() {
 fn a_job_with_entry_points_of_its_own_is_kept_and_run() {
     own_database()
         .write("app/jobs/loud_job.rb", "class LoudJob < ApplicationJob\n  def self.perform_later(title)\n    super(title.upcase)\n  end\n\n  def perform(title)\n    Article.create!(title: title, body: \"written by a job\")\n  end\nend\n")
-        .write("app/jobs/quiet_job.rb", "class QuietJob < LoudJob\n  def perform(title)\n    Article.create!(title: title, body: \"written by a job\")\n  end\nend\n")
-        .write("app/models/louds.rb", "class Louds\n  def self.send_one\n    LoudJob.perform_later(\"compiled\")\n  end\n\n  def self.send_set\n    QuietJob.set(queue: :urgent).perform_later(\"as it is\")\n  end\nend\n")
+        .write("app/jobs/quiet_job.rb", "class QuietJob < LoudJob\n  before_enqueue { throw :abort if arguments.first == \"stop\" }\n\n  def perform(title)\n    Article.create!(title: title, body: \"written by a job\")\n  end\nend\n")
+        .write("app/models/louds.rb", "class Louds\n  def self.send_one\n    LoudJob.perform_later(\"compiled\")\n  end\n\n  def self.send_set\n    QuietJob.set(queue: :urgent).perform_later(\"as it is\")\n    QuietJob.set(queue: :urgent).perform_later(\"stop\")\n  end\nend\n")
         .run_ruby(
             r##"
 SEEN = []
@@ -199,4 +199,28 @@ fn a_limit_that_reads_a_local_of_the_class_body_is_not_read_on_spinel() {
         .assert_passes();
     let warnings = app().emit_warnings(roundhouse::project::BuildTarget::Spinel);
     assert_eq!(warnings.iter().filter(|w| w.to_string().contains("this declaration is not read")).count(), 1, "{warnings:#?}");
+}
+
+#[test]
+fn a_configured_enqueue_goes_past_a_perform_later_the_app_wrote() {
+    const JOB: &str = "class ShoutJob < ApplicationJob\n  def self.perform_later(title)\n    new.perform(title.upcase)\n  end\n\n  def perform(title)\n    Article.create!(title: title, body: \"written by a job\")\n  end\nend\n";
+    let app = || {
+        own_database()
+            .write("app/jobs/shout_job.rb", JOB)
+            .write("app/models/shouts.rb", "class Shouts\n  def self.go\n    ShoutJob.perform_later(\"now\")\n    ShoutJob.set(queue: :urgent).perform_later(\"later\")\n  end\nend\n")
+    };
+    app()
+        .run_ruby("Shouts.go\nstore = SolidQueueStore.current\nran = store.drain\ntitles = Article.order(:id).last(2).map(&:title)\nraise [ran, titles].inspect unless [ran, titles] == [1, %w[NOW later]]\n")
+        .assert_passes();
+    let warnings = app().emit_warnings(roundhouse::project::BuildTarget::Spinel);
+    assert!(!warnings.iter().any(|w| w.to_string().contains("not the shape")), "{warnings:#?}");
+}
+
+#[test]
+fn a_limit_whose_key_assigns_locals_of_its_own_is_read_on_spinel() {
+    let warnings = own_database()
+        .write("app/jobs/pair_key_job.rb", "class PairKeyJob < ApplicationJob\n  limits_concurrency key: ->(name) { first, _rest = [name, name]; first }\n\n  def perform(name)\n    name\n  end\nend\n")
+        .write("app/models/pair_key.rb", "class PairKey\n  def self.go\n    PairKeyJob.perform_later(\"m\")\n  end\nend\n")
+        .emit_warnings(roundhouse::project::BuildTarget::Spinel);
+    assert!(!warnings.iter().any(|w| w.to_string().contains("this declaration is not read")), "{warnings:#?}");
 }

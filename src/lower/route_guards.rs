@@ -190,6 +190,14 @@ pub(crate) fn reads_outer_local(expr: &Expr, bound: &mut Vec<Symbol>) -> bool {
             bound.push(name.clone());
             reads
         }
+        ExprNode::MultiAssign { targets, value } => {
+            let reads = reads_outer_local(value, bound);
+            bound.extend(targets.iter().filter_map(|target| match target {
+                LValue::Var { name, .. } => Some(name.clone()),
+                _ => None,
+            }));
+            reads
+        }
         // `x += 1` and `x ||= 1` read `x` first.
         ExprNode::OpAssign { target: LValue::Var { name, .. }, value, .. } => {
             !bound.contains(name) || reads_outer_local(value, bound)

@@ -1361,7 +1361,7 @@ module ActiveJob
       super
       return if @_rh_wrapping_perform_later
       # An app's own entry point is run as it is written.
-      return if !COMPILED_PERFORM_LATER.nil? && !COMPILED_PERFORM_LATER.include?(name)
+      return if meth == :perform_later && !COMPILED_PERFORM_LATER.nil? && !COMPILED_PERFORM_LATER.include?(name)
       if meth == :perform_later && self != ActiveJob::Base && !singleton_class.method_defined?(:__rh_raw_perform_later, false)
         @_rh_wrapping_perform_later = true
         begin

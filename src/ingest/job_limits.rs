@@ -16,6 +16,13 @@ fn plain(call: &Expr) -> bool {
     matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "limits_concurrency")
 }
 
+/// On this class, behind a condition or not.
+fn sent_here(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Send { recv, method, .. } if method.as_str() == "limits_concurrency" && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)));
+    e.node.for_each_child(&mut |c| found = found || sent_here(c));
+    found
+}
+
 pub fn sent(e: &Expr) -> bool {
     let mut found = matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str() == "limits_concurrency");
     e.node.for_each_child(&mut |c| found = found || sent(c));
@@ -24,11 +31,9 @@ pub fn sent(e: &Expr) -> bool {
 
 /// The declarations of a class that no method was written from, one behind a condition included.
 pub fn unread(lc: &LibraryClass) -> Vec<crate::span::Span> {
-    if lc.methods().any(|m| m.name.as_str() == LIMIT) {
-        return Vec::new();
-    }
+    let read = lc.methods().any(|m| m.name.as_str() == LIMIT);
     lc.calls()
-        .filter(|call| sent(call))
+        .filter(|call| sent(call) && !(read && sent_here(call)))
         .map(|call| call.span)
         .collect()
 }
@@ -44,7 +49,7 @@ pub(super) fn expand(app: &mut App) {
     }
     for lc in app.library_classes.iter_mut().filter(|lc| !lc.is_module) {
         // The last one stands, and one behind a condition may not have run.
-        if lc.calls().filter(|call| sent(call)).last().is_some_and(|call| !plain(call)) {
+        if lc.calls().filter(|call| sent_here(call)).last().is_some_and(|call| !plain(call)) {
             continue;
         }
         let Some(source) = declaration(lc).and_then(source) else { continue };
