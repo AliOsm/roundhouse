@@ -1,6 +1,8 @@
 # Closed scalar reads. Only blockless count and zero-argument exists? are exported.
 module ActiveRecord
   class Relation[M < Base]
+    def distinct: (?bool value) -> Relation[M]
+    def distinct!: (bool value) -> Relation[M]
     def group: (*Symbol parts) -> Relation[M]
     def group_parts!: (Array[Symbol] parts) -> Relation[M]
     def own_groups: () -> Relation[M]
