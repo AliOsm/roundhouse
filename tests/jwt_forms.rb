@@ -69,6 +69,8 @@ class JwtForms
     show "jwks", JWT.decode(by_kid, nil, true, algorithms: ["RS256"], jwks: set)
     raised("jwks missing") { JWT.decode(signed, nil, true, algorithms: ["RS256"], jwks: set) }
     raised("jwks hash") { JWT.decode(by_kid, nil, true, algorithms: ["RS256"], jwks: { keys: [jwk.export] }) }
+    hmac = JWT::JWK.new("secret")
+    show "jwk hmac", [hmac.kid, hmac.export(include_private: true)]
     show "ancestors", [JWT::ExpiredSignature.ancestors.include?(JWT::DecodeError), JWT::JWKError.superclass.name]
   end
 end
