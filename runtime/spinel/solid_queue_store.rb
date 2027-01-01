@@ -144,19 +144,32 @@ module SolidQueueStore
   LOCK = "solid_queue_concurrency_lock"
   STOP = 5.0
 
+  # One of config/queue.yml's: the queues it reads, and how many jobs it runs at once.
+  class Worker
+    attr_reader :queues, :threads
+    attr_accessor :running
+
+    def initialize(queues, threads)
+      @queues = queues
+      @threads = threads
+      @running = 0
+    end
+  end
+
   class Store
+    attr_reader :workers
+
     # `clear_every` and `clear_offset` are when its recurring task clears what finished, 0.0 for no such task; `preserves` and
     # `clear_after` are `config.solid_queue.preserve_finished_jobs` and `clear_finished_jobs_after`.
-    def initialize(connection, threads, clear_every, clear_offset, preserves, clear_after)
+    def initialize(connection, workers, clear_every, clear_offset, preserves, clear_after)
       @connection = connection
-      @threads = threads
+      @workers = workers
       @clear_every = clear_every
       @clear_offset = clear_offset
       @preserves = preserves
       @clear_after = clear_after
       @process_id = 0
       @owner = 0
-      @running = 0
       @awake = false
       @stopping = false
       @lock = Mutex.new
@@ -305,21 +318,41 @@ module SolidQueueStore
       nil
     end
 
-    # `ReadyExecution.claim` of one: its id, 0 for none.
-    def claim
+    # `ReadyExecution.claim` of one: its id, 0 for none. Every queue at once where "*" is among them, and by priority; else a queue at a time.
+    def claim(queues)
       found = 0
+      wanted = queues.include?("*") ? ["*"] : queues
       @connection.transaction do
-        next_one = @connection.rows(
-          "SELECT \"job_id\" FROM \"solid_queue_ready_executions\" WHERE \"queue_name\" NOT IN (SELECT \"queue_name\" FROM \"solid_queue_pauses\") " \
-          "ORDER BY \"priority\", \"job_id\" LIMIT 1"
-        )
-        if next_one.length > 0
-          found = next_one[0][0].to_i
+        wanted.each do |queue|
+          found = next_ready(queue) if found == 0
+        end
+        if found > 0
           @connection.rows("INSERT INTO \"solid_queue_claimed_executions\" (\"job_id\", \"process_id\", \"created_at\") VALUES (#{found}, #{@process_id}, #{stamp(Time.now)})")
           @connection.rows("DELETE FROM \"solid_queue_ready_executions\" WHERE \"job_id\" = #{found}")
         end
       end
       found
+    end
+
+    def next_ready(queue)
+      order = "\"priority\", \"job_id\""
+      named = "1"
+      if queue.end_with?("*")
+        prefix = queue[0, queue.length - 1].to_s
+        # Not a wildcard elsewhere in a name: the gem reads no queue for one.
+        return 0 if prefix.include?("*")
+        if prefix != ""
+          named = "substr(\"queue_name\", 1, #{prefix.length}) = #{quote(prefix)}"
+          order = "\"queue_name\", " + order
+        end
+      else
+        named = "\"queue_name\" = #{quote(queue)}"
+      end
+      ready = @connection.rows(
+        "SELECT \"job_id\" FROM \"solid_queue_ready_executions\" WHERE #{named} AND \"queue_name\" NOT IN (SELECT \"queue_name\" FROM \"solid_queue_pauses\") " \
+        "ORDER BY #{order} LIMIT 1"
+      )
+      ready.length > 0 ? ready[0][0].to_i : 0
     end
 
     # `ClaimedExecution#perform`: what the job raises is kept with it, for a person to retry.
@@ -379,7 +412,7 @@ module SolidQueueStore
       @connection.transaction do
         kept = @process_id > 0 && @connection.rows("UPDATE \"solid_queue_processes\" SET \"last_heartbeat_at\" = #{now} WHERE \"id\" = #{@process_id} RETURNING \"id\"").length > 0
         unless kept
-          metadata = JSON.generate({ "polling_interval" => POLL, "queues" => "*", "thread_pool_size" => @threads })
+          metadata = JSON.generate({ "polling_interval" => POLL, "queues" => @workers.map { |w| w.queues.join(",") }.join(","), "thread_pool_size" => @workers.map { |w| w.threads }.sum })
           @process_id = @connection.rows(
             "INSERT INTO \"solid_queue_processes\" (\"kind\", \"last_heartbeat_at\", \"pid\", \"hostname\", \"metadata\", \"created_at\", \"name\") " \
             "VALUES ('Worker', #{now}, #{Process.pid}, #{quote(SolidQueueStore.hostname)}, #{quote(metadata)}, #{now}, #{quote("worker-" + SecureRandom.hex(10))}) RETURNING \"id\""
@@ -417,7 +450,7 @@ module SolidQueueStore
       return nil if @process_id == 0 || @owner != Process.pid
       @stopping = true
       waited = 0.0
-      while waited < STOP && @lock.synchronize { @running } > 0
+      while waited < STOP && @lock.synchronize { @workers.map { |w| w.running }.sum } > 0
         sleep(0.05)
         waited += 0.05
       end
@@ -445,12 +478,12 @@ module SolidQueueStore
       nil
     end
 
-    # Runs every job that is ready, here, and answers how many.
+    # Runs every job that is ready, here and whatever its queue, and answers how many.
     def drain
       beat
       dispatch_due
       ran = 0
-      while (id = claim) > 0
+      while (id = claim(["*"])) > 0
         perform(id)
         ran += 1
       end
@@ -489,7 +522,7 @@ module SolidQueueStore
             @awake = false
             next_poll = now + POLL
             dispatch_due
-            hand_out
+            @workers.each { |worker| hand_out(worker) }
           end
         rescue StandardError => e
           warn "[job] the queue could not be read: " + e.message
@@ -504,11 +537,11 @@ module SolidQueueStore
       ((Time.now.to_f - @clear_offset) / @clear_every).floor * @clear_every + @clear_offset + @clear_every
     end
 
-    def hand_out
-      while !@stopping && @lock.synchronize { @running } < @threads
-        id = claim
+    def hand_out(worker)
+      while !@stopping && @lock.synchronize { worker.running } < worker.threads
+        id = claim(worker.queues)
         return nil if id == 0
-        @lock.synchronize { @running += 1 }
+        @lock.synchronize { worker.running += 1 }
         Thread.new(id) do |claimed|
           begin
             Broadcasts.reset_log!
@@ -516,7 +549,7 @@ module SolidQueueStore
           rescue StandardError => e
             warn "[job] a job's outcome could not be kept: " + e.message
           end
-          @lock.synchronize { @running -= 1 }
+          @lock.synchronize { worker.running -= 1 }
           # A slot is free, and more may wait.
           @awake = true
         end

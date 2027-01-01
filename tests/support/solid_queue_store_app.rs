@@ -52,7 +52,7 @@ check("failed", [error["exception_class"], error["message"]], ["ArgumentError", 
 
 # What a process that died had claimed is failed, and what one that stops had is another's to run.
 Sender.now("lost")
-store.claim
+store.claim(["*"])
 db.execute("UPDATE solid_queue_processes SET last_heartbeat_at = '2026-01-01 00:00:00.000000'")
 other = SolidQueueStore.configured
 other.beat
@@ -101,6 +101,7 @@ puts "the queue's rows passed"
 /// Jobs with `limits_concurrency`, in each form of key, a job that leaves `perform` to its parent, and finished jobs not kept.
 pub fn limited() -> emit_and_run::Overlay {
     own_database()
+        .write("config/queue.yml", "default: &default\n  workers:\n    - queues: [second, \"fi*\", mail*box]\n      threads: 1\n    - queues: \"*\"\n      threads: 2\n      processes: 2\n\ndevelopment:\n  <<: *default\n\ntest:\n  <<: *default\n\nproduction:\n  <<: *default\n")
         .edit("config/application.rb", "    config.solid_queue.connects_to", "    config.solid_queue.preserve_finished_jobs = false\n    config.solid_queue.clear_finished_jobs_after = 90.days\n    config.solid_queue.connects_to")
         .write("app/jobs/path_job.rb", "class PathJob < ApplicationJob\n  limits_concurrency to: 1, key: ->(path) { path }, on_conflict: :discard\n\n  def perform(path)\n    Article.create!(title: path, body: \"written by a job\")\n  end\nend\n")
         .write("app/jobs/card_job.rb", "class CardJob < ApplicationJob\n  limits_concurrency to: 2, key: ->(article) { article }, duration: 5.minutes, group: \"cards\"\n\n  def perform(article)\n    Article.create!(title: \"card of \" + article.title, body: \"written by a job\")\n  end\nend\n")
@@ -143,5 +144,17 @@ check("held", [store.drain, count.call("blocked_executions")], [0, 1])
 db.execute("UPDATE solid_queue_blocked_executions SET expires_at = '2026-01-01 00:00:00.000000'")
 store.unblock_expired
 check("expired", [count.call("blocked_executions"), store.drain], [0, 1])
+
+# A worker takes the queues it names, in their order, and leaves the rest.
+named = {}
+["other", "first", "fifth", "second"].each do |queue|
+  named[queue] = store.enqueue(0.0, queue, JSON.generate({ "job_class" => "PathJob", "job_id" => queue, "arguments" => ["/" + queue] }))
+end
+workers = store.workers
+check("workers", workers.map { |w| w.queues.join(",") + " " + w.threads.to_s }, ["second,fi*,mail*box 1", "* 4"])
+taken = []
+4.times { taken.push(store.claim(workers[0].queues)) }
+check("named queues", taken, [named["second"], named["fifth"], named["first"], 0])
+check("every queue", store.claim(workers[1].queues), named["other"])
 puts "the limits passed"
 "##;

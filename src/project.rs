@@ -2508,10 +2508,22 @@ fn ship_solid_queue_store(files: &mut Vec<(String, String)>, app: &App, flavor: 
         .iter()
         .filter(|c| flavor != Some(RubyFlavor::JRuby) || c.database_file.is_none())
         .map(|c| {
-            let threads = if unread_limits { 1 } else { c.threads };
+            let worker = |queues: &[String], threads: i64| {
+                let queues: Vec<String> = queues.iter().map(|q| ruby_str_literal(q)).collect();
+                format!("Worker.new([{}], {threads})", queues.join(", "))
+            };
+            let workers: Vec<String> = if unread_limits {
+                // One at a time, over every queue that a worker reads.
+                let mut all: Vec<String> = c.workers.iter().flat_map(|(queues, _)| queues.clone()).collect();
+                let mut seen = std::collections::BTreeSet::new();
+                all.retain(|q| seen.insert(q.clone()));
+                vec![worker(&all, 1)]
+            } else {
+                c.workers.iter().map(|(queues, threads)| worker(queues, *threads)).collect()
+            };
             let connection = c.database_file.as_ref().map_or("AppConnection.new".to_string(), |file| format!("Connection.new({})", ruby_str_literal(file)));
             let (every, offset) = c.clears_finished.unwrap_or((0.0, 0.0));
-            format!("    return Store.new({connection}, {}, {every:?}, {offset:?}, {}, {:?}) if env == {}\n", threads, c.preserves_finished, c.clears_after, ruby_str_literal(&c.env))
+            format!("    return Store.new({connection}, [{}], {every:?}, {offset:?}, {}, {:?}) if env == {}\n", workers.join(", "), c.preserves_finished, c.clears_after, ruby_str_literal(&c.env))
         })
         .collect();
     if stores.is_empty() {

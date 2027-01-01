@@ -102,21 +102,35 @@ fn config<V: Vfs + ?Sized>(
         doc.apply_merge().ok()?;
         Some(doc.get(env).cloned().unwrap_or(doc))
     };
-    let threads = section("config/queue.yml")
-        .and_then(|s| s.get("workers")?.as_sequence().map(|workers| workers.iter().filter_map(|w| w.get("threads")?.as_i64()).sum::<i64>()))
-        .filter(|n| *n > 0)
-        .unwrap_or(THREADS);
+    let workers: Vec<(Vec<String>, i64)> = section("config/queue.yml")
+        .and_then(|s| Some(s.get("workers")?.as_sequence()?.iter().map(worker).collect()))
+        .filter(|workers: &Vec<_>| !workers.is_empty())
+        .unwrap_or_else(|| vec![(vec!["*".to_string()], THREADS)]);
     let clears_finished = section("config/recurring.yml").and_then(|s| {
         s.as_mapping()?
             .values()
             .find(|t| t.get("command").and_then(Value::as_str).is_some_and(clears))
             .and_then(|t| super::recurring_schedule::every(t.get("schedule")?.as_str()?).ok())
     });
-    Ok(SolidQueueConfig { env: env.to_string(), database_file, threads, clears_finished, preserves_finished, clears_after })
+    Ok(SolidQueueConfig { env: env.to_string(), database_file, workers, clears_finished, preserves_finished, clears_after })
 }
 
 /// The command of Rails' own config/recurring.yml, which the store runs by itself.
 pub(super) fn clears(command: &str) -> bool {
     static OWN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*SolidQueue::Job\.clear_finished_in_batches(?:\(\s*(?:sleep_between_batches:\s*[\d.]+\s*)?\))?\s*$").unwrap());
     OWN.is_match(command)
+}
+
+/// One of config/queue.yml's workers. Its processes are more of its threads here, where one process runs the jobs.
+fn worker(w: &Value) -> (Vec<String>, i64) {
+    let count = |key: &str| w.get(key).and_then(Value::as_i64).filter(|n| *n > 0);
+    let name = |q: &Value| q.as_str().map(|q| q.trim().to_string());
+    let queues = match w.get("queues") {
+        Some(Value::Sequence(names)) => names.iter().map(name).collect::<Option<Vec<String>>>(),
+        Some(one) => name(one).map(|q| vec![q]),
+        None => None,
+    };
+    // A name that ERB works out isn't known, and a queue no worker reads is never run.
+    let queues = queues.filter(|names| !names.is_empty() && !names.iter().any(|q| super::cable_yml::erb_index(q).is_some()));
+    (queues.unwrap_or_else(|| vec!["*".to_string()]), count("threads").unwrap_or(THREADS) * count("processes").unwrap_or(1))
 }
