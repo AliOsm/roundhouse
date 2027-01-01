@@ -2687,7 +2687,11 @@ module ActiveRecord
     # Not left to the next read: rows already loaded are not read again.
     def hold_in_list(record)
       target = @list_target
-      target << record unless target.nil?
+      return if target.nil?
+      target << record
+      # After a bulk write the owner's list and the reloaded query can differ.
+      # Reapply the query's scope rather than appending a row it may exclude.
+      unload_records unless @list_target.equal?(@records)
     end
 
     # A relation built off `owner`'s has_many `name` (`owner.items.where(…)`)
