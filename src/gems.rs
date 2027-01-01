@@ -111,6 +111,7 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "net/http/persistent",
     "web-push",
     "zip",
+    "redis",
     "faye/websocket",
     "eventmachine",
     "faraday",

@@ -4171,7 +4171,8 @@ fn report_native_ruby_syntax(app: &App, target: BuildTarget) {
                 if name.as_str().starts_with("@@") && target != BuildTarget::Spinel => Some("class variable write"),
             ExprNode::Assign { target: LValue::Var { name, .. }, .. }
             | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. }
-                if name.as_str().starts_with('$') => Some("global variable write"),
+                if name.as_str().starts_with('$')
+                    && (target != BuildTarget::Spinel || !crate::ident::is_plain_global(name.as_str())) => Some("global variable write"),
             ExprNode::Var { name, .. } if name.as_str().starts_with("@@") && target != BuildTarget::Spinel => Some("class variable read"),
             // message_bus's `require "message_bus/backends/#{backend}"`: the tree has no load path, and Spinel resolves a
             // require as it builds, so a name only the run time knows loads nothing (a LoadError where Ruby loads it).

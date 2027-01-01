@@ -51,6 +51,7 @@ fn an_apps_redis_calls_are_typed_and_ship_what_runs_them() {
     let (ruby, errors) = app(FORMS).emit(BuildTarget::Ruby);
     assert!(errors.is_empty(), "{errors:#?}");
     assert!(read(&ruby, "Gemfile").contains("gem \"redis\""));
+    assert!(read(&ruby, "runtime/gem_facades.rb").contains("redis"), "nothing requires the gem");
     assert!(!ruby.join("runtime/gems/redis/redis.rb").exists(), "the gem itself answers there");
 }
 
@@ -71,4 +72,16 @@ fn a_command_the_port_lacks_is_reported_on_spinel_and_the_constant_on_another_ta
     assert!(errors.is_empty(), "the gem answers it: {errors:#?}");
     let (_, errors) = app(FORMS).emit(BuildTarget::Rust);
     assert!(errors.iter().any(|e| e.contains("Redis")), "{errors:#?}");
+}
+
+#[test]
+fn a_client_an_initializer_makes_is_read_by_the_apps_code() {
+    let held = || {
+        app("  def self.hit\n    REDIS.incr(\"a\") + $redis.incr(\"b\")\n  end\n")
+            .write("config/initializers/redis.rb", "REDIS = Redis.new(url: ENV[\"REDIS_URL\"])\n$redis = Redis.new(url: ENV.fetch(\"REDIS_URL\", \"redis://localhost:6379/1\"))\n")
+    };
+    for target in [BuildTarget::Ruby, BuildTarget::Jruby, BuildTarget::Spinel] {
+        let (_, errors) = held().emit(target);
+        assert!(errors.is_empty(), "{target:?}: {errors:#?}");
+    }
 }
