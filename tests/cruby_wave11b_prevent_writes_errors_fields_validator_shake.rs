@@ -571,4 +571,106 @@ fn single_db_prevent_writes_and_standalone_errors_refuse_honestly_off_supported_
             "class-side errors.errors and Item.errors.errors must refuse on Spinel instead of lowering to error_details: {msgs:#?}"
         );
     }
+
+    // Round-4 regressions:
+    // 1. Safe inherited `current_preventing_writes` override when child calls `super` stays admitted.
+    // 2. Block-form lifecycle callbacks (`after_validation { errors.partition ... }`) keep instance context on Spinel.
+    {
+        let mut safe_super_tree: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+        safe_super_tree.insert(
+            PathBuf::from("db/schema.rb"),
+            b"ActiveRecord::Schema.define do\n  create_table \"items\" do |t|\n    t.string \"code\"\n  end\nend\n".to_vec(),
+        );
+        safe_super_tree.insert(
+            PathBuf::from("app/models/application_record.rb"),
+            b"class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n  def self.current_preventing_writes\n    false\n  end\nend\n".to_vec(),
+        );
+        safe_super_tree.insert(
+            PathBuf::from("app/models/item.rb"),
+            b"class Item < ApplicationRecord\n  after_validation { errors.partition { |e| e.attribute == :code } }\n  def self.current_preventing_writes\n    super\n  end\n  def self.probe\n    current_preventing_writes\n  end\nend\n".to_vec(),
+        );
+        let safe_base = roundhouse::ingest::ingest_app_from_tree(safe_super_tree).expect("ingest");
+        let mut check_app = safe_base.clone();
+        let mut check_diags = roundhouse::session::analyze_and_lower(&mut check_app);
+        check_diags.extend(roundhouse::analyze::diagnose(&check_app));
+        let check_msgs: Vec<String> = check_diags.iter().map(ToString::to_string).collect();
+        assert!(
+            !check_msgs.iter().any(|m| m.contains("current_preventing_writes")),
+            "child super-calling current_preventing_writes should stay admitted when ancestor overrides it: {check_msgs:#?}"
+        );
+        let mut spinel_app = safe_base;
+        let mut spinel_diags = roundhouse::session::analyze_and_lower_for(&mut spinel_app, BuildTarget::Spinel);
+        spinel_diags.extend(roundhouse::analyze::diagnose(&spinel_app));
+        roundhouse::session::drop_answered_by_target(&spinel_app, BuildTarget::Spinel, &mut spinel_diags);
+        let spinel_errs: Vec<String> = spinel_diags
+            .iter()
+            .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error)
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            !spinel_errs.iter().any(|m| m.contains("ActiveModel::Errors#partition")),
+            "block callback after_validation must keep instance context for errors.partition on Spinel: {spinel_errs:#?}"
+        );
+    }
+
+    // 3. Unrelated model-only `FormattingHelper#fields` must not desync strict-locals partial
+    //    signatures vs caller kwargs when a view uses Rails' `fields(:profile, model: @item)`,
+    //    and non-String block return values (`[]`, mixed String/Integer) render as empty string.
+    let strict_run = build_app()
+        .write(
+            "app/models/formatting_helper.rb",
+            "module FormattingHelper\n  def fields\n    \"unrelated\"\n  end\nend\n",
+        )
+        .write(
+            "app/views/items/_strict_part.html.erb",
+            "<%# locals: (f:, label:) %>\n<span><%= label %>:</span><%= f.text_field :code %>\n",
+        )
+        .write(
+            "app/views/items/new.html.erb",
+            concat!(
+                "<div id=\"strict\"><%= fields(:profile, model: @item) do |f| %><%= render \"items/strict_part\", f: f, label: \"Code\" %><% end %></div>\n",
+                "<div id=\"arr\"><%= fields(:profile) { |f| [] } %></div>\n",
+                "<div id=\"mixed_str\"><%= fields(:profile) { |f| @item.code == \"ok\" ? \"YES\" : 99 } %></div>\n",
+                "<div id=\"mixed_int\"><%= fields(:profile) { |f| @item.code == \"no\" ? \"YES\" : 99 } %></div>\n",
+            ),
+        )
+        .write(
+            "app/controllers/items_controller.rb",
+            concat!(
+                "class ItemsController < ApplicationController\n",
+                "  def edit\n    @item = Item.new(code: \"ok\")\n  end\n",
+                "  def new\n    @item = Item.new(code: \"ok\")\n  end\n",
+                "end\n",
+            ),
+        )
+        .write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  resources :items, only: [:edit, :new]\nend\n",
+        )
+        .run_ruby(
+            r#"
+status, body, _content_type = Main.dispatch_core(
+  {
+    "REQUEST_METHOD" => "GET",
+    "PATH_INFO" => "/items/new",
+    "QUERY_STRING" => "",
+    "HTTP_HOST" => "example.com"
+  },
+  ""
+)
+html = body.respond_to?(:join) ? body.join : body.to_s
+raise "expected 200, got #{status}: #{html}" unless status == 200
+raise "strict partial render missing input: #{html}" unless html.include?('<span>Code:</span>') && html.include?('name="profile[code]"')
+raise "array block must render empty: #{html}" unless html.include?('<div id="arr"></div>')
+raise "mixed string branch must render YES: #{html}" unless html.include?('<div id="mixed_str">YES</div>')
+raise "mixed int branch must render empty: #{html}" unless html.include?('<div id="mixed_int"></div>')
+puts "STRICT_FIELDS_OK"
+"#,
+        );
+    strict_run.assert_passes();
+    assert!(
+        strict_run.stdout.contains("STRICT_FIELDS_OK"),
+        "{}",
+        strict_run.stdout
+    );
 }

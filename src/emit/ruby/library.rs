@@ -20177,7 +20177,7 @@ fn app_partial_call_contracts(
     app: &App,
 ) -> std::rc::Rc<crate::det::HashMap<(String, String), crate::lower::view_to_library::PartialCallContract>> {
     crate::app_answers::of(app, "partial call contracts", || {
-        crate::lower::view_to_library::partial_call_contracts(&app.views, &app.controllers, &app.library_classes, &app.models)
+        crate::lower::view_to_library::partial_call_contracts_for_app(app)
     })
 }
 

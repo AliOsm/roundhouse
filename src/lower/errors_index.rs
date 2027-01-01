@@ -124,7 +124,27 @@ pub fn apply_errors_index_lowering_for(app: &mut App, target: crate::build_targe
                     }
                 }
                 crate::dialect::ModelBodyItem::Unknown { expr, .. } => {
-                    rewrite_body(expr, keep_to_a, false, &owners, &mut diags);
+                    // Block-form lifecycle callbacks (`after_validation { errors.partition { ... } }`,
+                    // `before_save -> { ... }`, and their `if:`/`unless:` procs) become instance hooks
+                    // in `model_to_library`, so their bodies execute in instance context while ordinary
+                    // class-body statements remain class-side.
+                    if crate::lower::model_to_library::markers::block_callback_shape(expr).is_some() {
+                        if let ExprNode::Send { args, block, .. } = &mut *expr.node {
+                            if let Some(b) = block {
+                                rewrite_body(b, keep_to_a, model_has, &owners, &mut diags);
+                                for arg in args.iter_mut() {
+                                    rewrite_callback_opt_arg(arg, keep_to_a, model_has, &owners, &mut diags);
+                                }
+                            } else if let Some((first, rest)) = args.split_first_mut() {
+                                rewrite_body(first, keep_to_a, model_has, &owners, &mut diags);
+                                for arg in rest.iter_mut() {
+                                    rewrite_callback_opt_arg(arg, keep_to_a, model_has, &owners, &mut diags);
+                                }
+                            }
+                        }
+                    } else {
+                        rewrite_body(expr, keep_to_a, false, &owners, &mut diags);
+                    }
                 }
                 crate::dialect::ModelBodyItem::Association {
                     assoc: crate::dialect::Association::HasMany { extension, .. },
@@ -167,6 +187,32 @@ pub fn apply_errors_index_lowering_for(app: &mut App, target: crate::build_targe
         rewrite_body(&mut view.body, keep_to_a, false, &owners, &mut diags);
     }
     diags
+}
+
+fn rewrite_callback_opt_arg(
+    arg: &mut Expr,
+    keep_to_a: bool,
+    model_has: bool,
+    owners: &crate::det::HashSet<String>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if let ExprNode::Hash { entries, .. } = &mut *arg.node {
+        for (k, v) in entries.iter_mut() {
+            rewrite_body(k, keep_to_a, false, owners, diags);
+            let is_cond = matches!(
+                &*k.node,
+                ExprNode::Lit { value: Literal::Sym { value } }
+                    if matches!(value.as_str(), "if" | "unless")
+            );
+            if is_cond && matches!(&*v.node, ExprNode::Lambda { .. }) {
+                rewrite_body(v, keep_to_a, model_has, owners, diags);
+            } else {
+                rewrite_body(v, keep_to_a, false, owners, diags);
+            }
+        }
+    } else {
+        rewrite_body(arg, keep_to_a, false, owners, diags);
+    }
 }
 
 fn rewrite_body(

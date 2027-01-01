@@ -2286,19 +2286,15 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
             found
         }
         let mut overrides_cpw: HashSet<&str> = HashSet::default();
-        let mut super_calling_cpw: HashSet<&str> = HashSet::default();
         let mut module_instance_cpw: HashSet<&str> = HashSet::default();
         for model in &app.models {
             for item in &model.body {
                 if let crate::dialect::ModelBodyItem::Method { method, .. } = item
                     && method.receiver == crate::dialect::MethodReceiver::Class
                     && method.name.as_str() == "current_preventing_writes"
+                    && !body_calls_super(&method.body)
                 {
-                    if body_calls_super(&method.body) {
-                        super_calling_cpw.insert(model.name.0.as_str());
-                    } else {
-                        overrides_cpw.insert(model.name.0.as_str());
-                    }
+                    overrides_cpw.insert(model.name.0.as_str());
                 }
             }
         }
@@ -2306,12 +2302,9 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
             for m in lc.methods() {
                 if m.receiver == crate::dialect::MethodReceiver::Class
                     && m.name.as_str() == "current_preventing_writes"
+                    && !body_calls_super(&m.body)
                 {
-                    if body_calls_super(&m.body) {
-                        super_calling_cpw.insert(lc.name.0.as_str());
-                    } else {
-                        overrides_cpw.insert(lc.name.0.as_str());
-                    }
+                    overrides_cpw.insert(lc.name.0.as_str());
                 }
                 if m.receiver == crate::dialect::MethodReceiver::Instance
                     && m.name.as_str() == "current_preventing_writes"
@@ -2321,11 +2314,15 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
                 }
             }
         }
-        // Close `overrides_cpw` across inheritance and `extend`ed modules (excluding overrides that call `super`).
+        // Close `overrides_cpw` across inheritance and `extend`ed modules.
+        // A class overriding `current_preventing_writes` with `super` is omitted
+        // from the initial set, so it joins `overrides_cpw` if and only if an
+        // ancestor or `extend`ed module supplies a safe app override; otherwise
+        // `super` reaches ActiveRecord and the class stays in `ar_cpw_classes`.
         loop {
             let mut added = false;
             for model in &app.models {
-                if !overrides_cpw.contains(model.name.0.as_str()) && !super_calling_cpw.contains(model.name.0.as_str()) {
+                if !overrides_cpw.contains(model.name.0.as_str()) {
                     let parent_overrides = model.parent.as_ref().is_some_and(|p| overrides_cpw.contains(p.0.as_str()));
                     let extend_overrides = model.body.iter().any(|item| {
                         matches!(
@@ -2344,7 +2341,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
                 }
             }
             for lc in &app.library_classes {
-                if !overrides_cpw.contains(lc.name.0.as_str()) && !super_calling_cpw.contains(lc.name.0.as_str()) {
+                if !overrides_cpw.contains(lc.name.0.as_str()) {
                     let parent_overrides = lc.parent.as_ref().is_some_and(|p| overrides_cpw.contains(p.0.as_str()));
                     let extend_overrides = lc.calls().any(|expr| {
                         matches!(

@@ -393,7 +393,7 @@ impl<'a> ViewLowerCtx<'a> {
             multipart_partials: std::rc::Rc::new(multipart_partials(&app.views)),
             partial_extras: std::rc::Rc::new(partial_extras_map(app)),
             request_context: std::rc::Rc::new(request_context_views(&app.views)),
-            locals_keys: render_locals_keys(&app.views, &app.controllers, &app.library_classes, &app.models),
+            locals_keys: render_locals_keys_for_app(app),
             ivar_records: std::rc::Rc::new(ivar_record_partials(
                 &app.views,
                 &app.controllers,
@@ -467,7 +467,7 @@ impl<'a> ViewLowerCtx<'a> {
             route_helper_max_arity: std::rc::Rc::new(
                 route_helpers.into_iter().map(|(n, _, max_pos)| (n, max_pos)).collect(),
             ),
-            strict_locals: std::rc::Rc::new(strict_locals_by_key(&app.views, &app.library_classes)),
+            strict_locals: std::rc::Rc::new(strict_locals_by_key(&app.views, &partial_form_bindings_for_app(app))),
             template_locals_keys: action_template_locals_keys(&app.views, &app.controllers),
             yielding_partials: std::rc::Rc::new(yielding),
             collection_element_locals: std::rc::Rc::new(element_locals),
@@ -3544,7 +3544,7 @@ pub(crate) struct PartialFormBinding {
     pub(crate) index_local: Option<String>,
 }
 
-fn app_defines_fields_helper(app: &crate::App) -> bool {
+pub(crate) fn app_defines_fields_helper(app: &crate::App) -> bool {
     let fields = Symbol::from("fields");
     app.helper_method_index.contains_key(&fields)
         || app.view_visible_controller_methods.contains(&fields)
@@ -4007,11 +4007,39 @@ pub(crate) fn view_key(v: &View, stems: &PartialStems) -> ViewKey {
     stems.key(&camelize_path(&snake_case(dir)), base)
 }
 
+pub(crate) fn render_locals_keys_for_app(
+    app: &crate::App,
+) -> crate::det::HashMap<(String, String), Vec<String>> {
+    render_locals_keys_with(
+        &app.views,
+        &app.controllers,
+        &app.library_classes,
+        &app.models,
+        app_defines_fields_helper(app),
+    )
+}
+
 pub(crate) fn render_locals_keys(
     views: &[View],
     controllers: &[crate::dialect::Controller],
     library_classes: &[crate::dialect::LibraryClass],
     models: &[crate::dialect::Model],
+) -> crate::det::HashMap<(String, String), Vec<String>> {
+    render_locals_keys_with(
+        views,
+        controllers,
+        library_classes,
+        models,
+        library_defines_fields_helper(library_classes),
+    )
+}
+
+fn render_locals_keys_with(
+    views: &[View],
+    controllers: &[crate::dialect::Controller],
+    library_classes: &[crate::dialect::LibraryClass],
+    models: &[crate::dialect::Model],
+    app_defines_fields: bool,
 ) -> crate::det::HashMap<(String, String), Vec<String>> {
     use std::collections::BTreeSet;
     use crate::det::HashMap;
@@ -4400,7 +4428,7 @@ pub(crate) fn render_locals_keys(
     // every `f.*` call at compile time, so neither the nil-default
     // param nor the call-site arg should exist (the arg would be a
     // NameError — no FormBuilder object is ever constructed).
-    for (key, binding) in partial_form_bindings(views, library_classes).into_iter().filter(|(_, b)| b.builder.is_none()) {
+    for (key, binding) in partial_form_bindings_and_conflicts(views, library_classes, app_defines_fields).0.into_iter().filter(|(_, b)| b.builder.is_none()) {
         if let Some(set) = acc.get_mut(&key) {
             set.remove(&binding.form_local);
         }
@@ -4673,21 +4701,49 @@ impl PartialCallContract {
     }
 }
 
+pub(crate) fn partial_call_contracts_for_app(
+    app: &crate::App,
+) -> crate::det::HashMap<(String, String), PartialCallContract> {
+    partial_call_contracts_with(
+        &app.views,
+        &app.controllers,
+        &app.library_classes,
+        &app.models,
+        app_defines_fields_helper(app),
+    )
+}
+
 pub(crate) fn partial_call_contracts(
     views: &[View],
     controllers: &[crate::dialect::Controller],
     library_classes: &[crate::dialect::LibraryClass],
     models: &[crate::dialect::Model],
 ) -> crate::det::HashMap<(String, String), PartialCallContract> {
+    partial_call_contracts_with(
+        views,
+        controllers,
+        library_classes,
+        models,
+        library_defines_fields_helper(library_classes),
+    )
+}
+
+pub(crate) fn partial_call_contracts_with(
+    views: &[View],
+    controllers: &[crate::dialect::Controller],
+    library_classes: &[crate::dialect::LibraryClass],
+    models: &[crate::dialect::Model],
+    app_defines_fields: bool,
+) -> crate::det::HashMap<(String, String), PartialCallContract> {
     let closures = view_ivar_closures(views, controllers);
-    let keys_map = render_locals_keys(views, controllers, library_classes, models);
+    let keys_map = render_locals_keys_with(views, controllers, library_classes, models, app_defines_fields);
     let stems = PartialStems::of(views);
     // Same record derivation as `build_library_class` / `partial_extras_map`
     // so `flash_locals` sees one handed name across def and callers.
     let (collection_locals, _) = collection_element_locals_from_views(views, &stems);
     let ivar_records = ivar_record_partials(views, controllers, library_classes);
     let request_context = request_context_views(views);
-    let form_bindings = partial_form_bindings(views, library_classes);
+    let form_bindings = partial_form_bindings_and_conflicts(views, library_classes, app_defines_fields).0;
     let mut out = crate::det::HashMap::default();
     for view in views {
         let (dir, base) = split_view_name(view.name.as_str());
@@ -5865,7 +5921,7 @@ pub(super) fn partial_extras_map(
     let known_models: Vec<String> =
         app.models.iter().map(|m| m.name.0.as_str().to_string()).collect();
     let closures = view_ivar_closures(&app.views, &app.controllers);
-    let keys_map = render_locals_keys(&app.views, &app.controllers, &app.library_classes, &app.models);
+    let keys_map = render_locals_keys_for_app(app);
     let stems = PartialStems::of(&app.views);
     let collection_locals = collection_element_locals(&app.views, app);
     let ivar_records = ivar_record_partials(&app.views, &app.controllers, &app.library_classes);
@@ -6596,10 +6652,9 @@ pub(super) fn internal_excluded_keys(contract: &StrictLocalsContract) -> crate::
 
 fn strict_locals_by_key(
     views: &[View],
-    library_classes: &[crate::dialect::LibraryClass],
+    bindings: &crate::det::HashMap<ViewKey, PartialFormBinding>,
 ) -> crate::det::HashMap<ViewKey, StrictLocalsContract> {
     let stems = PartialStems::of(views);
-    let bindings = partial_form_bindings(views, library_classes);
     let request_context = request_context_views(views);
     let mut out: crate::det::HashMap<ViewKey, StrictLocalsContract> = crate::det::HashMap::default();
     // Any format that yields gives every format the keyword: a caller binds it by the shared key.
