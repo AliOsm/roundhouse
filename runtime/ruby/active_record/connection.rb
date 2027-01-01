@@ -3409,7 +3409,7 @@ module ActiveRecord
     def touch_at(names, time)
       _raise_unless_touchable
       _raise_readonly_record_error if readonly?
-      stamp = time.nil? ? ActiveSupport.db_now : time
+      stamp = time.nil? ? ActiveSupport.db_now : ActiveSupport.cast_db_time(time).to_s
       columns = names.flatten.map { |name| name.to_s }
       columns.each { |name| self[name] = stamp }
       @__touch_time = stamp
