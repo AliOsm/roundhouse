@@ -218,6 +218,18 @@ fn group_only_folds_symbol_guards_on_a_read_only_list() {
 }
 
 #[test]
+fn a_symbol_aggregate_skips_the_string_guard_even_when_distinct() {
+    // Exercise the right side even in a contract that fixes @distinct to false.
+    let ruby = SOURCE.replacen("dist = @distinct && !(expr.is_a?(String)", "dist = !(expr.is_a?(String)", 1);
+    assert_ne!(ruby, SOURCE);
+    prepare_read(&ruby, true).unwrap();
+
+    let other = ruby.replacen("dist = !(expr.is_a?(String)", "dist = !(expr.is_a?(Object)", 1);
+    let error = prepare_read(&other, true).unwrap_err();
+    assert!(error.contains("sum_sql") && error.contains("is_a?"), "{error}");
+}
+
+#[test]
 fn aggregate_only_folds_a_required_symbol_argument() {
     for new in [
         "def sum_sql(expr = \"id\", function = \"SUM\")",

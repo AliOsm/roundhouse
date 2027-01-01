@@ -127,10 +127,14 @@ impl Facts {
                     }
                     ("is_a?", [class])
                         if self.value(r) == Some(SymbolValue)
-                            && matches!(&*class.node, N::Const { path }
-                                if matches!(path.as_slice(), [name] if name.as_str() == "Symbol")) =>
+                            && let N::Const { path } = &*class.node
+                            && let [name] = path.as_slice() =>
                     {
-                        Some(Bool(true))
+                        match name.as_str() {
+                            "Symbol" => Some(Bool(true)),
+                            "String" => Some(Bool(false)),
+                            _ => None,
+                        }
                     }
                     ("is_a?", [class])
                         if matches!(
