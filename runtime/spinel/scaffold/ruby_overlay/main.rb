@@ -398,7 +398,12 @@ module Main
        controller.respond_to?(:request_format) && controller.respond_to?(:request_format=) &&
        controller.request_format == :html
       first_accepted = controller.accepted_format_names.first
-      controller.request_format = ActionDispatch::MimeNegotiation.format_symbol(first_accepted.to_s, :html)
+      if first_accepted == "*/*" && !accept.strip.empty?
+        controller.request_format = :all
+        controller.request.format = "*/*"
+      else
+        controller.request_format = ActionDispatch::MimeNegotiation.format_symbol(first_accepted.to_s, :html)
+      end
     end
     # Not read back from the controller: Devise's FailureApp delegates `flash` to the request.
     controller.request.flash = flash

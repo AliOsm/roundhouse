@@ -271,6 +271,9 @@ module ActionDispatch
           @env["CONTENT_TYPE"].to_s
         )
       end
+      # Known gap: explicit `?format=all` / `.all` / `format: :all` also maps to
+      # `RH_ALL` here (matching `runtime/ruby/action_dispatch/request.rb`), whereas
+      # Rails returns `Mime::NullType`.
       if @format.to_s == "*/*" || @format.to_s == "all"
         return @format_mime = (defined?(Mime::Type::RH_ALL) ? Mime::Type::RH_ALL : Mime::Type.new("*/*", :all))
       end

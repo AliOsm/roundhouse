@@ -206,12 +206,13 @@ module Mime
       other.is_a?(Mime::Type) && to_s == other.to_s
     end
 
-    # Rails answers `html?`, `json?`, … through `method_missing` for each registered symbol; spelled out
-    # here, which the runtime's typing requires.
+    # Explicit on `Mime::Type` in Rails (overridden to `true` on `Mime::AllType`).
     def all?
       false
     end
 
+    # Rails answers `html?`, `json?`, … through `method_missing` for each registered symbol; spelled out
+    # here, which the runtime's typing requires.
     def atom?
       @symbol == :atom
     end

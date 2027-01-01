@@ -1,5 +1,6 @@
 //! End-to-end runtime verification for `Mime.[]` (`Mime[:json]`, `Mime[type]`)
-//! and `Mime::ALL` (`Mime::AllType`) on CRuby and Spinel.
+//! and `Mime::ALL` (`Mime::AllType`) on CRuby and Spinel, including both
+//! integration-test dispatch and the production HTTP dispatchers.
 
 use super::emit_and_run;
 
@@ -11,9 +12,16 @@ const CONTROLLER: &str = r##"class MimeProbesController < ApplicationController
   def html_or_all
     fmt = request.format
     if request.get? && (request.format.html? || request.format == Mime::ALL)
-      render plain: "accepted:#{request.format == Mime::ALL}:#{request.format.html?}:#{fmt.to_s}"
+      render plain: "accepted:#{request.format == Mime::ALL}:#{request.format.html?}:#{fmt.html?}:#{fmt.to_s}"
     else
-      render plain: "rejected:#{request.format == Mime::ALL}:#{request.format.html?}:#{fmt.to_s}", status: :not_acceptable
+      render plain: "rejected:#{request.format == Mime::ALL}:#{request.format.html?}:#{fmt.html?}:#{fmt.to_s}", status: :not_acceptable
+    end
+  end
+
+  def negotiated
+    respond_to do |format|
+      format.html { render plain: "resp_html:#{request.format == Mime::ALL}" }
+      format.json { render plain: "resp_json:#{request.format == Mime::ALL}" }
     end
   end
 
@@ -29,7 +37,7 @@ const HELPER: &str = r##"module MimeProbesHelper
 end
 "##;
 
-const VIEW: &str = "all_html=<%= Mime::ALL.html? %>|fmt_all=<%= request.format == Mime::ALL %>|json=<%= Mime[:json].to_s %>|helper=<%= mime_all_tag %>\n";
+const VIEW: &str = "all_html=<%= Mime::ALL.html? %>|fmt_all=<%= request.format == Mime::ALL %>|fmt_html=<%= request.format.html? %>|fmt_str=<%= request.format.to_s %>|json=<%= Mime[:json].to_s %>|helper=<%= mime_all_tag %>\n";
 
 const MODEL_METHODS: &str = r##"
   def self.mime_lookup_probe
@@ -61,25 +69,25 @@ class MimeProbesControllerTest < ActionDispatch::IntegrationTest
   test "request.format.html? || request.format == Mime::ALL across Accept headers" do
     get "/mime_probes/html_or_all", headers: { "Accept" => "text/html" }
     assert_response :success
-    assert_equal "accepted:false:true:text/html", response.body
+    assert_equal "accepted:false:true:true:text/html", response.body
 
     get "/mime_probes/html_or_all", headers: { "Accept" => "*/*" }
     assert_response :success
-    assert_equal "accepted:true:false:*/*", response.body
+    assert_equal "accepted:true:false:false:*/*", response.body
 
     get "/mime_probes/html_or_all", headers: { "Accept" => "application/json" }
     assert_response :not_acceptable
-    assert_equal "rejected:false:false:application/json", response.body
+    assert_equal "rejected:false:false:false:application/json", response.body
   end
 
   test "erb view renders Mime::ALL and request.format == Mime::ALL" do
     get "/mime_probes/show", headers: { "Accept" => "text/html" }
     assert_response :success
-    assert_includes response.body, "all_html=true|fmt_all=false|json=application/json|helper=*/*:true:false"
+    assert_includes response.body, "all_html=true|fmt_all=false|fmt_html=true|fmt_str=text/html|json=application/json|helper=*/*:true:false"
 
     get "/mime_probes/show", headers: { "Accept" => "*/*" }
     assert_response :success
-    assert_includes response.body, "all_html=true|fmt_all=true|json=application/json|helper=*/*:true:false"
+    assert_includes response.body, "all_html=true|fmt_all=true|fmt_html=false|fmt_str=*/*|json=application/json|helper=*/*:true:false"
   end
 end
 "##;
@@ -135,12 +143,63 @@ raise "Mime[Mime[:json]] must preserve cached frozen singleton" unless Mime[Mime
 puts "cruby singleton caching passed"
 "##;
 
+const CRUBY_RACK_DISPATCH_SCRIPT: &str = r##"
+def rack_get(path, accept = :omit)
+  env = {
+    "REQUEST_METHOD" => "GET",
+    "PATH_INFO" => path,
+    "QUERY_STRING" => "",
+    "HTTP_HOST" => "localhost",
+    "REMOTE_ADDR" => "127.0.0.1",
+    "rack.input" => StringIO.new(""),
+  }
+  env["HTTP_ACCEPT"] = accept unless accept == :omit
+  status, headers, body = Main.run_rack(env)
+  [status, headers, body.join]
+end
+
+[
+  ["*/*",                    200, "accepted:true:false:false:*/*"],
+  ["*/*;q=0.8",              200, "accepted:true:false:false:*/*"],
+  ["text/html",              200, "accepted:false:true:true:text/html"],
+  [:omit,                    200, "accepted:false:true:true:text/html"],
+  ["",                       200, "accepted:false:true:true:text/html"],
+  ["text/html, */*",         200, "accepted:false:true:true:text/html"],
+  ["*/*;q=0.5, text/html",   200, "accepted:false:true:true:text/html"],
+  ["application/json",       406, "rejected:false:false:false:application/json"],
+].each do |accept, want_status, want_body|
+  status, _headers, body = rack_get("/mime_probes/html_or_all", accept)
+  raise "html_or_all (#{accept.inspect}): got #{[status, body].inspect}, want #{[want_status, want_body].inspect}" unless status == want_status && body == want_body
+end
+
+# Implicit view rendering preserves default html template lookup while exposing `request.format == Mime::ALL`.
+[
+  ["*/*",       "all_html=true|fmt_all=true|fmt_html=false|fmt_str=*/*|json=application/json|helper=*/*:true:false"],
+  ["text/html", "all_html=true|fmt_all=false|fmt_html=true|fmt_str=text/html|json=application/json|helper=*/*:true:false"],
+  [:omit,       "all_html=true|fmt_all=false|fmt_html=true|fmt_str=text/html|json=application/json|helper=*/*:true:false"],
+].each do |accept, want_fragment|
+  status, _headers, body = rack_get("/mime_probes/show", accept)
+  raise "show (#{accept.inspect}): status=#{status} body=#{body.inspect}" unless status == 200 && body.include?(want_fragment)
+end
+
+# `respond_to` negotiation and `Vary: Accept` remain unchanged for bare `Accept: */*`.
+status, headers, body = rack_get("/mime_probes/negotiated", "*/*")
+vary = (headers["vary"] || headers["Vary"]).to_s
+raise "negotiated (*/*): status=#{status} vary=#{vary.inspect} body=#{body.inspect}" unless status == 200 && body == "resp_html:true" && vary.include?("Accept")
+
+status, headers, body = rack_get("/mime_probes/json_body", "*/*")
+ct = (headers["content-type"] || headers["Content-Type"]).to_s
+raise "json_body: status=#{status} ct=#{ct.inspect} body=#{body.inspect}" unless status == 200 && ct.start_with?("application/json") && body == '{"ok":true}'
+
+puts "cruby production rack dispatcher passed"
+"##;
+
 fn app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/mime_probes/json_body\", to: \"mime_probes#json_body\"\n  get \"/mime_probes/html_or_all\", to: \"mime_probes#html_or_all\"\n  get \"/mime_probes/show\", to: \"mime_probes#show\"\n",
+            "  root \"articles#index\"\n  get \"/mime_probes/json_body\", to: \"mime_probes#json_body\"\n  get \"/mime_probes/html_or_all\", to: \"mime_probes#html_or_all\"\n  get \"/mime_probes/negotiated\", to: \"mime_probes#negotiated\"\n  get \"/mime_probes/show\", to: \"mime_probes#show\"\n",
         )
         .edit(
             "app/models/article.rb",
@@ -175,6 +234,17 @@ fn mime_lookup_and_all_runtime_and_controller_cruby() {
 }
 
 #[test]
+fn mime_lookup_and_all_production_dispatcher_cruby() {
+    let run = app().run_ruby(CRUBY_RACK_DISPATCH_SCRIPT);
+    run.assert_passes();
+    assert!(
+        run.stdout.contains("cruby production rack dispatcher passed"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
 #[ignore = "requires the Spinel toolchain"]
 fn mime_lookup_and_all_runtime_and_controller_spinel() {
     app()
@@ -187,5 +257,62 @@ fn mime_lookup_and_all_runtime_and_controller_spinel() {
         run.stdout.contains("mime_lookup_and_all semantics passed"),
         "{}",
         run.stdout
+    );
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn mime_lookup_and_all_production_dispatcher_spinel() {
+    let tree = app().native_http_tree();
+    let server = super::native_http::Server::start(&tree);
+
+    for (headers, want_status, want_body) in [
+        (&[("Accept", "*/*")][..], 200u16, "accepted:true:false:false:*/*"),
+        (&[("Accept", "*/*;q=0.8")][..], 200, "accepted:true:false:false:*/*"),
+        (&[("Accept", "text/html")][..], 200, "accepted:false:true:true:text/html"),
+        (&[][..], 200, "accepted:false:true:true:text/html"),
+        (&[("Accept", "text/html, */*")][..], 200, "accepted:false:true:true:text/html"),
+        (&[("Accept", "*/*;q=0.5, text/html")][..], 200, "accepted:false:true:true:text/html"),
+        (&[("Accept", "application/json")][..], 406, "rejected:false:false:false:application/json"),
+    ] {
+        let res = server.get_with_headers("/mime_probes/html_or_all", headers);
+        assert_eq!(
+            (res.status, res.body.as_str()),
+            (want_status, want_body),
+            "html_or_all {headers:?}\n{}",
+            server.log()
+        );
+    }
+
+    let show_all = server.get_with_headers("/mime_probes/show", &[("Accept", "*/*")]);
+    assert_eq!(show_all.status, 200, "{}", server.log());
+    assert!(
+        show_all.body.contains("all_html=true|fmt_all=true|fmt_html=false|fmt_str=*/*|json=application/json|helper=*/*:true:false"),
+        "show (*/*): {}\n{}",
+        show_all.body,
+        server.log()
+    );
+
+    let show_omitted = server.get("/mime_probes/show");
+    assert_eq!(show_omitted.status, 200, "{}", server.log());
+    assert!(
+        show_omitted.body.contains("all_html=true|fmt_all=false|fmt_html=true|fmt_str=text/html|json=application/json|helper=*/*:true:false"),
+        "show (omitted Accept): {}\n{}",
+        show_omitted.body,
+        server.log()
+    );
+
+    let negotiated = server.get_with_headers("/mime_probes/negotiated", &[("Accept", "*/*")]);
+    assert_eq!(
+        (negotiated.status, negotiated.body.as_str()),
+        (200, "resp_html:true"),
+        "{}",
+        server.log()
+    );
+    assert!(
+        negotiated.headers.get("vary").is_some_and(|v| v.contains("Accept")),
+        "negotiated (*/*) Vary header missing Accept: {:?}\n{}",
+        negotiated.headers,
+        server.log()
     );
 }
