@@ -18027,7 +18027,9 @@ fn emit_library_class_decl_inner(
         let runs_callbacks = crate::lower::job_instances::runs_enqueue_callbacks(app, lc)
             && lc.methods().any(|m| m.name.as_str() == crate::lower::job_instances::CALLBACK_RUNNER);
         for call in &dropped {
-            if !(runs_callbacks && crate::ingest::is_enqueue_callback(call)) {
+            let limit = crate::ingest::job_limits::declaration(lc).is_some_and(|own| std::ptr::eq(own, *call))
+                && lc.methods().any(|m| m.name.as_str() == crate::ingest::job_limits::LIMIT);
+            if !limit && !(runs_callbacks && crate::ingest::is_enqueue_callback(call)) {
                 report_dropped_class_body_call(lc, call);
             }
         }
@@ -19344,7 +19346,7 @@ fn replayed_class_body_calls_in<'a>(lc: &'a LibraryClass, app: &App, classes: Cl
         && is_active_job_subclass(lc, app, classes)
     {
         picked.extend(lc.calls().filter(|call| {
-            matches!(
+            (matches!(&*call.node, ExprNode::If { .. }) && crate::ingest::job_limits::sent(call)) || matches!(
                 &*call.node,
                 ExprNode::Send { recv: None, method, .. }
                     if matches!(
@@ -20177,7 +20179,7 @@ fn app_partial_call_contracts(
     app: &App,
 ) -> std::rc::Rc<crate::det::HashMap<(String, String), crate::lower::view_to_library::PartialCallContract>> {
     crate::app_answers::of(app, "partial call contracts", || {
-        crate::lower::view_to_library::partial_call_contracts(&app.views, &app.controllers, &app.library_classes, &app.models)
+        crate::lower::view_to_library::partial_call_contracts_for_app(app)
     })
 }
 
@@ -21603,6 +21605,10 @@ fn apply_datetime_text_cast_lowering(lcs: &mut [LibraryClass], app: &App) {
         for m in lc.methods_mut() {
             let params = m.name_span.is_synthetic() && matches!(m.params.as_slice(), [p] if p.name.as_str() == "p");
             cast_datetime_text(&mut m.body, &columns, params);
+            // A required column's too: `created_at = ActiveSupport.db_now` hands it text, which Spinel refuses of a `Time`.
+            if m.receiver == MethodReceiver::Instance && m.name.as_str().strip_suffix('=').is_some_and(|c| columns.contains_key(&Symbol::from(c))) {
+                widen_cast_writer_signature(m);
+            }
         }
     }
 }

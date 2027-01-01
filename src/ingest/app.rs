@@ -981,12 +981,6 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         && (vfs.exists(&dir.join("db/queue_schema.rb")) || primary_schema_has(vfs, dir, named_schema.primary.as_ref(), "solid_queue_jobs")))
         .then(|| super::source_gems::framework_models(vfs, dir, lock.as_ref(), "solid_queue"))
         .flatten();
-    if solid_queue_models.is_none() && has_jobs(vfs, dir) && effective_queue_adapter(vfs, dir).as_deref() == Some("solid_queue") {
-        let detail = "its jobs wait in the process that sends them, not in solid_queue's tables: a restart loses them, and no other process runs them";
-        let mut d = crate::diagnostic::Diagnostic::unsupported(crate::span::Span::synthetic(), None, "solid_queue", detail.to_string());
-        d.severity = crate::diagnostic::Severity::Warning;
-        super::prism::push(d);
-    }
     let solid_queue_root = solid_queue_models.as_ref().and_then(|gem| gem.mount.strip_prefix(dir).ok().map(|m| m.join("app")));
     source_gems.extend(solid_queue_models);
     // Not fatal for an automatic one: the gem stays a reported boundary, as it was.
@@ -4543,6 +4537,21 @@ end
         let has_table = |name: &str| app.schema.tables.keys().any(|table| table.as_str() == name);
         app.solid_cache = super::solid_cache::read(vfs, dir, &app.databases, &has_table);
     }
+    if !app.models.iter().any(|m| m.name.0.as_str() == "SolidQueue::Job") && has_jobs(vfs, dir) {
+        // ApplicationJob's own adapter is every environment's.
+        let own = application_job_queue_adapter(vfs, dir);
+        let every = own.as_ref().is_some_and(|o| o.as_deref() == Some("solid_queue"));
+        if every || own.is_none_or(|o| o == read_queue_adapter(vfs, dir)) {
+            let has_table = |name: &str| app.schema.tables.keys().any(|table| table.as_str() == name);
+            let (configs, refused) = super::solid_queue::read(vfs, dir, &app.databases, every, &has_table);
+            app.solid_queue = configs;
+            for why in refused {
+                let mut d = crate::diagnostic::Diagnostic::unsupported(crate::span::Span::synthetic(), None, "solid_queue", why);
+                d.severity = crate::diagnostic::Severity::Warning;
+                super::prism::push(d);
+            }
+        }
+    }
     // The after_initialize callbacks (read before the source snapshot):
     // applied once every library class exists, so a reopen finds its module.
     super::after_initialize::apply(&mut app, callbacks)?;
@@ -4845,6 +4854,8 @@ end
     // its subclasses too; before the macros, which read the result.
     super::tableless_inheritance::inherit_tableless_parents(&mut app);
     super::tableless_inheritance::inherit_abstract_parent_validations(&mut app);
+    super::tableless_inheritance::inherit_abstract_parent_queries(&mut app);
+    crate::lower::sti_scope::inherit_class_queries(&mut app);
     for model in &mut app.models {
         crate::dialect::replace_validation_callbacks(&mut model.body);
     }
@@ -4862,6 +4873,7 @@ end
     super::paperclip::expand(&mut app, vfs, dir);
     // After the splice: `include Discard::Model` can arrive through a concern.
     super::discard::expand_discard_models(&mut app)?;
+    super::kaminari_limits::expand(&mut app, vfs, dir)?;
     super::closure_tree::expand(&mut app)?;
     super::lockbox::expand(&mut app)?;
     super::parent_changed::expand(&mut app);
@@ -4902,6 +4914,7 @@ end
     super::extend_splice::splice_load_hook_extended_calls(&mut app);
     super::model_callbacks::expand_model_callbacks(&mut app);
     super::model_callbacks::expand_job_callbacks(&mut app);
+    super::job_limits::expand(&mut app);
     // After the macros: an expanded `has_ancestry` is what writes the `extend`.
     super::extend_splice::splice_sole_extended_modules(&mut app);
     super::included_extend::splice_included_extends(&mut app);
@@ -10677,7 +10690,7 @@ fn answers_callback_macro(app: &App, name: &crate::ident::ClassId) -> bool {
     false
 }
 
-pub(super) fn calls_super(e: &crate::expr::Expr) -> bool {
+pub(crate) fn calls_super(e: &crate::expr::Expr) -> bool {
     let mut found = matches!(&*e.node, crate::expr::ExprNode::Super { .. });
     e.node.for_each_child(&mut |c| found |= calls_super(c));
     found
@@ -10687,13 +10700,13 @@ pub(super) fn defaults_call_super(action: &crate::dialect::Action) -> bool {
     action.opt_params.iter().map(|(_, default)| default).chain(action.kw_params.iter().filter_map(|(_, default)| default.as_ref())).any(calls_super)
 }
 
-fn calls_bare_super(e: &crate::expr::Expr) -> bool {
+pub(crate) fn calls_bare_super(e: &crate::expr::Expr) -> bool {
     let mut found = matches!(&*e.node, crate::expr::ExprNode::Super { args: None, .. });
     e.node.for_each_child(&mut |c| found |= calls_bare_super(c));
     found
 }
 
-fn redirect_class_super(
+pub(crate) fn redirect_class_super(
     e: &mut crate::expr::Expr,
     target: &crate::ident::Symbol,
     forwarded: &[crate::expr::Expr],
@@ -21914,6 +21927,10 @@ fn read_queue_adapter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<String> {
 /// before ingest: ApplicationJob's own literal `self.queue_adapter =`, the
 /// last one winning, over the config files'.
 fn effective_queue_adapter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<String> {
+    application_job_queue_adapter(vfs, dir).unwrap_or_else(|| read_queue_adapter(vfs, dir))
+}
+
+fn application_job_queue_adapter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<Option<String>> {
     let mut set: Option<Option<String>> = None;
     if let Ok(source) = vfs.read(&dir.join("app/jobs/application_job.rb")) {
         let parsed = super::prism::parse_silent(&source);
@@ -21938,7 +21955,7 @@ fn effective_queue_adapter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<Strin
             }
         }
     }
-    set.unwrap_or_else(|| read_queue_adapter(vfs, dir))
+    set
 }
 
 /// `self.queue_adapter = :name` in `ApplicationJob`'s class body. Rails
@@ -22673,6 +22690,7 @@ fn extract_config_shard_resolver(
                 construct: "shard_resolver".to_string(),
                 detail: "config.active_record.shard_resolver is set under a condition or more than once, and the emitted application would take the first as it stands".to_string(),
                 warning: false,
+                spinel_and_ruby: false,
             }),
         );
     }
@@ -23181,6 +23199,7 @@ fn extract_config_shard_resolver(
                     "config.active_record.shard_resolver captures lexical binding `{var}` that cannot be preserved"
                 ),
                 warning: false,
+                spinel_and_ruby: false,
             }),
         );
     }
@@ -23348,6 +23367,7 @@ fn extract_config_ru_url_map(
                                     "config.ru Rack::URLMap references lexical binding `{var}` that cannot be preserved"
                                 ),
                                 warning: false,
+                                spinel_and_ruby: false,
                             }),
                         );
                     }

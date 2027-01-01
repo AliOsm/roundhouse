@@ -3687,6 +3687,20 @@ fn drop_followed_autoload_registrations(module: &ruby_prism::ModuleNode<'_>, met
 /// because ingesting a statement records what it cannot express. A direct
 /// `@@x = …` and a call on `@@x` itself have their own rules in the walk.
 /// `cvars` is whether the class runs `@@` statements; a model does not.
+fn source_names(stmt: &ruby_prism::Node<'_>, method: &[u8]) -> bool {
+    struct Found<'a>(&'a [u8], bool);
+    impl<'pr> ruby_prism::Visit<'pr> for Found<'_> {
+        fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) {}
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            self.1 = self.1 || (node.receiver().is_none() && node.name().as_slice() == self.0);
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+    let mut found = Found(method, false);
+    ruby_prism::Visit::visit(&mut found, stmt);
+    found.1
+}
+
 pub(super) fn runs_for_state(stmt: &ruby_prism::Node<'_>, cvars: bool) -> bool {
     use crate::lower::model_to_library::{METHOD_BODY_CALLS, PLAIN_CALLS};
     struct Found(bool);
@@ -4312,7 +4326,7 @@ fn conditional_definitions(
                 continue;
             }
             if let Some((_, call)) = visibility::conditional_accessor(&stmt) {
-                let kw = constant_id_str(&call.name());
+                let kw = super::util::accessor_keyword(&call);
                 let name_span = super::util::node_span(&stmt, file);
                 for arg in call.arguments().into_iter().flat_map(|a| a.arguments().iter()) {
                     let Some(name) = super::util::symbol_or_string_value(&arg) else { continue };
@@ -4726,7 +4740,7 @@ fn reject_conditional_accessor(node: &ruby_prism::Node<'_>, file: &str) -> Inges
                     .is_some_and(|call| {
                         call.receiver().is_none()
                             && matches!(
-                                constant_id_str(&call.name()),
+                                super::util::accessor_keyword(&call),
                                 "attr_reader"
                                     | "attr_writer"
                                     | "attr_accessor"
@@ -4960,8 +4974,8 @@ fn walk_decl_body_hosted<'pr>(
                 && call.receiver().is_none_or(|r| r.as_self_node().is_some())
             {
                 let args: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
-                match constant_id_str(&call.name()) {
-                    "attr_reader" | "attr_accessor" => names.extend(args.iter().filter_map(|a| symbol_value(a))),
+                match super::util::accessor_keyword(&call) {
+                    "attr_reader" | "attr_accessor" => names.extend(args.iter().filter_map(|a| super::util::symbol_or_string_value(a))),
                     "define_method" | "alias_method" => names.extend(args.first().and_then(|a| symbol_value(a))),
                     _ => {}
                 }
@@ -5155,6 +5169,11 @@ fn walk_decl_body_hosted<'pr>(
             let mut expr = ingest_expr(&call, file)?;
             expr.decisions |= crate::expr::REPLAYED_CLASS_BODY;
             out.unknown_calls.push(expr);
+            continue;
+        }
+        // Left to the class body, as the ruby family runs it: dropped, the jobs would run with no limit and nothing said.
+        if (statement.as_if_node().is_some() || statement.as_unless_node().is_some()) && source_names(&statement, b"limits_concurrency") {
+            out.unknown_calls.push(ingest_expr(&statement, file)?);
             continue;
         }
         if statement.as_if_node().is_some() || statement.as_unless_node().is_some() {
@@ -5763,7 +5782,7 @@ fn walk_decl_body_hosted<'pr>(
             // before `.include(Rails.application.routes.url_helpers)`),
             // and it means the body's own self, exactly as the bare form.
             if call.receiver().is_none_or(|r| r.as_self_node().is_some()) {
-                let kw = constant_id_str(&call.name());
+                let kw = super::util::accessor_keyword(&call);
                 // `class_methods do … end` — ActiveSupport::Concern's
                 // class-side block: its defs become class methods of
                 // every includer (`Account.find_local!`). Capture them
@@ -6098,7 +6117,7 @@ fn walk_decl_body_hosted<'pr>(
                         let mut unread_splat = false;
                         if let Some(args) = call.arguments() {
                             for arg in args.arguments().iter() {
-                                if let Some(s) = symbol_value(&arg) {
+                                if let Some(s) = super::util::symbol_or_string_value(&arg) {
                                     names.push(Symbol::from(s));
                                 } else if is_identified_by {
                                     unread_splat = true;
