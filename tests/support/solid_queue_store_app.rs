@@ -134,7 +134,7 @@ Limits.named
 check("keys", column.call("SELECT concurrency_key FROM solid_queue_jobs ORDER BY id"), "NamedJob/n NamedJob/n ChildJob/n NamedJob/n")
 check("waiting", [count.call("ready_executions"), count.call("blocked_executions"), count.call("scheduled_executions")], [2, 1, 1])
 check("after a failure", [store.drain, count.call("failed_executions"), count.call("blocked_executions")], [3, 1, 0])
-check("inherited", Article.order(:id).last(2).map(&:title).sort, ["child n", "named n"])
+check("inherited", Article.order(:id).to_a.last(2).map(&:title).sort, ["child n", "named n"])
 
 # A slot that was never given back is free once its duration has passed.
 db.execute("UPDATE solid_queue_semaphores SET value = 0, expires_at = '2026-01-01 00:00:00.000000'")
