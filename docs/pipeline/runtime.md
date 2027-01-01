@@ -2071,7 +2071,7 @@ evaluate, at run time) gets no wrapper, and each call to its
   An app on Solid Queue that names none of its classes, as Rails' template
   leaves it, carries no such model: `ingest::solid_queue` reads, for each
   environment on the adapter, the database `config.solid_queue.connects_to`
-  names (or the app's own), and `runtime/solid_queue_store.rb` writes, claims
+  names (or the app's own), and `runtime/spinel/solid_queue_store.rb` writes, claims
   and settles the gem's rows itself, so a Rails process can send or run the
   same jobs. One process of the server runs them, on `config/queue.yml`'s
   number of threads. SQLite alone, and on JRuby the app's own database alone;

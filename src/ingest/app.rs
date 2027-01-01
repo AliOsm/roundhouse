@@ -4477,10 +4477,10 @@ end
         app.solid_cache = super::solid_cache::read(vfs, dir, &app.databases, &has_table);
     }
     if !app.models.iter().any(|m| m.name.0.as_str() == "SolidQueue::Job") && has_jobs(vfs, dir) {
-        let (effective, set) = (effective_queue_adapter(vfs, dir), read_queue_adapter(vfs, dir));
         // ApplicationJob's own adapter is every environment's.
-        let every = effective.as_deref() == Some("solid_queue") && effective != set;
-        if every || effective == set {
+        let own = application_job_queue_adapter(vfs, dir);
+        let every = own.as_ref().is_some_and(|o| o.as_deref() == Some("solid_queue"));
+        if every || own.is_none_or(|o| o == read_queue_adapter(vfs, dir)) {
             let has_table = |name: &str| app.schema.tables.keys().any(|table| table.as_str() == name);
             let (configs, refused) = super::solid_queue::read(vfs, dir, &app.databases, every, jobs_say(vfs, dir, "limits_concurrency"), &has_table);
             app.solid_queue = configs;
@@ -21843,6 +21843,10 @@ fn read_queue_adapter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<String> {
 /// before ingest: ApplicationJob's own literal `self.queue_adapter =`, the
 /// last one winning, over the config files'.
 fn effective_queue_adapter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<String> {
+    application_job_queue_adapter(vfs, dir).unwrap_or_else(|| read_queue_adapter(vfs, dir))
+}
+
+fn application_job_queue_adapter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<Option<String>> {
     let mut set: Option<Option<String>> = None;
     if let Ok(source) = vfs.read(&dir.join("app/jobs/application_job.rb")) {
         let parsed = super::prism::parse_silent(&source);
@@ -21867,7 +21871,7 @@ fn effective_queue_adapter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Option<Strin
             }
         }
     }
-    set.unwrap_or_else(|| read_queue_adapter(vfs, dir))
+    set
 }
 
 /// `self.queue_adapter = :name` in `ApplicationJob`'s class body. Rails

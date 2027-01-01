@@ -27,4 +27,7 @@ fn a_queue_that_cannot_be_read_is_said_to_stay_in_the_process() {
     assert!(warned(blog().edit("config/environments/production.rb", connects, "config.solid_queue.connects_to = { database: { writing: :nowhere } }")));
     assert!(warned(blog().edit("config/environments/production.rb", connects, "")));
     assert!(!warned(blog().edit("config/environments/production.rb", connects, "").write("app/jobs/hello_job.rb", &JOB.replace("  def perform\n", "  self.queue_adapter = :inline\n\n  def perform\n"))));
+    // An ApplicationJob on solid_queue is on it in every environment, and the test one keeps no such database.
+    const BASE: &str = "class ApplicationJob < ActiveJob::Base\n  self.queue_adapter = :solid_queue\nend\n";
+    assert!(warned(blog().write("app/jobs/application_job.rb", BASE)));
 }
