@@ -1131,6 +1131,7 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
         super::job_instances::route_through_callbacks(lcs, app);
     }
     let mut emitted_wildcard = false;
+    let stored = !app.solid_queue.is_empty();
     for lc in lcs.iter_mut() {
         let own_name = lc.name.0.as_str().to_string();
         if matches!(job_adapter(app, &own_name).as_deref(), Some("inline" | "test")) { continue; }
@@ -1145,7 +1146,7 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
             }) {
                 let span = with.name_span;
                 let (lead, args) = wrapper_vars(with, 2);
-                if !rewrite_enqueue(&mut with.body, plan, args, sidekiq.then_some(lead)) {
+                if !rewrite_enqueue(&mut with.body, plan, args, sidekiq.then_some(lead), stored) {
                     crate::emit::diagnostics::push(fallback_diagnostic(
                         Some(plan),
                         &JobFallback {
@@ -1194,7 +1195,7 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
             at.ty = Some(Ty::Float);
             vec![queue, at]
         });
-        if !rewrite_enqueue(&mut wrapper.body, plan, args, sidekiq_lead) {
+        if !rewrite_enqueue(&mut wrapper.body, plan, args, sidekiq_lead, stored) {
             crate::emit::diagnostics::push(fallback_diagnostic(
                 Some(plan),
                 &JobFallback {
@@ -1266,6 +1267,23 @@ fn fallback_spans(app: &App, plan: &JobPlan) -> Vec<crate::span::Span> {
 }
 
 /// A literal adapter set on this exact job, across its reopenings.
+/// The jobs solid_queue's tables are not to keep: one with an adapter of its own, or a `perform_later` of its own.
+pub(crate) fn kept_elsewhere(app: &App) -> Vec<&str> {
+    let names: BTreeSet<&str> = app
+        .library_classes
+        .iter()
+        .filter(|lc| !lc.is_module)
+        .filter(|lc| {
+            let up = ancestry(app, lc);
+            let job = up.last().and_then(|top| top.parent.as_ref()).is_some_and(|p| p.0.as_str().trim_start_matches("::") == "ActiveJob::Base");
+            let adapter = || up.iter().find_map(|up| job_adapter(app, up.name.0.as_str()));
+            job && (!app.job_plans.iter().any(|plan| plan.job == lc.name.0.as_str()) || adapter().is_some_and(|adapter| adapter != "solid_queue"))
+        })
+        .map(|lc| lc.name.0.as_str())
+        .collect();
+    names.into_iter().collect()
+}
+
 pub(super) fn job_adapter(app: &App, name: &str) -> Option<String> {
     for lc in app.library_classes.iter().rev().filter(|lc| lc.name.0.as_str() == name) {
         for call in lc.calls().rev() {
@@ -1365,7 +1383,9 @@ fn fallback_diagnostic(
 /// to push with) the arm is `JobRegistry.push_<job>(queue, at, args)`
 /// instead, which pushes the payload to Redis in Sidekiq's format
 /// (`runtime/sidekiq_push.rb`).
-fn rewrite_enqueue(body: &mut Expr, plan: &JobPlan, args: Vec<Expr>, sidekiq: Option<Vec<Expr>>) -> bool {
+///
+/// `stored` for an app whose payloads a table takes, from a process that runs none of them too (`runtime/solid_queue_store.rb`).
+fn rewrite_enqueue(body: &mut Expr, plan: &JobPlan, args: Vec<Expr>, sidekiq: Option<Vec<Expr>>, stored: bool) -> bool {
     let ExprNode::Seq { exprs } = &mut *body.node else { return false };
     for e in exprs.iter_mut() {
         let ExprNode::If { then_branch, .. } = &mut *e.node else { continue };
@@ -1378,6 +1398,9 @@ fn rewrite_enqueue(body: &mut Expr, plan: &JobPlan, args: Vec<Expr>, sidekiq: Op
         let scheduled = is_active_job_call(enqueue, "enqueue_at_on");
         if !scheduled && !is_active_job_call(enqueue, "enqueue_on") {
             continue;
+        }
+        if stored && let ExprNode::Send { method, .. } = &mut *cond.node {
+            *method = Symbol::from("takes_payloads");
         }
         let span = enqueue.span;
         let (at, queue) = match &*enqueue.node {

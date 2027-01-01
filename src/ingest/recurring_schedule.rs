@@ -116,6 +116,8 @@ fn call(opts: &serde_yaml_ng::Mapping, recurring_job: bool) -> Result<String, St
     let (job, args) = match (opts.get("class").and_then(Value::as_str), opts.get("command").and_then(Value::as_str)) {
         (Some(class), _) => (class.trim_start_matches("::").to_string(), args(opts.get("args"))?),
         (None, Some(command)) if recurring_job => ("SolidQueue::RecurringJob".to_string(), ruby_str(command)),
+        // The store that keeps the jobs clears them (`solid_queue_store.rb`); one that keeps none has nothing to clear.
+        (None, Some(command)) if super::solid_queue::clears(command) => return Ok("nil".to_string()),
         (None, Some(_)) => {
             return Err("a `command:` task runs through Solid Queue's SolidQueue::RecurringJob, whose source this app doesn't carry".into())
         }
