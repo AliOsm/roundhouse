@@ -40,7 +40,7 @@ pub fn app() -> emit_and_run::Overlay {
 
   def self.show(article)
     found = Article.find(article.id)
-    [found.created_at, found.updated_at, found.seen_at].map { |at| at == OLD ? "old" : (at == GIVEN ? "given" : "now") }.join(" ")
+    [found.created_at, found.updated_at, found.seen_at].map { |at| at == OLD ? "old" : (at == GIVEN ? "given" : ((Time.now - at).abs < 60 ? "now" : "other")) }.join(" ")
   end
 
   def self.refused
@@ -48,6 +48,8 @@ pub fn app() -> emit_and_run::Overlay {
     "touched"
   rescue ActiveRecord::ActiveRecordError
     "refused"
+  rescue ActiveModel::MissingAttributeError => e
+    e.message
   end
 
   def self.touches
@@ -81,6 +83,7 @@ pub fn app() -> emit_and_run::Overlay {
     out << show(article)
     out << refused { Article.new(title: "t").touch }
     out << refused { Article.new(title: "t").touch(:seen_at, time: GIVEN) }
+    out << refused { stale.touch(:seen_at, :nope) }
     out.join("|")
   end
 end
@@ -92,7 +95,7 @@ pub const SCRIPT: &str = r##"
 def check(name, got, want)
   raise "#{name}: #{got}, not #{want}" unless got == want
 end
-check("touches", BulkProbe.touches, "true old given old|old given given|now now now|old now now|old given given|now now now|[\"title\"] t|old given given|refused|refused")
+check("touches", BulkProbe.touches, "true old given old|old given given|now now now|old now now|old given given|now now now|[\"title\"] t|old given given|refused|refused|can't write unknown attribute `nope`")
 Article.delete_all
 ActiveJob.register_drain
 check("jobs", BulkProbe.jobs, "[nil, [true, true], [\"f\"]]")

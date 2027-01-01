@@ -3402,7 +3402,7 @@ module ActiveRecord
 
     def _raise_unless_touchable
       return nil if persisted?
-      raise ActiveRecordError, "cannot touch on a new or destroyed record object. Consider using persisted?, new_record?, or destroyed? before touching."
+      raise ActiveRecordError, "Cannot touch on a new or destroyed record object. Consider using persisted?, new_record?, or destroyed? before touching."
     end
 
     # `touch(*names, time:)`: each column and `updated_at`, at one time; nil is now.
@@ -3410,8 +3410,12 @@ module ActiveRecord
       _raise_unless_touchable
       _raise_readonly_record_error if readonly?
       stamp = time.nil? ? ActiveSupport.db_now : ActiveSupport.cast_db_time(time).to_s
-      columns = names.flatten.map { |name| name.to_s }
-      columns.each { |name| self[name] = stamp }
+      columns = names.flatten.map { |name| self.class._resolve_attribute_alias(name.to_s) }
+      columns.each do |name|
+        known = self.class.schema_columns.any? { |column| column.to_s == name }
+        raise ActiveModel::MissingAttributeError, "can't write unknown attribute `#{name}`" unless known
+        self[name] = stamp
+      end
       @__touch_time = stamp
       touch_written(columns)
     ensure
@@ -3425,6 +3429,8 @@ module ActiveRecord
         _enlist_direct_write
         fill_timestamps(false)
         at = @__touch_time
+        # Not left for `touch_at` to clear: an after_touch callback that touches again is at a time of its own.
+        @__touch_time = nil
         self[:updated_at] = at if !at.nil? && self.class.schema_columns.include?(:updated_at)
         lock = self.class._lock_column
         written = names.map { |name| self.class._resolve_attribute_alias(name) }

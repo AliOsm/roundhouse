@@ -138,6 +138,7 @@ module ActiveJob
 
     # Not `enqueue`: Rails runs no callback for a job of `perform_all_later`.
     def enqueue_in_bulk
+      @successfully_enqueued = false
       @enqueued_at = Time.now.utc
       ActiveJob.enqueue_instance(self)
       @successfully_enqueued = true

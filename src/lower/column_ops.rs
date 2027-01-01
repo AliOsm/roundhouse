@@ -107,8 +107,23 @@ pub fn apply_touch_at(app: &mut App) {
         *args = vec![list, time];
         e.ty = Some(Ty::Bool);
     }
-    let models = app.models.iter().map(|m| m.name.clone()).collect();
-    super::for_each_model_body(app, &mut |e| walk(e, true, &models));
+    // An app's own `touch` is not Rails'.
+    let touch = Symbol::from("touch");
+    let own: crate::det::HashSet<String> = app
+        .models
+        .iter()
+        .filter(|m| super::model_to_library::associations::model_defines_instance_method(m, &touch))
+        .map(|m| m.name.0.as_str().to_string())
+        .collect();
+    if app.library_classes.iter().any(|lc| lc.is_module && lc.methods().any(|m| m.name == touch)) {
+        return;
+    }
+    let models = app.models.iter().filter(|m| !own.contains(m.name.0.as_str())).map(|m| m.name.clone()).collect();
+    super::for_each_model_body_named(app, &mut |model, e| {
+        if !own.contains(model) {
+            walk(e, true, &models);
+        }
+    });
     super::for_each_hook_body(app, &mut |e| walk(e, false, &models));
 }
 
