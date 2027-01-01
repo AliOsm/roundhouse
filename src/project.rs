@@ -2513,6 +2513,15 @@ fn ship_solid_cache(files: &mut Vec<(String, String)>, app: &App, flavor: Option
     Ok(())
 }
 
+/// rubyzip 2.x reads the path an entry is extracted to, and what it restores, its own way.
+fn settle_rubyzip_2(files: &mut [(String, String)]) -> Result<(), String> {
+    const MAJOR: &str = "  MAJOR = 3\n";
+    let Some((_, text)) = files.iter_mut().find(|(path, _)| path == "runtime/rubyzip.rb") else { return Ok(()) };
+    let at = text.find(MAJOR).ok_or("runtime/rubyzip.rb lost MAJOR")?;
+    text.replace_range(at..at + MAJOR.len(), "  MAJOR = 2\n");
+    Ok(())
+}
+
 /// An app's jobs in solid_queue's tables, where an environment is on the adapter and the app carries none of its models.
 /// Which jobs the ruby family is not to queue in solid_queue's tables for want of a typed payload.
 fn name_jobs_kept_elsewhere(files: &mut [(String, String)], app: &App) -> Result<(), String> {
@@ -13567,7 +13576,8 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // `runtime/spinel/rubyzip.rb` on spinel, the rubyzip gem on the ruby family.
         | "Zip" | "Zip::File" | "Zip::Entry" | "Zip::EntryInputStream" | "Zip::InputStream"
         | "Zip::BufferIO" | "Zip::OutputStream"
-        | "Zip::Error" | "Zip::CompressionMethodError" | "Zip::EntryNameError"
+        | "Zip::Error" | "Zip::CompressionMethodError" | "Zip::DecompressionError" | "Zip::DestinationExistsError"
+        | "Zip::DestinationFileExistsError" | "Zip::EntryExistsError" | "Zip::EntryNameError" | "Zip::EntrySizeError"
         // `runtime/ruby/active_support_ext.rb` and `runtime/ruby/active_support_digest.rb`
         // ship to the ruby family and spinel only.
         | "ActiveSupport::JSON" | "ActiveSupport::Deprecation" | "ActiveSupport::Deprecation::DeprecatedConstantAccessor"
@@ -16546,6 +16556,9 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     ship_asset_host(&mut files, app)?;
     ship_propshaft_helper(&mut files, app)?;
     ship_solid_cache(&mut files, app, None)?;
+    if app.gem_lock.as_ref().and_then(|lock| lock.version_of("rubyzip")).is_some_and(|version| version.starts_with("2.")) {
+        settle_rubyzip_2(&mut files)?;
+    }
     ship_solid_queue_store(&mut files, app, None)?;
     apply_test_caching(&mut files);
     // Not a program's anchor: this tree writes no gem file programs.

@@ -2535,3 +2535,5 @@ mod token_for_include;
 
 #[path = "spinel_toolchain/view_compact_blank.rs"]
 mod view_compact_blank;
+#[path = "spinel_toolchain/rubyzip_forms.rs"]
+mod rubyzip_forms;
