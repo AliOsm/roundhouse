@@ -1193,6 +1193,64 @@ impl<'a> BodyTyper<'a> {
             new_ctx.local_bindings.insert(name.clone(), item);
             return new_ctx;
         }
+        // `ActiveSupport::Notifications.subscribe` and `.monotonic_subscribe` dispatch
+        // by the subscriber block's signature: an exact 1-parameter block receives an
+        // `ActiveSupport::Notifications::Event`, while multi-arg / rest / optional forms
+        // receive the 5 positional arguments `(name, start, finish, id, payload)`.
+        if class_object_receiver
+            && matches!(method.as_str(), "subscribe" | "monotonic_subscribe")
+            && let Some(Ty::Class { id, .. }) = recv_ty
+            && id.0.as_str() == "ActiveSupport::Notifications"
+            && !self.source_class_side(id, method)
+        {
+            let exact_one = params.len() == 1
+                && extra_params.is_empty()
+                && rest_param.is_none()
+                && block_param.is_none();
+            if exact_one {
+                new_ctx.local_bindings.insert(
+                    params[0].clone(),
+                    Ty::Class {
+                        id: ClassId(Symbol::from("ActiveSupport::Notifications::Event")),
+                        args: vec![].into(),
+                    },
+                );
+                return new_ctx;
+            }
+            // Shapes with 1 required positional plus optionals, keywords, keyword-rest, or `&block`
+            // (e.g. `|a, b = 1|`, `|a, k: 1|`, `|a, **|`, `|a, &b|`) have Ruby `arity == 1` with
+            // `parameters.length > 1`. CRuby uses Rails' `parameters.length == 1` check, while targets
+            // lacking `Proc#parameters` fall back to `arity == 1`; leave them unbound rather than
+            // asserting a type that could disagree with Spinel.
+            if params.len() == 1 && rest_param.is_none() {
+                return new_ctx;
+            }
+            // Rails `subscribe` has no `monotonic:` keyword: `subscribe` always yields wall-clock `Time`
+            // (first-class `Ty::Time`, not `Ty::Class("Time")`), `monotonic_subscribe` yields `Float` seconds.
+            let ts_ty = if method.as_str() == "monotonic_subscribe" { Ty::Float } else { Ty::Time };
+            let yield_tys = [
+                Ty::Str,
+                ts_ty.clone(),
+                ts_ty,
+                union_of(Ty::Str, Ty::Nil),
+                Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) },
+            ];
+            for (i, name) in params.iter().enumerate() {
+                // Required positional params past the 5 yielded arguments receive `nil` in Ruby procs.
+                let ty = yield_tys.get(i).cloned().unwrap_or(Ty::Nil);
+                new_ctx.local_bindings.insert(name.clone(), ty);
+            }
+            // Optional positional params within the 5 yielded positions receive the yielded type;
+            // optionals at index >= 5 are omitted here so they keep their default value's type.
+            *self.block_optionals.borrow_mut() = optionals
+                .into_iter()
+                .enumerate()
+                .filter_map(|(offset, name)| {
+                    yield_tys.get(params.len() + offset).cloned().map(|ty| (name.clone(), OptionalSlot::Given(ty)))
+                })
+                .collect();
+            return new_ctx;
+        }
         // Untyped receiver: bind every block param to `Untyped` (the
         // gradual choice extends to the destructured params). Without
         // this, `untyped_hash.each { |k, v| ... }` would give k=Untyped
