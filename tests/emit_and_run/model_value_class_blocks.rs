@@ -242,6 +242,32 @@ fn a_models_struct_constant_without_a_block_is_the_class_it_defines() {
         let (emitted, _) = app().emit(BuildTarget::Ruby);
         assert_eq!(emitted.join("app/models/ticket/span.rb").exists(), !block.is_empty(), "{block}");
     }
+
+    // A nested class's `Span` is another constant, unless the write names the model.
+    let nested = |within: &str, write: &str, call: &str| {
+        struct_constant_app().write("app/models/ticket.rb", &format!(
+            "class Ticket < ApplicationRecord\n  Span = Struct.new(:low)\n\n  {within}\n    {write}\n  end\n\n  def self.top = {call}\nend\n"
+        ))
+    };
+    for (within, write) in [
+        ("class Nested", "Span = \"nested\""),
+        ("module Nested", "self::Span = \"nested\""),
+        ("class << self", "Span = \"nested\""),
+    ] {
+        let errors = nested(within, write, "Span.new(5).low").check_errors();
+        assert!(errors.is_empty(), "{within} {write}: {errors:?}");
+        let errors = nested(within, write, "Span.new(5).width").check_errors();
+        assert!(matches!(errors.as_slice(), [error] if error.contains("no known method `width` on Ticket::Span")), "{within} {write}: {errors:?}");
+    }
+    nested("class Nested", "Span = \"nested\"", "Span.new(5).low").run_ruby("raise Ticket.top.inspect unless Ticket.top == 5\n").assert_passes();
+    for (within, write) in [
+        ("class Nested", "Ticket::Span = \"written again\""),
+        ("class ::Ticket", "Span = \"written again\""),
+        ("module ::Nested", "Span = \"another\""),
+    ] {
+        let errors = nested(within, write, "Span.upcase").check_errors();
+        assert!(!errors.iter().any(|e| e.contains("Ticket::Span")), "{within} {write}: {errors:?}");
+    }
 }
 
 /// Ruby's own Struct: it is a Hash key by its members, which a class with their readers is not.
