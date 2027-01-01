@@ -1260,8 +1260,7 @@ fn report_relation_class_calls(app: &App, target: BuildTarget) {
     }
 }
 
-// Not left to Spinel's own `DelegateClass`: it refuses some of an Array's methods (`to_set`), and a tree that loads its
-// `delegate` took over half an hour to compile.
+// Not left to Spinel's own `DelegateClass`: it refuses a program that calls an Array's `to_set` through one (matz/spinel#21725).
 /// The class `DelegateClass(Const)` makes when the program loads: only Ruby makes it.
 fn report_delegate_classes(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Futamura) {
