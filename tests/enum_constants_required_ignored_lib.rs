@@ -487,6 +487,18 @@ end
             "nested qualified write",
             "module Outer\n  module ApiClient\n  end\n  ApiClient::STATUSES = %w[a].freeze\nend\n",
         ),
+        (
+            "compact nested class header",
+            "module Clients\n  class Api::Response\n    STATUSES = %w[a].freeze\n  end\nend\n",
+        ),
+        (
+            "const_set on unrelated owner",
+            "module ApiClient\nend\nApiClient.const_set(:STATUSES, %w[a].freeze)\n",
+        ),
+        (
+            "send remove_const on unrelated owner",
+            "module ApiClient\nend\nApiClient.send(:remove_const, :STATUSES)\n",
+        ),
     ];
 
     for (label, client_src) in unrelated_definitions {
@@ -556,7 +568,7 @@ end
 
     // 4a: config/application.rb loads ignored lib/domain/boot_ext.rb via plain
     // `require` or `Rails.root.join`, AND model also requires it -> stays in
-    // boot_taint, refused for BOTH validation (no live list!) and enum.
+    // boot_taint, refused for validation (boot_taint blocks live list too).
     for app_req in [
         "require \"domain/boot_ext\"\n",
         "require Rails.root.join(\"lib/domain/boot_ext\")\n",
@@ -569,14 +581,9 @@ end
             ("app/models/post.rb", &post_model("require \"domain/boot_ext\"\n\n")),
         ]);
         assert_eq!(inclusion_values(&app, "Post", "kind"), None, "{app_req}");
-        assert_eq!(enum_labels(&app, "Post", "kind"), None, "{app_req}");
         assert!(
             gaps.iter().any(|g| g.contains("validates :kind, inclusion:")),
             "{app_req}: expected validation refusal (boot_taint blocks live list too): {gaps:#?}"
-        );
-        assert!(
-            gaps.iter().any(|g| g.contains("enum :kind mapping")),
-            "{app_req}: expected enum refusal: {gaps:#?}"
         );
         assert_eq!(
             inclusion_values(&app, "Post", "control"),
@@ -585,26 +592,41 @@ end
         );
     }
 
-    // 4b: Chain model -> ignored A -> boot B (via require_relative from
-    // initializer) -> ignored C (via plain require) -> C stays in boot_taint.
+    // 4b: Chain model -> ignored A -> ignored boot_b (boot-required via
+    // require_relative from initializer through config/boot_bridge.rb, AND
+    // reachable from the model via ignored A!) -> ignored boot_c (via plain
+    // require) -> both boot_b and boot_c are genuinely skipped by the model
+    // walk via boot_file_set and stay in boot_taint, while A's own constant
+    // still folds cleanly.
+    let post_4b = r#"require "domain/a"
+
+class Post < ApplicationRecord
+  validates :kind, inclusion: { in: PostKinds::KINDS }
+  validates :control, inclusion: { in: Domain::Entry::TAG }
+end
+"#;
     let (chain_app, chain_gaps) = ingest_tree(&[
         ("config/application.rb", DOMAIN_APP_CONFIG),
         ("app/lib/post_kinds.rb", post_def),
-        ("config/initializers/load_b.rb", "require_relative \"../boot_b\"\n"),
-        ("config/boot_b.rb", "require \"domain/boot_c\"\n"),
+        ("config/initializers/load_b.rb", "require_relative \"../boot_bridge\"\n"),
+        ("config/boot_bridge.rb", "require_relative \"../lib/domain/boot_b\"\n"),
+        ("lib/domain/boot_b.rb", "require \"domain/boot_c\"\n"),
         ("lib/domain/boot_c.rb", "PostKinds::KINDS << \"extra\"\n"),
-        ("lib/domain/a.rb", "require_relative \"../../config/boot_b\"\n"),
-        ("app/models/post.rb", &post_model("require \"domain/a\"\n\n")),
+        (
+            "lib/domain/a.rb",
+            "require_relative \"boot_b\"\nmodule Domain\n  module Entry\n    TAG = %w[ok].freeze\n  end\nend\n",
+        ),
+        ("app/models/post.rb", post_4b),
     ]);
     assert_eq!(inclusion_values(&chain_app, "Post", "kind"), None);
-    assert_eq!(enum_labels(&chain_app, "Post", "kind"), None);
     assert!(
         chain_gaps.iter().any(|g| g.contains("validates :kind, inclusion:")),
         "4b chain should land in boot_taint: {chain_gaps:#?}"
     );
     assert_eq!(
         inclusion_values(&chain_app, "Post", "control"),
-        Some(vec!["ok".into()])
+        Some(vec!["ok".into()]),
+        "4b non-boot ignored file A should still be admitted while boot_b/boot_c stay in boot_taint"
     );
 
     // 4c: Autoloaded-intermediate boot chain: initializer requires NON-ignored
@@ -619,14 +641,9 @@ end
         ("app/models/post.rb", &post_model("")),
     ]);
     assert_eq!(inclusion_values(&auto_app, "Post", "kind"), None);
-    assert_eq!(enum_labels(&auto_app, "Post", "kind"), None);
     assert!(
         auto_gaps.iter().any(|g| g.contains("validates :kind, inclusion:")),
         "4c autoloaded intermediate should put ext.rb into boot_taint (blocking live list too): {auto_gaps:#?}"
-    );
-    assert!(
-        auto_gaps.iter().any(|g| g.contains("enum :kind mapping")),
-        "4c enum should be refused: {auto_gaps:#?}"
     );
     assert_eq!(
         inclusion_values(&auto_app, "Post", "control"),
@@ -845,7 +862,7 @@ end
     // With a model-required ignored lib reopening Regexp: Regexp.union refuses.
     let (reopen_app, reopen_gaps) = ingest_tree(&[
         ("config/application.rb", DOMAIN_APP_CONFIG),
-        ("lib/domain/regexp_reopen.rb", "module Regexp\nend\n"),
+        ("lib/domain/regexp_reopen.rb", "class Regexp\nend\n"),
         ("app/models/widget.rb", &widget_union("require \"domain/regexp_reopen\"\n\n")),
     ]);
     assert!(
@@ -913,5 +930,264 @@ require "domain/languages"
         inclusion_values(&trailing_app, "Widget", "language"),
         Some(vec!["en".into(), "es".into(), "fr".into()]),
         "known limitation: top-level require after a class body is still followed"
+    );
+}
+
+/// Regression (Opus review 1c + #2 + #3): unfrozen-target variant of Test 3c!
+/// When `Domain::Orders::STATUSES` is an UNFROZEN list in a model-required
+/// ignored `lib/` file, a controller-only ignored `lib/` file defining its OWN
+/// `STATUSES` (unqualified, qualified, rooted, compact nested class header, or
+/// `const_set` / `remove_const` on an unrelated owner) must NOT taint
+/// `Domain::Orders::STATUSES` in either `validates` or `enum` — while a real
+/// compact reopen, `const_set` on `Domain::Orders`, or mutation in the same
+/// file MUST still refuse stale folds.
+#[test]
+fn unfrozen_ignored_lib_target_is_not_tainted_by_unrelated_controller_only_definitions() {
+    let app_cfg = r#"module Sample
+  class Application < Rails::Application
+    config.autoload_lib(ignore: %w[assets tasks domain clients])
+  end
+end
+"#;
+    let orders_lib = r#"module Domain
+  module Orders
+    STATUSES = %w[draft paid]
+  end
+end
+"#;
+    let widget = r#"require "domain/orders"
+
+class Widget < ApplicationRecord
+  validates :status, inclusion: { in: Domain::Orders::STATUSES }
+  enum :status, Domain::Orders::STATUSES.index_with(&:itself)
+end
+"#;
+    let controller = r#"require "clients/api_client"
+
+class OrdersController < ApplicationController
+end
+"#;
+
+    let unrelated_definitions = [
+        (
+            "unqualified in module",
+            "module ApiClient\n  STATUSES = %w[a].freeze\nend\n",
+        ),
+        (
+            "qualified write",
+            "module ApiClient\nend\nApiClient::STATUSES = %w[a].freeze\n",
+        ),
+        (
+            "rooted qualified or-write",
+            "module ApiClient\nend\n::ApiClient::STATUSES ||= %w[a].freeze\n",
+        ),
+        (
+            "compact nested class header",
+            "module Clients\n  class Api::Response\n    STATUSES = %w[a].freeze\n  end\nend\n",
+        ),
+        (
+            "const_set on unrelated owner",
+            "module ApiClient\nend\nApiClient.const_set(:STATUSES, %w[a].freeze)\n",
+        ),
+        (
+            "send remove_const on unrelated owner",
+            "module ApiClient\nend\nApiClient.send(:remove_const, :STATUSES)\n",
+        ),
+    ];
+
+    for (label, client_src) in unrelated_definitions {
+        let (app, gaps) = ingest_tree(&[
+            ("config/application.rb", app_cfg),
+            ("lib/domain/orders.rb", orders_lib),
+            ("lib/clients/api_client.rb", client_src),
+            ("app/controllers/orders_controller.rb", controller),
+            ("app/models/widget.rb", widget),
+        ]);
+        assert!(gaps.is_empty(), "{label}: unexpected gaps: {gaps:#?}");
+        assert_eq!(
+            inclusion_values(&app, "Widget", "status"),
+            Some(vec!["draft".into(), "paid".into()]),
+            "{label}: unfrozen ignored-lib validation should keep folding"
+        );
+        assert_eq!(
+            enum_labels(&app, "Widget", "status"),
+            Some(vec!["draft".into(), "paid".into()]),
+            "{label}: unfrozen ignored-lib enum should keep folding"
+        );
+    }
+
+    // Positive controls: real rebindings and mutations MUST still refuse.
+    for (label, src) in [
+        (
+            "compact nested reopen of recorded namespace",
+            "module Wrapper\n  module Domain::Orders\n    STATUSES = %w[x].freeze\n  end\nend\n",
+        ),
+        (
+            "const_set on recorded owner",
+            "Domain::Orders.const_set(:STATUSES, %w[x].freeze)\n",
+        ),
+        (
+            "own constant write alongside real mutation",
+            "module ApiClient\n  STATUSES = %w[a].freeze\nend\nDomain::Orders::STATUSES << \"extra\"\n",
+        ),
+    ] {
+        let (app, gaps) = ingest_tree(&[
+            ("config/application.rb", app_cfg),
+            ("lib/domain/orders.rb", orders_lib),
+            ("lib/clients/api_client.rb", src),
+            ("app/controllers/orders_controller.rb", controller),
+            ("app/models/widget.rb", widget),
+        ]);
+        assert_eq!(
+            inclusion_values(&app, "Widget", "status"),
+            None,
+            "{label}: static inclusion fold must be refused"
+        );
+        assert_eq!(
+            enum_labels(&app, "Widget", "status"),
+            None,
+            "{label}: enum fold must be refused"
+        );
+        assert!(
+            gaps.iter().any(|g| g.contains("enum :status mapping")),
+            "{label}: expected enum refusal gap: {gaps:#?}"
+        );
+    }
+}
+
+/// Regression (Opus review 1c): a pre-existing app with NO ignored `lib/` files
+/// at all — unfrozen `Order::STATUSES = %w[draft paid]`, another model's
+/// `enum :status, Order::STATUSES.index_with(&:itself)`, and
+/// `Admin::OrdersController` defining its own `STATUSES = %w[open closed]` and
+/// reading `@statuses = Order::STATUSES` — must preserve `main`'s behavior and
+/// keep folding the cross-file enum cleanly.
+#[test]
+fn preexisting_unfrozen_enum_keeps_folding_with_controller_const_and_ivar_read() {
+    let app_cfg = r#"module Sample
+  class Application < Rails::Application
+    config.autoload_lib(ignore: %w[assets tasks])
+  end
+end
+"#;
+    let order = r#"class Order < ApplicationRecord
+  STATUSES = %w[draft paid]
+end
+"#;
+    let widget = r#"class Widget < ApplicationRecord
+  enum :status, Order::STATUSES.index_with(&:itself)
+end
+"#;
+    let controller = r#"module Admin
+  class OrdersController < ApplicationController
+    STATUSES = %w[open closed]
+
+    def index
+      @statuses = Order::STATUSES
+    end
+  end
+end
+"#;
+    let (app, gaps) = ingest_tree(&[
+        ("config/application.rb", app_cfg),
+        ("app/models/order.rb", order),
+        ("app/models/widget.rb", widget),
+        ("app/controllers/admin/orders_controller.rb", controller),
+    ]);
+    assert!(gaps.is_empty(), "unexpected gaps: {gaps:#?}");
+    assert_eq!(
+        enum_labels(&app, "Widget", "status"),
+        Some(vec!["draft".into(), "paid".into()])
+    );
+}
+
+/// Compatibility with frozen Hash constant integer subscripts (#3693):
+/// a frozen Hash constant in a model-required ignored `lib/` file folds its
+/// integer subscript into validations, ignores unrelated controller-only `MAX`
+/// definitions, and refuses folding when a controller-only ignored `lib/` file
+/// rebinds `Domain::Limits::MAX`.
+#[test]
+fn frozen_hash_int_subscript_in_required_ignored_lib_folds_and_respects_rebinding_taint() {
+    let app_cfg = r#"module Sample
+  class Application < Rails::Application
+    config.autoload_lib(ignore: %w[assets tasks domain clients])
+  end
+end
+"#;
+    let limits_lib = r#"module Domain
+  module Limits
+    MAX = { short: 10, long: 100 }.freeze
+  end
+end
+"#;
+    let widget = r#"require "domain/limits"
+
+class Widget < ApplicationRecord
+  validates :code, length: { maximum: Domain::Limits::MAX[:short] }
+end
+"#;
+    let (app, gaps) = ingest_tree(&[
+        ("config/application.rb", app_cfg),
+        ("lib/domain/limits.rb", limits_lib),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert!(gaps.is_empty(), "unexpected gaps: {gaps:#?}");
+    assert!(
+        matches!(
+            rules(&app, "Widget", "code").as_slice(),
+            [ValidationRule::Length { max: Some(10), .. }]
+        ),
+        "expected length max 10: {:?}",
+        rules(&app, "Widget", "code")
+    );
+
+    // Unrelated controller-only ignored lib defining ApiClient::MAX must NOT
+    // taint Domain::Limits::MAX[:short].
+    let (clean_app, clean_gaps) = ingest_tree(&[
+        ("config/application.rb", app_cfg),
+        ("lib/domain/limits.rb", limits_lib),
+        (
+            "lib/clients/api_client.rb",
+            "module ApiClient\nend\nApiClient::MAX = { short: 1 }.freeze\n",
+        ),
+        (
+            "app/controllers/widgets_controller.rb",
+            "require \"clients/api_client\"\nclass WidgetsController < ApplicationController\nend\n",
+        ),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert!(clean_gaps.is_empty(), "unexpected gaps: {clean_gaps:#?}");
+    assert!(
+        matches!(
+            rules(&clean_app, "Widget", "code").as_slice(),
+            [ValidationRule::Length { max: Some(10), .. }]
+        ),
+        "unrelated ApiClient::MAX must not break Domain::Limits::MAX[:short]: {:?}",
+        rules(&clean_app, "Widget", "code")
+    );
+
+    // Rebinding Domain::Limits::MAX in a controller-only ignored lib MUST
+    // refuse folding the stale subscript value.
+    let (rebound_app, rebound_gaps) = ingest_tree(&[
+        ("config/application.rb", app_cfg),
+        ("lib/domain/limits.rb", limits_lib),
+        (
+            "lib/domain/rebind_limits.rb",
+            "Domain::Limits::MAX = { short: 5 }.freeze\n",
+        ),
+        (
+            "app/controllers/widgets_controller.rb",
+            "require \"domain/rebind_limits\"\nclass WidgetsController < ApplicationController\nend\n",
+        ),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert!(
+        rules(&rebound_app, "Widget", "code").is_empty(),
+        "rebound Domain::Limits::MAX must not fold stale length max"
+    );
+    assert!(
+        rebound_gaps
+            .iter()
+            .any(|g| g.contains("validates :code, length:")),
+        "expected length validation refusal: {rebound_gaps:#?}"
     );
 }

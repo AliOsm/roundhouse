@@ -2747,6 +2747,11 @@ struct ConstTaint<'a> {
     /// not the outer owner being collected.
     ignore_nested_writes: bool,
     nested_scope_depth: usize,
+    /// True during [`ConstTaint::scan_list_changes`]: ignore constant writes,
+    /// compound/path constant writes, and `const_set`/`remove_const` (handled
+    /// separately with recorded-path checks by `record_foreign_rebindings`),
+    /// collecting only mutations and value escapes (plus alias edges).
+    ignore_const_writes: bool,
     /// Constants only an element read lets out (`label = CHANNELS.fetch(c)`,
     /// `CHANNELS[c] << x`): the element may change, the Hash's keys may not
     /// (Ruby freezes a String key and a Symbol never changes), so a key
@@ -3294,6 +3299,7 @@ impl<'a> ConstTaint<'a> {
             boot_unknown_scope_depth: 0,
             ignore_nested_writes: true,
             nested_scope_depth: 0,
+            ignore_const_writes: false,
             element_escapes: Default::default(),
         };
         for stmt in stmts {
@@ -3340,6 +3346,7 @@ impl<'a> ConstTaint<'a> {
             boot_unknown_scope_depth: 0,
             ignore_nested_writes: true,
             nested_scope_depth: 0,
+            ignore_const_writes: false,
             element_escapes: Default::default(),
         };
         fn visit_load_time(scan: &mut ConstTaint, stmts: &[Node<'_>]) {
@@ -3399,6 +3406,7 @@ impl<'a> ConstTaint<'a> {
             boot_unknown_scope_depth: 0,
             ignore_nested_writes: false,
             nested_scope_depth: 0,
+            ignore_const_writes: false,
             element_escapes: Default::default(),
         };
         ruby_prism::Visit::visit(&mut scan, root);
@@ -3475,6 +3483,7 @@ impl<'a> ConstTaint<'a> {
             boot_unknown_scope_depth: 0,
             ignore_nested_writes: false,
             nested_scope_depth: 0,
+            ignore_const_writes: false,
             element_escapes: Default::default(),
         };
         ruby_prism::Visit::visit(&mut scan, root);
@@ -3486,6 +3495,53 @@ impl<'a> ConstTaint<'a> {
         // through is one object, so the caller closes over every boot
         // source's edges together (`EnumConstants::finish`).
         (tainted, rebinding_tainted, aliases, derived)
+    }
+
+    /// Mutations and value escapes in a non-input ignored `lib/` file, without
+    /// treating the file's own constant definitions or `const_set`/`remove_const`
+    /// calls as list mutations (real constant rebindings are checked separately
+    /// against recorded paths by `record_foreign_rebindings`).
+    pub(super) fn scan_list_changes(
+        root: &Node<'_>,
+        namespaces: &'a crate::det::HashSet<String>,
+        value_consts: &'a crate::det::HashSet<String>,
+    ) -> crate::det::HashSet<String> {
+        let value_const_leaves: crate::det::HashSet<String> = value_consts
+            .iter()
+            .map(|name| name.rsplit("::").next().unwrap_or(name).to_string())
+            .collect();
+        let mut scan = ConstTaint {
+            proven_reads: Default::default(),
+            top_level: Default::default(),
+            top_writes: Default::default(),
+            tainted: Default::default(),
+            rebinding_tainted: Default::default(),
+            aliases: Vec::new(),
+            namespace_aliases: Vec::new(),
+            derived: Vec::new(),
+            snapshot_aliases: Vec::new(),
+            snapshot_derived: Vec::new(),
+            reflected: Default::default(),
+            reopened: Default::default(),
+            named_writes: Default::default(),
+            boot_namespaces: Some(namespaces),
+            boot_input_namespaces: Some(namespaces),
+            boot_value_consts: Some(value_consts),
+            boot_value_const_leaves: value_const_leaves,
+            boot_alias_names: None,
+            boot_ancestors: None,
+            boot_nesting: Vec::new(),
+            boot_unknown_scope_depth: 0,
+            ignore_nested_writes: false,
+            nested_scope_depth: 0,
+            ignore_const_writes: true,
+            element_escapes: Default::default(),
+        };
+        ruby_prism::Visit::visit(&mut scan, root);
+        let ConstTaint { mut tainted, aliases, derived, element_escapes, .. } = scan;
+        tainted.extend(element_escapes);
+        Self::alias_closure(&mut tainted, &aliases, &derived);
+        tainted
     }
 
     /// [`Self::alias_closure`] for a caller that collects taints, alias edges,
@@ -3884,6 +3940,12 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint<'_> {
         ruby_prism::visit_singleton_class_node(self, node);
     }
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+        if self.ignore_const_writes {
+            let name = constant_id_str(&node.name()).to_string();
+            self.top_write(name, &node.value());
+            ruby_prism::visit_constant_write_node(self, node);
+            return;
+        }
         if self.ignore_nested_writes && self.nested_scope_depth > 0 {
             let value = make_shareable_value(&node.value()).unwrap_or_else(|| node.value());
             self.escape(&value);
@@ -3900,41 +3962,59 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint<'_> {
         ruby_prism::visit_constant_write_node(self, node);
     }
     fn visit_constant_operator_write_node(&mut self, node: &ruby_prism::ConstantOperatorWriteNode<'pr>) {
-        self.taint(Some(node.name()));
+        if !self.ignore_const_writes {
+            self.taint(Some(node.name()));
+        }
         ruby_prism::visit_constant_operator_write_node(self, node);
     }
     fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
-        self.taint(Some(node.name()));
+        if !self.ignore_const_writes {
+            self.taint(Some(node.name()));
+        }
         ruby_prism::visit_constant_or_write_node(self, node);
     }
     fn visit_constant_and_write_node(&mut self, node: &ruby_prism::ConstantAndWriteNode<'pr>) {
-        self.taint(Some(node.name()));
+        if !self.ignore_const_writes {
+            self.taint(Some(node.name()));
+        }
         ruby_prism::visit_constant_and_write_node(self, node);
     }
     // `A, B = …` and `rescue => A` write through a target node.
     fn visit_constant_target_node(&mut self, node: &ruby_prism::ConstantTargetNode<'pr>) {
-        self.taint(Some(node.name()));
+        if !self.ignore_const_writes {
+            self.taint(Some(node.name()));
+        }
     }
     // `self::NAME = …`, `Widget::NAME << …` and the like: tainted by
     // their last segment, whatever the scope names.
     fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
-        self.taint(node.target().name());
+        if !self.ignore_const_writes {
+            self.taint(node.target().name());
+        }
         ruby_prism::visit_constant_path_write_node(self, node);
     }
     fn visit_constant_path_operator_write_node(&mut self, node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>) {
-        self.taint(node.target().name());
+        if !self.ignore_const_writes {
+            self.taint(node.target().name());
+        }
         ruby_prism::visit_constant_path_operator_write_node(self, node);
     }
     fn visit_constant_path_or_write_node(&mut self, node: &ruby_prism::ConstantPathOrWriteNode<'pr>) {
-        self.taint(node.target().name());
+        if !self.ignore_const_writes {
+            self.taint(node.target().name());
+        }
         ruby_prism::visit_constant_path_or_write_node(self, node);
     }
     fn visit_constant_path_and_write_node(&mut self, node: &ruby_prism::ConstantPathAndWriteNode<'pr>) {
-        self.taint(node.target().name());
+        if !self.ignore_const_writes {
+            self.taint(node.target().name());
+        }
         ruby_prism::visit_constant_path_and_write_node(self, node);
     }
     fn visit_constant_path_target_node(&mut self, node: &ruby_prism::ConstantPathTargetNode<'pr>) {
-        self.taint(node.name());
+        if !self.ignore_const_writes {
+            self.taint(node.name());
+        }
         ruby_prism::visit_constant_path_target_node(self, node);
     }
     // A call outside the read-only set taints the constant its receiver
@@ -3949,7 +4029,9 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint<'_> {
         }
         // `Catalog.const_set(:KINDS, …)`, or a receiverless one in the
         // owner's body: either replaces that name.
-        if let Some(name) = named_constant_write(node).or_else(|| dispatched_named_constant_write(node)) {
+        if !self.ignore_const_writes
+            && let Some(name) = named_constant_write(node).or_else(|| dispatched_named_constant_write(node))
+        {
             self.named_writes.insert(name);
         }
         if let Some(recv) = node.receiver() {

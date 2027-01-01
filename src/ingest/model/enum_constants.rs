@@ -184,6 +184,11 @@ pub(in crate::ingest) struct EnumConstants {
     /// `"Domain::Producers::VALUES"`) rebound in a non-input file
     /// (`record_foreign_rebindings`).
     qualified_mapping_taint: crate::det::HashSet<String>,
+    /// Qualified constant names whose `EnumConstant::Mapping` declarations
+    /// were admitted via `record_required_lib` (model/support-required ignored
+    /// `lib/` or out-of-root files). `is_mapping_tainted` is scoped strictly
+    /// to these constants so pre-existing enum inputs keep `main`'s behavior.
+    required_lib_mappings: crate::det::HashSet<String>,
     /// [`Self::reflected`] without the owners only a dynamic `send` reaches.
     reopened: crate::det::HashSet<String>,
     foreign_aliases: Vec<(String, String)>,
@@ -832,6 +837,9 @@ impl EnumConstants {
     }
 
     pub(super) fn is_mapping_tainted(&self, name: &str) -> bool {
+        if !self.required_lib_mappings.contains(name) {
+            return false;
+        }
         let member = name.rsplit("::").next().unwrap_or(name);
         if self.boot_taint.contains(member)
             || self.non_input_mapping_taint.contains(member)

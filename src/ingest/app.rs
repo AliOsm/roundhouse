@@ -1392,7 +1392,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             continue;
         }
         let Ok(source) = vfs.read(&entry) else { continue };
-        enum_constants.record(&source, &entry.display().to_string());
+        enum_constants.record_required_lib(&source, &entry.display().to_string());
         enum_input_files.insert(entry);
     }
     // What runs at boot, before models load and routes are drawn: a
@@ -1461,7 +1461,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                 .iter()
                 .any(|name| source.windows(name.len()).any(|at| at == name.as_bytes()))
         {
-            enum_constants.record_list_changes(&source, &changeable);
+            enum_constants.record_ignored_lib_list_changes(&source, &changeable);
         }
         enum_constants.record_foreign_rebindings(&source);
     }
@@ -3253,7 +3253,7 @@ end
                     .iter()
                     .any(|name| source.windows(name.len()).any(|at| at == name.as_bytes()))
             {
-                route_inputs.record_list_changes(&source, &route_changeable);
+                route_inputs.record_ignored_lib_list_changes(&source, &route_changeable);
             }
             route_inputs.record_foreign_rebindings(&source);
         }

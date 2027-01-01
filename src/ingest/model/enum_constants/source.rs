@@ -24,19 +24,28 @@ enum SourceKind {
 impl EnumConstants {
     pub(in crate::ingest) fn record(&mut self, source: &[u8], file: &str) {
         self.column_exceptions.record(source);
-        self.collect(source, file, SourceKind::Inputs, false);
+        self.collect(source, file, SourceKind::Inputs, false, false);
+    }
+
+    /// `record` for an ignored `lib/` (or out-of-root) file explicitly required
+    /// by a model or autoloaded support file: marks newly admitted mapping
+    /// constants in `required_lib_mappings` so `is_mapping_tainted` applies
+    /// strictly to constants admitted by this path.
+    pub(in crate::ingest) fn record_required_lib(&mut self, source: &[u8], file: &str) {
+        self.column_exceptions.record(source);
+        self.collect(source, file, SourceKind::Inputs, false, true);
     }
 
     /// `record` for a second table over sources the pipeline already
     /// parses and diagnoses (the routes' constants): the same inputs,
     /// without a second set of parse errors.
     pub(in crate::ingest) fn record_again(&mut self, source: &[u8], file: &str) {
-        self.collect(source, file, SourceKind::Inputs, true);
+        self.collect(source, file, SourceKind::Inputs, true, false);
     }
 
     /// Observe nonlibrary sources without admitting new constant inputs.
     pub(in crate::ingest) fn record_mutations(&mut self, source: &[u8], file: &str) {
-        self.collect(source, file, SourceKind::Mutations, true);
+        self.collect(source, file, SourceKind::Mutations, true, false);
     }
 
     /// Observe a batch of boot sources together: declarations and ancestry
@@ -53,7 +62,7 @@ impl EnumConstants {
         let mut parsed = Vec::with_capacity(files.len());
         for &(source, file) in files {
             self.column_exceptions.record(source);
-            if let Some(item) = self.collect_declarations(source, file, SourceKind::Boot, true) {
+            if let Some(item) = self.collect_declarations(source, file, SourceKind::Boot, true, false) {
                 parsed.push(item);
             }
         }
@@ -150,6 +159,44 @@ impl EnumConstants {
         );
         for name in tainted.into_iter().filter(|name| names.contains(name)) {
             self.foreign_key_taint.insert(name.clone());
+            self.foreign_taint.insert(name);
+        }
+    }
+
+    /// Like [`Self::record_list_changes`], for non-model-required ignored `lib/`
+    /// files: ignores the file's own constant definitions and `const_set` /
+    /// `remove_const` calls (handled with recorded-path precision by
+    /// [`Self::record_foreign_rebindings`]), feeding `non_input_mapping_taint`
+    /// only from real list/Hash mutations and escapes.
+    pub(in crate::ingest) fn record_ignored_lib_list_changes(
+        &mut self,
+        source: &[u8],
+        names: &crate::det::HashSet<String>,
+    ) {
+        let result = prism::parse_silent(source);
+        if result.errors().next().is_some() {
+            return;
+        }
+        let namespaces: crate::det::HashSet<String> = self
+            .values
+            .iter()
+            .filter(|(_, value)| matches!(value, EnumConstant::Namespace))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let value_consts: crate::det::HashSet<String> = self
+            .values
+            .iter()
+            .filter(|(_, value)| !matches!(value, EnumConstant::Namespace))
+            .map(|(name, _)| name.clone())
+            .chain(self.write_counts.keys().cloned())
+            .collect();
+        let tainted = super::super::ConstTaint::scan_list_changes(
+            &result.node(),
+            &namespaces,
+            &value_consts,
+        );
+        for name in tainted.into_iter().filter(|name| names.contains(name)) {
+            self.foreign_key_taint.insert(name.clone());
             self.foreign_taint.insert(name.clone());
             self.non_input_mapping_taint.insert(name);
         }
@@ -176,6 +223,11 @@ impl EnumConstants {
             .iter()
             .map(|(alias, _, _)| alias.clone())
             .collect();
+
+        enum ScopePush {
+            Pushed(usize),
+            Unknown,
+        }
 
         struct Scanner<'a> {
             constants: &'a EnumConstants,
@@ -269,38 +321,68 @@ impl EnumConstants {
                     .any(|owner| self.is_recorded(&format!("{owner}::{raw_path}")))
             }
 
-            fn push_scope(&mut self, path_node: &Node<'_>) -> bool {
+            fn push_scope(&mut self, path_node: &Node<'_>) -> ScopePush {
                 let Some(path) = EnumConstants::path(path_node) else {
                     self.unknown_scope_depth += 1;
-                    return false;
+                    return ScopePush::Unknown;
                 };
-                if path.contains("::") && !path.starts_with("::") && !self.nesting.is_empty() {
-                    self.unknown_scope_depth += 1;
-                    return false;
-                }
-                let qualified = if let Some(rooted) = path.strip_prefix("::") {
-                    rooted.to_string()
-                } else if let Some(owner) = self.nesting.last() {
-                    format!("{owner}::{path}")
+                let (base, rel_path) = if let Some(rooted) = path.strip_prefix("::") {
+                    (None, rooted)
+                } else if !path.contains("::") {
+                    (self.nesting.last().cloned(), path.as_str())
+                } else if self.nesting.is_empty() {
+                    (None, path.as_str())
                 } else {
-                    path.clone()
+                    // For a compact nested header (`module Clients; class Api::Response`),
+                    // check whether Ruby resolves the first segment to an enclosing
+                    // recorded owner or top-level recorded namespace; otherwise push
+                    // all segments under the innermost nesting owner so brand-new
+                    // compact classes do not cause collateral leaf taint.
+                    let first = path.split("::").next().unwrap_or("");
+                    let lexical_base = self
+                        .nesting
+                        .iter()
+                        .rev()
+                        .find(|owner| self.is_recorded(&format!("{owner}::{first}")))
+                        .cloned();
+                    if let Some(owner) = lexical_base {
+                        (Some(owner), path.as_str())
+                    } else if self.is_recorded(first) {
+                        (None, path.as_str())
+                    } else {
+                        (self.nesting.last().cloned(), path.as_str())
+                    }
                 };
-                let is_alias = qualified.split("::").any(|seg| self.is_alias_segment(seg))
-                    || self.is_alias_segment(&qualified)
-                    || self.constants.write_counts.contains_key(&qualified);
-                if is_alias {
-                    self.unknown_scope_depth += 1;
-                    return false;
+                let mut pushed = Vec::new();
+                let mut cur = base.unwrap_or_default();
+                for seg in rel_path.split("::") {
+                    if cur.is_empty() {
+                        cur = seg.to_string();
+                    } else {
+                        cur = format!("{cur}::{seg}");
+                    }
+                    if self.is_alias_segment(seg)
+                        || self.is_alias_segment(&cur)
+                        || self.constants.write_counts.contains_key(&cur)
+                    {
+                        self.unknown_scope_depth += 1;
+                        return ScopePush::Unknown;
+                    }
+                    pushed.push(cur.clone());
                 }
-                self.nesting.push(qualified);
-                true
+                let count = pushed.len();
+                self.nesting.extend(pushed);
+                ScopePush::Pushed(count)
             }
 
-            fn pop_scope(&mut self, pushed: bool) {
-                if pushed {
-                    self.nesting.pop();
-                } else {
-                    self.unknown_scope_depth -= 1;
+            fn pop_scope(&mut self, scope: ScopePush) {
+                match scope {
+                    ScopePush::Pushed(count) => {
+                        self.nesting.truncate(self.nesting.len() - count);
+                    }
+                    ScopePush::Unknown => {
+                        self.unknown_scope_depth -= 1;
+                    }
                 }
             }
 
@@ -320,13 +402,7 @@ impl EnumConstants {
                 }
             }
 
-            fn check_qualified_write(&mut self, target: &Node<'_>, leaf: &str) {
-                let Some(raw_path) = EnumConstants::path(target) else {
-                    if self.known_leaves.contains(leaf) {
-                        self.record_leaf_match(leaf);
-                    }
-                    return;
-                };
+            fn check_qualified_path(&mut self, raw_path: &str, leaf: &str) {
                 if let Some(full) = raw_path.strip_prefix("::") {
                     if self.prefix_is_aliased(full) {
                         if self.known_leaves.contains(leaf) {
@@ -337,14 +413,14 @@ impl EnumConstants {
                     }
                     return;
                 }
-                if self.prefix_is_aliased(&raw_path) {
+                if self.prefix_is_aliased(raw_path) {
                     if self.known_leaves.contains(leaf) {
                         self.record_leaf_match(leaf);
                     }
                     return;
                 }
                 if self.unknown_scope_depth > 0 {
-                    for matched in self.matching_suffixes(&raw_path) {
+                    for matched in self.matching_suffixes(raw_path) {
                         self.record_exact_match(&matched, leaf);
                     }
                     return;
@@ -367,15 +443,48 @@ impl EnumConstants {
                             }
                         }
                         None => {
-                            exact_matches.extend(self.matching_suffixes(&raw_path));
+                            exact_matches.extend(self.matching_suffixes(raw_path));
                         }
                     }
                 }
-                if self.is_recorded(&raw_path) {
-                    exact_matches.push(raw_path);
+                if self.is_recorded(raw_path) {
+                    exact_matches.push(raw_path.to_string());
                 }
                 for matched in exact_matches {
                     self.record_exact_match(&matched, leaf);
+                }
+            }
+
+            fn check_qualified_write(&mut self, target: &Node<'_>, leaf: &str) {
+                let Some(raw_path) = EnumConstants::path(target) else {
+                    if self.known_leaves.contains(leaf) {
+                        self.record_leaf_match(leaf);
+                    }
+                    return;
+                };
+                self.check_qualified_path(&raw_path, leaf);
+            }
+
+            fn check_named_reflection_write(&mut self, node: &ruby_prism::CallNode<'_>, name: &str) {
+                match node.receiver() {
+                    None => self.check_unqualified_write(name),
+                    Some(recv) if recv.as_self_node().is_some() => self.check_unqualified_write(name),
+                    Some(recv) => {
+                        let Some(recv_path) = EnumConstants::path(&recv) else {
+                            if self.known_leaves.contains(name) {
+                                self.record_leaf_match(name);
+                            }
+                            return;
+                        };
+                        if recv_path == "Object" || recv_path == "::Object" {
+                            if self.is_recorded(name) {
+                                self.record_exact_match(name, name);
+                            }
+                            return;
+                        }
+                        let combined = format!("{recv_path}::{name}");
+                        self.check_qualified_path(&combined, name);
+                    }
                 }
             }
         }
@@ -543,7 +652,7 @@ impl EnumConstants {
                     .or_else(|| super::super::dispatched_named_constant_write(node))
                     .or_else(dispatched_str_write)
                 {
-                    self.record_leaf_match(&name);
+                    self.check_named_reflection_write(node, &name);
                 } else {
                     let is_const_mutation = matches!(
                         constant_id_str(&node.name()).as_ref(),
@@ -646,8 +755,17 @@ impl EnumConstants {
         }
     }
 
-    fn collect(&mut self, source: &[u8], file: &str, kind: SourceKind, silent: bool) {
-        let Some((result, direct_writes)) = self.collect_declarations(source, file, kind, silent) else {
+    fn collect(
+        &mut self,
+        source: &[u8],
+        file: &str,
+        kind: SourceKind,
+        silent: bool,
+        mark_required_lib: bool,
+    ) {
+        let Some((result, direct_writes)) =
+            self.collect_declarations(source, file, kind, silent, mark_required_lib)
+        else {
             return;
         };
         match kind {
@@ -688,11 +806,13 @@ impl EnumConstants {
         file: &str,
         kind: SourceKind,
         silent: bool,
+        mark_required_lib: bool,
     ) -> Option<(ruby_prism::ParseResult<'s>, crate::det::HashSet<usize>)> {
         struct Collector<'a, 'pr> {
             constants: &'a mut EnumConstants,
             file: &'a str,
             kind: SourceKind,
+            mark_required_lib: bool,
             nesting: Vec<String>,
             parents: Vec<Node<'pr>>,
             /// Offsets of the plain `NAME = …` writes at a file's or a
@@ -932,7 +1052,8 @@ impl EnumConstants {
                                 | Node::ModuleNode { .. }
                         )
                     });
-                self.constants.record_write(&node, &self.nesting, direct);
+                self.constants
+                    .record_write(&node, &self.nesting, direct, self.mark_required_lib);
                 // A boot source's program-level `NAME = …` (or a constant inside a
                 // fresh class/module declared only by the initializer itself, not
                 // reopening an application namespace) defines its own constant:
@@ -1168,7 +1289,8 @@ impl EnumConstants {
             fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
                 self.record_reference(&node);
                 self.record_singleton(&node);
-                self.constants.record_write(&node, &self.nesting, false);
+                self.constants
+                    .record_write(&node, &self.nesting, false, false);
             }
         }
         // A source the real pipeline already consumes and diagnoses is
@@ -1188,6 +1310,7 @@ impl EnumConstants {
                 constants: self,
                 file,
                 kind,
+                mark_required_lib,
                 nesting: Vec::new(),
                 parents: Vec::new(),
                 direct_writes: Default::default(),
@@ -1269,7 +1392,13 @@ impl EnumConstants {
         }
     }
 
-    fn record_write(&mut self, node: &Node<'_>, nesting: &[String], direct: bool) {
+    fn record_write(
+        &mut self,
+        node: &Node<'_>,
+        nesting: &[String],
+        direct: bool,
+        mark_required_lib: bool,
+    ) {
         let owner = nesting.last().map(String::as_str).unwrap_or("");
         let override_receiver = node
             .as_def_node()
@@ -1314,6 +1443,9 @@ impl EnumConstants {
                     })
                     .collect()
             });
+            if mark_required_lib && labels.is_some() {
+                self.required_lib_mappings.insert(name.clone());
+            }
             // Reassignments have load-order-dependent semantics, never choose
             // whichever file happened to be visited last.
             self.values
