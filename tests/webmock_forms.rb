@@ -116,4 +116,20 @@ check "a stub taken back", ask(X), "refused"
 
 WebMock.disable_net_connect!(allow: ["b.test", /c\.test/], allow_localhost: true)
 check "what is let through", ["http://b.test/", "https://c.test/q", "http://localhost:3000/", X].map { |url| WebMock.net_connect_allowed?(url) ? true : false }, [true, true, true, false]
+inside = WebMock.allow_net_connect! { WebMock.net_connect_allowed?(X) }
+check "let through for a block", [inside, WebMock.net_connect_allowed?(X) ? true : false], [true, false]
+
+WebMock.disable_net_connect!
+fresh.with(headers: {})
+check "no header at all", ask(X), "refused"
+fresh(:get, "https://u:p@a.test/x")
+check "a URL with a password", ask(X), "refused"
+fresh(:post).with(body: "hello").to_return(body: "read")
+uri = URI.parse(X)
+http = Net::HTTP.new(uri.host, uri.port)
+http.use_ssl = true
+upload = Net::HTTP::Post.new(uri.request_uri)
+upload.body_stream = StringIO.new("hello")
+upload.content_length = 5
+check "a streamed body", http.request(upload).body, "read"
 puts "done"

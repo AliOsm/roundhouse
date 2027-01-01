@@ -7428,8 +7428,8 @@ module HttpStub
   def self.stub(verb, url, status, body, headers)
     require "webmock"
     stub = WebMock.stub_request(verb.downcase.to_sym, url)
-    # A chain read only as far as its head goes on from here, and its responses come after the default one.
-    return stub if status == 200 && body == "" && headers.empty?
+    # No response was named: one written after this is the first.
+    return stub if status == 0
     stub.to_return(status: status, body: body, headers: headers)
   end
 

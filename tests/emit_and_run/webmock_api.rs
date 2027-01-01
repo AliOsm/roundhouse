@@ -68,6 +68,16 @@ RSpec.describe Fetcher do
     expect(3.times.map { Fetcher.get(url) }).to eq(%w[one one two])
   end
 
+  it "has an empty response of its own" do
+    stub_request(:get, url).to_return(status: 200).times(2).then.to_return(body: "next")
+    expect(3.times.map { Fetcher.get(url).to_s }).to eq(["", "", "next"])
+  end
+
+  it "raises for a body it matches" do
+    stub_request(:post, url).with(body: hash_including("a" => 1)).to_raise(IOError)
+    expect { Net::HTTP.post(URI.parse(url), "{\"a\":1}", "Content-Type" => "application/json") }.to raise_error(IOError)
+  end
+
   it "has one by default" do
     stub_request(:get, url)
     Fetcher.get(url)

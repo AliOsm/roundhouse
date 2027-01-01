@@ -5,8 +5,8 @@ require_relative "../../net_http"
 module HttpStub
   def self.stub(verb, url, status, body, headers)
     stub = WebMock.stub_request(verb, url)
-    # A chain `lower::webmock` read only the head of goes on from here, and its responses come after the default one.
-    return stub if status == 200 && body == "" && headers.empty?
+    # No response was named: one written after this is the first.
+    return stub if status == 0
     stub.to_return({ "status" => status, "body" => body, "headers" => headers })
   end
 
@@ -36,7 +36,14 @@ module Net
     def stubbed_response(req)
       headers = {}
       req.each_header { |name, value| headers[WebMock.header_name(name)] = value.to_s }
-      request = WebMock::RequestSignature.new(req.method.to_s.downcase.to_sym, WebMock::RequestURI.new(stub_url(req.path)), req.body, headers)
+      body = req.body
+      stream = req.body_stream
+      if body.nil? && !stream.nil?
+        body = stream.read.to_s
+        # The network reads it again where no stub answers.
+        req.body = body
+      end
+      request = WebMock::RequestSignature.new(req.method.to_s.downcase.to_sym, WebMock::RequestURI.new(stub_url(req.path)), body, headers)
       response = WebMock.response_to(request)
       return nil if response.nil?
       body = response.status == 204 || response.status == 304 ? nil : response.body

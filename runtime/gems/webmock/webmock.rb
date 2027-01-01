@@ -138,7 +138,7 @@ module WebMock
   end
 
   class RequestURI
-    attr_reader :scheme, :host, :port, :path, :query
+    attr_reader :scheme, :host, :port, :path, :query, :userinfo
 
     def initialize(text)
       text = "http://" + text unless text.start_with?("http://") || text.start_with?("https://")
@@ -150,6 +150,7 @@ module WebMock
       authority = ending.nil? ? rest : rest[0, ending].to_s
       rest = ending.nil? ? "" : rest[ending..-1].to_s
       at = authority.rindex("@")
+      @userinfo = at.nil? ? "" : authority[0, at].to_s
       authority = authority[(at + 1)..-1].to_s unless at.nil?
       @port = @scheme == "https" ? 443 : 80
       colon = authority.rindex(":")
@@ -188,7 +189,7 @@ module WebMock
     end
 
     def same_place?(other)
-      @scheme == other.scheme && @host == other.host && @port == other.port && plain_path == other.plain_path
+      @scheme == other.scheme && @userinfo == other.userinfo && @host == other.host && @port == other.port && plain_path == other.plain_path
     end
 
     def matches_pattern?(pattern)
@@ -350,6 +351,7 @@ module WebMock
     end
 
     def headers_match?(headers)
+      return headers.empty? if @headers.empty?
       @headers.all? do |name, given|
         next false unless headers.key?(name)
         if given.is_a?(Regexp)
@@ -761,20 +763,36 @@ module WebMock
     nil
   end
 
-  def self.allow_net_connect!(options = {})
+  def self.allow_net_connect!(options = {}, &block)
+    return with_settings(block) { allow_net_connect!(options) } unless block.nil?
     SETTINGS[1] = true
     nil
   end
 
-  def self.enable_net_connect!(options = {})
-    allow_net_connect!(options)
+  def self.enable_net_connect!(options = {}, &block)
+    allow_net_connect!(options, &block)
   end
 
-  def self.disable_net_connect!(options = {})
+  def self.disable_net_connect!(options = {}, &block)
+    return with_settings(block) { disable_net_connect!(options) } unless block.nil?
     SETTINGS[1] = false
     SETTINGS[2] = options[:allow_localhost] ? true : false
     SETTINGS[3] = options[:allow]
     nil
+  end
+
+  def self.with_settings(block)
+    any = SETTINGS[1]
+    localhost = SETTINGS[2]
+    hosts = SETTINGS[3]
+    begin
+      yield
+      block.call
+    ensure
+      SETTINGS[1] = any
+      SETTINGS[2] = localhost
+      SETTINGS[3] = hosts
+    end
   end
 
   def self.net_connect_allowed?(uri = nil)
