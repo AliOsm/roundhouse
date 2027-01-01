@@ -2517,16 +2517,19 @@ fn ship_solid_cache(files: &mut Vec<(String, String)>, app: &App, flavor: Option
 /// Which jobs the ruby family is not to queue in solid_queue's tables for want of a typed payload.
 fn name_jobs_kept_elsewhere(files: &mut [(String, String)], app: &App) -> Result<(), String> {
     const NONE: &str = "  KEPT_ELSEWHERE = [].freeze\n";
-    let names: Vec<String> = crate::lower::job_payload::kept_elsewhere(app).iter().map(|job| format!("{job:?}")).collect();
-    if names.is_empty() {
-        return Ok(());
-    }
+    const COMPILED: &str = "  COMPILED_PERFORM_LATER = nil\n";
+    let list = |jobs: Vec<&str>| jobs.iter().map(|job| format!("{job:?}")).collect::<Vec<_>>().join(", ");
     let (_, text) = files
         .iter_mut()
         .rfind(|(p, _)| p == "runtime/active_job_cruby.rb")
         .ok_or("runtime/active_job_cruby.rb missing for the jobs kept elsewhere")?;
     let at = text.find(NONE).ok_or("runtime/active_job_cruby.rb lost KEPT_ELSEWHERE")?;
-    text.replace_range(at..at + NONE.len(), &format!("  KEPT_ELSEWHERE = [{}].freeze\n", names.join(", ")));
+    text.replace_range(at..at + NONE.len(), &format!("  KEPT_ELSEWHERE = [{}].freeze\n", list(crate::lower::job_payload::kept_elsewhere(app))));
+    let at = text.find(COMPILED).ok_or("runtime/active_job_cruby.rb lost COMPILED_PERFORM_LATER")?;
+    text.replace_range(
+        at..at + COMPILED.len(),
+        &format!("  COMPILED_PERFORM_LATER = [{}].freeze\n", list(crate::lower::job_payload::compiled_perform_later(app))),
+    );
     Ok(())
 }
 

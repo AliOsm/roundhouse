@@ -1266,6 +1266,24 @@ fn fallback_spans(app: &App, plan: &JobPlan) -> Vec<crate::span::Span> {
     spans
 }
 
+/// The jobs whose `perform_later` is the one `job_class_side` wrote: its body has the span of the `perform` it calls.
+pub(crate) fn compiled_perform_later(app: &App) -> Vec<&str> {
+    use crate::dialect::MethodReceiver;
+    let names: BTreeSet<&str> = app
+        .library_classes
+        .iter()
+        .filter(|lc| {
+            lc.methods().filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "perform_later").any(|entry| {
+                ancestry(app, lc).iter().flat_map(|up| up.methods()).any(|m| {
+                    m.receiver == MethodReceiver::Instance && m.name.as_str() == "perform" && m.body.span == entry.body.span
+                })
+            })
+        })
+        .map(|lc| lc.name.0.as_str())
+        .collect();
+    names.into_iter().collect()
+}
+
 /// A literal adapter set on this exact job, across its reopenings.
 /// The jobs solid_queue's tables are not to keep: one with an adapter of its own, or a `perform_later` of its own.
 pub(crate) fn kept_elsewhere(app: &App) -> Vec<&str> {

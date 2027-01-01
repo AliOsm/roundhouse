@@ -97,9 +97,9 @@ fn write_inherited_performs(app: &mut App, jobs: &BTreeSet<String>) {
         if !jobs.contains(name) || own.contains(name) || !seen.insert(name.to_string()) {
             continue;
         }
-        // Nor under an entry point the app wrote on a parent: a wrapper of the child's own would hide it.
+        // Nor under a `perform_later` the app wrote: what it queues is its own.
         if super::job_payload::ancestry(app, lc).iter().any(|up| {
-            up.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && matches!(m.name.as_str(), "perform_now" | "perform_later"))
+            up.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "perform_later")
         }) {
             continue;
         }
@@ -332,6 +332,21 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
     for lc in &app.library_classes {
         own_entries.entry(lc.name.0.as_str().into()).or_default().extend(lc.methods()
             .filter(|m| m.receiver == crate::dialect::MethodReceiver::Class).map(|m| m.name.as_str().to_string()));
+    }
+    // Nor hidden by a child's: the entry point the app wrote on a parent is the child's too.
+    let inherited: Vec<(String, String)> = app
+        .library_classes
+        .iter()
+        .filter(|lc| jobs.contains(lc.name.0.as_str()))
+        .flat_map(|lc| {
+            super::job_payload::ancestry(app, lc).into_iter().skip(1).flat_map(|up| up.methods()).filter_map(|m| {
+                (m.receiver == crate::dialect::MethodReceiver::Class && matches!(m.name.as_str(), "perform_now" | "perform_later"))
+                    .then(|| (lc.name.0.as_str().to_string(), m.name.as_str().to_string()))
+            })
+        })
+        .collect();
+    for (job, entry) in inherited {
+        own_entries.entry(job).or_default().insert(entry);
     }
     let adapters: BTreeMap<_, _> = jobs.iter().map(|name| (name.clone(), super::job_payload::job_adapter(app, name))).collect();
     let mut payload_jobs: BTreeSet<String> = BTreeSet::new();

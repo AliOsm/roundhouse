@@ -9,7 +9,11 @@ pub const KEY: &str = "concurrency_key";
 pub const LIMIT: &str = "_concurrency_limit";
 
 pub fn declaration(lc: &LibraryClass) -> Option<&Expr> {
-    lc.calls().filter(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "limits_concurrency")).last()
+    lc.calls().filter(|call| plain(call)).last()
+}
+
+fn plain(call: &Expr) -> bool {
+    matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "limits_concurrency")
 }
 
 pub fn sent(e: &Expr) -> bool {
@@ -23,7 +27,7 @@ pub fn unread(lc: &LibraryClass) -> Vec<crate::span::Span> {
     let read = lc.methods().any(|m| m.name.as_str() == LIMIT);
     lc.calls()
         .filter(|call| sent(call))
-        .filter(|call| !read || !matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "limits_concurrency"))
+        .filter(|call| !read || !plain(call))
         .map(|call| call.span)
         .collect()
 }
@@ -38,6 +42,10 @@ pub(super) fn expand(app: &mut App) {
         return;
     }
     for lc in app.library_classes.iter_mut().filter(|lc| !lc.is_module) {
+        // One of them behind a condition may be the one that stands.
+        if lc.calls().any(|call| sent(call) && !plain(call)) {
+            continue;
+        }
         let Some(source) = declaration(lc).and_then(source) else { continue };
         let (parsed, diags) = super::prism::scope(|| super::library_class::ingest_library_classes(source.as_bytes(), "<limits>"));
         let name = lc.name.0.clone();
@@ -61,6 +69,10 @@ fn source(call: &Expr) -> Option<String> {
     let mut group_params = Vec::new();
     for (name, value) in entries {
         let ExprNode::Lit { value: Literal::Sym { value: name } } = &*name.node else { return None };
+        // A local of the class body is not in scope in the methods written here.
+        if crate::lower::route_guards::reads_outer_local(value, &mut Vec::new()) {
+            return None;
+        }
         let text = || crate::emit::ruby::expr::emit_expr(value);
         match name.as_str() {
             "key" => key = Some(parameter(value)?),

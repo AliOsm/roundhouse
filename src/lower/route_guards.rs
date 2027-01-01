@@ -172,7 +172,7 @@ fn guard_body(guard: &Expr) -> Option<(Symbol, Expr)> {
 /// method, where a local of the routes file isn't bound and the name would mean something else.
 /// Only a statement that always runs binds for what follows, so a name a branch assigns stays
 /// unbound after it: the assignment may not have run, and then the name was the captured local.
-fn reads_outer_local(expr: &Expr, bound: &mut Vec<Symbol>) -> bool {
+pub(crate) fn reads_outer_local(expr: &Expr, bound: &mut Vec<Symbol>) -> bool {
     match &*expr.node {
         ExprNode::Var { name, .. } => {
             let implicit = matches!(name.as_str(), "it" | "_1" | "_2" | "_3" | "_4" | "_5" | "_6" | "_7" | "_8" | "_9");
