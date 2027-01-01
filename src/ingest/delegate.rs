@@ -689,7 +689,7 @@ fn expand_delegates_with(
         &[],
         implicit_block,
         nil_errors,
-        false,
+        true,
         app_calls,
     );
     // By identity: two calls may be written at one place.

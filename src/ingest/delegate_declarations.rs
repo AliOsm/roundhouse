@@ -127,9 +127,9 @@ impl<'a> DelegateEligibility<'a> {
     /// elsewhere in the app passes what that shape does not take.
     fn instance_shape(&self, name: &str, method: &str, target: &str) -> Option<(bool, usize, bool)> {
         let signed = method.ends_with('=') || super::operator_forwarder("", method).is_some() || matches!(method, "!" | "~" | "+@" | "-@");
-        // Not widened where the class's own calls give no shape: the declaration stays one, which a view's helpers
-        // (`delegate :tag, to: :context`) are lowered from.
-        let Some(own) = self.call_shape(name, method, false) else { return (self.any_shape && !signed).then_some((false, 0, true)) };
+        // Not a view helper (`delegate :tag, to: :context`): its bare calls are lowered from the declaration, which stays one.
+        let any_shape = self.any_shape && !signed && !crate::emit::ruby::is_view_helper(method);
+        let Some(own) = self.call_shape(name, method, false) else { return any_shape.then_some((false, 0, true)) };
         let fixed = Some((own.0, own.1, false));
         let Some(calls) = self.app_calls.and_then(|calls| calls.get(name)) else { return fixed };
         if signed {

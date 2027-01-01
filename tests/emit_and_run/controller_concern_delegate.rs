@@ -43,3 +43,14 @@ fn a_controllers_delegate_is_called_in_every_shape() {
         .run_test("test/controllers/articles_controller_test.rb")
         .assert_passes();
 }
+
+/// A plain class's went missing from the Spinel tree alone: Ruby's ran the declaration.
+#[test]
+fn a_classs_delegate_is_called_in_every_shape() {
+    let run = super::controller_delegate_shapes_app::class_app().run_ruby(super::controller_delegate_shapes_app::SCRIPT);
+    run.assert_passes();
+    let (tree, errors) = super::controller_delegate_shapes_app::class_app().emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let shelf = std::fs::read_to_string(tree.join("app/models/card_shelf.rb")).expect("class");
+    assert!(shelf.contains("def label(*__args"), "{shelf}");
+}
