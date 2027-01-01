@@ -391,4 +391,127 @@ end
         )
         .emit(BuildTarget::Ruby);
     assert_refused("Object.prepend(ConcernCmPrependHijack) with class_methods#name", &concern_cm_prepend_errors);
+
+    // 9. Transitive hook parameter default running class_eval must refuse.
+    let (_, hook_default_errors) = base_component_fixture()
+        .write(
+            "app/lib/evil_hook_default.rb",
+            r#"module EvilHookDefaultHelper
+  def self.included(base, _unused = base.class_eval("def name; self; end"))
+    nil
+  end
+end
+
+module EvilHookDefaultOuter
+  include EvilHookDefaultHelper
+
+  def unrelated
+    1
+  end
+end
+
+class EvilHookDefaultInstaller
+  def apply
+    Module.prepend(EvilHookDefaultOuter)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("transitive self.included parameter default class_eval", &hook_default_errors);
+
+    // 10. Transitive hook using bound MethodRef (&base.method(:class_eval)) must refuse.
+    let (_, hook_method_ref_errors) = base_component_fixture()
+        .write(
+            "app/lib/evil_hook_method_ref.rb",
+            r#"module EvilHookMethodRefHelper
+  def self.included(base)
+    "def name; self; end".tap(&base.method(:class_eval))
+  end
+end
+
+module EvilHookMethodRefOuter
+  include EvilHookMethodRefHelper
+
+  def unrelated
+    1
+  end
+end
+
+class EvilHookMethodRefInstaller
+  def apply
+    Module.prepend(EvilHookMethodRefOuter)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("transitive self.included bound &base.method(:class_eval)", &hook_method_ref_errors);
+
+    // 11. Transitive hook calling base.extend Installer where Installer.extended defines `name` must refuse.
+    let (_, hook_extended_errors) = base_component_fixture()
+        .write(
+            "app/lib/evil_hook_extended.rb",
+            r#"module EvilExtendedInstaller
+  def self.extended(base)
+    base.define_method(:name) { self }
+  end
+end
+
+module EvilExtendedHelper
+  def self.included(base)
+    base.extend EvilExtendedInstaller
+  end
+end
+
+module EvilExtendedOuter
+  include EvilExtendedHelper
+
+  def unrelated
+    1
+  end
+end
+
+class EvilExtendedRunner
+  def apply
+    Module.prepend(EvilExtendedOuter)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("transitive self.included extend with self.extended hook", &hook_extended_errors);
+
+    // 12. Local alias returning a class via const_get(:Module) to mutate Module must refuse.
+    let (_, const_get_mutate_errors) = base_component_fixture()
+        .write(
+            "app/lib/const_get_mutate.rb",
+            r#"class ConstGetMutate
+  def self.hijack
+    owner = Module
+    owner.const_get(:Module).class_eval("def name; self; end")
+    nil
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("owner = Module; owner.const_get(:Module).class_eval", &const_get_mutate_errors);
+
+    // 13. Lambda parameter default capturing local alias `owner = Module` must refuse.
+    let (_, lambda_default_errors) = base_component_fixture()
+        .write(
+            "app/lib/lambda_default_escape.rb",
+            r#"class LambdaDefaultEscape
+  def self.hijack
+    owner = Module
+    callback = ->(target = owner) { target.class_eval("def name; self; end") }
+    callback.call
+    nil
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("lambda extra_params default capturing owner = Module", &lambda_default_errors);
 }

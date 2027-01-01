@@ -425,17 +425,25 @@ fn known_mixin_methods(
                             }
                         } else if matches!(mname, "included" | "append_features" | "prepended" | "prepend_features") {
                             // A transitively included module's `self.included(base)` already ran on its
-                            // immediate includer `M` when `M` was defined; verify it cannot define
-                            // arbitrary instance methods on `M` (and if class methods matter, check
-                            // any modules it extends).
-                            if !hook_body_preserves_instance_methods(
-                                app,
-                                &cur,
-                                &method.body,
-                                check_class_methods,
-                                &mut queue,
-                                &mut defined,
-                            ) {
+                            // immediate includer `M` when `M` was defined; verify neither its parameter
+                            // defaults nor its body can define arbitrary instance methods on `M` (and
+                            // verify any modules it extends have no unsafe `extended` hooks).
+                            let hook_ok = method
+                                .params
+                                .iter()
+                                .filter_map(|p| p.default.as_ref())
+                                .chain(std::iter::once(&method.body))
+                                .all(|expr| {
+                                    hook_body_preserves_instance_methods(
+                                        app,
+                                        &cur,
+                                        expr,
+                                        check_class_methods,
+                                        &mut queue,
+                                        &mut defined,
+                                    )
+                                });
+                            if !hook_ok {
                                 return None;
                             }
                         }
@@ -568,10 +576,79 @@ fn record_attr_names(method: &str, args: &[Expr], defined: &mut HashSet<Symbol>)
     saw_name
 }
 
+/// Verify a module passed to `base.extend SomeMod` inside a transitive `self.included`
+/// hook has no `extended` / `extend_object` callback (or dynamic/conditional body) that
+/// could define instance methods on `base`.
+fn extended_target_has_no_hook(app: &App, module_name: &str) -> bool {
+    let target = module_name.trim_start_matches("::");
+    if app.models.iter().any(|m| m.name.0.as_str().trim_start_matches("::") == target)
+        || app.controllers.iter().any(|c| c.name.0.as_str().trim_start_matches("::") == target)
+    {
+        return false;
+    }
+    let matches_target = |k: &ClassId| k.0.as_str().trim_start_matches("::") == target;
+    if app.concern_model_items.keys().any(matches_target)
+        || app.concern_guarded_items.keys().any(matches_target)
+        || app.concern_prepended_items.keys().any(matches_target)
+        || app.concern_hook_aliases.keys().any(matches_target)
+        || app.concern_hook_definers.keys().any(matches_target)
+        || app.concern_dropped.keys().any(matches_target)
+        || app.included_blocks.keys().any(matches_target)
+        || app.concern_filters.keys().any(matches_target)
+        || app.concern_included_redefs.keys().any(matches_target)
+    {
+        return false;
+    }
+    let decls: Vec<&LibraryClass> = app
+        .library_classes
+        .iter()
+        .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == target)
+        .collect();
+    if decls.is_empty() || decls.iter().any(|lc| !lc.is_module || !lc.conditional_definitions.is_empty()) {
+        return false;
+    }
+    if app.module_mixins.iter().any(|m| m.target.as_str().trim_start_matches("::") == target) {
+        return false;
+    }
+    for (owner, pruned) in &app.pruned_concern_methods {
+        if !matches_target(owner) {
+            continue;
+        }
+        if pruned.iter().any(|(receiver, name)| {
+            *receiver == MethodReceiver::Class
+                && matches!(name.as_str(), "extended" | "extend_object" | "method_missing")
+        }) {
+            return false;
+        }
+    }
+    for lc in decls {
+        if lc.includes().next().is_some() {
+            return false;
+        }
+        for method in lc.methods() {
+            if method.receiver == MethodReceiver::Class
+                && matches!(method.name.as_str(), "extended" | "extend_object" | "method_missing")
+            {
+                return false;
+            }
+        }
+        for call in lc.calls() {
+            let mut dummy_queue = Vec::new();
+            let mut dummy_defined = HashSet::default();
+            if !check_module_body_call(app, target, call, &mut dummy_queue, &mut dummy_defined)
+                || !dummy_queue.is_empty()
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Verify a transitively included module's `self.included(base)` / `self.prepended(base)`
-/// hook body does not define arbitrary instance methods on `base` (recording any literal
-/// `attr_*`/`mattr_*`/`thread_mattr_*` names into `defined`, and queuing any extended modules
-/// when `check_class_methods` is set).
+/// hook expression does not define arbitrary instance methods on `base` (recording any literal
+/// `attr_*`/`mattr_*`/`thread_mattr_*` names into `defined`, verifying `extended` callbacks on
+/// every `extend` target, and queuing extended modules when `check_class_methods` is set).
 fn hook_body_preserves_instance_methods(
     app: &App,
     cur: &str,
@@ -580,38 +657,52 @@ fn hook_body_preserves_instance_methods(
     queue: &mut Vec<(String, bool)>,
     defined: &mut HashSet<Symbol>,
 ) -> bool {
-    if let ExprNode::Send { method, args, block, .. } = &*expr.node {
-        let m = method.as_str();
-        if matches!(
-            m,
-            "attr" | "attr_reader" | "attr_writer" | "attr_accessor"
-                | "mattr_reader" | "mattr_writer" | "mattr_accessor"
-                | "cattr_reader" | "cattr_writer" | "cattr_accessor"
-                | "thread_mattr_reader" | "thread_mattr_writer" | "thread_mattr_accessor"
-                | "thread_cattr_reader" | "thread_cattr_writer" | "thread_cattr_accessor"
-        ) {
-            if block.is_some() || !record_attr_names(m, args, defined) {
-                return false;
-            }
-        } else if m == "extend" {
-            if block.is_some() || args.is_empty() {
-                return false;
-            }
-            if check_class_methods {
+    if expr.diagnostic().is_some() || expr.nested_def().is_some() {
+        return false;
+    }
+    match &*expr.node {
+        // Bound method references (`&base.method(:class_eval)`) can invoke lookup-changing
+        // primitives when passed to `.tap` / iterators without appearing as direct `Send`s.
+        ExprNode::MethodRef { .. } => return false,
+        ExprNode::Send { method, args, block, .. } => {
+            let m = method.as_str();
+            if matches!(
+                m,
+                "attr" | "attr_reader" | "attr_writer" | "attr_accessor"
+                    | "mattr_reader" | "mattr_writer" | "mattr_accessor"
+                    | "cattr_reader" | "cattr_writer" | "cattr_accessor"
+                    | "thread_mattr_reader" | "thread_mattr_writer" | "thread_mattr_accessor"
+                    | "thread_cattr_reader" | "thread_cattr_writer" | "thread_cattr_accessor"
+            ) {
+                if block.is_some() || !record_attr_names(m, args, defined) {
+                    return false;
+                }
+            } else if m == "extend" {
+                if block.is_some() || args.is_empty() {
+                    return false;
+                }
                 for arg in args {
                     let Some(raw) = spelling(arg) else { return false };
-                    queue.push((resolve_module_name(app, Some(cur), &raw), false));
+                    let resolved = resolve_module_name(app, Some(cur), &raw);
+                    if !extended_target_has_no_hook(app, &resolved) {
+                        return false;
+                    }
+                    if check_class_methods {
+                        queue.push((resolved, false));
+                    }
                 }
+            } else if lookup_primitive(m)
+                || matches!(
+                    m,
+                    "private" | "public" | "protected" | "module_function" | "eval"
+                        | "send" | "public_send" | "__send__" | "refine" | "using"
+                        | "method" | "public_method" | "instance_method"
+                )
+            {
+                return false;
             }
-        } else if lookup_primitive(m)
-            || matches!(
-                m,
-                "private" | "public" | "protected" | "module_function" | "eval"
-                    | "send" | "public_send" | "__send__" | "refine" | "using"
-            )
-        {
-            return false;
         }
+        _ => {}
     }
     let mut ok = true;
     expr.node.for_each_child(&mut |child| {
@@ -677,18 +768,39 @@ fn record_safe_class_body_call(
     }
 }
 
-/// Whether `method` is a read-only `Module`/`Kernel` inspection call with no block
-/// that neither mutates the class receiver nor returns the receiver itself.
-fn is_safe_readonly_class_query(method: &str) -> bool {
+/// Whether `method` is a scalar/boolean-returning `Module`/`Kernel` inspection call
+/// with no block that neither mutates the class receiver nor returns a class object.
+fn is_safe_scalar_class_query(method: &str) -> bool {
     matches!(
         method,
-        "const_defined?" | "const_get" | "const_source_location" | "constants"
-            | "name" | "ancestors" | "superclass" | "nil?" | "!"
+        "const_defined?" | "const_source_location" | "constants"
+            | "name" | "nil?" | "!"
             | "is_a?" | "kind_of?" | "instance_of?" | "equal?" | "eql?"
             | "==" | "!=" | "===" | "<" | "<=" | ">" | ">="
             | "respond_to?" | "method_defined?" | "public_method_defined?"
             | "private_method_defined?" | "protected_method_defined?"
     )
+}
+
+/// Whether `expr` anywhere performs a class-mutating send, bound method reference,
+/// or nested def (used to reject class-bearing `owner.const_get(...)` results inside
+/// any root that also mutates classes).
+fn expr_has_class_mutation(expr: &Expr) -> bool {
+    if expr.nested_def().is_some() {
+        return true;
+    }
+    let here = match &*expr.node {
+        ExprNode::MethodRef { .. } => true,
+        ExprNode::Send { method, .. } => mutates_class_method(method.as_str()),
+        _ => false,
+    };
+    let mut found = here;
+    expr.node.for_each_child(&mut |child| {
+        if !found && expr_has_class_mutation(child) {
+            found = true;
+        }
+    });
+    found
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -701,15 +813,30 @@ enum LocalUsage {
 /// Returns `true` iff every occurrence of local `var` in `root` is strictly a
 /// non-escaping truthiness test or receiver of a read-only class query (so
 /// `owner ||= Object` cannot mutate `Object` or hand `Object` to another binding/caller).
+/// Class-bearing `owner.const_get(...)` is only allowed when its target argument does not
+/// literally name a core class (`Object`/`Module`/`Class`/`Kernel`/`BasicObject`) and the
+/// enclosing `root` contains no class-mutating call or `MethodRef`.
 fn local_alias_only_reads(root: &Expr, var: &Symbol) -> bool {
-    fn walk(expr: &Expr, var: &Symbol, usage: LocalUsage) -> bool {
+    let root_mutates = expr_has_class_mutation(root);
+    fn walk(expr: &Expr, var: &Symbol, usage: LocalUsage, root_mutates: bool) -> bool {
         match &*expr.node {
             ExprNode::Var { name, .. } if name == var => matches!(usage, LocalUsage::Discarded | LocalUsage::Truthiness),
             ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
                 if matches!(&*recv.node, ExprNode::Var { name, .. } if name == var) =>
             {
-                is_safe_readonly_class_query(method.as_str())
-                    && args.iter().all(|a| walk(a, var, LocalUsage::Value))
+                let m = method.as_str();
+                let allowed_query = if is_safe_scalar_class_query(m) {
+                    true
+                } else if m == "const_get" && !root_mutates {
+                    // Reject literal core-class lookups (`owner.const_get(:Module)`)
+                    // as well as any `const_get` in a root that mutates classes.
+                    !args.first().and_then(literal_method_name).is_some_and(|lit| {
+                        CLASS_ANCESTORS.contains(&lit.trim_start_matches("::"))
+                    })
+                } else {
+                    false
+                };
+                allowed_query && args.iter().all(|a| walk(a, var, LocalUsage::Value, root_mutates))
             }
             ExprNode::Assign { target: LValue::Var { name, .. }, value }
             | ExprNode::OpAssign { target: LValue::Var { name, .. }, value, .. }
@@ -718,43 +845,57 @@ fn local_alias_only_reads(root: &Expr, var: &Symbol) -> bool {
                 // Writing to `var` evaluates to the assigned value in Ruby; allow only
                 // when that result is discarded or used solely for truthiness.
                 matches!(usage, LocalUsage::Discarded | LocalUsage::Truthiness)
-                    && walk(value, var, LocalUsage::Value)
+                    && walk(value, var, LocalUsage::Value, root_mutates)
             }
             ExprNode::Seq { exprs } => {
                 let Some((last, init)) = exprs.split_last() else { return true };
-                init.iter().all(|e| walk(e, var, LocalUsage::Discarded)) && walk(last, var, usage)
+                init.iter().all(|e| walk(e, var, LocalUsage::Discarded, root_mutates))
+                    && walk(last, var, usage, root_mutates)
             }
             ExprNode::If { cond, then_branch, else_branch } => {
-                walk(cond, var, LocalUsage::Truthiness)
-                    && walk(then_branch, var, usage)
-                    && walk(else_branch, var, usage)
+                walk(cond, var, LocalUsage::Truthiness, root_mutates)
+                    && walk(then_branch, var, usage, root_mutates)
+                    && walk(else_branch, var, usage, root_mutates)
             }
             ExprNode::BoolOp { left, right, .. } => {
                 let child_usage = match usage {
                     LocalUsage::Value => LocalUsage::Value,
                     LocalUsage::Discarded | LocalUsage::Truthiness => LocalUsage::Truthiness,
                 };
-                walk(left, var, child_usage) && walk(right, var, child_usage)
+                walk(left, var, child_usage, root_mutates) && walk(right, var, child_usage, root_mutates)
             }
             ExprNode::While { cond, body, .. } => {
-                walk(cond, var, LocalUsage::Truthiness) && walk(body, var, LocalUsage::Discarded)
+                walk(cond, var, LocalUsage::Truthiness, root_mutates)
+                    && walk(body, var, LocalUsage::Discarded, root_mutates)
             }
-            ExprNode::Return { value } => walk(value, var, LocalUsage::Value),
+            ExprNode::Return { value } => walk(value, var, LocalUsage::Value, root_mutates),
             ExprNode::Let { name, value, body, .. } => {
-                walk(value, var, LocalUsage::Value) && (name == var || walk(body, var, usage))
+                walk(value, var, LocalUsage::Value, root_mutates)
+                    && (name == var || walk(body, var, usage, root_mutates))
             }
             ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
-                let shadowed = params.iter().any(|p| p == var)
-                    || rest_param.as_ref() == Some(var)
-                    || extra_params.iter().any(|p| p.name == *var)
+                if params.iter().any(|p| p == var) {
+                    return true;
+                }
+                for p in extra_params {
+                    if let Some(default) = &p.default
+                        && !walk(default, var, LocalUsage::Value, root_mutates)
+                    {
+                        return false;
+                    }
+                    if p.name == *var {
+                        return true;
+                    }
+                }
+                let shadowed = rest_param.as_ref() == Some(var)
                     || block_param.as_ref() == Some(var)
                     || block_locals.iter().any(|p| p == var);
-                shadowed || walk(body, var, LocalUsage::Value)
+                shadowed || walk(body, var, LocalUsage::Value, root_mutates)
             }
             _ => {
                 let mut ok = true;
                 expr.node.for_each_child(&mut |child| {
-                    if ok && !walk(child, var, LocalUsage::Value) {
+                    if ok && !walk(child, var, LocalUsage::Value, root_mutates) {
                         ok = false;
                     }
                 });
@@ -762,7 +903,7 @@ fn local_alias_only_reads(root: &Expr, var: &Symbol) -> bool {
             }
         }
     }
-    walk(root, var, LocalUsage::Value)
+    walk(root, var, LocalUsage::Value, root_mutates)
 }
 
 /// Unwrap `recv.send(:m, *rest)` / `recv.public_send(:m, *rest)` / `recv.__send__(:m, *rest)`
