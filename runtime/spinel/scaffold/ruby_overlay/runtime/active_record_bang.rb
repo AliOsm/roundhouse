@@ -2996,9 +2996,9 @@ module ActiveModel
     class Integer < Value
       def cast(value)
         return nil if value.nil? || value == ""
-        unless value.is_a?(Integer) || value.is_a?(Float) || value.is_a?(String) ||
-               value == true || value == false || value.is_a?(Time) ||
-               value.is_a?(ActiveSupport::Duration) || value.is_a?(Numeric)
+        unless value.is_a?(::Integer) || value.is_a?(::Float) || value.is_a?(::String) ||
+               value == true || value == false || value.is_a?(::Time) ||
+               value.is_a?(ActiveSupport::Duration) || value.is_a?(::Numeric)
           return value.to_i if value.respond_to?(:to_i)
         end
         ActiveSupport.cast_integer(value)
@@ -3008,9 +3008,9 @@ module ActiveModel
     class Float < Value
       def cast(value)
         return nil if value.nil? || value == ""
-        unless value.is_a?(Float) || value.is_a?(Integer) || value.is_a?(String) ||
-               value == true || value == false || value.is_a?(Time) ||
-               value.is_a?(ActiveSupport::Duration) || value.is_a?(Numeric) ||
+        unless value.is_a?(::Float) || value.is_a?(::Integer) || value.is_a?(::String) ||
+               value == true || value == false || value.is_a?(::Time) ||
+               value.is_a?(ActiveSupport::Duration) || value.is_a?(::Numeric) ||
                ActiveSupport.numeric_blank?(value)
           return value.to_f if value.respond_to?(:to_f)
         end

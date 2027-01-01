@@ -258,6 +258,8 @@ raise "Decimal(scale: 2) failed: #{scaled_dec.inspect}" unless scaled_dec == Big
 raise "lookup(:decimal, scale: 2) failed: #{looked_scaled.inspect}" unless looked_scaled == BigDecimal("12.35")
 raise "custom to_i failed: #{custom_i.inspect}" unless custom_i == 17
 raise "custom to_f failed: #{custom_f.inspect}" unless custom_f == 17.5
+raise "blank Integer cast failed" unless ActiveModel::Type::Integer.new.cast(" ").nil?
+raise "blank Float cast failed" unless ActiveModel::Type::Float.new.cast(" ").nil?
 raise "Date cast(42) - 1 failed: #{date_int_sub.inspect}" unless date_int_sub == 41
 raise "Date cast(str) - 1 failed: #{date_str_sub.inspect}" unless date_str_sub == Date.new(2026, 4, 30)
 
