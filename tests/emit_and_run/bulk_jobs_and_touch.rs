@@ -16,3 +16,12 @@ fn an_apps_own_touch_is_called_as_written() {
         .run_ruby("raise Comment.new.reach.inspect unless Comment.new.reach == \"own seen_at\"\n")
         .assert_passes();
 }
+
+#[test]
+fn a_touch_with_nothing_to_write_writes_nothing() {
+    app()
+        .edit("db/schema.rb", "  create_table \"articles\", force: :cascade do |t|\n", "  create_table \"plains\", force: :cascade do |t|\n    t.integer \"lock_version\", default: 0\n    t.string \"title\"\n  end\n\n  create_table \"articles\", force: :cascade do |t|\n")
+        .write("app/models/plain.rb", "class Plain < ApplicationRecord\n  def see(at)\n    touch(time: at)\n  end\nend\n")
+        .run_ruby("plain = Plain.create!(title: \"t\")\nanswer = plain.see(Time.now)\nraise [answer, plain.reload.lock_version].inspect unless [answer, plain.lock_version] == [true, 0]\n")
+        .assert_passes();
+}

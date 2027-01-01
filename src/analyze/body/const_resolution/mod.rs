@@ -380,6 +380,14 @@ pub(crate) fn core_value_constant_type(name: &str) -> Option<Ty> {
     core_value_type(name)
 }
 
+/// The type of a value constant an embedded runtime file declares (`Mime::ALL`),
+/// for a reference no indexed Ruby document answers (such as an `.erb` view).
+pub(crate) fn runtime_value_constant_type(name: &str) -> Option<Ty> {
+    runtime_value_types()
+        .get(name.trim_start_matches("::"))
+        .map(|ty| (**ty).clone())
+}
+
 /// The constants a platform may lack, read where a load-time branch has tested for them
 /// (`ingest::platform_guards`); not core values, since a read anywhere else may raise NameError.
 const PLATFORM_CONSTANTS: &[&str] = &["Socket::SOL_TCP", "Socket::TCP_KEEPIDLE", "Socket::TCP_KEEPALIVE"];
