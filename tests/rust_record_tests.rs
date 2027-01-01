@@ -218,3 +218,100 @@ raise got.inspect unless got == [true, true, true, false, false, false, false]
     let result = emit_and_run::ruby().args(["-e", &program]).output().expect("native Rails oracle");
     assert!(result.status.success(), "native Rails: {}", String::from_utf8_lossy(&result.stderr));
 }
+
+fn association_app() -> emit_and_run::Overlay {
+    emit_and_run::empty_app()
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
+        .write("app/models/article.rb", "class Article < ApplicationRecord\nend\n")
+        .write("app/models/note.rb", "class Note < ApplicationRecord\n  belongs_to :article\nend\n")
+        .write("app/models/tag.rb", "class Tag < ApplicationRecord\n  belongs_to :article, optional: true\nend\n")
+        .write("app/models/link.rb", "class Link < ApplicationRecord\n  belongs_to :article\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("db/schema.rb", r#"ActiveRecord::Schema.define do
+  create_table :articles do |t|
+    t.string :title
+  end
+  create_table :notes do |t|
+    t.integer :article_id
+  end
+  create_table :tags do |t|
+    t.bigint :article_id
+    t.boolean :flagged, null: false, default: false
+  end
+  create_table :links do |t|
+    t.integer :article_id, null: false
+  end
+end
+"#)
+}
+
+#[test]
+fn belongs_to_storage_follows_column_nullability() {
+    use roundhouse::{lower::arel::QueryOptimization, project::BuildTarget};
+    for policy in [QueryOptimization::On, QueryOptimization::Off] {
+        let (emitted, errors) = policy.with(|| association_app().emit(BuildTarget::Rust));
+        assert!(errors.is_empty(), "{errors:?}");
+        for (model, ty) in [("note", "Option<i64>"), ("tag", "Option<i64>"), ("link", "i64")] {
+            let source = std::fs::read_to_string(emitted.join(format!("src/models/{model}.rs"))).unwrap();
+            assert!(source.contains(&format!("pub article_id: {ty},")), "{model} expected {ty}");
+            let reader = source.split_once("pub fn article(&self)").unwrap().1.split("\n    }").next().unwrap();
+            if model != "link" {
+                assert!(reader.contains("self.article_id.is_none()"), "{model}: {reader}");
+                if policy == QueryOptimization::On {
+                    assert!(reader.contains("Db::escape_int_opt(self.article_id)"), "{model}: {reader}");
+                }
+            }
+            if policy == QueryOptimization::Off {
+                assert!(reader.contains("Article::find_by("), "{model}: {reader}");
+                assert!(!reader.contains("Some(Article::find_by("), "{model}: {reader}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "compiles and runs the emitted Rust application against SQLite"]
+fn nullable_belongs_to_round_trips_with_and_without_query_optimization() {
+    use roundhouse::{lower::arel::QueryOptimization, project::BuildTarget};
+    for policy in [QueryOptimization::On, QueryOptimization::Off] {
+        let (emitted, errors) = policy.with(|| association_app().emit(BuildTarget::Rust));
+        assert!(errors.is_empty(), "{errors:?}");
+        std::fs::create_dir_all(emitted.join("src/bin")).unwrap();
+        std::fs::write(emitted.join("src/bin/association.rs"), r#"
+use app::{db::{Db, setup_test_db}, models::{Article, Link, Note, Tag}, schema_sql::CREATE_TABLES};
+fn main() {
+    setup_test_db(CREATE_TABLES);
+    Db::exec("INSERT INTO articles (id, title) VALUES (7, 'post')");
+    Db::exec("INSERT INTO notes (id, article_id) VALUES (1, NULL), (2, 7), (3, 99)");
+    Db::exec("INSERT INTO tags (id, article_id) VALUES (1, 7)");
+    Db::exec("INSERT INTO links (id, article_id) VALUES (1, 7)");
+    let mut note = Note::find(1);
+    assert_eq!(note.article_id(), None);
+    Db::capture_sql_start();
+    assert!(note.article().is_none());
+    assert!(Db::capture_sql_take().is_empty());
+    assert!(!note.valid_pred());
+    assert_eq!(Note::find(2).article().unwrap().id(), 7);
+    assert!(Note::find(3).article().is_none());
+    note.set_index("article_id", 7);
+    assert_eq!(note.article_id(), Some(7));
+    note.set_article(None);
+    note.set_article(Some(Article::find(7)));
+    assert_eq!(note.article_id(), Some(7));
+    assert!(note.valid_pred());
+    note.set_article(None);
+    assert_eq!(note.article_id(), None);
+    let mut tag = Tag::find(1);
+    tag.set_article(None);
+    assert!(tag.save());
+    assert_eq!(Tag::find(1).article_id(), None);
+    let link = Link::find(1);
+    assert_eq!(link.article_id(), 7);
+    assert_eq!(link.article().unwrap().id(), 7);
+}
+"#).unwrap();
+        let output = Command::new("cargo").args(["run", "--quiet", "--bin", "association"])
+            .current_dir(&*emitted).output().unwrap();
+        assert!(output.status.success(), "{policy:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+}

@@ -236,8 +236,8 @@ pub(super) fn push_association_methods(
     table: Option<&crate::schema::Table>,
 ) {
     // The ruby family's belongs_to writer stores nil for a nil value, as
-    // Rails does. A strict target's key field is its column's non-nil
-    // type, so there it stores the sentinel (`fk_sentinel`).
+    // Rails does. Strict targets also keep nil for nullable integer
+    // belongs_to keys below. Non-nullable slots still use fk_sentinel.
     let keeps_nil = runtime_relation == super::RuntimeRelation::Present;
     let owner = &model.name;
     for (span, assoc) in model.spanned_associations() {
@@ -525,13 +525,23 @@ pub(super) fn push_association_methods(
                 scope,
                 ..
             } => {
+                // Required associations can still have nullable columns. Use the
+                // same storage as the column writer, including when clearing it.
+                let mut key = Expr::new(Span::synthetic(), ExprNode::Ivar { name: foreign_key.clone() });
+                if !keeps_nil {
+                    key.ty = table.and_then(|t| t.columns.iter().find(|c| c.name == *foreign_key))
+                        .map(super::ty_of_column_slot)
+                        .filter(|ty| *ty != Ty::Int && ty.peel_nilable() == &Ty::Int);
+                }
+                let keeps_nil = keeps_nil || key.ty.is_some();
                 let sentinel = fk_sentinel(model, foreign_key);
                 // `primary_key: "uuid"`: the target's key the fk holds; else the
                 // target's own primary key.
                 let assoc_pk =
                     crate::lower::scope_chain::association_primary_key(models, target, primary_key.as_ref());
                 let scope = belongs_to_scope(scope.as_ref(), std::slice::from_ref(&assoc_pk), runtime_relation, span, owner, name);
-                methods.push(synth_belongs_to_reader(owner, name, target, foreign_key, &assoc_pk, sentinel.clone(), keeps_nil, &scope));
+                let lookup = scoped_find(target, key, &assoc_pk, &scope);
+                methods.push(synth_belongs_to_reader(owner, name, target, foreign_key, sentinel.clone(), keeps_nil, lookup));
                 // Rails provides the writer alongside the reader
                 // (`comment.story = obj` stores the foreign key). A
                 // custom writer in the model body must win (Rails: the
@@ -2089,8 +2099,7 @@ fn belongs_to_scope<'a>(
 /// chained after it on the runtime Relation
 /// (`Author.where(id: @author_id).unscope(where: :archived).first`), which
 /// starts from the target's default scope as Rails' association scope does.
-fn scoped_find(target: &ClassId, foreign_key: &Symbol, assoc_pk: &Symbol, scope: &BelongsToScope<'_>) -> Expr {
-    let key = || Expr::new(Span::synthetic(), ExprNode::Ivar { name: foreign_key.clone() });
+fn scoped_find(target: &ClassId, key: Expr, assoc_pk: &Symbol, scope: &BelongsToScope<'_>) -> Expr {
     let send = |recv: Expr, method: &str, args: Vec<Expr>| {
         Expr::new(
             Span::synthetic(),
@@ -2103,7 +2112,7 @@ fn scoped_find(target: &ClassId, foreign_key: &Symbol, assoc_pk: &Symbol, scope:
             },
         )
     };
-    let mut entries = vec![(lit_sym(assoc_pk.clone()), key())];
+    let mut entries = vec![(lit_sym(assoc_pk.clone()), key)];
     match scope {
         BelongsToScope::Chain(scope) => {
             let keyed = send(class_const(target), "where", vec![Expr::new(Span::synthetic(), ExprNode::Hash { entries, kwargs: true })]);
@@ -2156,10 +2165,9 @@ fn synth_belongs_to_reader(
     name: &Symbol,
     target: &ClassId,
     foreign_key: &Symbol,
-    assoc_pk: &Symbol,
     sentinel: Expr,
     keeps_nil: bool,
-    scope: &BelongsToScope<'_>,
+    lookup: Expr,
 ) -> MethodDef {
     // def article
     //   @article_id == 0 ? nil : Article.find_by(id: @article_id)
@@ -2209,7 +2217,7 @@ fn synth_belongs_to_reader(
         ExprNode::If {
             cond,
             then_branch: nil_lit(),
-            else_branch: scoped_find(target, foreign_key, assoc_pk, scope),
+            else_branch: lookup,
         },
     );
 
@@ -2263,6 +2271,7 @@ fn synth_polymorphic_reader(
     // target set was resolved at ingest from `types:` / inverse `as:`.
     // Each arm reads through the association's scope, as Rails builds
     // the polymorphic reader's query on the class the type column names.
+    let key = Expr::new(Span::synthetic(), ExprNode::Ivar { name: foreign_key.clone() });
     let mut arms: Vec<crate::expr::Arm> = targets
         .iter()
         .map(|t| crate::expr::Arm {
@@ -2270,7 +2279,7 @@ fn synth_polymorphic_reader(
                 value: Literal::Str { value: t.0.as_str().to_string() },
             },
             guard: None,
-            body: scoped_find(t, foreign_key, &assoc_pk(t), scope),
+            body: scoped_find(t, key.clone(), &assoc_pk(t), scope),
         })
         .collect();
     arms.push(crate::expr::Arm {

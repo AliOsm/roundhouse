@@ -1719,6 +1719,14 @@ fn emit_expr_inner(e: &Expr) -> String {
             if nilable_field {
                 return format!("({}).clone().unwrap()", emit_expr(value));
             }
+            // A model with only integer columns takes a plain i64 in
+            // `[]=`, even when the particular column is nullable.
+            if let ExprNode::Var { name, .. } = &*value.node
+                && is_option_of(target_ty, &crate::ty::Ty::Int)
+                && param_ty(name.as_str()) == Some(crate::ty::Ty::Int)
+            {
+                return format!("Some({})", emit_expr(value));
+            }
             // Cast INTO a nilable slot over an ivar (`[]`'s per-column
             // arms read `Cast(@col, Union{[T, Nil]})`): the value stays
             // an Option, but it is behind `&self`, so it has to be
