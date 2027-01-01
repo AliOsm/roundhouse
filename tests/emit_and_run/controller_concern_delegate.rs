@@ -54,3 +54,17 @@ fn a_classs_delegate_is_called_in_every_shape() {
     let shelf = std::fs::read_to_string(tree.join("app/models/card_shelf.rb")).expect("class");
     assert!(shelf.contains("def label(*__args"), "{shelf}");
 }
+
+/// The `def` below the declaration replaces the forwarder, as the later definition does in Ruby.
+#[test]
+fn a_controllers_def_below_its_delegate_wins() {
+    super::controller_delegate_shapes_app::app()
+        .edit(
+            "app/controllers/articles_controller.rb",
+            "  def printer = CardPrinter.new\n",
+            "  def printer = CardPrinter.new\n\n  def label(size = 3)\n    \"own \" + size.to_s\n  end\n",
+        )
+        .edit("test/controllers/articles_controller_test.rb", "card 3, card 4", "own 3, own 4")
+        .run_test("test/controllers/articles_controller_test.rb")
+        .assert_passes();
+}
