@@ -857,41 +857,6 @@ pub const GEM_CATALOG: &[GemClass] = &[
         class_methods: &[("retryable", GemTy::Untyped)],
         instance_methods: &[],
     },
-    // JWT — token encode/decode (the jwt gem). As Faraday: the real gem
-    // on ruby and jruby, refused elsewhere (`lower::ruby_family_gems`).
-    // `decode` answers `[payload, header]`, both the gem's Hashes.
-    GemClass {
-        name: "JWT",
-        class_methods: &[("encode", GemTy::Str), ("decode", GemTy::Untyped)],
-        instance_methods: &[],
-    },
-    GemClass {
-        name: "JWT::Claims",
-        class_methods: &[("verify_payload!", GemTy::Untyped), ("valid_payload?", GemTy::Bool)],
-        instance_methods: &[],
-    },
-    GemClass { name: "JWT::JWK", class_methods: &[], instance_methods: &[] },
-    GemClass {
-        name: "JWT::JWK::Set",
-        class_methods: &[],
-        instance_methods: &[("keys", GemTy::Untyped), ("export", GemTy::Untyped), ("select!", GemTy::Untyped), ("filter!", GemTy::Untyped)],
-    },
-    GemClass { name: "JWT::EncodeError", class_methods: &[], instance_methods: JWT_ERROR },
-    GemClass { name: "JWT::DecodeError", class_methods: &[], instance_methods: JWT_ERROR },
-    GemClass { name: "JWT::VerificationError", class_methods: &[], instance_methods: JWT_ERROR },
-    GemClass { name: "JWT::ExpiredSignature", class_methods: &[], instance_methods: JWT_ERROR },
-    GemClass { name: "JWT::IncorrectAlgorithm", class_methods: &[], instance_methods: JWT_ERROR },
-    GemClass { name: "JWT::ImmatureSignature", class_methods: &[], instance_methods: JWT_ERROR },
-    GemClass { name: "JWT::InvalidIssuerError", class_methods: &[], instance_methods: JWT_ERROR },
-    GemClass { name: "JWT::InvalidIatError", class_methods: &[], instance_methods: JWT_ERROR },
-    GemClass { name: "JWT::InvalidAudError", class_methods: &[], instance_methods: JWT_ERROR },
-    GemClass { name: "JWT::InvalidSubError", class_methods: &[], instance_methods: JWT_ERROR },
-    GemClass { name: "JWT::InvalidCritError", class_methods: &[], instance_methods: JWT_ERROR },
-    GemClass { name: "JWT::InvalidJtiError", class_methods: &[], instance_methods: JWT_ERROR },
-    GemClass { name: "JWT::InvalidPayload", class_methods: &[], instance_methods: JWT_ERROR },
-    GemClass { name: "JWT::MissingRequiredClaim", class_methods: &[], instance_methods: JWT_ERROR },
-    GemClass { name: "JWT::Base64DecodeError", class_methods: &[], instance_methods: JWT_ERROR },
-    GemClass { name: "JWT::JWKError", class_methods: &[], instance_methods: JWT_ERROR },
     // webauthn 3.x - passkey registration and sign-in, the relying-party
     // half. The real gem on ruby and jruby; on spinel the spin-shaped tree
     // swaps the raising façade for the spinel-webauthn spin package (the

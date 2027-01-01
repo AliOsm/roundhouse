@@ -168,7 +168,6 @@ pub(crate) const DEMAND_REQUIRES: &[(&str, &str, &str)] = &[
     ("faraday/multipart", "Faraday", "faraday-multipart"),
     ("faraday/retry", "Faraday", "faraday-retry"),
     ("retryable", "Retryable", "retryable"),
-    ("jwt", "JWT", "jwt"),
     ("webauthn", "WebAuthn", "webauthn"),
     ("mini_profiler", "Rack::MiniProfiler", "rack-mini-profiler"),
     ("onelogin/ruby-saml", "OneLogin", "ruby-saml"),
@@ -205,7 +204,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
     // (constant an emitted body names, gem that defines it). Only gems
     // whose absence is a RUNTIME error belong here — the list is the
     // façade's, not a survey of what an app might like.
-    const RUNTIME_GEMS: [(Marker, &str); 39] = [
+    const RUNTIME_GEMS: [(Marker, &str); 38] = [
         // On spinel, `runtime/gems/redis` over spinel-redis (`project::spin_shape`).
         (Marker::Constant("Redis"), "redis"),
         (Marker::Constant("Redis::Namespace"), "redis-namespace"),
@@ -339,7 +338,6 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         // Retryable, JWT and ElasticAPM, as Faraday: the real gems on this lane,
         // refused on the strict targets (`lower::ruby_family_gems`).
         (Marker::Constant("Retryable"), "retryable"),
-        (Marker::Constant("JWT"), "jwt"),
         // Passkey registration and sign-in. The real gem on this lane; the
         // spinel tree swaps its façade for the spinel-webauthn spin package
         // (`project::spin_shape`), and the strict targets refuse it
@@ -1115,7 +1113,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("image_processing", GemFate::Modeled), // active_storage variants seam
     ("inertia_rails", GemFate::Modeled), // ingest/inertia: render inertia:, inertia_share; runtime action_controller/inertia
     ("invisible_captcha", GemFate::Modeled), // before_action + spam? on subtitle honeypot only
-    ("jwt", GemFate::Modeled),         // catalog/gems: JWT; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target
+    ("jwt", GemFate::Unknown),
     ("kaminari", GemFate::Modeled),    // Relation#page / per / paginate; lower/kaminari + runtime/gems/kaminari: Kaminari.paginate_array; ingest/kaminari_views: the paginate helper, link_to_next_page and its like
     ("mail", GemFate::Modeled),        // catalog/gems: Mail::Address; ActionMailer
     ("marcel", GemFate::Modeled),      // catalog/gems: Marcel::MimeType (ActiveStorage MIME detector)
