@@ -2,54 +2,47 @@
 //! after `<` answers `superclass` there, so the constant is that class's.
 
 use crate::App;
+use crate::analyze::ConstResolver;
 use crate::det::{HashMap, HashSet};
 use crate::dialect::{LibraryClass, MethodReceiver};
 use crate::expr::{CONST_PATH, Expr, ExprNode, GENERATED_CONST_REF, Literal};
 use crate::ident::{ClassId, Symbol};
 
-pub(super) fn resolve(app: &mut App) {
+pub(super) fn resolve(app: &mut App, resolver: &ConstResolver) {
     let reads = |lc: &LibraryClass| !lc.is_module && lc.ran.expressions().any(|(e, _)| reads_through_superclass(e));
     if !app.library_classes.iter().any(reads) {
         return;
     }
-    // Each class's superclass and the names a `::` finds in its own body.
-    let mut line: HashMap<ClassId, (Option<ClassId>, HashSet<String>)> = HashMap::default();
-    let known: HashMap<ClassId, ()> = app.library_classes.iter().filter(|lc| !lc.is_module).map(|lc| (lc.name.clone(), ())).collect();
-    for lc in &app.library_classes {
-        if !lc.is_module {
-            let class = line.entry(lc.name.clone()).or_default();
-            class.1.extend(lc.constants().map(|(name, _)| name.as_str().to_string()));
-            class.0 = class.0.take().or_else(|| superclass_of(lc, &known));
+    let mut line: HashMap<ClassId, Class> = HashMap::default();
+    for lc in app.library_classes.iter().filter(|lc| !lc.is_module) {
+        let class = line.entry(lc.name.clone()).or_default();
+        class.names.extend(lc.constants().map(|(name, _)| name.as_str().to_string()));
+        class.mixes_in |= lc.includes().next().is_some();
+        class.prepends |= lc.calls().any(|call| matches!(&*call.node, ExprNode::Send { method, .. } if method.as_str() == "prepend"));
+        class.answers_superclass |= lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "superclass");
+        if class.parent.is_none()
+            && let Some(written) = &lc.parent
+        {
+            // Not by the name alone: `< ::Shelf` in `Room` is not `Room::Shelf`, and the parent here has lost its `::`.
+            let path: Vec<Symbol> = written.0.as_str().split("::").filter(|part| !part.is_empty()).map(Symbol::from).collect();
+            class.parent = resolver.namespace(lc.parent_span, &path).map(|id| ClassId(Symbol::from(id.0.as_str().trim_start_matches("::"))));
         }
     }
     for lc in &app.library_classes {
         if let Some((outer, name)) = lc.name.0.as_str().rsplit_once("::")
             && let Some(class) = line.get_mut(&ClassId(Symbol::from(outer)))
         {
-            class.1.insert(name.to_string());
+            class.names.insert(name.to_string());
         }
     }
-    for lc in &mut app.library_classes {
-        if lc.is_module || lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "superclass") {
-            continue;
-        }
-        // A parent this program does not define stays reported.
-        let Some(parent) = superclass_of(lc, &known) else { continue };
-        let owner = |name: &str| {
-            let mut at = Some(parent.clone());
-            // Bounded: a class written as its own ancestor.
-            for _ in 0..32 {
-                let class = at?;
-                let (parent, names) = line.get(&class)?;
-                if names.contains(name) {
-                    return Some(class);
-                }
-                at = parent.clone();
-            }
-            None
-        };
+    for lc in app.library_classes.iter_mut().filter(|lc| !lc.is_module) {
+        let name = lc.name.clone();
+        let owner = |constant: &str| constant_owner(&line, &name, constant);
         for (_, value) in lc.ran.constants_mut() {
             rewrite(value, &owner);
+        }
+        for write in lc.ran.variables_mut() {
+            rewrite(write, &owner);
         }
         for call in lc.ran.calls_mut() {
             rewrite(call, &owner);
@@ -57,10 +50,41 @@ pub(super) fn resolve(app: &mut App) {
     }
 }
 
-// Not for `class Shelf::Box < Base`, whose `Base` is looked up outside `Shelf`.
-fn superclass_of(lc: &LibraryClass, known: &HashMap<ClassId, ()>) -> Option<ClassId> {
-    let scope = lc.name.0.as_str().rsplit_once("::").map_or("", |(outer, _)| outer);
-    lc.parent.as_ref().filter(|_| lc.unopened_name_segments.is_empty()).and_then(|written| crate::analyze::lexical_class(written, scope, known))
+/// What the openings of one class say together.
+#[derive(Default)]
+struct Class {
+    parent: Option<ClassId>,
+    /// The constants, classes and modules its own body holds.
+    names: HashSet<String>,
+    mixes_in: bool,
+    prepends: bool,
+    answers_superclass: bool,
+}
+
+/// The class whose body holds the `constant` that `superclass::constant` reads in `class`. None, and the read stays
+/// reported, where the program does not show which one it is.
+fn constant_owner(line: &HashMap<ClassId, Class>, class: &ClassId, constant: &str) -> Option<ClassId> {
+    let mut at = line.get(class)?.parent.clone()?;
+    let mut found = None;
+    let mut settled = !line.get(class)?.answers_superclass;
+    // Bounded: a class written as its own ancestor.
+    for _ in 0..32 {
+        let Some(ancestor) = line.get(&at) else { break };
+        // An inherited `def self.superclass` answers here too, from above the constant's class as well.
+        settled &= !ancestor.answers_superclass;
+        if found.is_none() {
+            // A prepended module's constant comes before the class's own, an included one's before its superclass's.
+            settled &= !ancestor.prepends;
+            if ancestor.names.contains(constant) {
+                found = Some(at.clone());
+            } else {
+                settled &= !ancestor.mixes_in;
+            }
+        }
+        let Some(parent) = ancestor.parent.clone() else { break };
+        at = parent;
+    }
+    found.filter(|_| settled)
 }
 
 /// The path `superclass::A::B` reads under the superclass.

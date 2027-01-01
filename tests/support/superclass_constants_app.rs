@@ -39,13 +39,25 @@ const DRAWER: &str = r##"module Room
     FIELDS = (self.superclass::FIELDS + [:lid]).freeze
     # Drawer has none of its own: Shelf's.
     ROOMY = superclass::WIDE * 2
+    @labels = superclass::FIELDS + [:tag]
+
+    class << self
+      attr_reader :labels
+    end
 
     def self.all = [FIELDS, FLAGS, MOST, ROOMY]
+  end
+
+  # The top-level one, not Room's.
+  class Crate < ::Shelf
+    FIELDS = superclass::FIELDS + [:crate]
   end
 end
 "##;
 
 pub const SCRIPT: &str = r##"got = Room::Tray.all
+raise Room::Crate::FIELDS.inspect unless Room::Crate::FIELDS == [:wrong, :crate]
+raise Room::Tray.labels.inspect unless Room::Tray.labels == [:label, :width, :depth, :tag]
 raise got.inspect unless got == [[:label, :width, :depth, :lid], { open: 1, locked: 2 }, 5, 18]
 puts "superclass constants OK"
 "##;
