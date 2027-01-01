@@ -167,7 +167,8 @@ fn a_records_run_callbacks_is_read_beside_a_gems() {
             "class Article < ApplicationRecord\n",
             "class Article < ApplicationRecord\n  LOG = []\n  before_save { LOG << \"before\" }\n  after_save { LOG << \"after\" }\n  \
              def self.touch_all(articles) = articles.each { |article| article.run_callbacks(:save) { LOG << article.title; true } }\n  \
-             def self.ask_the_gem = RescueGem.asked(RescueGem::Hooks.new)\n",
+             def self.ask_the_gem = RescueGem.asked(RescueGem::Hooks.new)\n  \
+             def self.ask_it_here\n    hooks = RescueGem::Hooks.new\n    [hooks.run_callbacks(:save), RescueGem::Hooks.new.run_callbacks(:save)]\n  end\n",
         )
         .run_ruby(
             r##"
@@ -175,6 +176,7 @@ Article.touch_all([Article.new(title: "a"), Article.new(title: "b")])
 raise Article::LOG.inspect unless Article::LOG == ["before", "a", "after", "before", "b", "after"]
 asked = Article.ask_the_gem
 raise asked.inspect unless asked == "gem save"
+raise Article.ask_it_here.inspect unless Article.ask_it_here == ["gem save", "gem save"]
 puts "ok"
 "##,
         )
