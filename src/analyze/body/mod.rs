@@ -3373,10 +3373,10 @@ impl<'a> BodyTyper<'a> {
                 let pred = narrowing::extract_narrowing_with(left, &narrowing::Probe { reader: &reader, member: &member, class_side: ctx.class_side });
                 let mut right_ctx = match (&pred, &*op) {
                     (Some(p), crate::expr::BoolOpKind::And) => {
-                        narrowing::apply_narrowing(&seeded, p, true)
+                        narrowing::apply_narrowing(&seeded, p, true, self.classes())
                     }
                     (Some(p), crate::expr::BoolOpKind::Or) => {
-                        narrowing::apply_narrowing(&seeded, p, false)
+                        narrowing::apply_narrowing(&seeded, p, false, self.classes())
                     }
                     _ => seeded.clone(),
                 };
@@ -5417,7 +5417,7 @@ impl<'a> BodyTyper<'a> {
                 let member = |l: &Symbol, a: &Symbol| self.member_attribute_ty(l, a, &base);
                 let pred = narrowing::extract_narrowing_with(cond, &narrowing::Probe { reader: &reader, member: &member, class_side: ctx.class_side });
                 let mut then_ctx = match &pred {
-                    Some(p) => narrowing::apply_narrowing(&base, p, true),
+                    Some(p) => narrowing::apply_narrowing(&base, p, true, self.classes()),
                     None => base.clone(),
                 };
                 self.narrow_class_object_readers(cond, true, &mut then_ctx);
@@ -5425,7 +5425,7 @@ impl<'a> BodyTyper<'a> {
                 narrowing::drop_unstable_members(&mut then_ctx, &[&*cond, &*then_branch]);
                 let t = self.analyze_expr(then_branch, &then_ctx);
                 let mut else_ctx = match &pred {
-                    Some(p) => narrowing::apply_narrowing(&base, p, false),
+                    Some(p) => narrowing::apply_narrowing(&base, p, false, self.classes()),
                     None => base.clone(),
                 };
                 self.narrow_class_object_readers(cond, false, &mut else_ctx);
@@ -5462,7 +5462,7 @@ impl<'a> BodyTyper<'a> {
                         None
                     };
                     let mut inner = pred.as_ref()
-                        .map(|pred| narrowing::apply_narrowing(ctx, pred, true))
+                        .map(|pred| narrowing::apply_narrowing(ctx, pred, true, self.classes()))
                         .unwrap_or_else(|| ctx.clone());
                     narrowing::drop_unstable_members(&mut inner, &[&arm.body]);
                     if let Some(g) = &mut arm.guard { self.analyze_expr(g, &inner); }
@@ -5725,7 +5725,7 @@ impl<'a> BodyTyper<'a> {
                     let mut unknown_join = crate::det::HashSet::default();
                     if joins {
                         let mut flowed = HashMap::default();
-                        let _ = flow_locals(&exprs[i], &local_ctx.local_bindings, &mut flowed, &mut unknown_join);
+                        let _ = flow_locals(&exprs[i], &local_ctx.local_bindings, self.classes(), &mut flowed, &mut unknown_join);
                     }
                     for name in retired {
                         if !joins || unknown_join.contains(&name) {
@@ -5874,7 +5874,7 @@ impl<'a> BodyTyper<'a> {
                     {
                         let mut flowed = HashMap::default();
                         let mut unknown = crate::det::HashSet::default();
-                        if flow_locals(e, &local_ctx.local_bindings, &mut flowed, &mut unknown) {
+                        if flow_locals(e, &local_ctx.local_bindings, self.classes(), &mut flowed, &mut unknown) {
                             for (name, ty) in flowed {
                                 if !unknown.contains(&name) {
                                     flow_exported.insert(name.clone());
@@ -6242,7 +6242,7 @@ impl<'a> BodyTyper<'a> {
                         };
                         if then_diverges && else_empty {
                             if let Some(pred) = narrowing::extract_narrowing_with(cond, &narrowing::Probe { class_side: ctx.class_side, ..narrowing::Probe::without_members(&|n| self.self_attribute_ty(n, ctx)) }) {
-                                local_ctx = narrowing::apply_narrowing(&local_ctx, &pred, false);
+                                local_ctx = narrowing::apply_narrowing(&local_ctx, &pred, false, self.classes());
                             }
                             self.narrow_class_object_readers(cond, false, &mut local_ctx);
                             self.untype_answering_locals(cond, false, &mut local_ctx);
@@ -6259,7 +6259,7 @@ impl<'a> BodyTyper<'a> {
                         let else_diverges = matches!(else_branch.ty.as_ref(), Some(Ty::Bottom));
                         if else_diverges && then_empty {
                             if let Some(pred) = narrowing::extract_narrowing_with(cond, &narrowing::Probe { class_side: ctx.class_side, ..narrowing::Probe::without_members(&|n| self.self_attribute_ty(n, ctx)) }) {
-                                local_ctx = narrowing::apply_narrowing(&local_ctx, &pred, true);
+                                local_ctx = narrowing::apply_narrowing(&local_ctx, &pred, true, self.classes());
                             }
                             self.narrow_class_object_readers(cond, true, &mut local_ctx);
                             self.untype_answering_locals(cond, true, &mut local_ctx);
@@ -7526,6 +7526,7 @@ fn collect_local_assignment_tys(expr: &Expr, out: &mut Vec<(Symbol, Ty)>) {
 fn flow_locals(
     expr: &Expr,
     bound: &HashMap<Symbol, Ty>,
+    classes: &HashMap<ClassId, ClassInfo>,
     flowed: &mut HashMap<Symbol, Ty>,
     unknown: &mut crate::det::HashSet<Symbol>,
 ) -> bool {
@@ -7573,7 +7574,7 @@ fn flow_locals(
         unknown.extend(names);
         expr.node.for_each_child(&mut |child| unmodeled(child, unknown));
     }
-    let flow = |e: &Expr, flowed: &mut HashMap<Symbol, Ty>, unknown: &mut _| flow_locals(e, bound, flowed, unknown);
+    let flow = |e: &Expr, flowed: &mut HashMap<Symbol, Ty>, unknown: &mut _| flow_locals(e, bound, classes, flowed, unknown);
     match &*expr.node {
         ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
             if !flow(value, flowed, unknown) { return false; }
@@ -7616,7 +7617,7 @@ fn flow_locals(
             let mut paths = Vec::new();
             for (branch, then_side) in [(then_branch, true), (else_branch, false)] {
                 let mut narrowed = match &pred {
-                    Some(p) => narrowing::narrow_locals(p, then_side, &|name| {
+                    Some(p) => narrowing::narrow_locals(p, then_side, classes, &|name| {
                         flowed.get(name).or_else(|| bound.get(name)).cloned()
                     }),
                     None => HashMap::default(),
@@ -8336,7 +8337,7 @@ mod tests {
         let cond = send(Some(var("x")), "nil?", vec![]);
         let pred = extract_narrowing(&cond).expect("narrowing detected");
         let ctx = ctx_with_local("x", optional_str());
-        let then_ctx = apply_narrowing(&ctx, &pred, true);
+        let then_ctx = apply_narrowing(&ctx, &pred, true, &empty_classes());
         assert_eq!(then_ctx.local_bindings[&Symbol::from("x")], Ty::Nil);
     }
 
@@ -8345,7 +8346,7 @@ mod tests {
         let cond = send(Some(var("x")), "nil?", vec![]);
         let pred = extract_narrowing(&cond).unwrap();
         let ctx = ctx_with_local("x", optional_str());
-        let else_ctx = apply_narrowing(&ctx, &pred, false);
+        let else_ctx = apply_narrowing(&ctx, &pred, false, &empty_classes());
         assert_eq!(else_ctx.local_bindings[&Symbol::from("x")], Ty::Str);
     }
 
@@ -8355,8 +8356,8 @@ mod tests {
         let cond = send(Some(inner), "!", vec![]);
         let pred = extract_narrowing(&cond).expect("negation recognized");
         let ctx = ctx_with_local("x", optional_str());
-        let then_ctx = apply_narrowing(&ctx, &pred, true);
-        let else_ctx = apply_narrowing(&ctx, &pred, false);
+        let then_ctx = apply_narrowing(&ctx, &pred, true, &empty_classes());
+        let else_ctx = apply_narrowing(&ctx, &pred, false, &empty_classes());
         assert_eq!(then_ctx.local_bindings[&Symbol::from("x")], Ty::Str);
         assert_eq!(else_ctx.local_bindings[&Symbol::from("x")], Ty::Nil);
     }
@@ -8366,7 +8367,7 @@ mod tests {
         let cond = send(Some(var("x")), "==", vec![nil_lit()]);
         let pred = extract_narrowing(&cond).expect("== nil recognized");
         let ctx = ctx_with_local("x", optional_str());
-        let then_ctx = apply_narrowing(&ctx, &pred, true);
+        let then_ctx = apply_narrowing(&ctx, &pred, true, &empty_classes());
         assert_eq!(then_ctx.local_bindings[&Symbol::from("x")], Ty::Nil);
     }
 
@@ -8375,8 +8376,8 @@ mod tests {
         let cond = send(Some(var("x")), "!=", vec![nil_lit()]);
         let pred = extract_narrowing(&cond).expect("!= nil recognized");
         let ctx = ctx_with_local("x", optional_str());
-        let then_ctx = apply_narrowing(&ctx, &pred, true);
-        let else_ctx = apply_narrowing(&ctx, &pred, false);
+        let then_ctx = apply_narrowing(&ctx, &pred, true, &empty_classes());
+        let else_ctx = apply_narrowing(&ctx, &pred, false, &empty_classes());
         assert_eq!(then_ctx.local_bindings[&Symbol::from("x")], Ty::Str);
         assert_eq!(else_ctx.local_bindings[&Symbol::from("x")], Ty::Nil);
     }
@@ -8391,8 +8392,8 @@ mod tests {
         let mut ctx = Ctx::default();
         ctx.ivar_bindings
             .insert(Symbol::from("post"), optional_str());
-        let then_ctx = apply_narrowing(&ctx, &pred, true);
-        let else_ctx = apply_narrowing(&ctx, &pred, false);
+        let then_ctx = apply_narrowing(&ctx, &pred, true, &empty_classes());
+        let else_ctx = apply_narrowing(&ctx, &pred, false, &empty_classes());
         assert_eq!(then_ctx.ivar_bindings[&Symbol::from("post")], Ty::Nil);
         assert_eq!(else_ctx.ivar_bindings[&Symbol::from("post")], Ty::Str);
     }
@@ -8402,7 +8403,7 @@ mod tests {
         let cond = send(Some(var("x")), "nil?", vec![]);
         let pred = extract_narrowing(&cond).unwrap();
         let ctx = Ctx::default();
-        let then_ctx = apply_narrowing(&ctx, &pred, true);
+        let then_ctx = apply_narrowing(&ctx, &pred, true, &empty_classes());
         assert!(then_ctx.local_bindings.is_empty());
     }
 
@@ -8423,8 +8424,8 @@ mod tests {
             variants: vec![Ty::Str, Ty::Int, Ty::Nil].into(),
         };
         let ctx = ctx_with_local("x", mixed);
-        let then_ctx = apply_narrowing(&ctx, &pred, true);
-        let else_ctx = apply_narrowing(&ctx, &pred, false);
+        let then_ctx = apply_narrowing(&ctx, &pred, true, &empty_classes());
+        let else_ctx = apply_narrowing(&ctx, &pred, false, &empty_classes());
         assert_eq!(then_ctx.local_bindings[&Symbol::from("x")], Ty::Str);
         assert_eq!(
             else_ctx.local_bindings[&Symbol::from("x")],
@@ -8448,7 +8449,7 @@ mod tests {
                 args: vec![].into(),
             },
         );
-        let then_ctx = apply_narrowing(&ctx, &pred, true);
+        let then_ctx = apply_narrowing(&ctx, &pred, true, &empty_classes());
         assert_eq!(
             then_ctx.local_bindings[&Symbol::from("x")],
             Ty::Class {
@@ -8456,6 +8457,120 @@ mod tests {
                 args: vec![].into()
             }
         );
+    }
+
+    #[test]
+    fn user_agent_version_and_app_null_object_nil_narrowing() {
+        let version_ty = Ty::Class {
+            id: ClassId(Symbol::from("UserAgent::Version")),
+            args: vec![].into(),
+        };
+        let optional_version = union_of(version_ty.clone(), Ty::Nil);
+
+        let mut classes = empty_classes();
+        // App null object defining `nil?`.
+        let null_obj_id = ClassId(Symbol::from("AppNullObject"));
+        let mut null_obj = ClassInfo::default();
+        null_obj.app_declared = true;
+        null_obj.source_instance_methods.insert(Symbol::from("nil?"));
+        classes.insert(null_obj_id.clone(), null_obj);
+        let null_obj_ty = Ty::Class { id: null_obj_id, args: vec![].into() };
+
+        // App class overriding `==` only (not `nil?`).
+        let eq_only_id = ClassId(Symbol::from("AppEqOnly"));
+        let mut eq_only = ClassInfo::default();
+        eq_only.app_declared = true;
+        eq_only.source_instance_methods.insert(Symbol::from("=="));
+        classes.insert(eq_only_id.clone(), eq_only);
+        let eq_only_ty = Ty::Class { id: eq_only_id, args: vec![].into() };
+
+        // Stdlib / framework class defining `==` and `nil?` (not `app_declared`).
+        let params_id = ClassId(Symbol::from("ActionController::Parameters"));
+        let mut params_info = ClassInfo::default();
+        params_info.instance_methods.insert(Symbol::from("nil?"), Ty::Bool);
+        params_info.instance_methods.insert(Symbol::from("=="), Ty::Bool);
+        classes.insert(params_id.clone(), params_info);
+        let params_ty = Ty::Class { id: params_id, args: vec![].into() };
+
+        let nil_q = extract_narrowing(&send(Some(var("v")), "nil?", vec![])).unwrap();
+        let eq_nil = extract_narrowing(&send(Some(var("v")), "==", vec![nil_lit()])).unwrap();
+
+        for pred in [&nil_q, &eq_nil] {
+            // Concrete `UserAgent::Version` stays `UserAgent::Version` in both branches.
+            let ctx = ctx_with_local("v", version_ty.clone());
+            assert_eq!(apply_narrowing(&ctx, pred, true, &classes).local_bindings[&Symbol::from("v")], version_ty);
+            assert_eq!(apply_narrowing(&ctx, pred, false, &classes).local_bindings[&Symbol::from("v")], version_ty);
+
+            // Nilable `UserAgent::Version | nil` stays `UserAgent::Version | nil` in then,
+            // narrows to `UserAgent::Version` in else.
+            let ctx = ctx_with_local("v", optional_version.clone());
+            assert_eq!(apply_narrowing(&ctx, pred, true, &classes).local_bindings[&Symbol::from("v")], optional_version);
+            assert_eq!(apply_narrowing(&ctx, pred, false, &classes).local_bindings[&Symbol::from("v")], version_ty);
+
+            // `String | nil` still narrows to `Nil` in then, `String` in else.
+            let ctx = ctx_with_local("v", optional_str());
+            assert_eq!(apply_narrowing(&ctx, pred, true, &classes).local_bindings[&Symbol::from("v")], Ty::Nil);
+            assert_eq!(apply_narrowing(&ctx, pred, false, &classes).local_bindings[&Symbol::from("v")], Ty::Str);
+
+            // App null object defining `nil?` is kept in then for both `.nil?` and `== nil`.
+            let ctx = ctx_with_local("v", union_of(null_obj_ty.clone(), Ty::Nil));
+            assert_eq!(
+                apply_narrowing(&ctx, pred, true, &classes).local_bindings[&Symbol::from("v")],
+                union_of(null_obj_ty.clone(), Ty::Nil),
+            );
+            assert_eq!(apply_narrowing(&ctx, pred, false, &classes).local_bindings[&Symbol::from("v")], null_obj_ty);
+
+            // Non-app-declared registry classes (e.g. `ActionController::Parameters`) still narrow to `Nil`.
+            let ctx = ctx_with_local("v", union_of(params_ty.clone(), Ty::Nil));
+            assert_eq!(apply_narrowing(&ctx, pred, true, &classes).local_bindings[&Symbol::from("v")], Ty::Nil);
+            assert_eq!(apply_narrowing(&ctx, pred, false, &classes).local_bindings[&Symbol::from("v")], params_ty);
+        }
+
+        // `AppEqOnly` (defines `==` only): `.nil?` narrows to `Nil`, while `== nil` keeps `AppEqOnly | Nil`.
+        let ctx = ctx_with_local("v", union_of(eq_only_ty.clone(), Ty::Nil));
+        assert_eq!(apply_narrowing(&ctx, &nil_q, true, &classes).local_bindings[&Symbol::from("v")], Ty::Nil);
+        assert_eq!(
+            apply_narrowing(&ctx, &eq_nil, true, &classes).local_bindings[&Symbol::from("v")],
+            union_of(eq_only_ty.clone(), Ty::Nil),
+        );
+    }
+
+    #[test]
+    fn flow_locals_preserves_user_agent_version_across_nil_branch_join() {
+        let version_ty = Ty::Class {
+            id: ClassId(Symbol::from("UserAgent::Version")),
+            args: vec![].into(),
+        };
+        let classes = empty_classes();
+
+        // `if v.nil?; nil; else; v = <UserAgent::Version>; end; v`
+        // Because `v` starts as concrete `UserAgent::Version` and `then` keeps
+        // `UserAgent::Version` rather than narrowing to `Nil`, the post-`if`
+        // join of `v` must stay `UserAgent::Version` (not `UserAgent::Version | Nil`).
+        for cond in [
+            send(Some(var("v")), "nil?", vec![]),
+            send(Some(var("v")), "==", vec![nil_lit()]),
+        ] {
+            let mut rhs = var("fallback");
+            rhs.ty = Some(version_ty.clone());
+            let assign = synth(ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name: Symbol::from("v") },
+                value: rhs,
+            });
+            let mut seq = synth(ExprNode::Seq {
+                exprs: vec![
+                    synth(ExprNode::If {
+                        cond,
+                        then_branch: nil_lit(),
+                        else_branch: assign,
+                    }),
+                    var("v"),
+                ],
+            });
+            let mut ctx = ctx_with_local("v", version_ty.clone());
+            ctx.local_bindings.insert(Symbol::from("fallback"), version_ty.clone());
+            assert_eq!(BodyTyper::new(&classes).analyze_expr(&mut seq, &ctx), version_ty);
+        }
     }
 
     #[test]

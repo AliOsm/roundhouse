@@ -572,11 +572,32 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // partial read out as `no known method parse on Class {
     // UserAgent }`.
     let user_agent_ty = Ty::Class { id: ClassId(Symbol::from("UserAgent")), args: vec![].into() };
+    let user_agent_version_ty = Ty::Class { id: ClassId(Symbol::from("UserAgent::Version")), args: vec![].into() };
     register_stdlib_class(classes, "UserAgent", &[
         ("parse", user_agent_ty.clone()),
     ], &[
         ("browser", Ty::Str), ("platform", Ty::Str), ("version", Ty::Str),
-        ("os", Ty::Str),
+        ("os", Ty::Str), ("bot?", Ty::Bool),
+    ]);
+    // `UserAgent::Version` matches `runtime/ruby/user_agent.rbs` verbatim.
+    // `clamp` is intentionally omitted (unsupported); `!=` resolves via
+    // `universal_method`.
+    register_stdlib_class(classes, "UserAgent::Version", &[
+        ("new", user_agent_version_ty),
+    ], &[
+        ("nil?", Ty::Bool),
+        ("to_a", Ty::Array { elem: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Int, Ty::Str].into() }) }),
+        ("to_str", Ty::Str),
+        ("to_s", Ty::Str),
+        ("inspect", Ty::Str),
+        ("eql?", Ty::Bool),
+        ("==", Ty::Bool),
+        ("<=>", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        ("<", Ty::Bool),
+        ("<=", Ty::Bool),
+        (">", Ty::Bool),
+        (">=", Ty::Bool),
+        ("between?", Ty::Bool),
     ]);
     register_stdlib_class(classes, "PlatformAgent", &[], &[
         ("browser", Ty::Str), ("version", Ty::Str), ("os", Ty::Str),
