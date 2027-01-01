@@ -397,6 +397,18 @@ struct Lines<'a> {
 }
 
 impl<'pr> Visit<'pr> for Lines<'_> {
+    // Not in the hook below: a branch's statements are visited without it.
+    fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
+        let ends: Vec<usize> = node
+            .body()
+            .iter()
+            .map(|s| s.location().end_offset() - self.start)
+            .collect();
+        self.ends
+            .extend(ends.iter().take(ends.len().saturating_sub(1)));
+        ruby_prism::visit_statements_node(self, node);
+    }
+
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
         let spans = source_in(&node, self.start, self.text).contains('\n');
         if let Some(block) = node.as_block_node() {
@@ -413,13 +425,6 @@ impl<'pr> Visit<'pr> for Lines<'_> {
                     .iter()
                     .map(|l| super::util::constant_id_str(&l).to_string()),
             );
-        } else if let Some(body) = node.as_statements_node() {
-            let ends = body
-                .body()
-                .iter()
-                .map(|s| s.location().end_offset() - self.start);
-            let count = body.body().iter().count();
-            self.ends.extend(ends.take(count.saturating_sub(1)));
         } else if spans
             && (node.as_for_node().is_some()
                 || node.as_case_match_node().is_some()

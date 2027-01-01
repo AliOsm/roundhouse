@@ -83,6 +83,14 @@ const ROOM: &str = r##"class Room < ActiveHash::Base
     end
   }
 
+  scope :marked, -> mark {
+    if mark.present?
+      mark = mark.to_s
+      mark = mark.gsub(/_\d+/, "")
+      where(kind: mark)
+    end
+  }
+
   LOWEST = where(floor: 1)
 
   scope :on, ->(floor) { where(floor: floor) }
@@ -375,6 +383,7 @@ class GenreTest < ActiveSupport::TestCase
   test "a class written over several lines reads as it is written" do
     assert_equal [6, 4], Room.wide.map(&:id)
     assert_equal [4], Room.where(floor: 1).wide.where(kind: "quiet").map(&:id)
+    assert_equal [4, 5], Room.marked("quiet_12").map(&:id)
     assert_equal [[4], [5], [], [6]], [21, "0", 2, 9].map { |least| Room.sized(least).map(&:id) }
     assert_equal({ pens: 2, "caps" => [1, 2] }, Library::Colour.find(1).tools)
   end
