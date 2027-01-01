@@ -38,10 +38,18 @@ fn edge<'a>(app: &'a App, owner: &'a Model, assoc: &Association) -> Option<JoinE
         _ => return None,
     };
     let key = assoc.owner_key();
-    if assoc.declared_primary_key().is_none()
-        && parent.primary_key.as_ref().is_some_and(|k| k != &key)
-    {
-        return None;
+    if assoc.declared_primary_key().is_none() {
+        // An ordinary id column can coexist with a different primary key.
+        // Only use the default when the parent actually keys its rows on id.
+        let table = app.schema.tables.get(&parent.table.0)?;
+        let primary = parent.primary_key.as_ref().or_else(|| {
+            table.columns.iter().find(|c| c.primary_key).map(|c| &c.name)
+        });
+        if primary != Some(&key) || !table.primary_key_columns.is_empty()
+            || crate::lower::composite_key::declared(parent).is_some()
+        {
+            return None;
+        }
     }
     let (left, right) = if belongs {
         (foreign.clone(), key)

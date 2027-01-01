@@ -989,6 +989,41 @@ fn qualified_pluck_requires_the_physical_primary_key() {
 }
 
 #[test]
+fn association_defaults_require_the_parent_key_in_both_directions() {
+    use roundhouse::lower::relation_api::join_path;
+    let files = [
+        ("db/schema.rb", r#"ActiveRecord::Schema[8.1].define(version: 1) do
+            create_table "articles", primary_key: "article_pk" do |t|
+              t.integer "id"
+            end
+            create_table "notes" do |t|
+              t.integer "article_id"
+            end
+        end"#),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base; self.abstract_class = true; end"),
+        ("app/models/article.rb", r#"class Article < ApplicationRecord
+            has_many :notes
+            has_many :by_id, class_name: "Note", primary_key: :id
+        end"#),
+        ("app/models/note.rb", r#"class Note < ApplicationRecord
+            belongs_to :article
+            belongs_to :by_id, class_name: "Article", foreign_key: :article_id, primary_key: :id
+        end"#),
+    ];
+    let mut app = ingest_app_from_tree(
+        files.into_iter().map(|(p, s)| (p.into(), s.as_bytes().to_vec())).collect(),
+    ).unwrap();
+    let _ = analyze_and_lower_for(&mut app, BuildTarget::Rust);
+    let parent = &article(&app).name;
+    let child = &app.models.iter().find(|m| m.name.0.as_str() == "Note").unwrap().name;
+    // The ordinary id column is valid only when explicitly selected.
+    assert!(join_path(&app, parent, "notes").is_none());
+    assert!(join_path(&app, child, "article").is_none());
+    assert_eq!(join_path(&app, parent, "by_id").unwrap()[0].owner_key.as_str(), "id");
+    assert_eq!(join_path(&app, child, "by_id").unwrap()[0].target_key.as_str(), "id");
+}
+
+#[test]
 fn association_paths_and_outer_projection_types_come_from_the_schema() {
     use roundhouse::{expr::Literal, lower::relation_api::join_path};
     let files = [
