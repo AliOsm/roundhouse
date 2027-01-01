@@ -57,8 +57,8 @@ end
 "##,
         )
         .write("app/models/ledger/names.rb", "module Ledger\n  module Names\n    def self.plain(title)\n      title.downcase\n    end\n  end\nend\n")
-        .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < Ledger::Base\n  def self.titled(title)\n    where(title: title).count\n  end\n\n")
-        .write("app/models/special.rb", "class Special < Article\n  def self.titled(title)\n    super + 10\n  end\nend\n")
+        .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < Ledger::Base\n  def self.titled(title)\n    where(title: title).count\n  end\n\n  def self.span(low:, high: 100)\n    where(id: low..high).pluck(:id)\n  end\n\n  def self.late\n    where(\"id > 1\").pluck(:id)\n  end\n\n")
+        .write("app/models/special.rb", "class Special < Article\n  def self.titled(title)\n    super + 10\n  end\n\n  def self.span(low:, high: 100)\n    super\n  end\n\n  def self.late\n    []\n  end\nend\n\nclass Special\n  def self.late\n    super + [0]\n  end\nend\n")
         .write(
             "app/models/query_probe.rb",
             r##"class QueryProbe
@@ -72,6 +72,10 @@ end
 
   def self.related
     [Article.where(id: 2..3).up_to(2), Article.find(1).comments.up_to(1), Article.find(2).peers].inspect
+  end
+
+  def self.forwarded
+    [Special.span(low: 1), Special.span(low: 1, high: 3), Article.span(low: 3), Special.late].inspect
   end
 
   def self.sti
@@ -93,5 +97,6 @@ check("abstract", QueryProbe.abstract, "[2, 3, 4, 4, 5, 3]")
 check("named", QueryProbe.named, "[[1], [1, 2], \"base:4!\", \"base:4\"]")
 check("related", QueryProbe.related, "[1, 1, 2]")
 check("sti", QueryProbe.sti, "[1, 1, 2, [4], 10, 11, [4], \"base:1!\"]")
+check("forwarded", QueryProbe.forwarded, "[[4], [], [3, 4], [4, 0]]")
 puts "inherited class queries passed"
 "##;

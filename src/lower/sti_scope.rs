@@ -247,7 +247,7 @@ pub(crate) fn inherit_class_queries(app: &mut App) {
         let written = |lc: &crate::dialect::LibraryClass| {
             lc.name == sub && lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name == method.name)
         };
-        let at = app.library_classes.iter().position(written).or_else(|| app.library_classes.iter().position(|lc| lc.name == sub));
+        let at = app.library_classes.iter().rposition(written).or_else(|| app.library_classes.iter().position(|lc| lc.name == sub));
         let Some(lc) = at.map(|i| &mut app.library_classes[i]) else { continue };
         match lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Class && m.name == method.name).last() {
             Some(own) => *own = method,

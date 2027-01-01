@@ -4,8 +4,8 @@
 //! that Ruby would inherit answers for the wrong class: an abstract parent has no table, and a
 //! single-table-inheritance base answers every subclass's rows.
 
-use crate::dialect::{MethodDef, MethodReceiver};
-use crate::expr::{Expr, ExprNode};
+use crate::dialect::{MethodDef, MethodReceiver, Param};
+use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{Symbol, VarId};
 use crate::ingest::app::{calls_bare_super, calls_super, redirect_class_super};
 
@@ -57,12 +57,18 @@ fn super_name(depth: usize, name: &Symbol) -> Symbol {
 }
 
 fn super_as_call(method: &mut MethodDef, target: &Symbol) -> bool {
-    let plain = method.params.iter().all(|p| !p.rest && !p.keyword && !p.forwarding && !p.from_keyword && !p.from_kwrest);
+    let plain = method.params.iter().all(|p| !p.rest && !p.forwarding && !p.from_keyword && !p.from_kwrest);
     if method.block_param.is_some() || method.has_anonymous_block || (calls_bare_super(&method.body) && !plain) {
         return false;
     }
-    let forwarded: Vec<Expr> =
-        method.params.iter().map(|p| Expr::new(method.body.span, ExprNode::Var { id: VarId(0), name: p.name.clone() })).collect();
+    let span = method.body.span;
+    let var = |p: &Param| Expr::new(span, ExprNode::Var { id: VarId(0), name: p.name.clone() });
+    let (keywords, positional): (Vec<&Param>, Vec<&Param>) = method.params.iter().partition(|p| p.keyword);
+    let mut forwarded: Vec<Expr> = positional.into_iter().map(var).collect();
+    if !keywords.is_empty() {
+        let key = |p: &Param| Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: p.name.clone() } });
+        forwarded.push(Expr::new(span, ExprNode::Hash { entries: keywords.into_iter().map(|p| (key(p), var(p))).collect(), kwargs: true }));
+    }
     redirect_class_super(&mut method.body, target, &forwarded, None);
     true
 }
