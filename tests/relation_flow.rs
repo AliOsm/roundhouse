@@ -707,3 +707,65 @@ fn literal_projections_follow_the_receivers_schema() {
         assert_eq!(lower(name).unwrap_err().as_str(), "pluck", "{name}");
     }
 }
+
+#[test]
+fn projections_decode_temporal_columns_and_keep_database_nullability() {
+    let files = [
+        (
+            "db/schema.rb",
+            r#"ActiveRecord::Schema[8.1].define(version: 1) do
+          create_table "articles" do |t|
+            t.datetime "published_at", null: false
+            t.date "expires_on"
+            t.string "title"
+            t.virtual "slug", type: :string, as: "title || '-slug'", stored: true, null: false
+            t.virtual "subtitle", type: :string, as: "title || '-subtitle'", stored: true
+            t.json "metadata"
+          end
+        end"#,
+        ),
+        (
+            "app/models/article.rb",
+            r#"class Article < ActiveRecord::Base
+          def published_at; "display"; end
+          def times; Article.all.pluck(:published_at); end
+          def dates; Article.all.pluck("expires_on"); end
+          def mixed; Article.all.pluck(:slug, :subtitle, :published_at, :expires_on); end
+          def unknown; Article.all.pluck(:metadata); end
+        end"#,
+        ),
+    ];
+    let mut app = ingest_app_from_tree(
+        files
+            .into_iter()
+            .map(|(p, s)| (p.into(), s.as_bytes().to_vec()))
+            .collect(),
+    )
+    .unwrap();
+    let _ = analyze_and_lower_for(&mut app, BuildTarget::Rust);
+    let model = article(&app);
+    let table = &app.schema.tables[&model.table.0];
+    assert_eq!(
+        table
+            .columns
+            .iter()
+            .filter(|c| c.generated.is_some())
+            .count(),
+        2
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &model.name, method(&app, name));
+    send(&lower("times").unwrap().body, "pluck", "Array[Time]");
+    send(&lower("dates").unwrap().body, "pluck", "Array[Date?]");
+    let Ty::Array { elem } = lower("mixed").unwrap().body.ty.unwrap() else {
+        panic!()
+    };
+    let Ty::Tuple { elems } = &*elem else {
+        panic!()
+    };
+    assert_eq!(
+        elems.iter().map(print_ty).collect::<Vec<_>>(),
+        ["String", "String?", "Time", "Date?"]
+    );
+    assert_eq!(lower("unknown").unwrap_err().as_str(), "pluck");
+}

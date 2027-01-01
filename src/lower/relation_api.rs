@@ -132,7 +132,18 @@ fn projection(app: &crate::App, owner: &ClassId, args: &[Expr]) -> Option<Ty> {
         };
         let name = crate::schema::pluck_argument(label, id, key);
         let col = table.columns.iter().find(|c| c.name == name)?;
-        fields.push(super::model_to_library::ty_of_column_read(col));
+        // A projection returns decoded values from a persisted row. Use
+        // the analyzer's column type (Time and Date, even on text storage)
+        // without the temporary nil of an unsaved record.
+        let ty = crate::ingest::model::ty_of_column_slot(col);
+        if ty.find_type(&|t| matches!(t, Ty::Untyped)).is_some() {
+            return None;
+        }
+        fields.push(if col.nil_until_saved && col.in_database.is_none() {
+            ty.peel_nilable().clone()
+        } else {
+            ty
+        });
     }
     let elem = match fields.len() {
         0 => return None,
