@@ -4146,13 +4146,16 @@ pub(crate) fn mark_after_initialize(app: &mut crate::app::App, ruby_family: bool
         ModelBodyItem::Alias { new, .. } => new.as_str() == "after_initialize",
         _ => false,
     };
+    // An initializer's mixin of a module that defines a method of the hook's name.
+    let mixed_in = |name: &ClassId| app.module_mixins.iter()
+        .any(|mixin| mixin.target == name.0 && brings_the_hook(app, &ClassId(mixin.module.clone()), 8));
     // A method of the hook's name, in the model, a class above it or a module of theirs, would be taken for it. And a
     // symbol registered again replaces the one above in Rails, with its conditions, where the chain would run both.
     let muddled = |m: &Model| {
         let chain = || std::iter::once(m).chain(ancestors(&app.models, m));
         let mut targets: crate::det::HashSet<&Symbol> = Default::default();
         let modules = |m: &Model| [crate::analyze::model_includes(m), crate::analyze::model_prepends(m)].concat();
-        chain().any(|m| m.body.iter().any(named_it))
+        chain().any(|m| m.body.iter().any(named_it) || mixed_in(&m.name))
             || chain().flat_map(modules).any(|id| brings_the_hook(app, &id, 8))
             || !chain().flat_map(|m| m.callbacks())
                 .filter(|c| c.hook == crate::dialect::CallbackHook::AfterInitialize)
@@ -4174,8 +4177,21 @@ pub(crate) fn mark_after_initialize(app: &mut crate::app::App, ruby_family: bool
     if marks.contains(&true) {
         let by_the_app = constructed_by_the_app(app);
         let parent_of = |name: &ClassId| app.library_classes.iter().find(|c| &c.name == name).and_then(|c| c.parent.as_ref());
+        // A plain subclass's own `prepend` of such a module, or its `define_method`.
+        let called_in = |lc: &crate::dialect::LibraryClass| lc.calls().any(|call| match &*call.node {
+            ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "prepend" => args.iter().any(|arg| {
+                matches!(&*arg.node, ExprNode::Const { path }
+                    if brings_the_hook(app, &ClassId(Symbol::from(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"))), 8))
+            }),
+            ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "define_method" => args.first().is_some_and(|arg| match &*arg.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str() == "after_initialize",
+                ExprNode::Lit { value: Literal::Str { value } } => value.as_str() == "after_initialize",
+                _ => false,
+            }),
+            _ => false,
+        });
         let above_one: crate::det::HashSet<&ClassId> = app.library_classes.iter()
-            .filter(|lc| by_the_app.contains(&lc.name) || lc.methods().any(is_the_hook) || lc.includes().any(|id| brings_the_hook(app, id, 8)))
+            .filter(|lc| by_the_app.contains(&lc.name) || mixed_in(&lc.name) || called_in(lc) || lc.methods().any(is_the_hook) || lc.includes().any(|id| brings_the_hook(app, id, 8)))
             .flat_map(|lc| std::iter::successors(lc.parent.as_ref(), |name| parent_of(name)).take(app.library_classes.len()))
             .collect();
         for (model, mark) in app.models.iter().zip(&mut marks) {

@@ -2480,15 +2480,30 @@ the column; this pass does not cast attributes. The lookup retains every
 predicate. On a miss, the concrete constructor receives a typed literal
 Hash of the scope defaults and the explicit conditions (which win), so
 supported constructor callbacks (an `after_initialize` with a symbol or a
-block and, on the Ruby family, one with a lambda or on an abstract
+block and, on the Ruby family, one with a lambda or in an abstract
 class above the model, or an instance `after_initialize` method) see the
-initialized attributes. A lambda and an abstract class's callback stay
-unrun, with no error, on the other targets, and where app code may
-replace the model's constructor or that of a class below it: its own `new` or `initialize`, or a mixin
-whose hook the analysis cannot follow (`included` with `class_eval`,
-`url_helpers`), also one in `ApplicationRecord`. The callback waits for
-an initialization block where the record is made from the class itself;
-made through an association or a relation, it runs before the block. A
+initialized attributes. On the other targets a lambda and an abstract
+class's callback stay unrun, with no error. On the Ruby family they stay
+unrun:
+
+- where app code may replace the constructor of the model or of a class
+  below it: a `new` or `initialize` of the app's, or a mixin whose hook
+  the analysis cannot follow, such as `included` with `class_eval` or
+  `url_helpers`, also one in `ApplicationRecord`;
+- where a method named `after_initialize` would be taken for the hook:
+  one of an abstract class above, of a class below or of a mixed-in
+  module, and for an abstract class's callback also one of the model;
+- where two classes of the chain register the same symbol.
+
+A model with a symbol or block callback of its own runs the abstract
+class's callbacks along with it, also where app code may replace the
+constructor, but not where a mixed-in method takes the hook's place. The
+callback waits for an initialization block where the record is made from
+the class itself and no `new` or `initialize` of the app's is in between;
+made through an association or a relation, it may run before the block.
+With a symbol or block callback, an app's `new` without room for a second
+argument raises where `find_or_create_by` or `find_or_create_by!` is given
+a block. A
 directly attached single-parameter initialization block runs only for a
 new record, before validation/save; an existing match is returned
 without yielding. Supported positions are a statement, a local or
@@ -2520,10 +2535,15 @@ Outside the find-or-create subset, each with an explicit error:
 - effectful attribute or index assignment targets.
 
 An `after_initialize` whose argument is none of these forms is reported
-and keeps a model out of this path. Blockless non-bang lowering and the runtime
-association finders are unchanged. An argument shape the
-plain-constructor rewrite does not admit — a positional value, a splat —
-is left alone and still raises.
+and keeps a model out of this path. On the Ruby family the other blockless
+`find_or_create_by` and `find_or_initialize_by` calls on a model whose
+callback runs hand `new` the conditions, so the callback sees them.
+`first_or_create` and `first_or_initialize` after a `where` are left to the
+runtime relation, which also hands them to `new`, without the lists and
+ranges. With a key that is a `belongs_to` with its own `primary_key:` they are
+expanded as the former two. Other blockless non-bang lowering and the runtime
+association finders are unchanged. An argument shape the plain-constructor
+rewrite does not admit — a positional value, a splat — is left alone and still raises.
 
 ### A scope-INDIFFERENT class method runs unscoped
 

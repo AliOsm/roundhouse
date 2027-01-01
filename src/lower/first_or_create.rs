@@ -12,7 +12,6 @@
 //!   if _rec.nil?
 //!     _rec = Model.new
 //!     _rec.k = v
-//!     _rec.after_initialize # where `new` left it to this (Ruby family)
 //!     _rec.save            # first_or_create only
 //!   end
 //!   <original consumer of the value>
@@ -27,9 +26,13 @@
 //! `first_or_initialize` (blank-build residue) or fails resolution
 //! honestly.
 //!
-//! Purely shape-directed; runs on the post-analyze hook
-//! (`apply_post_analyze_lowerings`) with its siblings so every target
-//! consumes the grounded form.
+//! Where the target has the runtime `Relation`, a class whose
+//! `after_initialize` runs is given the pairs in `new`, which its
+//! callback reads. Its `where(..).first_or_*` is left to that relation,
+//! which drops the conditions Rails gives no new record: lists, ranges.
+//!
+//! Runs on the post-analyze hook (`apply_post_analyze_lowerings`)
+//! with its siblings so every target consumes the grounded form.
 
 use crate::app::App;
 use crate::expr::{Expr, ExprNode, LValue, Literal, Pattern};
@@ -124,11 +127,10 @@ pub(crate) fn flag_takers(app: &App) -> FlagTakers {
             }
             let Some(parent) = &lc.parent else { continue };
             let own = |name: &str| lc.methods().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name);
-            // The constructor `sti_subclass_callbacks` wrote.
+            // The constructor `sti_subclass_callbacks` wrote, in the class or one above it.
             let written = own("initialize").filter(|m| m.name_span.is_synthetic());
-            let flagged = written.is_some_and(|m| {
-                m.params.iter().any(|p| p.name.as_str() == crate::lower::model_to_library::schema::DEFER_INITIALIZE_CALLBACKS)
-            });
+            let flagged = written.is_some_and(takes_the_flag)
+                || matches!(constructors.get(&lc.name), Some(ConstructorContract::Initialize(m)) if takes_the_flag(m));
             let refuses = match (written, constructors.get(&lc.name)) {
                 (Some(_), _) => !flagged,
                 (None, Some(ConstructorContract::CustomNew(Some(m)) | ConstructorContract::Initialize(m))) => !takes_two(m),
@@ -148,17 +150,50 @@ pub(crate) fn flag_takers(app: &App) -> FlagTakers {
     }
 }
 
+/// Whether it is the constructor `sti_subclass_callbacks` writes, which takes `DEFER_INITIALIZE_CALLBACKS`.
+fn takes_the_flag(method: &crate::dialect::MethodDef) -> bool {
+    method.name.as_str() == "initialize"
+        && method.name_span.is_synthetic()
+        && method.params.iter().any(|p| p.name.as_str() == crate::lower::model_to_library::schema::DEFER_INITIALIZE_CALLBACKS)
+}
+
 /// Whether a `new` or `initialize` can be called with a second argument.
 fn takes_two(method: &crate::dialect::MethodDef) -> bool {
     method.params.iter().any(|p| p.forwarding || (p.rest && !p.keyword)) || method.params.iter().filter(|p| !p.keyword).count() > 1
 }
 
+/// What the callbacks that run on initialization ask of the lookups, where the target has the runtime `Relation`.
+#[derive(Default)]
+struct Callbacks {
+    /// The classes with such a callback: `new` is given the attributes, which it reads.
+    classes: crate::det::HashSet<ClassId>,
+    /// The `belongs_to` names a relation gives no new record as Rails does: another column than the primary key is the key.
+    other_keys: crate::det::HashSet<Symbol>,
+}
+
+impl Callbacks {
+    fn run_for(&self, model: &Expr) -> bool {
+        matches!(&*model.node, ExprNode::Const { path }
+            if self.classes.contains(&ClassId(Symbol::from(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::")))))
+    }
+
+    /// Whether the call is a `where(..).first_or_*` left to the runtime relation, which knows the conditions Rails does
+    /// not give a new record: a list, a range.
+    fn to_runtime(&self, e: &Expr) -> bool {
+        let ExprNode::Send { recv: Some(relation), .. } = &*e.node else { return false };
+        let ExprNode::Send { recv: Some(model), args, .. } = &*relation.node else { return false };
+        let Some(ExprNode::Hash { entries, .. }) = args.first().map(|arg| &*arg.node) else { return false };
+        self.run_for(model)
+            && claims(e).is_some()
+            && !entries.iter().any(|(key, _)| matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if self.other_keys.contains(value)))
+    }
+}
+
 pub fn apply_first_or_create_lowering(app: &mut App, runtime_relation: bool) -> Vec<crate::diagnostic::Diagnostic> {
-    // The hook of these waits for the attributes `inline` writes after `new`. Not where that `new` may be the app's.
-    let mut waiting = if runtime_relation { flag_takers(app).takes } else { Default::default() };
-    if !waiting.is_empty() {
-        let by_the_app = crate::lower::model_to_library::schema::constructed_by_the_app(app);
-        waiting.retain(|name| !by_the_app.contains(name));
+    let mut callbacks = Callbacks::default();
+    if runtime_relation {
+        let FlagTakers { takes, refuses } = flag_takers(app);
+        callbacks.classes.extend(takes.into_iter().chain(refuses));
     }
     let models = app.models.iter().map(|model| {
         let primary_key = model.primary_key.clone().unwrap_or_else(|| Symbol::from("id"));
@@ -167,10 +202,13 @@ pub fn apply_first_or_create_lowering(app: &mut App, runtime_relation: bool) -> 
         let mut foreign_keys = crate::det::HashMap::default();
         for assoc in model.associations() {
             // Not one whose key holds another column of the target than its primary key: the lookup reads a record by that.
-            if let crate::dialect::Association::BelongsTo { name, target, foreign_key, polymorphic: false, primary_key, .. } = assoc
-                && super::scope_chain::association_primary_key(&app.models, target, primary_key.as_ref())
-                    == super::scope_chain::association_primary_key(&app.models, target, None)
-            {
+            if let crate::dialect::Association::BelongsTo { name, target, foreign_key, polymorphic: false, primary_key, .. } = assoc {
+                if super::scope_chain::association_primary_key(&app.models, target, primary_key.as_ref())
+                    != super::scope_chain::association_primary_key(&app.models, target, None)
+                {
+                    callbacks.other_keys.insert(name.clone());
+                    continue;
+                }
                 fields.insert(name.clone(), Ty::Class { id: target.clone(), args: vec![].into() });
                 foreign_keys.insert(name.clone(), foreign_key.clone());
             }
@@ -197,11 +235,11 @@ pub fn apply_first_or_create_lowering(app: &mut App, runtime_relation: bool) -> 
         // walk below never saw it — lobsters'
         // `def find_or_initialize_domain; @domain = Domain
         // .find_or_initialize_by(…); end`. Give it one to stand in.
-        if is_claimable_stmt(body) || scoped_statement_model(body, &models).is_some() {
+        if is_claimable_stmt(body, &callbacks) || scoped_statement_model(body, &models).is_some() {
             let stmt = body.clone();
             *body = Expr::new(stmt.span, ExprNode::Seq { exprs: vec![stmt] });
         }
-        rewrite(body, &models, &waiting);
+        rewrite(body, &models, &callbacks);
         ledger_scoped_creations(body, &models, diagnostics);
     };
     super::for_each_hook_body(app, &mut |body| claim(body, &mut diagnostics));
@@ -212,19 +250,19 @@ pub fn apply_first_or_create_lowering(app: &mut App, runtime_relation: bool) -> 
     diagnostics
 }
 
-fn is_claimable_stmt(e: &Expr) -> bool {
+fn is_claimable_stmt(e: &Expr, callbacks: &Callbacks) -> bool {
     match &*e.node {
-        ExprNode::Send { .. } => claims(&as_where_first(e)).is_some(),
-        ExprNode::Assign { value, .. } => claims(&as_where_first(value)).is_some(),
+        ExprNode::Send { .. } => claimed(e, callbacks).is_some(),
+        ExprNode::Assign { value, .. } => claimed(value, callbacks).is_some(),
         _ => false,
     }
 }
 
-fn rewrite(expr: &mut Expr, models: &ModelColumns, waiting: &crate::det::HashSet<ClassId>) {
+fn rewrite(expr: &mut Expr, models: &ModelColumns, callbacks: &Callbacks) {
     // A one-statement branch is a statement position too. Give the inline
     // statements a Seq just as a one-statement method body gets above.
     let wrap = |body: &mut Expr| {
-        if is_claimable_stmt(body) || scoped_statement_model(body, models).is_some() {
+        if is_claimable_stmt(body, callbacks) || scoped_statement_model(body, models).is_some() {
             let stmt = body.clone();
             *body = Expr::new(stmt.span, ExprNode::Seq { exprs: vec![stmt] });
         }
@@ -242,7 +280,7 @@ fn rewrite(expr: &mut Expr, models: &ModelColumns, waiting: &crate::det::HashSet
         }
         _ => {}
     }
-    expr.node.for_each_child_mut(&mut |child| rewrite(child, models, waiting));
+    expr.node.for_each_child_mut(&mut |child| rewrite(child, models, callbacks));
     let ExprNode::Seq { exprs } = &mut *expr.node else { return };
     for e in exprs {
         if let Some(model) = scoped_statement_model(e, models) {
@@ -273,23 +311,17 @@ fn rewrite(expr: &mut Expr, models: &ModelColumns, waiting: &crate::det::HashSet
         // whole STATEMENT becomes the Seq — a Seq must never land in
         // the assign's value slot, the emitter renders that broken).
         let (save, reassign, send_expr) = match &*e.node {
-            ExprNode::Send { .. } => {
-                let e = as_where_first(e);
-                match claims(&e) {
-                    Some(save) => (save, None, e),
-                    None => continue,
-                }
-            }
-            ExprNode::Assign { target, value } => {
-                let value = as_where_first(value);
-                match claims(&value) {
-                    Some(save) => (save, Some(target.clone()), value),
-                    None => continue,
-                }
-            }
+            ExprNode::Send { .. } => match claimed(e, callbacks) {
+                Some((save, e)) => (save, None, e),
+                None => continue,
+            },
+            ExprNode::Assign { target, value } => match claimed(value, callbacks) {
+                Some((save, value)) => (save, Some(target.clone()), value),
+                None => continue,
+            },
             _ => continue,
         };
-        let mut stmts = inline(&send_expr, save, waiting);
+        let mut stmts = inline(&send_expr, save, callbacks);
         let span = send_expr.span;
         let rec_read = Expr::new(span, ExprNode::Var { id: VarId(0), name: Symbol::from("_rec") });
         stmts.push(match reassign {
@@ -397,7 +429,16 @@ fn claims(e: &Expr) -> Option<bool> {
     ok.then_some(save)
 }
 
-fn inline(e: &Expr, save: bool, waiting: &crate::det::HashSet<ClassId>) -> Vec<Expr> {
+/// The call as `inline` takes it, and whether the record saves.
+fn claimed(e: &Expr, callbacks: &Callbacks) -> Option<(bool, Expr)> {
+    if callbacks.to_runtime(e) {
+        return None;
+    }
+    let e = as_where_first(e);
+    claims(&e).map(|save| (save, e))
+}
+
+fn inline(e: &Expr, save: bool, callbacks: &Callbacks) -> Vec<Expr> {
     let span = e.span;
     let ExprNode::Send { recv: Some(r), .. } = &*e.node else { unreachable!() };
     let ExprNode::Send { recv: Some(model), args: wargs, .. } = &*r.node else { unreachable!() };
@@ -425,7 +466,6 @@ fn inline(e: &Expr, save: bool, waiting: &crate::det::HashSet<ClassId>) -> Vec<E
         let ty = match m {
             "first" => Ty::Union { variants: vec![record.clone(), Ty::Nil].into() },
             "new" => record.clone(),
-            "after_initialize" => Ty::Nil,
             _ => Ty::Bool,
         };
         typed(
@@ -451,26 +491,14 @@ fn inline(e: &Expr, save: bool, waiting: &crate::det::HashSet<ClassId>) -> Vec<E
         },
     );
 
+    let at_once = callbacks.run_for(model);
     let mut new = send(model.clone(), "new");
-    let Ty::Class { id, .. } = &record else { unreachable!() };
-    // Not with a list or a range, which Rails does not give the new record.
-    fn several(ty: &Ty) -> bool {
-        match ty {
-            Ty::Array { .. } | Ty::Relation { .. } => true,
-            Ty::Class { id, .. } => id.0.as_str() == "Range",
-            // Not where it may be one value: a request parameter is text or a list by its type.
-            Ty::Union { variants } => {
-                variants.iter().any(several) && variants.iter().all(|v| matches!(v, Ty::Nil) || several(v))
-            }
-            _ => false,
+    if at_once && let ExprNode::Send { args, parenthesized, .. } = &mut *new.node {
+        let mut attributes = wargs[0].clone();
+        if let ExprNode::Hash { kwargs, .. } = &mut *attributes.node {
+            *kwargs = false;
         }
-    }
-    let several = |v: &Expr| matches!(&*v.node, ExprNode::Array { .. } | ExprNode::Range { .. }) || v.ty.as_ref().is_some_and(several);
-    let waits = waiting.contains(id) && !entries.iter().any(|(_, v)| several(v));
-    if waits && let ExprNode::Send { args, parenthesized, .. } = &mut *new.node {
-        let none = Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) };
-        args.push(typed(Expr::new(span, ExprNode::Hash { entries: vec![], kwargs: false }), none));
-        args.push(typed(Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }), Ty::Bool));
+        args.push(attributes);
         *parenthesized = true;
     }
     let mut build = vec![Expr::new(
@@ -480,7 +508,7 @@ fn inline(e: &Expr, save: bool, waiting: &crate::det::HashSet<ClassId>) -> Vec<E
             value: new,
         },
     )];
-    for (k, v) in entries {
+    for (k, v) in entries.iter().filter(|_| !at_once) {
         let ExprNode::Lit { value: Literal::Sym { value: name } } = &*k.node else {
             unreachable!()
         };
@@ -491,9 +519,6 @@ fn inline(e: &Expr, save: bool, waiting: &crate::det::HashSet<ClassId>) -> Vec<E
                 value: v.clone(),
             },
         ));
-    }
-    if waits {
-        build.push(send(rec(()), "after_initialize"));
     }
     if save {
         build.push(send(rec(()), "save"));

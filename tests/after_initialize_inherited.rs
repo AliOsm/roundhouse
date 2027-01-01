@@ -24,6 +24,8 @@ const SCHEMA: &str = "ActiveRecord::Schema.define do
   create_table :tags do |t|
     t.string :name
     t.string :code
+    t.string :owner_type
+    t.integer :owner_id
   end
 end
 ";
@@ -111,7 +113,39 @@ end
 ";
 
 const TAG: &str = "class Tag < ApplicationRecord
+  belongs_to :owner, polymorphic: true, optional: true
   after_initialize -> { self.code ||= name.to_s.upcase }, if: -> { name != \"raw\" }
+end
+";
+
+// The constructor of `Draft` is a generated one, and its table has no `type`.
+const MEMO: &str = "class Memo < ApplicationRecord
+  self.table_name = \"notes\"
+  after_initialize -> { step(title.to_s + body.to_s) }
+end
+";
+
+const DRAFT: &str = "class Draft < Memo
+  attribute :body, default: \"draft\"
+end
+";
+
+const SKETCH: &str = "class Sketch < Draft
+end
+";
+
+// Rails gives the new record a list for this column.
+const BASKET: &str = "class Basket < ApplicationRecord
+  self.table_name = \"notes\"
+  serialize :body, type: Array, coder: YAML
+  after_initialize -> { step([id, title, body.size].inspect) }
+end
+";
+
+const PARCEL: &str = "class Parcel < ApplicationRecord
+  self.table_name = \"notes\"
+  serialize :body, coder: JSON
+  after_initialize -> { step(title.to_s + body.inspect) }
 end
 ";
 
@@ -211,6 +245,95 @@ const CONTROLLER: &str = r##"class NotesController < ApplicationController
     show_item(item)
   end
 
+  # Rails gives the new record no list.
+  def item_first_of_users
+    ids = [1, 2]
+    item = Item.where(title: "U", user_id: ids).first_or_initialize
+    show_item(item)
+  end
+
+  def draft_first_or_new
+    title = params[:title]
+    draft = Draft.where(title: title).first_or_create
+    show_note(draft)
+  end
+
+  def basket_first_of_id
+    basket = Basket.where(id: params[:id], title: 12).first_or_initialize
+    render plain: [basket.id, basket.title, basket.steps].inspect
+  end
+
+  def basket_first_or_new
+    goods = ["a", "b"]
+    basket = Basket.where(title: "G", body: goods).first_or_initialize
+    render plain: [basket.title, basket.body, basket.steps].inspect
+  end
+
+  # The new record is given all of it, where a `where` leaves the list out.
+  def parcel_found_or_new
+    goods = ["a", "b"]
+    parcel = Parcel.find_or_initialize_by(title: "P", body: goods)
+    parcel.save!
+    render plain: [Parcel.find_by(title: "P").body, parcel.steps].inspect
+  end
+
+  def item_first_of_any_user
+    ids = params[:any] ? nil : [1, 2]
+    item = Item.where(title: "N", user_id: ids).first_or_initialize
+    show_item(item)
+  end
+
+  def tag_first_or_new_of_notes
+    titles = params[:any] ? ["a", "b"] : Note.where(body: "b").select(:title)
+    titles = nil if params[:none]
+    titles = "one" if params[:one]
+    if params[:pair]
+      Note.create!(title: "Old", body: "old")
+      titles = Note.where(title: "Old").pick(:title, :body)
+    end
+    titles = Set.new(["a", "b"]) if params[:set]
+    tag = Tag.where(name: titles).first_or_initialize
+    show_tag(tag)
+  end
+
+  def tag_found_or_created_of_owner
+    user = User.create!(name: "U")
+    tag = Tag.find_or_create_by(name: "own", owner: user)
+    same = Tag.find_or_create_by(name: "own", owner: user)
+    render plain: [tag.code, tag.owner_type, tag.owner_id == user.id, tag.id == same.id].inspect
+  end
+
+  def tag_first_or_created_of_owner
+    user = User.create!(name: "U")
+    tag = Tag.where(name: "own", owner: user).first_or_create
+    same = Tag.where(name: "own", owner: user).first_or_create
+    render plain: [tag.code, tag.owner_type, tag.owner_id == user.id, tag.id == same.id].inspect
+  end
+
+  def tag_first_or_new_nested
+    name = params[:tag][:name]
+    tag = Tag.where(name: name).first_or_create
+    show_tag(tag)
+  end
+
+  def tag_first_or_new_given
+    tag = Tag.where(name: params[:name]).first_or_create
+    show_tag(tag)
+  end
+
+  def parcel_first_or_new
+    goods = ["a", "b"]
+    parcel = Parcel.where(title: "P", body: goods).first_or_initialize
+    render plain: [parcel.body, parcel.steps].inspect
+  end
+
+  # Takes the constructor of `Draft`.
+  def sketch_first_or_new
+    title = params[:title]
+    sketch = Sketch.where(title: title).first_or_create
+    show_note(sketch)
+  end
+
   def made_block
     made = Made.create!(title: "M") { |m| m.title = "N" }
     render plain: [made.title, made.body, made.steps].inspect
@@ -281,8 +404,29 @@ const ANSWERS: &[(&str, &str, &str)] = &[
     ("rental_loaded", "", r#"["Rental", "R", "mine", "app Rentalmine "]"#),
     ("item_found_or_new", "", r#"[nil, "F", "F false", "app tracked new own "]"#),
     ("item_first_or_new", "item[title]=P", r#"[nil, "P", "P false", "app tracked new own "]"#),
+    ("item_first_of_users", "", r#"[nil, "U", "U false", "app tracked new own "]"#),
+    ("draft_first_or_new", "title=Abc", r#"["Abc", "draft", "app Abcdraft "]"#),
+    ("basket_first_of_id", "id=1234", r#"[1234, "12", "app [1234, \"12\", 0] "]"#),
+    ("basket_first_or_new", "", r#"["G", ["a", "b"], "app [nil, \"G\", 2] "]"#),
+    ("item_first_of_any_user", "any=1", r#"[nil, "N", "N false", "app tracked new own "]"#),
+    ("parcel_found_or_new", "", r#"[["a", "b"], "app P[\"a\", \"b\"] "]"#),
+    ("parcel_first_or_new", "", r#"[nil, "app Pnil "]"#),
+    ("sketch_first_or_new", "title=Abc", r#"["Abc", "draft", "app Abcdraft "]"#),
     ("made_block", "", r#"["N", "made", "app "]"#),
     ("tag_first_or_new", "name=pqr", r#"["pqr", "PQR", "app "]"#),
+    ("tag_first_or_new", "name[]=a&name[]=b", r#"[nil, "", "app "]"#),
+    ("tag_first_or_new_of_notes", "", r#"[nil, "", "app "]"#),
+    ("tag_first_or_new_of_notes", "any=1", r#"[nil, "", "app "]"#),
+    ("tag_first_or_new_of_notes", "none=1", r#"[nil, "", "app "]"#),
+    ("tag_first_or_new_of_notes", "pair=1", r#"[nil, "", "app "]"#),
+    ("tag_first_or_new_of_notes", "set=1", r#"[nil, "", "app "]"#),
+    ("tag_first_or_new_of_notes", "one=1", r#"["one", "ONE", "app "]"#),
+    ("tag_first_or_new_given", "name=vwx", r#"["vwx", "VWX", "app "]"#),
+    ("tag_first_or_new_given", "name[]=a&name[]=b", r#"[nil, "", "app "]"#),
+    ("tag_found_or_created_of_owner", "", r#"["OWN", "User", true, true]"#),
+    ("tag_first_or_created_of_owner", "", r#"["OWN", "User", true, true]"#),
+    ("tag_first_or_new_nested", "tag[name]=stu", r#"["stu", "STU", "app "]"#),
+    ("tag_first_or_new_nested", "tag[name][]=a&tag[name][]=b", r#"[nil, "", "app "]"#),
     ("tag_built", "tag[name]=abc", r#"["abc", "ABC", "app "]"#),
     ("tag_built", "tag[name]=raw", r#"["raw", nil, "app "]"#),
 ];
@@ -305,6 +449,11 @@ fn app(verb: &str) -> emit_and_run::Overlay {
         .write("app/models/rental.rb", RENTAL)
         .write("app/models/made.rb", MADE)
         .write("app/models/tag.rb", TAG)
+        .write("app/models/memo.rb", MEMO)
+        .write("app/models/draft.rb", DRAFT)
+        .write("app/models/sketch.rb", SKETCH)
+        .write("app/models/basket.rb", BASKET)
+        .write("app/models/parcel.rb", PARCEL)
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  skip_forgery_protection\nend\n")
         .write("app/controllers/notes_controller.rb", CONTROLLER)
         .write("config/routes.rb", &format!("Rails.application.routes.draw do\n{routes}end\n"))
@@ -343,6 +492,44 @@ fn an_abstract_classes_callbacks_run_for_its_models() {
     };
     for ((action, sent, want), given) in ANSWERS.iter().zip(&given) {
         assert_eq!(*given, serde_json::json!([200, want]), "{action} {sent} under Rails");
+    }
+}
+
+/// A mixed-in method which happens to have the hook's name is not called for it.
+#[test]
+fn a_mixed_in_method_of_the_hooks_name_is_not_called() {
+    let prepends = |target: &str| format!("Rails.application.config.to_prepare do\n  {target}.prepend(Stamped)\nend\n");
+    let in_the_body = "class Sale < Item\n  prepend Stamped\nend\n";
+    let defined = "class Sale < Item\n  define_method(\"after_initialize\") { |stamp| self.title = stamp }\nend\n";
+    for (initializer, sale) in [
+        (prepends("Note"), SALE),
+        (prepends("Sale"), SALE),
+        (prepends("ApplicationRecord"), SALE),
+        (prepends("Between").replace("prepend(", "include("), SALE),
+        (String::new(), in_the_body),
+        (String::new(), defined),
+    ] {
+        emit_and_run::empty_app()
+            .write("db/schema.rb", SCHEMA)
+            .write("app/models/application_record.rb", APPLICATION_RECORD)
+            .write("app/models/note.rb", NOTE)
+            .write("app/models/between.rb", "class Between < ApplicationRecord\n  self.abstract_class = true\nend\n")
+            .write("app/models/item.rb", "class Item < Between\nend\n")
+            .write("app/models/sale.rb", sale)
+            .write("app/models/stamped.rb", "module Stamped\n  def after_initialize(stamp)\n    self.title = stamp\n  end\nend\n")
+            .write("config/initializers/stamped.rb", &initializer)
+            .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+            .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+            .run_ruby(
+                "[Note, Item, Sale].each do |model|
+  model.create!(title: \"T\")
+  titles = [model.new(title: \"T\").title, model.find_by(title: \"T\").title]
+  raise \"#{model}: #{titles}\" unless titles == [\"T\", \"T\"]
+end
+puts \"ALL OK\"
+",
+            )
+            .assert_passes();
     }
 }
 
