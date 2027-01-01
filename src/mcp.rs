@@ -1087,11 +1087,11 @@ mod tests {
         for target in ["rust", "python", "go", "typescript"] {
             let r = call(&server(), "wont_lower", json!({ "target": target }));
             assert_eq!(r["result"]["isError"], false);
-            // Not "lowers cleanly": the forgery check these runtimes pass without a token is the one gap they name
+            // Not "lowers cleanly": the forgery check these runtimes pass without a token, and the cache they keep in the process
             let text = text_of(&r);
             let gaps: Vec<&str> = text.lines().filter(|l| l.starts_with("warning[") || l.starts_with("error[")).collect();
             assert!(
-                gaps.len() == 1 && gaps[0].contains("forgery_protection"),
+                gaps.len() == 2 && ["forgery_protection", "solid_cache"].iter().all(|name| gaps.iter().any(|gap| gap.contains(name))),
                 "expected `{target}` to lower real-blog's datetime columns cleanly, got: {text}"
             );
         }

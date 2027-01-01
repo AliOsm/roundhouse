@@ -49,15 +49,15 @@ module SolidCache
     def change(where)
       @lock.synchronize do
         db = connection
-        db.execute("BEGIN IMMEDIATE")
         begin
+          db.execute("BEGIN IMMEDIATE")
           rows = db.execute("SELECT \"key\", \"value\" FROM \"solid_cache_entries\" WHERE #{where}").map { |row| [row[0].to_s.b, row[1].to_s.b] }
           sql = yield(rows)
           db.execute(sql) unless sql.empty?
           db.execute("COMMIT")
-        rescue StandardError
+        ensure
+          # Left by a `throw` too, which no rescue sees.
           db.execute("ROLLBACK") if db.transaction_active?
-          raise
         end
       end
       nil
@@ -151,8 +151,8 @@ module SolidCache
       value = @value
       if value.instance_of?(String)
         text = value.to_s
-        type = text.encoding == Encoding::BINARY ? BINARY : (text.encoding == Encoding::US_ASCII ? ASCII : UTF8)
-        payload = text.b
+        type = kind_of_text(text)
+        payload = type == OBJECT ? Marshal.dump(text) : text.b
       else
         payload = Marshal.dump(value)
       end
@@ -167,13 +167,23 @@ module SolidCache
       out + @version.b + payload
     end
 
+    def kind_of_text(text)
+      return UTF8 if text.encoding == Encoding::UTF_8
+      return BINARY if text.encoding == Encoding::BINARY
+      text.encoding == Encoding::US_ASCII ? ASCII : OBJECT
+    end
+
     # nil for a row that is not of this format, as Rails answers a miss for what it cannot read.
     def self.load(bytes)
       return nil unless bytes.bytesize >= HEADER_BYTES && bytes.byteslice(0, 2) == SIGNATURE
       type = bytes.getbyte(2)
       expires_at = bytes.byteslice(3, 8).unpack1("E")
       length = bytes.byteslice(11, 4).unpack1("l<")
-      version = length > 0 ? bytes.byteslice(HEADER_BYTES, length).force_encoding(Encoding::UTF_8) : ""
+      version = ""
+      if length > 0
+        given = bytes.byteslice(HEADER_BYTES, length)
+        version = given.start_with?("\x04\x08".b) ? Marshal.load(given).to_s : given.force_encoding(Encoding::UTF_8)
+      end
       start = HEADER_BYTES + (length > 0 ? length : 0)
       payload = bytes.byteslice(start, bytes.bytesize - start)
       payload = Zlib::Inflate.inflate(payload) if type >= COMPRESSED
@@ -197,7 +207,7 @@ module SolidCache
     ROW_OVERHEAD = 140
     SAMPLES = 10_000
 
-    def initialize(connection, namespace: "", max_age: 1_209_600, max_size: 0, max_entries: 0, batch: 100)
+    def initialize(connection, namespace: "", max_age: 1_209_600, max_size: -1, max_entries: -1, batch: 100)
       super()
       @connection = connection
       @namespace = namespace
@@ -272,12 +282,13 @@ module SolidCache
     end
 
     def read_multi(*names)
+      options = names.last.is_a?(Hash) ? names.pop : nil
       out = {}
       return out if names.empty?
-      held = entries(names.map { |name| row_key(name, nil) })
+      held = entries(names.map { |name| row_key(name, options) })
       names.each do |name|
-        entry = held[row_key(name, nil)]
-        out[name] = entry.value unless entry.nil? || entry.expired?
+        entry = held[row_key(name, options)]
+        out[name] = entry.value unless entry.nil? || entry.expired? || entry.mismatched?(version_of(name, options))
       end
       out
     end
@@ -290,7 +301,9 @@ module SolidCache
     end
 
     def fetch_multi(*names)
-      held = read_multi(*names)
+      options = names.last.is_a?(Hash) ? names.pop : nil
+      # `force:` is nothing to it: Rails reads first all the same.
+      held = options.nil? ? read_multi(*names) : read_multi(*names, options)
       out = {}
       made = {}
       names.each do |name|
@@ -299,10 +312,10 @@ module SolidCache
         else
           value = yield(name)
           out[name] = value
-          made[name] = value
+          made[name] = value unless value.nil? && option(options, :skip_nil)
         end
       end
-      write_multi(made)
+      write_multi(made, options)
       out
     end
 
@@ -331,7 +344,7 @@ module SolidCache
     # `SolidCache::Entry.expire`: the oldest rows, where they are past `max_age` or the cache is over its size.
     def expire
       full = full?
-      return nil if !full && @max_age == 0
+      return nil if !full && @max_age < 0
       oldest = @connection.rows("SELECT \"id\", \"created_at\" FROM \"solid_cache_entries\" ORDER BY \"id\" LIMIT #{@batch * 3}")
       cutoff = (Time.now.utc - @max_age).strftime("%Y-%m-%d %H:%M:%S.%6N")
       ids = []
@@ -343,8 +356,8 @@ module SolidCache
     end
 
     def full?
-      return true if @max_entries > 0 && @max_entries < count_of("SELECT max(id) - min(id) + 1, 0 FROM \"solid_cache_entries\"")
-      @max_size > 0 && @max_size < estimated_size
+      return true if @max_entries >= 0 && @max_entries < count_of("SELECT max(id) - min(id) + 1, 0 FROM \"solid_cache_entries\"")
+      @max_size >= 0 && @max_size < estimated_size
     end
 
     # The largest rows, and a sample of the others by their hash: a sum over every row costs too much to run as the app writes.
@@ -386,14 +399,21 @@ module SolidCache
 
     def version_of(name, options)
       given = option(options, :version)
-      return given.to_s unless given.nil?
-      name.respond_to?(:cache_version) ? name.cache_version.to_s : ""
+      given.nil? ? expanded_version(name) : given.to_s
+    end
+
+    def expanded_version(name)
+      return name.cache_version.to_s if name.respond_to?(:cache_version)
+      return "" unless name.is_a?(Array)
+      versions = name.map { |part| expanded_version(part) }
+      versions.reject { |version| version.empty? }.join("/")
     end
 
     def expiry(options)
       at = option(options, :expires_at)
       return at.to_f unless at.nil?
-      within = option(options, :expires_in)
+      # Rails takes all three names.
+      within = option(options, :expires_in) || option(options, :expire_in) || option(options, :expired_in)
       within.nil? ? 0.0 : Time.now.to_f + within.to_f
     end
 
@@ -424,7 +444,7 @@ module SolidCache
         held[row[0]] = entry unless entry.nil?
       end
       held
-    rescue SQLite3::BusyException => e
+    rescue SQLite3::BusyException, ActiveRecord::StatementTimeout => e
       busy("read", e)
       {}
     end
@@ -445,7 +465,7 @@ module SolidCache
       @connection.run(upsert(pairs))
       track(pairs.size)
       true
-    rescue SQLite3::BusyException => e
+    rescue SQLite3::BusyException, ActiveRecord::StatementTimeout => e
       busy("write", e)
       false
     end
@@ -453,7 +473,7 @@ module SolidCache
     def delete_rows(keys)
       hashes = keys.map { |key| key_hash(key) }.join(", ")
       @connection.delete("DELETE FROM \"solid_cache_entries\" WHERE \"key_hash\" IN (#{hashes})")
-    rescue SQLite3::BusyException => e
+    rescue SQLite3::BusyException, ActiveRecord::StatementTimeout => e
       busy("delete", e)
       0
     end
@@ -467,7 +487,7 @@ module SolidCache
       end
       track(1)
       true
-    rescue SQLite3::BusyException => e
+    rescue SQLite3::BusyException, ActiveRecord::StatementTimeout => e
       busy("write", e)
       false
     end
@@ -491,7 +511,10 @@ module SolidCache
       chance = writes * 2.0 / @batch
       batches = chance.floor
       batches += 1 if rand < chance - batches
-      batches.times { @connection.is_a?(AppConnection) ? expire_quietly : Thread.new { expire_quietly } }
+      return nil if batches == 0
+      return batches.times { expire_quietly } if @connection.is_a?(AppConnection)
+      # Not a thread for each: they would wait for the one connection, and a write of many rows asks for many.
+      Thread.new { batches.times { expire_quietly } }
       nil
     end
 

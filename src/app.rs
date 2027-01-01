@@ -2323,7 +2323,7 @@ pub struct SolidCacheConfig {
     /// The SQLite file of the database it names; `None` for the app's own.
     pub database_file: Option<String>,
     pub namespace: String,
-    /// 0 is no limit, here and in the next two.
+    /// -1 is no limit, here and in the next two.
     pub max_age: i64,
     pub max_size: i64,
     pub max_entries: i64,

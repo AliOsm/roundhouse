@@ -61,6 +61,11 @@ fn store_of(text: &str) -> Store {
 }
 
 fn section(text: &str, env: &str, databases: &[Database], tables: &dyn Fn(&str) -> bool) -> Result<SolidCacheConfig, String> {
+    // A tag that writes nothing decides what does (`<% if … %>`).
+    static CONTROL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<%[^=#%]").unwrap());
+    if CONTROL.is_match(text) {
+        return Err("config/cache.yml has ERB that decides what it holds".to_string());
+    }
     let (text, tags) = super::cable_yml::mark_erb(text);
     let mut doc = serde_yaml_ng::from_str::<Value>(&text).map_err(|_| "config/cache.yml is not YAML once its ERB is set aside".to_string())?;
     doc.apply_merge().map_err(|e| format!("config/cache.yml: {e}"))?;
@@ -74,7 +79,7 @@ fn section(text: &str, env: &str, databases: &[Database], tables: &dyn Fn(&str) 
         let Value::String(s) = v else { return Some(v.clone()) };
         match super::cable_yml::erb_index(s) {
             None => Some(v.clone()),
-            Some(i) if *s == super::cable_yml::marker(i) => evaluate(&tags[i], env),
+            Some(i) if *s == super::cable_yml::marker(i) => evaluate(tags.get(i)?, env),
             Some(_) => None,
         }
     };
@@ -106,13 +111,17 @@ fn section(text: &str, env: &str, databases: &[Database], tables: &dyn Fn(&str) 
         let file = found.database.clone().filter(|f| !f.is_empty() && f != ":memory:" && !f.starts_with("file:"));
         Some(file.ok_or_else(|| format!("{named} does not name its file"))?)
     };
-    let mut config = SolidCacheConfig { env: env.to_string(), database_file, namespace: String::new(), max_age: 1_209_600, max_size: 0, max_entries: 0, batch: 100 };
-    let Some(Value::Mapping(options)) = section.get("store_options") else { return Ok(config) };
+    let mut config = SolidCacheConfig { env: env.to_string(), database_file, namespace: String::new(), max_age: 1_209_600, max_size: -1, max_entries: -1, batch: 100 };
+    let options = match section.get("store_options") {
+        None | Some(Value::Null) => return Ok(config),
+        Some(Value::Mapping(options)) => options,
+        Some(_) => return Err("config/cache.yml's `store_options:` is not written out".to_string()),
+    };
     for (key, given) in options {
         let key = key.as_str().unwrap_or_default();
         let given = value(given).ok_or_else(|| format!("config/cache.yml's `{key}:` is not a value written out"))?;
         let number = || match &given {
-            Value::Null => Ok(0),
+            Value::Null => Ok(-1),
             Value::Number(n) => n.as_i64().filter(|n| *n >= 0).ok_or(()),
             _ => Err(()),
         }

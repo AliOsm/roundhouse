@@ -80,7 +80,7 @@ pub fn own_database() -> emit_and_run::Overlay {
         .write(
             TEST,
             &format!(
-                "require \"test_helper\"\n\nclass CachesControllerTest < ActionDispatch::IntegrationTest\n  self.use_transactional_tests = false\n\n{VALUES}\n  test \"what a rolled back transaction kept stays\" do\n    ActiveRecord::Base.transaction do\n      Rails.cache.write(\"row\", \"x\")\n      raise ActiveRecord::Rollback\n    end\n    assert_equal \"x\", Rails.cache.read(\"row\")\n  end\nend\n"
+                "require \"test_helper\"\n\nclass CachesControllerTest < ActionDispatch::IntegrationTest\n  self.use_transactional_tests = false\n\n{VALUES}\n  test \"what a rolled back transaction kept stays\" do\n    ActiveRecord::Base.transaction do\n      Rails.cache.write(\"row\", \"x\")\n      raise ActiveRecord::Rollback\n    end\n    assert_equal \"x\", Rails.cache.read(\"row\")\n    db = SQLite3::Database.new(\"storage/test_cache.sqlite3\")\n    assert_equal 1, db.get_first_value(\"SELECT COUNT(*) FROM solid_cache_entries WHERE CAST(key AS TEXT) = 'test:row'\")\n    db.close\n  end\nend\n"
             ),
         )
 }
