@@ -2443,13 +2443,11 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
             .collect();
         for model in &app.models {
             let is_ar_target = ar_cpw_classes.contains(model.name.0.as_str());
-            let parent_is_ar_cpw = super::descends_from_active_record(&model.name, &parents)
-                && !model.parent.as_ref().is_some_and(|p| overrides_cpw.contains(p.0.as_str()));
             for item in &model.body {
                 match item {
                     crate::dialect::ModelBodyItem::Method { method, .. } => {
                         let in_class = is_ar_target && method.receiver == crate::dialect::MethodReceiver::Class;
-                        let super_reaches = parent_is_ar_cpw
+                        let super_reaches = is_ar_target
                             && method.receiver == crate::dialect::MethodReceiver::Class
                             && method.name.as_str() == "current_preventing_writes";
                         visit_params_cpw(&method.params, in_class, &ar_cpw_classes, &mut out);
@@ -2501,13 +2499,9 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
         }
         for lc in &app.library_classes {
             let is_ar_target = ar_cpw_classes.contains(lc.name.0.as_str());
-            let parent_is_ar_cpw = !lc.is_module
-                && lc.parent.is_some()
-                && super::descends_from_active_record(&lc.name, &parents)
-                && !lc.parent.as_ref().is_some_and(|p| overrides_cpw.contains(p.0.as_str()));
             for method in lc.methods() {
                 let in_class = is_ar_target && method.receiver == crate::dialect::MethodReceiver::Class;
-                let super_reaches = parent_is_ar_cpw
+                let super_reaches = is_ar_target
                     && method.receiver == crate::dialect::MethodReceiver::Class
                     && method.name.as_str() == "current_preventing_writes";
                 visit_params_cpw(&method.params, in_class, &ar_cpw_classes, &mut out);

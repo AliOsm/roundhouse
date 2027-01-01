@@ -4088,6 +4088,145 @@ pub(super) fn emit_formless_fields(span: Span, args: &[Expr], block: &Expr, ctx:
                 if matches!(&*r.node, ExprNode::Var { name, .. } if name.as_str() == param_name)
         )
     };
+    let empty_append_at = |lspan: Span| -> Expr {
+        let buf = Expr::new(lspan, ExprNode::Var { id: VarId(0), name: Symbol::from("_buf") });
+        let empty = Expr::new(lspan, ExprNode::Lit { value: Literal::Str { value: String::new() } });
+        Expr::new(
+            lspan,
+            ExprNode::Assign {
+                target: super::LValue::Var { id: VarId(0), name: Symbol::from("_buf") },
+                value: Expr::new(
+                    lspan,
+                    ExprNode::Send { recv: Some(buf), method: Symbol::from("+"), args: vec![empty], block: None, parenthesized: false },
+                ),
+            },
+        )
+    };
+    // Recursively wrap the value-producing tail of a non-template `fields` block
+    // so conditional builder calls (`f.text_field(:q) if cond`, `case ...`) stay
+    // in output-position lowering instead of being pulled into a temporary assign,
+    // while retaining Rails' String-only `capture` check on non-builder tails.
+    fn wrap_non_template_tail(
+        content: Expr,
+        block_param_name: &str,
+        body_root: &Expr,
+        fresh_temp: &impl Fn(&str, &Expr) -> Symbol,
+        is_no_text: &impl Fn(&Expr) -> (bool, bool),
+        is_known_string_or_builder_call: &impl Fn(&Expr, &str) -> bool,
+        empty_append_at: &impl Fn(Span) -> Expr,
+    ) -> Expr {
+        let lspan = content.span;
+        if matches!(&*content.node, ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Return { .. }) {
+            return content;
+        }
+        match *content.node {
+            ExprNode::Seq { mut exprs } => {
+                if let Some(last) = exprs.pop() {
+                    let wrapped = wrap_non_template_tail(
+                        last,
+                        block_param_name,
+                        body_root,
+                        fresh_temp,
+                        is_no_text,
+                        is_known_string_or_builder_call,
+                        empty_append_at,
+                    );
+                    exprs.push(wrapped);
+                    Expr::new(lspan, ExprNode::Seq { exprs })
+                } else {
+                    empty_append_at(lspan)
+                }
+            }
+            ExprNode::If { cond, then_branch, else_branch } => Expr::new(
+                lspan,
+                ExprNode::If {
+                    cond,
+                    then_branch: wrap_non_template_tail(
+                        then_branch,
+                        block_param_name,
+                        body_root,
+                        fresh_temp,
+                        is_no_text,
+                        is_known_string_or_builder_call,
+                        empty_append_at,
+                    ),
+                    else_branch: wrap_non_template_tail(
+                        else_branch,
+                        block_param_name,
+                        body_root,
+                        fresh_temp,
+                        is_no_text,
+                        is_known_string_or_builder_call,
+                        empty_append_at,
+                    ),
+                },
+            ),
+            ExprNode::Case { scrutinee, arms } => {
+                let arms = arms
+                    .into_iter()
+                    .map(|arm| crate::expr::Arm {
+                        pattern: arm.pattern,
+                        guard: arm.guard,
+                        body: wrap_non_template_tail(
+                            arm.body,
+                            block_param_name,
+                            body_root,
+                            fresh_temp,
+                            is_no_text,
+                            is_known_string_or_builder_call,
+                            empty_append_at,
+                        ),
+                    })
+                    .collect();
+                Expr::new(lspan, ExprNode::Case { scrutinee, arms })
+            }
+            other => {
+                let mut leaf = Expr::new(lspan, other);
+                leaf.ty = content.ty;
+                let (literal, no_text) = is_no_text(&leaf);
+                if no_text {
+                    let dropped = (!literal).then(|| {
+                        let dropped_name = fresh_temp("__rh_fields_dropped", body_root);
+                        Expr::new(
+                            lspan,
+                            ExprNode::Assign { target: super::LValue::Var { id: VarId(0), name: dropped_name }, value: leaf },
+                        )
+                    });
+                    Expr::new(lspan, ExprNode::Seq { exprs: dropped.into_iter().chain([empty_append_at(lspan)]).collect() })
+                } else if is_known_string_or_builder_call(&leaf, block_param_name) {
+                    super::walker::shown_value(leaf)
+                } else {
+                    let val_name = fresh_temp("__rh_fields_ret", body_root);
+                    let assign = Expr::new(
+                        lspan,
+                        ExprNode::Assign { target: super::LValue::Var { id: VarId(0), name: val_name.clone() }, value: leaf },
+                    );
+                    let val_ref = Expr::new(lspan, ExprNode::Var { id: VarId(0), name: val_name });
+                    let is_str = Expr::new(
+                        lspan,
+                        ExprNode::Send {
+                            recv: Some(val_ref.clone()),
+                            method: Symbol::from("is_a?"),
+                            args: vec![Expr::new(lspan, ExprNode::Const { path: vec![Symbol::from("String")] })],
+                            block: None,
+                            parenthesized: true,
+                        },
+                    );
+                    let mut str_ref = val_ref;
+                    str_ref.ty = Some(crate::ty::Ty::Str);
+                    let guard = Expr::new(
+                        lspan,
+                        ExprNode::If {
+                            cond: is_str,
+                            then_branch: super::walker::shown_value(str_ref),
+                            else_branch: empty_append_at(lspan),
+                        },
+                    );
+                    Expr::new(lspan, ExprNode::Seq { exprs: vec![assign, guard] })
+                }
+            }
+        }
+    }
     // Non-ERB blocks (e.g. `fields(:profile) { |f| "hello" }` or `{ |f| 5 }`)
     // return their value instead of appending to `_buf`; wrap the tail so
     // `walk_body` emits string returns and drops non-string values like Rails' `capture`.
@@ -4103,73 +4242,19 @@ pub(super) fn emit_formless_fields(span: Span, args: &[Expr], block: &Expr, ctx:
         let block_param_name = params[0].as_str().to_string();
         if !super::walker::block_body_is_template(body) {
             let mut cloned = block.clone();
-            if let ExprNode::Lambda { body, .. } = &mut *cloned.node {
-                let last = match &mut *body.node {
-                    ExprNode::Seq { exprs } => exprs.last_mut(),
-                    _ => Some(body),
-                };
-                if let Some(last) = last
-                    && !matches!(&*last.node, ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Return { .. })
-                {
-                    let lspan = last.span;
-                    let content = std::mem::replace(last, Expr::new(lspan, ExprNode::Seq { exprs: vec![] }));
-                    let (literal, no_text) = is_no_text(&content);
-                    let empty_append = || {
-                        let buf = Expr::new(lspan, ExprNode::Var { id: VarId(0), name: Symbol::from("_buf") });
-                        let empty = Expr::new(lspan, ExprNode::Lit { value: Literal::Str { value: String::new() } });
-                        Expr::new(
-                            lspan,
-                            ExprNode::Assign {
-                                target: super::LValue::Var { id: VarId(0), name: Symbol::from("_buf") },
-                                value: Expr::new(
-                                    lspan,
-                                    ExprNode::Send { recv: Some(buf), method: Symbol::from("+"), args: vec![empty], block: None, parenthesized: false },
-                                ),
-                            },
-                        )
-                    };
-                    if no_text {
-                        let dropped = (!literal).then(|| {
-                            let dropped_name = fresh_temp("__rh_fields_dropped", &content);
-                            Expr::new(
-                                lspan,
-                                ExprNode::Assign { target: super::LValue::Var { id: VarId(0), name: dropped_name }, value: content },
-                            )
-                        });
-                        *last.node = ExprNode::Seq { exprs: dropped.into_iter().chain([empty_append()]).collect() };
-                    } else if is_known_string_or_builder_call(&content, &block_param_name) {
-                        *last = super::walker::shown_value(content);
-                    } else {
-                        let val_name = fresh_temp("__rh_fields_ret", &content);
-                        let assign = Expr::new(
-                            lspan,
-                            ExprNode::Assign { target: super::LValue::Var { id: VarId(0), name: val_name.clone() }, value: content },
-                        );
-                        let val_ref = Expr::new(lspan, ExprNode::Var { id: VarId(0), name: val_name });
-                        let is_str = Expr::new(
-                            lspan,
-                            ExprNode::Send {
-                                recv: Some(val_ref.clone()),
-                                method: Symbol::from("is_a?"),
-                                args: vec![Expr::new(lspan, ExprNode::Const { path: vec![Symbol::from("String")] })],
-                                block: None,
-                                parenthesized: true,
-                            },
-                        );
-                        let mut str_ref = val_ref;
-                        str_ref.ty = Some(crate::ty::Ty::Str);
-                        let guard = Expr::new(
-                            lspan,
-                            ExprNode::If {
-                                cond: is_str,
-                                then_branch: super::walker::shown_value(str_ref),
-                                else_branch: empty_append(),
-                            },
-                        );
-                        *last.node = ExprNode::Seq { exprs: vec![assign, guard] };
-                    }
-                    wrapped_block = Some(cloned);
-                }
+            if let ExprNode::Lambda { body: cloned_body, .. } = &mut *cloned.node {
+                let lspan = cloned_body.span;
+                let content = std::mem::replace(cloned_body, Expr::new(lspan, ExprNode::Seq { exprs: vec![] }));
+                *cloned_body = wrap_non_template_tail(
+                    content,
+                    &block_param_name,
+                    body,
+                    &fresh_temp,
+                    &is_no_text,
+                    &is_known_string_or_builder_call,
+                    &empty_append_at,
+                );
+                wrapped_block = Some(cloned);
             }
         } else if let ExprNode::Seq { exprs } = &*body.node
             && let Some(tail) = exprs.last()

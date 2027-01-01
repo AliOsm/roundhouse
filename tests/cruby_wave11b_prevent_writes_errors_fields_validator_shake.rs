@@ -614,24 +614,33 @@ fn single_db_prevent_writes_and_standalone_errors_refuse_honestly_off_supported_
     }
 
     // 3. Unrelated model-only `FormattingHelper#fields` must not desync strict-locals partial
-    //    signatures vs caller kwargs when a view uses Rails' `fields(:profile, model: @item)`,
-    //    and non-String block return values (`[]`, mixed String/Integer) render as empty string.
+    //    signatures vs caller kwargs (from views OR controllers) when a view uses Rails'
+    //    `fields(:profile, model: @item)`, non-String block return values (`[]`, mixed
+    //    String/Integer) render as empty string, and conditional inline fields (`f.text_field(:q) if cond`)
+    //    stay inline without requiring a runtime builder (including on Spinel).
     let strict_run = build_app()
         .write(
             "app/models/formatting_helper.rb",
             "module FormattingHelper\n  def fields\n    \"unrelated\"\n  end\nend\n",
         )
         .write(
-            "app/views/items/_strict_part.html.erb",
+            "app/views/items/_model_part.html.erb",
             "<%# locals: (f:, label:) %>\n<span><%= label %>:</span><%= f.text_field :code %>\n",
+        )
+        .write(
+            "app/views/items/_strict_part.html.erb",
+            "<%# locals: (item:, f:, label:) %>\n<span><%= label %>(<%= item.code %>)</span>\n",
         )
         .write(
             "app/views/items/new.html.erb",
             concat!(
-                "<div id=\"strict\"><%= fields(:profile, model: @item) do |f| %><%= render \"items/strict_part\", f: f, label: \"Code\" %><% end %></div>\n",
+                "<div id=\"strict\"><%= fields(:profile, model: @item) do |f| %><%= render \"items/model_part\", f: f, label: \"Code\" %><% end %></div>\n",
+                "<div id=\"scope_strict\"><% item = @item %><%= fields(:profile, model: item) do |f| %><%= render \"items/strict_part\", item: item, f: f, label: \"Scope\" %><% end %></div>\n",
                 "<div id=\"arr\"><%= fields(:profile) { |f| [] } %></div>\n",
                 "<div id=\"mixed_str\"><%= fields(:profile) { |f| @item.code == \"ok\" ? \"YES\" : 99 } %></div>\n",
                 "<div id=\"mixed_int\"><%= fields(:profile) { |f| @item.code == \"no\" ? \"YES\" : 99 } %></div>\n",
+                "<div id=\"cond_on\"><%= fields(:profile) { |f| f.text_field(:q) if @item.code == \"ok\" } %></div>\n",
+                "<div id=\"cond_off\"><%= fields(:profile) { |f| f.text_field(:q) if @item.code == \"no\" } %></div>\n",
             ),
         )
         .write(
@@ -640,12 +649,13 @@ fn single_db_prevent_writes_and_standalone_errors_refuse_honestly_off_supported_
                 "class ItemsController < ApplicationController\n",
                 "  def edit\n    @item = Item.new(code: \"ok\")\n  end\n",
                 "  def new\n    @item = Item.new(code: \"ok\")\n  end\n",
+                "  def show\n    @item = Item.new(code: \"ok\")\n    render partial: \"items/strict_part\", locals: { item: @item, f: nil, label: \"Direct\" }\n  end\n",
                 "end\n",
             ),
         )
         .write(
             "config/routes.rb",
-            "Rails.application.routes.draw do\n  resources :items, only: [:edit, :new]\nend\n",
+            "Rails.application.routes.draw do\n  resources :items, only: [:edit, :new, :show]\nend\n",
         )
         .run_ruby(
             r#"
@@ -661,9 +671,15 @@ status, body, _content_type = Main.dispatch_core(
 html = body.respond_to?(:join) ? body.join : body.to_s
 raise "expected 200, got #{status}: #{html}" unless status == 200
 raise "strict partial render missing input: #{html}" unless html.include?('<span>Code:</span>') && html.include?('name="profile[code]"')
+raise "scope strict partial missing Scope(ok): #{html}" unless html.include?('<span>Scope(ok)</span>')
 raise "array block must render empty: #{html}" unless html.include?('<div id="arr"></div>')
 raise "mixed string branch must render YES: #{html}" unless html.include?('<div id="mixed_str">YES</div>')
 raise "mixed int branch must render empty: #{html}" unless html.include?('<div id="mixed_int"></div>')
+raise "conditional inline field when true missing input: #{html}" unless html.include?('<div id="cond_on"><input') && html.split('<div id="cond_on">', 2).last.split('</div>', 2).first.include?('name="profile[q]"')
+raise "conditional inline field when false must render empty: #{html}" unless html.include?('<div id="cond_off"></div>')
+# Verify controller call matches stripped partial signature (no `f:` keyword on either side).
+ctrl_src = File.read("app/controllers/items_controller.rb")
+raise "controller partial render must strip bound form local f: #{ctrl_src}" if ctrl_src.include?("f:")
 puts "STRICT_FIELDS_OK"
 "#,
         );
@@ -673,4 +689,167 @@ puts "STRICT_FIELDS_OK"
         "{}",
         strict_run.stdout
     );
+
+    // Passing `f:` to a turbo_stream controller render of that same bound partial with an
+    // unrelated model-only `FormattingHelper#fields` present must be rejected by the contract
+    // check instead of emitting an unknown keyword `f:`.
+    let (_ts_emitted, ts_errors) = build_app()
+        .write(
+            "app/models/formatting_helper.rb",
+            "module FormattingHelper\n  def fields\n    \"unrelated\"\n  end\nend\n",
+        )
+        .write(
+            "app/views/items/_strict_part.html.erb",
+            "<%# locals: (item:, f:, label:) %>\n<span><%= label %>(<%= item.code %>)</span>\n",
+        )
+        .write(
+            "app/views/items/edit.html.erb",
+            "<%= fields(:profile, model: @item) do |f| %><%= render \"items/strict_part\", item: @item, f: f, label: \"Scope\" %><% end %>\n",
+        )
+        .write(
+            "app/controllers/items_controller.rb",
+            concat!(
+                "class ItemsController < ApplicationController\n",
+                "  def edit\n    @item = Item.new(code: \"ok\")\n  end\n",
+                "  def show\n    @item = Item.new(code: \"ok\")\n    render turbo_stream: turbo_stream.replace(\"box\", partial: \"items/strict_part\", locals: { item: @item, f: nil, label: \"Direct\" })\n  end\n",
+                "end\n",
+            ),
+        )
+        .write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  resources :items, only: [:edit, :show]\nend\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        ts_errors.iter().any(|e| e.contains("local the partial does not declare")),
+        "expected turbo_stream controller contract to reject stripped bound form local `f:`: {ts_errors:#?}"
+    );
+
+    // Reverse direction: controller-exposed `helper_method :fields` (with no `*Helper` module)
+    // must keep `f:` on BOTH the partial definition and controller partial render calls.
+    let ctrl_fields_run = build_app()
+        .write(
+            "app/views/items/_badge.html.erb",
+            "<%# locals: (f:, label:) %>\n<span><%= label %>=<%= f %></span>\n",
+        )
+        .write(
+            "app/views/items/edit.html.erb",
+            "<%= fields do |f| %><%= render \"items/badge\", f: f, label: \"View\" %><% end %>\n",
+        )
+        .write(
+            "app/controllers/items_controller.rb",
+            concat!(
+                "class ItemsController < ApplicationController\n",
+                "  helper_method :fields\n",
+                "  def edit\n    @item = Item.new(code: \"ok\")\n  end\n",
+                "  def show\n    render partial: \"items/badge\", locals: { f: \"ctx\", label: \"Ctrl\" }\n  end\n",
+                "  private\n",
+                "  def fields\n    yield(\"custom\")\n  end\n",
+                "end\n",
+            ),
+        )
+        .write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  resources :items, only: [:edit, :show]\nend\n",
+        )
+        .run_ruby(
+            r#"
+status, body, _ = Main.dispatch_core(
+  { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/items/1", "QUERY_STRING" => "", "HTTP_HOST" => "example.com" },
+  ""
+)
+html = body.respond_to?(:join) ? body.join : body.to_s
+raise "expected 200 for controller render with helper_method :fields, got #{status}: #{html}" unless status == 200
+raise "missing Ctrl=ctx: #{html}" unless html.include?("<span>Ctrl=ctx</span>")
+puts "CTRL_HELPER_FIELDS_OK"
+"#,
+        );
+    ctrl_fields_run.assert_passes();
+    assert!(
+        ctrl_fields_run.stdout.contains("CTRL_HELPER_FIELDS_OK"),
+        "{}",
+        ctrl_fields_run.stdout
+    );
+
+    // Round-5 regressions:
+    // 1. Model extending a module with safe `current_preventing_writes` + `super` stays admitted in check mode.
+    // 2. `if: proc { errors.partition ... }` callback option keeps instance context on Spinel.
+    // 3. `fields(:profile) { |f| f.text_field(:q) if cond }` lowers inline on Spinel without runtime builder refusal.
+    {
+        let mut r5_tree: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+        r5_tree.insert(
+            PathBuf::from("db/schema.rb"),
+            b"ActiveRecord::Schema.define do\n  create_table \"items\" do |t|\n    t.string \"code\"\n  end\nend\n".to_vec(),
+        );
+        r5_tree.insert(
+            PathBuf::from("app/models/application_record.rb"),
+            b"class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n".to_vec(),
+        );
+        r5_tree.insert(
+            PathBuf::from("app/models/safe_cpw.rb"),
+            b"module SafeCpw\n  def current_preventing_writes\n    false\n  end\nend\n".to_vec(),
+        );
+        r5_tree.insert(
+            PathBuf::from("app/models/item.rb"),
+            concat!(
+                "class Item < ApplicationRecord\n",
+                "  extend SafeCpw\n",
+                "  after_validation :noop_hook, if: proc { errors.partition { |e| e.attribute == :code }.first.any? }\n",
+                "  def self.current_preventing_writes\n",
+                "    super\n",
+                "  end\n",
+                "  def self.probe\n",
+                "    current_preventing_writes\n",
+                "  end\n",
+                "  def noop_hook\n",
+                "  end\n",
+                "end\n",
+            ).as_bytes().to_vec(),
+        );
+        r5_tree.insert(
+            PathBuf::from("app/controllers/items_controller.rb"),
+            b"class ItemsController < ApplicationController\n  def edit\n    @item = Item.new(code: \"ok\")\n  end\nend\n".to_vec(),
+        );
+        r5_tree.insert(
+            PathBuf::from("app/views/items/edit.html.erb"),
+            b"<%= fields(:profile) { |f| f.text_field(:q) if @item.code == \"ok\" } %>\n".to_vec(),
+        );
+        r5_tree.insert(
+            PathBuf::from("config/routes.rb"),
+            b"Rails.application.routes.draw do\n  resources :items, only: [:edit]\nend\n".to_vec(),
+        );
+        let r5_base = roundhouse::ingest::ingest_app_from_tree(r5_tree).expect("ingest");
+        let mut check_app = r5_base.clone();
+        let mut check_diags = roundhouse::session::analyze_and_lower(&mut check_app);
+        check_diags.extend(roundhouse::analyze::diagnose(&check_app));
+        let check_msgs: Vec<String> = check_diags.iter().map(ToString::to_string).collect();
+        assert!(
+            !check_msgs.iter().any(|m| m.contains("current_preventing_writes")),
+            "extended-module current_preventing_writes + super must stay admitted in check mode: {check_msgs:#?}"
+        );
+
+        let mut spinel_app = r5_base;
+        let mut spinel_diags = roundhouse::session::analyze_and_lower_for(&mut spinel_app, BuildTarget::Spinel);
+        spinel_diags.extend(roundhouse::analyze::diagnose(&spinel_app));
+        roundhouse::session::drop_answered_by_target(&spinel_app, BuildTarget::Spinel, &mut spinel_diags);
+        let spinel_errs: Vec<String> = spinel_diags
+            .iter()
+            .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error)
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            !spinel_errs.iter().any(|m| m.contains("ActiveModel::Errors#partition")),
+            "proc callback condition must keep instance context for errors.partition on Spinel: {spinel_errs:#?}"
+        );
+        let (_emitted_spinel, spinel_emit_errs) = build_app()
+            .write(
+                "app/views/items/edit.html.erb",
+                "<%= fields(:profile) { |f| f.text_field(:q) if @item.code == \"ok\" } %>\n",
+            )
+            .emit(BuildTarget::Spinel);
+        assert!(
+            spinel_emit_errs.is_empty(),
+            "conditional field inside fields block must lower inline on Spinel without runtime builder refusal: {spinel_emit_errs:#?}"
+        );
+    }
 }

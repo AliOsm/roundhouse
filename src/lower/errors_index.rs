@@ -204,7 +204,12 @@ fn rewrite_callback_opt_arg(
                 ExprNode::Lit { value: Literal::Sym { value } }
                     if matches!(value.as_str(), "if" | "unless")
             );
-            if is_cond && matches!(&*v.node, ExprNode::Lambda { .. }) {
+            let proc_or_lambda = matches!(
+                &*v.node,
+                ExprNode::Send { recv: None, method, args, block: Some(_), .. }
+                    if args.is_empty() && matches!(method.as_str(), "lambda" | "proc")
+            );
+            if is_cond && (matches!(&*v.node, ExprNode::Lambda { .. }) || proc_or_lambda) {
                 rewrite_body(v, keep_to_a, model_has, owners, diags);
             } else {
                 rewrite_body(v, keep_to_a, false, owners, diags);

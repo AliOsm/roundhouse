@@ -500,14 +500,20 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
             // optimization deferral, not a feature gap. Re-enable with
             // `compute_association_graph(app)` once the eager-load IR
             // (multi-drain + preload-each) is functionalized.
+            let route_slugs = crate::lower::route_slugs::RouteSlugs::of(app);
             let raw_controller_lcs =
-                crate::lower::controller_to_library::lower_controllers_with_arel_views_and_assocs(
+                crate::lower::controller_to_library::lower_controllers_with_arel_views_assocs_and_routes(
                     &app.controllers,
                     model_extras,
-                    Some(&app.schema),
-                    &app.views,
-                    &[],
-                    crate::lower::route_slugs::RouteSlugs::of(app).as_ref(),
+                    crate::lower::controller_to_library::LowerControllerOptions {
+                        schema: Some(&app.schema),
+                        views: &app.views,
+                        assocs: &[],
+                        route_id_segments: route_slugs.as_ref().map(|slugs| &slugs.segments),
+                        route_slugs: route_slugs.as_ref(),
+                        app_defines_fields: Some(crate::lower::view_to_library::app_defines_fields_helper(app)),
+                        ..Default::default()
+                    },
                 );
             // Materialize the AC baseline into each concrete controller
             // FIRST — the base `initialize` is what seeds the response-state
