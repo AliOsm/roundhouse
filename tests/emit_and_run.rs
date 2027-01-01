@@ -1286,6 +1286,10 @@ mod before_commit_app;
 mod before_commit;
 #[path = "emit_and_run/sti_global_id.rs"]
 mod sti_global_id;
+#[path = "support/inherited_class_queries.rs"]
+mod inherited_class_queries_app;
+#[path = "emit_and_run/inherited_class_queries.rs"]
+mod inherited_class_queries;
 #[path = "emit_and_run/sti_has_many.rs"]
 mod sti_has_many;
 #[path = "support/sti_repeated_app.rs"]
@@ -25509,6 +25513,14 @@ mod field_of_many_columns;
 mod through_scopes_app;
 #[path = "emit_and_run/through_scopes.rs"]
 mod through_scopes;
+#[path = "support/class_comparison_app.rs"]
+mod class_comparison_app;
+#[path = "emit_and_run/class_comparison.rs"]
+mod class_comparison;
+#[path = "support/respond_to_guards_app.rs"]
+mod respond_to_guards_app;
+#[path = "emit_and_run/respond_to_guards.rs"]
+mod respond_to_guards;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "emit_and_run/marked_for_destruction.rs"]
@@ -26133,6 +26145,14 @@ mod permit_constants;
 mod variant_templates_app;
 #[path = "emit_and_run/variant_templates.rs"]
 mod variant_templates;
+#[path = "support/delegate_class_app.rs"]
+mod delegate_class_app;
+#[path = "emit_and_run/delegate_class.rs"]
+mod delegate_class;
+#[path = "support/reopened_mixins_app.rs"]
+mod reopened_mixins_app;
+#[path = "emit_and_run/reopened_mixins.rs"]
+mod reopened_mixins;
 #[path = "support/controller_response_forms_app.rs"]
 mod controller_response_forms_app;
 #[path = "emit_and_run/controller_response_forms.rs"]
@@ -26151,6 +26171,8 @@ mod read_local_names;
 mod argument_packets;
 #[path = "emit_and_run/frozen_hash_int_subscripts.rs"]
 mod frozen_hash_int_subscripts;
+#[path = "emit_and_run/enum_constants_required_ignored_lib.rs"]
+mod enum_constants_required_ignored_lib;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]

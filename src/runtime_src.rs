@@ -887,6 +887,12 @@ pub(crate) fn stamp_declared_ivars(body: &mut Expr, declared: &crate::det::HashM
             _ => false,
         })
     {
+        // An array literal can borrow its element type from optional
+        // storage, but the literal itself is always an array.
+        let ty = match (&*value.node, ty.peel_nilable()) {
+            (ExprNode::Array { .. }, array @ Ty::Array { .. }) => array,
+            _ => ty,
+        };
         value.ty = Some(ty.clone());
     }
     body.node.for_each_child_mut(&mut |c| stamp_declared_ivars(c, declared));

@@ -11,7 +11,9 @@ class Shelf
   def initialize(source)
     @source = source
     @count = nil
+    @rows = nil
   end
+  def clear; @rows = []; nil; end
   def set_count(n); @count = n; nil; end
   def label; "count=#{@count}"; end
   def copy(items); items.dup; end
@@ -22,6 +24,8 @@ end
     let rbs = r##"
 class Shelf[T]
   @count: Integer?
+  @rows: Array[T]?
+  def clear: () -> void
   def initialize: (Source[T] source) -> void
   def set_count: (Integer n) -> void
   def label: () -> String
@@ -56,6 +60,9 @@ pub struct Source<T>(Vec<T>);
 fn main(){
     let mut shelf = Shelf::new(Source(vec![String::from("a")]));
     assert_eq!(shelf.label(),"count=");
+    assert_eq!(shelf.rows, None);
+    shelf.clear();
+    assert_eq!(shelf.rows, Some(vec![]));
     shelf.set_count(4);
     assert_eq!(shelf.label(),"count=4");
     let items = shelf.copy(shelf.source.0.clone());

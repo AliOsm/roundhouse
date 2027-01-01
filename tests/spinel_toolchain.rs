@@ -259,6 +259,10 @@ mod written_partial_names;
 mod field_of_many_columns_app;
 #[path = "spinel_toolchain/field_of_many_columns.rs"]
 mod field_of_many_columns;
+#[path = "support/respond_to_guards_app.rs"]
+mod respond_to_guards_app;
+#[path = "spinel_toolchain/respond_to_guards.rs"]
+mod respond_to_guards;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "spinel_toolchain/nested_record_form.rs"]
@@ -1201,6 +1205,10 @@ mod inserted_rows_result_app;
 mod inserted_rows_result;
 #[path = "support/stdlib_singleton.rs"]
 mod stdlib_singleton_contract;
+#[path = "support/inherited_class_queries.rs"]
+mod inherited_class_queries_app;
+#[path = "spinel_toolchain/inherited_class_queries.rs"]
+mod inherited_class_queries;
 #[path = "spinel_toolchain/sti_has_many.rs"]
 mod sti_has_many;
 #[path = "support/sti_repeated_app.rs"]
@@ -2508,6 +2516,10 @@ mod request_variant;
 mod variant_templates_app;
 #[path = "spinel_toolchain/variant_templates.rs"]
 mod variant_templates;
+#[path = "support/reopened_mixins_app.rs"]
+mod reopened_mixins_app;
+#[path = "spinel_toolchain/reopened_mixins.rs"]
+mod reopened_mixins;
 #[path = "support/controller_response_forms_app.rs"]
 mod controller_response_forms_app;
 #[path = "spinel_toolchain/controller_response_forms.rs"]
