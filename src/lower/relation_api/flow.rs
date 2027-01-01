@@ -118,6 +118,11 @@ fn result_type(e: &Expr) -> Option<&Ty> {
     }
 }
 
+fn bound_pluck(e: &Expr) -> bool {
+    matches!(&*e.node, N::Send { recv: Some(recv), method, .. }
+        if method.as_str() == "pluck" && result_type(recv).and_then(row_type).is_some())
+}
+
 fn row_type(ty: &Ty) -> Option<&ClassId> {
     match ty {
         Ty::Relation { of } => Some(of),
@@ -288,10 +293,26 @@ impl<'a> Flow<'a> {
         } else if let N::Assign { target: LValue::Var { .. }, value } = &mut *e.node {
             // The RHS can still read the immediately preceding local.
             self.visit(value, Root { in_local: true, prior, ..root })?;
+            if bound_pluck(value) {
+                e.ty = value.ty.clone();
+            }
         } else if let N::Seq { exprs } = &mut *e.node {
             for i in 0..exprs.len() {
                 let (before, tail) = exprs.split_at_mut(i);
-                self.visit(&mut tail[0], Root { prior: before.last(), ..root })?;
+                let current = &mut tail[0];
+                self.visit(current, Root { prior: before.last(), ..root })?;
+                // Only an adjacent read of this exact slot has no intervening
+                // writes or branches. Do not propagate into another scope.
+                if let N::Var { name, id } = &*current.node
+                    && let Some(prev) = before.last()
+                    && let N::Assign { target: LValue::Var { name: local, id: slot }, value } = &*prev.node
+                    && name == local && id == slot && bound_pluck(value)
+                {
+                    current.ty = value.ty.clone();
+                    if tail.len() == 1 {
+                        e.ty = value.ty.clone();
+                    }
+                }
             }
         } else {
             let local = match &*e.node {

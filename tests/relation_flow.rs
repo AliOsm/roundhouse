@@ -1043,6 +1043,16 @@ fn association_paths_and_outer_projection_types_come_from_the_schema() {
               values = rows.pluck(notes: :id)
               values
             end
+            def conflicting_local
+              rows = Article.joins(:notes)
+              rows = rows.joins(:other_notes)
+              rows.pluck(notes: :id)
+            end
+            def partial_local
+              rows = Article.joins(:notes)
+              rows = rows.left_joins(:notes)
+              rows.pluck(notes: :id)
+            end
             def stale
               rows = Article.left_joins(:notes)
               unrelated = 1
@@ -1142,6 +1152,12 @@ fn association_paths_and_outer_projection_types_come_from_the_schema() {
     let N::Seq { exprs } = &*assigned.body.node else { panic!() };
     let N::Assign { value, .. } = &*exprs[1].node else { panic!() };
     send(value, "pluck", "Array[Integer?]");
+    for result in [&exprs[1], &exprs[2], &assigned.body] {
+        assert_eq!(print_ty(result.ty.as_ref().unwrap()), "Array[Integer?]");
+    }
+    for name in ["conflicting_local", "partial_local"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "pluck", "{name}");
+    }
     for name in ["shared_prefix", "repeated", "reversed", "presence"] {
         send(&lower(name).unwrap().body, "pluck", "Array[Integer]");
     }

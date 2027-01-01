@@ -189,6 +189,11 @@ pub(super) fn tables<'a, 'e>(
             receiver = value;
             continue;
         }
+        // A second local can hide a previous join to the same table.
+        // Never infer its columns from only the visible suffix.
+        if matches!(&*receiver.node, N::Var { .. }) {
+            return None;
+        }
         let N::Send {
             recv: Some(base),
             method,
