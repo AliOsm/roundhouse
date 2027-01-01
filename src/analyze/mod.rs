@@ -7899,6 +7899,10 @@ impl Analyzer {
             for method in lc.methods() {
                 work.push(Work::method(&lc.name, method));
             }
+            // What the emitted body runs as it loads, `register(new("HS256", OpenSSL::Digest::SHA256))` beside a `new` a method makes.
+            for expr in lc.calls().filter(|e| e.decisions & crate::expr::RUNS_IN_CLASS_BODY != 0) {
+                work.push(Work { owner: Some(&lc.name), roots: vec![(expr, true)], params: Vec::new(), caller: None });
+            }
         }
         for controller in &app.controllers {
             for action in controller.actions() {

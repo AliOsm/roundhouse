@@ -43,3 +43,17 @@ fn a_loop_of_the_class_body_registers_each() {
         .run_ruby("got = Curve.all.map(&:name)\nraise got.inspect unless got == [\"P-1\", \"P-2\"]\nputs \"passed\"\n");
     run.assert_passes();
 }
+
+/// The class itself from the class body and an instance from a method: neither alone is what the parameter holds.
+#[test]
+fn a_class_body_call_types_the_parameters_it_passes() {
+    let (tree, errors) = emit_and_run::real_blog()
+        .write(
+            "app/models/algo.rb",
+            "class Algo\n  attr_reader :maker\n\n  def self.register(one)\n    (@all ||= []) << one\n  end\n\n  def self.from(name)\n    Algo.new(name, StringIO.new(name))\n  end\n\n  def initialize(name, maker)\n    @name = name\n    @maker = maker\n  end\n\n  register(new(\"a\", StringIO))\nend\n",
+        )
+        .emit(roundhouse::build_target::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let rbs = std::fs::read_to_string(tree.join("app/models/algo.rbs")).unwrap();
+    assert!(rbs.contains("attr_reader maker: untyped"), "{rbs}");
+}
