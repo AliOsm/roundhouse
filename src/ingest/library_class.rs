@@ -9688,8 +9688,8 @@ fn decided_hook_guard_body<'pr>(stmt: &Node<'pr>, param: &str, in_eval: bool) ->
     Some(if_node.statements().map(|s| flatten_statements(s.as_node())).unwrap_or_default())
 }
 
-/// A callback macro a hook registers on `base`, however it is spelled,
-/// including through `send`.
+/// A callback or `content_security_policy` macro a hook registers on `base`,
+/// however it is spelled, including through `send`.
 fn hook_callback_macro(def: &ruby_prism::DefNode<'_>, param: &str) -> Option<&'static str> {
     struct Finder<'a> {
         param: &'a str,
@@ -9700,11 +9700,19 @@ fn hook_callback_macro(def: &ruby_prism::DefNode<'_>, param: &str) -> Option<&'s
             if self.found.is_none() {
                 let on_param = receiver_is_local(node.receiver(), self.param);
                 let name = constant_id_str(&node.name());
-                let macro_named = |name: &str| CONTROLLER_CALLBACK_MACROS.iter().find(|m| **m == name).copied();
+                let macro_named = |name: &str| {
+                    CONTROLLER_CALLBACK_MACROS
+                        .iter()
+                        .find(|m| **m == name)
+                        .copied()
+                        .or_else(|| {
+                            (name == "content_security_policy").then_some("content_security_policy")
+                        })
+                };
                 self.found = if on_param {
                     macro_named(name)
                 } else {
-                    callback_macro_name(&node.as_node())
+                    included_refusal_macro_name(&node.as_node())
                 };
                 if self.found.is_none()
                     && (on_param || node.receiver().is_none_or(|r| r.as_self_node().is_some()))

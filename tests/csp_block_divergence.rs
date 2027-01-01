@@ -262,6 +262,35 @@ end
 "#,
         ),
         (
+            "refuse-guard-closure-in-numbered-block",
+            BLOCK_GAP,
+            r#"class WidgetsController < ApplicationController
+  flag = 1
+  content_security_policy(if: -> { [1].any? { _1 == flag } }) do |policy|
+    policy.default_src :self
+  end
+
+  def index
+    @name = "hi"
+  end
+end
+"#,
+        ),
+        (
+            "refuse-bare-numbered-param-in-csp-block",
+            BLOCK_GAP,
+            r#"class WidgetsController < ApplicationController
+  content_security_policy do
+    _1.default_src :self
+  end
+
+  def index
+    @name = "hi"
+  end
+end
+"#,
+        ),
+        (
             "refuse-hoisted-lambda-local-closure",
             BLOCK_GAP,
             r#"class WidgetsController < ApplicationController
@@ -485,6 +514,30 @@ end
 end
 "#,
         ),
+        (
+            "concern-self-included-hook-csp",
+            "controller concern `content_security_policy` in a `self.included` hook is not modelled",
+            r#"module CspSetup
+  def self.included(base)
+    base.content_security_policy false
+  end
+end
+"#,
+        ),
+        (
+            "concern-self-included-class-eval-csp",
+            "controller concern `content_security_policy` in a `self.included` hook is not modelled",
+            r#"module CspSetup
+  def self.included(base)
+    base.class_eval do
+      content_security_policy do |policy|
+        policy.default_src :self
+      end
+    end
+  end
+end
+"#,
+        ),
     ];
 
     let controller_src = r#"class WidgetsController < ApplicationController
@@ -568,4 +621,66 @@ end
 
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&out);
+}
+
+#[test]
+fn before_action_guard_closure_is_refused_while_globals_cvars_and_numbered_params_pass() {
+    let refused_stderr = run_futamura_survey(
+        "before-action-guard-closure",
+        &[(
+            "app/controllers/widgets_controller.rb",
+            r#"class WidgetsController < ApplicationController
+  flag = true
+  before_action :mark, if: -> { flag }
+
+  def index
+    @name = "hi"
+  end
+
+  private
+
+  def mark
+    @name = "marked"
+  end
+end
+"#,
+        )],
+    );
+    assert!(
+        refused_stderr.contains("`before_action :mark` `if:`/`unless:` is not a Symbol, a lambda/proc or a literal array of them"),
+        "{refused_stderr}"
+    );
+    assert!(
+        refused_stderr.contains("whole-route: 0 GET action(s) served by the lowered app; 1 left to Rails"),
+        "{refused_stderr}"
+    );
+
+    let allowed_stderr = run_futamura_survey(
+        "before-action-guard-globals-cvars-numbered",
+        &[(
+            "app/controllers/widgets_controller.rb",
+            r#"class WidgetsController < ApplicationController
+  before_action :mark, if: -> { $rollout_enabled && @@guard_enabled && roles.any? { _1 == "admin" } }
+
+  def index
+    @name = "hi"
+  end
+
+  private
+
+  def roles
+    ["admin"]
+  end
+
+  def mark
+    @name = "marked"
+  end
+end
+"#,
+        )],
+    );
+    assert!(
+        allowed_stderr.contains("whole-route: 1 GET action(s) served by the lowered app; 0 left to Rails"),
+        "{allowed_stderr}"
+    );
 }

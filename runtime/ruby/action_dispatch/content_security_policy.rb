@@ -29,10 +29,14 @@ module ActionDispatch
     # Returns the mapped or stringified source list (`Array[String]?`) for a
     # directive, or `nil` when absent.
     #
-    # Known gap: for boolean directives (`upgrade_insecure_requests`,
-    # `block_all_mixed_content`, argless `sandbox`), Rails stores `true` in
-    # `@directives`, whereas this returns `[]` so `[]` stays strictly typed as
-    # `Array[String]?` for callers performing array operations on sources.
+    # Known gaps (to keep `[]` strictly typed as `Array[String]?` for callers
+    # performing array operations on sources):
+    # - Boolean directives (`upgrade_insecure_requests`,
+    #   `block_all_mixed_content`, argless `sandbox`) return `[]` rather than
+    #   Rails' `true`.
+    # - Raw directives passed Symbols (e.g. `require_sri_for :script`,
+    #   `sandbox :allow_scripts`) return stringified elements (`["script"]`)
+    #   rather than Rails' raw Symbols (`[:script]`).
     def [](name)
       i = find_name(name.to_s)
       return nil if i < 0

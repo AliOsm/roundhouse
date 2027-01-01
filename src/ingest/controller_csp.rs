@@ -621,6 +621,15 @@ pub(super) fn check_free_vars(expr: &Expr, bound: &mut HashSet<Symbol>) -> bool 
         }
     }
 
+    fn is_non_local_var(name: &Symbol) -> bool {
+        // Ingest encodes globals (`$rollout`, `$1`, `$~`, `$&`) and class
+        // variables (`@@flag`) as `ExprNode::Var` with their sigil intact.
+        // None of these can be a Ruby local variable, so they are never
+        // captured outer locals.
+        let s = name.as_str();
+        s.starts_with('$') || s.starts_with("@@")
+    }
+
     fn intersect(a: &HashSet<Symbol>, b: &HashSet<Symbol>) -> HashSet<Symbol> {
         a.iter().filter(|k| b.contains(*k)).cloned().collect()
     }
@@ -634,7 +643,7 @@ pub(super) fn check_free_vars(expr: &Expr, bound: &mut HashSet<Symbol>) -> bool 
         | ExprNode::Redo
         | ExprNode::ForwardArgs
         | ExprNode::ForwardKeywords => true,
-        ExprNode::Var { name, .. } => bound.contains(name),
+        ExprNode::Var { name, .. } => is_non_local_var(name) || bound.contains(name),
         ExprNode::Seq { exprs } => exprs.iter().all(|e| check_free_vars(e, bound)),
         ExprNode::Assign { target, value } => {
             if !check_lvalue_subexprs(target, bound) || !check_free_vars(value, bound) {
@@ -647,6 +656,7 @@ pub(super) fn check_free_vars(expr: &Expr, bound: &mut HashSet<Symbol>) -> bool 
         }
         ExprNode::OpAssign { target, op, value } => {
             if let LValue::Var { name, .. } = target
+                && !is_non_local_var(name)
                 && !bound.contains(name)
             {
                 return false;
@@ -906,6 +916,20 @@ pub(super) fn check_free_vars(expr: &Expr, bound: &mut HashSet<Symbol>) -> bool 
             }
             for bl in block_locals {
                 lb.insert(bl.clone());
+            }
+            // Ruby's numbered block parameters (`_1`..`_9`) are kept out of
+            // `Lambda.params` (since `|_1|` is invalid Ruby syntax) and are
+            // implicitly bound inside any nested block with no declared
+            // parameters or block-locals.
+            if params.is_empty()
+                && rest_param.is_none()
+                && extra_params.is_empty()
+                && block_param.is_none()
+                && block_locals.is_empty()
+            {
+                for n in ["_1", "_2", "_3", "_4", "_5", "_6", "_7", "_8", "_9"] {
+                    lb.insert(Symbol::from(n));
+                }
             }
             check_free_vars(body, &mut lb)
         }
@@ -1315,5 +1339,56 @@ mod tests {
         }
         let clean = parse_method_body("policy.default_src :self\nrequest.content_security_policy");
         assert!(!csp_body_shadows(&clean, Some(&p)));
+    }
+
+    #[test]
+    fn check_free_vars_allows_globals_cvars_and_nested_numbered_params_but_refuses_captures() {
+        let globals_and_cvars = parse_method_body(
+            r#"
+            if $rollout.active?(:beta) && @@flag && ("a1" =~ /(\d+)/ && $1 == "1") && $~
+              policy.img_src(*hosts.map { "https://#{_1}" })
+            end
+            "#,
+        );
+        assert!(check_free_vars(&globals_and_cvars, &mut bound_policy()));
+
+        let guard_numbered = parse_method_body("roles.any? { _1.admin? }");
+        assert!(check_free_vars(&guard_numbered, &mut HashSet::default()));
+
+        let guard_globals = parse_method_body("$rollout.active?(:beta) && @@flag");
+        assert!(check_free_vars(&guard_globals, &mut HashSet::default()));
+
+        // Top-level `_1` outside any nested block must NOT pass (guard/CSP bodies are extracted
+        // into method/if position where `_1` is unbound).
+        let bare_numbered_wrapped = "class ProbeController < ApplicationController\n  content_security_policy do\n    _1.default_src :self\n  end\nend\n";
+        let (bare_res, bare_diags) = crate::ingest::prism::scope(|| {
+            super::super::controller::ingest_controller(bare_numbered_wrapped.as_bytes(), "<csp_unit>")
+        });
+        assert!(bare_diags.is_empty(), "diags: {bare_diags:?}");
+        let bare_numbered = bare_res
+            .unwrap()
+            .unwrap()
+            .body
+            .into_iter()
+            .find_map(|item| match item {
+                ControllerBodyItem::Unknown { expr, .. } => match *expr.node {
+                    ExprNode::Send { block: Some(blk), .. } => match *blk.node {
+                        ExprNode::Lambda { body, .. } => Some(body),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("0-param csp block body");
+        assert!(!check_free_vars(&bare_numbered, &mut HashSet::default()));
+
+        // Explicit param disables numbered params, and outer local capture inside a numbered block
+        // is still refused.
+        let numbered_captures_outer = parse_with_outer_local(
+            "outer = 1",
+            "roles.any? { _1.id == outer }",
+        );
+        assert!(!check_free_vars(&numbered_captures_outer, &mut HashSet::default()));
     }
 }

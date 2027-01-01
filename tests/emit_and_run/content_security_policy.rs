@@ -831,3 +831,74 @@ puts dispatch(ConcernMixedController, :scoped).inspect
     let expected = "[nil, \"off\"]\n[\"default-src 'none'\", \"rebuilt\"]\n[\"default-src 'self'; script-src 'self' 'unsafe-eval'\", \"child\"]\n[\"default-src 'self'; script-src 'sha256-narrowed'; frame-ancestors 'none'\", \"scoped\"]\n";
     assert!(run.stdout.ends_with(expected), "{}", run.stdout);
 }
+
+/// Globals (`$...`), class variables (`@@...`), and nested numbered block
+/// parameters (`_1`..`_9`) are allowed in both `before_action` `if:`/`unless:`
+/// guard lambdas and `content_security_policy` blocks/hoisted lambdas.
+#[test]
+fn globals_class_vars_and_numbered_block_params_work_in_guards_and_csp_blocks() {
+    let run = emit_and_run::empty_app()
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+        .write(
+            "app/controllers/flags_controller.rb",
+            r#"class FlagsController < ApplicationController
+  before_action :tag_beta, if: -> { $beta_flag && @@allow_img && role_list.any? { _1 == "admin" } }
+
+  content_security_policy if: -> { $csp_guard_flag && @@allow_img && role_list.any? { _1 == "admin" } } do |policy|
+    policy.default_src :self
+    if $beta_flag && @@allow_img
+      extra = host_list.map { "https://#{_1}" }
+      policy.img_src :self, *extra
+      policy.connect_src :self, -> { host_list.map { "wss://#{_1}" } }
+    end
+  end
+
+  def show
+    render plain: (@beta || "off")
+  end
+
+  private
+
+  def tag_beta
+    @beta = "beta"
+  end
+
+  def role_list
+    params[:admin] == "1" ? ["member", "admin"] : ["member"]
+  end
+
+  def host_list
+    ["a.example", "b.example"]
+  end
+end
+"#,
+        )
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/flags\", to: \"flags#show\"\nend\n")
+        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n")
+        .run_ruby(
+            r##"def get_flags(qs)
+  status, headers, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/flags", "QUERY_STRING" => qs, "rack.input" => StringIO.new(""))
+  text = +""
+  body.each { |part| text << part }
+  [status, headers["content-security-policy"], text]
+end
+
+FlagsController.class_variable_set(:@@allow_img, true)
+$beta_flag = true
+$csp_guard_flag = true
+puts get_flags("admin=1").inspect
+puts get_flags("admin=0").inspect
+$beta_flag = false
+puts get_flags("admin=1").inspect
+$beta_flag = true
+FlagsController.class_variable_set(:@@allow_img, false)
+puts get_flags("admin=1").inspect
+"##,
+        );
+    run.assert_passes();
+    let expected = "[200, \"default-src 'self'; img-src 'self' https://a.example https://b.example; connect-src 'self' wss://a.example wss://b.example\", \"beta\"]\n\
+[200, nil, \"off\"]\n\
+[200, \"default-src 'self'\", \"off\"]\n\
+[200, nil, \"off\"]\n";
+    assert!(run.stdout.ends_with(expected), "got:\n{}\nexpected:\n{}", run.stdout, expected);
+}
