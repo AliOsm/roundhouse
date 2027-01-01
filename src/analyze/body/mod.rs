@@ -4638,6 +4638,15 @@ impl<'a> BodyTyper<'a> {
                 {
                     dispatched = answer;
                 }
+                // Not `Class`, as `Class.new` answers: a value known only to be a class makes an instance of whichever it is.
+                let any_class = |ty: &Ty| matches!(ty, Ty::Class { id, args } if id.0.as_str() == "Class" && args.is_empty());
+                if method.as_str() == "new"
+                    && recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::Const { .. } | ExprNode::SelfRef))
+                    && recv_ty.as_ref().is_some_and(|ty| any_class(ty.peel_nilable()))
+                    && any_class(dispatched.peel_nilable())
+                {
+                    dispatched = Ty::Untyped;
+                }
                 if let Some(rel) = self.coerced_operator(recv_ty.as_ref(), method, args) {
                     dispatched = rel;
                 }

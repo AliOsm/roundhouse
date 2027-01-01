@@ -92,3 +92,16 @@ fn a_target_set_beside_another_value_forwards() {
         .run_ruby("d = Desk.new(DeskManager.new)\nd.strategies(:a, :b)\nraise d.strategies.inspect unless d.strategies == [:a, :b] && d.manager.config.empty?\nputs \"passed\"\n");
     run.assert_passes();
 }
+
+#[test]
+fn a_class_read_from_a_table_makes_an_instance_not_a_class() {
+    let (tree, errors) = emit_and_run::empty_app()
+        .write(
+            "app/models/makers.rb",
+            "class Makers\n  def self.kinds\n    @kinds ||= []\n  end\n\n  def self.table\n    kinds.each_with_object({}) do |kind, found|\n      next unless kind.is_a?(Class)\n\n      found[kind.name] = kind\n    end\n  end\n\n  def self.make(name)\n    table.fetch(name) { raise \"no\" }.new\n  end\n\n  def self.made(name)\n    kind = table[name]\n    kind.new(1)\n  end\nend\n",
+        )
+        .emit(roundhouse::build_target::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let rbs = std::fs::read_to_string(tree.join("app/models/makers.rbs")).unwrap();
+    assert!(rbs.contains("def self.table: () -> Hash[String, Class]") && !rbs.contains("-> Class"), "{rbs}");
+}
