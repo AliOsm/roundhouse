@@ -43,6 +43,7 @@ pub mod persistence;
 pub mod controller_to_library;
 pub mod fixture_to_library;
 pub(crate) mod asset_host;
+mod asset_tags;
 mod importmap_map;
 pub(crate) mod importmap_tags;
 pub mod importmap_to_library;
@@ -602,6 +603,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("view_helper_proxy", &[]),
     ("turbo_stream_forms", &[]),
     ("turbo_assertions", &[]),
+    ("asset_tags", &[]),
     ("importmap_tags", &[]),
     ("importmap_map", &[]),
     ("jbuilder_forms", &[]),
@@ -1225,6 +1227,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("turbo_stream_forms");
     turbo_assertions::apply(app, target);
     ran!("turbo_assertions");
+    diags.extend(asset_tags::apply(app, target));
+    ran!("asset_tags");
     diags.extend(importmap_tags::apply(app));
     ran!("importmap_tags");
     diags.extend(importmap_map::apply(app, target));

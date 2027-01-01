@@ -217,6 +217,8 @@ pub enum ViewHelperKind<'a> {
     SimpleFormat { text: &'a Expr, html_opts: Option<&'a Expr>, wrapper_tag: Symbol },
     /// `<%= stylesheet_link_tag :name [, opts] %>`.
     StylesheetLinkTag { name: &'a Expr, opts: Option<&'a Expr> },
+    /// `stylesheet_link_tag "a", "b"` and `javascript_include_tag`'s, a tag for each.
+    AssetTags { helper: &'static str, sources: &'a [Expr], opts: Option<&'a Expr> },
     /// `<%= content_tag :name, content [, opts] %>`, with no block: the
     /// escaped content's `content_tag_html`, appended as it is.
     ContentTag { name: &'a Expr, content: &'a Expr, opts: Option<&'a Expr> },
@@ -1036,6 +1038,17 @@ pub fn turbo_refresh_tag_form(method: &str, args: &[Expr]) -> Result<(&'static s
     Ok((name, content))
 }
 
+/// The sources written out, and the options Hash behind them.
+fn asset_sources(args: &[Expr]) -> Option<(&[Expr], Option<&Expr>)> {
+    let (sources, opts) = match args.split_last() {
+        Some((last, lead)) if matches!(&*last.node, ExprNode::Hash { .. }) => (lead, Some(last)),
+        _ => (args, None),
+    };
+    // Not one that may be the options (`"a", attrs`), nor a splat of either.
+    let source = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } } | ExprNode::StringInterp { .. }) || matches!(e.ty, Some(crate::ty::Ty::Str));
+    sources.iter().all(source).then_some((sources, opts))
+}
+
 pub fn classify_view_helper<'a>(
     method: &str,
     args: &'a [Expr],
@@ -1123,6 +1136,11 @@ pub fn classify_view_helper<'a>(
             text: &args[0],
             opts: Some(&args[1]),
         }),
+        ("stylesheet_link_tag" | "javascript_include_tag", 2..) if asset_sources(args).is_some_and(|(sources, _)| sources.len() > 1) => {
+            let (sources, opts) = asset_sources(args)?;
+            let helper = if method == "stylesheet_link_tag" { "stylesheet_link_tag" } else { "javascript_include_tag" };
+            Some(ViewHelperKind::AssetTags { helper, sources, opts })
+        }
         ("stylesheet_link_tag", 1) => Some(ViewHelperKind::StylesheetLinkTag {
             name: &args[0],
             opts: None,
