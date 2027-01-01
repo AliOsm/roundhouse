@@ -351,6 +351,10 @@ fn a_callback_that_leaves_early_is_valid_on_strict_targets() {
   before_save -> { return if locked }
   before_update :rename, :look
   before_destroy :stamp
+  before_validation -> { self.rename; return if locked }
+  before_validation { self.note = "valid" }
+  after_validation -> { self.rename; if locked then return else puts("x") end }
+  after_save -> { return name if locked; return name == "x" if note; look }
 
   def rename
     return if locked
@@ -365,15 +369,21 @@ fn a_callback_that_leaves_early_is_valid_on_strict_targets() {
   end
 end
 "#;
-    let child = r#"class Child < ApplicationRecord
+    let child = r#"class Child < Audited
   before_create -> { next false if label == "a"; while label == "b" do return bump end; next bump }
+  before_create -> { [1].each { return }; [1].map { return } }
+  before_create -> { case label when "c" then return else bump end; bump }
+  before_create -> { return if label == "d"; bump if (case label when "e" then 5 else 6 end) == 5 }
+  before_save -> { return }
 
   def bump = 1
 end
 "#;
+    let audited = "class Audited < ApplicationRecord\n  self.abstract_class = true\n  before_save { puts(\"audit\") }\nend\n";
     let files = [
         ("db/schema.rb", SCHEMA),
         ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n"),
+        ("app/models/audited.rb", audited),
         ("app/models/parent.rb", model),
         ("app/models/child.rb", child),
     ];
@@ -398,8 +408,32 @@ end
     let hook = method(&elixir, "parent.ex", "def before_destroy(record) do", "\n  end");
     assert_eq!(hook.trim(), "stamp(record)", "the callback answers the record and its value");
 
-    // Go's helper has no result to return, in a loop neither.
+    // A block that changes the record only through a method it calls does so too.
+    let helper = method(&elixir, "parent.ex", "def _callback_parent_2(record) do", "\n  end");
+    assert!(helper.contains("record = rename(record)") && !helper.contains("nil"), "{helper}");
+    let hook = method(&elixir, "parent.ex", "def before_validation(record) do", "\n  end");
+    assert!(hook.contains("record = _callback_parent_2(record)") && hook.contains("note: \"valid\""), "{hook}");
+    // Each exit answers the record, one that ends in another value too.
+    let helper = method(&elixir, "parent.ex", "def _callback_parent_3(record) do", "\n  end");
+    assert_eq!(helper.lines().filter(|line| line.trim() == "record").count(), 2, "{helper}");
+
+    // The parent's callbacks do not run there yet: that is reported, and not left out.
+    let hook = method(&elixir, "child.ex", "def before_save(record) do", "\n  end");
+    assert!(hook.contains("Super"), "{hook}");
+
+    // Go's helper has no result to return, in a loop neither. A closure in it has one.
     let go = roundhouse::emit::go::emit(&app);
     let helper = method(&go, "child.go", "CallbackChild0() {", "\n}\n\nfunc ");
     assert!(helper.contains("for ") && !helper.contains("return "), "{helper}");
+    for name in ["CallbackChild1() {", "CallbackChild2() {"] {
+        let helper = method(&go, "child.go", name, "\n}\n\nfunc ");
+        assert!(helper.lines().all(|line| line.trim() != "return") && !helper.contains("append(out, return"), "{helper}");
+        assert!(!helper.contains("return self.Bump"), "{helper}");
+    }
+    // A `case` read as a value answers it, in a method with no result too.
+    let helper = method(&go, "child.go", "CallbackChild3() {", "\n}\n\nfunc ");
+    assert!(helper.contains("return 5"), "{helper}");
+    // A column's value is no statement there.
+    let helper = method(&go, "parent.go", "CallbackParent4() {", "\n}\n\nfunc ");
+    assert!(helper.contains("self.Look()") && helper.lines().all(|line| !line.trim().starts_with("self.Name")), "{helper}");
 }

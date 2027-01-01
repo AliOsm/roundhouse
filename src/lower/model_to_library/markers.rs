@@ -2771,6 +2771,9 @@ pub(crate) fn model_chain_defines_hook(models: &[Model], class: &crate::ident::C
     false
 }
 
+/// Starts the name of the method a callback's block was moved to.
+pub(crate) const BLOCK_CALLBACK_PREFIX: &str = "_callback_";
+
 /// The hooks the runtime fires, which a subclass's override has to chain to its parent's with `super`.
 pub(crate) const RUNTIME_CALLBACK_HOOKS: &[&str] = &[
     "after_initialize",

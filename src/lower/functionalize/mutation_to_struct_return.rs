@@ -46,6 +46,7 @@ use crate::dialect::{MethodDef, MethodReceiver};
 use crate::expr::{ArrayStyle, Expr, ExprNode, LValue, Literal};
 use crate::ident::{Symbol, VarId};
 use crate::span::Span;
+use crate::ty::Ty;
 
 const RECORD: &str = "record";
 
@@ -154,10 +155,11 @@ pub fn compute_registry(methods: &[MethodDef]) -> Registry {
                 }
             }
             // A callback hook runs several callbacks: any of them may change
-            // the record, not only the last. Nothing else is classified by a
-            // call in the middle of its body. Nobody reads a hook's value, so
-            // it answers the record alone whatever its last callback does.
-            if is_callback_hook(&name)
+            // the record, not only the last, and so may any call in a block
+            // moved to a method of its own. Nothing else is classified by a
+            // call in the middle of its body. Nobody reads the value of these,
+            // so they answer the record alone whatever they end in.
+            if runs_callbacks(m)
                 && should_thread(m)
                 && !reg.dual_return.contains(&name)
                 && !reg.record_returning.contains(&name)
@@ -175,8 +177,15 @@ pub fn compute_registry(methods: &[MethodDef]) -> Registry {
     reg
 }
 
-fn is_callback_hook(name: &str) -> bool {
-    crate::lower::model_to_library::RUNTIME_CALLBACK_HOOKS.contains(&name)
+/// A lifecycle hook, or the method a callback's block was moved to.
+fn runs_callbacks(m: &MethodDef) -> bool {
+    use crate::lower::model_to_library::{BLOCK_CALLBACK_PREFIX, RUNTIME_CALLBACK_HOOKS};
+    let name = m.name.as_str();
+    // Not by the prefix alone: a controller's own `_callback_allowed` answers a value.
+    let numbered = || name.rsplit('_').next().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let answers_nothing = || matches!(&m.signature, Some(Ty::Fn(f)) if matches!(*f.ret, Ty::Nil));
+    RUNTIME_CALLBACK_HOOKS.contains(&name)
+        || (m.name_span.is_synthetic() && name.starts_with(BLOCK_CALLBACK_PREFIX) && numbered() && answers_nothing())
 }
 
 fn calls_super(e: &Expr) -> bool {
@@ -366,20 +375,76 @@ fn tail_nil_to_record(e: &Expr) -> Expr {
     }
 }
 
+/// Make every exit of a body's tail answer `record`: what it ends in runs
+/// first, unless that is the record already.
+fn tail_to_record(e: &Expr) -> Expr {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Nil } => var(RECORD),
+        ExprNode::Seq { exprs } => {
+            let mut exprs = exprs.clone();
+            let last = exprs.pop();
+            exprs.push(last.map_or_else(|| var(RECORD), |last| tail_to_record(&last)));
+            syn(ExprNode::Seq { exprs })
+        }
+        ExprNode::If { cond, then_branch, else_branch } => syn(ExprNode::If {
+            cond: cond.clone(),
+            then_branch: tail_to_record(then_branch),
+            else_branch: tail_to_record(else_branch),
+        }),
+        ExprNode::Case { .. } | ExprNode::BeginRescue { .. } => {
+            let mut e = e.clone();
+            match &mut *e.node {
+                ExprNode::Case { arms, .. } => arms.iter_mut().for_each(|arm| arm.body = tail_to_record(&arm.body)),
+                ExprNode::BeginRescue { body, rescues, else_branch, .. } => {
+                    *body = tail_to_record(body);
+                    rescues.iter_mut().for_each(|rescue| rescue.body = tail_to_record(&rescue.body));
+                    if let Some(tail) = else_branch {
+                        **tail = tail_to_record(tail);
+                    }
+                }
+                _ => {}
+            }
+            e
+        }
+        ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str() == RECORD => e.clone(),
+        ExprNode::Return { .. } | ExprNode::Raise { .. } => e.clone(),
+        // A loop's helper answers the record itself.
+        ExprNode::Send { recv: None, method, .. } if method.as_str().ends_with("__loop") => e.clone(),
+        _ if is_record_var(e) => e.clone(),
+        _ => syn(ExprNode::Seq { exprs: vec![e.clone(), var(RECORD)] }),
+    }
+}
+
 fn should_thread(m: &MethodDef) -> bool {
     // `initialize` is the constructor (emitted as `new`), not a mutator.
     if m.name.as_str() == "initialize" {
         return false;
     }
     // Must touch instance state (`@ivar` or `self`), and stay in coverage.
-    // A hook does by the callbacks it calls, `self.` or not; one with a
-    // `super` is left alone, or the unsupported call would go unreported.
-    (touches_self(&m.body) || (is_callback_hook(m.name.as_str()) && !calls_super(&m.body))) && !has_nested_mutation_or_loop(&m.body)
+    // A hook does by the callbacks it calls, `self.` or not.
+    (touches_self(&m.body) || runs_callbacks(m)) && !has_nested_mutation_or_loop(&m.body)
+}
+
+/// `rewrite_expr` drops a `super`, which only a constructor can do without:
+/// a hook's stays ahead of its body, for the emitter to report. Its parent's
+/// callbacks would be skipped with no word of it.
+fn rewrite_body(m: &MethodDef) -> Expr {
+    let body = rewrite_expr(&m.body);
+    if !runs_callbacks(m) || !calls_super(&m.body) || calls_super(&body) {
+        return body;
+    }
+    let parent = syn(ExprNode::Super { args: Some(Vec::new()), block: None });
+    let mut stmts = vec![parent];
+    match &*body.node {
+        ExprNode::Seq { exprs } => stmts.extend(exprs.iter().cloned()),
+        _ => stmts.push(body),
+    }
+    syn(ExprNode::Seq { exprs: stmts })
 }
 
 fn rewrite(mut m: MethodDef, reg: &Registry) -> MethodDef {
-    let writes = mutates_record(&m.body) || (is_callback_hook(m.name.as_str()) && reg.is_record_returning(m.name.as_str()));
-    let body = rewrite_expr(&m.body);
+    let writes = mutates_record(&m.body) || (runs_callbacks(&m) && reg.is_record_returning(m.name.as_str()));
+    let body = rewrite_body(&m);
     // Rebind self-calls to record-threading methods: a bare `validate`
     // statement becomes `record = validate(record)` so the mutation is
     // carried forward (a self-call's return is otherwise discarded).
@@ -405,7 +470,7 @@ fn rewrite(mut m: MethodDef, reg: &Registry) -> MethodDef {
 /// `return v` becomes `return {record, v}` and the trailing value `v`
 /// becomes `{record, v}`. Callers destructure the tuple.
 fn rewrite_dual_return(mut m: MethodDef, reg: &Registry) -> MethodDef {
-    let body = rewrite_expr(&m.body);
+    let body = rewrite_body(&m);
     // A method whose TAIL is itself a dual self-call (`update`'s trailing
     // `save`) already produces the `{record, value}` tuple — thread the
     // preceding mutations, then return that call as-is (the emitter
@@ -1122,7 +1187,7 @@ fn append_record_return(body: Expr) -> Expr {
                 // returns) — it's the terminal value, so don't append: both
                 // branches yield record, a missing `else` too. (Constructor-
                 // with-loop: `if is_nil(other) do record else …__loop(record,…) end`.)
-                Some(e) if is_guard_if(e) => return tail_nil_to_record(&body),
+                Some(e) if is_guard_if(e) => return tail_to_record(&body),
                 // Drop a trailing `nil` or a bare local-var read: in a
                 // threaded mutator the method's own return value is
                 // superseded by `record` (e.g. `[]=` returns the assigned

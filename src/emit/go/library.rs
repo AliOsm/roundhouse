@@ -1211,6 +1211,7 @@ fn emit_method(
         in_module_singleton: false,
         self_methods: Some(std::rc::Rc::clone(self_methods)),
         return_ty,
+        closure_return: None,
         is_ar_class,
         current_pkg: "v2",
     };
@@ -1807,6 +1808,7 @@ fn emit_module_singleton_method(class_name: &str, m: &MethodDef) -> String {
         // in the self-method registry.
         self_methods: None,
         return_ty,
+        closure_return: None,
         // Module-singletons (ActiveRecord, ApplicationCable, …) are
         // not AR-instance classes — Q1 dispatch peepholes don't fire.
         is_ar_class: false,
