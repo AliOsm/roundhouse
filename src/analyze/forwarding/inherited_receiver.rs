@@ -97,9 +97,16 @@ pub(super) fn scalar_lookup_changing_methods(
                     break;
                 }
                 for method in class.methods() {
+                    if is_core_lifecycle_callback(method.name.as_str()) || method.name.as_str() == "method_missing" {
+                        dynamic_scalar = true;
+                        break;
+                    }
                     if method.receiver == MethodReceiver::Instance && context.app_methods.contains(&method.name) {
                         out.insert(method.name.clone());
                     }
+                }
+                if dynamic_scalar {
+                    break;
                 }
             }
         }
@@ -292,13 +299,32 @@ fn core_answers(app: &App, index: &SourceContractIndex<'_>, context: &Constructo
         })
 }
 
+/// Ruby lifecycle hooks whose definition on a reopened core/scalar class or a
+/// mixin applied to `CLASS_ANCESTORS` can trigger arbitrary method definitions
+/// whenever another method is added, aliased, or mixed in.
+fn is_core_lifecycle_callback(name: &str) -> bool {
+    matches!(
+        name,
+        "method_added" | "singleton_method_added"
+            | "method_removed" | "singleton_method_removed"
+            | "method_undefined" | "singleton_method_undefined"
+            | "included" | "extended" | "prepended"
+            | "append_features" | "prepend_features" | "extend_object"
+            | "inherited"
+    )
+}
+
 /// Whether reopening a core class (`Object`, `Module`, `Class`, `Kernel`, `BasicObject`)
 /// directly in source provably leaves `name` and `method_missing` intact.
 fn core_reopening_preserves_method(app: &App, class: &LibraryClass, name: &Symbol) -> bool {
     if !class.conditional_definitions.is_empty() {
         return false;
     }
-    if class.methods().any(|m| m.name == *name || m.name.as_str() == "method_missing") {
+    if class.methods().any(|m| {
+        m.name == *name
+            || m.name.as_str() == "method_missing"
+            || is_core_lifecycle_callback(m.name.as_str())
+    }) {
         return false;
     }
     for inc in class.includes() {
@@ -317,23 +343,82 @@ fn core_reopening_preserves_method(app: &App, class: &LibraryClass, name: &Symbo
     !touched_names.contains(name)
 }
 
-/// Resolve a constant spelling `raw` lexically inside `enclosing` against known
-/// `app.library_classes` module names.
-fn resolve_module_name(app: &App, enclosing: Option<&str>, raw: &str) -> String {
-    if let Some(rooted) = raw.strip_prefix("::") {
-        return rooted.to_string();
+/// Compute the enclosing namespace prefixes actually opened by `lc`, matching Ruby's
+/// lexical lookup (`LexicalScope::for_library_class`): `module Scope::Outer` opens
+/// `Scope::Outer` without opening `Scope`. Returns `None` if duplicate segments make
+/// `unopened_name_segments` ambiguous so callers inspect all prefixes conservatively.
+fn opened_prefixes(lc: &LibraryClass) -> Option<Vec<String>> {
+    let full = lc.name.0.as_str().trim_start_matches("::");
+    if full.is_empty() {
+        return Some(Vec::new());
     }
-    if let Some(owner) = enclosing {
-        let mut scope = owner.trim_start_matches("::");
-        while !scope.is_empty() {
-            let candidate = format!("{scope}::{raw}");
-            if app.library_classes.iter().any(|lc| lc.name.0.as_str().trim_start_matches("::") == candidate) {
-                return candidate;
-            }
-            scope = scope.rsplit_once("::").map_or("", |(prefix, _)| prefix);
+    let segs: Vec<&str> = full.split("::").collect();
+    if segs.len() == 1 {
+        return Some(vec![full.to_string()]);
+    }
+    let mut distinct = HashSet::default();
+    if segs.iter().any(|s| !distinct.insert(*s)) {
+        return None;
+    }
+    let mut opened = Vec::with_capacity(segs.len());
+    for i in 1..segs.len() {
+        if !lc.unopened_name_segments.iter().any(|u| u.as_str() == segs[i]) {
+            opened.push(segs[..i].join("::"));
         }
     }
-    raw.to_string()
+    opened.push(full.to_string());
+    Some(opened)
+}
+
+/// Resolve a constant spelling `raw` lexically inside `enclosing_lc` against known
+/// `app.library_classes` module names.
+/// When `may_be_rooted` is true (used for `lc.includes()`, where ingest strips a
+/// leading `::` from `include ::Helper`), returns both the lexical resolution and
+/// any distinct top-level `::raw` module so neither can slip past inspection.
+fn resolve_module_candidates(
+    app: &App,
+    enclosing_lc: Option<&LibraryClass>,
+    raw: &str,
+    may_be_rooted: bool,
+) -> Vec<String> {
+    if let Some(rooted) = raw.strip_prefix("::") {
+        return vec![rooted.to_string()];
+    }
+    let has_module = |name: &str| {
+        app.library_classes
+            .iter()
+            .any(|lc| lc.name.0.as_str().trim_start_matches("::") == name)
+    };
+    let mut out = Vec::new();
+    if let Some(lc) = enclosing_lc {
+        match opened_prefixes(lc) {
+            Some(prefixes) => {
+                for prefix in prefixes.into_iter().rev() {
+                    let candidate = format!("{prefix}::{raw}");
+                    if has_module(&candidate) {
+                        out.push(candidate);
+                        break;
+                    }
+                }
+            }
+            None => {
+                // Duplicate segment names in `lc.name`: conservatively include every
+                // matching prefix candidate so we cannot pick the wrong sibling.
+                let mut scope = lc.name.0.as_str().trim_start_matches("::");
+                while !scope.is_empty() {
+                    let candidate = format!("{scope}::{raw}");
+                    if has_module(&candidate) && !out.iter().any(|c| c == &candidate) {
+                        out.push(candidate);
+                    }
+                    scope = scope.rsplit_once("::").map_or("", |(prefix, _)| prefix);
+                }
+            }
+        }
+    }
+    if out.is_empty() || (may_be_rooted && has_module(raw) && !out.iter().any(|c| c == raw)) {
+        out.push(raw.to_string());
+    }
+    out
 }
 
 /// Returns `Some(defined_methods)` iff mixing `module_name` (via `include` or `prepend`)
@@ -390,13 +475,15 @@ fn known_mixin_methods(
             for (receiver, name) in pruned {
                 match receiver {
                     MethodReceiver::Instance => {
-                        if name.as_str() == "method_missing" {
+                        if name.as_str() == "method_missing"
+                            || (check_class_methods && is_core_lifecycle_callback(name.as_str()))
+                        {
                             return None;
                         }
                         defined.insert(name.clone());
                     }
                     MethodReceiver::Class if check_class_methods => {
-                        if name.as_str() == "method_missing" {
+                        if name.as_str() == "method_missing" || is_core_lifecycle_callback(name.as_str()) {
                             return None;
                         }
                         defined.insert(name.clone());
@@ -410,7 +497,9 @@ fn known_mixin_methods(
             for method in lc.methods() {
                 match method.receiver {
                     MethodReceiver::Instance => {
-                        if method.name.as_str() == "method_missing" {
+                        if method.name.as_str() == "method_missing"
+                            || (check_class_methods && is_core_lifecycle_callback(method.name.as_str()))
+                        {
                             return None;
                         }
                         defined.insert(method.name.clone());
@@ -436,7 +525,7 @@ fn known_mixin_methods(
                                 .all(|expr| {
                                     hook_body_preserves_instance_methods(
                                         app,
-                                        &cur,
+                                        lc,
                                         expr,
                                         check_class_methods,
                                         &mut queue,
@@ -448,7 +537,10 @@ fn known_mixin_methods(
                             }
                         }
                         if check_class_methods {
-                            if mname == "method_missing" {
+                            if mname == "method_missing"
+                                || (is_core_lifecycle_callback(mname)
+                                    && !matches!(mname, "included" | "append_features" | "prepended" | "prepend_features"))
+                            {
                                 return None;
                             }
                             defined.insert(method.name.clone());
@@ -457,11 +549,12 @@ fn known_mixin_methods(
                 }
             }
             for inc in lc.includes() {
-                let target = resolve_module_name(app, Some(&cur), inc.0.as_str());
-                queue.push((target, false));
+                for target in resolve_module_candidates(app, Some(lc), inc.0.as_str(), true) {
+                    queue.push((target, false));
+                }
             }
             for call in lc.calls() {
-                if !check_module_body_call(app, &cur, call, &mut queue, &mut defined) {
+                if !check_module_body_call(app, lc, call, &mut queue, &mut defined) {
                     return None;
                 }
             }
@@ -488,7 +581,7 @@ fn known_mixin_methods(
 /// Inspect a single class-body call inside a candidate mixin module.
 fn check_module_body_call(
     app: &App,
-    cur: &str,
+    enclosing_lc: &LibraryClass,
     call: &Expr,
     queue: &mut Vec<(String, bool)>,
     defined: &mut HashSet<Symbol>,
@@ -511,7 +604,9 @@ fn check_module_body_call(
                     }
                     for arg in args {
                         let Some(raw) = spelling(arg) else { return false };
-                        queue.push((resolve_module_name(app, Some(cur), &raw), false));
+                        for target in resolve_module_candidates(app, Some(enclosing_lc), &raw, false) {
+                            queue.push((target, false));
+                        }
                     }
                     true
                 }
@@ -635,7 +730,7 @@ fn extended_target_has_no_hook(app: &App, module_name: &str) -> bool {
         for call in lc.calls() {
             let mut dummy_queue = Vec::new();
             let mut dummy_defined = HashSet::default();
-            if !check_module_body_call(app, target, call, &mut dummy_queue, &mut dummy_defined)
+            if !check_module_body_call(app, lc, call, &mut dummy_queue, &mut dummy_defined)
                 || !dummy_queue.is_empty()
             {
                 return false;
@@ -645,13 +740,82 @@ fn extended_target_has_no_hook(app: &App, module_name: &str) -> bool {
     true
 }
 
-/// Verify a transitively included module's `self.included(base)` / `self.prepended(base)`
-/// hook expression does not define arbitrary instance methods on `base` (recording any literal
-/// `attr_*`/`mattr_*`/`thread_mattr_*` names into `defined`, verifying `extended` callbacks on
-/// every `extend` target, and queuing extended modules when `check_class_methods` is set).
+/// Whether `expr` is a pure container expression suitable as the receiver of
+/// `Collection << base` / `Collection.push(base)` inside a transitive `self.included`
+/// hook (a constant, ivar/cvar, or a zero-arg pure attr/mattr class reader on a known module).
+fn is_pure_collection_expr(app: &App, enclosing_lc: &LibraryClass, expr: &Expr) -> bool {
+    if expr.diagnostic().is_some() || expr.nested_def().is_some() {
+        return false;
+    }
+    match &*expr.node {
+        ExprNode::Const { .. } | ExprNode::Ivar { .. } | ExprNode::Var { .. } => true,
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. } if args.is_empty() => {
+            let targets: Vec<String> = if matches!(&*r.node, ExprNode::SelfRef) {
+                vec![enclosing_lc.name.0.as_str().trim_start_matches("::").to_string()]
+            } else if let Some(raw) = spelling(r) {
+                resolve_module_candidates(app, Some(enclosing_lc), &raw, false)
+            } else {
+                return false;
+            };
+            let reader_name = method.as_str();
+            !targets.is_empty()
+                && targets.iter().all(|target| {
+                    let decls: Vec<&LibraryClass> = app
+                        .library_classes
+                        .iter()
+                        .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == target.as_str())
+                        .collect();
+                    if decls.is_empty() || decls.iter().any(|lc| !lc.conditional_definitions.is_empty()) {
+                        return false;
+                    }
+                    let mut saw_pure_reader = false;
+                    for lc in decls {
+                        for m in lc.methods() {
+                            if m.receiver == MethodReceiver::Class && m.name.as_str() == reader_name {
+                                let pure_body = m.params.is_empty()
+                                    && matches!(
+                                        &*m.body.node,
+                                        ExprNode::Var { .. }
+                                            | ExprNode::Ivar { .. }
+                                            | ExprNode::Const { .. }
+                                            | ExprNode::Lit { .. }
+                                    );
+                                if !pure_body {
+                                    return false;
+                                }
+                                saw_pure_reader = true;
+                            }
+                        }
+                        for call in lc.calls() {
+                            if let ExprNode::Send { recv: None, method: cm, args: cargs, block: None, .. } = &*call.node
+                                && matches!(
+                                    cm.as_str(),
+                                    "mattr_reader" | "mattr_accessor" | "cattr_reader" | "cattr_accessor"
+                                        | "thread_mattr_reader" | "thread_mattr_accessor"
+                                        | "thread_cattr_reader" | "thread_cattr_accessor"
+                                )
+                                && cargs.iter().any(|a| literal_method_name(a) == Some(reader_name))
+                            {
+                                saw_pure_reader = true;
+                            }
+                        }
+                    }
+                    saw_pure_reader
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Strictly allowlist-verify a transitively included module's `self.included(base)` /
+/// `self.prepended(base)` hook expression. Accepts only side-effect-free values,
+/// literal `attr_*`/`mattr_*`/`thread_mattr_*` declarations (recorded into `defined`),
+/// `base.extend KnownModule` (with `extended_target_has_no_hook` checked), and
+/// pure collection registration (`Module.to_freeze << base`). Any unresolved or
+/// helper call (e.g. `install(base)`) is refused.
 fn hook_body_preserves_instance_methods(
     app: &App,
-    cur: &str,
+    enclosing_lc: &LibraryClass,
     expr: &Expr,
     check_class_methods: bool,
     queue: &mut Vec<(String, bool)>,
@@ -661,10 +825,27 @@ fn hook_body_preserves_instance_methods(
         return false;
     }
     match &*expr.node {
-        // Bound method references (`&base.method(:class_eval)`) can invoke lookup-changing
-        // primitives when passed to `.tap` / iterators without appearing as direct `Send`s.
-        ExprNode::MethodRef { .. } => return false,
-        ExprNode::Send { method, args, block, .. } => {
+        ExprNode::Lit { .. } | ExprNode::Const { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef => true,
+        ExprNode::Array { elements, .. } => elements
+            .iter()
+            .all(|e| hook_body_preserves_instance_methods(app, enclosing_lc, e, check_class_methods, queue, defined)),
+        ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| {
+            hook_body_preserves_instance_methods(app, enclosing_lc, k, check_class_methods, queue, defined)
+                && hook_body_preserves_instance_methods(app, enclosing_lc, v, check_class_methods, queue, defined)
+        }),
+        ExprNode::Seq { exprs } => exprs
+            .iter()
+            .all(|e| hook_body_preserves_instance_methods(app, enclosing_lc, e, check_class_methods, queue, defined)),
+        ExprNode::If { cond, then_branch, else_branch } => {
+            hook_body_preserves_instance_methods(app, enclosing_lc, cond, check_class_methods, queue, defined)
+                && hook_body_preserves_instance_methods(app, enclosing_lc, then_branch, check_class_methods, queue, defined)
+                && hook_body_preserves_instance_methods(app, enclosing_lc, else_branch, check_class_methods, queue, defined)
+        }
+        ExprNode::BoolOp { left, right, .. } => {
+            hook_body_preserves_instance_methods(app, enclosing_lc, left, check_class_methods, queue, defined)
+                && hook_body_preserves_instance_methods(app, enclosing_lc, right, check_class_methods, queue, defined)
+        }
+        ExprNode::Send { recv, method, args, block: None, .. } => {
             let m = method.as_str();
             if matches!(
                 m,
@@ -674,43 +855,42 @@ fn hook_body_preserves_instance_methods(
                     | "thread_mattr_reader" | "thread_mattr_writer" | "thread_mattr_accessor"
                     | "thread_cattr_reader" | "thread_cattr_writer" | "thread_cattr_accessor"
             ) {
-                if block.is_some() || !record_attr_names(m, args, defined) {
-                    return false;
-                }
+                let recv_ok = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::Var { .. } | ExprNode::SelfRef));
+                recv_ok
+                    && record_attr_names(m, args, defined)
+                    && args
+                        .iter()
+                        .all(|a| hook_body_preserves_instance_methods(app, enclosing_lc, a, check_class_methods, queue, defined))
             } else if m == "extend" {
-                if block.is_some() || args.is_empty() {
+                let recv_ok = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::Var { .. } | ExprNode::SelfRef));
+                if !recv_ok || args.is_empty() {
                     return false;
                 }
                 for arg in args {
                     let Some(raw) = spelling(arg) else { return false };
-                    let resolved = resolve_module_name(app, Some(cur), &raw);
-                    if !extended_target_has_no_hook(app, &resolved) {
+                    let candidates = resolve_module_candidates(app, Some(enclosing_lc), &raw, false);
+                    if candidates.is_empty() {
                         return false;
                     }
-                    if check_class_methods {
-                        queue.push((resolved, false));
+                    for resolved in candidates {
+                        if !extended_target_has_no_hook(app, &resolved) {
+                            return false;
+                        }
+                        if check_class_methods {
+                            queue.push((resolved, false));
+                        }
                     }
                 }
-            } else if lookup_primitive(m)
-                || matches!(
-                    m,
-                    "private" | "public" | "protected" | "module_function" | "eval"
-                        | "send" | "public_send" | "__send__" | "refine" | "using"
-                        | "method" | "public_method" | "instance_method"
-                )
-            {
-                return false;
+                true
+            } else if matches!(m, "<<" | "push" | "add") && args.len() == 1 {
+                recv.as_ref().is_some_and(|r| is_pure_collection_expr(app, enclosing_lc, r))
+                    && hook_body_preserves_instance_methods(app, enclosing_lc, &args[0], check_class_methods, queue, defined)
+            } else {
+                false
             }
         }
-        _ => {}
+        _ => false,
     }
-    let mut ok = true;
-    expr.node.for_each_child(&mut |child| {
-        if ok && !hook_body_preserves_instance_methods(app, cur, child, check_class_methods, queue, defined) {
-            ok = false;
-        }
-    });
-    ok
 }
 
 /// Inspect a direct class-body call on an explicitly reopened core/scalar class

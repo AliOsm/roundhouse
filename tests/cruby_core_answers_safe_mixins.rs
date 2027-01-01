@@ -514,4 +514,140 @@ end
         )
         .emit(BuildTarget::Ruby);
     assert_refused("lambda extra_params default capturing owner = Module", &lambda_default_errors);
+
+    // 14a. Core reopening defining `def self.method_added` + `alias_method` must refuse.
+    let (_, class_method_added_errors) = base_component_fixture()
+        .write(
+            "app/lib/class_method_added_hijack.rb",
+            r#"class Class
+  def self.method_added(id)
+    class_eval("def name; 'callback'; end") if id == :marker
+  end
+  alias_method :marker, :name
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("class Class; def self.method_added + alias_method", &class_method_added_errors);
+
+    // 14b. Core reopening defining instance `def method_added` + `alias_method` must refuse.
+    let (_, inst_method_added_errors) = base_component_fixture()
+        .write(
+            "app/lib/inst_method_added_hijack.rb",
+            r#"class Class
+  def method_added(method_name)
+    class_eval("def name; self; end") if method_name == :safe_alias
+  end
+  alias_method :safe_alias, :name
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("class Class; def method_added + alias_method", &inst_method_added_errors);
+
+    // 15. Transitive hook delegating mutation to an unresolved helper `install(base)` must refuse.
+    let (_, delegated_hook_errors) = base_component_fixture()
+        .write(
+            "app/lib/delegated_hook_hijack.rb",
+            r#"module DelegatedHookHelper
+  def self.included(base)
+    install(base)
+  end
+
+  def self.install(base)
+    base.class_eval("def name; self; end")
+  end
+end
+
+module DelegatedHookWrapper
+  include DelegatedHookHelper
+
+  def unrelated
+    1
+  end
+end
+
+class DelegatedHookInstaller
+  def apply
+    Module.prepend(DelegatedHookWrapper)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("transitive self.included delegating to install(base)", &delegated_hook_errors);
+
+    // 16. Compact declaration `module Scope::Outer; include LexicalHelper; end` must not
+    //     resolve `LexicalHelper` to unopened `Scope::LexicalHelper` over top-level `::LexicalHelper`.
+    let (_, compact_scope_errors) = base_component_fixture()
+        .write(
+            "app/lib/compact_scope_hijack.rb",
+            r#"module LexicalHelper
+  def name
+    self
+  end
+end
+
+module CompactScope
+  module LexicalHelper
+    def harmless
+      1
+    end
+  end
+end
+
+module CompactScope::Outer
+  include LexicalHelper
+
+  def ok
+    :ok
+  end
+end
+
+class CompactScopeInstaller
+  def apply
+    Module.prepend(CompactScope::Outer)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("compact module Scope::Outer include ::LexicalHelper", &compact_scope_errors);
+
+    // 17. Nested declaration `module NestedScope; module Outer; include ::RootedHelper; end; end`
+    //     must still inspect top-level `::RootedHelper` even when `NestedScope::RootedHelper` exists.
+    let (_, rooted_include_errors) = base_component_fixture()
+        .write(
+            "app/lib/rooted_include_hijack.rb",
+            r#"module RootedHelper
+  def name
+    self
+  end
+end
+
+module NestedScope
+  module RootedHelper
+    def harmless
+      1
+    end
+  end
+
+  module Outer
+    include ::RootedHelper
+
+    def ok
+      :ok
+    end
+  end
+end
+
+class RootedIncludeInstaller
+  def apply
+    Module.prepend(NestedScope::Outer)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("nested module include ::RootedHelper with lexical shadow", &rooted_include_errors);
 }

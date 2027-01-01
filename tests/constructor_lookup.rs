@@ -731,7 +731,16 @@ fn an_inherited_hook_that_reads_the_class_s_name_leaves_its_constructor_known() 
         assert!(refused(named, &format!("{core}\n---\n"), "name"), "{what}");
     }
     let names = "module Names\n  def label = 1\nend\n\n";
-    for call in ["Class.include(Names)", "Object.class_eval { def tag = 1 }", "::Module.send(:include, Names)", "Kernel.singleton_class.prepend(Names)", "Class.method(:include).call(Names)", "[Names].each(&Class.method(:include))", "Kernel.eval(\"class Class; end\")", "(klass = Class; klass.include(Names))"] {
+    for call in ["Class.include(Names)", "::Module.send(:include, Names)"] {
+        let boot = format!("{names}class Boot\n  def self.run = {call}\nend\n\n---\n");
+        assert!(!refused(named, &boot, "name"), "known safe mixin without `name`: {call}");
+    }
+    let names_overriding = "module NamesWithName\n  def name = \"hijacked\"\nend\n\n";
+    for call in ["Class.include(NamesWithName)", "::Module.send(:include, NamesWithName)"] {
+        let boot = format!("{names_overriding}class Boot\n  def self.run = {call}\nend\n\n---\n");
+        assert!(refused(named, &boot, "name"), "known mixin overriding `name`: {call}");
+    }
+    for call in ["Class.include(UnknownNames)", "::Module.send(:include, UnknownNames)", "Object.class_eval { def tag = 1 }", "Kernel.singleton_class.prepend(Names)", "Class.method(:include).call(Names)", "[Names].each(&Class.method(:include))", "Kernel.eval(\"class Class; end\")", "(klass = Class; klass.include(Names))"] {
         let boot = format!("{names}class Boot\n  def self.run = {call}\nend\n\n---\n");
         assert!(refused(named, &boot, "name"), "{call}");
     }
