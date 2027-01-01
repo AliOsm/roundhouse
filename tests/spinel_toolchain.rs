@@ -283,6 +283,10 @@ mod jbuilder_forms;
 mod propshaft_tags_app;
 #[path = "spinel_toolchain/propshaft_tags.rs"]
 mod propshaft_tags;
+#[path = "support/solid_cache_app.rs"]
+mod solid_cache_app;
+#[path = "spinel_toolchain/solid_cache.rs"]
+mod solid_cache;
 #[path = "support/command_argument_parens_app.rs"]
 mod command_argument_parens_app;
 #[path = "spinel_toolchain/command_argument_parens.rs"]
