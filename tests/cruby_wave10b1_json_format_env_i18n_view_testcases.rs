@@ -62,6 +62,27 @@ raise "I18n::Config#locale failed: #{cfg.locale.inspect}" unless cfg.locale == :
 raise "I18n::Config#enforce_available_locales failed" unless cfg.enforce_available_locales == true
 cfg.locale = :en
 raise "I18n::Config#locale= failed: #{I18n.locale.inspect}" unless I18n.locale == :en
+prev_enforce = I18n.enforce_available_locales
+I18n.enforce_available_locales = false
+begin
+  retained = I18n.config
+  I18n.locale = :fr
+  raise "retained active I18n.config did not reflect I18n.locale=: #{retained.locale.inspect}" unless retained.locale == :fr
+  inactive = I18n::Config.new
+  inactive.locale = :de
+  raise "inactive config locale= mutated active I18n.locale: #{I18n.locale.inspect}" unless I18n.locale == :fr
+  raise "inactive config did not retain its own locale: #{inactive.locale.inspect}" unless inactive.locale == :de
+  inactive.locale = nil
+  raise "inactive config locale= nil mutated active I18n.locale: #{I18n.locale.inspect}" unless I18n.locale == :fr
+  I18n.config = I18n::Config.new
+  I18n.locale = :es
+  raise "saved config should preserve :fr: #{retained.locale.inspect}" unless retained.locale == :fr
+  I18n.config = retained
+  raise "restoring saved config should restore :fr: #{I18n.locale.inspect}" unless I18n.locale == :fr
+  I18n.locale = :en
+ensure
+  I18n.enforce_available_locales = prev_enforce
+end
 translated = I18n.config.backend.translate(:en, "probes.hello", { name: "Ada" })
 raise "I18n.config.backend.translate failed: #{translated.inspect}" unless translated == "Hello Ada"
 raise "I18n.config.available_locales_set failed" unless I18n.config.available_locales_set.include?(:en)
@@ -183,9 +204,18 @@ class SampleBadgeTest < ViewComponent::TestCase
     assert_selector "span.badge.dot", visible: false
     assert_equal true, page.has_selector?("span.badge.dot", count: 1)
     assert_equal false, page.has_selector?("span.badge.dot", count: 2)
+    assert_no_selector "span.badge.dot", count: 2
+    assert_raises(Minitest::Assertion) { assert_selector "span.missing" }
+    assert_raises(Minitest::Assertion) { assert_no_selector "span.badge.dot", count: 1 }
+    assert_raises(Minitest::Assertion) { assert_text "Absent" }
     assert_no_selector "span.missing"
     assert_text "Ready"
     assert_no_text "Absent"
+
+    render_inline("<div hidden><span class=\"nested-hidden\">Secret</span></div>")
+    assert_no_selector "span.nested-hidden"
+    assert_selector "span.nested-hidden", visible: :hidden
+    assert_selector "span.nested-hidden", visible: false
 
     render_inline(SampleBadge.new(label: "Unused")) { "From block" }
     assert_selector "span.badge", text: "From block"

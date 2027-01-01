@@ -2209,10 +2209,14 @@ module ViewComponent
     end
 
     def self._rh_node_hidden?(node)
-      return true if node.has_attribute?("hidden")
-      return true if node.name.to_s.downcase == "input" && node["type"].to_s.downcase == "hidden"
-      style = node["style"].to_s
-      return true if style.match?(/display\s*:\s*none/i)
+      cur = node
+      while cur && cur.respond_to?(:element?) && cur.element?
+        return true if cur.has_attribute?("hidden")
+        return true if cur.name.to_s.downcase == "input" && cur["type"].to_s.downcase == "hidden"
+        style = cur["style"].to_s
+        return true if style.match?(/display\s*:\s*none/i)
+        cur = cur.respond_to?(:parent) ? cur.parent : nil
+      end
       false
     end
 
@@ -2292,6 +2296,11 @@ module ViewComponent
       end
     end
 
+    def _rh_fail_assertion(message)
+      klass = defined?(Minitest::Assertion) ? Minitest::Assertion : RuntimeError
+      Kernel.raise(klass, message)
+    end
+
     def assert_selector(selector, text: nil, exact_text: nil, count: nil, minimum: nil, maximum: nil, between: nil, visible: :visible, id: nil, **attrs, &block)
       root = document_root_element
       raw_nodes = root ? root.css(selector.to_s) : []
@@ -2300,14 +2309,14 @@ module ViewComponent
       matches = ViewComponent::TestCase._rh_filter_selector_nodes(raw_nodes, filter_opts)
       found = matches.length
       if !count.nil?
-        raise "expected #{count} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}" unless found == count
+        _rh_fail_assertion("expected #{count} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}") unless found == count
       elsif !between.nil?
-        raise "expected between #{between} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}" unless between.include?(found)
+        _rh_fail_assertion("expected between #{between} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}") unless between.include?(found)
       elsif !minimum.nil? || !maximum.nil?
-        raise "expected at least #{minimum} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}" if !minimum.nil? && found < minimum
-        raise "expected at most #{maximum} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}" if !maximum.nil? && found > maximum
+        _rh_fail_assertion("expected at least #{minimum} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}") if !minimum.nil? && found < minimum
+        _rh_fail_assertion("expected at most #{maximum} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}") if !maximum.nil? && found > maximum
       else
-        raise "expected to find css #{selector.inspect}#{text ? " with text #{text.inspect}" : ""}, found 0 in:\n#{rendered_content}" unless found >= 1
+        _rh_fail_assertion("expected to find css #{selector.inspect}#{text ? " with text #{text.inspect}" : ""}, found 0 in:\n#{rendered_content}") unless found >= 1
       end
       if block_given? && !matches.empty?
         prev_doc = @html_document
@@ -2321,22 +2330,32 @@ module ViewComponent
       matches
     end
 
-    def assert_no_selector(selector, text: nil, exact_text: nil, visible: :visible, id: nil, **attrs)
+    def assert_no_selector(selector, text: nil, exact_text: nil, count: nil, minimum: nil, maximum: nil, between: nil, visible: :visible, id: nil, **attrs)
       root = document_root_element
       raw_nodes = root ? root.css(selector.to_s) : []
       filter_opts = { text: text, exact_text: exact_text, visible: visible, id: id }
       filter_opts[:class] = attrs[:class] if attrs.key?(:class)
       matches = ViewComponent::TestCase._rh_filter_selector_nodes(raw_nodes, filter_opts)
-      raise "expected no element matching #{selector.inspect}#{text ? " with text #{text.inspect}" : ""}, found #{matches.length} in:\n#{rendered_content}" unless matches.empty?
+      found = matches.length
+      matched = if !count.nil?
+        found == count
+      elsif !between.nil?
+        between.include?(found)
+      elsif !minimum.nil? || !maximum.nil?
+        (minimum.nil? || found >= minimum) && (maximum.nil? || found <= maximum)
+      else
+        found >= 1
+      end
+      _rh_fail_assertion("expected no element matching #{selector.inspect}#{text ? " with text #{text.inspect}" : ""}, found #{found} in:\n#{rendered_content}") if matched
     end
     alias_method :refute_selector, :assert_no_selector
 
     def assert_text(expected, exact: false)
-      raise "expected text #{expected.inspect} in:\n#{rendered_content}" unless page.has_text?(expected, exact: exact)
+      _rh_fail_assertion("expected text #{expected.inspect} in:\n#{rendered_content}") unless page.has_text?(expected, exact: exact)
     end
 
     def assert_no_text(expected, exact: false)
-      raise "expected no text #{expected.inspect} in:\n#{rendered_content}" unless page.has_no_text?(expected, exact: exact)
+      _rh_fail_assertion("expected no text #{expected.inspect} in:\n#{rendered_content}") unless page.has_no_text?(expected, exact: exact)
     end
     alias_method :refute_text, :assert_no_text
   end unless const_defined?(:TestCase, false)

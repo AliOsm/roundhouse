@@ -1683,8 +1683,45 @@ module I18n
     def eager_load!; nil; end
   end unless const_defined?(:RoundhouseBackend, false)
 
+  module RoundhouseCrubyConfigIdentity
+    def config
+      return super unless defined?(I18nHost)
+      active = Thread.current[:__rh_i18n_config]
+      host_name = I18nHost.config_name
+      host_locale = I18nHost.locale_name
+      if active.nil? || config_name_of(active) != host_name
+        active = config_named(host_name, host_locale)
+        Thread.current[:__rh_i18n_config] = active
+      elsif active.locale_name != host_locale
+        active.instance_variable_set(:@locale_name, host_locale)
+      end
+      active
+    end
+
+    def config=(value)
+      return super unless defined?(I18nHost)
+      prev = Thread.current[:__rh_i18n_config]
+      if !prev.nil? && !prev.equal?(value)
+        prev.instance_variable_set(:@locale_name, I18nHost.locale_name)
+      end
+      Thread.current[:__rh_i18n_config] = value
+      if value.nil?
+        I18nHost.set_config_name("")
+        I18nHost.set_locale_name("")
+      else
+        I18nHost.set_config_name(config_name_of(value))
+        I18nHost.set_locale_name(value.locale_name)
+      end
+      value
+    end
+  end
+  singleton_class.prepend(RoundhouseCrubyConfigIdentity) unless singleton_class < RoundhouseCrubyConfigIdentity
+
   class Config
     def locale
+      if equal?(Thread.current[:__rh_i18n_config])
+        @locale_name = I18nHost.locale_name
+      end
       if !@locale_name.to_s.empty?
         found = I18n.available_named(@locale_name)
         return found unless found.nil?
@@ -1695,14 +1732,15 @@ module I18n
     end unless method_defined?(:locale)
 
     def locale=(value)
+      active = equal?(Thread.current[:__rh_i18n_config])
       if value.nil?
         @locale_name = ""
-        I18nHost.set_locale_name("")
+        I18nHost.set_locale_name("") if active
         return default_locale
       end
       checked = I18n.checked_locale(value)
       @locale_name = checked.to_s
-      I18nHost.set_locale_name(@locale_name)
+      I18nHost.set_locale_name(@locale_name) if active
       checked
     end unless method_defined?(:locale=)
 
