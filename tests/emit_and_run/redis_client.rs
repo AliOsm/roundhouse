@@ -7,9 +7,13 @@ fn read(tree: &std::path::Path, path: &str) -> String {
     std::fs::read_to_string(tree.join(path)).expect(path)
 }
 
-fn app(body: &str) -> Overlay {
+fn locked() -> Overlay {
     real_blog()
         .edit("Gemfile.lock", "  specs:\n", "  specs:\n    redis (5.4.1)\n      redis-client (>= 0.22.0)\n    redis-client (0.25.2)\n      connection_pool\n")
+}
+
+fn app(body: &str) -> Overlay {
+    locked()
         .write("app/models/counter.rb", &format!("class Counter\n  def self.redis\n    @redis ||= Redis.new(url: ENV.fetch(\"REDIS_URL\", \"redis://localhost:1/1\"), reconnect_attempts: 0)\n  end\n\n{body}end\n"))
 }
 
@@ -57,7 +61,7 @@ fn an_apps_redis_calls_are_typed_and_ship_what_runs_them() {
 
 #[test]
 fn seeds_alone_may_name_redis() {
-    let (spinel, errors) = real_blog().write("db/seeds.rb", "Redis.new(reconnect_attempts: 0).set(\"a\", 1)\n").emit(BuildTarget::Spinel);
+    let (spinel, errors) = locked().write("db/seeds.rb", "Redis.new(reconnect_attempts: 0).set(\"a\", 1)\n").emit(BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:#?}");
     assert!(spinel.join("runtime/gems/redis/redis.rb").exists());
 }
@@ -95,4 +99,15 @@ fn a_client_an_initializer_makes_is_read_by_the_apps_code() {
         let (_, errors) = held().emit(target);
         assert!(errors.is_empty(), "{target:?}: {errors:#?}");
     }
+}
+
+#[test]
+fn a_module_of_the_apps_under_the_gems_class_reopens_it_as_one() {
+    let (ruby, errors) = locked()
+        .write("lib/redis/keys.rb", "module Redis::Keys\n  LOCK = \"LOCK\".freeze\nend\n")
+        .write("app/models/lock.rb", "class Lock\n  def self.key = Redis::Keys::LOCK\nend\n")
+        .emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let keys = read(&ruby, "app/models/redis/keys.rb");
+    assert!(keys.contains("class Redis\n  module Keys"), "`module Redis` is a TypeError once the gem is loaded:\n{keys}");
 }
