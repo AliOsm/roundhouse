@@ -26189,6 +26189,8 @@ mod argument_packets;
 mod frozen_hash_int_subscripts;
 #[path = "emit_and_run/enum_constants_required_ignored_lib.rs"]
 mod enum_constants_required_ignored_lib;
+#[path = "emit_and_run/redis_client.rs"]
+mod redis_client;
 #[path = "emit_and_run/arel_infix_and_math.rs"]
 mod arel_infix_and_math;
 

@@ -1341,6 +1341,7 @@ jobs:
           cargo test --test sidekiq_push_live -- --ignored --nocapture --test-threads=1
           cargo test --test sidekiq_worker_live -- --ignored --nocapture --test-threads=1
           cargo test --test redis_cable_live -- --ignored --nocapture --test-threads=1
+          cargo test --test redis_forms -- --ignored --nocapture --test-threads=1
       - *advisory-result
 
   # Campfire conformance runs ONCE Campfire's own suite against a
