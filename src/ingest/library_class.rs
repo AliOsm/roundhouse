@@ -5731,6 +5731,7 @@ fn walk_decl_body_hosted<'pr>(
                 // One of Forwardable's, which the alias copies: the same forwarder under the new name.
                 if receiver == MethodReceiver::Instance
                     && !visibility.changes_undefined(to.as_str())
+                    && !out.methods.iter().any(|method| method.name.as_str() == to && method.receiver == receiver)
                     && let Some((target, method)) = out.unknown_calls.iter().rev().find_map(|call| super::forwardable::target_of(call, from.as_str()))
                 {
                     let span = Span {

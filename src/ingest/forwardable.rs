@@ -135,8 +135,8 @@ fn declaration(e: &Expr) -> Option<(MethodReceiver, String, Vec<(String, String)
     let names = names?;
     let (ivar, rest) = names.split_first()?;
     // An ivar, or a method of the object's own (`def_delegators :records, :each`).
-    let plain = ivar.strip_prefix('@').unwrap_or(ivar);
-    if !plain.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') || !plain.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+    let (plain, is_ivar) = ivar.strip_prefix('@').map_or((ivar.as_str(), false), |name| (name, true));
+    if !plain.starts_with(|c: char| c == '_' || c.is_lowercase() || (is_ivar && c.is_alphabetic())) || !plain.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return None;
     }
     let pairs = match method.as_str() {

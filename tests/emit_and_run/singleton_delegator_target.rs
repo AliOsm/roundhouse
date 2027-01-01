@@ -105,3 +105,25 @@ fn a_class_read_from_a_table_makes_an_instance_not_a_class() {
     let rbs = std::fs::read_to_string(tree.join("app/models/makers.rbs")).unwrap();
     assert!(rbs.contains("def self.table: () -> Hash[String, Class]") && !rbs.contains("-> Class"), "{rbs}");
 }
+
+#[test]
+fn a_target_ivar_of_any_name_forwards() {
+    let run = emit_and_run::empty_app()
+        .write(
+            "app/services/bin.rb",
+            "require \"forwardable\"\n\nclass Bin\n  extend Forwardable\n\n  def_delegators :@Items, :size\n  def_delegator :@tête, :first, :head\n\n  def initialize(items)\n    @Items = items\n    @tête = items\n  end\nend\n",
+        )
+        .run_ruby("b = Bin.new([4, 5])\nraise unless b.size == 2 && b.head == 4\nputs \"passed\"\n");
+    run.assert_passes();
+}
+
+#[test]
+fn a_multiple_assignment_keeps_a_value_that_is_a_class_or_its_instance() {
+    let run = emit_and_run::empty_app()
+        .write(
+            "app/services/kit.rb",
+            "class Kit\n  def self.label = \"class\"\n  def label = \"instance\"\n\n  def self.pick(flag)\n    kit, count = (flag ? Kit : Kit.new), 1\n    \"#{kit.label} #{count}\"\n  end\nend\n",
+        )
+        .run_ruby("raise unless [Kit.pick(true), Kit.pick(false)] == [\"class 1\", \"instance 1\"]\nputs \"passed\"\n");
+    run.assert_passes();
+}

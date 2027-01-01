@@ -7057,6 +7057,12 @@ pub(crate) fn multiassign_target_ty(rhs: &Expr, index: usize) -> Option<Ty> {
     if let ExprNode::Array { elements, .. } = &*rhs.node {
         if !elements.iter().any(|e| matches!(&*e.node, ExprNode::Splat { .. }) || assigns_within(e)) {
             return Some(elements.get(index).map(|e| {
+                // `flag ? Kit : Kit.new` keeps both, as the Array's own element type does.
+                if let Some(ty) = matches!(&*e.node, ExprNode::If { .. } | ExprNode::BoolOp { .. } | ExprNode::Case { .. })
+                    .then(|| super::Analyzer::class_object_expr_ty(e)).flatten()
+                {
+                    return ty;
+                }
                 let ty = e.ty.clone().unwrap_or_else(unknown);
                 // A runtime class has a kind, but no proven named singleton.
                 if matches!(&ty, Ty::Class { id, .. } if matches!(id.0.as_str(), "Class" | "Module"))

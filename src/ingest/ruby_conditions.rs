@@ -181,6 +181,10 @@ fn truth(cond: &Node<'_>, spinel_only: bool) -> Option<bool> {
             && let Some(class) = call.receiver().and_then(|r| constant_name(&r))
         {
             let method = String::from_utf8_lossy(call.name().as_slice()).into_owned();
+            // `defined?` of a call is nil where an argument is undefined.
+            if call.arguments().is_some() {
+                return None;
+            }
             return DEFINED_METHODS.contains(&(class.as_str(), method.as_str())).then_some(true);
         }
         let name = constant_name(&defined.value())?;
