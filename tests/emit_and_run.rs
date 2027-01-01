@@ -22890,8 +22890,12 @@ mod propshaft_tags_app;
 mod propshaft_tags;
 #[path = "support/solid_cache_app.rs"]
 mod solid_cache_app;
+#[path = "support/solid_queue_store_app.rs"]
+mod solid_queue_store_app;
 #[path = "emit_and_run/solid_cache.rs"]
 mod solid_cache;
+#[path = "emit_and_run/solid_queue_store.rs"]
+mod solid_queue_store;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]

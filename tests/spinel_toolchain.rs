@@ -293,8 +293,12 @@ mod propshaft_tags_app;
 mod propshaft_tags;
 #[path = "support/solid_cache_app.rs"]
 mod solid_cache_app;
+#[path = "support/solid_queue_store_app.rs"]
+mod solid_queue_store_app;
 #[path = "spinel_toolchain/solid_cache.rs"]
 mod solid_cache;
+#[path = "spinel_toolchain/solid_queue_store.rs"]
+mod solid_queue_store;
 #[path = "support/command_argument_parens_app.rs"]
 mod command_argument_parens_app;
 #[path = "spinel_toolchain/command_argument_parens.rs"]
