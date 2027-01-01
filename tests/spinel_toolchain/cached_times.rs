@@ -1,4 +1,4 @@
-//! A Time in `Rails.cache`: the store in the process kept none, and every read was a miss.
+//! A Time written to `Rails.cache`: the store in the process kept none, and every read was a miss.
 
 use super::emit_and_run;
 
@@ -19,7 +19,9 @@ class CachedTimesTest < ActiveSupport::TestCase
     assert_equal "2026-01-02 03:04:05 UTC", Rails.cache.read("at").inspect
     Rails.cache.write("within", { "at" => [at] })
     assert_equal '{"at" => [2026-01-02 03:04:05 UTC]}', Rails.cache.read("within").inspect
-    assert_equal at, Rails.cache.fetch("at") { Time.utc(2000) }
+    Rails.cache.write("gone", at, expires_in: 0.01)
+    sleep 0.05
+    assert_nil Rails.cache.read("gone")
   end
 end
 "##,
