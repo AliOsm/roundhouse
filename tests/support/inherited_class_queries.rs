@@ -29,6 +29,14 @@ pub fn app() -> emit_and_run::Overlay {
     "base:#{count}"
   end
 
+  def self.layered
+    count
+  end
+
+  def self.plus
+    count + yield
+  end
+
   def peers
     self.class.up_to(id)
   end
@@ -57,8 +65,8 @@ end
 "##,
         )
         .write("app/models/ledger/names.rb", "module Ledger\n  module Names\n    def self.plain(title)\n      title.downcase\n    end\n  end\nend\n")
-        .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < Ledger::Base\n  def self.titled(title)\n    where(title: title).count\n  end\n\n  def self.span(low:, high: 100)\n    where(id: low..high).pluck(:id)\n  end\n\n  def self.late\n    where(\"id > 1\").pluck(:id)\n  end\n\n")
-        .write("app/models/special.rb", "class Special < Article\n  def self.titled(title)\n    super + 10\n  end\n\n  def self.span(low:, high: 100)\n    super\n  end\n\n  def self.late\n    []\n  end\nend\n\nclass Special\n  def self.late\n    super + [0]\n  end\nend\n")
+        .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < Ledger::Base\n  def self.titled(title)\n    where(title: title).count\n  end\n\n  def self.span(low:, high: 100)\n    where(id: low..high).pluck(:id)\n  end\n\n  def self.late\n    where(\"id > 1\").pluck(:id)\n  end\n\n  def self.layered\n    super + 100\n  end\n\n  def self.plus\n    super * 2\n  end\n\n")
+        .write("app/models/special.rb", "class Special < Article\n  def self.titled(title)\n    super + 10\n  end\n\n  def self.span(low:, high: 100)\n    super\n  end\n\n  def self.late\n    []\n  end\n\n  def self.layered\n    super + 1000\n  end\n\n  def self.plus\n    super + 7\n  end\nend\n\nclass Special\n  def self.late\n    super + [0]\n  end\nend\n")
         .write(
             "app/models/query_probe.rb",
             r##"class QueryProbe
@@ -76,6 +84,10 @@ end
 
   def self.forwarded
     [Special.span(low: 1), Special.span(low: 1, high: 3), Article.span(low: 3), Special.late].inspect
+  end
+
+  def self.layers
+    [Special.layered, Article.layered, Comment.layered, Special.plus { 5 }, Article.plus { 5 }, Comment.plus { 5 }].inspect
   end
 
   def self.sti
@@ -98,5 +110,6 @@ check("named", QueryProbe.named, "[[1], [1, 2], \"base:4!\", \"base:4\"]")
 check("related", QueryProbe.related, "[1, 1, 2]")
 check("sti", QueryProbe.sti, "[1, 1, 2, [4], 10, 11, [4], \"base:1!\"]")
 check("forwarded", QueryProbe.forwarded, "[[4], [], [3, 4], [4, 0]]")
+check("layers", QueryProbe.layers, "[1101, 104, 4, 19, 18, 9]")
 puts "inherited class queries passed"
 "##;

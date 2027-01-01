@@ -32,17 +32,18 @@ pub(crate) fn querying(scopes: Vec<Symbol>, methods: &[&MethodDef]) -> Vec<Symbo
 
 /// One method's definitions from the class up (`own`: the first is the class's), as the class writes them: each `super` is a call to
 /// the next definition, kept under a name of its own. Nothing when there is nothing to take, or when a `super` can't be written as a
-/// call: a copy would run its original, and that one's `super`, once more.
-pub(crate) fn copies(definitions: &[&MethodDef], own: bool) -> Vec<MethodDef> {
+/// call: a copy would run its original, and that one's `super`, once more. `kept` begins those names, and is the caller's own: what
+/// one pass kept is a definition like any other to the next.
+pub(crate) fn copies(definitions: &[&MethodDef], own: bool, kept: &str) -> Vec<MethodDef> {
     let mut out: Vec<MethodDef> = Vec::new();
     for (depth, definition) in definitions.iter().enumerate() {
         let mut method = (*definition).clone();
         let ends = !calls_super(&method.body);
-        if !ends && (depth + 1 == definitions.len() || !super_as_call(&mut method, &super_name(depth + 1, &definition.name))) {
+        if !ends && (depth + 1 == definitions.len() || !super_as_call(&mut method, &super_name(kept, depth + 1, &definition.name), definitions[depth + 1..].iter().any(|d| d.block_param.is_some() || yields(&d.body)))) {
             return Vec::new();
         }
         if depth > 0 {
-            method.name = super_name(depth, &definition.name);
+            method.name = super_name(kept, depth, &definition.name);
         }
         out.push(method);
         if ends {
@@ -52,13 +53,13 @@ pub(crate) fn copies(definitions: &[&MethodDef], own: bool) -> Vec<MethodDef> {
     if own && out.len() == 1 { Vec::new() } else { out }
 }
 
-fn super_name(depth: usize, name: &Symbol) -> Symbol {
-    Symbol::from(format!("__super{}_{}", if depth == 1 { String::new() } else { depth.to_string() }, name.as_str()))
+fn super_name(kept: &str, depth: usize, name: &Symbol) -> Symbol {
+    Symbol::from(format!("{kept}{}_{}", if depth == 1 { String::new() } else { depth.to_string() }, name.as_str()))
 }
 
-fn super_as_call(method: &mut MethodDef, target: &Symbol) -> bool {
+fn super_as_call(method: &mut MethodDef, target: &Symbol, yields: bool) -> bool {
     let plain = method.params.iter().all(|p| !p.rest && !p.forwarding && !p.from_keyword && !p.from_kwrest);
-    if method.block_param.is_some() || method.has_anonymous_block || (calls_bare_super(&method.body) && !plain) {
+    if method.has_anonymous_block || (calls_bare_super(&method.body) && !plain) {
         return false;
     }
     let span = method.body.span;
@@ -69,8 +70,19 @@ fn super_as_call(method: &mut MethodDef, target: &Symbol) -> bool {
         let key = |p: &Param| Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: p.name.clone() } });
         forwarded.push(Expr::new(span, ExprNode::Hash { entries: keywords.into_iter().map(|p| (key(p), var(p))).collect(), kwargs: true }));
     }
-    redirect_class_super(&mut method.body, target, &forwarded, None);
+    // A `super` hands on the block the method was called with, named or not.
+    if yields && method.block_param.is_none() {
+        method.block_param = Some(Param::positional(Symbol::from("__super_block")));
+    }
+    let block = method.block_param.as_ref().map(var);
+    redirect_class_super(&mut method.body, target, &forwarded, block.as_ref());
     true
+}
+
+fn yields(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Yield { .. });
+    e.node.for_each_child(&mut |c| found = found || yields(c));
+    found
 }
 
 fn sends_to_self(expr: &Expr, query: &dyn Fn(&str) -> bool) -> bool {

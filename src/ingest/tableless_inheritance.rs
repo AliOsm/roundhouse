@@ -429,7 +429,7 @@ fn inherited_definitions(child: &Model, above: &[&Model], name: &Symbol) -> Vec<
             _ => None,
         })
         .collect();
-    crate::lower::class_side_copies::copies(&methods, class_side(child, name).is_some())
+    crate::lower::class_side_copies::copies(&methods, class_side(child, name).is_some(), "__super")
         .into_iter()
         .enumerate()
         .map(|(depth, copied)| {

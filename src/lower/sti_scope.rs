@@ -237,7 +237,7 @@ pub(crate) fn inherit_class_queries(app: &mut App) {
                 methods.iter().rposition(|m| m.receiver == MethodReceiver::Class && m.name == name)
             };
             let definitions: Vec<&MethodDef> = chain.iter().filter_map(|methods| on(methods).map(|i| methods[i])).collect();
-            for mut method in super::class_side_copies::copies(&definitions, on(&chain[0]).is_some()) {
+            for mut method in super::class_side_copies::copies(&definitions, on(&chain[0]).is_some(), "__sti_super") {
                 method.enclosing_class = Some(sub.0.clone());
                 taken.push((sub.clone(), method));
             }
