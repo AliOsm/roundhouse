@@ -83,6 +83,26 @@ fn collect_escaping_block_exit_types(e: &Expr, out: &mut Vec<Ty>) {
     }
 }
 
+/// `ty`, or what a `break` in the call's own block answers in its place: `3.times { |i| break "s" if i == 1 }`.
+fn or_broken_out_of(call: &Expr, ty: Ty) -> Ty {
+    fn breaks(e: &Expr, out: &mut Vec<Ty>) {
+        match &*e.node {
+            ExprNode::Break { value } => out.push(value.as_ref().map_or(Ty::Nil, |v| v.ty.clone().unwrap_or(Ty::Untyped))),
+            ExprNode::Lambda { .. } | ExprNode::While { .. } => {}
+            _ => e.node.for_each_child(&mut |child| breaks(child, out)),
+        }
+    }
+    let ExprNode::Send { recv, method, block: Some(block), .. } = &*call.node else { return ty };
+    let ExprNode::Lambda { body, .. } = &*block.node else { return ty };
+    // Not out of the call that makes the block a value: a lambda's `break` returns from it, and a proc's raises.
+    if ty.is_open() || recv.is_none() && matches!(method.as_str(), "lambda" | "proc" | "define_method") {
+        return ty;
+    }
+    let mut out = Vec::new();
+    breaks(body, &mut out);
+    out.into_iter().filter(|t| !t.is_open()).fold(ty, union_of)
+}
+
 fn bytes_block_has_escaping_break(e: &Expr) -> bool {
     match &*e.node {
         ExprNode::Break { .. } => true,
@@ -1446,6 +1466,7 @@ impl<'a> BodyTyper<'a> {
             _ => ty,
         };
         let ty = send::kept_list_find(expr, self.list_find_of_a_class(expr, ty, ctx));
+        let ty = or_broken_out_of(expr, ty);
         expr.ty = Some(ty.clone());
         expr.decisions &= !crate::expr::CLASS_OBJECT_VALUE;
         if self.is_class_object(expr, ctx) || self.each_branch_is_class_object(expr, ctx) {
