@@ -2494,6 +2494,10 @@ mod variant_templates;
 mod controller_response_forms_app;
 #[path = "spinel_toolchain/controller_response_forms.rs"]
 mod controller_response_forms;
+#[path = "support/request_mixin_gem_app.rs"]
+mod request_mixin_gem_app;
+#[path = "spinel_toolchain/request_mixin_gem.rs"]
+mod request_mixin_gem;
 #[path = "support/token_for_include_app.rs"]
 mod token_for_include_app;
 #[path = "spinel_toolchain/token_for_include.rs"]

@@ -44,6 +44,7 @@ mod batch_enumerators;
 mod lock_versions;
 pub(crate) mod paperclip;
 mod ruby_conditions;
+mod filled_constants;
 pub(crate) mod validates_with;
 pub(crate) mod enumerable_many;
 pub(crate) mod validate_block;
