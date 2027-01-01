@@ -54,6 +54,71 @@ raise titles.inspect unless titles == %w[one two two LOCAL]
 }
 
 #[test]
+fn a_job_written_at_run_time_keeps_its_own_limit_and_count() {
+    own_database()
+        .run_ruby(
+            r##"
+class PairJob < ApplicationJob
+  limits_concurrency to: 2, key: ->(name) { name }, on_conflict: :discard
+
+  def initialize(*arguments)
+    super
+    @given = arguments.first
+  end
+
+  def perform(name)
+    [@given, name]
+  end
+end
+class AgainJob < ApplicationJob
+  SEEN = []
+
+  def perform(name)
+    SEEN << executions
+    retry_job if executions < 3
+  end
+end
+3.times { PairJob.perform_later("x") }
+db = SQLite3::Database.new("storage/queue.sqlite3")
+raise "limit" unless db.get_first_value("SELECT COUNT(*) FROM solid_queue_ready_executions") == 2
+raise "initialized" unless PairJob.perform_now("v") == ["v", "v"]
+SolidQueueStore.current.drain
+AgainJob.perform_later("x")
+SolidQueueStore.current.drain
+raise AgainJob::SEEN.inspect unless AgainJob::SEEN == [1, 2, 3]
+begin
+  AgainJob.perform_later({ 1 => "value" })
+  raise "stored"
+rescue ActiveJob::SerializationError
+  nil
+end
+"##,
+        )
+        .assert_passes();
+}
+
+#[test]
+fn a_limit_behind_a_condition_is_the_class_bodys_to_run() {
+    const JOB: &str = "class MaybeJob < ApplicationJob\n  limits_concurrency key: ->(name) { name } if Rails.env.test?\n  limits_concurrency key: ->(name) { name + \"!\" } unless Rails.env.test?\n\n  def perform(name)\n    name\n  end\nend\n";
+    let app = || own_database().write("app/jobs/maybe_job.rb", JOB).write("app/models/maybe.rb", "class Maybe\n  def self.go\n    MaybeJob.perform_later(\"m\")\n  end\nend\n");
+    app()
+        .run_ruby("Maybe.go\ndb = SQLite3::Database.new(\"storage/queue.sqlite3\")\nkey = db.get_first_value(\"SELECT concurrency_key FROM solid_queue_jobs\")\nraise key.inspect unless key == \"MaybeJob/m\"\n")
+        .assert_passes();
+    let warnings = app().emit_warnings(roundhouse::project::BuildTarget::Spinel);
+    assert_eq!(warnings.iter().filter(|w| w.to_string().contains("this declaration is not read")).count(), 2, "{warnings:#?}");
+}
+
+#[test]
+fn a_child_of_a_job_with_an_entry_point_of_its_own_keeps_it() {
+    own_database()
+        .write("app/jobs/entry_job.rb", "class EntryJob < ApplicationJob\n  def self.perform_now(name)\n    \"own \" + name\n  end\n\n  def perform(name)\n    name\n  end\nend\n")
+        .write("app/jobs/entry_child_job.rb", "class EntryChildJob < EntryJob\nend\n")
+        .write("app/models/entries.rb", "class Entries\n  def self.go\n    EntryChildJob.perform_now(\"x\")\n  end\nend\n")
+        .run_ruby("raise Entries.go.inspect unless Entries.go == \"own x\"\n")
+        .assert_passes();
+}
+
+#[test]
 fn a_queue_that_cannot_be_read_is_said_to_stay_in_the_process() {
     const JOB: &str = "class HelloJob < ApplicationJob\n  def perform\n  end\nend\n";
     let warned = |app: emit_and_run::Overlay| app.ingest_diagnostics().iter().any(|d| d.to_string().contains("a restart loses them"));

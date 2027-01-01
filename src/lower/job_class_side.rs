@@ -97,6 +97,12 @@ fn write_inherited_performs(app: &mut App, jobs: &BTreeSet<String>) {
         if !jobs.contains(name) || own.contains(name) || !seen.insert(name.to_string()) {
             continue;
         }
+        // Nor under an entry point the app wrote on a parent: a wrapper of the child's own would hide it.
+        if super::job_payload::ancestry(app, lc).iter().any(|up| {
+            up.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && matches!(m.name.as_str(), "perform_now" | "perform_later"))
+        }) {
+            continue;
+        }
         // Not past a parent opened twice: `ancestry` walks its first opening, which may not be the one with `perform`.
         if let Some(mut perform) = super::job_payload::ancestry(app, lc).into_iter().skip(1).find_map(performs) {
             let mut body = Expr::new(perform.body.span, ExprNode::Super { args: None, block: None });

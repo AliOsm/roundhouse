@@ -12,13 +12,24 @@ pub fn declaration(lc: &LibraryClass) -> Option<&Expr> {
     lc.calls().filter(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "limits_concurrency")).last()
 }
 
+pub fn sent(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str() == "limits_concurrency");
+    e.node.for_each_child(&mut |c| found = found || sent(c));
+    found
+}
+
+/// The declarations of a class that no method was written from, one behind a condition included.
+pub fn unread(lc: &LibraryClass) -> Vec<crate::span::Span> {
+    let read = lc.methods().any(|m| m.name.as_str() == LIMIT);
+    lc.calls()
+        .filter(|call| sent(call))
+        .filter(|call| !read || !matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "limits_concurrency"))
+        .map(|call| call.span)
+        .collect()
+}
+
 /// Whether the app writes one anywhere, a concern's hook or a helper of the class included.
 pub fn written(app: &App) -> bool {
-    fn sent(e: &Expr) -> bool {
-        let mut found = matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str() == "limits_concurrency");
-        e.node.for_each_child(&mut |c| found = found || sent(c));
-        found
-    }
     app.library_classes.iter().any(|lc| lc.calls().any(sent) || lc.methods().any(|m| sent(&m.body)))
 }
 
@@ -67,12 +78,12 @@ fn source(call: &Expr) -> Option<String> {
     let head = |params: &[String]| if params.is_empty() { String::new() } else { format!("({})", params.join(", ")) };
     Some(format!(
         "class JobLimitsSynth\ndef _concurrency_param{}\n{body}\nend\ndef _concurrency_group{}\n{group}\nend\n\
-         def {KEY}\nconcurrency_key_of(_concurrency_group{}, _concurrency_param{})\nend\n\
+         def {KEY}\nparam = _concurrency_param{}\nconcurrency_key_of(_concurrency_group{}, param)\nend\n\
          def self.{LIMIT}\n({limit}).to_i\nend\ndef self._concurrency_duration\n{duration}\nend\ndef self._concurrency_discards\n{discards}\nend\nend\n",
         head(&params),
         head(&group_params),
-        head(&group_args),
         head(&given),
+        head(&group_args),
     ))
 }
 
@@ -96,7 +107,8 @@ fn parameter(value: &Expr) -> Option<(Vec<String>, Vec<String>, String)> {
                 let at = position;
                 position += usize::from(!p.keyword && !p.rest && !p.forwarding);
                 let nil = p.default.as_ref().is_none_or(|d| matches!(&*d.node, ExprNode::Lit { value: Literal::Nil }));
-                if unread(p.name.as_str()) {
+                // Not a default that may do something: the job's argument left out would run it.
+                if unread(p.name.as_str()) && p.default.as_ref().is_none_or(|d| matches!(&*d.node, ExprNode::Lit { .. })) {
                     continue;
                 }
                 if p.rest || p.forwarding || !nil {

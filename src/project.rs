@@ -2595,8 +2595,8 @@ fn ship_solid_queue_store(files: &mut Vec<(String, String)>, app: &App, flavor: 
 fn unread_job_limits(app: &App) -> Vec<crate::span::Span> {
     app.library_classes
         .iter()
-        .filter(|lc| !lc.is_module && !lc.methods().any(|m| m.name.as_str() == crate::ingest::job_limits::LIMIT))
-        .filter_map(|lc| crate::ingest::job_limits::declaration(lc).map(|call| call.span))
+        .filter(|lc| !lc.is_module)
+        .flat_map(crate::ingest::job_limits::unread)
         .collect()
 }
 
@@ -2606,12 +2606,13 @@ fn job_limits_source(app: &App, flavor: Option<RubyFlavor>) -> String {
     let jobs = if flavor.is_some() { Default::default() } else { crate::lower::job_instances::limited(app) };
     let any = if flavor.is_some() { crate::ingest::job_limits::written(app) } else { !jobs.is_empty() };
     let answers = |method: &str, own: &str, otherwise: &str| {
-        let body = if !any {
+        // Not `any` on the ruby family: a job the compiler did not see may limit itself.
+        let body = if flavor.is_none() && !any {
             format!("    {otherwise}\n")
         } else if flavor.is_some() {
             format!("    job = named(name)\n    job.nil? || job.concurrency_key.nil? ? {otherwise} : {}\n", own.replace("JOB", "job"))
         } else {
-            let arms: String = jobs.iter().map(|job| format!("    when {} then {}\n", ruby_str_literal(job), own.replace("JOB", job))).collect();
+            let arms: String = jobs.iter().map(|job| format!("    when {} then {}\n", ruby_str_literal(job), own.replace("JOB", &format!("::{job}")))).collect();
             format!("    case name\n{arms}    else {otherwise}\n    end\n")
         };
         format!("\n  def self.{method}(name)\n{body}  end\n")
@@ -2621,7 +2622,7 @@ fn job_limits_source(app: &App, flavor: Option<RubyFlavor>) -> String {
     } else {
         ("JOB._concurrency_limit", "JOB._concurrency_duration", "JOB._concurrency_discards")
     };
-    let named = if flavor.is_some() && any {
+    let named = if flavor.is_some() {
         "\n  def self.named(name)\n    Object.const_get(name)\n  rescue NameError\n    nil\n  end\n"
     } else {
         ""

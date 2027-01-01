@@ -1151,8 +1151,10 @@ module ActiveJob
 
     def retry_job(options = {})
       placed = [@scheduled_at, @queue_name, @priority, @executions]
-      # Not the count so far, as Rails writes it: the try that takes the payload here does not add its own.
-      @executions = executions.to_i + 1
+      # Not the count so far where no table keeps the job: the try that takes its payload in the process does not add its own.
+      adapter = self.class.queue_adapter_name
+      kept = !self.class._rh_hold_for_test_adapter? && (adapter == "solid_queue" ? !self.class.rh_store.nil? || defined?(SolidQueueRunner) : adapter != "inline" && defined?(SolidQueueRunner))
+      @executions = executions.to_i + 1 unless kept
       enqueue(options.slice(:wait, :wait_until, :queue, :priority))
     ensure
       @scheduled_at, @queue_name, @priority, @executions = placed
@@ -1326,6 +1328,10 @@ module ActiveJob
     end
 
     def self.rh_enqueue_with(options, args, kwargs)
+      # Here and not as the payload is written, which takes what it cannot write as JSON's own.
+      if !_rh_hold_for_test_adapter? && queue_adapter_name == "solid_queue" && rh_store
+        ActiveJob::Arguments.serialize(kwargs.empty? ? args : [*args, Hash.ruby2_keywords_hash(kwargs)])
+      end
       job = kwargs.empty? ? new(*args) : new(*args, **kwargs)
       job.instance_variable_set(:@_rh_raw_args, args)
       job.instance_variable_set(:@_rh_raw_kwargs, kwargs)
@@ -1333,7 +1339,7 @@ module ActiveJob
     end
 
     def self.perform_now(*args, **kwargs)
-      kwargs.empty? ? new.perform(*args) : new.perform(*args, **kwargs)
+      kwargs.empty? ? new(*args).perform(*args) : new(*args, **kwargs).perform(*args, **kwargs)
     end
 
     def self.singleton_method_added(meth)
