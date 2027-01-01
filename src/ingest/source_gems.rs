@@ -170,6 +170,7 @@ pub(super) fn reach_across<V: Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Option<&L
     let mut native: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     loop {
         let mut wanted: BTreeMap<(usize, bool), Vec<String>> = BTreeMap::new();
+        let mut named: Vec<(usize, String)> = Vec::new();
         for (at, gem) in gems.iter().enumerate() {
             for rel in &gem.files {
                 let boot = !gem.lazy.contains(rel);
@@ -194,6 +195,10 @@ pub(super) fn reach_across<V: Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Option<&L
                         continue;
                     }
                     let Some(&owner) = held.first() else { continue };
+                    // Not only within one gem: Zeitwerk defers to any `.rb` path's autoload, whether or not the file is read.
+                    if boot && load.feature.ends_with(".rb") && let Some(constant) = &load.constant {
+                        named.push((owner, constant.clone()));
+                    }
                     let boot = boot && load.constant.is_none() && load.method.is_none();
                     let rel = file_of(&feature);
                     let reached = gems[owner].files.contains(&rel) && !(boot && gems[owner].lazy.contains(&rel));
@@ -202,6 +207,9 @@ pub(super) fn reach_across<V: Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Option<&L
                     }
                 }
             }
+        }
+        for (owner, constant) in named {
+            gems[owner].reserved.insert(constant);
         }
         if wanted.is_empty() {
             return;
@@ -1504,6 +1512,35 @@ require \"#{dir}/gone\"
         // Each autoloaded, from a path with no `.rb`, which Zeitwerk reads as a feature name is.
         let lazy: Vec<_> = gems[0].lazy.iter().map(|p| p.display().to_string()).collect();
         assert_eq!(lazy, vec!["lib/widgets/codec/json.rb", "lib/widgets/codec/oj.rb"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_path_autoload_of_another_gems_file_reserves_its_constant() {
+        let root = std::env::temp_dir().join(format!("rh-source-gems-autoload-across-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |path: &str, text: &str| {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        };
+        write("app/.bundle/config", "---\nBUNDLE_PATH: \"vendor/bundle\"\n");
+        let gems = "app/vendor/bundle/ruby/3.4.0/gems";
+        write(
+            &format!("{gems}/shelves-1.0/lib/shelves.rb"),
+            "module Shelf\n  autoload :Box, \"shelf/box.rb\"\n  autoload :Card, \"shelf/card\"\nend\n",
+        );
+        write(&format!("{gems}/boxes-1.0/lib/boxes.rb"), "module Boxes; end\n");
+        write(&format!("{gems}/boxes-1.0/lib/shelf/box.rb"), "module Shelf; class Box; end; end\n");
+        write(&format!("{gems}/boxes-1.0/lib/shelf/card.rb"), "module Shelf; class Card; end; end\n");
+        let lock = Lockfile::parse("GEM\n  remote: https://rubygems.org/\n  specs:\n    boxes (1.0)\n    shelves (1.0)\n\nDEPENDENCIES\n  boxes\n  shelves\n");
+        let dir = root.join("app");
+        let vfs = crate::vfs::FsVfs::new();
+        let mut gems = resolve(&vfs, &dir, Some(&lock), &["boxes".to_string(), "shelves".to_string()]).unwrap();
+        reach_across(&vfs, &dir, Some(&lock), &mut gems);
+        let reserved: Vec<&String> = gems.iter().flat_map(|gem| gem.reserved()).collect();
+        assert_eq!(reserved, ["Shelf::Box"]);
+        assert!(!gems[0].loaded_at_boot(&gems[0].mount.join("lib/shelf/box.rb")));
         let _ = std::fs::remove_dir_all(&root);
     }
 
