@@ -20214,6 +20214,23 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
             .find(|(p, _)| p == "runtime/active_record.rb")
             .ok_or("spin_shape: the app names Redis but runtime/active_record.rb is not in the spinel file set")?;
         active_record.push_str("require_relative \"gems/redis/redis\"\n");
+        if files.iter().any(|(p, c)| !p.starts_with("runtime/") && p.ends_with(".rb") && c.contains("Redis::Namespace")) {
+            let (_, active_record) = files.iter_mut().find(|(p, _)| p == "runtime/active_record.rb").expect("found above");
+            active_record.push_str("require_relative \"gems/redis/namespace\"\n");
+        } else {
+            files.retain(|(p, _)| p != "runtime/gems/redis/namespace.rb");
+        }
+    }
+    let names_pool = files
+        .iter()
+        .any(|(p, c)| ["app/", "lib/", "config/", "db/", "test/"].iter().any(|dir| p.starts_with(dir)) && p.ends_with(".rb") && names_constant(c, "ConnectionPool"));
+    if names_pool {
+        crate::runtime_files::walk_into("runtime/gems/connection_pool", "runtime/gems/connection_pool/", &mut files)?;
+        let (_, active_record) = files
+            .iter_mut()
+            .find(|(p, _)| p == "runtime/active_record.rb")
+            .ok_or("spin_shape: the app names ConnectionPool but runtime/active_record.rb is not in the spinel file set")?;
+        active_record.push_str("require \"timeout\"\nrequire_relative \"gems/connection_pool/connection_pool\"\n");
     }
     if needs_redis {
         let client = crate::runtime_files::read_to_string(SIDEKIQ_REDIS_CLIENT)?;

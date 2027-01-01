@@ -291,6 +291,36 @@ pub(in crate::analyze) fn register_redis(classes: &mut HashMap<ClassId, ClassInf
     }
 }
 
+/// A namespace answers what its client does, but for the blocks it gives itself; after [`register_redis`].
+pub(in crate::analyze) fn register_redis_namespace(classes: &mut HashMap<ClassId, ClassInfo>) {
+    const RBS: &str = include_str!("redis_namespace.rbs");
+    let class = |name: &str| ClassId(Symbol::from(name));
+    for (own, client) in [("Redis::Namespace", "Redis"), ("Redis::NamespacedPipeline", "Redis::PipelinedConnection")] {
+        let mut methods = classes.get(&class(client)).map(|c| c.instance_methods.clone()).unwrap_or_default();
+        methods.remove(&Symbol::from("dup"));
+        classes.entry(class(own)).or_default().instance_methods.extend(methods);
+    }
+    for (name, methods) in crate::rbs::parse_app_signatures(RBS).expect("redis_namespace.rbs parses") {
+        classes.entry(name).or_default().instance_methods.extend(methods);
+    }
+}
+
+/// connection_pool's `ConnectionPool` and its errors; what one holds is `analyze::pool`'s.
+pub(in crate::analyze) fn register_connection_pool(classes: &mut HashMap<ClassId, ClassInfo>) {
+    const RBS: &str = include_str!("connection_pool.rbs");
+    let class = |name: &str| ClassId(Symbol::from(name));
+    for (name, methods) in crate::rbs::parse_app_signatures(RBS).expect("connection_pool.rbs parses") {
+        classes.entry(name).or_default().instance_methods.extend(methods);
+    }
+    for (name, parent) in [
+        ("Error", "RuntimeError"),
+        ("PoolShuttingDownError", "ConnectionPool::Error"),
+        ("TimeoutError", "Timeout::Error"),
+    ] {
+        classes.entry(class(&format!("ConnectionPool::{name}"))).or_default().parent = Some(class(parent));
+    }
+}
+
 /// kaminari's `paginate_array` and the page of a loaded Array it answers, as the shipped runtime declares them.
 pub(in crate::analyze) fn register_kaminari(classes: &mut HashMap<ClassId, ClassInfo>) {
     const RBS: &str = include_str!("../../../runtime/gems/kaminari/kaminari.rbs");

@@ -96,3 +96,24 @@ fn a_client_an_initializer_makes_is_read_by_the_apps_code() {
         assert!(errors.is_empty(), "{target:?}: {errors:#?}");
     }
 }
+
+#[test]
+fn a_pool_types_its_block_by_what_it_holds() {
+    let pooled = || {
+        real_blog()
+            .edit("Gemfile.lock", "  specs:\n", "  specs:\n    redis (5.4.1)\n      redis-client (>= 0.22.0)\n    redis-client (0.25.2)\n      connection_pool\n    redis-namespace (1.11.0)\n      redis (>= 4)\n")
+            .write("config/initializers/redis.rb", "$store = ConnectionPool.new(size: 5, timeout: 1) do\n  redis = Redis.new(url: ENV.fetch(\"REDIS_URL\", \"redis://localhost:6379/1\"))\n  Redis::Namespace.new(\"store\", redis: redis)\nend\n")
+    };
+    let store = "class Store\n  def self.get(key)\n    $store.with { |conn| conn.get(key) }\n  end\n\n  def self.pool\n    @pool ||= ConnectionPool.new(size: 2) { Redis.new }\n  end\n\n  def self.odd\n    pool.with { |conn| conn.xadd(\"s\", { a: 1 }) }\n  end\nend\n";
+    let fine = store.replace("conn.xadd(\"s\", { a: 1 })", "conn.incr(\"s\")");
+    let (spinel, errors) = pooled().write("app/models/store.rb", &fine).emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    assert!(read(&spinel, "runtime/active_record.rb").contains("gems/connection_pool/connection_pool"));
+    assert!(read(&spinel, "runtime/active_record.rb").contains("gems/redis/namespace"));
+    let (ruby, errors) = pooled().write("app/models/store.rb", store).emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let facades = read(&ruby, "runtime/gem_facades.rb");
+    assert!(facades.contains("\"redis-namespace\"") && facades.contains("\"connection_pool\""), "{facades}");
+    let (_, errors) = pooled().write("app/models/store.rb", store).emit(BuildTarget::Spinel);
+    assert!(errors.iter().any(|e| e.contains("`Redis` has no `xadd`")), "the block's own object is known: {errors:#?}");
+}

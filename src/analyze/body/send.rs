@@ -1427,6 +1427,9 @@ impl<'a> BodyTyper<'a> {
         if method.as_str() == "then" && let Some(value) = crate::analyze::promise::value_of(recv_ty) {
             return Some(vec![value.clone()]);
         }
+        if matches!(method.as_str(), "with" | "then") && let Some(held) = crate::analyze::pool::held_by(recv_ty) {
+            return Some(vec![held.clone()]);
+        }
         if matches!(recv_ty, Ty::Class { id, .. } if id.0.as_str() == PARAM_VALUE) {
             return match method.as_str() {
                 "each_with_index" | "with_index" | "each_with_object" => Some(vec![param_value_ty(), Ty::Int]),
@@ -2472,6 +2475,22 @@ impl<'a> BodyTyper<'a> {
                 "then" => return crate::analyze::promise::of(block_ret.cloned().unwrap_or(Ty::Untyped)),
                 _ => {}
             }
+        }
+        if let Some(held) = recv_ty.and_then(crate::analyze::pool::held_by) {
+            match method.as_str() {
+                "with" | "then" => return block_ret.cloned().unwrap_or(Ty::Untyped),
+                "checkout" => return held.clone(),
+                _ => {}
+            }
+        }
+        if method.as_str() == "new"
+            && !instance_receiver
+            && let Some(Ty::Class { id, .. }) = recv_ty
+            && id.0.as_str() == crate::analyze::pool::CLASS
+            && self.classes().contains_key(&ClassId(Symbol::from("ConnectionPool::PoolShuttingDownError")))
+            && let Some(held) = block_ret
+        {
+            return crate::analyze::pool::of(held.clone());
         }
         // A model class's own `create` / `create!` of an Array of attribute Hashes, unless the app defines it.
         if !instance_receiver

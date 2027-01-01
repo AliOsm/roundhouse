@@ -1,0 +1,14 @@
+class ConnectionPool
+  def initialize: (?size: untyped, ?timeout: untyped, ?auto_reload_after_fork: untyped, ?name: untyped) { () -> untyped } -> void
+  def with: (?timeout: untyped) { (untyped) -> untyped } -> untyped
+  def then: (?timeout: untyped) { (untyped) -> untyped } -> untyped
+  def checkout: (?timeout: untyped) -> untyped
+  def checkin: (?force: untyped) -> nil
+  def discard_current_connection: () ?{ (untyped) -> untyped } -> nil
+  def size: () -> Integer
+  def available: () -> Integer
+  def idle: () -> Integer
+  def shutdown: () { (untyped) -> untyped } -> nil
+  def reload: () { (untyped) -> untyped } -> nil
+  def reap: (?idle_seconds: untyped) { (untyped) -> untyped } -> nil
+end

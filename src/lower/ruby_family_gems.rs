@@ -39,6 +39,7 @@ const SPIN_PACKAGED: &[(&str, &str, &str)] = &[
     ("Delayed", "delayed_job", "a missing delayed_job package"),
     ("Audited", "audited", "a missing audited package"),
     ("Redis", "redis", "a missing Redis client"),
+    ("ConnectionPool", "connection_pool", "a missing connection pool"),
 ];
 
 /// Targets that run the real gem: Ruby and JRuby load it via
