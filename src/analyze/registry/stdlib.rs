@@ -861,7 +861,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("serialize", Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Untyped) }),
             ("run_callbacks", Ty::Untyped),
             ("enqueue_error", opt(Ty::Class { id: ClassId(Symbol::from("ActiveJob::EnqueueError")), args: vec![].into() })),
-            ("concurrency_key", Ty::Nil),
+            ("concurrency_key", opt(Ty::Str)),
+            ("concurrency_key_of", Ty::Str),
             // Not the job's own type or nil: an aborted enqueue answers false.
             ("enqueue", Ty::Untyped),
         ] {

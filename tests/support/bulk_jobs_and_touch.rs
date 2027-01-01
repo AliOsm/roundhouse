@@ -83,7 +83,8 @@ pub fn app() -> emit_and_run::Overlay {
     out << show(article)
     out << refused { Article.new(title: "t").touch }
     out << refused { Article.new(title: "t").touch(:seen_at, time: GIVEN) }
-    out << refused { stale.touch(:seen_at, :nope) }
+    missing = [:seen_at, :nope]
+    out << refused { stale.touch(*missing) }
     out.join("|")
   end
 end

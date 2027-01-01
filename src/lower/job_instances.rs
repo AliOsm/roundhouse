@@ -6,6 +6,7 @@ use crate::diagnostic::Diagnostic;
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::Symbol;
+use crate::ingest::job_limits::{KEY, LIMIT};
 use crate::span::Span;
 use crate::ty::Ty;
 
@@ -15,11 +16,24 @@ pub const CALLBACK_BLOCK: &str = "_enqueue_callback_";
 pub(super) fn drop_callback_methods(app: &mut App) {
     for lc in app.library_classes.iter_mut() {
         lc.retain_methods(|m| m.name.as_str() != CALLBACK_RUNNER && !m.name.as_str().starts_with(CALLBACK_BLOCK));
+        if lc.methods().any(|m| m.name.as_str() == LIMIT) {
+            lc.retain_methods(|m| m.name.as_str() != KEY && !m.name.as_str().starts_with("_concurrency_"));
+        }
     }
 }
 
 fn has_callbacks(app: &App, lc: &LibraryClass) -> bool {
-    ancestry(app, lc).iter().any(|c| runs_callbacks(c))
+    // A limit's key is the job object's to answer.
+    ancestry(app, lc).iter().any(|c| runs_callbacks(c) || limits(c))
+}
+
+fn limits(lc: &LibraryClass) -> bool {
+    lc.methods().any(|m| m.name.as_str() == LIMIT)
+}
+
+/// The jobs with a limit of their own or a parent's, as `limits_concurrency` was read.
+pub(crate) fn limited(app: &App) -> Vec<String> {
+    app.library_classes.iter().filter(|lc| ancestry(app, lc).iter().any(|c| limits(c))).map(|lc| lc.name.0.as_str().to_string()).collect()
 }
 
 pub(super) fn any_callbacks(app: &App) -> bool {
@@ -84,7 +98,7 @@ fn job_sends(app: &App, jobs: &BTreeSet<String>, name: &str) -> Vec<Span> {
 
 pub(super) fn enqueued(app: &App, jobs: &BTreeSet<String>) -> bool {
     !jobs.is_empty()
-        && (app.library_classes.iter().any(|lc| jobs.contains(lc.name.0.as_str()) && runs_callbacks(lc))
+        && (app.library_classes.iter().any(|lc| jobs.contains(lc.name.0.as_str()) && (runs_callbacks(lc) || limits(lc)))
             || !job_sends(app, jobs, "enqueue").is_empty()
             || !bulk_sends(app).is_empty())
 }

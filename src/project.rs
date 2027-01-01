@@ -2514,19 +2514,49 @@ fn ship_solid_cache(files: &mut Vec<(String, String)>, app: &App, flavor: Option
 }
 
 /// An app's jobs in solid_queue's tables, where an environment is on the adapter and the app carries none of its models.
+/// Which jobs the ruby family is not to queue in solid_queue's tables for want of a typed payload.
+fn name_jobs_kept_elsewhere(files: &mut [(String, String)], app: &App) -> Result<(), String> {
+    const NONE: &str = "  KEPT_ELSEWHERE = [].freeze\n";
+    let names: Vec<String> = crate::lower::job_payload::kept_elsewhere(app).iter().map(|job| format!("{job:?}")).collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let (_, text) = files
+        .iter_mut()
+        .rfind(|(p, _)| p == "runtime/active_job_cruby.rb")
+        .ok_or("runtime/active_job_cruby.rb missing for the jobs kept elsewhere")?;
+    let at = text.find(NONE).ok_or("runtime/active_job_cruby.rb lost KEPT_ELSEWHERE")?;
+    text.replace_range(at..at + NONE.len(), &format!("  KEPT_ELSEWHERE = [{}].freeze\n", names.join(", ")));
+    Ok(())
+}
+
 fn ship_solid_queue_store(files: &mut Vec<(String, String)>, app: &App, flavor: Option<RubyFlavor>) -> Result<(), String> {
     use crate::emit::ruby::expr::ruby_str_literal;
     const PATH: &str = "runtime/solid_queue_store.rb";
     const HEAD: &str = "\n# >>> generated: the queue's store\n";
+    let unread_limits = flavor.is_none() && !unread_job_limits(app).is_empty();
     // JRuby has no sqlite3 gem to open a second database with (`report_solid_queue_store`).
     let stores: String = app
         .solid_queue
         .iter()
         .filter(|c| flavor != Some(RubyFlavor::JRuby) || c.database_file.is_none())
         .map(|c| {
+            let worker = |queues: &[String], threads: i64| {
+                let queues: Vec<String> = queues.iter().map(|q| ruby_str_literal(q)).collect();
+                format!("Worker.new([{}], {threads})", queues.join(", "))
+            };
+            let workers: Vec<String> = if unread_limits {
+                // One at a time, over every queue that a worker reads.
+                let mut all: Vec<String> = c.workers.iter().flat_map(|(queues, _)| queues.clone()).collect();
+                let mut seen = std::collections::BTreeSet::new();
+                all.retain(|q| seen.insert(q.clone()));
+                vec![worker(&all, 1)]
+            } else {
+                c.workers.iter().map(|(queues, threads)| worker(queues, *threads)).collect()
+            };
             let connection = c.database_file.as_ref().map_or("AppConnection.new".to_string(), |file| format!("Connection.new({})", ruby_str_literal(file)));
             let (every, offset) = c.clears_finished.unwrap_or((0.0, 0.0));
-            format!("    return Store.new({connection}, {}, {every:?}, {offset:?}) if env == {}\n", c.threads, ruby_str_literal(&c.env))
+            format!("    return Store.new({connection}, [{}], {every:?}, {offset:?}, {}, {:?}) if env == {}\n", workers.join(", "), c.preserves_finished, c.clears_after, ruby_str_literal(&c.env))
         })
         .collect();
     if stores.is_empty() {
@@ -2534,11 +2564,12 @@ fn ship_solid_queue_store(files: &mut Vec<(String, String)>, app: &App, flavor: 
         return Ok(());
     }
     // Only beside the file that enqueues a job object (`apply_job_instances`), whose two methods these are.
-    const INSTANCES: &str = "\nmodule ActiveJob\n  def self.keeps_jobs\n    !SolidQueueStore.current.nil?\n  end\n\n  def self.enqueue_job_object(job, at, queue, json)\n    store = SolidQueueStore.current\n    if store.nil?\n      enqueue_payload_at_on(at, queue, json)\n    else\n      job.provider_job_id = store.enqueue(at, queue, json)\n    end\n    nil\n  end\nend\n";
+    const INSTANCES: &str = "\nmodule ActiveJob\n  def self.keeps_jobs\n    !SolidQueueStore.current.nil?\n  end\n\n  def self.enqueue_job_object(job, at, queue, json)\n    store = SolidQueueStore.current\n    if store.nil?\n      enqueue_payload_at_on(at, queue, json)\n    else\n      id = store.enqueue(at, queue, json)\n      job.provider_job_id = id if id > 0\n    end\n    nil\n  end\nend\n";
     let instances = files.iter().any(|(p, _)| p == "runtime/active_job_enqueue.rb");
+    let limits = job_limits_source(app, flavor);
     let (_, text) = files.iter_mut().find(|(p, _)| p == PATH).ok_or("ship_solid_queue_store: no runtime/solid_queue_store.rb")?;
     text.truncate(text.find(HEAD).unwrap_or(text.len()));
-    text.push_str(&format!("{HEAD}module SolidQueueStore\n  def self.configured\n    env = Rails.env.to_s\n{stores}    nil\n  end\nend\n"));
+    text.push_str(&format!("{HEAD}module SolidQueueStore\n  def self.configured\n    env = Rails.env.to_s\n{stores}    nil\n  end\nend\n{limits}"));
     if instances {
         text.push_str(INSTANCES);
     }
@@ -2560,7 +2591,75 @@ fn ship_solid_queue_store(files: &mut Vec<(String, String)>, app: &App, flavor: 
     Ok(())
 }
 
+/// A declaration `ingest::job_limits` did not read, which only CRuby and JRuby run as written.
+fn unread_job_limits(app: &App) -> Vec<crate::span::Span> {
+    app.library_classes
+        .iter()
+        .filter(|lc| !lc.is_module)
+        .flat_map(crate::ingest::job_limits::unread)
+        .collect()
+}
+
+/// What `solid_queue_store.rb` asks of a job's limit, by its class's name.
+fn job_limits_source(app: &App, flavor: Option<RubyFlavor>) -> String {
+    use crate::emit::ruby::expr::ruby_str_literal;
+    let jobs = if flavor.is_some() { Default::default() } else { crate::lower::job_instances::limited(app) };
+    let any = if flavor.is_some() { crate::ingest::job_limits::written(app) } else { !jobs.is_empty() };
+    let answers = |method: &str, own: &str, otherwise: &str| {
+        // Not `any` on the ruby family: a job the compiler did not see may limit itself.
+        let body = if flavor.is_none() && !any {
+            format!("    {otherwise}\n")
+        } else if flavor.is_some() {
+            format!("    job = named(name)\n    job.nil? || job.concurrency_key.nil? ? {otherwise} : {}\n", own.replace("JOB", "job"))
+        } else {
+            let arms: String = jobs.iter().map(|job| format!("    when {} then {}\n", ruby_str_literal(job), own.replace("JOB", &format!("::{job}")))).collect();
+            format!("    case name\n{arms}    else {otherwise}\n    end\n")
+        };
+        format!("\n  def self.{method}(name)\n{body}  end\n")
+    };
+    let (limit, duration, discards) = if flavor.is_some() {
+        ("JOB.concurrency_limit.to_i", "JOB.concurrency_duration.to_f", "JOB.concurrency_on_conflict == :discard")
+    } else {
+        ("JOB._concurrency_limit", "JOB._concurrency_duration", "JOB._concurrency_discards")
+    };
+    let named = if flavor.is_some() {
+        "\n  def self.named(name)\n    Object.const_get(name)\n  rescue NameError\n    nil\n  end\n"
+    } else {
+        ""
+    };
+    let mut out = format!(
+        "\nmodule SolidQueueStore\n  def self.limits?\n    {any}\n  end\n{named}{}{}{}end\n",
+        answers("limit_of", limit, "1"),
+        answers("duration_of", duration, "180.0"),
+        answers("discards?", discards, "false"),
+    );
+    if flavor.is_none() && any {
+        // Over active_job_serialization.rb's: the key travels in the payload to the store, which takes it out.
+        out.push_str(concat!(
+            "\nmodule ActiveJob\n  class Base\n",
+            "    def concurrency_key_of(group, param)\n      parts = []\n      parts.push(group.to_s) unless group.nil?\n",
+            "      if param.is_a?(ActiveRecord::Base)\n        parts.push(param.class.name.to_s)\n        parts.push(param.id.to_s)\n",
+            "      elsif !param.nil?\n        parts.push(param.to_s)\n      end\n      parts.join(\"/\")\n    end\n\n",
+            "    def serialize_extras\n      key = concurrency_key\n      key.nil? || key == \"\" ? \"\" : \",\\\"concurrency_key\\\":\" + Arguments.str(key.to_s)\n    end\n\n",
+            "    def serialize\n      data = JSON.parse(Payload.of(self))\n      data.delete(\"concurrency_key\")\n      data\n    end\n  end\nend\n",
+        ));
+    }
+    out
+}
+
 fn report_solid_queue_store(app: &App, target: BuildTarget) {
+    if target == BuildTarget::Spinel && !app.solid_queue.is_empty() {
+        for span in unread_job_limits(app) {
+            let mut d = crate::diagnostic::Diagnostic::unsupported(
+                span,
+                Some(crate::ident::Symbol::from(target.as_str())),
+                "limits_concurrency",
+                "this declaration is not read: the server runs its jobs one at a time, whatever their keys, and discards none".to_string(),
+            );
+            d.severity = crate::diagnostic::Severity::Warning;
+            crate::emit::diagnostics::push(d);
+        }
+    }
     let carried = |c: &crate::app::SolidQueueConfig| match target {
         BuildTarget::Ruby | BuildTarget::Spinel | BuildTarget::Blog | BuildTarget::Futamura => true,
         BuildTarget::Jruby => c.database_file.is_none(),
@@ -8215,6 +8314,7 @@ fn ruby_family_runtime_files(
     inject_propshaft_helper_require(&mut files)?;
     ship_solid_cache(&mut files, app, Some(flavor))?;
     ship_solid_queue_store(&mut files, app, Some(flavor))?;
+    name_jobs_kept_elsewhere(&mut files, app)?;
     inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
     // coders over CRuby's Psych.
