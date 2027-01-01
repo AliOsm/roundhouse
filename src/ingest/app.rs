@@ -4873,6 +4873,7 @@ end
     super::paperclip::expand(&mut app, vfs, dir);
     // After the splice: `include Discard::Model` can arrive through a concern.
     super::discard::expand_discard_models(&mut app)?;
+    super::kaminari_limits::expand(&mut app, vfs, dir)?;
     super::closure_tree::expand(&mut app)?;
     super::lockbox::expand(&mut app)?;
     super::parent_changed::expand(&mut app);

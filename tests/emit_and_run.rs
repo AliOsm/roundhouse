@@ -24361,6 +24361,10 @@ mod conditional_model_declaration;
 mod paginate_array_app;
 #[path = "emit_and_run/paginate_array.rs"]
 mod paginate_array;
+#[path = "support/paginate_limits_app.rs"]
+mod paginate_limits_app;
+#[path = "emit_and_run/paginate_limits.rs"]
+mod paginate_limits;
 #[path = "emit_and_run/concern_class_settings.rs"]
 mod concern_class_settings;
 #[path = "emit_and_run/load_time_constants.rs"]

@@ -1686,8 +1686,8 @@ module ActiveRecord
     # The catalog types `page`, `per`, and `paginate` as builders and
     # the readers below as terminals. `total_count` leaves LIMIT and
     # OFFSET out of its SQL (`bound_count_sql`), the unpaginated total
-    # Kaminari answers. Not modeled: `padding`, `without_count`,
-    # `max_per_page` / `max_pages`, and wrapping a loaded Array.
+    # Kaminari answers. Not here: `padding`, `without_count` and the
+    # limits, which `runtime/gems/kaminari/relation.rb` adds on demand.
     #
     # The readers go through locals rather than doing arithmetic on the
     # ivars: a runtime ivar reads as `T | Nil` (see `ActionController::
@@ -5492,7 +5492,8 @@ module ActiveRecord
         # Keep an explicit projection so HAVING can name selected
         # aliases (`select("COUNT(*) AS n").having("n > 1")`).
         cols = @select_sql.nil? ? "1 AS one" : @select_sql
-        dist = @distinct ? "DISTINCT " : ""
+        # Not of the constant: it makes one row of every group.
+        dist = @distinct && !@select_sql.nil? ? "DISTINCT " : ""
         inner = append_group_having(
           append_join_where("#{cte_prefix}SELECT #{dist}#{cols} FROM #{from_source}")
         )

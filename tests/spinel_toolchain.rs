@@ -1255,6 +1255,10 @@ mod sti_subclass_associations;
 mod paginate_array_app;
 #[path = "spinel_toolchain/paginate_array.rs"]
 mod paginate_array;
+#[path = "support/paginate_limits_app.rs"]
+mod paginate_limits_app;
+#[path = "spinel_toolchain/paginate_limits.rs"]
+mod paginate_limits;
 #[path = "support/turbo_frame_splat_app.rs"]
 mod turbo_frame_splat_app;
 #[path = "spinel_toolchain/turbo_frame_splat.rs"]
