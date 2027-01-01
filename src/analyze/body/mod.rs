@@ -5182,7 +5182,11 @@ impl<'a> BodyTyper<'a> {
                             && self.has_singleton_class(ctx.self_ty.as_ref(), ctx.class_side, method)))))
                     && !self.owns_operator(recv_ty.as_ref(), method, class_object_receiver) {
                     let class_object = class_object_receiver
-                        || (send::is_module_query(method) && recv.as_ref().is_some_and(|r| self.answers_module_queries(r, recv_ty.as_ref(), ctx)));
+                        || (send::is_module_query(method) && recv.as_ref().is_some_and(|r| self.answers_module_queries(r, recv_ty.as_ref(), ctx)))
+                        // Only a module has these, so an untyped receiver is one or raises; a name known here is one Spinel finds.
+                        || (matches!(method.as_str(), "const_defined?" | "const_get")
+                            && matches!(recv_ty, Some(Ty::Untyped | Ty::Var { .. }))
+                            && matches!(args.as_slice(), [name] if matches!(&*name.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })));
                     if class_object && send::is_module_query(method) {
                         expr.decisions |= crate::expr::MODULE_QUERY;
                     }

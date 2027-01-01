@@ -22,6 +22,7 @@ const GEMS: &[(&str, &str, &str)] = &[
     ("EventMachine", "eventmachine", "a missing scheduler"),
     ("Faraday", "faraday", "a missing HTTP client"),
     ("Retryable", "retryable", "a missing retry helper"),
+    ("JWT", "jwt", "a missing token codec"),
     ("RestClient", "rest-client", "a missing HTTP client"),
     ("ElasticAPM", "elastic-apm", "a missing APM agent"),
     ("Puma", "puma", "a missing Puma server"),

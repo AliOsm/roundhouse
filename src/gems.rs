@@ -168,6 +168,7 @@ pub(crate) const DEMAND_REQUIRES: &[(&str, &str, &str)] = &[
     ("faraday/multipart", "Faraday", "faraday-multipart"),
     ("faraday/retry", "Faraday", "faraday-retry"),
     ("retryable", "Retryable", "retryable"),
+    ("jwt", "JWT", "jwt"),
     ("webauthn", "WebAuthn", "webauthn"),
     ("mini_profiler", "Rack::MiniProfiler", "rack-mini-profiler"),
     ("onelogin/ruby-saml", "OneLogin", "ruby-saml"),
@@ -204,7 +205,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
     // (constant an emitted body names, gem that defines it). Only gems
     // whose absence is a RUNTIME error belong here — the list is the
     // façade's, not a survey of what an app might like.
-    const RUNTIME_GEMS: [(Marker, &str); 38] = [
+    const RUNTIME_GEMS: [(Marker, &str); 39] = [
         // On spinel, `runtime/gems/redis` over spinel-redis (`project::spin_shape`).
         (Marker::Constant("Redis"), "redis"),
         (Marker::Constant("Redis::Namespace"), "redis-namespace"),
@@ -338,6 +339,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         // Retryable, JWT and ElasticAPM, as Faraday: the real gems on this lane,
         // refused on the strict targets (`lower::ruby_family_gems`).
         (Marker::Constant("Retryable"), "retryable"),
+        (Marker::Constant("JWT"), "jwt"),
         // Passkey registration and sign-in. The real gem on this lane; the
         // spinel tree swaps its façade for the spinel-webauthn spin package
         // (`project::spin_shape`), and the strict targets refuse it
@@ -1113,7 +1115,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("image_processing", GemFate::Modeled), // active_storage variants seam
     ("inertia_rails", GemFate::Modeled), // ingest/inertia: render inertia:, inertia_share; runtime action_controller/inertia
     ("invisible_captcha", GemFate::Modeled), // before_action + spam? on subtitle honeypot only
-    ("jwt", GemFate::Unknown),
+    ("jwt", GemFate::Modeled),         // catalog/gems: JWT; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target
     ("kaminari", GemFate::Modeled),    // Relation#page / per / paginate; lower/kaminari + runtime/gems/kaminari: Kaminari.paginate_array; ingest/kaminari_views: the paginate helper, link_to_next_page and its like
     ("mail", GemFate::Modeled),        // catalog/gems: Mail::Address; ActionMailer
     ("marcel", GemFate::Modeled),      // catalog/gems: Marcel::MimeType (ActiveStorage MIME detector)
@@ -2943,6 +2945,12 @@ pub(crate) fn spinel_carried_constants() -> &'static crate::det::HashSet<String>
 pub(crate) fn ported_runtime_constants() -> &'static crate::det::HashSet<String> {
     static NAMES: std::sync::OnceLock<crate::det::HashSet<String>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| declared_runtime_constants(&["runtime/spinel", "runtime/ruby"]))
+}
+
+/// Is a modeled gem compiled from its source on Spinel where it is installed? One whose façade only raises, and jwt, which
+/// every other compiled target refuses (`lower::ruby_family_gems`).
+pub(crate) fn compiles_over_its_model(gem: &str) -> bool {
+    gem == "jwt" || stub_facade_namespaces().contains(&namespace_of(gem))
 }
 
 /// Top-level namespaces whose façade in `runtime/ruby/gem_facades.rb`

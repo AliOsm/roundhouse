@@ -20,3 +20,26 @@ fn a_delegator_takes_its_parameters_from_the_last_assignment() {
         );
     run.assert_passes();
 }
+
+#[test]
+fn an_alias_of_a_delegator_forwards_as_it_does() {
+    let run = emit_and_run::empty_app()
+        .write("app/services/held.rb", "class Held\n  def go(x) = \"went #{x}\"\nend\n")
+        .write(
+            "app/services/holder.rb",
+            "require \"forwardable\"\n\nclass Holder\n  extend Forwardable\n  def_delegators :@held, :go\n  alias run go\n\n  def initialize\n    @held = Held.new\n  end\nend\n",
+        )
+        .run_ruby("got = [Holder.new.go(1), Holder.new.run(2)]\nraise got.inspect unless got == [\"went 1\", \"went 2\"]\nputs \"passed\"\n");
+    run.assert_passes();
+}
+
+#[test]
+fn a_loop_of_the_class_body_registers_each() {
+    let run = emit_and_run::empty_app()
+        .write(
+            "app/services/curve.rb",
+            "class Curve\n  CURVES = { a: { name: \"P-1\" }, b: { name: \"P-2\" } }.freeze\n\n  def self.all\n    @all ||= []\n  end\n\n  def self.register(one)\n    all << one\n  end\n\n  attr_reader :name\n\n  def initialize(name)\n    @name = name\n  end\n\n  CURVES.each_value do |v|\n    register(new(v[:name]))\n  end\nend\n",
+        )
+        .run_ruby("got = Curve.all.map(&:name)\nraise got.inspect unless got == [\"P-1\", \"P-2\"]\nputs \"passed\"\n");
+    run.assert_passes();
+}

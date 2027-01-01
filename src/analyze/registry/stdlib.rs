@@ -1419,6 +1419,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     for (exc, parent) in [
         ("OpenSSL::PKey::PKeyError", "OpenSSL::OpenSSLError"),
         ("OpenSSL::PKey::ECError", "OpenSSL::PKey::PKeyError"),
+        ("OpenSSL::PKey::EC::Point::Error", "OpenSSL::OpenSSLError"),
         ("OpenSSL::Digest::DigestError", "OpenSSL::OpenSSLError"),
         ("OpenSSL::KDF::KDFError", "OpenSSL::OpenSSLError"),
         ("OpenSSL::Cipher::CipherError", "OpenSSL::OpenSSLError"),
@@ -2469,6 +2470,13 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("dsa_sign_asn1", Ty::Str), ("dsa_verify_asn1", Ty::Bool),
     ]);
     register_stdlib_class(classes, "OpenSSL::PKey::EC::Group", &[], &[("curve_name", Ty::Str)]);
+    // The names spinel's openssl package has, as jwt builds a key or a signature from them; their methods are not modeled.
+    for name in [
+        "OpenSSL::ASN1::Sequence", "OpenSSL::ASN1::Integer", "OpenSSL::ASN1::ObjectId", "OpenSSL::ASN1::BitString",
+        "OpenSSL::ASN1::OctetString", "OpenSSL::ASN1::UTF8String", "OpenSSL::PKey::EC::Point", "OpenSSL::X509::Store",
+    ] {
+        register_stdlib_class(classes, name, &[], &[]);
+    }
     // `OpenSSL::HMAC.digest(OpenSSL::Digest.new("sha1"), key, data)`: rotp's one-time codes.
     for name in ["OpenSSL::Digest", "OpenSSL::Digest::SHA1", "OpenSSL::Digest::SHA256", "OpenSSL::Digest::SHA384", "OpenSSL::Digest::SHA512", "OpenSSL::Digest::MD5"] {
         let digest = Ty::Class { id: ClassId(Symbol::from(name)), args: vec![].into() };

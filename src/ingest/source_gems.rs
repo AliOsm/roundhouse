@@ -70,6 +70,7 @@ pub(super) fn resolve<V: Vfs + ?Sized>(
     dir: &Path,
     lock: Option<&Lockfile>,
     names: &[String],
+    spinel_only: bool,
 ) -> Result<Vec<SourceGem>, String> {
     if names.is_empty() {
         return Ok(Vec::new());
@@ -79,7 +80,7 @@ pub(super) fn resolve<V: Vfs + ?Sized>(
     };
     let roots = crate::i18n::gems::gem_roots(vfs, dir);
     let app_features = app_required_features(vfs, dir);
-    resolve_with(vfs, dir, lock, &roots, &app_features, names)
+    resolve_with(vfs, dir, lock, &roots, &app_features, names, spinel_only)
 }
 
 pub(super) fn resolve_with<V: Vfs + ?Sized>(
@@ -89,6 +90,7 @@ pub(super) fn resolve_with<V: Vfs + ?Sized>(
     roots: &[PathBuf],
     app_features: &AppFeatures,
     names: &[String],
+    spinel_only: bool,
 ) -> Result<Vec<SourceGem>, String> {
     if names.is_empty() {
         return Ok(Vec::new());
@@ -110,7 +112,7 @@ pub(super) fn resolve_with<V: Vfs + ?Sized>(
         let installed = vfs.canonical(&installed).unwrap_or_else(|| normalize(&installed));
         let native_features = native_features(vfs, roots, lock, name);
         let native = |feature: &str| native_features.contains(feature);
-        let mut reached = required_files(vfs, &installed, name, lock.gemfile_requires.get(name), &native)?;
+        let mut reached = required_files(vfs, &installed, name, lock.gemfile_requires.get(name), &native, spinel_only)?;
         // Not only what the gem requires: the app's own `require "devise/orm/active_record"` loads that file of the gem too.
         let lib = installed.join("lib");
         let held = |features: &BTreeSet<String>| -> Vec<String> {
@@ -128,7 +130,7 @@ pub(super) fn resolve_with<V: Vfs + ?Sized>(
             if features.is_empty() {
                 continue;
             }
-            let more = required_files(vfs, &installed, name, Some(&features), &native)?;
+            let more = required_files(vfs, &installed, name, Some(&features), &native, spinel_only)?;
             // A file either walk reaches at boot is loaded at boot.
             if boot {
                 reached.at_boot.extend(more.at_boot);
@@ -138,7 +140,7 @@ pub(super) fn resolve_with<V: Vfs + ?Sized>(
         }
         let Reached { files, at_boot, reserved, engine } = reached;
         let lazy = files.iter().filter(|f| !at_boot.contains(*f) && !engine.contains(*f)).cloned().collect();
-        gems.push(SourceGem { mount: dir.join(MOUNT).join(format!("{name}-{version}")), installed, files, lazy, reserved, spinel_only: false });
+        gems.push(SourceGem { mount: dir.join(MOUNT).join(format!("{name}-{version}")), installed, files, lazy, reserved, spinel_only });
     }
     Ok(gems)
 }
@@ -340,6 +342,7 @@ fn required_files<V: Vfs + ?Sized>(
     name: &str,
     gemfile_requires: Option<&Vec<String>>,
     native: &dyn Fn(&str) -> bool,
+    spinel_only: bool,
 ) -> Result<Reached, String> {
     let lib = gem.join("lib");
     // Not the gem's name when the app's Gemfile says what Bundler requires (svg-graph has no `svg-graph.rb`).
@@ -394,6 +397,8 @@ fn required_files<V: Vfs + ?Sized>(
             at_boot.insert(rel.clone());
         }
         let text = vfs.read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        // Not a require in a branch the Spinel tree never takes.
+        let text = if spinel_only { super::ruby_conditions::settled_for(&text, true).unwrap_or(text) } else { text };
         // Not carried: on the Spinel tree its require raises LoadError, and a `rescue LoadError` takes the other file (addressable's IDNA picks pure.rb).
         if requires_native(&text, native) {
             seen.remove(&rel);
@@ -1298,7 +1303,7 @@ mod tests {
         write(&format!("{gem}/lib/widgets/part.rb"), "module Widgets; end\n");
         write(&format!("{gem}/lib/widgets/rspec.rb"), "module Widgets; end\n");
         let lock = Lockfile::parse("GEM\n  remote: https://rubygems.org/\n  specs:\n    widgets (1.0)\n\nDEPENDENCIES\n  widgets\n");
-        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["widgets".to_string()]).unwrap();
+        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["widgets".to_string()], false).unwrap();
         let files: Vec<_> = gems[0].files.iter().map(|p| p.display().to_string()).collect();
         assert_eq!(files, vec!["lib/widgets/part.rb", "lib/widgets.rb"]);
         let _ = std::fs::remove_dir_all(&root);
@@ -1360,10 +1365,10 @@ require \"#{dir}/gone\"
         };
         let vfs = crate::vfs::FsVfs::new();
         let names = ["svg-graph".to_string()];
-        let gems = resolve(&vfs, &root.join("app"), Some(&lock_with(&["SVG/Graph/TimeSeries", "svggraph.rb"])), &names).unwrap();
+        let gems = resolve(&vfs, &root.join("app"), Some(&lock_with(&["SVG/Graph/TimeSeries", "svggraph.rb"])), &names, false).unwrap();
         let files: Vec<_> = gems[0].files.iter().map(|p| p.display().to_string()).collect();
         assert_eq!(files, vec!["lib/SVG/Graph/Plot.rb", "lib/SVG/Graph/TimeSeries.rb", "lib/svggraph.rb"]);
-        let err = resolve(&vfs, &root.join("app"), Some(&lock_with(&["SVG/Graph/TimeSeries", "SVG/Missing"])), &names).err().unwrap();
+        let err = resolve(&vfs, &root.join("app"), Some(&lock_with(&["SVG/Graph/TimeSeries", "SVG/Missing"])), &names, false).err().unwrap();
         assert!(err.contains("\"SVG/Missing\""), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1386,7 +1391,7 @@ require \"#{dir}/gone\"
         write(&format!("{gem}/lib/widgets/later.rb"), "module Widgets; class Later; end; end\n");
         write(&format!("{gem}/lib/widgets/base.rb"), "module Widgets; class Base; end; end\n");
         let lock = Lockfile::parse("GEM\n  remote: https://rubygems.org/\n  specs:\n    widgets (1.0)\n\nDEPENDENCIES\n  widgets\n");
-        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["widgets".to_string()]).unwrap();
+        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["widgets".to_string()], false).unwrap();
         let files: Vec<_> = gems[0].files.iter().map(|p| p.display().to_string()).collect();
         assert_eq!(files, vec!["lib/widgets/base.rb", "lib/widgets.rb"]);
         let _ = std::fs::remove_dir_all(&root);
@@ -1414,7 +1419,7 @@ require \"#{dir}/gone\"
         write(&format!("{gem}/lib/widgets/codec/oj.rb"), "module Widgets; module Codec; class Oj; end; end; end\n");
         write(&format!("{gem}/lib/widgets/helper.rb"), "module Widgets; class Helper; end; end\n");
         let lock = Lockfile::parse("GEM\n  remote: https://rubygems.org/\n  specs:\n    widgets (1.0)\n\nDEPENDENCIES\n  widgets\n");
-        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["widgets".to_string()]).unwrap();
+        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["widgets".to_string()], false).unwrap();
         let mut files: Vec<_> = gems[0].files.iter().map(|p| p.display().to_string()).collect();
         files.sort();
         assert_eq!(files, vec!["lib/widgets.rb", "lib/widgets/codec/base.rb", "lib/widgets/codec/json.rb", "lib/widgets/codec/oj.rb", "lib/widgets/helper.rb"]);
@@ -1452,7 +1457,7 @@ require \"#{dir}/gone\"
         write(&format!("{gem}/lib/widgets/both.rb"), "module Widgets; class Both; end; end\n");
         write(&format!("{gem}/lib/widgets/core.rb"), "require \"widgets/both\"\n");
         let lock = Lockfile::parse("GEM\n  remote: https://rubygems.org/\n  specs:\n    widgets (1.0)\n\nDEPENDENCIES\n  widgets\n");
-        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["widgets".to_string()]).unwrap();
+        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["widgets".to_string()], false).unwrap();
         let at_boot = |rel: &str| gems[0].loaded_at_boot(&gems[0].mount.join(rel));
         // Compiled with the gem, all of them.
         assert_eq!(gems[0].files.len(), 6);
@@ -1485,7 +1490,7 @@ require \"#{dir}/gone\"
         write(&format!("{gem}/lib/widgets/templates/model.rb"), "class <%= name %>; end\n");
         write(&format!("{gem}/lib/widgets/notes.txt"), "not ruby\n");
         let lock = Lockfile::parse("GEM\n  remote: https://rubygems.org/\n  specs:\n    widgets (1.0)\n\nDEPENDENCIES\n  widgets\n");
-        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["widgets".to_string()]).unwrap();
+        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["widgets".to_string()], false).unwrap();
         let files: Vec<_> = gems[0].files.iter().map(|p| p.display().to_string()).collect();
         assert_eq!(files, vec!["lib/widgets/part/kind.rb", "lib/widgets/part.rb", "lib/widgets.rb"]);
         let _ = std::fs::remove_dir_all(&root);
@@ -1518,7 +1523,7 @@ require \"#{dir}/gone\"
         write(&format!("{gem}/lib/active_job/querying.rb"), "module ActiveJob::Querying; end\n");
         write(&format!("{gem}/lib/resque/thread_safe_redis.rb"), "module Resque; end\n");
         let lock = Lockfile::parse("GEM\n  remote: https://rubygems.org/\n  specs:\n    mission_control-jobs (1.1.0)\n\nDEPENDENCIES\n  mission_control-jobs\n");
-        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["mission_control-jobs".to_string()]).unwrap();
+        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["mission_control-jobs".to_string()], false).unwrap();
         let mut files: Vec<_> = gems[0].files.iter().map(|p| p.display().to_string()).collect();
         files.sort();
         assert_eq!(files, vec!["lib/active_job/querying.rb", "lib/mission_control/jobs.rb", "lib/mission_control/jobs/applications.rb"]);
@@ -1555,7 +1560,7 @@ require \"#{dir}/gone\"
         write(&format!("{gem}/lib/widgets.rb"), "loader = Zeitwerk::Loader.new\nloader.push_dir(ENV[\"WIDGETS_DIR\"])\nloader.setup\nmodule Widgets; end\n");
         write(&format!("{gem}/lib/widgets/part.rb"), "class Widgets::Part; end\n");
         let lock = Lockfile::parse("GEM\n  remote: https://rubygems.org/\n  specs:\n    widgets (1.0)\n\nDEPENDENCIES\n  widgets\n");
-        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["widgets".to_string()]).unwrap();
+        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["widgets".to_string()], false).unwrap();
         let files: Vec<_> = gems[0].files.iter().map(|p| p.display().to_string()).collect();
         assert_eq!(files, vec!["lib/widgets.rb"]);
         let _ = std::fs::remove_dir_all(&root);
@@ -1577,7 +1582,7 @@ require \"#{dir}/gone\"
         write(&format!("{gem}/lib/widgets.rb"), "require \"widgets/part\"\n");
         write(&format!("{gem}/lib/widgets/part.rb"), "module Widgets; end\n");
         let lock = Lockfile::parse("GEM\n  remote: https://rubygems.org/\n  specs:\n    widgets (1.0)\n\nDEPENDENCIES\n  widgets\n");
-        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("current"), Some(&lock), &["widgets".to_string()]).unwrap();
+        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("current"), Some(&lock), &["widgets".to_string()], false).unwrap();
         assert_eq!(gems[0].files.len(), 2);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1603,7 +1608,7 @@ require \"#{dir}/gone\"
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("outside"), root.join(format!("{gems}/auth-1.0/app/linked"))).unwrap();
         let lock = Lockfile::parse("GEM\n  remote: https://rubygems.org/\n  specs:\n    auth (1.0)\n    plain (1.0)\n\nDEPENDENCIES\n  auth\n  plain\n");
-        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["auth".to_string(), "plain".to_string()]).unwrap();
+        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["auth".to_string(), "plain".to_string()], false).unwrap();
         let files = |i: usize| gems[i].files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
         assert!(files(0).contains(&"app/controllers/auth/sessions_controller.rb".to_string()), "{:?}", files(0));
         assert!(files(0).contains(&"app/views/auth/sessions/new.html.erb".to_string()), "{:?}", files(0));

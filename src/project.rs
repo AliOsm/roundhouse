@@ -17718,6 +17718,7 @@ fn gem_require_block(
             ("commonmarker", "commonmarker"),
             ("zip", "rubyzip"),
             ("surfguard", "surfguard"),
+            ("jwt", "jwt"),
         ] {
             if requires.contains(&req_name)
                 && let Some(ver) = lock.version_of(gem_name)
@@ -17912,7 +17913,7 @@ fn apply_runtime_gem_wiring(
     let mut pinned_from_lock = false;
     if let Some((_, gemfile)) = files.iter_mut().find(|(path, _)| path == "Gemfile") {
         for gem in &needed {
-            let pin = matches!(*gem, "rubyzip" | "surfguard" | "commonmarker");
+            let pin = matches!(*gem, "rubyzip" | "surfguard" | "commonmarker" | "jwt");
             let declaration = runtime_gem_declaration(app.gem_lock.as_ref(), gem, pin)?;
             if app.gem_lock.as_ref().is_some_and(|lock| lock.is_from_git(gem)) {
                 ensure_runtime_gem_declaration(gemfile, gem, &declaration);

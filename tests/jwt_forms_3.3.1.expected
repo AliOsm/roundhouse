@@ -1,0 +1,44 @@
+default: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOjQyLCJuYW1lIjoi44GCIiwicm9sZXMiOlsiYSIsImIiXX0.CzRWFsvLl1DXO1yQe028J-CiD_FEc9WknMFqKdyTCKc"
+hs384: "eyJhbGciOiJIUzM4NCJ9.eyJhIjoxfQ.XPZvXKgNVlnh03FAdk82EFDcJsUOddO4LUtVjN-Xxg5sob9N1XIsEkolS6IpWCFk"
+hs512 header: "eyJraWQiOiJrMSIsImFsZyI6IkhTNTEyIn0.eyJhIjoxfQ.qwMdBOFMXYlAdu-O5IHgggd6XcuqF0n8ChK5V55V5tUYmA27Np9Ajcwa-Zy2bCgi_1t3FiUobFaywiARl__XbA"
+none: "eyJhbGciOiJub25lIn0.eyJhIjoxfQ."
+decode: [{"sub" => 42, "name" => "あ", "roles" => ["a", "b"]}, {"alg" => "HS256"}]
+decode options hash: 42
+algorithms: {"alg" => "HS256"}
+unverified: [{"sub" => 42, "name" => "あ", "roles" => ["a", "b"]}, {"alg" => "HS256"}]
+parts: ["あ", "HS256", true]
+wrong key: JWT::VerificationError Signature verification failed
+wrong algorithm: JWT::IncorrectAlgorithm Expected a different algorithm
+no algorithm: [{"sub" => 42, "name" => "あ", "roles" => ["a", "b"]}, {"alg" => "HS256"}]
+nil token: JWT::MalformedTokenError Nil JSON web token
+segments: JWT::Base64DecodeError Invalid base64 encoding
+garbage: JWT::Base64DecodeError Invalid base64 encoding
+empty: JWT::MalformedTokenError Not enough or too many segments
+nil key: JWT::SignatureError No verification key available
+tampered: JWT::VerificationError Signature verification failed
+expired: JWT::ExpiredSignature Signature has expired
+live: {"exp" => 4000000000}
+expired unverified: {"exp" => 1000000000}
+leeway: {"exp" => 1000000000}
+nbf: JWT::ImmatureSignature Signature nbf has not been reached
+iss: JWT::InvalidIssuerError Invalid issuer. Expected ["you"], received me
+iss ok: {"iss" => "me"}
+aud: JWT::InvalidAudError Invalid audience. Expected c, received ["a", "b"]
+aud ok: {"aud" => ["a", "b"]}
+sub: JWT::InvalidSubError Invalid subject. Expected b, received a
+iat: JWT::InvalidIatError Invalid iat
+jti: JWT::InvalidJtiError Missing jti
+required: JWT::MissingRequiredClaim Missing required claim exp
+exp not integer: JWT::InvalidPayload exp claim must be a Numeric value but it is a String
+unknown algorithm: JWT::EncodeError Unsupported signing method
+key finder: 42
+rs256: ["eyJhbGciOiJSUzI1NiJ9", "eyJyIjoxfQ"]
+rs256 decode: [{"r" => 1}, {"alg" => "RS256"}]
+rs256 as hs256: JWT::IncorrectAlgorithm Expected a different algorithm
+es256: [{"e" => 1}, {"typ" => "JWT", "alg" => "ES256"}]
+es256 tampered: JWT::VerificationError Signature verification failed
+jwk: [[:kty, :n, :e, :kid], "RSA", "AQAB", "k9"]
+jwks: [{"k" => 1}, {"kid" => "k9", "alg" => "RS256"}]
+jwks missing: JWT::SignatureError No key id (kid) or x5t found from token headers
+jwks hash: [{"k" => 1}, {"kid" => "k9", "alg" => "RS256"}]
+ancestors: [true, "JWT::DecodeError"]

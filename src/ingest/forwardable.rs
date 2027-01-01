@@ -106,6 +106,12 @@ fn name_of(e: &Expr) -> Option<String> {
     }
 }
 
+/// The ivar `name` is forwarded to, where `e` declares an instance's forwarder of that name and target method alike.
+pub(super) fn target_of(e: &Expr, name: &str) -> Option<String> {
+    let (side, ivar, pairs) = declaration(e)?;
+    (side == MethodReceiver::Instance && pairs.iter().any(|(method, under)| method == name && under == name)).then_some(ivar)
+}
+
 /// The side the forwarders land on, the target ivar, and `(method, name)` pairs.
 fn declaration(e: &Expr) -> Option<(MethodReceiver, String, Vec<(String, String)>)> {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*e.node else { return None };

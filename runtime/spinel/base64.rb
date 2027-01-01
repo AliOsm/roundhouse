@@ -90,6 +90,8 @@ module Base64
         out << byte.chr
       end
     end
+    # Ruby's m0 takes one spelling of a value: the bits the padding drops are zero.
+    raise ArgumentError, "invalid base64" if (acc & ((1 << nbits) - 1)) != 0
     out
   end
 
@@ -192,8 +194,7 @@ module Base64
     out
   end
 
-  # The inverse: map the URL-safe pair back and hand off to the lax
-  # decoder, which handles both padded and unpadded URL-safe payloads.
+  # The inverse: map the URL-safe pair back, fill the padding an unpadded payload leaves out, and decode strictly.
   def self.urlsafe_decode64(s)
     std = +""
     i = 0
@@ -209,6 +210,11 @@ module Base64
       end
       i = i + 1
     end
-    decode64(std)
+    if n > 0 && s[n - 1] != "="
+      while std.length % 4 != 0
+        std << "="
+      end
+    end
+    strict_decode64(std)
   end
 end

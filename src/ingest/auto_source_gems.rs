@@ -89,7 +89,7 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
             // Not left to its façade: raising façades like rotp's `ROTP` or marcel's `Marcel`
             // fail on Spinel while the installed gem is plain Ruby — admit both direct and
             // sourced-gem transitive dependencies.
-            GemFate::Modeled if (direct || needed_by_source) && crate::gems::stub_facade_namespaces().contains(&crate::gems::namespace_of(gem)) => {}
+            GemFate::Modeled if (direct || needed_by_source) && crate::gems::compiles_over_its_model(gem) => {}
             // Not Ruby's standard library, gem-packaged or not: the Spinel side supplies that (a package or a port), not the app's tree.
             _ => return,
         }
@@ -286,13 +286,12 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
             let mut next_wave: Vec<String> = Vec::new();
             for owner in &batch {
                 let Some(deps) = lock.spec_deps.get(owner.as_str()) else { continue };
-                let Ok(mut resolved) = super::source_gems::resolve_with(vfs, dir, lock, &roots, features_ref, std::slice::from_ref(owner)) else {
+                let Ok(resolved) = super::source_gems::resolve_with(vfs, dir, lock, &roots, features_ref, std::slice::from_ref(owner), true) else {
                     continue;
                 };
                 let mut gem_consts: BTreeSet<String> = BTreeSet::new();
                 let mut gem_requires: BTreeSet<String> = BTreeSet::new();
-                for sg in &mut resolved {
-                    sg.spinel_only = true;
+                for sg in &resolved {
                     for text in sg.texts(vfs) {
                         scan_gem_refs(&text, &mut gem_consts, &mut gem_requires);
                     }
@@ -317,7 +316,7 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
                     let needed_by_owner = deps.iter().any(|d| d == gem);
                     match crate::gems::fate_of(gem) {
                         GemFate::Unknown if direct || needed_by_owner => {}
-                        GemFate::Modeled if (direct || needed_by_owner) && crate::gems::stub_facade_namespaces().contains(&crate::gems::namespace_of(gem)) => {}
+                        GemFate::Modeled if (direct || needed_by_owner) && crate::gems::compiles_over_its_model(gem) => {}
                         _ => return,
                     }
                     let Some(version) = lock.version_of(gem) else { return };

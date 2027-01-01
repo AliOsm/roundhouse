@@ -30,6 +30,9 @@ pub(crate) const CORE_PROBES: &[(&str, &str, bool)] = &[
 /// A core class's `respond_to?` Spinel answers, for a gem only the Spinel tree compiles (`settled_for`).
 const SPINEL_PROBES: &[(&str, &str, bool)] = &[("Process", "fork", false)];
 
+/// Library methods `defined?` finds on every Ruby the trees run on, Spinel's packages included.
+const DEFINED_METHODS: &[(&str, &str)] = &[("OpenSSL", "fixed_length_secure_compare")];
+
 /// Constants only another engine defines.
 const OTHER_ENGINE_CONSTANTS: &[&str] = &["JRUBY_VERSION", "TruffleRuby", "Truffle", "Rubinius", "MRUBY_VERSION", "Java"];
 
@@ -46,7 +49,8 @@ pub(super) fn settled_for(text: &str, spinel_only: bool) -> Option<String> {
         || text.contains("RUBY_ENGINE")
         || OTHER_ENGINE_CONSTANTS.iter().any(|c| text.contains(c))
         || text.contains(".method_defined?(")
-        || (spinel_only && text.contains(".respond_to?(")))
+        || DEFINED_METHODS.iter().any(|(_, method)| text.contains(method))
+        || (spinel_only && (text.contains(".respond_to?(") || super::gem_hooks::SPINEL_ANSWERS.iter().any(|(_, method, _)| text.contains(method)))))
     {
         return None;
     }
@@ -173,6 +177,12 @@ fn truth(cond: &Node<'_>, spinel_only: bool) -> Option<bool> {
         };
     }
     if let Some(defined) = cond.as_defined_node() {
+        if let Some(call) = defined.value().as_call_node()
+            && let Some(class) = call.receiver().and_then(|r| constant_name(&r))
+        {
+            let method = String::from_utf8_lossy(call.name().as_slice()).into_owned();
+            return DEFINED_METHODS.contains(&(class.as_str(), method.as_str())).then_some(true);
+        }
         let name = constant_name(&defined.value())?;
         if OTHER_ENGINE_CONSTANTS.contains(&name.as_str()) {
             return Some(false);
@@ -185,6 +195,12 @@ fn truth(cond: &Node<'_>, spinel_only: bool) -> Option<bool> {
     let receiver = call.receiver();
     if method == "!" && args.is_empty() {
         return truth(&receiver?, spinel_only).map(|t| !t);
+    }
+    if spinel_only
+        && args.is_empty()
+        && let Some(class) = receiver.as_ref().and_then(constant_name)
+    {
+        return super::gem_hooks::SPINEL_ANSWERS.iter().find(|(c, m, _)| *c == class && *m == method).map(|(_, _, answer)| *answer);
     }
     let [arg] = args.as_slice() else { return None };
     let receiver = receiver?;

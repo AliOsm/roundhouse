@@ -158,7 +158,8 @@ mod tests {
     #[test]
     fn what_the_analyzer_types_is_what_the_port_defines() {
         let signatures = crate::rbs::parse_app_signatures(include_str!("../analyze/registry/redis.rbs")).expect("redis.rbs");
-        for (class, methods) in signatures {
+        // Not the object a subscribe's block is given: that is the driver's, no class of the port.
+        for (class, methods) in signatures.into_iter().filter(|(c, _)| c.0.as_str() != "Redis::Subscription") {
             for method in methods.keys().filter(|m| m.as_str() != "initialize") {
                 assert_eq!(answers(0, class.0.as_str(), false, method.as_str()), Some(true), "{class:?}#{method}");
             }

@@ -9,6 +9,41 @@ use crate::expr::{Expr, ExprNode, LValue, Literal};
 
 use super::configured_superclass::Val;
 
+/// What a gem's own predicate answers on Spinel, where its load-time branch asks: how jwt builds an RSA or EC key, and that RbNaCl is not loaded.
+pub(super) const SPINEL_ANSWERS: &[(&str, &str, bool)] = &[("JWT", "openssl_3?", true), ("JWT", "rbnacl?", false), ("JWT", "rbnacl_6_or_greater?", false)];
+
+/// A gem's class only one option of its calls reaches, and the option's name: jwt checks a token's certificate chain
+/// for `x5c:` alone, with the revocation lists Spinel's openssl has not.
+const BY_OPTION: &[(&str, &str)] = &[("JWT::X5cKeyFinder", "x5c")];
+
+/// A class of `BY_OPTION` whose option no file of the app names raises in place of its bodies, which go unreported; named, what
+/// they need is reported as any code's.
+pub(super) fn stub_unasked_classes(app: &mut App) {
+    for (class, option) in BY_OPTION {
+        let from_gem = |file: crate::span::FileId| app.source_path(file).is_some_and(super::absence_guards::is_source_gem_path);
+        if !app.library_classes.iter().any(|c| c.name.0.as_str() == *class && c.methods().any(|m| from_gem(m.name_span.file)))
+            || app.sources.iter().any(|file| !super::absence_guards::is_source_gem_path(&file.path) && file.text.contains(option))
+        {
+            continue;
+        }
+        for lc in app.library_classes.iter_mut().filter(|c| c.name.0.as_str() == *class) {
+            for m in lc.methods_mut() {
+                let span = m.body.span;
+                let mut class_ref = Expr::new(span, ExprNode::Const { path: vec![crate::ident::Symbol::from("NotImplementedError")] });
+                class_ref.decisions |= crate::expr::GENERATED_CONST_REF;
+                let error = Expr::new(span, ExprNode::Send {
+                    recv: Some(class_ref),
+                    method: crate::ident::Symbol::from("new"),
+                    args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Str { value: format!("{class}: no file of the app names `{option}`") } })],
+                    block: None,
+                    parenthesized: true,
+                });
+                m.body = Expr::new(span, ExprNode::Raise { value: error });
+            }
+        }
+    }
+}
+
 /// What the evaluator does with a call on the routing mapper in place of recording it.
 pub(super) enum RouterCall {
     /// Runs the call's block as though the call were not there.
