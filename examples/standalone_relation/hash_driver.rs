@@ -57,6 +57,21 @@ impl<M> ModelDescriptor<M> {
     }
 }
 
+// Only the generated relation creates this opaque operand. No conversion
+// from arbitrary strings or JSON can inject SQL into the predicate.
+#[derive(Clone)]
+pub struct Subquery(String);
+
+impl Subquery {
+    fn to_subquery_sql(&self) -> String { self.0.clone() }
+}
+
+impl<M: Clone> Relation<M> {
+    fn select(&mut self, column: &str) -> Subquery {
+        Subquery(self.select_symbols(vec![column.into()]).to_subquery_sql())
+    }
+}
+
 fn read(sql: String) -> Vec<i64> {
     cells(sql).into_iter().map(|s| s.parse().unwrap()).collect()
 }
@@ -73,6 +88,12 @@ fn cells(sql: String) -> Vec<String> {
 fn main() {
     read("INSERT INTO entries VALUES (9, 'O''Hare', NULL, 1, 0)".into());
     let mut articles = Relation::new(ModelDescriptor(Some(read)));
+    let mut ranked = articles.filter_hash(HashMap::from([("rank".into(), json!(0))]), vec![]);
+    let ids = ranked.select("id");
+    let matches = HashMap::from([("id".into(), ids)]);
+    assert_eq!(articles.filter_subquery(matches.clone(), vec![]).order_sql("id ASC").to_a(), [7, 9]);
+    assert_eq!(articles.exclude_subquery(matches, vec![]).to_a(), [8]);
+    assert_eq!(ranked.order_sql("id ASC").to_a(), [7, 9]);
     let id = articles.qualified_column_sql("id");
     let desc = articles.column_order("id", "DESC");
     let mut groups = articles.group(vec!["rank".into()]).order_sql(&articles.column_order("rank", "ASC"));

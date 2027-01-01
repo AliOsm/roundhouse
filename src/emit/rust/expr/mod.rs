@@ -1278,8 +1278,12 @@ fn emit_expr_inner(e: &Expr) -> String {
                         let k = params[0].as_str();
                         let v = params[1].as_str();
                         let mut body_s = block_body(body);
+                        // Iteration borrows the map. A typed library value stored in
+                        // another map needs the same ownership transfer as a JSON value.
                         if let Some(crate::ty::Ty::Hash { key, value }) = r.ty.as_ref()
-                            && super::ty::rust_value_shaped(value)
+                            && (super::ty::rust_value_shaped(value)
+                                || (current_emit_ctx().is_some_and(|c| c.bound_library)
+                                    && matches!(**value, crate::ty::Ty::Class { .. })))
                         {
                             if item_passed_by_value(body, v) {
                                 body_s = format!("let {v} = {v}.clone();\n{body_s}");

@@ -408,7 +408,7 @@ fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Resul
                 return;
             }
             N::Send { method, .. }
-                if method.as_str() == "mark_null!" && matches!(m.name.as_str(), "none!" | "add_hash_condition") =>
+                if method.as_str() == "mark_null!" && matches!(m.name.as_str(), "none!" | "add_hash_condition" | "add_subquery_condition") =>
             {
                 return;
             }
@@ -572,6 +572,59 @@ fn unused_default(e: &Expr, fields: &std::collections::BTreeSet<String>) -> bool
     }
 }
 
+// A single projection is consumed only as a predicate operand. Keep the
+// projected relation internal so callers cannot hydrate it as a full row.
+// The other format_select_specs instance takes strings for extrema.
+fn projected_methods(relation: &mut LibraryClass, source: &LibraryClass) -> Result<(), String> {
+    const METHODS: &[(&str, &str)] = &[
+        ("select", "select_symbols"),
+        ("append_select_specs!", "append_select_specs!"),
+        ("format_select_specs", "format_symbol_specs"),
+    ];
+    for &(original, name) in METHODS {
+        let mut definitions = source.methods().filter(|m| m.name.as_str() == original);
+        let Some(mut m) = definitions.next().cloned() else { return Err(format!("missing {original}")) };
+        let err = format!("Relation#{original}: expected a single symbol projection");
+        if definitions.next().is_some() || m.body.span.is_synthetic() { return Err(err); }
+        let [p] = m.params.as_slice() else { return Err(err) };
+        if p.keyword || p.forwarding || p.default.is_some() || p.rest != (original == "select")
+            || super::params_permit::assigns_local(&m.body, &p.name) {
+            return Err(err);
+        }
+        m.visibility = crate::dialect::MethodVisibility::Private;
+        specialize(&mut m)?;
+        let N::Seq { exprs } = &mut *m.body.node else { return Err(err) };
+        match original {
+            "select" => {
+                let [guard, call] = exprs.as_slice() else { return Err(err) };
+                if !empty_specs_guard(guard, &m.params[0].name)
+                    || !matches!(&*call.node, N::Send {recv:Some(r),method,args,block:None,..}
+                        if own_call(r,"spawn") == Some(&[]) && method.as_str()=="append_select_specs!"
+                        && matches!(args.as_slice(), [arg] if local(arg,&m.params[0].name))) {
+                    return Err(err);
+                }
+            }
+            "append_select_specs!" => {
+                let [unload, join, write, tail] = exprs.as_mut_slice() else { return Err(err) };
+                let N::Assign { target: LValue::Var {name: joined,..}, value: format } = &mut *join.node else { return Err(err) };
+                if own_call(unload, "unload_records") != Some(&[])
+                    || !matches!(own_call(format, "format_select_specs"), Some([arg]) if local(arg, &m.params[0].name))
+                    || !matches!(&*write.node,N::Assign {target:LValue::Ivar{name},value}
+                        if name.as_str()=="select_sql" && local(value, joined))
+                    || !matches!(&*tail.node,N::SelfRef)
+                { return Err(err); }
+                if let N::Send { method, .. } = &mut *format.node {
+                    *method = "format_symbol_specs".into();
+                }
+            }
+            _ => {}
+        }
+        m.name = name.into();
+        relation.add_method(m);
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare_hash() -> Result<LibraryClass, String> {
     let mut relation = prepare_read(SOURCE, true)?;
     hash::extend(&mut relation, SOURCE)?;
@@ -594,7 +647,7 @@ const WINDOW: &str = "
     none none! mark_null! null_relation? pluck_projection_sql bounds_sql
     last last_n loaded_tail reverse_order_term reverse_one_order_term
     minimum maximum extreme extreme_cast_column cast_schema_value reselect select_specs! format_select_specs bound_sql
-    sum_integer sum_sql aggregate_column
+    to_subquery_sql sum_integer sum_sql aggregate_column
     count count_rows capped_limit windowed_count bound_count_sql exists? probe_existence bound_exists_sql
 ";
 

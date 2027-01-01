@@ -273,3 +273,19 @@ fn integer_projections_require_the_original_column_and_guarded_cell() {
         assert!(prepare_read(&changed, true).is_err(), "{new}");
     }
 }
+
+#[test]
+fn subquery_projection_must_stay_on_a_fresh_relation() {
+    for (old, new) in [
+        ("spawn.append_select_specs!(specs)", "self.append_select_specs!(specs)"),
+        ("spawn.append_select_specs!(specs)", "spawn.append_select_specs!([])"),
+        ("joined = format_select_specs(specs)", "joined = other.format_select_specs(specs)"),
+        ("joined = format_select_specs(specs)", "joined = format_select_specs([])"),
+        ("def append_select_specs!(specs)", "def append_select_specs!(specs = [])"),
+    ] {
+        let start = SOURCE.find("    def select(*specs)").unwrap();
+        let ruby = format!("{}{}", &SOURCE[..start], SOURCE[start..].replacen(old, new, 1));
+        assert_ne!(ruby, SOURCE, "{old}");
+        assert!(hash::extend(&mut prepare_read(SOURCE, true).unwrap(), &ruby).is_err(), "{new}");
+    }
+}

@@ -22,16 +22,36 @@ const METHODS: &[(&str, &str)] = &[
     ("escape_list", "escape_list"),
 ];
 
+const SUBQUERIES: &[(&str, &str)] = &[
+    ("where", "filter_subquery"),
+    ("not", "exclude_subquery"),
+    ("where_args!", "where_subquery_args!"),
+    ("add_condition", "add_subquery_condition"),
+    ("hash_conditions", "subquery_conditions"),
+    ("hash_has_empty_in?", "subquery_has_empty_in?"),
+    ("column_predicate", "subquery_column_predicate"),
+    ("value_predicate", "subquery_value_predicate"),
+];
+
 pub(super) fn extend(relation: &mut LibraryClass, source: &str) -> Result<(), String> {
-    let sig = format!(
-        "{}\n{CONTRACT}\n{}",
-        include_str!("../../../runtime/ruby/active_record/relation.rbs"),
-        include_str!("../../../runtime/contracts/active_record_hash_read.rbs")
-    );
+    instance(relation, source, false)?;
+    instance(relation, source, true)
+}
+
+fn instance(relation: &mut LibraryClass, source: &str, subquery: bool) -> Result<(), String> {
+    let (methods, contract) = if subquery {
+        (SUBQUERIES, include_str!("../../../runtime/contracts/active_record_subquery.rbs"))
+    } else {
+        (METHODS, include_str!("../../../runtime/contracts/active_record_hash_read.rbs"))
+    };
+    let sig = format!("{}\n{CONTRACT}\n{contract}", include_str!("../../../runtime/ruby/active_record/relation.rbs"));
     let classes =
         parse_library_with_rbs(source.as_bytes(), &sig, "runtime/ruby/active_record/relation.rb")?;
     let instance = classes.iter().find(|c| c.name == relation.name).ok_or("missing Relation")?;
-    for &(source_name, name) in METHODS {
+    if subquery {
+        super::projected_methods(relation, instance)?;
+    }
+    for &(source_name, name) in methods {
         let mut definitions = instance.methods().filter(|m| m.name.as_str() == source_name);
         let Some(method) = definitions.next() else {
             return Err(format!("missing Relation#{source_name}"));
@@ -44,24 +64,27 @@ pub(super) fn extend(relation: &mut LibraryClass, source: &str) -> Result<(), St
         let Some(Ty::Fn(sig)) = &m.signature else {
             return Err(format!("untyped predicate {name}"));
         };
+        let operand = |ty: &Ty| if subquery {
+            matches!(ty, Ty::Class { id, .. } if matches!(id.0.as_str(), "Subquery" | "ActiveRecord::Subquery"))
+        } else { scalar(ty) };
         let list = matches!(name, "list_predicate" | "array_with_ranges_predicate" | "escape_list");
         let Some((param, ty)) = m.params.iter().zip(sig.params.iter()).find(|(_, p)| {
             if list {
                 return matches!(&*p.ty,Ty::Array{elem} if **elem==Ty::Untyped);
             }
-            matches!(&*p.ty, Ty::Hash { key, value } if **key == Ty::Str && scalar(value))
-                || scalar(&p.ty)
+            matches!(&*p.ty, Ty::Hash { key, value } if **key == Ty::Str && operand(value))
+                || operand(&p.ty)
         }) else {
             return Err(format!("missing predicate input for {name}"));
         };
         let hash = matches!(*ty.ty, Ty::Hash { .. });
         let param = param.name.clone();
-        if super::super::params_permit::assigns_local(&m.body, &param) && name != "value_predicate"
+        if super::super::params_permit::assigns_local(&m.body, &param) && source_name != "value_predicate"
         {
             return Err(format!("reassigned predicate input in {name}"));
         }
         let env =
-            Domain { hash: hash.then_some(&param), scalar: (!hash && !list).then_some(&param) };
+            Domain { subquery, hash: hash.then_some(&param), scalar: (!hash && !list).then_some(&param) };
         simplify(&mut m.body, &env);
         specialize(&mut m)?;
         discard_each_result(&mut m.body);
@@ -83,6 +106,7 @@ fn scalar(ty: &Ty) -> bool {
 // Only the flat reads admitted by the caller have these properties. No
 // alias, codec, enum, join, decimal scale, nested list or table-qualified key.
 struct Domain<'a> {
+    subquery: bool,
     hash: Option<&'a Symbol>,
     scalar: Option<&'a Symbol>,
 }
@@ -106,7 +130,7 @@ fn simplify(e: &mut Expr, domain: &Domain<'_>) {
         && let [_, value] = params.as_slice()
         && !super::super::params_permit::assigns_local(body, value)
     {
-        simplify(body, &Domain { hash: None, scalar: Some(value) });
+        simplify(body, &Domain { subquery: domain.subquery, hash: None, scalar: Some(value) });
         return;
     }
     if let N::Send { method, block: Some(b), .. } = &mut *e.node
@@ -115,7 +139,7 @@ fn simplify(e: &mut Expr, domain: &Domain<'_>) {
         && let [v] = params.as_slice()
         && !super::super::params_permit::assigns_local(body, v)
     {
-        simplify(body, &Domain { hash: None, scalar: Some(v) });
+        simplify(body, &Domain { subquery: domain.subquery, hash: None, scalar: Some(v) });
     }
     if matches!(&*e.node, N::Lambda { .. }) {
         return;
@@ -165,12 +189,10 @@ fn simplify(e: &mut Expr, domain: &Domain<'_>) {
             .first()
             .is_some_and(|arg| matches!(&*arg.node, N::Var {name,..} if Some(name)==domain.hash))
     {
-        *method = if method.as_str() == "where_args!" {
-            "where_hash_args!"
-        } else {
-            "add_hash_condition"
+        let overrides = if domain.subquery { SUBQUERIES } else { METHODS };
+        if let Some((_, name)) = overrides.iter().find(|(old, _)| *old == method.as_str()) {
+            *method = (*name).into();
         }
-        .into();
         return;
     }
     // A method with the same name on another receiver is unrelated.
@@ -190,15 +212,13 @@ fn simplify(e: &mut Expr, domain: &Domain<'_>) {
         ("nil?", []) if receiver.is_some() && receiver == domain.hash => false,
         ("is_a?", [class]) if receiver.is_some() && receiver == domain.scalar => {
             let N::Const { path } = &*class.node else { return };
-            if matches!(path.as_slice(),[name] if name.as_str()=="Array") {
-                return;
+            let [name] = path.as_slice() else { return };
+            match name.as_str() {
+                "Array" if !domain.subquery => return,
+                "Relation" => domain.subquery,
+                "Hash" | "Set" | "Range" | "Array" | "Base" | "PolymorphicCondition" => false,
+                _ => return,
             }
-            if !matches!(path.as_slice(), [name] if matches!(name.as_str(),
-                "Hash" | "Set" | "Range" | "Relation" | "Base" | "PolymorphicCondition"))
-            {
-                return;
-            }
-            false
         }
         ("condition_column" | "hash_column_name" | "own_column_name" | "sql_ident", [value])
         | ("column_bound_value", [_, value])
@@ -248,7 +268,8 @@ fn simplify(e: &mut Expr, domain: &Domain<'_>) {
             return;
         }
         _ => {
-            if let Some((_, name)) = METHODS.iter().find(|(old, _)| *old == method.as_str()) {
+            let overrides = if domain.subquery { SUBQUERIES } else { METHODS };
+            if let Some((_, name)) = overrides.iter().find(|(old, _)| *old == method.as_str()) {
                 *method = (*name).into();
             }
             return;
