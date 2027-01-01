@@ -2175,7 +2175,7 @@ fn scope_gap(file: &str, macro_name: &str, key: &str) -> IngestError {
 }
 
 #[derive(Clone, Copy)]
-enum GuardRefusal {
+pub(super) enum GuardRefusal {
     RailsRaises,
     Unread,
 }
@@ -2220,15 +2220,15 @@ pub(super) fn unread_filter_gap(file: &str, filter: &crate::dialect::Filter) -> 
 }
 
 #[derive(Default)]
-struct FilterGuards {
-    if_cond: Option<Symbol>,
-    unless_cond: Option<Symbol>,
-    if_cond_expr: Option<Expr>,
-    unless_cond_expr: Option<Expr>,
+pub(super) struct FilterGuards {
+    pub(super) if_cond: Option<Symbol>,
+    pub(super) unless_cond: Option<Symbol>,
+    pub(super) if_cond_expr: Option<Expr>,
+    pub(super) unless_cond_expr: Option<Expr>,
 }
 
 impl FilterGuards {
-    fn read(&mut self, key: &str, value: &Expr, skip: bool) -> Result<(), GuardRefusal> {
+    pub(super) fn read(&mut self, key: &str, value: &Expr, skip: bool) -> Result<(), GuardRefusal> {
         let is_if = key == "if";
         let (cond, cond_expr) = if is_if {
             (&mut self.if_cond, &mut self.if_cond_expr)
@@ -2302,6 +2302,11 @@ fn guard_condition(e: &Expr) -> Option<Expr> {
         }
         call_on_self(&mut body, controller);
         super::app::rewrite_var_to_self_ref(&mut body, controller);
+    }
+    // A guard lambda capturing a class-body local (`flag = true; before_action ..., if: -> { flag }`)
+    // cannot be hoisted into `process_action` without that outer binding; refuse it cleanly.
+    if !super::controller_csp::check_free_vars(&body, &mut crate::det::HashSet::default()) {
+        return None;
     }
     Some(body)
 }

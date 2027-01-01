@@ -8,8 +8,10 @@ use crate::{
 };
 
 mod flow;
+mod filters;
 mod joins;
 
+pub use filters::RelationFilter;
 pub use joins::{JoinEdge, join_path};
 
 fn relation_ty(model: &ClassId) -> Ty {
@@ -288,8 +290,8 @@ impl RelationApi {
             let mut exposed = message.clone();
             let (name, marker, form) = match words.as_slice() {
                 [PUBLIC] if params.is_empty() => (message.clone(), None, Form::NoArgs),
-                // A rest argument or an optional block can both be omitted.
-                [PUBLIC, "zero"] if matches!(params, [p] if matches!(p.kind, ParamKind::Block | ParamKind::Rest)) => {
+                // Rest arguments, optional parameters and optional blocks can be omitted.
+                [PUBLIC, "zero"] if matches!(params, [p] if matches!(p.kind, ParamKind::Block | ParamKind::Rest | ParamKind::Optional)) => {
                     (message.clone(), None, Form::NoArgs)
                 }
                 [PUBLIC, "integer"]

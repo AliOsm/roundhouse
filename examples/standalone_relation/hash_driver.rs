@@ -108,6 +108,16 @@ fn main() {
     assert_eq!(articles.exclude_subquery(matches, vec![]).to_a(), [8]);
     assert_eq!(ranked.order_sql("id ASC").to_a(), [7, 9]);
     let id = articles.qualified_column_sql("id");
+    // Two entries have rank zero. Distinct must survive the handoff and
+    // further composition without affecting the original relation.
+    let rank = articles.qualified_column_sql("rank");
+    let order = articles.column_order("rank", "ASC");
+    let mut unique = articles.distinct();
+    assert_eq!(read(unique.order_sql(&order).pluck_projection_sql(vec![rank.clone()])), [0, 2]);
+    assert_eq!(read(articles.order_sql(&order).pluck_projection_sql(vec![rank])), [0, 0, 2]);
+    assert_eq!(unique.count(), 3);
+    assert_eq!(unique.limit(2).count(), 2);
+    assert!(unique.exists_pred());
     // Preserve duplicate parents, absent child keys, and join order.
     read("CREATE TABLE notes (id INTEGER PRIMARY KEY, entry_id INTEGER)".into());
     read("CREATE TABLE replies (id INTEGER PRIMARY KEY, note_id INTEGER)".into());

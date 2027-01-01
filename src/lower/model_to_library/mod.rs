@@ -51,7 +51,7 @@ use self::associations::{push_association_methods, ThroughJoins};
 pub(crate) use self::associations::{ThroughWriterJoin, fk_sentinel, through_writer_join};
 pub(crate) use self::associations::model_defines_instance_method;
 pub(crate) use self::markers::{attribute_api_decls, dom_key_text};
-pub(crate) use self::markers::block_callback_shape;
+pub(crate) use self::markers::{BLOCK_CALLBACK_PREFIX, RUNTIME_CALLBACK_HOOKS, block_callback_shape};
 pub(crate) use self::markers::body_item_accessor_methods_at;
 pub(crate) use self::markers::{lifecycle_hooks, model_chain_defines_hook};
 

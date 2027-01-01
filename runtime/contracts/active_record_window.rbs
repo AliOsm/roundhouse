@@ -1,6 +1,8 @@
 # Closed scalar reads. Only blockless count and zero-argument exists? are exported.
 module ActiveRecord
   class Relation[M < Base]
+    def distinct: (?bool value) -> Relation[M]
+    def distinct!: (bool value) -> Relation[M]
     def joins: (*Symbol specs) -> Relation[M]
     def left_joins: (*Symbol specs) -> Relation[M]
     def left_outer_joins: (*Symbol specs) -> Relation[M]
