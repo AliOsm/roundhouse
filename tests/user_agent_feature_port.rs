@@ -92,9 +92,9 @@ fn the_ported_user_agent_carries_the_gems_version() {
     assert!(!stderr.contains("already initialized constant") && !stderr.contains("method redefined"), "{stderr}");
 }
 
-/// The Version file is the gem's code (a `self.new` override, mixed
-/// Integer/String segments), so only the PostgreSQL CRuby tree carries it:
-/// a SQLite CRuby tree and a Spinel tree keep the typed port alone.
+/// `UserAgent::Version` is ported directly inside `runtime/user_agent.rb`
+/// rather than emitted as a separate `runtime/user_agent_version.rb`, so
+/// neither SQLite CRuby nor Spinel trees carry or reference that file.
 #[test]
 fn only_the_postgresql_cruby_tree_carries_the_version_file() {
     for target in [BuildTarget::Ruby, BuildTarget::Spinel] {

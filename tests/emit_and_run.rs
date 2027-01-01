@@ -45,6 +45,10 @@ mod concern_block_variables;
 mod macro_argument_block_app;
 #[path = "emit_and_run/macro_argument_block.rs"]
 mod macro_argument_block;
+#[path = "support/macro_names_app.rs"]
+mod macro_names_app;
+#[path = "emit_and_run/macro_names.rs"]
+mod macro_names;
 #[path = "support/superclass_constants_app.rs"]
 mod superclass_constants_app;
 #[path = "emit_and_run/superclass_constants.rs"]
@@ -26208,6 +26212,10 @@ mod argument_packets;
 mod frozen_hash_int_subscripts;
 #[path = "emit_and_run/enum_constants_required_ignored_lib.rs"]
 mod enum_constants_required_ignored_lib;
+#[path = "support/useragent_version_port_app.rs"]
+mod useragent_version_port_app;
+#[path = "emit_and_run/useragent_version_port.rs"]
+mod useragent_version_port;
 #[path = "emit_and_run/redis_client.rs"]
 mod redis_client;
 #[path = "emit_and_run/arel_infix_and_math.rs"]

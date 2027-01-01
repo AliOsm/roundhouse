@@ -44,6 +44,10 @@ mod concern_block_variables;
 mod macro_argument_block_app;
 #[path = "spinel_toolchain/macro_argument_block.rs"]
 mod macro_argument_block;
+#[path = "support/macro_names_app.rs"]
+mod macro_names_app;
+#[path = "spinel_toolchain/macro_names.rs"]
+mod macro_names;
 #[path = "support/superclass_constants_app.rs"]
 mod superclass_constants_app;
 #[path = "spinel_toolchain/superclass_constants.rs"]
@@ -2570,3 +2574,7 @@ mod token_for_include;
 mod view_compact_blank;
 #[path = "spinel_toolchain/rubyzip_forms.rs"]
 mod rubyzip_forms;
+#[path = "support/useragent_version_port_app.rs"]
+mod useragent_version_port_app;
+#[path = "spinel_toolchain/useragent_version_port.rs"]
+mod useragent_version_port;
