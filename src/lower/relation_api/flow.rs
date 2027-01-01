@@ -365,9 +365,11 @@ impl<'a> Flow<'a> {
             && let Some(model) = self.forward(recv, method)?
         {
             // The public Relation API also includes instance-only calls
-            // such as to_a. Rails decides which ones a model forwards.
+            // such as to_a. Builders like Base.none are also forwarded
+            // by the Ruby runtime but catalogued only on Relation.
             if crate::catalog::lookup(method.as_str(), crate::catalog::ReceiverContext::Class)
                 .is_none()
+                && !crate::catalog::is_relation_builder_name(method.as_str())
             {
                 return Err(method.clone());
             }
@@ -375,7 +377,7 @@ impl<'a> Flow<'a> {
         } else {
             return Ok(());
         };
-        let call = self.api.bind(e, model).ok_or_else(|| method.clone())?;
+        let call = self.api.bind_call(e, model, Some(self.app)).ok_or_else(|| method.clone())?;
         let dotted = call.marker.is_some();
         let (name, form, result) = (call.name.clone(), call.form, call.result);
         let N::Send { recv, method, args, .. } = &mut *e.node else { unreachable!() };

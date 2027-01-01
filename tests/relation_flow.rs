@@ -214,7 +214,7 @@ fn unsupported_links_fail_without_rewriting_arrays_or_nullable_state() {
         [1, 2].first
       end
       def ordered
-        Article.where(lol: true).order(:id, :lol).first
+        Article.where(lol: true).order(:id, lol: :sideways).first
       end
       def initialize_rows
         @rows = Article.all
@@ -340,7 +340,7 @@ fn a_sequence_receiver_uses_its_last_value_without_repeating_the_assignment() {
         (rows = Article.all; rows).where("id = ?", 1)
       end
       def unsupported
-        (rows = Article.all; rows).order(:id, :lol)
+        (rows = Article.all; rows).order(:id, lol: :sideways)
       end
     "#,
         "",
@@ -398,9 +398,9 @@ fn parameter_defaults_are_prepared_on_the_copy_and_checked_before_the_body() {
         r#"
       def read(row = Article.where("id = ?", 1).first); row; end
       def ordered(row: Article.order(:id).second); row; end
-      def bad(row: Article.order(:id, :lol)); row; end
+      def bad(row: Article.order(:id, lol: :sideways)); row; end
       scope :lookup, ->(rows = where("id = ? AND title = ?", 1, "O'Hare")) { rows }
-      scope :bad_lookup, ->(rows = Article.order(:id, :lol)) { rows }
+      scope :bad_lookup, ->(rows = Article.order(:id, lol: :sideways)) { rows }
     "#,
         "",
     );
@@ -673,4 +673,37 @@ fn ordered_windows_and_independent_counts_stay_lazy() {
     let N::Array { elements, .. } = &*exprs[2].node else { panic!() };
     send(send(&elements[1], "count", "Integer"), "where", ROWS);
     assert_eq!(print_ty(send(&elements[2], "count", "Integer").ty.as_ref().unwrap()), ROWS);
+}
+
+#[test]
+fn literal_projections_follow_the_receivers_schema() {
+    let app = analyze(
+        r#"
+      scope :matching, ->(term) { where("name LIKE ?", "%#{term}%") }
+      def ids; Article.none.reorder(:id).pluck(:id); end
+      def groups; Article.where(group_id: 1..).order(:lol, :id).pluck("group_id"); end
+      def mixed; Article.order(:id).reorder(lol: :desc, id: :asc).pluck(:id, "group_id", :id); end
+      def unknown; Article.all.pluck(:missing); end
+      def dynamic(key); Article.all.pluck(key); end
+      def empty; Article.all.pluck; end
+      def foreign; Article.all.pluck("comments.id"); end
+      def self.group_id; "unrelated"; end
+    "#,
+        "",
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    let model = article(&app);
+    let scope = api.lower_scope(&app, model, model.scopes().next().unwrap()).unwrap();
+    send(&scope.body, "where_sql", ROWS);
+    let ids = lower("ids").unwrap();
+    send(send(send(&ids.body, "pluck", "Array[Integer]"), "reorder", ROWS), "none", ROWS);
+    send(&lower("groups").unwrap().body, "pluck", "Array[Integer?]");
+    let mixed = lower("mixed").unwrap();
+    let Ty::Array { elem } = mixed.body.ty.unwrap() else { panic!() };
+    let Ty::Tuple { elems } = &*elem else { panic!() };
+    assert_eq!(elems.iter().map(print_ty).collect::<Vec<_>>(), ["Integer", "Integer?", "Integer"]);
+    for name in ["unknown", "dynamic", "empty", "foreign"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "pluck", "{name}");
+    }
 }

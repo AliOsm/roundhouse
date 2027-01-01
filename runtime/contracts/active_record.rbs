@@ -52,5 +52,11 @@ module ActiveRecord
     def offset: (Integer | String | nil n) -> Relation[M]
     %a{roundhouse:public order}
     def order: (*(String | Symbol | Hash[Symbol, Symbol | Hash[Symbol, Symbol]]) parts) -> Relation[M]
+    %a{roundhouse:public order}
+    def reorder: (*(String | Symbol | Hash[Symbol, Symbol | Hash[Symbol, Symbol]]) parts) -> Relation[M]
+    %a{roundhouse:public}
+    def none: () -> Relation[M]
+    %a{roundhouse:public projection}
+    def pluck: (*(String | Symbol | Arel::Nodes::SqlLiteral) cols) -> Array[untyped]
   end
 end

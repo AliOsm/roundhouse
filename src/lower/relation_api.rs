@@ -27,6 +27,7 @@ pub enum Form {
     Bound,
     Integer,
     Order,
+    Projection,
 }
 
 struct Entry {
@@ -77,9 +78,11 @@ fn symbol_map(ty: &Ty) -> bool {
 fn order_type(ty: &Ty) -> bool {
     let Ty::Array { elem } = ty else { return false };
     let is_symbol = |t: &Ty| *t == Ty::Sym;
-    accepts(elem, is_symbol) && accepts(elem, |t| {
-        matches!(t, Ty::Hash { key, value } if **key == Ty::Sym && accepts(value, |v| *v == Ty::Sym))
-    })
+    accepts(elem, is_symbol)
+        && accepts(
+            elem,
+            |t| matches!(t, Ty::Hash { key, value } if **key == Ty::Sym && accepts(value, |v| *v == Ty::Sym)),
+        )
 }
 
 fn literal_map(arg: &Expr, symbols_only: bool) -> bool {
@@ -98,12 +101,45 @@ fn literal_map(arg: &Expr, symbols_only: bool) -> bool {
 fn order_term(arg: &Expr) -> bool {
     match &*arg.node {
         N::Lit { value: Literal::Sym { .. } } => true,
-        N::Hash { entries, .. } => matches!(entries.as_slice(), [(key, dir)]
-            if matches!(&*key.node, N::Lit { value: Literal::Sym { .. } })
-            && matches!(&*dir.node, N::Lit { value: Literal::Sym { value } }
-                if matches!(value.as_str(), "asc" | "desc" | "ASC" | "DESC"))),
+        N::Hash { entries, .. } => {
+            let mut seen = crate::det::HashSet::default();
+            !entries.is_empty() && entries.iter().all(|(key, dir)| {
+                matches!(&*key.node, N::Lit { value: Literal::Sym { value } } if seen.insert(value))
+                    && matches!(&*dir.node, N::Lit { value: Literal::Sym { value } }
+                        if matches!(value.as_str(), "asc" | "desc" | "ASC" | "DESC"))
+            })
+        }
         _ => false,
     }
+}
+
+// A projection reads the stored column, not a possibly overridden Ruby
+// accessor. Preserve the argument order and repeated keys in tuple rows.
+fn projection(app: &crate::App, owner: &ClassId, args: &[Expr]) -> Option<Ty> {
+    let model = app.models.iter().find(|m| m.name == *owner)?;
+    let table = app.schema.tables.get(&model.table.0)?;
+    let id = table.columns.iter().any(|c| c.name.as_str() == "id");
+    let key = model
+        .primary_key
+        .as_ref()
+        .or_else(|| table.columns.iter().find(|c| c.primary_key).map(|c| &c.name));
+    let mut fields = Vec::new();
+    for arg in args {
+        let label = match &*arg.node {
+            N::Lit { value: Literal::Sym { value } } => value.clone(),
+            N::Lit { value: Literal::Str { value } } => Symbol::from(value.as_str()),
+            _ => return None,
+        };
+        let name = crate::schema::pluck_argument(label, id, key);
+        let col = table.columns.iter().find(|c| c.name == name)?;
+        fields.push(super::model_to_library::ty_of_column_read(col));
+    }
+    let elem = match fields.len() {
+        0 => return None,
+        1 => fields.pop()?,
+        _ => Ty::Tuple { elems: fields.into() },
+    };
+    Some(Ty::Array { elem: elem.into() })
 }
 
 fn identifier(word: &str) -> bool {
@@ -125,9 +161,11 @@ impl RelationApi {
             };
             // Only a single model parameter is supplied at the call site.
             // A shadowing method variable erases to untyped in ordinary RBS.
+            let projection = method.annotation.split_whitespace().eq([PUBLIC, "projection"])
+                && matches!(&*sig.ret, Ty::Array { elem } if **elem == Ty::Untyped);
             if method.class_arity != 1
                 || method.required_block
-                || sig.ret.find_type(&|t| matches!(t, Ty::Untyped)).is_some()
+                || (!projection && sig.ret.find_type(&|t| matches!(t, Ty::Untyped)).is_some())
             {
                 return Err(invalid());
             }
@@ -151,6 +189,14 @@ impl RelationApi {
                     if params.len() == 1 && head.is_some_and(|t| accepts(t, |t| *t == Ty::Int)) =>
                 {
                     (message.clone(), None, Form::Integer)
+                }
+                [PUBLIC, "projection"]
+                    if projection
+                        && matches!(params, [p]
+                    if p.kind == ParamKind::Rest && matches!(&*p.ty, Ty::Array { elem }
+                        if accepts(elem, |t| *t == Ty::Sym) && accepts(elem, |t| *t == Ty::Str))) =>
+                {
+                    (message.clone(), None, Form::Projection)
                 }
                 [PUBLIC, "order"] if matches!(params, [p] if p.kind == ParamKind::Rest && order_type(&p.ty)) => {
                     (message.clone(), None, Form::Order)
@@ -196,6 +242,15 @@ impl RelationApi {
     /// Match a direct call without rewriting the original expression. A
     /// dotted alias consumes only a blockless, zero-argument marker.
     pub fn bind<'a>(&'a self, call: &'a Expr, model: &ClassId) -> Option<BoundCall<'a>> {
+        self.bind_call(call, model, None)
+    }
+
+    fn bind_call<'a>(
+        &'a self,
+        call: &'a Expr,
+        model: &ClassId,
+        app: Option<&crate::App>,
+    ) -> Option<BoundCall<'a>> {
         let N::Send { recv: Some(recv), method, args, block: None, .. } = &*call.node else {
             return None;
         };
@@ -206,7 +261,8 @@ impl RelationApi {
                     (Form::SymbolMap, [arg]) => literal_map(arg, true),
                     (Form::Map, [arg]) => literal_map(arg, false),
                     (Form::Integer, [arg]) => arg.ty == Some(Ty::Int),
-                    (Form::Order, [arg]) => order_term(arg),
+                    (Form::Order, args) => !args.is_empty() && args.iter().all(order_term),
+                    (Form::Projection, _) => app.is_some(),
                     (Form::Bound, [sql, binds @ ..]) => {
                         matches!(&*sql.node, N::Lit { value: Literal::Str { .. } })
                             && binds.iter().all(|arg| arg.ty.as_ref().is_some_and(bind_scalar))
@@ -232,7 +288,11 @@ impl RelationApi {
             message: &entry.message,
             name: &entry.name,
             form: entry.form,
-            result: entry.result.subst_self(&relation),
+            result: if entry.form == Form::Projection {
+                projection(app?, model, args)?
+            } else {
+                entry.result.subst_self(&relation)
+            },
         })
     }
 }
