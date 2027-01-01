@@ -657,8 +657,57 @@ module ActionDispatch
       all = {}
       @params.each { |k, v| all[k] = v }
       @path_parameters.to_h.each { |k, v| all[k] = v }
+      ActiveSupport::ParameterFilter.new(parameter_filter_list).filter(all)
+    end
+
+    # Rails' `filtered_path`: `@path` plus `?` + the query string with values
+    # for keys matched by `config.filter_parameters` (or a per-request
+    # `action_dispatch.parameter_filter` env override) masked via
+    # `ActiveSupport::ParameterFilter`. Matches `fullpath` by using `@path`
+    # (omitting `@script_name`). Like `filtered_parameters`, this does not
+    # memoize (unlike Rails, which memoizes `@filtered_path` on first call —
+    # triggered by `Instrumentation#process_action` before the action runs),
+    # and the byte scan does not raise on UTF-8-tagged invalid bytes (Rack
+    # delivers `QUERY_STRING` in `ASCII-8BIT`).
+    def filtered_path
+      return @path if @query_string.empty?
+      @path + "?" + filtered_query_string
+    end
+
+    def filtered_query_string
+      filters = parameter_filter_list
+      return @query_string if filters.empty?
+      pf = ActiveSupport::ParameterFilter.new(filters)
+      qs = @query_string
+      parts = []
+      n = qs.bytesize
+      seg_start = 0
+      eq_pos = -1
+      i = 0
+      while i <= n
+        b = i < n ? qs.getbyte(i) : -1
+        if b == 38 || b == 59 || i == n
+          if eq_pos >= 0
+            key = qs.byteslice(seg_start, eq_pos - seg_start).to_s
+            val = qs.byteslice(eq_pos + 1, i - eq_pos - 1).to_s
+            parts << (key + "=" + filter_query_pair(pf, key, val))
+          elsif i > seg_start
+            parts << qs.byteslice(seg_start, i - seg_start).to_s
+          end
+          parts << qs.byteslice(i, 1).to_s if i < n
+          seg_start = i + 1
+          eq_pos = -1
+        elsif b == 61 && eq_pos < 0
+          eq_pos = i
+        end
+        i += 1
+      end
+      parts.join("")
+    end
+
+    def parameter_filter_list
       override = @env["action_dispatch.parameter_filter"]
-      filters = if override.is_a?(Array)
+      if override.is_a?(Array)
         # Copy into a fresh untyped Array so strict targets never pass a
         # narrow array (e.g. `Array[Regexp]` from `[ // ].freeze`) into
         # `ParameterFilter#initialize(?Array[untyped])`.
@@ -668,7 +717,17 @@ module ActionDispatch
       else
         Rails.application.config_filter_parameters
       end
-      ActiveSupport::ParameterFilter.new(filters).filter(all)
+    end
+
+    # `value` is typed `untyped` in `request.rbs` so `pair` is
+    # `Hash[String, untyped]` (matching `filtered_parameters`) rather than
+    # `Hash[String, String]`, which does not link against
+    # `ParameterFilter#filter(Hash[untyped, untyped])` on Spinel.
+    def filter_query_pair(pf, key, value)
+      pair = {}
+      pair[key] = value
+      filtered = pf.filter(pair)
+      filtered[key].to_s
     end
 
     # Build a request from a CGI/Rack-shaped env hash.
