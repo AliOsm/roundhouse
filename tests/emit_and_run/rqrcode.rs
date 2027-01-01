@@ -19,6 +19,8 @@ fn the_spinel_tree_compiles_the_gem_in_place_of_the_package() {
     let math = read("app/models/rqrcode_core/qrmath.rb");
     assert!(math.contains("EXP_TABLE = ") && math.contains("LOG_TABLE = "), "{math}");
     assert!(!read("spin.toml").contains("rqrcode"));
+    // Reached through `as_png`, which a module of the gem's defines and the gem catalog types too.
+    assert!(read("app/models/chunky_png/canvas.rb").contains("def to_data_url"));
     assert!(!read("runtime/rqrcode_facade.rb").contains("require"));
 }
 

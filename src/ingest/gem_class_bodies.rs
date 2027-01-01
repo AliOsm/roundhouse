@@ -134,29 +134,53 @@ impl Bodies<'_> {
 
 /// Whether a statement defines nothing and calls nothing on the class.
 fn only_computes(node: &Node<'_>) -> bool {
-    struct Computes(bool);
+    struct Computes {
+        only: bool,
+        /// Inside a block or a loop of the statement's own, which a `next` or a `break` there ends instead.
+        nested: bool,
+    }
+    impl Computes {
+        fn inside(&mut self, visit: impl FnOnce(&mut Self)) {
+            let outer = std::mem::replace(&mut self.nested, true);
+            visit(self);
+            self.nested = outer;
+        }
+    }
     impl<'pr> Visit<'pr> for Computes {
         fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) {
-            self.0 = false;
+            self.only = false;
         }
         fn visit_self_node(&mut self, _: &ruby_prism::SelfNode<'pr>) {
-            self.0 = false;
+            self.only = false;
         }
         fn visit_return_node(&mut self, _: &ruby_prism::ReturnNode<'pr>) {
-            self.0 = false;
+            self.only = false;
+        }
+        fn visit_next_node(&mut self, node: &ruby_prism::NextNode<'pr>) {
+            self.only &= self.nested;
+            ruby_prism::visit_next_node(self, node);
+        }
+        fn visit_break_node(&mut self, node: &ruby_prism::BreakNode<'pr>) {
+            self.only &= self.nested;
+            ruby_prism::visit_break_node(self, node);
+        }
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            self.inside(|s| ruby_prism::visit_block_node(s, node));
+        }
+        fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
+            self.inside(|s| ruby_prism::visit_while_node(s, node));
+        }
+        fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
+            self.inside(|s| ruby_prism::visit_until_node(s, node));
         }
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-            self.0 &= node.receiver().is_some();
+            self.only &= node.receiver().is_some();
             ruby_prism::visit_call_node(self, node);
         }
     }
-    // Not a `next` of the block itself, which would end it before its constants.
-    if node.as_next_node().is_some() {
-        return false;
-    }
-    let mut computes = Computes(true);
+    let mut computes = Computes { only: true, nested: false };
     computes.visit(node);
-    computes.0
+    computes.only
 }
 
 impl<'pr> Visit<'pr> for Bodies<'_> {
