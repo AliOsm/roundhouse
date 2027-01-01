@@ -205,6 +205,7 @@ pub(crate) mod audited;
 pub(crate) mod lockbox;
 mod to_param_macro;
 mod model_callbacks;
+pub(crate) mod job_limits;
 pub(crate) mod multi_constants;
 mod model_delegate;
 pub mod thread_mattr;

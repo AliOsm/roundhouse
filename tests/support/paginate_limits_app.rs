@@ -19,6 +19,7 @@ pub fn app() -> Overlay {
         .write("app/models/limits.rb", "module Limits\n  PER_PAGE = 4\nend\n")
         .write("app/models/shelf.rb", "class Shelf < ApplicationRecord\n  paginates_per Limits::PER_PAGE\n  max_paginates_per 6\nend\n")
         .write("app/models/tall_shelf.rb", "class TallShelf < Shelf\nend\n")
+        .write("app/models/low_shelf.rb", "class LowShelf < Shelf\n  def self.default_per_page\n    7\n  end\nend\n")
         .write("app/models/book.rb", "class Book < ApplicationRecord\n  include Paged\nend\n")
         .write("app/models/plant.rb", "class Plant < ApplicationRecord\nend\n")
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
@@ -66,6 +67,7 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "not its subclass's" do
+    assert_equal [7, 7], [LowShelf.default_per_page, LowShelf.page(1).limit_value]
     assert_equal [10, 12, 10], [TallShelf.default_per_page, TallShelf.max_per_page, TallShelf.page(1).limit_value]
   end
 

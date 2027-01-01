@@ -152,12 +152,31 @@ pub(super) fn expand(app: &mut App, vfs: &dyn Vfs, dir: &std::path::Path) -> sup
             readers.push((name.clone(), reader, body));
         }
     }
+    // A reader the app writes itself answers for its class.
+    let written: crate::det::HashSet<(String, String)> = app
+        .models
+        .iter()
+        .flat_map(|m| m.body.iter().map(move |item| (m, item)))
+        .filter_map(|(m, item)| match item {
+            ModelBodyItem::Method { method, .. } if method.receiver == crate::dialect::MethodReceiver::Class => {
+                Some((m.name.0.as_str().to_string(), method.name.as_str().to_string()))
+            }
+            _ => None,
+        })
+        .chain(app.library_classes.iter().flat_map(|lc| {
+            lc.methods()
+                .filter(|m| m.receiver == crate::dialect::MethodReceiver::Class)
+                .map(move |m| (lc.name.0.as_str().to_string(), m.name.as_str().to_string()))
+        }))
+        .collect();
     let parents = app.class_parents();
     let mut reset: Vec<(String, &'static str, String)> = Vec::new();
     for class in parents.keys() {
         for (_, reader, _) in &readers {
             let own = |c: &str| readers.iter().any(|(owner, known, _)| owner == c && known == reader);
-            let inherits = !own(class) && crate::app::class_ancestors(&parents, class).any(own);
+            let inherits = !own(class)
+                && !written.contains(&(class.to_string(), reader.to_string()))
+                && crate::app::class_ancestors(&parents, class).any(own);
             if inherits && !reset.iter().any(|(c, r, _)| c == class && r == reader) {
                 reset.push((class.to_string(), reader, fallback(reader, &limits)));
             }

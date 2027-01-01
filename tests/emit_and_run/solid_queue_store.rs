@@ -1,7 +1,7 @@
 //! The Ruby lane of `support/solid_queue_store_app.rs`.
 
 use super::emit_and_run;
-use super::solid_queue_store_app::{APP_DATABASE, OWN_DATABASE, app_database, own_database};
+use super::solid_queue_store_app::{APP_DATABASE, LIMITS, OWN_DATABASE, app_database, limited, own_database};
 
 #[test]
 fn jobs_are_kept_in_a_database_of_the_queues_own() {
@@ -15,6 +15,107 @@ fn jobs_are_kept_in_the_apps_database() {
     let run = app_database().run_ruby(APP_DATABASE);
     run.assert_passes();
     assert!(run.stdout.contains("the queue's rows passed"), "{}", run.stdout);
+}
+
+#[test]
+fn a_jobs_limit_blocks_or_discards_what_is_past_it() {
+    let run = limited().run_ruby(LIMITS);
+    run.assert_passes();
+    assert!(run.stdout.contains("the limits passed"), "{}", run.stdout);
+}
+
+// Not on Spinel: its jobs are read back by the types of the calls it compiled.
+#[test]
+fn a_job_no_payload_was_planned_for_is_kept_in_the_tables() {
+    let run = own_database()
+        .write("app/jobs/several_job.rb", "class SeveralJob < ApplicationJob\n  def perform(title, times = 1)\n    times.times { Article.create!(title: title, body: \"written by a job\") }\n  end\nend\n")
+        .write("app/models/several.rb", "class Several\n  def self.send_all\n    SeveralJob.perform_later(\"one\")\n    SeveralJob.perform_later(\"two\", 2)\n  end\nend\n")
+        .run_ruby(
+            r##"
+class LocalJob < ApplicationJob
+  def perform(title, loud: false)
+    Article.create!(title: loud ? title.upcase : title, body: "written by a job")
+  end
+end
+Several.send_all
+LocalJob.perform_later("local", loud: true)
+LocalJob.set(wait: 3600).perform_later("later")
+db = SQLite3::Database.new("storage/queue.sqlite3")
+rows = db.execute("SELECT class_name FROM solid_queue_jobs ORDER BY id").map { |row| row[0] }
+raise rows.inspect unless rows == %w[SeveralJob SeveralJob LocalJob LocalJob]
+raise "scheduled" unless db.get_first_value("SELECT COUNT(*) FROM solid_queue_scheduled_executions") == 1
+ran = SolidQueueStore.current.drain
+raise ran.to_s unless ran == 3
+titles = Article.order(:id).last(4).map(&:title)
+raise titles.inspect unless titles == %w[one two two LOCAL]
+"##,
+        );
+    run.assert_passes();
+}
+
+#[test]
+fn a_job_written_at_run_time_keeps_its_own_limit_and_count() {
+    own_database()
+        .run_ruby(
+            r##"
+class PairJob < ApplicationJob
+  limits_concurrency to: 2, key: ->(name) { name }, on_conflict: :discard
+
+  def initialize(*arguments)
+    super
+    @given = arguments.first
+  end
+
+  def perform(name)
+    [@given, name]
+  end
+end
+class AgainJob < ApplicationJob
+  SEEN = []
+
+  def perform(name)
+    SEEN << executions
+    retry_job if executions < 3
+  end
+end
+3.times { PairJob.perform_later("x") }
+db = SQLite3::Database.new("storage/queue.sqlite3")
+raise "limit" unless db.get_first_value("SELECT COUNT(*) FROM solid_queue_ready_executions") == 2
+raise "initialized" unless PairJob.perform_now("v") == ["v", "v"]
+SolidQueueStore.current.drain
+AgainJob.perform_later("x")
+SolidQueueStore.current.drain
+raise AgainJob::SEEN.inspect unless AgainJob::SEEN == [1, 2, 3]
+begin
+  AgainJob.perform_later({ 1 => "value" })
+  raise "stored"
+rescue ActiveJob::SerializationError
+  nil
+end
+"##,
+        )
+        .assert_passes();
+}
+
+#[test]
+fn a_limit_behind_a_condition_is_the_class_bodys_to_run() {
+    const JOB: &str = "class MaybeJob < ApplicationJob\n  limits_concurrency key: ->(name) { name } if Rails.env.test?\n  limits_concurrency key: ->(name) { name + \"!\" } unless Rails.env.test?\n\n  def perform(name)\n    name\n  end\nend\n";
+    let app = || own_database().write("app/jobs/maybe_job.rb", JOB).write("app/models/maybe.rb", "class Maybe\n  def self.go\n    MaybeJob.perform_later(\"m\")\n  end\nend\n");
+    app()
+        .run_ruby("Maybe.go\ndb = SQLite3::Database.new(\"storage/queue.sqlite3\")\nkey = db.get_first_value(\"SELECT concurrency_key FROM solid_queue_jobs\")\nraise key.inspect unless key == \"MaybeJob/m\"\n")
+        .assert_passes();
+    let warnings = app().emit_warnings(roundhouse::project::BuildTarget::Spinel);
+    assert_eq!(warnings.iter().filter(|w| w.to_string().contains("this declaration is not read")).count(), 2, "{warnings:#?}");
+}
+
+#[test]
+fn a_child_of_a_job_with_an_entry_point_of_its_own_keeps_it() {
+    own_database()
+        .write("app/jobs/entry_job.rb", "class EntryJob < ApplicationJob\n  def self.perform_now(name)\n    \"own \" + name\n  end\n\n  def perform(name)\n    name\n  end\nend\n")
+        .write("app/jobs/entry_child_job.rb", "class EntryChildJob < EntryJob\nend\n")
+        .write("app/models/entries.rb", "class Entries\n  def self.go\n    EntryChildJob.perform_now(\"x\")\n  end\nend\n")
+        .run_ruby("raise Entries.go.inspect unless Entries.go == \"own x\"\n")
+        .assert_passes();
 }
 
 #[test]
