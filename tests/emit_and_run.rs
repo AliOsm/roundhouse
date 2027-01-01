@@ -26218,6 +26218,8 @@ mod useragent_version_port;
 mod redis_client;
 #[path = "emit_and_run/arel_infix_and_math.rs"]
 mod arel_infix_and_math;
+#[path = "emit_and_run/time_to_r.rs"]
+mod time_to_r;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
