@@ -199,12 +199,47 @@ end
 
 class SampleBadgeTest < ViewComponent::TestCase
   test "render_inline and selector assertions" do
-    render_inline(SampleBadge.new(label: "Ready", dot: true))
+    doc = render_inline(SampleBadge.new(label: "Ready", dot: true))
+    assert_equal "Ready", doc.at_css("span.badge.dot").text
     assert_selector "span.badge.dot", text: "Ready"
     assert_selector "span.badge.dot", visible: false
     assert_equal true, page.has_selector?("span.badge.dot", count: 1)
     assert_equal false, page.has_selector?("span.badge.dot", count: 2)
+    assert_equal false, page.has_selector?("span.badge.dot") { false }
+    assert_equal true, page.has_no_selector?("span.badge.dot") { false }
     assert_no_selector "span.badge.dot", count: 2
+    assert_no_selector("span.badge.dot") { false }
+    assert_selector("span.badge.dot") { assert_no_selector(".missing") }
+    assert_selector("span.badge.dot") { assert_text("Ready") }
+    assert_selector("span.badge.dot") { assert_no_text("Absent") }
+    nested_ran = false
+    err = assert_raises(Minitest::Assertion) do
+      assert_no_selector("span.badge.dot") do
+        nested_ran = true
+        assert_no_selector(".missing")
+      end
+    end
+    assert nested_ran
+    assert_includes err.message, "expected no element matching \"span.badge.dot\""
+
+    nested_ran = false
+    err = assert_raises(Minitest::Assertion) do
+      assert_no_selector("span.badge.dot") do
+        nested_ran = true
+        assert_text("Ready")
+      end
+    end
+    assert nested_ran
+    assert_includes err.message, "expected no element matching \"span.badge.dot\""
+
+    render_inline("<div class=\"target\">Inside</div><p>Outside</p>")
+    assert_selector(".target") { assert_text("Inside") }
+    assert_selector(".target") { assert_no_text("Outside") }
+    scoped_err = assert_raises(Minitest::Assertion) { assert_selector(".target") { assert_text("Outside") } }
+    assert_includes scoped_err.message, "expected text \"Outside\""
+
+    render_inline(SampleBadge.new(label: "Ready", dot: true))
+    assert_raises(Minitest::Assertion) { assert_selector("span.badge.dot") { false } }
     assert_raises(Minitest::Assertion) { assert_selector "span.missing" }
     assert_raises(Minitest::Assertion) { assert_no_selector "span.badge.dot", count: 1 }
     assert_raises(Minitest::Assertion) { assert_text "Absent" }
