@@ -530,7 +530,7 @@ pub fn static_default_scope(model: &Model) -> Option<Vec<(Symbol, Literal)>> {
 /// evaluated on the default-scoped relation, so `unscope(where: :col)`
 /// drops the default's condition on `col` and `where(col: literal)` adds
 /// one. Ordering, eager loading, `references` and `readonly` leave the ON
-/// clause alone, as Rails joins on the scope's conditions only. `None` for any
+/// clause alone, as Rails joins on the scope's conditions only; a named scope of the target is read by its body. `None` for any
 /// other call, a column the target lacks, or a `where` on a column a
 /// condition already names, which this does not render.
 pub fn join_scope_conditions(
@@ -538,13 +538,22 @@ pub fn join_scope_conditions(
     defaults: Vec<(Symbol, Literal)>,
     scope: &Expr,
 ) -> Option<Vec<(Symbol, Literal)>> {
+    scope_conditions(target, defaults, scope, 0)
+}
+
+fn scope_conditions(
+    target: &Model,
+    defaults: Vec<(Symbol, Literal)>,
+    scope: &Expr,
+    depth: usize,
+) -> Option<Vec<(Symbol, Literal)>> {
     let (recv, method, args) = match &*scope.node {
         ExprNode::Send { recv, method, args, block: None, .. } => (recv, method, args),
         _ => return None,
     };
     let mut out = match recv.as_ref().map(|r| (r, &*r.node)) {
         None | Some((_, ExprNode::SelfRef)) => defaults,
-        Some((r, _)) => join_scope_conditions(target, defaults, r)?,
+        Some((r, _)) => scope_conditions(target, defaults, r, depth)?,
     };
     match (method.as_str(), args.as_slice()) {
         ("order" | "reorder" | "includes" | "preload" | "eager_load" | "references" | "readonly", _) => {}
@@ -575,6 +584,11 @@ pub fn join_scope_conditions(
                     out.retain(|(c, _)| c != col);
                 }
             }
+        }
+        // A named scope, `running` in `-> { running.order(:days) }`. Not past a scope that names itself.
+        (name, []) if depth < 8 => {
+            let named = target.scopes().filter(|s| s.name.as_str() == name).last().filter(|s| s.params.is_empty())?;
+            return scope_conditions(target, out, &named.body, depth + 1);
         }
         _ => return None,
     }

@@ -136,3 +136,49 @@ puts "ok"
         )
         .assert_passes();
 }
+
+const RESCUE_GEM: &str = "module RescueGem
+  module Rescue
+    def run_callbacks(kind, *args, &block)
+      super
+    end
+  end
+
+  class Hooks
+    def run_callbacks(kind) = \"gem #{kind}\"
+  end
+
+  def self.asked(hooks) = hooks.run_callbacks(:save)
+end
+";
+
+/// A gem's class with a `run_callbacks` of its own says nothing of a record's.
+#[test]
+fn a_records_run_callbacks_is_read_beside_a_gems() {
+    emit_and_run::real_blog()
+        .edit("Gemfile.lock", "    debug (1.11.1)\n", "    rescue_gem (0.1.0)\n    debug (1.11.1)\n")
+        .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  rescue_gem\n")
+        .write(".bundle/config", "---\nBUNDLE_PATH: \"vendor/bundle\"\n")
+        .write("roundhouse.yml", "extensions:\n  - config/roundhouse\n")
+        .write("config/roundhouse/gems.yml", "source_gems:\n  - {gem: \"rescue_gem\"}\n")
+        .write("vendor/bundle/ruby/3.4.0/gems/rescue_gem-0.1.0/lib/rescue_gem.rb", RESCUE_GEM)
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  LOG = []\n  before_save { LOG << \"before\" }\n  after_save { LOG << \"after\" }\n  \
+             def self.touch_all(articles) = articles.each { |article| article.run_callbacks(:save) { LOG << article.title; true } }\n  \
+             def self.ask_the_gem = RescueGem.asked(RescueGem::Hooks.new)\n  \
+             def self.ask_it_here\n    hooks = RescueGem::Hooks.new\n    [hooks.run_callbacks(:save), RescueGem::Hooks.new.run_callbacks(:save)]\n  end\n",
+        )
+        .run_ruby(
+            r##"
+Article.touch_all([Article.new(title: "a"), Article.new(title: "b")])
+raise Article::LOG.inspect unless Article::LOG == ["before", "a", "after", "before", "b", "after"]
+asked = Article.ask_the_gem
+raise asked.inspect unless asked == "gem save"
+raise Article.ask_it_here.inspect unless Article.ask_it_here == ["gem save", "gem save"]
+puts "ok"
+"##,
+        )
+        .assert_passes();
+}

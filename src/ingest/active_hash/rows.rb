@@ -70,9 +70,10 @@ class Relation
     self
   end
   def where(conditions = :chain)
-    return WhereChain.new(self) if conditions == :chain
+    return self if conditions == :chain
     add(conditions, false, Relation.new(@conditions, @keys, @from))
   end
+  def not(conditions) = add(conditions, true, self)
   def add(conditions, inverted, to)
     @conditions << ActiveHash::Condition.new(conditions, inverted)
     to
@@ -118,10 +119,4 @@ class Relation
   def last = records.last
   def sample = records.sample
   def ==(other) = records == other.to_a
-end
-class WhereChain
-  def initialize(relation)
-    @relation = relation
-  end
-  def not(conditions) = @relation.add(conditions, true, @relation)
 end
