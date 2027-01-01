@@ -864,6 +864,38 @@ console.log("slice passed");
     assert_tsc_passes("real-blog with record slices", &emitted);
 }
 
+#[test]
+#[ignore]
+fn real_blog_a_destroyed_record_is_not_saved_again_under_tsx() {
+    // Its row is not written again, and `save!` says so with the validations and without. The error is what `save!`
+    // raises on this target, where Rails raises `RecordNotSaved`.
+    let again = "  validates :title, presence: true\n\n  def self.saved_again(validating)\n    article = Article.create!(title: \"t\", body: \"A sufficiently long body.\")\n    article.destroy\n    if validating\n      article.save!\n    else\n      article.save!(validate: false)\n    end\n    \"saved\"\n  end\n";
+    let (emitted, errors) = emit_and_run::real_blog()
+        .edit("app/models/article.rb", "  validates :title, presence: true\n", again)
+        .emit(roundhouse::project::BuildTarget::Typescript);
+    assert!(errors.is_empty(), "{errors:?}");
+    let out = run_under_tsx(
+        &emitted,
+        r#"import { Article } from "./app/models/article.js";
+import { Db } from "./src/db.js";
+import { Schema } from "./src/schema.js";
+Db.configure(":memory:");
+for (const statement of Schema.statements()) Db.exec(statement);
+const again = [true, false].map((validating) => {
+  try {
+    return Article.saved_again(validating);
+  } catch (error: any) {
+    return error.constructor.name;
+  }
+});
+console.log(JSON.stringify([...again, Article.count()]));
+"#,
+    );
+    assert_eq!(out, r#"["RecordInvalid","RecordInvalid",0]"#);
+    std::fs::remove_file(emitted.join("check.ts")).unwrap();
+    assert_tsc_passes("real-blog with a destroyed record saved again", &emitted);
+}
+
 /// A non-block `content_tag` with options renders as Rails 8.1.4 does
 /// (#1780): the app's integration test, run by the emitted node test.
 #[test]

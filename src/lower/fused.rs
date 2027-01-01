@@ -37,12 +37,7 @@ pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_targ
     let token_generators = super::secure_token::Generators::of(app);
     let fold = super::errors_full_messages::Fold::of(app, target == crate::build_target::BuildTarget::Ruby);
     let block_select = super::relation_select_block::BlockSelect::of(app, target);
-    let bang_save_after_validation = matches!(
-        target,
-        crate::build_target::BuildTarget::Ruby
-            | crate::build_target::BuildTarget::Jruby
-            | crate::build_target::BuildTarget::Spinel
-    );
+    let bang_save_after_validation = super::save_without_validation::raises(target);
 
     let controllers: HashSet<crate::ident::ClassId> = app.controllers.iter().map(|c| c.name.clone()).collect();
     let own_redirect_back = app.controllers.iter().any(|c| c.actions().any(|a| a.name.as_str() == "redirect_back"));

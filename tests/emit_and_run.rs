@@ -24602,6 +24602,22 @@ mod has_many_before_after_add;
 mod has_many_load_merges_held_records;
 #[path = "emit_and_run/has_many_through_before_add.rs"]
 mod has_many_through_before_add;
+#[path = "support/destroyed_record_save_app.rs"]
+mod destroyed_record_save_app;
+#[path = "emit_and_run/destroyed_record_save.rs"]
+mod destroyed_record_save;
+#[path = "support/has_many_through_writes_app.rs"]
+mod has_many_through_writes_app;
+#[path = "emit_and_run/has_many_waiting_records.rs"]
+mod has_many_waiting_records;
+#[path = "support/has_many_waiting_records_app.rs"]
+mod has_many_waiting_records_app;
+#[path = "emit_and_run/has_many_through_writes.rs"]
+mod has_many_through_writes;
+#[path = "support/has_many_direct_writes_app.rs"]
+mod has_many_direct_writes_app;
+#[path = "emit_and_run/has_many_direct_writes.rs"]
+mod has_many_direct_writes;
 #[path = "emit_and_run/has_many_writer_under_overridden_reader.rs"]
 mod has_many_writer_under_overridden_reader;
 #[path = "emit_and_run/has_one_create_bang_holds_record.rs"]
