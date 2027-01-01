@@ -92,7 +92,12 @@ fn config<V: Vfs + ?Sized>(
         Some(file.ok_or_else(|| format!("{named} does not name its file"))?)
     };
     let section = |file: &str| -> Option<Value> {
-        let (text, _) = super::cable_yml::mark_erb(&vfs.read_to_string(&dir.join(file)).ok()?);
+        let text = vfs.read_to_string(&dir.join(file)).ok()?;
+        // `<% if … %>`: whether what it holds is there at all isn't known.
+        if text.split("<%").skip(1).any(|tag| !tag.starts_with(['=', '#', '%'])) {
+            return None;
+        }
+        let (text, _) = super::cable_yml::mark_erb(&text);
         let mut doc = serde_yaml_ng::from_str::<Value>(&text).ok()?;
         doc.apply_merge().ok()?;
         Some(doc.get(env).cloned().unwrap_or(doc))

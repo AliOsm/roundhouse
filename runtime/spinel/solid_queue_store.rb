@@ -391,11 +391,11 @@ module SolidQueueStore
     def prune
       cutoff = stamp(Time.now - ALIVE)
       lost = []
+      dead = []
       @connection.transaction do
         dead = @connection.rows("SELECT \"id\", \"last_heartbeat_at\" FROM \"solid_queue_processes\" WHERE \"last_heartbeat_at\" <= #{cutoff} AND \"id\" <> #{@process_id}", 2)
         dead.each do |row|
           @connection.rows("SELECT \"job_id\" FROM \"solid_queue_claimed_executions\" WHERE \"process_id\" = #{row[0].to_i}").each { |claimed| lost.push([claimed[0].to_i, row[1].to_s]) }
-          @connection.rows("DELETE FROM \"solid_queue_processes\" WHERE \"id\" = #{row[0].to_i}")
         end
       end
       lost.each { |claimed| fail_with(claimed[0].to_i, "SolidQueue::Processes::ProcessPrunedError", "Process was found dead and pruned (last heartbeat at: #{claimed[1]} UTC)", "[]") }
@@ -404,6 +404,8 @@ module SolidQueueStore
         @connection.transaction { held = @connection.rows("SELECT \"arguments\", COALESCE(\"concurrency_key\", '') FROM \"solid_queue_jobs\" WHERE \"id\" = #{claimed[0].to_i}", 2) }
         unblock(held[0][0].to_s, held[0][1].to_s) if held.length > 0 && held[0][1].to_s != ""
       end
+      # Not before its claims are failed: they are found through its row, and one that could not be written is left for the next prune.
+      @connection.transaction { dead.each { |row| @connection.rows("DELETE FROM \"solid_queue_processes\" WHERE \"id\" = #{row[0].to_i}") } }
       lost.length
     end
 
