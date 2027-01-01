@@ -14,6 +14,7 @@ const METHODS: &[(&str, &str)] = &[
     ("add_condition", "add_hash_condition"),
     ("bound_text", "scalar_text"),
     ("hash_conditions", "hash_conditions"),
+    ("hash_has_empty_in?", "hash_has_empty_in?"),
     ("column_predicate", "column_predicate"),
     ("value_predicate", "value_predicate"),
     ("list_predicate", "list_predicate"),
@@ -86,6 +87,16 @@ struct Domain<'a> {
     scalar: Option<&'a Symbol>,
 }
 
+fn cast_array(value: &mut Expr) {
+    let target_ty = Ty::Array { elem: Ty::Untyped.into() };
+    let mut raw = value.clone();
+    raw.ty = Some(Ty::Untyped);
+    *value = super::super::typing::with_ty(
+        Expr::new(raw.span, N::Cast { value: raw, target_ty: target_ty.clone() }),
+        target_ty,
+    );
+}
+
 fn simplify(e: &mut Expr, domain: &Domain<'_>) {
     if let N::Send { recv: Some(r), method, block: Some(b), args, .. } = &mut *e.node
         && matches!(&*r.node, N::Var {name,..} if Some(name)==domain.hash)
@@ -110,6 +121,28 @@ fn simplify(e: &mut Expr, domain: &Domain<'_>) {
         return;
     }
     e.node.for_each_child_mut(&mut |c| simplify(c, domain));
+    // A block value remains a union in storage. Narrow the immediate
+    // empty? guard only on the array path (Set is outside this domain).
+    if let N::If { cond, then_branch, .. } = &mut *e.node
+        && let N::BoolOp { op: crate::expr::BoolOpKind::Or, left, right, .. } = &*cond.node
+        && matches!(&*right.node, N::Lit { value: Literal::Bool { value: false } })
+        && let N::Send { recv: Some(r), method, args, block: None, .. } = &*left.node
+        && method.as_str() == "is_a?"
+        && matches!(args.as_slice(), [c] if matches!(&*c.node, N::Const { path } if matches!(path.as_slice(), [name] if name.as_str()=="Array")))
+        && matches!(&*r.node, N::Var {name,..} if Some(name)==domain.scalar)
+    {
+        let branch = match &mut *then_branch.node {
+            N::Seq { exprs } if exprs.len() == 1 => &mut exprs[0],
+            _ => then_branch,
+        };
+        if let N::If { cond, .. } = &mut *branch.node
+            && let N::Send { recv: Some(value), method, args, block: None, .. } = &mut *cond.node
+            && method.as_str() == "empty?" && args.is_empty()
+            && matches!(&*value.node, N::Var {name,..} if Some(name)==domain.scalar)
+        {
+            cast_array(value);
+        }
+    }
     let N::Send { recv, method, args, block: None, .. } = &mut *e.node else {
         return;
     };
@@ -122,13 +155,7 @@ fn simplify(e: &mut Expr, domain: &Domain<'_>) {
         && args.len() == 3
         && matches!(&*args[2].node,N::Var{name,..} if Some(name)==domain.scalar)
     {
-        let target_ty = Ty::Array { elem: Ty::Untyped.into() };
-        let mut value = args[2].clone();
-        value.ty = Some(Ty::Untyped);
-        args[2] = super::super::typing::with_ty(
-            Expr::new(value.span, N::Cast { value, target_ty: target_ty.clone() }),
-            target_ty,
-        );
+        cast_array(&mut args[2]);
         return;
     }
     // Both where and not send the map to a fresh relation from spawn.
@@ -188,7 +215,7 @@ fn simplify(e: &mut Expr, domain: &Domain<'_>) {
         }
         (
             "holds_hash?" | "integer_enum?" | "enum_column?" | "coded_column?"
-            | "uuid_query_column?" | "hash_has_empty_in?",
+            | "uuid_query_column?",
             [v],
         ) if matches!(*v.node, N::Var { .. }) => false,
         ("own_column?", [v]) if matches!(*v.node, N::Var { .. }) => true,

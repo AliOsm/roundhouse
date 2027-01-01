@@ -216,3 +216,17 @@ fn group_only_folds_symbol_guards_on_a_read_only_list() {
         assert!(err.contains("group_parts!") && err.contains("is_a?"), "{err}");
     }
 }
+
+#[test]
+fn aggregate_only_folds_a_required_symbol_argument() {
+    for new in [
+        "def sum_sql(expr = \"id\", function = \"SUM\")",
+        "def sum_sql(expr, function = \"SUM\")\n      expr = \"id\"",
+        "def sum_sql(expr, function = \"SUM\")\n      expr = \"id\" if @null",
+    ] {
+        let changed = SOURCE.replacen("def sum_sql(expr, function = \"SUM\")", new, 1);
+        assert_ne!(changed, SOURCE);
+        let err = prepare_read(&changed, true).unwrap_err();
+        assert!(err.contains("sum_sql") && err.contains("is_a?"), "{err}");
+    }
+}

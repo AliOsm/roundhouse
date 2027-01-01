@@ -15,6 +15,7 @@ pub(super) enum Fact {
     EmptyList,
     EmptyString,
     Boolean,
+    SymbolValue,
     String,
     Integer,
     Zero,
@@ -45,6 +46,7 @@ impl Facts {
             for (p, sig) in method.params.iter().zip(f.params.iter()) {
                 let fact = match &*sig.ty {
                     Ty::Bool => Boolean,
+                    Ty::Sym if !p.rest && !p.keyword && !p.forwarding && p.default.is_none() && sig.kind == crate::ParamKind::Required => SymbolValue,
                     Ty::Int => Integer,
                     Ty::Str => String,
                     Ty::Array { elem } if scalar(elem) => ScalarList,
@@ -107,6 +109,13 @@ impl Facts {
                             && i.ty == Some(Ty::Int) =>
                     {
                         Some(ScalarOrNil)
+                    }
+                    ("is_a?", [class])
+                        if self.value(r) == Some(SymbolValue)
+                            && matches!(&*class.node, N::Const { path }
+                                if matches!(path.as_slice(), [name] if name.as_str() == "Symbol")) =>
+                    {
+                        Some(Bool(true))
                     }
                     ("is_a?", [class])
                         if matches!(

@@ -22,6 +22,8 @@ module ActiveRecord
     def reordered!: () -> Relation[M]
     def limit: (Integer n) -> Relation[M]
     def offset: (Integer n) -> Relation[M]
+    def sum_integer: (Symbol expr) -> Integer
+    private def sum_sql: (Symbol expr, ?String function) -> String
     def count: () -> Integer
     def where: (String condition, *(Integer | String) args) -> Relation[M]
     def where_args!: (String condition, Array[Integer | String] args) -> Relation[M]

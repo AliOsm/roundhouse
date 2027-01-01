@@ -269,8 +269,31 @@ fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Resul
         });
         exprs.push(tail);
     }
-    if matches!(m.name.as_str(), "count_rows" | "probe_existence") {
+    if matches!(m.name.as_str(), "count_rows" | "probe_existence" | "sum_integer") {
         type_scalar_rows(&mut m.body, &mut None);
+    }
+    if m.name.as_str() == "aggregate_column" {
+        // The adapter quotes a column into a String, including when
+        // assigned to a local before interpolating it into the result.
+        let N::Seq { exprs } = &mut *m.body.node else { return Err("expected aggregate body".into()) };
+        let [assign, result] = exprs.as_mut_slice() else { return Err("expected aggregate projection".into()) };
+        let N::Assign { target: LValue::Var { name, .. }, value } = &mut *assign.node else {
+            return Err("expected quoted column".into());
+        };
+        if !matches!(&*value.node, N::Send { method, .. } if method.as_str() == "quote_column_name")
+            || super::params_permit::assigns_local(result, name)
+        {
+            return Err("expected a single quoted column".into());
+        }
+        value.ty = Some(Ty::Str);
+        assign.ty = Some(Ty::Str);
+        fn quoted(e: &mut Expr, local: &crate::Symbol) {
+            if matches!(&*e.node,N::Var{name,..} if name==local) {
+                e.ty = Some(Ty::Str);
+            }
+            e.node.for_each_child_mut(&mut |c| quoted(c, local));
+        }
+        quoted(result, name);
     }
     type_model_reads(&mut m.body);
     // A surviving read can indicate mutation, escape, a changed guard or
@@ -281,14 +304,14 @@ fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Resul
             N::Var { name, .. } if Some(name) == removed.as_ref() => "use of a removed argument",
             N::Ivar { name } if input(e).is_some() => name.as_str(),
             N::Send { method, args, .. }
-                if m.name.as_str() == "value_predicate"
+                if matches!(m.name.as_str(), "value_predicate" | "hash_has_empty_in?")
                     && method.as_str() == "is_a?"
                     && matches!(args.as_slice(),[class] if matches!(&*class.node,N::Const{path} if matches!(path.as_slice(),[name] if name.as_str()=="Array"))) =>
             {
                 return;
             }
             N::Send { method, .. }
-                if method.as_str() == "mark_null!" && m.name.as_str() == "none!" =>
+                if method.as_str() == "mark_null!" && matches!(m.name.as_str(), "none!" | "add_hash_condition") =>
             {
                 return;
             }
@@ -318,8 +341,8 @@ fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Resul
     Ok(())
 }
 
-// Only count and the existence probe ask the host for named scalar
-// rows. Their single result column is non-null and represented as text.
+// The SQLite adapter represents scalar row values as text. A null sum
+// converts to zero via the Ruby to_i call.
 fn type_scalar_rows(e: &mut Expr, local: &mut Option<crate::Symbol>) {
     let rows = Ty::Array { elem: Ty::Hash { key: Ty::Str.into(), value: Ty::Str.into() }.into() };
     e.node.for_each_child_mut(&mut |c| type_scalar_rows(c, local));
@@ -399,6 +422,7 @@ const WINDOW: &str = "
     order_sql reorder_sql clear_ordering reordered! limit limit! offset offset! take second find_nth
     none none! mark_null! null_relation? pluck_projection_sql bounds_sql
     last last_n loaded_tail reverse_order_term reverse_one_order_term
+    sum_integer sum_sql aggregate_column
     count count_rows capped_limit windowed_count bound_count_sql exists? probe_existence bound_exists_sql
 ";
 

@@ -92,6 +92,15 @@ fn emit_send_base(
     expr: &Expr,
     bindings: &mut Option<(String, String)>,
 ) -> String {
+    // Bound library symbols are identifiers. Preserve the leading colon
+    // when the library includes the symbol in a diagnostic.
+    if method == "inspect" && args.is_empty() && block.is_none()
+        && super::current_emit_ctx().is_some_and(|c| c.bound_library)
+        && let Some(r) = recv
+        && r.ty == Some(crate::Ty::Sym)
+    {
+        return format!(r#"format!(":{{}}", {})"#, emit_expr(r));
+    }
     let outer_ty = expr.ty.as_ref();
     let ret = (method == "new" && super::in_return_tail()).then(super::current_return_ty).flatten();
     let outer_ty = if ret.is_some() {

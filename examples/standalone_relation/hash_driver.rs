@@ -5,7 +5,8 @@ use std::collections::HashMap;
 
 mod errors_ext {
     pub struct ArgumentError;
-    pub fn raise_msg(_: ArgumentError, message: String) -> ! {
+    pub struct NotImplementedError;
+    pub fn raise_msg<T>(_: T, message: String) -> ! {
         panic!("{message}")
     }
 }
@@ -24,7 +25,7 @@ impl ActiveRecord {
         }
     }
     fn select_rows(&self, sql: impl Into<String>) -> Vec<HashMap<String, String>> {
-        read(sql.into()).into_iter().map(|n| HashMap::from([("n".into(), n.to_string())])).collect()
+        cells(sql.into()).into_iter().map(|n| HashMap::from([("n".into(), n)])).collect()
     }
     fn quote_column_name(&self, name: impl AsRef<str>) -> String {
         let name = name.as_ref();
@@ -51,12 +52,16 @@ impl<M> ModelDescriptor<M> {
 }
 
 fn read(sql: String) -> Vec<i64> {
+    cells(sql).into_iter().map(|s| s.parse().unwrap()).collect()
+}
+
+fn cells(sql: String) -> Vec<String> {
     let out = std::process::Command::new("sqlite3")
         .args(["-cmd", "PRAGMA reverse_unordered_selects=ON", "entries.db", &sql])
         .output()
         .unwrap();
     assert!(out.status.success(), "{sql}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8(out.stdout).unwrap().lines().map(|s| s.parse().unwrap()).collect()
+    String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect()
 }
 
 fn main() {
@@ -73,6 +78,12 @@ fn main() {
     assert_eq!(grouped(&groups), [0, 2]);
     assert_eq!(grouped(&popular.having("COUNT(*) < ?", vec![json!(2)])), Vec::<i64>::new());
     assert_eq!(grouped(&popular), [0]);
+    assert_eq!(articles.sum_integer("rank"), 2);
+    assert_eq!(articles.sum_integer("id"), 24);
+    assert_eq!(articles.r#where("id = ?", vec![json!(222)]).sum_integer("id"), 0);
+    assert_eq!(articles.limit(0).sum_integer("id"), 0);
+    assert_eq!(articles.offset(1).sum_integer("id"), 0);
+    assert_eq!(articles.none().sum_integer("id"), 0);
     assert_eq!(articles.count(), 3);
     assert!(groups.pluck_projection_sql(vec!["rank".into()]).contains("GROUP BY entries.rank"));
     let mut ranked = articles.order_sql(&articles.column_order("id", "ASC"));
@@ -119,7 +130,14 @@ fn main() {
     assert!(articles.exclude_hash(nullable.clone(), vec![]).to_a().is_empty());
     assert_eq!(articles.filter_hash(nullable, vec![]).to_a().len(), 3);
     let empty = filter(&[("id", json!([]))]);
-    assert!(articles.filter_hash(empty.clone(), vec![]).to_a().is_empty());
+    let mut no_ids = articles.filter_hash(empty.clone(), vec![]);
+    assert!(no_ids.null_relation_pred());
+    assert_eq!(no_ids.sum_integer("rank"), 0);
+    assert!(no_ids.to_a().is_empty());
+    assert!(!articles.exclude_hash(empty.clone(), vec![]).null_relation_pred());
+    assert!(!articles.filter_hash(filter(&[("title", json!(""))]), vec![]).null_relation_pred());
+    assert!(!articles.filter_hash(filter(&[("id", json!([7]))]), vec![]).null_relation_pred());
+    assert!(articles.filter_hash(filter(&[("rank", json!(1)), ("id", json!([]))]), vec![]).null_relation_pred());
     assert_eq!(articles.exclude_hash(empty, vec![]).to_a().len(), 3);
     let mut ascending = articles.order_sql(&articles.key_order("ASC"));
     assert_eq!(ascending.second(), Some(8));
