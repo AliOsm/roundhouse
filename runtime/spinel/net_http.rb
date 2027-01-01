@@ -100,12 +100,13 @@ module Net
     # keyword form stays as it was for a call that names them directly.
     #
     # `p_addr` nil is "no proxy", the only kind served; a proxy raises
-    # rather than connecting direct. `write_timeout:` is forwarded to the
-    # package's `write_timeout=`, and `max_retries` is moot: the package
-    # never retries.
+    # rather than connecting direct. `write_timeout:` and `max_retries:`
+    # are forwarded to the package's writers. `transport_request` below
+    # sends each request once, so 0 is exact and a higher number is taken
+    # without a retry.
     def self.start(address, port = nil, p_addr = nil, opt = nil,
                    use_ssl: false, ipaddr: nil, open_timeout: 60, read_timeout: 60,
-                   write_timeout: 60)
+                   write_timeout: 60, max_retries: 1)
       raise NotImplementedError, "Net::HTTP.start through a proxy is not supported here" unless p_addr.nil?
       unless opt.nil?
         use_ssl = opt[:use_ssl] == true
@@ -113,6 +114,7 @@ module Net
         open_timeout = HTTP.timeout_seconds(opt[:open_timeout], open_timeout)
         read_timeout = HTTP.timeout_seconds(opt[:read_timeout], read_timeout)
         write_timeout = HTTP.timeout_seconds(opt[:write_timeout], write_timeout)
+        max_retries = opt[:max_retries] unless opt[:max_retries].nil?
       end
       http = new(address, port.nil? ? (use_ssl ? 443 : 80) : port)
       http.use_ssl = use_ssl
@@ -120,6 +122,7 @@ module Net
       http.open_timeout = open_timeout
       http.read_timeout = read_timeout
       http.write_timeout = write_timeout
+      http.max_retries = max_retries
       http.start { |h| yield h }
     end
 

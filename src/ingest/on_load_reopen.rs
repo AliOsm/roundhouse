@@ -112,6 +112,9 @@ pub(super) fn ingest_on_load_reopens(source: &[u8], file: &str, app: &mut App) {
                     continue;
                 }
                 let Some(include) = stmt.as_call_node() else { continue };
+                if hook_class(&hook).is_some() {
+                    carry_evaluated_includes(&include, &scope, file, app);
+                }
                 if hook == "active_record" {
                     for id in extended_modules(&include) {
                         if !app.load_hook_extended_macros.contains(&id) {
@@ -483,12 +486,35 @@ fn carry_framework_include(call: &ruby_prism::CallNode<'_>, scope: &[String], fi
     if constant_id_str(&call.name()) != "include" {
         return false;
     }
-    let Some(receiver) = call.receiver() else { return false };
-    let Some(written) = constant_path_of(&receiver) else { return false };
-    let class = written.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
-    if !hook_classes().contains(&class.as_str()) {
-        return false;
+    let Some(class) = call.receiver().and_then(|r| framework_class(&r)) else { return false };
+    carry_include_into(&class, call, scope, file, app)
+}
+
+fn framework_class(receiver: &Node<'_>) -> Option<String> {
+    let class = constant_path_of(receiver)?.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+    hook_classes().contains(&class.as_str()).then_some(class)
+}
+
+/// The `include M`s of `ActionDispatch::Request.class_eval do … end` in a load hook's block (rack-user_agent's Railtie),
+/// when its block holds nothing else.
+fn carry_evaluated_includes(stmt: &ruby_prism::CallNode<'_>, scope: &[String], file: &str, app: &mut App) {
+    if !matches!(constant_id_str(&stmt.name()).as_ref(), "class_eval" | "class_exec") || stmt.arguments().is_some() {
+        return;
     }
+    let Some(class) = stmt.receiver().and_then(|r| framework_class(&r)) else { return };
+    let Some(body) = stmt.block().and_then(|b| b.as_block_node()).and_then(|b| b.body()) else { return };
+    let calls: Vec<_> = flatten_statements(body).iter().filter_map(|s| s.as_call_node()).collect();
+    for call in &calls {
+        if call.receiver().is_some() || constant_id_str(&call.name()) != "include" || !carry_include_into(&class, call, scope, file, app) {
+            survey::record(&IngestError::Unsupported {
+                file: file.into(),
+                message: format!("`{}` in `{class}.class_eval` of a load hook is not carried", String::from_utf8_lossy(call.location().as_slice())),
+            });
+        }
+    }
+}
+
+fn carry_include_into(class: &str, call: &ruby_prism::CallNode<'_>, scope: &[String], file: &str, app: &mut App) -> bool {
     // As Ruby resolves the module from where the statement is written (`include RailsHelper` inside `module Vendor`).
     let mixins: Option<Vec<String>> = call
         .arguments()

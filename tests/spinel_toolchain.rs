@@ -275,6 +275,14 @@ mod importmap_map;
 mod asset_host_app;
 #[path = "spinel_toolchain/asset_host.rs"]
 mod asset_host;
+#[path = "support/jbuilder_forms_app.rs"]
+mod jbuilder_forms_app;
+#[path = "spinel_toolchain/jbuilder_forms.rs"]
+mod jbuilder_forms;
+#[path = "support/propshaft_tags_app.rs"]
+mod propshaft_tags_app;
+#[path = "spinel_toolchain/propshaft_tags.rs"]
+mod propshaft_tags;
 #[path = "support/command_argument_parens_app.rs"]
 mod command_argument_parens_app;
 #[path = "spinel_toolchain/command_argument_parens.rs"]
@@ -775,6 +783,14 @@ mod each_with_index;
 mod index_with_contract;
 #[path = "support/interpolated_constantize_app.rs"]
 mod interpolated_constantize_app;
+#[path = "support/constantize_anywhere_app.rs"]
+mod constantize_anywhere_app;
+#[path = "spinel_toolchain/constantize_anywhere.rs"]
+mod constantize_anywhere;
+#[path = "support/local_assigns_app.rs"]
+mod local_assigns_app;
+#[path = "spinel_toolchain/local_assigns.rs"]
+mod local_assigns;
 #[path = "spinel_toolchain/interpolated_constantize.rs"]
 mod interpolated_constantize;
 #[path = "support/controller_reader_overrides_app.rs"]
@@ -2018,6 +2034,10 @@ mod find_a_list_app;
 mod find_a_list;
 #[path = "spinel_toolchain/bare_render.rs"]
 mod bare_render;
+#[path = "support/active_hash_app.rs"]
+mod active_hash_app;
+#[path = "spinel_toolchain/active_hash.rs"]
+mod active_hash;
 #[path = "support/activerecord_import_app.rs"]
 mod activerecord_import_app;
 #[path = "spinel_toolchain/activerecord_import.rs"]
@@ -2474,6 +2494,10 @@ mod variant_templates;
 mod controller_response_forms_app;
 #[path = "spinel_toolchain/controller_response_forms.rs"]
 mod controller_response_forms;
+#[path = "support/request_mixin_gem_app.rs"]
+mod request_mixin_gem_app;
+#[path = "spinel_toolchain/request_mixin_gem.rs"]
+mod request_mixin_gem;
 #[path = "support/token_for_include_app.rs"]
 mod token_for_include_app;
 #[path = "spinel_toolchain/token_for_include.rs"]

@@ -232,6 +232,16 @@ fn a_models_struct_constant_without_a_block_is_the_class_it_defines() {
     }
     let errors = given("", "Span.new(low: \"1\", high: 4).low + 1").check_errors();
     assert!(!errors.is_empty() && errors.iter().all(|e| e.contains("String")), "{errors:?}");
+
+    for block in ["", " do\n    def twice = low\n  end"] {
+        let app = || struct_constant_app().write("app/models/ticket.rb", &format!(
+            "class Ticket < ApplicationRecord\n  Span = Struct.new(:low){block}\n  Span = \"written again\"\n\n  def self.top = Span.upcase\nend\n"
+        ));
+        let errors = app().check_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+        let (emitted, _) = app().emit(BuildTarget::Ruby);
+        assert_eq!(emitted.join("app/models/ticket/span.rb").exists(), !block.is_empty(), "{block}");
+    }
 }
 
 /// Ruby's own Struct: it is a Hash key by its members, which a class with their readers is not.

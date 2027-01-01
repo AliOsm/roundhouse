@@ -138,9 +138,13 @@ pub(crate) fn partial_view_call_with_record(
             .find(|(k, _)| k.as_str() == name)
             .map(|(_, v)| v.clone())
     };
-    let mut view_args: Vec<Expr> = vec![lookup(&contract.record)
-        .or_else(|| record_override.cloned())
-        .unwrap_or_else(|| nil_expr(span))];
+    let mut view_args: Vec<Expr> = vec![if contract.record == crate::lower::view_to_library::SYNTH_KWREST_REC {
+        nil_expr(span)
+    } else {
+        lookup(&contract.record)
+            .or_else(|| record_override.cloned())
+            .unwrap_or_else(|| nil_expr(span))
+    }];
     for n in &contract.closure {
         view_args.push(ivar(n.as_str(), span));
     }
@@ -180,7 +184,7 @@ pub(crate) fn partial_view_call_with_record(
                 .map(|slot| flash_lookup(span, slot)),
         }
     };
-    view_args.extend(contract.extras_args(lookup, request_value, None, || nil_expr(span), span));
+    view_args.extend(contract.extras_args(lookup, request_value, Some(locals), None, || nil_expr(span), span));
     Some(Expr::new(
         span,
         ExprNode::Send {
@@ -3462,6 +3466,26 @@ fn match_params_helper<'a>(
     helper_specs.get(method).copied()
 }
 
+/// The spec of a permit chain that `rewrite_to_from_raw` made statements
+/// of (`_p = <Class>.from_raw(@params); _p.k = v; …; _p`) or a value map
+/// with defaults, alone or under a filter.
+fn merged_chain_spec<'a>(arg: &Expr, params_specs: &'a ParamsSpecs) -> Option<&'a ParamsSpec> {
+    match &*arg.node {
+        ExprNode::Seq { exprs } => match (&*exprs.first()?.node, &*exprs.last()?.node) {
+            (ExprNode::Assign { target: LValue::Var { name: set, .. }, value }, ExprNode::Var { name, .. })
+                if set == name => match_params_helper(value, &BTreeMap::new(), params_specs),
+            _ => None,
+        },
+        ExprNode::Send { recv: Some(recv), method, block: None, .. } => match method.as_str() {
+            "__rh_reverse_merge" => match_params_helper(recv, &BTreeMap::new(), params_specs)
+                .or_else(|| merged_chain_spec(recv, params_specs)),
+            "except" | "slice" | "compact" => merged_chain_spec(recv, params_specs),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether `<model_class>.<factory>` exists for this params class: the
 /// model lowerer synthesizes the typed factories only on the model a
 /// list's resource names, so `has_many :comments, class_name:
@@ -4009,6 +4033,17 @@ pub(super) fn rewrite_update_to_typed_variant(
             return None;
         }
         let spec = match_params_helper(&args[0], &helper_specs, params_specs)
+            // A chain with merges or defaults written in the call. A receiver
+            // known to be something else (another model, a Hash) keeps its
+            // `update`, and so does one that may be a Hash: only `update!`
+            // is a record's alone.
+            .or_else(|| merged_chain_spec(&args[0], params_specs).filter(|spec| {
+                match recv.ty.as_ref().map(Ty::peel_nilable) {
+                    None | Some(Ty::Untyped | Ty::Var { .. }) => bang,
+                    Some(Ty::Class { id, .. }) => has_typed_factory(id.0.as_str(), spec),
+                    Some(_) => false,
+                }
+            }))
             // Not a Hash's own `update`.
             .or_else(|| params_specs.by_class(&sources.class(&args[0], params_specs).filter(|_| !sources.is_hash(recv))?))?;
         // The variant exists only on the model the resource is named
@@ -5711,13 +5746,16 @@ fn turbo_stream_render_body(
             return Err("the partial is not a template this app defines");
         };
         // A local the partial does not declare would be silently dropped
-        // (the partial's lowered function has no parameter for it).
-        if locals.iter().any(|(name, _)| {
-            let n = name.as_str();
-            n != contract.record
-                && !contract.closure.iter().any(|c| c == n)
-                && !contract.extras.iter().any(|c| c == n)
-        }) {
+        // (the partial's lowered function has no parameter for it), unless
+        // the partial accepts trailing `**kwrest`.
+        if !contract.has_kwrest
+            && locals.iter().any(|(name, _)| {
+                let n = name.as_str();
+                n != contract.record
+                    && !contract.closure.iter().any(|c| c == n)
+                    && !contract.extras.iter().any(|c| c == n)
+            })
+        {
             return Err("`locals:` names a local the partial does not declare");
         }
         let qualified = format!("{}/{}", crate::naming::underscore(&module), stem);

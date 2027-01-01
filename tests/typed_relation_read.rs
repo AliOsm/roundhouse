@@ -57,7 +57,7 @@ fn check_reads(exports: &str) -> Result<(), String> {
     let class = opening("relation");
     let table = parse_signatures_on(exports, Some(MethodReceiver::Instance))?;
     let methods = table.get(&class.name).ok_or("missing Relation")?;
-    let reads = ["initialize", "model", "klass", "where", "not", "first", "to_a"];
+    let reads = ["initialize", "model", "klass", "where", "not", "all", "first", "to_a"];
     assert_eq!(methods.len(), reads.len());
     for name in reads {
         let m = method(&class, name);

@@ -300,6 +300,8 @@ fn extract(e: &mut Expr, host: &Host, forms: &crate::lower::turbo_stream_forms::
         locals: crate::ty::Row::default(),
         body: crate::lower::turbo_stream_forms::appended(call, span),
         strict_locals: Some(std::iter::once(Param::keyword(subject, None)).chain(keywords).collect()),
+        strict_kwrest: None,
+        header_strict_locals: Vec::new(),
         analysis_only: false,
         broadcast_locals: Vec::new(),
         any_record: false,

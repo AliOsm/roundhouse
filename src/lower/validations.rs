@@ -282,6 +282,28 @@ fn lit_to_inclusion_value(lit: &crate::expr::Literal) -> Option<InclusionValue> 
     }
 }
 
+/// `strict:` raises from the generated check on the ruby family; a strict target's runtime has no such class.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn strict_gaps_for_target(app: &crate::App, target: crate::build_target::BuildTarget) -> Vec<crate::diagnostic::Diagnostic> {
+    // Not Roda, which has a runtime relation but writes Sequel's own validations.
+    if target.has_runtime_relation() && target != crate::build_target::BuildTarget::Roda {
+        return Vec::new();
+    }
+    let items = app.models.iter().flat_map(|model| &model.body);
+    items
+        .filter_map(|item| {
+            let crate::dialect::ModelBodyItem::Validation { validation, .. } = item else { return None };
+            validation.strict.as_ref()?;
+            Some(crate::diagnostic::Diagnostic::unsupported(
+                item.span(),
+                Some(Symbol::from(target.as_str())),
+                format!("validates :{}, strict:", validation.attribute.as_str()),
+                "this target's generated check records an error and cannot raise",
+            ))
+        })
+        .collect()
+}
+
 /// `validates :attr, presence:` on a NOT NULL number column with no
 /// default. Rails reads such an attribute as nil until it is assigned,
 /// so the check rejects a record that never set it. Every target holds

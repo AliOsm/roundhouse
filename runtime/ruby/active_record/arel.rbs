@@ -43,6 +43,10 @@ module Arel
     def in: (ActiveRecord::Relation | SelectManager subquery) -> String
 
     def not_in: (ActiveRecord::Relation | SelectManager subquery) -> String
+
+    def asc: () -> Arel::Nodes::Ascending
+
+    def desc: () -> Arel::Nodes::Descending
   end
 
   module Nodes
@@ -90,6 +94,29 @@ module Arel
       def then: (String | Integer | Float | Arel::Nodes::Node | nil value) -> self
       def else: (String | Integer | Float | Arel::Nodes::Node | nil value) -> self
       def self.fragment: (String | Integer | Float | Arel::Nodes::Node | nil value) -> String
+      def to_s: () -> String
+    end
+
+    class Ordering < Node
+      @expr: Arel::Attribute | Arel::Nodes::Node
+      @nulls: String
+      def expr: () -> (Arel::Attribute | Arel::Nodes::Node)
+      def initialize: (Arel::Attribute | Arel::Nodes::Node expr, ?String nulls) -> void
+    end
+
+    class Ascending < Ordering
+      @expr: Arel::Attribute | Arel::Nodes::Node
+      @nulls: String
+      def nulls_first: () -> Ascending
+      def nulls_last: () -> Ascending
+      def to_s: () -> String
+    end
+
+    class Descending < Ordering
+      @expr: Arel::Attribute | Arel::Nodes::Node
+      @nulls: String
+      def nulls_first: () -> Descending
+      def nulls_last: () -> Descending
       def to_s: () -> String
     end
 

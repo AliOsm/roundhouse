@@ -394,6 +394,12 @@ const RECOGNIZERS: &[Recognizer] = &[
         },
     },
     Recognizer {
+        name: "jbuilder's settings (Jbuilder.key_format / ignore_nil / deep_format_keys)",
+        origins: INIT,
+        levels: TOP,
+        reads: |p| super::jbuilder_defaults::reads(p.text),
+    },
+    Recognizer {
         name: "forgery_protection_verification_strategy",
         origins: INIT_APP,
         levels: ANY,

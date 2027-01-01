@@ -3057,7 +3057,7 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
         && method.as_str() == "render"
         && block.is_none()
         && !ctx.is_local("render")
-        && let Some(crate::lower::view::RenderPartial::Named { partial, arg, locals, object }) =
+        && let Some(crate::lower::view::RenderPartial::Named { partial, arg, locals, object, as_name }) =
             classify_render_partial(
                 recv.as_ref(),
                 method.as_str(),
@@ -3080,6 +3080,7 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
             rewritten_arg.as_ref(),
             rewritten_locals.as_deref(),
             rewritten_object.as_ref(),
+            as_name,
             ctx,
         ) {
             let mut safe = view_helpers_call("raw", vec![call]);
@@ -3175,8 +3176,8 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                 {
                     return shown;
                 }
-                if let Some(crate::lower::view::RenderPartial::Named { partial, arg, locals, object }) = classified {
-                    if let Some(call) = super::partial::named_partial_object_call(partial, arg, locals, object, &render_ctx) {
+                if let Some(crate::lower::view::RenderPartial::Named { partial, arg, locals, object, as_name }) = classified {
+                    if let Some(call) = super::partial::named_partial_object_call(partial, arg, locals, object, as_name, &render_ctx) {
                         // Rails' `render` returns an html-safe SafeBuffer so
                         // callers that pass the fragment through a local or
                         // hash (`<%= filter[:fields] %>`, `<%= empty %>`) do
@@ -4121,6 +4122,7 @@ mod tests {
             ground_blank_calls: false,
             model_param_keys: Default::default(),
             stylesheets: Vec::new(),
+            every_stylesheet: Vec::new(),
             lexxy: false,
             lexxy_editor_adapter: false,
             partial_ivars: Default::default(),

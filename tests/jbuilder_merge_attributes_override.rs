@@ -182,5 +182,5 @@ raise "effect #{got.inspect}" unless got == [200, %({"size":3})]
 puts "ALL OK"
 "##,
         )
-        .assert_passes();
+        .assert_runs_reporting("jbuilder merge! ");
 }

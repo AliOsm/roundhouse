@@ -667,6 +667,8 @@ impl EnumConstants {
                     elems.iter().all(|lit| !matches!(lit, crate::expr::Literal::Str { .. }))
                 }))
             || table.frozen_hash_keys.contains(member)
+            || table.hash_int_entries.contains_key(member)
+            || table.element_hash_int_entries.contains_key(member)
             || table.ranges.contains_key(member)
             || table.scalars.get(member).is_some_and(|v| {
                 matches!(

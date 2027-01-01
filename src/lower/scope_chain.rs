@@ -1693,10 +1693,8 @@ pub struct AssocRegistry {
     /// (model, association name) -> `"<target_table> ON <cond>"`; the
     /// rewrite prefixes `INNER JOIN` / `LEFT OUTER JOIN` by call. Direct
     /// `belongs_to`/`has_many`/`has_one`, plus resolvable `has_many
-    /// :through` — a through tail carries its own second `INNER JOIN`, so
-    /// a `left_outer_joins(:through_assoc)` would outer-join only the
-    /// first hop (no such call exists in the exercised apps; revisit if
-    /// one appears). Habtm and unresolvable through shapes stay absent,
+    /// :through` — a through tail carries its own second `INNER JOIN`,
+    /// which takes the call's kind too (`single_join_sql`). Habtm and unresolvable through shapes stay absent,
     /// so their `joins(:sym)` is left untouched (visible at runtime
     /// rather than silently mis-joined).
     join_tails: HashMap<(ClassId, Symbol), String>,
@@ -3472,6 +3470,8 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                         target: thr_target,
                         foreign_key: thr_fk,
                         through: None,
+                        scope: thr_scope,
+                        as_interface: thr_as,
                         ..
                     }) =
                         m.associations()
@@ -3492,11 +3492,29 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     let thr_table = reg.table_for(thr_target);
                     let target_table = reg.table_for(target);
                     let src_pk = association_primary_key(models, target, src_pk.as_ref());
+                    let conditions = |table: &str, joined: &ClassId, scope: &Option<Expr>| -> Option<String> {
+                        let Some(scope) = scope else { return Some(String::new()) };
+                        let joined = models.iter().find(|m| &m.name == joined)?;
+                        super::default_scope::join_scope_conditions(joined, Vec::new(), scope)?
+                            .iter()
+                            .map(|(col, lit)| super::default_scope::sql_predicate(table, col, lit).map(|p| format!(" AND {p}")))
+                            .collect()
+                    };
+                    let (Some(thr_scope), Some(own_scope)) =
+                        (conditions(&thr_table, thr_target, thr_scope), conditions(&target_table, target, scope))
+                    else {
+                        reg.unrenderable_join_scopes.insert((m.name.clone(), name.clone()));
+                        continue;
+                    };
+                    let thr_type = thr_as
+                        .as_ref()
+                        .map(|on| format!(" AND {thr_table}.{on}_type = '{}'", table_base(models, m).name.0.as_str()))
+                        .unwrap_or_default();
                     reg.join_tails.insert(
                         (m.name.clone(), name.clone()),
                         format!(
-                            "{thr_table} ON {thr_table}.{thr_fk} = {own}.id \
-                             INNER JOIN {target_table} ON {target_table}.{src_pk} = {thr_table}.{src_fk}"
+                            "{thr_table} ON {thr_table}.{thr_fk} = {own}.id{thr_type}{thr_scope} \
+                             INNER JOIN {target_table} ON {target_table}.{src_pk} = {thr_table}.{src_fk}{own_scope}"
                         ),
                     );
                     reg.assoc_table
@@ -4613,7 +4631,7 @@ const SCOPED_TERMINALS: &[&str] = &[
 ];
 
 /// A call a block's own receiver answers (`[1, 2].instance_exec { take(1) }`), not the class the block is written in.
-fn rebinds_self(method: &str) -> bool {
+pub(crate) fn rebinds_self(method: &str) -> bool {
     matches!(method, "instance_eval" | "instance_exec" | "class_eval" | "class_exec" | "module_eval" | "module_exec")
 }
 
@@ -6316,7 +6334,15 @@ fn single_join_sql(
     seen: &mut JoinsSeen,
     ctx: &Ctx,
 ) -> Option<(String, Option<String>)> {
+    // A through association's second join too: an INNER one there drops the rows the first kept.
     let tail = ctx.assocs.join_tail(model, assoc)?;
+    // Not in a quoted value of a condition: every other piece between quotes.
+    let tail = tail
+        .split('\'')
+        .enumerate()
+        .map(|(i, piece)| if i % 2 == 0 { piece.replace(" INNER JOIN ", &format!(" {kind} ")) } else { piece.to_string() })
+        .collect::<Vec<_>>()
+        .join("'");
     let target_table = ctx.assocs.assoc_table(model, assoc).map(|s| s.as_str().to_string());
     let from_table = ctx.assocs.table_for(model);
     let from_ref = parent_alias.unwrap_or(&from_table);
