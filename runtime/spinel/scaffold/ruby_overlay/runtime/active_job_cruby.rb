@@ -18,7 +18,8 @@
 # lock. A serialized ActiveJob payload rides it inside a Proc
 # (`ActiveJob.enqueue_payload`), so it takes this same wakeup.
 # Nothing is retried and nothing survives a restart: the ledgered limit
-# of the in-process queue (docs/pipeline/runtime.md).
+# of the in-process queue (docs/pipeline/runtime.md). On solid_queue the
+# payloads are rows instead (solid_queue_store.rb, solid_queue_runner.rb).
 module ActiveJob
   # Seconds the drain waits after a pass that raised before it tries again.
   DRAIN_RETRY_PAUSE = 1.0

@@ -74,7 +74,7 @@ module SolidQueueStore
     end
 
     # Within `transaction` alone, which holds the lock.
-    def rows(sql)
+    def rows(sql, _columns = 1)
       connection.execute(sql)
     end
 
@@ -108,11 +108,12 @@ module SolidQueueStore
       nil
     end
 
-    def rows(sql)
+    def rows(sql, columns = 1)
       out = []
       stmt = Db.prepare(sql)
       while Db.step?(stmt)
-        out.push([Db.column_text(stmt, 0), Db.column_text(stmt, 1), Db.column_text(stmt, 2)])
+        # Not a second column always: JDBC raises for one the statement does not answer.
+        out.push([Db.column_text(stmt, 0), columns > 1 ? Db.column_text(stmt, 1) : ""])
       end
       Db.finalize(stmt)
       out
@@ -271,7 +272,7 @@ module SolidQueueStore
       cutoff = stamp(Time.now - ALIVE)
       lost = []
       @connection.transaction do
-        dead = @connection.rows("SELECT \"id\", \"last_heartbeat_at\" FROM \"solid_queue_processes\" WHERE \"last_heartbeat_at\" <= #{cutoff} AND \"id\" <> #{@process_id}")
+        dead = @connection.rows("SELECT \"id\", \"last_heartbeat_at\" FROM \"solid_queue_processes\" WHERE \"last_heartbeat_at\" <= #{cutoff} AND \"id\" <> #{@process_id}", 2)
         dead.each do |row|
           @connection.rows("SELECT \"job_id\" FROM \"solid_queue_claimed_executions\" WHERE \"process_id\" = #{row[0].to_i}").each { |claimed| lost.push([claimed[0].to_i, row[1].to_s]) }
           @connection.rows("DELETE FROM \"solid_queue_processes\" WHERE \"id\" = #{row[0].to_i}")
