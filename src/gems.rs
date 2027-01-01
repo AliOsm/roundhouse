@@ -196,7 +196,9 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
     // (constant an emitted body names, gem that defines it). Only gems
     // whose absence is a RUNTIME error belong here — the list is the
     // façade's, not a survey of what an app might like.
-    const RUNTIME_GEMS: [(Marker, &str); 36] = [
+    const RUNTIME_GEMS: [(Marker, &str); 37] = [
+        // On spinel, `runtime/gems/redis` over spinel-redis (`project::spin_shape`).
+        (Marker::Constant("Redis"), "redis"),
         (Marker::Constant("Faye"), "faye-websocket"),
         (Marker::Constant("EventMachine"), "eventmachine"),
         (Marker::Constant("BCrypt"), "bcrypt"),
@@ -1127,6 +1129,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("pretender", GemFate::Modeled), // impersonates with local current_* → true_* wrap + impersonate_*; inherited-only stays unsupported
     ("pushover", GemFate::Modeled),    // catalog/gems: Pushover
     ("rack-mini-profiler", GemFate::Modeled), // catalog/gems: Rack::MiniProfiler
+    ("redis", GemFate::Modeled), // analyze/registry/redis.rbs + runtime/gems/redis: redis-rb 5's client, pipelines, transactions and pub/sub; no Sentinel, cluster, streams or TLS on Spinel
     ("rails_pulse", GemFate::Modeled), // runtime/gems/rails_pulse: remote-mode request/operation/heartbeat batching on Spinel
     ("representable", GemFate::Modeled), // ingest/representable: Decorator + JSON, property/collection subset
     ("rest-client", GemFate::Modeled), // catalog/gems: RestClient; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target

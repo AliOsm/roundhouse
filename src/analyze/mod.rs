@@ -1414,6 +1414,9 @@ impl Analyzer {
         if crate::ingest::lockbox::used(app) {
             registry::ar::register_lockbox(&mut classes);
         }
+        if app.gem_lock.as_ref().is_some_and(|lock| lock.has("redis")) && !crate::lower::gem_refusal::app_defines_root(app, "Redis") {
+            registry::ar::register_redis(&mut classes);
+        }
         if crate::lower::kaminari::locked(app) {
             registry::ar::register_kaminari(&mut classes);
         }

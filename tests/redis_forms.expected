@@ -1,0 +1,108 @@
+ping: ["PONG", "hi", "there"]
+flushdb: "OK"
+set: "OK"
+set an Integer: ["OK", "5"]
+set a Symbol: ["OK", "value"]
+set a Float: ["OK", "1.5"]
+get nothing: nil
+set ex: ["OK", 100]
+set px: ["OK", 100, true]
+set nx: [true, false, "1"]
+set nx ex: [true, false, 50]
+set xx: [false, true, "2"]
+set keepttl: ["OK", 100]
+set get: "2"
+setex: ["OK", 60, "OK"]
+setnx: [false, true]
+getset: ["3", nil]
+getdel: ["4", nil]
+getex: ["9", 30]
+incr: [1, 2, 12, 11, 6]
+incrbyfloat: 1.25
+append: [2, 4, 4, "bc"]
+mset: ["OK", ["1", "2", nil], ["1", "2"]]
+mapped: ["OK", {"k1" => "1", "k3" => nil}]
+bits: [0, 1, 1]
+exists: [1, 2, true, false]
+del: [1, 1, 2, 0]
+unlink: 2
+expire: [true, false, 100, -1, -2]
+expire nx: [false, true]
+persist: [true, false]
+expireat: [true, true]
+type: ["string", "none"]
+rename: ["OK", false, "6"]
+keys: [["post:1", "user:1", "user:2"], ["user:1", "user:2"]]
+scan_each: [["user:1", "user:2"], ["post:1", "user:1", "user:2"]]
+scan_each with a block: ["post:1"]
+scan: ["0", ["user:1", "user:2"]]
+dbsize: 3
+push: [1, 3, 4, 0, 5]
+lrange: [["z", "a", "b", "c", "d"], ["a", "b"], []]
+llen: [5, "z", nil]
+pop: ["z", "d", nil, ["a", "b"]]
+lrem: [2, "OK", 4, "OK", ["B", "b"]]
+rpoplpush: ["b", "B", ["b", "B"]]
+blpop: [["bl", "x"], nil, nil]
+sadd: [1, 0, 2, false, true, 1]
+smembers: [["5", "a", "b", "c", "d"], []]
+sismember: [true, true, false, [true, false]]
+srem: [1, 1, false, true, 2]
+set algebra: [["c"], ["c", "d", "x"], ["d"], 1, 3, 1]
+spop: ["c", nil, "d", ["c", "d", "x"], true]
+sscan_each: ["c", "d", "x"]
+hset: [1, 0, 2, 2, 1]
+hget: ["2", "6", nil, nil]
+hgetall: [{"a" => "2", "b" => "3", "c" => "4", "d" => "5", "e" => "6", "f" => "7"}, {}]
+hmget: [["2", nil], "OK", {"a" => "2", "b" => "3"}, "OK"]
+hdel: [1, 1, 2, 4]
+hkeys: [["e", "f", "g", "i"], ["6", "7", "8", "9"], true, false, false]
+hincrby: [5, 3, 0.5]
+hscan_each: [["n", "3"]]
+zadd: [true, false, 2, true, false, false]
+zincrby: [4.0, 5.0, 5.0, nil]
+zrange: [["b", "c", "a", "d"], [["b", 3.0], ["c", 4.5]], ["d", 9.0]]
+zrevrange: [["d", "a"], [["d", 9.0]], ["d"]]
+zrangebyscore: [["b", "c", "a"], ["c", "a"], [["c", 4.5], ["a", 5.0], ["d", 9.0]], ["d"]]
+zrank: [0, 3, nil, 4, 3]
+zrem: [true, false, 1, [5.0, nil]]
+ztrim: [1, 1, ["c", "d"]]
+zunionstore: [3, 1, ["c", "a", "d"]]
+zpop: [["c", 3.0], ["d", 4.0], nil, [["d", 9.0], ["a", 5.0]]]
+zscan_each: [["a", 5.0], ["d", 9.0]]
+pf: [true, true, 2]
+pipelined: ["OK", 2, "2", nil, true, 2, [], 1, {"a" => "1"}, true, true, [["a", 1.0]], false]
+nothing pipelined: []
+multi: [3, 2, 1.0]
+a future: 1
+watch: ["OK"]
+call: ["OK", "1", []]
+eval: [["k", "a", 3], "1", nil]
+evalsha: ["098e0f0d1448c0a81dafe820f66d460eb09263da", "x", true]
+publish: 0
+select: ["OK", nil, "OK", "1"]
+bytes: ["OK", 3, "OK", "日本", "UTF-8"]
+empty: ["OK", ""]
+a wrong kind: Redis::WrongTypeError: WRONGTYPE Operation against a key holding the wrong kind of value (URL)
+not a number: Redis::CommandError: ERR value is not an integer or out of range (URL)
+no such field count: Redis::CommandError: ERR wrong number of arguments for 'hset' command (URL)
+nil: nothing raised
+true: nothing raised
+in a pipeline: Redis::WrongTypeError: WRONGTYPE Operation against a key holding the wrong kind of value (URL)
+no script: Redis::NoScriptError: NOSCRIPT No matching script. Please use EVAL. (URL)
+nobody there: [Redis::CannotConnectError, true]
+no answer in time: Redis::TimeoutError: Waited 0.2 seconds (URL)
+errors: [true, true, Redis::BaseError, StandardError]
+db:: "日本"
+a url without a database: nil
+with options: "日本"
+a Hash of options: ["日本", "日本"]
+with: "日本"
+made before it connects: Redis
+after close: "日本"
+killed by the server: [1, "日本", false]
+subscribe: [[:on, "news", 1], [:on, "more", 2], ["news", "one"], ["more", "two"], ["news", "stop"]]
+after it: ["日本", false]
+psubscribe: [["room:*", "room:1", "hi"]]
+unsubscribe first: Redis::SubscriptionError: This client is not subscribed
+done
