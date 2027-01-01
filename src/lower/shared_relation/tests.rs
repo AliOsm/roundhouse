@@ -230,3 +230,46 @@ fn aggregate_only_folds_a_required_symbol_argument() {
         assert!(err.contains("sum_sql") && err.contains("is_a?"), "{err}");
     }
 }
+
+#[test]
+fn the_private_reselection_preserves_the_full_row_read_contract() {
+    for (old,new) in [
+        ("@select_sql = nil", "@select_sql = \"id\""),
+        ("def clear_ordering\n", "def clear_ordering\n      @select_sql = \"id\"\n"),
+        ("@select_sql = format_select_specs(specs)", "@select_sql = specs.first"),
+        ("@select_sql = format_select_specs(specs)", "@select_sql = format_select_specs(specs)\n      @select_sql = nil"),
+    ] {
+        let changed = SOURCE.replacen(old, new, 1);
+        assert_ne!(changed, SOURCE, "{old}");
+        assert!(prepare_read(&changed,true).unwrap_err().contains("select_sql"), "{old}");
+    }
+}
+
+#[test]
+fn integer_projections_require_the_original_column_and_guarded_cell() {
+    for (old, new) in [
+        ("raw = expr.to_s", "expr = :other\n      raw = expr.to_s"),
+        ("raw = expr.to_s", "raw = function.to_s"),
+        ("raw = expr.to_s", "raw = expr.to_s\n      raw = function if @null"),
+        ("def extreme_cast_column(column)", "def extreme_cast_column(column = :id)"),
+        ("@model.schema_columns.include?(column)\n        return grouped_extreme", "@model.schema_columns.include?(function)\n        return grouped_extreme"),
+        ("return nil if rows.length == 0", "return nil if rows.length == 1"),
+        ("return nil if rows.length == 0", "nil if rows.length == 0"),
+        (r#"value = rows[0]["value"]"#, r#"value = rows[1]["value"]"#),
+        (r#"raise ArgumentError, "The method .reselect() must contain arguments." if specs.empty?"#, "self.select_specs!(specs)"),
+        ("scoped = reselect(projection)", "alternate = reselect(projection)"),
+        ("scoped.clear_ordering\n      rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)", "scoped.clear_ordering\n      rows = ActiveRecord.adapter.select_rows(bound_sql)"),
+        ("cast_col.nil? ? value : cast_schema_value", "value.nil? ? value : cast_schema_value"),
+        ("cast_schema_value(@model.decode_plucked(cast_col, value), cast_col)", "cast_schema_value(@model.decode_plucked(cast_col, value), raw)"),
+        ("spawn.select_specs!(specs)", "self.select_specs!(specs)"),
+        ("spawn.select_specs!(specs)", "spawn.select_specs!([])"),
+        ("@select_sql = format_select_specs(specs)", "@select_sql = other.format_select_specs(specs)"),
+        ("@select_sql = format_select_specs(specs)", "@select_sql = format_select_specs([])"),
+        ("unload_records\n      @select_sql = format_select_specs(specs)", "spawn\n      @select_sql = format_select_specs(specs)"),
+        ("def clear_ordering\n", "def clear_ordering\n      reselect(:id)\n"),
+    ] {
+        let changed = SOURCE.replacen(old, new, 1);
+        assert_ne!(changed, SOURCE, "{old}");
+        assert!(prepare_read(&changed, true).is_err(), "{new}");
+    }
+}

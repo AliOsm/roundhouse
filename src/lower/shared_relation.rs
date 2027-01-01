@@ -107,6 +107,53 @@ fn fixed_read(e: &Expr) -> Option<Fact> {
     }
 }
 
+fn own_call<'a>(e: &'a Expr, name: &str) -> Option<&'a [Expr]> {
+    match &*e.node {
+        N::Send { recv, method, args, block: None, .. } if method.as_str() == name
+            && recv.as_ref().is_none_or(|r| matches!(&*r.node, N::SelfRef)) => Some(args),
+        _ => None,
+    }
+}
+
+fn local(e: &Expr, var: &crate::Symbol) -> bool {
+    matches!(&*e.node, N::Var { name, .. } if name == var)
+}
+
+fn local_call(e: &Expr, var: &crate::Symbol, message: &str) -> bool {
+    matches!(&*e.node, N::Send { recv: Some(r), method, args, block: None, .. }
+        if local(r, var) && method.as_str() == message && args.is_empty())
+}
+
+fn empty_specs_guard(e: &Expr, var: &crate::Symbol) -> bool {
+    matches!(&*e.node, N::If { cond, then_branch, else_branch }
+        if local_call(cond, var, "empty?")
+        && matches!(own_call(then_branch, "raise"), Some([kind, msg])
+            if matches!(&*kind.node, N::Const { path } if matches!(path.as_slice(), [name] if name.as_str()=="ArgumentError"))
+            && matches!(&*msg.node, N::Lit { value: Literal::Str { .. } }))
+        && matches!(&*else_branch.node, N::Lit { value: Literal::Nil }))
+}
+
+fn reselection(m: &MethodDef) -> bool {
+    let [p] = m.params.as_slice() else { return false };
+    if p.default.is_some() || p.keyword || p.forwarding || super::params_permit::assigns_local(&m.body, &p.name) {
+        return false;
+    }
+    let N::Seq { exprs } = &*m.body.node else { return false };
+    match exprs.as_slice() {
+        [guard, tail] if m.name.as_str() == "reselect" && p.rest && empty_specs_guard(guard, &p.name) =>
+            matches!(&*tail.node, N::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "select_specs!" && own_call(r, "spawn") == Some(&[])
+                && matches!(args.as_slice(), [spec] if local(spec, &p.name))),
+        [unload, assign, tail] if m.name.as_str() == "select_specs!" && !p.rest =>
+            own_call(unload, "unload_records") == Some(&[])
+            && matches!(&*assign.node, N::Assign { target: LValue::Ivar { name }, value }
+                if name.as_str() == "select_sql" && matches!(own_call(value, "format_select_specs"),
+                    Some([spec]) if local(spec, &p.name)))
+            && matches!(&*tail.node, N::SelfRef),
+        _ => false,
+    }
+}
+
 fn check_inputs(relation: &LibraryClass, window: bool) -> Result<(), String> {
     let invariant =
         |name: &str| invariant(name).or_else(|| if window { None } else { fixed_field(name) });
@@ -170,6 +217,14 @@ fn check_inputs(relation: &LibraryClass, window: bool) -> Result<(), String> {
                 }
             }
         }
+        if window && matches!(m.name.as_str(), "reselect" | "select_specs!") {
+            if !reselection(m) {
+                return Err(format!("Relation#{}: invalid @select_sql assignment", m.name));
+            }
+            if matches!(writes.as_slice(), [name] if name.as_str() == "select_sql") && m.name.as_str() == "select_specs!" {
+                writes.clear();
+            }
+        }
         if let Some(name) = writes.first() {
             return Err(format!("Relation#{}: unexpected write to specialized field @{name}", m.name));
         }
@@ -184,6 +239,24 @@ fn specialize(m: &mut MethodDef) -> Result<(), String> {
     specialize_read(m, input)
 }
 
+fn selected_input(e: &Expr) -> Option<Fact> {
+    if matches!(&*e.node,N::Ivar {name} if name.as_str()=="select_sql") { None } else { input(e) }
+}
+fn integer_input(e: &Expr) -> Option<Fact> {
+    match &*e.node {
+        N::Ivar { name } if name.as_str()=="null" => Some(Fact::Boolean),
+        N::Ivar { name } if matches!(name.as_str(), "groups" | "havings") => Some(Fact::EmptyList),
+        N::Send { recv: Some(r), method, args, block: None, .. }
+            if matches!(&*r.node, N::Ivar { name } if name.as_str()=="model") && args.is_empty() =>
+            match method.as_str() {
+                "schema_columns" => Some(Fact::IdentifierSet(true)),
+                "schema_boolean_columns" | "schema_time_columns" | "schema_date_columns"
+                    | "schema_decimal_columns" => Some(Fact::IdentifierSet(false)),
+                _ => input(e),
+            },
+        _ => input(e),
+    }
+}
 fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Result<(), String> {
     // Element type facts require a read-only list of positional binds.
     // Unknown calls, aliases and mutations could invalidate that contract.
@@ -207,10 +280,20 @@ fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Resul
             return Err("Relation#substitute_binds: expected read-only scalar binds".into());
         }
     }
-    if m.name.as_str() == "group_parts!" {
+    if matches!(m.name.as_str(), "group_parts!" | "format_select_specs") {
         super::specialize::fold_symbol_iteration(m);
     }
     let mut facts = Facts::new(m, input);
+    if matches!(m.name.as_str(), "extreme" | "extreme_cast_column" | "cast_schema_value") {
+        let i = usize::from(m.name.as_str() == "cast_schema_value");
+        let Some(p) = m.params.get(i) else { return Err("missing aggregate column".into()) };
+        if p.default.is_some() || p.rest || p.keyword || p.forwarding
+            || super::params_permit::assigns_local(&m.body, &p.name)
+        {
+            return Err(format!("Relation#{}: expected unchanged aggregate column", m.name));
+        }
+        facts.bind(&p.name, Fact::Identifier);
+    }
     let mut removed = None;
     match m.name.as_str() {
         "exists?" => {
@@ -261,8 +344,15 @@ fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Resul
     if let N::Seq { exprs } = &mut *m.body.node
         && let Some(tail) = exprs.pop()
     {
+        fn nil_only(stmt: &Expr) -> bool {
+            match &*stmt.node {
+                N::Seq {exprs} => exprs.iter().all(nil_only),
+                N::Lit {value:Literal::Nil} => true,
+                _ => false,
+            }
+        }
         exprs.retain(|stmt| {
-            !matches!(&*stmt.node,
+            !nil_only(stmt) && !matches!(&*stmt.node,
             N::Send { recv: Some(r), method, args, block: Some(block), .. }
                 if input(r) == Some(Fact::EmptyList) && method.as_str() == "each" && args.is_empty()
                 && matches!(&*block.node, N::Lambda { .. }))
@@ -295,6 +385,9 @@ fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Resul
         }
         quoted(result, name);
     }
+    if m.name.as_str() == "extreme" {
+        nullable_rows(&mut m.body)?;
+    }
     type_model_reads(&mut m.body);
     // A surviving read can indicate mutation, escape, a changed guard or
     // a widened argument type. Never emit a half-specialized method.
@@ -302,7 +395,11 @@ fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Resul
     visit(&m.body, &mut |e| {
         let reason = match &*e.node {
             N::Var { name, .. } if Some(name) == removed.as_ref() => "use of a removed argument",
-            N::Ivar { name } if input(e).is_some() => name.as_str(),
+            N::Ivar { name } if input(e).is_some_and(|f| name.as_str() != "null" || f != Fact::Boolean) => name.as_str(),
+            N::Send { method, .. } if (method.as_str() == "select_specs!" && m.name.as_str() != "reselect")
+                || (method.as_str() == "reselect" && m.name.as_str() != "extreme")
+                || (matches!(m.name.as_str(), "extreme" | "extreme_cast_column" | "cast_schema_value")
+                    && matches!(method.as_str(), "include?" | "grouped_extreme")) => method.as_str(),
             N::Send { method, args, .. }
                 if matches!(m.name.as_str(), "value_predicate" | "hash_has_empty_in?")
                     && method.as_str() == "is_a?"
@@ -339,6 +436,80 @@ fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Resul
         return Err(err);
     }
     Ok(())
+}
+
+// Only refine a single nullable integer result after the Ruby empty-row
+// guard. Keep these facts local to this straight-line read.
+fn nullable_rows(body: &mut Expr) -> Result<(), String> {
+    let err = "Relation#extreme: expected guarded integer projection";
+    let N::Seq { exprs } = &mut *body.node else { return Err(err.into()) };
+    let [.., scope, clear, read, guard, extract, cast, tail] = exprs.as_mut_slice() else { return Err(err.into()) };
+    let N::Assign { target: LValue::Var { name: scoped, .. }, value: projection } = &mut *scope.node else { return Err(err.into()) };
+    if !local_call(clear, scoped, "clear_ordering") {
+        return Err(err.into());
+    }
+    if !matches!(own_call(projection, "reselect"), Some([arg]) if matches!(&*arg.node, N::Var { .. })) {
+        return Err(err.into());
+    }
+    if let N::Send { args, .. } = &mut *projection.node {
+        let elements = std::mem::take(args);
+        args.push(super::typing::with_ty(Expr::new(projection.span, N::Array { elements, style:crate::expr::ArrayStyle::Brackets }),
+            Ty::Array { elem: Ty::Str.into() }));
+    }
+    let N::Assign { target: LValue::Var { name, .. }, value } = &mut *read.node else { return Err(err.into()) };
+    let N::Send { recv:Some(adapter), method, args, block: None, .. } = &mut *value.node else { return Err(err.into()) };
+    if method.as_str() != "select_rows"
+        || !matches!(args.as_slice(), [sql] if local_call(sql, scoped, "bound_sql"))
+        || !matches!(&*adapter.node, N::Send { recv:Some(r), method, args, block:None, .. }
+            if method.as_str()=="adapter" && args.is_empty() && matches!(&*r.node, N::Const{path} if matches!(path.as_slice(), [n] if n.as_str()=="ActiveRecord")))
+    {
+        return Err(err.into());
+    }
+    let cell = Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() };
+    let row = Ty::Hash { key: Ty::Str.into(), value: cell.clone().into() };
+    let rows = Ty::Array { elem: row.clone().into() };
+    *method = "select_integer_rows".into();
+    value.ty = Some(rows.clone());
+    read.ty = Some(rows.clone());
+    fn zero(e: &Expr) -> bool { matches!(&*e.node, N::Lit { value: Literal::Int { value: 0 } }) }
+    let N::If { cond, then_branch, else_branch } = &mut *guard.node else { return Err(err.into()) };
+    if let N::Send {recv:Some(len), method, args, block:None, ..} = &mut *cond.node
+        && method.as_str()=="==" && matches!(args.as_slice(), [v] if zero(v))
+        && let N::Send {recv:Some(r),method,args,block:None,..} = &mut *len.node
+        && method.as_str()=="length" && args.is_empty() && local(r, name)
+        && matches!(&*then_branch.node, N::Return {value} if matches!(&*value.node,N::Lit{value:Literal::Nil}))
+    {
+        if !matches!(&*else_branch.node, N::Lit { value: Literal::Nil }) { return Err(err.into()); }
+        r.ty = Some(rows.clone());
+    } else { return Err(err.into()); }
+    let N::Assign { target:LValue::Var {name:result,..}, value:field } = &mut *extract.node else { return Err(err.into()) };
+    if let N::Send {recv:Some(index), method, args, block:None, ..} = &mut *field.node
+        && method.as_str()=="[]" && matches!(args.as_slice(), [v] if matches!(&*v.node,N::Lit{value:Literal::Str{value}} if value=="value"))
+        && let N::Send {recv:Some(r),method,args,block:None,..} = &mut *index.node
+        && method.as_str()=="[]" && matches!(args.as_slice(), [i] if zero(i)) && local(r, name)
+    {
+        r.ty = Some(rows);
+        index.ty = Some(row);
+        field.ty = Some(cell.clone());
+        extract.ty = Some(cell.clone());
+    } else { return Err(err.into()); }
+    let N::Assign { target: LValue::Var {name: column, ..}, value: lookup } = &*cast.node else { return Err(err.into()) };
+    let N::If {cond, then_branch, else_branch} = &mut *tail.node else { return Err(err.into()) };
+    if column != result && matches!(own_call(lookup, "extreme_cast_column"), Some([raw])
+            if matches!(&*raw.node, N::Var { .. }) && !local(raw, result))
+        && local_call(cond, column, "nil?") && local(then_branch, result)
+        && matches!(own_call(else_branch, "cast_schema_value"), Some([_, arg]) if local(arg, column))
+        && let N::Send {args, ..} = &mut *else_branch.node
+        && let [decode, _] = args.as_mut_slice()
+        && let N::Send {recv:Some(model),method,args,block:None,..} = &mut *decode.node
+        && matches!(&*model.node,N::Ivar{name} if name.as_str()=="model")
+        && method.as_str()=="decode_plucked" && let [key, v] = args.as_mut_slice() && local(key, column) && local(v,result)
+    {
+        then_branch.ty = Some(cell.clone());
+        v.ty = Some(cell.clone());
+        decode.ty = Some(cell);
+        Ok(())
+    } else { Err(err.into()) }
 }
 
 // The SQLite adapter represents scalar row values as text. A null sum
@@ -422,6 +593,7 @@ const WINDOW: &str = "
     order_sql reorder_sql clear_ordering reordered! limit limit! offset offset! take second find_nth
     none none! mark_null! null_relation? pluck_projection_sql bounds_sql
     last last_n loaded_tail reverse_order_term reverse_one_order_term
+    minimum maximum extreme extreme_cast_column cast_schema_value reselect select_specs! format_select_specs bound_sql
     sum_integer sum_sql aggregate_column
     count count_rows capped_limit windowed_count bound_count_sql exists? probe_existence bound_exists_sql
 ";
@@ -460,7 +632,17 @@ fn prepare_read(source: &str, window: bool) -> Result<LibraryClass, String> {
     }
     check_inputs(&relation, window)?;
     for m in relation.methods_mut() {
-        specialize_read(m, if window { input } else { fixed_read })?;
+        if window && matches!(m.name.as_str(), "reselect" | "select_specs!" | "format_select_specs"
+            | "extreme" | "extreme_cast_column" | "cast_schema_value") {
+            m.visibility = crate::dialect::MethodVisibility::Private;
+        }
+        let facts = match m.name.as_str() {
+            "select_sql_with" if window => selected_input,
+            "extreme" | "extreme_cast_column" | "cast_schema_value" if window => integer_input,
+            _ if window => input,
+            _ => fixed_read,
+        };
+        specialize_read(m, facts)?;
     }
     if window {
         copies::refine_fields(&mut relation)?;

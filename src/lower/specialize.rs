@@ -23,6 +23,10 @@ pub(super) enum Fact {
     ScalarList,
     ScalarOrNil,
     NonScalarClass,
+    // A verified, unqualified identifier and a set whose membership
+    // is known for that identifier alone.
+    Identifier,
+    IdentifierSet(bool),
 }
 
 use Fact::*;
@@ -86,6 +90,17 @@ impl Facts {
             },
             N::Send { recv: Some(r), method, args, block: None, .. } => {
                 match (method.as_str(), args.as_slice()) {
+                    ("to_s" | "to_sym", []) if self.value(r) == Some(Identifier) => Some(Identifier),
+                    ("include?", [v]) if self.value(r) == Some(Identifier)
+                        && matches!(&*v.node, N::Lit {value: Literal::Str{value}} if value == ".") =>
+                    {
+                        Some(Bool(false))
+                    }
+                    ("include?", [v]) if self.value(v) == Some(Identifier)
+                        && let Some(IdentifierSet(contains)) = (self.input)(r) =>
+                    {
+                        Some(Bool(contains))
+                    }
                     ("!", []) => match self.value(r)? {
                         Bool(v) => Some(Bool(!v)),
                         Boolean => Some(Boolean),
@@ -245,11 +260,12 @@ pub(super) fn fold_symbol_iteration(method: &mut MethodDef) {
     let ([param], [arg]) = (method.params.as_slice(), f.params.as_slice()) else { return };
     if param.rest || param.keyword || param.forwarding || param.default.is_some()
         || arg.kind != crate::ParamKind::Required
-        || !matches!(&*arg.ty, Ty::Array { elem } if **elem == Ty::Sym)
+        || !matches!(&*arg.ty, Ty::Array { elem } if matches!(**elem, Ty::Sym | Ty::Str))
         || super::params_permit::assigns_local(&method.body, &param.name)
     {
         return;
     }
+    let symbols = matches!(&*arg.ty, Ty::Array {elem} if **elem==Ty::Sym);
     fn uses(e: &Expr, var: &Symbol) -> usize {
         let mut count = usize::from(matches!(&*e.node,N::Var{name,..} if name==var));
         e.node.for_each_child(&mut |c| count += uses(c, var));
@@ -265,23 +281,23 @@ pub(super) fn fold_symbol_iteration(method: &mut MethodDef) {
             && let [item] = params.as_slice()
             && !super::params_permit::assigns_local(body, item)
         {
-            fold_symbol_guard(body, item);
+            fold_symbol_guard(body, item, symbols);
         }
     }
 }
 
-fn fold_symbol_guard(e: &mut Expr, item: &Symbol) {
+fn fold_symbol_guard(e: &mut Expr, item: &Symbol, symbols: bool) {
     if matches!(&*e.node, N::Lambda { .. } | N::Let { .. }) { return; }
-    if let N::If { cond, then_branch, .. } = &*e.node
+    if let N::If { cond, then_branch, else_branch } = &*e.node
         && let N::Send { recv: Some(r), method, args, block: None, .. } = &*cond.node
         && matches!(&*r.node, N::Var{name,..} if name==item)
         && method.as_str()=="is_a?"
         && matches!(args.as_slice(),[arg] if matches!(&*arg.node,N::Const{path} if matches!(path.as_slice(),[n] if n.as_str()=="Symbol")))
     {
-        *e = then_branch.clone();
-        return fold_symbol_guard(e, item);
+        *e = if symbols { then_branch.clone() } else { else_branch.clone() };
+        return fold_symbol_guard(e, item, symbols);
     }
-    e.node.for_each_child_mut(&mut |child| fold_symbol_guard(child, item));
+    e.node.for_each_child_mut(&mut |child| fold_symbol_guard(child, item, symbols));
 }
 
 // A folded guard can leave a whole sequence ending in return.

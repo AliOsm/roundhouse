@@ -198,10 +198,20 @@ pub(super) fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> St
         && method.as_str() == "nil?" && args.is_empty()
         && let ExprNode::Ivar { name } = &*recv.node
         && matches!(&*else_branch.node, ExprNode::Ivar { name: read } if read == name)
-        && matches!(&*then_branch.node, ExprNode::Lit { value: Literal::Int { .. } })
-        && super::ivar_field_ty(name.as_str()).is_some_and(|ty| super::util::is_option_of(&ty, &crate::Ty::Int))
+        && let Some(storage) = super::ivar_field_ty(name.as_str())
     {
-        return format!("{}.unwrap_or({})", emit_expr(recv), emit_expr(then_branch));
+        if matches!(&*then_branch.node, ExprNode::Lit { value: Literal::Int { .. } })
+            && super::util::is_option_of(&storage, &crate::Ty::Int)
+        {
+            return format!("{}.unwrap_or({})", emit_expr(recv), emit_expr(then_branch));
+        }
+        // Borrowed string arguments must produce owned text on both paths.
+        if matches!(&*then_branch.node, ExprNode::Var { .. })
+            && then_branch.ty == Some(crate::Ty::Str)
+            && super::util::is_option_of(&storage, &crate::Ty::Str)
+        {
+            return format!("({}).clone().unwrap_or_else(|| ({}).to_string())", emit_expr(recv), emit_expr(then_branch));
+        }
     }
     // The non-nil arm of @x.nil? ? fallback : @x reads T, even though
     // the field stores Option<T>. Match once and keep the fallback lazy.

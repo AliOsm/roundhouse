@@ -27,6 +27,9 @@ impl ActiveRecord {
     fn select_rows(&self, sql: impl Into<String>) -> Vec<HashMap<String, String>> {
         cells(sql.into()).into_iter().map(|n| HashMap::from([("n".into(), n)])).collect()
     }
+    fn select_integer_rows(&self, sql: impl Into<String>) -> Vec<HashMap<String, Option<i64>>> {
+        cells(sql.into()).into_iter().map(|n| HashMap::from([("value".into(), if n.is_empty() { None } else { Some(n.parse().unwrap()) })])).collect()
+    }
     fn quote_column_name(&self, name: impl AsRef<str>) -> String {
         let name = name.as_ref();
         format!("\"{}\"", name.replace('"', "\"\""))
@@ -37,6 +40,9 @@ impl ActiveRecord {
 pub struct ModelDescriptor<M>(Option<fn(String) -> Vec<M>>);
 
 impl<M> ModelDescriptor<M> {
+    fn decode_plucked(&self, _name: impl AsRef<str>, value: Option<i64>) -> Option<i64> {
+        value
+    }
     fn primary_key(&self) -> String {
         "id".into()
     }
@@ -78,6 +84,15 @@ fn main() {
     assert_eq!(grouped(&groups), [0, 2]);
     assert_eq!(grouped(&popular.having("COUNT(*) < ?", vec![json!(2)])), Vec::<i64>::new());
     assert_eq!(grouped(&popular), [0]);
+    assert_eq!(articles.minimum("rank"), Some(0));
+    assert_eq!(articles.maximum("rank"), Some(2));
+    let mut ranked_ids = articles.order_sql(&articles.column_order("id", "DESC"));
+    assert_eq!(ranked_ids.minimum("id"), Some(7));
+    assert_eq!(ranked_ids.maximum("id"), Some(9));
+    assert_eq!(ranked_ids.to_a(), [9, 8, 7]);
+    assert_eq!(articles.r#where("id = ?", vec![json!(222)]).minimum("id"), None);
+    assert_eq!(articles.offset(1).maximum("id"), None);
+    assert_eq!(articles.none().minimum("id"), None);
     assert_eq!(articles.sum_integer("rank"), 2);
     assert_eq!(articles.sum_integer("id"), 24);
     assert_eq!(articles.r#where("id = ?", vec![json!(222)]).sum_integer("id"), 0);

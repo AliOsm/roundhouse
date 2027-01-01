@@ -929,3 +929,27 @@ fn grouping_stays_inside_direct_projections_with_checked_binds() {
         assert_eq!(lower(name).unwrap_err().as_str(), "having", "{name}");
     }
 }
+
+#[test]
+fn integer_aggregates_reject_aliases_and_codecs_including_inherited_ones() {
+    for declaration in [
+        "alias_attribute :group_id, :lol",
+        "serialize :group_id, coder: JSON",
+        "encrypts :group_id",
+        "attribute :group_id, :string",
+        "store :group_id",
+        "enum :group_id, { first: 1 }",
+        "serialize :group_id if enabled?",
+        "with_options default: 1 do; attribute :group_id, :string; end",
+        "include CustomTypes",
+        "prepend CustomTypes",
+        "extend CustomTypes",
+    ] {
+        for (child, parent) in [(declaration, ""), ("", declaration)] {
+            let code = format!("{child}\ndef smallest; Article.all.minimum(:group_id); end");
+            let app = analyze_app(&code, "", "", parent);
+            let result = api().lower_method(&app, &article(&app).name, method(&app, "smallest"));
+            assert!(result.is_err(), "{child} / {parent}");
+        }
+    }
+}

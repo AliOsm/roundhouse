@@ -22,6 +22,15 @@ module ActiveRecord
     def reordered!: () -> Relation[M]
     def limit: (Integer n) -> Relation[M]
     def offset: (Integer n) -> Relation[M]
+    @select_sql: String?
+    def minimum: (Symbol expr) -> Integer?
+    def maximum: (Symbol expr) -> Integer?
+    private def extreme: (Symbol expr, String function) -> Integer?
+    private def extreme_cast_column: (String column) -> Symbol
+    private def cast_schema_value: (Integer? value, Symbol column) -> Integer?
+    private def reselect: (*String specs) -> Relation[M]
+    private def select_specs!: (Array[String] specs) -> Relation[M]
+    private def format_select_specs: (Array[String] specs) -> String
     def sum_integer: (Symbol expr) -> Integer
     private def sum_sql: (Symbol expr, ?String function) -> String
     def count: () -> Integer
