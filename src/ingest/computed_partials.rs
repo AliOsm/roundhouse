@@ -608,6 +608,16 @@ fn collect_values(
     {
         taken(name, None);
     }
+    let block = match &*e.node {
+        ExprNode::Send { block, .. } => block.as_ref(),
+        _ => None,
+    };
+    // `->(kind) { … }` is called with what its callers pass.
+    e.node.for_each_child(&mut |c| {
+        if !block.is_some_and(|b| std::ptr::eq(b, c)) {
+            crate::expr::lambda_names(c, |name| taken(name, None));
+        }
+    });
     e.node.for_each_child(&mut |c| collect_values(c, lists, values));
 }
 

@@ -17,7 +17,8 @@ pub fn app() -> emit_and_run::Overlay {
         .write("app/views/desks/local.html.erb", "<%= render \"own\", current_reader: Reader.new(name: \"Own\") %>\n")
         .write("app/views/desks/_own.html.erb", "<%= form_with model: current_reader, url: \"/x\" do |f| %><%= f.text_field :name %><%= f.submit %><% end %>\n")
         .write("app/views/desks/once.html.erb", "<%= form_with model: next_reader, url: \"/x\" do |f| %><%= f.submit %><% end %>\n")
-        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/page\", to: \"desks#page\"\n  get \"/partial\", to: \"desks#partial\"\n  get \"/local\", to: \"desks#local\"\n  get \"/once\", to: \"desks#once\"\nend\n")
+        .write("app/views/desks/twice.html.erb", "<%= form_with model: next_reader, url: \"/x\", method: (next_reader.persisted? ? :patch : :post) do |f| %><%= f.submit %><% end %>\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/page\", to: \"desks#page\"\n  get \"/partial\", to: \"desks#partial\"\n  get \"/local\", to: \"desks#local\"\n  get \"/once\", to: \"desks#once\"\n  get \"/twice\", to: \"desks#twice\"\nend\n")
         .write("test/controllers/desks_controller_test.rb", TEST)
 }
 
@@ -58,6 +59,9 @@ const DESKS: &str = r##"class DesksController < ApplicationController
 
   def once
   end
+
+  def twice
+  end
 end
 "##;
 
@@ -86,6 +90,12 @@ class DesksControllerTest < ActionDispatch::IntegrationTest
     get "/once"
     assert_includes response.body, "<input type=\"hidden\" name=\"_method\" value=\"patch\""
     assert_includes response.body, "value=\"Update Reader\""
+  end
+
+  test "a helper the template calls twice is asked twice" do
+    Reader.create!(name: "Ann")
+    get "/twice"
+    refute_includes response.body, "_method"
   end
 
   test "a local of the helper's name is the one read" do

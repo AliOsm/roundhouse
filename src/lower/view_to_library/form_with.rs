@@ -2957,9 +2957,10 @@ fn calls_unexpanded(body: &Expr, form_param: &str, overridden: &crate::det::Hash
     found
 }
 
-/// Each read of `record` in `e` as one of the local `held` it is in.
+/// Each copy of `record` in `e` as a read of the local `held` it is in. Not a call the template writes again, which
+/// stands at another place.
 fn read_held(e: &mut Expr, record: &Expr, held: &Expr) {
-    if e.node == record.node {
+    if e.span == record.span && e.node == record.node {
         *e = held.clone();
         return;
     }
