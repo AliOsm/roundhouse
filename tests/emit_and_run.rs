@@ -22888,6 +22888,10 @@ mod jbuilder_forms;
 mod propshaft_tags_app;
 #[path = "emit_and_run/propshaft_tags.rs"]
 mod propshaft_tags;
+#[path = "support/solid_cache_app.rs"]
+mod solid_cache_app;
+#[path = "emit_and_run/solid_cache.rs"]
+mod solid_cache;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]
