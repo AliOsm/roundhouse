@@ -76,7 +76,7 @@ use crate::ty::Ty;
 
 /// The Relation entry points a subclass inherits and must scope. `all`
 /// is handled separately (it IS the scope, so the call disappears).
-const STI_RELATION_METHODS: &[&str] = &[
+pub(crate) const STI_RELATION_METHODS: &[&str] = &[
     "all", "count", "pluck", "ids", "where", "find_by", "find_by!", "first", "last", "exists?",
     "any?", "none?", "empty?", "order", "limit", "offset", "joins", "includes", "distinct",
     "group", "maximum", "minimum", "destroy_all", "delete_all", "update_all", "sum", "sum_integer", "sum_decimal", "take",
@@ -89,7 +89,7 @@ const STI_RELATION_METHODS: &[&str] = &[
 /// that isn't a literal Hash of pure reads is filtered on the subclass's
 /// own name instead, since `where` seeds a new record's `type` from an
 /// equality only: there a deeper subclass's row isn't found.
-const STI_SEEDING_METHODS: &[&str] = &["find_or_create_by", "find_or_create_by!", "find_or_initialize_by"];
+pub(crate) const STI_SEEDING_METHODS: &[&str] = &["find_or_create_by", "find_or_create_by!", "find_or_initialize_by"];
 
 /// Construction on a subclass, which has to STAMP the type column
 /// rather than filter on it. `Rooms::Open.create!(name: …)` wrote a row
@@ -186,9 +186,12 @@ pub fn apply_sti_scope_lowering(app: &mut App) {
             continue;
         }
         let sub = lc.name.clone();
+        let own: HashSet<Symbol> = lc.methods().filter(|m| m.receiver == MethodReceiver::Class).map(|m| m.name.clone()).collect();
+        let scopes: HashSet<&str> =
+            sti.scopes.get(&bases[&sub]).into_iter().flatten().map(String::as_str).filter(|name| !own.contains(&Symbol::from(*name))).collect();
         for m in lc.methods_mut() {
             if matches!(m.receiver, MethodReceiver::Class) {
-                name_implicit_receiver(&mut m.body, &sub);
+                name_implicit_receiver(&mut m.body, &sub, &scopes);
             }
         }
     }
@@ -209,6 +212,48 @@ pub fn apply_sti_scope_lowering(app: &mut App) {
     }
     push_becomes_from(app, &bases, &recast);
     stamp_sti_subclasses(app, &bases);
+}
+
+/// The base's class methods that query, and a subclass's own for the classes below it, on each subclass: `Special.titled("a")` runs
+/// `Article`'s `where` as `Special`'s. Not as this file's other rewrites run: by then the base's `where` is already `Article.where`,
+/// as one the app wrote is.
+pub(crate) fn inherit_class_queries(app: &mut App) {
+    let bases = sti_bases_during_ingest(app);
+    let mut taken: Vec<(ClassId, MethodDef)> = Vec::new();
+    for (sub, base) in &bases {
+        let Some(model) = app.models.iter().find(|m| m.name == *base) else { continue };
+        let mut chain: Vec<Vec<&MethodDef>> = Vec::new();
+        let mut at = Some(sub.clone());
+        while let Some(id) = at.filter(|id| id != base && chain.len() < 32) {
+            let openings = || app.library_classes.iter().filter(|lc| lc.name == id);
+            chain.push(openings().flat_map(|lc| lc.methods()).collect());
+            at = openings().find_map(|lc| lc.parent.clone());
+        }
+        chain.push(model.methods().collect());
+        let above: Vec<&MethodDef> = chain[1..].iter().flatten().copied().collect();
+        let scopes: Vec<Symbol> = model.scopes().map(|s| s.name.clone()).collect();
+        for name in super::class_side_copies::querying(scopes, &above) {
+            let on = |methods: &Vec<&MethodDef>| -> Option<usize> {
+                methods.iter().rposition(|m| m.receiver == MethodReceiver::Class && m.name == name)
+            };
+            let definitions: Vec<&MethodDef> = chain.iter().filter_map(|methods| on(methods).map(|i| methods[i])).collect();
+            for mut method in super::class_side_copies::copies(&definitions, on(&chain[0]).is_some()) {
+                method.enclosing_class = Some(sub.0.clone());
+                taken.push((sub.clone(), method));
+            }
+        }
+    }
+    for (sub, method) in taken {
+        let written = |lc: &crate::dialect::LibraryClass| {
+            lc.name == sub && lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name == method.name)
+        };
+        let at = app.library_classes.iter().position(written).or_else(|| app.library_classes.iter().position(|lc| lc.name == sub));
+        let Some(lc) = at.map(|i| &mut app.library_classes[i]) else { continue };
+        match lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Class && m.name == method.name).last() {
+            Some(own) => *own = method,
+            None => lc.add_method(method),
+        }
+    }
 }
 
 /// Rails' `base_class` of a model's subclass, STI or plain: its base model (the runtime's answers the class itself).
@@ -445,10 +490,10 @@ fn push_becomes_from(app: &mut App, bases: &HashMap<ClassId, ClassId>, recast: &
 /// ROOT of a chain has no receiver, so the walk reaches it through the
 /// receivers above; block bodies are walked too (a nested query in a
 /// `detect` block is still the class's own).
-fn name_implicit_receiver(expr: &mut Expr, sub: &ClassId) {
-    expr.node.for_each_child_mut(&mut |c| name_implicit_receiver(c, sub));
+fn name_implicit_receiver(expr: &mut Expr, sub: &ClassId, scopes: &HashSet<&str>) {
+    expr.node.for_each_child_mut(&mut |c| name_implicit_receiver(c, sub, scopes));
     let ExprNode::Send { recv, method, .. } = &mut *expr.node else { return };
-    if !STI_RELATION_METHODS.contains(&method.as_str()) {
+    if !STI_RELATION_METHODS.contains(&method.as_str()) && !scopes.contains(method.as_str()) {
         return;
     }
     let implicit = match recv {

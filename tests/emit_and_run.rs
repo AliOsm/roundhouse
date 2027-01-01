@@ -1286,6 +1286,10 @@ mod before_commit_app;
 mod before_commit;
 #[path = "emit_and_run/sti_global_id.rs"]
 mod sti_global_id;
+#[path = "support/inherited_class_queries.rs"]
+mod inherited_class_queries_app;
+#[path = "emit_and_run/inherited_class_queries.rs"]
+mod inherited_class_queries;
 #[path = "emit_and_run/sti_has_many.rs"]
 mod sti_has_many;
 #[path = "support/sti_repeated_app.rs"]
