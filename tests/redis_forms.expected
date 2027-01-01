@@ -75,6 +75,13 @@ pipelined: ["OK", 2, "2", nil, true, 2, [], 1, {"a" => "1"}, true, true, [["a", 
 nothing pipelined: []
 multi: [3, 2, 1.0]
 a future: 1
+nothing to add: [0, 0, []]
+pop one: [["a", 1.0], ["b", 2.0], nil, []]
+an error within: ["1", "ERR nested"]
+commandstats: ["calls", "usec"]
+options in place: [["lo", "1"], ["lo", "2"], nil]
+refused in a transaction: Redis::WrongTypeError: WRONGTYPE Operation against a key holding the wrong kind of value (URL)
+the future before it: 1
 a transaction in a pipeline: ["OK", "QUEUED", "QUEUED", ["3", 2], "3"]
 its future: "3"
 watched by two threads: "10"

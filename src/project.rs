@@ -20206,7 +20206,7 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
     // The app's own `Redis`, in redis-rb's forms, over the same package.
     let names_redis = files
         .iter()
-        .any(|(p, c)| (p.starts_with("app/") || p.starts_with("lib/") || p == "config/initializers.rb") && p.ends_with(".rb") && names_constant(c, "Redis"));
+        .any(|(p, c)| ["app/", "lib/", "config/", "db/", "test/"].iter().any(|dir| p.starts_with(dir)) && p.ends_with(".rb") && names_constant(c, "Redis"));
     if names_redis {
         crate::runtime_files::walk_into("runtime/gems/redis", "runtime/gems/redis/", &mut files)?;
         let (_, active_record) = files

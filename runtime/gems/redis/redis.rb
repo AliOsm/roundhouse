@@ -8,6 +8,7 @@ module RedisReply
     return nil if r.nil_reply?
     return r.int if r.kind == RespValue::INT
     return r.items.map { |item| any(item) } if r.kind == RespValue::ARRAY
+    return Redis::CommandError.new(r.str) if r.kind == RespValue::ERROR
     text(r.str)
   end
 
@@ -111,6 +112,15 @@ module RedisReply
     out
   end
 
+  # `INFO commandstats`: a Hash for each command.
+  def self.stats(r)
+    out = {}
+    info(r).each do |name, line|
+      out[name.delete_prefix("cmdstat_")] = line.split(",").to_h { |pair| [pair[0, pair.index("=").to_i], pair[(pair.index("=").to_i + 1)..]] }
+    end
+    out
+  end
+
   def self.read(r, kind)
     case kind
     when :int then int(r)
@@ -130,6 +140,7 @@ module RedisReply
     when :scores then scores(r)
     when :score_or_nil then score_or_nil(r)
     when :info then info(r)
+    when :stats then stats(r)
     else any(r)
     end
   end
@@ -257,11 +268,11 @@ module RedisCommands
   end
 
   def flushdb(options = nil)
-    reply(["FLUSHDB"], :str)
+    reply(!options.nil? && options[:async] ? ["FLUSHDB", "ASYNC"] : ["FLUSHDB"], :str)
   end
 
   def flushall(options = nil)
-    reply(["FLUSHALL"], :str)
+    reply(!options.nil? && options[:async] ? ["FLUSHALL", "ASYNC"] : ["FLUSHALL"], :str)
   end
 
   def dbsize
@@ -269,7 +280,8 @@ module RedisCommands
   end
 
   def info(section = nil)
-    reply(section.nil? ? ["INFO"] : ["INFO", section.to_s], :info)
+    return reply(["INFO"], :info) if section.nil?
+    reply(["INFO", section.to_s], section.to_s == "commandstats" ? :stats : :info)
   end
 
   def set(key, value, ex: nil, px: nil, exat: nil, pxat: nil, nx: nil, xx: nil, keepttl: nil, get: nil)
@@ -627,6 +639,7 @@ module RedisCommands
   end
 
   def zadd(key, *args, nx: nil, xx: nil, lt: nil, gt: nil, ch: nil, incr: nil)
+    return 0 if args.length == 1 && args[0].is_a?(Array) && args[0].empty?
     argv = RedisArgs.zadd(key, args, nx, xx, lt, gt, ch, incr)
     return reply(argv, :float_or_nil) if incr
     reply(argv, args.length == 1 && args[0].is_a?(Array) ? :int : :bool)
@@ -637,6 +650,7 @@ module RedisCommands
   end
 
   def zrem(key, member)
+    return 0 if member.is_a?(Array) && member.empty?
     return reply(RedisArgs.of("ZREM", [key, member]), :int) if member.is_a?(Array)
     reply(["ZREM", key.to_s, member.to_s], :bool)
   end
@@ -702,12 +716,14 @@ module RedisCommands
 
   def zpopmin(key, count = nil)
     return reply(["ZPOPMIN", key.to_s], :score_or_nil) if count.nil?
-    reply(["ZPOPMIN", key.to_s, RedisArgs.int(count)], :scores)
+    times = RedisArgs.int(count)
+    reply(["ZPOPMIN", key.to_s, times], times == "1" ? :score_or_nil : :scores)
   end
 
   def zpopmax(key, count = nil)
     return reply(["ZPOPMAX", key.to_s], :score_or_nil) if count.nil?
-    reply(["ZPOPMAX", key.to_s, RedisArgs.int(count)], :scores)
+    times = RedisArgs.int(count)
+    reply(["ZPOPMAX", key.to_s, times], times == "1" ? :score_or_nil : :scores)
   end
 
   def zunionstore(destination, keys, weights: nil, aggregate: nil)
@@ -834,6 +850,7 @@ class Redis
       connect_timeout = options[:connect_timeout] if connect_timeout.nil?
       read_timeout = options[:read_timeout] if read_timeout.nil?
       reconnect_attempts = options[:reconnect_attempts] if options.key?(:reconnect_attempts)
+      ssl = options[:ssl] if options.key?(:ssl)
     end
     raise ArgumentError, "redis: TLS is not supported on Spinel" if ssl
     url = ENV["REDIS_URL"] if url.nil? && host.nil? && port.nil?
@@ -895,9 +912,10 @@ class Redis
       wire.set_read_timeout(wait)
       wire.round_trip(commands)
     rescue BaseConnectionError => e
+      watched = @watching
       drop
       # Never again under WATCH, which the new connection is not, nor for a pop that may have popped.
-      if tried >= @delays.length || @watching || (blocking && e.is_a?(TimeoutError))
+      if tried >= @delays.length || watched || (blocking && e.is_a?(TimeoutError))
         raise e.class, located(e.is_a?(TimeoutError) ? "Waited #{wait} seconds" : e.message)
       end
       sleep(@delays[tried]) if @delays[tried] > 0
@@ -937,10 +955,12 @@ class Redis
     hello = []
     hello << (@username == "" ? ["AUTH", @password] : ["AUTH", @username, @password]) if @password != ""
     hello << ["SELECT", @db.to_s] if @db != 0
-    refused = wire.round_trip(hello).find { |r| r.kind == RespValue::ERROR }
-    unless refused.nil?
+    begin
+      refused = wire.round_trip(hello).find { |r| r.kind == RespValue::ERROR }
+      raise CannotConnectError, refused.str unless refused.nil?
+    rescue BaseConnectionError
       wire.close
-      raise CannotConnectError, refused.str
+      raise
     end
     wire
   end
@@ -949,6 +969,7 @@ class Redis
     wire = @wire
     wire.close unless wire.nil?
     @wire = nil
+    @watching = false
   end
 
   def close
@@ -1013,7 +1034,11 @@ class Redis
     done = replies[replies.length - 1]
     raise refusal(done.str) if done.kind == RespValue::ERROR
     return nil if done.nil_reply?
-    settle(futures, done.items, true)
+    items = done.items
+    # Those before the refused one have their values, as redis-rb reads them in turn.
+    at = items.index { |r| r.kind == RespValue::ERROR }
+    settle(futures[0, at], items[0, at], true) unless at.nil?
+    settle(futures, items, true)
   end
 
   def settle(futures, replies, exception)
@@ -1053,8 +1078,10 @@ class Redis
   end
 
   def unwatch
-    @watching = false
-    reply(["UNWATCH"], :str)
+    synchronize do
+      @watching = false
+      reply(["UNWATCH"], :str)
+    end
   end
 
   def script(subcommand, *args)
@@ -1077,14 +1104,20 @@ class Redis
   end
 
   def blpop(*keys, timeout: 0)
-    blocking(RedisArgs.of("BLPOP", keys), timeout)
+    blocking("BLPOP", keys, timeout)
   end
 
   def brpop(*keys, timeout: 0)
-    blocking(RedisArgs.of("BRPOP", keys), timeout)
+    blocking("BRPOP", keys, timeout)
   end
 
-  def blocking(argv, timeout)
+  def blocking(name, keys, timeout)
+    last = keys.last
+    if last.is_a?(Hash)
+      timeout = last[:timeout] || 0
+      keys = keys[0, keys.length - 1]
+    end
+    argv = RedisArgs.of(name, keys)
     argv << timeout.to_s
     # The server answers once its own time is up, or never for 0.
     wait = timeout == 0 ? -1.0 : timeout.to_f + @read_timeout

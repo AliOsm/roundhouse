@@ -29,6 +29,8 @@ const OBJECT: &[&str] = &[
 #[derive(Default)]
 struct Class {
     methods: HashSet<String>,
+    /// Of the class itself.
+    own: HashSet<String>,
     from: Vec<String>,
 }
 
@@ -57,8 +59,11 @@ fn classes(source: &str) -> HashMap<String, Class> {
         let Some((_, name)) = open.last() else { continue };
         let class = out.get_mut(name).expect("opened above");
         if let Some(rest) = text.strip_prefix("def ") {
-            let rest = rest.strip_prefix("self.").unwrap_or(rest);
-            class.methods.insert(rest.split(['(', ' ', ';']).next().unwrap_or(rest).to_string());
+            let (names, rest) = match rest.strip_prefix("self.") {
+                Some(rest) => (&mut class.own, rest),
+                None => (&mut class.methods, rest),
+            };
+            names.insert(rest.split(['(', ' ', ';']).next().unwrap_or(rest).to_string());
         } else if let Some(rest) = text.strip_prefix("include ") {
             class.from.push(last(rest.trim()));
         } else if let Some(rest) = text.strip_prefix("alias_method ").or_else(|| text.strip_prefix("alias ")) {
@@ -80,7 +85,7 @@ fn classes(source: &str) -> HashMap<String, Class> {
 static CLASSES: LazyLock<Vec<HashMap<String, Class>>> = LazyLock::new(|| PORTS.iter().map(|(_, _, source)| classes(source)).collect());
 
 /// `None` where the port is not what answers: another class, or one the port does not define.
-fn answers(port: usize, class: &str, method: &str) -> Option<bool> {
+fn answers(port: usize, class: &str, on_class: bool, method: &str) -> Option<bool> {
     let classes = &CLASSES[port];
     let mut open = vec![class.rsplit("::").next().unwrap_or(class)];
     classes.get(open[0])?;
@@ -89,11 +94,14 @@ fn answers(port: usize, class: &str, method: &str) -> Option<bool> {
         if name == "Enumerable" && crate::analyze::ENUMERABLE_METHODS.contains(&method) {
             return Some(true);
         }
+        if name == "Comparable" && ["<", "<=", ">", ">=", "between?", "clamp"].contains(&method) {
+            return Some(true);
+        }
         if !seen.insert(name) {
             continue;
         }
         if let Some(class) = classes.get(name) {
-            if class.methods.contains(method) {
+            if (if on_class { &class.own } else { &class.methods }).contains(method) {
                 return Some(true);
             }
             open.extend(class.from.iter().map(String::as_str));
@@ -126,7 +134,7 @@ pub fn unported_calls(app: &App) -> Vec<Diagnostic> {
         if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
             && let Some(class) = class_of(recv)
             && let Some(port) = ported.iter().find(|i| class == PORTS[**i].0 || class.strip_prefix(PORTS[**i].0).is_some_and(|r| r.starts_with("::")))
-            && answers(*port, &class, method.as_str()) == Some(false)
+            && answers(*port, &class, matches!(&*recv.node, ExprNode::Const { .. }), method.as_str()) == Some(false)
         {
             out.push(Diagnostic::unsupported(
                 e.span,
@@ -151,13 +159,16 @@ mod tests {
         let signatures = crate::rbs::parse_app_signatures(include_str!("../analyze/registry/redis.rbs")).expect("redis.rbs");
         for (class, methods) in signatures {
             for method in methods.keys().filter(|m| m.as_str() != "initialize") {
-                assert_ne!(answers(0, class.0.as_str(), method.as_str()), Some(false), "{class:?}#{method}");
+                assert_ne!(answers(0, class.0.as_str(), false, method.as_str()), Some(false), "{class:?}#{method}");
             }
         }
-        assert_eq!(answers(0, "Redis", "xadd"), Some(false));
-        assert_eq!(answers(0, "Redis::PipelinedConnection", "incr"), Some(true));
-        assert_eq!(answers(1, "Zip::File", "map"), Some(true));
-        assert_eq!(answers(1, "Zip::File", "get_output_stream"), Some(true));
-        assert_eq!(answers(1, "Zip::File", "nope"), Some(false));
+        assert_eq!(answers(0, "Redis", false, "xadd"), Some(false));
+        assert_eq!(answers(0, "Redis::PipelinedConnection", false, "incr"), Some(true));
+        assert_eq!(answers(1, "Zip::File", false, "map"), Some(true));
+        assert_eq!(answers(1, "Zip::File", false, "get_output_stream"), Some(true));
+        assert_eq!(answers(0, "Redis", true, "incr"), Some(false));
+        assert_eq!(answers(1, "Zip::File", true, "open"), Some(true));
+        assert_eq!(answers(1, "Zip::Entry", false, "between?"), Some(true));
+        assert_eq!(answers(1, "Zip::File", false, "nope"), Some(false));
     }
 }

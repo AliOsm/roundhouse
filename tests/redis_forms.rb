@@ -5,11 +5,16 @@ require "redis"
 
 $stdout.sync = true
 URL = ENV.fetch("REDIS_URL")
-PORT = URL[/:(\d+)\//, 1].to_i
+PORT = (URL[/:(\d+)\//, 1] || 6379).to_i
 DB = URL[/\d+\z/].to_i
 
 def show(label, value)
   puts "#{label}: #{value.inspect}"
+end
+
+# What is left of a multiple of ten, however long the run took to ask.
+def secs(ttl)
+  ttl > 0 ? (ttl + 9) / 10 * 10 : ttl
 end
 
 def raised(label)
@@ -31,18 +36,18 @@ show "set an Integer", [redis.set("n", 5), redis.get("n")]
 show "set a Symbol", [redis.set(:sym, :value), redis.get("sym")]
 show "set a Float", [redis.set("f", 1.5), redis.get(:f)]
 show "get nothing", redis.get("none")
-show "set ex", [redis.set("t", "x", ex: 100), redis.ttl("t")]
-show "set px", [redis.set("tp", "x", px: 100_000), redis.ttl("tp"), redis.pttl("tp") > 90_000]
+show "set ex", [redis.set("t", "x", ex: 100), secs(redis.ttl("t"))]
+show "set px", [redis.set("tp", "x", px: 100_000), secs(redis.ttl("tp")), redis.pttl("tp") > 90_000]
 show "set nx", [redis.set("nx", "1", nx: true), redis.set("nx", "2", nx: true), redis.get("nx")]
-show "set nx ex", [redis.set("nxe", "1", nx: true, ex: 50), redis.set("nxe", "2", nx: true, ex: 50), redis.ttl("nxe")]
+show "set nx ex", [redis.set("nxe", "1", nx: true, ex: 50), redis.set("nxe", "2", nx: true, ex: 50), secs(redis.ttl("nxe"))]
 show "set xx", [redis.set("xx", "1", xx: true), redis.set("a", "2", xx: true), redis.get("a")]
-show "set keepttl", [redis.set("t", "y", keepttl: true), redis.ttl("t")]
+show "set keepttl", [redis.set("t", "y", keepttl: true), secs(redis.ttl("t"))]
 show "set get", redis.set("a", "3", get: true)
-show "setex", [redis.setex("s", 60, "v"), redis.ttl("s"), redis.psetex("ps", 60_000, "v")]
+show "setex", [redis.setex("s", 60, "v"), secs(redis.ttl("s")), redis.psetex("ps", 60_000, "v")]
 show "setnx", [redis.setnx("a", "9"), redis.setnx("fresh", "9")]
 show "getset", [redis.getset("a", "4"), redis.getset("unset", "4")]
 show "getdel", [redis.getdel("a"), redis.getdel("a")]
-show "getex", [redis.getex("fresh", ex: 30), redis.ttl("fresh")]
+show "getex", [redis.getex("fresh", ex: 30), secs(redis.ttl("fresh"))]
 show "incr", [redis.incr("i"), redis.incr("i"), redis.incrby("i", 10), redis.decr("i"), redis.decrby("i", 5)]
 show "incrbyfloat", redis.incrbyfloat("fl", 1.25)
 show "append", [redis.append("ap", "ab"), redis.append("ap", "cd"), redis.strlen("ap"), redis.getrange("ap", 1, 2)]
@@ -54,7 +59,7 @@ show "bits", [redis.setbit("b", 7, 1), redis.getbit("b", 7), redis.bitcount("b")
 show "exists", [redis.exists("m1"), redis.exists("m1", "m2", "zz"), redis.exists?("m1"), redis.exists?("zz")]
 show "del", [redis.del("m1"), redis.del("m2", "zz"), redis.del(["k1", "k2"]), redis.del([])]
 show "unlink", redis.unlink("ap", "fl")
-show "expire", [redis.expire("i", 100), redis.expire("zz", 100), redis.ttl("i"), redis.ttl("nx"), redis.ttl("zz")]
+show "expire", [redis.expire("i", 100), redis.expire("zz", 100), secs(redis.ttl("i")), secs(redis.ttl("nx")), secs(redis.ttl("zz"))]
 show "expire nx", [redis.expire("i", 50, nx: true), redis.expire("nx", 50, nx: true)]
 show "persist", [redis.persist("i"), redis.persist("i")]
 show "expireat", [redis.expireat("i", Time.now.to_i + 500), redis.ttl("i") > 400]
@@ -143,6 +148,21 @@ show "multi", redis.multi { |tx|
 later = nil
 redis.pipelined { |pipe| later = pipe.incr("fut") }
 show "a future", later.value
+show "nothing to add", [redis.zadd("zn", []), redis.zrem("zn", []), redis.pipelined { |pipe| pipe.zadd("zn", []) }]
+redis.zadd("zn", [[1, "a"], [2, "b"]])
+show "pop one", [redis.zpopmin("zn", 1), redis.zpopmax("zn", 1), redis.zpopmin("zn", 1), redis.zpopmin("zn", 2)]
+show "an error within", redis.eval("return {1, redis.error_reply('ERR nested')}").map { |one| one.to_s }
+show "commandstats", redis.info("commandstats")["get"].keys.first(2)
+redis.rpush("lo", [1, 2])
+show "options in place", [redis.blpop("lo", { timeout: 1 }), redis.blpop(["lo"], { timeout: 1 }), redis.blpop("lo", { timeout: 0.1 })]
+before = nil
+raised("refused in a transaction") do
+  redis.multi do |tx|
+    before = tx.incr("fut2")
+    tx.lpush("fut2", "x")
+  end
+end
+show "the future before it", before.value
 got = nil
 show "a transaction in a pipeline", redis.pipelined { |pipe|
   pipe.multi { |tx|
@@ -190,8 +210,8 @@ raised("in a pipeline") { redis.pipelined { |pipe| pipe.lpush("c", "x") } }
 raised("no number of seconds") { redis.expire("c", "oops") }
 raised("no seconds at all") { redis.expire("c", nil) }
 raised("no count") { redis.incrby("c", "x") }
-show "still there", [redis.expire("c", "100"), redis.ttl("c"), redis.expire("c", 50.7), redis.ttl("c")]
-show "no expiry asked", [redis.set("c", "1", ex: false, nx: false), redis.ttl("c")]
+show "still there", [redis.expire("c", "100"), secs(redis.ttl("c")), redis.expire("c", 50.7), secs(redis.ttl("c"))]
+show "no expiry asked", [redis.set("c", "1", ex: false, nx: false), secs(redis.ttl("c"))]
 raised("no script") { redis.evalsha("0" * 40, [], []) }
 begin
   Redis.new(url: "redis://localhost:1/0", reconnect_attempts: 0).ping

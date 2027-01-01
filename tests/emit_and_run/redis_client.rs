@@ -56,6 +56,13 @@ fn an_apps_redis_calls_are_typed_and_ship_what_runs_them() {
 }
 
 #[test]
+fn seeds_alone_may_name_redis() {
+    let (spinel, errors) = real_blog().write("db/seeds.rb", "Redis.new(reconnect_attempts: 0).set(\"a\", 1)\n").emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    assert!(spinel.join("runtime/gems/redis/redis.rb").exists());
+}
+
+#[test]
 fn an_app_that_never_names_redis_ships_none_of_it() {
     let (spinel, _) = real_blog().emit(BuildTarget::Spinel);
     assert!(!spinel.join("runtime/gems/redis/redis.rb").exists());
@@ -70,6 +77,8 @@ fn a_command_the_port_lacks_is_reported_on_spinel_and_the_constant_on_another_ta
     assert!(errors[0].contains("`Redis` has no `xadd`"), "{errors:#?}");
     let (_, errors) = odd().emit(BuildTarget::Ruby);
     assert!(errors.is_empty(), "the gem answers it: {errors:#?}");
+    let (_, errors) = app("  def self.odd\n    Redis.incr(\"a\")\n  end\n").emit(BuildTarget::Spinel);
+    assert!(errors.iter().any(|e| e.contains("has no `incr`")), "a command is an object's: {errors:#?}");
     let (_, errors) = app(FORMS).emit(BuildTarget::Rust);
     assert!(errors.iter().any(|e| e.contains("Redis")), "{errors:#?}");
 }

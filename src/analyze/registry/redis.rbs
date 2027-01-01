@@ -35,7 +35,7 @@ class Redis
   def flushdb: (?untyped options) -> String
   def flushall: (?untyped options) -> String
   def dbsize: () -> Integer
-  def info: (?untyped section) -> Hash[String, String]
+  def info: (?untyped section) -> Hash[String, untyped]
   def set: (untyped key, untyped value, ?ex: untyped, ?px: untyped, ?exat: untyped, ?pxat: untyped, ?nx: untyped, ?xx: untyped, ?keepttl: untyped, ?get: untyped) -> (String | bool)?
   def get: (untyped key) -> String?
   def setex: (untyped key, untyped ttl, untyped value) -> String
