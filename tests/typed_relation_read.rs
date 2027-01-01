@@ -77,6 +77,8 @@ fn check_reads(exports: &str) -> Result<(), String> {
         "order",
         "reorder",
         "none",
+        "or",
+        "select",
         "pluck",
     ];
     assert_eq!(methods.len(), reads.len());
@@ -113,6 +115,17 @@ fn check_reads(exports: &str) -> Result<(), String> {
                 return Err("model parameter".into());
             }
             raw.ty = model.ty.clone();
+        }
+        if name == "or" {
+            let Some((raw, typed)) = expected.first_mut().zip(sig.params.first()) else {
+                return Err("missing relation".into());
+            };
+            if print_ty(&raw.ty) != "ActiveRecord::Relation"
+                || print_ty(&typed.ty) != "ActiveRecord::Relation[M]"
+            {
+                return Err("relation parameter".into());
+            }
+            raw.ty = typed.ty.clone();
         }
         let mut block = original.block.clone();
         if name == "count" {

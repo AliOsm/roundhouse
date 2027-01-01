@@ -27,6 +27,8 @@ pub enum Form {
     Bound,
     Integer,
     Order,
+    SameModel,
+    Column,
     Projection,
 }
 
@@ -75,6 +77,11 @@ fn symbol_map(ty: &Ty) -> bool {
     matches!(ty, Ty::Hash { key, value } if **key == Ty::Sym && **value == Ty::Untyped)
 }
 
+fn generic_relation(ty: &Ty) -> bool {
+    matches!(ty, Ty::Class { id, args } if id.0.as_str() == OWNER
+        && matches!(args.as_slice(), [Ty::TypeParam { binder, index: 0 }] if binder.owner == *id))
+}
+
 fn order_type(ty: &Ty) -> bool {
     let Ty::Array { elem } = ty else { return false };
     let is_symbol = |t: &Ty| *t == Ty::Sym;
@@ -111,6 +118,15 @@ fn order_term(arg: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+// select(:id) quotes the literal name. Only pluck can substitute a
+// differently named primary key on tables without an id column.
+fn stored_column(app: &crate::App, owner: &ClassId, arg: &Expr) -> bool {
+    let N::Lit { value: Literal::Sym { value } } = &*arg.node else { return false };
+    app.models.iter().find(|m| m.name == *owner)
+        .and_then(|m| app.schema.tables.get(&m.table.0))
+        .is_some_and(|table| table.columns.iter().any(|c| c.name == *value))
 }
 
 // A projection reads the stored column, not a possibly overridden Ruby
@@ -201,6 +217,19 @@ impl RelationApi {
                 {
                     (message.clone(), None, Form::Integer)
                 }
+                [PUBLIC, "relation"]
+                    if matches!(params, [p] if p.kind == ParamKind::Required
+                        && p.ty == sig.ret && generic_relation(&p.ty)) =>
+                {
+                    (message.clone(), None, Form::SameModel)
+                }
+                [PUBLIC, "column"]
+                    if generic_relation(&sig.ret)
+                        && matches!(params, [p] if p.kind == ParamKind::Rest
+                            && matches!(&*p.ty, Ty::Array { elem } if accepts(elem, |t| *t == Ty::Sym))) =>
+                {
+                    (message.clone(), None, Form::Column)
+                }
                 [PUBLIC, "projection"]
                     if projection
                         && matches!(params, [p]
@@ -273,6 +302,10 @@ impl RelationApi {
                     (Form::Map, [arg]) => literal_map(arg, false),
                     (Form::Integer, [arg]) => arg.ty == Some(Ty::Int),
                     (Form::Order, args) => !args.is_empty() && args.iter().all(order_term),
+                    (Form::SameModel, [arg]) => arg.ty == Some(relation_ty(model)),
+                    (Form::Column, [arg]) => {
+                        app.is_some_and(|app| stored_column(app, model, arg))
+                    }
                     (Form::Projection, _) => app.is_some(),
                     (Form::Bound, [sql, binds @ ..]) => {
                         matches!(&*sql.node, N::Lit { value: Literal::Str { .. } })

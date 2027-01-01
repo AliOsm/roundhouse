@@ -769,3 +769,87 @@ fn projections_decode_temporal_columns_and_keep_database_nullability() {
     );
     assert_eq!(lower("unknown").unwrap_err().as_str(), "pluck");
 }
+
+#[test]
+fn or_keeps_both_relations_on_the_same_model_in_methods_and_scopes() {
+    let app = analyze(
+        r#"
+      scope :visible, -> { where(lol: true).or(where(group_id: nil)) }
+      def either(group)
+        Article.where(lol: true).or(Article.where(group_id: group)).where("id >= ?", 0).pluck(:id)
+      end
+      def mixed; Article.all.or(Comment.where(id: 1)); end
+      def optional(flag); Article.all.or(flag ? Article.all : nil); end
+      def unknown(other); Article.all.or(other); end
+    "#,
+        "class Comment < ApplicationRecord; end",
+    );
+    let api = api();
+    let model = article(&app);
+    let lower = |name| api.lower_method(&app, &model.name, method(&app, name));
+    let scope = api.lower_scope(&app, model, model.scopes().next().unwrap()).unwrap();
+    let query = lower("either").unwrap();
+    let filtered = send(&query.body, "pluck", "Array[Integer]");
+    for joined in [&scope.body, send(filtered, "where_sql", ROWS)] {
+        send(send(joined, "or", ROWS), "where", ROWS);
+        let N::Send { args, .. } = &*joined.node else { panic!() };
+        send(&args[0], "where", ROWS);
+    }
+    for name in ["mixed", "optional", "unknown"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "or", "{name}");
+    }
+}
+
+#[test]
+fn a_subquery_selects_one_column_on_its_own_model_without_loading_rows() {
+    let app = analyze(
+        r#"
+      def filtered(flag)
+        keys = Article.where(lol: flag).select(:group_id)
+        Comment.where.not(id: keys)
+      end
+      def dynamic(key); Article.all.select(key); end
+      def missing; Article.all.select(:bad); end
+      def many; Article.all.select(:id, :lol); end
+      def raw; Article.all.select("id AS x"); end
+      def enumerable; Article.all.select { |row| row.lol }; end
+    "#,
+        "class Comment < ApplicationRecord; end",
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    let read = lower("filtered").unwrap();
+    let N::Seq { exprs } = &*read.body.node else { panic!() };
+    let N::Assign { value, .. } = &*exprs[0].node else { panic!() };
+    send(send(value, "select", ROWS), "where", ROWS);
+    send(&exprs[1], "where_not", "ActiveRecord::Relation[Comment]");
+    let N::Send { args, .. } = &*exprs[1].node else { panic!() };
+    let N::Hash { entries, .. } = &*args[0].node else { panic!() };
+    assert_eq!(print_ty(entries[0].1.ty.as_ref().unwrap()), ROWS);
+    // Block select already lowered to Enumerable#filter before this pass.
+    assert_eq!(lower("enumerable").unwrap_err().as_str(), "filter");
+    for name in ["dynamic", "missing", "many", "raw"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "select", "{name}");
+    }
+}
+
+#[test]
+fn select_requires_the_physical_column_name_even_for_a_custom_primary_key() {
+    let mut app = analyze(
+        r#"
+      self.primary_key = "group_id"
+      def keys; Article.all.select(:group_id); end
+      def absent; Article.all.select(:id); end
+      def ids; Article.all.pluck(:id); end
+    "#,
+        "",
+    );
+    let name = article(&app).table.0.clone();
+    let table = app.schema.tables.get_mut(&name).unwrap();
+    table.columns.retain(|c| c.name.as_str() != "id");
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    send(&lower("keys").unwrap().body, "select", ROWS);
+    assert_eq!(lower("absent").unwrap_err().as_str(), "select");
+    send(&lower("ids").unwrap().body, "pluck", "Array[Integer?]");
+}
