@@ -50,6 +50,11 @@ module Rails
     Env.new(name.nil? || name.empty? ? "development" : name)
   end
 
+  def self.env=(value)
+    self.env_name = value.nil? ? nil : value.to_s
+    env
+  end
+
   # `Rails.root` — the app root. Rails hands back a Pathname; the
   # corpus both interpolates it (`"#{Rails.root}/x"` — AppPath#to_s
   # keeps that byte-identical at ".") and chains `.join("tmp/…")`

@@ -2036,6 +2036,15 @@ if defined?(ActionView::TestCase)
       # Every view helper is the test case's own method in Rails.
       include ActionView::ViewDynamicDispatch
 
+      def self.__rh_helper_ivar?(name)
+        ivars = @__rh_helper_ivars
+        !ivars.nil? && ivars[name] == true
+      end
+
+      def self.__rh_valid_ivar_reader?(name)
+        name.to_s.match?(/\A[a-zA-Z_][a-zA-Z0-9_]*\z/)
+      end
+
       class TestController < ActionController::Base
         attr_accessor :__rh_test_case
 
@@ -2043,6 +2052,18 @@ if defined?(ActionView::TestCase)
           tc = @__rh_test_case
           if tc && tc.respond_to?(name, true)
             tc.send(name, *args, **kwargs, &block)
+          elsif name.to_s.end_with?("=") && args.length == 1 && kwargs.empty? && block.nil? &&
+                ActionView::TestCase.__rh_helper_ivar?(name.to_s.delete_suffix("=").to_sym)
+            ivar = :"@#{name.to_s.delete_suffix("=")}"
+            tc.instance_variable_set(ivar, args[0]) if tc
+            instance_variable_set(ivar, args[0])
+          elsif args.empty? && kwargs.empty? && block.nil? && ActionView::TestCase.__rh_valid_ivar_reader?(name) &&
+                ((tc && tc.instance_variable_defined?(:"@#{name}")) || ActionView::TestCase.__rh_helper_ivar?(name))
+            if tc && tc.instance_variable_defined?(:"@#{name}")
+              tc.instance_variable_get(:"@#{name}")
+            else
+              instance_variable_get(:"@#{name}")
+            end
           else
             super
           end
@@ -2050,7 +2071,15 @@ if defined?(ActionView::TestCase)
 
         def respond_to_missing?(name, include_private = false)
           tc = @__rh_test_case
-          (tc && tc.respond_to?(name, true)) || super
+          return true if tc && tc.respond_to?(name, true)
+          if name.to_s.end_with?("=")
+            return true if ActionView::TestCase.__rh_helper_ivar?(name.to_s.delete_suffix("=").to_sym)
+            return super
+          end
+          if ActionView::TestCase.__rh_valid_ivar_reader?(name)
+            return true if (tc && tc.instance_variable_defined?(:"@#{name}")) || ActionView::TestCase.__rh_helper_ivar?(name)
+          end
+          super
         end
       end unless const_defined?(:TestController, false)
 
@@ -2069,17 +2098,267 @@ if defined?(ActionView::TestCase)
           ctrl.define_singleton_method(:method_missing) do |name, *args, **kwargs, &block|
             if test_case.respond_to?(name, true)
               test_case.send(name, *args, **kwargs, &block)
+            elsif name.to_s.end_with?("=") && args.length == 1 && kwargs.empty? && block.nil? &&
+                  ActionView::TestCase.__rh_helper_ivar?(name.to_s.delete_suffix("=").to_sym)
+              ivar = :"@#{name.to_s.delete_suffix("=")}"
+              test_case.instance_variable_set(ivar, args[0])
+              instance_variable_set(ivar, args[0])
+            elsif args.empty? && kwargs.empty? && block.nil? && ActionView::TestCase.__rh_valid_ivar_reader?(name) &&
+                  (test_case.instance_variable_defined?(:"@#{name}") || ActionView::TestCase.__rh_helper_ivar?(name))
+              if test_case.instance_variable_defined?(:"@#{name}")
+                test_case.instance_variable_get(:"@#{name}")
+              else
+                instance_variable_get(:"@#{name}")
+              end
             else
               super(name, *args, **kwargs, &block)
             end
           end
           ctrl.define_singleton_method(:respond_to_missing?) do |name, include_private = false|
-            test_case.respond_to?(name, true) || super(name, include_private)
+            return true if test_case.respond_to?(name, true)
+            if name.to_s.end_with?("=")
+              return true if ActionView::TestCase.__rh_helper_ivar?(name.to_s.delete_suffix("=").to_sym)
+              return super(name, include_private)
+            end
+            if ActionView::TestCase.__rh_valid_ivar_reader?(name)
+              return true if test_case.instance_variable_defined?(:"@#{name}") || ActionView::TestCase.__rh_helper_ivar?(name)
+            end
+            super(name, include_private)
           end
         end
       end
     end
   end
+end
+
+# `ViewComponent::TestCase` harness on CRuby (`render_inline`, `rendered_content`,
+# `page`, `assert_selector`, `assert_no_selector`, `refute_selector`, `assert_text`,
+# `assert_no_text`) backed by Nokogiri so ViewComponent unit tests run without
+# pulling Capybara.
+module ViewComponent
+  class RoundhouseRenderedPage
+    attr_reader :native
+
+    def initialize(node, raw_html)
+      @native = node
+      @raw_html = raw_html
+    end
+
+    def text
+      @native.text.to_s
+    end
+
+    def to_html
+      @raw_html.to_s
+    end
+    alias_method :to_s, :to_html
+
+    def css(selector)
+      @native.css(selector)
+    end
+
+    def find(selector)
+      nodes = @native.css(selector)
+      raise Minitest::Assertion, "Unable to find css #{selector.inspect} in #{@raw_html.inspect}" if nodes.empty?
+      nodes.first
+    end
+
+    def all(selector)
+      @native.css(selector).to_a
+    end
+
+    def has_selector?(selector, **opts)
+      found = ViewComponent::TestCase._rh_filter_selector_nodes(@native.css(selector), opts).length
+      count, minimum, maximum, between = opts.values_at(:count, :minimum, :maximum, :between)
+      if !count.nil?
+        found == count
+      elsif !between.nil?
+        between.include?(found)
+      elsif !minimum.nil? || !maximum.nil?
+        (minimum.nil? || found >= minimum) && (maximum.nil? || found <= maximum)
+      else
+        found >= 1
+      end
+    end
+    alias_method :has_css?, :has_selector?
+
+    def has_no_selector?(selector, **opts)
+      !has_selector?(selector, **opts)
+    end
+    alias_method :has_no_css?, :has_no_selector?
+
+    def has_text?(expected, exact: false)
+      actual = text.gsub(/\s+/, " ").strip
+      if expected.is_a?(Regexp)
+        expected.match?(actual)
+      elsif exact
+        actual == expected.to_s.gsub(/\s+/, " ").strip
+      else
+        actual.include?(expected.to_s.gsub(/\s+/, " ").strip)
+      end
+    end
+
+    def has_no_text?(expected, exact: false)
+      !has_text?(expected, exact: exact)
+    end
+  end unless const_defined?(:RoundhouseRenderedPage, false)
+
+  class TestCase < (defined?(ActionView::TestCase) ? ActionView::TestCase : TestBase)
+    def self._rh_normalize_ws(str)
+      str.to_s.gsub(/[[:space:]]+/, " ").strip
+    end
+
+    def self._rh_node_hidden?(node)
+      cur = node
+      while cur && cur.respond_to?(:element?) && cur.element?
+        return true if cur.has_attribute?("hidden")
+        return true if cur.name.to_s.downcase == "input" && cur["type"].to_s.downcase == "hidden"
+        style = cur["style"].to_s
+        return true if style.match?(/display\s*:\s*none/i)
+        cur = cur.respond_to?(:parent) ? cur.parent : nil
+      end
+      false
+    end
+
+    def self._rh_filter_selector_nodes(nodes, opts)
+      text = opts[:text]
+      exact_text = opts[:exact_text]
+      visible = opts.key?(:visible) ? opts[:visible] : :visible
+      id_opt = opts[:id]
+      class_opt = opts[:class]
+
+      nodes.select do |node|
+        if visible == :hidden
+          next false unless _rh_node_hidden?(node)
+        elsif visible == :visible || visible == true
+          next false if _rh_node_hidden?(node)
+        end
+
+        if !id_opt.nil?
+          next false unless node["id"].to_s == id_opt.to_s
+        end
+
+        if !class_opt.nil?
+          wanted = class_opt.is_a?(Array) ? class_opt.map(&:to_s) : class_opt.to_s.split
+          have = node["class"].to_s.split
+          next false unless wanted.all? { |c| have.include?(c) }
+        end
+
+        if !exact_text.nil? && exact_text != true && exact_text != false
+          actual = _rh_normalize_ws(node.text)
+          next false unless exact_text.is_a?(Regexp) ? exact_text.match?(actual) : actual == _rh_normalize_ws(exact_text)
+        elsif !text.nil?
+          actual = _rh_normalize_ws(node.text)
+          if text.is_a?(Regexp)
+            next false unless text.match?(actual)
+          elsif exact_text == true
+            next false unless actual == _rh_normalize_ws(text)
+          else
+            next false unless actual.include?(_rh_normalize_ws(text))
+          end
+        end
+
+        true
+      end
+    end
+
+    def render_inline(component, **args, &block)
+      ActionController::Current.controller ||= ActionController::Base.new
+      view_ctx = defined?(ActionView::Base) ? ActionView::Base.new : ActionView::ViewHelpers
+      if view_ctx.respond_to?(:controller=)
+        view_ctx.controller = ActionController::Current.controller
+      end
+      html = if component.respond_to?(:render_in)
+        if args.empty?
+          component.render_in(view_ctx, &block)
+        else
+          component.render_in(view_ctx, **args, &block)
+        end
+      else
+        component.to_s
+      end
+      @__response = nil
+      @rendered_content = html.to_s
+      @rendered = @rendered_content
+      @html_document = _parse_select_html(@rendered_content)
+      @page = ViewComponent::RoundhouseRenderedPage.new(@html_document, @rendered_content)
+      @page
+    end
+
+    def rendered_content
+      @rendered_content.to_s
+    end
+
+    def page
+      @page ||= begin
+        doc = @html_document || _parse_select_html(rendered_content)
+        ViewComponent::RoundhouseRenderedPage.new(doc, rendered_content)
+      end
+    end
+
+    def _rh_fail_assertion(message)
+      klass = defined?(Minitest::Assertion) ? Minitest::Assertion : RuntimeError
+      Kernel.raise(klass, message)
+    end
+
+    def assert_selector(selector, text: nil, exact_text: nil, count: nil, minimum: nil, maximum: nil, between: nil, visible: :visible, id: nil, **attrs, &block)
+      root = document_root_element
+      raw_nodes = root ? root.css(selector.to_s) : []
+      filter_opts = { text: text, exact_text: exact_text, visible: visible, id: id }
+      filter_opts[:class] = attrs[:class] if attrs.key?(:class)
+      matches = ViewComponent::TestCase._rh_filter_selector_nodes(raw_nodes, filter_opts)
+      found = matches.length
+      if !count.nil?
+        _rh_fail_assertion("expected #{count} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}") unless found == count
+      elsif !between.nil?
+        _rh_fail_assertion("expected between #{between} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}") unless between.include?(found)
+      elsif !minimum.nil? || !maximum.nil?
+        _rh_fail_assertion("expected at least #{minimum} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}") if !minimum.nil? && found < minimum
+        _rh_fail_assertion("expected at most #{maximum} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}") if !maximum.nil? && found > maximum
+      else
+        _rh_fail_assertion("expected to find css #{selector.inspect}#{text ? " with text #{text.inspect}" : ""}, found 0 in:\n#{rendered_content}") unless found >= 1
+      end
+      if block_given? && !matches.empty?
+        prev_doc = @html_document
+        @html_document = matches.first
+        begin
+          yield matches.first
+        ensure
+          @html_document = prev_doc
+        end
+      end
+      matches
+    end
+
+    def assert_no_selector(selector, text: nil, exact_text: nil, count: nil, minimum: nil, maximum: nil, between: nil, visible: :visible, id: nil, **attrs)
+      root = document_root_element
+      raw_nodes = root ? root.css(selector.to_s) : []
+      filter_opts = { text: text, exact_text: exact_text, visible: visible, id: id }
+      filter_opts[:class] = attrs[:class] if attrs.key?(:class)
+      matches = ViewComponent::TestCase._rh_filter_selector_nodes(raw_nodes, filter_opts)
+      found = matches.length
+      matched = if !count.nil?
+        found == count
+      elsif !between.nil?
+        between.include?(found)
+      elsif !minimum.nil? || !maximum.nil?
+        (minimum.nil? || found >= minimum) && (maximum.nil? || found <= maximum)
+      else
+        found >= 1
+      end
+      _rh_fail_assertion("expected no element matching #{selector.inspect}#{text ? " with text #{text.inspect}" : ""}, found #{found} in:\n#{rendered_content}") if matched
+    end
+    alias_method :refute_selector, :assert_no_selector
+
+    def assert_text(expected, exact: false)
+      _rh_fail_assertion("expected text #{expected.inspect} in:\n#{rendered_content}") unless page.has_text?(expected, exact: exact)
+    end
+
+    def assert_no_text(expected, exact: false)
+      _rh_fail_assertion("expected no text #{expected.inspect} in:\n#{rendered_content}") unless page.has_no_text?(expected, exact: exact)
+    end
+    alias_method :refute_text, :assert_no_text
+  end unless const_defined?(:TestCase, false)
 end
 
 # Defer malformed JSON body parse errors until `params` is actually accessed,

@@ -190,7 +190,8 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub select_aliases: Vec<SelectAlias>,
 
-    /// Spans of the class-body calls `ingest::class_macros` refused and reported itself.
+    /// Spans of the class-body statements another pass answered for: one `ingest::class_macros` refused and reported
+    /// itself, a local `ingest::paperclip` wrote out where it was read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_class_macros: Vec<crate::span::Span>,
 
@@ -861,6 +862,9 @@ pub struct Validation {
     /// What a `message:` Proc answers (`proc { I18n.t("taken") }`), its record parameter read as `self`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_proc: Option<Expr>,
+    /// `strict:`: the class a failed rule raises with the full message, in place of recording the error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<Vec<Symbol>>,
 }
 
 /// Inclusive or exclusive numeric range from `inclusion: { in: 1..3 }`.

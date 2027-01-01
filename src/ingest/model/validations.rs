@@ -195,6 +195,22 @@ pub(super) fn split_custom_call(
     Ok(items)
 }
 
+/// `strict:`'s class: `true` is Rails' own, a constant the app's, `false` and `nil` none. `None` for any other value.
+fn strict_class(value: &Node<'_>, file: &str) -> Option<Option<Vec<Symbol>>> {
+    if value.as_nil_node().is_some() {
+        return Some(None);
+    }
+    match super::super::util::bool_value(value) {
+        Some(true) => return Some(Some(["", "ActiveModel", "StrictValidationFailed"].map(Symbol::from).to_vec())),
+        Some(false) => return Some(None),
+        None => {}
+    }
+    match super::ingest_expr(value, file).ok().map(|e| *e.node) {
+        Some(ExprNode::Const { path }) => Some(Some(path)),
+        _ => None,
+    }
+}
+
 /// The attribute names a `*CONST` splat expands to: a list constant the
 /// class body folds (`%i[a b]`, `%w[a b]`, `.freeze`d or not) whose every
 /// element is a Symbol or a String.
@@ -239,6 +255,7 @@ pub(super) fn parse_validates_call(
     let mut attrs: Vec<Symbol> = Vec::new();
     let mut option_node: Option<Node<'_>> = None;
     let mut gaps: Vec<String> = Vec::new();
+    let mut strict: Option<Vec<Symbol>> = None;
     // Keys naming no built-in validator: an app's `EachValidator`, maybe.
     let mut custom: Vec<String> = Vec::new();
     // A rule this build does not lower, by key, with its options' gaps.
@@ -312,7 +329,11 @@ pub(super) fn parse_validates_call(
                             Some(guard) => on_guard = guard,
                             None => gaps.push(key),
                         },
-                        "strict" | "message" => gaps.push(key),
+                        "strict" => match strict_class(&value, file) {
+                            Some(class) => strict = class,
+                            None => gaps.push(key),
+                        },
+                        "message" => gaps.push(key),
                         other => match parse_validator(other, &value, file, class_consts) {
                             RuleParse::Skip => {}
                             RuleParse::Rule(built) => {
@@ -346,6 +367,7 @@ pub(super) fn parse_validates_call(
                     &mut call_if_cond,
                     &mut call_unless_cond,
                     &mut on_guard,
+                    &mut strict,
                     &mut drafts,
                     &mut gaps,
                     class_consts,
@@ -413,6 +435,11 @@ pub(super) fn parse_validates_call(
                 draft.nil_skip = true;
             }
         }
+    }
+
+    // The app's own validator adds its errors itself, past what the generated check could raise.
+    if strict.is_some() && !custom.is_empty() {
+        gaps.push("strict".to_string());
     }
 
     // A gap outside the rules (a call-level condition, `allow_nil:`,
@@ -500,7 +527,21 @@ pub(super) fn parse_validates_call(
 
     let mut out = Vec::new();
     let mut prepended = Vec::new();
-    for (attr_index, attr) in attrs.iter().enumerate() {
+    // Not attribute by attribute under `strict:`: the first failure is the one raised, and Rails runs each validator over every attribute.
+    let mut passes = vec![0..drafts.len()];
+    if strict.is_some() && !drafts.is_empty() {
+        let length = |draft: &BuiltRule| matches!(draft.rule, ValidationRule::Length { .. });
+        let mut end = 0;
+        passes = drafts
+            .chunk_by(|a, b| length(a) && length(b))
+            .map(|validator| {
+                end += validator.len();
+                end - validator.len()..end
+            })
+            .collect();
+    }
+    let expansions = passes.iter().flat_map(|pass| attrs.iter().enumerate().map(move |(attr_index, attr)| (pass, attr_index, attr)));
+    for (pass, attr_index, attr) in expansions {
         if drafts.is_empty() {
             out.push(Validation {
                 prepend: false,
@@ -512,11 +553,12 @@ pub(super) fn parse_validates_call(
                 message_key: None,
                 message_translation: None,
                 message_proc: None,
+                strict: strict.clone(),
             });
             continue;
         }
         let mut grouped: Option<Validation> = None;
-        for (rule_index, draft) in drafts.iter().enumerate() {
+        for (rule_index, draft) in drafts.iter().enumerate().filter(|(index, _)| pass.contains(index)) {
             // A condition inside the rule hash replaces the call-level
             // one for that key — the other key still merges in.
             // The rule's own `on:` replaces the call's, as Rails merges the
@@ -536,6 +578,7 @@ pub(super) fn parse_validates_call(
                 message_key: draft.message_key.clone(),
                 message_translation: draft.message_translation.clone(),
                 message_proc: draft.message_proc.clone(),
+                strict: strict.clone(),
             };
             if draft.prepend {
                 prepended.push((rule_index, std::cmp::Reverse(attr_index), validation));
@@ -1162,6 +1205,7 @@ fn parse_of_options<'a>(
     call_if_cond: &mut Option<Expr>,
     call_unless_cond: &mut Option<Expr>,
     on_guard: &mut Option<Expr>,
+    strict: &mut Option<Vec<Symbol>>,
     drafts: &mut Vec<BuiltRule>,
     gaps: &mut Vec<String>,
     class_consts: &super::ClassConsts,
@@ -1204,7 +1248,11 @@ fn parse_of_options<'a>(
                 Some(guard) => *on_guard = guard,
                 None => gaps.push(key),
             },
-            "strict" | "message" => gaps.push(key),
+            "strict" => match strict_class(&value, file) {
+                Some(class) => *strict = class,
+                None => gaps.push(key),
+            },
+            "message" => gaps.push(key),
             "only_integer" if matches!(kind, ValidatesKind::Numericality) => {
                 saw_rule_key = true;
                 match super::super::util::bool_value(&value) {

@@ -2460,6 +2460,43 @@ fn ship_asset_host(files: &mut Vec<(String, String)>, app: &App) -> Result<(), S
     inject_asset_host_require(files)
 }
 
+/// What Propshaft's helper answers beside a path, for an app of its own that names one.
+fn ship_propshaft_helper(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    files.retain(|(p, _)| p != "runtime/propshaft_helper.rbs");
+    let own = |(p, text): &(String, String)| p.ends_with(".rb") && !p.starts_with("runtime/") && !p.starts_with("test/") && ["integrity", "compute_asset_path", "all_stylesheets_paths", "app_stylesheets_paths"].iter().any(|name| text.contains(name));
+    let locked = app.gem_lock.as_ref().is_some_and(|lock| lock.has("propshaft"));
+    if !locked || !files.iter().any(own) {
+        files.retain(|(p, _)| p != "runtime/propshaft_helper.rb");
+        return Ok(());
+    }
+    if let Some(why) = app.asset_tables.unread.as_ref().filter(|_| files.iter().any(|f| own(f) && f.1.contains("integrity"))) {
+        return Err(format!("an asset's integrity is written: {why}"));
+    }
+    let quote = |s: &str| format!("{s:?}").replace('#', "\\#");
+    let hashes: String = app.asset_tables.assets.iter().map(|(path, hash)| format!("      {} => {},\n", quote(path), quote(hash.as_deref().unwrap_or("")))).collect();
+    let listed = |sheets: &[String]| sheets.iter().map(|s| quote(&if s.ends_with(".css") { s.clone() } else { format!("{s}.css") })).collect::<Vec<_>>().join(", ");
+    let (_, text) = files.iter_mut().find(|(p, _)| p == "runtime/propshaft_helper.rb").ok_or("ship_propshaft_helper: no runtime file")?;
+    text.push_str(&format!("\nmodule ActionView\n  module ViewHelpers\n    ASSET_INTEGRITY = {{\n{hashes}    }}\n    ALL_STYLESHEETS = [{}]\n    APP_STYLESHEETS = [{}]\n  end\nend\n", listed(&app.every_stylesheet()), listed(&app.asset_tables.app_sheets)));
+    files.push(("sig/runtime/propshaft_helper.rbs".to_string(), crate::runtime_files::read_to_string("runtime/spinel/propshaft_helper.rbs")?));
+    inject_propshaft_helper_require(files)
+}
+
+/// Both Spinel and the ruby overlay call this.
+fn inject_propshaft_helper_require(files: &mut [(String, String)]) -> Result<(), String> {
+    const REQUIRE: &str = "require_relative \"runtime/propshaft_helper\"\n";
+    if !files.iter().any(|(p, _)| p == "runtime/propshaft_helper.rb") {
+        return Ok(());
+    }
+    let (_, boot) = files.iter_mut().find(|(p, _)| p == "boot.rb").ok_or("boot.rb missing for the asset integrity's require")?;
+    if boot.contains(REQUIRE) {
+        return Ok(());
+    }
+    let anchor = "require_relative \"runtime/action_controller\"\n";
+    let at = boot.find(anchor).ok_or("boot.rb missing the action_controller require (asset integrity anchor)")?;
+    boot.insert_str(at + anchor.len(), REQUIRE);
+    Ok(())
+}
+
 /// Both Spinel and the ruby overlay call this.
 fn inject_asset_host_require(files: &mut [(String, String)]) -> Result<(), String> {
     const REQUIRE: &str = "require \"zlib\"\nrequire_relative \"runtime/asset_host\"\n";
@@ -2484,7 +2521,7 @@ fn ship_importmap_map(files: &mut Vec<(String, String)>, app: &App, cruby: bool)
     // Not both in one file: a factory can make the map another class pins to.
     let own = |calls: &[&str]| files.iter().any(|(p, text)| p.ends_with(".rb") && !p.starts_with("runtime/") && calls.iter().any(|call| text.contains(call)));
     let builds = own(&["Importmap::Map.new"]) && own(&[".pin(", ".pin ", ".pin_all_from", "Importmap::Map.new.draw(", ".draw(Rails.root"]);
-    if let Some(why) = app.importmap_tables.unread.as_ref().filter(|_| builds && own(&[".enable_integrity!"])) {
+    if let Some(why) = app.asset_tables.unread.as_ref().filter(|_| builds && own(&[".enable_integrity!"])) {
         return Err(format!("an import map built at run time enables integrity: {why}"));
     }
     if !(builds && cruby) {
@@ -2496,7 +2533,7 @@ fn ship_importmap_map(files: &mut Vec<(String, String)>, app: &App, cruby: bool)
         return Ok(());
     }
     let quote = |s: &str| format!("{s:?}").replace('#', "\\#");
-    let tables = &app.importmap_tables;
+    let tables = &app.asset_tables;
     let listed: Vec<String> = tables.files.iter().map(|f| format!("    {},\n", quote(f))).collect();
     // A gem's own bundle is in no table of the app's.
     let locked = |gem: &str| app.gem_lock.as_ref().is_some_and(|lock| lock.has(gem));
@@ -5595,6 +5632,9 @@ fn target_files_inner(
     for d in crate::lower::validations::acceptance_gaps_for_target(app, target) {
         emit::diagnostics::push(d);
     }
+    for d in crate::lower::validations::strict_gaps_for_target(app, target) {
+        emit::diagnostics::push(d);
+    }
     // `presence:` on a NOT NULL number with no default, which a strict
     // target's zero-started field cannot see as unset.
     for d in crate::lower::validations::presence_gaps_for_target(app, target) {
@@ -8026,6 +8066,7 @@ fn ruby_family_runtime_files(
     inject_hstore_column_require(&mut files)?;
     inject_importmap_map_require(&mut files)?;
     inject_asset_host_require(&mut files)?;
+    inject_propshaft_helper_require(&mut files)?;
     inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
     // coders over CRuby's Psych.
@@ -12363,6 +12404,16 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         for declarer in declarers {
             entry.insert(declarer.0.as_str().to_string());
         }
+        match crate::ingest::helper_method_scope::Exposing::of(app, method).controllers() {
+            Some(indices) => {
+                for &idx in indices {
+                    entry.insert(app.controllers[idx].name.0.as_str().to_string());
+                }
+            }
+            None => {
+                entry.insert(crate::ingest::helper_method_scope::EVERY_CONTROLLER.to_string());
+            }
+        }
     }
     for (method, owner) in &app.helper_method_index {
         if controller_names.contains(owner) {
@@ -13110,6 +13161,18 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     // `runtime/ruby/active_job.rb`.
     "ActiveJob::EnqueueError",
     "ActiveJob::Continuable",
+    // Ruby/JRuby overlay (`active_record_bang.rb`).
+    "ActiveModel::Type",
+    "ActiveModel::Type::Value",
+    "ActiveModel::Type::String",
+    "ActiveModel::Type::Integer",
+    "ActiveModel::Type::Float",
+    "ActiveModel::Type::Decimal",
+    "ActiveModel::Type::Date",
+    "ActiveModel::Type::DateTime",
+    "ActiveRecord::Type::Float",
+    "ActiveRecord::Type::Decimal",
+    "ActiveRecord::Type::Date",
 ];
 
 /// Availability policy for class/module *values* that inference
@@ -13122,12 +13185,24 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
 fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'static str> {
     // Spinel recognizes GeneratorError only as a literal rescue name.
     if target == "spinel" {
-        // The Arel ordering and predicate nodes live on the CRuby overlay (`arel_predicates.rb`),
-        // and `PresenceValidator` lives on the Ruby/JRuby overlay (`active_record_bang.rb`).
+        // The Arel ordering/predicate nodes (`arel_predicates.rb`) and
+        // ActiveModel/ActiveRecord overlay classes (`active_record_bang.rb`)
+        // live on the Ruby/JRuby overlay.
         if matches!(
             name,
             "ActiveSupport::ConfigurationFile"
                 | "ActiveModel::Validations::PresenceValidator"
+                | "ActiveModel::Type"
+                | "ActiveModel::Type::Value"
+                | "ActiveModel::Type::String"
+                | "ActiveModel::Type::Integer"
+                | "ActiveModel::Type::Float"
+                | "ActiveModel::Type::Decimal"
+                | "ActiveModel::Type::Date"
+                | "ActiveModel::Type::DateTime"
+                | "ActiveRecord::Type::Float"
+                | "ActiveRecord::Type::Decimal"
+                | "ActiveRecord::Type::Date"
                 | "Arel::Nodes::Ordering"
                 | "Arel::Nodes::Ascending"
                 | "Arel::Nodes::Descending"
@@ -16228,6 +16303,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_pay_demand(&mut files, app)?;
     ship_importmap_map(&mut files, app, cruby)?;
     ship_asset_host(&mut files, app)?;
+    ship_propshaft_helper(&mut files, app)?;
     apply_test_caching(&mut files);
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);

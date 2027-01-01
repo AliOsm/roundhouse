@@ -30,6 +30,7 @@ use super::library_class::{
     classify_class_file_with_siblings, ingest_concern_class_method_spans,
     ingest_concern_filters, ingest_concern_included_redefs,
     ingest_concern_model_items_with_constants, ingest_helper_method_names,
+    ingest_helper_method_names_by_module,
     ingest_library_classes, ingest_library_classes_beside, ingest_nested_library_classes,
     ingest_rails_application_singleton_methods,
 };
@@ -1005,6 +1006,8 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         if dumped { primary_schema_has(&factory_vfs, dir, named_schema.primary.as_ref(), "audits") } else { migrated_schema_has(&factory_vfs, dir, "audits") }
     });
     factory_vfs.files.extend(audits);
+    let rows = super::active_hash::model_files(&factory_vfs, dir, lock.as_ref())?;
+    factory_vfs.files.extend(rows);
     let (alias_vfs, file_alias_uses) = super::file_alias::resolve(&factory_vfs, dir, &app_roots(&factory_vfs, dir, &path_gems));
     let vfs = &alias_vfs;
     let engine_config_libs: Vec<PathBuf> = std::iter::once(dir.join("lib")).chain(path_gems.iter().map(|gem| gem.join("lib"))).collect();
@@ -1678,6 +1681,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         boot_required.iter().chain(&required_lib_files).cloned().collect(),
     ));
     let mut held_aliases: Vec<super::inherited_alias::Held> = Vec::new();
+    let mut pending_lib_helper_methods: Vec<(crate::ident::ClassId, Vec<crate::ident::Symbol>)> = Vec::new();
     for (sub, support_dir, entries) in support_batches {
         let sub = sub.as_str();
         for entry in entries {
@@ -1968,6 +1972,11 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                         app.concern_included_redefs.entry(id).or_default().push(name);
                     }
                     concern_enums.extend(append_concern_items(&mut app, scan, |_| true));
+                    for (declarer, helper_names) in ingest_helper_method_names_by_module(&source) {
+                        if !helper_names.is_empty() {
+                            pending_lib_helper_methods.push((declarer, helper_names));
+                        }
+                    }
                 }
                 Err(err) => record_library_ingest_failure(&mut app, &path_str, &err),
             }
@@ -3012,6 +3021,102 @@ end
         }
     }
     rename_colliding_struct_bases(&mut app, &initializer_defined);
+    // Register `helper_method` declarations from lib/ and source-gem concerns
+    // (such as Pundit::Authorization's `helper_method :policy, :pundit_user`)
+    // only for modules actually included/prepended into at least one controller
+    // (transitively), so unused gem modules never pollute view-visible helpers.
+    if !pending_lib_helper_methods.is_empty() {
+        let known_modules: crate::det::HashSet<String> = app
+            .library_classes
+            .iter()
+            .map(|lc| lc.name.0.as_str().trim_start_matches("::").to_string())
+            .collect();
+        let push_lexical = |owner: &str, included: &str, queue: &mut Vec<String>| {
+            if let Some(rooted) = included.strip_prefix("::") {
+                queue.push(rooted.to_string());
+                return;
+            }
+            let mut scope = owner.trim_start_matches("::");
+            while !scope.is_empty() {
+                let cand = format!("{scope}::{included}");
+                if known_modules.contains(&cand) {
+                    queue.push(cand);
+                    return;
+                }
+                scope = scope.rsplit_once("::").map_or("", |(prefix, _)| prefix);
+            }
+            queue.push(included.to_string());
+        };
+        let controller_names: crate::det::HashSet<String> = app
+            .controllers
+            .iter()
+            .map(|c| c.name.0.as_str().trim_start_matches("::").to_string())
+            .collect();
+        let mut reachable_modules: crate::det::HashSet<String> = Default::default();
+        let mut queue: Vec<String> = Vec::new();
+        for c in &app.controllers {
+            for item in &c.body {
+                if let crate::dialect::ControllerBodyItem::Unknown { expr, .. } = item
+                    && let crate::expr::ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+                    && matches!(method.as_str(), "include" | "prepend")
+                {
+                    for arg in args {
+                        if let crate::expr::ExprNode::Const { path } = &*arg.node {
+                            let joined: String = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+                            if !joined.is_empty() {
+                                push_lexical(c.name.0.as_str(), &joined, &mut queue);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for m in &app.module_mixins {
+            if controller_names.contains(m.target.as_str().trim_start_matches("::")) {
+                queue.push(m.module.as_str().trim_start_matches("::").to_string());
+            }
+        }
+        while let Some(mod_name) = queue.pop() {
+            if !reachable_modules.insert(mod_name.clone()) {
+                continue;
+            }
+            for lc in app
+                .library_classes
+                .iter()
+                .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == mod_name)
+            {
+                for inc in lc.includes() {
+                    push_lexical(lc.name.0.as_str(), inc.0.as_str(), &mut queue);
+                }
+                for call in lc.calls() {
+                    if let crate::expr::ExprNode::Send { recv: None, method, args, .. } = &*call.node
+                        && method.as_str() == "prepend"
+                    {
+                        for arg in args {
+                            if let crate::expr::ExprNode::Const { path } = &*arg.node {
+                                let joined: String = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+                                if !joined.trim_start_matches("::").is_empty() {
+                                    push_lexical(lc.name.0.as_str(), &joined, &mut queue);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for mixin in app
+                .module_mixins
+                .iter()
+                .filter(|m| m.target.as_str().trim_start_matches("::") == mod_name)
+            {
+                queue.push(mixin.module.as_str().trim_start_matches("::").to_string());
+            }
+        }
+        for (declarer, names) in pending_lib_helper_methods {
+            if reachable_modules.contains(declarer.0.as_str().trim_start_matches("::")) {
+                app.declare_helper_methods(names, &[declarer]);
+            }
+        }
+    }
 
     let mut model_files = Vec::new();
     for root in &roots {
@@ -4744,6 +4849,7 @@ end
     // After the splice too: the source association may come from a
     // concern on the through model.
     resolve_through_targets(&mut app);
+    super::through_source_scope::fold(&mut app);
     // `allow_browser` becomes a filter plus the method it runs, on the
     // concern (before the splice carries both to the includer) or on
     // the controller that called it directly.
@@ -4759,6 +4865,7 @@ end
     super::rendered_builder::rewrite(&mut app);
     super::render_object_locals::rewrite(&mut app);
     super::collection_counters::rewrite(&mut app);
+    super::whole_local_assigns::expand(&mut app);
     super::form_record_lists::specialize_view_locals(&mut app);
     super::form_record_lists::specialize(&mut app);
     super::view_defs::lower(&mut app);
@@ -11033,12 +11140,28 @@ fn qualify_model_class_method_ar_calls(app: &mut App, resolver: &crate::analyze:
         let qualify = |expr: &mut Expr| {
             fn walk(
                 expr: &mut Expr,
-                recv: &Expr,
+                model_recv: Option<&Expr>,
                 owner: &crate::ident::ClassId,
                 classes: &crate::det::HashMap<crate::ident::ClassId, crate::analyze::ClassInfo>,
                 resolver: &crate::analyze::ConstResolver,
             ) {
-                expr.node.for_each_child_mut(&mut |c| walk(c, recv, owner, classes, resolver));
+                // The receiver and arguments still run on the caller. Inside
+                // the block, leave implicit calls to the analyzer, which can
+                // resolve the new self (including a receiver held in a local).
+                // Explicit model constants still need finder normalization.
+                if let ExprNode::Send { recv: Some(target), method, args, block: Some(block), .. } = &mut *expr.node
+                    && crate::lower::scope_chain::rebinds_self(method.as_str())
+                    && !matches!(&*target.node, ExprNode::SelfRef)
+                    && matches!(&*block.node, ExprNode::Lambda { .. })
+                {
+                    walk(target, model_recv, owner, classes, resolver);
+                    for arg in args {
+                        walk(arg, model_recv, owner, classes, resolver);
+                    }
+                    walk(block, None, owner, classes, resolver);
+                    return;
+                }
+                expr.node.for_each_child_mut(&mut |c| walk(c, model_recv, owner, classes, resolver));
                 // Do this before query classification: a dynamic finder
                 // must consume the caller's threaded relation too.
                 // Only class-object syntax is proven at ingest. Chained
@@ -11052,9 +11175,15 @@ fn qualify_model_class_method_ar_calls(app: &mut App, resolver: &crate::analyze:
                                 _ => false,
                             }));
                 let class_receiver = finder_send && match &mut *expr.node {
+                    ExprNode::Send { recv: slot @ None, .. } if model_recv.is_none() => {
+                        // Later finder normalization needs a typed receiver.
+                        // Let analysis type self in the block's own context.
+                        *slot = Some(Expr::new(expr.span, ExprNode::SelfRef));
+                        false
+                    }
                     ExprNode::Send { recv: None, .. } => true,
                     ExprNode::Send { recv: Some(r), .. } => match &*r.node {
-                        ExprNode::SelfRef => true,
+                        ExprNode::SelfRef => model_recv.is_some(),
                         ExprNode::Const { path } => {
                             // Constant spelling alone is not ownership:
                             // Category inside Forum can name Forum::Category.
@@ -11072,6 +11201,7 @@ fn qualify_model_class_method_ar_calls(app: &mut App, resolver: &crate::analyze:
                 if class_receiver {
                     crate::lower::arel::normalize_dynamic_finder_send(expr, classes, Some(owner), true);
                 }
+                let Some(recv) = model_recv else { return };
                 let ExprNode::Send { recv: r @ None, method, .. } = &mut *expr.node else {
                     return;
                 };
@@ -11087,7 +11217,7 @@ fn qualify_model_class_method_ar_calls(app: &mut App, resolver: &crate::analyze:
                 }
                 *r = Some(qualified);
             }
-            walk(expr, &recv, &model.name, &classes, resolver);
+            walk(expr, Some(&recv), &model.name, &classes, resolver);
         };
         for item in &mut model.body {
             let ModelBodyItem::Method { method, .. } = item else { continue };

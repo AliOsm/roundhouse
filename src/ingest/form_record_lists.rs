@@ -283,7 +283,7 @@ fn render_target<'a>(args: &'a [Expr], dir: &str) -> Option<(String, &'a [(Expr,
 }
 
 /// Whether a `render` names `partial` as its first argument or as `partial:`/`layout:`.
-fn names_partial(args: &[Expr], dir: &str, partial: &str) -> bool {
+pub(super) fn names_partial(args: &[Expr], dir: &str, partial: &str) -> bool {
     // The String pieces a target is built from: a literal, or the text and literals of a computed name.
     fn pieces(e: &Expr, out: &mut Vec<String>) {
         match &*e.node {
