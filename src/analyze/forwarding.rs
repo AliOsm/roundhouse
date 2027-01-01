@@ -1124,9 +1124,8 @@ struct SourceContractIndex<'a> {
     /// Owners whose own plain `initialize` shadows any a mixin supplies
     /// (`constructor::shadows_supplied_initialize`).
     shadowing_initializers: HashSet<ClassId>,
-    /// Owners a fragment declares a method of again, or whose mixins more than one fragment adds.
+    /// Owners a fragment declares a method of again, or whose fragments add mixins that may answer one name differently.
     redefined: HashSet<ClassId>,
-    including_fragments: HashMap<ClassId, usize>,
     /// The fragment being read for each owner, and the one each method was declared in.
     current_fragment: HashMap<ClassId, usize>,
     declared_in: HashMap<(ClassId, Symbol, bool), usize>,
@@ -1186,7 +1185,6 @@ impl<'a> SourceContractIndex<'a> {
             unmodeled_new_lookup: HashSet::default(),
             shadowing_initializers: HashSet::default(),
             redefined: HashSet::default(),
-            including_fragments: HashMap::default(),
             current_fragment: HashMap::default(),
             declared_in: HashMap::default(),
             instance: HashMap::default(),
@@ -1203,7 +1201,15 @@ impl<'a> SourceContractIndex<'a> {
             descendants: RefCell::default(),
         };
         let mut class_owners = HashSet::default();
+        let mut mixins: HashMap<ClassId, Vec<Vec<ClassId>>> = HashMap::default();
+        let mut opaque: HashSet<ClassId> = HashSet::default();
         for class in classes(app) {
+            if !class.is_module && class.has_includes() {
+                mixins.entry(class.name.clone()).or_default().push(class.includes().cloned().collect());
+            }
+            if class.is_module && class.calls().next().is_some() {
+                opaque.insert(class.name.clone());
+            }
             if app.native_library_keywords {
                 for method in class.methods() {
                     if !method.name_span.is_synthetic()
@@ -1304,6 +1310,17 @@ impl<'a> SourceContractIndex<'a> {
                 index.redefined.insert(owner);
             }
         }
+        mixins.retain(|_, fragments| fragments.len() > 1);
+        let mut brings: HashMap<&ClassId, Vec<&Symbol>> = HashMap::default();
+        for (module, name) in index.instance.keys().filter(|(module, _)| !mixins.is_empty() && index.modules.contains(module)) {
+            brings.entry(module).or_default().push(name);
+        }
+        let clashing: Vec<ClassId> = mixins
+            .iter()
+            .filter(|(_, fragments)| index.mixins_clash(fragments, &brings, &opaque))
+            .map(|(owner, _)| owner.clone())
+            .collect();
+        index.redefined.extend(clashing);
         for (owner, method) in actions {
             index.add_methods(owner, std::iter::once(method), false);
         }
@@ -1487,10 +1504,6 @@ impl<'a> SourceContractIndex<'a> {
         if let Some(parent) = parent {
             self.parents.entry(owner.clone()).or_insert(parent);
         }
-        let includes: Vec<ClassId> = includes.collect();
-        if !includes.is_empty() {
-            *self.including_fragments.entry(owner.clone()).or_default() += 1;
-        }
         self.includes
             .entry(owner.clone())
             .or_default()
@@ -1523,7 +1536,32 @@ impl<'a> SourceContractIndex<'a> {
     /// re-bind, so a reopened owner stays refused.
     // Not every second fragment: rotp's `class OTP; class URI` only nests a class, and replaces nothing whichever file loads first.
     fn reopened(&self, owner: &ClassId) -> bool {
-        self.redefined.contains(owner) || self.including_fragments.get(owner).copied().unwrap_or(0) > 1
+        self.redefined.contains(owner)
+    }
+
+    /// Whether the mixins each of an owner's fragments adds may answer a method differently by which file loads first:
+    /// a name two fragments bring from different modules, or a module whose methods are not all known.
+    fn mixins_clash(&self, fragments: &[Vec<ClassId>], brings: &HashMap<&ClassId, Vec<&Symbol>>, opaque: &HashSet<ClassId>) -> bool {
+        let mut answers: HashMap<&Symbol, (HashSet<usize>, HashSet<ClassId>)> = HashMap::default();
+        for (fragment, includes) in fragments.iter().enumerate() {
+            let mut reached: HashSet<ClassId> = HashSet::default();
+            let mut pending = includes.clone();
+            while let Some(module) = pending.pop() {
+                if !self.modules.contains(&module) || opaque.contains(&module) {
+                    return true;
+                }
+                if !reached.insert(module.clone()) {
+                    continue;
+                }
+                for name in brings.get(&module).into_iter().flatten() {
+                    let (from, modules) = answers.entry(name).or_default();
+                    from.insert(fragment);
+                    modules.insert(module.clone());
+                }
+                pending.extend(self.includes(&module).iter().cloned());
+            }
+        }
+        answers.values().any(|(from, modules)| from.len() > 1 && modules.len() > 1)
     }
 
     fn parent(&self, owner: &ClassId) -> Option<&'a ClassId> {

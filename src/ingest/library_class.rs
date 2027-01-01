@@ -1876,6 +1876,7 @@ pub(super) fn library_class_and_struct_base(
         constant_path_of(&n)
             .or_else(|| super::engine_config::folded_superclass(&n))
             .map(|p| ClassId(Symbol::from(p.join("::"))))
+            .or_else(|| delegate_class(&n))
     });
     // A superclass EXPRESSION — `class Image < Struct.new(:asset_path,
     // :width, :height)`. `constant_path_of` has no answer for a call
@@ -2858,6 +2859,19 @@ fn data_superclass(owner: &ClassId, node: &ruby_prism::Node<'_>, file: &str) -> 
         superclass_of: Some(owner.0.clone()),
     };
     Some(struct_library_class(ClassId(Symbol::from(format!("{}Data", owner.0.as_str()))), Vec::new(), origin))
+}
+
+/// The superclass `DelegateClass(Const)`, as it is written: Ruby and Spinel both take the header as it is, and no
+/// constant names the class it makes.
+fn delegate_class(node: &Node<'_>) -> Option<ClassId> {
+    let call = node.as_call_node()?;
+    if call.receiver().is_some() || call.block().is_some() || constant_id_str(&call.name()) != "DelegateClass" {
+        return None;
+    }
+    let args: Vec<Node<'_>> = call.arguments()?.arguments().iter().collect();
+    let [target] = &args[..] else { return None };
+    constant_path_of(target)?;
+    Some(ClassId(Symbol::from(format!("DelegateClass({})", String::from_utf8_lossy(target.location().as_slice())))))
 }
 
 /// The name given to the anonymous struct that stood in superclass
