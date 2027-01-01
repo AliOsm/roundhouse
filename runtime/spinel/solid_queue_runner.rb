@@ -6,6 +6,12 @@ module ActiveJob
     nil
   end
 
+  # Not the list a process keeps for its own: the row waits in the scheduled table, for whichever process finds it due.
+  def self.enqueue_payload_at_on(at, queue, json)
+    SolidQueueRunner.enqueue(queue, JSON.parse(json), at)
+    nil
+  end
+
   def self.keeps_jobs
     true
   end
@@ -85,10 +91,10 @@ module SolidQueueRunner
   WORKER = []
 
   # Rails' SolidQueueAdapter#enqueue: the job object, recorded by solid_queue's own `Job.enqueue`.
-  def self.enqueue(queue, data)
+  def self.enqueue(queue, data, at = 0.0)
     job = ActiveJob::Base.deserialize(data)
     job.queue_name = queue unless queue == ""
-    scheduled = job.scheduled_at
+    scheduled = at > 0.0 ? Time.at(at) : job.scheduled_at
     SolidQueue::Job.enqueue(job, scheduled_at: scheduled.nil? ? Time.now : scheduled)
   end
 

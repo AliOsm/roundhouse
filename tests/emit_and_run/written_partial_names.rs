@@ -17,6 +17,7 @@ fn a_name_with_a_value_that_is_not_written_out_is_reported() {
         "<% [\"slim\", params[:kind]].each do |kind| %><%= render partial: kind %><% end %>",
         "<% kinds = %w[slim] %><% [%w[wide]].each do |kinds| %><% kinds.each do |kind| %><%= render partial: kind %><% end %><% end %>",
         "<% kind = +\"slim\" %><% kind << params[:kind] %><%= render partial: kind %>",
+        "<% kind = +\"slim\" %><% kind.setbyte(0, 119) %><%= render partial: kind %>",
         "<%= render partial: \"/#{params[:kind]}\" %>",
     ] {
         let (_, errors) = app()

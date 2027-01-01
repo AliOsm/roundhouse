@@ -2199,6 +2199,59 @@ pub mod bundle {
         chunk.len() > 1 || chunk.iter().any(|case| case.tests.len() > 1)
     }
 
+    /// What each constant `files` open is, by its full name: `module`, or `class` and the superclass it names, if any does.
+    pub fn constant_kinds<'a>(files: impl IntoIterator<Item = &'a str>) -> BTreeMap<String, String> {
+        let mut kinds = BTreeMap::new();
+        for file in files {
+            let parsed = ruby_prism::parse(file.as_bytes());
+            if parsed.errors().count() == 0 {
+                note_kinds(&parsed.node(), "", &mut kinds);
+            }
+        }
+        kinds
+    }
+
+    fn note_kinds(node: &ruby_prism::Node, outer: &str, kinds: &mut BTreeMap<String, String>) {
+        let source = |node: ruby_prism::Node| String::from_utf8_lossy(node.location().as_slice()).into_owned();
+        let named = |path: String| match path.strip_prefix("::") {
+            Some(root) => root.to_string(),
+            None if outer.is_empty() => path,
+            None => format!("{outer}::{path}"),
+        };
+        if let Some(program) = node.as_program_node() {
+            program.statements().body().iter().for_each(|statement| note_kinds(&statement, outer, kinds));
+        } else if let Some(statements) = node.as_statements_node() {
+            statements.body().iter().for_each(|statement| note_kinds(&statement, outer, kinds));
+        } else if let Some(class) = node.as_class_node() {
+            let (name, parent) = (named(source(class.constant_path())), class.superclass().map(source));
+            // Not over one that names its superclass: `class X` beside `class X < Y` in one app reopens it.
+            let held = kinds.entry(name.clone()).or_insert_with(|| "class".to_string());
+            if let Some(parent) = parent {
+                *held = format!("class {}", parent.trim_start_matches("::"));
+            }
+            class.body().iter().for_each(|body| note_kinds(body, &name, kinds));
+        } else if let Some(module) = node.as_module_node() {
+            let name = named(source(module.constant_path()));
+            kinds.insert(name.clone(), "module".to_string());
+            module.body().iter().for_each(|body| note_kinds(body, &name, kinds));
+        }
+    }
+
+    /// Whether the apps these are the kinds of can be one program: none has a module of a name another has a class of, nor
+    /// a class of another superclass.
+    pub fn kinds_agree(all: &[&BTreeMap<String, String>]) -> bool {
+        let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+        all.iter().flat_map(|kinds| kinds.iter()).all(|(name, kind)| *seen.entry(name).or_insert(kind) == kind)
+    }
+
+    fn case_kinds(case: &Case) -> BTreeMap<String, String> {
+        constant_kinds(case.edits.iter().filter_map(|edit| match edit {
+            Edit::Write { path, content } if path.ends_with(".rb") => std::str::from_utf8(content).ok(),
+            Edit::Replace { path, replace, .. } if path.ends_with(".rb") => Some(replace.as_str()),
+            _ => None,
+        }))
+    }
+
     /// The cases that may share one build, at most `GROUP` each.
     fn chunks<'a>(cases: impl IntoIterator<Item = &'a Case>) -> Vec<Vec<&'a Case>> {
         // Not apart on their edits to the app's files: a test that fails beside a shared build runs again alone
@@ -2211,12 +2264,18 @@ pub mod bundle {
         // routes and schema) does not compose, so each chunk takes only cases that merge with it.
         let mut out = Vec::new();
         for group in groups.into_values() {
+            // Not read again for each chunk tried: that parses every file hundreds of times.
+            let kinds: BTreeMap<&str, _> = group.iter().map(|case| (case.key.as_str(), case_kinds(case))).collect();
             let mut left = group;
             while !left.is_empty() {
                 let mut chunk = vec![left.remove(0)];
                 let mut rest = Vec::new();
                 for case in left {
                     chunk.push(case);
+                    if !kinds_agree(&chunk.iter().map(|c| &kinds[c.key.as_str()]).collect::<Vec<_>>()) {
+                        rest.push(chunk.pop().unwrap());
+                        continue;
+                    }
                     if chunk.len() > GROUP || merged_edits(&chunk).is_none() || !defs_agree(&chunk.iter().map(|c| c.script.as_str()).collect::<Vec<_>>()) {
                         rest.push(chunk.pop().unwrap());
                     }

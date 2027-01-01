@@ -66,8 +66,7 @@ pub fn classify_cmp(lhs: &Expr, rhs: &Expr) -> CmpCase {
         (Ty::Int, Ty::Int) | (Ty::Float, Ty::Float) => CmpCase::SameType,
         (Ty::Str, Ty::Str) | (Ty::Sym, Ty::Sym) => CmpCase::SameType,
         (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int) => CmpCase::NumericPromote,
-        (Ty::Class { .. }, Ty::Class { .. }) if lhs.decisions & crate::expr::CLASS_OBJECT_VALUE != 0
-            && rhs.decisions & crate::expr::CLASS_OBJECT_VALUE != 0 => CmpCase::ClassSubclass,
+        (Ty::Class { .. }, Ty::Class { .. }) if is_class_object(lhs) && is_class_object(rhs) => CmpCase::ClassSubclass,
         // `Gem::Version < Integer?`, `Money <= Money?`: `<` is `Comparable`
         // on the lhs class; whether it accepts the rhs is that class's
         // business, not decidable here.
@@ -77,6 +76,11 @@ pub fn classify_cmp(lhs: &Expr, rhs: &Expr) -> CmpCase {
         (l, r) if super::operand::is_number(l) && super::operand::is_number(r) => CmpCase::NumericPromote,
         _ => CmpCase::Incompatible,
     }
+}
+
+// Not a value typed `Module`: TypeScript's `instanceof` takes no module, so that pair stays incompatible.
+fn is_class_object(e: &Expr) -> bool {
+    e.decisions & crate::expr::CLASS_OBJECT_VALUE != 0 || matches!(&e.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Class")
 }
 
 /// A point in time, of whatever class: the first-class `Time`, the legacy
@@ -261,5 +265,18 @@ mod tests {
         lhs.decisions |= crate::expr::CLASS_OBJECT_VALUE;
         rhs.decisions |= crate::expr::CLASS_OBJECT_VALUE;
         assert!(matches!(classify_cmp(&lhs, &rhs), CmpCase::ClassSubclass));
+    }
+
+    #[test]
+    fn a_class_and_a_value_known_to_be_a_class_is_subclass_check() {
+        use crate::ident::ClassId;
+        let class = |name: &str| Ty::Class { id: ClassId(Symbol::from(name)), args: vec![].into() };
+        let mut base = var_typed("Base", class("Base"));
+        base.decisions |= crate::expr::CLASS_OBJECT_VALUE;
+        assert!(matches!(classify_cmp(&base, &var_typed("job", class("Class"))), CmpCase::ClassSubclass));
+        assert!(matches!(classify_cmp(&var_typed("job", class("Class")), &base), CmpCase::ClassSubclass));
+        for other in ["Module", "Loan"] {
+            assert!(!matches!(classify_cmp(&base, &var_typed("v", class(other))), CmpCase::ClassSubclass | CmpCase::Unknown));
+        }
     }
 }

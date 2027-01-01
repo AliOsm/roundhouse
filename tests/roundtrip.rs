@@ -341,6 +341,7 @@ fn tiny_blog_round_trips() {
         named_constants: Default::default(),
         concern_spliced_class_methods: roundhouse::det::HashMap::default(),
         concern_class_side_spans: roundhouse::det::HashSet::default(),
+        pruned_concern_methods: roundhouse::det::HashMap::default(),
         concern_model_items: roundhouse::det::HashMap::default(),
         concern_guarded_items: roundhouse::det::HashMap::default(),
         concern_class_attr_defaults: roundhouse::det::HashMap::default(),

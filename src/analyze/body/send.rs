@@ -6800,6 +6800,8 @@ pub(super) fn object_protocol_method(
         "to_param" if !matches!(recv_ty, Some(Ty::Class { .. })) => Ty::Str,
         "===" | "!~" => Ty::Bool,
         "<=>" => Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() },
+        // `nil` for two classes neither of which descends from the other.
+        "<" | "<=" | ">" | ">=" if class_object => Ty::Union { variants: vec![Ty::Bool, Ty::Nil].into() },
         _ => return None,
     })
 }

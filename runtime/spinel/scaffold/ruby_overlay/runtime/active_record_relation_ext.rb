@@ -3471,6 +3471,10 @@ module ActiveRecord
       all.find_each(start: start, finish: finish, batch_size: batch_size, error_on_ignore: error_on_ignore, order: order, &block)
     end
 
+    def self.unscope_parts(parts)
+      all.unscope_parts(parts)
+    end
+
     def self._association_class_name(name)
       needle = name.to_s
       names = _association_names

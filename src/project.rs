@@ -1260,6 +1260,23 @@ fn report_relation_class_calls(app: &App, target: BuildTarget) {
     }
 }
 
+// Not left to Spinel's own `DelegateClass`: it refuses a program that calls an Array's `to_set` through one (matz/spinel#21725).
+/// The class `DelegateClass(Const)` makes when the program loads: only Ruby makes it.
+fn report_delegate_classes(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Futamura) {
+        return;
+    }
+    for lc in &app.library_classes {
+        let Some(parent) = lc.parent.as_ref().filter(|p| crate::analyze::delegate_target(p.0.as_str()).is_some()) else { continue };
+        emit::diagnostics::report_unsupported(
+            lc.parent_span,
+            target.as_str(),
+            "superclass",
+            format!("`{}` inherits from `{}`, a class Ruby makes as the file loads, which the {} emit does not", lc.name.0.as_str(), parent.0.as_str(), target.as_str()),
+        );
+    }
+}
+
 fn report_unemitted_library_classes(app: &App, target: BuildTarget) {
     if target_emits_app_library_classes(target) {
         return;
@@ -5646,6 +5663,7 @@ fn target_files_inner(
     report_aws_s3(app, target);
     report_typed_store(app, target);
     report_rust_session(app, target);
+    report_delegate_classes(app, target);
     report_controller_layouts(app, target);
     // Snapshot the optional measurement override at the target boundary. The
     // lowerers receive a value; they never consult process-global environment.

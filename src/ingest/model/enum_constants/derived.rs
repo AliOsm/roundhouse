@@ -350,6 +350,7 @@ impl EnumConstants {
             Recipe::Const { path, owners } => {
                 let name = self.resolve_name(path, owners)?;
                 if self.namespace_chain_valid(&name)
+                    && !self.is_mapping_tainted(&name)
                     && let Some(super::EnumConstant::Mapping(mapping)) = self.values.get(&name)
                 {
                     return Some(Value::List(mapping.iter().map(|(label, _)| label.clone()).collect()));

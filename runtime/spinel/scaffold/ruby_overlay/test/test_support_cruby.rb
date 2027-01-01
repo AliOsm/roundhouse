@@ -2167,8 +2167,10 @@ module ViewComponent
       @native.css(selector).to_a
     end
 
-    def has_selector?(selector, **opts)
-      found = ViewComponent::TestCase._rh_filter_selector_nodes(@native.css(selector), opts).length
+    def has_selector?(selector, **opts, &block)
+      matches = ViewComponent::TestCase._rh_filter_selector_nodes(@native.css(selector), opts)
+      matches = matches.select { |node| yield node } if block_given?
+      found = matches.length
       count, minimum, maximum, between = opts.values_at(:count, :minimum, :maximum, :between)
       if !count.nil?
         found == count
@@ -2182,8 +2184,8 @@ module ViewComponent
     end
     alias_method :has_css?, :has_selector?
 
-    def has_no_selector?(selector, **opts)
-      !has_selector?(selector, **opts)
+    def has_no_selector?(selector, **opts, &block)
+      !has_selector?(selector, **opts, &block)
     end
     alias_method :has_no_css?, :has_no_selector?
 
@@ -2282,7 +2284,7 @@ module ViewComponent
       @rendered = @rendered_content
       @html_document = _parse_select_html(@rendered_content)
       @page = ViewComponent::RoundhouseRenderedPage.new(@html_document, @rendered_content)
-      @page
+      @html_document
     end
 
     def rendered_content
@@ -2307,6 +2309,17 @@ module ViewComponent
       filter_opts = { text: text, exact_text: exact_text, visible: visible, id: id }
       filter_opts[:class] = attrs[:class] if attrs.key?(:class)
       matches = ViewComponent::TestCase._rh_filter_selector_nodes(raw_nodes, filter_opts)
+      if block_given?
+        prev_doc = @html_document
+        begin
+          matches = matches.select do |node|
+            @html_document = node
+            yield node
+          end
+        ensure
+          @html_document = prev_doc
+        end
+      end
       found = matches.length
       if !count.nil?
         _rh_fail_assertion("expected #{count} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}") unless found == count
@@ -2318,24 +2331,26 @@ module ViewComponent
       else
         _rh_fail_assertion("expected to find css #{selector.inspect}#{text ? " with text #{text.inspect}" : ""}, found 0 in:\n#{rendered_content}") unless found >= 1
       end
-      if block_given? && !matches.empty?
-        prev_doc = @html_document
-        @html_document = matches.first
-        begin
-          yield matches.first
-        ensure
-          @html_document = prev_doc
-        end
-      end
       matches
     end
 
-    def assert_no_selector(selector, text: nil, exact_text: nil, count: nil, minimum: nil, maximum: nil, between: nil, visible: :visible, id: nil, **attrs)
+    def assert_no_selector(selector, text: nil, exact_text: nil, count: nil, minimum: nil, maximum: nil, between: nil, visible: :visible, id: nil, **attrs, &block)
       root = document_root_element
       raw_nodes = root ? root.css(selector.to_s) : []
       filter_opts = { text: text, exact_text: exact_text, visible: visible, id: id }
       filter_opts[:class] = attrs[:class] if attrs.key?(:class)
       matches = ViewComponent::TestCase._rh_filter_selector_nodes(raw_nodes, filter_opts)
+      if block_given?
+        prev_doc = @html_document
+        begin
+          matches = matches.select do |node|
+            @html_document = node
+            yield node
+          end
+        ensure
+          @html_document = prev_doc
+        end
+      end
       found = matches.length
       matched = if !count.nil?
         found == count
@@ -2347,15 +2362,29 @@ module ViewComponent
         found >= 1
       end
       _rh_fail_assertion("expected no element matching #{selector.inspect}#{text ? " with text #{text.inspect}" : ""}, found #{found} in:\n#{rendered_content}") if matched
+      true
     end
     alias_method :refute_selector, :assert_no_selector
 
+    def _rh_active_page
+      if @html_document
+        html = @html_document.respond_to?(:to_html) ? @html_document.to_html : rendered_content
+        ViewComponent::RoundhouseRenderedPage.new(@html_document, html)
+      else
+        page
+      end
+    end
+
     def assert_text(expected, exact: false)
-      _rh_fail_assertion("expected text #{expected.inspect} in:\n#{rendered_content}") unless page.has_text?(expected, exact: exact)
+      target = _rh_active_page
+      _rh_fail_assertion("expected text #{expected.inspect} in:\n#{target.to_html}") unless target.has_text?(expected, exact: exact)
+      true
     end
 
     def assert_no_text(expected, exact: false)
-      _rh_fail_assertion("expected no text #{expected.inspect} in:\n#{rendered_content}") unless page.has_no_text?(expected, exact: exact)
+      target = _rh_active_page
+      _rh_fail_assertion("expected no text #{expected.inspect} in:\n#{target.to_html}") unless target.has_no_text?(expected, exact: exact)
+      true
     end
     alias_method :refute_text, :assert_no_text
   end unless const_defined?(:TestCase, false)

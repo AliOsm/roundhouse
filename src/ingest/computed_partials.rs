@@ -608,7 +608,7 @@ fn collect_values(
     // A string changed in place (`kind << "x"`) is no longer the one written.
     if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
         && let ExprNode::Var { name, .. } = &*recv.node
-        && (method.as_str().ends_with('!') || matches!(method.as_str(), "<<" | "concat" | "replace" | "prepend" | "insert" | "clear" | "[]=" | "force_encoding"))
+        && (method.as_str().ends_with('!') || matches!(method.as_str(), "<<" | "concat" | "replace" | "prepend" | "insert" | "clear" | "[]=" | "force_encoding" | "setbyte" | "bytesplice"))
     {
         taken(name, None);
     }

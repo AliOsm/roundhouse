@@ -88,6 +88,9 @@ fn rust_holds_the_columns_unset_and_probes_each_rule() {
     assert!(!slot.contains("pub aisle: i64"), "{slot}");
     let tag = read("src/models/tag.rs");
     assert!(tag.contains("\"SELECT 1 FROM tags WHERE name IS \"") && tag.contains("\" AND slot_id IS \"") && tag.contains("pub slot_id_raw: Option<i64>,"), "{tag}");
+    // The association reads the non-null public accessor, even though
+    // presence validation keeps an optional value in slot_id_raw.
+    assert!(tag.contains("Db::escape_int(self.slot_id())"), "{tag}");
     let schema = read("src/schema_sql.rs");
     assert!(schema.contains("aisle INTEGER NOT NULL") || schema.contains("\"aisle\" INTEGER NOT NULL"), "{schema}");
 }
