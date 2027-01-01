@@ -2023,16 +2023,19 @@ fn params_field_write(
     field: &Symbol,
     value: Expr,
 ) -> (Symbol, Expr) {
-    if crate::lower::controller_to_library::params::written_scalar_ty(spec, field).is_some()
-        && let Some(col) = table.and_then(|table| table.columns.iter().find(|c| c.name == *field))
+    use crate::lower::controller_to_library::params::{merged_only_ty, written_scalar_ty};
+    let col = table.and_then(|table| table.columns.iter().find(|c| c.name == *field));
+    // A key only a merge writes has no parts from the request.
+    let value = match col {
+        Some(col) if merged_only_ty(spec, field).is_none() => multiparameter_temporal_value(col, field, value),
+        _ => value,
+    };
+    if written_scalar_ty(spec, field).is_some()
+        && let Some(col) = col
         && let Some((setter, value)) = mass_assigned_column(model, col, value.clone())
     {
         return (Symbol::from(setter), value);
     }
-    let value = match table.and_then(|table| table.columns.iter().find(|c| c.name == *field)) {
-        Some(col) => multiparameter_temporal_value(col, field, value),
-        None => value,
-    };
     match table {
         Some(table) if table.columns.iter().any(|c| c.name == *field && temporal_with_app_writer(model, c)) => {
             (Symbol::from(format!("{}=", field.as_str())), value)
@@ -2046,21 +2049,32 @@ fn params_field_write(
 /// `Params.multiparameter_temporal`'s wall-clock text, which the writer casts as a form String, as Rails builds the
 /// value from the parts in the app's zone. `value` is the params object's read (`p.<field>`).
 fn multiparameter_temporal_value(col: &crate::schema::Column, field: &Symbol, value: Expr) -> Expr {
-    use crate::schema::ColumnType;
-    let kind = match col.col_type {
-        ColumnType::Date => "date",
-        ColumnType::DateTime => "datetime",
-        ColumnType::Time | ColumnType::Clock => "time",
-        _ => return value,
-    };
+    let Some(kind) = multiparameter_temporal_kind(&col.col_type) else { return value };
     let ExprNode::Send { recv: Some(p), .. } = &*value.node else { return value };
+    let p = p.clone();
+    multiparameter_temporal_read(kind, field, p, value)
+}
+
+/// `Params.multiparameter_temporal`'s name for a date, time or datetime column.
+pub(crate) fn multiparameter_temporal_kind(col_type: &crate::schema::ColumnType) -> Option<&'static str> {
+    use crate::schema::ColumnType;
+    match col_type {
+        ColumnType::Date => Some("date"),
+        ColumnType::DateTime => Some("datetime"),
+        ColumnType::Time | ColumnType::Clock => Some("time"),
+        _ => None,
+    }
+}
+
+/// `value`, the `field` of the params object `p`, or what its parts make.
+pub(crate) fn multiparameter_temporal_read(kind: &str, field: &Symbol, p: Expr, value: Expr) -> Expr {
     let strs = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
     let params = || Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Params")] });
     let fields = with_ty(
         Expr::new(
             Span::synthetic(),
             ExprNode::Send {
-                recv: Some(p.clone()),
+                recv: Some(p),
                 method: crate::lower::controller_to_library::params::multiparameter_fields_field(),
                 args: Vec::new(),
                 block: None,

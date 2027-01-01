@@ -3329,7 +3329,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str, tail: bool) -> IngestResult<Exp
                 })?;
                 let body = match when.statements() {
                     Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
-                    None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
+                    None => Expr::new(super::util::node_span(&cond, file), ExprNode::Lit { value: Literal::Nil }),
                 };
                 let patterns = when.conditions();
                 for pat_node in patterns.iter() {

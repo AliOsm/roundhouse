@@ -6239,7 +6239,7 @@ fn columns_for_model(
     out
 }
 
-fn const_path(path: &[Symbol]) -> Expr {
+pub(crate) fn const_path(path: &[Symbol]) -> Expr {
     Expr::new(
         Span::synthetic(),
         ExprNode::Const {

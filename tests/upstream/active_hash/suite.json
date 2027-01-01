@@ -1,0 +1,38 @@
+{
+  "upstream": "https://github.com/active-hash/active_hash",
+  "tag": "v4.1.0",
+  "commit": "b5cf339afa4aeaf36d219df0636d91f644ec34bf",
+  "license": "MIT",
+  "runner": "rspec",
+  "compiles": true,
+  "requires": [
+    "spec_helper"
+  ],
+  "replaces": [
+    "active_hash"
+  ],
+  "survey": "spec/{active_hash,associations,enum,active_yaml}/*_spec.rb",
+  "extra_files": [
+    "LICENSE",
+    "spec/fixtures/array_products.yml",
+    "spec/fixtures/array_products_2.yml",
+    "spec/fixtures/array_rows.yml",
+    "spec/fixtures/boroughs.yml",
+    "spec/fixtures/cities.yml",
+    "spec/fixtures/commonwealths.yml",
+    "spec/fixtures/countries.yml",
+    "spec/fixtures/empties.yml",
+    "spec/fixtures/key_products.yml",
+    "spec/fixtures/provinces.yml",
+    "spec/fixtures/states.yml",
+    "spec/fixtures/users.yml"
+  ],
+  "files": [
+    "spec/active_hash/base_spec.rb",
+    "spec/active_hash/relation_spec.rb",
+    "spec/active_yaml/base_spec.rb",
+    "spec/associations/associations_spec.rb",
+    "spec/enum/enum_spec.rb"
+  ],
+  "timeout": 240
+}

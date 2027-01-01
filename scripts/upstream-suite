@@ -76,7 +76,7 @@ end
 def run_files(suite, tree, stage, files, options)
   out = File.join(File.dirname(stage), "out")
   FileUtils.mkdir_p(out)
-  job = { tree: tree, stage: stage, out: out, files: files, runner: suite.runner, timeout: FILE_TIMEOUT,
+  job = { tree: tree, stage: stage, out: out, files: files, runner: suite.runner, timeout: suite.config.fetch("timeout", FILE_TIMEOUT),
           jobs: suite.config.fetch("jobs", options[:jobs]),
           requires: suite.config.fetch("requires", []),
           replaces: suite.config.fetch("replaces"), all_failures: !!options[:verbose] }

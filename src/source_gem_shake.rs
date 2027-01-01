@@ -1192,6 +1192,10 @@ impl<'a> Gems<'a> {
         if !app.views.is_empty() && app.library_classes.iter().any(|c| c.name.0.as_str() == "ActionView::Base") {
             consts.push((None, "ActionView::Base".to_string()));
         }
+        // And a request answers what a gem's Railtie mixes into it (rack-user_agent's `request.os`).
+        if app.library_classes.iter().any(|c| c.name.0.as_str() == "ActionDispatch::Request") {
+            consts.push((None, "ActionDispatch::Request".to_string()));
+        }
         // Not only the app's code: the stack builds each middleware (`Warden::Manager.new(app) { … }`) and calls it.
         for class in app.gem_middlewares.iter().chain(&app.app_outermost_middlewares) {
             consts.push((None, class.clone()));

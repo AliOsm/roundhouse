@@ -509,6 +509,17 @@ pub(super) fn apply(
                 let found = super::app::namespaced_target(h.class.0.as_str(), target, known);
                 *target = ClassId(Symbol::from(format!("::{}", found.0)));
             }
+            if let ModelBodyItem::Validation { validation, .. } = item
+                && let Some(path) = &mut validation.strict
+                && path.first().is_some_and(|first| !first.as_str().is_empty())
+            {
+                let known = |name: &str| app.library_classes.iter().any(|c| c.name.0.as_str() == name);
+                let name = path.iter().map(Symbol::as_str).collect::<Vec<_>>().join("::");
+                let found = super::app::namespaced_target(h.class.0.as_str(), &ClassId(Symbol::from(name.as_str())), known);
+                if known(found.0.as_str()) {
+                    *path = std::iter::once("").chain(found.0.as_str().split("::")).map(Symbol::from).collect();
+                }
+            }
         }
     }
     keep_repeated(app, &mut placed, required_by_default);

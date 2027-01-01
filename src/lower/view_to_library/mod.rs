@@ -449,7 +449,7 @@ impl<'a> ViewLowerCtx<'a> {
                 route_helpers.iter().map(|(n, _, _)| n.clone()).collect(),
             ),
             app_helper_names: std::rc::Rc::new(
-                app.helper_method_index.keys().map(|n| n.as_str().to_string()).collect(),
+                app.helper_method_index.keys().chain(&app.view_visible_controller_methods).map(|n| n.as_str().to_string()).collect(),
             ),
             view_context_helpers: std::rc::Rc::new(view_context_helpers(app)),
             custom_turbo_stream_actions: std::rc::Rc::new(
@@ -1485,7 +1485,8 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         app_has_own_blank: lx.app_has_own_blank,
         ground_blank_calls: lx.ground_blank_calls,
         model_param_keys: lx.model_param_keys.clone(),
-        stylesheets: app.stylesheets.clone(),
+        stylesheets: if app.asset_tables.app_sheets.is_empty() { app.stylesheets.clone() } else { app.asset_tables.app_sheets.clone() },
+        every_stylesheet: app.every_stylesheet(),
         lexxy: app.gem_lock.as_ref().is_some_and(|lock| lock.has("lexxy")),
         lexxy_editor_adapter: app.gem_lock.as_ref().is_some_and(lexxy_uses_editor_adapter),
         partial_ivars: closures.clone(),
@@ -7808,6 +7809,10 @@ fn rewrite_local_assigns_to_locals_with_map(
                     }
                 }
             }
+            ExprNode::Lambda { .. } => crate::expr::lambda_names(e, |name| {
+                writes.insert(name.as_str().to_string());
+                all_vars.insert(name.as_str().to_string());
+            }),
             _ => {}
         }
         e.node.for_each_child(&mut |c| collect_local_assigns_and_writes(c, la_keys, writes, all_vars));
@@ -8135,6 +8140,11 @@ fn classify_local_assigns_read(expr: &Expr) -> Option<LocalAssignsRead> {
         return None;
     }
     match (method.as_str(), args.as_slice(), block) {
+        // Not a String key, which the Hash of locals has none of.
+        ("dig", [key], None) => match &*key.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(LocalAssignsRead::Index(value.as_str().to_string())),
+            _ => None,
+        },
         ("[]" | "fetch", [key], None) => Some(LocalAssignsRead::Index(literal_local_key(key)?)),
         ("key?" | "has_key?" | "include?", [key], None) => {
             Some(LocalAssignsRead::Key(literal_local_key(key)?))
@@ -8714,6 +8724,8 @@ pub(super) struct ViewCtx {
     /// ...)` expansion: a `:app` symbol arg fans out to one call per
     /// stylesheet, mirroring how Rails' Propshaft resolves `:app`.
     pub(super) stylesheets: Vec<String>,
+    /// `:all`'s, which are the gems' and those outside `app/assets` too; empty for an app without Propshaft.
+    pub(super) every_stylesheet: Vec<String>,
     /// The app's rich-text editor is Lexxy — the `lexxy` gem is in its
     /// Gemfile.lock. Rails' `rich_text_area` then renders one
     /// `<lexxy-editor>` holding the call's block, where Trix renders a

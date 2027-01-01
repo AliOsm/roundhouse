@@ -42,6 +42,7 @@ begin
     sleep 0.02
   end
 rescue Errno::ECHILD
+  raise "it blocked" unless File.exist?("wnohang-two")
   raise seen.inspect unless seen == [[first, 4], [second, 5]]
 end
 puts "wnohang passed"

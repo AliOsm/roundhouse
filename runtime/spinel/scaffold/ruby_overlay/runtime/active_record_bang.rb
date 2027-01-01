@@ -2966,10 +2966,22 @@ end
 module ActiveModel
   module Type
     class Value
+      attr_reader :precision, :scale, :limit
+
+      def initialize(precision: nil, limit: nil, scale: nil)
+        @precision = precision
+        @limit = limit
+        @scale = scale
+      end
+
       def cast(value)
         value
       end
-    end unless const_defined?(:Value)
+
+      def deserialize(value)
+        cast(value)
+      end
+    end unless const_defined?(:Value, false)
 
     class Boolean < Value
       require "set"
@@ -2979,38 +2991,89 @@ module ActiveModel
         return nil if value.nil? || value == ""
         !FALSE_VALUES.include?(value)
       end
-    end unless const_defined?(:Boolean)
+    end unless const_defined?(:Boolean, false)
 
     class Integer < Value
       def cast(value)
         return nil if value.nil? || value == ""
-        value.to_i
+        unless value.is_a?(::Integer) || value.is_a?(::Float) || value.is_a?(::String) ||
+               value == true || value == false || value.is_a?(::Time) ||
+               value.is_a?(ActiveSupport::Duration) || value.is_a?(::Numeric)
+          return value.to_i if value.respond_to?(:to_i)
+        end
+        ActiveSupport.cast_integer(value)
       end
-    end unless const_defined?(:Integer)
+    end unless const_defined?(:Integer, false)
 
     class Float < Value
       def cast(value)
         return nil if value.nil? || value == ""
-        value.to_f
+        unless value.is_a?(::Float) || value.is_a?(::Integer) || value.is_a?(::String) ||
+               value == true || value == false || value.is_a?(::Time) ||
+               value.is_a?(ActiveSupport::Duration) || value.is_a?(::Numeric) ||
+               ActiveSupport.numeric_blank?(value)
+          return value.to_f if value.respond_to?(:to_f)
+        end
+        ActiveSupport.cast_float(value)
       end
-    end unless const_defined?(:Float)
+    end unless const_defined?(:Float, false)
+
+    class Decimal < Value
+      def cast(value)
+        return nil if value.nil? || value == ""
+        if !@scale.nil? && ActiveSupport.respond_to?(:cast_decimal_to_scale)
+          ActiveSupport.cast_decimal_to_scale(value, @scale)
+        else
+          ActiveSupport.cast_decimal(value)
+        end
+      end
+    end unless const_defined?(:Decimal, false)
+
+    class Date < Value
+      def cast(value)
+        ActiveSupport.cast_date(value)
+      end
+    end unless const_defined?(:Date, false)
+
+    class DateTime < Value
+      def cast(value)
+        ActiveSupport.cast_datetime(value)
+      end
+    end unless const_defined?(:DateTime, false)
 
     class String < Value
       def cast(value)
         return nil if value.nil?
-        value.to_s
+        ActiveSupport.cast_string(value)
       end
-    end unless const_defined?(:String)
+    end unless const_defined?(:String, false)
 
-    def self.lookup(name, **_kwargs)
-      case name.to_sym
-      when :boolean then Boolean.new
-      when :integer then Integer.new
-      when :float then Float.new
-      when :string then String.new
-      else Value.new
+    def self.lookup(name, **kwargs)
+      klass = case name.to_sym
+      when :boolean then Boolean
+      when :integer then Integer
+      when :float then Float
+      when :decimal then Decimal
+      when :date then Date
+      when :datetime then DateTime
+      when :string then String
+      else Value
       end
+      kwargs.empty? ? klass.new : klass.new(**kwargs)
     end unless respond_to?(:lookup)
+  end
+end
+
+module ActiveRecord
+  module Type
+    class Date < ActiveModel::Type::Date
+    end unless const_defined?(:Date, false)
+
+    class Float < ActiveModel::Type::Float
+    end unless const_defined?(:Float, false)
+
+    class Decimal < ActiveModel::Type::Decimal
+    end unless const_defined?(:Decimal, false)
   end
 end
 

@@ -318,7 +318,7 @@ fn spelled(name: &Symbol) -> String {
 }
 
 /// Whether a `rescue` or a pattern names a local in it, which is no assignment to carry.
-fn binds_otherwise(e: &Expr) -> bool {
+pub(super) fn binds_otherwise(e: &Expr) -> bool {
     let mut found = match &*e.node {
         ExprNode::BeginRescue { rescues, .. } => rescues.iter().any(|clause| clause.binding.is_some()),
         ExprNode::CaseMatch { .. } | ExprNode::MatchPredicate { .. } | ExprNode::MatchRequired { .. } => true,

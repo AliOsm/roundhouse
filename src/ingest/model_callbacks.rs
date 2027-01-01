@@ -260,13 +260,33 @@ fn source(events: &indexmap::IndexMap<Symbol, Event>) -> String {
     src
 }
 
-fn rewrite(e: &mut Expr, others: bool, has_runner: &dyn Fn(&Symbol) -> bool) {
+/// What a body makes of a class with a `run_callbacks` of its own (`runs`): `Hooks.new`, or a local holding one.
+fn makes_own_runner(e: &Expr, locals: &HashSet<Symbol>, runs: &dyn Fn(&[Symbol]) -> bool) -> bool {
+    match &*e.node {
+        ExprNode::Var { name, .. } => locals.contains(name),
+        ExprNode::Send { recv: Some(class), method, .. } if method.as_str() == "new" => {
+            matches!(&*class.node, ExprNode::Const { path } if runs(path))
+        }
+        _ => false,
+    }
+}
+
+fn own_runner_locals(e: &Expr, runs: &dyn Fn(&[Symbol]) -> bool, out: &mut HashSet<Symbol>) {
+    if let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } = &*e.node
+        && makes_own_runner(value, out, runs)
+    {
+        out.insert(name.clone());
+    }
+    e.node.for_each_child(&mut |c| own_runner_locals(c, runs, out));
+}
+
+fn rewrite(e: &mut Expr, others: &dyn Fn(&Expr) -> bool, has_runner: &dyn Fn(&Symbol) -> bool) {
     if let ExprNode::Send { recv, method, args, .. } = &mut *e.node
         && method.as_str() == "run_callbacks"
         && let [only] = args.as_slice()
         && let Some(event) = sym(only)
         // Another receiver is of any class with the chain, all of which Rails gives `_run_save_callbacks`; one without it is reported.
-        && if recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)) { others && RUNTIME_EVENTS.contains(&event.as_str()) } else { has_runner(&event) }
+        && if let Some(r) = recv.as_ref().filter(|r| !matches!(&*r.node, ExprNode::SelfRef)) { others(r) && RUNTIME_EVENTS.contains(&event.as_str()) } else { has_runner(&event) }
     {
         *method = Symbol::from(format!("_run_{}_callbacks", event.as_str()));
         args.clear();
@@ -461,14 +481,32 @@ fn rewrite_run_callbacks(app: &mut crate::App, runners: &HashMap<ClassId, HashSe
         .filter(|m| crate::analyze::model_mixins(m).iter().any(|id| own_runner.contains(id)))
         .map(|m| m.name.clone())
         .collect();
+    let mixed = !mixing.is_empty();
     own_runner.extend(mixing);
-    // An app's own `def run_callbacks` may be what another receiver answers.
-    let own = app
+    let in_gem = |span: crate::span::Span| super::sources::path_of(span.file).is_some_and(|path| super::absence_guards::is_source_gem_path(&path));
+    // An app's own `def run_callbacks` may be what another receiver answers. A gem's may only in the gem's code, unless a
+    // model takes it: no other class of a gem has Rails' chains to run by these names.
+    let defined: Vec<bool> = app
         .library_classes
         .iter()
         .flat_map(|c| c.methods())
         .chain(app.models.iter().flat_map(|m| m.methods()))
-        .any(|m| m.name.as_str() == "run_callbacks");
+        .filter(|m| named(m))
+        .map(|m| in_gem(m.name_span))
+        .collect();
+    let gem_runners: Vec<String> = app
+        .library_classes
+        .iter()
+        .filter(|c| !c.is_module && own_runner.contains(&c.name) && c.methods().any(|m| named(m) && in_gem(m.name_span)))
+        .map(|c| c.name.0.as_str().trim_start_matches("::").to_string())
+        .collect();
+    let own = mixed || defined.contains(&false);
+    let gems = defined.contains(&true);
+    // By its whole name or its end: the nesting a call is written in is not known here.
+    let runs = |path: &[Symbol]| {
+        let written = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
+        gem_runners.iter().any(|name| *name == written || name.ends_with(&format!("::{written}")))
+    };
     crate::lower::for_each_owned_hook_body(app, &mut |owner, e| {
         // Its own `run_callbacks`, or an ancestor's, is what `self` answers.
         let mut cur = owner.cloned();
@@ -493,7 +531,12 @@ fn rewrite_run_callbacks(app: &mut crate::App, runners: &HashMap<ClassId, HashSe
             }
             false
         };
-        rewrite(e, !own, &has_runner);
+        let chains = !own && !(gems && in_gem(e.span));
+        let mut held = HashSet::default();
+        if chains && gems {
+            own_runner_locals(e, &runs, &mut held);
+        }
+        rewrite(e, &|recv| chains && !(gems && makes_own_runner(recv, &held, &runs)), &has_runner);
     });
 }
 

@@ -410,7 +410,7 @@ fn readers(app: &App) -> (OwnMethods<'_>, OwnMethods<'_>) {
 
 /// Does EVERY return of `body` satisfy `leaf`: each branch's tail, and each explicit `return`? One that doesn't
 /// (an early `return Linker.new if x`, a branch of caller text) fails the whole body.
-fn every_return(body: &Expr, leaf: &dyn Fn(&Expr) -> bool) -> bool {
+pub(super) fn every_return(body: &Expr, leaf: &dyn Fn(&Expr) -> bool) -> bool {
     fn tail(e: &Expr, leaf: &dyn Fn(&Expr) -> bool) -> bool {
         match &*e.node {
             ExprNode::Seq { exprs } => exprs.last().is_some_and(|l| tail(l, leaf)),

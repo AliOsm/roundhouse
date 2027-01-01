@@ -319,7 +319,7 @@ pub struct App {
     pub engine_importmaps: Vec<(String, Importmap)>,
     /// Kept apart from `importmap`, which an app without a `config/importmap.rb` has none of.
     #[serde(skip)]
-    pub importmap_tables: ImportmapTables,
+    pub asset_tables: AssetTables,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inertia: Option<InertiaConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -578,6 +578,9 @@ pub struct App {
     /// Puma worker makes reaches the sockets of the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cable_solid: Option<CableSolidConfig>,
+    /// The environments whose `Rails.cache` is solid_cache's store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub solid_cache: Vec<SolidCacheConfig>,
     /// Model names whose attachment sgid the app resolves even when
     /// its SIGNATURE fails — campfire's `%w[ User ]`, read by
     /// [`crate::ingest::on_load_reopen`] from the `from_node` reopen
@@ -1489,13 +1492,16 @@ pub struct Importmap {
     pub pins: Vec<ImportmapPin>,
 }
 
-/// What an `Importmap::Map` the app builds itself looks in, read only by a tree that ships one.
+/// What Propshaft looks up as the app runs, for the parts of the runtime that answer without its load path.
 #[derive(Clone, Debug, PartialEq, Default)]
-pub struct ImportmapTables {
+pub struct AssetTables {
     /// The app's JavaScript by its path in the source.
     pub files: Vec<String>,
     /// Each asset's logical path with its integrity.
     pub assets: Vec<(String, Option<String>)>,
+    /// The stylesheets under `app/assets` (`stylesheet_link_tag :app`), and every one served (`:all`), as the tag names them.
+    pub app_sheets: Vec<String>,
+    pub sheets: Vec<String>,
     /// Why the integrity algorithm could not be read.
     pub unread: Option<String>,
 }
@@ -1565,6 +1571,18 @@ impl ImportmapPin {
 }
 
 impl App {
+    /// The stylesheets on Propshaft's load path, the gems' the app links included, by file name; empty without Propshaft.
+    pub fn every_stylesheet(&self) -> Vec<String> {
+        let file = |s: &String| if s.ends_with(".css") { s.clone() } else { format!("{s}.css") };
+        let mut every = self.asset_tables.sheets.clone();
+        if !every.is_empty() {
+            let held: crate::det::HashSet<String> = every.iter().map(file).collect();
+            every.extend(self.stylesheets.iter().filter(|s| !held.contains(&format!("{s}.css"))).cloned());
+            every.sort_by_key(file);
+        }
+        every
+    }
+
     pub(crate) fn declare_helper_methods(&mut self, names: impl IntoIterator<Item = Symbol>, declarers: &[ClassId]) {
         for name in names {
             self.helper_method_declarers.entry(name.clone()).or_default().extend(declarers.iter().cloned());
@@ -1581,7 +1599,7 @@ impl App {
     /// The classes of the `X = Struct.new(…)` constants the models' bodies keep.
     pub fn struct_constants_kept(&self) -> crate::det::HashSet<ClassId> {
         let structs: crate::det::HashSet<&ClassId> = self.library_classes.iter()
-            .filter(|c| matches!(c.origin, Some(crate::dialect::LibraryClassOrigin::StructConstant { .. })))
+            .filter(|c| matches!(c.origin, Some(crate::dialect::LibraryClassOrigin::StructConstant { kept: true, .. })))
             .map(|c| &c.name)
             .collect();
         self.models.iter()
@@ -1977,7 +1995,7 @@ impl App {
             generated_route_helper_calls: Vec::new(),
             importmap: None,
             engine_importmaps: Vec::new(),
-            importmap_tables: ImportmapTables::default(),
+            asset_tables: AssetTables::default(),
             inertia: None,
             vite_manifest: None,
             stylesheets: Vec::new(),
@@ -2012,6 +2030,7 @@ impl App {
             sidekiq_worker: SidekiqWorkerDefaults::default(),
             cable_redis: None,
             cable_solid: None,
+            solid_cache: Vec::new(),
             attachable_unsigned_models: Vec::new(),
             pending_attachment_on_load: Vec::new(),
             load_hook_class_macros: Vec::new(),
@@ -2295,6 +2314,20 @@ impl SidekiqRedisConfig {
 pub struct CableRedisConfig {
     pub url: RedisSetting,
     pub channel_prefix: String,
+}
+
+/// One environment's solid_cache store: config/cache.yml's settings of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SolidCacheConfig {
+    pub env: String,
+    /// The SQLite file of the database it names; `None` for the app's own.
+    pub database_file: Option<String>,
+    pub namespace: String,
+    /// -1 is no limit, here and in the next two.
+    pub max_age: i64,
+    pub max_size: i64,
+    pub max_entries: i64,
+    pub batch: i64,
 }
 
 /// `config/cable.yml`'s production `adapter: solid_cable` settings, as
