@@ -21,7 +21,12 @@ class Redis
     def initialize(namespace, redis: nil, warning: nil, deprecations: nil)
       @namespace = namespace
       @redis = redis.nil? ? Redis.new : redis
+      @deprecations = deprecations.nil? ? !ENV["REDIS_NAMESPACE_DEPRECATIONS"].nil? : !!deprecations
       @warning = warning.nil? ? ENV["REDIS_NAMESPACE_QUIET"].nil? : !!warning
+    end
+
+    def deprecations?
+      @deprecations
     end
 
     def warning?
@@ -30,7 +35,7 @@ class Redis
 
     def namespace(desired = nil)
       yield Namespace.new(desired, redis: @redis) unless desired.nil?
-      @namespace.is_a?(Proc) ? @namespace.call : @namespace
+      @namespace.respond_to?(:call) ? @namespace.call : @namespace
     end
 
     def full_namespace
@@ -82,6 +87,7 @@ class Redis
     end
 
     def passed(name)
+      raise NoMethodError, "undefined method '#{name}' for an instance of Redis::Namespace" if @deprecations
       return unless @warning
       warn("Passing '#{name}' command to redis as is; it cannot be effectively namespaced and should be called on the redis connection directly")
     end
@@ -91,11 +97,11 @@ class Redis
     end
 
     def multi
-      @redis.multi { |tx| yield NamespacedPipeline.new(@namespace, redis: tx, warning: @warning) }
+      @redis.multi { |tx| yield NamespacedPipeline.new(@namespace, redis: tx, warning: @warning, deprecations: @deprecations) }
     end
 
     def pipelined
-      @redis.pipelined { |pipe| yield NamespacedPipeline.new(@namespace, redis: pipe, warning: @warning) }
+      @redis.pipelined { |pipe| yield NamespacedPipeline.new(@namespace, redis: pipe, warning: @warning, deprecations: @deprecations) }
     end
 
     def watch(*keys)

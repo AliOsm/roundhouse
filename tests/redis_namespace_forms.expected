@@ -24,6 +24,8 @@ named: ["ns", "ns", "<Redis::Namespace v1.11.0 with client v5.4.1 for URL/ns>", 
 a name that changes: ["1", "2"]
 a Symbol: ["OK", "1"]
 as it is: ["1", nil, true]
+anything that answers call: "3"
+strict: true
 clear: [[], ["sym:k", "t1:x", "t2:x"]]
 pooled: ["OK", "1", ["a"]]
 the same one within: true
@@ -35,6 +37,8 @@ after a raise: 1
 none left: [ConnectionPool::TimeoutError, "Waited 0.1 sec, 0/1 available", true]
 threads: ["8", true]
 by hand: ["8", nil]
+discarded: ["kept", ["PONG"], "PONG"]
+a child: 0
 nothing to put back: ConnectionPool::Error: no connections are checked out
 reload: [true, 0, 2, "PONG"]
 shut down: ConnectionPool::PoolShuttingDownError: ConnectionPool::PoolShuttingDownError

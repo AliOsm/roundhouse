@@ -268,11 +268,11 @@ module RedisCommands
   end
 
   def flushdb(options = nil)
-    reply(!options.nil? && options[:async] ? ["FLUSHDB", "ASYNC"] : ["FLUSHDB"], :str)
+    reply(options && options[:async] ? ["FLUSHDB", "ASYNC"] : ["FLUSHDB"], :str)
   end
 
   def flushall(options = nil)
-    reply(!options.nil? && options[:async] ? ["FLUSHALL", "ASYNC"] : ["FLUSHALL"], :str)
+    reply(options && options[:async] ? ["FLUSHALL", "ASYNC"] : ["FLUSHALL"], :str)
   end
 
   def dbsize
@@ -1088,7 +1088,7 @@ class Redis
     name = subcommand.to_s.downcase
     given = args[0]
     return reply(["SCRIPT", "LOAD", given.to_s], :str) if name == "load"
-    return reply(["SCRIPT", name.upcase], :str) unless name == "exists"
+    return reply(RedisArgs.add(["SCRIPT", name.upcase], args), :str) unless name == "exists"
     found = reply(RedisArgs.add(["SCRIPT", "EXISTS"], given), :bools)
     given.is_a?(Array) ? found : found[0]
   end
@@ -1193,6 +1193,7 @@ class Redis
   end
 
   def listen
+    raise SubscriptionError, "This client is already subscribed" unless @subscription.nil?
     wire = open_wire
     transport = wire.transport
     transport.set_read_timeout(-1.0)

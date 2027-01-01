@@ -17188,7 +17188,7 @@ fn emit_library_class_decl_inner(
                 )
             ),
             (true, None) => format!("class {seg}"),
-            (false, _) if crate::gems::GEM_CLASSES.contains(&qualified.as_str()) => format!("class {seg}"),
+            (false, _) if crate::gems::GEM_CLASSES.contains(&qualified.as_str()) && !app.defines_root(segments[0]) => format!("class {seg}"),
             (false, _) => format!("module {seg}"),
         }
     };

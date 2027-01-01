@@ -1163,52 +1163,54 @@ fn index_sources(sources: &[SourceFile]) -> Graph {
     index_documents(&documents)
 }
 
-/// Adds the last name of each `class`, `module` and assigned constant; answers the header names written at the left margin.
-fn defined_last_names<'a>(text: &'a str, defined: &mut HashSet<&'a str>) -> Vec<&'a str> {
-    let mut headers = Vec::new();
-    for line in text.lines() {
+/// The `class`, `module` and assigned constant names of a file: those written at the left margin, and those indented, whose
+/// full names a line does not tell.
+fn header_names(text: &str) -> impl Iterator<Item = (bool, &str)> {
+    text.lines().filter_map(|line| {
         let code = line.trim_start();
-        let Some(rest) = code.strip_prefix("module ").or_else(|| code.strip_prefix("class ")) else {
-            if code.starts_with(|c: char| c.is_ascii_uppercase())
-                && let Some((name, _)) = code.split_once('=')
-            {
-                defined.insert(name.trim_end());
-            }
-            continue;
+        let name = match code.strip_prefix("module ").or_else(|| code.strip_prefix("class ")) {
+            Some(rest) => rest.trim_start().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).next()?,
+            None if code.starts_with(|c: char| c.is_ascii_uppercase()) => code.split_once('=')?.0.trim_end(),
+            None => return None,
         };
-        let name = rest.trim_start().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).next().unwrap_or("");
-        defined.insert(name.rsplit("::").next().unwrap_or(name));
-        if code.len() == line.len() {
-            headers.push(name);
-        }
-    }
-    headers
+        Some((code.len() == line.len(), name.trim_start_matches("::")))
+    })
 }
 
 /// The namespaces above an app's `module Store::Keys` that none of its files declares: Zeitwerk makes one of a directory,
 /// a gem defines another. Under an undeclared one, Rubydex follows no `include`, so a constant read through it is lost.
 fn implicit_namespaces(sources: &[SourceFile]) -> String {
     static RUNTIME: std::sync::LazyLock<HashSet<&'static str>> = std::sync::LazyLock::new(|| {
-        let mut defined = HashSet::default();
-        defined_last_names(core_rbs(), &mut defined);
-        for (_, text) in crate::runtime_files::ruby_sources() {
-            defined_last_names(text, &mut defined);
-        }
-        defined
+        std::iter::once(core_rbs())
+            .chain(crate::runtime_files::ruby_sources().map(|(_, text)| text))
+            .flat_map(header_names)
+            .filter(|(margin, _)| *margin)
+            .map(|(_, name)| name.split("::").next().unwrap_or(name))
+            .collect()
     });
     let mut defined: HashSet<&str> = HashSet::default();
+    let mut indented: HashSet<&str> = HashSet::default();
     let mut nested: std::collections::BTreeSet<&str> = Default::default();
-    for source in sources.iter().filter(|source| is_indexed(source)) {
-        let headers = defined_last_names(&source.text, &mut defined);
-        nested.extend(headers.into_iter().filter(|name| !name.starts_with("::") && name.contains("::")));
+    for (margin, name) in sources.iter().filter(|source| is_indexed(source)).flat_map(|source| header_names(&source.text)) {
+        if margin {
+            defined.insert(name);
+            if name.contains("::") {
+                nested.insert(name);
+            }
+        } else {
+            indented.insert(name.rsplit("::").next().unwrap_or(name));
+        }
     }
     let mut out = String::new();
     let mut made: HashSet<&str> = HashSet::default();
     for name in nested {
+        if name.split("::").next().is_some_and(|root| RUNTIME.contains(root)) {
+            continue;
+        }
         for (at, _) in name.match_indices("::") {
             let namespace = &name[..at];
             let last = namespace.rsplit("::").next().unwrap_or(namespace);
-            if !defined.contains(last) && !RUNTIME.contains(last) && made.insert(namespace) {
+            if !defined.contains(namespace) && !indented.contains(last) && made.insert(namespace) {
                 out.push_str(&format!("module {namespace}\nend\n"));
             }
         }

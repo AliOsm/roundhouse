@@ -52,6 +52,8 @@ class ConnectionPool
 
   def checkout(timeout: @timeout)
     here = Thread.current
+    # A forked child's own: what its parent held when it forked is still the parent's.
+    here[@held] = nil if @reloads && @pid != Process.pid
     one = here[@held]
     if one.nil?
       one = take(timeout)
@@ -76,21 +78,24 @@ class ConnectionPool
     end
     here[@held] = nil
     here[@depth] = nil
-    if here[@discarded]
+    discarded = here[@discarded]
+    if discarded
       here[@discarded] = nil
       forget
+      begin
+        discarded.call(one)
+      rescue StandardError
+        nil
+      end
     else
       give(one)
     end
     nil
   end
 
-  # The one this thread holds is not put back.
-  def discard_current_connection
-    held = Thread.current[@held]
-    yield held if block_given? && !held.nil?
-    Thread.current[@discarded] = true
-    nil
+  # The one this thread holds is not put back; the block is given it then.
+  def discard_current_connection(&block)
+    Thread.current[@discarded] = block.nil? ? proc { |conn| conn } : block
   end
 
   def take(timeout)
@@ -140,7 +145,7 @@ class ConnectionPool
     return if @pid == Process.pid
     @pid = Process.pid
     return unless @reloads
-    @made -= @idle.length
+    @made = 0
     @idle.clear
     @since.clear
   end

@@ -143,3 +143,16 @@ fn a_constant_through_an_include_is_read_under_a_namespace_no_file_declares() {
         .run_test("test/models/conv_keys_test.rb")
         .assert_passes();
 }
+
+#[test]
+fn an_apps_own_module_of_the_gems_name_stays_a_module() {
+    let own = || {
+        real_blog()
+            .write("app/models/redis.rb", "module Redis\n  def self.fetch = Redis::Keys::LOCK\nend\n")
+            .write("app/models/redis/keys.rb", "module Redis::Keys\n  LOCK = \"LOCK\".freeze\nend\n")
+    };
+    let (spinel, errors) = own().emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    assert!(!spinel.join("runtime/gems/redis/redis.rb").exists());
+    own().run_ruby("puts Redis.fetch\n").assert_passes();
+}

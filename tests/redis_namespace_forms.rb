@@ -73,6 +73,19 @@ named.set("x", 2)
 show "a name that changes", raw.mget("t1:x", "t2:x")
 show "a Symbol", [Redis::Namespace.new(:sym, redis: raw).set("k", 1), raw.get("sym:k")]
 show "as it is", [ns.getdel("outside"), raw.get("outside"), ns.dbsize == raw.dbsize]
+class Tenant
+  def call
+    "t3"
+  end
+end
+Redis::Namespace.new(Tenant.new, redis: raw).set("x", 3)
+show "anything that answers call", raw.getdel("t3:x")
+strict = Redis::Namespace.new("ns", redis: raw, deprecations: true)
+begin
+  strict.flushdb
+rescue NoMethodError
+  show "strict", raw.dbsize > 0
+end
 ns.clear
 show "clear", [ns.keys, raw.keys.sort]
 
@@ -98,6 +111,13 @@ shared = ConnectionPool.new(size: 2, timeout: 5) { Redis.new(url: URL) }
 8.times.map { Thread.new { shared.with { |conn| conn.incr("shared") } } }.each(&:join)
 show "threads", [shared.with { |conn| conn.get("shared") }, shared.idle <= 2]
 show "by hand", [shared.checkout.get("shared"), shared.checkin]
+gone = []
+show "discarded", [shared.with { |_conn| shared.discard_current_connection { |conn| gone << conn.ping; raise IOError, "close failed" }; "kept" }, gone, shared.with { |conn| conn.ping }]
+child = fork do
+  shared.with { |conn| exit!(conn.ping == "PONG" ? 0 : 1) }
+end
+Process.wait(child)
+show "a child", $?.exitstatus
 raised("nothing to put back") { shared.checkin }
 closed = 0
 shared.reload { |conn| closed += 1 if conn.close.nil? }
