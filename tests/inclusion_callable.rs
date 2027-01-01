@@ -432,7 +432,7 @@ puts "locale rest passed"
     assert!(run.stdout.contains("locale rest passed"), "{}", run.stdout);
 }
 
-const REST_SHAPES_COLUMNS: &str = "create_table \"articles\", force: :cascade do |t|\n    t.string \"named_rest\"\n    t.string \"excluded_word\"\n    t.string \"record_rest\"\n    t.string \"lam_rest\"\n    t.string \"proc_rest\"\n    t.string \"proc_new_rest\"\n    t.string \"shadowed_rest\"";
+const REST_SHAPES_COLUMNS: &str = "create_table \"articles\", force: :cascade do |t|\n    t.string \"named_rest\"\n    t.string \"excluded_word\"\n    t.string \"record_rest\"\n    t.string \"lam_rest\"\n    t.string \"proc_rest\"\n    t.string \"proc_new_rest\"\n    t.string \"shadowed_rest\"\n    t.string \"paren_rest\"\n    t.string \"paren_numbered\"";
 
 const REST_SHAPES_MODEL: &str = r#"class Article < ApplicationRecord
   has_many :comments, dependent: :destroy
@@ -443,6 +443,8 @@ const REST_SHAPES_MODEL: &str = r#"class Article < ApplicationRecord
   validates :proc_rest, inclusion: { in: proc { |*_| %w[p q] } }, allow_nil: true
   validates :proc_new_rest, inclusion: { in: Proc.new { |*_| %w[m n] } }, allow_nil: true
   validates :shadowed_rest, inclusion: { in: ->(*_) { %w[a b].map { |_| _.upcase } } }, allow_nil: true
+  validates :paren_rest, inclusion: { in: (->(*) { %w[a b] }) }, allow_nil: true
+  validates :paren_numbered, inclusion: { in: (-> { _1.allowed_moods }) }, allow_nil: true
 
   def allowed_moods
     %w[happy calm]
@@ -488,6 +490,10 @@ check("Proc.new named rest ok", Article.new(**base, proc_new_rest: "m").valid?, 
 check("Proc.new named rest bad", Article.new(**base, proc_new_rest: "z").valid?, false)
 check("inner lambda shadows _ ok", Article.new(**base, shadowed_rest: "A").valid?, true)
 check("inner lambda shadows _ bad", Article.new(**base, shadowed_rest: "a").valid?, false)
+check("parenthesized rest ok", Article.new(**base, paren_rest: "a").valid?, true)
+check("parenthesized rest bad", Article.new(**base, paren_rest: "z").valid?, false)
+check("parenthesized numbered ok", Article.new(**base, paren_numbered: "happy").valid?, true)
+check("parenthesized numbered bad", Article.new(**base, paren_numbered: "sad").valid?, false)
 puts "rest shapes passed"
 "##,
     );
@@ -516,20 +522,32 @@ fn disallowed_rest_param_callables_stay_reported_as_gaps() {
         ("ivar_op_assign", "validates :mood, inclusion: { in: ->(*) { @cached ||= %w[a b] } }"),
         ("ivar_multi_assign", "validates :mood, inclusion: { in: ->(*) { @a, @b = [1, 2]; %w[a b] } }"),
         ("return_jump", "validates :mood, inclusion: { in: ->(*) { return %w[a b] } }"),
+        ("next_jump", "validates :mood, inclusion: { in: ->(*) { next %w[a b] } }"),
+        ("break_jump", "validates :mood, inclusion: { in: ->(*) { break %w[a b] } }"),
+        ("redo_jump", "validates :mood, inclusion: { in: ->(*) { %w[a b].each { |x| redo if x.nil? } } }"),
         ("super_call", "validates :mood, inclusion: { in: ->(*) { super() } }"),
-        ("yield_call", "validates :mood, inclusion: { in: ->(*) { yield } }"),
+        ("record_reassigned", "validates :mood, inclusion: { in: ->(r, *) { r = r.owner; r.allowed } }"),
+        ("record_defined", "validates :mood, inclusion: { in: ->(r, *) { defined?(r) ? %w[a] : %w[b] } }"),
+        ("record_defined_call", "validates :mood, inclusion: { in: ->(r, *) { defined?(r.allowed) ? %w[a] : %w[b] } }"),
+        ("parenthesized_two_numbered", "validates :mood, inclusion: { in: (-> { [_1, _2] }) }"),
     ];
     for (label, rule) in cases {
         let model = format!(
             "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n  def self.allowed_moods = %w[a b]\n  def self.ok?(v) = !v.nil?\n  {rule}\n"
         );
-        let warnings = emit_and_run::real_blog()
+        let diags = emit_and_run::real_blog()
             .edit("db/schema.rb", "create_table \"articles\", force: :cascade do |t|", "create_table \"articles\", force: :cascade do |t|\n    t.string \"mood\"")
             .edit("app/models/article.rb", "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n", &model)
-            .ingest_warnings();
+            .ingest_diagnostics();
+        let errors: Vec<&str> = diags
+            .iter()
+            .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error)
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(errors.is_empty(), "{label}: unexpected ingest/parse error: {errors:#?}");
         assert!(
-            warnings.iter().any(|w| w.contains("inclusion: in")),
-            "{label}: expected `inclusion: in` gap warning, got {warnings:#?}"
+            diags.iter().any(|d| d.severity == roundhouse::diagnostic::Severity::Warning && d.message.contains("inclusion: in")),
+            "{label}: expected `inclusion: in` gap warning, got {diags:#?}"
         );
     }
 }

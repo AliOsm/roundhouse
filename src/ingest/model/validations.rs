@@ -2367,16 +2367,18 @@ fn inclusion_values(node: &Node<'_>, class_consts: &super::ClassConsts) -> Optio
 /// `in: ->(record) { body }`, `in: -> { body }`, `in: ->(*) { body }`,
 /// `in: ->(*_) { body }`, `in: ->(record, *) { body }`, `lambda { |*| … }`,
 /// `proc { |*_| … }`, `Proc.new { |*_| … }` or `in: :method` (Rails'
-/// `ResolveValue`): a zero-arity callable runs on the record
-/// (`instance_exec`), so its body reads as written in the record's method;
-/// a one-parameter or rest-parameter callable is called with the record
-/// (`value.call(record)`), so its leading parameter (if any) becomes
-/// `self`; a Symbol is that method of the record. A callable invoked via
-/// `value.call(record)` keeps the class body's `self` in Rails, so one
-/// that calls a method without a receiver or reads `self` would run on the
-/// record here, not the class: it stays a gap, as does a rest parameter
-/// referenced by its body, post-rest parameters, unmovable ivar/jump
-/// constructs, or more than one required parameter.
+/// `ResolveValue`): a Symbol is that method of the record; in Rails, a
+/// zero-arity callable runs via plain `value.call` (keeping the class
+/// body's `self`), and a non-zero-arity callable runs via
+/// `value.call(record)` (still keeping the class body's `self`). Roundhouse
+/// lowers a zero-arity callable's body directly in the record's validation
+/// method when it has no unmovable ivar/jump constructs, and lowers a
+/// one-parameter or unused-rest callable by substituting its leading
+/// parameter (if any) with `self` only when the body neither reads implicit
+/// `self` nor leaves any unrewritten reference to that parameter (writes,
+/// `defined?`, `rescue =>`, pattern bindings). Unused rest callables
+/// additionally require the rest parameter to be unreferenced in the body,
+/// no post-rest parameters, and no numbered parameters.
 fn inclusion_call(
     node: &Node<'_>,
     file: &str,
@@ -2442,7 +2444,11 @@ fn inclusion_call(
     let ExprNode::Lambda { params, rest_param, extra_params, block_param: None, body, .. } = &*lambda.node else {
         return None;
     };
-    if !extra_params.is_empty() || params.len() > 1 || has_post_params(node) {
+    if !extra_params.is_empty()
+        || params.len() > 1
+        || has_post_params(node)
+        || unmovable_lambda_body(body)
+    {
         return None;
     }
     // `-> { _1.allowed }` takes one parameter (arity 1, so Rails calls it
@@ -2457,7 +2463,6 @@ fn inclusion_call(
         if numbered.is_some()
             || references_var(body, rest_name)
             || reads_implicit_self(body)
-            || unmovable_lambda_body(body)
         {
             return None;
         }
@@ -2468,6 +2473,9 @@ fn inclusion_call(
             return None;
         }
         replace_var_with_self(&mut body, param);
+        if references_var(&body, param) {
+            return None;
+        }
     }
     Some(InclusionSpec::Call(body))
 }
@@ -2527,8 +2535,10 @@ fn has_post_params(node: &Node<'_>) -> bool {
 /// Whether `e` cannot be inlined out of a lambda into the validating
 /// record's method: instance-variable reads/writes would touch the record's
 /// ivars instead of the class's, and non-local control flow (`return`,
-/// `next`, `break`, `super`, `yield`, `redo`, `retry`) would target the
-/// enclosing validation method instead of the lambda.
+/// `next`, `break`, `super`, `yield`, `redo`) would target the enclosing
+/// validation method instead of the lambda. (`retry` is omitted because
+/// Ruby only allows it inside a `rescue` clause lexically within the
+/// lambda itself.)
 fn unmovable_lambda_body(e: &crate::expr::Expr) -> bool {
     use crate::expr::{ExprNode, LValue};
     fn unmovable_lvalue(lv: &LValue) -> bool {
@@ -2548,8 +2558,7 @@ fn unmovable_lambda_body(e: &crate::expr::Expr) -> bool {
         | ExprNode::Break { .. }
         | ExprNode::Super { .. }
         | ExprNode::Yield { .. }
-        | ExprNode::Redo
-        | ExprNode::Retry => return true,
+        | ExprNode::Redo => return true,
         ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
             if unmovable_lvalue(target) {
                 return true;

@@ -136,14 +136,60 @@ fn numericality_and_comparison_rest_bounds_reading_implicit_self_stay_gaps() {
         .edit(
             "db/schema.rb",
             "create_table \"articles\", force: :cascade do |t|",
-            "create_table \"articles\", force: :cascade do |t|\n    t.integer \"num_gap\"\n    t.integer \"cmp_gap\"",
+            "create_table \"articles\", force: :cascade do |t|\n    t.integer \"num_gap\"\n    t.integer \"cmp_gap\"\n    t.integer \"ivar_gap\"",
         )
         .edit(
             "app/models/article.rb",
             "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n",
-            "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n  def self.lo = 10\n  validates :num_gap, numericality: { greater_than: ->(*) { lo } }, allow_nil: true\n  validates :cmp_gap, comparison: { greater_than: ->(*) { lo } }, allow_nil: true\n",
+            "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n  def self.lo = 10\n  def self.floor = 5\n  validates :num_gap, numericality: { greater_than: ->(*) { lo } }, allow_nil: true\n  validates :cmp_gap, comparison: { greater_than: ->(*) { lo } }, allow_nil: true\n  validates :ivar_gap, numericality: { greater_than: -> { @floor ||= floor } }, allow_nil: true\n",
         );
-    let warnings = overlay.ingest_warnings();
-    assert!(warnings.iter().any(|w| w.contains("numericality: greater_than")), "{warnings:#?}");
-    assert!(warnings.iter().any(|w| w.contains("comparison: greater_than")), "{warnings:#?}");
+    let diags = overlay.ingest_diagnostics();
+    let errors: Vec<&str> = diags
+        .iter()
+        .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error)
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(errors.is_empty(), "unexpected ingest/parse error: {errors:#?}");
+    let warnings: Vec<&str> = diags
+        .iter()
+        .filter(|d| d.severity == roundhouse::diagnostic::Severity::Warning)
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(warnings.iter().any(|w| w.contains("validates :num_gap") && w.contains("numericality: greater_than")), "{warnings:#?}");
+    assert!(warnings.iter().any(|w| w.contains("validates :cmp_gap") && w.contains("comparison: greater_than")), "{warnings:#?}");
+    assert!(warnings.iter().any(|w| w.contains("validates :ivar_gap") && w.contains("numericality: greater_than")), "{warnings:#?}");
+}
+
+#[test]
+fn comparison_class_side_lambda_with_retry_in_rescue_still_lowers_on_ruby() {
+    let overlay = || {
+        emit_and_run::real_blog()
+            .edit(
+                "db/schema.rb",
+                "create_table \"articles\", force: :cascade do |t|",
+                "create_table \"articles\", force: :cascade do |t|\n    t.integer \"retry_cmp\"",
+            )
+            .edit(
+                "app/models/article.rb",
+                "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n",
+                "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n  def self.floor = 5\n  validates :retry_cmp, comparison: { greater_than: -> { begin; floor; rescue; retry; end } }, allow_nil: true\n",
+            )
+    };
+    let warnings = overlay().ingest_warnings();
+    assert!(!warnings.iter().any(|w| w.contains("comparison:")), "{warnings:#?}");
+    let run = overlay().run_ruby(
+        r##"
+Db.configure(":memory:")
+Schema.statements.each { |sql| Db.exec(sql) }
+def check(label, got, want)
+  raise "#{label}: #{got.inspect} (want #{want.inspect})" unless got == want
+end
+base = { title: "Retry", body: "A body long enough to validate." }
+check("above class floor", Article.new(**base, retry_cmp: 6).valid?, true)
+check("at class floor", Article.new(**base, retry_cmp: 5).valid?, false)
+puts "retry comparison passed"
+"##,
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("retry comparison passed"), "{}", run.stdout);
 }
