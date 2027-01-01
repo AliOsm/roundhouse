@@ -472,8 +472,13 @@ fn read_body<V: Vfs + ?Sized>(
 /// `ActiveRecord::QueryLogs.tags = […]`: the comments Rails adds to its SQL, which the emitted program writes none of
 /// (`initializer_ledger` says the same of `config.active_record.query_log_tags`). Not one whose value calls the app.
 fn query_logs_setting(expr: &Expr) -> bool {
-    let ExprNode::Assign { target: LValue::Attr { recv, .. }, value } = &*expr.node else { return false };
-    is_query_logs(recv) && settles_nothing(value)
+    match &*expr.node {
+        ExprNode::Assign { target: LValue::Attr { recv, .. }, value } => is_query_logs(recv) && settles_nothing(value),
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. } if method.as_str().ends_with('=') => {
+            is_query_logs(recv) && matches!(args.as_slice(), [value] if settles_nothing(value))
+        }
+        _ => false,
+    }
 }
 
 fn is_query_logs(expr: &Expr) -> bool {
