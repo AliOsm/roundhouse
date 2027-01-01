@@ -22690,6 +22690,7 @@ fn extract_config_shard_resolver(
                 construct: "shard_resolver".to_string(),
                 detail: "config.active_record.shard_resolver is set under a condition or more than once, and the emitted application would take the first as it stands".to_string(),
                 warning: false,
+                spinel_and_ruby: false,
             }),
         );
     }
@@ -23198,6 +23199,7 @@ fn extract_config_shard_resolver(
                     "config.active_record.shard_resolver captures lexical binding `{var}` that cannot be preserved"
                 ),
                 warning: false,
+                spinel_and_ruby: false,
             }),
         );
     }
@@ -23365,6 +23367,7 @@ fn extract_config_ru_url_map(
                                     "config.ru Rack::URLMap references lexical binding `{var}` that cannot be preserved"
                                 ),
                                 warning: false,
+                                spinel_and_ruby: false,
                             }),
                         );
                     }
