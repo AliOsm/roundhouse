@@ -3991,6 +3991,51 @@ fn translated_name(model_name: &str) -> std::borrow::Cow<'_, str> {
 /// `_name` in an `id`.
 pub(super) const FORMLESS_NAME_MARK: &str = "rhformlessmark";
 
+/// `fields :scope, model: record do |f|` / `fields model: record do |f|` /
+/// `fields :scope do |f|` outside a form: normalize Rails' `fields` keyword
+/// signature into `fields_for`'s positional `(scope, record)` form and lower
+/// through [`emit_formless_fields_for`].
+pub(super) fn emit_formless_fields(span: Span, args: &[Expr], block: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
+    let refuse = |why: &str| {
+        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+            span,
+            None,
+            Symbol::from("fields"),
+            format!("`fields` outside a form: {why}"),
+        ));
+        vec![accumulator_append_call(lit_str(String::new()), ctx)]
+    };
+    let (positional, kwargs) = match args.last() {
+        Some(last) if matches!(&*last.node, ExprNode::Hash { .. }) => (&args[..args.len() - 1], Some(last)),
+        _ => (args, None),
+    };
+    if positional.len() > 1 || positional.iter().any(|a| matches!(&*a.node, ExprNode::Hash { .. })) {
+        return refuse("it takes at most a scope and `model:`");
+    }
+    let mut model: Option<&Expr> = None;
+    if let Some(hash) = kwargs {
+        let ExprNode::Hash { entries, .. } = &*hash.node else { unreachable!() };
+        for (k, v) in entries {
+            if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "model") && model.is_none() {
+                model = Some(v);
+            } else {
+                return refuse("an option (`index:`, `builder:` and the like) is not modeled");
+            }
+        }
+    }
+    let mut normalized = Vec::with_capacity(2);
+    if let Some(scope) = positional.first() {
+        normalized.push(scope.clone());
+    }
+    if let Some(record) = model {
+        normalized.push(record.clone());
+    }
+    if normalized.is_empty() {
+        return refuse("it needs a scope or `model:`");
+    }
+    emit_formless_fields_for(span, &normalized, block, ctx)
+}
+
 /// `fields_for "loan[cards_attributes][#{i}]", card do |f|` outside a form: fields named for the name, over the record.
 pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     let refuse = |why: &str| {

@@ -1049,13 +1049,23 @@ impl<'a> BodyTyper<'a> {
                 }
             }
         }
-        // `fields_for "loan[cards][0]", card do |f|` on nothing: the stock builder, over the record given, or the one its
-        // first argument is.
-        if method.as_str() == "fields_for"
+        // `fields_for "loan[cards][0]", card do |f|` or `fields :scope, model: card do |f|`
+        // on nothing: the stock builder, over the record given, or the one its
+        // first argument (or `model:` keyword for `fields`) is.
+        if matches!(method.as_str(), "fields_for" | "fields")
             && recv_ty.is_none_or(|ty| matches!(ty, Ty::Class { id, .. } if id.0.as_str() == "ActionView::Base"))
             && let Some(name) = params.first()
         {
-            let record = args.get(1).filter(|a| !matches!(&*a.node, ExprNode::Hash { .. })).or(args.first());
+            let record = if method.as_str() == "fields" {
+                args.iter().find_map(|a| match &*a.node {
+                    ExprNode::Hash { entries, .. } => entries.iter().find_map(|(k, v)| {
+                        matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "model").then_some(v)
+                    }),
+                    _ => None,
+                })
+            } else {
+                args.get(1).filter(|a| !matches!(&*a.node, ExprNode::Hash { .. })).or(args.first())
+            };
             let record = record.and_then(|r| r.ty.as_ref()).map(super::narrowing::remove_nil).filter(|ty| matches!(ty, Ty::Class { .. }));
             let id = ClassId(Symbol::from("ActionView::Helpers::FormBuilder"));
             new_ctx.local_bindings.insert(name.clone(), Ty::Class { id, args: record.into_iter().collect() });
@@ -2829,8 +2839,12 @@ impl<'a> BodyTyper<'a> {
         if let Some(t) = self.block_value_return(recv_ty, method, block_ret) {
             return t;
         }
-        if method.as_str() == "transaction"
+        if matches!(method.as_str(), "transaction" | "while_preventing_writes")
             && matches!(recv_ty, Some(Ty::Class { .. }))
+            && (method.as_str() == "transaction"
+                || (!instance_receiver
+                    && (self.is_model_class(recv_ty)
+                        || matches!(recv_ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveRecord::Base"))))
         {
             if let Some(ret) = block_ret {
                 if !matches!(ret, Ty::Var { .. }) {

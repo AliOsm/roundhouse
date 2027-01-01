@@ -2595,6 +2595,7 @@ pub(crate) fn insert_framework_stubs(
         "csp_meta_tag",
         "yield_content",
         "fields_for",
+        "fields",
         "label",
         "text_field",
         "text_area",
@@ -3756,7 +3757,7 @@ fn partial_form_bindings_and_conflicts(
             }
         }
         if let ExprNode::Send { recv, method, block: Some(block), .. } = &*e.node
-            && method.as_str() == "fields_for"
+            && (method.as_str() == "fields_for" || (recv.is_none() && method.as_str() == "fields"))
             && let ExprNode::Lambda { params, extra_params, body, .. } = &*block.node
             && extra_params.is_empty()
             && let Some(param) = params.first()
@@ -3804,8 +3805,8 @@ fn partial_form_bindings_and_conflicts(
         overrides: &crate::det::HashMap<String, crate::det::HashSet<String>>,
         out: &mut Vec<(ViewKey, PartialFormBinding)>,
     ) {
-        // `fields_for "loan[cards][0]", card do |f|` outside a form: `render_edges` binds it as it does a form's own.
-        if matches!(&*e.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if method.as_str() == "fields_for") {
+        // `fields_for "loan[cards][0]", card do |f|` / `fields :scope, model: card do |f|` outside a form: `render_edges` binds it as it does a form's own.
+        if matches!(&*e.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if matches!(method.as_str(), "fields_for" | "fields")) {
             let outside = FormScope { model_name: None, model_class: None, scoped: false, recordless: true, builder: None, options: Vec::new(), nested: false };
             render_edges(e, own_dir, "", &HashSet::default(), "", &outside, stems, out);
             return;

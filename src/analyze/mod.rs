@@ -533,6 +533,11 @@ impl Analyzer {
             // `Base.uncached`), and its value is the block's, as
             // `transaction`'s is.
             cls.class_methods.insert(Symbol::from("uncached"), Ty::Untyped);
+            // Write-guard scopes on a single database are answered by the
+            // Spinel and CRuby runtimes; other targets keep the refusal in
+            // `analyze::database_identity` / `analyze::diagnostics`.
+            cls.class_methods.insert(Symbol::from("while_preventing_writes"), Ty::Untyped);
+            cls.class_methods.insert(Symbol::from("current_preventing_writes"), Ty::Bool);
             // Inherited from Base in a routed app (below); a view's call on the connection class resolves here.
             for (method, ty) in ROUTED_SCOPE_METHODS.iter().filter(|_| app.database_routes.is_some()) {
                 cls.class_methods.insert(Symbol::from(*method), ty.clone());
@@ -1386,6 +1391,14 @@ impl Analyzer {
         // ActiveRecord::AdapterInterface contract, and the Arel node family —
         // see `registry::ar`.
         registry::ar::register(&mut classes);
+        // Single-database write-guard methods on ActiveRecord::Base are carried
+        // by the Spinel and CRuby runtimes; non-Spinel/Ruby targets refuse them
+        // via `analyze::database_identity` / `analyze::diagnostics`.
+        {
+            let base = classes.entry(ClassId(Symbol::from("ActiveRecord::Base"))).or_default();
+            base.class_methods.entry(Symbol::from("while_preventing_writes")).or_insert(Ty::Untyped);
+            base.class_methods.entry(Symbol::from("current_preventing_writes")).or_insert(Ty::Bool);
+        }
         // Role and shard switching on the literal Base, which only a routed
         // app's runtime answers; any other app keeps the refusal of an
         // unknown Base method.

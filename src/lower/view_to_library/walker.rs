@@ -1044,7 +1044,7 @@ fn is_markup(value: &Expr, own: &crate::det::HashSet<String>) -> bool {
         return false;
     }
     is_capture(value)
-        || method.as_str() == "fields_for" && block.is_some()
+        || matches!(method.as_str(), "fields_for" | "fields") && block.is_some()
         || crate::lower::view::classify_render_partial(None, method.as_str(), args, block.as_ref(), &|_| true, &|_| false).is_some()
 }
 
@@ -1205,6 +1205,9 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         }
         if method.as_str() == "fields_for" && !ctx.app_helper_names.contains("fields_for") {
             return super::form_builder::emit_formless_fields_for(inner.span, sa, block, ctx);
+        }
+        if method.as_str() == "fields" && !ctx.app_helper_names.contains("fields") && !ctx.is_local("fields") {
+            return super::form_builder::emit_formless_fields(inner.span, sa, block, ctx);
         }
         // `form_for :filter, url: ..., method: :get do |form|`: a form for
         // no record, which is form_with's `scope:` form (Rails moves
@@ -3010,6 +3013,19 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
         let cap = format!("__rh_cap_{}", e.span.start);
         let mut out = vec![assign_accumulator_string_new(&cap)];
         out.extend(super::form_builder::emit_formless_fields_for(e.span, args, block, &ViewCtx { accumulator: cap.clone(), ..ctx.inlined() }));
+        out.push(view_helpers_call("raw", vec![accumulator_result_ref(&cap)]));
+        let mut built = seq(out);
+        built.inherit_span(e.span);
+        return built;
+    }
+    if let ExprNode::Send { recv: None, method, args, block: Some(block), .. } = &*e.node
+        && method.as_str() == "fields"
+        && !ctx.app_helper_names.contains("fields")
+        && !ctx.is_local("fields")
+    {
+        let cap = format!("__rh_cap_{}", e.span.start);
+        let mut out = vec![assign_accumulator_string_new(&cap)];
+        out.extend(super::form_builder::emit_formless_fields(e.span, args, block, &ViewCtx { accumulator: cap.clone(), ..ctx.inlined() }));
         out.push(view_helpers_call("raw", vec![accumulator_result_ref(&cap)]));
         let mut built = seq(out);
         built.inherit_span(e.span);

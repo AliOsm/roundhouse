@@ -219,7 +219,7 @@ fn own_builder(args: &[Expr]) -> bool {
 fn builder_block(e: &Expr) -> Option<(&Symbol, &Expr)> {
     let ExprNode::Send { recv, method, block: Some(block), .. } = &*e.node else { return None };
     let known = match recv {
-        None => matches!(method.as_str(), "form_with" | "form_for" | "fields_for"),
+        None => matches!(method.as_str(), "form_with" | "form_for" | "fields_for" | "fields"),
         Some(_) => method.as_str() == "fields_for",
     };
     match &*block.node {
@@ -281,17 +281,27 @@ fn named_partials(app: &App) -> (Vec<(String, Symbol)>, Vec<String>) {
             }
         }
         if let ExprNode::Send { recv, method, args, block: Some(block), .. } = &*e.node
-            && method.as_str() == "fields_for"
+            && (method.as_str() == "fields_for" || (recv.is_none() && method.as_str() == "fields"))
             && let ExprNode::Lambda { params, body, .. } = &*block.node
             && let Some(param) = params.first()
         {
             // No record behind it: Rails' nested builder holds nil, which only its object answers for.
             let recordless = match args.as_slice() {
                 // On no builder, the lowering knows by its type whether the record may be nil, and refuses it handed on.
-                // `fields_for card` is over the record it names the fields for.
+                // `fields_for card` is over the record it names the fields for; `fields :scope, model: card` names it via `model:`.
                 _ if recv.is_none() => {
                     let nothing = |e: &Expr| matches!(&*e.node, ExprNode::Hash { .. } | ExprNode::Lit { .. } | ExprNode::StringInterp { .. });
-                    args.get(1).or(args.first()).is_none_or(nothing)
+                    if method.as_str() == "fields" {
+                        let model = args.iter().find_map(|a| match &*a.node {
+                            ExprNode::Hash { entries, .. } => entries.iter().find_map(|(k, v)| {
+                                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "model").then_some(v)
+                            }),
+                            _ => None,
+                        });
+                        model.is_none_or(nothing)
+                    } else {
+                        args.get(1).or(args.first()).is_none_or(nothing)
+                    }
                 }
                 [name, ..] if args.len() == 1 || matches!(&*args[1].node, ExprNode::Hash { kwargs: true, .. }) => match &*name.node {
                     ExprNode::Lit { value: Literal::Sym { value } } => !accepted(value.as_str()),
@@ -481,8 +491,8 @@ fn scopes(e: &mut Expr, scope: &Scope<'_>, found: &mut Vec<(String, Symbol)>, se
         });
         renders(body, &param, model.as_deref(), scope, RenderOrigin::FormScope, found, seeded);
     }
-    if let ExprNode::Send { method, block: Some(block), .. } = &mut *e.node
-        && method.as_str() == "fields_for"
+    if let ExprNode::Send { recv, method, block: Some(block), .. } = &mut *e.node
+        && (method.as_str() == "fields_for" || (recv.is_none() && method.as_str() == "fields"))
         && let ExprNode::Lambda { params, extra_params, body, .. } = &mut *block.node
         && extra_params.is_empty()
         && let Some(param) = params.first().cloned()

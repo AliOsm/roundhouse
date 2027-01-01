@@ -1,0 +1,336 @@
+//! Regressions for:
+//! 1. Single-database `ActiveRecord::Base.while_preventing_writes` and
+//!    `current_preventing_writes` (admitted on CRuby/Spinel, refused on
+//!    strict targets / JRuby / check).
+//! 2. `ActiveModel::Errors` `#partition`, `#errors`, `#copy!`, and `#merge!`
+//!    (both record-owned lowering for all targets and standalone
+//!    `ActiveModel::Errors` CRuby runtime support with honest non-ruby refusals).
+//! 3. Rails `fields(scope = nil, model: nil, &block)` view helper (template
+//!    position, expression/capture position, and partial forwarding).
+
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use roundhouse::project::BuildTarget;
+
+fn build_app() -> emit_and_run::Overlay {
+    emit_and_run::empty_app()
+        .write(
+            "config/routes.rb",
+            r#"Rails.application.routes.draw do
+  get "/items/:id/edit", to: "items#edit", as: :edit_item
+end
+"#,
+        )
+        .write(
+            "db/schema.rb",
+            r#"ActiveRecord::Schema[8.1].define(version: 2026_01_01_000001) do
+  create_table "items", force: :cascade do |t|
+    t.string "code", null: false
+    t.string "note"
+    t.timestamps
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/application_record.rb",
+            r#"class ApplicationRecord < ActiveRecord::Base
+  primary_abstract_class
+end
+"#,
+        )
+        .write(
+            "app/models/item.rb",
+            r#"class Item < ApplicationRecord
+  validates :code, presence: true
+
+  def self.guarded_read_count
+    ActiveRecord::Base.while_preventing_writes do
+      raise "expected preventing writes inside block" unless ActiveRecord::Base.current_preventing_writes
+      count
+    end
+  end
+
+  def self.guarded_write_attempt
+    ActiveRecord::Base.while_preventing_writes do
+      create!(code: "blocked")
+    end
+  end
+
+  def self.nested_allow_write
+    ActiveRecord::Base.while_preventing_writes do
+      raise "outer must prevent writes" unless Item.current_preventing_writes
+      ActiveRecord::Base.while_preventing_writes(false) do
+        raise "inner false must allow writes" if ActiveRecord::Base.current_preventing_writes
+        create!(code: "allowed").code
+      end
+    end
+  end
+
+  def split_errors
+    errors.partition { |err| err.attribute.to_s.start_with?("code") }
+  end
+
+  def split_error_attrs
+    code_errs, other_errs = split_errors
+    [code_errs.map { |err| err.attribute }, other_errs.map { |err| err.attribute }]
+  end
+
+  def raw_error_entries
+    errors.errors
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/error_helpers.rb",
+            r#"class ErrorHelpers
+  def self.extract_entries(errs)
+    if errs.is_a?(ActiveModel::Errors)
+      errs.errors
+    else
+      []
+    end
+  end
+
+  def self.split_standalone(errs)
+    if errs.is_a?(ActiveModel::Errors)
+      errs.partition { |err| err.attribute == :code }
+    else
+      [[], []]
+    end
+  end
+
+  def self.copy_from(target, source_errs)
+    if source_errs.is_a?(ActiveModel::Errors)
+      target.errors.copy!(source_errs)
+    end
+  end
+
+  def self.merge_from(target, source_errs)
+    if source_errs.is_a?(ActiveModel::Errors)
+      target.errors.merge!(source_errs)
+    end
+  end
+end
+"#,
+        )
+        .write(
+            "app/controllers/application_controller.rb",
+            r#"class ApplicationController < ActionController::Base
+end
+"#,
+        )
+        .write(
+            "app/controllers/items_controller.rb",
+            r#"class ItemsController < ApplicationController
+  def edit
+    @item = Item.find(params[:id])
+  end
+end
+"#,
+        )
+        .write(
+            "app/views/items/_profile_fields.html.erb",
+            r#"<%= f.text_field :code %>
+<%= f.text_field :note %>
+"#,
+        )
+        .write(
+            "app/views/items/edit.html.erb",
+            r#"<% sections = fields :profile, model: @item do |f| %>
+  <%= render "profile_fields", f: f %>
+<% end %>
+<div class="captured"><%= sections %></div>
+<div class="model-only"><%= fields model: @item do |f| %><%= f.text_field :code %><% end %></div>
+<div class="scope-only"><%= fields :filter do |f| %><%= f.text_field :q %><% end %></div>
+"#,
+        )
+}
+
+#[test]
+fn cruby_while_preventing_writes_errors_and_fields_work_end_to_end() {
+    let run = build_app().run_ruby(
+        r#"
+# 1. Single-DB while_preventing_writes & current_preventing_writes
+raise "must start false" if ActiveRecord::Base.current_preventing_writes
+item = Item.create!(code: "A1", note: "hello")
+raise "guarded_read_count failed" unless Item.guarded_read_count == 1
+raise "must reset to false after block" if ActiveRecord::Base.current_preventing_writes
+
+raised = false
+begin
+  Item.guarded_write_attempt
+rescue ActiveRecord::ReadOnlyError
+  raised = true
+end
+raise "expected ReadOnlyError on write inside while_preventing_writes" unless raised
+raise "must stay false after exception" if ActiveRecord::Base.current_preventing_writes
+raise "nested_allow_write failed" unless Item.nested_allow_write == "allowed"
+raise "expected 2 rows" unless Item.count == 2
+
+# 2. ActiveModel::Errors: partition, errors, copy!, merge! (record-owned + standalone)
+src = Item.new(code: "")
+src.valid?
+src.errors.add(:note, String.new("too short"))
+
+code_attrs, other_attrs = src.split_error_attrs
+raise "split_error_attrs code_attrs: #{code_attrs.inspect}" unless code_attrs == [:code]
+raise "split_error_attrs other_attrs: #{other_attrs.inspect}" unless other_attrs == [:note]
+
+own_entries = src.raw_error_entries
+raise "raw_error_entries size: #{own_entries.size}" unless own_entries.size == 2
+
+standalone_entries = ErrorHelpers.extract_entries(src.errors)
+raise "standalone errors attrs: #{standalone_entries.map(&:attribute).inspect}" unless standalone_entries.map(&:attribute) == [:code, :note]
+raise "standalone errors types: #{standalone_entries.map(&:type).inspect}" unless standalone_entries.map(&:type) == [:blank, "too short"]
+
+sa_code, sa_other = ErrorHelpers.split_standalone(src.errors)
+raise "split_standalone failed" unless sa_code.map(&:attribute) == [:code] && sa_other.map(&:attribute) == [:note]
+
+dst = Item.new(code: "ok")
+dst.errors.add(:base, "old error")
+copied = ErrorHelpers.copy_from(dst, src.errors)
+raise "copy! return length" unless copied.size == 2
+raise "copy! did not clear old error: #{dst.errors.full_messages.inspect}" if dst.errors.full_messages.include?("old error")
+raise "copy! attrs: #{dst.errors.attribute_names.inspect}" unless dst.errors.attribute_names == [:code, :note]
+# Mutating source message must not mutate copied target message.
+src.errors.objects.last.message << "!"
+raise "copy! must dup messages: #{dst.errors[:note].inspect}" unless dst.errors[:note] == ["too short"]
+
+# Self-copy must preserve existing errors.
+dst.errors.copy!(dst.errors)
+raise "self copy! wiped errors" unless dst.errors.size == 2
+
+merged_target = Item.new(code: "ok")
+merged_target.errors.add(:base, "kept")
+ErrorHelpers.merge_from(merged_target, dst.errors)
+raise "merge! attrs: #{merged_target.errors.attribute_names.inspect}" unless merged_target.errors.attribute_names == [:base, :code, :note]
+
+# 3. Rails `fields` helper in view (captured + partial + model-only + scope-only)
+res = Main.dispatch_core({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/items/#{item.id}/edit" }, "")
+status, body, _content_type = res
+html = body.respond_to?(:join) ? body.join : body.to_s
+raise "expected 200, got #{status}: #{html}" unless status == 200
+raise "missing profile[code] in captured fields: #{html}" unless html.include?('name="profile[code]"') && html.include?('value="A1"')
+raise "missing profile[note] from partial: #{html}" unless html.include?('name="profile[note]"') && html.include?('value="hello"')
+raise "missing model-only item[code]: #{html}" unless html.include?('name="item[code]"')
+raise "missing scope-only filter[q]: #{html}" unless html.include?('name="filter[q]"')
+
+puts "wave11b_ok"
+"#,
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("wave11b_ok"), "{}", run.stdout);
+}
+
+#[test]
+fn single_db_prevent_writes_and_standalone_errors_refuse_honestly_off_supported_targets() {
+    let mut tree: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+    tree.insert(
+        PathBuf::from("db/schema.rb"),
+        b"ActiveRecord::Schema.define do\n  create_table \"items\" do |t|\n    t.string \"code\"\n  end\nend\n".to_vec(),
+    );
+    tree.insert(
+        PathBuf::from("app/models/application_record.rb"),
+        b"class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n".to_vec(),
+    );
+    tree.insert(
+        PathBuf::from("app/models/item.rb"),
+        b"class Item < ApplicationRecord\n  def self.check_guard\n    ActiveRecord::Base.while_preventing_writes do\n      ActiveRecord::Base.current_preventing_writes\n    end\n  end\nend\n".to_vec(),
+    );
+    let base_app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+
+    // Check mode (no target): both while_preventing_writes and current_preventing_writes stay refused.
+    let mut check_app = base_app.clone();
+    let mut check_diags = roundhouse::session::analyze_and_lower(&mut check_app);
+    check_diags.extend(roundhouse::analyze::diagnose(&check_app));
+    let check_msgs: Vec<String> = check_diags.iter().map(ToString::to_string).collect();
+    assert!(check_msgs.iter().any(|m| m.contains("while_preventing_writes")), "{check_msgs:#?}");
+    assert!(check_msgs.iter().any(|m| m.contains("current_preventing_writes")), "{check_msgs:#?}");
+
+    // JRuby and Go keep the refusals; Spinel and Ruby drop them.
+    for target in [BuildTarget::Jruby, BuildTarget::Go] {
+        let mut app = base_app.clone();
+        let mut diags = roundhouse::session::analyze_and_lower_for(&mut app, target);
+        diags.extend(roundhouse::analyze::diagnose(&app));
+        roundhouse::session::drop_answered_by_target(&app, target, &mut diags);
+        let msgs: Vec<String> = diags
+            .iter()
+            .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error)
+            .map(ToString::to_string)
+            .collect();
+        assert!(msgs.iter().any(|m| m.contains("while_preventing_writes")), "{target:?}: {msgs:#?}");
+        assert!(msgs.iter().any(|m| m.contains("current_preventing_writes")), "{target:?}: {msgs:#?}");
+    }
+    for target in [BuildTarget::Spinel, BuildTarget::Ruby] {
+        let mut app = base_app.clone();
+        let mut diags = roundhouse::session::analyze_and_lower_for(&mut app, target);
+        diags.extend(roundhouse::analyze::diagnose(&app));
+        roundhouse::session::drop_answered_by_target(&app, target, &mut diags);
+        let errors: Vec<String> = diags
+            .iter()
+            .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error)
+            .map(ToString::to_string)
+            .collect();
+        assert!(errors.is_empty(), "{target:?} should admit single-DB while_preventing_writes: {errors:#?}");
+    }
+
+    // Standalone ActiveModel::Errors operations stay refused on Spinel and admitted on Ruby.
+    let mut err_tree: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+    err_tree.insert(
+        PathBuf::from("db/schema.rb"),
+        b"ActiveRecord::Schema.define do\n  create_table \"items\" do |t|\n    t.string \"code\"\n  end\nend\n".to_vec(),
+    );
+    err_tree.insert(
+        PathBuf::from("app/models/application_record.rb"),
+        b"class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n".to_vec(),
+    );
+    err_tree.insert(
+        PathBuf::from("app/models/item.rb"),
+        b"class Item < ApplicationRecord\n  def self.exercise(flag)\n    item = new\n    item.transfer(flag ? new.errors : [])\n  end\n\n  def transfer(errs)\n    if errs.is_a?(ActiveModel::Errors)\n      errs.errors\n      errs.partition { |e| e.attribute == :code }\n      errors.copy!(errs)\n      errors.merge!(errs)\n    end\n  end\nend\n".to_vec(),
+    );
+    let err_app = roundhouse::ingest::ingest_app_from_tree(err_tree).expect("ingest");
+    {
+        let mut app = err_app.clone();
+        let mut diags = roundhouse::session::analyze_and_lower_for(&mut app, BuildTarget::Spinel);
+        diags.extend(roundhouse::analyze::diagnose(&app));
+        roundhouse::session::drop_answered_by_target(&app, BuildTarget::Spinel, &mut diags);
+        let msgs: Vec<String> = diags
+            .iter()
+            .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error)
+            .map(ToString::to_string)
+            .collect();
+        for needle in ["ActiveModel::Errors#errors", "ActiveModel::Errors#partition", "errors.copy!", "errors.merge!"] {
+            assert!(msgs.iter().any(|m| m.contains(needle)), "Spinel should refuse {needle}: {msgs:#?}");
+        }
+    }
+    {
+        let mut app = err_app.clone();
+        let mut diags = roundhouse::session::analyze_and_lower_for(&mut app, BuildTarget::Ruby);
+        diags.extend(roundhouse::analyze::diagnose(&app));
+        roundhouse::session::drop_answered_by_target(&app, BuildTarget::Ruby, &mut diags);
+        let errors: Vec<String> = diags
+            .iter()
+            .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error)
+            .map(ToString::to_string)
+            .collect();
+        assert!(errors.is_empty(), "Ruby should admit standalone errors ops: {errors:#?}");
+    }
+
+    // Unsupported option on `fields` (e.g. `index:`) is refused honestly.
+    let (_emitted, errors) = build_app()
+        .write(
+            "app/views/items/edit.html.erb",
+            "<%= fields :profile, model: @item, index: 1 do |f| %><%= f.text_field :code %><% end %>\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        errors.iter().any(|e| e.contains("`fields` outside a form")),
+        "expected unsupported option refusal for fields: {errors:#?}"
+    );
+}

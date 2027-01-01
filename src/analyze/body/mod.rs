@@ -5000,7 +5000,8 @@ impl<'a> BodyTyper<'a> {
                     && matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
                     && matches!(recv_ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Errors")
                     && block.is_none()
-                    && crate::lower::errors_add::import_grounds(method.as_str(), args, &|id| self.classes.get(id).is_some_and(|c| c.table.is_some()))
+                    && (crate::lower::errors_add::import_grounds(method.as_str(), args, &|id| self.classes.get(id).is_some_and(|c| c.table.is_some()))
+                        || crate::lower::errors_add::is_standalone_errors_arg(method.as_str(), args))
                 {
                     return crate::lower::errors_index::error_array_ty();
                 }

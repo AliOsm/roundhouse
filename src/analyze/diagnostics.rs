@@ -426,8 +426,8 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
             nested_builder_renders(body, &inner, out);
             return;
         }
-        if let ExprNode::Send { method, block: Some(b), .. } = &*expr.node
-            && method.as_str() == "fields_for"
+        if let ExprNode::Send { recv, method, block: Some(b), .. } = &*expr.node
+            && (method.as_str() == "fields_for" || (recv.is_none() && method.as_str() == "fields"))
             && let ExprNode::Lambda { params: own, body, .. } = &*b.node
             && let Some(param) = own.first()
         {
@@ -2265,6 +2265,47 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(super::graphql::diagnose(app, diagnose_expr));
     out.extend(super::data::diagnose(app));
     out.extend(super::database_identity::diagnose(app));
+    if app.database_routes.is_none() {
+        let model_names: HashSet<&str> = app.models.iter().map(|m| m.name.0.as_str()).collect();
+        fn collect_prevent_writes_queries(
+            expr: &Expr,
+            in_model_class_method: bool,
+            model_names: &HashSet<&str>,
+            out: &mut Vec<Diagnostic>,
+        ) {
+            if let ExprNode::Send { recv, method, .. } = &*expr.node
+                && method.as_str() == "current_preventing_writes"
+            {
+                let on_ar = match recv {
+                    Some(r) => {
+                        r.decisions & crate::expr::CLASS_OBJECT_VALUE != 0
+                            && matches!(
+                                r.ty.as_ref().map(Ty::peel_nilable),
+                                Some(Ty::Class { id, .. })
+                                    if id.0.as_str() == "ActiveRecord::Base" || model_names.contains(id.0.as_str())
+                            )
+                    }
+                    None => in_model_class_method,
+                };
+                if on_ar {
+                    out.push(Diagnostic::unsupported(
+                        expr.span,
+                        Some(Symbol::from("non-spinel/ruby targets")),
+                        "current_preventing_writes",
+                        "`current_preventing_writes` is carried by the spinel and ruby targets' runtimes only".to_string(),
+                    ));
+                }
+            }
+            expr.node.for_each_child(&mut |child| {
+                collect_prevent_writes_queries(child, in_model_class_method, model_names, out)
+            });
+        }
+        crate::lower::for_each_sided_hook_body_ref(app, &mut |owner, side, body| {
+            let in_model_class_method = owner.is_some_and(|id| model_names.contains(id.0.as_str()))
+                && !matches!(side, Some(crate::dialect::MethodReceiver::Instance));
+            collect_prevent_writes_queries(body, in_model_class_method, &model_names, &mut out);
+        });
+    }
     out.extend(crate::lower::model_to_library::encrypts_diagnostics(app));
     out.extend(crate::lower::model_to_library::unrolled_loop_diagnostics(app));
     out.extend(crate::lower::secure_token::diagnose(app));
