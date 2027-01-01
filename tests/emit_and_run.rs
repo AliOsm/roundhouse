@@ -9413,7 +9413,7 @@ a = Article.create!(title: "A <b>", body: "Long enough body text")
   puts c.body
 end
 "##;
-    let run = json_values_app().run_spinel(script);
+    let run = json_values_app().built_apart("it prints every column of an article, and another app's schema adds some").run_spinel(script);
     run.assert_passes();
     let lines: Vec<&str> = run.stdout.lines().collect();
     assert_eq!(lines.len(), 14, "{}", run.stdout);
