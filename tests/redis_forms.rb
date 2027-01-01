@@ -143,6 +143,30 @@ show "multi", redis.multi { |tx|
 later = nil
 redis.pipelined { |pipe| later = pipe.incr("fut") }
 show "a future", later.value
+got = nil
+show "a transaction in a pipeline", redis.pipelined { |pipe|
+  pipe.multi { |tx|
+    got = tx.get("p")
+    tx.incr("fut")
+  }
+  pipe.get("p")
+}
+show "its future", got.value
+counted = Redis.new(url: URL)
+counted.set("n", 0)
+adders = 2.times.map do
+  Thread.new do
+    5.times do
+      counted.watch("n") do
+        n = counted.get("n").to_i
+        sleep(0.001)
+        counted.multi { |tx| tx.set("n", n + 1) }
+      end
+    end
+  end
+end
+adders.each(&:join)
+show "watched by two threads", counted.get("n")
 watched = redis.watch("p") do
   redis.multi { |tx| tx.set("p", "w") }
 end
@@ -163,6 +187,11 @@ raised("no such field count") { redis.call("HSET", "h") }
 raised("nil") { redis.set("nilv", nil) }
 raised("true") { redis.set("truev", true) }
 raised("in a pipeline") { redis.pipelined { |pipe| pipe.lpush("c", "x") } }
+raised("no number of seconds") { redis.expire("c", "oops") }
+raised("no seconds at all") { redis.expire("c", nil) }
+raised("no count") { redis.incrby("c", "x") }
+show "still there", [redis.expire("c", "100"), redis.ttl("c"), redis.expire("c", 50.7), redis.ttl("c")]
+show "no expiry asked", [redis.set("c", "1", ex: false, nx: false), redis.ttl("c")]
 raised("no script") { redis.evalsha("0" * 40, [], []) }
 begin
   Redis.new(url: "redis://localhost:1/0", reconnect_attempts: 0).ping
@@ -183,6 +212,19 @@ lazy = Redis.new(url: "redis://localhost:1")
 show "made before it connects", lazy.class
 redis.close
 show "after close", redis.get("ja")
+redis.select(DB - 1)
+redis.close
+show "the database it was made with", redis.get("ja")
+ENV["REDIS_URL"] = "redis://localhost:1/3"
+show "a port given", Redis.new(port: PORT, db: DB).get("ja")
+ENV["REDIS_URL"] = URL
+show "from the environment", Redis.new.get("ja")
+stuck = Redis.new(url: URL)
+popper = Thread.new { stuck.blpop("nolist", timeout: 5) }
+sleep(0.2)
+popper.kill
+popper.join
+show "after a killed thread", stuck.get("ja")
 other = Redis.new(url: URL)
 me = redis.call("CLIENT", "ID")
 show "killed by the server", [other.call("CLIENT", "KILL", "ID", me), redis.get("ja"), redis.call("CLIENT", "ID") == me]

@@ -137,6 +137,19 @@ end
 
 # A command's arguments, as redis-rb flattens and writes them.
 module RedisArgs
+  # As `Integer(value)`, which refuses "oops" and nil: EXPIRE with 0 would delete the key.
+  def self.int(value)
+    raise TypeError, "can't convert nil into Integer" if value.nil?
+    return Integer(value).to_s if value.is_a?(String)
+    value.to_i.to_s
+  end
+
+  def self.float(value)
+    raise TypeError, "can't convert nil into Float" if value.nil?
+    return Float(value).to_s if value.is_a?(String)
+    value.to_f.to_s
+  end
+
   def self.add(argv, value)
     if value.is_a?(Array)
       value.each { |one| add(argv, one) }
@@ -157,10 +170,10 @@ module RedisArgs
 
   def self.set(key, value, ex, px, exat, pxat, nx, xx, keepttl, get)
     argv = ["SET", key.to_s, value.to_s]
-    argv << "EX" << ex.to_i.to_s unless ex.nil?
-    argv << "PX" << px.to_i.to_s unless px.nil?
-    argv << "EXAT" << exat.to_i.to_s unless exat.nil?
-    argv << "PXAT" << pxat.to_i.to_s unless pxat.nil?
+    argv << "EX" << RedisArgs.int(ex) if ex
+    argv << "PX" << RedisArgs.int(px) if px
+    argv << "EXAT" << RedisArgs.int(exat) if exat
+    argv << "PXAT" << RedisArgs.int(pxat) if pxat
     argv << "NX" if nx
     argv << "XX" if xx
     argv << "KEEPTTL" if keepttl
@@ -169,7 +182,7 @@ module RedisArgs
   end
 
   def self.expire(name, key, time, nx, xx, gt, lt)
-    argv = [name, key.to_s, time.to_i.to_s]
+    argv = [name, key.to_s, RedisArgs.int(time)]
     argv << "NX" if nx
     argv << "XX" if xx
     argv << "GT" if gt
@@ -270,11 +283,11 @@ module RedisCommands
   end
 
   def setex(key, ttl, value)
-    reply(["SETEX", key.to_s, ttl.to_i.to_s, value.to_s], :str)
+    reply(["SETEX", key.to_s, RedisArgs.int(ttl), value.to_s], :str)
   end
 
   def psetex(key, ttl, value)
-    reply(["PSETEX", key.to_s, ttl.to_i.to_s, value.to_s], :str)
+    reply(["PSETEX", key.to_s, RedisArgs.int(ttl), value.to_s], :str)
   end
 
   def setnx(key, value)
@@ -291,10 +304,10 @@ module RedisCommands
 
   def getex(key, ex: nil, px: nil, exat: nil, pxat: nil, persist: false)
     argv = ["GETEX", key.to_s]
-    argv << "EX" << ex.to_i.to_s unless ex.nil?
-    argv << "PX" << px.to_i.to_s unless px.nil?
-    argv << "EXAT" << exat.to_i.to_s unless exat.nil?
-    argv << "PXAT" << pxat.to_i.to_s unless pxat.nil?
+    argv << "EX" << RedisArgs.int(ex) if ex
+    argv << "PX" << RedisArgs.int(px) if px
+    argv << "EXAT" << RedisArgs.int(exat) if exat
+    argv << "PXAT" << RedisArgs.int(pxat) if pxat
     argv << "PERSIST" if persist
     reply(argv, :str_or_nil)
   end
@@ -304,11 +317,11 @@ module RedisCommands
   end
 
   def incrby(key, by)
-    reply(["INCRBY", key.to_s, by.to_i.to_s], :int)
+    reply(["INCRBY", key.to_s, RedisArgs.int(by)], :int)
   end
 
   def incrbyfloat(key, by)
-    reply(["INCRBYFLOAT", key.to_s, by.to_f.to_s], :float)
+    reply(["INCRBYFLOAT", key.to_s, RedisArgs.float(by)], :float)
   end
 
   def decr(key)
@@ -316,7 +329,7 @@ module RedisCommands
   end
 
   def decrby(key, by)
-    reply(["DECRBY", key.to_s, by.to_i.to_s], :int)
+    reply(["DECRBY", key.to_s, RedisArgs.int(by)], :int)
   end
 
   def append(key, value)
@@ -328,11 +341,11 @@ module RedisCommands
   end
 
   def getrange(key, first, last)
-    reply(["GETRANGE", key.to_s, first.to_i.to_s, last.to_i.to_s], :str)
+    reply(["GETRANGE", key.to_s, RedisArgs.int(first), RedisArgs.int(last)], :str)
   end
 
   def setrange(key, offset, value)
-    reply(["SETRANGE", key.to_s, offset.to_i.to_s, value.to_s], :int)
+    reply(["SETRANGE", key.to_s, RedisArgs.int(offset), value.to_s], :int)
   end
 
   def mset(*args)
@@ -352,11 +365,11 @@ module RedisCommands
   end
 
   def setbit(key, offset, value)
-    reply(["SETBIT", key.to_s, offset.to_i.to_s, value.to_i.to_s], :int)
+    reply(["SETBIT", key.to_s, RedisArgs.int(offset), RedisArgs.int(value)], :int)
   end
 
   def getbit(key, offset)
-    reply(["GETBIT", key.to_s, offset.to_i.to_s], :int)
+    reply(["GETBIT", key.to_s, RedisArgs.int(offset)], :int)
   end
 
   def bitcount(key, first = 0, last = -1)
@@ -443,12 +456,12 @@ module RedisCommands
 
   def lpop(key, count = nil)
     return reply(["LPOP", key.to_s], :str_or_nil) if count.nil?
-    reply(["LPOP", key.to_s, count.to_i.to_s], :strings_or_nil)
+    reply(["LPOP", key.to_s, RedisArgs.int(count)], :strings_or_nil)
   end
 
   def rpop(key, count = nil)
     return reply(["RPOP", key.to_s], :str_or_nil) if count.nil?
-    reply(["RPOP", key.to_s, count.to_i.to_s], :strings_or_nil)
+    reply(["RPOP", key.to_s, RedisArgs.int(count)], :strings_or_nil)
   end
 
   def llen(key)
@@ -456,23 +469,23 @@ module RedisCommands
   end
 
   def lindex(key, index)
-    reply(["LINDEX", key.to_s, index.to_i.to_s], :str_or_nil)
+    reply(["LINDEX", key.to_s, RedisArgs.int(index)], :str_or_nil)
   end
 
   def lrange(key, first, last)
-    reply(["LRANGE", key.to_s, first.to_i.to_s, last.to_i.to_s], :strings)
+    reply(["LRANGE", key.to_s, RedisArgs.int(first), RedisArgs.int(last)], :strings)
   end
 
   def ltrim(key, first, last)
-    reply(["LTRIM", key.to_s, first.to_i.to_s, last.to_i.to_s], :str)
+    reply(["LTRIM", key.to_s, RedisArgs.int(first), RedisArgs.int(last)], :str)
   end
 
   def lrem(key, count, value)
-    reply(["LREM", key.to_s, count.to_i.to_s, value.to_s], :int)
+    reply(["LREM", key.to_s, RedisArgs.int(count), value.to_s], :int)
   end
 
   def lset(key, index, value)
-    reply(["LSET", key.to_s, index.to_i.to_s, value.to_s], :str)
+    reply(["LSET", key.to_s, RedisArgs.int(index), value.to_s], :str)
   end
 
   def linsert(key, where, pivot, value)
@@ -521,12 +534,12 @@ module RedisCommands
 
   def spop(key, count = nil)
     return reply(["SPOP", key.to_s], :str_or_nil) if count.nil?
-    reply(["SPOP", key.to_s, count.to_i.to_s], :strings)
+    reply(["SPOP", key.to_s, RedisArgs.int(count)], :strings)
   end
 
   def srandmember(key, count = nil)
     return reply(["SRANDMEMBER", key.to_s], :str_or_nil) if count.nil?
-    reply(["SRANDMEMBER", key.to_s, count.to_i.to_s], :strings)
+    reply(["SRANDMEMBER", key.to_s, RedisArgs.int(count)], :strings)
   end
 
   def smove(from, to, member)
@@ -606,11 +619,11 @@ module RedisCommands
   end
 
   def hincrby(key, field, by)
-    reply(["HINCRBY", key.to_s, field.to_s, by.to_i.to_s], :int)
+    reply(["HINCRBY", key.to_s, field.to_s, RedisArgs.int(by)], :int)
   end
 
   def hincrbyfloat(key, field, by)
-    reply(["HINCRBYFLOAT", key.to_s, field.to_s, by.to_f.to_s], :float)
+    reply(["HINCRBYFLOAT", key.to_s, field.to_s, RedisArgs.float(by)], :float)
   end
 
   def zadd(key, *args, nx: nil, xx: nil, lt: nil, gt: nil, ch: nil, incr: nil)
@@ -689,12 +702,12 @@ module RedisCommands
 
   def zpopmin(key, count = nil)
     return reply(["ZPOPMIN", key.to_s], :score_or_nil) if count.nil?
-    reply(["ZPOPMIN", key.to_s, count.to_i.to_s], :scores)
+    reply(["ZPOPMIN", key.to_s, RedisArgs.int(count)], :scores)
   end
 
   def zpopmax(key, count = nil)
     return reply(["ZPOPMAX", key.to_s], :score_or_nil) if count.nil?
-    reply(["ZPOPMAX", key.to_s, count.to_i.to_s], :scores)
+    reply(["ZPOPMAX", key.to_s, RedisArgs.int(count)], :scores)
   end
 
   def zunionstore(destination, keys, weights: nil, aggregate: nil)
@@ -758,6 +771,16 @@ class Redis
     end
   end
 
+  # EXEC inside a pipeline: its answer is that of each command queued since MULTI.
+  class MultiFuture < Future
+    attr_reader :inner
+
+    def initialize(inner)
+      super(["EXEC"], :any)
+      @inner = inner
+    end
+  end
+
   class PipelinedConnection
     include RedisCommands
 
@@ -778,17 +801,25 @@ class Redis
     end
 
     def multi
+      tx = MultiConnection.new
+      yield tx
       reply(["MULTI"], :str)
-      yield self
-      reply(["EXEC"], :any)
+      tx.futures.each { |future| reply(future.argv, :str) }
+      done = MultiFuture.new(tx.futures)
+      @futures << done
+      done
     end
   end
 
-  MultiConnection = PipelinedConnection
+  class MultiConnection < PipelinedConnection
+    def multi
+      raise BaseError, "Can't nest multi transaction"
+    end
+  end
 
   include RedisCommands
 
-  attr_reader :id, :db, :timeout
+  attr_reader :id
 
   # The package's own takes a host and a port in place, and connects at once.
   def initialize(options = nil, url: nil, host: nil, port: nil, username: nil, password: nil, db: nil, timeout: nil, connect_timeout: nil, read_timeout: nil, write_timeout: nil, reconnect_attempts: 1, id: nil, driver: nil, ssl: false, ssl_params: nil, custom: nil, inherit_socket: false, protocol: 2)
@@ -805,7 +836,7 @@ class Redis
       reconnect_attempts = options[:reconnect_attempts] if options.key?(:reconnect_attempts)
     end
     raise ArgumentError, "redis: TLS is not supported on Spinel" if ssl
-    url = ENV["REDIS_URL"] if url.nil? && host.nil?
+    url = ENV["REDIS_URL"] if url.nil? && host.nil? && port.nil?
     from = url.nil? ? RedisURL.new("localhost", 6379, "", "", 0) : RedisURL.parse(url.to_s)
     @host = host.nil? ? from.host : host.to_s
     @port = port.nil? ? from.port : port.to_i
@@ -822,6 +853,7 @@ class Redis
     @pid = 0
     @subscription = nil
     @lock = Mutex.new
+    @holder = nil
   end
 
   # A count of attempts, or the seconds to wait before each.
@@ -831,21 +863,32 @@ class Redis
     Array.new(attempts.to_i, 0.0)
   end
 
+  # Held through the block of `watch`, `multi` and `pipelined`, in which the same thread sends more.
+  def synchronize
+    return yield if @holder.equal?(Thread.current)
+    @lock.synchronize do
+      @holder = Thread.current
+      begin
+        yield
+      ensure
+        @holder = nil
+      end
+    end
+  end
+
   def reply(argv, kind)
-    got = RedisReply.read(exchange([argv], @read_timeout)[0], kind)
-    @db = argv[1].to_i if argv[0] == "SELECT"
-    got
+    RedisReply.read(exchange([argv], @read_timeout)[0], kind)
   end
 
   # Sends the commands in one write and answers what came back, or raises the first refusal.
-  def exchange(commands, wait)
-    replies = @lock.synchronize { attempt(commands, wait) }
+  def exchange(commands, wait, blocking = false)
+    replies = synchronize { attempt(commands, wait, blocking) }
     refused = replies.find { |r| r.kind == RespValue::ERROR }
     raise refusal(refused.str) unless refused.nil?
     replies
   end
 
-  def attempt(commands, wait)
+  def attempt(commands, wait, blocking = false)
     tried = 0
     begin
       wire = connected
@@ -853,8 +896,8 @@ class Redis
       wire.round_trip(commands)
     rescue BaseConnectionError => e
       drop
-      # Never again under WATCH: the new connection watches nothing.
-      if tried >= @delays.length || @watching
+      # Never again under WATCH, which the new connection is not, nor for a pop that may have popped.
+      if tried >= @delays.length || @watching || (blocking && e.is_a?(TimeoutError))
         raise e.class, located(e.is_a?(TimeoutError) ? "Waited #{wait} seconds" : e.message)
       end
       sleep(@delays[tried]) if @delays[tried] > 0
@@ -880,7 +923,9 @@ class Redis
   def connected
     drop if @pid != Process.pid
     wire = @wire
-    return wire unless wire.nil?
+    # A thread killed between its command and the reply left that reply to be read.
+    return wire unless wire.nil? || wire.pending?
+    drop
     wire = open_wire
     @wire = wire
     @pid = Process.pid
@@ -908,12 +953,16 @@ class Redis
 
   def close
     drop
+    active = @subscription
+    unless active.nil?
+      active.unsubscribe_all
+      active.punsubscribe_all
+    end
     nil
   end
 
   def disconnect!
-    drop
-    nil
+    close
   end
 
   def connected?
@@ -937,23 +986,27 @@ class Redis
   end
 
   def pipelined(exception: true)
-    pipe = PipelinedConnection.new
-    yield pipe
-    futures = pipe.futures
-    return [] if futures.empty?
-    replies = @lock.synchronize { attempt(futures.map { |future| future.argv }, @read_timeout) }
-    settle(futures, replies, exception)
+    synchronize do
+      pipe = PipelinedConnection.new
+      yield pipe
+      futures = pipe.futures
+      futures.empty? ? [] : settle(futures, attempt(futures.map { |future| future.argv }, @read_timeout), exception)
+    end
   end
 
   def multi
-    tx = MultiConnection.new
-    yield tx
-    futures = tx.futures
-    return [] if futures.empty?
+    synchronize do
+      tx = MultiConnection.new
+      yield tx
+      tx.futures.empty? ? [] : transact(tx.futures)
+    end
+  end
+
+  def transact(futures)
     commands = [["MULTI"]]
     futures.each { |future| commands << future.argv }
     commands << ["EXEC"]
-    replies = @lock.synchronize { attempt(commands, @read_timeout) }
+    replies = attempt(commands, @read_timeout)
     @watching = false
     queued = replies[0, replies.length - 1].find { |r| r.kind == RespValue::ERROR }
     raise refusal(queued.str) unless queued.nil?
@@ -969,7 +1022,13 @@ class Redis
     values = []
     futures.each_with_index do |future, i|
       r = replies[i]
-      value = r.kind == RespValue::ERROR ? refusal(r.str) : RedisReply.read(r, future.kind)
+      if r.kind == RespValue::ERROR
+        value = refusal(r.str)
+      elsif future.is_a?(MultiFuture)
+        value = r.nil_reply? ? nil : settle(future.inner, r.items, exception)
+      else
+        value = RedisReply.read(r, future.kind)
+      end
       future._set(value)
       values << value
     end
@@ -977,17 +1036,20 @@ class Redis
   end
 
   def watch(*keys)
-    answer = reply(RedisArgs.of("WATCH", keys), :str)
-    @watching = true
-    return answer unless block_given?
-    begin
-      yield self
-    rescue ConnectionError
-      raise
-    rescue StandardError
-      unwatch
-      raise
+    synchronize do
+      answer = reply(RedisArgs.of("WATCH", keys), :str)
+      @watching = true
+      block_given? ? watching { yield self } : answer
     end
+  end
+
+  def watching
+    yield
+  rescue ConnectionError
+    raise
+  rescue StandardError
+    unwatch
+    raise
   end
 
   def unwatch
@@ -1026,7 +1088,7 @@ class Redis
     argv << timeout.to_s
     # The server answers once its own time is up, or never for 0.
     wait = timeout == 0 ? -1.0 : timeout.to_f + @read_timeout
-    RedisReply.strings_or_nil(exchange([argv], wait)[0])
+    RedisReply.strings_or_nil(exchange([argv], wait, true)[0])
   end
 
   def scan(cursor, match: nil, count: nil, type: nil)
@@ -1140,6 +1202,11 @@ class RedisWire
   def initialize(transport)
     @transport = transport
     @parser = RespParser.new
+    @pending = false
+  end
+
+  def pending?
+    @pending
   end
 
   def set_read_timeout(seconds)
@@ -1154,6 +1221,7 @@ class RedisWire
     replies = []
     return replies if commands.empty?
     data = commands.map { |argv| Resp.encode_command(argv) }.join
+    @pending = true
     raise Redis::ConnectionError, "redis: connection lost" if @transport.write(data) < 0
     while replies.length < commands.length
       if @parser.try_next
@@ -1164,6 +1232,7 @@ class RedisWire
         @parser.feed(chunk)
       end
     end
+    @pending = false
     replies
   end
 end

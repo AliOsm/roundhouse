@@ -1,8 +1,6 @@
 class Redis
   def initialize: (?untyped options, **untyped) -> void
   def id: () -> String
-  def db: () -> Integer
-  def timeout: () -> Float
   def close: () -> nil
   def disconnect!: () -> nil
   def connected?: () -> bool

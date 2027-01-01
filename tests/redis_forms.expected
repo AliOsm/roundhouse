@@ -75,6 +75,9 @@ pipelined: ["OK", 2, "2", nil, true, 2, [], 1, {"a" => "1"}, true, true, [["a", 
 nothing pipelined: []
 multi: [3, 2, 1.0]
 a future: 1
+a transaction in a pipeline: ["OK", "QUEUED", "QUEUED", ["3", 2], "3"]
+its future: "3"
+watched by two threads: "10"
 watch: ["OK"]
 call: ["OK", "1", []]
 eval: [["k", "a", 3], "1", nil]
@@ -89,6 +92,11 @@ no such field count: Redis::CommandError: ERR wrong number of arguments for 'hse
 nil: nothing raised
 true: nothing raised
 in a pipeline: Redis::WrongTypeError: WRONGTYPE Operation against a key holding the wrong kind of value (URL)
+no number of seconds: ArgumentError
+no seconds at all: TypeError
+no count: ArgumentError
+still there: [true, 100, true, 50]
+no expiry asked: ["OK", -1]
 no script: Redis::NoScriptError: NOSCRIPT No matching script. Please use EVAL. (URL)
 nobody there: [Redis::CannotConnectError, true]
 no answer in time: Redis::TimeoutError: Waited 0.2 seconds (URL)
@@ -100,6 +108,10 @@ a Hash of options: ["日本", "日本"]
 with: "日本"
 made before it connects: Redis
 after close: "日本"
+the database it was made with: "日本"
+a port given: "日本"
+from the environment: "日本"
+after a killed thread: "日本"
 killed by the server: [1, "日本", false]
 subscribe: [[:on, "news", 1], [:on, "more", 2], ["news", "one"], ["more", "two"], ["news", "stop"]]
 after it: ["日本", false]
