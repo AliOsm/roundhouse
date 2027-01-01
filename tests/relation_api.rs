@@ -212,9 +212,11 @@ fn bound_locals_must_be_scalar_on_every_branch() {
         (Ty::Untyped, false),
         (Ty::Array { elem: Ty::Int.into() }, false),
     ] {
-        let mut expr = call(r#"rows.where("id = ?", key)"#);
-        let N::Send { args, .. } = &mut *expr.node else { unreachable!() };
-        args[1].ty = Some(ty);
-        assert_eq!(api.bind(&expr, &article).is_some(), accepted);
+        for ruby in [r#"rows.where("id = ?", key)"#, r#"rows.having("COUNT(*) >= ?", key)"#] {
+            let mut expr = call(ruby);
+            let N::Send { args, .. } = &mut *expr.node else { unreachable!() };
+            args[1].ty = Some(ty.clone());
+            assert_eq!(api.bind(&expr, &article).is_some(), accepted, "{ruby}");
+        }
     }
 }

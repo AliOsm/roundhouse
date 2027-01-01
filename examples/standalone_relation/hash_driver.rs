@@ -64,6 +64,17 @@ fn main() {
     let mut articles = Relation::new(ModelDescriptor(Some(read)));
     let id = articles.qualified_column_sql("id");
     let desc = articles.column_order("id", "DESC");
+    let mut groups = articles.group(vec!["rank".into()]).order_sql(&articles.column_order("rank", "ASC"));
+    let grouped = |r: &Relation<i64>| read(r.pluck_projection_sql(vec!["rank".into()]));
+    let mut popular = groups.having("COUNT(*) >= ?", vec![json!(2)]);
+    assert_eq!(grouped(&popular), [0]);
+    assert_eq!(grouped(&groups.having("COUNT(*) >= ?", vec![json!(3)])), Vec::<i64>::new());
+    assert_eq!(grouped(&groups.having("COUNT(*) >= ?", vec![json!(1)])), [0, 2]);
+    assert_eq!(grouped(&groups), [0, 2]);
+    assert_eq!(grouped(&popular.having("COUNT(*) < ?", vec![json!(2)])), Vec::<i64>::new());
+    assert_eq!(grouped(&popular), [0]);
+    assert_eq!(articles.count(), 3);
+    assert!(groups.pluck_projection_sql(vec!["rank".into()]).contains("GROUP BY entries.rank"));
     let mut ranked = articles.order_sql(&articles.column_order("id", "ASC"));
     let mut replaced = ranked.reorder_sql(&desc);
     assert_eq!(read(replaced.pluck_projection_sql(vec![id.clone()])), [9, 8, 7]);

@@ -894,3 +894,38 @@ fn integer_aggregates_keep_empty_set_nullability_and_require_a_stored_integer() 
         assert_eq!(lower(name).unwrap_err().as_str(), rejected, "{name}");
     }
 }
+
+#[test]
+fn grouping_stays_inside_direct_projections_with_checked_binds() {
+    let app = analyze(
+        r#"
+      def keys; Article.group(:group_id).having("COUNT(*) >= ?", 2).order(:group_id).pluck(:group_id); end
+      def simple; Article.all.group(:id).pluck(:id); end
+      def missing; Article.group(:absent).pluck(:id); end
+      def raw; Article.group("id").pluck(:id); end
+      def unknown(n); Article.group(:id).having("COUNT(*) >= ?", n).pluck(:id); end
+      def ungrouped; Article.all.having("COUNT(*) > 0").pluck(:id); end
+      def scalar; Article.group(:id).order(:id).count; end
+      def summed; Article.group(:id).sum(:id); end
+      def high; Article.group(:id).maximum(:id); end
+      def escape; Article.group(:id); end
+      def local; rows = Article.group(:id); rows.count; end
+      def branch(flag); (flag ? Article.group(:id) : Article.all).pluck(:id); end
+      def nested; Article.where(id: Article.group(:id)).pluck(:id); end
+    "#,
+        "",
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    let keys = lower("keys").unwrap();
+    let ordered = send(&keys.body, "pluck", "Array[Integer?]");
+    let having = send(ordered, "order", ROWS);
+    send(send(having, "having", ROWS), "group", ROWS);
+    send(&lower("simple").unwrap().body, "pluck", "Array[Integer]");
+    for name in ["missing", "raw", "scalar", "summed", "high", "escape", "local", "branch", "nested"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "group", "{name}");
+    }
+    for name in ["unknown", "ungrouped"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "having", "{name}");
+    }
+}

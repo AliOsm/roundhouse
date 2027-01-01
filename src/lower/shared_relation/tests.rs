@@ -197,3 +197,22 @@ fn copied_fields_must_stay_initialized() {
         assert!(prepare_read(&changed, true).is_err(), "{old}");
     }
 }
+
+#[test]
+fn group_only_folds_symbol_guards_on_a_read_only_list() {
+    for (old, new) in [
+        ("def group_parts!(parts)\n", "def group_parts!(parts)\n      parts << \"x\"\n"),
+        ("def group_parts!(parts)\n", "def group_parts!(parts)\n      parts = []\n"),
+        ("parts.each do |p|\n        @groups", "parts.each do |p|\n        p = \"x\"\n        @groups"),
+        ("@groups << (p.is_a?(Symbol)", "@groups << (p.is_a?(String)"),
+        ("def group_parts!(parts)", "def group_parts!(*parts)"),
+        ("def group_parts!(parts)", "def group_parts!(parts = [:id])"),
+        (r##"p.is_a?(Symbol) ? "#{owner}#{p}" : p.to_s"##,
+         "p.is_a?(Symbol) ? ->(p) { p.is_a?(Symbol) ? 1 : 0 } : nil"),
+    ] {
+        let changed = SOURCE.replacen(old, new, 1);
+        assert_ne!(changed, SOURCE, "{old}");
+        let err = prepare_read(&changed, true).unwrap_err();
+        assert!(err.contains("group_parts!") && err.contains("is_a?"), "{err}");
+    }
+}

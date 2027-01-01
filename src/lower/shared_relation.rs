@@ -207,6 +207,9 @@ fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Resul
             return Err("Relation#substitute_binds: expected read-only scalar binds".into());
         }
     }
+    if m.name.as_str() == "group_parts!" {
+        super::specialize::fold_symbol_iteration(m);
+    }
     let mut facts = Facts::new(m, input);
     let mut removed = None;
     match m.name.as_str() {
@@ -390,6 +393,7 @@ fn prepare_source(source: &str) -> Result<LibraryClass, String> {
 }
 
 const WINDOW: &str = "
+    group group_parts! own_groups from_names_table? having having_args! own_havings
     or or! own_lists take_query_lists copy_symbol_list copy_scope_attributes
     merge_reference_names! reference_names own_references where_clauses common_seeds scope_attributes
     order_sql reorder_sql clear_ordering reordered! limit limit! offset offset! take second find_nth

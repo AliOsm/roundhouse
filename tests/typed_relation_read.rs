@@ -79,6 +79,8 @@ fn check_reads(exports: &str) -> Result<(), String> {
         "none",
         "or",
         "select",
+        "group",
+        "having",
         "sum_integer",
         "minimum",
         "maximum",

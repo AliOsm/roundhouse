@@ -228,6 +228,53 @@ impl Facts {
     }
 }
 
+// For a single read of an Array[Symbol] positional parameter, an each
+// block receives a symbol. Do not carry that fact across any other use
+// of the collection or into a nested binding.
+pub(super) fn fold_symbol_iteration(method: &mut MethodDef) {
+    let Some(Ty::Fn(f)) = &method.signature else { return };
+    let ([param], [arg]) = (method.params.as_slice(), f.params.as_slice()) else { return };
+    if param.rest || param.keyword || param.forwarding || param.default.is_some()
+        || arg.kind != crate::ParamKind::Required
+        || !matches!(&*arg.ty, Ty::Array { elem } if **elem == Ty::Sym)
+        || super::params_permit::assigns_local(&method.body, &param.name)
+    {
+        return;
+    }
+    fn uses(e: &Expr, var: &Symbol) -> usize {
+        let mut count = usize::from(matches!(&*e.node,N::Var{name,..} if name==var));
+        e.node.for_each_child(&mut |c| count += uses(c, var));
+        count
+    }
+    if uses(&method.body, &param.name) != 1 { return; }
+    let N::Seq { exprs } = &mut *method.body.node else { return };
+    for stmt in exprs {
+        if let N::Send { recv: Some(r), method, args, block: Some(block), .. } = &mut *stmt.node
+            && matches!(&*r.node, N::Var{name,..} if *name==param.name)
+            && method.as_str() == "each" && args.is_empty()
+            && let N::Lambda { params, body, .. } = &mut *block.node
+            && let [item] = params.as_slice()
+            && !super::params_permit::assigns_local(body, item)
+        {
+            fold_symbol_guard(body, item);
+        }
+    }
+}
+
+fn fold_symbol_guard(e: &mut Expr, item: &Symbol) {
+    if matches!(&*e.node, N::Lambda { .. } | N::Let { .. }) { return; }
+    if let N::If { cond, then_branch, .. } = &*e.node
+        && let N::Send { recv: Some(r), method, args, block: None, .. } = &*cond.node
+        && matches!(&*r.node, N::Var{name,..} if name==item)
+        && method.as_str()=="is_a?"
+        && matches!(args.as_slice(),[arg] if matches!(&*arg.node,N::Const{path} if matches!(path.as_slice(),[n] if n.as_str()=="Symbol")))
+    {
+        *e = then_branch.clone();
+        return fold_symbol_guard(e, item);
+    }
+    e.node.for_each_child_mut(&mut |child| fold_symbol_guard(child, item));
+}
+
 // A folded guard can leave a whole sequence ending in return.
 fn returns(e: &Expr) -> bool {
     match &*e.node {
