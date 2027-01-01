@@ -1,0 +1,19 @@
+# Closed scalar reads. Only blockless count and zero-argument exists? are exported.
+module ActiveRecord
+  class Relation[M < Base]
+    def limit: (Integer n) -> Relation[M]
+    def offset: (Integer n) -> Relation[M]
+    def count: () -> Integer
+    def where: (String condition, *(Integer | String) args) -> Relation[M]
+    def where_args!: (String condition, Array[Integer | String] args) -> Relation[M]
+    def add_condition: (String condition, Array[Integer | String] args, bool negate) -> bool
+    def substitute_binds: (String sql, Array[Integer | String] args) -> String
+    def bound_text: (Integer | String value) -> String
+    def order_sql: (String fragment) -> Relation[M]
+    def limit!: (Integer n) -> Relation[M]
+    def offset!: (Integer n) -> Relation[M]
+    def find_nth: (Integer index) -> M?
+    def last_n: (Integer n) -> Array[M]
+    def loaded_tail: (Array[M] rows, Integer n) -> Array[M]
+  end
+end

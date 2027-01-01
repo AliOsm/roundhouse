@@ -23,7 +23,10 @@ const CALL: &str = "roundhouse:call";
 pub enum Form {
     NoArgs,
     Map,
+    SymbolMap,
     Bound,
+    Integer,
+    Order,
 }
 
 struct Entry {
@@ -59,14 +62,48 @@ fn map_type(ty: &Ty) -> bool {
         && accepts(key, |t| *t == Ty::Str) && accepts(key, |t| *t == Ty::Sym))
 }
 
-fn literal_map(arg: &Expr) -> bool {
+fn bind_scalar(ty: &Ty) -> bool {
+    match ty {
+        Ty::Int | Ty::Str => true,
+        Ty::Union { variants } => !variants.is_empty() && variants.iter().all(bind_scalar),
+        _ => false,
+    }
+}
+
+fn symbol_map(ty: &Ty) -> bool {
+    matches!(ty, Ty::Hash { key, value } if **key == Ty::Sym && **value == Ty::Untyped)
+}
+
+fn order_type(ty: &Ty) -> bool {
+    let Ty::Array { elem } = ty else { return false };
+    let is_symbol = |t: &Ty| *t == Ty::Sym;
+    accepts(elem, is_symbol) && accepts(elem, |t| {
+        matches!(t, Ty::Hash { key, value } if **key == Ty::Sym && accepts(value, |v| *v == Ty::Sym))
+    })
+}
+
+fn literal_map(arg: &Expr, symbols_only: bool) -> bool {
     let N::Hash { entries, .. } = &*arg.node else {
         return false;
     };
     !entries.is_empty()
         && entries.iter().all(|(key, _)| {
-            matches!(&*key.node, N::Lit { value: Literal::Str { .. } | Literal::Sym { .. } })
+            matches!(&*key.node, N::Lit { value: Literal::Sym { .. } })
+                || (!symbols_only && matches!(&*key.node, N::Lit { value: Literal::Str { .. } }))
         })
+}
+
+// Preserve the column and direction as data. The provider checks the
+// column against its schema and the Ruby library owns identifier quoting.
+fn order_term(arg: &Expr) -> bool {
+    match &*arg.node {
+        N::Lit { value: Literal::Sym { .. } } => true,
+        N::Hash { entries, .. } => matches!(entries.as_slice(), [(key, dir)]
+            if matches!(&*key.node, N::Lit { value: Literal::Sym { .. } })
+            && matches!(&*dir.node, N::Lit { value: Literal::Sym { value } }
+                if matches!(value.as_str(), "asc" | "desc" | "ASC" | "DESC"))),
+        _ => false,
+    }
 }
 
 fn identifier(word: &str) -> bool {
@@ -89,7 +126,7 @@ impl RelationApi {
             // Only a single model parameter is supplied at the call site.
             // A shadowing method variable erases to untyped in ordinary RBS.
             if method.class_arity != 1
-                || sig.block.is_some()
+                || method.required_block
                 || sig.ret.find_type(&|t| matches!(t, Ty::Untyped)).is_some()
             {
                 return Err(invalid());
@@ -106,6 +143,21 @@ impl RelationApi {
             let words: Vec<_> = method.annotation.split_whitespace().collect();
             let (name, marker, form) = match words.as_slice() {
                 [PUBLIC] if params.is_empty() => (message.clone(), None, Form::NoArgs),
+                // A rest argument or an optional block can both be omitted.
+                [PUBLIC, "zero"] if matches!(params, [p] if matches!(p.kind, ParamKind::Block | ParamKind::Rest)) => {
+                    (message.clone(), None, Form::NoArgs)
+                }
+                [PUBLIC, "integer"]
+                    if params.len() == 1 && head.is_some_and(|t| accepts(t, |t| *t == Ty::Int)) =>
+                {
+                    (message.clone(), None, Form::Integer)
+                }
+                [PUBLIC, "order"] if matches!(params, [p] if p.kind == ParamKind::Rest && order_type(&p.ty)) => {
+                    (message.clone(), None, Form::Order)
+                }
+                [PUBLIC, "map"] if params.len() == 1 && head.is_some_and(|t| accepts(t, symbol_map)) => {
+                    (message.clone(), None, Form::SymbolMap)
+                }
                 [PUBLIC, "map"] | [PUBLIC, _, "map"]
                     if (params.len() == 1 || rest)
                         && head.is_some_and(|t| accepts(t, map_type)) =>
@@ -147,18 +199,21 @@ impl RelationApi {
         let N::Send { recv: Some(recv), method, args, block: None, .. } = &*call.node else {
             return None;
         };
-        let form = match args.as_slice() {
-            [] => Form::NoArgs,
-            [arg] if literal_map(arg) => Form::Map,
-            [sql, binds @ ..]
-                if matches!(&*sql.node, N::Lit { value: Literal::Str { .. } })
-                    && binds.iter().all(|arg| arg.ty == Some(Ty::Int)) =>
-            {
-                Form::Bound
-            }
-            _ => return None,
-        };
-        let entry = self.0.iter().find(|e| e.message == *method && e.form == form)?;
+        let entry = self.0.iter().find(|e| {
+            e.message == *method
+                && match (e.form, args.as_slice()) {
+                    (Form::NoArgs, []) => true,
+                    (Form::SymbolMap, [arg]) => literal_map(arg, true),
+                    (Form::Map, [arg]) => literal_map(arg, false),
+                    (Form::Integer, [arg]) => arg.ty == Some(Ty::Int),
+                    (Form::Order, [arg]) => order_term(arg),
+                    (Form::Bound, [sql, binds @ ..]) => {
+                        matches!(&*sql.node, N::Lit { value: Literal::Str { .. } })
+                            && binds.iter().all(|arg| arg.ty.as_ref().is_some_and(bind_scalar))
+                    }
+                    _ => false,
+                }
+        })?;
         let receiver = if let Some(marker) = &entry.marker {
             let N::Send { recv: Some(base), method, args, block: None, .. } = &*recv.node else {
                 return None;
@@ -176,7 +231,7 @@ impl RelationApi {
             marker: entry.marker.as_ref(),
             message: &entry.message,
             name: &entry.name,
-            form,
+            form: entry.form,
             result: entry.result.subst_self(&relation),
         })
     }

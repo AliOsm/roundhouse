@@ -127,7 +127,7 @@ fn an_assignment_or_control_flow_can_invalidate_a_fact() {
 #[test]
 fn reusing_a_probe_name_does_not_remove_a_later_guard() {
     let source = SOURCE.replacen("where!(type: names) unless names.empty?",
-        "where!(type: names) unless names.empty?\n      names = @table\n      @distinct = true unless names.empty?", 1);
+        "where!(type: names) unless names.empty?\n      names = @table\n      @limit = 1 unless names.empty?", 1);
     let relation = prepare_source(&source).unwrap();
     let init = relation.methods().find(|m| m.name.as_str() == "initialize").unwrap();
     let mut guards = 0;
