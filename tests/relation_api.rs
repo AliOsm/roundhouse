@@ -103,9 +103,11 @@ fn no_binding_for_helpers_wrong_shapes_or_nonempty_markers() {
         "rows.where&.not(id: 1)",
         r#"rows.where("id = #{key}")"#,
         r#"rows.where("id = ?", key) { 1 }"#,
-        "rows.order(:id, :title)",
+        "rows.order(:id, key)",
         "rows.order(id: :sideways)",
-        "rows.order(id: :asc, title: :desc)",
+        "rows.order(id: :asc, title: :bad)",
+        "rows.order({})",
+        "rows.reorder(:id, :title, key)",
         "rows.order(key)",
         "rows.limit(:id)",
         "rows.offset(nil)",
@@ -147,6 +149,8 @@ fn incompatible_or_ambiguous_exports_are_rejected() {
         "%a{roundhouse:public order}\n def one: (*Integer) -> M",
         "%a{roundhouse:public integer}\n def one: (String) -> M",
         "%a{roundhouse:public integer}\n def one: (n: Integer) -> M",
+        "%a{roundhouse:public projection}\n def one: (*Integer) -> Array[untyped]",
+        "%a{roundhouse:public projection}\n def one: (*(String | Symbol)) -> untyped",
         "%a{roundhouse:public unknown}\n def one: () -> M",
     ] {
         let source = format!("class ActiveRecord::Relation[M]\n {decl}\nend");
@@ -163,6 +167,9 @@ fn read_shapes_preserve_the_model_until_a_terminal() {
     let api = RelationApi::parse(READS).unwrap();
     let article = ClassId("Article".into());
     for (ruby, ty) in [
+        ("rows.order(:id, :title)", "ActiveRecord::Relation[Article]"),
+        ("rows.reorder(id: :asc, title: :desc)", "ActiveRecord::Relation[Article]"),
+        ("rows.none", "ActiveRecord::Relation[Article]"),
         ("rows.order(:id)", "ActiveRecord::Relation[Article]"),
         ("rows.order(id: :desc)", "ActiveRecord::Relation[Article]"),
         ("rows.limit(key)", "ActiveRecord::Relation[Article]"),

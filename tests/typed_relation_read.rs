@@ -75,6 +75,9 @@ fn check_reads(exports: &str) -> Result<(), String> {
         "limit",
         "offset",
         "order",
+        "reorder",
+        "none",
+        "pluck",
     ];
     assert_eq!(methods.len(), reads.len());
     for name in reads {
@@ -139,6 +142,7 @@ fn check_reads(exports: &str) -> Result<(), String> {
             "initialize" => ("nil", "nil"),
             "model" | "klass" => ("Class", "ActiveRecord::ModelDescriptor[M]"),
             "first" | "take" | "second" | "last" | "find_by" => ("ActiveRecord::Base?", "M?"),
+            "pluck" => ("Array[untyped]", "Array[untyped]"),
             "count" => ("Integer", "Integer"),
             "exists?" => ("bool", "bool"),
             "to_a" => ("Array[ActiveRecord::Base]", "Array[M]"),
