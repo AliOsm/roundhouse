@@ -172,7 +172,9 @@ end
 <div class="model-only"><%= fields model: @item do |f| %><%= f.text_field :code %><% end %></div>
 <div class="scope-only"><%= fields :filter do |f| %><%= f.text_field :q %><% end %></div>
 <div class="str-block"><%= fields(:inline_str) { |f| "hello <tag>" } %></div>
-<div class="int-block"><%= fields(:inline_int) { |f| 42 } %></div>
+<% rh_dropped = 99 %>
+<div class="int-block"><%= fields(:inline_int) { |f| 1 + 1 } %></div>
+<div class="kept-local"><%= rh_dropped %></div>
 "#,
         )
 }
@@ -224,10 +226,14 @@ raise "split_standalone_match failed: #{match_code.map(&:attribute).inspect}" un
 proxy_entries = ErrorProxy.read_forwarded_errors(src)
 raise "proxy.errors.errors failed: #{proxy_entries.map(&:attribute).inspect}" unless proxy_entries.map(&:attribute) == [:code, :note]
 
-# Raw `<<` appends (without ErrorDetail) are preserved by copy! and merge! via private `_error_entries`.
+# Raw `<<` appends (without ErrorDetail) are preserved by copy!, merge!, record-owned errors, and partition.
 raw_src = Item.new(code: "ok")
 raw_src.errors.add(:code, "bad")
 raw_src.errors << "manual failure"
+raw_own_entries = raw_src.raw_error_entries
+raise "record-owned errors.errors dropped raw << message: #{raw_own_entries.map(&:message).inspect}" unless raw_own_entries.map(&:message) == ["bad", "manual failure"]
+raw_code, raw_other = raw_src.split_error_attrs
+raise "record-owned errors.partition dropped raw << message: #{raw_code.inspect} / #{raw_other.inspect}" unless raw_code == [:code] && raw_other == [:base]
 raw_dst = Item.new(code: "ok")
 ErrorHelpers.copy_from(raw_dst, raw_src.errors)
 raise "copy! dropped raw << message: #{raw_dst.errors.full_messages.inspect}" unless raw_dst.errors.full_messages.include?("manual failure") && raw_dst.errors[:code] == ["bad"]
@@ -262,6 +268,7 @@ raise "missing model-only item[code]: #{html}" unless html.include?('name="item[
 raise "missing scope-only filter[q]: #{html}" unless html.include?('name="filter[q]"')
 raise "missing escaped string-returning fields block: #{html}" unless html.include?('<div class="str-block">hello &lt;tag&gt;</div>')
 raise "non-string fields block should render empty: #{html}" unless html.include?('<div class="int-block"></div>')
+raise "non-string fields block must not clobber local named rh_dropped: #{html}" unless html.include?('<div class="kept-local">99</div>')
 
 puts "wave11b_ok"
 "#,
@@ -397,5 +404,96 @@ fn single_db_prevent_writes_and_standalone_errors_refuse_honestly_off_supported_
     assert!(
         nil_errors.iter().any(|e| e.contains("without a scope may be nil")),
         "expected nilable model without scope refusal for fields: {nil_errors:#?}"
+    );
+
+    // Blockless `ActiveModel::Errors#partition` is refused honestly across targets (including Ruby).
+    let mut part_tree: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+    part_tree.insert(
+        PathBuf::from("db/schema.rb"),
+        b"ActiveRecord::Schema.define do\n  create_table \"items\" do |t|\n    t.string \"code\"\n  end\nend\n".to_vec(),
+    );
+    part_tree.insert(
+        PathBuf::from("app/models/application_record.rb"),
+        b"class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n".to_vec(),
+    );
+    part_tree.insert(
+        PathBuf::from("app/models/item.rb"),
+        b"class Item < ApplicationRecord\n  def blockless_partition\n    errors.partition\n  end\nend\n".to_vec(),
+    );
+    let mut part_app = roundhouse::ingest::ingest_app_from_tree(part_tree).expect("ingest");
+    let mut part_diags = roundhouse::session::analyze_and_lower_for(&mut part_app, BuildTarget::Ruby);
+    part_diags.extend(roundhouse::analyze::diagnose(&part_app));
+    roundhouse::session::drop_answered_by_target(&part_app, BuildTarget::Ruby, &mut part_diags);
+    let part_msgs: Vec<String> = part_diags.iter().map(ToString::to_string).collect();
+    assert!(
+        part_msgs.iter().any(|m| m.contains("without a block is not supported")),
+        "expected blockless partition refusal: {part_msgs:#?}"
+    );
+
+    // Non-AR models, AR models overriding `self.current_preventing_writes`, and instance validation conditions
+    // calling an instance `current_preventing_writes` must not be flagged as unsupported AR `current_preventing_writes`.
+    let mut safe_cpw_tree: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+    safe_cpw_tree.insert(
+        PathBuf::from("db/schema.rb"),
+        b"ActiveRecord::Schema.define do\n  create_table \"items\" do |t|\n    t.string \"code\"\n  end\n  create_table \"notes\" do |t|\n    t.string \"body\"\n  end\nend\n".to_vec(),
+    );
+    safe_cpw_tree.insert(
+        PathBuf::from("app/models/application_record.rb"),
+        b"class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n".to_vec(),
+    );
+    safe_cpw_tree.insert(
+        PathBuf::from("app/models/plain_form.rb"),
+        b"class PlainForm\n  include ActiveModel::Model\n  def self.current_preventing_writes\n    false\n  end\n  def self.probe\n    current_preventing_writes\n  end\nend\n".to_vec(),
+    );
+    safe_cpw_tree.insert(
+        PathBuf::from("app/models/item.rb"),
+        b"class Item < ApplicationRecord\n  def self.current_preventing_writes\n    false\n  end\n  def self.probe\n    [current_preventing_writes, PlainForm.current_preventing_writes]\n  end\nend\n".to_vec(),
+    );
+    safe_cpw_tree.insert(
+        PathBuf::from("app/models/note.rb"),
+        b"class Note < ApplicationRecord\n  validates :body, presence: true, if: -> { current_preventing_writes }\n  def current_preventing_writes\n    true\n  end\nend\n".to_vec(),
+    );
+    let mut safe_cpw_app = roundhouse::ingest::ingest_app_from_tree(safe_cpw_tree).expect("ingest");
+    let mut safe_cpw_diags = roundhouse::session::analyze_and_lower(&mut safe_cpw_app);
+    safe_cpw_diags.extend(roundhouse::analyze::diagnose(&safe_cpw_app));
+    let safe_cpw_msgs: Vec<String> = safe_cpw_diags
+        .iter()
+        .filter(|d| d.to_string().contains("current_preventing_writes"))
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        safe_cpw_msgs.is_empty(),
+        "overridden/non-AR/instance current_preventing_writes should not be refused: {safe_cpw_msgs:#?}"
+    );
+
+    // Application-defined `fields` helper yielding a value passed to a partial is not treated as a Rails FormBuilder.
+    let mut helper_fields_tree: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+    helper_fields_tree.insert(
+        PathBuf::from("db/schema.rb"),
+        b"ActiveRecord::Schema.define do\n  create_table \"items\" do |t|\n    t.string \"code\"\n  end\nend\n".to_vec(),
+    );
+    helper_fields_tree.insert(
+        PathBuf::from("app/helpers/application_helper.rb"),
+        b"module ApplicationHelper\n  def fields(&block)\n    yield \"ok\"\n  end\nend\n".to_vec(),
+    );
+    helper_fields_tree.insert(
+        PathBuf::from("app/views/items/_badge.html.erb"),
+        b"<span><%= label %></span>\n".to_vec(),
+    );
+    helper_fields_tree.insert(
+        PathBuf::from("app/views/items/show.html.erb"),
+        b"<%= fields do |label| %><%= render \"items/badge\", label: label %><% end %>\n".to_vec(),
+    );
+    let mut hf_app = roundhouse::ingest::ingest_app_from_tree(helper_fields_tree).expect("ingest");
+    let mut hf_diags = roundhouse::session::analyze_and_lower(&mut hf_app);
+    hf_diags.extend(roundhouse::analyze::diagnose(&hf_app));
+    let hf_msgs: Vec<String> = hf_diags
+        .iter()
+        .filter(|d| d.to_string().contains("FormBuilder"))
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        hf_msgs.is_empty(),
+        "app-defined fields helper should not be refused as FormBuilder: {hf_msgs:#?}"
     );
 }

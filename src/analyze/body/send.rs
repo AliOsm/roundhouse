@@ -2523,6 +2523,7 @@ impl<'a> BodyTyper<'a> {
         if let Some(Ty::Class { id, .. }) = recv_ty {
             if id.0.as_str() == "ActiveModel::Errors"
                 && crate::lower::errors_index::ERROR_ITERATORS.contains(&method.as_str())
+                && (method.as_str() != "partition" || block_ret.is_some())
                 && !self.classes().get(id).is_some_and(|c| c.instance_methods.contains_key(method))
             {
                 let as_array = Ty::Array {

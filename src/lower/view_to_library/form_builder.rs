@@ -4080,9 +4080,21 @@ pub(super) fn emit_formless_fields(span: Span, args: &[Expr], block: &Expr, ctx:
                         },
                     );
                     let dropped = (!literal).then(|| {
+                        let dropped_name = loop {
+                            let n = ctx.temp_seq.get() + 1;
+                            ctx.temp_seq.set(n);
+                            let temp = format!("__rh_fields_dropped_{n}");
+                            if !ctx.is_local(&temp)
+                                && !ctx.assigned_locals.contains(&temp)
+                                && !ctx.nested_assigned_locals.contains(&temp)
+                                && !super::walker::reads_name(&content, &temp)
+                            {
+                                break Symbol::from(temp.as_str());
+                            }
+                        };
                         Expr::new(
                             lspan,
-                            ExprNode::Assign { target: super::LValue::Var { id: VarId(0), name: Symbol::from("rh_dropped") }, value: content },
+                            ExprNode::Assign { target: super::LValue::Var { id: VarId(0), name: dropped_name }, value: content },
                         )
                     });
                     *last.node = ExprNode::Seq { exprs: dropped.into_iter().chain([append]).collect() };

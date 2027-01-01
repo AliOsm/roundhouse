@@ -536,8 +536,10 @@ impl Analyzer {
             // Write-guard scopes on a single database are answered by the
             // Spinel and CRuby runtimes; other targets keep the refusal in
             // `analyze::database_identity` / `analyze::diagnostics`.
-            cls.class_methods.insert(Symbol::from("while_preventing_writes"), Ty::Untyped);
-            cls.class_methods.insert(Symbol::from("current_preventing_writes"), Ty::Bool);
+            if is_ar_model {
+                cls.class_methods.insert(Symbol::from("while_preventing_writes"), Ty::Untyped);
+                cls.class_methods.insert(Symbol::from("current_preventing_writes"), Ty::Bool);
+            }
             // Inherited from Base in a routed app (below); a view's call on the connection class resolves here.
             for (method, ty) in ROUTED_SCOPE_METHODS.iter().filter(|_| app.database_routes.is_some()) {
                 cls.class_methods.insert(Symbol::from(*method), ty.clone());
@@ -11905,7 +11907,7 @@ fn scope_tail_materializing_sibling(
 /// hit the depth cap. Only a chain that terminates in a class with no
 /// superclass at all — `class Search`, `class Opengraph::Location` —
 /// answers NO.
-fn descends_from_active_record(
+pub(super) fn descends_from_active_record(
     start: &ClassId,
     parents: &HashMap<&ClassId, Option<&ClassId>>,
 ) -> bool {

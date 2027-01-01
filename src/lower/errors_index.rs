@@ -97,7 +97,7 @@ fn rewrite_body(
     rewrite(body, keep_to_a, diags);
     rewrite_whole_messages(body);
     read_errors(body, diags);
-    iterate_details(body, self_has_error_details, error_details_owners, diags);
+    iterate_details(body, keep_to_a, self_has_error_details, error_details_owners, diags);
 }
 
 /// What `errors` answers through Enumerable, over its `ActiveModel::Error`s.
@@ -216,11 +216,12 @@ fn reads_again(e: &Expr) -> bool {
 /// `RecordErrors` overlay and refused for other targets.
 fn iterate_details(
     expr: &mut Expr,
+    keep_to_a: bool,
     self_has_error_details: bool,
     error_details_owners: &crate::det::HashSet<String>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    expr.node.for_each_child_mut(&mut |c| iterate_details(c, self_has_error_details, error_details_owners, diags));
+    expr.node.for_each_child_mut(&mut |c| iterate_details(c, keep_to_a, self_has_error_details, error_details_owners, diags));
     let error = crate::ident::ClassId(Symbol::from("ActiveModel::Error"));
     let entry = crate::ident::ClassId(Symbol::from(DETAILS_ENTRY));
     let detail = crate::ident::ClassId(Symbol::from("ActiveRecord::ErrorDetail"));
@@ -240,9 +241,11 @@ fn iterate_details(
         if is_model_errors_read(reader) {
             let ExprNode::Send { recv: owner, .. } = &*reader.node else { unreachable!("an errors reader") };
             if owner_has_details(owner) {
-                let mut details = super::errors_add::error_details(owner.clone(), expr.span);
-                details.ty = expr.ty.clone();
-                *expr = details;
+                if !keep_to_a {
+                    let mut details = super::errors_add::error_details(owner.clone(), expr.span);
+                    details.ty = expr.ty.clone();
+                    *expr = details;
+                }
                 return;
             }
         }
@@ -257,6 +260,19 @@ fn iterate_details(
         }
     }
     if !ERROR_ITERATORS.contains(&method.as_str()) {
+        return;
+    }
+    if method.as_str() == "partition" && block.is_none() {
+        if is_model_errors_read(reader)
+            || matches!(reader.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Errors")
+        {
+            diags.push(Diagnostic::unsupported(
+                expr.span,
+                None,
+                "ActiveModel::Errors#partition",
+                "`ActiveModel::Errors#partition` without a block is not supported",
+            ));
+        }
         return;
     }
     let lowers_reader = is_model_errors_read(reader) && (method.as_str() != "partition" || {
@@ -274,6 +290,11 @@ fn iterate_details(
                 "`ActiveModel::Errors#partition` on a standalone errors value runs on CRuby's runtime only",
             ));
         }
+        return;
+    }
+    // On CRuby, keep `record.errors.partition { ... }` on `RecordErrors` so raw `errors <<` messages
+    // are included alongside `error_details`, matching standalone `ActiveModel::Errors#partition`.
+    if keep_to_a && method.as_str() == "partition" {
         return;
     }
     // Their own answers when blockless are the accumulator's: the count, or whether there is any message.
