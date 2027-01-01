@@ -65,7 +65,7 @@ fn a_strict_rule_raises_its_full_message() {
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn a_strict_rule_raises_its_full_message_on_spinel() {
-    emit_and_run::real_blog().write("app/models/probe.rb", PROBE).run_spinel(ASSERTIONS).assert_passes();
+    emit_and_run::real_blog().write("app/models/probe.rb", PROBE).run_spinel_with_db(ASSERTIONS).assert_passes();
 }
 
 #[test]
