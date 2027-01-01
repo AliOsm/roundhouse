@@ -1275,6 +1275,7 @@ pub(super) fn ingest_model_body_items(
                             message_key: None,
                             message_translation: None,
                             message_proc: None,
+                            strict: None,
                         })
                         .collect()
                 } else {
@@ -1951,6 +1952,7 @@ pub(super) fn ingest_model_body_item(
                         message_key: None,
                         message_translation: None,
                         message_proc: None,
+                        strict: None,
                     },
                     leading_comments,
                     leading_blank_line: false,
@@ -2610,6 +2612,7 @@ pub(super) fn expand_enum_decl(
                         message_key: None,
                         message_translation: None,
                         message_proc: None,
+                        strict: None,
                     },
                     leading_comments: Vec::new(),
                     leading_blank_line: false,
@@ -2744,6 +2747,11 @@ struct ConstTaint<'a> {
     /// not the outer owner being collected.
     ignore_nested_writes: bool,
     nested_scope_depth: usize,
+    /// True during [`ConstTaint::scan_list_changes`]: ignore constant writes,
+    /// compound/path constant writes, and `const_set`/`remove_const` (handled
+    /// separately with recorded-path checks by `record_foreign_rebindings`),
+    /// collecting only mutations and value escapes (plus alias edges).
+    ignore_const_writes: bool,
     /// Constants only an element read lets out (`label = CHANNELS.fetch(c)`,
     /// `CHANNELS[c] << x`): the element may change, the Hash's keys may not
     /// (Ruby freezes a String key and a Symbol never changes), so a key
@@ -3291,6 +3299,7 @@ impl<'a> ConstTaint<'a> {
             boot_unknown_scope_depth: 0,
             ignore_nested_writes: true,
             nested_scope_depth: 0,
+            ignore_const_writes: false,
             element_escapes: Default::default(),
         };
         for stmt in stmts {
@@ -3337,6 +3346,7 @@ impl<'a> ConstTaint<'a> {
             boot_unknown_scope_depth: 0,
             ignore_nested_writes: true,
             nested_scope_depth: 0,
+            ignore_const_writes: false,
             element_escapes: Default::default(),
         };
         fn visit_load_time(scan: &mut ConstTaint, stmts: &[Node<'_>]) {
@@ -3396,6 +3406,7 @@ impl<'a> ConstTaint<'a> {
             boot_unknown_scope_depth: 0,
             ignore_nested_writes: false,
             nested_scope_depth: 0,
+            ignore_const_writes: false,
             element_escapes: Default::default(),
         };
         ruby_prism::Visit::visit(&mut scan, root);
@@ -3472,6 +3483,7 @@ impl<'a> ConstTaint<'a> {
             boot_unknown_scope_depth: 0,
             ignore_nested_writes: false,
             nested_scope_depth: 0,
+            ignore_const_writes: false,
             element_escapes: Default::default(),
         };
         ruby_prism::Visit::visit(&mut scan, root);
@@ -3483,6 +3495,53 @@ impl<'a> ConstTaint<'a> {
         // through is one object, so the caller closes over every boot
         // source's edges together (`EnumConstants::finish`).
         (tainted, rebinding_tainted, aliases, derived)
+    }
+
+    /// Mutations and value escapes in a non-input ignored `lib/` file, without
+    /// treating the file's own constant definitions or `const_set`/`remove_const`
+    /// calls as list mutations (real constant rebindings are checked separately
+    /// against recorded paths by `record_foreign_rebindings`).
+    pub(super) fn scan_list_changes(
+        root: &Node<'_>,
+        namespaces: &'a crate::det::HashSet<String>,
+        value_consts: &'a crate::det::HashSet<String>,
+    ) -> crate::det::HashSet<String> {
+        let value_const_leaves: crate::det::HashSet<String> = value_consts
+            .iter()
+            .map(|name| name.rsplit("::").next().unwrap_or(name).to_string())
+            .collect();
+        let mut scan = ConstTaint {
+            proven_reads: Default::default(),
+            top_level: Default::default(),
+            top_writes: Default::default(),
+            tainted: Default::default(),
+            rebinding_tainted: Default::default(),
+            aliases: Vec::new(),
+            namespace_aliases: Vec::new(),
+            derived: Vec::new(),
+            snapshot_aliases: Vec::new(),
+            snapshot_derived: Vec::new(),
+            reflected: Default::default(),
+            reopened: Default::default(),
+            named_writes: Default::default(),
+            boot_namespaces: Some(namespaces),
+            boot_input_namespaces: Some(namespaces),
+            boot_value_consts: Some(value_consts),
+            boot_value_const_leaves: value_const_leaves,
+            boot_alias_names: None,
+            boot_ancestors: None,
+            boot_nesting: Vec::new(),
+            boot_unknown_scope_depth: 0,
+            ignore_nested_writes: false,
+            nested_scope_depth: 0,
+            ignore_const_writes: true,
+            element_escapes: Default::default(),
+        };
+        ruby_prism::Visit::visit(&mut scan, root);
+        let ConstTaint { mut tainted, aliases, derived, element_escapes, .. } = scan;
+        tainted.extend(element_escapes);
+        Self::alias_closure(&mut tainted, &aliases, &derived);
+        tainted
     }
 
     /// [`Self::alias_closure`] for a caller that collects taints, alias edges,
@@ -3881,6 +3940,12 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint<'_> {
         ruby_prism::visit_singleton_class_node(self, node);
     }
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+        if self.ignore_const_writes {
+            let name = constant_id_str(&node.name()).to_string();
+            self.top_write(name, &node.value());
+            ruby_prism::visit_constant_write_node(self, node);
+            return;
+        }
         if self.ignore_nested_writes && self.nested_scope_depth > 0 {
             let value = make_shareable_value(&node.value()).unwrap_or_else(|| node.value());
             self.escape(&value);
@@ -3897,41 +3962,59 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint<'_> {
         ruby_prism::visit_constant_write_node(self, node);
     }
     fn visit_constant_operator_write_node(&mut self, node: &ruby_prism::ConstantOperatorWriteNode<'pr>) {
-        self.taint(Some(node.name()));
+        if !self.ignore_const_writes {
+            self.taint(Some(node.name()));
+        }
         ruby_prism::visit_constant_operator_write_node(self, node);
     }
     fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
-        self.taint(Some(node.name()));
+        if !self.ignore_const_writes {
+            self.taint(Some(node.name()));
+        }
         ruby_prism::visit_constant_or_write_node(self, node);
     }
     fn visit_constant_and_write_node(&mut self, node: &ruby_prism::ConstantAndWriteNode<'pr>) {
-        self.taint(Some(node.name()));
+        if !self.ignore_const_writes {
+            self.taint(Some(node.name()));
+        }
         ruby_prism::visit_constant_and_write_node(self, node);
     }
     // `A, B = …` and `rescue => A` write through a target node.
     fn visit_constant_target_node(&mut self, node: &ruby_prism::ConstantTargetNode<'pr>) {
-        self.taint(Some(node.name()));
+        if !self.ignore_const_writes {
+            self.taint(Some(node.name()));
+        }
     }
     // `self::NAME = …`, `Widget::NAME << …` and the like: tainted by
     // their last segment, whatever the scope names.
     fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
-        self.taint(node.target().name());
+        if !self.ignore_const_writes {
+            self.taint(node.target().name());
+        }
         ruby_prism::visit_constant_path_write_node(self, node);
     }
     fn visit_constant_path_operator_write_node(&mut self, node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>) {
-        self.taint(node.target().name());
+        if !self.ignore_const_writes {
+            self.taint(node.target().name());
+        }
         ruby_prism::visit_constant_path_operator_write_node(self, node);
     }
     fn visit_constant_path_or_write_node(&mut self, node: &ruby_prism::ConstantPathOrWriteNode<'pr>) {
-        self.taint(node.target().name());
+        if !self.ignore_const_writes {
+            self.taint(node.target().name());
+        }
         ruby_prism::visit_constant_path_or_write_node(self, node);
     }
     fn visit_constant_path_and_write_node(&mut self, node: &ruby_prism::ConstantPathAndWriteNode<'pr>) {
-        self.taint(node.target().name());
+        if !self.ignore_const_writes {
+            self.taint(node.target().name());
+        }
         ruby_prism::visit_constant_path_and_write_node(self, node);
     }
     fn visit_constant_path_target_node(&mut self, node: &ruby_prism::ConstantPathTargetNode<'pr>) {
-        self.taint(node.name());
+        if !self.ignore_const_writes {
+            self.taint(node.name());
+        }
         ruby_prism::visit_constant_path_target_node(self, node);
     }
     // A call outside the read-only set taints the constant its receiver
@@ -3946,7 +4029,9 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint<'_> {
         }
         // `Catalog.const_set(:KINDS, …)`, or a receiverless one in the
         // owner's body: either replaces that name.
-        if let Some(name) = named_constant_write(node).or_else(|| dispatched_named_constant_write(node)) {
+        if !self.ignore_const_writes
+            && let Some(name) = named_constant_write(node).or_else(|| dispatched_named_constant_write(node))
+        {
             self.named_writes.insert(name);
         }
         if let Some(recv) = node.receiver() {
@@ -3996,6 +4081,37 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint<'_> {
             }
         }
         ruby_prism::visit_call_node(self, node);
+    }
+    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+        {
+            self.taint_root(&recv);
+        }
+        ruby_prism::visit_index_operator_write_node(self, node);
+    }
+    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+        {
+            self.taint_root(&recv);
+        }
+        ruby_prism::visit_index_or_write_node(self, node);
+    }
+    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+        {
+            self.taint_root(&recv);
+        }
+        ruby_prism::visit_index_and_write_node(self, node);
+    }
+    fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
+        let recv = node.receiver();
+        if !self.names_boot_namespace(&recv) {
+            self.taint_root(&recv);
+        }
+        ruby_prism::visit_index_target_node(self, node);
     }
     fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
         self.escape(&node.value());
@@ -4275,6 +4391,11 @@ pub(super) struct ClassConsts {
     /// are never read. For `inclusion: { in: NAME.keys }` and
     /// `inclusion: { in: NAME }` (`Hash#include?` is `key?`).
     pub(super) hash_keys: crate::det::HashMap<String, Vec<Literal>>,
+    /// `NAME = { title: 120, body: 500 }.freeze` (or an alias of one):
+    /// strict ASCII-safe literal keys mapped to `Some(i64)` for exact integer
+    /// values and `None` for non-integer values, for `NAME[:key]` and
+    /// `NAME.fetch(:key)` integer subscript folding.
+    pub(super) hash_int_entries: crate::det::HashMap<String, Vec<(Literal, Option<i64>)>>,
     /// `NAME = { K => "a", … }`: folded literal values of an untainted Hash
     /// constant, for `NAME.values` in `enum` and `inclusion:`.
     hash_values: crate::det::HashMap<String, Vec<Literal>>,
@@ -4294,6 +4415,11 @@ pub(super) struct ClassConsts {
     /// (`label = H.fetch(k)`). Kept out of `hash_keys` until `import`
     /// confirms app-wide key taint (and reflection / write counts) agrees.
     element_hash_keys: crate::det::HashMap<String, Vec<Literal>>,
+    /// Frozen Hash integer entries for constants whose only local taint is an
+    /// element read (`limit = MAX_LENGTHS[:title]`). Kept out of
+    /// `hash_int_entries` until `promote_element_hash_keys` / `import_foreign`
+    /// confirms app-wide immutability via `owner_immutable_constant`.
+    pub(super) element_hash_int_entries: crate::det::HashMap<String, Vec<(Literal, Option<i64>)>>,
     /// Lists derived directly from an `element_hash_keys` constant's `.keys`
     /// (`KINDS = DEFAULTS.keys.freeze`), promoted alongside `DEFAULTS` once
     /// `promote_element_hash_keys` verifies app-wide key safety.
@@ -4823,7 +4949,10 @@ impl ClassConsts {
                 if let Some(keys) = self.hash_keys_of(&value) {
                     self.element_hash_keys.insert(name.clone(), keys);
                 } else if let Some((source, keys)) = self.element_keys_list_of(&value) {
-                    self.element_key_lists.insert(name, (source, keys));
+                    self.element_key_lists.insert(name.clone(), (source, keys));
+                }
+                if let Some(entries) = self.frozen_hash_int_entries_of(&value) {
+                    self.element_hash_int_entries.insert(name, entries);
                 }
             }
             return;
@@ -4838,6 +4967,7 @@ impl ClassConsts {
         let list = self.list(&value);
         let range = self.range(&value);
         let keys = self.hash_keys_of(&value);
+        let hash_int_entries = self.frozen_hash_int_entries_of(&value);
         let hvals = self.hash_values_of(&value);
         let hflat = self.hash_flat_values_of(&value);
         let atom = self.atom(&value);
@@ -4879,6 +5009,9 @@ impl ClassConsts {
                 self.frozen_hash_keys.insert(name.clone());
             }
             self.hash_keys.insert(name.clone(), keys);
+        }
+        if let Some(entries) = hash_int_entries {
+            self.hash_int_entries.insert(name.clone(), entries);
         }
         if let Some(vals) = hvals {
             self.hash_values.insert(name.clone(), vals);
@@ -4999,6 +5132,108 @@ impl ClassConsts {
                 && call.receiver().is_some_and(|r| self.hash_keys_of(&r).is_some());
         }
         const_key(node).is_some_and(|key| self.frozen_hash_keys.contains(&key))
+    }
+
+    /// Extract `(key, Option<i64>)` entries from a proven-frozen Hash constant
+    /// initializer: either an alias to a constant already in `self.hash_int_entries`
+    /// or a `<HashNode>.freeze` literal (unwrapping parentheses and redundant
+    /// `.freeze` calls).
+    ///
+    /// Like Roundhouse's existing `Hash#keys`, `Hash#values`, and `Array#include?`
+    /// folds, this assumes core `Hash#[]` and `Hash#fetch` are not globally
+    /// monkey-patched (`class Hash`, `Hash.prepend`/`include`/`class_eval`) or
+    /// altered via Ruby `using` refinements.
+    fn frozen_hash_int_entries_of(&self, node: &Node<'_>) -> Option<Vec<(Literal, Option<i64>)>> {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.frozen_hash_int_entries_of(&inner);
+        }
+        if let Some(key) = const_key(node) {
+            return self.hash_int_entries.get(&key).cloned();
+        }
+        let call = node.as_call_node()?;
+        if constant_id_str(&call.name()) != "freeze"
+            || call.arguments().is_some()
+            || call.block().is_some()
+            || call.is_safe_navigation()
+        {
+            return None;
+        }
+        let mut recv = call.receiver()?;
+        loop {
+            if let Some(inner) = single_parenthesized(&recv) {
+                recv = inner;
+                continue;
+            }
+            if let Some(inner_call) = recv.as_call_node()
+                && constant_id_str(&inner_call.name()) == "freeze"
+                && inner_call.arguments().is_none()
+                && inner_call.block().is_none()
+                && !inner_call.is_safe_navigation()
+            {
+                recv = inner_call.receiver()?;
+                continue;
+            }
+            break;
+        }
+        if let Some(key) = const_key(&recv) {
+            return self.hash_int_entries.get(&key).cloned();
+        }
+        let hash = recv.as_hash_node()?;
+        let mut entries: Vec<(Literal, Option<i64>)> = Vec::new();
+        for element in hash.elements().iter() {
+            let assoc = element.as_assoc_node()?;
+            let key = strict_hash_int_key(&assoc.key())?;
+            let val = self.int_expr(&assoc.value()).and_then(|v| i64::try_from(v).ok());
+            if let Some(existing) = entries.iter_mut().find(|(k, _)| *k == key) {
+                existing.1 = val;
+            } else {
+                entries.push((key, val));
+            }
+        }
+        entries.iter().any(|(_, v)| v.is_some()).then_some(entries)
+    }
+
+    /// Fold `CONST[:key]` and 1-arg blockless `CONST.fetch(:key)` on a
+    /// proven-frozen Hash constant with integer values.
+    ///
+    /// Like Roundhouse's existing `Hash#keys`, `Hash#values`, and `Array#include?`
+    /// folds, this assumes core `Hash#[]` and `Hash#fetch` are not globally
+    /// monkey-patched (`class Hash`, `Hash.prepend`/`include`/`class_eval`) or
+    /// altered via Ruby `using` refinements.
+    fn hash_int_lookup(&self, node: &Node<'_>) -> Option<i64> {
+        let call = node.as_call_node()?;
+        if call.block().is_some() || call.is_safe_navigation() {
+            return None;
+        }
+        if !matches!(constant_id_str(&call.name()), "[]" | "fetch") {
+            return None;
+        }
+        let args: Vec<Node<'_>> = call.arguments()?.arguments().iter().collect();
+        let [arg] = args.as_slice() else { return None };
+        if arg.as_splat_node().is_some() || arg.as_keyword_hash_node().is_some() {
+            return None;
+        }
+        let mut recv = call.receiver()?;
+        loop {
+            if let Some(inner) = single_parenthesized(&recv) {
+                recv = inner;
+                continue;
+            }
+            if let Some(inner_call) = recv.as_call_node()
+                && constant_id_str(&inner_call.name()) == "freeze"
+                && inner_call.arguments().is_none()
+                && inner_call.block().is_none()
+                && !inner_call.is_safe_navigation()
+            {
+                recv = inner_call.receiver()?;
+                continue;
+            }
+            break;
+        }
+        let const_name = const_key(&recv)?;
+        let entries = self.hash_int_entries.get(&const_name)?;
+        let key = strict_hash_int_key(arg)?;
+        entries.iter().find_map(|(k, v)| (*k == key).then_some(*v)).flatten()
     }
     /// A list of literals the class body can fold: an array literal
     /// (`%w[…]`, `%i[…]`, `[…]`) whose every element is a literal, folded atom
@@ -5536,7 +5771,9 @@ impl ClassConsts {
         self.frozen_hash_keys.extend(other.frozen_hash_keys);
         self.ranges.extend(other.ranges);
         self.hash_keys.extend(other.hash_keys);
+        self.hash_int_entries.extend(other.hash_int_entries);
         self.element_hash_keys.extend(other.element_hash_keys);
+        self.element_hash_int_entries.extend(other.element_hash_int_entries);
         self.integers.extend(other.integers);
         self.from_union.extend(other.from_union);
         self.changed_lists.extend(other.changed_lists);
@@ -5598,6 +5835,16 @@ impl ClassConsts {
                 self.lists.insert(name.clone(), keys.clone());
             }
         }
+        for (name, entries) in &self.element_hash_int_entries {
+            if self.hash_int_entries.contains_key(name) {
+                continue;
+            }
+            if let Some((owner, _, _)) = constants.owner_immutable_constant(name, owners)
+                && Some(owner.as_str()) == own
+            {
+                self.hash_int_entries.insert(name.clone(), entries.clone());
+            }
+        }
     }
 
     pub(super) fn import_foreign(&mut self, stmts: &[Node<'_>], constants: &enum_constants::EnumConstants, owners: &[String]) {
@@ -5647,6 +5894,7 @@ impl ClassConsts {
                 || self.lists.contains_key(&key)
                 || self.ranges.contains_key(&key)
                 || self.hash_keys.contains_key(&key)
+                || self.hash_int_entries.contains_key(&key)
                 || self.regexes.contains_key(&key)
                 || self.integers.contains_key(&key)
             {
@@ -5673,6 +5921,9 @@ impl ClassConsts {
                 }
                 if let Some(value) = table.hash_keys.get(&member) {
                     self.hash_keys.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.hash_int_entries.get(&member) {
+                    self.hash_int_entries.insert(key.clone(), value.clone());
                 }
                 if let Some(value) = table.integers.get(&member) {
                     self.integers.insert(key.clone(), *value);
@@ -5730,6 +5981,13 @@ impl ClassConsts {
                     {
                         self.hash_keys.insert(key.clone(), value.clone());
                         self.frozen_hash_keys.insert(key.clone());
+                    }
+                    if let Some(value) = table
+                        .hash_int_entries
+                        .get(&member)
+                        .or_else(|| table.element_hash_int_entries.get(&member))
+                    {
+                        self.hash_int_entries.insert(key.clone(), value.clone());
                     }
                     if let Some(value) = table.ranges.get(&member) {
                         self.ranges.insert(key.clone(), value.clone());
@@ -5990,6 +6248,9 @@ impl ClassConsts {
             if constant_id_str(&call.name()) == "freeze" && call.arguments().is_none() {
                 return self.scalar(&call.receiver()?);
             }
+            if let Some(value) = self.hash_int_lookup(node) {
+                return Some(Literal::Int { value });
+            }
             return None;
         }
         if let Some(s) = string_value(node).or_else(|| symbol_value(node)) {
@@ -6071,6 +6332,9 @@ impl ClassConsts {
         }
         if let Some(key) = const_key(node) {
             return self.integers.get(&key).copied();
+        }
+        if let Some(n) = self.hash_int_lookup(node) {
+            return Some(i128::from(n));
         }
         let call = node.as_call_node()?;
         if call.block().is_some() {
@@ -6187,6 +6451,64 @@ fn mapped_literals(call: &ruby_prism::CallNode<'_>, list: Vec<Literal>) -> Optio
             _ => None,
         })
         .collect()
+}
+
+/// Strict Ruby-`eql?` ASCII-safe literal key helper for frozen Hash constant
+/// integer subscript folding.
+///
+/// Accepts ONLY direct literal atoms (unwrapping parentheses and zero-arg
+/// blockless `.freeze` calls):
+/// - `SymbolNode` / `StringNode`: requires `unescaped().is_ascii()` so keys
+///   hash identically across all ASCII-compatible Ruby encodings (avoiding both
+///   invalid-UTF-8 replacement collisions and `# encoding: binary` vs UTF-8
+///   mismatches across or within files).
+/// - `IntegerNode`, `FloatNode` (`-0.0 == 0.0` in Rust `f64` `PartialEq`,
+///   matching Ruby `eql?`; `Literal::Int` != `Literal::Float`, matching
+///   `1.eql?(1.0) == false`), `TrueNode`, `FalseNode`, `NilNode`.
+///
+/// Refuses everything else — including `CallNode`s like `10.minutes`
+/// (Duration keys must never collapse into Integer keys), `ConstantReadNode` /
+/// `ConstantPathNode` (Class/Module keys), and dynamic expressions.
+fn strict_hash_int_key(node: &Node<'_>) -> Option<Literal> {
+    if let Some(inner) = single_parenthesized(node) {
+        return strict_hash_int_key(&inner);
+    }
+    if let Some(call) = node.as_call_node() {
+        if constant_id_str(&call.name()) == "freeze"
+            && call.arguments().is_none()
+            && call.block().is_none()
+            && !call.is_safe_navigation()
+        {
+            return strict_hash_int_key(&call.receiver()?);
+        }
+        return None;
+    }
+    if let Some(s) = node.as_string_node() {
+        let bytes = s.unescaped();
+        return bytes
+            .is_ascii()
+            .then(|| Literal::Str { value: std::str::from_utf8(bytes).unwrap().to_string() });
+    }
+    if let Some(s) = node.as_symbol_node() {
+        let bytes = s.unescaped();
+        return bytes
+            .is_ascii()
+            .then(|| Literal::Sym { value: Symbol::from(std::str::from_utf8(bytes).unwrap()) });
+    }
+    if let Some(i) = node.as_integer_node() {
+        return Some(Literal::Int { value: super::util::integer_i64(&i.value())? });
+    }
+    if let Some(f) = node.as_float_node() {
+        let value = f.value();
+        return (!value.is_nan()).then_some(Literal::Float { value });
+    }
+    if node.as_true_node().is_some() {
+        return Some(Literal::Bool { value: true });
+    }
+    if node.as_false_node().is_some() {
+        return Some(Literal::Bool { value: false });
+    }
+    node.as_nil_node().is_some().then_some(Literal::Nil)
 }
 
 /// The bare labels of a `%i[…]` / `%w[…]` array (optionally `.freeze`d).
@@ -7557,6 +7879,7 @@ fn unrolled_validations(expr: &Expr) -> Option<Vec<crate::dialect::Validation>> 
                 message_key: None,
                 message_translation: None,
                 message_proc: None,
+                strict: None,
             })
             .collect(),
     )

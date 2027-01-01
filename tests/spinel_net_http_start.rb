@@ -112,12 +112,25 @@ check "finish still closes the session after a failed block restart", !nested_bl
 # and the timeouts; a fractional timeout is rounded up, never shortened.
 options = { ipaddr: nil, use_ssl: false }.merge({ open_timeout: 2, read_timeout: 1.5, write_timeout: 1, max_retries: 0 })
 timeouts = nil
+retries = nil
 res = Net::HTTP.start("widgets.example", 80, nil, options) do |http|
   timeouts = [ http.open_timeout, http.read_timeout ]
+  retries = http.max_retries
   http.request(Net::HTTP::Get.new("/gadget"))
 end
 check "the positional form with an options Hash serves the request", res.body == "gadget body"
 check "the options Hash sets the timeouts", timeouts == [ 2, 2 ]
+check "the options Hash sets max_retries", retries == 0
+
+check "max_retries: is taken as a keyword", Net::HTTP.start("widgets.example", 80, max_retries: 0) { |http| http.max_retries } == 0
+check "max_retries is 1 when it is not given", Net::HTTP.start("widgets.example", 80) { |http| http.max_retries } == 1
+negative = ""
+begin
+  Net::HTTP.start("widgets.example", 80, max_retries: -1) { |http| http }
+rescue ArgumentError => e
+  negative = e.message
+end
+check "a negative max_retries is refused", negative == "max_retries should be non-negative integer number"
 
 proxied = ""
 begin

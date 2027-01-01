@@ -232,6 +232,7 @@ pub(crate) struct Sidecar<'a> {
     declarations: crate::det::HashMap<MethodKey, Declarations>,
     generic_classes: crate::det::HashSet<ClassId>,
     import_arities: Option<&'a mut crate::det::HashMap<ClassId, ImportArity>>,
+    annotations: Option<Box<MethodAnnotations<'a>>>,
     receivers: Option<&'a mut LibraryReceivers>,
 }
 
@@ -297,6 +298,32 @@ pub(crate) fn import_arities(source: &str) -> Result<crate::det::HashMap<ClassId
     let mut out = Sidecar { import_arities: Some(&mut arities), ..Sidecar::default() };
     read_sidecar(source, None, &mut out)?;
     Ok(arities)
+}
+
+/// Collect selected annotations alongside their signatures in the ordinary
+/// sidecar walk, preserving class parameters and lexically scoped aliases.
+pub(crate) struct AnnotatedMethod {
+    pub required_block: bool,
+    pub name: Symbol,
+    pub signature: Ty,
+    pub annotation: String,
+    pub class_arity: usize,
+}
+
+struct MethodAnnotations<'a> {
+    owner: &'a str,
+    tags: &'a [&'a str],
+    seen: crate::det::HashSet<Symbol>,
+    methods: Vec<AnnotatedMethod>,
+}
+
+pub(crate) fn annotated_instance_methods(
+    source: &str, owner: &str, tags: &[&str],
+) -> Result<Vec<AnnotatedMethod>, String> {
+    let annotations = MethodAnnotations { owner, tags, seen: Default::default(), methods: vec![] };
+    let mut out = Sidecar { annotations: Some(Box::new(annotations)), ..Sidecar::default() };
+    read_sidecar(source, None, &mut out)?;
+    Ok(out.annotations.unwrap().methods)
 }
 
 fn read_sidecar(source: &str, side: Option<MethodReceiver>, out: &mut Sidecar<'_>) -> Result<(), String> {
@@ -703,6 +730,32 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
                     let (ty, spelled) = spelled(|| method_signature_ty(binder.as_ref(), &method, receiver, Some(class_name), aliases));
                     let ty = ty?;
                     let on_class = receiver == MethodReceiver::Class;
+                    if let Some(selected) = &mut out.annotations
+                        && class_name == selected.owner
+                    {
+                        if !on_class && !selected.seen.insert(name.clone()) {
+                            return Err(format!("duplicate instance signature for {class_name}#{name}"));
+                        }
+                        for annotation in method.annotations().iter() {
+                            let Node::Annotation(a) = annotation else { continue };
+                            let text = a.string();
+                            let Some(tag) = text.as_str().split_whitespace().next() else { continue };
+                            if !selected.tags.contains(&tag) { continue; }
+                            if !matches!(method.kind(), MethodDefinitionKind::Instance) {
+                                return Err(format!("{tag} requires an instance method: {name}"));
+                            }
+                            let required_block = method.overloads().iter().any(|node| {
+                                matches!(node, Node::MethodDefinitionOverload(o)
+                                    if matches!(o.method_type(), Node::MethodType(t)
+                                        if t.block().is_some_and(|b| b.required())))
+                            });
+                            selected.methods.push(AnnotatedMethod {
+                                required_block,
+                                name: name.clone(), signature: ty.clone(), annotation: text.as_str().into(),
+                                class_arity: binder.as_ref().map_or(0, |b| b.names.len()),
+                            });
+                        }
+                    }
                     if out.receivers.is_some() {
                         let file = out.declarations.entry((class_id.clone(), name.clone())).or_default();
                         if on_class {
@@ -1250,6 +1303,54 @@ pub(crate) fn file_spellings(owner: &ClassId, method: &Symbol, mut spellings: Sp
     });
 }
 
+/// Runs `run` with spellings filed: for an enclosing [`collect_spellings`]
+/// if there is one, otherwise for a collector of its own that drops them.
+pub(crate) fn filing_spellings<T>(run: impl FnOnce() -> T) -> T {
+    if FILED.with(|f| f.borrow().is_some()) { run() } else { collect_spellings(run).0 }
+}
+
+/// Whether a class is written two ways in `spellings` (its entry is empty).
+pub(crate) fn ambiguous(spellings: &Spellings) -> bool {
+    spellings.values().any(|(written, _)| written.is_empty())
+}
+
+/// Whether `spellings` write each class as `owner#method`'s filed ones
+/// do (see [`filing_spellings`] and [`spelled_alike`]).
+pub(crate) fn spelled_as_filed(owner: &ClassId, method: &Symbol, spellings: &Spellings, same_scope: bool) -> bool {
+    FILED.with(|f| {
+        f.borrow().as_ref().is_none_or(|filed| {
+            let earlier = filed.get(owner).and_then(|methods| methods.get(method)).cloned().unwrap_or_default();
+            spelled_alike(&earlier, spellings, same_scope)
+        })
+    })
+}
+
+/// Whether two signatures write each class alike. A relative name
+/// resolves through the lexical scopes around its definition, so it
+/// agrees only when those are the same (`same_scope`): `class A::B; class
+/// C` and `module A; class B::C` open one class, but a `Token` in one may
+/// be `A::B::Token` and in the other `A::Token`. An absolute name
+/// (`::Token`) reads the same from anywhere. Not when either writes a
+/// class two ways.
+pub(crate) fn spelled_alike(a: &Spellings, b: &Spellings, same_scope: bool) -> bool {
+    !ambiguous(a) && !ambiguous(b) && a.len() == b.len()
+        && a.iter().all(|(resolved, (written, _))| {
+            b.get(resolved).is_some_and(|(other, _)| other == written && (same_scope || written.starts_with("::")))
+        })
+}
+
+/// Notes that a signature named a type through an alias, which keeps no
+/// record of how its classes are written: the signature's spellings then
+/// count as [`ambiguous`]. Filed under no class, so no class's own
+/// spelling changes.
+pub(crate) fn note_alias() {
+    READ.with(|r| {
+        if let Some(read) = r.borrow_mut().as_mut() {
+            read.insert(String::new(), (String::new(), false));
+        }
+    });
+}
+
 /// `run`'s value and the spellings of the signatures it read.
 pub fn collect_spellings<T>(run: impl FnOnce() -> T) -> (T, MethodSpellings) {
     let outer = FILED.with(|f| f.replace(Some(MethodSpellings::default())));
@@ -1377,6 +1478,7 @@ fn ty_from_node(node: &Node<'_>, ctx: TyCtx<'_>) -> Result<Ty, String> {
         // declared stays an unread signature, as it always was.
         Node::AliasType(alias) => {
             let written = declared_name(&alias.name());
+            note_alias();
             ctx.aliases
                 .get(&written)
                 .cloned()

@@ -16,13 +16,47 @@ module ActiveRecord
     def _hydrate_all: (String sql) -> Array[M]
   end
 
+  # Only annotated instance methods participate in direct call binding.
+  # "public" names the default form, optionally with a dotted Ruby path.
+  # "call" gives another form of the same method a distinct public name.
   class Relation[M < Base]
     def initialize: (ModelDescriptor[M] model, ?bool scoped) -> void
     def model: () -> ModelDescriptor[M]
     def klass: () -> ModelDescriptor[M]
+    %a{roundhouse:public map}
+    %a{roundhouse:call where_sql bound}
     def where: (?(Hash[String | Symbol, untyped] | String | nil) condition, *untyped args) -> Relation[M]
+    %a{roundhouse:public where.not map}
     def not: (?(Hash[String | Symbol, untyped] | String | nil) condition, *untyped args) -> Relation[M]
+    %a{roundhouse:public}
+    def all: () -> Relation[M]
+    %a{roundhouse:public}
     def to_a: () -> Array[M]
+    %a{roundhouse:public}
     def first: () -> M?
+    %a{roundhouse:public}
+    def take: () -> M?
+    %a{roundhouse:public}
+    def second: () -> M?
+    %a{roundhouse:public}
+    def last: () -> M?
+    %a{roundhouse:public map}
+    def find_by: (Hash[Symbol, untyped] | String | nil conditions) -> M?
+    %a{roundhouse:public zero}
+    def count: () ?{ (M) -> bool } -> Integer
+    %a{roundhouse:public zero}
+    def exists?: (*(Integer | String | Hash[String | Symbol, untyped] | nil | false) conditions) -> bool
+    %a{roundhouse:public integer}
+    def limit: (Integer | Float | String | nil n) -> Relation[M]
+    %a{roundhouse:public integer}
+    def offset: (Integer | String | nil n) -> Relation[M]
+    %a{roundhouse:public order}
+    def order: (*(String | Symbol | Hash[Symbol, Symbol | Hash[Symbol, Symbol]]) parts) -> Relation[M]
+    %a{roundhouse:public order}
+    def reorder: (*(String | Symbol | Hash[Symbol, Symbol | Hash[Symbol, Symbol]]) parts) -> Relation[M]
+    %a{roundhouse:public}
+    def none: () -> Relation[M]
+    %a{roundhouse:public projection}
+    def pluck: (*(String | Symbol | Arel::Nodes::SqlLiteral) cols) -> Array[untyped]
   end
 end

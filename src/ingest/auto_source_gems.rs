@@ -196,9 +196,20 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
         consider(dep, true, true);
     }
     // Not only gems the app names: Bundler requires every direct dependency (including an in-repo engine's), and one that depends on a gem compiled from source can extend it as it loads (devise_invitable's `Devise.add_module :invitable`).
+    // Nor one the app names nowhere, whose Railtie gives the app's requests its methods (rack-user_agent's `request.os`).
+    let mut mixing: crate::det::HashMap<String, bool> = Default::default();
+    let mut mixes_in = |gem: &str| {
+        *mixing.entry(gem.to_string()).or_insert_with(|| {
+            let Some(installed) = lock.version_of(gem).and_then(|v| crate::i18n::gems::installed_gem(vfs, &roots, gem, v)) else { return false };
+            [gem.to_string(), gem.replace('-', "/")]
+                .iter()
+                .filter_map(|entry| vfs.read_to_string(&installed.join("lib").join(format!("{entry}/railtie.rb"))).ok())
+                .any(|text| mixes_into_requests(&text))
+        })
+    };
     let mut extenders: Vec<String> = Vec::new();
     let mut extender_seen: HashSet<String> = HashSet::default();
-    let collect_extenders = |out: &mut BTreeSet<String>,
+    let mut collect_extenders = |out: &mut BTreeSet<String>,
                              extenders: &mut Vec<String>,
                              extender_seen: &mut HashSet<String>,
                              added: &mut Vec<String>| {
@@ -212,7 +223,7 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
                         || app.auto_source_gems.iter().any(|g| g == d)
                 };
                 let depends_on_sourced = lock.spec_deps.get(gem).is_some_and(|deps| deps.iter().any(|d| is_sourced(d)));
-                if !depends_on_sourced || is_sourced(gem) || !matches!(crate::gems::fate_of(gem), GemFate::Unknown) {
+                if !depends_on_sourced && !mixes_in(gem) || is_sourced(gem) || !matches!(crate::gems::fate_of(gem), GemFate::Unknown) {
                     continue;
                 }
                 // Not a development tool or test helper: a deployed app's `Bundler.require` leaves it out, so it extends nothing (#2637).
@@ -352,6 +363,39 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
     }
 
     Candidates { gems: out.into_iter().collect(), extensions: extensions.into_iter().collect(), extenders }
+}
+
+/// Whether a Railtie includes a module into `ActionDispatch::Request` once Rails has loaded it, in the form
+/// `on_load_reopen` carries.
+fn mixes_into_requests(railtie: &str) -> bool {
+    use ruby_prism::Visit;
+
+    #[derive(Default)]
+    struct Includes {
+        in_request: bool,
+        found: bool,
+    }
+    impl<'pr> Visit<'pr> for Includes {
+        fn visit_call_node(&mut self, call: &ruby_prism::CallNode<'pr>) {
+            let receiver = call.receiver().and_then(|r| super::util::constant_path_of(&r));
+            let on_request = receiver.is_some_and(|path| path.iter().filter(|p| !p.is_empty()).map(String::as_str).eq(["ActionDispatch", "Request"]));
+            let name = super::util::constant_id_str(&call.name());
+            if name == "include" && (on_request || self.in_request && call.receiver().is_none()) {
+                self.found = true;
+            }
+            let outer = std::mem::replace(&mut self.in_request, on_request && matches!(name, "class_eval" | "class_exec"));
+            ruby_prism::visit_call_node(self, call);
+            self.in_request = outer;
+        }
+    }
+
+    if !railtie.contains("ActionDispatch::Request") {
+        return false;
+    }
+    let result = ruby_prism::parse(railtie.as_bytes());
+    let mut includes = Includes::default();
+    includes.visit(&result.node());
+    includes.found
 }
 
 /// Extract referenced constant paths and load-time literal `require` features
@@ -862,5 +906,13 @@ mod tests {
         assert_eq!(found.gems, vec!["alpha", "alpha_ext", "alpha_ext2", "beta", "gamma"]);
         assert_eq!(found.extenders, vec!["alpha_ext", "alpha_ext2"]);
     }
-}
 
+    #[test]
+    fn a_railtie_that_mixes_into_requests_is_told_from_one_that_does_not() {
+        let railtie = |body: &str| format!("class Railtie < ::Rails::Railtie\n  initializer \"gem\" do |app|\n    ActiveSupport.on_load(:action_controller) do\n      {body}\n    end\n  end\nend\n");
+        assert!(mixes_into_requests(&railtie("ActionDispatch::Request.class_eval do\n        include Gem::Checker\n      end")));
+        assert!(mixes_into_requests(&railtie("::ActionDispatch::Request.include Gem::Checker")));
+        assert!(!mixes_into_requests(&railtie("include Gem::Helper")));
+        assert!(!mixes_into_requests(&railtie("ActionDispatch::Request.new({})\n      include Gem::Helper")));
+    }
+}

@@ -267,7 +267,8 @@ pub(crate) fn rewrite_node(
     // genuinely reads and a class-side call has nowhere to get, so
     // declining is the honest answer — Rails raises there too, one step
     // later.
-    if !contract.closure.is_empty()
+    if (collection.is_some() && contract.has_kwrest)
+        || !contract.closure.is_empty()
         || contract.extras.iter().any(|e| {
             let key = crate::lower::view_to_library::local_presence_target(e)
                 .unwrap_or_else(|| crate::lower::view_to_library::local_key_of(&contract.extras, e));

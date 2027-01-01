@@ -1766,18 +1766,35 @@ impl<'a> BodyTyper<'a> {
         {
             return None;
         }
-        let ExprNode::StringInterp { parts } = &*recv.node else { return None };
         // An interpolation is a hole that may stand for any text, `::` and "" included, not one constant segment.
         let mut pieces: Vec<Option<String>> = Vec::new();
-        for part in parts {
-            match part {
-                crate::expr::InterpPart::Text { value } => match pieces.last_mut() {
-                    Some(Some(text)) => text.push_str(value),
-                    _ => pieces.push(Some(value.clone())),
-                },
-                crate::expr::InterpPart::Expr { .. } => pieces.push(None),
+        fn read(name: &Expr, pieces: &mut Vec<Option<String>>) {
+            let text = |value: &str, pieces: &mut Vec<Option<String>>| match pieces.last_mut() {
+                Some(Some(text)) => text.push_str(value),
+                _ => pieces.push(Some(value.to_string())),
+            };
+            match &*name.node {
+                ExprNode::StringInterp { parts } => {
+                    for part in parts {
+                        match part {
+                            crate::expr::InterpPart::Text { value } => text(value, pieces),
+                            crate::expr::InterpPart::Expr { .. } => pieces.push(None),
+                        }
+                    }
+                }
+                ExprNode::Lit { value: crate::expr::Literal::Str { value } } => text(value, pieces),
+                ExprNode::Send { recv: Some(left), method, args, block: None, .. } if method.as_str() == "+" && args.len() == 1 => {
+                    read(left, pieces);
+                    read(&args[0], pieces);
+                }
+                _ => pieces.push(None),
             }
         }
+        // Not a lone literal: that name is one constant, which the lookup of a plain literal settles.
+        if !matches!(&*recv.node, ExprNode::StringInterp { .. } | ExprNode::Send { .. }) {
+            return None;
+        }
+        read(recv, &mut pieces);
         if !pieces.iter().any(|p| p.as_ref().is_some_and(|t| t.chars().any(|c| c.is_ascii_alphanumeric()))) {
             return None;
         }
@@ -2427,6 +2444,29 @@ impl<'a> BodyTyper<'a> {
             ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, left, right, .. } if !then_branch => {
                 self.narrow_class_object_readers(left, false, ctx);
                 self.narrow_class_object_readers(right, false, ctx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Where `cond` answered `holds`, a local that said yes to `e.respond_to?(:response)` though nothing `e` can be
+    /// answers it is a value the inference has not seen: untyped, not the class the call would fail on.
+    fn untype_answering_locals(&self, cond: &Expr, holds: bool, ctx: &mut Ctx) {
+        match &*cond.node {
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. } if method.as_str() == "!" && args.is_empty() => {
+                self.untype_answering_locals(r, !holds, ctx);
+            }
+            ExprNode::BoolOp { op, left, right, .. } if holds == matches!(op, crate::expr::BoolOpKind::And) => {
+                self.untype_answering_locals(left, holds, ctx);
+                self.untype_answering_locals(right, holds, ctx);
+            }
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. } if holds && method.as_str() == "respond_to?" => {
+                if let ExprNode::Var { name, .. } = &*r.node
+                    && let Some(ExprNode::Lit { value: Literal::Sym { value: asked } }) = args.first().map(|a| &*a.node)
+                    && ctx.local_bindings.get(name).is_some_and(|ty| self.never_responds(ty, asked))
+                {
+                    ctx.local_bindings.insert(name.clone(), Ty::Untyped);
+                }
             }
             _ => {}
         }
@@ -3336,6 +3376,7 @@ impl<'a> BodyTyper<'a> {
                     }
                     _ => seeded.clone(),
                 };
+                self.untype_answering_locals(left, matches!(op, crate::expr::BoolOpKind::And), &mut right_ctx);
                 // A narrowed `x.attr` stays valid only while `x` is not
                 // rebound or written through between the guard and the use.
                 narrowing::drop_unstable_members(&mut right_ctx, &[&*left, &*right]);
@@ -5368,17 +5409,7 @@ impl<'a> BodyTyper<'a> {
                     None => base.clone(),
                 };
                 self.narrow_class_object_readers(cond, true, &mut then_ctx);
-                // `if e.respond_to?(:response)` where nothing `e` can be answers it: the branch is for a value the
-                // inference has not seen, so `e` is untyped there rather than the class it would fail on.
-                if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*cond.node
-                    && method.as_str() == "respond_to?"
-                    && let ExprNode::Var { name, .. } = &*r.node
-                    && let Some(ExprNode::Lit { value: Literal::Sym { value: asked } }) = args.first().map(|a| &*a.node)
-                    && let Some(ty) = base.local_bindings.get(name)
-                    && self.never_responds(ty, asked)
-                {
-                    then_ctx.local_bindings.insert(name.clone(), Ty::Untyped);
-                }
+                self.untype_answering_locals(cond, true, &mut then_ctx);
                 narrowing::drop_unstable_members(&mut then_ctx, &[&*cond, &*then_branch]);
                 let t = self.analyze_expr(then_branch, &then_ctx);
                 let mut else_ctx = match &pred {
@@ -5386,6 +5417,7 @@ impl<'a> BodyTyper<'a> {
                     None => base.clone(),
                 };
                 self.narrow_class_object_readers(cond, false, &mut else_ctx);
+                self.untype_answering_locals(cond, false, &mut else_ctx);
                 narrowing::drop_unstable_members(&mut else_ctx, &[&*cond, &*else_branch]);
                 let e = self.analyze_expr(else_branch, &else_ctx);
                 // Not joined with the else branch: no value reaches it.
@@ -5394,12 +5426,19 @@ impl<'a> BodyTyper<'a> {
 
             ExprNode::Case { scrutinee, arms } => {
                 self.analyze_expr(scrutinee, ctx);
-                let mut branch_tys = Vec::new();
                 for arm in arms.iter_mut() {
-                    let pred = if let crate::expr::Pattern::Expr { expr: class } = &mut arm.pattern
+                    if let crate::expr::Pattern::Expr { expr: class } = &mut arm.pattern
                         && matches!(&*class.node, ExprNode::Const { .. })
                     {
                         self.analyze_expr(class, ctx);
+                    }
+                }
+                self.drop_redundant_time_with_zone_arms(arms);
+                let mut branch_tys = Vec::new();
+                for arm in arms.iter_mut() {
+                    let pred = if let crate::expr::Pattern::Expr { expr: class } = &arm.pattern
+                        && matches!(&*class.node, ExprNode::Const { .. })
+                    {
                         let reader = |name: &Symbol| self.self_attribute_ty(name, ctx);
                         (self.is_class_object(class, ctx)
                             && !self.owns_operator(class.ty.as_ref(), &Symbol::from("==="), true)).then(|| {
@@ -6194,6 +6233,7 @@ impl<'a> BodyTyper<'a> {
                                 local_ctx = narrowing::apply_narrowing(&local_ctx, &pred, false);
                             }
                             self.narrow_class_object_readers(cond, false, &mut local_ctx);
+                            self.untype_answering_locals(cond, false, &mut local_ctx);
                         }
                         // The mirror image is `unless`, which the ingest
                         // spells `if cond; <nothing>; else <diverge>; end`:
@@ -6210,6 +6250,7 @@ impl<'a> BodyTyper<'a> {
                                 local_ctx = narrowing::apply_narrowing(&local_ctx, &pred, true);
                             }
                             self.narrow_class_object_readers(cond, true, &mut local_ctx);
+                            self.untype_answering_locals(cond, true, &mut local_ctx);
                         }
                     }
                 }
@@ -10505,6 +10546,91 @@ fn time_parse_ty(recv: &Expr, method: &Symbol, args: &[Expr]) -> Option<Ty> {
 }
 
 impl BodyTyper<'_> {
+    /// `when ActiveSupport::TimeWithZone, Time` shares one arm for both names:
+    /// Roundhouse represents zoned times as `Time`, so when `ActiveSupport::TimeWithZone`
+    /// is unmodeled (not an app-defined class) and shares a `when` clause with Ruby's
+    /// `Time` (separated only by pure constant/literal patterns), drop the redundant
+    /// `TimeWithZone` arm so `when Time` handles both without inventing an empty
+    /// `ActiveSupport::TimeWithZone` class. Standalone uses (`is_a?`, a `when` arm of
+    /// its own) remain unresolved errors.
+    fn drop_redundant_time_with_zone_arms(&self, arms: &mut Vec<crate::expr::Arm>) {
+        let is_unmodeled_twz = |arm: &crate::expr::Arm| -> bool {
+            if arm.guard.is_some() {
+                return false;
+            }
+            let crate::expr::Pattern::Expr { expr } = &arm.pattern else {
+                return false;
+            };
+            let ExprNode::Const { path } = &*expr.node else {
+                return false;
+            };
+            if written_class_id(path).0.as_str() != "ActiveSupport::TimeWithZone" {
+                return false;
+            }
+            matches!(expr.ty.as_ref(), Some(Ty::Var { .. }))
+                || (expr.decisions & crate::expr::RESOLVED_CLASS_REF == 0
+                    && matches!(
+                        expr.ty.as_ref(),
+                        Some(Ty::Class { id, args }) if args.is_empty() && id.0.as_str() == "ActiveSupport::TimeWithZone"
+                    )
+                    && !self.classes().contains_key(&ClassId(Symbol::from("ActiveSupport::TimeWithZone"))))
+        };
+        let is_ruby_time = |arm: &crate::expr::Arm| -> bool {
+            if arm.guard.is_some() {
+                return false;
+            }
+            let crate::expr::Pattern::Expr { expr } = &arm.pattern else {
+                return false;
+            };
+            let ExprNode::Const { path } = &*expr.node else {
+                return false;
+            };
+            if written_class_id(path).0.as_str() != "Time" {
+                return false;
+            }
+            crate::expr::ExprCold::diagnostic(&expr.cold).is_none()
+                && matches!(
+                    expr.ty.as_ref(),
+                    Some(Ty::Class { id, args }) if args.is_empty() && id.0.as_str() == "Time"
+                )
+        };
+        let is_pure_pattern = |arm: &crate::expr::Arm| -> bool {
+            match &arm.pattern {
+                crate::expr::Pattern::Lit { .. } => true,
+                crate::expr::Pattern::Expr { expr } => matches!(&*expr.node, ExprNode::Const { .. }),
+                _ => false,
+            }
+        };
+        let same_when_arm = |a: &crate::expr::Arm, b: &crate::expr::Arm| -> bool {
+            a.guard.is_none()
+                && b.guard.is_none()
+                && a.body.span == b.body.span
+                && a.body == b.body
+        };
+
+        let mut drop_indices = Vec::new();
+        for (i, arm) in arms.iter().enumerate() {
+            if !is_unmodeled_twz(arm) {
+                continue;
+            }
+            let has_sibling_time = arms.iter().enumerate().any(|(j, other)| {
+                if j == i || !is_ruby_time(other) || !same_when_arm(arm, other) {
+                    return false;
+                }
+                let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                arms[lo + 1..hi]
+                    .iter()
+                    .all(|mid| same_when_arm(arm, mid) && is_pure_pattern(mid))
+            });
+            if has_sibling_time {
+                drop_indices.push(i);
+            }
+        }
+        for i in drop_indices.into_iter().rev() {
+            arms.remove(i);
+        }
+    }
+
     // A declared constructor can return another class. Only the default
     // Class#new operation promises an instance of the receiving class.
     fn defines_class_method(&self, ty: Option<&Ty>, name: &str) -> bool {

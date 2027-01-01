@@ -32,7 +32,7 @@ pub(super) fn push_validate_method(
     table: Option<&crate::schema::Table>,
     schema: &crate::schema::Schema,
 ) {
-    let model_msgs = Messages(Some(model), None, None, None);
+    let model_msgs = Messages(Some(model), None, None, None, None);
     let mut stmts: Vec<Expr> = Vec::new();
     // The strict targets' uniqueness probes (`adapter_emit::uniqueness`),
     // added beside `validate`, which calls them.
@@ -78,7 +78,7 @@ pub(super) fn push_validate_method(
         match item {
             crate::dialect::ModelBodyItem::Validation { validation: v, .. } => {
                 // The validation's own `message:` replaces every error's default.
-                let msgs = Messages(Some(model), v.message.as_deref(), v.message_key.as_ref().map(|s| s.as_str()), v.message_proc.as_ref());
+                let msgs = Messages(Some(model), v.message.as_deref(), v.message_key.as_ref().map(|s| s.as_str()), v.message_proc.as_ref(), v.strict.as_deref());
                 // Column type from the model's attributes row (when present).
                 // Lets the per-rule generator skip dead `is_a?(Array)` branches
                 // for fields the schema declares as `Str` — tsc narrows
@@ -440,8 +440,13 @@ pub(super) fn push_validate_method(
                             classes: polymorphic_targets.iter().map(|t| t.0.as_str().to_string()).collect(),
                         }
                     };
+                    // A stored zero is a valid key when the slot can hold nil.
+                    let nil_slot = held.as_ref().or_else(|| {
+                        (!*polymorphic && super::associations::nullable_integer_key(table, foreign_key))
+                            .then_some(foreign_key)
+                    });
                     let mut check =
-                        inline_belongs_to_check(model_msgs, name, foreign_key, held.as_ref(), source);
+                        inline_belongs_to_check(model_msgs, name, foreign_key, nil_slot, source);
                     let by_key = imported.then(|| {
                         let mut message = model_msgs.error(foreign_key.as_str(), "required", &Default::default());
                         message.kind = "blank".to_string();
@@ -542,7 +547,7 @@ pub(super) fn push_validate_method(
 fn secure_password_checks(model: &Model, attr: &Symbol) -> Vec<Expr> {
     let mut out = Vec::new();
     let human = model.human_attribute_name(attr.as_str());
-    let msgs = Messages(Some(model), None, None, None);
+    let msgs = Messages(Some(model), None, None, None, None);
     let plain = ivar(attr);
     let digest = ivar(&crate::lower::secure_password::digest_column(model, attr));
     let confirmation = ivar(&Symbol::from(format!("{}_confirmation", attr.as_str())));
@@ -2293,7 +2298,7 @@ fn inline_belongs_to_check(
     msgs: Messages,
     assoc_name: &Symbol,
     foreign_key: &Symbol,
-    held: Option<&Symbol>,
+    nil_slot: Option<&Symbol>,
     source: PresenceSource,
 ) -> Expr {
     let fk_ivar = ivar(foreign_key);
@@ -2312,8 +2317,8 @@ fn inline_belongs_to_check(
     let mut message = msgs.error(assoc_name.as_str(), "required", &Default::default());
     message.kind = "blank".to_string();
     let push_err = errors_push(assoc_name.as_str(), message);
-    // A held key's slot is nil until assigned, so it needs no 0 sentinel.
-    let unset = match held {
+    // Held and nullable integer slots both distinguish nil from zero.
+    let unset = match nil_slot {
         Some(storage) => send(ivar(storage), "nil?", vec![]),
         None => bool_op(BoolOpKind::Or, nil_check, zero_check),
     };
@@ -3658,7 +3663,7 @@ fn strip_persisted_context_fallback(expr: &Expr) -> Expr {
 /// The second field is a validation's own `message:` String, used in
 /// place of each error's default (see [`Messages::error`]).
 /// The last is a Proc `message:`'s body, which stands where the String would.
-pub(crate) struct Messages<'a>(pub(crate) Option<&'a Model>, pub(crate) Option<&'a str>, pub(crate) Option<&'a str>, pub(crate) Option<&'a Expr>);
+pub(crate) struct Messages<'a>(pub(crate) Option<&'a Model>, pub(crate) Option<&'a str>, pub(crate) Option<&'a str>, pub(crate) Option<&'a Expr>, pub(crate) Option<&'a [Symbol]>);
 
 /// Holds a Proc `message:`'s place while the text around it is worked out.
 const PROC_TEXT: &str = "\u{1}message\u{1}";
@@ -3697,6 +3702,7 @@ impl Messages<'_> {
             bare: parts(bare),
             // The others carry `count:`, `value:` or `attribute:` beside the type in Rails' `details`.
             optionless: matches!(kind, "blank" | "present" | "required" | "accepted" | "password_too_long"),
+            strict: self.4.map(<[Symbol]>::to_vec),
         }
     }
 }
@@ -3761,6 +3767,8 @@ pub(crate) struct Message {
     kind: String,
     bare: Expr,
     optionless: bool,
+    /// The class a `strict:` rule raises in place of recording the error.
+    strict: Option<Vec<Symbol>>,
 }
 
 // ── IR helpers ────────────────────────────────────────────────
@@ -3870,7 +3878,13 @@ fn errors_push(attribute: &str, msg: Message) -> Expr {
         },
     );
     let kind = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: msg.kind } });
-    let push = crate::lower::errors_add::attributed_push(send(errors_call, "<<", vec![msg.full]), None, attribute, kind, true, msg.optionless, msg.bare, Span::synthetic());
+    let push = match msg.strict {
+        Some(path) => {
+            let class = Expr::new(Span::synthetic(), ExprNode::Const { path });
+            Expr::new(Span::synthetic(), ExprNode::Raise { value: send(class, "new", vec![msg.full]) })
+        }
+        None => crate::lower::errors_add::attributed_push(send(errors_call, "<<", vec![msg.full]), None, attribute, kind, true, msg.optionless, msg.bare, Span::synthetic()),
+    };
     let Some(proc) = msg.proc else { return push };
     let target = crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from(PROC_LOCAL) };
     seq(vec![Expr::new(Span::synthetic(), ExprNode::Assign { target, value: proc }), push])

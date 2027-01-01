@@ -206,11 +206,11 @@ fn expand_model_bodies(app: &mut App) {
     }
     // Each app class's superclass, as Ruby resolves it from the class's
     // namespace: an STI subclass is a library class below its model.
-    let names: Vec<String> = app
+    let names: crate::det::HashSet<&str> = app
         .models
         .iter()
-        .map(|m| m.name.0.as_str().to_string())
-        .chain(app.library_classes.iter().filter(|c| !c.is_module && c.origin.is_none()).map(|c| c.name.0.as_str().to_string()))
+        .map(|m| m.name.0.as_str())
+        .chain(app.library_classes.iter().filter(|c| !c.is_module && c.origin.is_none()).map(|c| c.name.0.as_str()))
         .collect();
     let written = app
         .models
@@ -224,6 +224,12 @@ fn expand_model_bodies(app: &mut App) {
             Some((class.clone(), ClassId(Symbol::from(found))))
         })
         .collect();
+    let mut declared_by_owner: crate::det::HashMap<&ClassId, Vec<&Symbol>> = Default::default();
+    let mut declared_set: crate::det::HashSet<(&ClassId, &Symbol)> = Default::default();
+    for (owner, name) in &declared {
+        declared_by_owner.entry(owner).or_default().push(name);
+        declared_set.insert((owner, name));
+    }
     // `self.name` and `self.name=` per attribute a class above `class`
     // declares and `class` neither declares nor defines a reader for.
     let readers = |class: &ClassId, defined: &dyn Fn(&Symbol) -> bool| -> Vec<MethodDef> {
@@ -232,7 +238,9 @@ fn expand_model_bodies(app: &mut App) {
         let mut at = Some(parent);
         let mut seen = 0;
         while let Some(above) = at.filter(|_| seen < 32) {
-            inherited.extend(declared.iter().filter(|(owner, _)| owner == above).map(|(_, name)| name));
+            if let Some(names) = declared_by_owner.get(above) {
+                inherited.extend(names.iter().copied());
+            }
             at = parents.get(above);
             seen += 1;
         }
@@ -240,7 +248,7 @@ fn expand_model_bodies(app: &mut App) {
         // Not the reader alone: a write in this class's body (`self.name = …`) then sets an ivar its own setter declares, as Ruby's inherited one does.
         let src: String = inherited
             .iter()
-            .filter(|name| !declared.iter().any(|(owner, own)| owner == class && own == **name) && !defined(name))
+            .filter(|name| !declared_set.contains(&(class, **name)) && !defined(name))
             .map(|name| {
                 let n = name.as_str();
                 format!("{}  def self.{n}=(value)\n    @{w} = true\n    @{n} = value\n  end\n", class_reader(n, Some(&up)), w = self::written(n))
@@ -274,7 +282,26 @@ fn expand_model_bodies(app: &mut App) {
 }
 
 fn expand_hooks(app: &mut App) {
-    let names: Vec<String> = app.library_classes.iter().map(|lc| lc.name.0.as_str().to_string()).collect();
+    let owned_names: crate::det::HashSet<String> = app
+        .library_classes
+        .iter()
+        .map(|lc| lc.name.0.as_str().to_string())
+        .collect();
+    let names: crate::det::HashSet<&str> = owned_names.iter().map(String::as_str).collect();
+    let mut includers_by_module: crate::det::HashMap<String, Vec<usize>> = Default::default();
+    for (i, c) in app.library_classes.iter().enumerate() {
+        if c.is_module || c.origin.is_some() {
+            continue;
+        }
+        for inc in c.includes() {
+            if let Some(resolved) = resolve(&names, inc.0.as_str(), c.name.0.as_str()) {
+                let list = includers_by_module.entry(resolved).or_default();
+                if list.last() != Some(&i) {
+                    list.push(i);
+                }
+            }
+        }
+    }
     for mi in 0..app.library_classes.len() {
         let module = &app.library_classes[mi];
         if !module.is_module || module.origin.is_some() {
@@ -289,20 +316,10 @@ fn expand_hooks(app: &mut App) {
             continue;
         }
         let module_name = module.name.0.as_str().to_string();
-        let includers: Vec<usize> = app
-            .library_classes
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| !c.is_module && c.origin.is_none())
-            .filter(|(_, c)| {
-                c.includes().any(|inc| resolve(&names, inc.0.as_str(), c.name.0.as_str()).as_deref() == Some(module_name.as_str()))
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if includers.is_empty() {
+        let Some(includers) = includers_by_module.get(&module_name) else {
             continue;
-        }
-        for &i in &includers {
+        };
+        for &i in includers {
             // At the include that runs the hook, which the Ruby trees
             // write after them (`emit::ruby::library::hooked_include_position`).
             let lc = &app.library_classes[i];
@@ -643,16 +660,26 @@ fn hook_seeds(base: &Expr, decl: &Decl) -> Vec<Expr> {
 
 /// `name` as written in `scope`'s body, looked up from its nesting
 /// outward (`Redirects` in `Redir::Express` is `Redir::Redirects`).
-fn resolve(names: &[String], name: &str, scope: &str) -> Option<String> {
+fn resolve(names: &crate::det::HashSet<&str>, name: &str, scope: &str) -> Option<String> {
     if let Some(absolute) = name.strip_prefix("::") {
-        return names.iter().any(|n| n == absolute).then(|| absolute.to_string());
+        return names.contains(absolute).then(|| absolute.to_string());
     }
-    let mut prefix: Vec<&str> = scope.split("::").collect();
-    loop {
-        let candidate = if prefix.is_empty() { name.to_string() } else { format!("{}::{name}", prefix.join("::")) };
-        if names.iter().any(|n| *n == candidate) {
-            return Some(candidate);
+    if !scope.is_empty() {
+        let mut cur = scope;
+        let mut candidate = String::with_capacity(scope.len() + 2 + name.len());
+        loop {
+            candidate.clear();
+            candidate.push_str(cur);
+            candidate.push_str("::");
+            candidate.push_str(name);
+            if names.contains(candidate.as_str()) {
+                return Some(candidate);
+            }
+            match cur.rsplit_once("::") {
+                Some((prefix, _)) => cur = prefix,
+                None => break,
+            }
         }
-        prefix.pop()?;
     }
+    names.contains(name).then(|| name.to_string())
 }

@@ -57,12 +57,35 @@ fn check_reads(exports: &str) -> Result<(), String> {
     let class = opening("relation");
     let table = parse_signatures_on(exports, Some(MethodReceiver::Instance))?;
     let methods = table.get(&class.name).ok_or("missing Relation")?;
-    let reads = ["initialize", "model", "klass", "where", "not", "first", "to_a"];
+    let reads = [
+        "initialize",
+        "model",
+        "klass",
+        "where",
+        "not",
+        "all",
+        "first",
+        "to_a",
+        "take",
+        "second",
+        "last",
+        "find_by",
+        "count",
+        "exists?",
+        "limit",
+        "offset",
+        "order",
+        "reorder",
+        "none",
+        "pluck",
+    ];
     assert_eq!(methods.len(), reads.len());
     for name in reads {
         let m = method(&class, name);
         let Some(Ty::Fn(original)) = m.signature.as_ref() else { panic!("{name}") };
-        let Some(Ty::Fn(sig)) = methods.get(&m.name) else { return Err(format!("missing {name}")) };
+        let Some(Ty::Fn(sig)) = methods.get(&m.name) else {
+            return Err(format!("missing {name}"));
+        };
         let ruby: Vec<_> = m
             .params
             .iter()
@@ -91,18 +114,37 @@ fn check_reads(exports: &str) -> Result<(), String> {
             }
             raw.ty = model.ty.clone();
         }
+        let mut block = original.block.clone();
+        if name == "count" {
+            let Some(Ty::Fn(raw)) = block.as_mut().map(std::sync::Arc::make_mut) else {
+                return Err("missing count block".into());
+            };
+            let Some(Ty::Fn(typed)) = sig.block.as_deref() else {
+                return Err("missing typed count block".into());
+            };
+            if print_ty(&raw.params[0].ty) != "ActiveRecord::Base"
+                || print_ty(&typed.params[0].ty) != "M"
+            {
+                return Err("count block parameter".into());
+            }
+            raw.params[0].ty = typed.params[0].ty.clone();
+            expected[0].ty = block.clone().unwrap();
+        }
         if (name != "initialize" && m.visibility != MethodVisibility::Public)
             || sig.params != expected
-            || sig.block != original.block
+            || sig.block != block
             || m.block_param.is_some()
-            || !sig.params.iter().map(|p| &p.kind).eq(&ruby)
+            || !sig.params.iter().filter(|p| p.kind != ParamKind::Block).map(|p| &p.kind).eq(&ruby)
         {
             return Err(format!("arguments of {name}"));
         }
         let (raw, applied) = match name {
             "initialize" => ("nil", "nil"),
             "model" | "klass" => ("Class", "ActiveRecord::ModelDescriptor[M]"),
-            "first" => ("ActiveRecord::Base?", "M?"),
+            "first" | "take" | "second" | "last" | "find_by" => ("ActiveRecord::Base?", "M?"),
+            "pluck" => ("Array[untyped]", "Array[untyped]"),
+            "count" => ("Integer", "Integer"),
+            "exists?" => ("bool", "bool"),
             "to_a" => ("Array[ActiveRecord::Base]", "Array[M]"),
             _ => ("ActiveRecord::Relation", "ActiveRecord::Relation[M]"),
         };

@@ -416,7 +416,7 @@ pub(super) fn is_markup_helper_call(e: &Expr, ctx: &ViewCtx) -> bool {
             if matches!(
                 super::walker::classify_template_helper(method.as_str(), args, *parenthesized, ctx),
                 Some(SelectDate { .. } | LinkTo { .. } | LinkToIf { .. } | ButtonTo { .. } | ContentTag { .. }
-                    | CsrfMetaTags | CspMetaTag | TurboRefreshTag { .. } | StylesheetLinkTag { .. }
+                    | CsrfMetaTags | CspMetaTag | TurboRefreshTag { .. } | StylesheetLinkTag { .. } | AssetTags { .. }
                     | JavascriptImportmapTags { .. } | EngineImportmapTags { .. } | SettledImportmap { .. }
                     | TurboStreamFrom { .. } | ContentForGetter { .. })
             ))
@@ -872,31 +872,19 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         // that one file, and expanding it would be wrong in the
         // direction that is hard to notice (every stylesheet still
         // arrives, just also the others).
+        AssetTags { helper, sources, opts } => {
+            // A group first is all Propshaft writes, whatever stands behind it.
+            if let (&"stylesheet_link_tag", ExprNode::Lit { value: Literal::Sym { value } }) = (helper, &*sources[0].node)
+                && let Some(sheets) = group(value.as_str(), ctx)
+            {
+                return tag_each(helper, &sheets, *opts);
+            }
+            tag_each(helper, sources, *opts)
+        }
         StylesheetLinkTag { name, opts } => {
             if let ExprNode::Lit { value: Literal::Sym { value } } = &*name.node {
-                if !ctx.stylesheets.is_empty()
-                    && !ctx.stylesheets.iter().any(|s| s == value.as_str())
-                {
-                    let mut calls: Vec<Expr> = Vec::new();
-                    for sheet in &ctx.stylesheets {
-                        let mut args = vec![lit_str(sheet.clone())];
-                        if let Some(o) = opts {
-                            args.push((*o).clone());
-                        }
-                        calls.push(view_helpers_call("stylesheet_link_tag", args));
-                    }
-                    // Chain calls with " + \"\\n\" + " so subsequent links
-                    // render flush-left — matches Rails' helper output where
-                    // only the first stylesheet gets the source indent and
-                    // the rest are at column 0. (Same shape as Rails'
-                    // `javascript_importmap_tags` modulepreload list.)
-                    let sep = lit_str("\n".to_string());
-                    let mut chain = calls.remove(0);
-                    for call in calls {
-                        chain = send(Some(chain), "+", vec![sep.clone()], None, false);
-                        chain = send(Some(chain), "+", vec![call], None, false);
-                    }
-                    return Some(chain);
+                if let Some(sheets) = group(value.as_str(), ctx) {
+                    return tag_each("stylesheet_link_tag", &sheets, *opts);
                 }
             }
             let name_expr = match &*name.node {
@@ -917,6 +905,35 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         // append rather than silent-passing through.
         ContentForSetter { .. } => None,
     }
+}
+
+/// The stylesheets a Symbol stands for. Propshaft's groups are two, and an app may have an `all.css` beside them.
+fn group(name: &str, ctx: &ViewCtx) -> Option<Vec<Expr>> {
+    let sheets = match name {
+        "all" if !ctx.every_stylesheet.is_empty() => &ctx.every_stylesheet,
+        "app" if !ctx.every_stylesheet.is_empty() => &ctx.stylesheets,
+        _ if !ctx.every_stylesheet.is_empty() => return None,
+        _ if ctx.stylesheets.iter().any(|s| s == name) => return None,
+        _ => &ctx.stylesheets,
+    };
+    (!sheets.is_empty()).then(|| sheets.iter().map(|sheet| lit_str(sheet.clone())).collect())
+}
+
+/// One tag for each source, joined as Rails joins them: with a newline, so only the first takes the template's indent.
+fn tag_each(helper: &str, sources: &[Expr], opts: Option<&Expr>) -> Option<Expr> {
+    sources
+        .iter()
+        .map(|source| {
+            let source = match &*source.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => lit_str(value.as_str().to_string()),
+                _ => source.clone(),
+            };
+            view_helpers_call(helper, std::iter::once(source).chain(opts.cloned()).collect())
+        })
+        .reduce(|tags, tag| {
+            let line = send(Some(tags), "+", vec![lit_str("\n".to_string())], None, false);
+            send(Some(line), "+", vec![tag], None, false)
+        })
 }
 
 /// Spell the stream name for `turbo_stream_from <streamables…>`. The

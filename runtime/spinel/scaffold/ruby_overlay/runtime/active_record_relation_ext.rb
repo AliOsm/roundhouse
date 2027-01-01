@@ -1319,6 +1319,10 @@ module ActiveRecord
     alias_method :rh_shared_where_args!, :where_args!
 
     def where_args!(condition, args)
+      if condition.is_a?(Array) && args.empty?
+        return self if condition.empty?
+        condition, *args = condition if condition[0].is_a?(String)
+      end
       resolved = resolve_belongs_to_conditions(condition)
       prev = @__rh_cond_resolved
       @__rh_cond_resolved = true
@@ -1332,6 +1336,10 @@ module ActiveRecord
     alias_method :rh_shared_not, :not
 
     def not(condition = nil, *args)
+      if condition.is_a?(Array) && args.empty?
+        return spawn if condition.empty?
+        condition, *args = condition if condition[0].is_a?(String)
+      end
       rh_shared_not(resolve_belongs_to_conditions(condition), *args)
     end
 
@@ -1341,6 +1349,10 @@ module ActiveRecord
     alias_method :rh_shared_add_condition, :add_condition
 
     def add_condition(condition, args, negate)
+      if condition.is_a?(Array) && args.empty?
+        return false if condition.empty?
+        condition, *args = condition if condition[0].is_a?(String)
+      end
       return rh_shared_add_condition(condition, args, negate) if @__rh_cond_resolved
       resolved = resolve_belongs_to_conditions(condition)
       prev = @__rh_cond_resolved
@@ -3457,6 +3469,10 @@ module ActiveRecord
 
     def self.find_each(start: nil, finish: nil, batch_size: 1000, error_on_ignore: nil, order: :asc, &block)
       all.find_each(start: start, finish: finish, batch_size: batch_size, error_on_ignore: error_on_ignore, order: order, &block)
+    end
+
+    def self.unscope_parts(parts)
+      all.unscope_parts(parts)
     end
 
     def self._association_class_name(name)

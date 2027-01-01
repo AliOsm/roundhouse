@@ -122,6 +122,11 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
         return;
     }
 
+    // `fetch_str` counts whole seconds, and 0 of them is no expiry.
+    if args.get(1).and_then(expires_in).is_some_and(|v| matches!(v.ty, Some(Ty::Float)) || matches!(&*v.node, ExprNode::Lit { value: Literal::Float { .. } })) {
+        return;
+    }
+
     let ttl = args.get(1).and_then(expires_in).map(to_i).unwrap_or_else(|| {
         Expr::new(expr.span, ExprNode::Lit { value: Literal::Int { value: 0 } })
     });

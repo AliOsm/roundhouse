@@ -30,6 +30,7 @@ use super::library_class::{
     classify_class_file_with_siblings, ingest_concern_class_method_spans,
     ingest_concern_filters, ingest_concern_included_redefs,
     ingest_concern_model_items_with_constants, ingest_helper_method_names,
+    ingest_helper_method_names_by_module,
     ingest_library_classes, ingest_library_classes_beside, ingest_nested_library_classes,
     ingest_rails_application_singleton_methods,
 };
@@ -980,6 +981,12 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         && (vfs.exists(&dir.join("db/queue_schema.rb")) || primary_schema_has(vfs, dir, named_schema.primary.as_ref(), "solid_queue_jobs")))
         .then(|| super::source_gems::framework_models(vfs, dir, lock.as_ref(), "solid_queue"))
         .flatten();
+    if solid_queue_models.is_none() && has_jobs(vfs, dir) && effective_queue_adapter(vfs, dir).as_deref() == Some("solid_queue") {
+        let detail = "its jobs wait in the process that sends them, not in solid_queue's tables: a restart loses them, and no other process runs them";
+        let mut d = crate::diagnostic::Diagnostic::unsupported(crate::span::Span::synthetic(), None, "solid_queue", detail.to_string());
+        d.severity = crate::diagnostic::Severity::Warning;
+        super::prism::push(d);
+    }
     let solid_queue_root = solid_queue_models.as_ref().and_then(|gem| gem.mount.strip_prefix(dir).ok().map(|m| m.join("app")));
     source_gems.extend(solid_queue_models);
     // Not fatal for an automatic one: the gem stays a reported boundary, as it was.
@@ -1005,6 +1012,8 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         if dumped { primary_schema_has(&factory_vfs, dir, named_schema.primary.as_ref(), "audits") } else { migrated_schema_has(&factory_vfs, dir, "audits") }
     });
     factory_vfs.files.extend(audits);
+    let rows = super::active_hash::model_files(&factory_vfs, dir, lock.as_ref())?;
+    factory_vfs.files.extend(rows);
     let (alias_vfs, file_alias_uses) = super::file_alias::resolve(&factory_vfs, dir, &app_roots(&factory_vfs, dir, &path_gems));
     let vfs = &alias_vfs;
     let engine_config_libs: Vec<PathBuf> = std::iter::once(dir.join("lib")).chain(path_gems.iter().map(|gem| gem.join("lib"))).collect();
@@ -1324,14 +1333,18 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     // package under `lib/`, or in whatever the app adds to its
     // autoload paths. Collected before anything is classified, so a
     // model in either tree resolves against a base in either tree.
+    let mut support_batches: Vec<(String, PathBuf, Vec<PathBuf>)> = Vec::new();
     for sub in support_roots(vfs, dir, &roots, &path_gems, &lib_ignores, &pushed_roots) {
-        let support_dir = dir.join(sub.as_str());
+        let support_dir = dir.join(&sub);
         if !vfs.is_dir(&support_dir) {
             continue;
         }
         let Ok(entries) = read_rb_files(vfs, &support_dir) else { continue };
+        support_batches.push((sub, support_dir, entries));
+    }
+    for (sub, _, entries) in &support_batches {
         for entry in entries {
-            let Ok(source) = vfs.read(&entry) else { continue };
+            let Ok(source) = vfs.read(entry) else { continue };
             table_prefixes.extend(super::model::ingest_table_name_prefixes(
                 &source,
                 &entry.display().to_string(),
@@ -1340,9 +1353,9 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             class_prefixes.extend(super::model::ingest_class_table_prefixes(&source, &entry.display().to_string()));
             model_bases.record(&source, &mut base_pairs);
             model_bases.record_tableless(&source);
-            if sub != "lib" || !ignored_lib_file(&entry) {
+            if sub != "lib" || !ignored_lib_file(entry) {
                 enum_constants.record(&source, &entry.display().to_string());
-                enum_input_files.insert(entry);
+                enum_input_files.insert(entry.clone());
             }
         }
     }
@@ -1351,10 +1364,46 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     for (module, prefix) in isolated_prefixes {
         table_prefixes.entry(module).or_insert(prefix);
     }
+    // Hoist `boot_required_files` so it runs once (avoiding duplicate survey
+    // records) and follow the full transitive require closure from boot files
+    // through all in-app files (including non-ignored autoloaded `lib/`
+    // intermediates) so boot-reachable ignored/out-of-root files stay in
+    // `boot_files` / `boot_taint` rather than being admitted as enum inputs.
+    let root_dirs: Vec<PathBuf> = roots.iter().map(|root| dir.join(root)).collect();
+    let boot_required = boot_required_files(vfs, dir);
+    let mut boot_files = boot_source_files(vfs, dir, &enum_input_files)?;
+    let boot_seeds: Vec<PathBuf> = boot_files.iter().chain(&boot_required).cloned().collect();
+    for entry in walk_required_files(vfs, dir, boot_seeds, &ignored_lib_file, &root_dirs, true) {
+        if !enum_input_files.contains(&entry) {
+            boot_files.push(entry);
+        }
+    }
+    boot_files.sort();
+    boot_files.dedup();
+    let boot_file_set: crate::det::HashSet<PathBuf> = boot_files.iter().cloned().collect();
+    // Ignored `lib/` (and out-of-root) files explicitly required by models or
+    // autoloaded support files load with them and define shared constants
+    // before model DSLs expand. Admit them before `record_boot_files` so boot
+    // initializers observe their namespaces and value constants.
+    let model_required_lib_files = walk_required_files(
+        vfs,
+        dir,
+        enum_input_files.iter().cloned().collect(),
+        &ignored_lib_file,
+        &root_dirs,
+        false,
+    );
+    for entry in model_required_lib_files {
+        if enum_input_files.contains(&entry) || boot_file_set.contains(&entry) {
+            continue;
+        }
+        let Ok(source) = vfs.read(&entry) else { continue };
+        enum_constants.record_required_lib(&source, &entry.display().to_string());
+        enum_input_files.insert(entry);
+    }
     // What runs at boot, before models load and routes are drawn: a
     // constant an initializer appends to, replaces or reassigns has that
     // value when a validation or a constraint reads it, not the input's.
-    let boot_files = boot_source_files(vfs, dir, &enum_input_files)?;
     let mut boot_sources: Vec<(Vec<u8>, String)> = Vec::new();
     for file in &boot_files {
         if let Some(text) = read_or_ledger(vfs, file)? {
@@ -1366,12 +1415,31 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         .map(|(text, path)| (text.as_slice(), path.as_str()))
         .collect();
     enum_constants.record_boot_files(&boot_refs);
+    // Compute the full set of required ignored `lib/` (and out-of-root) files
+    // once and reuse `support_batches`, `boot_required`, and
+    // `required_lib_files` when ingesting library classes below.
+    let mut app_files: Vec<PathBuf> = boot_required.clone();
+    for root in &root_dirs {
+        let Ok(entries) = read_rb_files(vfs, root) else { continue };
+        app_files.extend(entries.into_iter().filter(|entry| {
+            !entry.strip_prefix(root).is_ok_and(|rel| {
+                rel.components().next().is_some_and(|c| c.as_os_str() == "assets" || c.as_os_str() == "javascript")
+            })
+        }));
+    }
+    for (_, _, entries) in &support_batches {
+        app_files.extend(entries.iter().filter(|entry| !ignored_lib_file(entry)).cloned());
+    }
+    if let Ok(all_boot_sources) = boot_source_files(vfs, dir, &crate::det::HashSet::default()) {
+        app_files.extend(all_boot_sources);
+    }
+    let required_lib_files = required_ignored_lib_files(vfs, dir, app_files, &ignored_lib_file);
     // Controllers and helpers are read after the models, too late for a list one of them appends to: a validation has copied it by then.
     let changeable = enum_constants.unfrozen_list_names();
     if !changeable.is_empty() {
-        for root in &roots {
+        for root in &root_dirs {
             for sub in ["controllers", "helpers"] {
-                let tree = dir.join(root).join(sub);
+                let tree = root.join(sub);
                 if !vfs.is_dir(&tree) {
                     continue;
                 }
@@ -1383,6 +1451,25 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                 }
             }
         }
+    }
+    // Non-model-required ignored `lib/` files (e.g. files required only by
+    // controllers or helpers) are not admitted as inputs, but can still mutate
+    // unfrozen lists or rebind existing constants (including frozen ones).
+    // Keep the rebinding scan outside `!changeable.is_empty()` so frozen
+    // constant rebindings are caught even when the app has zero unfrozen lists.
+    for entry in &required_lib_files {
+        if enum_input_files.contains(entry) || boot_file_set.contains(entry) {
+            continue;
+        }
+        let Ok(source) = vfs.read(entry) else { continue };
+        if !changeable.is_empty()
+            && changeable
+                .iter()
+                .any(|name| source.windows(name.len()).any(|at| at == name.as_bytes()))
+        {
+            enum_constants.record_ignored_lib_list_changes(&source, &changeable);
+        }
+        enum_constants.record_foreign_rebindings(&source);
     }
     enum_constants.finish();
     model_bases.resolve_abstract_bases(&enum_constants, &mut base_pairs);
@@ -1399,14 +1486,9 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             model_bases.record_concrete(&source, &entry.display().to_string());
         }
     }
-    for sub in support_roots(vfs, dir, &roots, &path_gems, &lib_ignores, &pushed_roots) {
-        let support_dir = dir.join(sub.as_str());
-        if !vfs.is_dir(&support_dir) {
-            continue;
-        }
-        let Ok(entries) = read_rb_files(vfs, &support_dir) else { continue };
+    for (_, _, entries) in &support_batches {
         for entry in entries {
-            let Ok(source) = vfs.read(&entry) else { continue };
+            let Ok(source) = vfs.read(entry) else { continue };
             model_bases.record_concrete(&source, &entry.display().to_string());
         }
     }
@@ -1642,34 +1724,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     let gem_libs: Vec<PathBuf> = path_gems.iter().map(|gem| gem.join("lib")).collect();
     app.boot_gem_entries = boot_gem_entries(vfs, dir, lock.as_ref(), &path_gems);
     let mut support_seen: crate::det::HashSet<PathBuf> = crate::det::HashSet::default();
-    let boot_required = boot_required_files(vfs, dir);
     let before_rails = required_before_rails(vfs, dir);
-    let mut support_batches: Vec<(String, PathBuf, Vec<PathBuf>)> = Vec::new();
-    for sub in support_roots(vfs, dir, &roots, &path_gems, &lib_ignores, &pushed_roots) {
-        let support_dir = dir.join(&sub);
-        if !vfs.is_dir(&support_dir) {
-            continue;
-        }
-        let Ok(entries) = read_rb_files(vfs, &support_dir) else { continue };
-        support_batches.push((sub, support_dir, entries));
-    }
-    let mut app_files: Vec<PathBuf> = boot_required.clone();
-    for root in &roots {
-        let root = dir.join(root);
-        let Ok(entries) = read_rb_files(vfs, &root) else { continue };
-        app_files.extend(entries.into_iter().filter(|entry| {
-            !entry.strip_prefix(&root).is_ok_and(|rel| {
-                rel.components().next().is_some_and(|c| c.as_os_str() == "assets" || c.as_os_str() == "javascript")
-            })
-        }));
-    }
-    for (_, _, entries) in &support_batches {
-        app_files.extend(entries.iter().filter(|entry| !ignored_lib_file(entry)).cloned());
-    }
-    if let Ok(boot_sources) = boot_source_files(vfs, dir, &crate::det::HashSet::default()) {
-        app_files.extend(boot_sources);
-    }
-    let required_lib_files = required_ignored_lib_files(vfs, dir, app_files, &ignored_lib_file);
     let required_lib_set: crate::det::HashSet<PathBuf> = required_lib_files.iter().cloned().collect();
     // Last, so a file a support root already reached is ingested once.
     support_batches.push((
@@ -1678,6 +1733,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         boot_required.iter().chain(&required_lib_files).cloned().collect(),
     ));
     let mut held_aliases: Vec<super::inherited_alias::Held> = Vec::new();
+    let mut pending_lib_helper_methods: Vec<(crate::ident::ClassId, Vec<crate::ident::Symbol>)> = Vec::new();
     for (sub, support_dir, entries) in support_batches {
         let sub = sub.as_str();
         for entry in entries {
@@ -1968,6 +2024,11 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                         app.concern_included_redefs.entry(id).or_default().push(name);
                     }
                     concern_enums.extend(append_concern_items(&mut app, scan, |_| true));
+                    for (declarer, helper_names) in ingest_helper_method_names_by_module(&source) {
+                        if !helper_names.is_empty() {
+                            pending_lib_helper_methods.push((declarer, helper_names));
+                        }
+                    }
                 }
                 Err(err) => record_library_ingest_failure(&mut app, &path_str, &err),
             }
@@ -3012,6 +3073,102 @@ end
         }
     }
     rename_colliding_struct_bases(&mut app, &initializer_defined);
+    // Register `helper_method` declarations from lib/ and source-gem concerns
+    // (such as Pundit::Authorization's `helper_method :policy, :pundit_user`)
+    // only for modules actually included/prepended into at least one controller
+    // (transitively), so unused gem modules never pollute view-visible helpers.
+    if !pending_lib_helper_methods.is_empty() {
+        let known_modules: crate::det::HashSet<String> = app
+            .library_classes
+            .iter()
+            .map(|lc| lc.name.0.as_str().trim_start_matches("::").to_string())
+            .collect();
+        let push_lexical = |owner: &str, included: &str, queue: &mut Vec<String>| {
+            if let Some(rooted) = included.strip_prefix("::") {
+                queue.push(rooted.to_string());
+                return;
+            }
+            let mut scope = owner.trim_start_matches("::");
+            while !scope.is_empty() {
+                let cand = format!("{scope}::{included}");
+                if known_modules.contains(&cand) {
+                    queue.push(cand);
+                    return;
+                }
+                scope = scope.rsplit_once("::").map_or("", |(prefix, _)| prefix);
+            }
+            queue.push(included.to_string());
+        };
+        let controller_names: crate::det::HashSet<String> = app
+            .controllers
+            .iter()
+            .map(|c| c.name.0.as_str().trim_start_matches("::").to_string())
+            .collect();
+        let mut reachable_modules: crate::det::HashSet<String> = Default::default();
+        let mut queue: Vec<String> = Vec::new();
+        for c in &app.controllers {
+            for item in &c.body {
+                if let crate::dialect::ControllerBodyItem::Unknown { expr, .. } = item
+                    && let crate::expr::ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+                    && matches!(method.as_str(), "include" | "prepend")
+                {
+                    for arg in args {
+                        if let crate::expr::ExprNode::Const { path } = &*arg.node {
+                            let joined: String = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+                            if !joined.is_empty() {
+                                push_lexical(c.name.0.as_str(), &joined, &mut queue);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for m in &app.module_mixins {
+            if controller_names.contains(m.target.as_str().trim_start_matches("::")) {
+                queue.push(m.module.as_str().trim_start_matches("::").to_string());
+            }
+        }
+        while let Some(mod_name) = queue.pop() {
+            if !reachable_modules.insert(mod_name.clone()) {
+                continue;
+            }
+            for lc in app
+                .library_classes
+                .iter()
+                .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == mod_name)
+            {
+                for inc in lc.includes() {
+                    push_lexical(lc.name.0.as_str(), inc.0.as_str(), &mut queue);
+                }
+                for call in lc.calls() {
+                    if let crate::expr::ExprNode::Send { recv: None, method, args, .. } = &*call.node
+                        && method.as_str() == "prepend"
+                    {
+                        for arg in args {
+                            if let crate::expr::ExprNode::Const { path } = &*arg.node {
+                                let joined: String = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+                                if !joined.trim_start_matches("::").is_empty() {
+                                    push_lexical(lc.name.0.as_str(), &joined, &mut queue);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for mixin in app
+                .module_mixins
+                .iter()
+                .filter(|m| m.target.as_str().trim_start_matches("::") == mod_name)
+            {
+                queue.push(mixin.module.as_str().trim_start_matches("::").to_string());
+            }
+        }
+        for (declarer, names) in pending_lib_helper_methods {
+            if reachable_modules.contains(declarer.0.as_str().trim_start_matches("::")) {
+                app.declare_helper_methods(names, &[declarer]);
+            }
+        }
+    }
 
     let mut model_files = Vec::new();
     for root in &roots {
@@ -3091,6 +3248,21 @@ end
             .map(|(text, path)| (text.as_slice(), path.as_str()))
             .collect();
         route_inputs.record_boot_files(&route_boot_refs);
+        let route_changeable = route_inputs.unfrozen_list_names();
+        for entry in &required_lib_files {
+            if enum_input_files.contains(entry) || boot_file_set.contains(entry) {
+                continue;
+            }
+            let Ok(source) = vfs.read(entry) else { continue };
+            if !route_changeable.is_empty()
+                && route_changeable
+                    .iter()
+                    .any(|name| source.windows(name.len()).any(|at| at == name.as_bytes()))
+            {
+                route_inputs.record_ignored_lib_list_changes(&source, &route_changeable);
+            }
+            route_inputs.record_foreign_rebindings(&source);
+        }
         route_inputs.finish();
         let mut drawn = Vec::new();
         let rack_scan = literal_rack_apps(&app, dir, || {
@@ -4183,6 +4355,20 @@ end
     // dropped whole and the method is inferred as before.
     let external_methods: HashSet<_> = app.rbs_signatures.iter()
         .flat_map(|(owner, methods)| methods.keys().map(move |name| (owner.clone(), name.clone()))).collect();
+    // A `sig` in a class-body branch annotates only where the class was
+    // read with its load-time conditionals, from this very file: a model
+    // refuses them, and a refused file holds no class at all, though
+    // another file may open the class. The file must declare the class
+    // itself as a library class: a model file that declares another
+    // class beside the model is read, but not the model's body.
+    let admits_branches: HashSet<crate::ident::ClassId> = app.library_classes.iter()
+        .filter(|class| !class.conditional_definitions.is_empty())
+        .map(|class| class.name.clone())
+        .collect();
+    let read_openings: HashSet<(String, crate::ident::ClassId)> = app.library_class_files.iter()
+        .flat_map(|(path, classes)| classes.iter().map(move |class| (path.clone(), class.clone())))
+        .collect();
+    let mut reads = Vec::new();
     for root in ["app", "lib"] {
         let tree = dir.join(root);
         if !vfs.is_dir(&tree) {
@@ -4191,26 +4377,79 @@ end
         let Ok(entries) = read_rb_files(vfs, &tree) else { continue };
         for entry in entries {
             let Ok(source) = vfs.read(&entry) else { continue };
-            let ((signatures, abstracts), spellings) =
-                crate::rbs::collect_spellings(|| super::sorbet_sig::declarations_for_libraries(&source, Some(&mut receivers)));
-            drop_abstract_stubs(&mut app, &abstracts);
-            for (class_id, methods) in &signatures {
-                let declared = app.rbs_signatures.entry(class_id.clone()).or_default();
-                for (name, ty) in methods {
-                    declared.entry(name.clone()).or_insert_with(|| ty.clone());
+            let (read, spellings) =
+                crate::rbs::collect_spellings(|| super::sorbet_sig::ingest_sorbet_file(&source, Some(&mut receivers)));
+            reads.push((entry.display().to_string(), read, spellings));
+        }
+    }
+    // How many files define each method: a branch's signature holds only
+    // while no other file defines it, since which definition holds then
+    // depends on load order.
+    let mut defining: HashMap<(crate::ident::ClassId, crate::ident::Symbol), usize> = HashMap::default();
+    // And on which sides, across every file: the table keys a signature
+    // by name alone, so a branch's signature for one side would also
+    // type another file's method of that name on the other.
+    let mut sides: HashMap<(crate::ident::ClassId, crate::ident::Symbol), (bool, bool)> = HashMap::default();
+    for (_, read, _) in &reads {
+        for key in &read.defined {
+            *defining.entry(key.clone()).or_default() += 1;
+        }
+        for (key, (instance, singleton)) in &read.sides {
+            let both = sides.entry(key.clone()).or_default();
+            both.0 |= instance;
+            both.1 |= singleton;
+        }
+    }
+    for (path, read, spellings) in reads {
+        let super::sorbet_sig::SorbetDeclarations { mut signatures, abstracts, from_branch, .. } = read;
+        // A signature dropped here leaves the spelling of the one it
+        // would have replaced as it was.
+        let mut dropped: HashSet<(crate::ident::ClassId, crate::ident::Symbol)> = HashSet::default();
+        // A name some file defines on each side keeps no signature at all,
+        // as within one file: a property's or an instance method's would
+        // type another file's class method of that name too.
+        for (owner, methods) in signatures.iter_mut() {
+            methods.retain(|name, _| {
+                let key = (owner.clone(), name.clone());
+                let both = sides.get(&key).is_some_and(|(instance, singleton)| *instance && *singleton);
+                if both {
+                    dropped.insert(key);
                 }
+                !both
+            });
+        }
+        for ((owner, name), branch) in &from_branch {
+            let key = (owner.clone(), name.clone());
+            // Which of two files' definitions holds depends on load order.
+            let shared = defining.get(&key).is_some_and(|files| *files > 1);
+            if shared
+                || !admits_branches.contains(&branch.holder)
+                || !read_openings.contains(&(path.clone(), branch.holder.clone()))
+            {
+                if let Some(methods) = signatures.get_mut(owner) {
+                    methods.remove(name);
+                }
+                dropped.insert(key);
             }
-            // Provenance follows definitions, even when the shared signature
-            // table keeps an earlier seed. Sidecars and façades still win.
-            for (class_id, methods) in spellings {
-                for (name, mut spelled) in methods {
-                    if external_methods.contains(&(class_id.clone(), name.clone())) { continue; }
-                    let current = signatures.get(&class_id).and_then(|m| m.get(&name));
-                    let selected = app.rbs_signatures.get(&class_id).and_then(|m| m.get(&name));
-                    if selected.is_none() { continue; }
-                    if current != selected { spelled.clear(); }
-                    app.rbs_spellings.entry(class_id.clone()).or_default().insert(name, spelled);
-                }
+        }
+        drop_abstract_stubs(&mut app, &abstracts);
+        for (class_id, methods) in &signatures {
+            let declared = app.rbs_signatures.entry(class_id.clone()).or_default();
+            for (name, ty) in methods {
+                declared.entry(name.clone()).or_insert_with(|| ty.clone());
+            }
+        }
+        // Provenance follows definitions, even when the shared signature
+        // table keeps an earlier seed. Sidecars and façades still win.
+        for (class_id, methods) in spellings {
+            for (name, mut spelled) in methods {
+                if external_methods.contains(&(class_id.clone(), name.clone())) { continue; }
+                if dropped.contains(&(class_id.clone(), name.clone())) { continue; }
+                let current = signatures.get(&class_id).and_then(|m| m.get(&name));
+                let selected = app.rbs_signatures.get(&class_id).and_then(|m| m.get(&name));
+                if selected.is_none() { continue; }
+                if current != selected { spelled.clear(); }
+                app.rbs_spellings.entry(class_id.clone()).or_default().insert(name, spelled);
             }
         }
     }
@@ -4299,6 +4538,11 @@ end
         ));
     }
     super::propshaft::ingest(vfs, dir, &mut app)?;
+    app.jbuilder_defaults = super::jbuilder_defaults::read(vfs, dir)?;
+    if app.gem_lock.as_ref().is_some_and(|lock| lock.has("solid_cache")) {
+        let has_table = |name: &str| app.schema.tables.keys().any(|table| table.as_str() == name);
+        app.solid_cache = super::solid_cache::read(vfs, dir, &app.databases, &has_table);
+    }
     // The after_initialize callbacks (read before the source snapshot):
     // applied once every library class exists, so a reopen finds its module.
     super::after_initialize::apply(&mut app, callbacks)?;
@@ -4676,6 +4920,7 @@ end
     // After the splice too: the source association may come from a
     // concern on the through model.
     resolve_through_targets(&mut app);
+    super::through_source_scope::fold(&mut app);
     // `allow_browser` becomes a filter plus the method it runs, on the
     // concern (before the splice carries both to the includer) or on
     // the controller that called it directly.
@@ -4689,7 +4934,9 @@ end
     super::inertia::lower_inertia(&mut app);
     super::vite::lower_vite_tags(&mut app);
     super::rendered_builder::rewrite(&mut app);
+    super::render_object_locals::rewrite(&mut app);
     super::collection_counters::rewrite(&mut app);
+    super::whole_local_assigns::expand(&mut app);
     super::form_record_lists::specialize_view_locals(&mut app);
     super::form_record_lists::specialize(&mut app);
     super::view_defs::lower(&mut app);
@@ -10964,12 +11211,28 @@ fn qualify_model_class_method_ar_calls(app: &mut App, resolver: &crate::analyze:
         let qualify = |expr: &mut Expr| {
             fn walk(
                 expr: &mut Expr,
-                recv: &Expr,
+                model_recv: Option<&Expr>,
                 owner: &crate::ident::ClassId,
                 classes: &crate::det::HashMap<crate::ident::ClassId, crate::analyze::ClassInfo>,
                 resolver: &crate::analyze::ConstResolver,
             ) {
-                expr.node.for_each_child_mut(&mut |c| walk(c, recv, owner, classes, resolver));
+                // The receiver and arguments still run on the caller. Inside
+                // the block, leave implicit calls to the analyzer, which can
+                // resolve the new self (including a receiver held in a local).
+                // Explicit model constants still need finder normalization.
+                if let ExprNode::Send { recv: Some(target), method, args, block: Some(block), .. } = &mut *expr.node
+                    && crate::lower::scope_chain::rebinds_self(method.as_str())
+                    && !matches!(&*target.node, ExprNode::SelfRef)
+                    && matches!(&*block.node, ExprNode::Lambda { .. })
+                {
+                    walk(target, model_recv, owner, classes, resolver);
+                    for arg in args {
+                        walk(arg, model_recv, owner, classes, resolver);
+                    }
+                    walk(block, None, owner, classes, resolver);
+                    return;
+                }
+                expr.node.for_each_child_mut(&mut |c| walk(c, model_recv, owner, classes, resolver));
                 // Do this before query classification: a dynamic finder
                 // must consume the caller's threaded relation too.
                 // Only class-object syntax is proven at ingest. Chained
@@ -10983,9 +11246,15 @@ fn qualify_model_class_method_ar_calls(app: &mut App, resolver: &crate::analyze:
                                 _ => false,
                             }));
                 let class_receiver = finder_send && match &mut *expr.node {
+                    ExprNode::Send { recv: slot @ None, .. } if model_recv.is_none() => {
+                        // Later finder normalization needs a typed receiver.
+                        // Let analysis type self in the block's own context.
+                        *slot = Some(Expr::new(expr.span, ExprNode::SelfRef));
+                        false
+                    }
                     ExprNode::Send { recv: None, .. } => true,
                     ExprNode::Send { recv: Some(r), .. } => match &*r.node {
-                        ExprNode::SelfRef => true,
+                        ExprNode::SelfRef => model_recv.is_some(),
                         ExprNode::Const { path } => {
                             // Constant spelling alone is not ownership:
                             // Category inside Forum can name Forum::Category.
@@ -11003,6 +11272,7 @@ fn qualify_model_class_method_ar_calls(app: &mut App, resolver: &crate::analyze:
                 if class_receiver {
                     crate::lower::arel::normalize_dynamic_finder_send(expr, classes, Some(owner), true);
                 }
+                let Some(recv) = model_recv else { return };
                 let ExprNode::Send { recv: r @ None, method, .. } = &mut *expr.node else {
                     return;
                 };
@@ -11018,7 +11288,7 @@ fn qualify_model_class_method_ar_calls(app: &mut App, resolver: &crate::analyze:
                 }
                 *r = Some(qualified);
             }
-            walk(expr, &recv, &model.name, &classes, resolver);
+            walk(expr, Some(&recv), &model.name, &classes, resolver);
         };
         for item in &mut model.body {
             let ModelBodyItem::Method { method, .. } = item else { continue };
@@ -15963,19 +16233,24 @@ pub(super) fn literal_rails_root_require(call: &ruby_prism::CallNode<'_>) -> Opt
 /// symbolic link. Files under already-walked or non-library roots (`app/`,
 /// non-ignored `lib/`, `config/`, `db/`, `test/`, `spec/`, `vendor/`) are left
 /// to the walks that handle them.
-pub(super) fn required_ignored_lib_files<V: Vfs + ?Sized>(
+fn walk_required_files<V: Vfs + ?Sized>(
     vfs: &V,
     dir: &Path,
-    app_files: Vec<PathBuf>,
+    seeds: Vec<PathBuf>,
     ignored_lib_file: &dyn Fn(&Path) -> bool,
+    extra_excluded_roots: &[PathBuf],
+    traverse_all_in_app: bool,
 ) -> Vec<PathBuf> {
     let lib = dir.join("lib");
     let excluded_roots = ["app", "lib", "config", "db", "test", "spec", "vendor"].map(|name| dir.join(name));
+    let non_app_roots = ["test", "spec", "vendor"].map(|name| dir.join(name));
     let mut out: Vec<PathBuf> = Vec::new();
-    let mut pending = app_files;
+    let mut out_set: crate::det::HashSet<PathBuf> = Default::default();
+    let mut pending = seeds;
     pending.sort();
     pending.dedup();
     let initial_files: crate::det::HashSet<PathBuf> = pending.iter().cloned().collect();
+    let mut visited: crate::det::HashSet<PathBuf> = initial_files.clone();
     while let Some(file) = pending.pop() {
         let Ok(source) = vfs.read(&file) else { continue };
         if !source.windows(7).any(|w| w == b"require") {
@@ -15998,24 +16273,48 @@ pub(super) fn required_ignored_lib_files<V: Vfs + ?Sized>(
             if target.extension().is_none() {
                 target.set_extension("rb");
             }
+            if !target.extension().is_some_and(|e| e == "rb")
+                || !vfs.exists(&target)
+                || vfs.is_dir(&target)
+                || path_has_symlink_component(vfs, dir, &target)
+            {
+                continue;
+            }
             let eligible = ignored_lib_file(&target)
                 || (allow_outside_lib
                     && !initial_files.contains(&target)
-                    && !excluded_roots.iter().any(|root| target.starts_with(root)));
-            if target.extension().is_some_and(|e| e == "rb")
-                && eligible
-                && !out.contains(&target)
-                && vfs.exists(&target)
-                && !vfs.is_dir(&target)
-                && !path_has_symlink_component(vfs, dir, &target)
-            {
+                    && !excluded_roots
+                        .iter()
+                        .chain(extra_excluded_roots.iter())
+                        .any(|root| target.starts_with(root)));
+            if traverse_all_in_app {
+                if !non_app_roots.iter().any(|root| target.starts_with(root)) {
+                    if visited.insert(target.clone()) {
+                        pending.push(target.clone());
+                    }
+                    if eligible && out_set.insert(target.clone()) {
+                        out.push(target);
+                    }
+                }
+            } else if eligible && out_set.insert(target.clone()) {
                 out.push(target.clone());
-                pending.push(target);
+                if visited.insert(target.clone()) {
+                    pending.push(target);
+                }
             }
         }
     }
     out.sort();
     out
+}
+
+pub(super) fn required_ignored_lib_files<V: Vfs + ?Sized>(
+    vfs: &V,
+    dir: &Path,
+    app_files: Vec<PathBuf>,
+    ignored_lib_file: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    walk_required_files(vfs, dir, app_files, ignored_lib_file, &[], false)
 }
 
 /// An app file loads at boot; the gem files it requires load with it.
@@ -21552,6 +21851,19 @@ fn primary_schema_has<V: Vfs + ?Sized>(vfs: &V, dir: &Path, named: Option<&Resul
     super::survey::rewind(marks.0);
     super::prism::rewind(marks.1);
     has
+}
+
+/// Whether `app/jobs` holds a job on the app's adapter, beside the class they share.
+fn has_jobs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
+    let jobs = dir.join("app/jobs");
+    vfs.is_dir(&jobs)
+        && read_rb_files(vfs, &jobs).unwrap_or_default().iter().any(|file| {
+            file.file_name().is_some_and(|name| name != "application_job.rb") && vfs.read(file).is_ok_and(|text| {
+                let has = |needle: &[u8]| text.windows(needle.len()).any(|w| w == needle);
+                // Not one with an adapter of its own: `:inline` and `:test` leave nothing waiting.
+                has(b"def perform") && (!has(b"self.queue_adapter =") || has(b"self.queue_adapter = :solid_queue"))
+            })
+        })
 }
 
 /// Whether the app's own code, or a source gem's, writes `SolidQueue::`, or a call that solid_queue sends to its records.

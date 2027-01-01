@@ -82,6 +82,34 @@ pub(super) fn merge_method(spec: &ParamsSpec) -> MethodDef {
     method
 }
 
+/// `ActionController::Parameters#compact` for the record form of the params
+/// class: a copy without the keys whose value is nil.
+pub(super) fn compact_method(spec: &ParamsSpec) -> MethodDef {
+    let owner = spec.class_id.0.as_str();
+    let nils: String = spec
+        .fields
+        .iter()
+        .map(|field| format!("    nils.push({:?}) if @{}.nil?\n", field.as_str(), super::params::slot_name(field).as_str()))
+        .collect();
+    // The parts of a multiparameter value (`due(1i)`) are keys of their own.
+    let parts = if spec.has_permitted_values() {
+        "    @__rh_permitted_values.each { |key, value| nils.push(key) if value.nil? }\n"
+    } else {
+        ""
+    };
+    // Starts with a name no field has, so that the list is one of Strings.
+    let source = format!("class {owner}\n  def compact\n    nils = [\"\"]\n{nils}{parts}    self.except(*nils)\n  end\nend\n");
+    let signatures = format!(
+        "class {owner}\n  @__rh_permitted_values: Hash[String, Roundhouse::ParamValue]\n  def compact: () -> {owner}\nend\n"
+    );
+    let mut method = crate::runtime_src::parse_library_with_rbs(source.as_bytes(), &signatures, "<params_compact>")
+        .expect("params compact template")
+        .into_iter().flat_map(|class| class.into_methods())
+        .next().expect("params compact method");
+    method.enclosing_class = Some(spec.class_id.0.clone());
+    method
+}
+
 /// [`REQUIRE_METHOD`] for the record form of the params class, whose
 /// `[]` reads the fields.
 pub(super) fn require_method(spec: &ParamsSpec) -> MethodDef {
@@ -273,7 +301,16 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
     self.__rh_values.each do |key, value|
       values[key.to_sym] = value
     end
-    values
+"#);
+        for (field, kind) in &spec.temporal_fields {
+            source.push_str(&format!(
+                "    values[:{field}] = Params.multiparameter_temporal(self.{slot}.to_s, \"{kind}\") if Params.any_of(self.{parts}, [\"{field}\"])\n",
+                slot = super::params::slot_name(field).as_str(),
+                parts = super::params::multiparameter_fields_field().as_str(),
+                field = field.as_str(),
+            ));
+        }
+        source.push_str(r#"    values
   end
 "#);
         signatures.push_str("  def to_attrs: () -> Hash[Symbol, Roundhouse::ParamValue]\n");

@@ -56,4 +56,8 @@ module ActiveModel
       @model
     end
   end
+
+  # What a rule declared with `strict: true` raises, with the error's full message.
+  class StrictValidationFailed < StandardError
+  end
 end

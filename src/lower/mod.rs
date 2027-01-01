@@ -43,9 +43,11 @@ pub mod persistence;
 pub mod controller_to_library;
 pub mod fixture_to_library;
 pub(crate) mod asset_host;
+mod asset_tags;
 mod importmap_map;
 pub(crate) mod importmap_tags;
 pub mod importmap_to_library;
+pub(crate) mod jbuilder_forms;
 pub mod jbuilder_to_library;
 pub mod library_extras;
 pub mod model_to_library;
@@ -185,6 +187,7 @@ pub mod sum_symbol;
 pub mod values_at_splat;
 pub mod request_index;
 pub mod arel_attribute;
+pub mod relation_api;
 pub mod relation_class_calls;
 pub mod exclude_predicate;
 pub mod in_predicate;
@@ -601,8 +604,10 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("view_helper_proxy", &[]),
     ("turbo_stream_forms", &[]),
     ("turbo_assertions", &[]),
+    ("asset_tags", &[]),
     ("importmap_tags", &[]),
     ("importmap_map", &[]),
+    ("jbuilder_forms", &[]),
     ("tag_builder", &["view_helper_proxy"]),
     // Independent rewrites after tag_builder, before kwsplat: one fused
     // controller/library/model walk in `fused::apply_fused_narrow_rewrites`
@@ -1223,10 +1228,15 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("turbo_stream_forms");
     turbo_assertions::apply(app, target);
     ran!("turbo_assertions");
+    diags.extend(asset_tags::apply(app, target));
+    ran!("asset_tags");
     diags.extend(importmap_tags::apply(app));
     ran!("importmap_tags");
     diags.extend(importmap_map::apply(app, target));
     ran!("importmap_map");
+    diags.extend(jbuilder_to_library::built::apply(app, target));
+    jbuilder_forms::apply(app, target);
+    ran!("jbuilder_forms");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));
     ran!("tag_builder");
     crate::timings::phase("post-analyze: fused narrow rewrites", || {
@@ -1329,7 +1339,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("create_rows");
     diags.extend(create_block::apply_create_block_inline_for(app, target.has_runtime_relation()));
     ran!("create_block");
-    diags.extend(params_merge::apply_params_merge_lowering(app));
+    diags.extend(params_merge::apply_params_merge_lowering(app, target));
     ran!("params_merge");
     params_permit::apply_keyed_calls_on_parameters(app);
     ran!("params_keyed_calls");

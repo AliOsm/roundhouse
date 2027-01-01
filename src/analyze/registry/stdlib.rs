@@ -1203,7 +1203,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("get", Ty::Str),
         ("get_response", http_response.clone()),
         ("post_form", http_response.clone()),
+        ("start", Ty::Untyped),
     ], &[
+        ("start", Ty::Untyped),
         // Writers answer the value assigned. `use_ssl=` really is a bool
         // (`uri.scheme == "https"`); the timeouts take whatever the app
         // hands them — campfire assigns an ActiveSupport::Duration — so
@@ -1487,6 +1489,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActiveRecord::SoleRecordExceeded", None),
         // Not `ActiveRecord::Base`: no instance surface is registered there, so `e.record.errors` would still fail.
         ("ActiveModel::UnknownAttributeError", Some(("attribute", Ty::Str))),
+        ("ActiveModel::StrictValidationFailed", None),
         ("ActiveRecord::RecordInvalid", Some(("record", Ty::Untyped))),
         ("ActiveRecord::RecordNotSaved", Some(("record", Ty::Untyped))),
         ("ActiveRecord::RecordNotDestroyed", Some(("record", Ty::Untyped))),
@@ -1628,25 +1631,57 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         &[("new", Ty::Class { id: ClassId(Symbol::from("ActiveSupport::StringInquirer")), args: vec![].into() })],
         &[("local?", Ty::Bool)],
     );
-    // `ActiveRecord::Type::Boolean` is a subclass with the same casting; `deserialize` casts the same way for a boolean.
-    register_stdlib_class(classes, "ActiveRecord::Type::String", &[], &[
-        ("cast", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
-        ("deserialize", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
-    ]);
+    for name in ["ActiveModel::Type::String", "ActiveRecord::Type::String"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+            ("deserialize", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+        ]);
+    }
     // What `Model.type_for_attribute(name)` answers on the ruby family: the column's type name, nil for no column.
     // Not a String for `serialize`: a column without a JSON coder answers the value it was given.
     register_stdlib_class(classes, "ActiveRecord::Type::Value", &[], &[
         ("type", Ty::Union { variants: vec![Ty::Sym, Ty::Nil].into() }),
         ("serialize", Ty::Untyped),
+        ("cast", Ty::Untyped),
+        ("deserialize", Ty::Untyped),
     ]);
-    register_stdlib_class(classes, "ActiveRecord::Type::Integer", &[], &[
-        ("cast", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
-        ("deserialize", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+    register_stdlib_class(classes, "ActiveModel::Type::Value", &[], &[
+        ("cast", Ty::Untyped),
+        ("deserialize", Ty::Untyped),
     ]);
-    register_stdlib_class(classes, "ActiveRecord::Type::DateTime", &[], &[
-        ("cast", Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }),
-        ("deserialize", Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }),
-    ]);
+    register_stdlib_class(classes, "ActiveModel::Type", &[
+        ("lookup", Ty::Class { id: ClassId(Symbol::from("ActiveModel::Type::Value")), args: vec![].into() }),
+    ], &[]);
+    for name in ["ActiveModel::Type::Integer", "ActiveRecord::Type::Integer"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+            ("deserialize", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        ]);
+    }
+    for name in ["ActiveModel::Type::Float", "ActiveRecord::Type::Float"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Union { variants: vec![Ty::Float, Ty::Nil].into() }),
+            ("deserialize", Ty::Union { variants: vec![Ty::Float, Ty::Nil].into() }),
+        ]);
+    }
+    for name in ["ActiveModel::Type::Decimal", "ActiveRecord::Type::Decimal"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Untyped),
+            ("deserialize", Ty::Untyped),
+        ]);
+    }
+    for name in ["ActiveModel::Type::Date", "ActiveRecord::Type::Date"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Untyped),
+            ("deserialize", Ty::Untyped),
+        ]);
+    }
+    for name in ["ActiveModel::Type::DateTime", "ActiveRecord::Type::DateTime"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }),
+            ("deserialize", Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }),
+        ]);
+    }
     for name in ["ActiveModel::Type::Boolean", "ActiveRecord::Type::Boolean"] {
         register_stdlib_class(classes, name, &[], &[
             ("cast", Ty::Union { variants: vec![Ty::Bool, Ty::Nil].into() }),

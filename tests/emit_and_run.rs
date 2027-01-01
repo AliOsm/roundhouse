@@ -819,6 +819,14 @@ mod array_excluding;
 mod array_excluding_runs;
 #[path = "emit_and_run/integer_query_find_by.rs"]
 mod integer_query_find_by;
+#[path = "support/constantize_anywhere_app.rs"]
+mod constantize_anywhere_app;
+#[path = "emit_and_run/constantize_anywhere.rs"]
+mod constantize_anywhere;
+#[path = "support/local_assigns_app.rs"]
+mod local_assigns_app;
+#[path = "emit_and_run/local_assigns.rs"]
+mod local_assigns;
 #[path = "emit_and_run/interpolated_constantize.rs"]
 mod interpolated_constantize;
 #[path = "emit_and_run/multi_constant_calls.rs"]
@@ -867,6 +875,10 @@ mod job_rest_params;
 mod regexp_constants;
 #[path = "emit_and_run/upsert.rs"]
 mod upsert;
+#[path = "support/active_hash_app.rs"]
+mod active_hash_app;
+#[path = "emit_and_run/active_hash.rs"]
+mod active_hash;
 #[path = "support/activerecord_import_app.rs"]
 mod activerecord_import_app;
 #[path = "emit_and_run/activerecord_import.rs"]
@@ -22868,6 +22880,18 @@ mod importmap_map;
 mod asset_host_app;
 #[path = "emit_and_run/asset_host.rs"]
 mod asset_host;
+#[path = "support/jbuilder_forms_app.rs"]
+mod jbuilder_forms_app;
+#[path = "emit_and_run/jbuilder_forms.rs"]
+mod jbuilder_forms;
+#[path = "support/propshaft_tags_app.rs"]
+mod propshaft_tags_app;
+#[path = "emit_and_run/propshaft_tags.rs"]
+mod propshaft_tags;
+#[path = "support/solid_cache_app.rs"]
+mod solid_cache_app;
+#[path = "emit_and_run/solid_cache.rs"]
+mod solid_cache;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]
@@ -23219,6 +23243,10 @@ mod class_eval_string_macro;
 mod primary_key_send;
 #[path = "emit_and_run/send_built_name.rs"]
 mod send_built_name;
+#[path = "support/request_mixin_gem_app.rs"]
+mod request_mixin_gem_app;
+#[path = "emit_and_run/request_mixin_gem.rs"]
+mod request_mixin_gem;
 #[path = "emit_and_run/app_middleware.rs"]
 mod app_middleware;
 #[path = "support/addressable_gem.rs"]
@@ -24359,6 +24387,8 @@ mod render_layout_choice;
 mod route_protocol;
 #[path = "emit_and_run/render_object.rs"]
 mod render_object;
+#[path = "emit_and_run/render_object_dynamic_locals.rs"]
+mod render_object_dynamic_locals;
 #[path = "support/ordered_options_app.rs"]
 mod ordered_options_app;
 #[path = "emit_and_run/ordered_options.rs"]
@@ -24783,6 +24813,8 @@ mod deprecation_assertions;
 mod enqueued_jobs_with;
 #[path = "emit_and_run/execution_context_per_test.rs"]
 mod execution_context_per_test;
+#[path = "emit_and_run/validates_strict.rs"]
+mod validates_strict;
 #[path = "emit_and_run/setup_block_next_and_condition.rs"]
 mod setup_block_next_and_condition;
 #[path = "emit_and_run/included_setup_block_self.rs"]
@@ -25459,6 +25491,30 @@ mod class_variable_beside_class_attribute;
 mod route_files_contract;
 #[path = "emit_and_run/route_files.rs"]
 mod route_files;
+#[path = "support/helper_form_record_app.rs"]
+mod helper_form_record_app;
+#[path = "emit_and_run/helper_form_record.rs"]
+mod helper_form_record;
+#[path = "support/written_partial_names_app.rs"]
+mod written_partial_names_app;
+#[path = "emit_and_run/written_partial_names.rs"]
+mod written_partial_names;
+#[path = "support/field_of_many_columns_app.rs"]
+mod field_of_many_columns_app;
+#[path = "emit_and_run/field_of_many_columns.rs"]
+mod field_of_many_columns;
+#[path = "support/through_scopes_app.rs"]
+mod through_scopes_app;
+#[path = "emit_and_run/through_scopes.rs"]
+mod through_scopes;
+#[path = "support/class_comparison_app.rs"]
+mod class_comparison_app;
+#[path = "emit_and_run/class_comparison.rs"]
+mod class_comparison;
+#[path = "support/respond_to_guards_app.rs"]
+mod respond_to_guards_app;
+#[path = "emit_and_run/respond_to_guards.rs"]
+mod respond_to_guards;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "emit_and_run/marked_for_destruction.rs"]
@@ -26083,6 +26139,14 @@ mod permit_constants;
 mod variant_templates_app;
 #[path = "emit_and_run/variant_templates.rs"]
 mod variant_templates;
+#[path = "support/delegate_class_app.rs"]
+mod delegate_class_app;
+#[path = "emit_and_run/delegate_class.rs"]
+mod delegate_class;
+#[path = "support/reopened_mixins_app.rs"]
+mod reopened_mixins_app;
+#[path = "emit_and_run/reopened_mixins.rs"]
+mod reopened_mixins;
 #[path = "support/controller_response_forms_app.rs"]
 mod controller_response_forms_app;
 #[path = "emit_and_run/controller_response_forms.rs"]
@@ -26099,6 +26163,10 @@ mod read_local_names;
 
 #[path = "emit_and_run/argument_packets.rs"]
 mod argument_packets;
+#[path = "emit_and_run/frozen_hash_int_subscripts.rs"]
+mod frozen_hash_int_subscripts;
+#[path = "emit_and_run/enum_constants_required_ignored_lib.rs"]
+mod enum_constants_required_ignored_lib;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]

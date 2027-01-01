@@ -12,9 +12,9 @@
 //! server, `ActionDispatch::RequestId`, the session), just before the
 //! routes. Only `use` with the class alone is read, and the two places
 //! the emitted stack has an edge for: `insert_after
-//! ActionDispatch::RequestId` (its first) and `insert_before
-//! ActionDispatch::Flash` (past the session, ahead of every `use`); a
-//! middleware given arguments or placed anywhere else is reported as
+//! ActionDispatch::RequestId` (its first), and before or after one of
+//! Rails' own past the session ([`PAST_SESSION`]), ahead of every `use`;
+//! a middleware given arguments or placed anywhere else is reported as
 //! unsupported instead of left out.
 
 use crate::det::HashSet;
@@ -60,12 +60,25 @@ struct Use {
 enum Place {
     /// `insert_after ActionDispatch::RequestId, K`: the stack's first.
     Front,
-    /// `insert_before ActionDispatch::Flash, K` (message_bus's): past the session, ahead of every `use`d one, which
-    /// Rails appends after Flash.
-    BeforeFlash,
+    /// Right before, or right after, the one of [`PAST_SESSION`] at this place (message_bus's `insert_before
+    /// ActionDispatch::Flash`, rack-user_agent's `insert_after Rack::Head`).
+    Before(usize),
+    After(usize),
     /// `use K`: appended.
     End,
 }
+
+/// Rails' own middlewares past the session, outermost first (railties 8.1.4 `default_middleware_stack`). The emitted stack
+/// keeps none of them as a middleware, so each is only a place among the gems' own.
+const PAST_SESSION: &[&str] = &[
+    "ActionDispatch::Flash",
+    "ActionDispatch::ContentSecurityPolicy::Middleware",
+    "ActionDispatch::PermissionsPolicy::Middleware",
+    "Rack::Head",
+    "Rack::ConditionalGet",
+    "Rack::ETag",
+    "Rack::TempfileReaper",
+];
 
 pub(super) struct MiddlewareLoop {
     pub collection: Expr,
@@ -221,11 +234,19 @@ pub(super) fn read<V: Vfs + ?Sized>(vfs: &V, dir: &Path, gem_libs: &[PathBuf]) -
     }
     let out: Vec<_> = {
         let (front, rest): (Vec<_>, Vec<_>) = out.into_iter().partition(|u| u.5 == Place::Front);
-        let (flash, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|u| u.5 == Place::BeforeFlash);
+        let (beside, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|u| u.5 != Place::End);
         let (load, init): (Vec<_>, Vec<_>) = rest.into_iter().partition(|u| u.4);
+        // Each place holds what was inserted after Rails' own before it, the latest first, then what was inserted before the next.
+        let mut places: Vec<(Vec<_>, Vec<_>)> = (0..=PAST_SESSION.len()).map(|_| (Vec::new(), Vec::new())).collect();
+        for u in beside {
+            match u.5 {
+                Place::After(i) => places[i + 1].0.insert(0, u),
+                Place::Before(i) => places[i].1.push(u),
+                Place::Front | Place::End => {}
+            }
+        }
         // Each `insert_after RequestId` lands right after it, ahead of the ones inserted before: Rails' order is the reverse.
-        // Each `insert_before Flash` lands right before it, after the ones inserted before.
-        front.into_iter().rev().chain(flash).chain(load).chain(app_uses).chain(init).collect()
+        front.into_iter().rev().chain(places.into_iter().flat_map(|(after, before)| after.into_iter().chain(before))).chain(load).chain(app_uses).chain(init).collect()
     };
     // Not stacked in reading order when initializers order themselves: Rails sorts them by `before:` and `after:`.
     if out.len() > 1 {
@@ -1096,14 +1117,16 @@ fn read_initializer(
                     (path, rooted, Place::Front)
                 })
             }
-            // The emitted stack keeps none of Rails' own past the session, so right before Flash is ahead of the `use`d ones.
-            ("insert_before", [anchor, only])
+            ("insert_before" | "insert_after", [anchor, only])
                 if use_call.block().is_none()
-                    && constant_path_of(anchor).is_some_and(|a| a == ["ActionDispatch", "Flash"]) =>
+                    && let Some(at) = constant_path_of(anchor).and_then(|a| {
+                        let a = a.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join("::");
+                        PAST_SESSION.iter().position(|own| *own == a)
+                    }) =>
             {
                 constant_path_of(only).map(|path| {
                     let rooted = only.as_constant_path_node().is_some_and(|p| constant_path_is_rooted(&p));
-                    (path, rooted, Place::BeforeFlash)
+                    (path, rooted, if verb == "insert_after" { Place::After(at) } else { Place::Before(at) })
                 })
             }
             _ => None,
@@ -1114,7 +1137,7 @@ fn read_initializer(
                 span,
                 None,
                 "railtie middleware",
-                format!("`{verb}` with these arguments: only `app.middleware.use(Klass)`, `insert_after ActionDispatch::RequestId, Klass` and `insert_before ActionDispatch::Flash, Klass` are put on the emitted stack"),
+                format!("`{verb}` with these arguments: only `app.middleware.use(Klass)`, `insert_after ActionDispatch::RequestId, Klass` and one beside a middleware of Rails past the session (`insert_before ActionDispatch::Flash, Klass`) are put on the emitted stack"),
             )),
         }
     }
@@ -1215,6 +1238,16 @@ mod tests {
         let (classes, diags) = read(&[("/gem/lib/gem.rb", &elsewhere)]);
         assert_eq!(classes, ["Gem::A", "Gem::B", "Gem::D"], "{diags:?}");
         assert!(diags.iter().any(|d| d.contains("`insert_before` with these arguments")), "{diags:?}");
+    }
+
+    /// rack-user_agent's `insert_after Rack::Head`, among others beside Rails' own past the session. The order is the one
+    /// `Rails.application.middleware` lists on Rails 8.1.4.
+    #[test]
+    fn a_middleware_beside_one_of_rails_own_past_the_session_keeps_its_place() {
+        let railtie = "module Gem\n  class A\n  end\n  class B\n  end\n  class C\n  end\n  class D\n  end\n  class E\n  end\n  class F\n  end\n  class Railtie < Rails::Railtie\n    initializer \"gem.all\" do |app|\n      app.middleware.use(F)\n      app.middleware.insert_after(Rack::Head, C)\n      app.middleware.insert_after(Rack::Head, B)\n      app.middleware.insert_before(Rack::ConditionalGet, D)\n      app.middleware.insert_after(::Rack::ETag, E)\n      app.middleware.insert_before(Rack::Head, A)\n    end\n  end\nend\n";
+        let (classes, diags) = read(&[("/gem/lib/gem.rb", railtie)]);
+        assert_eq!(classes, ["Gem::A", "Gem::B", "Gem::C", "Gem::D", "Gem::E", "Gem::F"], "{diags:?}");
+        assert!(diags.is_empty(), "{diags:?}");
     }
 
     /// request_store's shape: the entry requires the Railtie under `if defined?(Rails::Railtie)`, which holds in a Rails

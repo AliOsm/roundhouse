@@ -1514,10 +1514,23 @@ pub fn ingest_model_value_classes(source: &[u8], file: &str, outer: &str) -> Vec
 
 /// The class of a model's `X = Struct.new(:a)` without a block, which the model walk keeps as the model's constant.
 /// The analyzer reads the class in its place ([`crate::app::App::struct_constants_kept`]), and `session` drops it before
-/// anything is written.
+/// anything is written. Not when the body writes `X` again: the constant is then the last one written.
 fn kept_struct_class(statement: &ruby_prism::Node<'_>, enclosing: &[ruby_prism::Node<'_>], owner: &ClassId, file: &str) -> Option<Vec<LibraryClass>> {
     let spec = struct_constant(statement, enclosing).filter(|spec| spec.body.is_none())?;
-    struct_constant_class(owner, spec, file).ok()
+    let mut bindings = ConstantBindings { name: spec.name.as_str(), count: 0 };
+    for stmt in enclosing {
+        ruby_prism::Visit::visit(&mut bindings, stmt);
+    }
+    if bindings.count != 1 {
+        return None;
+    }
+    let mut classes = struct_constant_class(owner, spec, file).ok()?;
+    for class in &mut classes {
+        if let Some(crate::dialect::LibraryClassOrigin::StructConstant { kept, .. }) = &mut class.origin {
+            *kept = true;
+        }
+    }
+    Some(classes)
 }
 
 /// The classes [`model_value_class`] statements of `owner`'s body declare,
@@ -1876,6 +1889,7 @@ pub(super) fn library_class_and_struct_base(
         constant_path_of(&n)
             .or_else(|| super::engine_config::folded_superclass(&n))
             .map(|p| ClassId(Symbol::from(p.join("::"))))
+            .or_else(|| delegate_class(&n))
     });
     // A superclass EXPRESSION — `class Image < Struct.new(:asset_path,
     // :width, :height)`. `constant_path_of` has no answer for a call
@@ -2860,6 +2874,19 @@ fn data_superclass(owner: &ClassId, node: &ruby_prism::Node<'_>, file: &str) -> 
     Some(struct_library_class(ClassId(Symbol::from(format!("{}Data", owner.0.as_str()))), Vec::new(), origin))
 }
 
+/// The superclass `DelegateClass(Const)`, as it is written: Ruby and Spinel both take the header as it is, and no
+/// constant names the class it makes.
+fn delegate_class(node: &Node<'_>) -> Option<ClassId> {
+    let call = node.as_call_node()?;
+    if call.receiver().is_some() || call.block().is_some() || constant_id_str(&call.name()) != "DelegateClass" {
+        return None;
+    }
+    let args: Vec<Node<'_>> = call.arguments()?.arguments().iter().collect();
+    let [target] = &args[..] else { return None };
+    constant_path_of(target)?;
+    Some(ClassId(Symbol::from(format!("DelegateClass({})", String::from_utf8_lossy(target.location().as_slice())))))
+}
+
 /// The name given to the anonymous struct that stood in superclass
 /// position: a SIBLING of the class it serves, not a nested constant.
 /// `Sound::Image` gets `Sound::ImageStruct` — nesting it would put a
@@ -3441,6 +3468,7 @@ fn struct_constant_shell(id: &ClassId, spec: &StructConstant<'_>) -> (Option<Lib
         members: spec.members.clone(),
         keyword_init: spec.keyword_init,
         positional_written: spec.positional_written,
+        kept: false,
     };
     if !spec.own_initialize {
         return (None, struct_class(id.clone(), &spec.members, spec.keyword_init, origin));
@@ -4154,6 +4182,9 @@ fn is_order_safe_value(e: &Expr) -> bool {
             closes_over_nothing(block)
         }
         ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef => false,
+        // `defined?` observes whether its operand exists at this point. Its operand is syntax,
+        // so the generic child traversal does not visit it.
+        ExprNode::Defined { operand } => is_order_safe_value(operand),
         ExprNode::Send { recv: None, .. } => false,
         ExprNode::Send { block: Some(_), .. } => false,
         _ => {
@@ -8855,6 +8886,152 @@ pub fn ingest_helper_method_names(source: &[u8]) -> Vec<Symbol> {
     let mut visitor = HelperMethodVisitor { names: Vec::new(), lists: HashMap::default() };
     ruby_prism::Visit::visit(&mut visitor, &result.node());
     visitor.names
+}
+
+/// Like [`ingest_helper_method_names`], but attributes each `helper_method`
+/// call only to its lexically enclosing `module` declaration so sibling
+/// modules in the same file do not inherit each other's declarations.
+pub fn ingest_helper_method_names_by_module(source: &[u8]) -> Vec<(ClassId, Vec<Symbol>)> {
+    fn literal_name(node: &ruby_prism::Node<'_>) -> Option<Symbol> {
+        if let Some(sym) = node.as_symbol_node() {
+            return Some(Symbol::from(String::from_utf8_lossy(sym.unescaped()).as_ref()));
+        }
+        node.as_string_node().map(|s| Symbol::from(String::from_utf8_lossy(s.unescaped()).as_ref()))
+    }
+
+    fn literal_const_path(node: &ruby_prism::Node<'_>) -> Option<(bool, Vec<String>)> {
+        if let Some(c) = node.as_constant_read_node() {
+            return Some((false, vec![constant_id_str(&c.name()).to_string()]));
+        }
+        let path = node.as_constant_path_node()?;
+        let (rooted, mut parts) = match path.parent() {
+            None => (true, Vec::new()),
+            Some(parent) => literal_const_path(&parent)?,
+        };
+        parts.push(constant_id_str(&path.name()?).to_string());
+        Some((rooted, parts))
+    }
+
+    struct ScopedHelperMethodVisitor {
+        scope: Vec<String>,
+        declarer_stack: Vec<Option<ClassId>>,
+        lists_stack: Vec<HashMap<String, Vec<Symbol>>>,
+        by_module: HashMap<ClassId, Vec<Symbol>>,
+        order: Vec<ClassId>,
+    }
+
+    impl ScopedHelperMethodVisitor {
+        fn visit_declaration(
+            &mut self,
+            path: ruby_prism::Node<'_>,
+            body: Option<ruby_prism::Node<'_>>,
+            is_module: bool,
+        ) {
+            let outer_scope = self.scope.clone();
+            let declarer = match literal_const_path(&path) {
+                Some((rooted, parts)) => {
+                    if rooted {
+                        self.scope.clear();
+                    }
+                    self.scope.extend(parts);
+                    if is_module && !self.scope.is_empty() {
+                        Some(ClassId(Symbol::from(self.scope.join("::"))))
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            self.declarer_stack.push(declarer);
+            self.lists_stack.push(HashMap::default());
+            if let Some(body) = body {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.lists_stack.pop();
+            self.declarer_stack.pop();
+            self.scope = outer_scope;
+        }
+    }
+
+    impl<'pr> ruby_prism::Visit<'pr> for ScopedHelperMethodVisitor {
+        fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+            self.visit_declaration(node.constant_path(), node.body(), true);
+        }
+
+        fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+            if let Some(superclass) = node.superclass() {
+                ruby_prism::Visit::visit(self, &superclass);
+            }
+            self.visit_declaration(node.constant_path(), node.body(), false);
+        }
+
+        fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+            self.lists_stack.push(HashMap::default());
+            ruby_prism::visit_def_node(self, node);
+            self.lists_stack.pop();
+        }
+
+        fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            if let Some(lists) = self.lists_stack.last_mut() {
+                let name = constant_id_str(&node.name()).to_string();
+                let list = node
+                    .value()
+                    .as_array_node()
+                    .and_then(|a| a.elements().iter().map(|e| literal_name(&e)).collect::<Option<Vec<_>>>());
+                match list {
+                    Some(list) => {
+                        lists.insert(name, list);
+                    }
+                    None => {
+                        lists.remove(&name);
+                    }
+                }
+            }
+            ruby_prism::visit_local_variable_write_node(self, node);
+        }
+
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if node.receiver().is_none()
+                && constant_id_str(&node.name()) == "helper_method"
+                && let Some(Some(owner)) = self.declarer_stack.last()
+                && let Some(args) = node.arguments()
+            {
+                let mut found = Vec::new();
+                for arg in args.arguments().iter() {
+                    if let Some(name) = literal_name(&arg) {
+                        found.push(name);
+                    } else if let Some(splat) = arg.as_splat_node()
+                        && let Some(local) = splat.expression().and_then(|e| e.as_local_variable_read_node())
+                        && let Some(list) = self.lists_stack.last().and_then(|m| m.get(constant_id_str(&local.name())))
+                    {
+                        found.extend(list.iter().cloned());
+                    }
+                }
+                if !found.is_empty() {
+                    if !self.by_module.contains_key(owner) {
+                        self.order.push(owner.clone());
+                    }
+                    self.by_module.entry(owner.clone()).or_default().extend(found);
+                }
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+
+    let result = parse(source);
+    let mut visitor = ScopedHelperMethodVisitor {
+        scope: Vec::new(),
+        declarer_stack: Vec::new(),
+        lists_stack: vec![HashMap::default()],
+        by_module: HashMap::default(),
+        order: Vec::new(),
+    };
+    ruby_prism::Visit::visit(&mut visitor, &result.node());
+    visitor
+        .order
+        .into_iter()
+        .filter_map(|owner| visitor.by_module.remove(&owner).map(|names| (owner, names)))
+        .collect()
 }
 
 /// Definition identities, not just names: a module singleton with the

@@ -1,5 +1,6 @@
 module Rails
   def self.env: () -> Env
+  def self.env=: ((String | Env | Symbol)? value) -> Env
   def self.env_name: () -> String?
   def self.env_name=: (String? name) -> String?
   def self.secret_key_base: () -> String?

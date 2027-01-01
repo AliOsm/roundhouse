@@ -343,6 +343,10 @@ class Pagy
     @in_page
   end
 
+  def in
+    @in_page
+  end
+
   # The gem's `info_tag` with no arguments (English dictionary).
   def info_tag
     total = count
@@ -719,6 +723,10 @@ class Pagy
     end
 
     def in_page
+      @in_page
+    end
+
+    def in
       @in_page
     end
 

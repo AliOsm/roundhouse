@@ -465,7 +465,11 @@ module ActiveRecord
     # the memos here (rather than duplicating that same call list) keeps
     # them invalidated together by construction.
     def unload_records
-      @records = @null ? [] : nil
+      if @null
+        @records = []
+      else
+        @records = nil
+      end
       @cache_keys = nil
       @cache_versions = nil
     end
@@ -2546,7 +2550,7 @@ module ActiveRecord
     end
 
     def none!
-      own_lists
+      # push_where_cols takes ownership of all three predicate lists.
       unload_records
       push_where_cols("(1 = 0)", [], true)
       @none = true
@@ -3569,16 +3573,14 @@ module ActiveRecord
     def find_nth(index)
       loaded = @records
       return row_at(loaded, index) unless loaded.nil?
-      limit = 1
       cap = @limit
       unless cap.nil?
-        limit = cap - index if cap - index < limit
+        return nil if cap <= index
       end
-      return nil if limit <= 0
       start = @offset
       rel = ordered_spawn
       rel.offset!(start.nil? ? index : start + index)
-      rel.limit!(limit)
+      rel.limit!(1)
       rows = rel.to_a
       rows.length == 0 ? nil : rows[0]
     end
@@ -3626,7 +3628,15 @@ module ActiveRecord
     end
 
     def key_order(direction)
-      "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(@model.primary_key)} #{direction}"
+      column_order(@model.primary_key, direction)
+    end
+
+    def column_order(name, direction)
+      "#{qualified_column_sql(name)} #{direction}"
+    end
+
+    def qualified_column_sql(name)
+      "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(name)}"
     end
 
     # The rows of a key or of several, as `where(primary_key => key)` writes them.
@@ -3757,25 +3767,13 @@ module ActiveRecord
       unless @limit.nil? && @offset.nil?
         return to_a.last(n)
       end
-      own_lists
       prior_limit = @limit
-      prior_orders = []
-      i = 0
-      while i < @orders.length
-        prior_orders << @orders[i]
-        i += 1
-      end
+      prior_orders = copy_string_list(@orders)
       if @orders.empty?
         own_orders
         @orders << key_order("DESC")
       else
-        reversed = []
-        i = 0
-        while i < @orders.length
-          reversed << reverse_order_term(@orders[i])
-          i += 1
-        end
-        @orders = reversed
+        @orders = prior_orders.map { |term| reverse_order_term(term) }
       end
       @limit = n
       rows = to_a
@@ -4729,7 +4727,7 @@ module ActiveRecord
       raw_projections.each_with_index do |col_sql, index|
         projections << (unambiguous ? col_sql : "#{col_sql} AS v#{index}")
       end
-      rows = ActiveRecord.adapter.select_rows(projected_sql(projections.join(", "), @distinct, @orders))
+      rows = ActiveRecord.adapter.select_rows(pluck_projection_sql(projections))
       if columns.length == 1
         col0 = columns[0]
         cast0 = schema_group_column(col0.to_s)
@@ -4790,6 +4788,10 @@ module ActiveRecord
       rest.match?(/\A([A-Za-z0-9_]+\.|"[A-Za-z0-9_]+"\.)?([A-Za-z0-9_]+|"[A-Za-z0-9_]+")\z/)
     end
 
+    def pluck_projection_sql(projections)
+      projected_sql(projections.join(", "), @distinct, @orders)
+    end
+
     # One `pluck` column as SQL.
     def pluck_column_sql(col)
       name = sql_ident(col)
@@ -4835,7 +4837,7 @@ module ActiveRecord
           expected += 1
         end
       end
-      rows = ActiveRecord.adapter.select_rows(projected_sql(projections.join(", "), @distinct, @orders))
+      rows = ActiveRecord.adapter.select_rows(pluck_projection_sql(projections))
       rows.map do |row|
         values = []
         row.each do |name, value|
@@ -5545,10 +5547,7 @@ module ActiveRecord
       )
       # Respect an existing relation LIMIT: many?/one? on limit(1) must
       # not look past the window.
-      lim = n
-      unless @limit.nil?
-        lim = @limit < n ? @limit : n
-      end
+      lim = capped_limit(@limit, n)
       sql = "#{sql} LIMIT #{lim}"
       sql = "#{sql} OFFSET #{@offset}" unless @offset.nil?
       sql
@@ -6209,9 +6208,11 @@ module ActiveRecord
     end
 
     def bounds_predicate(qcol, lower, upper, exclusive)
+      bounds_sql(qcol, range_bound_sql(lower), range_bound_sql(upper), exclusive)
+    end
+
+    def bounds_sql(qcol, lo, hi, exclusive)
       op = exclusive ? "<" : "<="
-      lo = range_bound_sql(lower)
-      hi = range_bound_sql(upper)
       if lo.nil?
         return "1=1" if hi.nil?
         return "#{qcol} #{op} #{hi}"

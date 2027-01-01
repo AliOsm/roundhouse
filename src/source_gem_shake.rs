@@ -273,9 +273,11 @@ impl Reached {
 }
 
 fn passes_block(blocks: &HashSet<String>, gems: &Gems<'_>, owner: &str, method: &str) -> bool {
+    // `Pool.new(size: 2) { … }` runs `initialize` with that block.
+    let named = |called: &str| called == method || called == "*" || (called == "new" && method == "initialize");
     blocks.iter().any(|b| match b.split_once('\u{1}') {
-        Some((c, m)) => (m == method || m == "*") && (gems.ancestors(c).iter().any(|a| a == owner) || gems.ancestors(owner).iter().any(|a| a == c)),
-        None => b == method || b == "*",
+        Some((c, m)) => named(m) && (gems.ancestors(c).iter().any(|a| a == owner) || gems.ancestors(owner).iter().any(|a| a == c)),
+        None => named(b),
     })
 }
 
@@ -1189,6 +1191,10 @@ impl<'a> Gems<'a> {
         // SimpleForm::ActionViewExtensions::FormHelper }`) answers the template's receiverless calls.
         if !app.views.is_empty() && app.library_classes.iter().any(|c| c.name.0.as_str() == "ActionView::Base") {
             consts.push((None, "ActionView::Base".to_string()));
+        }
+        // And a request answers what a gem's Railtie mixes into it (rack-user_agent's `request.os`).
+        if app.library_classes.iter().any(|c| c.name.0.as_str() == "ActionDispatch::Request") {
+            consts.push((None, "ActionDispatch::Request".to_string()));
         }
         // Not only the app's code: the stack builds each middleware (`Warden::Manager.new(app) { … }`) and calls it.
         for class in app.gem_middlewares.iter().chain(&app.app_outermost_middlewares) {

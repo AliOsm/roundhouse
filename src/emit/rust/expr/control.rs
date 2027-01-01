@@ -990,11 +990,17 @@ fn coerce_to_value_default(default_expr: &Expr, raw: String) -> String {
     }
 }
 
-/// True when the branch's tail expression — after walking through a
-/// trailing `Seq` — is a Var read whose recorded `local_var_ty` is
-/// already `Option<T>`. Used by the `if` tail-position Some-wrap to
-/// avoid re-wrapping into `Option<Option<T>>`.
+/// Avoid wrapping a branch that already emits an `Option<T>` in another
+/// `Some`. A nullable IR type alone is insufficient for e.g. array indexing.
 fn tail_produces_option(branch: &Expr) -> bool {
+    // With query optimization off the finder stays a direct class call.
+    if let ExprNode::Send { recv: Some(recv), method, block: None, .. } = &*branch.node
+        && matches!(&*recv.node, ExprNode::Const { .. })
+        && method.as_str() == "find_by"
+        && answers_option_value(branch)
+    {
+        return true;
+    }
     let (tail_name, exprs) = match &*branch.node {
         ExprNode::Seq { exprs } => match exprs.last() {
             Some(last) => match &*last.node {

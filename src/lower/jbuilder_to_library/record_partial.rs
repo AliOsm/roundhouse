@@ -118,7 +118,7 @@ pub(super) fn record_sites(body: &Expr, models: &[Model]) -> RecordSites {
 /// template directory `prefix` as Action View merges it
 /// (`PartialRenderer#merge_prefix_into_object_path`): the prefix's
 /// leading directories up to the first one the object path repeats.
-pub(super) fn model_partial_path(model: &str, prefix: &str) -> (String, Symbol) {
+pub(crate) fn model_partial_path(model: &str, prefix: &str) -> (String, Symbol) {
     let segs: Vec<&str> = model.split("::").collect();
     let (last, ns) = segs.split_last().expect("a class name");
     let element = crate::naming::snake_case(last);
