@@ -25,7 +25,6 @@ pub(crate) const CORE_PROBES: &[(&str, &str, bool)] = &[
     ("String", "byteindex", true),
     ("IO", "wait_readable", true),
     ("IO", "wait_writable", true),
-    ("File", "pread", true),
 ];
 
 /// A core class's `respond_to?` Spinel answers, for a gem only the Spinel tree compiles (`settled_for`).
@@ -236,8 +235,7 @@ fn shadows(text: &str) -> bool {
     let names = ["RUBY_VERSION", "RUBY_ENGINE", "RUBY_ENGINE_VERSION"]
         .into_iter()
         .chain(OTHER_ENGINE_CONSTANTS.iter().copied())
-        // A class only a probe of it could misread: many a gem has a `File` of its own.
-        .chain(CORE_PROBES.iter().map(|(class, _, _)| *class).filter(|class| text.contains(&format!("{class}.method_defined?("))));
+        .chain(CORE_PROBES.iter().map(|(class, _, _)| *class));
     names.into_iter().any(|name| {
         text.match_indices(name).any(|(at, _)| {
             let before = text[..at].chars().next_back();
@@ -402,8 +400,6 @@ mod tests {
 end
 require \"io/wait\" unless IO.method_defined?(:wait_readable) && ::IO.method_defined?(:wait_writable)
 ";
-        let own_file = "class File\nend\nX = 1 if RUBY_VERSION < \"3.0\"\n";
-        assert!(!settled(own_file).expect("settles").contains("X = 1"));
         let out = settled(src).expect("settles");
         assert!(out.contains("ENCODING = 1") && !out.contains("ENCODING = 2") && !out.contains("io/wait"), "{out}");
         for left in [

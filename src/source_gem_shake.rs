@@ -273,9 +273,11 @@ impl Reached {
 }
 
 fn passes_block(blocks: &HashSet<String>, gems: &Gems<'_>, owner: &str, method: &str) -> bool {
+    // `Pool.new(size: 2) { … }` runs `initialize` with that block.
+    let named = |called: &str| called == method || called == "*" || (called == "new" && method == "initialize");
     blocks.iter().any(|b| match b.split_once('\u{1}') {
-        Some((c, m)) => (m == method || m == "*") && (gems.ancestors(c).iter().any(|a| a == owner) || gems.ancestors(owner).iter().any(|a| a == c)),
-        None => b == method || b == "*",
+        Some((c, m)) => named(m) && (gems.ancestors(c).iter().any(|a| a == owner) || gems.ancestors(owner).iter().any(|a| a == c)),
+        None => named(b),
     })
 }
 
