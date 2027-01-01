@@ -3311,6 +3311,7 @@ module ActiveRecord
         else
           total += batch.update_all(updates)
         end
+        unload_records
         return total if keys.length < size
         cursor = ActiveRecord.adapter.escape_value(keys[keys.length - 1])
         page = ordered.spawn
@@ -3706,7 +3707,7 @@ module ActiveRecord
 
     # The key as `scoped_write_where` compares it, names it in the subquery, and selects it there under a window.
     def key_row_sql
-      @model.primary_key.to_s
+      key_names_sql
     end
 
     def quoted_key_columns
@@ -3714,7 +3715,7 @@ module ActiveRecord
     end
 
     def key_names_sql
-      @model.primary_key.to_s
+      ActiveRecord.adapter.quote_column_name(@model.primary_key)
     end
 
     def windowed_key_sql

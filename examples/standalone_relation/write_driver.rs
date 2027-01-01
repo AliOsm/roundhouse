@@ -60,21 +60,43 @@ fn bulk_write_counts_and_windowed_delete() {
     read("DELETE FROM entries; INSERT INTO entries VALUES (-3,'a',NULL,1,1),(0,'b',NULL,1,2),(4,'c',NULL,0,3),(7,'d',NULL,1,4),(9,'e',NULL,1,5)".into());
     let mut selected =
         articles.filter_hash(HashMap::from([("published".into(), json!(true))]), vec![]);
+    assert_eq!(selected.to_a().len(), 4);
     let count = selected.write_in_batches(
         2,
         HashMap::from([("published".into(), json!(false))]),
         false,
     );
     assert_eq!(count, 4);
-    assert!(selected.ids().is_empty());
+    assert!(selected.to_a().is_empty());
+    assert_eq!(articles.to_a().len(), 5);
     assert_eq!(articles.write_in_batches(2, HashMap::new(), true), 5);
-    assert!(articles.ids().is_empty());
+    assert!(articles.to_a().is_empty());
     assert_eq!(articles.write_in_batches(2, HashMap::new(), true), 0);
 
     // Exercise the projection, IN predicate and cursor with a reserved key.
-    read(r#"ALTER TABLE entries RENAME COLUMN id TO "order";
-        INSERT INTO entries VALUES (1,'a',NULL,1,1),(2,'b',NULL,1,2)"#.into());
+    read(
+        r#"ALTER TABLE entries RENAME COLUMN id TO "order";
+        INSERT INTO entries VALUES (1,'a',NULL,1,1),(2,'b',NULL,1,2),(3,'c',NULL,1,3)"#
+            .into(),
+    );
     let mut reserved = Relation::new(ModelDescriptor(Some(read), "order"));
+    let mut limited = reserved
+        .filter_hash(HashMap::from([("published".into(), json!(true))]), vec![])
+        .order_sql(r#""order" ASC"#)
+        .limit(1);
+    assert_eq!(
+        limited.update_all(HashMap::from([("rank".into(), json!(8))])),
+        1
+    );
+    assert_eq!(
+        read(r#"SELECT "order" FROM entries WHERE rank=8"#.into()),
+        [1]
+    );
+    assert_eq!(limited.delete_all(), 1);
+    assert_eq!(
+        read(r#"SELECT "order" FROM entries ORDER BY "order""#.into()),
+        [2, 3]
+    );
     assert_eq!(reserved.write_in_batches(1, HashMap::new(), true), 2);
     assert!(reserved.ids().is_empty());
 }
