@@ -1062,6 +1062,15 @@ fn association_paths_and_outer_projection_types_come_from_the_schema() {
             def shared_prefix; Article.joins(:notes).joins(:replies).pluck(notes: :id); end
             def repeated; Article.left_joins(:notes).joins(:notes).pluck(notes: :id); end
             def reversed; Article.joins(:notes).left_joins(:notes).pluck(notes: :id); end
+            def partial_or
+              Article.joins(:notes).or(Article.joins(:notes)).left_joins(:notes).pluck(notes: :id)
+            end
+            def conflicting_or
+              Article.joins(:notes).or(Article.joins(:notes)).where("articles.id = ?", 1).joins(:other_notes).pluck(notes: :id)
+            end
+            def root_or
+              Article.joins(:notes).or(Article.joins(:notes)).pluck(:id)
+            end
             def presence; Article.where.associated(:notes).pluck(notes: :id); end
             def absent; Article.where.missing(:notes).pluck(notes: :id); end
             def explicit_helper; ActiveSupport.pluck(Article.where.associated(:notes), :id); end
@@ -1155,10 +1164,10 @@ fn association_paths_and_outer_projection_types_come_from_the_schema() {
     for result in [&exprs[1], &exprs[2], &assigned.body] {
         assert_eq!(print_ty(result.ty.as_ref().unwrap()), "Array[Integer?]");
     }
-    for name in ["conflicting_local", "partial_local"] {
+    for name in ["conflicting_local", "partial_local", "partial_or", "conflicting_or"] {
         assert_eq!(lower(name).unwrap_err().as_str(), "pluck", "{name}");
     }
-    for name in ["shared_prefix", "repeated", "reversed", "presence"] {
+    for name in ["shared_prefix", "repeated", "reversed", "presence", "root_or"] {
         send(&lower(name).unwrap().body, "pluck", "Array[Integer]");
     }
     for name in ["absent", "reused"] {

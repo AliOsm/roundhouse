@@ -189,10 +189,10 @@ pub(super) fn tables<'a, 'e>(
             receiver = value;
             continue;
         }
-        // A second local can hide a previous join to the same table.
-        // Never infer its columns from only the visible suffix.
-        if matches!(&*receiver.node, N::Var { .. }) {
-            return None;
+        // A second local or an OR branch can hide earlier joins. Only a
+        // complete path back to the model proves the visible edges.
+        if matches!(&*receiver.node, N::Const { .. }) {
+            break;
         }
         let N::Send {
             recv: Some(base),
@@ -202,7 +202,7 @@ pub(super) fn tables<'a, 'e>(
             ..
         } = &*receiver.node
         else {
-            break;
+            return None;
         };
         match method.as_str() {
             "joins" | "left_joins" | "left_outer_joins" | "where_associated" | "where_missing" => {
@@ -221,9 +221,9 @@ pub(super) fn tables<'a, 'e>(
                 };
                 paths.push((method.as_str(), join_path(app, owner, value.as_str())?));
             }
-            "order" | "reorder" | "limit" | "offset" | "where" | "where_not" | "all"
-            | "distinct" => {}
-            _ => break,
+            "order" | "reorder" | "limit" | "offset" | "where" | "where_not" | "where_sql"
+            | "all" | "distinct" | "select" | "none" => {}
+            _ => return None,
         }
         receiver = base;
     }
