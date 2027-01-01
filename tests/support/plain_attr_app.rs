@@ -20,6 +20,7 @@ const LOANS: &str = r##"class LoanBook
   attr_reader "room"
   if RUBY_VERSION >= "3.0"
     attr :row
+    attr :lamp, true
   end
   alias all_titles titles
 
@@ -40,11 +41,12 @@ const LOANS: &str = r##"class LoanBook
     @shelf = "B2"
   end
 
-  def sealed? = seal == "wax"
+  def sealed? = [seal, stamp] == ["wax", "ink"]
 
   private
 
   attr :seal
+  self.attr :stamp
 end
 "##;
 
@@ -57,8 +59,10 @@ class LoanBookTest < ActiveSupport::TestCase
     assert_nil book.desk
     book.desk = "front"
     assert_equal "front", book.desk
+    book.lamp = "lit"
+    assert_equal "lit", book.lamp
     assert_equal [1, false], [LoanBook.opened, book.sealed?]
-    assert_equal [false, true, false], [book.respond_to?(:titles=), book.respond_to?(:desk=), book.respond_to?(:seal)]
+    assert_equal [false, true, false, false], [book.respond_to?(:titles=), book.respond_to?(:desk=), book.respond_to?(:seal), book.respond_to?(:stamp)]
   end
 end
 "##;

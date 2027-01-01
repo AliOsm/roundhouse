@@ -302,7 +302,8 @@ pub(super) fn conditional_accessor<'pr>(
     (call.receiver().is_none()
         && call.block().is_none()
         && matches!(super::util::accessor_keyword(&call), "attr_reader" | "attr_writer" | "attr_accessor")
-        && call.arguments().is_some_and(|args| args.arguments().iter().all(|arg| symbol_or_string_value(&arg).is_some())))
+        // Not the flag of `attr :desk, true` as a name that is none: `accessor_keyword` has read it.
+        && (constant_id_str(&call.name()) == "attr" || call.arguments().is_some_and(|args| args.arguments().iter().all(|arg| symbol_or_string_value(&arg).is_some()))))
     .then_some((None, call))
 }
 
@@ -1934,7 +1935,7 @@ impl Visibility {
                 continue;
             };
             let name = super::util::accessor_keyword(&call);
-            if call.receiver().is_some() && !(name == "included" && super::util::on_self(&call)) {
+            if call.receiver().is_some() && !(matches!(name, "included" | "attr_reader" | "attr_writer" | "attr_accessor") && super::util::on_self(&call)) {
                 if !class_side
                     && super::util::on_self(&call)
                     && name == "module_function"
