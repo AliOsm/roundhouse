@@ -55,6 +55,9 @@ fn helper_render_viewcomponent_tag_i18n_metal_format_and_unscope_parts() {
       global_html: "<strong>%{name}</strong>"
   sample_chip_component:
     scoped_label: "Scoped label"
+  date:
+    formats:
+      custom: "%d/%m"
 "#,
         )
         .write(
@@ -260,7 +263,7 @@ end
         .write(
             "app/controllers/wave11a_probes_controller.rb",
             r#"class Wave11aProbesController < ApplicationController
-  helper_method :policy_scope_label
+  helper_method :policy_scope_label, :sanitize
 
   def show
     render plain: "ok"
@@ -270,6 +273,10 @@ end
 
   def policy_scope_label
     "scoped-from-controller"
+  end
+
+  def sanitize(text)
+    "ctrl-sanitized:#{text}"
   end
 end
 "#,
@@ -310,6 +317,10 @@ begin
   scoped = BadgeRenderHelper.read_policy_scope_via_controller
   raise "expected controller helper_method delegation, got #{scoped.inspect}" unless scoped == "scoped-from-controller"
 
+  # Allowed controller helper_method takes precedence over ActionView::ViewHelpers
+  custom_san = BadgeRenderHelper.public_send(:sanitize, "hi")
+  raise "expected controller helper_method :sanitize precedence, got #{custom_san.inspect}" unless custom_san == "ctrl-sanitized:hi"
+
   # Unknown method on helper module must still raise NoMethodError (no infinite recursion)
   raised_missing = false
   begin
@@ -337,6 +348,24 @@ escaped_form = chip_inst.safe_join([chip_inst.form_tag("/search", method: :get) 
 raise "component form_tag must escape plain block text: #{escaped_form.inspect}" unless escaped_form.include?("&lt;img src=x onerror=alert(1)&gt;") && !escaped_form.include?("<img ")
 safe_form = chip_inst.safe_join([chip_inst.form_tag("/search", method: :get) { chip_inst.tag.span("ok") }])
 raise "component form_tag must preserve safe markup: #{safe_form.inspect}" unless safe_form.include?("<span>ok</span>") && safe_form.include?("<form ")
+mut_url = +"/before"
+ordered_form = chip_inst.form_tag(mut_url, method: :get) { mut_url.replace("/after"); "body" }
+raise "component form_tag must snapshot URL before yielding block: #{ordered_form.inspect}" unless ordered_form.include?('action="/before"') && ordered_form.include?("body")
+# Shared ActionView::ViewHelpers.capture establishes a buffer boundary inside an outer capture
+outer_cap = ActionView::Base.new.capture do
+  inner_err = nil
+  begin
+    ActionView::ViewHelpers.capture do
+      ActionView::ViewHelpers.concat("leaked")
+      "tail"
+    end
+  rescue RuntimeError => e
+    inner_err = e
+  end
+  raise "expected concat inside shared ViewHelpers.capture to raise instead of leaking into outer capture" unless inner_err
+  SafeString.new("<div>clean</div>")
+end
+raise "outer capture must not see leaked concat: #{outer_cap.inspect}" unless outer_cap == "<div>clean</div>"
 raise "component class_names should stay plain String" if chip_inst.class_names("a", "b").html_safe?
 raise "ViewHelpers.capture non-String should return empty" unless ActionView::ViewHelpers.capture { 1 } == "" && ActionView::ViewHelpers.capture { [1, 2] } == ""
 raise "component capture non-String should return empty" unless chip_inst.capture { 1 } == "" && chip_inst.capture { [1, 2] } == ""
@@ -372,6 +401,10 @@ raise "primary leaf must win over fallback opaque array, got #{lazy_val.inspect}
 
 missing_nil = I18n.translate_runtime("guide.does_not_exist", { default: nil }, "", false, false)
 raise "expected nil default for missing key, got #{missing_nil.inspect}" unless missing_nil.nil?
+
+# App adding en.date.formats.custom must preserve bundled Rails date formats, day_names, and month_names
+date_tree = I18n.translate_runtime("date", {}, "", false, false)
+raise "expected bundled date.formats.default alongside app custom format: #{date_tree.inspect}" unless date_tree.is_a?(Hash) && date_tree[:formats].is_a?(Hash) && date_tree[:formats][:custom] == "%d/%m" && date_tree[:formats][:default] == "%Y-%m-%d" && date_tree[:day_names].is_a?(Array) && date_tree[:day_names][0] == "Sunday" && date_tree[:month_names].is_a?(Array) && date_tree[:month_names][1] == "January"
 
 # 4. ActionController::Metal endpoint with protected `request_format` negotiates Accept: application/json -> 401
 json_status, json_headers, json_body = MetalFailureProbe.call({

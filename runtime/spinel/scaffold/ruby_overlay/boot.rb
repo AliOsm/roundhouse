@@ -792,9 +792,6 @@ rh_helper_routes = Module.new do
         end
       end
     end
-    if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(name)
-      return kwargs.empty? ? ActionView::ViewHelpers.public_send(name, *args, &block) : ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
-    end
     ctrl = defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller) ? ActionController::Current.controller : nil
     if ctrl
       guard = (Thread.current[:__rh_helper_delegate_guard] ||= {})
@@ -802,10 +799,25 @@ rh_helper_routes = Module.new do
       unless guard[guard_key]
         guard[guard_key] = true
         begin
-          helper_methods_map = defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_controller_helper_methods) ? ActionController::Base.rh_controller_helper_methods : nil
           if _rh_controller_helper_allowed?(ctrl, name)
             return kwargs.empty? ? ctrl.send(name, *args, &block) : ctrl.send(name, *args, **kwargs, &block)
-          elsif !(helper_methods_map && helper_methods_map.key?(name.to_s)) && ctrl.respond_to?(name) && !Object.method_defined?(name)
+          end
+        ensure
+          guard.delete(guard_key)
+        end
+      end
+    end
+    if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(name)
+      return kwargs.empty? ? ActionView::ViewHelpers.public_send(name, *args, &block) : ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
+    end
+    if ctrl
+      guard = (Thread.current[:__rh_helper_delegate_guard] ||= {})
+      guard_key = [object_id, name]
+      unless guard[guard_key]
+        guard[guard_key] = true
+        begin
+          helper_methods_map = defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_controller_helper_methods) ? ActionController::Base.rh_controller_helper_methods : nil
+          if !(helper_methods_map && helper_methods_map.key?(name.to_s)) && ctrl.respond_to?(name) && !Object.method_defined?(name)
             return kwargs.empty? ? ctrl.public_send(name, *args, &block) : ctrl.public_send(name, *args, **kwargs, &block)
           end
         ensure
@@ -822,7 +834,6 @@ rh_helper_routes = Module.new do
       return true if (name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)
       return true if name.end_with?("_url") && RouteHelpers.respond_to?(:"#{name[0..-5]}_path")
     end
-    return true if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(name)
     ctrl = defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller) ? ActionController::Current.controller : nil
     if ctrl
       guard = (Thread.current[:__rh_helper_delegate_guard] ||= {})
@@ -830,8 +841,20 @@ rh_helper_routes = Module.new do
       unless guard[guard_key]
         guard[guard_key] = true
         begin
-          helper_methods_map = defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_controller_helper_methods) ? ActionController::Base.rh_controller_helper_methods : nil
           return true if _rh_controller_helper_allowed?(ctrl, name)
+        ensure
+          guard.delete(guard_key)
+        end
+      end
+    end
+    return true if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(name)
+    if ctrl
+      guard = (Thread.current[:__rh_helper_delegate_guard] ||= {})
+      guard_key = [object_id, name]
+      unless guard[guard_key]
+        guard[guard_key] = true
+        begin
+          helper_methods_map = defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_controller_helper_methods) ? ActionController::Base.rh_controller_helper_methods : nil
           return true if !(helper_methods_map && helper_methods_map.key?(name.to_s)) && ctrl.respond_to?(name) && !Object.method_defined?(name)
         ensure
           guard.delete(guard_key)
@@ -888,8 +911,7 @@ if defined?(::ViewComponent::Base)
       opts = options.is_a?(Hash) ? options.dup : {}
       opts.merge!(kwargs) unless kwargs.empty?
       result = if block
-        body = capture(&block)
-        ActionView::ViewHelpers.form_tag(url_for_options, opts) { body }
+        ActionView::ViewHelpers.form_tag(url_for_options, opts) { capture(&block) }
       else
         ActionView::ViewHelpers.form_tag(url_for_options, opts)
       end
@@ -1188,20 +1210,66 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
       end
     end
 
+    def _rh_cruby_merge_yaml_file(store, file)
+      begin
+        parsed = YAML.safe_load(File.read(file), aliases: true, permitted_classes: [Symbol, Date, Time])
+      rescue StandardError
+        parsed = nil
+      end
+      return unless parsed.is_a?(Hash)
+      _rh_cruby_deep_merge_i18n(store, _rh_cruby_symbolize_i18n(parsed))
+    end
+
     def _rh_cruby_i18n_yaml_store
       return @__rh_cruby_i18n_yaml_store if @__rh_cruby_i18n_yaml_store
       require "yaml" unless defined?(YAML)
-      store = {}
-      locales_dir = File.join(Rails.root.to_s, "config", "locales")
+      # Seed bundled Rails non-String defaults (`src/i18n/rails/activesupport.en.yml`)
+      # so structured lookups like `I18n.t("date")` retain bundled arrays/booleans/ints
+      # even when Rails gems are not installed in the target Ruby environment.
+      store = {
+        en: {
+          date: {
+            day_names: %w[Sunday Monday Tuesday Wednesday Thursday Friday Saturday],
+            abbr_day_names: %w[Sun Mon Tue Wed Thu Fri Sat],
+            month_names: [nil, "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"],
+            abbr_month_names: [nil, "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+            order: %w[year month day],
+          },
+          number: {
+            format: { precision: 3, significant: false, strip_insignificant_zeros: false },
+            currency: { format: { precision: 2, significant: false, strip_insignificant_zeros: false } },
+            human: { format: { precision: 3, significant: true, strip_insignificant_zeros: true } },
+          },
+        },
+      }
+      # Mirror `src/i18n/mod.rs` load order: bundled Rails locales -> gem locales -> app locales.
+      if defined?(Gem::Specification)
+        [
+          ["activesupport", "lib/active_support/locale/en.yml"],
+          ["activemodel", "lib/active_model/locale/en.yml"],
+          ["activerecord", "lib/active_record/locale/en.yml"],
+          ["actionview", "lib/action_view/locale/en.yml"],
+        ].each do |gem_name, rel_path|
+          begin
+            spec = Gem::Specification.find_by_name(gem_name)
+            file = File.join(spec.full_gem_path, rel_path)
+            _rh_cruby_merge_yaml_file(store, file) if File.file?(file)
+          rescue StandardError
+            nil
+          end
+        end
+      end
+      root_str = Rails.root.to_s
+      source_gems_dir = File.join(root_str, ".roundhouse", "source_gems")
+      if Dir.exist?(source_gems_dir)
+        Dir.glob(File.join(source_gems_dir, "*", "config", "locales", "**", "*.{yml,yaml}")).sort.each do |file|
+          _rh_cruby_merge_yaml_file(store, file)
+        end
+      end
+      locales_dir = File.join(root_str, "config", "locales")
       if Dir.exist?(locales_dir)
         Dir.glob(File.join(locales_dir, "**", "*.{yml,yaml}")).sort.each do |file|
-          begin
-            parsed = YAML.safe_load(File.read(file), aliases: true, permitted_classes: [Symbol, Date, Time])
-          rescue StandardError
-            parsed = nil
-          end
-          next unless parsed.is_a?(Hash)
-          _rh_cruby_deep_merge_i18n(store, _rh_cruby_symbolize_i18n(parsed))
+          _rh_cruby_merge_yaml_file(store, file)
         end
       end
       @__rh_cruby_i18n_yaml_store = store
@@ -1268,8 +1336,8 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
       at = "#{first}.#{matched_full}"
       return nil if leaves.key?(at)
       has_opaque = opaque.key?(at) || opaque.keys.any? { |k| k.start_with?("#{at}.") }
-      if has_opaque
-        return nil unless include_opaque || nodes.key?(at)
+      if has_opaque && !nodes.key?(at)
+        return nil unless include_opaque
         found, val = _rh_cruby_yaml_lookup(first, matched_full)
         return val if found && !val.nil?
         return nil
@@ -1295,6 +1363,12 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
             node = node[sym]
           end
           node[parts[-1].to_sym] = leaves[k].to_s
+        end
+      end
+      if has_opaque
+        found, val = _rh_cruby_yaml_lookup(first, matched_full)
+        if found && val.is_a?(Hash)
+          _rh_cruby_deep_merge_i18n(tree, val)
         end
       end
       tree

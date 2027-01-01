@@ -1161,10 +1161,25 @@ module ActionView
     end
 
     module ViewHelpersCaptureBuffer
+      def capture(&block)
+        stack = Thread.current[:__rh_capture_buffers]
+        return super if stack.nil? || stack.empty?
+        # Push a nil boundary so `concat` inside shared `ViewHelpers.capture`
+        # does not leak into an enclosing `ActionView::Base#capture` /
+        # `ViewComponent#capture` buffer while preserving shared `capture`
+        # return semantics.
+        stack.push(nil)
+        begin
+          super
+        ensure
+          stack.pop
+        end
+      end
+
       def concat(value)
         stack = Thread.current[:__rh_capture_buffers]
-        if stack && !stack.empty?
-          buf = stack.last
+        buf = stack && stack.last
+        if buf
           buf << value
           buf
         else
