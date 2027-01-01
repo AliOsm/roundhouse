@@ -140,4 +140,37 @@ fn main() {
     assert_eq!(ranked.exclude_hash(filter(&[("id", json!(7))]), vec![]).to_a(), [9]);
     assert_eq!(published.to_a().len(), 2);
     assert_eq!(articles.filter_hash(filter(&[("id", json!(13))]), vec![]).first(), None);
+
+    let mut left = articles.filter_hash(filter(&[("published", json!(true))]), vec![]);
+    let mut right = articles.filter_hash(filter(&[("id", json!(7))]), vec![]);
+    let asc = articles.key_order("ASC");
+    assert_eq!(left.order_sql(&asc).to_a(), [8, 9]);
+    assert_eq!(right.first(), Some(7));
+    // A cached relation must reload after OR. The other side stays reusable.
+    assert_eq!(left.to_a().len(), 2);
+    let mut both = left.or(right.clone());
+    assert_eq!(both.r#where("rank = ?", vec![json!(0)]).order_sql(&asc).to_a(), [7, 9]);
+    let mut missing = articles.filter_hash(filter(&[("subtitle", Value::Null)]), vec![]);
+    assert_eq!(missing.or(right.clone()).order_sql(&asc).to_a(), [7, 9]);
+    assert_eq!(articles.or(right.clone()).count(), 3);
+    assert_eq!(right.or(articles.clone()).count(), 3);
+    assert_eq!(articles.none().or(right.clone()).to_a(), [7]);
+    assert_eq!(left.or(articles.none()).order_sql(&asc).to_a(), [8, 9]);
+    assert_eq!(articles.none().or(articles.none()).count(), 0);
+    assert_eq!(left.count(), 2);
+    assert_eq!(right.count(), 1);
+    assert_eq!(both.count(), 3);
+
+    // The full Ruby body merges references and keeps only common creation seeds.
+    let mut a = articles.spawn();
+    let mut b = articles.spawn();
+    a.references = vec!["a".into()];
+    b.references = vec!["a".into(), "b".into()];
+    a.scope_attributes = filter(&[("rank", json!(1)), ("title", json!("x"))]);
+    b.scope_attributes = filter(&[("rank", json!(1)), ("title", json!("y"))]);
+    let combined = a.or(b);
+    assert_eq!(combined.references, ["a", "b"]);
+    assert_eq!(a.references, ["a"]);
+    assert_eq!(combined.scope_attributes, filter(&[("rank", json!(1))]));
+    assert_eq!(a.scope_attributes.len(), 2);
 }

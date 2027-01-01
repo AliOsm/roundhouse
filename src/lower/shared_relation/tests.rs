@@ -164,3 +164,36 @@ fn scalar_read_rejects_a_reassigned_input() {
     let error = hash::extend(&mut prepare().unwrap(), &source).unwrap_err();
     assert!(error.contains("reassigned predicate input"), "{error}");
 }
+
+#[test]
+fn copying_lists_must_preserve_empty_preloads() {
+    for (old, new) in [
+        ("def copy_symbol_list(xs)\n      out = []", "def copy_symbol_list(xs)\n      out = [:posts]"),
+        ("@includes = copy_symbol_list(includes)", "@includes = copy_symbol_list(orders)"),
+        ("          @includes,\n          @references,", "          @orders,\n          @references,"),
+        ("@includes = copy_symbol_list(includes)", "@includes = copy_symbol_list(includes)\n      includes << :posts"),
+        ("@includes = []", "@includes = [:posts]"),
+        ("          @includes,\n          @references,", "          @includes,\n          @references,\n          @references,"),
+        ("def or!(other)\n", "def or!(other)\n      @includes << :posts\n"),
+    ] {
+        let changed = SOURCE.replacen(old, new, 1);
+        assert_ne!(changed, SOURCE, "{old}");
+        let err = prepare_read(&changed, true).unwrap_err();
+        assert!(err.contains("includes"), "{old}: {err}");
+    }
+}
+
+#[test]
+fn copied_fields_must_stay_initialized() {
+    for (old, new) in [
+        ("@shared_wheres = false", "@shared_wheres = nil"),
+        ("@scope_attributes = {}", "@scope_attributes = nil"),
+        ("@shared_wheres = true", "@shared_wheres = nil"),
+        ("@scope_attributes = copy_scope_attributes(attrs)", "@scope_attributes = nil"),
+        ("def _start_lists\n", "def _start_lists\n      return if @null\n"),
+    ] {
+        let changed = SOURCE.replacen(old, new, 1);
+        assert_ne!(changed, SOURCE);
+        assert!(prepare_read(&changed, true).is_err(), "{old}");
+    }
+}

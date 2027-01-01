@@ -358,6 +358,17 @@ pub(crate) const MODEL_SHIM_INSTANCE_METHODS: &[&str] = &[
     "id_previously_changed?", "attribute_previously_was",
 ];
 
+fn clone_read_value(value: &mut crate::expr::Expr) {
+    use crate::expr::ExprNode as N;
+    *value.node = N::Send {
+        recv: Some(value.clone()),
+        method: "clone".into(),
+        args: vec![],
+        block: None,
+        parenthesized: true,
+    };
+}
+
 // Rust owns the copied collection elements. A block parameter is
 // borrowed by each(), irrespective of its spelling in the Ruby source.
 fn own_read_inputs(e: &mut crate::expr::Expr, borrowed: &[crate::Symbol]) {
@@ -370,25 +381,30 @@ fn own_read_inputs(e: &mut crate::expr::Expr, borrowed: &[crate::Symbol]) {
         return;
     }
     e.node.for_each_child_mut(&mut |child| own_read_inputs(child, borrowed));
+    if let N::Assign { value, .. } = &mut *e.node
+        && matches!(&*value.node, N::Ivar { .. })
+        && matches!(value.ty.as_ref(), Some(Ty::Hash { .. }))
+    {
+        clone_read_value(value);
+    }
     if let N::Send { recv, method, args, .. } = &mut *e.node {
+        if let Some(r) = recv && method.as_str() == "each"
+            && matches!(&*r.node, N::Ivar { .. })
+            && matches!(r.ty.as_ref(), Some(Ty::Hash { .. }))
+        {
+            clone_read_value(r);
+        }
         if method.as_str() == "clone" && recv.is_none() {
             *recv = Some(Expr::new(e.span, N::SelfRef))
         }
         // Copy borrowed inputs at owned parameter and list boundaries.
         for arg in args {
             if matches!(&*arg.node, N::Ivar { .. })
-                && matches!(arg.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Str | Ty::Array { .. }))
+                && matches!(arg.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Str | Ty::Array { .. } | Ty::Hash { .. }))
                 || (matches!(method.as_str(), "<<" | "escape_value")
                     && matches!(&*arg.node, N::Var { name, .. } if borrowed.contains(name)))
             {
-                let old = arg.clone();
-                *arg.node = N::Send {
-                    recv: Some(old),
-                    method: "clone".into(),
-                    args: vec![],
-                    block: None,
-                    parenthesized: true,
-                };
+                clone_read_value(arg);
             }
         }
     }

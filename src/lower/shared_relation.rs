@@ -20,6 +20,8 @@ pub const METHODS: &str = "
 
 #[path = "shared_relation/hash.rs"]
 mod hash;
+#[path = "shared_relation/copies.rs"]
+mod copies;
 
 use super::specialize::{Fact, Facts};
 
@@ -31,7 +33,6 @@ const DEFAULTS: &[(&str, Fact)] = &[
     ("select_sql", Fact::Nil),
     ("from", Fact::Nil),
     ("distinct", Fact::Bool(false)),
-    ("groups", Fact::EmptyList),
     ("inverse_owner", Fact::Nil),
     ("inverse_name", Fact::Nil),
     ("lock_clause", Fact::EmptyString),
@@ -89,8 +90,10 @@ fn visit(e: &Expr, f: &mut impl FnMut(&Expr)) {
     e.node.for_each_child(&mut |c| visit(c, f));
 }
 
-// Windowed reads can change @null through none and @offset through offset.
-const FIXED: &[(&str, Fact)] = &[("null", Fact::Bool(false)), ("offset", Fact::Nil)];
+// Windowed reads keep group lists through copy-on-write and can change
+// @null through none and @offset through offset.
+const FIXED: &[(&str, Fact)] =
+    &[("null", Fact::Bool(false)), ("offset", Fact::Nil), ("groups", Fact::EmptyList)];
 
 fn fixed_field(name: &str) -> Option<Fact> {
     FIXED.iter().find(|(field, _)| *field == name).map(|(_, fact)| *fact)
@@ -387,6 +390,8 @@ fn prepare_source(source: &str) -> Result<LibraryClass, String> {
 }
 
 const WINDOW: &str = "
+    or or! own_lists take_query_lists copy_symbol_list copy_scope_attributes
+    merge_reference_names! reference_names own_references where_clauses common_seeds scope_attributes
     order_sql reorder_sql clear_ordering reordered! limit limit! offset offset! take second find_nth
     none none! mark_null! null_relation? pluck_projection_sql bounds_sql
     last last_n loaded_tail reverse_order_term reverse_one_order_term
@@ -422,9 +427,15 @@ fn prepare_read(source: &str, window: bool) -> Result<LibraryClass, String> {
             return Err(format!("expected a single source definition for Relation#{name}"));
         }
     }
+    if window {
+        copies::specialize(&mut relation)?;
+    }
     check_inputs(&relation, window)?;
     for m in relation.methods_mut() {
         specialize_read(m, if window { input } else { fixed_read })?;
+    }
+    if window {
+        copies::refine_fields(&mut relation)?;
     }
     // An unused field can itself have been the last reader of another
     // default (for example the association seeds).

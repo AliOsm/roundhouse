@@ -1,6 +1,15 @@
 # Closed scalar reads. Only blockless count and zero-argument exists? are exported.
 module ActiveRecord
   class Relation[M < Base]
+    def or!: (Relation[M] other) -> Relation[M]
+    def merge_reference_names!: (Relation[M] other) -> nil
+    def own_lists: () -> Relation[M]
+    def own_references: () -> Relation[M]
+    def take_query_lists: (
+      Array[String] wheres, Array[Array[String]] where_cols, Array[bool] where_null,
+      Array[String] joins, Array[String] orders, Array[String] groups, Array[String] havings,
+      Array[String] ctes, Array[Symbol] includes, Array[String] references, Hash[Symbol, untyped] attrs
+    ) -> Relation[M]
     def none!: () -> Relation[M]
     def reorder_sql: (String fragment) -> Relation[M]
     def clear_ordering: () -> Relation[M]
