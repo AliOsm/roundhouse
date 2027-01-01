@@ -3295,6 +3295,33 @@ module ActiveRecord
       rel.order_sql!(term).loaded_records
     end
 
+    # Blockless in_batches writes for an unwindowed relation with one integer
+    # primary key. Reapply the original filter on every page and do not use
+    # OFFSET, since an update or a delete can shrink that filter.
+    def write_in_batches(size, updates, deleting)
+      raise ArgumentError, "Batch size must be positive" if size <= 0
+      ordered = reorder_sql(key_order("ASC")).limit(size)
+      keys = ordered.ids
+      total = 0
+      while !keys.empty?
+        batch = spawn
+        batch.where_args!(key_list_condition(keys), [])
+        if deleting
+          total += batch.delete_all
+        else
+          total += batch.update_all(updates)
+        end
+        return total if keys.length < size
+        cursor = ActiveRecord.adapter.escape_value(keys[keys.length - 1])
+        page = ordered.spawn
+        page.where_args!("#{key_sql} > #{cursor}", [])
+        keys = page.ids
+      end
+      total
+    end
+
+    private :write_in_batches
+
     # Without a block this relation stands for Rails' BatchEnumerator, whose bulk writes (`in_batches.delete_all`) answer alike.
     def in_batches(of: 1000, order: :asc)
       return self unless block_given?
@@ -3630,7 +3657,7 @@ module ActiveRecord
 
     # The key as SQL. `composite_key.rb` answers these for a key of several columns.
     def key_sql
-      "#{@table}.#{@model.primary_key}"
+      qualified_column_sql(@model.primary_key)
     end
 
     def key_order(direction)
@@ -4480,7 +4507,9 @@ module ActiveRecord
       return 0 if @null
       sql = "DELETE FROM #{quoted_table}#{scoped_write_where(true)}"
       ActiveRecord.adapter.execute_ddl(sql)
-      ActiveRecord.adapter.changes
+      affected = ActiveRecord.adapter.changes
+      unload_records
+      affected
     end
 
     # `destroy_all` — load the scoped records and destroy each one, so
@@ -4566,7 +4595,9 @@ module ActiveRecord
       table = ActiveRecord.adapter.quote_column_name(@model.table_name)
       sql = "UPDATE #{table} SET #{set_sql}#{scoped_write_where(false)}"
       ActiveRecord.adapter.execute_ddl(sql)
-      ActiveRecord.adapter.changes
+      affected = ActiveRecord.adapter.changes
+      unload_records
+      affected
     end
 
     # Rails' bulk writes on a relation: what the relation sets on a new
@@ -4942,7 +4973,7 @@ module ActiveRecord
         return cached.map { |row| row.is_a?(Base) ? row._primary_key_value : row }
       end
       prior = @select_sql
-      key = @model.primary_key
+      key = ActiveRecord.adapter.quote_column_name(@model.primary_key)
       @select_sql = from_names_table? ? "#{@table}.#{key} AS v" : "#{key} AS v"
       rows = ActiveRecord.adapter.select_rows(bound_sql)
       @select_sql = prior

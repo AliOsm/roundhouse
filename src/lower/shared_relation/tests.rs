@@ -178,7 +178,7 @@ fn copying_lists_must_preserve_empty_preloads() {
     ] {
         let changed = SOURCE.replacen(old, new, 1);
         assert_ne!(changed, SOURCE, "{old}");
-        let err = prepare_read(&changed, true).unwrap_err();
+        let err = prepare_library(&changed, Contract::HashRead).unwrap_err();
         assert!(err.contains("includes"), "{old}: {err}");
     }
 }
@@ -194,7 +194,7 @@ fn copied_fields_must_stay_initialized() {
     ] {
         let changed = SOURCE.replacen(old, new, 1);
         assert_ne!(changed, SOURCE);
-        assert!(prepare_read(&changed, true).is_err(), "{old}");
+        assert!(prepare_library(&changed, Contract::HashRead).is_err(), "{old}");
     }
 }
 
@@ -212,7 +212,7 @@ fn group_only_folds_symbol_guards_on_a_read_only_list() {
     ] {
         let changed = SOURCE.replacen(old, new, 1);
         assert_ne!(changed, SOURCE, "{old}");
-        let err = prepare_read(&changed, true).unwrap_err();
+        let err = prepare_library(&changed, Contract::HashRead).unwrap_err();
         assert!(err.contains("group_parts!") && err.contains("is_a?"), "{err}");
     }
 }
@@ -222,10 +222,10 @@ fn a_symbol_aggregate_skips_the_string_guard_even_when_distinct() {
     // Exercise the right side even in a contract that fixes @distinct to false.
     let ruby = SOURCE.replacen("dist = @distinct && !(expr.is_a?(String)", "dist = !(expr.is_a?(String)", 1);
     assert_ne!(ruby, SOURCE);
-    prepare_read(&ruby, true).unwrap();
+    prepare_library(&ruby, Contract::HashRead).unwrap();
 
     let other = ruby.replacen("dist = !(expr.is_a?(String)", "dist = !(expr.is_a?(Object)", 1);
-    let error = prepare_read(&other, true).unwrap_err();
+    let error = prepare_library(&other, Contract::HashRead).unwrap_err();
     assert!(error.contains("sum_sql") && error.contains("is_a?"), "{error}");
 }
 
@@ -238,7 +238,7 @@ fn aggregate_only_folds_a_required_symbol_argument() {
     ] {
         let changed = SOURCE.replacen("def sum_sql(expr, function = \"SUM\")", new, 1);
         assert_ne!(changed, SOURCE);
-        let err = prepare_read(&changed, true).unwrap_err();
+        let err = prepare_library(&changed, Contract::HashRead).unwrap_err();
         assert!(err.contains("sum_sql") && err.contains("is_a?"), "{err}");
     }
 }
@@ -253,7 +253,7 @@ fn the_private_reselection_preserves_the_full_row_read_contract() {
     ] {
         let changed = SOURCE.replacen(old, new, 1);
         assert_ne!(changed, SOURCE, "{old}");
-        assert!(prepare_read(&changed,true).unwrap_err().contains("select_sql"), "{old}");
+        assert!(prepare_library(&changed, Contract::HashRead).unwrap_err().contains("select_sql"), "{old}");
     }
 }
 
@@ -282,7 +282,7 @@ fn integer_projections_require_the_original_column_and_guarded_cell() {
     ] {
         let changed = SOURCE.replacen(old, new, 1);
         assert_ne!(changed, SOURCE, "{old}");
-        assert!(prepare_read(&changed, true).is_err(), "{new}");
+        assert!(prepare_library(&changed, Contract::HashRead).is_err(), "{new}");
     }
 }
 
@@ -298,6 +298,20 @@ fn subquery_projection_must_stay_on_a_fresh_relation() {
         let start = SOURCE.find("    def select(*specs)").unwrap();
         let ruby = format!("{}{}", &SOURCE[..start], SOURCE[start..].replacen(old, new, 1));
         assert_ne!(ruby, SOURCE, "{old}");
-        assert!(hash::extend(&mut prepare_read(SOURCE, true).unwrap(), &ruby).is_err(), "{new}");
+        assert!(hash::extend(&mut prepare_library(SOURCE, Contract::HashRead).unwrap(), &ruby).is_err(), "{new}");
+    }
+}
+
+#[test]
+fn write_symbol_lookup_requires_a_string_at_the_lookup_site() {
+    for assignment in ["lock = nil", "lock = nil if @null"] {
+        let changed = SOURCE.replacen(
+            "lock = @model._lock_column\n        unless lock",
+            &format!("lock = @model._lock_column\n        {assignment}\n        unless lock"),
+            1,
+        );
+        assert_ne!(SOURCE, changed);
+        let err = prepare_library(&changed, Contract::Write).unwrap_err();
+        assert!(err.contains("unproven symbol lookup"), "{err}");
     }
 }
