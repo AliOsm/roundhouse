@@ -86,7 +86,7 @@ fn answers(port: usize, class: &str, method: &str) -> Option<bool> {
     classes.get(open[0])?;
     let mut seen = HashSet::default();
     while let Some(name) = open.pop() {
-        if name == "Enumerable" && crate::analyze::body::ENUMERABLE_METHODS.contains(&method) {
+        if name == "Enumerable" && crate::analyze::ENUMERABLE_METHODS.contains(&method) {
             return Some(true);
         }
         if !seen.insert(name) {

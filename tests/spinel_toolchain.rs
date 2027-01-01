@@ -2524,6 +2524,10 @@ mod request_variant;
 mod variant_templates_app;
 #[path = "spinel_toolchain/variant_templates.rs"]
 mod variant_templates;
+#[path = "support/plain_attr_app.rs"]
+mod plain_attr_app;
+#[path = "spinel_toolchain/plain_attr.rs"]
+mod plain_attr;
 #[path = "support/reopened_mixins_app.rs"]
 mod reopened_mixins_app;
 #[path = "spinel_toolchain/reopened_mixins.rs"]
@@ -2543,3 +2547,5 @@ mod token_for_include;
 
 #[path = "spinel_toolchain/view_compact_blank.rs"]
 mod view_compact_blank;
+#[path = "spinel_toolchain/rubyzip_forms.rs"]
+mod rubyzip_forms;
