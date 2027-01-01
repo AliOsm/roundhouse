@@ -525,10 +525,12 @@ pub(super) fn push_association_methods(
                 scope,
                 ..
             } => {
-                // Required associations can still have nullable columns. Use the
-                // same storage as the column writer, including when clearing it.
+                // A presence check can hold an unset key in a nullable raw
+                // slot. The lookup goes through its non-null reader, while
+                // the writer must still be able to clear the raw slot.
+                let held = held_key(table, foreign_key);
                 let mut key = Expr::new(Span::synthetic(), ExprNode::Ivar { name: foreign_key.clone() });
-                if !keeps_nil {
+                if !keeps_nil && !held {
                     key.ty = table.and_then(|t| t.columns.iter().find(|c| c.name == *foreign_key))
                         .map(super::ty_of_column_slot)
                         .filter(|ty| *ty != Ty::Int && ty.peel_nilable() == &Ty::Int);
@@ -556,9 +558,6 @@ pub(super) fn push_association_methods(
                         .iter()
                         .any(|m| m.name == writer_name && m.receiver == MethodReceiver::Instance)
                 {
-                    // A key held unset for its presence check has a nilable
-                    // slot on every target, so nil unsets it there too.
-                    let held = held_key(table, foreign_key);
                     methods.push(synth_belongs_to_writer(owner, name, target, foreign_key, &assoc_pk, sentinel, keeps_nil || held));
                 }
                 push_singular_loaded_reader(methods, model, owner, name);
