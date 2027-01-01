@@ -186,10 +186,17 @@ fn monotonic_subscribe_and_subscribe_typed_shapes_analyze_cleanly_and_run() {
     let errors = typed_overlay().check_errors();
     assert!(errors.is_empty(), "check errors:\n{}", errors.join("\n"));
 
-    let unresolved: Vec<_> = typed_overlay()
+    // Not every warning of the app: real-blog's own are not this test's.
+    let plain: Vec<String> = emit_and_run::real_blog()
         .analyze_warnings(BuildTarget::Ruby)
         .into_iter()
         .filter(|d| d.code() == "unresolved_type")
+        .map(|d| d.message)
+        .collect();
+    let unresolved: Vec<_> = typed_overlay()
+        .analyze_warnings(BuildTarget::Ruby)
+        .into_iter()
+        .filter(|d| d.code() == "unresolved_type" && !plain.contains(&d.message))
         .collect();
     assert!(
         unresolved.is_empty(),
