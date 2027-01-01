@@ -5264,11 +5264,14 @@ fn without_auto_source_gems(app: &App, target: BuildTarget) -> Option<App> {
             })
         })
     };
+    // Not left to the real gem: its Railtie includes the module, and the emitted tree loads no Railtie.
+    let mixed_into_requests =
+        |c: &crate::dialect::LibraryClass| c.name.0.as_str() == "ActionDispatch::Request" && c.includes().next().is_some() && c.methods().next().is_none();
     let mut trimmed = app.clone();
     let dropped: crate::det::HashSet<String> = app
         .library_classes
         .iter()
-        .filter(|c| file_of_class(c).is_some_and(mounted))
+        .filter(|c| !mixed_into_requests(c) && file_of_class(c).is_some_and(mounted))
         .map(|c| c.name.0.to_string())
         .collect();
     // A partless class (a bare namespace reopening, a `Struct.new` constant) has no file to tell, so the gem's own namespace decides.
@@ -5277,7 +5280,7 @@ fn without_auto_source_gems(app: &App, target: BuildTarget) -> Option<App> {
         dropped.contains(name) || dropped.contains(outer) || dropped.iter().any(|d| d.starts_with(&format!("{name}::")))
     };
     trimmed.library_classes.retain(|c| match file_of_class(c) {
-        Some(file) => !mounted(file),
+        Some(file) => !mounted(file) || mixed_into_requests(c),
         None => !under_dropped(c.name.0.as_str()),
     });
     trimmed.models.retain(|m| !mounted(m.parent_span.file));

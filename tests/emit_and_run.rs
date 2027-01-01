@@ -23227,6 +23227,10 @@ mod class_eval_string_macro;
 mod primary_key_send;
 #[path = "emit_and_run/send_built_name.rs"]
 mod send_built_name;
+#[path = "support/request_mixin_gem_app.rs"]
+mod request_mixin_gem_app;
+#[path = "emit_and_run/request_mixin_gem.rs"]
+mod request_mixin_gem;
 #[path = "emit_and_run/app_middleware.rs"]
 mod app_middleware;
 #[path = "support/addressable_gem.rs"]
