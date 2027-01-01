@@ -556,6 +556,10 @@ fn collect_lists(e: &Expr, lists: &mut crate::det::HashMap<Symbol, Option<Vec<Ex
             assigned_otherwise(e, &mut |name| {
                 lists.insert(name.clone(), None);
             });
+            // A block's own name shadows a list of that name.
+            crate::expr::lambda_names(e, |name| {
+                lists.insert(name.clone(), None);
+            });
             e.node.for_each_child(&mut |c| collect_lists(c, lists));
         }
     }

@@ -95,6 +95,8 @@ class DesksControllerTest < ActionDispatch::IntegrationTest
   test "a helper the template calls twice is asked twice" do
     Reader.create!(name: "Ann")
     get "/twice"
+    assert_includes response.body, "action=\"/x\""
+    assert_includes response.body, "<input type=\"submit\" name=\"commit\""
     refute_includes response.body, "_method"
   end
 

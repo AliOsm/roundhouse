@@ -15,6 +15,7 @@ fn a_name_with_a_value_that_is_not_written_out_is_reported() {
         "<% kinds = %w[slim wide] %><% kinds << params[:kind] %><% kinds.each do |kind| %><%= render partial: kind %><% end %>",
         "<% kinds = %w[slim wide] %><% kinds.each do |kind| %><% kind = params[:kind] if params[:kind] %><%= render partial: kind %><% end %>",
         "<% [\"slim\", params[:kind]].each do |kind| %><%= render partial: kind %><% end %>",
+        "<% kinds = %w[slim] %><% [%w[wide]].each do |kinds| %><% kinds.each do |kind| %><%= render partial: kind %><% end %><% end %>",
         "<% kind = +\"slim\" %><% kind << params[:kind] %><%= render partial: kind %>",
         "<%= render partial: \"/#{params[:kind]}\" %>",
     ] {
