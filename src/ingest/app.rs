@@ -981,6 +981,12 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         && (vfs.exists(&dir.join("db/queue_schema.rb")) || primary_schema_has(vfs, dir, named_schema.primary.as_ref(), "solid_queue_jobs")))
         .then(|| super::source_gems::framework_models(vfs, dir, lock.as_ref(), "solid_queue"))
         .flatten();
+    if solid_queue_models.is_none() && has_jobs(vfs, dir) && read_queue_adapter(vfs, dir).as_deref() == Some("solid_queue") {
+        let detail = "its jobs wait in the process that sends them, not in solid_queue's tables: a restart loses them, and no other process runs them";
+        let mut d = crate::diagnostic::Diagnostic::unsupported(crate::span::Span::synthetic(), None, "solid_queue", detail.to_string());
+        d.severity = crate::diagnostic::Severity::Warning;
+        super::prism::push(d);
+    }
     let solid_queue_root = solid_queue_models.as_ref().and_then(|gem| gem.mount.strip_prefix(dir).ok().map(|m| m.join("app")));
     source_gems.extend(solid_queue_models);
     // Not fatal for an automatic one: the gem stays a reported boundary, as it was.
@@ -21755,6 +21761,15 @@ fn primary_schema_has<V: Vfs + ?Sized>(vfs: &V, dir: &Path, named: Option<&Resul
     super::survey::rewind(marks.0);
     super::prism::rewind(marks.1);
     has
+}
+
+/// Whether `app/jobs` holds a job beside the class they share.
+fn has_jobs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
+    let jobs = dir.join("app/jobs");
+    vfs.is_dir(&jobs)
+        && read_rb_files(vfs, &jobs).unwrap_or_default().iter().any(|file| {
+            file.file_name().is_some_and(|name| name != "application_job.rb") && vfs.read(file).is_ok_and(|text| text.windows(11).any(|w| w == b"def perform"))
+        })
 }
 
 /// Whether the app's own code, or a source gem's, writes `SolidQueue::`, or a call that solid_queue sends to its records.

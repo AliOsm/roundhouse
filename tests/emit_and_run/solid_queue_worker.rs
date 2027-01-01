@@ -45,6 +45,24 @@ fn jobs_run_when_the_queue_tables_are_in_structure_sql() {
     assert!(run.stdout.contains("solid_queue worker passed"), "{}", run.stdout);
 }
 
+/// The batches' tables are a later migration, which an app that only updated the gem has not run.
+#[test]
+fn a_queue_schema_from_before_batches_is_enough() {
+    let queue = std::fs::read_to_string(roundhouse::fixtures::real_blog().join("db/queue_schema.rb")).unwrap();
+    let mut before = String::new();
+    let mut batches = false;
+    for line in queue.lines() {
+        batches |= line.contains("create_table \"solid_queue_batch");
+        if !batches && !line.contains("batch") {
+            before.push_str(line);
+            before.push('\n');
+        }
+        batches &= line != "  end";
+    }
+    let errors = solid_queue_worker::app().write("db/queue_schema.rb", &before).check_errors();
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
 #[test]
 fn an_app_that_names_no_solid_queue_class_keeps_the_stand_in() {
     let (version, gem) = solid_queue_worker::installed_solid_queue();
