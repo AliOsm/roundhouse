@@ -50,6 +50,8 @@ const LOAN: &str = r##"class Loan < ApplicationRecord
 
   def self.record?(value) = value.class == Class && ::ApplicationRecord > value
 
+  def self.record_or_base?(value) = value.class == Class && value <= ::ApplicationRecord
+
   def self.width_of(value)
     return value.width if value.class == Paper::String
     0
@@ -78,6 +80,7 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
     refute loan.due_after(Time.utc(2026, 5, 2, 13))
     assert_equal "2026/05", Loan.spelled(Date.new(2026, 5, 2))
     assert_equal [true, nil, false], [Loan.record?(Loan), Loan.record?(Date), Loan.record?("Loan")]
+    assert_equal [true, true, nil], [Loan.record_or_base?(Loan), Loan.record_or_base?(ApplicationRecord), Loan.record_or_base?(Date)]
     assert_equal [7, 0], [Loan.width_of(Paper::String.new), Loan.width_of("ab")]
   end
 end
