@@ -597,3 +597,28 @@ fn eval_and_exec_cannot_bypass_the_relation_contract() {
         );
     }
 }
+
+#[test]
+fn conditional_relation_keeps_block_model_for_first() {
+    let app = analyze(
+        r#"
+      def self.read(flag)
+        Comment.class_eval { flag ? where(id: 1) : where(id: 2) }.first
+      end
+      "#,
+        "class Comment < ApplicationRecord; end",
+    );
+    let lower = api().lower_method(&app, &article(&app).name, method(&app, "read")).unwrap();
+    let N::Send { recv: Some(eval), .. } = &*lower.body.node else { panic!("expected first") };
+    let N::Send { block: Some(block), .. } = &*eval.node else { panic!("expected class_eval") };
+    let N::Lambda { body, .. } = &*block.node else { panic!("expected block") };
+    let N::If { then_branch, else_branch, .. } = &*body.node else { panic!("expected condition") };
+    let comments = "ActiveRecord::Relation[Comment]";
+    for branch in [then_branch, else_branch] {
+        let base = send(branch, "where", comments);
+        assert!(matches!(&*base.node, N::Const { path } if path[0].as_str() == "Comment"));
+    }
+    assert_eq!(print_ty(body.ty.as_ref().unwrap()), comments);
+    assert_eq!(print_ty(eval.ty.as_ref().unwrap()), comments);
+    send(&lower.body, "first", "Comment?");
+}
