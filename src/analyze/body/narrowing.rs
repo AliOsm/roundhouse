@@ -332,16 +332,16 @@ fn const_to_ty(e: &Expr) -> Option<Ty> {
 /// The type an `is_a?` against the class named `name` narrows to.
 fn class_name_to_ty(name: &Symbol, core: bool, path: &[Symbol]) -> Ty {
     match name.as_str() {
-        "Integer" => Ty::Int,
+        "Integer" if core => Ty::Int,
         // `Numeric` covers Int and Float in Ruby's hierarchy. Union
         // both so subsequent dispatch resolves either via int_method
         // or as Float (universal methods cover the overlap).
-        "Numeric" => Ty::Union { variants: vec![Ty::Int, Ty::Float].into() },
-        "Float" => Ty::Float,
-        "String" => Ty::Str,
-        "Symbol" => Ty::Sym,
-        "NilClass" => Ty::Nil,
-        "TrueClass" | "FalseClass" => Ty::Bool,
+        "Numeric" if core => Ty::Union { variants: vec![Ty::Int, Ty::Float].into() },
+        "Float" if core => Ty::Float,
+        "String" if core => Ty::Str,
+        "Symbol" if core => Ty::Sym,
+        "NilClass" if core => Ty::Nil,
+        "TrueClass" | "FalseClass" if core => Ty::Bool,
         "Date" if core => Ty::Date,
         // `Array` and `Hash` must narrow to their parameterized IR
         // forms — `Ty::Class { id: Array }` falls through dispatch

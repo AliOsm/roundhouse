@@ -1693,7 +1693,9 @@ fn every_runtime_method_body_concretely_typed() {
     // permitted parameters, and a list's own value is of its column's class.
     // MEASURED 1721 with `haml_attrs` and `haml_merge` (view_helpers.rb), +10: an attribute's value is a String, a number, true, false
     // or nil, and which one decides whether it is written.
-    const CEILING: usize = 1721;
+    // MEASURED 1722 with `Integer#cast`'s `value.to_i` (active_record/types.rb), +1: past `return nil unless value.respond_to?(:to_i)` the
+    // value is of a class the inference has not seen, as in the branch of an `if` that asks the same.
+    const CEILING: usize = 1722;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

@@ -492,10 +492,11 @@ fn settles_nothing(value: &Expr) -> bool {
         ExprNode::Array { elements, .. } => elements.iter().all(settles_nothing),
         ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| settles_nothing(k) && settles_nothing(v)),
         // `->(context) { … }`, and what `QueryLogs` answers with literals merged in.
-        ExprNode::Send { recv, method, args, block, .. } => {
-            (recv.is_none() && matches!(method.as_str(), "lambda" | "proc") && args.is_empty())
-                || recv.as_ref().is_some_and(|r| is_query_logs(r) || settles_nothing(r) && matches!(method.as_str(), "merge" | "dup" | "+" | "freeze"))
-                    && args.iter().chain(block).all(settles_nothing)
+        ExprNode::Send { recv: None, method, args, .. } => matches!(method.as_str(), "lambda" | "proc") && args.is_empty(),
+        // Not with a block: `merge` runs it at once.
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. } => {
+            is_query_logs(r) && matches!(method.as_str(), "tags" | "taggings") && args.is_empty()
+                || settles_nothing(r) && matches!(method.as_str(), "merge" | "dup" | "+" | "freeze") && args.iter().all(settles_nothing)
         }
         _ => false,
     }
@@ -505,15 +506,19 @@ fn sets_query_logs(call: &ruby_prism::CallNode<'_>) -> bool {
     call.location().as_slice().windows(9).any(|text| text == b"QueryLogs")
 }
 
-/// `return unless Rails.application.config.…`: a guard that reads a setting, and does nothing else.
+/// `return unless Rails.application.config.active_record.query_log_tags_enabled`. Not any setting: one may be an object
+/// of a gem's that answers by doing something.
 fn only_leaves(expr: &Expr) -> bool {
-    fn reads_config(cond: &Expr) -> bool {
-        match &*cond.node {
-            ExprNode::Const { path } => path.last().is_some_and(|p| p.as_str() == "Rails"),
-            ExprNode::Send { recv: Some(recv), args, block: None, .. } => args.is_empty() && reads_config(recv),
+    fn reads(cond: &Expr, names: &[&str]) -> bool {
+        match (&*cond.node, names) {
+            (ExprNode::Const { path }, []) => path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).eq(["Rails"]),
+            (ExprNode::Send { recv: Some(recv), method, args, block: None, .. }, [rest @ .., last]) => {
+                method.as_str() == *last && args.is_empty() && reads(recv, rest)
+            }
             _ => false,
         }
     }
+    let reads_config = |cond: &Expr| reads(cond, &["application", "config", "active_record", "query_log_tags_enabled"]);
     let leaves = |branch: &Expr| match &*branch.node {
         ExprNode::Return { value } => matches!(&*value.node, ExprNode::Lit { .. }),
         ExprNode::Lit { .. } => true,

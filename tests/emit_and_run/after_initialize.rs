@@ -574,8 +574,15 @@ end
         .write("config/initializers/both.rb", both)
         .run_ruby(&format!("{SERVE}raise $desks_opened.inspect unless $desks_opened == 2\n"))
         .assert_passes();
-    let (_tree, errors) = base()
-        .write("config/initializers/tags.rb", "Rails.application.config.after_initialize do\n  ActiveRecord::QueryLogs.tags = Missing.tags\nend\n")
-        .emit(roundhouse::project::BuildTarget::Ruby);
-    assert!(errors.iter().any(|e| e.contains("after_initialize callback call") || e.contains("Missing")), "{errors:?}");
+    for body in [
+        "ActiveRecord::QueryLogs.tags = Missing.tags",
+        // `merge` runs its block here, for a key both have.
+        "ActiveRecord::QueryLogs.taggings = ActiveRecord::QueryLogs.taggings.merge(desk: -> { 1 }) { |_, _, new| Missing.seen(new) }",
+        "next unless Rails.application.config.i18n_cache.reload!\n  ActiveRecord::QueryLogs.tags = [:application]",
+    ] {
+        let (_tree, errors) = base()
+            .write("config/initializers/tags.rb", &format!("Rails.application.config.after_initialize do\n  {body}\nend\n"))
+            .emit(roundhouse::project::BuildTarget::Ruby);
+        assert!(!errors.is_empty(), "{body}");
+    }
 }

@@ -10,6 +10,8 @@ pub fn app() -> emit_and_run::Overlay {
             "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
         )
         .write("app/models/loan.rb", LOAN)
+        .write("app/models/paper.rb", "module Paper\nend\n")
+        .write("app/models/paper/string.rb", "class Paper::String\n  def width = 7\nend\n")
         .write(
             "app/controllers/application_controller.rb",
             "class ApplicationController < ActionController::Base\nend\n",
@@ -45,6 +47,11 @@ const LOAN: &str = r##"class Loan < ApplicationRecord
     return "text" if value.class != Date
     value.strftime("%Y/%m")
   end
+
+  def self.width_of(value)
+    return value.width if value.class == Paper::String
+    0
+  end
 end
 "##;
 
@@ -68,6 +75,7 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
     assert loan.due_after(Date.new(2026, 5, 2))
     refute loan.due_after(Time.utc(2026, 5, 2, 13))
     assert_equal "2026/05", Loan.spelled(Date.new(2026, 5, 2))
+    assert_equal [7, 0], [Loan.width_of(Paper::String.new), Loan.width_of("ab")]
   end
 end
 "##;
