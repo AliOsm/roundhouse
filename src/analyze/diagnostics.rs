@@ -2638,19 +2638,6 @@ fn unresolved_test_constants(app: &App, out: &mut Vec<Diagnostic>) {
     }
 }
 
-/// solid_queue's batches are a migration of their own, and an app without it reaches neither model: `Batch.migrated?` is asked first.
-fn unmigrated_batches(app: &App, out: &mut [Diagnostic]) {
-    if !app.models.iter().any(|m| m.name.0.as_str() == "SolidQueue::Batch") || app.schema.tables.keys().any(|t| t.as_str() == "solid_queue_batches") {
-        return;
-    }
-    for d in out.iter_mut().filter(|d| d.severity == crate::diagnostic::Severity::Error && !d.span.is_synthetic()) {
-        let path = app.sources.get((d.span.file.0 as usize).wrapping_sub(1)).map_or("", |s| s.path.as_str());
-        if ["models/solid_queue/batch.rb", "models/solid_queue/batch_execution.rb"].iter().any(|file| path.ends_with(file)) {
-            d.severity = crate::diagnostic::Severity::Warning;
-        }
-    }
-}
-
 /// [`diagnose`] plus the missing-preload coverage triple, for report
 /// skins that state the denominator (#64: "0 findings" must be
 /// distinguishable from "couldn't check").
@@ -2681,7 +2668,6 @@ pub fn diagnose_with_coverage(app: &App) -> (Vec<Diagnostic>, PreloadCoverage) {
     out.extend(super::unresolved_mixins::diagnose(app));
     out.extend(preload_diags);
     unshipped_gem_helpers(app, &mut out);
-    unmigrated_batches(app, &mut out);
     let refused_gem_sites: crate::det::HashSet<_> = out.iter().filter_map(|diagnostic| {
         matches!(&diagnostic.kind, DiagnosticKind::Unsupported { construct, .. }
             if construct.as_str() == "gem_requires_rails").then_some(diagnostic.span)
