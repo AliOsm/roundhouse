@@ -292,6 +292,38 @@ end
     assert!(out.contains("context.link_to(__delegate_arg0, __delegate_arg1)"), "got:\n{out}");
 }
 
+/// One whose own calls pass keywords and a block has no shape of its own, and a view's helpers are lowered from the
+/// declaration (campfire's `Messages::AttachmentPresentation`). A call of the name elsewhere is no reason to write it out.
+#[test]
+fn a_call_elsewhere_does_not_write_out_a_delegation_to_a_view_context() {
+    let helper = r#"class Filter
+  attr_reader :context
+
+  def initialize(context:) = @context = context
+
+  def render
+    link_to("/books", class: "card") { tag.div("Emma", class: "title") }
+  end
+
+  private
+    delegate :tag, :link_to, to: :context
+end
+"#;
+    let of = |files| {
+        let app = ingest_app_from_tree(files).expect("ingest");
+        ruby::emit_library(&app).iter().find(|f| f.path.ends_with("filter.rb")).map(|f| f.content.clone()).expect("filter.rb")
+    };
+    let alone = of(tree(helper));
+    let mut files = tree(helper);
+    files.insert(
+        PathBuf::from("app/services/desk.rb"),
+        b"class Desk\n  def label(printer)\n    [printer.link_to(1, 2, 3), printer.tag(:book)]\n  end\nend\n".to_vec(),
+    );
+    let beside = of(files);
+    assert_eq!(alone, beside);
+    assert!(!beside.contains("*__args"), "got:\n{beside}");
+}
+
 #[test]
 fn a_delegate_to_methods_with_required_or_optional_arguments_is_left_alone() {
     let mut files = tree("");

@@ -115,8 +115,10 @@ impl<'a> DelegateEligibility<'a> {
     /// `(block, arity, all)` of an instance forwarder: the shape its class's own calls give it, widened where a call
     /// elsewhere in the app passes what that shape does not take.
     fn instance_shape(&self, name: &str, method: &str, target: &str) -> Option<(bool, usize, bool)> {
-        let own = self.call_shape(name, method, false);
-        let fixed = own.map(|(block, arity)| (block, arity, false));
+        // Not widened where the class's own calls give no shape: the declaration stays one, which a view's helpers
+        // (`delegate :tag, to: :context`) are lowered from.
+        let own = self.call_shape(name, method, false)?;
+        let fixed = Some((own.0, own.1, false));
         let Some(calls) = self.app_calls.and_then(|calls| calls.get(name)) else { return fixed };
         if method.ends_with('=') || super::operator_forwarder("", method).is_some() || matches!(method, "!" | "~" | "+@" | "-@") {
             return fixed;
@@ -129,9 +131,9 @@ impl<'a> DelegateEligibility<'a> {
         }
         let bare = !calls.keywords && calls.positional_arities.iter().all(|n| *n == 0);
         match own {
-            Some((true, 0)) if bare => fixed,
-            Some((false, 0)) if bare => Some((calls.has_block, 0, false)),
-            Some((false, arity)) if !calls.has_block && !calls.keywords && calls.positional_arities.iter().all(|n| *n == arity) => fixed,
+            (true, 0) if bare => fixed,
+            (false, 0) if bare => Some((calls.has_block, 0, false)),
+            (false, arity) if !calls.has_block && !calls.keywords && calls.positional_arities.iter().all(|n| *n == arity) => fixed,
             // Not a count the calls agree on: they may be another class's, and the one here passes none.
             _ => Some((false, 0, true)),
         }
