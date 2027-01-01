@@ -1517,7 +1517,7 @@ pub fn ingest_model_value_classes(source: &[u8], file: &str, outer: &str) -> Vec
 /// anything is written. Not when the body writes `X` again: the constant is then the last one written.
 fn kept_struct_class(statement: &ruby_prism::Node<'_>, enclosing: &[ruby_prism::Node<'_>], owner: &ClassId, file: &str) -> Option<Vec<LibraryClass>> {
     let spec = struct_constant(statement, enclosing).filter(|spec| spec.body.is_none())?;
-    let mut bindings = ConstantBindings { name: spec.name.as_str(), count: 0 };
+    let mut bindings = ConstantBindings { name: spec.name.as_str(), count: 0, nested: false };
     for stmt in enclosing {
         ruby_prism::Visit::visit(&mut bindings, stmt);
     }
@@ -3075,7 +3075,7 @@ fn struct_constant<'pr>(stmt: &ruby_prism::Node<'pr>, enclosing: &[ruby_prism::N
 
 /// Whether `statements` declare the constant `name` directly: `X = …` in any form, `class X` or `module X`.
 fn declares_constant(statements: &[ruby_prism::Node<'_>], name: &str) -> bool {
-    let mut bindings = ConstantBindings { name, count: 0 };
+    let mut bindings = ConstantBindings { name, count: 0, nested: false };
     for stmt in statements {
         ruby_prism::Visit::visit(&mut bindings, stmt);
     }
@@ -3111,7 +3111,7 @@ fn splatted_members(name: &str, at: usize, enclosing: &[ruby_prism::Node<'_>]) -
     if !frozen_literal_ahead {
         return None;
     }
-    let mut bindings = ConstantBindings { name, count: 0 };
+    let mut bindings = ConstantBindings { name, count: 0, nested: false };
     for stmt in enclosing {
         ruby_prism::Visit::visit(&mut bindings, stmt);
     }
@@ -3123,10 +3123,12 @@ fn splatted_members(name: &str, at: usize, enclosing: &[ruby_prism::Node<'_>]) -
 
 /// How many times a body binds the constant `name`, in any form: `X = …`,
 /// `X += …`, `X ||= …`, `X &&= …`, a multiple assignment's `X, Y = …`, and a
-/// path write whose last segment is `name` (`self::X = …`).
+/// path write whose last segment is `name` (`self::X = …`). In a class or module written inside the body, `X = …` and
+/// `self::X = …` bind that one's constant and do not count; a path from another constant (`Ticket::X = …`) does.
 struct ConstantBindings<'n> {
     name: &'n str,
     count: usize,
+    nested: bool,
 }
 
 impl ConstantBindings<'_> {
@@ -3144,15 +3146,39 @@ impl ConstantBindings<'_> {
             .or_else(|| node.as_constant_path_or_write_node().map(|n| n.target()))
             .or_else(|| node.as_constant_path_and_write_node().map(|n| n.target()))
             .or_else(|| node.as_constant_path_operator_write_node().map(|n| n.target()))
-            .and_then(|t| t.name())
-            .or_else(|| node.as_constant_path_target_node().and_then(|t| t.name()));
-        if bare.or(path).is_some_and(|n| constant_id_str(&n) == self.name) {
+            .map(|t| (t.parent(), t.name()))
+            .or_else(|| node.as_constant_path_target_node().map(|t| (t.parent(), t.name())));
+        let (own, name) = match path {
+            Some((parent, name)) => (parent.is_some_and(|p| p.as_self_node().is_some()), name),
+            None => (true, bare),
+        };
+        if !(self.nested && own) && name.is_some_and(|n| constant_id_str(&n) == self.name) {
             self.count += 1;
         }
+    }
+
+    fn within(&mut self, body: Option<ruby_prism::Node<'_>>) {
+        let outer = std::mem::replace(&mut self.nested, true);
+        if let Some(body) = body {
+            ruby_prism::Visit::visit(self, &body);
+        }
+        self.nested = outer;
     }
 }
 
 impl<'pr> ruby_prism::Visit<'pr> for ConstantBindings<'_> {
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        if let Some(superclass) = node.superclass() {
+            self.visit(&superclass);
+        }
+        self.within(node.body());
+    }
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        self.within(node.body());
+    }
+    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+        self.within(node.body());
+    }
     fn visit_branch_node_enter(&mut self, node: ruby_prism::Node<'pr>) {
         self.binding(&node);
     }
