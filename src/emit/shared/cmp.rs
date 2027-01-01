@@ -68,6 +68,8 @@ pub fn classify_cmp(lhs: &Expr, rhs: &Expr) -> CmpCase {
         (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int) => CmpCase::NumericPromote,
         (Ty::Class { .. }, Ty::Class { .. }) if lhs.decisions & crate::expr::CLASS_OBJECT_VALUE != 0
             && rhs.decisions & crate::expr::CLASS_OBJECT_VALUE != 0 => CmpCase::ClassSubclass,
+        // `job.class == Class && Base > job`: a class, though not which one.
+        _ if is_class_object(lhs) && is_class_object(rhs) => CmpCase::Unknown,
         // `Gem::Version < Integer?`, `Money <= Money?`: `<` is `Comparable`
         // on the lhs class; whether it accepts the rhs is that class's
         // business, not decidable here.
@@ -77,6 +79,11 @@ pub fn classify_cmp(lhs: &Expr, rhs: &Expr) -> CmpCase {
         (l, r) if super::operand::is_number(l) && super::operand::is_number(r) => CmpCase::NumericPromote,
         _ => CmpCase::Incompatible,
     }
+}
+
+fn is_class_object(e: &Expr) -> bool {
+    e.decisions & crate::expr::CLASS_OBJECT_VALUE != 0
+        || matches!(&e.ty, Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "Class" | "Module"))
 }
 
 /// A point in time, of whatever class: the first-class `Time`, the legacy
