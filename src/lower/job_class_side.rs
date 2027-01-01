@@ -83,6 +83,34 @@ fn assigned_locals(e: &Expr, out: &mut Vec<Symbol>) {
     e.node.for_each_child(&mut |c| assigned_locals(c, out));
 }
 
+/// `def perform(title) = super`, for a job that leaves `perform` to its parent: what is written for a job is written beside its own
+/// `perform`, and the parent's entry points queue and run the parent.
+fn write_inherited_performs(app: &mut App, jobs: &BTreeSet<String>) {
+    let performs = |lc: &crate::dialect::LibraryClass| {
+        lc.methods().find(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "perform").cloned()
+    };
+    let own: BTreeSet<&str> = app.library_classes.iter().filter(|lc| performs(lc).is_some()).map(|lc| lc.name.0.as_str()).collect();
+    let mut seen = BTreeSet::new();
+    let mut missing = Vec::new();
+    for (i, lc) in app.library_classes.iter().enumerate() {
+        let name = lc.name.0.as_str();
+        if !jobs.contains(name) || own.contains(name) || !seen.insert(name.to_string()) {
+            continue;
+        }
+        // Not past a parent opened twice: `ancestry` walks its first opening, which may not be the one with `perform`.
+        if let Some(mut perform) = super::job_payload::ancestry(app, lc).into_iter().skip(1).find_map(performs) {
+            let mut body = Expr::new(perform.body.span, ExprNode::Super { args: None, block: None });
+            body.ty = perform.body.ty.clone();
+            perform.body = body;
+            perform.enclosing_class = Some(lc.name.0.clone());
+            missing.push((i, perform));
+        }
+    }
+    for (i, perform) in missing {
+        app.library_classes[i].add_methods([perform]);
+    }
+}
+
 /// A value that reads the same wherever and whenever it is evaluated: a literal, or an Array or Hash of them.
 fn is_literal_value(e: &Expr) -> bool {
     match &*e.node {
@@ -127,6 +155,9 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
         }
     }
     resolve_own_class(app, &jobs);
+    if drains {
+        write_inherited_performs(app, &jobs);
+    }
     let workers = sidekiq_workers(app);
     let wrapped = workers_with_positional_perform(app, &workers);
     let has_perform = workers_with_any_perform(app, &workers);

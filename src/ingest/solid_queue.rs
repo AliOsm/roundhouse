@@ -14,8 +14,8 @@ use crate::vfs::Vfs;
 /// solid_queue's own default.
 const THREADS: i64 = 3;
 
-/// `every`: ApplicationJob's own adapter is solid_queue, whatever an environment sets. `limits`: a job declares `limits_concurrency`.
-pub fn read<V: Vfs + ?Sized>(vfs: &V, dir: &Path, databases: &[Database], every: bool, limits: bool, tables: &dyn Fn(&str) -> bool) -> (Vec<SolidQueueConfig>, Vec<String>) {
+/// `every`: ApplicationJob's own adapter is solid_queue, whatever an environment sets.
+pub fn read<V: Vfs + ?Sized>(vfs: &V, dir: &Path, databases: &[Database], every: bool, tables: &dyn Fn(&str) -> bool) -> (Vec<SolidQueueConfig>, Vec<String>) {
     let mut envs: Vec<String> = databases.iter().map(|d| d.env.clone()).collect();
     envs.dedup();
     let (mut out, mut refused) = (Vec::new(), Vec::new());
@@ -33,10 +33,6 @@ pub fn read<V: Vfs + ?Sized>(vfs: &V, dir: &Path, databases: &[Database], every:
         }
         let setting: Vec<&str> = lines().filter(|l| l.contains("config.solid_queue.")).collect();
         match config(vfs, dir, &env, &setting, databases, tables) {
-            Ok(config) if limits => {
-                refused.push(format!("`limits_concurrency` is not carried: in {env} the server runs its jobs one at a time, in any order of their keys, and discards none"));
-                out.push(SolidQueueConfig { threads: 1, ..config });
-            }
             Ok(config) => out.push(config),
             Err(why) => refused.push(format!(
                 "{why}: in {env} its jobs wait in the process that sends them, not in solid_queue's tables, so a restart loses them, and no other process runs them"
@@ -56,12 +52,26 @@ fn config<V: Vfs + ?Sized>(
 ) -> Result<SolidQueueConfig, String> {
     static CONNECTS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^config\.solid_queue\.connects_to\s*=\s*\{\s*database:\s*\{\s*writing:\s*:(\w+)\s*(?:,\s*reading:\s*:\w+\s*)?\}\s*\}\s*(?:#.*)?$").unwrap());
-    let mut name = None;
+    static PRESERVES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^config\.solid_queue\.preserve_finished_jobs\s*=\s*(true|false)\s*(?:#.*)?$").unwrap());
+    static CLEARS_AFTER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^config\.solid_queue\.clear_finished_jobs_after\s*=\s*([\d_]+)(?:\.(second|minute|hour|day|week)s?)?\s*(?:#.*)?$").unwrap());
+    let (mut name, mut preserves_finished, mut clears_after) = (None, true, 86_400.0);
     for line in settings {
         // Logging, and the poller's own error handler, decide nothing of what is kept.
         let known = ["config.solid_queue.logger", "config.solid_queue.silence_polling", "config.solid_queue.on_thread_error"];
         if let Some(found) = CONNECTS.captures(line) {
             name = Some(found[1].to_string());
+        } else if let Some(found) = PRESERVES.captures(line) {
+            preserves_finished = &found[1] == "true";
+        } else if let Some((found, count)) = CLEARS_AFTER.captures(line).and_then(|f| Some((f.get(2), f[1].replace('_', "").parse::<f64>().ok()?))) {
+            let unit = match found.map(|unit| unit.as_str()) {
+                Some("minute") => 60.0,
+                Some("hour") => 3_600.0,
+                Some("day") => 86_400.0,
+                Some("week") => 604_800.0,
+                _ => 1.0,
+            };
+            clears_after = count * unit;
         } else if !known.iter().any(|k| line.starts_with(k)) {
             return Err(format!("`{line}` is not carried"));
         }
@@ -97,7 +107,7 @@ fn config<V: Vfs + ?Sized>(
             .find(|t| t.get("command").and_then(Value::as_str).is_some_and(clears))
             .and_then(|t| super::recurring_schedule::every(t.get("schedule")?.as_str()?).ok())
     });
-    Ok(SolidQueueConfig { env: env.to_string(), database_file, threads, clears_finished })
+    Ok(SolidQueueConfig { env: env.to_string(), database_file, threads, clears_finished, preserves_finished, clears_after })
 }
 
 /// The command of Rails' own config/recurring.yml, which the store runs by itself.

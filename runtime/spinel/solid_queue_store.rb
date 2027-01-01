@@ -41,6 +41,17 @@ module SolidQueueStore
       "CREATE TABLE IF NOT EXISTS \"solid_queue_failed_executions\" (\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL, \"job_id\" bigint NOT NULL, " \
         "\"error\" text, \"created_at\" datetime(6) NOT NULL, FOREIGN KEY (\"job_id\") REFERENCES \"solid_queue_jobs\" (\"id\") ON DELETE CASCADE)",
       "CREATE UNIQUE INDEX IF NOT EXISTS \"index_solid_queue_failed_executions_on_job_id\" ON \"solid_queue_failed_executions\" (\"job_id\")",
+      "CREATE TABLE IF NOT EXISTS \"solid_queue_blocked_executions\" (\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL, \"job_id\" bigint NOT NULL, " \
+        "\"queue_name\" varchar NOT NULL, \"priority\" integer DEFAULT 0 NOT NULL, \"concurrency_key\" varchar NOT NULL, \"expires_at\" datetime(6) NOT NULL, " \
+        "\"created_at\" datetime(6) NOT NULL, FOREIGN KEY (\"job_id\") REFERENCES \"solid_queue_jobs\" (\"id\") ON DELETE CASCADE)",
+      "CREATE UNIQUE INDEX IF NOT EXISTS \"index_solid_queue_blocked_executions_on_job_id\" ON \"solid_queue_blocked_executions\" (\"job_id\")",
+      "CREATE INDEX IF NOT EXISTS \"index_solid_queue_blocked_executions_for_release\" ON \"solid_queue_blocked_executions\" (\"concurrency_key\", \"priority\", \"job_id\")",
+      "CREATE INDEX IF NOT EXISTS \"index_solid_queue_blocked_executions_for_maintenance\" ON \"solid_queue_blocked_executions\" (\"expires_at\", \"concurrency_key\")",
+      "CREATE TABLE IF NOT EXISTS \"solid_queue_semaphores\" (\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL, \"key\" varchar NOT NULL, " \
+        "\"value\" integer DEFAULT 1 NOT NULL, \"expires_at\" datetime(6) NOT NULL, \"created_at\" datetime(6) NOT NULL, \"updated_at\" datetime(6) NOT NULL)",
+      "CREATE UNIQUE INDEX IF NOT EXISTS \"index_solid_queue_semaphores_on_key\" ON \"solid_queue_semaphores\" (\"key\")",
+      "CREATE INDEX IF NOT EXISTS \"index_solid_queue_semaphores_on_key_and_value\" ON \"solid_queue_semaphores\" (\"key\", \"value\")",
+      "CREATE INDEX IF NOT EXISTS \"index_solid_queue_semaphores_on_expires_at\" ON \"solid_queue_semaphores\" (\"expires_at\")",
       "CREATE TABLE IF NOT EXISTS \"solid_queue_pauses\" (\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL, \"queue_name\" varchar NOT NULL, \"created_at\" datetime(6) NOT NULL)",
       "CREATE UNIQUE INDEX IF NOT EXISTS \"index_solid_queue_pauses_on_queue_name\" ON \"solid_queue_pauses\" (\"queue_name\")",
       "CREATE TABLE IF NOT EXISTS \"solid_queue_processes\" (\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL, \"kind\" varchar NOT NULL, " \
@@ -128,15 +139,21 @@ module SolidQueueStore
   HEARTBEAT = 60.0
   ALIVE = 300.0
   BATCH = 500
+  MAINTENANCE = 600.0
+  # Where the gem keeps, in the job's own JSON, the slot it holds.
+  LOCK = "solid_queue_concurrency_lock"
   STOP = 5.0
 
   class Store
-    # `clear_every` and `clear_offset` are when its recurring task clears what finished, 0.0 for no such task.
-    def initialize(connection, threads, clear_every, clear_offset)
+    # `clear_every` and `clear_offset` are when its recurring task clears what finished, 0.0 for no such task; `preserves` and
+    # `clear_after` are `config.solid_queue.preserve_finished_jobs` and `clear_finished_jobs_after`.
+    def initialize(connection, threads, clear_every, clear_offset, preserves, clear_after)
       @connection = connection
       @threads = threads
       @clear_every = clear_every
       @clear_offset = clear_offset
+      @preserves = preserves
+      @clear_after = clear_after
       @process_id = 0
       @owner = 0
       @running = 0
@@ -145,11 +162,15 @@ module SolidQueueStore
       @lock = Mutex.new
     end
 
-    # `SolidQueue::Job.enqueue`: the job, and where it waits; its id. `at` is epoch seconds, 0.0 for at once.
+    # `SolidQueue::Job.enqueue`: the job, and where it waits; its id, 0 for one its limit discards. `at` is epoch seconds, 0.0 for at once.
     def enqueue(at, queue, json)
       job = JSON.parse(json)
       now = Time.now
       time = at > 0.0 ? Time.at(at) : now
+      key = job["concurrency_key"].to_s
+      job.delete("concurrency_key")
+      # A retry is written from the JSON of the run that failed, whose slot is not this one's.
+      job.delete(LOCK)
       job["queue_name"] = queue
       job["scheduled_at"] = time.utc.iso8601(9)
       priority = job["priority"].to_i
@@ -157,36 +178,123 @@ module SolidQueueStore
       id = 0
       @connection.transaction do
         id = @connection.rows(
-          "INSERT INTO \"solid_queue_jobs\" (\"queue_name\", \"priority\", \"class_name\", \"arguments\", \"active_job_id\", \"scheduled_at\", \"created_at\", \"updated_at\") " \
-          "VALUES (#{columns}, #{quote(job["job_class"].to_s)}, #{quote(JSON.generate(job))}, #{quote(job["job_id"].to_s)}, #{stamp(time)}, #{stamp(now)}, #{stamp(now)}) RETURNING \"id\""
+          "INSERT INTO \"solid_queue_jobs\" (\"queue_name\", \"priority\", \"class_name\", \"arguments\", \"active_job_id\", \"scheduled_at\", \"concurrency_key\", \"created_at\", \"updated_at\") " \
+          "VALUES (#{columns}, #{quote(job["job_class"].to_s)}, #{quote(JSON.generate(job))}, #{quote(job["job_id"].to_s)}, #{stamp(time)}, #{key == "" ? "NULL" : quote(key)}, #{stamp(now)}, #{stamp(now)}) RETURNING \"id\""
         )[0][0].to_i
         if time > now
           @connection.rows("INSERT INTO \"solid_queue_scheduled_executions\" (\"job_id\", \"queue_name\", \"priority\", \"scheduled_at\", \"created_at\") VALUES (#{id}, #{columns}, #{stamp(time)}, #{stamp(now)})")
-        else
+        elsif key == ""
           @connection.rows("INSERT INTO \"solid_queue_ready_executions\" (\"job_id\", \"queue_name\", \"priority\", \"created_at\") VALUES (#{id}, #{columns}, #{stamp(now)})")
+        else
+          id = 0 unless dispatch(id, key)
         end
       end
       @awake = true
       id
     end
 
-    # `ScheduledExecution.dispatch_next_batch`. Not a job with a concurrency key, which only a Rails process writes and can count.
+    # `ScheduledExecution.dispatch_next_batch`.
     def dispatch_due
       now = stamp(Time.now)
       moved = 0
       @connection.transaction do
         due = @connection.rows(
-          "SELECT \"e\".\"job_id\" FROM \"solid_queue_scheduled_executions\" \"e\" JOIN \"solid_queue_jobs\" \"j\" ON \"j\".\"id\" = \"e\".\"job_id\" " \
-          "WHERE \"e\".\"scheduled_at\" <= #{now} AND \"j\".\"concurrency_key\" IS NULL ORDER BY \"e\".\"scheduled_at\", \"e\".\"priority\", \"e\".\"job_id\" LIMIT #{BATCH}"
+          "SELECT \"e\".\"job_id\", COALESCE(\"j\".\"concurrency_key\", '') FROM \"solid_queue_scheduled_executions\" \"e\" JOIN \"solid_queue_jobs\" \"j\" ON \"j\".\"id\" = \"e\".\"job_id\" " \
+          "WHERE \"e\".\"scheduled_at\" <= #{now} ORDER BY \"e\".\"scheduled_at\", \"e\".\"priority\", \"e\".\"job_id\" LIMIT #{BATCH}", 2
         )
         moved = due.length
         if moved > 0
-          ids = due.map { |row| row[0].to_i }.join(", ")
-          ready(ids, now)
-          @connection.rows("DELETE FROM \"solid_queue_scheduled_executions\" WHERE \"job_id\" IN (#{ids})")
+          @connection.rows("DELETE FROM \"solid_queue_scheduled_executions\" WHERE \"job_id\" IN (#{due.map { |row| row[0].to_i }.join(", ")})")
+          free = due.select { |row| row[1].to_s == "" }
+          ready(free.map { |row| row[0].to_i }.join(", "), now) if free.length > 0
+          due.each { |row| dispatch(row[0].to_i, row[1].to_s) unless row[1].to_s == "" }
         end
       end
       moved
+    end
+
+    # `Job#dispatch` of a job with a concurrency key: whether the job is still there.
+    def dispatch(id, key)
+      now = Time.now
+      name = job_class(id)
+      if acquire(id, name, key)
+        ready(id.to_s, stamp(now))
+      elsif SolidQueueStore.discards?(name)
+        @connection.rows("DELETE FROM \"solid_queue_jobs\" WHERE \"id\" = #{id}")
+        return false
+      else
+        @connection.rows(
+          "INSERT INTO \"solid_queue_blocked_executions\" (\"job_id\", \"queue_name\", \"priority\", \"concurrency_key\", \"expires_at\", \"created_at\") " \
+          "SELECT \"id\", \"queue_name\", \"priority\", \"concurrency_key\", #{stamp(now + SolidQueueStore.duration_of(name))}, #{stamp(now)} FROM \"solid_queue_jobs\" WHERE \"id\" = #{id}"
+        )
+      end
+      true
+    end
+
+    def job_class(id)
+      @connection.rows("SELECT \"class_name\" FROM \"solid_queue_jobs\" WHERE \"id\" = #{id}")[0][0].to_s
+    end
+
+    # `Semaphore.wait`: whether the job got a slot, which its JSON then names.
+    def acquire(id, name, key)
+      now = Time.now
+      limit = SolidQueueStore.limit_of(name)
+      expires = stamp(now + SolidQueueStore.duration_of(name))
+      got = if @connection.rows("SELECT \"id\" FROM \"solid_queue_semaphores\" WHERE \"key\" = #{quote(key)}").length > 0
+        @connection.rows("UPDATE \"solid_queue_semaphores\" SET \"value\" = \"value\" - 1, \"expires_at\" = #{expires} WHERE \"key\" = #{quote(key)} AND \"value\" > 0 RETURNING \"id\"")
+      else
+        @connection.rows(
+          "INSERT INTO \"solid_queue_semaphores\" (\"key\", \"value\", \"expires_at\", \"created_at\", \"updated_at\") " \
+          "VALUES (#{quote(key)}, #{limit - 1}, #{expires}, #{stamp(now)}, #{stamp(now)}) RETURNING \"id\""
+        )
+      end
+      return false if got.length == 0
+      job = JSON.parse(@connection.rows("SELECT \"arguments\" FROM \"solid_queue_jobs\" WHERE \"id\" = #{id}")[0][0].to_s)
+      job[LOCK] = { "semaphore_id" => got[0][0].to_i, "limit" => limit }
+      @connection.rows("UPDATE \"solid_queue_jobs\" SET \"arguments\" = #{quote(JSON.generate(job))} WHERE \"id\" = #{id}")
+      true
+    end
+
+    # `Job#unblock_next_blocked_job`: the slot goes back to the semaphore it came from, and the next job of the key takes it.
+    # `json` is the job's as it ran: one that is not preserved is gone by now.
+    def unblock(json, key)
+      job = JSON.parse(json)
+      name = job["job_class"].to_s
+      lock = job[LOCK]
+      slot = lock.nil? ? "\"key\" = #{quote(key)}" : "\"id\" = #{lock["semaphore_id"].to_i}"
+      limit = lock.nil? ? SolidQueueStore.limit_of(name) : lock["limit"].to_i
+      @connection.transaction do
+        freed = @connection.rows(
+          "UPDATE \"solid_queue_semaphores\" SET \"value\" = \"value\" + 1, \"expires_at\" = #{stamp(Time.now + SolidQueueStore.duration_of(name))} " \
+          "WHERE #{slot} AND \"value\" < #{limit} RETURNING \"id\""
+        )
+        release_blocked(key) if freed.length > 0
+      end
+      nil
+    end
+
+    # `BlockedExecution.release_one`.
+    def release_blocked(key)
+      waiting = @connection.rows("SELECT \"job_id\" FROM \"solid_queue_blocked_executions\" WHERE \"concurrency_key\" = #{quote(key)} ORDER BY \"priority\", \"job_id\" LIMIT 1")
+      return nil if waiting.length == 0
+      id = waiting[0][0].to_i
+      if acquire(id, job_class(id), key)
+        ready(id.to_s, stamp(Time.now))
+        @connection.rows("DELETE FROM \"solid_queue_blocked_executions\" WHERE \"job_id\" = #{id}")
+      end
+      nil
+    end
+
+    # `Dispatcher::Maintenance`: a slot whose job never gave it back is free once its `duration:` has passed.
+    def unblock_expired
+      now = stamp(Time.now)
+      keys = []
+      @connection.transaction do
+        @connection.rows("DELETE FROM \"solid_queue_semaphores\" WHERE \"expires_at\" < #{now}")
+        @connection.rows("SELECT DISTINCT \"concurrency_key\" FROM \"solid_queue_blocked_executions\" WHERE \"expires_at\" < #{now} ORDER BY \"concurrency_key\" LIMIT #{BATCH}").each { |row| keys.push(row[0].to_s) }
+      end
+      keys.each { |key| @connection.transaction { release_blocked(key) } }
+      nil
     end
 
     def ready(ids, now)
@@ -202,8 +310,8 @@ module SolidQueueStore
       found = 0
       @connection.transaction do
         next_one = @connection.rows(
-          "SELECT \"e\".\"job_id\" FROM \"solid_queue_ready_executions\" \"e\" JOIN \"solid_queue_jobs\" \"j\" ON \"j\".\"id\" = \"e\".\"job_id\" " \
-          "WHERE \"j\".\"concurrency_key\" IS NULL AND \"e\".\"queue_name\" NOT IN (SELECT \"queue_name\" FROM \"solid_queue_pauses\") ORDER BY \"e\".\"priority\", \"e\".\"job_id\" LIMIT 1"
+          "SELECT \"job_id\" FROM \"solid_queue_ready_executions\" WHERE \"queue_name\" NOT IN (SELECT \"queue_name\" FROM \"solid_queue_pauses\") " \
+          "ORDER BY \"priority\", \"job_id\" LIMIT 1"
         )
         if next_one.length > 0
           found = next_one[0][0].to_i
@@ -217,14 +325,20 @@ module SolidQueueStore
     # `ClaimedExecution#perform`: what the job raises is kept with it, for a person to retry.
     def perform(id)
       json = ""
+      key = ""
       @connection.transaction do
-        held = @connection.rows("SELECT \"arguments\" FROM \"solid_queue_jobs\" WHERE \"id\" = #{id}")
-        json = held[0][0].to_s if held.length > 0
+        held = @connection.rows("SELECT \"arguments\", COALESCE(\"concurrency_key\", '') FROM \"solid_queue_jobs\" WHERE \"id\" = #{id}", 2)
+        if held.length > 0
+          json = held[0][0].to_s
+          key = held[0][1].to_s
+        end
       end
       return nil if json == ""
       begin
         job = JSON.parse(json)
         job["provider_job_id"] = id
+        # For a `retry_on`, whose job waits under the same key.
+        job["concurrency_key"] = key unless key == ""
         Db.with_connection { ActiveJob::Base.execute(job) }
         finish(id)
       rescue Exception => e
@@ -232,11 +346,13 @@ module SolidQueueStore
         trace = e.backtrace
         fail_with(id, e.class.name.to_s, e.message, trace.nil? ? "[]" : JSON.generate(trace))
       end
+      unblock(json, key) unless key == ""
       nil
     end
 
     def finish(id)
       now = stamp(Time.now)
+      return settle(id) { @connection.rows("DELETE FROM \"solid_queue_jobs\" WHERE \"id\" = #{id}") } unless @preserves
       settle(id) { @connection.rows("UPDATE \"solid_queue_jobs\" SET \"finished_at\" = #{now}, \"updated_at\" = #{now} WHERE \"id\" = #{id}") }
     end
 
@@ -283,6 +399,11 @@ module SolidQueueStore
         end
       end
       lost.each { |claimed| fail_with(claimed[0].to_i, "SolidQueue::Processes::ProcessPrunedError", "Process was found dead and pruned (last heartbeat at: #{claimed[1]} UTC)", "[]") }
+      lost.each do |claimed|
+        held = []
+        @connection.transaction { held = @connection.rows("SELECT \"arguments\", COALESCE(\"concurrency_key\", '') FROM \"solid_queue_jobs\" WHERE \"id\" = #{claimed[0].to_i}", 2) }
+        unblock(held[0][0].to_s, held[0][1].to_s) if held.length > 0 && held[0][1].to_s != ""
+      end
       lost.length
     end
 
@@ -307,7 +428,7 @@ module SolidQueueStore
 
     # `SolidQueue::Job.clear_finished_in_batches`, for an app whose config/recurring.yml runs it.
     def clear_finished
-      cutoff = stamp(Time.now - 86_400)
+      cutoff = stamp(Time.now - @clear_after)
       cleared = BATCH
       while cleared == BATCH
         @connection.transaction do
@@ -342,6 +463,7 @@ module SolidQueueStore
       next_poll = 0.0
       next_beat = 0.0
       next_clear = next_clearing
+      next_maintenance = SolidQueueStore.limits? ? 0.0 : Float::INFINITY
       until @stopping
         now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         begin
@@ -349,6 +471,10 @@ module SolidQueueStore
             beat
             prune
             next_beat = now + HEARTBEAT
+          end
+          if now >= next_maintenance
+            next_maintenance = now + MAINTENANCE
+            unblock_expired
           end
           if @clear_every > 0.0 && Time.now.to_f >= next_clear
             next_clear = next_clearing

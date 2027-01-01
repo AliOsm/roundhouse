@@ -1,7 +1,7 @@
 //! The Ruby lane of `support/solid_queue_store_app.rs`.
 
 use super::emit_and_run;
-use super::solid_queue_store_app::{APP_DATABASE, OWN_DATABASE, app_database, own_database};
+use super::solid_queue_store_app::{APP_DATABASE, LIMITS, OWN_DATABASE, app_database, limited, own_database};
 
 #[test]
 fn jobs_are_kept_in_a_database_of_the_queues_own() {
@@ -15,6 +15,13 @@ fn jobs_are_kept_in_the_apps_database() {
     let run = app_database().run_ruby(APP_DATABASE);
     run.assert_passes();
     assert!(run.stdout.contains("the queue's rows passed"), "{}", run.stdout);
+}
+
+#[test]
+fn a_jobs_limit_blocks_or_discards_what_is_past_it() {
+    let run = limited().run_ruby(LIMITS);
+    run.assert_passes();
+    assert!(run.stdout.contains("the limits passed"), "{}", run.stdout);
 }
 
 #[test]

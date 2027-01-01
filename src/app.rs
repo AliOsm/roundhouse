@@ -2351,6 +2351,10 @@ pub struct SolidQueueConfig {
     pub threads: i64,
     /// The period and offset, in seconds, of a recurring task that runs `SolidQueue::Job.clear_finished_in_batches`.
     pub clears_finished: Option<(f64, f64)>,
+    /// `config.solid_queue.preserve_finished_jobs`.
+    pub preserves_finished: bool,
+    /// `config.solid_queue.clear_finished_jobs_after`, in seconds.
+    pub clears_after: f64,
 }
 
 /// `config/cable.yml`'s production `adapter: solid_cable` settings, as

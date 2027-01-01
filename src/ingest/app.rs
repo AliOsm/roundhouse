@@ -4482,7 +4482,7 @@ end
         let every = effective.as_deref() == Some("solid_queue") && effective != set;
         if every || effective == set {
             let has_table = |name: &str| app.schema.tables.keys().any(|table| table.as_str() == name);
-            let (configs, refused) = super::solid_queue::read(vfs, dir, &app.databases, every, jobs_say(vfs, dir, "limits_concurrency"), &has_table);
+            let (configs, refused) = super::solid_queue::read(vfs, dir, &app.databases, every, &has_table);
             app.solid_queue = configs;
             for why in refused {
                 let mut d = crate::diagnostic::Diagnostic::unsupported(crate::span::Span::synthetic(), None, "solid_queue", why);
@@ -4850,6 +4850,7 @@ end
     super::extend_splice::splice_load_hook_extended_calls(&mut app);
     super::model_callbacks::expand_model_callbacks(&mut app);
     super::model_callbacks::expand_job_callbacks(&mut app);
+    super::job_limits::expand(&mut app);
     // After the macros: an expanded `has_ancestry` is what writes the `extend`.
     super::extend_splice::splice_sole_extended_modules(&mut app);
     super::included_extend::splice_included_extends(&mut app);
@@ -21783,16 +21784,6 @@ fn has_jobs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
                 has(b"def perform") && (!has(b"self.queue_adapter =") || has(b"self.queue_adapter = :solid_queue"))
             })
         })
-}
-
-/// Whether a line of `app/jobs` starts with `word`.
-fn jobs_say<V: Vfs + ?Sized>(vfs: &V, dir: &Path, word: &str) -> bool {
-    let jobs = dir.join("app/jobs");
-    vfs.is_dir(&jobs)
-        && read_rb_files(vfs, &jobs)
-            .unwrap_or_default()
-            .iter()
-            .any(|file| vfs.read(file).is_ok_and(|text| String::from_utf8_lossy(&text).lines().any(|line| line.trim_start().starts_with(word))))
 }
 
 /// Whether the app's own code, or a source gem's, writes `SolidQueue::`, or a call that solid_queue sends to its records.

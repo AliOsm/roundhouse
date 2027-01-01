@@ -18027,7 +18027,9 @@ fn emit_library_class_decl_inner(
         let runs_callbacks = crate::lower::job_instances::runs_enqueue_callbacks(app, lc)
             && lc.methods().any(|m| m.name.as_str() == crate::lower::job_instances::CALLBACK_RUNNER);
         for call in &dropped {
-            if !(runs_callbacks && crate::ingest::is_enqueue_callback(call)) {
+            let limit = crate::ingest::job_limits::declaration(lc).is_some_and(|own| std::ptr::eq(own, *call))
+                && lc.methods().any(|m| m.name.as_str() == crate::ingest::job_limits::LIMIT);
+            if !limit && !(runs_callbacks && crate::ingest::is_enqueue_callback(call)) {
                 report_dropped_class_body_call(lc, call);
             }
         }

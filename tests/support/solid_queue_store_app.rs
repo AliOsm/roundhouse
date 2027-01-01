@@ -97,3 +97,51 @@ ran = SolidQueueStore.current.drain
 raise "ran: #{ran}" unless ran == 1 && Article.first.title == "one" && count("jobs WHERE finished_at IS NOT NULL") == 1
 puts "the queue's rows passed"
 "##;
+
+/// Jobs with `limits_concurrency`, in each form of key, a job that leaves `perform` to its parent, and finished jobs not kept.
+pub fn limited() -> emit_and_run::Overlay {
+    own_database()
+        .edit("config/application.rb", "    config.solid_queue.connects_to", "    config.solid_queue.preserve_finished_jobs = false\n    config.solid_queue.clear_finished_jobs_after = 90.days\n    config.solid_queue.connects_to")
+        .write("app/jobs/path_job.rb", "class PathJob < ApplicationJob\n  limits_concurrency to: 1, key: ->(path) { path }, on_conflict: :discard\n\n  def perform(path)\n    Article.create!(title: path, body: \"written by a job\")\n  end\nend\n")
+        .write("app/jobs/card_job.rb", "class CardJob < ApplicationJob\n  limits_concurrency to: 2, key: ->(article) { article }, duration: 5.minutes, group: \"cards\"\n\n  def perform(article)\n    Article.create!(title: \"card of \" + article.title, body: \"written by a job\")\n  end\nend\n")
+        .write("app/jobs/named_job.rb", "class NamedJob < ApplicationJob\n  limits_concurrency key: ->(name:, **) { name }\n\n  def perform(name:, loud: false)\n    raise ArgumentError, \"too loud\" if loud\n    Article.create!(title: prefix + name, body: \"written by a job\")\n  end\n\n  def prefix\n    \"named \"\n  end\nend\n")
+        .write("app/jobs/child_job.rb", "class ChildJob < NamedJob\n  def prefix\n    \"child \"\n  end\nend\n")
+        .write(
+            "app/models/limits.rb",
+            "class Limits\n  def self.discarded\n    PathJob.perform_later(\"/1\")\n    PathJob.perform_later(\"/1\")\n    PathJob.perform_later(\"/2\")\n  end\n\n  def self.cards\n    article = Article.create!(title: \"A\", body: \"a body long enough\")\n    CardJob.perform_later(article)\n    CardJob.perform_later(article)\n    CardJob.perform_later(article)\n    article.id\n  end\n\n  def self.named\n    NamedJob.perform_later(name: \"n\", loud: true)\n    NamedJob.perform_later(name: \"n\")\n    ChildJob.perform_later(name: \"n\")\n    NamedJob.set(wait: 1.hour).perform_later(name: \"n\")\n  end\nend\n",
+        )
+}
+
+pub const LIMITS: &str = r##"
+def check(name, got, want)
+  raise "#{name}: #{got.inspect}" unless got == want
+end
+store = SolidQueueStore.current
+Limits.discarded
+db = SQLite3::Database.new("storage/queue.sqlite3")
+count = ->(table) { db.get_first_value("SELECT COUNT(*) FROM solid_queue_" + table).to_i }
+column = ->(sql) { db.execute(sql).map { |row| row[0].to_s }.join(" ") }
+check("discarded", column.call("SELECT concurrency_key FROM solid_queue_jobs ORDER BY id"), "PathJob//1 PathJob//2")
+check("lock", JSON.parse(db.get_first_value("SELECT arguments FROM solid_queue_jobs ORDER BY id LIMIT 1").to_s)["solid_queue_concurrency_lock"]["limit"], 1)
+check("not kept", [store.drain, count.call("jobs"), column.call("SELECT value FROM solid_queue_semaphores ORDER BY id")], [2, 0, "1 1"])
+
+id = Limits.cards
+check("blocked", [count.call("ready_executions"), count.call("blocked_executions")], [2, 1])
+check("record key", column.call("SELECT concurrency_key FROM solid_queue_blocked_executions"), "cards/Article/#{id}")
+check("unblocked", [store.drain, count.call("blocked_executions"), Article.where(title: "card of A").count], [3, 0, 3])
+
+Limits.named
+check("keys", column.call("SELECT concurrency_key FROM solid_queue_jobs ORDER BY id"), "NamedJob/n NamedJob/n ChildJob/n NamedJob/n")
+check("waiting", [count.call("ready_executions"), count.call("blocked_executions"), count.call("scheduled_executions")], [2, 1, 1])
+check("after a failure", [store.drain, count.call("failed_executions"), count.call("blocked_executions")], [3, 1, 0])
+check("inherited", Article.order(:id).last(2).map(&:title).sort, ["child n", "named n"])
+
+# A slot that was never given back is free once its duration has passed.
+db.execute("UPDATE solid_queue_semaphores SET value = 0, expires_at = '2026-01-01 00:00:00.000000'")
+NamedJob.perform_later(name: "n")
+check("held", [store.drain, count.call("blocked_executions")], [0, 1])
+db.execute("UPDATE solid_queue_blocked_executions SET expires_at = '2026-01-01 00:00:00.000000'")
+store.unblock_expired
+check("expired", [count.call("blocked_executions"), store.drain], [0, 1])
+puts "the limits passed"
+"##;

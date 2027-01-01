@@ -393,7 +393,8 @@ module ActiveJob
           execs = job_data["executions"]
           exc_execs = job_data["exception_executions"]
           Fiber[:rh_job_retry_state] = {
-            executions: execs.nil? ? nil : execs.to_i,
+            # The runs before this one, which Rails counts as it starts to perform.
+            executions: execs.nil? ? nil : execs.to_i + 1,
             exception_executions: exc_execs.is_a?(Hash) ? exc_execs : nil
           }
         end
@@ -519,6 +520,11 @@ module ActiveJob
       named, rest = written.partition { |_, _, cb, _| cb[:filter].is_a?(Symbol) }
       written = rest + named.group_by { |_, kind, cb, _| [kind, cb[:filter]] }.map { |_, same| same.max_by(&:last) }
       written.sort_by(&:first).map { |_, kind, cb| [kind, cb] }
+    end
+
+    # A limit's key is the job object's to answer.
+    def rh_enqueues_object?
+      rh_has_lifecycle_hooks? || (defined?(SolidQueueStore) && !concurrency_key.nil?)
     end
 
     def rh_has_lifecycle_hooks?
@@ -667,13 +673,16 @@ module ActiveJob
     def rh_enqueue_solid_queue_retry(queue_name, at, next_exec, next_exc_execs, args, kwargs, serialized_retry = nil, deser_payload_failed: false)
       store = rh_store
       return false unless (store || defined?(SolidQueue::Job)) && defined?(JobRegistry) && ActiveJob.respond_to?(:enqueue_payload_on)
-      return false unless kwargs.empty?
       data = if deser_payload_failed && serialized_retry.is_a?(Hash) && serialized_retry["arguments"].is_a?(Array)
         serialized_retry.dup.merge("job_class" => name.to_s)
       else
         meth = rh_payload_method_name
         return false unless JobRegistry.respond_to?(meth)
-        raw = JobRegistry.public_send(meth, *args)
+        raw = if kwargs.empty?
+          JobRegistry.public_send(meth, *args)
+        else
+          ActiveJob::Payload.build(name.to_s, queue_name, JSON.generate(ActiveJob::Arguments.serialize([*args, Hash.ruby2_keywords_hash(kwargs)])))
+        end
         parsed = JSON.parse(raw)
         if serialized_retry.is_a?(Hash)
           serialized_retry.each do |k, v|
@@ -683,7 +692,7 @@ module ActiveJob
         end
         parsed
       end
-      data["executions"] = next_exec
+      data["executions"] = next_exec - 1
       data["exception_executions"] = next_exc_execs
       data["queue_name"] = queue_name
       data["scheduled_at"] = Time.at(at).utc.iso8601(9)
@@ -1009,8 +1018,12 @@ module ActiveJob
           ActiveJob.record_performed(job_name)
           at = @scheduled_at ? @scheduled_at.to_f : 0.0
           queue = @queue_name.to_s
-          json = JSON.generate(serialized)
-          push = -> { @provider_job_id = store.enqueue(at, queue, json) }
+          key = concurrency_key
+          json = JSON.generate(key.nil? ? serialized : serialized.merge("concurrency_key" => key))
+          push = lambda do
+            id = store.enqueue(at, queue, json)
+            @provider_job_id = id if id > 0
+          end
           if JobRegistry.respond_to?(:enqueues_after_commit?) && JobRegistry.enqueues_after_commit?(job_name)
             ActiveRecord::Base._after_commit(push)
           else
@@ -1253,7 +1266,7 @@ module ActiveJob
         begin
           singleton_class.alias_method :__rh_raw_perform_later, :perform_later
           define_singleton_method(:perform_later) do |*args, **kwargs|
-            if !_rh_hold_for_test_adapter? && ActiveJob.takes_payloads && !rh_has_lifecycle_hooks? &&
+            if !_rh_hold_for_test_adapter? && ActiveJob.takes_payloads && !rh_enqueues_object? &&
                instance_method(:serialize).owner == ActiveJob::ConcurrencyControls
               return kwargs.empty? ? __rh_raw_perform_later(*args) : __rh_raw_perform_later(*args, **kwargs)
             end
@@ -1270,7 +1283,7 @@ module ActiveJob
         begin
           singleton_class.alias_method :__rh_raw_perform_later_with, :perform_later_with
           define_singleton_method(:perform_later_with) do |at, queue, *args, **kwargs|
-            if !_rh_hold_for_test_adapter? && ActiveJob.takes_payloads && !rh_has_lifecycle_hooks? &&
+            if !_rh_hold_for_test_adapter? && ActiveJob.takes_payloads && !rh_enqueues_object? &&
                instance_method(:serialize).owner == ActiveJob::ConcurrencyControls
               return kwargs.empty? ? __rh_raw_perform_later_with(at, queue, *args) : __rh_raw_perform_later_with(at, queue, *args, **kwargs)
             end
