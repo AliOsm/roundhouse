@@ -266,6 +266,7 @@ pub(super) fn emit_form_builder_inline(
         FormBuilderMethod::TimeField => emit_temporal_field("time", positional.first().copied(), opts.as_slice(), binding, ctx),
         // Not `split_args`'s merge: the options and the html options are two Hashes, and only the second is markup.
         FormBuilderMethod::TimeSelect => emit_time_select(args, binding, ctx),
+        FormBuilderMethod::DateSelect => emit_date_select(args, binding, ctx),
     };
     // A collection select is a select to Rails' `field_error_proc` too.
     let wrap_kind = if matches!(kind, FormBuilderMethod::CollectionSelect | FormBuilderMethod::GroupedCollectionSelect) { FormBuilderMethod::Select } else { kind };
@@ -350,7 +351,7 @@ fn emit_collection_check_boxes(
     // `_ids` reader) answers by `include?`, nil by false. Read as
     // `Tags::Base#value` reads it, `object.public_send(method)`: the field
     // is a reader (`comment_ids`), not a stored attribute.
-    let record_value = if binding.model_name.is_empty() || binding.recordless {
+    let record_value = if binding.valueless() {
         Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
     } else {
         send(Some(var(binding.record_var.as_str())), field_str, vec![], None, false)
@@ -559,6 +560,8 @@ fn emit_collection_check_boxes(
 
 /// Around a `selected:` read at render, in the choices `emit_collection_select` hands on: a list or nil is told apart there.
 const GIVEN_SELECTION: &str = "rh_given_selection";
+/// `(selected, disabled, whether disabled is a list)` where a select's choices name both.
+const MARKED_OPTIONS: &str = "rh_marked_options";
 
 /// `form.collection_select :winner_id, users, :id, :name, options,
 /// html_options` as Rails' `Tags::CollectionSelect` renders it: a
@@ -599,7 +602,7 @@ fn emit_collection_select(
     let is_given = given.is_some();
     let selection = given
         .unwrap_or_else(|| {
-            if binding.model_name.is_empty() || binding.recordless {
+            if binding.valueless() {
                 Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
             } else {
                 let record = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: binding.record_var.clone() });
@@ -958,7 +961,7 @@ fn emit_check_box(
                 else_branch: lit_str(String::new()),
             },
         )
-    } else if multiple && !model_name.is_empty() && !binding.recordless {
+    } else if multiple && !binding.valueless() {
         let current = Symbol::from(format!("rh_checked_in_{field_str}"));
         let read = || Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: current.clone() });
         let bind = Expr::new(Span::synthetic(), ExprNode::Assign {
@@ -1064,7 +1067,7 @@ fn emit_check_box(
 
 /// The value a `multiple: true` field holds. An association's `tag_ids` is a reader and no attribute, so `[]` finds nil.
 fn listed_value_read(binding: &FormBuilderBinding, field: Symbol, ctx: &ViewCtx) -> Expr {
-    if binding.model_name.is_empty() || binding.recordless || !field.as_str().ends_with("_ids") {
+    if binding.valueless() || !field.as_str().ends_with("_ids") {
         return field_value_read(binding, field, ctx);
     }
     let record = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: binding.record_var.clone() });
@@ -2020,8 +2023,11 @@ fn helper_owned_selection(
     select_multiple: bool,
     field_str: &str,
     norm_binds: &mut Vec<Expr>,
-) -> (Option<Expr>, bool) {
-    match sel {
+) -> Option<(Option<Expr>, bool)> {
+    if let Some(ExprNode::Hash { entries, .. }) = sel.as_ref().map(|e| &*e.node) {
+        return marked_options(entries, field_str, norm_binds);
+    }
+    Some(match sel {
         None => (None, false),
         Some(e) => match &*e.node {
             ExprNode::Lit { value: Literal::Nil } => (None, false),
@@ -2032,7 +2038,49 @@ fn helper_owned_selection(
             }
             _ => (Some(e), select_multiple),
         },
+    })
+}
+
+/// `options_for_select(list, selected: "a", disabled: ["b"])`. None for what Rails takes besides values, a lambda say.
+fn marked_options(entries: &[(Expr, Expr)], field_str: &str, norm_binds: &mut Vec<Expr>) -> Option<(Option<Expr>, bool)> {
+    let (mut selected, mut disabled) = (None, None);
+    let mut given = Vec::new();
+    for (key, value) in entries {
+        let called = matches!(&*value.node, ExprNode::Lambda { .. } | ExprNode::MethodRef { .. })
+            || matches!(&*value.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if matches!(method.as_str(), "lambda" | "proc"));
+        if called {
+            return None;
+        }
+        let key = str_or_sym_lit(key)?;
+        // Not the expression itself, which the reads below ask for more than once.
+        let value = if matches!(&*value.node, ExprNode::Lit { .. }) {
+            value.clone()
+        } else {
+            let name = Symbol::from(format!("rh_{key}_given_{field_str}"));
+            let mut read = Expr::new(value.span, ExprNode::Var { id: VarId(0), name: name.clone() });
+            read.ty = value.ty.clone();
+            given.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign { target: crate::expr::LValue::Var { id: VarId(0), name }, value: value.clone() },
+            ));
+            read
+        };
+        match key.as_str() {
+            "selected" => selected = Some(value),
+            "disabled" => disabled = Some(value),
+            _ => return None,
+        }
     }
+    norm_binds.extend(given);
+    let mut read = |value: Option<Expr>, name: String| match value {
+        Some(value) => normalize_explicit_selected(value, &name, norm_binds),
+        None => (None, false),
+    };
+    let (selected, listed) = read(selected, field_str.to_string());
+    let (disabled, off) = read(disabled, format!("{field_str}_disabled"));
+    let Some(disabled) = disabled else { return Some((selected, listed)) };
+    let off = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: off } });
+    Some((Some(send(None, MARKED_OPTIONS, vec![selected.unwrap_or_else(super::nil_lit), disabled, off], None, true)), listed))
 }
 
 fn emit_select_options(
@@ -2051,7 +2099,7 @@ fn emit_select_options(
         ExprNode::Send { recv: None, method, args, block: None, .. }
             if method.as_str() == "options_for_select" && !args.is_empty() =>
         {
-            let (sel, mult) = helper_owned_selection(args.get(1).cloned(), multiple, field_str, &mut sel_setup);
+            let (sel, mult) = helper_owned_selection(args.get(1).cloned(), multiple, field_str, &mut sel_setup)?;
             (args[0].clone(), sel, mult)
         }
         ExprNode::Send { recv: None, method, args, block: None, .. }
@@ -2059,7 +2107,7 @@ fn emit_select_options(
         {
             let names: Vec<String> = args[1..5].iter().map(str_or_sym_lit).collect::<Option<_>>()?;
             let [group, label, value, text] = names.as_slice() else { return None };
-            let (sel, mult) = helper_owned_selection(args.get(5).cloned(), multiple, field_str, &mut sel_setup);
+            let (sel, mult) = helper_owned_selection(args.get(5).cloned(), multiple, field_str, &mut sel_setup)?;
             let (setup, expr) = grouped_collection_options(&args[0], [group, label, value, text], sel, blank, mult, field_str, ctx);
             sel_setup.extend(setup);
             return Some((sel_setup, expr));
@@ -2071,7 +2119,7 @@ fn emit_select_options(
             else {
                 return None;
             };
-            let (sel, mult) = helper_owned_selection(args.get(3).cloned(), multiple, field_str, &mut sel_setup);
+            let (sel, mult) = helper_owned_selection(args.get(3).cloned(), multiple, field_str, &mut sel_setup)?;
             let (mut setup, expr) = collection_options(
                 &args[0],
                 &v,
@@ -2131,7 +2179,7 @@ fn emit_select_options(
         ExprNode::Array { elements, .. } if !elements.is_empty() && elements.iter().all(|e| option_group(e).is_some()) => {
             let entries = elements.iter().filter_map(option_group).collect();
             let hash = Expr::new(container.span, ExprNode::Hash { entries, kwargs: false });
-            emit_select_options(&hash, selected.clone().unwrap_or_else(super::nil_lit), false, &blank, multiple, scalar_current, field_str, ctx)?
+            emit_select_options(&hash, selected.clone().unwrap_or_else(super::nil_lit), false, &blank, multiple, false, field_str, ctx)?
         }
         // Fully literal array — static options.
         ExprNode::Array { elements, .. }
@@ -2318,7 +2366,7 @@ fn push_static_option(
 ) {
     parts.push(InterpPart::Text { value: "<option".to_string() });
     if let Some(sel) = selected {
-        parts.push(selected_attr_part(sel.clone(), lit_str(value.to_string()), multiple));
+        push_marks(parts, sel, lit_str(value.to_string()), multiple);
     }
     parts.push(InterpPart::Text {
         value: format!(
@@ -2341,7 +2389,7 @@ fn push_dynamic_option(
 ) {
     parts.push(InterpPart::Text { value: "<option".to_string() });
     if let Some(sel) = selected {
-        parts.push(selected_attr_part(sel.clone(), value.clone(), multiple));
+        push_marks(parts, sel, value.clone(), multiple);
     }
     parts.push(InterpPart::Text { value: " value=\"".to_string() });
     parts.push(InterpPart::Expr { expr: view_helpers_call("html_escape", vec![value]) });
@@ -2394,11 +2442,25 @@ fn is_escape_call(e: &Expr) -> bool {
     }
 }
 
+fn push_marks(parts: &mut Vec<InterpPart>, selected: &Expr, value: Expr, multiple: bool) {
+    let ExprNode::Send { recv: None, method, args, .. } = &*selected.node else {
+        return parts.push(option_mark("selected", selected.clone(), value, multiple));
+    };
+    let (MARKED_OPTIONS, [selected, disabled, off]) = (method.as_str(), args.as_slice()) else {
+        return parts.push(option_mark("selected", selected.clone(), value, multiple));
+    };
+    if !matches!(&*selected.node, ExprNode::Lit { value: Literal::Nil }) {
+        parts.push(option_mark("selected", selected.clone(), value.clone(), multiple));
+    }
+    let listed = matches!(&*off.node, ExprNode::Lit { value: Literal::Bool { value: true } });
+    parts.push(option_mark("disabled", disabled.clone(), value, listed));
+}
+
 /// ` selected="selected"` when `sel.to_s == value.to_s` — or, for a
 /// `multiple: true` select, when the selected ARRAY includes the value
 /// (Rails marks every member; lobsters' tags picker selects against
 /// `story.tags_a`).
-fn selected_attr_part(sel: Expr, value: Expr, multiple: bool) -> InterpPart {
+fn option_mark(name: &str, sel: Expr, value: Expr, multiple: bool) -> InterpPart {
     let cond = if multiple {
         send(Some(sel), "include?", vec![to_s(value)], None, false)
     } else {
@@ -2409,7 +2471,7 @@ fn selected_attr_part(sel: Expr, value: Expr, multiple: bool) -> InterpPart {
             Span::synthetic(),
             ExprNode::If {
                 cond,
-                then_branch: lit_str(" selected=\"selected\"".to_string()),
+                then_branch: lit_str(format!(" {name}=\"{name}\"")),
                 else_branch: lit_str(String::new()),
             },
         ),
@@ -3720,11 +3782,12 @@ fn emit_fields_for(
     }
     let mut out = child_fields(binding, positional, opts, params, body, ctx)?;
     let Some(param) = params.first().filter(|param| ctx.form_records.iter().any(|outer| outer.form_param == param.as_str())) else { return Some(out) };
-    if out.iter().any(|e| assigns(e, param)) {
+    // From the builder on: the record and the options ahead of it are read on the outer one.
+    if let Some(from) = out.iter().position(|e| assigns(e, param)) {
         let seq = ctx.temp_seq.get();
         ctx.temp_seq.set(seq + 1);
         let own = Symbol::from(format!("{}_builder{seq}", param.as_str()));
-        out.iter_mut().for_each(|e| renamed_var(e, param, &own));
+        out[from..].iter_mut().for_each(|e| renamed_var(e, param, &own));
     }
     Some(out)
 }
@@ -3769,7 +3832,14 @@ fn child_fields(
             false,
         )
     }) };
-    let record_var = Symbol::from(format!("{nested_param_str}_record"));
+    // Numbered inside a block of the same builder name, whose fields read its own record after this one.
+    let record_var = if ctx.form_records.iter().any(|outer| outer.form_param == nested_param_str) {
+        let seq = ctx.temp_seq.get();
+        ctx.temp_seq.set(seq + 1);
+        Symbol::from(format!("{nested_param_str}_record{seq}"))
+    } else {
+        Symbol::from(format!("{nested_param_str}_record"))
+    };
     let mut out = vec![Expr::new(
         Span::synthetic(),
         ExprNode::Assign {
@@ -3901,9 +3971,379 @@ fn mentions_var(e: &Expr, name: &Symbol) -> bool {
     found
 }
 
+/// The mark of a name its row tells, with the base's name in it, which translations are looked up by.
+pub(super) fn row_mark(seq: usize, base: &str) -> String {
+    format!("{FORMLESS_NAME_MARK}{seq}rowof{base}rowend")
+}
+
+/// A form's name as its translations know it: `paper` for a mark of [`row_mark`]'s.
+fn translated_name(model_name: &str) -> std::borrow::Cow<'_, str> {
+    let base = || {
+        let start = model_name.find(FORMLESS_NAME_MARK)?;
+        let (_, base) = model_name[start..].split_once("rowof")?;
+        let (base, rest) = base.split_once("rowend[name]")?;
+        Some(format!("{}{base}{rest}", &model_name[..start]))
+    };
+    base().map_or(model_name.into(), Into::into)
+}
+
 /// What stands for the name of a `fields_for` of its own that the page works out, followed by its number and `[name]`, or
 /// `_name` in an `id`.
-const FORMLESS_NAME_MARK: &str = "rhformlessmark";
+pub(super) const FORMLESS_NAME_MARK: &str = "rhformlessmark";
+
+/// `fields :scope, model: record do |f|` / `fields model: record do |f|` /
+/// `fields :scope do |f|` outside a form: normalize Rails' `fields` keyword
+/// signature into `fields_for`'s positional `(scope, record)` form and lower
+/// through [`emit_formless_fields_for`].
+pub(super) fn emit_formless_fields(span: Span, args: &[Expr], block: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
+    let refuse = |why: &str| {
+        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+            span,
+            None,
+            Symbol::from("fields"),
+            format!("`fields` outside a form: {why}"),
+        ));
+        vec![accumulator_append_call(lit_str(String::new()), ctx)]
+    };
+    let (positional, kwargs) = match args.last() {
+        Some(last) if matches!(&*last.node, ExprNode::Hash { .. }) => (&args[..args.len() - 1], Some(last)),
+        _ => (args, None),
+    };
+    if positional.len() > 1 || positional.iter().any(|a| matches!(&*a.node, ExprNode::Hash { .. })) {
+        return refuse("it takes at most a scope and `model:`");
+    }
+    let mut model: Option<&Expr> = None;
+    if let Some(hash) = kwargs {
+        let ExprNode::Hash { entries, .. } = &*hash.node else { unreachable!() };
+        for (k, v) in entries {
+            if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "model") && model.is_none() {
+                model = Some(v);
+            } else {
+                return refuse("an option (`index:`, `builder:` and the like) is not modeled");
+            }
+        }
+    }
+    let explicit_scope = positional
+        .first()
+        .filter(|s| !matches!(&*s.node, ExprNode::Lit { value: Literal::Nil }));
+    let mut normalized = Vec::with_capacity(2);
+    if let Some(scope) = explicit_scope {
+        normalized.push(scope.clone());
+    }
+    if let Some(record) = model {
+        // Without an explicit scope, Rails 8.1 omits the name prefix when
+        // `model:` evaluates to nil (e.g. `code` instead of `item[code]`).
+        // Since the compiled form scope is static, require a non-nil class.
+        if explicit_scope.is_none() && !matches!(record.ty.as_ref(), Some(crate::ty::Ty::Class { .. })) {
+            return refuse("`model:` without a scope may be nil, where Rails omits the field name prefix");
+        }
+        normalized.push(record.clone());
+    }
+    if normalized.is_empty() {
+        return refuse("it needs a scope or `model:`");
+    }
+    let fresh_temp = |prefix: &str, expr: &Expr| loop {
+        let n = ctx.temp_seq.get() + 1;
+        ctx.temp_seq.set(n);
+        let temp = format!("{prefix}_{n}");
+        if !ctx.is_local(&temp)
+            && !ctx.assigned_locals.contains(&temp)
+            && !ctx.nested_assigned_locals.contains(&temp)
+            && !super::walker::reads_name(expr, &temp)
+        {
+            break Symbol::from(temp.as_str());
+        }
+    };
+    let is_no_text = |expr: &Expr| {
+        let literal = matches!(
+            &*expr.node,
+            ExprNode::Lit { value } if !matches!(value, Literal::Str { .. })
+        ) || matches!(&*expr.node, ExprNode::Array { elements, .. } if elements.is_empty())
+            || matches!(&*expr.node, ExprNode::Hash { entries, .. } if entries.is_empty());
+        let no_text = literal
+            || matches!(&*expr.node, ExprNode::Array { .. } | ExprNode::Hash { .. })
+            || matches!(
+                &expr.ty,
+                Some(
+                    crate::ty::Ty::Int
+                        | crate::ty::Ty::Float
+                        | crate::ty::Ty::Bool
+                        | crate::ty::Ty::Sym
+                        | crate::ty::Ty::Nil
+                        | crate::ty::Ty::Array { .. }
+                        | crate::ty::Ty::Hash { .. }
+                )
+            );
+        (literal, no_text)
+    };
+    let is_known_string_or_builder_call = |expr: &Expr, param_name: &str| -> bool {
+        if matches!(&*expr.node, ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. })
+            || matches!(&expr.ty, Some(crate::ty::Ty::Str))
+        {
+            return true;
+        }
+        matches!(
+            &*expr.node,
+            ExprNode::Send { recv: Some(r), .. }
+                if matches!(&*r.node, ExprNode::Var { name, .. } if name.as_str() == param_name)
+        )
+    };
+    let empty_append_at = |lspan: Span| -> Expr {
+        let buf = Expr::new(lspan, ExprNode::Var { id: VarId(0), name: Symbol::from("_buf") });
+        let empty = Expr::new(lspan, ExprNode::Lit { value: Literal::Str { value: String::new() } });
+        Expr::new(
+            lspan,
+            ExprNode::Assign {
+                target: super::LValue::Var { id: VarId(0), name: Symbol::from("_buf") },
+                value: Expr::new(
+                    lspan,
+                    ExprNode::Send { recv: Some(buf), method: Symbol::from("+"), args: vec![empty], block: None, parenthesized: false },
+                ),
+            },
+        )
+    };
+    // Recursively wrap the value-producing tail of a non-template `fields` block
+    // so conditional builder calls (`f.text_field(:q) if cond`, `case ...`) stay
+    // in output-position lowering instead of being pulled into a temporary assign,
+    // while retaining Rails' String-only `capture` check on non-builder tails.
+    fn wrap_non_template_tail(
+        content: Expr,
+        block_param_name: &str,
+        body_root: &Expr,
+        fresh_temp: &impl Fn(&str, &Expr) -> Symbol,
+        is_no_text: &impl Fn(&Expr) -> (bool, bool),
+        is_known_string_or_builder_call: &impl Fn(&Expr, &str) -> bool,
+        empty_append_at: &impl Fn(Span) -> Expr,
+    ) -> Expr {
+        let lspan = content.span;
+        if matches!(&*content.node, ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Return { .. }) {
+            return content;
+        }
+        match *content.node {
+            ExprNode::Seq { mut exprs } => {
+                if let Some(last) = exprs.pop() {
+                    let wrapped = wrap_non_template_tail(
+                        last,
+                        block_param_name,
+                        body_root,
+                        fresh_temp,
+                        is_no_text,
+                        is_known_string_or_builder_call,
+                        empty_append_at,
+                    );
+                    exprs.push(wrapped);
+                    Expr::new(lspan, ExprNode::Seq { exprs })
+                } else {
+                    empty_append_at(lspan)
+                }
+            }
+            ExprNode::If { cond, then_branch, else_branch } => Expr::new(
+                lspan,
+                ExprNode::If {
+                    cond,
+                    then_branch: wrap_non_template_tail(
+                        then_branch,
+                        block_param_name,
+                        body_root,
+                        fresh_temp,
+                        is_no_text,
+                        is_known_string_or_builder_call,
+                        empty_append_at,
+                    ),
+                    else_branch: wrap_non_template_tail(
+                        else_branch,
+                        block_param_name,
+                        body_root,
+                        fresh_temp,
+                        is_no_text,
+                        is_known_string_or_builder_call,
+                        empty_append_at,
+                    ),
+                },
+            ),
+            ExprNode::Case { scrutinee, arms } => {
+                let arms = arms
+                    .into_iter()
+                    .map(|arm| crate::expr::Arm {
+                        pattern: arm.pattern,
+                        guard: arm.guard,
+                        body: wrap_non_template_tail(
+                            arm.body,
+                            block_param_name,
+                            body_root,
+                            fresh_temp,
+                            is_no_text,
+                            is_known_string_or_builder_call,
+                            empty_append_at,
+                        ),
+                    })
+                    .collect();
+                Expr::new(lspan, ExprNode::Case { scrutinee, arms })
+            }
+            other => {
+                let mut leaf = Expr::new(lspan, other);
+                leaf.ty = content.ty;
+                let (literal, no_text) = is_no_text(&leaf);
+                if no_text {
+                    let dropped = (!literal).then(|| {
+                        let dropped_name = fresh_temp("__rh_fields_dropped", body_root);
+                        Expr::new(
+                            lspan,
+                            ExprNode::Assign { target: super::LValue::Var { id: VarId(0), name: dropped_name }, value: leaf },
+                        )
+                    });
+                    Expr::new(lspan, ExprNode::Seq { exprs: dropped.into_iter().chain([empty_append_at(lspan)]).collect() })
+                } else if is_known_string_or_builder_call(&leaf, block_param_name) {
+                    super::walker::shown_value(leaf)
+                } else {
+                    let val_name = fresh_temp("__rh_fields_ret", body_root);
+                    let assign = Expr::new(
+                        lspan,
+                        ExprNode::Assign { target: super::LValue::Var { id: VarId(0), name: val_name.clone() }, value: leaf },
+                    );
+                    let val_ref = Expr::new(lspan, ExprNode::Var { id: VarId(0), name: val_name });
+                    let is_str = Expr::new(
+                        lspan,
+                        ExprNode::Send {
+                            recv: Some(val_ref.clone()),
+                            method: Symbol::from("is_a?"),
+                            args: vec![Expr::new(lspan, ExprNode::Const { path: vec![Symbol::from("String")] })],
+                            block: None,
+                            parenthesized: true,
+                        },
+                    );
+                    let mut str_ref = val_ref;
+                    str_ref.ty = Some(crate::ty::Ty::Str);
+                    let guard = Expr::new(
+                        lspan,
+                        ExprNode::If {
+                            cond: is_str,
+                            then_branch: super::walker::shown_value(str_ref),
+                            else_branch: empty_append_at(lspan),
+                        },
+                    );
+                    Expr::new(lspan, ExprNode::Seq { exprs: vec![assign, guard] })
+                }
+            }
+        }
+    }
+    // Non-ERB blocks (e.g. `fields(:profile) { |f| "hello" }` or `{ |f| 5 }`)
+    // return their value instead of appending to `_buf`; wrap the tail so
+    // `walk_body` emits string returns and drops non-string values like Rails' `capture`.
+    // Template blocks that end in a non-template expression (e.g.
+    // `<% if cond %>shown<% end %><% "fallback" %>`) capture into a fresh buffer
+    // and fall back to the returned String value when the captured buffer is empty.
+    let mut wrapped_block: Option<Expr> = None;
+    if let ExprNode::Lambda { params, extra_params, rest_param: None, block_param: None, block_locals, body, .. } = &*block.node
+        && params.len() == 1
+        && extra_params.is_empty()
+        && block_locals.is_empty()
+    {
+        let block_param_name = params[0].as_str().to_string();
+        if !super::walker::block_body_is_template(body) {
+            let mut cloned = block.clone();
+            if let ExprNode::Lambda { body: cloned_body, .. } = &mut *cloned.node {
+                let lspan = cloned_body.span;
+                let content = std::mem::replace(cloned_body, Expr::new(lspan, ExprNode::Seq { exprs: vec![] }));
+                *cloned_body = wrap_non_template_tail(
+                    content,
+                    &block_param_name,
+                    body,
+                    &fresh_temp,
+                    &is_no_text,
+                    &is_known_string_or_builder_call,
+                    &empty_append_at,
+                );
+                wrapped_block = Some(cloned);
+            }
+        } else if let ExprNode::Seq { exprs } = &*body.node
+            && let Some(tail) = exprs.last()
+            && !super::walker::block_body_is_template(tail)
+            && !matches!(&*tail.node, ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Return { .. })
+            && !is_no_text(tail).1
+        {
+            let cap_acc = fresh_temp("__rh_fields_cap", body);
+            let cap_str = fresh_temp("__rh_fields_out", body);
+            let val_var = fresh_temp("__rh_fields_val", body);
+            let mut cloned = block.clone();
+            let tail_span = tail.span;
+            let tail_ty = tail.ty.clone();
+            let tail_known_str = is_known_string_or_builder_call(tail, &block_param_name);
+            if let ExprNode::Lambda { body: cloned_body, .. } = &mut *cloned.node
+                && let ExprNode::Seq { exprs: cloned_exprs } = &mut *cloned_body.node
+                && let Some(last) = cloned_exprs.last_mut()
+            {
+                let content = std::mem::replace(last, Expr::new(tail_span, ExprNode::Seq { exprs: vec![] }));
+                *last = Expr::new(
+                    tail_span,
+                    ExprNode::Assign { target: super::LValue::Var { id: VarId(0), name: val_var.clone() }, value: content },
+                );
+            }
+            let cap_ctx = ViewCtx { accumulator: cap_acc.as_str().to_string(), ..ctx.clone() };
+            let lowered = emit_formless_fields_for(span, &normalized, &cloned, &cap_ctx);
+            let mut out = Vec::with_capacity(lowered.len() + 4);
+            out.push(super::assign_accumulator_string_new(cap_acc.as_str()));
+            out.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: super::LValue::Var { id: VarId(0), name: val_var.clone() },
+                    value: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
+                },
+            ));
+            out.extend(lowered);
+            out.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: super::LValue::Var { id: VarId(0), name: cap_str.clone() },
+                    value: super::accumulator_result_ref(cap_acc.as_str()),
+                },
+            ));
+            let val_ref = Expr::new(tail_span, ExprNode::Var { id: VarId(0), name: val_var });
+            let mut typed_val_ref = val_ref.clone();
+            typed_val_ref.ty = if tail_known_str { tail_ty } else { Some(crate::ty::Ty::Str) };
+            let fallback_show = super::walker::shown_value(typed_val_ref);
+            let fallback_stmts = super::walk_counting(&fallback_show, ctx);
+            let fallback_branch = match fallback_stmts.as_slice() {
+                [single] => single.clone(),
+                _ => Expr::new(tail_span, ExprNode::Seq { exprs: fallback_stmts }),
+            };
+            let then_branch = if tail_known_str {
+                fallback_branch
+            } else {
+                let is_str = Expr::new(
+                    tail_span,
+                    ExprNode::Send {
+                        recv: Some(val_ref),
+                        method: Symbol::from("is_a?"),
+                        args: vec![Expr::new(tail_span, ExprNode::Const { path: vec![Symbol::from("String")] })],
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                Expr::new(
+                    tail_span,
+                    ExprNode::If {
+                        cond: is_str,
+                        then_branch: fallback_branch,
+                        else_branch: Expr::new(tail_span, ExprNode::Lit { value: Literal::Nil }),
+                    },
+                )
+            };
+            let cap_str_ref = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: cap_str.clone() });
+            let is_empty = Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: Some(cap_str_ref.clone()), method: Symbol::from("empty?"), args: vec![], block: None, parenthesized: false },
+            );
+            let else_branch = accumulator_append_call(cap_str_ref, ctx);
+            out.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::If { cond: is_empty, then_branch, else_branch },
+            ));
+            return out;
+        }
+    }
+    emit_formless_fields_for(span, &normalized, wrapped_block.as_ref().unwrap_or(block), ctx)
+}
 
 /// `fields_for "loan[cards_attributes][#{i}]", card do |f|` outside a form: fields named for the name, over the record.
 pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
@@ -3916,6 +4356,10 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
         return refuse("it needs a block that takes the builder alone");
     };
     let [param] = params.as_slice() else { return refuse("it needs a block that takes the builder alone") };
+    // `{ |f| f.text_field :title }` answers its field, where a template's block writes it.
+    let answered = matches!(&*body.node, ExprNode::Send { recv: Some(on), .. } if matches!(&*on.node, ExprNode::Var { name, .. } if name == param))
+        .then(|| super::walker::shown_value(body.clone()));
+    let body = answered.as_ref().unwrap_or(body);
     if !extra_params.is_empty() || !block_locals.is_empty() {
         return refuse("it needs a block that takes the builder alone");
     }
@@ -3923,7 +4367,6 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
         return refuse("an option (`index:`, `builder:` and the like) is not modeled");
     }
     let Some(first) = args.first() else { return refuse("it needs the name of its fields") };
-    // `"cards[]"` is numbered by the record, and an empty name leaves the fields theirs alone.
     let ends = match &*first.node {
         ExprNode::StringInterp { parts } => parts.last().and_then(|part| match part {
             InterpPart::Text { value } => Some(value.clone()),
@@ -3931,9 +4374,8 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
         }),
         _ => field_symbol(Some(first)).map(|name| name.as_str().to_string()),
     };
-    if ends.is_some_and(|end| end.ends_with("[]") || end.ends_with("[]]") || end.is_empty()) {
-        return refuse("an empty name, or one that ends in `[]`, is not modeled");
-    }
+    // `"cards[]"` is numbered by the record: `cards[7][tag1]`.
+    let numbered = ends.and_then(|end| ["[]]", "[]"].into_iter().find(|suffix| end.ends_with(suffix)));
     let class_of = |e: &Expr| match e.ty.as_ref().map(|ty| ty.peel_nilable()) {
         Some(crate::ty::Ty::Class { id, .. }) => Some(id.0.as_str().to_string()),
         _ => None,
@@ -3943,7 +4385,7 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
     let mark = format!("{FORMLESS_NAME_MARK}{seq}");
     // The name written out, the one the page works out, or the record's own.
     // A name with what an attribute must escape goes the way of one worked out, which is escaped.
-    let plain = field_symbol(Some(first)).filter(|name| !name.as_str().contains(['&', '<', '>', '"', '\'']));
+    let plain = field_symbol(Some(first)).filter(|name| numbered.is_none() && !name.as_str().contains(['&', '<', '>', '"', '\'']));
     let (model_name, worked_out, record) = match (plain, args.get(1)) {
         (Some(name), record) => (name.as_str().to_string(), None, record),
         (None, None) if class_of(first).is_some() => {
@@ -3965,7 +4407,13 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
         _ => field_symbol(Some(first)).is_some_and(|name| name.as_str().contains('[')),
     };
     let any_page_record = worked_out.is_some() && !bracketed && !(ctx.ivar_models.is_empty() && ctx.record_classes.is_empty());
-    if !there && (record.is_none() && worked_out.is_some() || any_page_record || ctx.ivar_models.contains_key(&model_name) || ctx.record_classes.contains_key(&model_name)) {
+    // Where the record is that variable, nil is what Rails finds there too.
+    let reads_it = record.is_some_and(|record| match &*record.node {
+        ExprNode::Ivar { name } => name.as_str() == model_name,
+        ExprNode::Var { name, .. } => ctx.reads_ivar(name.as_str(), &model_name),
+        _ => false,
+    });
+    if !there && !reads_it && (record.is_none() && worked_out.is_some() && !bracketed || any_page_record || ctx.ivar_models.contains_key(&model_name) || ctx.record_classes.contains_key(&model_name)) {
         return refuse("without a record it reads the page's variable of that name, which is not modeled");
     }
     let var = |name: &str| Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
@@ -3977,14 +4425,23 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
     let form_param = param.as_str().to_string();
     // Numbered: a `fields_for` inside this one may name its builder the same.
     let record_var = Symbol::from(format!("{form_param}_record{seq}"));
+    // The fields' name, where it is not the builder's: `f.object_name` and `f.field_id` keep the one given.
+    let fields_name = if numbered.is_some() { format!("{mark}own[name]") } else { model_name.clone() };
+    if numbered.is_some() {
+        let mut handed = body.clone();
+        raise_where_handed(&mut handed, &form_param);
+        if handed != *body {
+            return refuse("a builder named by a name that ends in `[]` is handed to a partial, which has one name for its fields and its builder");
+        }
+    }
     let method_var = Symbol::from(format!("{form_param}_method{seq}"));
-    let written = |recordless: bool| {
+    let written = |body: &Expr, recordless: bool| {
         let mut inner = ctx.with_locals([form_param.clone(), record_var.as_str().to_string()]);
         inner.form_records.push(FormBuilderBinding {
             overridden: Default::default(),
             builder: None,
             form_param: form_param.clone(),
-            model_name: model_name.clone(),
+            model_name: fields_name.clone(),
             model_class: record.and_then(|record| super::form_with::form_model_class(record, "", ctx)),
             record_var: record_var.clone(),
             form_method_var: method_var.clone(),
@@ -4029,9 +4486,12 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
     let mut out = vec![assign(record_var.as_str(), record.map_or_else(|| Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }), grounded))];
     // Rails writes the fields of a nil record without values.
     let fields = if there || record.is_none() {
-        written(record.is_none())
+        written(body, record.is_none())
     } else {
-        written(true).zip(written(false)).map(|(without, with)| vec![Expr::new(Span::synthetic(), ExprNode::If {
+        // A partial's fields are written once, for a record: where nil gets to one, it raises and says why.
+        let mut stopped = body.clone();
+        raise_where_handed(&mut stopped, &form_param);
+        written(&stopped, true).zip(written(body, false)).map(|(without, with)| vec![Expr::new(Span::synthetic(), ExprNode::If {
             cond: send(Some(var(record_var.as_str())), "nil?", vec![], None, false),
             then_branch: super::seq(without),
             else_branch: super::seq(with),
@@ -4045,18 +4505,60 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
             mark_text(statement, &format!("{mark}[name]"), &var(&given), &var(&attr));
             mark_text(statement, &format!("{mark}_name"), &var(&id), &var(&id));
         }
+        let (own, own_attr, own_id, number) =
+            (format!("rh_formless_own_{seq}"), format!("rh_formless_own_attr_{seq}"), format!("rh_formless_own_id_{seq}"), format!("rh_formless_number_{seq}"));
+        if numbered.is_some() {
+            for statement in &mut fields {
+                mark_text(statement, &format!("{mark}own[name]"), &var(&own), &var(&own_attr));
+                mark_text(statement, &format!("{mark}own_name"), &var(&own_id), &var(&own_id));
+            }
+        }
         // The name, the record, then what is made of the name: the record's expression may write to it.
         out.insert(0, assign(&given, send(Some(grounded(&name)), "to_s", vec![], None, false)));
-        // Not written as if it named fields: what Rails makes of these two is not modeled.
-        let or = |left: Expr, right: Expr| Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left, right });
-        let ends = |with: &str| send(Some(var(&given)), "end_with?", vec![lit_str(with.to_string())], None, true);
-        let unnamed = or(or(send(Some(var(&given)), "empty?", vec![], None, false), ends("[]")), ends("[]]"));
-        let error = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ArgumentError")] });
-        out.push(Expr::new(Span::synthetic(), ExprNode::If {
-            cond: unnamed,
-            then_branch: send(None, "raise", vec![error, lit_str("fields_for outside a form: an empty name, or one that ends in `[]`, is not supported".to_string())], None, true),
-            else_branch: super::nil_lit(),
-        }));
+        if let Some(suffix) = numbered {
+            // `Tags::Base`: the name less its `[]`, and the record's `to_param`, which a new one has none of.
+            let text = |parts: Vec<InterpPart>| string_interp(parts);
+            let read = |name: &str| InterpPart::Expr { expr: var(name) };
+            let lit = |value: &str| InterpPart::Text { value: value.to_string() };
+            let base = send(Some(var(&given)), "delete_suffix", vec![lit_str(suffix.to_string())], None, true);
+            let base = if suffix == "[]]" { text(vec![InterpPart::Expr { expr: base }, lit("]")]) } else { base };
+            let param = send(Some(send(Some(var(record_var.as_str())), "to_param", vec![], None, false)), "to_s", vec![], None, false);
+            let param = if there {
+                param
+            } else {
+                Expr::new(Span::synthetic(), ExprNode::If {
+                    cond: send(Some(var(record_var.as_str())), "nil?", vec![], None, false),
+                    // As `FormBuilder.new` does: there is nothing to number by.
+                    then_branch: send(None, "raise", vec![
+                        Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ArgumentError")] }),
+                        lit_str("object[] naming but object param and @object var don't exist or don't respond to to_param: nil".to_string()),
+                    ], None, true),
+                    else_branch: param,
+                })
+            };
+            out.push(assign(&own, base));
+            out.push(assign(&number, param));
+            // Not the id of the whole name: a record without a number leaves its place in it, `cards__tag1`.
+            let escaped = |name: &str| view_helpers_call("html_escape", vec![var(name)]);
+            out.push(assign(&own_id, text(vec![
+                InterpPart::Expr { expr: view_helpers_call("object_name_id", vec![var(&own)]) },
+                lit("_"),
+                InterpPart::Expr { expr: escaped(&number) },
+            ])));
+            out.push(assign(&own, text(vec![read(&own), lit("["), read(&number), lit("]")])));
+            out.push(assign(&own_attr, escaped(&own)));
+        } else {
+            // Not written as if it named fields: what Rails makes of these two is not modeled.
+            let or = |left: Expr, right: Expr| Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left, right });
+            let ends = |with: &str| send(Some(var(&given)), "end_with?", vec![lit_str(with.to_string())], None, true);
+            let unnamed = or(or(send(Some(var(&given)), "empty?", vec![], None, false), ends("[]")), ends("[]]"));
+            let error = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ArgumentError")] });
+            out.push(Expr::new(Span::synthetic(), ExprNode::If {
+                cond: unnamed,
+                then_branch: send(None, "raise", vec![error, lit_str("fields_for outside a form: an empty name, or one that ends in `[]`, is not supported".to_string())], None, true),
+                else_branch: super::nil_lit(),
+            }));
+        }
         out.push(assign(&attr, view_helpers_call("html_escape", vec![var(&given)])));
         out.push(assign(&id, view_helpers_call("object_name_id", vec![var(&given)])));
     }
@@ -4290,21 +4792,40 @@ pub(crate) fn hands_names(render: &Expr) -> bool {
     matches!(&*render.node, ExprNode::Send { args, .. } if args.iter().any(named))
 }
 
+/// Each `render` that hands the builder `param` on with its names, as a `raise` in its place.
+fn raise_where_handed(e: &mut Expr, param: &str) {
+    let name = Symbol::from(param);
+    if matches!(&*e.node, ExprNode::Lambda { .. }) && crate::lower::nested_hidden_id::binds(e, &name) {
+        return;
+    }
+    if matches!(&*e.node, ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "render"
+        && hands_names(e)
+        && args.iter().any(|a| holds_builder(a, param)))
+    {
+        let error = Expr::new(e.span, ExprNode::Const { path: vec![Symbol::from("ArgumentError")] });
+        let why = lit_str("fields_for outside a form: its builder is handed to a partial, which needs a record and got nil".to_string());
+        *e = send(None, "raise", vec![error, why], None, true);
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| raise_where_handed(c, param));
+}
+
+/// `cf: cf`, or `locals: { cf: cf }`: the builder itself, not `cf.object`.
+pub(super) fn holds_builder(e: &Expr, param: &str) -> bool {
+    match &*e.node {
+        ExprNode::Var { name, .. } => name.as_str() == param,
+        ExprNode::Hash { entries, .. } => entries.iter().any(|(_, v)| holds_builder(v, param)),
+        _ => false,
+    }
+}
+
 /// Whether a block hands its builder to a `render` (`render "poll_fields", f: poll_form`).
 fn hands_to_render(body: &Expr, param: &str) -> bool {
     let mut found = false;
     fn walk(e: &Expr, param: &str, found: &mut bool) {
-        // `locals: { cf: cf }` as well as `cf: cf`.
-        fn holds(e: &Expr, param: &str) -> bool {
-            match &*e.node {
-                ExprNode::Var { name, .. } => name.as_str() == param,
-                ExprNode::Hash { entries, .. } => entries.iter().any(|(_, v)| holds(v, param)),
-                _ => false,
-            }
-        }
         if let ExprNode::Send { recv: None, method, args, .. } = &*e.node
             && method.as_str() == "render"
-            && args.iter().any(|a| holds(a, param))
+            && args.iter().any(|a| holds_builder(a, param))
             // One that hands the names is bound without the object.
             && !hands_names(e)
         {
@@ -4665,7 +5186,7 @@ fn emit_time_select(args: &[Expr], binding: &FormBuilderBinding, ctx: &ViewCtx) 
     });
     let hidden_attrs = lit_str(if disabled { " disabled=\"disabled\"".to_string() } else { String::new() });
     let name = format!("{}[{field}", binding.model_name);
-    let id = super::field_id(&binding.id_prefix, &binding.model_name, &field);
+    let id = field_id_value(binding, &field);
     let now = send(
         Some(send(Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Time")] })), "current", Vec::new(), None, false)),
         "strftime",
@@ -4687,9 +5208,94 @@ fn emit_time_select(args: &[Expr], binding: &FormBuilderBinding, ctx: &ViewCtx) 
         .unwrap_or_else(|| " : ".to_string());
     let call = view_helpers_call(
         "time_select_html",
-        vec![lit_str(name), lit_str(id), value, now, default_of("hour"), default_of("minute"), attrs, hidden_attrs, lit_str(separator)],
+        vec![lit_str(name), id, value, now, default_of("hour"), default_of("minute"), attrs, hidden_attrs, lit_str(separator)],
     );
     vec![accumulator_append_call(call, ctx)]
+}
+
+/// `form.date_select :due, { start_year: 2020 }, { class: "x" }` as Rails' `Tags::DateSelect` renders it. A nil value shows
+/// today, unless the call has a blank or a prompt to show.
+fn emit_date_select(args: &[Expr], binding: &FormBuilderBinding, ctx: &ViewCtx) -> Vec<Expr> {
+    let (Some(field), Ok(read)) = (field_symbol(args.first()), crate::lower::date_select::read(args.get(1), args.get(2), true, ctx.i18n.catalog())) else {
+        return vec![accumulator_append_call(lit_str(String::new()), ctx)];
+    };
+    let name = format!("{}[{field}", binding.model_name);
+    let id = field_id_value(binding, field.as_str());
+    let value = send(Some(field_value_read(binding, field, ctx)), "to_s", vec![], None, false);
+    let missing = if read.blank || !read.prompts.is_empty() { lit_str(String::new()) } else { today_text("current") };
+    let call = date_select_call(&read, name, id, true, value, missing);
+    vec![accumulator_append_call(call, ctx)]
+}
+
+fn namespaced_id(namespace: &Expr, binding: &FormBuilderBinding, field: &str) -> Expr {
+    let namespace = send(Some(namespace.clone()), "to_s", vec![], None, false);
+    view_helpers_call("namespaced_id", vec![namespace, lit_str(super::field_id("", &binding.model_name, field))])
+}
+
+/// A field's id as a value, under a namespace known only at render too.
+fn field_id_value(binding: &FormBuilderBinding, field: &str) -> Expr {
+    match &binding.id_prefix_expr {
+        Some(namespace) => view_helpers_call(
+            "html_escape",
+            vec![namespaced_id(namespace, binding, field)],
+        ),
+        None => lit_str(super::field_id(&binding.id_prefix, &binding.model_name, field)),
+    }
+}
+
+/// The day now by `clock`: `current` is the app's zone's, `now` the machine's.
+fn today_text(clock: &str) -> Expr {
+    let today = send(Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Time")] })), clock, Vec::new(), None, false);
+    send(Some(today), "strftime", vec![lit_str("%Y-%m-%d".to_string())], None, true)
+}
+
+/// `select_date(@day, options, html_options)`, whose parts are `date[year]` and its like.
+pub(super) fn select_date(args: &[Expr], ctx: &ViewCtx) -> Option<Expr> {
+    let read = crate::lower::date_select::read(args.get(1), args.get(2), false, ctx.i18n.catalog()).ok()?;
+    let value = match args.first() {
+        Some(date) => send(Some(date.clone()), "to_s", vec![], None, false),
+        None => today_text("current"),
+    };
+    Some(date_select_call(&read, read.prefix.clone(), lit_str(read.prefix.clone()), false, value, lit_str(String::new())))
+}
+
+fn date_select_call(read: &crate::lower::date_select::DateSelect, name: String, id: Expr, positional: bool, value: Expr, missing: Expr) -> Expr {
+    let mut attrs = Vec::new();
+    append_attr_parts(&mut attrs, &read.html);
+    let attrs = if attrs.is_empty() { lit_str(String::new()) } else { string_interp(attrs) };
+    let hidden_attrs = lit_str(if read.disabled { " disabled=\"disabled\"".to_string() } else { String::new() });
+    let lit = |value: Literal| Expr::new(Span::synthetic(), ExprNode::Lit { value });
+    let year = |given: &Option<Expr>| match given {
+        None => lit(Literal::Int { value: crate::lower::date_select::NO_YEAR }),
+        Some(given) if matches!(&*given.node, ExprNode::Lit { .. }) || given.ty == Some(crate::ty::Ty::Int) => given.clone(),
+        // Not alone: a bound that is nil as the page renders is the default range's.
+        Some(given) => Expr::new(
+            Span::synthetic(),
+            ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left: given.clone(), right: lit(Literal::Int { value: crate::lower::date_select::NO_YEAR }) },
+        ),
+    };
+    view_helpers_call(
+        "date_select_html",
+        vec![
+            lit_str(name),
+            id,
+            lit(Literal::Bool { value: positional }),
+            lit_str(read.layout.clone()),
+            value,
+            missing,
+            // Not the app's zone: Rails counts the years from `Date.today`.
+            today_text("now"),
+            year(&read.first_year),
+            year(&read.last_year),
+            lit_str(read.months.clone()),
+            lit(Literal::Bool { value: read.two_digits }),
+            lit(Literal::Bool { value: read.blank }),
+            lit_str(read.prompts.clone()),
+            lit_str(read.separator.clone()),
+            attrs,
+            hidden_attrs,
+        ],
+    )
 }
 
 /// `<expr>.to_s` — the coercion the escape helpers expect.
@@ -5175,14 +5781,7 @@ fn push_id_prefix_open(
         parts.push(InterpPart::Expr {
             expr: view_helpers_call(
                 "html_escape",
-                vec![view_helpers_call(
-                    "form_field_id",
-                    vec![
-                        ns_expr.clone(),
-                        lit_str(binding.model_name.clone()),
-                        lit_str(field.to_string()),
-                    ],
-                )],
+                vec![namespaced_id(ns_expr, binding, field)],
             ),
         });
     } else {
@@ -5234,7 +5833,7 @@ fn push_name_id_parts(
 fn record_value_attr(binding: &FormBuilderBinding, field: &Symbol, ctx: &ViewCtx) -> Expr {
     let kept = binding.metadata_class(ctx).and_then(|class| ctx.kept_empty_columns.get(class)).is_some_and(|s| s.contains(field.as_str()))
         || binding.metadata_class(ctx).and_then(|class| ctx.store_readers.get(class)).is_some_and(|s| s.contains(field.as_str()));
-    let helper = if kept && !binding.model_name.is_empty() && !binding.recordless { "value_attr" } else { "optional_value_attr" };
+    let helper = if kept && !binding.valueless() { "value_attr" } else { "optional_value_attr" };
     view_helpers_call(helper, vec![field_value_read(binding, field.clone(), ctx)])
 }
 
@@ -5243,7 +5842,7 @@ fn record_value_attr(binding: &FormBuilderBinding, field: &Symbol, ctx: &ViewCtx
 /// `optional_value_attr(nil)` then omits the `value=` attr, matching Rails
 /// rendering an empty non-model field).
 fn field_value_read(binding: &FormBuilderBinding, field: Symbol, ctx: &ViewCtx) -> Expr {
-    if binding.model_name.is_empty() || binding.recordless {
+    if binding.valueless() {
         Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
     } else {
         record_field_read(binding, field, ctx)
@@ -5313,18 +5912,18 @@ fn emit_label(
             let named = format!("{field}.{value}");
             let text = match binding.metadata_class(ctx) {
                 Some(class) => {
-                    let text = ctx.i18n.label_for(class, &binding.model_name, &named);
+                    let text = ctx.i18n.label_for(class, &translated_name(&binding.model_name), &named);
                     if text == crate::i18n::humanize(&named.replace('.', "_")) { crate::i18n::humanize(value.rsplit('.').next().unwrap_or(&value)) } else { text }
                 }
                 None => {
-                    let text = ctx.i18n.label(&binding.model_name, &named);
-                    if text == crate::i18n::humanize(&named) { ctx.i18n.label(&binding.model_name, field) } else { text }
+                    let text = ctx.i18n.label(&translated_name(&binding.model_name), &named);
+                    if text == crate::i18n::humanize(&named) { ctx.i18n.label(&translated_name(&binding.model_name), field) } else { text }
                 }
             };
             parts.push(InterpPart::Text { value: html_escape_static(&text) });
         }
         None => parts.push(InterpPart::Text {
-            value: html_escape_static(&binding.metadata_class(ctx).map(|class| ctx.i18n.label_for(class, &binding.model_name, field_sym.as_str())).unwrap_or_else(|| ctx.i18n.label(&binding.model_name, field_sym.as_str()))),
+            value: html_escape_static(&binding.metadata_class(ctx).map(|class| ctx.i18n.label_for(class, &translated_name(&binding.model_name), field_sym.as_str())).unwrap_or_else(|| ctx.i18n.label(&translated_name(&binding.model_name), field_sym.as_str()))),
         }),
     }
     parts.push(InterpPart::Text { value: "</label>".to_string() });
@@ -6148,10 +6747,10 @@ fn emit_submit_input(label_expr: Expr, opts: &[(Expr, Expr)], ctx: &ViewCtx) -> 
 /// new/edit distinction renders correctly at runtime.
 fn default_submit_text(binding: &FormBuilderBinding, ctx: &ViewCtx) -> Expr {
     if binding.model_name.is_empty() || binding.recordless {
-        return lit_str(ctx.i18n.submit(&binding.model_name, "submit"));
+        return lit_str(ctx.i18n.submit(&translated_name(&binding.model_name), "submit"));
     }
-    let update_text = lit_str(binding.metadata_class(ctx).map(|class| ctx.i18n.submit_for(class, &binding.model_name, "update")).unwrap_or_else(|| ctx.i18n.submit(&binding.model_name, "update")));
-    let create_text = lit_str(binding.metadata_class(ctx).map(|class| ctx.i18n.submit_for(class, &binding.model_name, "create")).unwrap_or_else(|| ctx.i18n.submit(&binding.model_name, "create")));
+    let update_text = lit_str(binding.metadata_class(ctx).map(|class| ctx.i18n.submit_for(class, &translated_name(&binding.model_name), "update")).unwrap_or_else(|| ctx.i18n.submit(&translated_name(&binding.model_name), "update")));
+    let create_text = lit_str(binding.metadata_class(ctx).map(|class| ctx.i18n.submit_for(class, &translated_name(&binding.model_name), "create")).unwrap_or_else(|| ctx.i18n.submit(&translated_name(&binding.model_name), "create")));
     let method_var_read = Expr::new(
         Span::synthetic(),
         ExprNode::Var {
@@ -6345,7 +6944,8 @@ fn dynamic_form_field_method(kind: FormBuilderMethod) -> Option<&'static str> {
         | FormBuilderMethod::CollectionSelect
         | FormBuilderMethod::GroupedCollectionSelect
         | FormBuilderMethod::CollectionCheckBoxes
-        | FormBuilderMethod::TimeSelect => None,
+        | FormBuilderMethod::TimeSelect
+        | FormBuilderMethod::DateSelect => None,
     }
 }
 
@@ -6431,19 +7031,27 @@ fn emit_field_named_at_render(field: &Expr, texted: bool, binding: &FormBuilderB
         out.extend(named(written.clone()));
         return out;
     }
-    const MOST: usize = 24;
+    // A label's branch is one piece of text, where a field's is all it writes.
+    let most = if texted { 24 } else { 100 };
     let columns = (!binding.recordless).then(|| binding.metadata_class(ctx)).flatten().and_then(|class| ctx.column_names.get(class));
     let mut names: Vec<&String> = columns.into_iter().flatten().filter(|column| may_be(field, column)).collect();
     names.sort();
-    // Where every column's field is the marked one but for the name, one field reads whichever it is: `record[name]`.
-    let one = marked.and(names.first()).and_then(|first| {
-        let written = write(mark(), &marked_as(first, binding.metadata_class(ctx)?, ctx));
-        let text = format!("{written:?}");
-        (!written.iter().any(calls_marked)
-            && names.iter().all(|name| format!("{:?}", write(super::lit_sym(Symbol::from(name.as_str())), ctx)) == text.replace(FIELD_NAME_MARK, name)))
-        .then_some(written)
-    });
-    if names.is_empty() || one.is_none() && names.len() > MOST {
+    // The columns whose field is one marked field but for the name: one branch reads whichever of them it is, `record[name]`.
+    let mut kinds: Vec<(Vec<&String>, Option<Vec<Expr>>, String)> = Vec::new();
+    for name in &names {
+        let own = marked.is_some().then(|| format!("{:?}", write(super::lit_sym(Symbol::from(name.as_str())), ctx)));
+        if let Some(own) = &own
+            && let Some((alike, ..)) = kinds.iter_mut().find(|(_, written, text)| written.is_some() && text.replace(FIELD_NAME_MARK, name) == *own)
+        {
+            alike.push(name);
+            continue;
+        }
+        let written = own.as_ref().zip(binding.metadata_class(ctx)).map(|(_, class)| write(mark(), &marked_as(name, class, ctx)));
+        let text = written.as_ref().map(|w| format!("{w:?}")).unwrap_or_default();
+        let shared = written.filter(|w| !w.iter().any(calls_marked) && own.is_some_and(|own| text.replace(FIELD_NAME_MARK, name) == own));
+        kinds.push((vec![name], shared, text));
+    }
+    if names.is_empty() || kinds.len() > most {
         let why = if names.is_empty() { "no column of the form's model is known to have it" } else { "too many of the model's columns could have it" };
         crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
             field.span,
@@ -6460,27 +7068,18 @@ fn emit_field_named_at_render(field: &Expr, texted: bool, binding: &FormBuilderB
     ]);
     let error = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("NoMethodError")] });
     let raised = send(None, "raise", vec![error, unknown], None, true);
-    if let Some(written) = one {
-        let columns = names.iter().map(|name| lit_str(name.to_string())).collect();
-        let columns = Expr::new(Span::synthetic(), ExprNode::Array { elements: columns, style: Default::default() });
-        let known = Expr::new(
-            Span::synthetic(),
-            ExprNode::If {
-                cond: send(Some(columns), "include?", vec![var()], None, true),
-                then_branch: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: named(written) }),
-                else_branch: raised,
-            },
-        );
-        return vec![bind, known];
-    }
-    let chosen = names.iter().rev().fold(raised, |rest, name| {
+    let chosen = kinds.into_iter().rev().fold(raised, |rest, (alike, written, _)| {
+        let (cond, body) = match (alike.as_slice(), written) {
+            ([name], _) => (send(Some(var()), "==", vec![lit_str(name.to_string())], None, false), write(super::lit_sym(Symbol::from(name.as_str())), ctx)),
+            (names, written) => {
+                let columns = names.iter().map(|name| lit_str(name.to_string())).collect();
+                let columns = Expr::new(Span::synthetic(), ExprNode::Array { elements: columns, style: Default::default() });
+                (send(Some(columns), "include?", vec![var()], None, true), named(written.unwrap_or_default()))
+            }
+        };
         Expr::new(
             Span::synthetic(),
-            ExprNode::If {
-                cond: send(Some(var()), "==", vec![lit_str(name.to_string())], None, false),
-                then_branch: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: write(super::lit_sym(Symbol::from(name.as_str())), ctx) }),
-                else_branch: rest,
-            },
+            ExprNode::If { cond, then_branch: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: body }), else_branch: rest },
         )
     });
     vec![bind, chosen]
@@ -6529,7 +7128,7 @@ fn emit_dynamic_form_field(
             ctx,
         )
     };
-    let record_expr = if binding.model_name.is_empty() || binding.recordless {
+    let record_expr = if binding.valueless() {
         Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
     } else {
         Expr::new(

@@ -171,7 +171,8 @@ pub(crate) fn fk_sentinel(model: &Model, foreign_key: &Symbol) -> Expr {
 
 /// Push an `unsupported` error for a `has_many :through` or `has_one
 /// :through` whose source association has a scope (`has_many
-/// :bo_remarks, -> { where(...) }`). The through reader, preload and join
+/// :bo_remarks, -> { limit(3) }`) that is more than conditions and an order
+/// (`ingest::through_source_scope`). The through reader, preload and join
 /// apply only the scopes of the through association and its hop, so they
 /// would return the rows that the source scope filters out. Returns true
 /// when it refused: the caller then synthesizes no reader.
@@ -181,39 +182,16 @@ fn refuse_scoped_through_source(
     assoc: &Association,
     span: Span,
 ) -> bool {
-    let (Association::HasMany { name, through: Some(thr_name), .. } | Association::HasOne { name, through: Some(thr_name), .. }) =
-        assoc
-    else {
-        return false;
-    };
-    let source = model
-        .associations()
-        .filter(|a| a.name() == thr_name)
-        .last()
-        .and_then(|thr| match thr {
-            Association::HasMany { target, .. }
-            | Association::HasOne { target, .. }
-            | Association::BelongsTo { target, polymorphic: false, .. } => Some(target),
-            _ => None,
-        })
-        .and_then(|thr_target| models.iter().find(|m| &m.name == thr_target))
-        .and_then(|thr_model| thr_model.through_source(assoc));
-    let Some(
-        source @ (Association::HasMany { scope: Some(_), .. }
-        | Association::HasOne { scope: Some(_), .. }
-        | Association::BelongsTo { scope: Some(_), .. }),
-    ) = source
-    else {
-        return false;
-    };
+    let name = assoc.name();
+    let Some(source) = crate::ingest::through_source_scope::left_out(model, models, assoc) else { return false };
     crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
         span,
         None,
         "through_source_scope",
         format!(
-            "`{}.{name}`: its source association `{}` has a scope, and the through \
-             reader, preload and join do not apply it, so they would return the rows \
-             that the scope filters out",
+            "`{}.{name}`: its source association `{}` has a scope that is not only `where` and \
+             `order`, and the through reader, preload and join do not apply it, so they would \
+             return the rows that the scope filters out",
             model.name.0,
             source.name()
         ),
@@ -227,6 +205,15 @@ fn held_key(table: Option<&crate::schema::Table>, foreign_key: &Symbol) -> bool 
     table.is_some_and(|t| t.columns.iter().any(|c| c.name == *foreign_key && c.unset_until_assigned))
 }
 
+// A nullable integer has a real absence marker. Zero may identify a
+// stored record. A held key instead exposes a scalar through its reader.
+pub(super) fn nullable_integer_key(table: Option<&crate::schema::Table>, key: &Symbol) -> bool {
+    table.and_then(|t| t.columns.iter().find(|c| c.name == *key)).is_some_and(|c| {
+        c.nullable && !c.unset_until_assigned && !c.primary_key && !c.array_stored
+            && super::ty_of_column(&c.col_type) == Ty::Int
+    })
+}
+
 pub(super) fn push_association_methods(
     methods: &mut Vec<MethodDef>,
     model: &Model,
@@ -236,8 +223,8 @@ pub(super) fn push_association_methods(
     table: Option<&crate::schema::Table>,
 ) {
     // The ruby family's belongs_to writer stores nil for a nil value, as
-    // Rails does. A strict target's key field is its column's non-nil
-    // type, so there it stores the sentinel (`fk_sentinel`).
+    // Rails does. Strict targets also keep nil for nullable integer
+    // belongs_to keys below. Non-nullable slots still use fk_sentinel.
     let keeps_nil = runtime_relation == super::RuntimeRelation::Present;
     let owner = &model.name;
     for (span, assoc) in model.spanned_associations() {
@@ -530,13 +517,28 @@ pub(super) fn push_association_methods(
                 scope,
                 ..
             } => {
+                // A presence check can hold an unset key in a nullable raw
+                // slot. The lookup goes through its non-null reader, while
+                // the writer must still be able to clear the raw slot.
+                let held = held_key(table, foreign_key);
+                let mut key = Expr::new(Span::synthetic(), ExprNode::Ivar { name: foreign_key.clone() });
+                let nil_only = nullable_integer_key(table, foreign_key);
+                if !keeps_nil && !held {
+                    key.ty = table.and_then(|t| t.columns.iter().find(|c| c.name == *foreign_key))
+                        .map(super::ty_of_column_slot)
+                        .filter(|ty| *ty != Ty::Int && ty.peel_nilable() == &Ty::Int);
+                }
+                let keeps_nil = keeps_nil || key.ty.is_some();
                 let sentinel = fk_sentinel(model, foreign_key);
                 // `primary_key: "uuid"`: the target's key the fk holds; else the
                 // target's own primary key.
                 let assoc_pk =
                     crate::lower::scope_chain::association_primary_key(models, target, primary_key.as_ref());
                 let scope = belongs_to_scope(scope.as_ref(), std::slice::from_ref(&assoc_pk), runtime_relation, span, owner, name);
-                methods.push(synth_belongs_to_reader(owner, name, target, foreign_key, &assoc_pk, sentinel.clone(), keeps_nil, &scope));
+                let lookup = scoped_find(target, key, &assoc_pk, &scope);
+                methods.push(synth_belongs_to_reader(
+                    owner, name, target, foreign_key, (!nil_only).then(|| sentinel.clone()), keeps_nil, lookup,
+                ));
                 // Rails provides the writer alongside the reader
                 // (`comment.story = obj` stores the foreign key). A
                 // custom writer in the model body must win (Rails: the
@@ -551,9 +553,6 @@ pub(super) fn push_association_methods(
                         .iter()
                         .any(|m| m.name == writer_name && m.receiver == MethodReceiver::Instance)
                 {
-                    // A key held unset for its presence check has a nilable
-                    // slot on every target, so nil unsets it there too.
-                    let held = held_key(table, foreign_key);
                     methods.push(synth_belongs_to_writer(owner, name, target, foreign_key, &assoc_pk, sentinel, keeps_nil || held));
                 }
                 push_singular_loaded_reader(methods, model, owner, name);
@@ -2139,8 +2138,7 @@ fn belongs_to_scope<'a>(
 /// chained after it on the runtime Relation
 /// (`Author.where(id: @author_id).unscope(where: :archived).first`), which
 /// starts from the target's default scope as Rails' association scope does.
-fn scoped_find(target: &ClassId, foreign_key: &Symbol, assoc_pk: &Symbol, scope: &BelongsToScope<'_>) -> Expr {
-    let key = || Expr::new(Span::synthetic(), ExprNode::Ivar { name: foreign_key.clone() });
+fn scoped_find(target: &ClassId, key: Expr, assoc_pk: &Symbol, scope: &BelongsToScope<'_>) -> Expr {
     let send = |recv: Expr, method: &str, args: Vec<Expr>| {
         Expr::new(
             Span::synthetic(),
@@ -2153,7 +2151,7 @@ fn scoped_find(target: &ClassId, foreign_key: &Symbol, assoc_pk: &Symbol, scope:
             },
         )
     };
-    let mut entries = vec![(lit_sym(assoc_pk.clone()), key())];
+    let mut entries = vec![(lit_sym(assoc_pk.clone()), key)];
     match scope {
         BelongsToScope::Chain(scope) => {
             let keyed = send(class_const(target), "where", vec![Expr::new(Span::synthetic(), ExprNode::Hash { entries, kwargs: true })]);
@@ -2206,52 +2204,32 @@ fn synth_belongs_to_reader(
     name: &Symbol,
     target: &ClassId,
     foreign_key: &Symbol,
-    assoc_pk: &Symbol,
-    sentinel: Expr,
+    sentinel: Option<Expr>,
     keeps_nil: bool,
-    scope: &BelongsToScope<'_>,
+    lookup: Expr,
 ) -> MethodDef {
-    // def article
-    //   @article_id == 0 ? nil : Article.find_by(id: @article_id)
-    // end
-    // with the scope as `scoped_find` applies it.
-    // (`== ""` when the referenced key is a string — `fk_sentinel`.)
-    let cond = Expr::new(
+    let check = |method: &str, args| Expr::new(
         Span::synthetic(),
         ExprNode::Send {
-            recv: Some(Expr::new(
-                Span::synthetic(),
-                ExprNode::Ivar { name: foreign_key.clone() },
-            )),
-            method: Symbol::from("=="),
-            args: vec![sentinel],
+            recv: Some(Expr::new(Span::synthetic(), ExprNode::Ivar { name: foreign_key.clone() })),
+            method: Symbol::from(method),
+            args,
             block: None,
             parenthesized: false,
         },
     );
-    // `@article_id.nil? || @article_id == 0` where the writer keeps nil.
-    let cond = if keeps_nil {
-        let nil = Expr::new(
-            Span::synthetic(),
-            ExprNode::Send {
-                recv: Some(Expr::new(Span::synthetic(), ExprNode::Ivar { name: foreign_key.clone() })),
-                method: Symbol::from("nil?"),
-                args: vec![],
-                block: None,
-                parenthesized: false,
-            },
-        );
-        Expr::new(
+    let cond = match sentinel {
+        None => check("nil?", vec![]),
+        Some(value) if !keeps_nil => check("==", vec![value]),
+        Some(value) => Expr::new(
             Span::synthetic(),
             ExprNode::BoolOp {
                 op: crate::expr::BoolOpKind::Or,
                 surface: crate::expr::BoolOpSurface::Symbol,
-                left: nil,
-                right: cond,
+                left: check("nil?", vec![]),
+                right: check("==", vec![value]),
             },
-        )
-    } else {
-        cond
+        ),
     };
 
     let body = Expr::new(
@@ -2259,7 +2237,7 @@ fn synth_belongs_to_reader(
         ExprNode::If {
             cond,
             then_branch: nil_lit(),
-            else_branch: scoped_find(target, foreign_key, assoc_pk, scope),
+            else_branch: lookup,
         },
     );
 
@@ -2313,6 +2291,7 @@ fn synth_polymorphic_reader(
     // target set was resolved at ingest from `types:` / inverse `as:`.
     // Each arm reads through the association's scope, as Rails builds
     // the polymorphic reader's query on the class the type column names.
+    let key = Expr::new(Span::synthetic(), ExprNode::Ivar { name: foreign_key.clone() });
     let mut arms: Vec<crate::expr::Arm> = targets
         .iter()
         .map(|t| crate::expr::Arm {
@@ -2320,7 +2299,7 @@ fn synth_polymorphic_reader(
                 value: Literal::Str { value: t.0.as_str().to_string() },
             },
             guard: None,
-            body: scoped_find(t, foreign_key, &assoc_pk(t), scope),
+            body: scoped_find(t, key.clone(), &assoc_pk(t), scope),
         })
         .collect();
     arms.push(crate::expr::Arm {

@@ -140,7 +140,7 @@ fn has_one_builders_preset_the_foreign_key_from_the_owner_column() {
         "class Maker\n  def make(id)\n    article = Article.find(id)\n    article.create_source_profile!\n  end\nend\n",
     );
     Analyzer::new(&app).analyze(&mut app);
-    apply_has_one_builder_lowering(&mut app);
+    apply_has_one_builder_lowering(&mut app, true);
     let out = emit_library(&app)
         .into_iter()
         .filter(|f| f.path.extension().is_some_and(|e| e == "rb"))

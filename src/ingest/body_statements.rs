@@ -37,11 +37,16 @@
 //! rule, is plain Ruby every Ruby-family tree runs, Spinel's too: it is
 //! marked [`crate::expr::CONSTANT_STATEMENT`] instead, and written back
 //! among the constants, in source order.
+//!
+//! A model (`app.models`) is marked by the same rules, for its statements
+//! that reach outside it
+//! ([`crate::lower::model_to_library::reaches_outside`]): the model's own
+//! macros are the model path's to lower.
 
 use crate::det::HashSet;
 
 use crate::App;
-use crate::dialect::MethodReceiver;
+use crate::dialect::{MethodReceiver, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
 
 /// `Module` / `Class` methods every Ruby class answers, plus `delegate`,
@@ -155,20 +160,33 @@ pub(super) fn mark(app: &mut App) {
             .map(|m| (m.name.as_str().to_string(), m.receiver == MethodReceiver::Class))
             .collect();
         for expr in lc.calls_mut() {
-            if expr.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::INHERITED_VISIBILITY) != 0
-                || expr.span.is_synthetic()
-            {
-                continue;
-            }
             if expr.decisions & crate::expr::SINGLETON_BODY != 0 && !singleton_ok {
                 continue;
             }
             let singleton = expr.decisions & crate::expr::SINGLETON_BODY != 0;
-            let check = Check { owner: &name, index: &index, constants: &constants, alias_copies: &alias_copies, singleton };
-            if check.statement(expr) {
-                expr.decisions |= crate::expr::BODY_STATEMENT;
-            } else if !singleton && check.constant_call(expr) {
-                expr.decisions |= crate::expr::CONSTANT_STATEMENT;
+            Check { owner: &name, index: &index, constants: &constants, alias_copies: &alias_copies, singleton }.mark(expr);
+        }
+    }
+    let alias_copies = HashSet::default();
+    for model in &mut app.models {
+        let name = model.name.0.as_str().to_string();
+        // Its own file's only: a Concern block's constant is the Concern's to Ruby, and the splice writes it here.
+        let constants: HashSet<String> = crate::lower::model_to_library::collect_model_constants(model)
+            .into_iter()
+            .filter(|(_, value)| value.span.file == model.span.file)
+            .map(|(n, _)| n.as_str().to_string())
+            .collect();
+        let check = Check { owner: &name, index: &index, constants: &constants, alias_copies: &alias_copies, singleton: false };
+        let outward: Vec<bool> = model
+            .body
+            .iter()
+            .map(|item| matches!(item, ModelBodyItem::Unknown { expr, .. } if crate::lower::model_to_library::reaches_outside(expr, model)))
+            .collect();
+        for (item, outward) in model.body.iter_mut().zip(outward) {
+            let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            // Not one naming a local of the class body, which a model does not carry.
+            if outward && binds_its_locals(expr, &mut Vec::new()) {
+                check.mark(expr);
             }
         }
     }
@@ -311,6 +329,20 @@ struct Check<'a> {
 }
 
 impl Check<'_> {
+    /// Marks `expr` with how the emitted class runs it, if it does.
+    fn mark(&self, expr: &mut Expr) {
+        if expr.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::INHERITED_VISIBILITY) != 0
+            || expr.span.is_synthetic()
+        {
+            return;
+        }
+        if self.statement(expr) {
+            expr.decisions |= crate::expr::BODY_STATEMENT;
+        } else if !self.singleton && self.constant_call(expr) {
+            expr.decisions |= crate::expr::CONSTANT_STATEMENT;
+        }
+    }
+
     fn answered(&self, method: &str) -> bool {
         MODULE_METHODS.contains(&method) || self.index.defines(self.owner, method)
     }

@@ -334,6 +334,50 @@ fn rewrite_json_loads_to_raw_baselines(e: &mut Expr) -> bool {
         }
         return true;
     }
+    if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node
+        && let ExprNode::Const { path } = &*recv.node
+        && path.len() == 1
+        && path[0].as_str() == "ActiveSupport"
+        && matches!(
+            method.as_str(),
+            "cast_decimal"
+                | "cast_decimal_to_scale"
+                | "cast_integer"
+                | "cast_float"
+                | "cast_boolean"
+                | "cast_date"
+                | "cast_datetime"
+                | "parse_db_date"
+                | "parse_db_time"
+                | "parse_encrypted_db_time"
+        )
+        && (args.len() == 1 || (method.as_str() == "cast_decimal_to_scale" && args.len() == 2))
+        && let Some([raw, det, support_unencrypted]) = extract_encryption_decrypt_args(&args[0])
+    {
+        let span = e.span;
+        let cast_sym = method.clone();
+        let recv = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("RoundhouseJsonColumn")] });
+        let mut call_args = vec![
+            raw,
+            det,
+            support_unencrypted,
+            Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: cast_sym } }),
+        ];
+        if args.len() == 2 {
+            call_args.push(args[1].clone());
+        }
+        *e = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(recv),
+                method: Symbol::from("raw_encrypted_baseline"),
+                args: call_args,
+                block: None,
+                parenthesized: true,
+            },
+        );
+        return true;
+    }
     if let Some([raw, det, support_unencrypted]) = extract_encryption_decrypt_args(e) {
         let span = e.span;
         let recv = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("RoundhouseJsonColumn")] });
@@ -1236,6 +1280,7 @@ fn classify_hydration_setter(lc: &LibraryClass, setter: &Symbol, read_kind: Read
         }
         while let Some((last, rest)) = slice.split_last() {
             if matches!(&*last.node, ExprNode::Lit { value: Literal::Nil })
+                || matches!(&*last.node, ExprNode::Var { name, .. } if *name == param.name)
                 || is_fresh_instance_noop_ivar_reset(last)
             {
                 slice = rest;
@@ -1896,7 +1941,13 @@ fn build_direct_hydration_plan(
 /// The instance methods that fill a record from the cells of one row.
 fn row_readers(lc: &LibraryClass, plan: &DirectHydrationPlan) -> Vec<MethodDef> {
     // 1. Instance method: `_hydrate_from_row_cols(row)`
-    let mut cols_src = String::from("def _hydrate_from_row_cols(row)\n  @persisted = true\n  @destroyed = false\n");
+    // Not marked saved ahead of a writer: an `attr_readonly` column's raises for a saved record.
+    let writes = plan.columns.iter().any(|col| matches!(col.write, ColumnWrite::SetterCall(_)));
+    let mut cols_src = String::from("def _hydrate_from_row_cols(row)\n");
+    if !writes {
+        cols_src.push_str("  @persisted = true\n");
+    }
+    cols_src.push_str("  @destroyed = false\n");
     for col in &plan.columns {
         match &col.write {
             ColumnWrite::DirectIvar(ivar) if plan.cow_lazy_dirty => match col.read_kind {
@@ -1946,6 +1997,9 @@ fn row_readers(lc: &LibraryClass, plan: &DirectHydrationPlan) -> Vec<MethodDef> 
                 cols_src.push_str(&format!("  __v = row[{}]\n  self.{}({})\n", col.idx, setter.as_str(), decoded));
             }
         }
+    }
+    if writes {
+        cols_src.push_str("  @persisted = true\n");
     }
     cols_src.push_str("  self\nend\n");
 
@@ -2279,7 +2333,7 @@ fn dedup_update_methods(lc: &mut LibraryClass) {
     let (prefix, save_call, save_bang_call, self_ref_tail) = {
         let ExprNode::Seq { exprs: u_exprs } = &*lc.method_at(upd_idx).body.node else { return };
         let ExprNode::Seq { exprs: b_exprs } = &*lc.method_at(bang_idx).body.node else { return };
-        if u_exprs.len() < 4 || b_exprs.len() != u_exprs.len() + 1 {
+        if u_exprs.len() < 3 || b_exprs.len() != u_exprs.len() + 1 {
             return;
         }
         let u_last = &u_exprs[u_exprs.len() - 1];

@@ -536,6 +536,17 @@ fn lower_assert_raises(span: Span, args: &[Expr], block: Option<&Expr>) -> Optio
         if clearly_string || non_const_after_consts {
             classes.pop();
         }
+    } else if matches!(classes.as_slice(), [only] if matches!(&*only.node, ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. })) {
+        // `assert_raise "why"` names no class: Minitest expects a StandardError, as a bare `rescue` does.
+        classes.clear();
+    }
+    // An inlined assertion raises a RuntimeError where it raises no `Minitest::Assertion`, which that tree does not have.
+    if !USE_MINITEST_ASSERTION.with(|c| c.get()) {
+        for class in &mut classes {
+            if matches!(&*class.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str().trim_start_matches("::")).filter(|s| !s.is_empty()).eq(["Minitest", "Assertion"])) {
+                *class.node = ExprNode::Const { path: vec![Symbol::from("RuntimeError")] };
+            }
+        }
     }
     let matcher = args.iter().find_map(|a| match &*a.node {
         ExprNode::Hash { entries, .. } => entries.iter().find_map(|(k, v)| match &*k.node {

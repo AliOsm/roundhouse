@@ -46,6 +46,9 @@ fn every_pending_row_is_written_when_a_callback_takes_a_record_off() {
 
 /// The Ruby target's proxy: several records at once, and a list whose scope is SQL.
 const MANY: &str = r##"Probe.clean
+got = Shelf.told_exists
+raise "exists? of a list whose scope is SQL: #{got.inspect}" unless got == [1, false, true]
+Probe.clean
 got = Post.many_built_new
 raise "several on a new owner's joined list: #{got.inspect}" unless got == [["a", "b"], 2]
 Probe.clean

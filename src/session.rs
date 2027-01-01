@@ -50,6 +50,10 @@ fn analyze_and_lower_with_target(app: &mut App, target: crate::build_target::Bui
 }
 
 fn analyze_and_lower_in_session(app: &mut App, target: crate::build_target::BuildTarget) -> Vec<Diagnostic> {
+    let ruby_family = matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel);
+    if !ruby_family {
+        drop_struct_constant_classes(app);
+    }
     if target == crate::build_target::BuildTarget::Spinel {
         crate::ingest::source_gem_autoload::answer_nil(app);
     } else {
@@ -87,14 +91,28 @@ fn analyze_and_lower_in_session(app: &mut App, target: crate::build_target::Buil
     let registry = if crate::memory_census::enabled() { analyzer.census_drop() } else { analyzer.into_class_registry() };
     #[cfg(not(feature = "memory-census"))]
     let registry = analyzer.into_class_registry();
-    let diagnostics = crate::timings::phase("post-analyze lowerings", || {
+    if ruby_family {
+        drop_struct_constant_classes(app);
+    }
+    // Not after the lowerings: they put the columns in the aliases' places.
+    let mut diagnostics = if target.has_runtime_relation() { Vec::new() } else { crate::lower::alias_attribute_keys::refuse_string_reads(app, target.as_str()) };
+    diagnostics.extend(crate::timings::phase("post-analyze lowerings", || {
         crate::lower::apply_post_analyze_lowerings_for(app, &registry, target)
-    });
+    }));
     #[cfg(feature = "memory-census")]
     if crate::memory_census::enabled() {
         crate::memory_census::census("after lowerings", app);
     }
     diagnostics
+}
+
+/// A model's `X = Struct.new(…)` is in the app as the model's constant and as a class. The Ruby family reads its types
+/// from the class and writes the constant. A strict target has no Struct, and refuses the constant.
+fn drop_struct_constant_classes(app: &mut App) {
+    let kept = app.struct_constants_kept();
+    app.library_classes.retain(|class| {
+        !kept.contains(&class.name) || !matches!(class.origin, Some(crate::dialect::LibraryClassOrigin::StructConstant { kept: true, .. }))
+    });
 }
 
 /// Not a type's zero: a save that never assigned the column is refused by the DDL's NOT NULL, as in Rails.
@@ -149,6 +167,9 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     }
     if ruby_family {
         crate::lower::attribute_column_types::apply(app);
+    }
+    crate::lower::column_slot::apply_encrypted_attribute_types(app);
+    if ruby_family {
         for model in &app.models {
             let Some(table) = app.schema.tables.get_mut(&model.table.0) else { continue };
             for column in table.columns.iter_mut().filter(|c| model.enums.contains_key(&c.name)) {
@@ -225,7 +246,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         crate::ingest::nested_attributes::expand_autosave(app);
     }
     let mut refused = if target.lowers_validates_with() {
-        let mut found = crate::ingest::validates_with::expand(app);
+        let mut found = crate::ingest::validates_with::expand(app, target);
         found.extend(crate::ingest::validate_block::expand(app));
         crate::ingest::mailer_defaults::expand(app);
         crate::ingest::has_many_hold::expand(app);
@@ -241,6 +262,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found
     } else {
         let mut found = crate::ingest::each_validator::refuse(app, target.as_str());
+        found.extend(crate::ingest::message_translations::drop_computed_keys(app, target.as_str()));
         found.extend(crate::ingest::has_many_hold::dropped_callbacks(app, false));
         found.extend(crate::ingest::sitemap_config::refuse(app, target.as_str()));
         found.extend(crate::lower::serialize::refuse_coded(app, target.as_str()));
@@ -249,6 +271,9 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found.extend(crate::ingest::has_one_write::refuse(app, false));
         found.extend(crate::ingest::own_serializable_hash::refuse(app, target.as_str()));
         found.extend(crate::ingest::validate_block::refuse(app, target.as_str()));
+        found.extend(crate::ingest::attr_readonly::refuse_non_ruby(app, target.as_str()));
+        found.extend(crate::ingest::validates_with::refuse(app, target.as_str()));
+        found.extend(crate::ingest::before_commit::refuse_non_ruby(app, target.as_str()));
         if !matches!(target, crate::build_target::BuildTarget::Blog | crate::build_target::BuildTarget::Futamura) {
             found.extend(crate::lower::encrypts::refuse_non_ruby(app, target.as_str()));
         }
@@ -269,10 +294,17 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         // Not beside `copy_down`: the passes since then may still give a module a method.
         refused.extend(crate::ingest::module_methods::copy_into_models(app, target.as_str()));
     }
+    // Not before that copy: `reject_if:` may name a method it gives the model, and the declaration then reads as one that runs.
+    if !target.lowers_nested_attributes() {
+        refused.extend(crate::ingest::nested_attributes::refuse(app, target.as_str()));
+    }
     refused.extend(analyze_and_lower_with_target(app, target));
     if strict {
+        // Not before the analysis: whether a local is a list is its type.
+        refused.extend(crate::lower::haml_attributes::refuse(app, target.as_str()));
         crate::ingest::module_methods::drop_included(app);
         refused.extend(crate::lower::route_slugs::refuse_nilable(app, target));
+        refused.extend(crate::analyze::refuse_enum_grouped_calculations(app, target.as_str()));
     }
     refused
 }
@@ -321,7 +353,20 @@ pub fn drop_runtime_answered(target: crate::build_target::BuildTarget, diags: &m
     // Spinel's and CRuby's SQLite Db open the pools of an app that routes by role and shard (`ingest::database_ownership`);
     // other targets keep the refusal.
     if matches!(target, BuildTarget::Spinel | BuildTarget::Ruby) {
-        diags.retain(|diagnostic| !matches!(&diagnostic.kind, crate::diagnostic::DiagnosticKind::Unsupported { construct, .. } if construct.as_str() == "database_routes"));
+        diags.retain(|diagnostic| !matches!(
+            &diagnostic.kind,
+            crate::diagnostic::DiagnosticKind::Unsupported { construct, .. } if construct.as_str() == "database_routes"
+        ));
+        diags.retain(|diagnostic| !matches!(
+            &diagnostic.kind,
+            crate::diagnostic::DiagnosticKind::Unsupported { target: Some(only), .. } if only.as_str() == "non-spinel/ruby targets"
+        ));
+    }
+    if target == BuildTarget::Ruby {
+        diags.retain(|diagnostic| !matches!(
+            &diagnostic.kind,
+            crate::diagnostic::DiagnosticKind::Unsupported { target: Some(only), .. } if only.as_str() == "non-ruby targets"
+        ));
     }
     if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
         diags.retain(|diagnostic| !matches!(&diagnostic.kind, crate::diagnostic::DiagnosticKind::Unsupported { target: Some(only), .. } if only.as_str() == "strict targets"));

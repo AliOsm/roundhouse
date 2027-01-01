@@ -160,6 +160,8 @@ pub enum ReturnKind {
     /// Returns `Bool`. Example: `Model.exists?`, `#save`,
     /// `#valid?`, `#persisted?`.
     Bool,
+    /// Returns `Bool | Nil`. `#update_attribute!` returns nil on `ActiveRecord::Rollback`.
+    BoolOrNil,
     /// Returns `Hash<Str, untyped>`. Example: `#attributes` and
     /// `#attributes_before_type_cast` — each column's value (cast or
     /// raw stored), String-keyed as Rails keys it.
@@ -970,6 +972,20 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
         chain: ChainKind::NotApplicable,
         return_kind: Some(ReturnKind::SelfType),
     },
+    CatalogedMethod {
+        name: "update_attribute",
+        receiver: ReceiverContext::Instance,
+        effect: EffectClass::DbWrite,
+        chain: ChainKind::NotApplicable,
+        return_kind: Some(ReturnKind::Bool),
+    },
+    CatalogedMethod {
+        name: "update_attribute!",
+        receiver: ReceiverContext::Instance,
+        effect: EffectClass::DbWrite,
+        chain: ChainKind::NotApplicable,
+        return_kind: Some(ReturnKind::BoolOrNil),
+    },
     // `destroy`/`destroy!` are `() -> Base` in the same sidecar, for
     // the same reason `save!` is — see the comment there.
     CatalogedMethod {
@@ -1182,6 +1198,15 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
         chain: ChainKind::NotApplicable,
         return_kind: Some(ReturnKind::ClassRef(
             "ActiveRecord::Reflection::AssociationReflection",
+        )),
+    },
+    CatalogedMethod {
+        name: "reflect_on_attachment",
+        receiver: ReceiverContext::Class,
+        effect: EffectClass::Pure,
+        chain: ChainKind::NotApplicable,
+        return_kind: Some(ReturnKind::ClassRef(
+            "ActiveStorage::Reflection::HasAttachedReflection",
         )),
     },
     // Class-level default for `has_rich_text` / `has_markdown`
@@ -1626,6 +1651,13 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
         return_kind: Some(ReturnKind::RelationOfSelf),
     },
     CatalogedMethod {
+        name: "max_paginates_per",
+        receiver: ReceiverContext::Relation,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Builder,
+        return_kind: Some(ReturnKind::RelationOfSelf),
+    },
+    CatalogedMethod {
         name: "without_count",
         receiver: ReceiverContext::Relation,
         effect: EffectClass::DbRead,
@@ -1638,6 +1670,13 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
     // that window.
     CatalogedMethod {
         name: "limit_value",
+        receiver: ReceiverContext::Relation,
+        effect: EffectClass::Pure,
+        chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::IntOrNil),
+    },
+    CatalogedMethod {
+        name: "current_per_page",
         receiver: ReceiverContext::Relation,
         effect: EffectClass::Pure,
         chain: ChainKind::Terminal,

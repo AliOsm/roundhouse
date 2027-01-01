@@ -192,6 +192,11 @@ pub struct App {
     pub views: Vec<View>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_modules: Vec<TestModule>,
+    /// Runtime-provided test helper modules mixed into a reopened Rails test
+    /// base in `test/test_helper.rb` (e.g. `Devise::Test::IntegrationHelpers`,
+    /// `Warden::Test::Helpers`), emitted as `(base_class, module_name)` pairs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_base_runtime_includes: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixtures: Vec<Fixture>,
     /// Body of `db/seeds.rb` as a typed expression (usually a
@@ -258,6 +263,12 @@ pub struct App {
     /// The insertions it could not read, reported by analyze.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gem_middleware_refusals: Vec<crate::diagnostic::Diagnostic>,
+    /// Hard refusals for invalid `ActiveSupport.on_load(:turbo_streams_tag_builder)` blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turbo_streams_tag_builder_refusals: Vec<crate::diagnostic::Diagnostic>,
+    /// Controller lookup prefixes attached to synthetic views created by `lower::view_calls`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub view_lookup_prefixes: HashMap<Symbol, Vec<String>>,
     /// The classes ActionMailer's `register_interceptor` and `register_observer` name (`ingest::mail_hooks`).
     #[serde(default, skip_serializing_if = "crate::ingest::mail_hooks::MailHooks::is_empty")]
     pub mail_hooks: crate::ingest::mail_hooks::MailHooks,
@@ -306,6 +317,9 @@ pub struct App {
     /// emitted tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_importmaps: Vec<(String, Importmap)>,
+    /// Kept apart from `importmap`, which an app without a `config/importmap.rb` has none of.
+    #[serde(skip)]
+    pub asset_tables: AssetTables,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inertia: Option<InertiaConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -327,6 +341,9 @@ pub struct App {
     /// Empty when the app ships no `sig/` directory.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub rbs_signatures: HashMap<ClassId, HashMap<Symbol, Ty>>,
+    /// Declared instance storage for supported generic classes.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub rbs_generic_ivars: crate::rbs::IvarTable,
     /// How the `sig/` sidecars and inline signatures behind
     /// `rbs_signatures` spelled each class name (`crate::rbs::Spellings`).
     /// Provenance only: the Ruby RBS writer reads it to keep a declared
@@ -530,6 +547,9 @@ pub struct App {
     /// keeps the in-process queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_adapter: Option<String>,
+    /// `Jbuilder.key_format camelize: :lower` and its like in an initializer, as the statements a template would write them with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jbuilder_defaults: Vec<Expr>,
     /// The Redis the app's `Sidekiq.configure_client` block names
     /// (`config.redis = { url: …, password: …, db: …, timeout: … }`),
     /// read at ingest from `config/initializers`. It is the only source
@@ -558,6 +578,15 @@ pub struct App {
     /// Puma worker makes reaches the sockets of the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cable_solid: Option<CableSolidConfig>,
+    /// The environments whose `Rails.cache` is solid_cache's store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub solid_cache: Vec<SolidCacheConfig>,
+    /// The environments whose jobs are kept in solid_queue's tables, for an app that carries none of its models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub solid_queue: Vec<SolidQueueConfig>,
+    /// What kaminari's own relation methods read, for an app that limits its pages.
+    #[serde(default, skip_serializing_if = "KaminariLimits::is_empty")]
+    pub kaminari_limits: KaminariLimits,
     /// Model names whose attachment sgid the app resolves even when
     /// its SIGNATURE fails — campfire's `%w[ User ]`, read by
     /// [`crate::ingest::on_load_reopen`] from the `from_node` reopen
@@ -1005,6 +1034,13 @@ pub struct App {
     /// only, never to the module itself (`lower::spliced_concern_bodies`).
     #[serde(default, skip_serializing_if = "crate::det::HashSet::is_empty")]
     pub concern_class_side_spans: crate::det::HashSet<crate::span::Span>,
+    /// Methods pruned off concern modules by `lower::spliced_concern_bodies`
+    /// (`class_methods` / `module ClassMethods` husks and controller-spliced
+    /// instance copies), preserved by name and receiver side so downstream
+    /// provenance checks (`analyze::forwarding`) still see every method name
+    /// a module declared.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub pruned_concern_methods: HashMap<ClassId, BTreeSet<(crate::dialect::MethodReceiver, Symbol)>>,
     /// Model DSL declared inside a concern module's `included do`
     /// (`Account::Associations` → its `has_many :statuses` etc.),
     /// keyed by the module and classified as the same
@@ -1410,17 +1446,37 @@ impl MixinKind {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct PagyConfig {
-    /// `require "pagy/extras/overflow"`'s mode: `empty_page` (the extra's
-    /// own default) unless a `Pagy::DEFAULT[:overflow] =` names another.
-    /// `None` without the extra, where the gem raises past the end.
+    /// Pagy 9: `require "pagy/extras/overflow"`'s mode: `empty_page` (the
+    /// extra's own default) unless a `Pagy::DEFAULT[:overflow] =` names
+    /// another. `None` without the extra, where the gem raises past the end.
     pub overflow: Option<String>,
-    /// `require "pagy/extras/array"`: `pagy_array` exists.
+    /// Pagy 9: `require "pagy/extras/array"`: `pagy_array` exists.
     pub array: bool,
-    /// `Pagy::DEFAULT[:limit] =`, an Integer literal of at least 1.
-    pub limit: Option<i64>,
-    /// What the initializers set that this model does not read: another
-    /// extra, another `Pagy::DEFAULT` key, a value that is not a literal.
-    pub unmodeled: Vec<(crate::span::Span, String)>,
+    /// Pagy 9: `Pagy::DEFAULT[:limit] =`, an Integer literal of at least 1.
+    pub default_limit: Option<i64>,
+    /// Pagy 9: every `Pagy::DEFAULT[...] =` write (reported as `FrozenError`
+    /// on Pagy 43).
+    pub default_writes: Vec<(crate::span::Span, String)>,
+    /// Pagy 9: every `require "pagy/extras/..."` (reported as `LoadError` on
+    /// Pagy 43).
+    pub extra_requires: Vec<(crate::span::Span, String)>,
+    /// Pagy 9: unmodeled settings (other extra, other `Pagy::DEFAULT` key, or
+    /// non-literal value).
+    pub unmodeled_v9: Vec<(crate::span::Span, String)>,
+    /// Pagy 43: `Pagy::OPTIONS[:limit] =`, an Integer literal of at least 1
+    /// before `Pagy::OPTIONS.freeze`.
+    pub options_limit: Option<i64>,
+    /// Pagy 43: whether a top-level unconditional `Pagy::OPTIONS.freeze` was
+    /// seen in `config/initializers/`.
+    pub options_frozen: bool,
+    /// Every occurrence of `Pagy::OPTIONS` across initializers,
+    /// `config/environments/*.rb`, `config/application.rb`, and engine
+    /// initializers (reported as `NameError` on Pagy 9).
+    pub options_writes: Vec<(crate::span::Span, String)>,
+    /// Pagy 43: unmodeled/invalid `Pagy::OPTIONS` occurrences (nested,
+    /// conditional, non-`:limit`, write after `.freeze`, `store`/`merge!`/etc.,
+    /// or any occurrence outside host `config/initializers/`).
+    pub unmodeled_v43: Vec<(crate::span::Span, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -1453,6 +1509,31 @@ pub struct Importmap {
     pub pins: Vec<ImportmapPin>,
 }
 
+/// What Propshaft looks up as the app runs, for the parts of the runtime that answer without its load path.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct AssetTables {
+    /// The app's JavaScript by its path in the source.
+    pub files: Vec<String>,
+    /// Each asset's logical path with its integrity.
+    pub assets: Vec<(String, Option<String>)>,
+    /// The stylesheets under `app/assets` (`stylesheet_link_tag :app`), and every one served (`:all`), as the tag names them.
+    pub app_sheets: Vec<String>,
+    pub sheets: Vec<String>,
+    /// Why the integrity algorithm could not be read.
+    pub unread: Option<String>,
+}
+
+/// importmap-rails' `preload:`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Preload {
+    #[default]
+    Always,
+    Never,
+    /// On a page of one of these entry points; a Symbol keeps its colon, as it matches no String.
+    For(Vec<String>),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImportmapPin {
     /// Module specifier the page imports (`"application"`,
@@ -1462,9 +1543,63 @@ pub struct ImportmapPin {
     /// `/assets/turbo.min.js`, …). Canonical (no fingerprint);
     /// real deployments sprinkle digests in here.
     pub path: String,
+    #[serde(default)]
+    pub preload: Preload,
+    /// `pin_all_from`'s: the app's own file, so one no asset path serves is missing, and no gem's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub of_a_directory: bool,
+    #[serde(default, skip_serializing_if = "Integrity::is_none")]
+    pub integrity: Integrity,
+}
+
+/// A pin's `integrity:`, `None` in a map without `enable_integrity!`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Integrity {
+    #[default]
+    None,
+    /// `true`: the asset's own hash, which `ingest::propshaft` puts in its place.
+    OfAsset,
+    Hash(String),
+}
+
+impl Integrity {
+    pub fn is_none(&self) -> bool {
+        *self == Integrity::None
+    }
+
+    pub fn hash(&self) -> Option<&str> {
+        if let Integrity::Hash(hash) = self { Some(hash) } else { None }
+    }
+}
+
+impl ImportmapPin {
+    pub fn new(name: impl Into<String>, path: impl Into<String>) -> Self {
+        ImportmapPin { name: name.into(), path: path.into(), preload: Preload::Always, of_a_directory: false, integrity: Integrity::None }
+    }
+
+    pub fn preloads(&self, entries: &[&str]) -> bool {
+        match &self.preload {
+            Preload::Always => true,
+            Preload::Never => false,
+            Preload::For(named) => named.iter().any(|n| entries.contains(&n.as_str())),
+        }
+    }
 }
 
 impl App {
+    /// The stylesheets on Propshaft's load path, the gems' the app links included, by file name; empty without Propshaft.
+    pub fn every_stylesheet(&self) -> Vec<String> {
+        let file = |s: &String| if s.ends_with(".css") { s.clone() } else { format!("{s}.css") };
+        let mut every = self.asset_tables.sheets.clone();
+        if !every.is_empty() {
+            let held: crate::det::HashSet<String> = every.iter().map(file).collect();
+            every.extend(self.stylesheets.iter().filter(|s| !held.contains(&format!("{s}.css"))).cloned());
+            every.sort_by_key(file);
+        }
+        every
+    }
+
     pub(crate) fn declare_helper_methods(&mut self, names: impl IntoIterator<Item = Symbol>, declarers: &[ClassId]) {
         for name in names {
             self.helper_method_declarers.entry(name.clone()).or_default().extend(declarers.iter().cloned());
@@ -1476,6 +1611,18 @@ impl App {
     /// offsets are another file's, not to be compared with the class's own.
     pub fn in_included_block(&self, class: &ClassId, span: Span) -> bool {
         self.included_blocks.get(class).is_some_and(|blocks| blocks.iter().any(|b| b.part.contains(span)))
+    }
+
+    /// The classes of the `X = Struct.new(…)` constants the models' bodies keep.
+    pub fn struct_constants_kept(&self) -> crate::det::HashSet<ClassId> {
+        let structs: crate::det::HashSet<&ClassId> = self.library_classes.iter()
+            .filter(|c| matches!(c.origin, Some(crate::dialect::LibraryClassOrigin::StructConstant { kept: true, .. })))
+            .map(|c| &c.name)
+            .collect();
+        self.models.iter()
+            .flat_map(|model| model.body.iter().filter_map(move |item| model.constant_as_class(item)))
+            .filter(|id| structs.contains(id))
+            .collect()
     }
 
     /// Each of the app's classes and its superclass, a leading `::`
@@ -1537,19 +1684,21 @@ impl App {
     /// on a model or form/library class: Rails derives the param key from the
     /// explicit name literal (`"Loop"` -> `"loop"`) rather than the class name.
     fn explicit_model_name(&self, name: &str) -> Option<&str> {
-        for model in &self.models {
-            if model.name.0.as_str() == name {
-                if let Some(lit) = explicit_model_name_of_methods(model.methods()) {
-                    return Some(lit);
-                }
+        let mut at = Some(name);
+        // Inherited too, from an abstract parent. Bounded: a class written as its own ancestor would never end.
+        for _ in 0..64 {
+            let class = at?;
+            // Each opening of it: a class written in two places is two here.
+            let models = || self.models.iter().filter(|m| m.name.0.as_str() == class);
+            let openings = || self.library_classes.iter().filter(|lc| lc.name.0.as_str() == class);
+            let own = models().find_map(|m| explicit_model_name_of_methods(m.methods()))
+                .or_else(|| openings().find_map(|lc| explicit_model_name_of_methods(lc.methods())));
+            // One this cannot read answers for the classes below it as well.
+            let answers = |m: &crate::dialect::MethodDef| m.name.as_str() == "model_name" && m.receiver == crate::dialect::MethodReceiver::Class;
+            if own.is_some() || models().any(|m| m.methods().any(answers)) || openings().any(|lc| lc.methods().any(answers)) {
+                return own;
             }
-        }
-        for lc in &self.library_classes {
-            if lc.name.0.as_str() == name {
-                if let Some(lit) = explicit_model_name_of_methods(lc.methods()) {
-                    return Some(lit);
-                }
-            }
+            at = models().find_map(|m| m.parent.as_ref()).or_else(|| openings().find_map(|lc| lc.parent.as_ref())).map(|parent| parent.0.as_str());
         }
         None
     }
@@ -1831,6 +1980,7 @@ impl App {
             routes: RouteTable::default(),
             views: Vec::new(),
             test_modules: Vec::new(),
+            test_base_runtime_includes: Vec::new(),
             fixtures: Vec::new(),
             seeds: None,
             seed_helper_spans: Vec::new(),
@@ -1846,6 +1996,8 @@ impl App {
             shard_resolver_source: None,
             config_ru_url_map: None,
             gem_middleware_refusals: Vec::new(),
+            turbo_streams_tag_builder_refusals: Vec::new(),
+            view_lookup_prefixes: HashMap::default(),
             mail_hooks: Default::default(),
             included_hoist_conflicts: Vec::new(),
             superclass_refusals: Vec::new(),
@@ -1860,10 +2012,12 @@ impl App {
             generated_route_helper_calls: Vec::new(),
             importmap: None,
             engine_importmaps: Vec::new(),
+            asset_tables: AssetTables::default(),
             inertia: None,
             vite_manifest: None,
             stylesheets: Vec::new(),
             rbs_signatures: HashMap::default(),
+            rbs_generic_ivars: HashMap::default(),
             rbs_spellings: HashMap::default(),
             rbs_instance_methods: HashMap::default(),
             rbs_includes: HashMap::default(),
@@ -1888,10 +2042,14 @@ impl App {
             enqueues_job_instances: false,
             native_plans: Vec::new(),
             queue_adapter: None,
+            jbuilder_defaults: Vec::new(),
             sidekiq_redis: SidekiqRedisConfig::default(),
             sidekiq_worker: SidekiqWorkerDefaults::default(),
             cable_redis: None,
             cable_solid: None,
+            solid_cache: Vec::new(),
+            solid_queue: Vec::new(),
+            kaminari_limits: KaminariLimits::default(),
             attachable_unsigned_models: Vec::new(),
             pending_attachment_on_load: Vec::new(),
             load_hook_class_macros: Vec::new(),
@@ -1963,6 +2121,7 @@ impl App {
             helper_views: Default::default(),
             concern_spliced_class_methods: HashMap::default(),
             concern_class_side_spans: crate::det::HashSet::default(),
+            pruned_concern_methods: HashMap::default(),
             concern_model_items: HashMap::default(),
             concern_guarded_items: HashMap::default(),
             concern_class_attr_defaults: HashMap::default(),
@@ -2176,6 +2335,51 @@ impl SidekiqRedisConfig {
 pub struct CableRedisConfig {
     pub url: RedisSetting,
     pub channel_prefix: String,
+}
+
+/// One environment's solid_cache store: config/cache.yml's settings of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SolidCacheConfig {
+    pub env: String,
+    /// The SQLite file of the database it names; `None` for the app's own.
+    pub database_file: Option<String>,
+    pub namespace: String,
+    /// -1 is no limit, here and in the next two.
+    pub max_age: i64,
+    pub max_size: i64,
+    pub max_entries: i64,
+    pub batch: i64,
+}
+
+/// Kaminari's `config.max_per_page` and `config.max_pages`, and where a model declares a limit of its own.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KaminariLimits {
+    /// Ruby text: a number, or an expression over ENV, which the emitted app reads as it starts.
+    pub max_per_page: Option<String>,
+    pub max_pages: Option<String>,
+    pub declared: Vec<crate::span::Span>,
+}
+
+impl KaminariLimits {
+    pub fn is_empty(&self) -> bool {
+        self.max_per_page.is_none() && self.max_pages.is_none() && self.declared.is_empty()
+    }
+}
+
+/// One environment's solid_queue: where its tables are, and what config/queue.yml and config/recurring.yml ask of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SolidQueueConfig {
+    pub env: String,
+    /// The SQLite file of the database `config.solid_queue.connects_to` names; `None` for the app's own.
+    pub database_file: Option<String>,
+    /// config/queue.yml's workers: the queues each reads, in order, and its threads.
+    pub workers: Vec<(Vec<String>, i64)>,
+    /// The period and offset, in seconds, of a recurring task that runs `SolidQueue::Job.clear_finished_in_batches`.
+    pub clears_finished: Option<(f64, f64)>,
+    /// `config.solid_queue.preserve_finished_jobs`.
+    pub preserves_finished: bool,
+    /// `config.solid_queue.clear_finished_jobs_after`, in seconds.
+    pub clears_after: f64,
 }
 
 /// `config/cable.yml`'s production `adapter: solid_cable` settings, as

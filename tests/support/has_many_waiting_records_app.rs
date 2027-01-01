@@ -270,6 +270,15 @@ end
   has_many :told_books, -> { where("color = 'red'") }, class_name: "Book"
   has_many :noted_books, -> { where(color: "red") }, class_name: "Book", before_add: :note_book
 
+  # The record that waits is among the rows in hand, and not in the database.
+  def self.told_exists
+    shelf = Shelf.create!(code: 5)
+    shelf.told_books.build(title: "a", color: "red")
+    waiting = [shelf.told_books.length, shelf.told_books.exists?]
+    shelf.save!
+    waiting + [Shelf.find(shelf.id).told_books.exists?]
+  end
+
   def self.counted_delete_all
     shelf = Shelf.create!(code: 5)
     2.times { |i| Book.create!(title: i.to_s, shelf: shelf) }

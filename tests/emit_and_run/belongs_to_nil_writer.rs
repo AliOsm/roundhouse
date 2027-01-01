@@ -79,18 +79,25 @@ puts "nil belongs_to storage passed"
     assert!(run.stdout.contains("nil belongs_to storage passed"), "{}", run.stdout);
 }
 
-/// A strict target's key field is the column's non-nil type, so its
-/// writer keeps the sentinel (`0`) and its reader treats it as nil. (No
-/// polymorphic models here: their type `case` is a separate rust gap.)
+/// An optional association can refer to either kind of column. Only a
+/// non-nullable integer slot needs the zero sentinel when cleared.
 #[test]
-fn strict_targets_keep_the_sentinel() {
+fn rust_belongs_to_writer_follows_column_nullability() {
+    for (nullable, cleared) in [(true, "None"), (false, "0")] {
+        let writer = rust_author_writer(nullable);
+        assert!(writer.contains(&format!("self.author_id = {cleared}")), "nullable={nullable}: {writer}");
+    }
+}
+
+fn rust_author_writer(nullable: bool) -> String {
     use roundhouse::project::BuildTarget;
+    let constraint = if nullable { "" } else { ", null: false" };
     let (emitted, errors) = emit_and_run::empty_app()
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/models/author.rb", "class Author < ApplicationRecord\nend\n")
         .write(
             "db/schema.rb",
-            "ActiveRecord::Schema.define do\n  create_table \"authors\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"posts\", force: :cascade do |t|\n    t.string \"title\"\n    t.integer \"author_id\"\n  end\nend\n",
+            &format!("ActiveRecord::Schema.define do\n  create_table \"authors\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"posts\", force: :cascade do |t|\n    t.string \"title\"\n    t.integer \"author_id\"{constraint}\n  end\nend\n"),
         )
         .write("app/models/post.rb", "class Post < ApplicationRecord\n  belongs_to :author, optional: true\nend\n")
         .emit(BuildTarget::Rust);
@@ -98,5 +105,5 @@ fn strict_targets_keep_the_sentinel() {
     let post = std::fs::read_to_string(emitted.join("src/models/post.rs")).expect("post.rs");
     let writer = &post[post.find("pub fn set_author(").expect("set_author")..];
     let writer = &writer[..writer.find("\n    }\n").unwrap_or(writer.len())];
-    assert!(writer.contains("= 0"), "{writer}");
+    writer.to_string()
 }

@@ -1019,7 +1019,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("activesupport", GemFate::Framework),
     ("cssbundling-rails", GemFate::Framework),
     ("dartsass-rails", GemFate::Framework),
-    ("haml-rails", GemFate::Framework), // HAML templates are ingested (src/haml)
+    ("haml-rails", GemFate::Framework), // HAML templates are ingested (src/haml), their attributes over runtime/gems/haml
     ("importmap-rails", GemFate::Framework),
     ("i18n", GemFate::Framework), // catalog/gems: I18n
     ("jbuilder", GemFate::Framework), // `json` is a Jbuilder (analyze/registry/view)
@@ -1077,6 +1077,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("yaml", GemFate::Stdlib),
     ("zlib", GemFate::Stdlib),
     // ── Modeled (each row names where) ───────────────────────────
+    ("active_hash", GemFate::Modeled), // ingest/active_hash: a class of rows written in it or in a YAML or JSON file, as the methods, the rows and the Relation it stands for
     ("activerecord-import", GemFate::Modeled), // lower/activerecord_import + runtime/gems/activerecord_import: import/import!/bulk_import/bulk_import! over records, hashes and rows (not recursive, synchronize, returning, validate_with_context, track_validation_failures, batch_progress); ruby family and spinel
     ("acts_as_tenant", GemFate::Modeled), // ingest/acts_as_tenant: acts_as_tenant -> belongs_to + dynamic default_scope + create stamp; validates_uniqueness_to_tenant; ActsAsTenant as CurrentAttributes (current_tenant, with_tenant, without_tenant); set_current_tenant_through_filter (not has_global_records/through/polymorphic/require_tenant/subdomain/immutability)
     ("acts_as_votable", GemFate::Modeled), // ingest/acts_as_votable: ActsAsVotable::Vote on `votes`; acts_as_votable/acts_as_voter macros -> votes_for/votes + vote_by/liked_by/unvote_by/update_cached_votes (not vote_up_for/get_voted/association extensions)
@@ -1102,7 +1103,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("inertia_rails", GemFate::Modeled), // ingest/inertia: render inertia:, inertia_share; runtime action_controller/inertia
     ("invisible_captcha", GemFate::Modeled), // before_action + spam? on subtitle honeypot only
     ("jwt", GemFate::Modeled),         // catalog/gems: JWT; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target
-    ("kaminari", GemFate::Modeled),    // Relation#page / per / paginate
+    ("kaminari", GemFate::Modeled),    // Relation#page / per / paginate; lower/kaminari + runtime/gems/kaminari: Kaminari.paginate_array; ingest/kaminari_views: the paginate helper, link_to_next_page and its like
     ("mail", GemFate::Modeled),        // catalog/gems: Mail::Address; ActionMailer
     ("marcel", GemFate::Modeled),      // catalog/gems: Marcel::MimeType (ActiveStorage MIME detector)
     ("mocha", GemFate::Modeled),       // lower/mocha bridge
@@ -1117,7 +1118,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("lockbox", GemFate::Modeled), // ingest/lockbox + runtime/gems/lockbox: has_encrypted on text columns, byte-compatible with the gem; no attachments
     ("kt-paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine or in an S3 bucket, with ImageMagick styles; not processors or command options of the app's own, each reported
     ("paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine or in an S3 bucket, with ImageMagick styles; not processors or command options of the app's own, each reported
-    ("pagy", GemFate::Modeled),        // registry/controllers + analyze/body/pagy + runtime action_controller/pagy.rb: pagy(scope[, limit: n]) offset paginator, Pagy#series_nav/info_tag/readers (English); before 43, pagy9.rb: pagy/pagy_array(limit:, page:, items:), readers, series, vars[k], pagy_url_for, the overflow/array extras; other paginators/options/helpers refused
+    ("pagy", GemFate::Modeled),        // registry/controllers + analyze/body/pagy + runtime action_controller/pagy.rb: pagy([:offset|:countless,] collection, limit:, page:, count_over:) for 43.6.2–43.8.13 (Pagy::OPTIONS[:limit], Array on :offset, Pagy/Pagy::Countless series_nav/info_tag/readers); for 9.x, pagy9.rb: pagy/pagy_array(limit:, page:, items:), readers, series, vars[k], pagy_url_for, overflow/array extras; other paginators/options/helpers/versions refused
     ("paper_trail", GemFate::Modeled), // runtime/gems/paper_trail: pure-Ruby config/request/has_paper_trail/VersionConcern package on Ruby, JRuby and Spinel
     ("pdf-reader", GemFate::Modeled),  // catalog/gems: PDF::Reader
     ("phlex", GemFate::Modeled), // ingest/phlex: never compiled from source; a component is refused until it is lowered

@@ -284,6 +284,7 @@ pub struct ViewLowerCtx<'a> {
     model_lineage: std::rc::Rc<crate::det::HashMap<String, Vec<String>>>,
     slug_models: std::rc::Rc<crate::det::HashSet<String>>,
     sti_route_stems: std::rc::Rc<crate::det::HashMap<String, Vec<String>>>,
+    sti_named_by_row: std::rc::Rc<crate::det::HashMap<String, Vec<(String, String)>>>,
     bool_readers: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     int_readers: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     scalar_columns: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
@@ -296,6 +297,7 @@ pub struct ViewLowerCtx<'a> {
     route_helper_names: std::rc::Rc<crate::det::HashSet<String>>,
     app_helper_names: std::rc::Rc<crate::det::HashSet<String>>,
     view_context_helpers: std::rc::Rc<crate::det::HashSet<String>>,
+    custom_turbo_stream_actions: std::rc::Rc<crate::det::HashSet<String>>,
     direct_route_helpers: std::rc::Rc<crate::det::HashSet<String>>,
     i18n: std::rc::Rc<crate::i18n::FormI18n>,
     /// Generated RouteHelpers function name -> how many REQUIRED
@@ -308,7 +310,7 @@ pub struct ViewLowerCtx<'a> {
     /// their declared keyword locals (excluding the first/positional
     /// record). Render call sites consult it to bind provided locals by
     /// name and to suppress convention closure-threading.
-    strict_locals: std::rc::Rc<crate::det::HashMap<ViewKey, Vec<Param>>>,
+    strict_locals: std::rc::Rc<crate::det::HashMap<ViewKey, StrictLocalsContract>>,
     /// Non-partial, non-layout template locals: union of `<%# locals: (...) %>`
     /// declarations on the template and `locals: { ... }` keys passed by
     /// controller `render` calls targeting it, keyed by `(module, base_stem)`.
@@ -391,7 +393,7 @@ impl<'a> ViewLowerCtx<'a> {
             multipart_partials: std::rc::Rc::new(multipart_partials(&app.views)),
             partial_extras: std::rc::Rc::new(partial_extras_map(app)),
             request_context: std::rc::Rc::new(request_context_views(&app.views)),
-            locals_keys: render_locals_keys(&app.views, &app.controllers, &app.library_classes, &app.models),
+            locals_keys: render_locals_keys_for_app(app),
             ivar_records: std::rc::Rc::new(ivar_record_partials(
                 &app.views,
                 &app.controllers,
@@ -420,6 +422,7 @@ impl<'a> ViewLowerCtx<'a> {
             ),
             model_lineage: std::rc::Rc::new(model_lineage(app)),
             sti_route_stems: std::rc::Rc::new(crate::lower::tag_builder::sti_route_stems(app)),
+            sti_named_by_row: std::rc::Rc::new(crate::lower::tag_builder::sti_named_by_row(app)),
             slug_models: std::rc::Rc::new(
                 app.models
                     .iter()
@@ -440,15 +443,18 @@ impl<'a> ViewLowerCtx<'a> {
             kept_empty_columns: std::rc::Rc::new(kept_empty_column_names(app)),
             time_columns: std::rc::Rc::new(time_column_names(app)),
             store_readers: std::rc::Rc::new(store_reader_names(app)),
-            partial_form_bindings: partial_form_bindings(&app.views, &app.library_classes),
+            partial_form_bindings: partial_form_bindings_for_app(app),
             i18n: std::rc::Rc::new(crate::i18n::FormI18n::of(app)),
             route_helper_names: std::rc::Rc::new(
                 route_helpers.iter().map(|(n, _, _)| n.clone()).collect(),
             ),
             app_helper_names: std::rc::Rc::new(
-                app.helper_method_index.keys().map(|n| n.as_str().to_string()).collect(),
+                app.helper_method_index.keys().chain(&app.view_visible_controller_methods).map(|n| n.as_str().to_string()).collect(),
             ),
             view_context_helpers: std::rc::Rc::new(view_context_helpers(app)),
+            custom_turbo_stream_actions: std::rc::Rc::new(
+                crate::lower::turbo_stream_forms::custom_turbo_stream_actions(&app.library_classes),
+            ),
             direct_route_helpers: std::rc::Rc::new(
                 crate::lower::routes::direct_helper_names(app)
                     .into_iter()
@@ -461,7 +467,7 @@ impl<'a> ViewLowerCtx<'a> {
             route_helper_max_arity: std::rc::Rc::new(
                 route_helpers.into_iter().map(|(n, _, max_pos)| (n, max_pos)).collect(),
             ),
-            strict_locals: std::rc::Rc::new(strict_locals_by_key(&app.views, &app.library_classes)),
+            strict_locals: std::rc::Rc::new(strict_locals_by_key(&app.views, &partial_form_bindings_for_app(app))),
             template_locals_keys: action_template_locals_keys(&app.views, &app.controllers),
             yielding_partials: std::rc::Rc::new(yielding),
             collection_element_locals: std::rc::Rc::new(element_locals),
@@ -1165,9 +1171,19 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     // callers bind provided keyword locals by name, omitted ones default.
     // Not the declared form local of a bound partial: its `f.*` calls inline at compile time, and a caller has no builder to pass.
     let strict_without_form = view.strict_locals.as_ref().map(|sl| {
-        let mut sl = sl.iter().filter(|p| form_binding.is_none_or(|b| b.builder.is_some() || p.name.as_str() != b.form_local)).cloned().collect::<Vec<Param>>();
+        let mut sl = sl
+            .iter()
+            .filter(|p| form_binding.is_none_or(|b| b.builder.is_some() || p.name.as_str() != b.form_local))
+            .cloned()
+            .collect::<Vec<Param>>();
+        if sl.is_empty() && view.strict_kwrest.is_some() {
+            sl.push(Param::with_default(Symbol::from(SYNTH_KWREST_REC), nil_lit()));
+        }
         // The captured body a block render passes (`YIELD_BODY`), as the callers' contract has it.
-        let takes_body = view_key.as_ref().and_then(|k| lx.strict_locals.get(k)).is_some_and(|d| d.iter().any(|p| p.name.as_str() == YIELD_BODY));
+        let takes_body = view_key
+            .as_ref()
+            .and_then(|k| lx.strict_locals.get(k))
+            .is_some_and(|c| c.named.iter().any(|p| p.name.as_str() == YIELD_BODY));
         if takes_body && !sl.is_empty() && !sl.iter().any(|p| p.name.as_str() == YIELD_BODY) {
             sl.push(Param::keyword(Symbol::from(YIELD_BODY), Some(nil_lit())));
         }
@@ -1190,6 +1206,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         // threading it again would emit a duplicate argument name.
         let declared: crate::det::HashSet<&str> = std::iter::once(record_name.as_str())
             .chain(kw_locals.iter().map(|p| p.name.as_str()))
+            .chain(view.strict_kwrest.as_ref().map(|s| s.as_str()))
             .collect();
         let closure: Vec<String> = closure_ivars
             .iter()
@@ -1204,10 +1221,18 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             Some(d) => Param::with_default(record.name.clone(), d.clone()),
             None => Param::positional(record.name.clone()),
         });
-        sig_params.push(TyParam {
-            name: record.name.clone(),
-            ty: declared_local_ty(view, sl[0].name.as_str(), &known_models, lx.app).into(),
-            kind: ParamKind::Required,
+        sig_params.push(if sl[0].name.as_str() == SYNTH_KWREST_REC {
+            TyParam {
+                name: record.name.clone(),
+                ty: Ty::Nil.into(),
+                kind: ParamKind::Optional,
+            }
+        } else {
+            TyParam {
+                name: record.name.clone(),
+                ty: if view.any_record { Ty::Untyped } else { declared_local_ty(view, sl[0].name.as_str(), &known_models, lx.app) }.into(),
+                kind: ParamKind::Required,
+            }
         });
         for iv in &closure {
             new_params.push(Param::positional(Symbol::from(iv.clone())));
@@ -1258,6 +1283,28 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
                 });
             }
         }
+        // Trailing `**kwrest` MUST come last (after `kw_locals`, `YIELD_BODY`,
+        // AND `request_context`), because a keyword param after `**` is a Ruby SyntaxError.
+        if let Some(kwrest) = &view.strict_kwrest {
+            new_params.push(Param {
+                name: kwrest.clone(),
+                default: None,
+                keyword: true,
+                rest: true,
+                forwarding: false,
+                from_keyword: false,
+                from_kwrest: false,
+            });
+            sig_params.push(TyParam {
+                name: kwrest.clone(),
+                ty: Ty::Hash {
+                    key: std::sync::Arc::new(Ty::Sym),
+                    value: std::sync::Arc::new(Ty::Untyped),
+                }
+                .into(),
+                kind: ParamKind::KeywordRest,
+            });
+        }
         params = new_params;
         // Nullable-for-predicates: nil-defaulted keyword locals PLUS any
         // Untyped record/closure param. Built BEFORE sig_params is moved
@@ -1294,6 +1341,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
                     .filter(|n| lx.request_context.contains(view.name.as_str()) && !declared.contains(n))
                     .map(str::to_string),
             )
+            .chain(view.strict_kwrest.iter().map(|s| s.as_str().to_string()))
             .collect();
         ivar_params = closure;
     }
@@ -1384,7 +1432,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         }
     }
     // Not a name the caller gives: it may hold that before a capture is assigned to it.
-    let captured_locals = self::walker::captured_locals(&rewritten).into_iter().filter(|name| !locals.iter().any(|l| l == name.as_str())).collect::<Vec<_>>();
+    let captured_locals = self::walker::captured_locals(&rewritten, &lx.app_helper_names).into_iter().filter(|name| !locals.iter().any(|l| l == name.as_str())).collect::<Vec<_>>();
     let mut ctx = ViewCtx {
         in_kept_block: false,
         locals,
@@ -1396,6 +1444,8 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         // action views don't yield, so an empty name is fine for them.
         arg_name: if is_action_view { String::new() } else { arg_name.clone() },
         resource_dir: dir.to_string(),
+        synthetic_view_call: view.synthetic_view_call,
+        lookup_prefixes: app.view_lookup_prefixes.get(&view.name).cloned().unwrap_or_default(),
         accumulator,
         form_records: Vec::new(),
         nullable_locals: nullable,
@@ -1409,6 +1459,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         model_lineage: lx.model_lineage.clone(),
         slug_models: lx.slug_models.clone(),
         sti_route_stems: lx.sti_route_stems.clone(),
+        sti_named_by_row: lx.sti_named_by_row.clone(),
         bool_readers: lx.bool_readers.clone(),
         int_readers: lx.int_readers.clone(),
         scalar_columns: lx.scalar_columns.clone(),
@@ -1419,6 +1470,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         route_helper_names: lx.route_helper_names.clone(),
         app_helper_names: lx.app_helper_names.clone(),
         view_context_helpers: lx.view_context_helpers.clone(),
+        custom_turbo_stream_actions: lx.custom_turbo_stream_actions.clone(),
         direct_route_helpers: lx.direct_route_helpers.clone(),
         i18n: lx.i18n.clone(),
         route_helper_arity: lx.route_helper_arity.clone(),
@@ -1433,7 +1485,8 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         app_has_own_blank: lx.app_has_own_blank,
         ground_blank_calls: lx.ground_blank_calls,
         model_param_keys: lx.model_param_keys.clone(),
-        stylesheets: app.stylesheets.clone(),
+        stylesheets: if app.asset_tables.app_sheets.is_empty() { app.stylesheets.clone() } else { app.asset_tables.app_sheets.clone() },
+        every_stylesheet: app.every_stylesheet(),
         lexxy: app.gem_lock.as_ref().is_some_and(|lock| lock.has("lexxy")),
         lexxy_editor_adapter: app.gem_lock.as_ref().is_some_and(lexxy_uses_editor_adapter),
         partial_ivars: closures.clone(),
@@ -2530,11 +2583,19 @@ pub(crate) fn insert_framework_stubs(
         "stylesheet_link_tag",
         "javascript_include_tag",
         "javascript_importmap_tags",
+        "importmap_tags",
+        "importmap_tags_for",
+        "importmap_json_tag",
+        "importmap_link_tags",
+        "importmap_link_tags_for",
+        "importmap_preload_tags",
+        "importmap_module_tag",
         "csrf_meta_tags",
         "form_authenticity_token",
         "csp_meta_tag",
         "yield_content",
         "fields_for",
+        "fields",
         "label",
         "text_field",
         "text_area",
@@ -2694,6 +2755,10 @@ pub(crate) fn insert_framework_stubs(
         fn_sig(vec![(Symbol::from("name"), Ty::Str)], Ty::Str),
     );
     vh.class_methods.insert(
+        Symbol::from("namespaced_id"),
+        fn_sig(vec![(Symbol::from("namespace"), Ty::Str), (Symbol::from("id"), Ty::Str)], Ty::Str),
+    );
+    vh.class_methods.insert(
         Symbol::from("object_name_id"),
         fn_sig(vec![(Symbol::from("name"), Ty::Str)], Ty::Str),
     );
@@ -2790,6 +2855,38 @@ pub(crate) fn insert_framework_stubs(
     );
     tag_all_method(&mut av_base);
     classes.insert(ClassId(Symbol::from("ActionView::Base")), av_base);
+
+    // `Turbo::Streams::TagBuilder.new(Turbo::Streams::ViewContext.new(ActionController::Current.controller, ...))`
+    // emitted by view lowering for custom `on_load(:turbo_streams_tag_builder)` actions.
+    {
+        let ac_current = classes.entry(ClassId(Symbol::from("ActionController::Current"))).or_default();
+        ac_current
+            .class_methods
+            .entry(Symbol::from("controller"))
+            .or_insert_with(|| fn_sig(vec![], untyped.clone()));
+        ac_current
+            .class_method_kinds
+            .entry(Symbol::from("controller"))
+            .or_insert(AccessorKind::Method);
+
+        let vc_id = ClassId(Symbol::from("Turbo::Streams::ViewContext"));
+        let vc = classes.entry(vc_id.clone()).or_default();
+        vc.class_methods
+            .entry(Symbol::from("new"))
+            .or_insert_with(|| fn_sig(vec![], Ty::Class { id: vc_id.clone(), args: vec![].into() }));
+        vc.class_method_kinds
+            .entry(Symbol::from("new"))
+            .or_insert(AccessorKind::Method);
+
+        let tb_id = ClassId(Symbol::from("Turbo::Streams::TagBuilder"));
+        let tb = classes.entry(tb_id.clone()).or_default();
+        tb.class_methods
+            .entry(Symbol::from("new"))
+            .or_insert_with(|| fn_sig(vec![], Ty::Class { id: tb_id.clone(), args: vec![].into() }));
+        tb.class_method_kinds
+            .entry(Symbol::from("new"))
+            .or_insert(AccessorKind::Method);
+    }
 
     // RouteHelpers — every `_path` / `_url` helper returns String.
     // Catch-all: the typer's `Class { id }` lookup returns Untyped if
@@ -3428,6 +3525,10 @@ pub(crate) struct PartialFormBinding {
     /// over the record local's name (`bot: @bot` holding a User is
     /// `user[name]` in Rails).
     pub(crate) model_class: Option<String>,
+    /// True when the defining `form_with` set an explicit `scope:`: forwarded
+    /// partials must keep that scope rather than letting `f.object`'s model
+    /// class overwrite `model_name`.
+    pub(crate) scoped: bool,
     /// The defining `form_with`'s `namespace:` — a partial's fields
     /// belong to that form, so they carry its id prefix too.
     pub(crate) id_prefix: String,
@@ -3443,16 +3544,36 @@ pub(crate) struct PartialFormBinding {
     pub(crate) index_local: Option<String>,
 }
 
+pub(crate) fn app_defines_fields_helper(app: &crate::App) -> bool {
+    let fields = Symbol::from("fields");
+    app.helper_method_index.contains_key(&fields)
+        || app.view_visible_controller_methods.contains(&fields)
+}
+
+fn library_defines_fields_helper(library_classes: &[crate::dialect::LibraryClass]) -> bool {
+    library_classes.iter().any(|lc| {
+        lc.is_module
+            && lc.name.0.as_str().ends_with("Helper")
+            && lc.methods().any(|m| m.name.as_str() == "fields")
+    })
+}
+
+pub(crate) fn partial_form_bindings_for_app(
+    app: &crate::App,
+) -> crate::det::HashMap<ViewKey, PartialFormBinding> {
+    partial_form_bindings_and_conflicts(&app.views, &app.library_classes, app_defines_fields_helper(app)).0
+}
+
 pub(crate) fn partial_form_bindings(
     views: &[View],
     library_classes: &[crate::dialect::LibraryClass],
 ) -> crate::det::HashMap<ViewKey, PartialFormBinding> {
-    partial_form_bindings_and_conflicts(views, library_classes).0
+    partial_form_bindings_and_conflicts(views, library_classes, library_defines_fields_helper(library_classes)).0
 }
 
 /// Not left silent: an unbound partial's builder calls and its callers' `f: f` name a local nothing defines.
 pub(crate) fn conflicting_partial_form_bindings(app: &crate::App) -> Vec<crate::diagnostic::Diagnostic> {
-    let (_, poisoned) = partial_form_bindings_and_conflicts(&app.views, &app.library_classes);
+    let (_, poisoned) = partial_form_bindings_and_conflicts(&app.views, &app.library_classes, app_defines_fields_helper(app));
     let stems = PartialStems::of(&app.views);
     let mut out = Vec::new();
     for view in &app.views {
@@ -3476,6 +3597,7 @@ pub(crate) fn conflicting_partial_form_bindings(app: &crate::App) -> Vec<crate::
 fn partial_form_bindings_and_conflicts(
     views: &[View],
     library_classes: &[crate::dialect::LibraryClass],
+    app_defines_fields: bool,
 ) -> (crate::det::HashMap<ViewKey, PartialFormBinding>, crate::det::HashSet<ViewKey>) {
     use crate::det::{HashMap, HashSet};
     let overrides = crate::lower::view::form_builder_overrides_in(library_classes);
@@ -3513,6 +3635,7 @@ fn partial_form_bindings_and_conflicts(
         id_prefix: &str,
         form: &FormScope,
         stems: &PartialStems,
+        app_defines_fields: bool,
         out: &mut Vec<(ViewKey, PartialFormBinding)>,
     ) {
         if let ExprNode::Send { recv: None, method, args, .. } = &*e.node {
@@ -3532,46 +3655,50 @@ fn partial_form_bindings_and_conflicts(
                 // signature filter had already removed, so the emitted
                 // partial called its OWN module function `form()` and
                 // died on arity.
-                let (partial_path, locals): (Option<String>, Option<&Vec<(Expr, Expr)>>) =
-                    match &*args[0].node {
-                        ExprNode::Hash { entries, kwargs: true } => {
-                            let mut p = None;
-                            let mut l = None;
-                            for (k, v) in entries {
-                                let key = match &*k.node {
-                                    ExprNode::Lit { value: Literal::Sym { value } } => {
-                                        value.as_str()
+                fn collect_hash_entries<'a>(expr: &'a Expr, out: &mut Vec<&'a (Expr, Expr)>) {
+                    match &*expr.node {
+                        ExprNode::Hash { entries, .. } => out.extend(entries.iter()),
+                        ExprNode::KeywordSplat { value } => collect_hash_entries(value, out),
+                        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                            if method.as_str() == "merge" && args.len() == 1 =>
+                        {
+                            collect_hash_entries(r, out);
+                            collect_hash_entries(&args[0], out);
+                        }
+                        _ => {}
+                    }
+                }
+                let mut locals_entries: Vec<&(Expr, Expr)> = Vec::new();
+                let partial_path: Option<String> = match &*args[0].node {
+                    ExprNode::Hash { entries, kwargs: true } => {
+                        let mut p = None;
+                        for (k, v) in entries {
+                            let key = match &*k.node {
+                                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                                _ => "",
+                            };
+                            match key {
+                                "partial" | "layout" => {
+                                    if let ExprNode::Lit { value: Literal::Str { value } } = &*v.node {
+                                        p = Some(value.clone());
                                     }
-                                    _ => "",
-                                };
-                                match key {
-                                    "partial" => {
-                                        if let ExprNode::Lit {
-                                            value: Literal::Str { value },
-                                        } = &*v.node
-                                        {
-                                            p = Some(value.clone());
-                                        }
-                                    }
-                                    "locals" => {
-                                        if let ExprNode::Hash { entries: le, .. } = &*v.node {
-                                            l = Some(le);
-                                        }
-                                    }
-                                    _ => {}
                                 }
+                                "locals" => {
+                                    collect_hash_entries(v, &mut locals_entries);
+                                }
+                                _ => {}
                             }
-                            (p, l)
                         }
-                        ExprNode::Lit { value: Literal::Str { value: pname } } => {
-                            let l = args.get(1).and_then(|h| match &*h.node {
-                                ExprNode::Hash { entries, kwargs: true } => Some(entries),
-                                _ => None,
-                            });
-                            (Some(pname.clone()), l)
+                        p
+                    }
+                    ExprNode::Lit { value: Literal::Str { value: pname } } => {
+                        if let Some(h) = args.get(1) {
+                            collect_hash_entries(h, &mut locals_entries);
                         }
-                        _ => (None, None),
-                    };
+                        Some(pname.clone())
+                    }
+                    _ => None,
+                };
                 {
                     let mut partial: Option<String> = partial_path;
                     let mut form_local: Option<String> = None;
@@ -3579,12 +3706,12 @@ fn partial_form_bindings_and_conflicts(
                     let mut name_local: Option<String> = None;
                     let mut index_local: Option<String> = None;
                     let mut record_class: Option<String> = None;
-                    if let Some(le) = locals {
-                        let builder = le.iter().find_map(|(k, v)| match &*k.node {
+                    if !locals_entries.is_empty() {
+                        let builder = locals_entries.iter().find_map(|(k, v)| match &*k.node {
                             ExprNode::Lit { value: Literal::Sym { value } } if simple_ref(v).is_some_and(|n| n == form_param) => Some(value.as_str()),
                             _ => None,
                         });
-                        for (lk, lv) in le {
+                        for (lk, lv) in &locals_entries {
                             let ExprNode::Lit { value: Literal::Sym { value: lname } } =
                                 &*lk.node
                             else {
@@ -3635,7 +3762,8 @@ fn partial_form_bindings_and_conflicts(
                                     record_local,
                                     // The names are the caller's to give: no two callers' differ in this.
                                     model_name: if name_local.is_some() { form_builder::BUILDER_NAME_MARK.to_string() } else { model_name },
-                                    model_class: form.model_class.clone().or(record_class),
+                                    model_class: if form.scoped { None } else { form.model_class.clone().or(record_class) },
+                                    scoped: form.scoped,
                                     name_local,
                                     index_local,
                                     id_prefix: id_prefix.to_string(),
@@ -3650,8 +3778,8 @@ fn partial_form_bindings_and_conflicts(
                 }
             }
         }
-        if let ExprNode::Send { recv: Some(_), method, block: Some(block), .. } = &*e.node
-            && method.as_str() == "fields_for"
+        if let ExprNode::Send { recv, method, block: Some(block), .. } = &*e.node
+            && (method.as_str() == "fields_for" || (recv.is_none() && method.as_str() == "fields" && !app_defines_fields))
             && let ExprNode::Lambda { params, extra_params, body, .. } = &*block.node
             && extra_params.is_empty()
             && let Some(param) = params.first()
@@ -3665,13 +3793,15 @@ fn partial_form_bindings_and_conflicts(
                 options: Vec::new(),
                 nested: true,
             };
-            render_edges(body, own_dir, param.as_str(), &HashSet::default(), id_prefix, &nested, stems, out);
+            // A form's `namespace:` is its builder's, and no other's.
+            let id_prefix = if recv.is_some() { id_prefix } else { "" };
+            render_edges(body, own_dir, param.as_str(), &HashSet::default(), id_prefix, &nested, stems, app_defines_fields, out);
             if param.as_str() == form_param {
                 return;
             }
         }
         e.node.for_each_child(&mut |c| {
-            render_edges(c, own_dir, form_param, record_refs, id_prefix, form, stems, out)
+            render_edges(c, own_dir, form_param, record_refs, id_prefix, form, stems, app_defines_fields, out)
         });
     }
 
@@ -3695,8 +3825,15 @@ fn partial_form_bindings_and_conflicts(
         own_dir: Option<&str>,
         stems: &PartialStems,
         overrides: &crate::det::HashMap<String, crate::det::HashSet<String>>,
+        app_defines_fields: bool,
         out: &mut Vec<(ViewKey, PartialFormBinding)>,
     ) {
+        // `fields_for "loan[cards][0]", card do |f|` / `fields :scope, model: card do |f|` outside a form: `render_edges` binds it as it does a form's own.
+        if matches!(&*e.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if method.as_str() == "fields_for" || (method.as_str() == "fields" && !app_defines_fields)) {
+            let outside = FormScope { model_name: None, model_class: None, scoped: false, recordless: true, builder: None, options: Vec::new(), nested: false };
+            render_edges(e, own_dir, "", &HashSet::default(), "", &outside, stems, app_defines_fields, out);
+            return;
+        }
         if let ExprNode::Send { recv: None, method, args, block: Some(block), .. } = &*e.node {
             if method.as_str() == "form_with" {
                 if let ExprNode::Lambda { extra_params, params, body, .. } = &*block.node {
@@ -3780,13 +3917,14 @@ fn partial_form_bindings_and_conflicts(
                             &id_prefix,
                             &scope,
                             stems,
+                            app_defines_fields,
                             out,
                         );
                     }
                 }
             }
         }
-        e.node.for_each_child(&mut |c| seed_scopes(c, own_dir, stems, overrides, out));
+        e.node.for_each_child(&mut |c| seed_scopes(c, own_dir, stems, overrides, app_defines_fields, out));
     }
 
     let stems = PartialStems::of(views);
@@ -3794,7 +3932,7 @@ fn partial_form_bindings_and_conflicts(
     for v in views {
         let (dir, _) = split_view_name(v.name.as_str());
         let own = (!dir.is_empty()).then_some(dir);
-        seed_scopes(&v.body, own, &stems, &overrides, &mut edges);
+        seed_scopes(&v.body, own, &stems, &overrides, app_defines_fields, &mut edges);
     }
 
     let mut out: HashMap<ViewKey, PartialFormBinding> = HashMap::default();
@@ -3807,6 +3945,22 @@ fn partial_form_bindings_and_conflicts(
         for (key, binding) in pending.drain(..) {
             if poisoned.contains(&key) {
                 continue;
+            }
+            let mut binding = binding;
+            // One caller may know the record's class where another does not: the same partial, over the same fields.
+            if let Some(existing) = out.get(&key)
+                && binding.name_local.is_some()
+                && (existing.model_class.is_none() || binding.model_class.is_none())
+                && existing.model_class != binding.model_class
+            {
+                let known = existing.model_class.clone().or(binding.model_class.clone());
+                let had = existing.model_class.is_some();
+                binding.model_class = known.clone();
+                let as_known = PartialFormBinding { model_class: known, ..existing.clone() };
+                // Taken again below with the class, for the partials it hands the builder on to.
+                if !had && as_known == binding {
+                    out.remove(&key);
+                }
             }
             match out.get(&key) {
                 Some(existing) if *existing != binding => {
@@ -3836,8 +3990,9 @@ fn partial_form_bindings_and_conflicts(
                     &binding.form_local,
                     &refs,
                     &binding.id_prefix,
-                    &FormScope { model_name: Some(binding.model_name.clone()), model_class: binding.model_class.clone(), scoped: false, recordless: binding.recordless, builder: binding.builder.clone(), options: binding.builder_options.clone(), nested: false },
+                    &FormScope { model_name: Some(binding.model_name.clone()), model_class: binding.model_class.clone(), scoped: binding.scoped, recordless: binding.recordless, builder: binding.builder.clone(), options: binding.builder_options.clone(), nested: false },
                     &stems,
+                    app_defines_fields,
                     &mut next,
                 );
             }
@@ -3852,11 +4007,39 @@ pub(crate) fn view_key(v: &View, stems: &PartialStems) -> ViewKey {
     stems.key(&camelize_path(&snake_case(dir)), base)
 }
 
+pub(crate) fn render_locals_keys_for_app(
+    app: &crate::App,
+) -> crate::det::HashMap<(String, String), Vec<String>> {
+    render_locals_keys_with(
+        &app.views,
+        &app.controllers,
+        &app.library_classes,
+        &app.models,
+        app_defines_fields_helper(app),
+    )
+}
+
 pub(crate) fn render_locals_keys(
     views: &[View],
     controllers: &[crate::dialect::Controller],
     library_classes: &[crate::dialect::LibraryClass],
     models: &[crate::dialect::Model],
+) -> crate::det::HashMap<(String, String), Vec<String>> {
+    render_locals_keys_with(
+        views,
+        controllers,
+        library_classes,
+        models,
+        library_defines_fields_helper(library_classes),
+    )
+}
+
+fn render_locals_keys_with(
+    views: &[View],
+    controllers: &[crate::dialect::Controller],
+    library_classes: &[crate::dialect::LibraryClass],
+    models: &[crate::dialect::Model],
+    app_defines_fields: bool,
 ) -> crate::det::HashMap<(String, String), Vec<String>> {
     use std::collections::BTreeSet;
     use crate::det::HashMap;
@@ -4151,7 +4334,8 @@ pub(crate) fn render_locals_keys(
                     && let RenderPartial::Collection { locals: Some(locals), .. }
                     | RenderPartial::Record { locals: Some(locals), .. }
                     | RenderPartial::Association { locals: Some(locals), .. }
-                    | RenderPartial::TypedCollection { locals: Some(locals), .. } = &rp
+                    | RenderPartial::TypedCollection { locals: Some(locals), .. }
+                    | RenderPartial::TypedRecord { locals: Some(locals), .. } = &rp
                     && let Some(key) = render_partial_key(&rp, dir, stems)
                 {
                     // `render @posts, flag: false` — the object form's
@@ -4244,7 +4428,7 @@ pub(crate) fn render_locals_keys(
     // every `f.*` call at compile time, so neither the nil-default
     // param nor the call-site arg should exist (the arg would be a
     // NameError — no FormBuilder object is ever constructed).
-    for (key, binding) in partial_form_bindings(views, library_classes).into_iter().filter(|(_, b)| b.builder.is_none()) {
+    for (key, binding) in partial_form_bindings_and_conflicts(views, library_classes, app_defines_fields).0.into_iter().filter(|(_, b)| b.builder.is_none()) {
         if let Some(set) = acc.get_mut(&key) {
             set.remove(&binding.form_local);
         }
@@ -4309,7 +4493,7 @@ pub(crate) fn ivar_record_partials(
                 &|_| false,
             ) {
                 // Bound as `named_partial_call_with_record` binds it.
-                Some(RenderPartial::Named { partial, arg, locals, object }) => {
+                Some(RenderPartial::Named { partial, arg, locals, object, .. }) => {
                     let target_dir = partial.rsplit_once('/').map_or(dir, |(d, _)| d);
                     let module_camel = camelize_path(&snake_case(target_dir));
                     let record = singularize(&snake_case(last_segment(&module_camel)));
@@ -4405,6 +4589,10 @@ pub struct PartialCallContract {
     /// The keyword locals a strict-locals partial declares itself, whose
     /// header default stands when a caller omits them.
     pub declared: Vec<String>,
+    /// Whether the partial declares trailing `**kwrest` (`<%# locals: (..., **attrs) %>`).
+    pub has_kwrest: bool,
+    /// Compile-time stripped `form_local`, if any, excluded from `**kwrest` forwarding.
+    pub stripped_form_local: Option<String>,
 }
 
 impl PartialCallContract {
@@ -4413,7 +4601,8 @@ impl PartialCallContract {
     /// `locals_lookup` is the render's `locals:` hash; `param_lookup` is
     /// the enclosing method's params. Positional partials take every
     /// extra up to the last bound one (nil filling the gaps); a
-    /// strict-locals partial takes just the bound ones, by name.
+    /// strict-locals partial takes just the bound ones, by name (plus any
+    /// extra caller locals when `has_kwrest` is true).
     ///
     /// The first two extras are the flash pair (possibly renamed). When
     /// `caller_flash` is `Some`, those slots bind by **position**: an
@@ -4425,6 +4614,7 @@ impl PartialCallContract {
         &self,
         locals_lookup: impl Fn(&str) -> Option<Expr>,
         param_lookup: impl Fn(&str) -> Option<Expr>,
+        all_locals: Option<&[(Symbol, Expr)]>,
         caller_flash: Option<&[String; 2]>,
         nil: impl Fn() -> Expr,
         span: crate::span::Span,
@@ -4439,6 +4629,11 @@ impl PartialCallContract {
                         Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } })
                     });
                 }
+                if self.keyword_extras && !self.declared.iter().any(|d| d == n) {
+                    // Injected request-context keyword (not user-declared): only bind from
+                    // caller's request context, never from caller-passed `locals:`.
+                    return param_lookup(n);
+                }
                 let key = if self.keyword_extras { n.as_str() } else { local_key_of(&self.extras, n) };
                 if let (Some(flash), true) = (caller_flash, i < 2) {
                     locals_lookup(key).or_else(|| param_lookup(&flash[i]))
@@ -4448,7 +4643,7 @@ impl PartialCallContract {
             })
             .collect();
         if self.keyword_extras {
-            let entries: Vec<(Expr, Expr)> = self
+            let mut entries: Vec<(Expr, Expr)> = self
                 .extras
                 .iter()
                 .zip(bound)
@@ -4460,6 +4655,29 @@ impl PartialCallContract {
                     b.map(|v| (key, v))
                 })
                 .collect();
+            if self.has_kwrest
+                && let Some(all) = all_locals
+            {
+                for (k, v) in all {
+                    let ks = k.as_str();
+                    if ks == self.record
+                        || self.extras.iter().any(|e| e == ks)
+                        || ks == SYNTH_KWREST_REC
+                        || ks == YIELD_BODY
+                        || self.stripped_form_local.as_deref() == Some(ks)
+                    {
+                        continue;
+                    }
+                    if let Some((_, prev)) = entries.iter_mut().find(|(ek, _)| {
+                        matches!(&*ek.node, ExprNode::Lit { value: Literal::Sym { value } } if value == k)
+                    }) {
+                        *prev = v.clone();
+                    } else {
+                        let key = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: k.clone() } });
+                        entries.push((key, v.clone()));
+                    }
+                }
+            }
             if entries.is_empty() {
                 return Vec::new();
             }
@@ -4483,21 +4701,49 @@ impl PartialCallContract {
     }
 }
 
+pub(crate) fn partial_call_contracts_for_app(
+    app: &crate::App,
+) -> crate::det::HashMap<(String, String), PartialCallContract> {
+    partial_call_contracts_with(
+        &app.views,
+        &app.controllers,
+        &app.library_classes,
+        &app.models,
+        app_defines_fields_helper(app),
+    )
+}
+
 pub(crate) fn partial_call_contracts(
     views: &[View],
     controllers: &[crate::dialect::Controller],
     library_classes: &[crate::dialect::LibraryClass],
     models: &[crate::dialect::Model],
 ) -> crate::det::HashMap<(String, String), PartialCallContract> {
+    partial_call_contracts_with(
+        views,
+        controllers,
+        library_classes,
+        models,
+        library_defines_fields_helper(library_classes),
+    )
+}
+
+pub(crate) fn partial_call_contracts_with(
+    views: &[View],
+    controllers: &[crate::dialect::Controller],
+    library_classes: &[crate::dialect::LibraryClass],
+    models: &[crate::dialect::Model],
+    app_defines_fields: bool,
+) -> crate::det::HashMap<(String, String), PartialCallContract> {
     let closures = view_ivar_closures(views, controllers);
-    let keys_map = render_locals_keys(views, controllers, library_classes, models);
+    let keys_map = render_locals_keys_with(views, controllers, library_classes, models, app_defines_fields);
     let stems = PartialStems::of(views);
     // Same record derivation as `build_library_class` / `partial_extras_map`
     // so `flash_locals` sees one handed name across def and callers.
     let (collection_locals, _) = collection_element_locals_from_views(views, &stems);
     let ivar_records = ivar_record_partials(views, controllers, library_classes);
     let request_context = request_context_views(views);
-    let form_bindings = partial_form_bindings(views, library_classes);
+    let form_bindings = partial_form_bindings_and_conflicts(views, library_classes, app_defines_fields).0;
     let mut out = crate::det::HashMap::default();
     for view in views {
         let (dir, base) = split_view_name(view.name.as_str());
@@ -4513,13 +4759,18 @@ pub(crate) fn partial_call_contracts(
         // Strict locals declare the whole contract: the first local is
         // the positional record, the rest are keywords.
         let form_local = form_bindings.get(&key).filter(|b| b.builder.is_none()).map(|b| b.form_local.as_str());
-        if let Some(sl) = view.strict_locals.as_ref().filter(|sl| sl.iter().any(|p| Some(p.name.as_str()) != form_local)) {
+        if let Some(sl) = view.strict_locals.as_ref().filter(|sl| {
+            view.strict_kwrest.is_some() || sl.iter().any(|p| Some(p.name.as_str()) != form_local)
+        }) {
             // Not the declared form local: the def drops it (`strict_without_form`), so a caller passing it would hand over an unknown keyword.
-            let declared: Vec<String> = sl
+            let mut declared: Vec<String> = sl
                 .iter()
                 .map(|p| p.name.as_str().to_string())
                 .filter(|n| Some(n.as_str()) != form_local)
                 .collect();
+            if declared.is_empty() && view.strict_kwrest.is_some() {
+                declared.push(SYNTH_KWREST_REC.to_string());
+            }
             let closure: Vec<String> = closures
                 .get(&key)
                 .map(|ivs| ivs.iter().map(|s| s.as_str().to_string()).collect())
@@ -4544,6 +4795,8 @@ pub(crate) fn partial_call_contracts(
                         .collect(),
                     keyword_extras: true,
                     declared: declared[1..].to_vec(),
+                    has_kwrest: view.strict_kwrest.is_some(),
+                    stripped_form_local: form_local.map(str::to_string),
                 },
             );
             continue;
@@ -4581,7 +4834,17 @@ pub(crate) fn partial_call_contracts(
         append_local_assigns_presence_extras(&mut extras, &view.body);
         out.insert(
             spelled,
-            PartialCallContract { method, record, record_ivar, closure, extras, keyword_extras: false, declared: Vec::new() },
+            PartialCallContract {
+                method,
+                record,
+                record_ivar,
+                closure,
+                extras,
+                keyword_extras: false,
+                declared: Vec::new(),
+                has_kwrest: false,
+                stripped_form_local: None,
+            },
         );
     }
     out
@@ -5461,38 +5724,39 @@ pub(crate) fn view_uses_dynamic_url_hash(body: &Expr) -> bool {
 /// `if action_name == "create"`): those reading one, and those rendering
 /// a partial that does, so the values reach the partial.
 pub(crate) fn request_context_views(views: &[View]) -> crate::det::HashSet<String> {
-    let mut out: crate::det::HashSet<String> = views
-        .iter()
-        .filter(|v| {
-            view_uses_dynamic_url_hash(&v.body)
-                || view_uses_bare_name(&v.body, "path_parameters")
-                || (split_view_name(v.name.as_str()).1.starts_with('_')
-                    && (view_uses_bare_name(&v.body, "action_name") || view_uses_bare_name(&v.body, "controller_name")))
-        })
-        .map(|v| v.name.as_str().to_string())
-        .collect();
+    let mut out: crate::det::HashSet<String> =
+        views.iter().filter(|v| reads_request_context(v)).map(|v| v.name.as_str().to_string()).collect();
+    if out.is_empty() {
+        return out;
+    }
     let pools = crate::det::HashMap::default();
     let stems = PartialStems::of(views);
-    loop {
-        let needed: crate::det::HashSet<ViewKey> = views
-            .iter()
-            .filter(|v| out.contains(v.name.as_str()) && split_view_name(v.name.as_str()).1.starts_with('_'))
-            .filter_map(|v| view_key_of(v, &stems))
-            .collect();
-        let more: Vec<String> = views
-            .iter()
-            .filter(|v| !out.contains(v.name.as_str()))
-            .filter(|v| {
-                let (dir, _) = split_view_name(v.name.as_str());
-                render_partial_keys(&v.body, dir, &pools, &stems).iter().any(|k| needed.contains(k))
-            })
-            .map(|v| v.name.as_str().to_string())
-            .collect();
-        if more.is_empty() {
-            return out;
+    let mut callers: crate::det::HashMap<ViewKey, Vec<&View>> = crate::det::HashMap::default();
+    for view in views {
+        for key in render_partial_keys(&view.body, split_view_name(view.name.as_str()).0, &pools, &stems) {
+            callers.entry(key).or_default().push(view);
         }
-        out.extend(more);
     }
+    let mut left: Vec<&View> = views.iter().filter(|v| out.contains(v.name.as_str())).collect();
+    while let Some(view) = left.pop() {
+        if !split_view_name(view.name.as_str()).1.starts_with('_') {
+            continue;
+        }
+        for caller in view_key_of(view, &stems).iter().filter_map(|key| callers.get(key)).flatten() {
+            if out.insert(caller.name.as_str().to_string()) {
+                // Every format's template of the name, whose partials' keys may differ.
+                left.extend(views.iter().filter(|v| v.name == caller.name));
+            }
+        }
+    }
+    out
+}
+
+fn reads_request_context(v: &View) -> bool {
+    view_uses_dynamic_url_hash(&v.body)
+        || view_uses_bare_name(&v.body, "path_parameters")
+        || (split_view_name(v.name.as_str()).1.starts_with('_')
+            && (view_uses_bare_name(&v.body, "action_name") || view_uses_bare_name(&v.body, "controller_name")))
 }
 
 pub(crate) fn view_uses_bare_name(body: &Expr, name: &str) -> bool {
@@ -5639,6 +5903,9 @@ impl PartialStems {
 /// keeps the variant.
 fn buffer_variant(v: &View) -> bool {
     let is_partial = split_view_name(v.name.as_str()).1.starts_with('_');
+    if is_partial && v.strict_kwrest.is_some() {
+        return false;
+    }
     v.strict_locals.as_ref().filter(|_| is_partial).is_none_or(|locals| locals.len() <= 1)
 }
 
@@ -5654,12 +5921,12 @@ pub(super) fn partial_extras_map(
     let known_models: Vec<String> =
         app.models.iter().map(|m| m.name.0.as_str().to_string()).collect();
     let closures = view_ivar_closures(&app.views, &app.controllers);
-    let keys_map = render_locals_keys(&app.views, &app.controllers, &app.library_classes, &app.models);
+    let keys_map = render_locals_keys_for_app(app);
     let stems = PartialStems::of(&app.views);
     let collection_locals = collection_element_locals(&app.views, app);
     let ivar_records = ivar_record_partials(&app.views, &app.controllers, &app.library_classes);
     let request_context = request_context_views(&app.views);
-    let form_bindings = partial_form_bindings(&app.views, &app.library_classes);
+    let form_bindings = partial_form_bindings_for_app(app);
     let mut out: crate::det::HashMap<(String, String), Vec<String>> =
         crate::det::HashMap::default();
     for view in &app.views {
@@ -5796,20 +6063,32 @@ pub(crate) fn is_layout_dir(dir: &str, is_partial: bool) -> bool {
 /// generic dispatch previously wrapped layouts body-only; a layout
 /// reading @user had no way to receive it there.)
 pub fn layout_wrap_expr(app: &crate::App, layout: &str, inner: Expr) -> Option<Expr> {
-    layout_wrap_expr_with(app, &view_ivar_closures(&app.views, &app.controllers), layout, inner)
+    layout_wrap_expr_with(app, &LayoutReads::of(app), layout, inner)
 }
 
-/// `layout_wrap_expr` over closures the caller computed once for every render it wraps.
+/// What the templates of an app read, which every render a layout wraps is asked about.
+pub(crate) struct LayoutReads {
+    closures: crate::det::HashMap<ViewKey, Vec<Symbol>>,
+    request_context: crate::det::HashSet<String>,
+}
+
+impl LayoutReads {
+    pub(crate) fn of(app: &crate::App) -> Self {
+        Self { closures: view_ivar_closures(&app.views, &app.controllers), request_context: request_context_views(&app.views) }
+    }
+}
+
+/// `layout_wrap_expr` over reads the caller computed once for every render it wraps.
 pub(crate) fn layout_wrap_expr_with(
     app: &crate::App,
-    closures: &crate::det::HashMap<ViewKey, Vec<Symbol>>,
+    reads: &LayoutReads,
     layout: &str,
     inner: Expr,
 ) -> Option<Expr> {
     let stems = PartialStems::of(&app.views);
     let layout = app.views.iter().find(|v| v.format.as_str() == "html" && v.name.as_str() == layout)?;
     let key = view_key_of(layout, &stems)?;
-    let ivars = closures.get(&key).cloned().unwrap_or_default();
+    let ivars = reads.closures.get(&key).cloned().unwrap_or_default();
     let span = inner.span;
     let ivar = |name: &Symbol| Expr::new(span, ExprNode::Ivar { name: name.clone() });
     let flash_slot = |slot: &str| {
@@ -5841,7 +6120,7 @@ pub(crate) fn layout_wrap_expr_with(
     args.push(flash_slot("alert"));
     // The extras `collect_extra_params` gives the layout's def, in its order. Not the action's literal names, as an
     // action's own view gets them: a layout also wraps a render from a filter or an inherited action.
-    let request_context = request_context_views(&app.views).contains(layout.name.as_str());
+    let request_context = reads.request_context.contains(layout.name.as_str());
     let controller_send = |name: &str| {
         Expr::new(
             span,
@@ -6245,7 +6524,7 @@ fn render_partial_key(
         | RenderPartial::CollectionNamed { partial, .. } => {
             partial_name_to_key(partial, dir, stems)
         }
-        RenderPartial::TypedCollection { partial, .. } => partial_name_to_key(partial, dir, stems),
+        RenderPartial::TypedCollection { partial, .. } | RenderPartial::TypedRecord { partial, .. } => partial_name_to_key(partial, dir, stems),
         // A full-template render is a render-graph edge like any other:
         // the caller's closure must cover the action view's.
         RenderPartial::Template { name } => template_name_to_key(name, dir),
@@ -6325,11 +6604,59 @@ pub(crate) fn dynamic_partial_pools(
 /// (`strict_locals_by_key`), else a `locals:` key of each block render
 /// (`render_locals_keys`). Its `yield` reads it (`partial::emit_yield`).
 pub(crate) const YIELD_BODY: &str = "yield_body";
+/// Synthetic optional positional slot 0 synthesized for `(**attrs)`-only
+/// (or form-stripped) strict-locals partials so every `StrictLocalsContract`
+/// has a non-empty `named` slice and never collides with `yield_body`.
+pub(crate) const SYNTH_KWREST_REC: &str = "_rh_rec";
 
-fn strict_locals_by_key(views: &[View], library_classes: &[crate::dialect::LibraryClass]) -> crate::det::HashMap<ViewKey, Vec<Param>> {
+/// Lowered strict-locals contract for a partial, shared between def emission
+/// (`build_library_class`) and all render call-site forwarders (`partial.rs`).
+#[derive(Clone, Debug)]
+pub(super) struct StrictLocalsContract {
+    /// Non-empty list: positional slot 0 (`named[0]`, possibly `SYNTH_KWREST_REC`)
+    /// followed by keyword locals (`named[1..]`, including `YIELD_BODY` if yielding).
+    pub(super) named: Vec<Param>,
+    /// Trailing `**kwrest` parameter name, if declared.
+    pub(super) kwrest: Option<Symbol>,
+    /// Compile-time bound `form_local` stripped when `builder.is_none()`.
+    pub(super) stripped_form_local: Option<Symbol>,
+    /// Exact set of parse-time header-declared local names (from `View::header_strict_locals`).
+    pub(super) header_declared: crate::det::HashSet<Symbol>,
+    /// Whether `request_context_views` includes this partial.
+    pub(super) active_request_ctx: bool,
+}
+
+/// Centralized internal keys that must never be forwarded into a `**kwrest`
+/// catch-all on either literal or splat call sites:
+/// 1. `_rh_rec` (`SYNTH_KWREST_REC`)
+/// 2. `yield_body` (`YIELD_BODY`)
+/// 3. Active request-context names (`action_name`, `controller_name`, `path_parameters`)
+///    ONLY when `active_request_ctx` is true AND the callee did NOT user-declare that name
+/// 4. Compile-time stripped `form_local` (`contract.stripped_form_local`)
+pub(super) fn internal_excluded_keys(contract: &StrictLocalsContract) -> crate::det::HashSet<Symbol> {
+    let mut out = crate::det::HashSet::default();
+    out.insert(Symbol::from(SYNTH_KWREST_REC));
+    out.insert(Symbol::from(YIELD_BODY));
+    if contract.active_request_ctx {
+        for name in ["action_name", "controller_name", "path_parameters"] {
+            if !contract.named.iter().any(|p| p.name.as_str() == name) {
+                out.insert(Symbol::from(name));
+            }
+        }
+    }
+    if let Some(fl) = &contract.stripped_form_local {
+        out.insert(fl.clone());
+    }
+    out
+}
+
+fn strict_locals_by_key(
+    views: &[View],
+    bindings: &crate::det::HashMap<ViewKey, PartialFormBinding>,
+) -> crate::det::HashMap<ViewKey, StrictLocalsContract> {
     let stems = PartialStems::of(views);
-    let bindings = partial_form_bindings(views, library_classes);
-    let mut out: crate::det::HashMap<ViewKey, Vec<Param>> = crate::det::HashMap::default();
+    let request_context = request_context_views(views);
+    let mut out: crate::det::HashMap<ViewKey, StrictLocalsContract> = crate::det::HashMap::default();
     // Any format that yields gives every format the keyword: a caller binds it by the shared key.
     let yielding: crate::det::HashSet<ViewKey> = views
         .iter()
@@ -6339,16 +6666,42 @@ fn strict_locals_by_key(views: &[View], library_classes: &[crate::dialect::Libra
     for v in views {
         let Some(sl) = v.strict_locals.as_ref() else { continue };
         let Some(key) = view_key_of(v, &stems) else { continue };
-        let form_local = bindings.get(&key).filter(|b| b.builder.is_none()).map(|b| b.form_local.as_str());
-        let declared: Vec<_> = sl.iter().filter(|p| Some(p.name.as_str()) != form_local).cloned().collect();
+        let stripped_form_local = bindings
+            .get(&key)
+            .filter(|b| b.builder.is_none())
+            .map(|b| Symbol::from(b.form_local.as_str()));
+        let mut named: Vec<Param> = sl
+            .iter()
+            .filter(|p| stripped_form_local.as_ref() != Some(&p.name))
+            .cloned()
+            .collect();
+        if named.is_empty() && v.strict_kwrest.is_some() {
+            named.push(Param::with_default(Symbol::from(SYNTH_KWREST_REC), nil_lit()));
+        }
         // Not an empty contract: the definition skips strict lowering for one, and a caller reading it as strict would bind nothing.
-        if !declared.is_empty() {
-            out.insert(key, declared);
+        if !named.is_empty() {
+            let header_declared: crate::det::HashSet<Symbol> =
+                v.header_strict_locals.iter().cloned().collect();
+            let active_request_ctx = request_context.contains(v.name.as_str());
+            out.insert(
+                key,
+                StrictLocalsContract {
+                    named,
+                    kwrest: v.strict_kwrest.clone(),
+                    stripped_form_local,
+                    header_declared,
+                    active_request_ctx,
+                },
+            );
         }
     }
-    for (key, declared) in out.iter_mut() {
-        if yielding.contains(key) && !declared.iter().any(|p| p.name.as_str() == YIELD_BODY) {
-            declared.push(Param::keyword(Symbol::from(YIELD_BODY), Some(nil_lit())));
+    for (key, contract) in out.iter_mut() {
+        if yielding.contains(key)
+            && !contract.named.iter().any(|p| p.name.as_str() == YIELD_BODY)
+        {
+            contract
+                .named
+                .push(Param::keyword(Symbol::from(YIELD_BODY), Some(nil_lit())));
         }
     }
     out
@@ -6703,8 +7056,8 @@ fn declared_local_ty(
     // The name is a convention; a render site handing a String is a
     // fact, and it wins over that convention. lobsters' `helpers/
     // _link_post` names its URL local `link` — which is also a model.
-    if let Some(crate::ty::Ty::Str) = at_render {
-        return crate::ty::Ty::Str;
+    if let Some(ty) = at_render.as_ref().filter(|t| matches!(t, crate::ty::Ty::Str) || holds_no_record(t)) {
+        return ty.clone();
     }
     if !matches!(by_name, crate::ty::Ty::Untyped) {
         return by_name;
@@ -6735,25 +7088,53 @@ fn closure_ivar_ty(view: &View, name: &str, known_models: &[String], lx: &ViewLo
         .filter(|t| !mentions_relation(t));
     // Mirror `declared_local_ty`: a controller assigning a scalar (String,
     // Integer, etc.) to an ivar whose name happens to match a model
-    // (`@tag = Card.normalize_tag(...)` when a `Tag` model also exists)
+    // (`@tag = Card.normalize_tag(...)` when a `Tag` model also exists),
+    // or a Hash or a list of either (`@cards = loans.map { |l| { n: l.name } }`),
     // is a fact that wins over the name-based convention guess.
-    if let Some(ref ty) = from_controller {
-        if matches!(
-            ty.peel_nilable(),
-            crate::ty::Ty::Str
-                | crate::ty::Ty::Int
-                | crate::ty::Ty::Float
-                | crate::ty::Ty::Bool
-                | crate::ty::Ty::Sym
-        ) {
-            return ty.clone();
-        }
+    if let Some(ty) = from_controller.as_ref().filter(|t| is_scalar(t.peel_nilable()) || holds_no_record(t)) {
+        return ty.clone();
     }
     let by_name = ivar_ty(name, known_models);
     if !matches!(by_name, crate::ty::Ty::Untyped) {
         return by_name;
     }
     from_controller.unwrap_or(by_name)
+}
+
+/// What the controller left in an ivar of a template, where that is a Hash or a list no model's record is in.
+pub(crate) fn ivar_without_records(app: &App, view: &Symbol, name: &str) -> Option<crate::ty::Ty> {
+    let ty = app.view_ivar_types.get(view)?.get(&Symbol::from(name))?;
+    (holds_no_record(ty) && !mentions_relation(ty)).then(|| ty.clone())
+}
+
+fn is_scalar(ty: &crate::ty::Ty) -> bool {
+    use crate::ty::Ty;
+    matches!(ty, Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Sym)
+}
+
+/// A Hash, or a list whose elements are known and are no records: `@cards` named for a model, and holding none.
+fn holds_no_record(ty: &crate::ty::Ty) -> bool {
+    use crate::ty::Ty;
+    // Not decided by an element left untyped, which the name may still tell.
+    fn plain(ty: &Ty) -> bool {
+        match ty {
+            Ty::Hash { .. } => true,
+            Ty::Array { elem } => plain(elem),
+            Ty::Tuple { elems } => !elems.is_empty() && elems.iter().all(plain),
+            Ty::Union { variants } => variants.iter().any(|v| plain(v)) && variants.iter().all(|v| matches!(v, Ty::Nil) || plain(v)),
+            ty => is_scalar(ty),
+        }
+    }
+    match ty.peel_nilable() {
+        Ty::Hash { .. } => true,
+        Ty::Array { elem } => plain(elem),
+        // `[]` on one path, and the list on another.
+        Ty::Union { variants } => {
+            let empty = |v: &Ty| matches!(v, Ty::Array { elem } if matches!(&**elem, Ty::Var { .. }));
+            variants.iter().any(holds_no_record) && variants.iter().all(|v| matches!(v, Ty::Nil) || empty(v) || holds_no_record(v))
+        }
+        _ => false,
+    }
 }
 
 /// Does this type mention an unspecialized `Relation`? Such a type is
@@ -6894,6 +7275,9 @@ pub(crate) fn partial_record_ty(
     use crate::ty::Ty;
     let by_dir = record_arg_ty(dir, is_layout, known_models);
     let Ty::Class { id: dir_model, .. } = &by_dir else { return by_dir };
+    if app.views.iter().any(|v| v.name == *view && v.any_record) {
+        return Ty::Untyped;
+    }
     // Not where the local is named for that model too: the render sites' types hold only the last site's.
     if ivar_ty(arg, known_models) == by_dir {
         return by_dir;
@@ -7210,12 +7594,12 @@ fn locals_apart_from_ivars(
     if !is_partial {
         return Vec::new();
     }
-    if let Some(sl) = &view.strict_locals {
-        // Keep every declared strict local separate from a same-named `@ivar`
-        // read (e.g. a yield-specialized layout partial declaring `filter: nil`
-        // whose block reads `@filter`), matching Rails where locals and ivars
-        // live in distinct namespaces.
-        return sl.iter().map(|p| p.name.as_str().to_string()).collect();
+    if view.strict_locals.is_some() {
+        // Keep every declared strict local (including `**kwrest`) separate from
+        // a same-named `@ivar` read (e.g. a yield-specialized layout partial
+        // declaring `filter: nil` whose block reads `@filter`), matching Rails
+        // where locals and ivars live in distinct namespaces.
+        return view.strict_local_names().map(|n| n.as_str().to_string()).collect();
     }
     let mut apart = partial_local_names(view, record, keys.unwrap_or_default());
     if !ivar_records.contains(key) && !apart.iter().any(|n| n == record) {
@@ -7372,6 +7756,10 @@ pub(super) fn rewrite_ivars_to_locals(expr: &Expr, locals: &IvarLocals) -> Expr 
     // A `**opts` argument the keyword lowering made positional stays a
     // splat on the Ruby emit (`expr::ERASED_KEYWORD_SPLAT`).
     out.decisions |= expr.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
+    // A `try` fallback guard stays on its `&&`. The bit shares its value with other node kinds' flags.
+    if matches!(&*expr.node, ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, .. }) {
+        out.decisions |= expr.decisions & crate::expr::TRY_FALLBACK_GUARD;
+    }
     // Not a fresh, untyped node: the i18n lowering's `[]` names and values are typed `Array[String]`
     out.ty = expr.ty.clone();
     out.set_hint(*expr.hint());
@@ -7502,6 +7890,10 @@ fn rewrite_local_assigns_to_locals_with_map(
                     }
                 }
             }
+            ExprNode::Lambda { .. } => crate::expr::lambda_names(e, |name| {
+                writes.insert(name.as_str().to_string());
+                all_vars.insert(name.as_str().to_string());
+            }),
             _ => {}
         }
         e.node.for_each_child(&mut |c| collect_local_assigns_and_writes(c, la_keys, writes, all_vars));
@@ -7829,6 +8221,11 @@ fn classify_local_assigns_read(expr: &Expr) -> Option<LocalAssignsRead> {
         return None;
     }
     match (method.as_str(), args.as_slice(), block) {
+        // Not a String key, which the Hash of locals has none of.
+        ("dig", [key], None) => match &*key.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(LocalAssignsRead::Index(value.as_str().to_string())),
+            _ => None,
+        },
         ("[]" | "fetch", [key], None) => Some(LocalAssignsRead::Index(literal_local_key(key)?)),
         ("key?" | "has_key?" | "include?", [key], None) => {
             Some(LocalAssignsRead::Key(literal_local_key(key)?))
@@ -8138,6 +8535,11 @@ pub(super) fn walk_counting(body: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
 }
 
 impl FormBuilderBinding {
+    /// No record to read values from: an unnamed form is `form_with url:`'s, but for one given a record (`fields_for "", @book`).
+    pub(super) fn valueless(&self) -> bool {
+        self.recordless || self.model_name.is_empty() && self.model_class.is_none()
+    }
+
     pub(super) fn metadata_class<'a>(&'a self, ctx: &'a ViewCtx) -> Option<&'a str> {
         self.model_class.as_deref().or_else(|| {
             // A nested field prefix is not a model identity. In particular,
@@ -8221,6 +8623,13 @@ pub(super) struct ViewCtx {
     pub(super) nested_assigned_locals: Vec<String>,
     pub(super) arg_name: String,
     pub(super) resource_dir: String,
+    /// True only for compiler-synthesized views from `lower::view_calls`
+    /// (`View::synthetic_view_call`). Real app templates — even in a folder
+    /// named `stream_calls/` or `test_calls/` — stay `false`.
+    pub(super) synthetic_view_call: bool,
+    /// Controller lookup prefixes attached to synthetic views (`lower::view_calls`),
+    /// passed through to `Turbo::Streams::ViewContext.new(..., prefixes: ...)`.
+    pub(super) lookup_prefixes: Vec<String>,
     /// Name of the local that accumulates output via `<<`. The
     /// top-level method body uses `io`; inside `form_with do |form|
     /// … end` blocks (and other capture-style helpers) the inner
@@ -8293,6 +8702,8 @@ pub(super) struct ViewCtx {
     pub(super) slug_models: std::rc::Rc<crate::det::HashSet<String>>,
     /// STI base → subclass route stems (`tag_builder::sti_route_stems`).
     pub(super) sti_route_stems: std::rc::Rc<crate::det::HashMap<String, Vec<String>>>,
+    /// The STI bases whose forms are named by the row (`tag_builder::sti_named_by_row`).
+    pub(super) sti_named_by_row: std::rc::Rc<crate::det::HashMap<String, Vec<(String, String)>>>,
     /// Per-model bool-reader names (`bool_reader_names`): Boolean
     /// columns + bool typed_store attrs. `f.check_box` grounds its
     /// checked state through these (typed ternary instead of the
@@ -8335,6 +8746,9 @@ pub(super) struct ViewCtx {
     /// The methods a gem mixes into `ActionView::Base` (`on_load(:action_view) { include M }`), which a template calls
     /// on a view context at request time.
     pub(super) view_context_helpers: std::rc::Rc<crate::det::HashSet<String>>,
+    /// Custom actions contributed to `Turbo::Streams::TagBuilder` via
+    /// `ActiveSupport.on_load(:turbo_streams_tag_builder)`.
+    pub(super) custom_turbo_stream_actions: std::rc::Rc<crate::det::HashSet<String>>,
     /// The app's `direct` route helpers (`lower::routes::direct_helper_names`).
     /// Their bodies are the blocks the app wrote, which read what they're
     /// handed (campfire's `fresh_user_avatar` reads `user.updated_at`), so
@@ -8391,6 +8805,8 @@ pub(super) struct ViewCtx {
     /// ...)` expansion: a `:app` symbol arg fans out to one call per
     /// stylesheet, mirroring how Rails' Propshaft resolves `:app`.
     pub(super) stylesheets: Vec<String>,
+    /// `:all`'s, which are the gems' and those outside `app/assets` too; empty for an app without Propshaft.
+    pub(super) every_stylesheet: Vec<String>,
     /// The app's rich-text editor is Lexxy — the `lexxy` gem is in its
     /// Gemfile.lock. Rails' `rich_text_area` then renders one
     /// `<lexxy-editor>` holding the call's block, where Trix renders a
@@ -8457,7 +8873,7 @@ pub(super) struct ViewCtx {
     /// locals) and (b) emit a provided `locals:` value as a keyword arg
     /// bound by name.
     pub(super) strict_locals:
-        std::rc::Rc<crate::det::HashMap<ViewKey, Vec<Param>>>,
+        std::rc::Rc<crate::det::HashMap<ViewKey, StrictLocalsContract>>,
     /// Partials whose body has a bare `yield` (`yielding_partials`): their
     /// record arg is the yielded markup, a String, so a render with no
     /// block passes "" (Rails' `yield` with no block is nil, rendered as
@@ -9576,6 +9992,14 @@ impl ViewCtx {
     /// (`author_` for `@author`, see `view_ivar_locals`).
     pub(super) fn renamed_ivar(&self, local: &str) -> Option<&str> {
         self.ivar_locals.iter().find(|(ivar, l)| l.as_str() == local && ivar.as_str() != local).map(|(ivar, _)| ivar.as_str())
+    }
+
+    /// Whether the local `local` is what `@<ivar>` was threaded in as.
+    pub(super) fn reads_ivar(&self, local: &str, ivar: &str) -> bool {
+        match self.renamed_ivar(local) {
+            Some(read) => read == ivar,
+            None => local == ivar && self.ivar_params.iter().any(|x| x == local) && !self.assigned_locals.iter().any(|x| x == local),
+        }
     }
 
     pub(super) fn is_local(&self, n: &str) -> bool {

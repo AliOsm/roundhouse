@@ -693,6 +693,10 @@ module ActionCable
         @request ||= ActionDispatch::Request.for({})
       end
 
+      def env
+        request.env
+      end
+
       def initialize(cookies)
         @cookies = cookies
         @request = nil

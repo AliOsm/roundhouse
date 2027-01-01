@@ -742,10 +742,16 @@ fn value_from_expr(expr: &Expr, col_type: &ColumnType) -> Option<Value> {
         ExprNode::Lit { value: Literal::Str { value } } => Some(Value::LiteralStr(value.clone())),
         ExprNode::Lit { value: Literal::Bool { value } } => Some(Value::LiteralBool(*value)),
         ExprNode::Lit { value: Literal::Nil } => Some(Value::LiteralNull),
-        ExprNode::Ivar { .. } if *col_type != ColumnType::Hstore => Some(Value::Runtime {
-            expr: expr.clone(),
-            ty: value_type_for(col_type),
-        }),
+        ExprNode::Ivar { .. } if *col_type != ColumnType::Hstore => {
+            use crate::ty::Ty;
+            // A belongs_to reader compares a non-null primary key with a
+            // possibly nullable foreign key. Bind the actual storage type.
+            let ty = match value_type_for(col_type) {
+                ValueType::Int if expr.ty.as_ref().is_some_and(|t| *t != Ty::Int && t.peel_nilable() == &Ty::Int) => ValueType::IntOpt,
+                ty => ty,
+            };
+            Some(Value::Runtime { expr: expr.clone(), ty })
+        }
         _ => None,
     }
 }
@@ -800,6 +806,7 @@ mod tests {
                         array_stored: false,
                         unset_until_assigned: false,
                         collated: false,
+                        serial: false,
                     },
                     Column {
                         name: Symbol::from("article_id"),
@@ -820,6 +827,7 @@ mod tests {
                         array_stored: false,
                         unset_until_assigned: false,
                         collated: false,
+                        serial: false,
                     },
                     Column {
                         name: Symbol::from("body"),
@@ -840,6 +848,7 @@ mod tests {
                         array_stored: false,
                         unset_until_assigned: false,
                         collated: false,
+                        serial: false,
                     },
                 ],
                 indexes: vec![],

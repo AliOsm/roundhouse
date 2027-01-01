@@ -303,7 +303,7 @@ fn appends_directly(body: &Expr, acc: &str) -> bool {
 }
 
 /// Replace every read of local `from` with a read of `to`.
-fn rename_var(e: &mut Expr, from: &str, to: &str) {
+pub(crate) fn rename_var(e: &mut Expr, from: &str, to: &str) {
     if let ExprNode::Var { name, .. } = &mut *e.node {
         if name.as_str() == from {
             *name = Symbol::from(to);

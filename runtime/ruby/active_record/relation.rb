@@ -252,6 +252,9 @@ module ActiveRecord
       # association's name (`_inversed_from`); nil for any other relation.
       @inverse_owner = nil
       @inverse_name = nil
+      # The columns that have the owner's id and, for `as:`, its class.
+      @owner_key = nil
+      @owner_type = nil
       # The owner's own rows of it, when they were loaded, and what the list gives each of its records.
       @list_target = nil
       @list_seeds = @scope_attributes
@@ -464,7 +467,11 @@ module ActiveRecord
     # the memos here (rather than duplicating that same call list) keeps
     # them invalidated together by construction.
     def unload_records
-      @records = @null ? [] : nil
+      if @null
+        @records = []
+      else
+        @records = nil
+      end
       @cache_keys = nil
       @cache_versions = nil
     end
@@ -1609,15 +1616,26 @@ module ActiveRecord
     end
 
     def reverse_one_order_term(term)
-      t = term.strip
+      t = term.to_s.strip
       upper = t.upcase
-      if upper.end_with?(" DESC")
+      nulls = ""
+      if upper.end_with?(" NULLS FIRST")
+        nulls = " NULLS LAST"
+        t = t[0, t.length - 12].to_s.strip
+        upper = t.upcase
+      elsif upper.end_with?(" NULLS LAST")
+        nulls = " NULLS FIRST"
+        t = t[0, t.length - 11].to_s.strip
+        upper = t.upcase
+      end
+      reversed = if upper.end_with?(" DESC")
         "#{t[0, t.length - 5]} ASC"
       elsif upper.end_with?(" ASC")
         "#{t[0, t.length - 4]} DESC"
       else
         "#{t} DESC"
       end
+      nulls.empty? ? reversed : "#{reversed}#{nulls}"
     end
 
     # SQLite's ordering of two attribute values: NULL sorts first, then
@@ -1671,8 +1689,8 @@ module ActiveRecord
     # The catalog types `page`, `per`, and `paginate` as builders and
     # the readers below as terminals. `total_count` leaves LIMIT and
     # OFFSET out of its SQL (`bound_count_sql`), the unpaginated total
-    # Kaminari answers. Not modeled: `padding`, `without_count`,
-    # `max_per_page` / `max_pages`, and wrapping a loaded Array.
+    # Kaminari answers. Not here: `padding`, `without_count` and the
+    # limits, which `runtime/gems/kaminari/relation.rb` adds on demand.
     #
     # The readers go through locals rather than doing arithmetic on the
     # ivars: a runtime ivar reads as `T | Nil` (see `ActionController::
@@ -2447,18 +2465,38 @@ module ActiveRecord
     # `"beds"."position" DESC`. A term that is already qualified, or that
     # is an expression rather than a column, is kept as written.
     def qualify_order_term(term, table)
-      words = term.split(" ")
-      return term if words.length == 0 || words.length > 2
-      col = words[0]
+      raw = term.to_s
+      words = raw.split(" ")
+      return raw if words.length == 0 || words.length > 4
+      col = words[0].to_s
       qualified = ""
       if col.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
         qualified = "#{table}.#{col}"
       elsif col.match?(/\A"[A-Za-z_][A-Za-z0-9_]*"\z/)
         qualified = "#{ActiveRecord.adapter.quote_column_name(table)}.#{col}"
       else
-        return term
+        return raw
       end
-      words.length == 2 ? "#{qualified} #{words[1]}" : qualified
+      return qualified if words.length == 1
+      idx = 1
+      out = qualified
+      if idx < words.length
+        dir_word = words[idx].to_s
+        dir = dir_word.upcase
+        if dir == "ASC" || dir == "DESC"
+          out = "#{out} #{dir_word}"
+          idx += 1
+        end
+      end
+      if idx + 1 < words.length && words[idx].to_s.upcase == "NULLS"
+        pos_word = words[idx + 1].to_s
+        pos = pos_word.upcase
+        if pos == "FIRST" || pos == "LAST"
+          out = "#{out} #{words[idx]} #{pos_word}"
+          idx += 2
+        end
+      end
+      idx == words.length ? out : raw
     end
 
     def where_clauses
@@ -2515,7 +2553,7 @@ module ActiveRecord
     end
 
     def none!
-      own_lists
+      # push_where_cols takes ownership of all three predicate lists.
       unload_records
       push_where_cols("(1 = 0)", [], true)
       @none = true
@@ -2600,9 +2638,14 @@ module ActiveRecord
         @records = held.dup
         return self
       end
-      waiting = held.select { |record| record.new_record? && !(rows.nil? || rows.any? { |row| row.equal?(record) }) }
-      @records = rows_with(rows, waiting) unless rows.nil? || waiting.empty?
+      return self if rows.nil?
+      waiting = held.select { |record| record.new_record? && !in_rows?(rows, record) }
+      @records = rows_with(rows, waiting) unless waiting.empty?
       self
+    end
+
+    def in_rows?(rows, record)
+      rows.any? { |row| row.equal?(record) }
     end
 
     def any_unsaved?(rows)
@@ -2623,11 +2666,12 @@ module ActiveRecord
       owner._waiting_in_list(name)
     end
 
-    # The rows in hand. An owner's list with a record not saved yet reads its rows for them, as Rails' `find_from_target?` says.
-    def rows_in_hand
-      rows = @records
-      rows = loaded_records if rows.nil? && !waiting_records.empty?
-      rows
+    # Before a finder asks the database: an owner's list with a record not saved yet reads its rows for them, as Rails'
+    # `find_from_target?` says. Called only where there is an owner: the read `lower/shared_relation.rs` compiles on its own has
+    # none, and has not this method.
+    def load_waiting
+      loaded_records if @records.nil? && !waiting_records.empty?
+      nil
     end
 
     # Not `preloaded`: a batch's rows are no list of an owner's, to which a record made through the batch would go.
@@ -2641,7 +2685,9 @@ module ActiveRecord
     # NULL. The key is read off this relation, not off the owner again: an owner
     # that is a call (`Cart.create!.items`) runs once. A key `where` did not
     # record says nothing of the owner.
-    def _null_without(key)
+    def _null_without(key, type = nil)
+      @owner_key = key
+      @owner_type = type
       return self unless @scope_attributes.fetch(key, true).nil?
       @unsaved_owner = true
       none!
@@ -3055,7 +3101,12 @@ module ActiveRecord
     # contract — so a caller sorting or appending to the result can't
     # corrupt the cache; the record objects themselves stay shared.
     def to_a
-      loaded_records.dup
+      cached = @records
+      return cached.dup unless cached.nil?
+      return loaded_records.dup unless @inverse_owner.nil?
+      records = load_records
+      @records = records
+      records.dup
     end
 
     # The rows, hydrated. With no explicit `select`, the projection is
@@ -3548,7 +3599,8 @@ module ActiveRecord
 
     def first
       # (a loaded relation answers its own first record, as Rails' `find_nth_with_limit` does: a query would drop its edits)
-      loaded = rows_in_hand
+      load_waiting unless @inverse_owner.nil?
+      loaded = @records
       return row_at(loaded, 0) unless loaded.nil?
       prior = @limit
       # `limit(0)` and `limit(-1)` have no first row: Rails asks for the smaller of the two limits, and for none below one.
@@ -3570,20 +3622,18 @@ module ActiveRecord
       rows.length == 0 ? nil : rows[0]
     end
 
-    # `take` — a row with no ordering imposed. Rails leaves the order
-    # to the database; SQLite hands back the lowest rowid, which is the
-    # row `first` orders to, so one query shape serves both. Rails'
-    # `take` puts its own limit in place of the relation's.
+    # `take` leaves the order to the database and replaces the relation's limit.
     def take
-      loaded = rows_in_hand
+      load_waiting unless @inverse_owner.nil?
+      loaded = @records
       return row_at(loaded, 0) unless loaded.nil?
       one_row
     end
 
     # `take(n)`, which the lowering writes under this name: the rows as an Array.
     def take_n(n)
-      loaded = rows_in_hand
-      return loaded.first(n) unless loaded.nil?
+      load_waiting unless @inverse_owner.nil?
+      return loaded_records.first(n) unless @records.nil?
       limit(n).to_a
     end
 
@@ -3677,18 +3727,17 @@ module ActiveRecord
     # when it has none, as `ordered_relation` imposes). A loaded
     # relation answers from its rows.
     def find_nth(index)
-      loaded = rows_in_hand
+      load_waiting unless @inverse_owner.nil?
+      loaded = @records
       return row_at(loaded, index) unless loaded.nil?
-      limit = 1
       cap = @limit
       unless cap.nil?
-        limit = cap - index if cap - index < limit
+        return nil if cap <= index
       end
-      return nil if limit <= 0
       start = @offset
       rel = ordered_spawn
       rel.offset!(start.nil? ? index : start + index)
-      rel.limit!(limit)
+      rel.limit!(1)
       rows = rel.to_a
       rows.length == 0 ? nil : rows[0]
     end
@@ -3697,7 +3746,8 @@ module ActiveRecord
     # relation answers from its rows; otherwise the order reversed,
     # OFFSET index - 1, and its first row.
     def find_nth_from_last(index)
-      loaded = rows_in_hand
+      load_waiting unless @inverse_owner.nil?
+      loaded = @records
       return row_from_end(loaded, index) unless loaded.nil?
       return row_from_end(ordered_spawn.to_a, index) unless @limit.nil? && @offset.nil?
       reversed = []
@@ -3717,7 +3767,7 @@ module ActiveRecord
     # when it has no order of its own.
     def ordered_spawn
       rel = unloaded_spawn
-      rel.order_sql!(key_order("ASC")) if @orders.empty?
+      rel.order_sql!(key_order("ASC")) if @orders.empty? && !@model.primary_key.nil?
       rel
     end
 
@@ -3730,17 +3780,21 @@ module ActiveRecord
       @table
     end
 
-    def unordered?
-      @orders.empty?
-    end
-
     # The key as SQL. `composite_key.rb` answers these for a key of several columns.
     def key_sql
       "#{@table}.#{@model.primary_key}"
     end
 
     def key_order(direction)
-      "#{key_sql} #{direction}"
+      column_order(@model.primary_key, direction)
+    end
+
+    def column_order(name, direction)
+      "#{qualified_column_sql(name)} #{direction}"
+    end
+
+    def qualified_column_sql(name)
+      "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(name)}"
     end
 
     # The rows of a key or of several, as `where(primary_key => key)` writes them.
@@ -3792,9 +3846,10 @@ module ActiveRecord
       "#{key_sql} AS #{key_names_sql}"
     end
 
-    # The first row where the database has the rows in the order of their key.
+    # A scan can follow an index in a different order from the primary key.
+    # Apply the implicit order only to this read, leaving the caller's relation alone.
     def first_row
-      one_row
+      ordered_spawn.one_row
     end
 
     # `rows[index]`. A helper, as `loaded_tail` is, so the loaded rows
@@ -3819,17 +3874,13 @@ module ActiveRecord
     # receiver keeps `Array#first(n)` — lobsters' `split.first(words * 2)`
     # must not be rewritten.
     #
-    # Also a TERMINAL, so the borrowed `@limit` is restored — as
-    # `first` and `pick` already do — and the one-page load is not
-    # left memoized. Otherwise a relation that is paged and then
-    # counted carries the page size into the count.
-    #
     # Loaded: the head of the rows in hand. A smaller `limit` the chain
     # already has stays (`limit(1).first(2)` is one record), and a count or
     # a limit below one asks for nothing: `LIMIT -1` would be every row.
     def first_n(n)
       n = sql_limit(n)
-      loaded = rows_in_hand
+      load_waiting unless @inverse_owner.nil?
+      loaded = @records
       unless loaded.nil?
         return loaded_head(loaded, n)
       end
@@ -3840,12 +3891,9 @@ module ActiveRecord
     end
 
     def first_rows(count)
-      prior = @limit
-      @limit = count
-      rows = to_a
-      @limit = prior
-      unload_records
-      rows
+      rel = ordered_spawn
+      rel.limit!(count)
+      rel.to_a
     end
 
     # Last n in relation order (Rails does not reverse the page).
@@ -3871,32 +3919,21 @@ module ActiveRecord
 
     def last_n(n)
       n = sql_limit(n)
-      loaded = rows_in_hand
+      load_waiting unless @inverse_owner.nil?
+      loaded = @records
       unless loaded.nil?
         return loaded_tail(loaded, n)
       end
       unless @limit.nil? && @offset.nil?
         return to_a.last(n)
       end
-      own_lists
       prior_limit = @limit
-      prior_orders = []
-      i = 0
-      while i < @orders.length
-        prior_orders << @orders[i]
-        i += 1
-      end
+      prior_orders = copy_string_list(@orders)
       if @orders.empty?
         own_orders
         @orders << key_order("DESC")
       else
-        reversed = []
-        i = 0
-        while i < @orders.length
-          reversed << reverse_order_term(@orders[i])
-          i += 1
-        end
-        @orders = reversed
+        @orders = prior_orders.map { |term| reverse_order_term(term) }
       end
       @limit = n
       rows = to_a
@@ -4039,10 +4076,14 @@ module ActiveRecord
 
     # An ORDER BY term on one of this table's columns, qualified by the table as Rails writes `order(:id)`; any other as given.
     def qualified_order(term)
-      words = term.strip.split(/\s+/)
-      col = order_column(term)
-      return term if col.nil? || words[0].to_s.include?(".") || !@model.schema_columns.include?(col.to_sym)
-      words.length == 2 ? "#{@table}.#{col} #{words[1]}" : "#{@table}.#{col}"
+      raw = term.to_s
+      words = raw.strip.split(/\s+/)
+      return raw if words.length == 0 || words.length > 4
+      first = words[0].to_s
+      return raw if first.include?(".")
+      col = first.start_with?("\"") && first.end_with?("\"") && first.length >= 2 ? first[1, first.length - 2].to_s : first
+      return raw unless col.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) && @model.schema_columns.include?(col.to_sym)
+      qualify_order_term(words.join(" "), @table)
     end
 
     # `sum(:col)` / `sum("<sql expr>")` — SQL SUM over the relation, as
@@ -4512,9 +4553,9 @@ module ActiveRecord
       return false if @null
       return false if @limit == 0
       if conditions.empty?
+        return saved_row? unless @inverse_owner.nil? || @records.nil?
         r = @records
-        # Not one its owner has yet to save.
-        return r.any? { |record| !record.new_record? } unless r.nil?
+        return r.length > 0 unless r.nil?
         return probe_existence(1) > 0
       end
       id = conditions[0]
@@ -4539,6 +4580,11 @@ module ActiveRecord
       ensure
         pop_where unless sql.empty?
       end
+    end
+
+    # Whether a row in hand is in the database, and not one its owner has yet to save.
+    def saved_row?
+      loaded_records.any? { |record| !record.new_record? }
     end
 
     # How many probe rows `exists_sql(n)` returns. Shared by `exists?`,
@@ -4865,7 +4911,7 @@ module ActiveRecord
       raw_projections.each_with_index do |col_sql, index|
         projections << (unambiguous ? col_sql : "#{col_sql} AS v#{index}")
       end
-      rows = ActiveRecord.adapter.select_rows(projected_sql(projections.join(", "), @distinct, @orders))
+      rows = ActiveRecord.adapter.select_rows(pluck_projection_sql(projections))
       if columns.length == 1
         col0 = columns[0]
         cast0 = schema_group_column(col0.to_s)
@@ -4926,6 +4972,10 @@ module ActiveRecord
       rest.match?(/\A([A-Za-z0-9_]+\.|"[A-Za-z0-9_]+"\.)?([A-Za-z0-9_]+|"[A-Za-z0-9_]+")\z/)
     end
 
+    def pluck_projection_sql(projections)
+      projected_sql(projections.join(", "), @distinct, @orders)
+    end
+
     # One `pluck` column as SQL.
     def pluck_column_sql(col)
       name = sql_ident(col)
@@ -4971,7 +5021,7 @@ module ActiveRecord
           expected += 1
         end
       end
-      rows = ActiveRecord.adapter.select_rows(projected_sql(projections.join(", "), @distinct, @orders))
+      rows = ActiveRecord.adapter.select_rows(pluck_projection_sql(projections))
       rows.map do |row|
         values = []
         row.each do |name, value|
@@ -5061,7 +5111,8 @@ module ActiveRecord
 
     def key_values
       return [] if @null
-      cached = rows_in_hand
+      load_waiting unless @inverse_owner.nil?
+      cached = @records
       unless cached.nil?
         # `preloaded` may seed integer primary keys, not only records.
         return cached.map { |row| row.is_a?(Base) ? row._primary_key_value : row }
@@ -5230,6 +5281,14 @@ module ActiveRecord
       record
     end
 
+    # `find(ids)` where the program goes on to read a list.
+    def find_list(ids)
+      found = find_primary_key(ids)
+      # As the record itself answers what is asked of the list next.
+      raise NoMethodError, "undefined method 'each' for an instance of #{@model.name}" unless found.is_a?(Array)
+      found
+    end
+
     # Array form: deduplicate BEFORE the column cast, as Rails does.
     # Unordered relations follow the requested IDs (after slicing by
     # offset/limit); explicitly ordered relations follow their SQL order.
@@ -5349,7 +5408,8 @@ module ActiveRecord
     # was, since this branch only runs when the relation is unloaded —
     # rather than to whatever the probe's own LIMIT happened to cache.
     def sole
-      loaded = rows_in_hand
+      load_waiting unless @inverse_owner.nil?
+      loaded = @records
       unless loaded.nil?
         rows = loaded_sole_rows(loaded)
         raise RecordNotFound.new("Couldn't find #{@model.name}", @model.name, @model.primary_key) if rows.length == 0
@@ -5392,9 +5452,56 @@ module ActiveRecord
     # record carrying the relation's equality conditions, as Rails builds
     # it (`Domain.where(domain: name).first_or_initialize` is a Domain
     # named `name`; lobsters saves it with the story that names it).
-    def first_or_initialize
+    def first_or_initialize(attributes = {}, &block)
       record = first
-      record.nil? ? start_in_list(unheld({})) : record
+      return record if !record.nil?
+      made = new_in_scope(attributes)
+      yield made if block_given?
+      start_in_list(made)
+    end
+
+    # Rails' `first_or_create(attributes)`: `first || create(attributes, &block)`.
+    def first_or_create(attributes = {}, &block)
+      record = first
+      return record if !record.nil?
+      refuse_unsaved_owner
+      created = new_in_scope(attributes)
+      yield created if block_given?
+      save_in_list(created, false)
+      created
+    end
+
+    def first_or_create!(attributes = {}, &block)
+      record = first
+      return record if !record.nil?
+      refuse_unsaved_owner
+      created = new_in_scope(attributes)
+      yield created if block_given?
+      save_in_list(created, true)
+      created
+    end
+
+    # A new record of the relation's: a given value wins over its scope's. A list's is its owner's, whatever it is given, and no list
+    # holds it yet. In an owner's list no computed default waits, as Rails' `build_record` reads what the record changes.
+    def new_in_scope(attributes)
+      made = @model.new(scope_attributes.merge(attributes))
+      owner = list_owner
+      unless owner.nil?
+        keep_owner(made, @owner_key)
+        keep_owner(made, @owner_type)
+        name = list_name
+        owner._own_in_list(name, made) unless name.nil?
+        made._take_late_defaults
+      end
+      made
+    end
+
+    # The list's owner stands over whatever was given, as Rails assigns it once more (`Association#initialize_attributes`).
+    def keep_owner(made, key)
+      return nil if key.nil?
+      value = scope_attributes.fetch(key, nil)
+      made[key] = value unless value.nil? || made[key] == value
+      nil
     end
 
     # Rails' `find_or_create_by` — the first row matching `conditions`,
@@ -5416,7 +5523,7 @@ module ActiveRecord
       record = find_by(lookup_conditions(conditions, lookup_keys))
       return record if !record.nil?
       refuse_unsaved_owner
-      created = unheld(conditions)
+      created = new_in_scope(conditions)
       # Rails' `create(attributes, &block)`: the new record handed to the block before it is saved.
       yield created if block_given?
       save_in_list(created, false)
@@ -5425,14 +5532,14 @@ module ActiveRecord
 
     def create(conditions = {})
       refuse_unsaved_owner
-      created = unheld(conditions)
+      created = new_in_scope(conditions)
       save_in_list(created, false)
       created
     end
 
     def create!(conditions = {})
       refuse_unsaved_owner
-      created = unheld(conditions)
+      created = new_in_scope(conditions)
       save_in_list(created, true)
       created
     end
@@ -5444,7 +5551,7 @@ module ActiveRecord
       record = find_by(lookup_conditions(conditions, lookup_keys))
       return record if !record.nil?
       refuse_unsaved_owner
-      created = unheld(conditions)
+      created = new_in_scope(conditions)
       # Rails' `create(attributes, &block)`: the new record handed to the block before it is saved.
       yield created if block_given?
       save_in_list(created, true)
@@ -5457,7 +5564,7 @@ module ActiveRecord
     def find_or_initialize_by(conditions, lookup_keys = {}, &block)
       record = find_by(lookup_conditions(conditions, lookup_keys))
       return record if !record.nil?
-      built = unheld(conditions)
+      built = new_in_scope(conditions)
       yield built if block_given?
       start_in_list(built)
     end
@@ -5472,17 +5579,10 @@ module ActiveRecord
     end
 
     def build(conditions)
-      start_in_list(unheld(conditions))
-    end
-
-    # A record as `build` makes it, which no list holds yet: for a caller that has the owner save it (`save_in_list`). It is the
-    # owner's, whatever key `conditions` give, as Rails' `initialize_attributes` leaves the key and the type out of what they win.
-    def unheld(conditions)
-      record = @model.new(scope_attributes.merge(conditions))
-      owner = list_owner
-      name = list_name
-      owner._own_in_list(name, record) unless owner.nil? || name.nil?
-      record
+      built = new_in_scope(conditions)
+      # As in a list: an association's `build` comes here too.
+      built._take_late_defaults
+      start_in_list(built)
     end
 
     # ---- SQL composition --------------------------------------------
@@ -5586,7 +5686,8 @@ module ActiveRecord
         # Keep an explicit projection so HAVING can name selected
         # aliases (`select("COUNT(*) AS n").having("n > 1")`).
         cols = @select_sql.nil? ? "1 AS one" : @select_sql
-        dist = @distinct ? "DISTINCT " : ""
+        # Not of the constant: it makes one row of every group.
+        dist = @distinct && !@select_sql.nil? ? "DISTINCT " : ""
         inner = append_group_having(
           append_join_where("#{cte_prefix}SELECT #{dist}#{cols} FROM #{from_source}")
         )
@@ -5641,10 +5742,7 @@ module ActiveRecord
       )
       # Respect an existing relation LIMIT: many?/one? on limit(1) must
       # not look past the window.
-      lim = n
-      unless @limit.nil?
-        lim = @limit < n ? @limit : n
-      end
+      lim = capped_limit(@limit, n)
       sql = "#{sql} LIMIT #{lim}"
       sql = "#{sql} OFFSET #{@offset}" unless @offset.nil?
       sql
@@ -6305,9 +6403,11 @@ module ActiveRecord
     end
 
     def bounds_predicate(qcol, lower, upper, exclusive)
+      bounds_sql(qcol, range_bound_sql(lower), range_bound_sql(upper), exclusive)
+    end
+
+    def bounds_sql(qcol, lo, hi, exclusive)
       op = exclusive ? "<" : "<="
-      lo = range_bound_sql(lower)
-      hi = range_bound_sql(upper)
       if lo.nil?
         return "1=1" if hi.nil?
         return "#{qcol} #{op} #{hi}"
@@ -6693,8 +6793,18 @@ module ActiveRecord
           term = "#{term} COLLATE #{words[2]}"
           at = 3
         end
-        raise ArgumentError, "Order \"" + s + "\" is not a column name" if words.length > at + 1
-        parts << (words.length > at ? "#{term} #{order_direction(words[at])}" : term)
+        if words.length > at && words[at].to_s.upcase != "NULLS"
+          term = "#{term} #{order_direction(words[at])}"
+          at += 1
+        end
+        if words.length == at + 2 && words[at].to_s.upcase == "NULLS"
+          null_pos = words[at + 1].to_s.upcase
+          raise ArgumentError, "Order \"" + s + "\" is not a column name" unless null_pos == "FIRST" || null_pos == "LAST"
+          term = "#{term} NULLS #{null_pos}"
+          at += 2
+        end
+        raise ArgumentError, "Order \"" + s + "\" is not a column name" if words.length != at
+        parts << term
       end
       parts.join(", ")
     end

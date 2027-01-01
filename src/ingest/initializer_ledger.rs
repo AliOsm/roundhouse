@@ -276,7 +276,7 @@ const RECOGNIZERS: &[Recognizer] = &[
         reads: |p| super::gem_package_settings::extract(p.text.as_bytes(), PROBE).iter().any(|s| s.carried()),
     },
     Recognizer {
-        name: "pagy settings (Pagy::DEFAULT[:overflow] = for a pagy before 43)",
+        name: "pagy settings (Pagy::DEFAULT[:overflow]/[:limit] = for pagy 9; Pagy::OPTIONS[:limit] = / .freeze for pagy 43)",
         origins: INIT,
         levels: TOP_HOOK,
         reads: |p| {
@@ -289,7 +289,14 @@ const RECOGNIZERS: &[Recognizer] = &[
         name: "default_per_page (Kaminari.configure { |c| c.default_per_page = })",
         origins: INIT,
         levels: TOP_HOOK,
-        reads: |p| kaminari_default_per_page(p.text.as_bytes(), PROBE).0,
+        // Not a whole block that also sets a limit to what is not carried: its own line is reported then.
+        reads: |p| kaminari_default_per_page(p.text.as_bytes(), PROBE).0 && super::kaminari_limits::carried(p.text.as_bytes(), PROBE),
+    },
+    Recognizer {
+        name: "max_per_page / max_pages (Kaminari.configure { |c| c.max_per_page = })",
+        origins: INIT,
+        levels: TOP_HOOK,
+        reads: |p| super::kaminari_limits::configured(p.text.as_bytes(), PROBE) && super::kaminari_limits::carried(p.text.as_bytes(), PROBE),
     },
     Recognizer {
         name: "inertia (InertiaRails.configure)",
@@ -381,6 +388,23 @@ const RECOGNIZERS: &[Recognizer] = &[
         origins: INIT_APP,
         levels: ANY,
         reads: |p| super::json_response_config::reads(p.node),
+    },
+    Recognizer {
+        name: "asset_host (config.asset_host / config.action_controller.asset_host =)",
+        origins: INIT_APP,
+        levels: ANY,
+        // The statement itself, not a line in it: `CarrierWave.configure do |config| … end` holds a `config.asset_host =` too.
+        reads: |p| {
+            let text = p.text.trim_start();
+            let text = text.strip_prefix("Rails.application.").unwrap_or(text);
+            text.starts_with("config.asset_host =") || text.starts_with("config.action_controller.asset_host =")
+        },
+    },
+    Recognizer {
+        name: "jbuilder's settings (Jbuilder.key_format / ignore_nil / deep_format_keys)",
+        origins: INIT,
+        levels: TOP,
+        reads: |p| super::jbuilder_defaults::reads(p.text),
     },
     Recognizer {
         name: "forgery_protection_verification_strategy",
@@ -1614,6 +1638,14 @@ pub fn ledger<V: Vfs + ?Sized>(
             for (_, verdict) in &mut ledger.verdicts {
                 if matches!(verdict, Verdict::Inert(reason) if *reason == ASSET_VERSION_INERT) {
                     *verdict = Verdict::Consumed("Propshaft asset version");
+                }
+            }
+            // Read with the assets, which report what they cannot read of them.
+            let read = |text: &str| ["config.assets.paths", "config.assets.integrity_hash_algorithm"].iter().any(|setting| text.contains(setting));
+            ledger.findings.retain(|f| !read(&f.statement));
+            for (head, verdict) in &mut ledger.verdicts {
+                if matches!(verdict, Verdict::Unconsumed) && read(head) {
+                    *verdict = Verdict::Consumed("Propshaft asset paths and integrity");
                 }
             }
         }

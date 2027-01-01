@@ -140,7 +140,16 @@ pub fn apply_tag_builder_lowering(
     // method counts: a class body's bare call reaches it.
     let mut owns_stylesheet = classes_owning(app, registry, "stylesheet_link_tag", true);
     owns_stylesheet.retain(|c| !app.helper_modules.contains(c));
+    // `Turbo::Streams::TagBuilder` does NOT include `ActionView::Helpers::TagHelper`,
+    // so bare `tag.*` / `content_tag` / `stylesheet_link_tag` inside it or its
+    // included modules must stay unlowered and fail strict checking rather than
+    // being silently rewritten to `ActionView::ViewHelpers`.
+    let turbo_tag_builder_classes =
+        crate::lower::turbo_stream_forms::tag_builder_strict_classes(app);
     super::for_each_owned_hook_body(app, &mut |owner, body| {
+        if owner.is_some_and(|c| turbo_tag_builder_classes.contains(c)) {
+            return;
+        }
         let own_tag = owner.is_some_and(|c| owns_tag.contains(c));
         let own_stylesheet = owner.is_some_and(|c| owns_stylesheet.contains(c));
         // Not where the app's helpers define it: a helper module's bare call reaches theirs through the helper index.
@@ -1460,8 +1469,14 @@ fn rewrite_turbo_frame_tag(expr: &mut Expr, models: &crate::det::HashSet<String>
     if method.as_str() != "turbo_frame_tag" {
         return false;
     }
-    let is_record = |e: &Expr| turbo_frames::names_a_record(e, models);
-    let Some(mut parts) = turbo_frames::frame_open_parts(args, &is_record) else {
+    let typed = |e: &Expr| matches!(e.ty.as_ref().map(crate::ty::Ty::peel_nilable), Some(crate::ty::Ty::Class { id, .. }) if models.contains(&crate::naming::snake_case(id.0.as_str())));
+    let is_record = |e: &Expr| turbo_frames::names_a_record(e, models) || typed(e);
+    let class_key = |class: &str| {
+        let key = crate::naming::snake_case(class);
+        models.contains(&key).then(|| key.replace("::", "_").replace('/', "_"))
+    };
+    let args = turbo_frames::settled_ids(args, &class_key);
+    let Some(mut parts) = turbo_frames::frame_open_parts(&args, &is_record) else {
         return false;
     };
     let span = expr.span;
@@ -2119,6 +2134,35 @@ pub(crate) fn sti_route_stems(app: &crate::App) -> crate::det::HashMap<String, V
         .iter()
         .filter(|m| !m.sti_subclass_names.is_empty())
         .map(|m| (crate::naming::snake_case(m.name.0.as_str()), m.sti_subclass_names.iter().map(|sub| class_route_stem(sub.0.as_str())).collect()))
+        .collect()
+}
+
+/// The STI bases whose rows name a form's fields by their own class: each subclass's `dom_prefix` with its `param_key`,
+/// which spells an acronym or an isolated namespace otherwise. Not a base whose family answers `model_name` itself, as
+/// `def self.model_name = Room.model_name` does to keep them all `room`.
+pub(crate) fn sti_named_by_row(app: &crate::App) -> crate::det::HashMap<String, Vec<(String, String)>> {
+    let named = |m: &crate::dialect::MethodDef| m.name.as_str() == "model_name";
+    // A module of the app's with one may reach any of them.
+    if app.library_classes.iter().any(|lc| lc.is_module && lc.methods().any(named)) {
+        return Default::default();
+    }
+    let own_name = |class: &crate::ident::ClassId| {
+        app.models.iter().any(|m| m.name == *class && m.methods().any(named))
+            || app.library_classes.iter().any(|lc| lc.name == *class && lc.methods().any(named))
+    };
+    let parent = |class: &crate::ident::ClassId| {
+        app.models.iter().find(|m| m.name == *class).and_then(|m| m.parent.clone())
+            .or_else(|| app.library_classes.iter().find(|lc| lc.name == *class).and_then(|lc| lc.parent.clone()))
+    };
+    // Bounded: a class written as its own ancestor would never end.
+    let inherits_name = |class: &crate::ident::ClassId| std::iter::successors(Some(class.clone()), |c| parent(c)).take(64).any(|c| own_name(&c));
+    app.models
+        .iter()
+        .filter(|m| !m.sti_subclass_names.is_empty() && !inherits_name(&m.name) && !m.sti_subclass_names.iter().any(own_name))
+        .map(|m| {
+            let rows = m.sti_subclass_names.iter().map(|sub| (class_route_stem(sub.0.as_str()), app.model_param_key(sub.0.as_str())));
+            (m.name.0.as_str().to_string(), rows.collect())
+        })
         .collect()
 }
 

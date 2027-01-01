@@ -217,7 +217,6 @@ fn the_remaining_shapes_run() {
     shapes().run_ruby(SHAPES_CHECK).assert_passes();
 }
 
-// Ruby only: Spinel refuses an accessor with no `default:`.
 #[test]
 fn a_class_variable_accessor_with_no_default_sits_beside_an_attribute() {
     app("    class_attribute :limit, default: 3\n    cattr_accessor :mode\n", "")

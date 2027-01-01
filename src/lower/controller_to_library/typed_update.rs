@@ -20,12 +20,25 @@ use super::params::{ParamsSpec, ParamsSpecs, body_tail, expr, synth_to_attrs_for
 /// Record which resources name a model with a table: only those get
 /// the typed update variants (`model_to_library`'s
 /// `push_update_typed_variants`). An empty model list leaves the
-/// set unknown.
+/// set unknown. Also record whose factory has a variant that leaves the
+/// initialization callbacks to the caller, from `classes` without models.
 pub(super) fn mark_model_resources(
     specs: &mut ParamsSpecs,
     models: &[crate::dialect::Model],
     schema: Option<&crate::schema::Schema>,
+    classes: &[(ClassId, crate::analyze::ClassInfo)],
 ) {
+    for spec in &mut specs.specs {
+        let is_resource = |id: &ClassId| crate::naming::snake_case(id.0.as_str()) == spec.resource.as_str();
+        let factory = super::params::model_from_params_deferred_name(spec);
+        // A strict target passes no models, but its lowered classes have the factory.
+        let defers = models.iter().any(|m| {
+            is_resource(&m.name)
+                && schema.is_some_and(|schema| schema.tables.contains_key(&m.table.0))
+                && crate::lower::model_to_library::schema::factory_defers_callbacks(models, m)
+        }) || classes.iter().any(|(id, info)| is_resource(id) && info.class_methods.contains_key(&factory));
+        spec.defers_callbacks = defers;
+    }
     let Some(schema) = schema else { return };
     if models.is_empty() {
         return;
@@ -37,6 +50,16 @@ pub(super) fn mark_model_resources(
             .map(|m| Symbol::from(crate::naming::snake_case(m.name.0.as_str())))
             .collect(),
     );
+    for spec in &mut specs.specs {
+        let model = models.iter().find(|m| crate::naming::snake_case(m.name.0.as_str()) == spec.resource.as_str());
+        let Some(table) = model.and_then(|m| schema.tables.get(&m.table.0)) else { continue };
+        spec.temporal_fields = table
+            .columns
+            .iter()
+            .filter(|col| spec.fields.contains(&col.name))
+            .filter_map(|col| Some((col.name.clone(), crate::lower::model_to_library::schema::multiparameter_temporal_kind(&col.col_type)?)))
+            .collect();
+    }
 }
 
 /// Whether some model defines `spec`'s typed update variants (true

@@ -1146,6 +1146,48 @@ module ActionView
         entries << button_to_param_entry(prefix.to_s, entries.length, value)
       end
     end
+    # CRuby capture buffer stack so `concat(...)` called inside `capture`
+    # (including ViewComponent blocks lowered to `ActionView::ViewHelpers.concat`)
+    # appends to the active capture buffer while outside-capture calls keep
+    # raising the shared runtime's error.
+    def self._rh_with_capture_buffer(buf)
+      stack = (Thread.current[:__rh_capture_buffers] ||= [])
+      stack.push(buf)
+      begin
+        yield
+      ensure
+        stack.pop
+      end
+    end
+
+    module ViewHelpersCaptureBuffer
+      def capture(&block)
+        stack = Thread.current[:__rh_capture_buffers]
+        return super if stack.nil? || stack.empty?
+        # Push a nil boundary so `concat` inside shared `ViewHelpers.capture`
+        # does not leak into an enclosing `ActionView::Base#capture` /
+        # `ViewComponent#capture` buffer while preserving shared `capture`
+        # return semantics.
+        stack.push(nil)
+        begin
+          super
+        ensure
+          stack.pop
+        end
+      end
+
+      def concat(value)
+        stack = Thread.current[:__rh_capture_buffers]
+        buf = stack && stack.last
+        if buf
+          buf << value
+          buf
+        else
+          super
+        end
+      end
+    end
+    ActionView::ViewHelpers.singleton_class.prepend(ViewHelpersCaptureBuffer) if defined?(ActionView::ViewHelpers)
   end
 
   # Mixed into every `Views::*` module on CRuby so runtime `render(...)`
@@ -1175,6 +1217,11 @@ module ActionView
   # calls in CRuby helpers and `ActionView::TestCase`.
   class TagBuilder
     VOID_ELEMENTS = %w[area base br col embed hr img input link meta param source track wbr].freeze
+
+    def attributes(attrs = nil)
+      return SafeString.new("") unless attrs.is_a?(Hash) && !attrs.empty?
+      SafeString.new(ActionView::ViewHelpers.render_attrs(attrs).lstrip)
+    end
 
     def method_missing(name, content = nil, **attrs, &block)
       tag_name = ActionView::ViewHelpers.content_tag_name(name.to_s)
@@ -1582,14 +1629,41 @@ module ActionController
       @rh_helper_method_owners ||= {}
     end
 
-    def self.register_helpers(*mods, method_owners: nil)
+    def self.rh_controller_helper_methods
+      @rh_controller_helper_methods ||= {}
+    end
+
+    def self.register_helpers(*mods, method_owners: nil, controller_methods: nil)
       list = ActionController::Base.rh_helper_modules
       mods.each { |m| list << m if m && !list.include?(m) }
       if method_owners.is_a?(Hash)
         owners = ActionController::Base.rh_helper_method_owners
         method_owners.each { |k, v| owners[k.to_s] = v if v }
       end
+      if controller_methods.is_a?(Hash)
+        cm = ActionController::Base.rh_controller_helper_methods
+        controller_methods.each do |m, declarers|
+          next unless m
+          key = m.to_s
+          list = declarers.is_a?(Array) ? declarers.compact : []
+          existing = cm[key]
+          if existing.is_a?(Array)
+            list.each { |d| existing << d unless existing.include?(d) }
+          else
+            cm[key] = list.empty? ? true : list
+          end
+        end
+      elsif controller_methods.is_a?(Array)
+        cm = ActionController::Base.rh_controller_helper_methods
+        controller_methods.each { |m| cm[m.to_s] = true if m }
+      end
       ActionController::Base.instance_variable_set(:@rh_helpers_proxy, nil)
+    end
+
+    def view_context
+      vc = ActionView::Base.new
+      vc.controller = self if vc.respond_to?(:controller=)
+      vc
     end
 
     def self.rh_app_helpers_proxy
@@ -1754,6 +1828,213 @@ end
 if defined?(ActionView::Base)
   module ActionView
     class Base
+      def self.annotate_rendered_view_with_filenames
+        @annotate_rendered_view_with_filenames || false
+      end
+
+      def self.annotate_rendered_view_with_filenames=(val)
+        @annotate_rendered_view_with_filenames = !!val
+      end
+
+      attr_writer :controller
+
+      def controller
+        @controller
+      end
+
+      def request
+        @controller ? @controller.request : nil
+      end
+
+      def params
+        @controller ? @controller.params : nil
+      end
+
+      def session
+        @controller ? @controller.session : nil
+      end
+
+      def flash
+        @controller ? @controller.flash : nil
+      end
+
+      def cookies
+        @controller ? @controller.cookies : nil
+      end
+
+      def headers
+        @controller ? @controller.headers : nil
+      end
+
+      def controller_name
+        @controller ? @controller.controller_name : nil
+      end
+
+      def controller_path
+        @controller ? @controller.controller_path : nil
+      end
+
+      def action_name
+        @controller ? @controller.action_name : nil
+      end
+
+      def output_buffer
+        @output_buffer ||= ActionView::OutputBuffer.new
+      end
+
+      def output_buffer=(buf)
+        @output_buffer = buf
+      end
+
+      def render(options = nil, locals_arg = nil, **kwargs, &block)
+        ActionView::ViewHelpers.render_view_dynamic(options, locals_arg, controller: @controller, context: self, **kwargs, &block)
+      end
+
+      def capture(*args, &block)
+        return "" unless block_given?
+        prev_buf = @output_buffer
+        buf = ActionView::OutputBuffer.new
+        @output_buffer = buf
+        value = nil
+        begin
+          value = ActionView::ViewHelpers._rh_with_capture_buffer(buf) { yield(*args) }
+        ensure
+          @output_buffer = prev_buf
+        end
+        written = buf.to_s
+        if !written.empty?
+          SafeString.new(written)
+        elsif value.is_a?(String)
+          if value.respond_to?(:html_safe?) && value.html_safe?
+            value.is_a?(SafeString) ? value : SafeString.new(value.to_s)
+          else
+            SafeString.new(ActionView::ViewHelpers.html_escape(value))
+          end
+        else
+          SafeString.new("")
+        end
+      end
+
+      def t(*args, **kwargs, &block)
+        _rh_dispatch_view_helper(:t, args, kwargs, block) do
+          ActionView::ViewHelpers.translate(*args, **kwargs)
+        end
+      end
+
+      def translate(*args, **kwargs, &block)
+        _rh_dispatch_view_helper(:translate, args, kwargs, block) do
+          ActionView::ViewHelpers.translate(*args, **kwargs)
+        end
+      end
+
+      def l(*args, **kwargs, &block)
+        _rh_dispatch_view_helper(:l, args, kwargs, block) do
+          ActionView::ViewHelpers.localize(*args, **kwargs)
+        end
+      end
+
+      def localize(*args, **kwargs, &block)
+        _rh_dispatch_view_helper(:localize, args, kwargs, block) do
+          ActionView::ViewHelpers.localize(*args, **kwargs)
+        end
+      end
+
+      def method_missing(name, *args, **kwargs, &block)
+        _rh_dispatch_view_helper(name, args, kwargs, block) { super }
+      end
+
+      def respond_to_missing?(name, include_private = false)
+        key = name.to_s
+        return true if _rh_controller_helper_allowed?(name)
+        owner = ActionController::Base.rh_helper_method_owners[key]
+        return true if owner && owner.respond_to?(name)
+        return true if _rh_helper_module_for(name)
+        return true if @controller && !ActionController::Base.rh_controller_helper_methods.key?(key) && @controller.respond_to?(name)
+        return true if ActionView::ViewHelpers.respond_to?(name)
+        _rh_ensure_route_helpers
+        return true if defined?(RouteHelpers) && RouteHelpers.respond_to?(name)
+        super
+      end
+
+      def _rh_helper_module_for(name)
+        prev = Thread.current[:__rh_scanning_helper_modules]
+        Thread.current[:__rh_scanning_helper_modules] = true
+        begin
+          ActionController::Base.rh_helper_modules.find { |mod| mod.respond_to?(name) }
+        ensure
+          Thread.current[:__rh_scanning_helper_modules] = prev
+        end
+      end
+
+      def _rh_controller_helper_allowed?(name)
+        return false unless @controller && @controller.respond_to?(name, true)
+        declarers = ActionController::Base.rh_controller_helper_methods[name.to_s]
+        return false unless declarers
+        return true if declarers == true
+        declarers.any? do |entry|
+          if entry.is_a?(String)
+            @controller.class.ancestors.any? { |a| a.name == entry }
+          elsif entry.is_a?(Module)
+            @controller.is_a?(entry)
+          else
+            false
+          end
+        end
+      end
+
+      def _rh_ensure_route_helpers
+        return if ActionView::Base.instance_variable_get(:@_rh_route_helpers_loaded)
+        ActionView::Base.instance_variable_set(:@_rh_route_helpers_loaded, true)
+        return unless defined?(Rails) && Rails.respond_to?(:root) && Rails.root
+        path = File.join(Rails.root.to_s, "app/route_helpers.rb")
+        require path if File.file?(path)
+      end
+
+      def _rh_dispatch_view_helper(name, args, kwargs, block)
+        key = name.to_s
+        if _rh_controller_helper_allowed?(name)
+          return _rh_with_current_controller { kwargs.empty? ? @controller.send(name, *args, &block) : @controller.send(name, *args, **kwargs, &block) }
+        end
+        owner = ActionController::Base.rh_helper_method_owners[key]
+        if owner && owner.respond_to?(name)
+          return _rh_with_current_controller { kwargs.empty? ? owner.public_send(name, *args, &block) : owner.public_send(name, *args, **kwargs, &block) }
+        end
+        mod = _rh_helper_module_for(name)
+        if mod
+          return _rh_with_current_controller { kwargs.empty? ? mod.public_send(name, *args, &block) : mod.public_send(name, *args, **kwargs, &block) }
+        end
+        if @controller && !ActionController::Base.rh_controller_helper_methods.key?(key) && @controller.respond_to?(name)
+          return _rh_with_current_controller { kwargs.empty? ? @controller.public_send(name, *args, &block) : @controller.public_send(name, *args, **kwargs, &block) }
+        end
+        if ActionView::ViewHelpers.respond_to?(name)
+          return _rh_with_current_controller { kwargs.empty? ? ActionView::ViewHelpers.public_send(name, *args, &block) : ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block) }
+        end
+        _rh_ensure_route_helpers
+        if defined?(RouteHelpers) && RouteHelpers.respond_to?(name)
+          return kwargs.empty? ? RouteHelpers.public_send(name, *args, &block) : RouteHelpers.public_send(name, *args, **kwargs, &block)
+        end
+        yield
+      end
+
+      def _rh_with_current_controller
+        if @controller && defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller)
+          prev_controller = ActionController::Current.controller
+          has_req = ActionController::Current.respond_to?(:request) && @controller.respond_to?(:request)
+          prev_request = has_req ? ActionController::Current.request : nil
+          ActionController::Current.controller = @controller
+          ActionController::Current.request = @controller.request if has_req
+          begin
+            yield
+          ensure
+            ActionController::Current.controller = prev_controller
+            ActionController::Current.request = prev_request if has_req
+          end
+        else
+          yield
+        end
+      end
+      private :_rh_controller_helper_allowed?, :_rh_helper_module_for, :_rh_ensure_route_helpers, :_rh_dispatch_view_helper, :_rh_with_current_controller
+
       @_rh_form_with_observed = false
 
       def self._form_with_entry
@@ -1796,6 +2077,62 @@ if defined?(ActionView::Base)
         ActionView::Base.instance_variable_set(:@_rh_form_with_observed, true) unless mods.empty?
         super(*mods)
       end
+    end
+  end
+end
+
+module ActionController
+  module Current
+    # Dispatch a controller `helper_method` invoked through `helpers.<name>`
+    # only when the live controller belongs to one of the method's declaring
+    # classes/modules (`ActionController::Base.rh_controller_helper_methods`);
+    # otherwise fall back to `ActionView::ViewHelpers` so a controller-scoped
+    # helper (e.g. `helper_method :sanitize` on ControllerA) does not break
+    # unrelated controllers rendering the same component.
+    def self.dispatch_helper(name, *args, **kwargs, &block)
+      ctrl = controller
+      if ctrl && ctrl.respond_to?(name, true)
+        declarers = defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_controller_helper_methods) ?
+                      ActionController::Base.rh_controller_helper_methods[name.to_s] : nil
+        allowed = if declarers == true
+          true
+        elsif declarers.is_a?(Array)
+          declarers.any? do |entry|
+            if entry.is_a?(String)
+              ctrl.class.ancestors.any? { |a| a.name == entry }
+            elsif entry.is_a?(Module)
+              ctrl.is_a?(entry)
+            else
+              false
+            end
+          end
+        else
+          false
+        end
+        if allowed
+          return kwargs.empty? ? ctrl.send(name, *args, &block) : ctrl.send(name, *args, **kwargs, &block)
+        end
+      end
+      if defined?(ActionController::Base)
+        key = name.to_s
+        owner = ActionController::Base.respond_to?(:rh_helper_method_owners) ? ActionController::Base.rh_helper_method_owners[key] : nil
+        if owner && owner.respond_to?(name)
+          return kwargs.empty? ? owner.public_send(name, *args, &block) : owner.public_send(name, *args, **kwargs, &block)
+        end
+        if ActionController::Base.respond_to?(:rh_helper_modules)
+          prev_scan = Thread.current[:__rh_scanning_helper_modules]
+          Thread.current[:__rh_scanning_helper_modules] = true
+          matched_mod = begin
+            ActionController::Base.rh_helper_modules.find { |mod| mod.respond_to?(name) }
+          ensure
+            Thread.current[:__rh_scanning_helper_modules] = prev_scan
+          end
+          if matched_mod
+            return kwargs.empty? ? matched_mod.public_send(name, *args, &block) : matched_mod.public_send(name, *args, **kwargs, &block)
+          end
+        end
+      end
+      kwargs.empty? ? ActionView::ViewHelpers.public_send(name, *args, &block) : ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
     end
   end
 end

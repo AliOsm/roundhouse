@@ -54,10 +54,10 @@ struct CreationModel {
     deferred_hook: bool,
 }
 
-fn hook_flags(app: &App, model: &crate::dialect::Model) -> (bool, bool, bool) {
+fn hook_flags(models: &[crate::dialect::Model], model: &crate::dialect::Model) -> (bool, bool, bool) {
     let initialization_hook = std::iter::successors(Some(model), |model| {
-        model.parent.as_ref().and_then(|parent| app.models.iter().find(|m| &m.name == parent))
-    }).take(app.models.len()).any(|model| model.body.iter().any(|item| match item {
+        model.parent.as_ref().and_then(|parent| models.iter().find(|m| &m.name == parent))
+    }).take(models.len()).any(|model| model.body.iter().any(|item| match item {
         crate::dialect::ModelBodyItem::Method { method, .. } =>
             method.receiver == crate::dialect::MethodReceiver::Instance
                 && matches!(method.name.as_str(), "initialize" | "after_initialize"),
@@ -77,15 +77,21 @@ fn hook_flags(app: &App, model: &crate::dialect::Model) -> (bool, bool, bool) {
             if method.receiver == crate::dialect::MethodReceiver::Instance && method.name.as_str() == "after_initialize"
                 && method.visibility != crate::dialect::MethodVisibility::Public));
     let other_hook = defines(model, "initialize") || private_hook
-        || std::iter::successors(model.parent.as_ref().and_then(|p| app.models.iter().find(|m| &m.name == p)), |model| {
-            model.parent.as_ref().and_then(|parent| app.models.iter().find(|m| &m.name == parent))
-        }).take(app.models.len()).any(|ancestor| defines(ancestor, "initialize")
+        || std::iter::successors(model.parent.as_ref().and_then(|p| models.iter().find(|m| &m.name == p)), |model| {
+            model.parent.as_ref().and_then(|parent| models.iter().find(|m| &m.name == parent))
+        }).take(models.len()).any(|ancestor| defines(ancestor, "initialize")
             || crate::lower::model_to_library::schema::model_declares_after_initialize(ancestor));
     (initialization_hook, other_hook, own_hook)
 }
 
+/// Whether the callbacks the model runs on initialization are only its own, which its synthesized `initialize` lets a
+/// caller run later ([`DEFER_INITIALIZE_CALLBACKS`](super::model_to_library::schema::DEFER_INITIALIZE_CALLBACKS)).
+pub(crate) fn defers_initialize_callbacks(models: &[crate::dialect::Model], model: &crate::dialect::Model) -> bool {
+    matches!(hook_flags(models, model), (_, false, true))
+}
+
 pub(crate) fn deferring_models(app: &App) -> crate::det::HashSet<ClassId> {
-    app.models.iter().filter(|model| matches!(hook_flags(app, model), (_, false, true))).map(|model| model.name.clone()).collect()
+    app.models.iter().filter(|model| defers_initialize_callbacks(&app.models, model)).map(|model| model.name.clone()).collect()
 }
 
 pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::Diagnostic> {
@@ -108,7 +114,7 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
             crate::dialect::ModelBodyItem::Unknown { expr, .. }
                 if matches!(&*expr.node, ExprNode::Send { recv: None, method, block: None, .. }
                     if method.as_str() == "after_initialize")));
-        let (initialization_hook, other_hook, own_hook) = hook_flags(app, model);
+        let (initialization_hook, other_hook, own_hook) = hook_flags(&app.models, model);
         let mut lists = crate::det::HashMap::default();
         for class in lineage(&app.models, model).collect::<Vec<_>>().into_iter().rev() {
             for assoc in class.associations() {
@@ -138,7 +144,7 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
         })
     }).collect();
     let mut diagnostics = Vec::new();
-    super::for_each_owned_hook_body(app, &mut |owner, body| {
+    let claim = |owner: Option<&ClassId>, body: &mut Expr, diagnostics: &mut Vec<crate::diagnostic::Diagnostic>| {
         // A one-statement method body is not a Seq, so the statement
         // walk below never saw it — lobsters'
         // `def find_or_initialize_domain; @domain = Domain
@@ -148,8 +154,13 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
             *body = Expr::new(stmt.span, ExprNode::Seq { exprs: vec![stmt] });
         }
         rewrite(body, &models);
-        ledger_scoped_creations(body, owner, &models, &mut diagnostics);
-    });
+        ledger_scoped_creations(body, owner, &models, diagnostics);
+    };
+    super::for_each_owned_hook_body(app, &mut |owner, body| claim(owner, body, &mut diagnostics));
+    let mut in_tests = Vec::new();
+    super::for_each_test_body(app, &mut |body| claim(None, body, &mut in_tests));
+    // A test's own call refuses no app.
+    diagnostics.extend(in_tests.into_iter().map(|d| crate::diagnostic::Diagnostic { severity: crate::diagnostic::Severity::Warning, ..d }));
     diagnostics
 }
 

@@ -220,6 +220,11 @@ module ActiveJob
     Thread.current[:aj_in_transaction] == true
   end
 
+  # Whether a payload sent now waits; one that does not is run by its sender.
+  def self.takes_payloads
+    drain_registered
+  end
+
   def self.enqueue_payload_after_commit_on(queue, json)
     enqueue_payload_after_commit_at_on(0.0, queue, json)
   end

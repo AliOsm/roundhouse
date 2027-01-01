@@ -170,6 +170,8 @@ if defined?(ActionController::CookieJar)
           assigns.each { |k, v| ctrl.instance_variable_set(:"@#{k}", v) } if assigns.is_a?(Hash)
           prev_ctrl = ActionController::Current.controller if defined?(ActionController::Current)
           prev_req = ActionController::Current.request if defined?(ActionController::Current)
+          prev_over = Thread.current[:turbo_request_over]
+          Thread.current[:turbo_request_over] = false
           begin
             if defined?(ActionController::Current)
               ActionController::Current.controller = ctrl
@@ -186,6 +188,7 @@ if defined?(ActionController::CookieJar)
               ActionController::Current.controller = prev_ctrl
               ActionController::Current.request = prev_req
             end
+            Thread.current[:turbo_request_over] = prev_over
           end
         end
         return "" if source.nil?
@@ -340,6 +343,8 @@ if defined?(ActionController::CookieJar)
           ctrl.request = req
           prev_ctrl = ActionController::Current.controller if defined?(ActionController::Current)
           prev_req = ActionController::Current.request if defined?(ActionController::Current)
+          prev_over = Thread.current[:turbo_request_over]
+          Thread.current[:turbo_request_over] = false
           begin
             if defined?(ActionController::Current)
               ActionController::Current.controller = ctrl
@@ -364,6 +369,7 @@ if defined?(ActionController::CookieJar)
               ActionController::Current.controller = prev_ctrl
               ActionController::Current.request = prev_req
             end
+            Thread.current[:turbo_request_over] = prev_over
           end
           hdrs = { "Content-Type" => ctrl.content_type.to_s }
           if ctrl.respond_to?(:headers) && ctrl.headers.respond_to?(:size)
@@ -404,7 +410,70 @@ if defined?(ActionController::CookieJar)
         "#{base}#{q_sep}#{filtered_pairs.join("&")}#{frag_sep}#{frag}"
       end
 
+      def _rh_resolve_redirect_target(target)
+        return target if target.nil? || target.is_a?(String) || target.is_a?(Hash)
+        return target unless defined?(RouteHelpers)
+        is_record_like = lambda do |obj|
+          return false if obj.nil? || obj.is_a?(String) || obj.is_a?(Symbol) || obj.is_a?(Hash)
+          model = obj.respond_to?(:to_model) ? obj.to_model : obj
+          model.is_a?(Class) ? model.respond_to?(:model_name) : (model.respond_to?(:model_name) || model.class.respond_to?(:model_name))
+        end
+        parts = if target.is_a?(Array)
+          return target if target.empty?
+          target.compact
+        elsif is_record_like.call(target)
+          [target]
+        else
+          return target
+        end
+        return target if parts.empty?
+        route_opts = parts.last.is_a?(Hash) ? parts.pop : nil
+        return target if parts.empty?
+        return target unless parts.any? { |part| is_record_like.call(part) }
+        args = []
+        last_idx = parts.length - 1
+        names = parts.each_with_index.map do |raw_part, i|
+          if raw_part.is_a?(Symbol) || raw_part.is_a?(String)
+            next raw_part.to_s
+          end
+          part = raw_part.respond_to?(:to_model) ? raw_part.to_model : raw_part
+          mn = if part.is_a?(Class)
+            return target unless part.respond_to?(:model_name)
+            part.model_name
+          elsif part.respond_to?(:model_name)
+            part.model_name
+          elsif part.class.respond_to?(:model_name)
+            part.class.model_name
+          else
+            return target
+          end
+          member = !part.is_a?(Class) && (!part.respond_to?(:persisted?) || part.persisted?)
+          if i < last_idx || member
+            param = part.respond_to?(:to_param) ? part.to_param : (part.respond_to?(:id) ? part.id.to_s : part.to_s)
+            return target if param.nil?
+            args << param
+            mn.singular_route_key
+          else
+            mn.route_key
+          end
+        end
+        helper = :"#{names.join("_")}_path"
+        return target unless RouteHelpers.respond_to?(helper)
+        if route_opts && !route_opts.empty?
+          RouteHelpers.public_send(helper, *args, **route_opts)
+        else
+          RouteHelpers.public_send(helper, *args)
+        end
+      end
+
       def redirect_to(*args, **kwargs)
+        if !args.empty?
+          resolved = _rh_resolve_redirect_target(args[0])
+          if !resolved.equal?(args[0])
+            args = args.dup
+            args[0] = resolved
+          end
+        end
         result = kwargs.empty? ? super(*args) : super(*args, **kwargs)
         if defined?(ActiveSupport::Notifications) && location
           payload = { status: status, location: _rh_filter_redirect_location(location) }
@@ -417,54 +486,7 @@ if defined?(ActionController::CookieJar)
   end
 end
 
-# Rails / turbo-rails `Turbo.with_request_id` and `request-id` attribute on
-# refresh broadcasts, plus `broadcast.action_cable` instrumentation on CRuby.
-module Turbo
-  def self.current_request_id
-    Thread.current[:__rh_turbo_request_id]
-  end
-
-  def self.current_request_id=(request_id)
-    Thread.current[:__rh_turbo_request_id] = request_id
-  end
-
-  def self.with_request_id(request_id)
-    previous = current_request_id
-    self.current_request_id = request_id
-    yield
-  ensure
-    self.current_request_id = previous
-  end
-
-  if defined?(Turbo::StreamsChannel)
-    class StreamsChannel
-      def self.broadcast_refresh_to(*streamables, **attributes)
-        parts = streamables.flatten.reject do |streamable|
-          streamable.nil? || streamable == false || (streamable.is_a?(String) && streamable.strip.empty?)
-        end
-        return nil if parts.empty?
-        attrs = attributes.dup
-        rid = attrs.delete(:request_id) || attrs.delete("request_id") || Turbo.current_request_id
-        attr_str = +""
-        attr_str << " request-id=\"#{ActionView::ViewHelpers.html_escape(rid.to_s)}\"" if rid && !rid.to_s.empty?
-        attrs.each do |k, v|
-          next if v.nil?
-          attr_name = k.to_s.tr("_", "-")
-          next if attr_name.downcase == "action"
-          attr_str << ActionView::ViewHelpers.tag_attr(attr_name, v)
-        end
-        Broadcasts.record(
-          action: :refresh,
-          stream: Turbo::Streams::StreamName.stream_name_from(parts),
-          target: "",
-          html: "",
-          attributes: attr_str
-        )
-      end
-    end
-  end
-end
-
+# `broadcast.action_cable` instrumentation on CRuby.
 if defined?(Broadcasts)
   module RhBroadcastActionCableInstrumentation
     def record(action:, stream:, target:, html:, attributes: "")

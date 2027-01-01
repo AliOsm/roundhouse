@@ -9,6 +9,7 @@
 //! kind as `Method`.
 
 pub mod inline_assertions;
+pub mod model_subclasses;
 
 use crate::det::HashMap;
 
@@ -425,8 +426,9 @@ pub fn lower_test_modules_with_inner_full(
     // `ActionDispatch::Cookies::CookieJar.build(request, cookies.to_hash)`.
     // Lift it the way `type_inner_class` lifts an inner stand-in's
     // return, and BEFORE the test bodies are typed against the
-    // registry. A body the typer cannot name keeps the nil default
-    // rather than gaining `untyped`; a test method is never a helper.
+    // registry. A body the typer cannot name is `untyped` on the ruby
+    // family: Spinel takes `-> nil` at its word and drops the value. The
+    // other targets keep the nil default; a test method is never a helper.
     let synthesized_per_module: Vec<crate::det::HashSet<Symbol>> = test_modules
         .iter()
         .map(|tm| {
@@ -437,8 +439,23 @@ pub fn lower_test_modules_with_inner_full(
                 .collect()
         })
         .collect();
+    // Not `-> nil` while they are being typed: a helper that ends in another's call would take that nil for its own.
+    if ruby_family {
+        for (idx, lc) in all_lcs.iter().enumerate() {
+            let Some(info) = classes.get_mut(&lc.name) else { continue };
+            for name in &synthesized_per_module[idx] {
+                if let Some(Ty::Fn(fn_ty)) = info.instance_methods.get_mut(name) {
+                    let FnTy { ret, .. } = &mut **fn_ty;
+                    *ret = std::sync::Arc::new(Ty::Untyped);
+                }
+            }
+        }
+    }
     let mut lifted_sigs_per_module = vec![false; all_lcs.len()];
-    for (idx, lc) in all_lcs.iter_mut().enumerate() {
+    // Twice: the second time a helper's call of another has the answer the first gave it.
+    let rounds = if ruby_family { 2 } else { 1 };
+    for idx in (0..rounds).flat_map(|_| 0..synthesized_per_module.len()) {
+        let lc = &mut all_lcs[idx];
         let synthesized = &synthesized_per_module[idx];
         if synthesized.is_empty() {
             continue;
@@ -449,10 +466,12 @@ pub fn lower_test_modules_with_inner_full(
                 continue;
             }
             crate::lower::typing::type_method_body(method, &classes, &empty_ivars);
-            let Some(body_ty) = method.body.ty.clone() else { continue };
-            if matches!(body_ty, Ty::Untyped | Ty::Nil) {
-                continue;
-            }
+            let body_ty = match method.body.ty.clone() {
+                Some(Ty::Nil) => continue,
+                None | Some(Ty::Untyped | Ty::Var { .. }) if ruby_family => Ty::Untyped,
+                None | Some(Ty::Untyped) => continue,
+                Some(ty) => ty,
+            };
             if let Some(Ty::Fn(fn_ty)) = &mut method.signature {
                 let FnTy { ret, .. } = &mut **fn_ty;
                 *ret = std::sync::Arc::new(body_ty);
@@ -461,7 +480,7 @@ pub fn lower_test_modules_with_inner_full(
                 lifted.push((method.name.clone(), sig.clone()));
             }
         }
-        lifted_sigs_per_module[idx] = !lifted.is_empty();
+        lifted_sigs_per_module[idx] |= !lifted.is_empty();
         if let Some(info) = classes.get_mut(&lc.name) {
             for (name, sig) in lifted {
                 info.instance_methods.insert(name, sig);

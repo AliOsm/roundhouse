@@ -171,6 +171,38 @@ module ActiveRecord
       share_lists
     end
 
+    # The values a scope gives the records built in it. Merged with what a record is given itself, it keeps both: Rails
+    # assigns the scope's first, and then the given ones in the order given (`pairs`: where a name is given twice, as a
+    # String and as a Symbol). `owner_keys` names the columns that have the owner of the list the records are built in.
+    class ScopeValues < Hash
+      attr_accessor :scope, :given, :pairs, :owner_keys
+
+      def merge(*others)
+        given = others.first
+        return super if others.length != 1 || block_given? || !given.respond_to?(:to_hash)
+        merged = ScopeValues.new.update(self)
+        merged.scope = self
+        merged.owner_keys = owner_keys
+        merged.given = []
+        given = given.to_hash
+        given.each do |name, value|
+          name = name.to_s.to_sym
+          merged.given.delete(name)
+          merged.given << name
+          merged[name] = value
+        end
+        merged.pairs = given.map { |name, value| [name.to_s.to_sym, value] } if merged.given.length != given.length
+        merged
+      end
+    end
+
+    def scope_attributes
+      return @scope_attributes if @scope_attributes.empty?
+      values = ScopeValues.new.update(@scope_attributes)
+      values.owner_keys = [@owner_key, @owner_type].compact unless list_owner.nil?
+      values
+    end
+
     def copy_scope_attributes(attrs)
       return NO_HASH if attrs.nil? || attrs.empty?
       attrs.dup
@@ -451,14 +483,14 @@ module ActiveRecord
 
     def find_by(conditions = nil, *args, **kwargs)
       if conditions.is_a?(String) || conditions.is_a?(Array)
-        return where(conditions, *args).limit(1).first
+        return where(conditions, *args).take
       end
       if conditions.nil? && !kwargs.empty?
-        return where(kwargs).limit(1).first
+        return where(kwargs).take
       end
       if conditions.is_a?(Hash)
         conds = kwargs.empty? ? conditions : conditions.merge(kwargs)
-        return where(conds).limit(1).first
+        return where(conds).take
       end
       rh_shared_find_by(conditions)
     end
@@ -472,7 +504,7 @@ module ActiveRecord
     def first_or_initialize(attrs = nil, &block)
       found = first
       return found unless found.nil?
-      rec = unheld(attrs.is_a?(Hash) ? attrs : {})
+      rec = new_in_scope(attrs.is_a?(Hash) ? attrs : {})
       yield(rec) if block_given?
       start_in_list(rec)
     end
@@ -1212,7 +1244,7 @@ module ActiveRecord
       record = first
       return record unless record.nil?
       refuse_unsaved_owner
-      created = unheld(attributes || {})
+      created = new_in_scope(attributes || {})
       yield created if block_given?
       save_in_list(created, false)
       created
@@ -1223,7 +1255,7 @@ module ActiveRecord
       record = first
       return record unless record.nil?
       refuse_unsaved_owner
-      created = unheld(attributes || {})
+      created = new_in_scope(attributes || {})
       yield created if block_given?
       save_in_list(created, true)
       created
@@ -1242,6 +1274,16 @@ module ActiveRecord
       rel.send(:rh_shared_find_each, order: order, &block)
     end
 
+    # Flatten Array arguments passed to `select` / `reselect` (e.g.
+    # `select(column_names - ["body"])`) on CRuby while keeping the shared
+    # `relation.rb` / `relation.rbs` signature strictly typed for Spinel.
+    alias_method :rh_shared_format_select_specs, :format_select_specs
+
+    def format_select_specs(specs)
+      rh_shared_format_select_specs(specs.flatten)
+    end
+    private :format_select_specs
+
     # Dynamic association joins (`joins(:card)`, `joins(card: :column)`,
     # `left_outer_joins([:column, { card: :board }])`) when the receiver's
     # model was not statically visible to `lower::scope_chain` (for example,
@@ -1254,6 +1296,8 @@ module ActiveRecord
       specs.each do |spec|
         if spec.is_a?(String)
           joins!(spec)
+        elsif defined?(Arel::Nodes::Join) && (spec.is_a?(Arel::Nodes::Join) || spec.is_a?(Arel::Nodes::SqlLiteral))
+          joins!(spec.to_sql)
         else
           frags = rh_resolve_join_spec(@model, spec, kind)
           if frags
@@ -1275,6 +1319,10 @@ module ActiveRecord
     alias_method :rh_shared_where_args!, :where_args!
 
     def where_args!(condition, args)
+      if condition.is_a?(Array) && args.empty?
+        return self if condition.empty?
+        condition, *args = condition if condition[0].is_a?(String)
+      end
       resolved = resolve_belongs_to_conditions(condition)
       prev = @__rh_cond_resolved
       @__rh_cond_resolved = true
@@ -1288,6 +1336,10 @@ module ActiveRecord
     alias_method :rh_shared_not, :not
 
     def not(condition = nil, *args)
+      if condition.is_a?(Array) && args.empty?
+        return spawn if condition.empty?
+        condition, *args = condition if condition[0].is_a?(String)
+      end
       rh_shared_not(resolve_belongs_to_conditions(condition), *args)
     end
 
@@ -1297,6 +1349,10 @@ module ActiveRecord
     alias_method :rh_shared_add_condition, :add_condition
 
     def add_condition(condition, args, negate)
+      if condition.is_a?(Array) && args.empty?
+        return false if condition.empty?
+        condition, *args = condition if condition[0].is_a?(String)
+      end
       return rh_shared_add_condition(condition, args, negate) if @__rh_cond_resolved
       resolved = resolve_belongs_to_conditions(condition)
       prev = @__rh_cond_resolved
@@ -1627,8 +1683,8 @@ module ActiveRecord
       @list_seeds = @scope_attributes
       @__assoc_owner = owner
       @__assoc_name = assoc_name
-      @__assoc_fk = fk_col
-      @__assoc_type_col = type_col
+      @owner_key = @__assoc_fk = fk_col
+      @owner_type = @__assoc_type_col = type_col
       @__assoc_type_val = type_val
       self
     end
@@ -1671,6 +1727,8 @@ module ActiveRecord
         end
         rec = @model.new(attrs)
         list_owner._own_in_list(list_name, rec)
+        # Rails reads what the new record changes here, which runs its computed defaults.
+        rec._take_late_defaults
         if @inverse_owner && @inverse_name && @inverse_owner.respond_to?(:_set_inverse_from_queries)
           @inverse_owner._set_inverse_from_queries(@inverse_name, [rec])
         elsif @__assoc_owner.respond_to?(:_set_inverse_from_queries)
@@ -1687,7 +1745,7 @@ module ActiveRecord
         end
         return rec
       end
-      rec = unheld(conditions || {})
+      rec = new_in_scope(conditions || {})
       yield rec if block
       start_in_list(rec)
     end
@@ -1700,13 +1758,13 @@ module ActiveRecord
       refuse_unsaved_owner
       # Not `build`, whose record is added before it is saved: the save runs this association's callbacks around itself.
       if @__assoc_owner && @__assoc_name && @__assoc_owner.respond_to?(:"__create_bang_#{@__assoc_name}")
-        rec = unheld(conditions || {})
+        rec = new_in_scope(conditions || {})
         yield rec if block
         save_in_list(rec, bang)
         return rec
       end
       # Not held by its owner before it is saved, where the list has no attached owner.
-      rec = @__assoc_owner && @__assoc_name ? build(conditions, &block) : unheld(conditions || {}).tap { |made| yield made if block }
+      rec = @__assoc_owner && @__assoc_name ? build(conditions, &block) : new_in_scope(conditions || {}).tap { |made| yield made if block }
       saved = false
       rec.instance_variable_set(:@__rh_creating_through_assoc, [@__assoc_owner, @__assoc_name]) if @__assoc_owner && @__assoc_name
       begin
@@ -1842,6 +1900,15 @@ module ActiveRecord
       gone = _leave_owner(to_a, :destroy)
       @__assoc_owner.instance_variable_set(:"@__held_#{@__assoc_name}", nil)
       gone
+    end
+
+    # A list may have a record not saved yet among its rows in hand, also one whose scope is SQL, which the shared method takes
+    # for no owner's.
+    alias_method :rh_shared_exists?, :exists?
+
+    def exists?(*conditions)
+      return saved_row? if conditions.empty? && @__assoc_owner && @records && !@null && @limit != 0
+      rh_shared_exists?(*conditions)
     end
 
     def _listed(records)
@@ -2093,6 +2160,10 @@ module ActiveRecord
           out.concat(tail)
         end
         out
+      else
+        if defined?(Arel::Nodes::Join) && (spec.is_a?(Arel::Nodes::Join) || spec.is_a?(Arel::Nodes::SqlLiteral))
+          [spec.to_sql]
+        end
       end
     end
 
@@ -3568,6 +3639,10 @@ module ActiveRecord
       all.find_each(start: start, finish: finish, batch_size: batch_size, error_on_ignore: error_on_ignore, order: order, &block)
     end
 
+    def self.unscope_parts(parts)
+      all.unscope_parts(parts)
+    end
+
     def self._association_class_name(name)
       needle = name.to_s
       names = _association_names
@@ -3661,9 +3736,78 @@ module ActiveRecord
       depth = Db._txn_depth
       depth > 0 && ActiveRecord::Base._txn_parent_joinable?(depth)
     end
+
+    # Rails 7.2/8's `current_transaction.open?`: true inside an open joinable
+    # transaction; false on Rails' NullTransaction (no active transaction or
+    # non-joinable test wrapper).
+    def open?
+      joinable?
+    end
   end
 
   class Base
+    unless respond_to?(:while_preventing_writes)
+      def self.__rh_pg_scopes
+        held = Fiber[:rh_pg_db_scopes]
+        held && held[0].equal?(Thread.current) ? held[1] : []
+      end
+
+      def self.__rh_pg_with_scope(role_sym, shard_sym, prevent_bool)
+        outer = Fiber[:rh_pg_db_scopes]
+        stack = __rh_pg_scopes
+        frame = [role_sym, shard_sym, prevent_bool].freeze
+        Fiber[:rh_pg_db_scopes] = [Thread.current, (stack + [frame]).freeze].freeze
+        yield
+      ensure
+        Fiber[:rh_pg_db_scopes] = outer
+      end
+
+      def self.while_preventing_writes(enabled = true, &block)
+        __rh_pg_with_scope(current_role, nil, enabled ? true : false, &block)
+      end
+
+      def self.current_preventing_writes
+        stack = __rh_pg_scopes
+        stack.empty? ? false : (stack[-1][2] == true)
+      end
+
+      def self.connected_to(role: nil, shard: nil, prevent_writes: false, &block)
+        raise ArgumentError, "must provide a `shard` and/or `role`." if role.nil? && shard.nil?
+        role_sym = role.nil? ? nil : role.to_sym
+        shard_sym = shard.nil? ? nil : shard.to_sym
+        prevent_bool = (prevent_writes ? true : false) || role_sym == :reading
+        __rh_pg_with_scope(role_sym, shard_sym, prevent_bool, &block)
+      end
+
+      def self.connected_to?(role:, shard: :default)
+        current_role == role.to_sym && current_shard == shard.to_sym
+      end
+
+      def self.current_role
+        stack = __rh_pg_scopes
+        i = stack.length - 1
+        while i >= 0
+          return stack[i][0] unless stack[i][0].nil?
+          i -= 1
+        end
+        :writing
+      end
+
+      def self.current_shard
+        stack = __rh_pg_scopes
+        i = stack.length - 1
+        while i >= 0
+          return stack[i][1] unless stack[i][1].nil?
+          i -= 1
+        end
+        :default
+      end
+
+      def self.default_shard
+        :default
+      end
+    end
+
     class RollbackCallback
       def initialize(work)
         @work = work
@@ -3704,6 +3848,327 @@ module ActiveRecord
     end
   end
 
+  if defined?(::PgConn) && !defined?(::RoundhousePgPreventWritesGuard)
+    module ::RoundhousePgPreventWritesGuard
+      TXN_VERB = /\A(?:BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT|SAVEPOINT|RELEASE|SET\s+(?:LOCAL\s+|SESSION\s+)?(?:TRANSACTION|CONSTRAINTS))\b/i
+      COMMIT_VERB = /\A(?:COMMIT|END)\b/i
+      WRITE_VERB = /\A(?:INSERT|UPDATE|DELETE|MERGE|REPLACE|TRUNCATE|CREATE|DROP|ALTER|GRANT|REVOKE|VACUUM|REINDEX|CLUSTER|REFRESH|COMMENT|LOCK|CALL|DO)\b/i
+
+      @non_txn_write_epoch = 0
+      @write_epoch_lock = Mutex.new
+
+      def self.non_txn_write_epoch
+        @write_epoch_lock.synchronize { @non_txn_write_epoch }
+      end
+
+      def self.bump_non_txn_write_epoch!
+        @write_epoch_lock.synchronize { @non_txn_write_epoch += 1 }
+      end
+
+      def self.pg_ident_start?(b)
+        (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+      end
+
+      def self.pg_ident_cont?(b)
+        pg_ident_start?(b) || (b >= 48 && b <= 57)
+      end
+
+      def self.skip_pg_dollar_quote(bytes, i)
+        len = bytes.bytesize
+        return nil unless bytes.getbyte(i) == 36
+        j = i + 1
+        if j < len && bytes.getbyte(j) == 36
+          tag_end = j + 1
+        elsif j < len && pg_ident_start?(bytes.getbyte(j))
+          j += 1
+          j += 1 while j < len && pg_ident_cont?(bytes.getbyte(j))
+          return nil unless j < len && bytes.getbyte(j) == 36
+          tag_end = j + 1
+        else
+          return nil
+        end
+        tag = bytes.byteslice(i, tag_end - i)
+        close_pos = bytes.index(tag, tag_end)
+        close_pos ? close_pos + tag.bytesize : len
+      end
+
+      def self.skip_pg_block_comment(bytes, i)
+        len = bytes.bytesize
+        depth = 1
+        i += 2
+        while i < len && depth > 0
+          b = bytes.getbyte(i)
+          if b == 47 && i + 1 < len && bytes.getbyte(i + 1) == 42
+            depth += 1
+            i += 2
+          elsif b == 42 && i + 1 < len && bytes.getbyte(i + 1) == 47
+            depth -= 1
+            i += 2
+          else
+            i += 1
+          end
+        end
+        i
+      end
+
+      def self.strip_pg_leading_trivia(sql)
+        bytes = sql.to_s.b
+        len = bytes.bytesize
+        i = 0
+        while i < len
+          b = bytes.getbyte(i)
+          if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 11
+            i += 1
+          elsif b == 45 && i + 1 < len && bytes.getbyte(i + 1) == 45
+            nl = bytes.index("\n", i + 2)
+            i = nl ? nl + 1 : len
+          elsif b == 47 && i + 1 < len && bytes.getbyte(i + 1) == 42
+            i = skip_pg_block_comment(bytes, i)
+          else
+            break
+          end
+        end
+        i == 0 ? bytes : bytes.byteslice(i, len - i)
+      end
+
+      def self.strip_pg_literals_and_comments(bytes)
+        len = bytes.bytesize
+        out = String.new(capacity: len, encoding: Encoding::ASCII_8BIT)
+        i = 0
+        prev_ident = false
+        while i < len
+          b = bytes.getbyte(i)
+          if b == 45 && i + 1 < len && bytes.getbyte(i + 1) == 45
+            nl = bytes.index("\n", i + 2)
+            i = nl ? nl + 1 : len
+            out << " "
+            prev_ident = false
+          elsif b == 47 && i + 1 < len && bytes.getbyte(i + 1) == 42
+            i = skip_pg_block_comment(bytes, i)
+            out << " "
+            prev_ident = false
+          elsif !prev_ident && (b == 69 || b == 101) && i + 1 < len && bytes.getbyte(i + 1) == 39
+            i += 2
+            while i < len
+              c = bytes.getbyte(i)
+              if c == 92
+                i += 2
+              elsif c == 39
+                if i + 1 < len && bytes.getbyte(i + 1) == 39
+                  i += 2
+                else
+                  i += 1
+                  break
+                end
+              else
+                i += 1
+              end
+            end
+            out << " "
+            prev_ident = false
+          elsif b == 39
+            i += 1
+            while i < len
+              if bytes.getbyte(i) == 39
+                if i + 1 < len && bytes.getbyte(i + 1) == 39
+                  i += 2
+                else
+                  i += 1
+                  break
+                end
+              else
+                i += 1
+              end
+            end
+            out << " "
+            prev_ident = false
+          elsif b == 34
+            i += 1
+            while i < len
+              if bytes.getbyte(i) == 34
+                if i + 1 < len && bytes.getbyte(i + 1) == 34
+                  i += 2
+                else
+                  i += 1
+                  break
+                end
+              else
+                i += 1
+              end
+            end
+            out << " "
+            prev_ident = false
+          elsif !prev_ident && b == 36 && (after = skip_pg_dollar_quote(bytes, i))
+            i = after
+            out << " "
+            prev_ident = false
+          else
+            out << b
+            prev_ident = pg_ident_cont?(b) || b == 36
+            i += 1
+          end
+        end
+        out
+      end
+
+      CTE_WRITE_VERBS = %w[INSERT UPDATE DELETE MERGE REPLACE].freeze
+
+      def self.split_top_level_statements(sanitized)
+        stmts = []
+        depth = 0
+        start = 0
+        len = sanitized.bytesize
+        i = 0
+        while i < len
+          b = sanitized.getbyte(i)
+          if b == 40 # '('
+            depth += 1
+          elsif b == 41 # ')'
+            depth -= 1 if depth > 0
+          elsif b == 59 && depth == 0 # ';'
+            stmts << sanitized.byteslice(start, i - start)
+            start = i + 1
+          end
+          i += 1
+        end
+        stmts << sanitized.byteslice(start, len - start) if start < len
+        stmts
+      end
+
+      def self.with_write_tokens?(tokens)
+        n = tokens.length
+        i = 0
+        return false unless i < n && tokens[i].upcase == "WITH"
+        i += 1
+        i += 1 if i < n && tokens[i].upcase == "RECURSIVE"
+        loop do
+          # CTE name
+          return false if i >= n
+          i += 1
+          # Optional CTE column list: (col1, col2, ...)
+          if i < n && tokens[i] == "("
+            depth = 1
+            i += 1
+            while i < n && depth > 0
+              depth += 1 if tokens[i] == "("
+              depth -= 1 if tokens[i] == ")"
+              i += 1
+            end
+          end
+          # AS [NOT] [MATERIALIZED] ( <cte_body> )
+          return false unless i < n && tokens[i].upcase == "AS"
+          i += 1
+          i += 1 if i < n && tokens[i].upcase == "NOT"
+          i += 1 if i < n && tokens[i].upcase == "MATERIALIZED"
+          return false unless i < n && tokens[i] == "("
+          body_start = i + 1
+          depth = 1
+          i += 1
+          while i < n && depth > 0
+            depth += 1 if tokens[i] == "("
+            depth -= 1 if tokens[i] == ")"
+            i += 1
+          end
+          body_end = i - 1
+          if body_start < body_end
+            first_tok = tokens[body_start].upcase
+            return true if CTE_WRITE_VERBS.include?(first_tok)
+            return true if first_tok == "WITH" && with_write_tokens?(tokens[body_start...body_end])
+          end
+          if i < n && tokens[i] == ","
+            i += 1
+            next
+          end
+          # Optional PG SEARCH / CYCLE clauses before the next CTE or main query
+          while i < n && %w[SEARCH CYCLE].include?(tokens[i].upcase)
+            i += 1
+            while i < n && tokens[i] != "," && !%w[SELECT VALUES INSERT UPDATE DELETE MERGE REPLACE WITH].include?(tokens[i].upcase)
+              if tokens[i] == "("
+                depth = 1
+                i += 1
+                while i < n && depth > 0
+                  depth += 1 if tokens[i] == "("
+                  depth -= 1 if tokens[i] == ")"
+                  i += 1
+                end
+              else
+                i += 1
+              end
+            end
+          end
+          if i < n && tokens[i] == ","
+            i += 1
+            next
+          end
+          # Main statement verb after the last CTE
+          return false if i >= n
+          main_verb = tokens[i].upcase
+          return true if CTE_WRITE_VERBS.include?(main_verb)
+          return with_write_tokens?(tokens[i..]) if main_verb == "WITH"
+          return false
+        end
+      end
+
+      def self.write_statement?(stmt)
+        s = stmt.lstrip
+        return false if s.empty? || s.match?(TXN_VERB)
+        return true if s.match?(WRITE_VERB)
+        return s.match?(/\ACOPY\b.*\bFROM\b/im) if s.match?(/\ACOPY\b/i)
+        return false unless s.match?(/\AWITH\b/i)
+        tokens = s.scan(/[(),]|[[:alnum:]_$]+/)
+        with_write_tokens?(tokens)
+      end
+
+      def self.write_sql?(sql)
+        return false if sql.is_a?(String) && sql.start_with?("SELECT ") && !sql.include?(";")
+        sanitized = strip_pg_literals_and_comments(sql.to_s.b)
+        split_top_level_statements(sanitized).any? { |stmt| write_statement?(stmt) }
+      end
+
+      def self.note_committed_write!(sql, conn)
+        return unless conn.status == PG::PQTRANS_IDLE
+        if sql.is_a?(String) && sql.start_with?("SELECT ", "ROLLBACK", "BEGIN", "SAVEPOINT", "RELEASE", "SET ") && !sql.include?(";")
+          return
+        end
+        sanitized = strip_pg_literals_and_comments(sql.to_s.b)
+        changed = split_top_level_statements(sanitized).any? do |stmt|
+          s = stmt.lstrip
+          !s.empty? && (s.match?(COMMIT_VERB) || write_statement?(s))
+        end
+        bump_non_txn_write_epoch! if changed
+      end
+
+      def self.check!(sql)
+        if ActiveRecord::Base.current_preventing_writes && write_sql?(sql)
+          raise ActiveRecord::ReadOnlyError, "Write query attempted while in readonly mode: #{sql}"
+        end
+      end
+
+      def simple(sql)
+        ::RoundhousePgPreventWritesGuard.check!(sql)
+        begin
+          super
+        ensure
+          ::RoundhousePgPreventWritesGuard.note_committed_write!(sql, self)
+        end
+      end
+
+      def run(st)
+        ::RoundhousePgPreventWritesGuard.check!(st.sql) if st.respond_to?(:sql)
+        begin
+          super
+        ensure
+          ::RoundhousePgPreventWritesGuard.note_committed_write!(st.sql, self) if st.respond_to?(:sql)
+        end
+      end
+    end
+    ::PgConn.prepend(::RoundhousePgPreventWritesGuard)
+    if defined?(::Db) && !::Db.respond_to?(:_non_txn_write_epoch)
+      ::Db.define_singleton_method(:_non_txn_write_epoch) do
+        ::RoundhousePgPreventWritesGuard.non_txn_write_epoch
+      end
+    end
+  end
   class Connection
     ForeignKeyDefinition = Struct.new(:from_table, :to_table, :column, :primary_key, :on_delete, :on_update) unless const_defined?(:ForeignKeyDefinition)
 

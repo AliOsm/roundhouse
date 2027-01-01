@@ -25,13 +25,14 @@ use super::{class_const, fn_sig, seq, ErrorsReaders};
 pub(super) fn push_validate_method(
     methods: &mut Vec<MethodDef>,
     model: &Model,
+    models: &[Model],
     errors_readers: ErrorsReaders,
     runtime_relation: super::RuntimeRelation,
     primary_key: &Symbol,
     table: Option<&crate::schema::Table>,
     schema: &crate::schema::Schema,
 ) {
-    let model_msgs = Messages(Some(model), None, None);
+    let model_msgs = Messages(Some(model), None, None, None, None);
     let mut stmts: Vec<Expr> = Vec::new();
     // The strict targets' uniqueness probes (`adapter_emit::uniqueness`),
     // added beside `validate`, which calls them.
@@ -77,7 +78,7 @@ pub(super) fn push_validate_method(
         match item {
             crate::dialect::ModelBodyItem::Validation { validation: v, .. } => {
                 // The validation's own `message:` replaces every error's default.
-                let msgs = Messages(Some(model), v.message.as_deref(), v.message_key.as_ref().map(|s| s.as_str()));
+                let msgs = Messages(Some(model), v.message.as_deref(), v.message_key.as_ref().map(|s| s.as_str()), v.message_proc.as_ref(), v.strict.as_deref());
                 // Column type from the model's attributes row (when present).
                 // Lets the per-rule generator skip dead `is_a?(Array)` branches
                 // for fields the schema declares as `Str` — tsc narrows
@@ -439,8 +440,13 @@ pub(super) fn push_validate_method(
                             classes: polymorphic_targets.iter().map(|t| t.0.as_str().to_string()).collect(),
                         }
                     };
+                    // A stored zero is a valid key when the slot can hold nil.
+                    let nil_slot = held.as_ref().or_else(|| {
+                        (!*polymorphic && super::associations::nullable_integer_key(table, foreign_key))
+                            .then_some(foreign_key)
+                    });
                     let mut check =
-                        inline_belongs_to_check(model_msgs, name, foreign_key, held.as_ref(), source);
+                        inline_belongs_to_check(model_msgs, name, foreign_key, nil_slot, source);
                     let by_key = imported.then(|| {
                         let mut message = model_msgs.error(foreign_key.as_str(), "required", &Default::default());
                         message.kind = "blank".to_string();
@@ -517,7 +523,7 @@ pub(super) fn push_validate_method(
     // synthesize the same pair here. Skipped when the source defines
     // either name itself.
     if model.parent.is_none() {
-        push_active_model_validation_surface(methods, model, errors_readers);
+        push_active_model_validation_surface(methods, model, models, errors_readers);
         // `ActiveModel::Validations` extends the class with `ActiveModel::Naming`. The ruby family's only, as a table's model has it.
         if runtime_relation == super::RuntimeRelation::Present
             && !model.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "model_name")
@@ -541,7 +547,7 @@ pub(super) fn push_validate_method(
 fn secure_password_checks(model: &Model, attr: &Symbol) -> Vec<Expr> {
     let mut out = Vec::new();
     let human = model.human_attribute_name(attr.as_str());
-    let msgs = Messages(Some(model), None, None);
+    let msgs = Messages(Some(model), None, None, None, None);
     let plain = ivar(attr);
     let digest = ivar(&crate::lower::secure_password::digest_column(model, attr));
     let confirmation = ivar(&Symbol::from(format!("{}_confirmation", attr.as_str())));
@@ -808,6 +814,22 @@ fn throws(model: &Model) -> bool {
     })
 }
 
+/// The models under `model`, at any depth.
+fn descendants<'a>(models: &'a [Model], model: &Model) -> Vec<&'a Model> {
+    let mut found: Vec<&Model> = Vec::new();
+    loop {
+        let more: Vec<&Model> = models
+            .iter()
+            .filter(|m| m.parent.as_ref().is_some_and(|p| *p == model.name || found.iter().any(|f| f.name == *p)))
+            .filter(|m| !found.iter().any(|f| f.name == m.name))
+            .collect();
+        if more.is_empty() {
+            return found;
+        }
+        found.extend(more);
+    }
+}
+
 /// Whether the model body declares `hook`, a method's name or a block: `push_callback_methods` writes either as a method
 /// named after the hook.
 fn declares_validation_hook(model: &Model, hook: crate::dialect::CallbackHook, name: &str) -> bool {
@@ -822,7 +844,7 @@ fn declares_validation_hook(model: &Model, hook: crate::dialect::CallbackHook, n
 
 /// `valid?` + `errors` mirroring the runtime Base implementations,
 /// for `include ActiveModel::Validations` classes with no superclass.
-fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Model, errors_readers: ErrorsReaders) {
+fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Model, models: &[Model], errors_readers: ErrorsReaders) {
     let defines = |name: &str| {
         model.body.iter().any(|item| matches!(
             item,
@@ -954,9 +976,19 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
         // Ahead of the hook, as in Rails: an error it adds stands beside the validations'.
         try_stmts.push(reset("errors"));
         try_stmts.push(reset("error_details"));
-        if declares_validation_hook(model, crate::dialect::CallbackHook::BeforeValidation, "before_validation") {
+        // Not this class's callbacks alone: a subclass inherits this `valid?`, and its own are run by it.
+        let family = descendants(models, model);
+        let mut declared = |hook: crate::dialect::CallbackHook, name: &str| {
+            let own = declares_validation_hook(model, hook, name);
+            let below = family.iter().any(|m| declares_validation_hook(m, hook, name));
+            if below && !own && !defines_instance(name) {
+                super::markers::fold_into_or_push(methods, model, name, super::nil_lit());
+            }
+            own || below
+        };
+        if declared(crate::dialect::CallbackHook::BeforeValidation, "before_validation") {
             // The halt only where the class throws one: no strict target has `catch`.
-            match throws(model).then(halting_before_validation).flatten() {
+            match std::iter::once(model).chain(family.iter().copied()).any(throws).then(halting_before_validation).flatten() {
                 Some(halting) => try_stmts.push(halting),
                 None => try_stmts.push(run_hook("before_validation")),
             }
@@ -983,7 +1015,7 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
                 },
             ),
         ]);
-        if declares_validation_hook(model, crate::dialect::CallbackHook::AfterValidation, "after_validation") {
+        if declared(crate::dialect::CallbackHook::AfterValidation, "after_validation") {
             // Rails answers what the validations found, not what the callback adds to `errors`.
             let found = try_stmts.pop().expect("the answer");
             let name = Symbol::from("__validations_passed");
@@ -2266,7 +2298,7 @@ fn inline_belongs_to_check(
     msgs: Messages,
     assoc_name: &Symbol,
     foreign_key: &Symbol,
-    held: Option<&Symbol>,
+    nil_slot: Option<&Symbol>,
     source: PresenceSource,
 ) -> Expr {
     let fk_ivar = ivar(foreign_key);
@@ -2285,8 +2317,8 @@ fn inline_belongs_to_check(
     let mut message = msgs.error(assoc_name.as_str(), "required", &Default::default());
     message.kind = "blank".to_string();
     let push_err = errors_push(assoc_name.as_str(), message);
-    // A held key's slot is nil until assigned, so it needs no 0 sentinel.
-    let unset = match held {
+    // Held and nullable integer slots both distinguish nil from zero.
+    let unset = match nil_slot {
         Some(storage) => send(ivar(storage), "nil?", vec![]),
         None => bool_op(BoolOpKind::Or, nil_check, zero_check),
     };
@@ -2442,10 +2474,28 @@ fn read_parsed_number(expr: &mut Expr, attr: &Symbol) {
     {
         return read_parsed_number(else_branch, attr);
     }
+    whole_bound(expr, attr);
     expr.node.for_each_child_mut(&mut |c| read_parsed_number(c, attr));
     if matches!(&*expr.node, ExprNode::Ivar { name } if name == attr) {
         let support = class_const(&ClassId(Symbol::from("ActiveSupport")));
         *expr = send(support, "numericality_number", vec![nil(), ivar(attr)]);
+    }
+}
+
+/// A whole bound `@attr` is compared with is an Integer again (`1`, not `1.0`), for the parsed number that takes the
+/// place of `@attr`: a Rational is compared with it exactly.
+pub(crate) fn whole_bound(expr: &mut Expr, attr: &Symbol) {
+    if let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *expr.node
+        && matches!(&*recv.node, ExprNode::Ivar { name } if name == attr)
+        && matches!(method.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=")
+        && let [bound] = args.as_mut_slice()
+        && let ExprNode::Lit { value } = &mut *bound.node
+        && let Literal::Float { value: float } = value
+        && *float == float.trunc()
+        && float.abs() < 9_007_199_254_740_992.0
+    {
+        *value = Literal::Int { value: *float as i64 };
+        bound.ty = Some(Ty::Int);
     }
 }
 
@@ -3612,7 +3662,13 @@ fn strip_persisted_context_fallback(expr: &Expr) -> Expr {
 #[derive(Clone, Copy, Default)]
 /// The second field is a validation's own `message:` String, used in
 /// place of each error's default (see [`Messages::error`]).
-pub(crate) struct Messages<'a>(pub(crate) Option<&'a Model>, pub(crate) Option<&'a str>, pub(crate) Option<&'a str>);
+/// The last is a Proc `message:`'s body, which stands where the String would.
+pub(crate) struct Messages<'a>(pub(crate) Option<&'a Model>, pub(crate) Option<&'a str>, pub(crate) Option<&'a str>, pub(crate) Option<&'a Expr>, pub(crate) Option<&'a [Symbol]>);
+
+/// Holds a Proc `message:`'s place while the text around it is worked out.
+const PROC_TEXT: &str = "\u{1}message\u{1}";
+/// The local the texts read it from: Rails calls the Proc once for a read of the errors.
+const PROC_LOCAL: &str = "__message";
 
 use crate::i18n::ErrorOpts;
 
@@ -3623,7 +3679,8 @@ impl Messages<'_> {
         // validation's own `message:`, which the lookup uses after a
         // model-specific translation, as Rails' `generate_message` does.
         let overridden;
-        let (opts, lookup_kind) = match (self.1, self.2, &opts.message) {
+        let own = self.1.or(self.3.map(|_| PROC_TEXT));
+        let (opts, lookup_kind) = match (own, self.2, &opts.message) {
             (_, _, Some(_)) => (opts, kind),
             (Some(message), _, None) => {
                 overridden = ErrorOpts { message: Some(message.to_string()), ..opts.clone() };
@@ -3634,15 +3691,26 @@ impl Messages<'_> {
         };
         let default = crate::i18n::ModelI18n::default();
         let i18n = self.0.map(|m| &m.i18n).unwrap_or(&default);
+        let bare = i18n.error(attr, lookup_kind, opts);
+        // Not a message of the locale files for this very model and attribute, which wins over the Proc.
+        let proc = self.3.filter(|_| bare.iter().any(|p| matches!(p, crate::i18n::Part::Text(text) if text.contains(PROC_TEXT))));
         let parts = |p| value_parts_expr(p, attr);
         Message {
+            proc: proc.cloned(),
             full: parts(i18n.full_error(attr, lookup_kind, opts)),
             kind: kind.to_string(),
-            bare: parts(i18n.error(attr, lookup_kind, opts)),
+            bare: parts(bare),
             // The others carry `count:`, `value:` or `attribute:` beside the type in Rails' `details`.
             optionless: matches!(kind, "blank" | "present" | "required" | "accepted" | "password_too_long"),
+            strict: self.4.map(<[Symbol]>::to_vec),
         }
     }
+}
+
+fn proc_local() -> Expr {
+    let mut local = Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(PROC_LOCAL) });
+    local.ty = Some(Ty::Str);
+    local
 }
 
 /// A message's parts as one String expression, `%{value}` read as
@@ -3650,6 +3718,26 @@ impl Messages<'_> {
 /// target, where a nullable field's bare read is an `Option` a strict
 /// target can't interpolate.
 fn value_parts_expr(parts: Vec<crate::i18n::Part>, attr: &str) -> Expr {
+    if parts.iter().any(|p| matches!(p, crate::i18n::Part::Text(text) if text.contains(PROC_TEXT))) {
+        let local = || proc_local();
+        if matches!(parts.as_slice(), [crate::i18n::Part::Text(text)] if text == PROC_TEXT) {
+            return local();
+        }
+        let mut pieces = Vec::new();
+        for part in parts {
+            // Not `%{value}` beside it: only `errors.format` stands around the Proc's text, and it names none.
+            let crate::i18n::Part::Text(text) = part else { continue };
+            for (i, text) in text.split(PROC_TEXT).enumerate() {
+                if i > 0 {
+                    pieces.push(crate::expr::InterpPart::Expr { expr: local() });
+                }
+                if !text.is_empty() {
+                    pieces.push(crate::expr::InterpPart::Text { value: text.to_string() });
+                }
+            }
+        }
+        return Expr::new(Span::synthetic(), ExprNode::StringInterp { parts: pieces });
+    }
     if !parts.iter().any(|p| matches!(p, crate::i18n::Part::Value)) {
         return crate::lower::errors_add::parts_expr(Span::synthetic(), parts, None, attr);
     }
@@ -3673,10 +3761,14 @@ fn value_parts_expr(parts: Vec<crate::i18n::Part>, attr: &str) -> Expr {
 }
 
 pub(crate) struct Message {
+    /// What [`PROC_LOCAL`] holds in the two texts.
+    proc: Option<Expr>,
     full: Expr,
     kind: String,
     bare: Expr,
     optionless: bool,
+    /// The class a `strict:` rule raises in place of recording the error.
+    strict: Option<Vec<Symbol>>,
 }
 
 // ── IR helpers ────────────────────────────────────────────────
@@ -3786,7 +3878,16 @@ fn errors_push(attribute: &str, msg: Message) -> Expr {
         },
     );
     let kind = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: msg.kind } });
-    crate::lower::errors_add::attributed_push(send(errors_call, "<<", vec![msg.full]), None, attribute, kind, true, msg.optionless, msg.bare, Span::synthetic())
+    let push = match msg.strict {
+        Some(path) => {
+            let class = Expr::new(Span::synthetic(), ExprNode::Const { path });
+            Expr::new(Span::synthetic(), ExprNode::Raise { value: send(class, "new", vec![msg.full]) })
+        }
+        None => crate::lower::errors_add::attributed_push(send(errors_call, "<<", vec![msg.full]), None, attribute, kind, true, msg.optionless, msg.bare, Span::synthetic()),
+    };
+    let Some(proc) = msg.proc else { return push };
+    let target = crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from(PROC_LOCAL) };
+    seq(vec![Expr::new(Span::synthetic(), ExprNode::Assign { target, value: proc }), push])
 }
 
 fn if_with_nil_else(cond: Expr, then_branch: Expr) -> Expr {

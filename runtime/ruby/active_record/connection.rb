@@ -230,6 +230,11 @@ module ActiveRecord
     def after_commit(work)
       ActiveRecord::Base._after_commit(work)
     end
+
+    def open?
+      depth = Db._txn_depth
+      depth > 0 && ActiveRecord::Base._txn_parent_joinable?(depth)
+    end
   end
 
   class EnlistedRecord
@@ -751,7 +756,7 @@ module ActiveRecord
 
     def create_or_find_by(conditions, &block)
       refuse_unsaved_owner
-      created = unheld(conditions)
+      created = new_in_scope(conditions)
       begin
         model.transaction(requires_new: true) do
           yield created if block_given?
@@ -766,7 +771,7 @@ module ActiveRecord
 
     def create_or_find_by!(conditions, &block)
       refuse_unsaved_owner
-      created = unheld(conditions)
+      created = new_in_scope(conditions)
       begin
         model.transaction(requires_new: true) do
           yield created if block_given?
@@ -829,6 +834,34 @@ module ActiveRecord
       self
     end
 
+    # A model with an `attr_readonly` answers its own list (`ingest::attr_readonly`).
+    def self.readonly_attributes
+      none = [""]
+      none.pop
+      none
+    end
+
+    def self.readonly_attribute?(name)
+      readonly_attributes.include?(name)
+    end
+
+    def _readonly_attributes?
+      false
+    end
+
+    # What the writer of an `attr_readonly` column starts with (`lower::readonly_attributes`).
+    def _assigned_readonly(name)
+      raise ReadonlyAttributeError.new(name) unless new_record? || @__taking_row == true
+      nil
+    end
+
+    # Rails checks `update_column` and its kin apart from an assignment, ahead of it and with another error.
+    def _verify_readonly_attribute(name)
+      column = self.class._resolve_attribute_alias(name)
+      raise ActiveRecordError.new("#{column} is marked as readonly") if self.class.readonly_attribute?(column)
+      nil
+    end
+
     def _raise_readonly_record_error
       raise ReadOnlyRecord.new("#{self.class.name} is marked as readonly")
     end
@@ -859,6 +892,25 @@ module ActiveRecord
     # A name `new` or `update` was given and does not read itself.
     def _assign_unlisted_attribute(name, value)
       _assign_mass_attribute(name.to_s, value)
+      nil
+    end
+
+    # What `new` or `update` was given with the names as Symbols: of a name given as a String too the last stands, in its
+    # own place. The CRuby overlay's keeps both.
+    def _given_by_symbol(attrs)
+      return attrs unless attrs.is_a?(Hash)
+      given = {}
+      attrs.each do |name, value|
+        key = name.to_s.to_sym
+        given.delete(key)
+        given[key] = value
+      end
+      given
+    end
+
+    # Each name `new` was given, in turn, with the Hash that has its value.
+    def _each_attribute_given(attrs)
+      attrs.each { |name, _value| yield name, attrs }
       nil
     end
 
@@ -2124,6 +2176,7 @@ module ActiveRecord
       _raise_readonly_record_error if readonly?
       _enlist_direct_write
       key = name.to_s
+      _verify_readonly_attribute(key) if _readonly_attributes?
       _note_lock unless self.class._lock_column == ""
       self[key.to_sym] = _direct_write_value(key, value)
       @__write_only = [key]
@@ -2215,6 +2268,7 @@ module ActiveRecord
       raise ActiveRecordError, "cannot update a new record" if new_record?
       raise ActiveRecordError, "cannot update a destroyed record" if destroyed?
       _raise_readonly_record_error if readonly?
+      attributes.each { |name, _value| _verify_readonly_attribute(name.to_s) } if _readonly_attributes?
       _enlist_direct_write
       names = [""]
       names.pop
@@ -2779,11 +2833,9 @@ module ActiveRecord
       all.without(*records)
     end
 
-    # `User.take` — the Rails 8 authentication generator's tests set up
-    # with it (`setup { @user = User.take }`), so the Rails Guides store
-    # reaches here. Same row as `first` under SQLite; see Relation#take.
+    # Like Relation#take, leave the order to the database.
     def self.take
-      ActiveRecord::Relation.new(self).first
+      ActiveRecord::Relation.new(self).take
     end
 
     # The Relation load path's Hash fallback for a hand-written model
@@ -3003,8 +3055,30 @@ module ActiveRecord
     # would break exactly the sites that reach for it. Enters save's
     # extracted post-validation half directly.
     def update_attribute(name, value)
+      _verify_readonly_attribute(name.to_s) if _readonly_attributes?
       _assign_mass_attribute(name.to_s, value)
       save_after_validation
+    end
+
+    # `update_attribute`, raising where a callback halts the save. nil where one raises `ActiveRecord::Rollback`, which
+    # the transaction takes.
+    def update_attribute!(name, value)
+      _assign_mass_attribute(name.to_s, value)
+      @_save_halted = false
+      saved = false
+      refused = false
+      begin
+        self.class.transaction do
+          _autosave_belongs_to
+          saved = create_or_update
+          refused = !saved
+          raise ActiveRecord::Rollback unless saved
+        end
+      ensure
+        _take_late_defaults unless saved
+      end
+      raise RecordNotSaved.new("Failed to save the record", self) if refused
+      saved ? true : nil
     end
 
     # Rails' `save` runs inside a transaction (`with_transaction_
@@ -3019,18 +3093,24 @@ module ActiveRecord
     def save(validate: true, context: nil)
       status = false
       @_save_halted = false
-      self.class.transaction do
-        begin
-          # Ahead of valid?, as base.rb's save explains.
-          _autosave_belongs_to
-          ok = validate ? (context.nil? ? valid? : valid?(context)) : true
-          status = ok ? create_or_update : false
-        rescue ActiveRecord::RecordInvalid
-          # Rails' save answers false for a RecordInvalid raised inside its transaction (an associated record's save
-          # after the owner's), rolled back. Not one an after_commit raises: the transaction has committed by then.
-          status = false
+      begin
+        self.class.transaction do
+          begin
+            # Ahead of valid?, as base.rb's save explains.
+            _autosave_belongs_to
+            ok = validate ? (context.nil? ? valid? : valid?(context)) : true
+            status = ok ? create_or_update : false
+          rescue ActiveRecord::RecordInvalid
+            # Rails' save answers false for a RecordInvalid raised inside its transaction (an associated record's save
+            # after the owner's), rolled back. Not one an after_commit raises: the transaction has committed by then.
+            status = false
+          end
+          raise ActiveRecord::Rollback unless status
         end
-        raise ActiveRecord::Rollback unless status
+      ensure
+        # Rails puts the attributes back as they were, which runs the defaults still waiting, where a callback raises
+        # too: after the rollback, which would undo what a default writes.
+        _take_late_defaults unless status
       end
       status
     end
@@ -3095,13 +3175,18 @@ module ActiveRecord
     def save_after_validation
       status = false
       @_save_halted = false
-      self.class.transaction do
-        begin
-          status = create_or_update
-        rescue ActiveRecord::RecordInvalid
-          status = false
+      begin
+        self.class.transaction do
+          begin
+            _autosave_belongs_to
+            status = create_or_update
+          rescue ActiveRecord::RecordInvalid
+            status = false
+          end
+          raise ActiveRecord::Rollback unless status
         end
-        raise ActiveRecord::Rollback unless status
+      ensure
+        _take_late_defaults unless status
       end
       status
     end
@@ -3113,9 +3198,14 @@ module ActiveRecord
     def save_after_validation!
       @_save_halted = false
       status = false
-      self.class.transaction do
-        status = create_or_update
-        raise ActiveRecord::Rollback unless status
+      begin
+        self.class.transaction do
+          _autosave_belongs_to
+          status = create_or_update
+          raise ActiveRecord::Rollback unless status
+        end
+      ensure
+        _take_late_defaults unless status
       end
       raise RecordNotSaved.new("Failed to save the record", self) unless status
       self
@@ -3154,7 +3244,7 @@ module ActiveRecord
         # Rails stamps `updated_at` only when the save writes something
         # (`should_record_timestamps?`), and with nothing pending the
         # UPDATE itself is skipped.
-        fill_timestamps(false) if stamps_timestamps? && changed?
+        fill_timestamps(false) if stamps_timestamps? && has_changes_to_save?
         _adapter_update
         _enlist_write(1)
         __track_saved_changes(was_new)
@@ -3351,7 +3441,14 @@ module ActiveRecord
         yield
         done = true
       end
+      _around_exits unless done
       !done
+    end
+
+    # A model with an `around_save` and the like (`ingest::around_callbacks`): what follows the `yield` of each one the
+    # save had entered, which Rails runs when a later callback stops it too.
+    def _around_exits
+      nil
     end
 
     # Records a `dependent: :restrict_with_error` message on `:base`.
@@ -3375,6 +3472,8 @@ module ActiveRecord
     # guards its index rewrite because boosts touch the message). The
     # bodies are base.rb's, restated for the transaction.
     def touch
+      # Not a child's touch: Rails passes over a parent that is not there.
+      _raise_unless_touchable unless @__touch_unnoted
       _raise_readonly_record_error if readonly?
       pending = changes_to_save["updated_at"]
       before = pending.nil? ? attributes["updated_at"] : pending[0]
@@ -3392,12 +3491,38 @@ module ActiveRecord
       true
     end
 
+    def _raise_unless_touchable
+      return nil if persisted?
+      raise ActiveRecordError, "Cannot touch on a new or destroyed record object. Consider using persisted?, new_record?, or destroyed? before touching."
+    end
+
+    # `touch(*names, time:)`: each column and `updated_at`, at one time; nil is now.
+    def touch_at(names, time)
+      _raise_unless_touchable
+      _raise_readonly_record_error if readonly?
+      stamp = time.nil? ? ActiveSupport.db_now : ActiveSupport.cast_db_time(time).to_s
+      columns = names.flatten.map { |name| self.class._resolve_attribute_alias(name.to_s) }
+      columns.each do |name|
+        known = self.class.schema_columns.any? { |column| column.to_s == name }
+        raise ActiveModel::MissingAttributeError, "can't write unknown attribute `#{name}`" unless known
+        self[name] = stamp
+      end
+      @__touch_time = stamp
+      touch_written(columns)
+    ensure
+      @__touch_time = nil
+    end
+
     # Not every pending column: `names` and `updated_at` alone, as Rails' touch writes. Another change stays pending.
     def touch_written(names)
       _raise_readonly_record_error if readonly?
       self.class.transaction do
         _enlist_direct_write
         fill_timestamps(false)
+        at = @__touch_time
+        # Not left for `touch_at` to clear: an after_touch callback that touches again is at a time of its own.
+        @__touch_time = nil
+        self[:updated_at] = at if !at.nil? && self.class.schema_columns.include?(:updated_at)
         lock = self.class._lock_column
         written = names.map { |name| self.class._resolve_attribute_alias(name) }
         written.push("updated_at") if self.class.schema_columns.include?(:updated_at) && !written.include?("updated_at")
@@ -3535,6 +3660,39 @@ module ActiveRecord
         touched << record
         record._touch_unnoted
       end
+      _run_before_commits_from(from)
+      nil
+    end
+
+    # Rails' `before_commit`, still inside the transaction: once for each record it wrote that has one, told what
+    # happened to it as the commit callbacks are. What one of them writes joins the transaction and is not gone through
+    # again. A `throw :abort` ends that record's, and an exception the whole transaction.
+    def self._run_before_commits_from(from)
+      waiting = []
+      i = from
+      while i < Db._txn_records.length
+        entry = Db._txn_records[i]
+        i += 1
+        next if entry.kind > 2 || !entry.record._before_commits?
+        waiting << entry.record unless waiting.any? { |other| other.equal?(entry.record) }
+      end
+      waiting.each do |record|
+        kind = -1
+        Db._txn_records.each do |other|
+          next if other.kind > 2 || !other.record.equal?(record)
+          kind = other.kind if kind == -1 || other.kind == 2 || (other.kind == 0 && kind == 1)
+        end
+        record._halted_by_abort { record._before_commit(kind) }
+      end
+      nil
+    end
+
+    # A model with a `before_commit` answers both itself (`ingest::before_commit`).
+    def _before_commits?
+      false
+    end
+
+    def _before_commit(_kind)
       nil
     end
 
@@ -3557,6 +3715,8 @@ module ActiveRecord
     # share this `Db` walk; only the callback kind differs.
     def _enlist_or_run(kind)
       if Db._txn_depth == 0
+        # Beneath a transaction the app opened on the raw connection, whose COMMIT is not seen here.
+        _halted_by_abort { _before_commit(kind) } if _before_commits?
         _run_commit_callbacks(kind)
       else
         Db._txn_records << ActiveRecord::EnlistedRecord.new(self, kind)
@@ -3861,6 +4021,11 @@ module ActiveRecord
       nil
     end
 
+    # A model with an `attribute` default run at its first read defines its own: each not run yet, run now.
+    def _take_late_defaults
+      nil
+    end
+
     # A model with an hstore column defines its own: once saved, a value set in place reads as the row has it.
     def _reread_held_columns
       nil
@@ -3950,6 +4115,10 @@ module ActiveRecord
     # What `saved_change_to_id?(from: nil)` asks (`lower::dirty_predicate_kwargs`): nil after the save that gave the id.
     def id_previously_was
       id_previously_changed? ? nil : id
+    end
+
+    def saved_change_to_id
+      saved_changes["id"]
     end
 
     def has_attribute?(name)
@@ -4089,9 +4258,15 @@ module ActiveRecord
     # that this record has not changed, written through the column
     # indexer, as Rails' `_write_attribute(name, record[name])` writes it.
     def _take_unchanged_attributes(row)
-      row.attributes.each do |name, value|
-        next if attribute_changed?(name)
-        self[name.to_sym] = value
+      # The row's values, which an `attr_readonly` column takes as well.
+      @__taking_row = true if _readonly_attributes?
+      begin
+        row.attributes.each do |name, value|
+          next if attribute_changed?(name)
+          self[name.to_sym] = value
+        end
+      ensure
+        @__taking_row = false if _readonly_attributes?
       end
       self
     end
@@ -4113,6 +4288,8 @@ module ActiveRecord
       return only unless only.nil?
       return attributes.keys if _dirty_baseline.nil?
       columns = changes_to_save.keys
+      # `record["alias"] = value` gets past the guard on an `attr_readonly` column in Rails too, and the UPDATE leaves it out.
+      columns -= self.class.readonly_attributes if _readonly_attributes?
       wrote = @__unloaded_writes
       return columns if wrote.nil?
       wrote.each { |name| columns.push(name) unless columns.include?(name) }

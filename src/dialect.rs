@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::effect::EffectSet;
-use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol, TableRef};
 use crate::span::Span;
 use crate::ty::{FnTy, Row, Ty};
@@ -123,6 +123,11 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub attribute_defaults: IndexMap<Symbol, crate::expr::Expr>,
 
+    /// The columns a subclass gives a default that is not a literal (`lower::sti_subclass_callbacks`): run at the first
+    /// read, which is the model's own method (`lower::model_to_library::late_defaults`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub subclass_late_defaults: std::collections::BTreeSet<Symbol>,
+
     /// The association a subclass declares with a `dependent:` (`ingest::sti_validations`), and the test its records pass:
     /// the model has it for all, but another's row of the same number is not the record's to destroy.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
@@ -157,6 +162,10 @@ pub struct Model {
     /// before 7.1, or it sets `active_record.run_after_transaction_callbacks_in_order_defined = false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub commit_callbacks_reversed: bool,
+    /// The classes the app keeps quiet with `suppressing_turbo_broadcasts`, stamped after analysis by
+    /// `lower::broadcast_calls::suppress`; the lowering of a broadcast asks before it sends for one of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressed_broadcasts: Vec<ClassId>,
 
     /// `serialize … coder: Const` paths that resolve to a program class with its own `load` and `dump` (stamped by
     /// `lower::serialize::stamp_singleton_coders` at the end of ingest). Only these are claimed as coder classes.
@@ -181,7 +190,8 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub select_aliases: Vec<SelectAlias>,
 
-    /// Spans of the class-body calls `ingest::class_macros` refused and reported itself.
+    /// Spans of the class-body statements another pass answered for: one `ingest::class_macros` refused and reported
+    /// itself, a local `ingest::paperclip` wrote out where it was read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_class_macros: Vec<crate::span::Span>,
 
@@ -199,6 +209,13 @@ pub struct Model {
 }
 
 impl Model {
+    /// The name a constant one of the model's body statements writes has as a class: `Ticket::Outcome`.
+    pub fn constant_as_class(&self, item: &ModelBodyItem) -> Option<ClassId> {
+        let ModelBodyItem::Unknown { expr, .. } = item else { return None };
+        let (constant, _) = crate::class_body::constant_of(expr)?;
+        Some(ClassId(Symbol::from(format!("{}::{}", self.name.0.as_str(), constant.as_str()))))
+    }
+
     /// Validation execution order: each prepended callback goes ahead of earlier ones.
     pub fn validation_order(&self) -> impl Iterator<Item = &ModelBodyItem> {
         let prepended = |item: &&ModelBodyItem| matches!(item, ModelBodyItem::Validation { validation, .. } if validation.prepend);
@@ -842,6 +859,12 @@ pub struct Validation {
     /// writes the text into `message`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_translation: Option<String>,
+    /// What a `message:` Proc answers (`proc { I18n.t("taken") }`), its record parameter read as `self`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_proc: Option<Expr>,
+    /// `strict:`: the class a failed rule raises with the full message, in place of recording the error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<Vec<Symbol>>,
 }
 
 /// Inclusive or exclusive numeric range from `inclusion: { in: 1..3 }`.
@@ -1428,6 +1451,10 @@ pub struct LibraryClass {
     /// and a module never does, so `Mod[X]` on one stays a `[]` send.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_sorbet_generic: bool,
+    /// True when the class or module included an `ActionView::Helpers::*`
+    /// marker module that ingest drops from `includes`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub includes_view_helpers: bool,
 }
 
 impl LibraryClass {
@@ -1446,6 +1473,7 @@ impl LibraryClass {
             origin: None,
             conditional_definitions: Vec::new(),
             is_sorbet_generic: false,
+            includes_view_helpers: false,
         }
     }
 
@@ -1792,23 +1820,13 @@ impl LibraryClass {
         }).map(|call| call.span)
     }
 
-    /// Direct source `@ivar` / compound `@ivar` writes — the shapes that
+    /// Source statements that touch an `@ivar` (`touches_class_ivar`), which
     /// need source-ordered emission. Synthetic `mattr_*` / `cattr_*` `@@`
     /// seeds and other framework initialization stay on the partitioned
     /// path.
     pub fn has_source_ivar_initializers(&self) -> bool {
         self.ran.variables().any(|expr| {
-            !expr.span.is_synthetic()
-                && matches!(
-                    &*expr.node,
-                    ExprNode::Assign {
-                        target: LValue::Ivar { .. },
-                        ..
-                    } | ExprNode::OpAssign {
-                        target: LValue::Ivar { .. },
-                        ..
-                    }
-                )
+            !expr.span.is_synthetic() && crate::lower::model_to_library::touches_class_ivar(expr)
         })
     }
 }
@@ -1902,6 +1920,9 @@ pub enum LibraryClassOrigin {
         /// constructor does. Omitted, Ruby binds keywords by member name.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         positional_written: bool,
+        /// The model keeps the constant too ([`crate::app::App::struct_constants_kept`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        kept: bool,
     },
     /// A `Dry::Struct` class lowered into its readers and constructor
     /// (`ingest::dry_struct`). Carried so a target can tell the coercions
@@ -2990,12 +3011,26 @@ pub struct View {
     /// Rails strict-locals declaration from a leading `<%# locals:
     /// (comment:, was_merged: false, …) -%>` header, in declaration
     /// order. Each entry is a KEYWORD `Param` — required (`comment:`)
-    /// or defaulted (`was_merged: false`). When present it fixes the
-    /// partial's signature exactly (the render call sites bind by name),
-    /// superseding the convention-inferred record arg + closure. `None`
-    /// for the overwhelmingly common headerless partial/view.
+    /// or defaulted (`was_merged: false`), NEVER including a trailing
+    /// `**kwrest` parameter. When present it fixes the partial's signature
+    /// exactly (the render call sites bind by name), superseding the
+    /// convention-inferred record arg + closure. `None` for the
+    /// overwhelmingly common headerless partial/view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict_locals: Option<Vec<Param>>,
+    /// Trailing `**kwrest` catch-all name from a `<%# locals: (..., **attrs) %>`
+    /// header, if declared. Stored separately from `strict_locals` so named
+    /// locals and keyword-rest capture are never conflated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_kwrest: Option<Symbol>,
+    /// Parse-time header-declared named strict-local names (cloned with
+    /// copies and updated when `form_record_lists` replaces a header local).
+    /// Distinguishes user-declared required locals (which use `.fetch(:name)`
+    /// on Ruby-family `**kwrest` splats) from compiler-injected synthetic
+    /// locals (`_rh_rec`, `yield_body`, `__<f>_object`/`_name`/`_index`,
+    /// `__yieldK_*`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub header_strict_locals: Vec<Symbol>,
     /// Ingested for the analyzer only: a template whose Ruby the type
     /// checks and the IDE should see, but which no emitter renders. No
     /// ingest sets it today (a mailer's `.text.erb` renders, through
@@ -3008,15 +3043,37 @@ pub struct View {
     /// partial's parameters are read off the calls, and that one no longer names it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broadcast_locals: Vec<String>,
+    /// A broadcast hands this partial something that is no record under its record's name (`locals: { message: "hello" }`), so
+    /// the parameter is not the model's alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any_record: bool,
     /// A `.jbuilder` template: its body is `json.*` DSL Ruby, lowered by
     /// `jbuilder_to_library`, not `_buf` text. Format alone can't say so
     /// any more — a `.json.erb` (campfire's PWA manifest) is json-format
     /// TEXT and goes through the view walker like any other template.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub jbuilder: bool,
+    /// Synthesized by `lower::view_calls` (`stream_calls/_call_*` for controller
+    /// `render turbo_stream:` calls, `test_calls/_call_*` for `ActionView::TestCase`
+    /// helper calls). Real app templates — even if an app has a directory named
+    /// `app/views/stream_calls/` or `app/views/test_calls/` — keep this `false`
+    /// so template HTML-escaping and directory lookup prefixes are never keyed
+    /// off a folder name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synthetic_view_call: bool,
 }
 
 impl View {
+    /// Every local name declared by a `<%# locals: (...) %>` header,
+    /// including a trailing `**kwrest` parameter if present.
+    pub fn strict_local_names(&self) -> impl Iterator<Item = &Symbol> {
+        self.strict_locals
+            .iter()
+            .flatten()
+            .map(|p| &p.name)
+            .chain(self.strict_kwrest.iter())
+    }
+
     /// The other files a template Rails picks by locale renders from:
     /// `ingest::locale_templates` makes `show.en.html.erb` and
     /// `show.de.html.erb` one view, whose body (the default locale's

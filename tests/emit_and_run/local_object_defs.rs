@@ -53,3 +53,26 @@ fn a_method_the_object_may_be_asked_elsewhere_is_reported() {
         assert!(errors.iter().any(|e| e.contains(&format!("`def {name}` nested"))), "{body}: {errors:#?}");
     }
 }
+
+/// Another local's `def` of the name answers only the calls that come after it, on that same object.
+#[test]
+fn one_asked_beside_another_objects_own_is_reported() {
+    for other in [
+        "def self.of(thing)\n    seen = thing.weigh\n    def thing.weigh = 2\n    [seen, thing.weigh]\n  end",
+        "def self.of(thing)\n    mine = {}\n    def mine.weigh = 2\n    [mine.weigh, thing.weigh]\n  end",
+        "def self.of(thing)\n    mine = {}\n    def mine.weigh = 2\n    mine = thing\n    mine.weigh\n  end",
+        "def self.of(thing)\n    mine = {}\n    def mine.weigh = 2\n    [thing].map { |mine| mine.weigh }\n  end",
+        "def self.of(thing)\n    mine = {}\n    def mine.weigh = 2\n    thing => mine\n    mine.weigh\n  end",
+        "def self.of(thing)\n    mine = {}\n    def mine.weigh = 2\n    case thing\n    in mine then mine.weigh\n    end\n  end",
+        // The object itself: its second `def` answers from then on.
+        "def self.of(thing)\n    mine = thing\n    def mine.weigh = 2\n    mine.weigh\n  end",
+        "def self.of(thing)\n    mine = {}\n    mine = thing if thing\n    def mine.weigh = 2\n    mine.weigh\n  end",
+    ] {
+        let (_tree, app, errors) = app()
+            .write("app/models/scales.rb", &format!("class Scales\n  {other}\nend\n"))
+            .write("app/models/odd.rb", "class Odd\n  def self.asked\n    left = {}\n    def left.weigh = 1\n    [left.weigh, Scales.of(left)]\n  end\nend\n")
+            .emit_with_app(roundhouse::project::BuildTarget::Ruby);
+        let odd = app.sources.iter().position(|s| s.path.ends_with("odd.rb")).expect("read") + 1;
+        assert!(errors.iter().any(|e| e.span.file.0 as usize == odd && e.message.contains("`def weigh` nested")), "{other}: {errors:#?}");
+    }
+}

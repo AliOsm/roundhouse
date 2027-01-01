@@ -17,6 +17,30 @@ use crate::ty::Ty;
 use super::params::{ParamsSpec, ParamsSpecs};
 use super::util::{map_expr, map_expr_mut};
 
+thread_local! {
+    static CUSTOM_TURBO_STREAM_ACTIONS: std::cell::RefCell<HashSet<String>> =
+        std::cell::RefCell::new(HashSet::default());
+}
+
+pub(super) fn with_custom_turbo_stream_actions<T>(
+    actions: &HashSet<String>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Reset(HashSet<String>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CUSTOM_TURBO_STREAM_ACTIONS.with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let prev = CUSTOM_TURBO_STREAM_ACTIONS.with(|c| std::mem::replace(&mut *c.borrow_mut(), actions.clone()));
+    let _reset = Reset(prev);
+    f()
+}
+
+fn is_custom_turbo_stream_action(name: &str) -> bool {
+    CUSTOM_TURBO_STREAM_ACTIONS.with(|c| c.borrow().contains(name))
+}
+
 // ---------------------------------------------------------------------------
 // Render-template-as-Views-call rewrite. Spinel doesn't have Rails'
 // implicit-render-of-eponymous-template; every render goes through an
@@ -114,9 +138,13 @@ pub(crate) fn partial_view_call_with_record(
             .find(|(k, _)| k.as_str() == name)
             .map(|(_, v)| v.clone())
     };
-    let mut view_args: Vec<Expr> = vec![lookup(&contract.record)
-        .or_else(|| record_override.cloned())
-        .unwrap_or_else(|| nil_expr(span))];
+    let mut view_args: Vec<Expr> = vec![if contract.record == crate::lower::view_to_library::SYNTH_KWREST_REC {
+        nil_expr(span)
+    } else {
+        lookup(&contract.record)
+            .or_else(|| record_override.cloned())
+            .unwrap_or_else(|| nil_expr(span))
+    }];
     for n in &contract.closure {
         view_args.push(ivar(n.as_str(), span));
     }
@@ -156,7 +184,7 @@ pub(crate) fn partial_view_call_with_record(
                 .map(|slot| flash_lookup(span, slot)),
         }
     };
-    view_args.extend(contract.extras_args(lookup, request_value, None, || nil_expr(span), span));
+    view_args.extend(contract.extras_args(lookup, request_value, Some(locals), None, || nil_expr(span), span));
     Some(Expr::new(
         span,
         ExprNode::Send {
@@ -3251,7 +3279,7 @@ pub(super) fn rewrite_assoc_through_parent_typed(
                         &owner,
                         &build_target,
                         &outer_args[0],
-                        super::params::model_from_params_name(spec),
+                        spec,
                         e.span,
                     )
                 } else {
@@ -3291,13 +3319,18 @@ pub(super) fn rewrite_assoc_through_parent_typed(
                 if !has_typed_factory(&model_class, spec) {
                     return None;
                 }
+                let record = spec.defers_callbacks.then(|| LValue::Var {
+                    id: VarId(0),
+                    name: fresh_build_local("record", &mut names.borrow_mut()),
+                });
                 let created = expand_create_typed(
                     &model_class,
                     &fk,
                     parent_name,
                     lhs,
                     &outer_args[0],
-                    super::params::model_from_params_name(spec),
+                    spec,
+                    record,
                     bang,
                     e.span,
                 );
@@ -3438,6 +3471,26 @@ fn match_params_helper<'a>(
     helper_specs.get(method).copied()
 }
 
+/// The spec of a permit chain that `rewrite_to_from_raw` made statements
+/// of (`_p = <Class>.from_raw(@params); _p.k = v; …; _p`) or a value map
+/// with defaults, alone or under a filter.
+fn merged_chain_spec<'a>(arg: &Expr, params_specs: &'a ParamsSpecs) -> Option<&'a ParamsSpec> {
+    match &*arg.node {
+        ExprNode::Seq { exprs } => match (&*exprs.first()?.node, &*exprs.last()?.node) {
+            (ExprNode::Assign { target: LValue::Var { name: set, .. }, value }, ExprNode::Var { name, .. })
+                if set == name => match_params_helper(value, &BTreeMap::new(), params_specs),
+            _ => None,
+        },
+        ExprNode::Send { recv: Some(recv), method, block: None, .. } => match method.as_str() {
+            "__rh_reverse_merge" => match_params_helper(recv, &BTreeMap::new(), params_specs)
+                .or_else(|| merged_chain_spec(recv, params_specs)),
+            "except" | "slice" | "compact" => merged_chain_spec(recv, params_specs),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether `<model_class>.<factory>` exists for this params class: the
 /// model lowerer synthesizes the typed factories only on the model a
 /// list's resource names, so `has_many :comments, class_name:
@@ -3492,20 +3545,29 @@ enum AssocKind {
 /// `<Resource>Params`); `<Class>.from_params` is the per-model factory
 /// added by `model_to_library/schema.rs`. The FK setter follows the
 /// model's `attr_writer` for the foreign key column.
+///
+/// A model with initialization callbacks runs them after the FK is set, and
+/// an FK they changed is set back, as Rails does where the association has an
+/// inverse. The Ruby family does that with `[]`, past the model's own reader,
+/// which may be private, and its own writer, which Rails does not call again.
 pub(super) fn expand_build_typed(
     model_class: &str,
     fk: &str,
     parent: &Expr,
     lhs: &LValue,
     arg: &Expr,
-    factory: Symbol,
+    spec: &ParamsSpec,
     span: Span,
 ) -> Expr {
     let from_params_call = Expr::new(
         span,
         ExprNode::Send {
             recv: Some(model_const(model_class, span)),
-            method: factory,
+            method: if spec.defers_callbacks {
+                super::params::model_from_params_deferred_name(spec)
+            } else {
+                super::params::model_from_params_name(spec)
+            },
             args: vec![arg.clone()],
             block: None,
             parenthesized: true,
@@ -3534,13 +3596,64 @@ pub(super) fn expand_build_typed(
         ExprNode::Send {
             recv: Some(build_target_read(lhs, span)),
             method: Symbol::from(format!("{fk}=")),
-            args: vec![parent_id],
+            args: vec![parent_id.clone()],
             block: None,
             parenthesized: false,
         },
     );
 
-    Expr::new(span, ExprNode::Seq { exprs: vec![lhs_assign, fk_setter, build_target_read(lhs, span)] })
+    let mut exprs = vec![lhs_assign, fk_setter];
+    if spec.defers_callbacks {
+        exprs.push(Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(build_target_read(lhs, span)),
+                method: Symbol::from("after_initialize"),
+                args: vec![],
+                block: None,
+                parenthesized: true,
+            },
+        ));
+        let call = |method: &str, args: Vec<Expr>| {
+            Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(build_target_read(lhs, span)),
+                    method: Symbol::from(method),
+                    args,
+                    block: None,
+                    parenthesized: false,
+                },
+            )
+        };
+        let (fk_read, set_back) = if spec.ruby_values {
+            let key = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(fk) } });
+            let target = LValue::Index { recv: build_target_read(lhs, span), index: key.clone() };
+            (call("[]", vec![key]), Expr::new(span, ExprNode::Assign { target, value: parent_id.clone() }))
+        } else {
+            (call(fk, vec![]), exprs[1].clone())
+        };
+        let changed = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(fk_read),
+                method: Symbol::from("!="),
+                args: vec![parent_id],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        exprs.push(Expr::new(
+            span,
+            ExprNode::If {
+                cond: changed,
+                then_branch: set_back,
+                else_branch: Expr::new(span, ExprNode::Seq { exprs: vec![] }),
+            },
+        ));
+    }
+    exprs.push(build_target_read(lhs, span));
+    Expr::new(span, ExprNode::Seq { exprs })
 }
 
 /// `@<lhs> = @<parent>.<assoc>.create!(<params>)` — the typed build,
@@ -3548,6 +3661,9 @@ pub(super) fn expand_build_typed(
 /// `Assign` statement, and `flatten_seqs` splices the Seq into the
 /// action body (a Seq left in expression position renders as
 /// newline-joined lines and binds the wrong value).
+///
+/// Built in `record` where callbacks run on it: a callback that raises
+/// leaves `@<lhs>` as it was.
 #[allow(clippy::too_many_arguments)]
 fn expand_create_typed(
     model_class: &str,
@@ -3555,17 +3671,22 @@ fn expand_create_typed(
     parent: &Symbol,
     lhs: &Symbol,
     arg: &Expr,
-    factory: Symbol,
+    spec: &ParamsSpec,
+    record: Option<LValue>,
     bang: bool,
     span: Span,
 ) -> Expr {
+    let target = LValue::Ivar { name: lhs.clone() };
     let built = expand_build_typed(
         model_class, fk, &ivar(parent.as_str(), span),
-        &LValue::Ivar { name: lhs.clone() }, arg, factory, span,
+        record.as_ref().unwrap_or(&target), arg, spec, span,
     );
     let ExprNode::Seq { exprs } = &*built.node else { unreachable!("build expands to a Seq") };
     let mut exprs = exprs.clone();
-    exprs.pop().expect("typed build result");
+    let value = exprs.pop().expect("typed build result");
+    if record.is_some() {
+        exprs.push(Expr::new(span, ExprNode::Assign { target, value }));
+    }
     exprs.push(Expr::new(
         span,
         ExprNode::Send {
@@ -3985,6 +4106,17 @@ pub(super) fn rewrite_update_to_typed_variant(
             return None;
         }
         let spec = match_params_helper(&args[0], &helper_specs, params_specs)
+            // A chain with merges or defaults written in the call. A receiver
+            // known to be something else (another model, a Hash) keeps its
+            // `update`, and so does one that may be a Hash: only `update!`
+            // is a record's alone.
+            .or_else(|| merged_chain_spec(&args[0], params_specs).filter(|spec| {
+                match recv.ty.as_ref().map(Ty::peel_nilable) {
+                    None | Some(Ty::Untyped | Ty::Var { .. }) => bang,
+                    Some(Ty::Class { id, .. }) => has_typed_factory(id.0.as_str(), spec),
+                    Some(_) => false,
+                }
+            }))
             // Not a Hash's own `update`.
             .or_else(|| params_specs.by_class(&sources.class(&args[0], params_specs).filter(|_| !sources.is_hash(recv))?))?;
         // The variant exists only on the model the resource is named
@@ -5549,10 +5681,16 @@ fn turbo_stream_render_body(
             },
         ));
     }
-    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*value.node else {
+    let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*value.node else {
         return Err("the value is not a `turbo_stream.<action>(…)` builder call; markup built by \
                     app code (a responder, a helper) is not lowered");
     };
+    // One `lower::view_calls` gave a partial of its own.
+    if block.is_none()
+        && matches!(&*recv.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str()).eq(["Views", "StreamCalls"]))
+    {
+        return Ok(value.clone());
+    }
     let is_builder = match &*recv.node {
         ExprNode::Send { recv: None, method, args, block: None, .. } => {
             method.as_str() == "turbo_stream" && args.is_empty()
@@ -5565,6 +5703,17 @@ fn turbo_stream_render_body(
                     app code (a responder, a helper) is not lowered");
     }
     let action = method.as_str();
+    // Custom `ActiveSupport.on_load(:turbo_streams_tag_builder)` action when
+    // `view_calls` declined (e.g. ivar mutation or `self` reference): keep the
+    // `turbo_stream.<custom>(*args, &block)` call so the CRuby/JRuby overlay's
+    // `ActionController::TurboStreamRenderCruby#turbo_stream` runs it directly.
+    if is_custom_turbo_stream_action(action) {
+        return Ok(value.clone());
+    }
+    if block.is_some() {
+        return Err("the value is not a `turbo_stream.<action>(…)` builder call; markup built by \
+                    app code (a responder, a helper) is not lowered");
+    }
     if !matches!(action, "append" | "prepend" | "replace" | "update" | "before" | "after" | "remove") {
         return Err("only append, prepend, replace, update, before, after and remove are \
                     lowered (`*_all` targets a selector, and the rest are custom actions)");
@@ -5670,13 +5819,16 @@ fn turbo_stream_render_body(
             return Err("the partial is not a template this app defines");
         };
         // A local the partial does not declare would be silently dropped
-        // (the partial's lowered function has no parameter for it).
-        if locals.iter().any(|(name, _)| {
-            let n = name.as_str();
-            n != contract.record
-                && !contract.closure.iter().any(|c| c == n)
-                && !contract.extras.iter().any(|c| c == n)
-        }) {
+        // (the partial's lowered function has no parameter for it), unless
+        // the partial accepts trailing `**kwrest`.
+        if !contract.has_kwrest
+            && locals.iter().any(|(name, _)| {
+                let n = name.as_str();
+                n != contract.record
+                    && !contract.closure.iter().any(|c| c == n)
+                    && !contract.extras.iter().any(|c| c == n)
+            })
+        {
             return Err("`locals:` names a local the partial does not declare");
         }
         let qualified = format!("{}/{}", crate::naming::underscore(&module), stem);

@@ -63,6 +63,7 @@ pub fn apply_symbolize_keys_grounding(app: &mut App) {
     let preserve_native_keys = app.native_object_extend;
     let custom_as_json = app_defines_as_json(app);
     super::for_each_hook_body(app, &mut |e| rewrite_with_options(e, preserve_native_keys, custom_as_json));
+    super::for_each_test_body(app, &mut |e| rewrite_with_options(e, preserve_native_keys, custom_as_json));
     for view in &mut app.views {
         rewrite_with_options(&mut view.body, preserve_native_keys, custom_as_json);
     }

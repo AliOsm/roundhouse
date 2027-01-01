@@ -71,7 +71,7 @@ pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_targ
     }
     super::for_each_test_body(app, &mut |body| {
         let site = (None, &fold);
-        walk_postorder(body, &mut |e| rewrite_test_node(e, skip_string_access, &sentence_defaults, bang_save_after_validation, &site));
+        walk_postorder(body, &mut |e| rewrite_test_node(e, [skip_exclude, skip_in, skip_including], skip_string_access, &sentence_defaults, bang_save_after_validation, &site));
     });
     // Every emit-bound root of a test module is a generator call site —
     // a helper's parameter default (`def token(value =
@@ -95,8 +95,10 @@ pub fn apply_fused_late_rewrites(app: &mut App, target: crate::build_target::Bui
     let escapes = app.native_object_extend;
     // The ruby family's runtime reads the file itself, and names it: a call site's `File.binread` has lost the name.
     let reads_files = target.has_runtime_relation();
+    // `perform_later` runs the enqueue callbacks, and `perform_all_later` does not.
+    let bulk = target.has_runtime_relation() && super::job_instances::any_callbacks(app);
     super::for_each_hook_body(app, &mut |body| {
-        walk_postorder(body, &mut |e| rewrite_late_hook_node(e, skip_cache, escapes, reads_files));
+        walk_postorder(body, &mut |e| rewrite_late_hook_node(e, skip_cache, escapes, reads_files, bulk));
     });
     for view in &mut app.views {
         walk_postorder(&mut view.body, &mut super::attachables_grep::rewrite_node);
@@ -265,7 +267,7 @@ pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::
                             super::attribute_aliases::rewrite_node(e, &models, true);
                         });
                     }
-                    if let Some(cond) = &mut validation.unless_cond {
+                    for cond in validation.unless_cond.iter_mut().chain(&mut validation.message_proc) {
                         walk_postorder(cond, &mut |e| {
                             super::attribute_aliases::rewrite_node(e, &models, true);
                         });
@@ -431,6 +433,7 @@ pub fn apply_fused_mid_rewrites(app: &mut App, target: crate::build_target::Buil
     let own_url_options = super::route_url_options::classes_with_own_url_options(app);
 
     super::for_each_owned_hook_body(app, &mut |owner, body| {
+        let values = if enum_map.is_empty() { Vec::new() } else { super::enum_symbols::merges_in_a_value(body) };
         walk_postorder(body, &mut |e| {
             rewrite_mid_node(
                 e,
@@ -439,6 +442,7 @@ pub fn apply_fused_mid_rewrites(app: &mut App, target: crate::build_target::Buil
                 &path_params,
                 true,
                 &enum_map,
+                &values,
                 &json_map,
                 &sole_includer,
                 &by_model,
@@ -449,6 +453,7 @@ pub fn apply_fused_mid_rewrites(app: &mut App, target: crate::build_target::Buil
         });
     });
     for view in &mut app.views {
+        let values = if enum_map.is_empty() { Vec::new() } else { super::enum_symbols::merges_in_a_value(&view.body) };
         walk_postorder(&mut view.body, &mut |e| {
             rewrite_mid_node(
                 e,
@@ -457,6 +462,7 @@ pub fn apply_fused_mid_rewrites(app: &mut App, target: crate::build_target::Buil
                 &path_params,
                 true,
                 &enum_map,
+                &values,
                 &json_map,
                 &sole_includer,
                 &by_model,
@@ -467,6 +473,7 @@ pub fn apply_fused_mid_rewrites(app: &mut App, target: crate::build_target::Buil
         });
     }
     super::for_each_test_body(app, &mut |body| {
+        let values = if enum_map.is_empty() { Vec::new() } else { super::enum_symbols::merges_in_a_value(body) };
         walk_postorder(body, &mut |e| {
             rewrite_mid_node(
                 e,
@@ -475,6 +482,7 @@ pub fn apply_fused_mid_rewrites(app: &mut App, target: crate::build_target::Buil
                 &path_params,
                 false,
                 &enum_map,
+                &values,
                 &json_map,
                 &sole_includer,
                 &by_model,
@@ -493,6 +501,7 @@ fn rewrite_mid_node(
     path_params: &crate::det::HashMap<String, Vec<String>>,
     position_path: bool,
     enum_map: &super::enum_symbols::EnumMap,
+    values: &[crate::span::Span],
     json_map: &super::has_json::HasJsonColumns,
     sole_includer: &crate::det::HashMap<crate::ident::ClassId, crate::ident::ClassId>,
     by_model: &crate::det::HashMap<crate::ident::ClassId, crate::det::HashSet<Symbol>>,
@@ -515,7 +524,7 @@ fn rewrite_mid_node(
         }
     }
     if !enum_map.is_empty() {
-        super::enum_symbols::rewrite_node(e, enum_map, enclosing);
+        super::enum_symbols::rewrite_node(e, enum_map, enclosing, values);
     }
     if !json_map.is_empty() {
         super::has_json::rewrite_node(e, json_map);
@@ -669,7 +678,8 @@ fn rewrite_view_node(
     rewrite_time_node(e, skip_to_date);
 }
 
-fn rewrite_test_node(e: &mut Expr, skip_string_access: bool, sentence_defaults: &[String; 3], bang_save_after_validation: bool, full_messages: &super::errors_full_messages::Site<'_>) {
+/// Not every rewrite of an app's own body: a test's clock, tokens and queries by block have passes and a harness of their own.
+fn rewrite_test_node(e: &mut Expr, [skip_exclude, skip_in, skip_including]: [bool; 3], skip_string_access: bool, sentence_defaults: &[String; 3], bang_save_after_validation: bool, full_messages: &super::errors_full_messages::Site<'_>) {
     super::save_without_validation::rewrite_node_for(e, bang_save_after_validation);
     super::preloader::rewrite_node(e);
     super::bigdecimal::rewrite_node(e);
@@ -679,10 +689,26 @@ fn rewrite_test_node(e: &mut Expr, skip_string_access: bool, sentence_defaults: 
     super::ruby2_keywords_hash::rewrite_node(e);
     super::dirty_predicate_kwargs::rewrite_node(e);
     super::errors_full_messages::rewrite_node(e, full_messages);
+    super::array_ordinal::rewrite_node(e);
+    super::number_to_fs::rewrite_node(e);
+    super::string_core_ext::rewrite_fused_node(e);
+    super::boolean_cast::rewrite_node(e);
+    super::values_at_splat::rewrite_node(e);
+    if !skip_exclude {
+        super::exclude_predicate::rewrite_node(e);
+    }
+    if !skip_in {
+        super::in_predicate::rewrite_node(e);
+    }
+    if !skip_including {
+        super::including::rewrite_node(e);
+    }
+    super::arel_attribute::rewrite_node(e);
+    super::each_with_index::rewrite_node(e);
     super::time_calendar::rewrite_find_zone(e);
 }
 
-fn rewrite_late_hook_node(e: &mut Expr, skip_cache: bool, escapes: bool, reads_files: bool) {
+fn rewrite_late_hook_node(e: &mut Expr, skip_cache: bool, escapes: bool, reads_files: bool, bulk: bool) {
     if !skip_cache {
         super::rails_cache::rewrite_node(e);
     }
@@ -690,7 +716,9 @@ fn rewrite_late_hook_node(e: &mut Expr, skip_cache: bool, escapes: bool, reads_f
     super::and_return::rewrite_node(e);
     super::case_lambda::rewrite_node(e);
     super::system_exception::rewrite_node(e);
-    super::perform_all_later::rewrite_node(e);
+    if !bulk {
+        super::perform_all_later::rewrite_node(e);
+    }
     super::attachables_grep::rewrite_node(e);
     if !reads_files {
         super::send_file::rewrite_node(e);

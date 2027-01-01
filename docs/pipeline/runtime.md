@@ -1341,16 +1341,27 @@ _vips.rb`, swapped in for the comment-only `runtime/active_storage
 _processor.rb` by `project.rs` when the app declares any variant, with
 `ruby-vips` added to `spin.toml` (the spinel-ruby-vips spin package, a
 subset of the gem over the system libvips) or the Gemfile (the gem).
-`resize_to_limit` / `resize_to_fit` lower (libvips `thumbnail`, fit
-within, never enlarge); `resize_to_fill`, `rotate` and saver options do
-not, and a variant carrying one is left undeclared so the runtime's
-`ArgumentError` names it. A variation with no `format:` keeps a web
+`resize_to_limit` and `resize_to_fit` lower to libvips `thumbnail_buffer`
+with `size: :down` (fit within, never enlarge; `NamedVariant#transformations`
+reports `:resize_to_fit` while the digest stays `"limit-..."` for backwards
+compatibility). `resize_to_fill` lowers to `thumbnail_buffer(..., crop: :centre)`
+on CRuby/JRuby (appended via `active_storage_processor_fill_cruby.rb`) and is
+explicitly refused on Spinel (`project::report_spinel_resize_to_fill`).
+Allowlisted `format:` (`png`, `jpg`, `jpeg`, `gif`, `webp`, `avif`),
+`saver: { strip:, quality: }` (libvips suffix options such as `.webp[Q=80,strip]`,
+omitting `Q=` for `png`/`gif`), `preprocessed: true/false` (enqueuing
+`ActiveStorage::TransformJob` on commit), and 2-integer constant dimension
+arrays inlined at ingest/splice time all lower; unsupported options (`rotate`,
+unknown saver keys, Proc `preprocessed:`) leave the declaration unclaimed. A
+variation with no `format:` keeps a web
 image's own format and transcodes anything else to PNG, Rails'
-`default_variant_format`. The representation route carries
-`Variation#encode` where Rails carries a signed transformation key,
-decodes it and processes on request, as Rails' controller does; the
-digest is that same encoding, so a database shared with a Rails
-process keeps one record per digest scheme. Purging a blob purges its
+`default_variant_format`. The representation route carries an HMAC-signed
+`Variation#encode` (`MessageVerifier.data_envelope(..., "variation", ...)`)
+over `Variation#digest` where Rails carries a signed transformation key,
+verifying and processing on request; unsigned 3-part legacy keys perform a
+read-only DB lookup without running libvips or ffmpeg, and unverifiable or
+forged keys fall back to the identity poster (previewable) or original blob
+(non-previewable). Purging a blob purges its
 variant records, their image blobs and their files first. The app's
 libvips loader policy (`Vips.block_untrusted(true)`, `Vips.block(op,
 true)` in an initializer) is lifted at ingest onto the `Rails
@@ -2057,6 +2068,18 @@ evaluate, at run time) gets no wrapper, and each call to its
   an Object argument can still execute/be held where Rails raises SerializationError.
   An app carrying Solid Queue's record models uses its SQL runner:
   payloads go to `solid_queue_jobs`, and the drain claims those records.
+  An app on Solid Queue that names none of its classes, as Rails' template
+  leaves it, carries no such model: `ingest::solid_queue` reads, for each
+  environment on the adapter, the database `config.solid_queue.connects_to`
+  names (or the app's own), and `runtime/spinel/solid_queue_store.rb` writes, claims
+  and settles the gem's rows itself, so a Rails process can send or run the
+  same jobs. One process of the server runs them, on the threads and
+  queues of `config/queue.yml`'s workers. SQLite alone, and on JRuby the app's own database alone;
+  what is not carried is warned of and waits in the process. `limits_concurrency`
+  is kept with the gem's semaphores and blocked executions; Spinel, which
+  replays no class body, has it from `ingest::job_limits`. Not modeled:
+  `priority:` at the call, and on Spinel `retry_on` (the job is failed, in
+  `solid_queue_failed_executions`).
 - **The worker role writes no job metrics.** The same build runs the pushed
   jobs as `./app sidekiq` (spinel) or `ruby sidekiq.rb` (ruby, jruby),
   a Sidekiq 8.1 server process with BasicFetch
@@ -2145,8 +2168,8 @@ evaluate, at run time) gets no wrapper, and each call to its
   until a drain releases it (`promote_due`): the Spinel server's job
   loop each poll, the CRuby drain thread when it wakes for the soonest
   one. A job held for COMMIT keeps its time. A scheduled job does not
-  survive a restart, including under solid_queue's SQL runner, where
-  it reaches the tables only when due. Clearing a queue
+  survive a restart, unless solid_queue's tables hold it
+  (`solid_queue_scheduled_executions`). Clearing a queue
   (`SolidQueue::Queue#clear`) clears the jobs waiting for it too, on the
   in-process stand-in; under the SQL runner the gem's own `clear` reads
   only the tables, so a job still waiting in process for its time
@@ -2701,6 +2724,10 @@ values, so any other key is an error. `errors.added?(:field, :type)` is
 `of_kind?` asked only of errors with nothing beside their type, which
 is Rails' `strict_match?` with no options: `added?(:body, :too_short)`
 is false, because `length` keeps `count:`. With options it is an error.
+A field not written as a literal is accepted by all of these when its
+type is a Symbol, a String or either: `ActiveSupport.errors_where`, on
+the Ruby family and Spinel only. `error.match?(:field, :type)` compares
+the detail's own, with a Symbol field.
 
 `errors.import(error, attribute: :field)` and `errors.merge!(other)`
 add another record's errors, and Rails names each imported attribute

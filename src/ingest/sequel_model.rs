@@ -99,11 +99,13 @@ pub fn ingest_sequel_model(
         enum_defaults: indexmap::IndexMap::new(),
         enum_validated: Default::default(),
         attribute_defaults: indexmap::IndexMap::new(),
+        subclass_late_defaults: Default::default(),
         class_attr_defaults: indexmap::IndexMap::new(),
         lexical_shadows: Vec::new(),
         shares_attributes_with_clones: false,
         imported_by_gem: false,
         commit_callbacks_reversed: false,
+        suppressed_broadcasts: Vec::new(),
         singleton_coders: Vec::new(),
         sti_subclass_names: Vec::new(),
         mixin_sends: Vec::new(),
@@ -495,6 +497,8 @@ fn parse_validation_helper(call: &ruby_prism::CallNode<'_>) -> Option<Vec<Valida
                         message: None,
                         message_key: None,
                         message_translation: None,
+                        message_proc: None,
+                        strict: None,
                     })
                     .collect()
             })
@@ -529,6 +533,8 @@ fn parse_validation_helper(call: &ruby_prism::CallNode<'_>) -> Option<Vec<Valida
                         message: None,
                         message_key: None,
                         message_translation: None,
+                        message_proc: None,
+                        strict: None,
                     })
                     .collect()
             })

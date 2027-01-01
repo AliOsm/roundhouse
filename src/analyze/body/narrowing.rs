@@ -150,6 +150,14 @@ pub(super) fn extract_narrowing_with(cond: &Expr, probe: &Probe) -> Option<Narro
                     let ty = const_to_ty(arg).or_else(|| self_class_arg(arg).filter(|_| probe.class_side))?;
                     Some(NarrowPred::IsA(key, ty))
                 }
+                // Nothing in the other branch: a subclass of the class answers false here.
+                ("==" | "!=", [arg]) if class_read(target).is_some() => {
+                    let is = vec![NarrowPred::IsA(var_key(class_read(target)?)?, const_to_ty(arg)?)];
+                    Some(match method.as_str() {
+                        "==" => NarrowPred::Compound { if_true: is, if_false: Vec::new() },
+                        _ => NarrowPred::Compound { if_true: Vec::new(), if_false: is },
+                    })
+                }
                 // `if x.attr`: a bare read of a stable member is a truthiness
                 // guard like `if x`. (Any other send with a receiver says
                 // nothing: `var_key` only answers for a member read.)
@@ -211,6 +219,14 @@ impl NarrowPred {
             NarrowPred::Compound { if_true, if_false } => (if_true, if_false),
             leaf => (vec![leaf.clone()], vec![negate_pred(leaf)]),
         }
+    }
+}
+
+/// `x` of `x.class`.
+fn class_read(e: &Expr) -> Option<&Expr> {
+    match &*e.node {
+        ExprNode::Send { recv: Some(object), method, args, block: None, .. } if method.as_str() == "class" && args.is_empty() => Some(object),
+        _ => None,
     }
 }
 
@@ -316,16 +332,17 @@ fn const_to_ty(e: &Expr) -> Option<Ty> {
 /// The type an `is_a?` against the class named `name` narrows to.
 fn class_name_to_ty(name: &Symbol, core: bool, path: &[Symbol]) -> Ty {
     match name.as_str() {
-        "Integer" => Ty::Int,
+        "Integer" if core => Ty::Int,
         // `Numeric` covers Int and Float in Ruby's hierarchy. Union
         // both so subsequent dispatch resolves either via int_method
         // or as Float (universal methods cover the overlap).
-        "Numeric" => Ty::Union { variants: vec![Ty::Int, Ty::Float].into() },
-        "Float" => Ty::Float,
-        "String" => Ty::Str,
-        "Symbol" => Ty::Sym,
-        "NilClass" => Ty::Nil,
-        "TrueClass" | "FalseClass" => Ty::Bool,
+        "Numeric" if core => Ty::Union { variants: vec![Ty::Int, Ty::Float].into() },
+        "Float" if core => Ty::Float,
+        "String" if core => Ty::Str,
+        "Symbol" if core => Ty::Sym,
+        "NilClass" if core => Ty::Nil,
+        "TrueClass" | "FalseClass" if core => Ty::Bool,
+        "Date" if core => Ty::Date,
         // `Array` and `Hash` must narrow to their parameterized IR
         // forms — `Ty::Class { id: Array }` falls through dispatch
         // (which goes through array_method only on `Ty::Array { .. }`).

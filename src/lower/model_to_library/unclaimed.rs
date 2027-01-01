@@ -17,6 +17,10 @@
 //!   forms), or
 //! - a known no-op on every target (visibility keywords, sorbet annotations).
 //!
+//! So is a statement that reaches outside the class (a call on another
+//! object, a write through one, a `@@x` or `$x` write: `reaches_outside`)
+//! unless ingest marked it to run as a plain class's does.
+//!
 //! A call that already carries its own diagnostic (an unresolved
 //! `include`) or a project extension's attribute macro (refused by
 //! `analyze::diagnostics::attribute_macro_refusals`) is not reported a
@@ -29,7 +33,7 @@ use crate::analyze::ConstResolver;
 use crate::app::App;
 use crate::diagnostic::Diagnostic;
 use crate::dialect::Model;
-use crate::expr::{ExprNode, Literal};
+use crate::expr::{Expr, ExprNode, Literal};
 use crate::schema::Schema;
 use crate::span::Span;
 
@@ -136,9 +140,29 @@ fn calls(
 
     for item in &model.body {
         let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
-        // Replayed where the source has it (`ingest::app_extension_calls`),
+        // Run where the source has it (`ingest::app_extension_calls`, `ingest::body_statements`),
         // or a class macro `ingest::class_macros` refused and reports itself.
-        if expr.decisions & crate::expr::REPLAYED_CLASS_BODY != 0 || model.refused_class_macros.contains(&expr.span) {
+        if expr.decisions & crate::expr::RUNS_IN_CLASS_BODY != 0 || model.refused_class_macros.contains(&expr.span) {
+            continue;
+        }
+        // A model's statement that reaches outside it runs as a plain class's does (marked at ingest), or
+        // is reported: nothing on the model path lowers one. Ahead of the diagnostic skip below, as the analyzer's note
+        // on a call it cannot dispatch (`Registry.missing(self)`) is not itself reported.
+        // Another model's `primary_key =` stays as it was: `parse_primary_key_decl` reads only a model's own.
+        if super::reaches_outside(expr, model) && !matches!(&*expr.node, ExprNode::Send { method, .. } if method.as_str() == "primary_key=") {
+            // A declaration in a condition is named by itself.
+            let before = out.len();
+            in_a_condition(expr, &mut out);
+            if out.len() > before {
+                continue;
+            }
+            let name = match &*expr.node {
+                ExprNode::Send { method, .. } => method.to_string(),
+                _ => "class-body statement".to_string(),
+            };
+            // As `in_a_condition`'s: a gem's condition mostly picks what this app is not.
+            let reason = matches!(&*expr.node, ExprNode::If { .. } | ExprNode::Case { .. }).then(|| IN_A_CONDITION.to_string());
+            out.push(Unclaimed { span: expr.span, name, reason });
             continue;
         }
         // An unresolved `include` and the like carry their own diagnostic.
@@ -157,6 +181,10 @@ fn calls(
         }
         // Claimed by `apply_inherited_visibility` and `analyze::private_calls`.
         if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0 {
+            continue;
+        }
+        // Kernel's own call around the class's state runs there too (`loop do @l << 1 … end`).
+        if super::touches_class_ivar(expr) && plain_call_without_macros(expr) {
             continue;
         }
         // Class-scope constants — claimed by analyze::extract_const_assignments.
@@ -377,6 +405,27 @@ fn calls(
         // warns, as other arities do.
         if recv.is_none() && name == "attribute" {
             if let ExprNode::Send { args, .. } = &*expr.node {
+                if let Some((_, attr, _)) = crate::lower::serialize::json_attribute_decls(model)
+                    .into_iter()
+                    .find(|(span, _, _)| *span == expr.span)
+                    && let Some(col) = schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name == attr))
+                    && crate::lower::column_slot::ColumnSlot::classify(col, model).is_json()
+                {
+                    continue;
+                }
+                if let Some((attr, _)) = crate::lower::column_slot::EncryptedCast::parse_encrypted_attribute_args(args)
+                    && let Some(col) = schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name == attr))
+                    && crate::lower::column_slot::ColumnSlot::classify(col, model).has_encrypted_cast()
+                {
+                    if has_default(args) {
+                        out.push(Unclaimed {
+                            span: expr.span,
+                            name: name.to_string(),
+                            reason: Some(format!("the `default:` of `{attr}`, an encrypted {} column, is not applied to a new record", super::column_type_word(&col.col_type))),
+                        });
+                    }
+                    continue;
+                }
                 if let Some(decl) = super::markers::attribute_api_decl(args)
                     && !(super::markers::has_app_options(decl.options)
                         && schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name)))
@@ -387,7 +436,11 @@ fn calls(
                     match (decl.ty, column) {
                         // Over a column of another type, the column's cast, reader and storage are kept
                         // (`markers::attribute_matches_column`).
-                        (Some(ty), Some(col)) if !model.enums.contains_key(attr) && !super::markers::attribute_matches_column(ty.as_str(), col) => {
+                        (Some(ty), Some(col))
+                            if !model.enums.contains_key(attr)
+                                && !super::markers::attribute_matches_column(ty.as_str(), col)
+                                && !crate::lower::column_slot::ColumnSlot::classify(col, model).has_encrypted_cast() =>
+                        {
                             out.push(Unclaimed {
                                 span: expr.span,
                                 name: name.to_string(),
@@ -462,6 +515,28 @@ fn calls(
     out
 }
 
+/// A receiverless or `self.` call in `PLAIN_CALLS` whose block and arguments
+/// make no call that could be a macro of the class.
+fn plain_call_without_macros(statement: &crate::expr::Expr) -> bool {
+    use crate::expr::Expr;
+    fn on_class(e: &Expr) -> Option<&str> {
+        match &*e.node {
+            ExprNode::Send { recv, method, .. } if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) => {
+                Some(method.as_str())
+            }
+            _ => None,
+        }
+    }
+    fn macro_inside(e: &Expr) -> bool {
+        let mut found = false;
+        e.node.for_each_child(&mut |child| {
+            found = found || on_class(child).is_some_and(|m| !super::PLAIN_CALLS.contains(&m)) || macro_inside(child);
+        });
+        found
+    }
+    on_class(statement).is_some_and(|m| super::PLAIN_CALLS.contains(&m)) && !macro_inside(statement)
+}
+
 /// One error per unclaimed statement of every model.
 pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
     use crate::diagnostic::Severity;
@@ -469,10 +544,14 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
     let resolver = app.const_resolver.for_sources(&app.sources);
     for model in &app.models {
         let mut unclaimed = calls(model, &app.schema, Some((&resolver, &app.extensions)));
-        // The ruby family runs these as methods; every other target refuses them itself (`validate_block::refuse`).
+        // The ruby family runs these as methods; every other target refuses them itself (each module's `refuse`).
         unclaimed.retain(|call| {
             !model.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
-                if expr.span == call.span && crate::ingest::validate_block::expands(app, model, expr)))
+                if expr.span == call.span
+                    && (crate::ingest::validate_block::expands(app, model, expr)
+                        || crate::ingest::validates_with::expands(app, model, expr)
+                        || crate::ingest::each_validator::expands(app, model, expr)
+                        || crate::ingest::nested_attributes::expands(app, model, expr))))
         });
         // The same for a type declared over a column (`project::report_attribute_column_types`).
         if unclaimed.iter().any(|call| call.name == "attribute") {
@@ -576,11 +655,13 @@ mod tests {
             enum_defaults: Default::default(),
             enum_validated: Default::default(),
             attribute_defaults: Default::default(),
+            subclass_late_defaults: Default::default(),
             class_attr_defaults: Default::default(),
             lexical_shadows: Vec::new(),
             shares_attributes_with_clones: false,
             imported_by_gem: false,
             commit_callbacks_reversed: false,
+            suppressed_broadcasts: Vec::new(),
             singleton_coders: Vec::new(),
             sti_subclass_names: Vec::new(),
             i18n: Default::default(),
@@ -647,4 +728,14 @@ mod tests {
         refusing.refused_class_macros.push(Span { file: crate::span::FileId(1), start: 4, end: 17 });
         assert!(names(&refusing) == ["shout"]);
     }
+}
+
+/// Whether an `attribute` call gives a `default:` other than nil.
+fn has_default(args: &[Expr]) -> bool {
+    args.iter().any(|arg| {
+        matches!(&*arg.node, ExprNode::Hash { entries, .. } if entries.iter().any(|(key, value)| {
+            matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value: key } } if key.as_str() == "default")
+                && !matches!(&*value.node, ExprNode::Lit { value: Literal::Nil })
+        }))
+    })
 }

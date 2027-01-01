@@ -1,0 +1,86 @@
+module Kaminari
+  class ZeroPerPageOperation < ZeroDivisionError
+  end
+
+  def self.paginate_array: (Array[untyped] array, ?limit: (Integer | String | nil), ?offset: (Integer | String | nil), ?total_count: Integer?, ?padding: (Integer | String | nil)) -> Kaminari::PaginatableArray
+
+  class PaginatableArray
+    include Enumerable
+
+    def initialize: (?Array[untyped] original, ?limit: (Integer | String | nil), ?offset: (Integer | String | nil), ?total_count: Integer?, ?padding: (Integer | String | nil)) -> void
+    def page: (?(Integer | String | nil) num) -> Kaminari::PaginatableArray
+    def limit: ((Integer | String | nil) num) -> Kaminari::PaginatableArray
+    def offset: ((Integer | String | nil) num) -> Kaminari::PaginatableArray
+    def per: ((Integer | String | nil) num) -> Kaminari::PaginatableArray
+    def padding: ((Integer | String | nil) num) -> Kaminari::PaginatableArray
+    def limit_value: () -> Integer
+    def offset_value: () -> Integer
+    def total_count: () -> Integer
+    def total_pages: () -> Integer
+    def current_page: () -> Integer
+    def next_page: () -> Integer?
+    def prev_page: () -> Integer?
+    def first_page?: () -> bool
+    def last_page?: () -> bool
+    def out_of_range?: () -> bool
+    def each: () { (untyped) -> void } -> Array[untyped]
+    def to_a: () -> Array[untyped]
+    def to_ary: () -> Array[untyped]
+    def as_json: (?untyped options) -> Array[untyped]
+    def size: () -> Integer
+    def length: () -> Integer
+    def empty?: () -> bool
+    def last: () -> untyped
+    def []: (Integer index) -> untyped
+    def ==: (untyped other) -> bool
+  end
+
+  module Helpers
+    def self.page_url: (String path, Hash[untyped, untyped] query, Hash[untyped, untyped] params, (String | Symbol) param_name, Integer number) -> String
+    def self.with_page: (Hash[untyped, untyped] params, Array[String] names, Integer? number) -> Hash[String, untyped]
+
+    class Paginator
+      def initialize: (Integer total_pages, Integer number, untyped per_page, untyped remote, String path, Hash[String, untyped] query, Hash[Symbol, untyped] params, (Symbol | String) param_name, Integer window, Integer left, Integer right, Integer outer) -> void
+      def total_pages: () -> Integer
+      def per_page: () -> untyped
+      def remote: () -> untyped
+      def number: () -> Integer
+      def window: () -> Integer
+      def left: () -> Integer
+      def right: () -> Integer
+      def many?: () -> bool
+      def current_page: () -> Kaminari::Helpers::PageProxy
+      def each_page: () { (Kaminari::Helpers::PageProxy) -> untyped } -> untyped
+      def relevant_pages: () -> Array[Integer]
+      def gap: () -> Kaminari::Helpers::Paginator
+      def url_of: (Integer number) -> String
+    end
+
+    class PageProxy
+      def initialize: (Kaminari::Helpers::Paginator paginator, Integer number, bool truncated) -> void
+      def number: () -> Integer
+      def current?: () -> bool
+      def first?: () -> bool
+      def last?: () -> bool
+      def prev?: () -> bool
+      def next?: () -> bool
+      def left_outer?: () -> bool
+      def right_outer?: () -> bool
+      def inside_window?: () -> bool
+      def single_gap?: () -> bool
+      def out_of_range?: () -> bool
+      def was_truncated?: () -> bool
+      def display_tag?: () -> bool
+      def rel: () -> String?
+      def to_i: () -> Integer
+      def to_s: () -> String
+      def +: ((Integer | Kaminari::Helpers::PageProxy) other) -> Integer
+      def -: ((Integer | Kaminari::Helpers::PageProxy) other) -> Integer
+      def ==: ((Integer | Kaminari::Helpers::PageProxy) other) -> bool
+      def <: ((Integer | Kaminari::Helpers::PageProxy) other) -> bool
+      def >: ((Integer | Kaminari::Helpers::PageProxy) other) -> bool
+      def <=: ((Integer | Kaminari::Helpers::PageProxy) other) -> bool
+      def >=: ((Integer | Kaminari::Helpers::PageProxy) other) -> bool
+    end
+  end
+end

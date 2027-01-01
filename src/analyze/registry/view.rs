@@ -114,6 +114,67 @@ pub(in crate::analyze) fn register(
         collector,
     );
 
+    // `Turbo::Streams::ViewContext` — the CRuby/JRuby overlay's view context
+    // held in `@view_context` inside `Turbo::Streams::TagBuilder` methods.
+    // Register ONLY the methods the overlay actually implements (no unmodeled
+    // `ActionView::Base` helpers like `tag`, `content_tag`, `link_to`, or `t`).
+    {
+        let mut vc = ClassInfo::default();
+        let ctrl_ty = Ty::Union {
+            variants: vec![
+                Ty::Class {
+                    id: ClassId(Symbol::from("ActionController::Base")),
+                    args: vec![].into(),
+                },
+                Ty::Nil,
+            ]
+            .into(),
+        };
+        let formats_ty = Ty::Array { elem: std::sync::Arc::new(Ty::Sym) };
+        for m in ["turbo_stream_action_tag", "turbo_stream_refresh_tag", "render", "capture", "dom_id"] {
+            vc.instance_methods.insert(Symbol::from(m), Ty::Str);
+        }
+        vc.instance_methods.insert(Symbol::from("formats"), formats_ty.clone());
+        vc.instance_methods.insert(Symbol::from("formats="), formats_ty);
+        vc.instance_methods.insert(Symbol::from("controller"), ctrl_ty);
+        classes.insert(ClassId(Symbol::from("Turbo::Streams::ViewContext")), vc);
+    }
+
+    // `Turbo::Streams::TagBuilder` — built-in stream actions and helpers the
+    // CRuby/JRuby overlay implements. Do NOT register `turbo_stream_dom_id`
+    // (does not exist in real `turbo-rails`; kept on the reserved-name override
+    // refusal list only), `convert_to_turbo_stream_dom_id`, or unmodeled
+    // `ActionView::Base` helpers.
+    {
+        let mut tb = ClassInfo::default();
+        for m in [
+            "turbo_stream_action_tag",
+            "turbo_stream_refresh_tag",
+            "action",
+            "action_all",
+            "render_template",
+            "render_record",
+            "append",
+            "prepend",
+            "replace",
+            "update",
+            "before",
+            "after",
+            "remove",
+            "refresh",
+            "append_all",
+            "prepend_all",
+            "replace_all",
+            "update_all",
+            "before_all",
+            "after_all",
+            "remove_all",
+        ] {
+            tb.instance_methods.insert(Symbol::from(m), Ty::Str);
+        }
+        classes.insert(ClassId(Symbol::from("Turbo::Streams::TagBuilder")), tb);
+    }
+
     // View context — the `self` a view body types against. `form_with`
     // lives here (flat view helpers — `link_to`/`render`/… — will join
     // it); the view loops set this as `self_ty` so implicit-self helper
@@ -192,13 +253,7 @@ pub(in crate::analyze) fn register(
             .entry(Symbol::from(name.as_str()))
             .or_insert(Ty::Str);
     }
-    // View-side paginator helper renders to a SafeBuffer string,
-    // like the tag helpers above.
-    action_view
-        .instance_methods
-        .entry(Symbol::from("paginate"))
-        .or_insert(Ty::Str);
-    // will_paginate's view helper — same shape (the Rails tutorial's
+    // will_paginate's view helper — a String like the tag helpers above (the Rails tutorial's
     // `<%= will_paginate %>`), plus its `page_entries_info` caption.
     for m in ["will_paginate", "page_entries_info"] {
         action_view
@@ -218,6 +273,15 @@ pub(in crate::analyze) fn register(
         Symbol::from("params"),
         Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Str) },
     );
+    action_view.instance_methods.insert(Symbol::from("controller"), Ty::Untyped);
+    action_view.instance_methods.insert(Symbol::from("output_buffer"), Ty::Untyped);
+    action_view.instance_methods.insert(Symbol::from("output_buffer="), Ty::Untyped);
+    action_view.class_methods.insert(Symbol::from("annotate_rendered_view_with_filenames"), Ty::Bool);
+    action_view.class_methods.insert(Symbol::from("annotate_rendered_view_with_filenames="), Ty::Bool);
+    for name in &app.view_visible_controller_methods {
+        action_view.instance_methods.entry(name.clone()).or_insert(Ty::Untyped);
+        action_view.source_instance_methods.insert(name.clone());
+    }
     // SimpleForm's form builder — same shape as `form_with` but the
     // yielded builder (`f.input`, `f.association`, …) is a SimpleForm
     // class we don't model structurally, so the block param is the
@@ -406,6 +470,8 @@ pub(crate) const VIEW_HELPERS: &[&str] = &[
     "favicon_link_tag", "stylesheet_link_tag", "stylesheet_path",
     "javascript_include_tag", "javascript_path",
     "javascript_importmap_tags", "javascript_tag",
+    "javascript_inline_importmap_tag", "javascript_importmap_module_preload_tags",
+    "javascript_import_module_tag", "javascript_module_preload_tag",
     "stylesheet_pack_tag", "javascript_pack_tag", "csrf_meta_tags",
     "csrf_meta_tag", "csp_meta_tag", "auto_discovery_link_tag",
     "turbo_refresh_method_tag", "turbo_refresh_scroll_tag",
@@ -434,7 +500,7 @@ pub(crate) const VIEW_HELPERS: &[&str] = &[
     // Our own HAML lowering's shortcut-class merge helper
     // (`.g{ class: k }` → `render_attrs({ class: haml_class("g", k)
     // })`, see src/haml.rs) — renders the merged class string.
-    "haml_class", "haml_id",
+    "haml_class", "haml_id", "haml_attrs", "haml_merge", "haml_object",
     // dom / rendering / capture
     "dom_id", "dom_class", "render", "render_to_string", "capture",
     "content_for", "provide", "escape_javascript", "j",
@@ -460,9 +526,9 @@ pub(crate) const VIEW_HELPERS: &[&str] = &[
     "radio_button_tag", "select_tag", "submit_tag", "button_tag",
     "field_set_tag", "file_field_tag", "email_field_tag",
     "number_field_tag", "search_field_tag", "telephone_field_tag", "tel_field_tag",
-    "url_field_tag", "date_field_tag", "time_field_tag", "datetime_local_field_tag",
+    "select_date", "url_field_tag", "date_field_tag", "time_field_tag", "datetime_local_field_tag",
     "month_field_tag", "week_field_tag", "color_field_tag", "range_field_tag",
-    "fields_for", "token_list", "class_names",
+    "fields_for", "fields", "token_list", "class_names",
     // controller/request context exposed to views (and controllers,
     // registered there too) — both return the current name as Str.
     "action_name", "controller_name", "controller_path",

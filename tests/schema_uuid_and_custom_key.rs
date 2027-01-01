@@ -365,19 +365,54 @@ end
     );
 }
 
-/// `t.serial` as an ordinary column stays an error: outside the key,
-/// nothing in either dialect would fill its sequence.
+/// `t.serial` / `t.bigserial` outside the primary key are accepted as
+/// sequence-backed integer/bigint columns (defaulting to NOT NULL like
+/// PostgreSQL, while honoring explicit `null: true` and `change_column_*`).
 #[test]
 fn a_serial_column_outside_the_key_is_still_unsupported() {
-    let err = ingest_schema(
+    let schema = ingest_schema(
         br#"ActiveRecord::Schema[8.1].define(version: 1) do
   create_table "tickets", force: :cascade do |t|
     t.serial "number", null: false
+    t.bigserial "plain_seq"
+    t.bigserial "nullable_seq", null: true
   end
 end
 "#,
         "db/schema.rb",
     )
-    .expect_err("a serial column is not a key");
-    assert!(err.to_string().contains("tickets.number has unsupported type `serial`"), "{err}");
+    .expect("non-key serial columns should ingest");
+    let table = schema.tables.get(&roundhouse::ident::Symbol::from("tickets")).expect("tickets table");
+    let number = table.columns.iter().find(|c| c.name.as_str() == "number").expect("number column");
+    assert_eq!(number.col_type, roundhouse::schema::ColumnType::Integer);
+    assert!(number.serial);
+    assert!(!number.nullable);
+
+    let plain = table.columns.iter().find(|c| c.name.as_str() == "plain_seq").expect("plain_seq column");
+    assert_eq!(plain.col_type, roundhouse::schema::ColumnType::BigInt);
+    assert!(plain.serial);
+    assert!(!plain.nullable);
+
+    let nullable = table.columns.iter().find(|c| c.name.as_str() == "nullable_seq").expect("nullable_seq column");
+    assert_eq!(nullable.col_type, roundhouse::schema::ColumnType::BigInt);
+    assert!(nullable.serial);
+    assert!(nullable.nullable);
+
+    let pg_stmts = roundhouse::emit::shared::schema_sql::render_schema_statements_for(
+        &schema,
+        roundhouse::emit::shared::schema_sql::Dialect::Postgres,
+    )
+    .expect("pg schema sql");
+    let joined = pg_stmts.join("\n");
+    assert!(joined.contains(r#""number" serial NOT NULL"#), "{joined}");
+    assert!(joined.contains(r#""plain_seq" bigserial NOT NULL"#), "{joined}");
+    assert!(joined.contains(r#""nullable_seq" bigserial"#), "{joined}");
+    assert!(
+        joined.contains(r#"ALTER TABLE "tickets" ALTER COLUMN "nullable_seq" DROP NOT NULL"#),
+        "{joined}"
+    );
+    assert!(
+        !joined.contains(r#"ALTER TABLE "tickets" ALTER COLUMN "plain_seq" DROP NOT NULL"#),
+        "{joined}"
+    );
 }

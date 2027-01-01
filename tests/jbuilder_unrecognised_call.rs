@@ -61,13 +61,6 @@ const TEMPLATES: &[(&str, &str)] = &[
         "opts_var_block",
         "opts = { partial: \"widgets/widget\", as: :widget }\njson.count @widgets.size\njson.widgets(@widgets, opts) do |widget|\n  json.label widget.name\nend\n",
     ),
-    // `set!` with no value and a block that names a parameter: jbuilder
-    // yields the builder to it (`_merge_block`), and its calls go
-    // through `g`, not `json`.
-    (
-        "set_block_param",
-        "json.count @widgets.size\njson.set!(:gadget) do |g|\n  g.name \"g\"\nend\n",
-    ),
     // An inline partial whose `cached:` is a call: jbuilder evaluates
     // it (and raises `RuntimeError: bad` here); the lowered call to the
     // partial would not. Both spellings.
@@ -166,6 +159,12 @@ const SET_BANG: &[(&str, &str, &str)] = &[
     (
         "set_block",
         "json.count @widgets.size\njson.set!(:gadget) do\n  json.name \"g\"\nend\n",
+        r#"{"count":2,"gadget":{"name":"g"}}"#,
+    ),
+    // Jbuilder hands the builder to the block, whose calls go through `g`.
+    (
+        "set_block_param",
+        "json.count @widgets.size\njson.set!(:gadget) do |g|\n  g.name \"g\"\nend\n",
         r#"{"count":2,"gadget":{"name":"g"}}"#,
     ),
     // A String key is the same key.
@@ -318,8 +317,7 @@ fn an_unrecognised_json_call_is_refused_where_it_stands() {
 /// On CRuby each template raises the refusal. Jbuilder raises
 /// `RuntimeError: bad` on `options_raise` and the two `cached:` calls
 /// and renders the others; before
-/// the fix the first four rendered `{"count":2}` and `set_block_param`
-/// raised `NoMethodError` mapping over the Symbol `:gadget`.
+/// the fix the first four rendered `{"count":2}`.
 #[test]
 fn an_unrecognised_json_call_raises_when_rendered() {
     let out = render_all("refused", &emitted());

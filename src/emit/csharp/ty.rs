@@ -16,7 +16,7 @@
 use crate::ty::{FnTy, Ty};
 
 pub fn csharp_ty(t: &Ty) -> String {
-    match t {
+    match crate::emit::shared::gradual_bound(t) {
         Ty::Int => "long".to_string(),
         Ty::Float => "double".to_string(),
         Ty::Bool => "bool".to_string(),
@@ -38,6 +38,7 @@ pub fn csharp_ty(t: &Ty) -> String {
         // A self type the analyzer should have substituted with
         // the receiving class (see `Ty::SelfInstance`). Reaching
         // here is a defect: report, never guess a class.
+        Ty::TypeParam { .. } => crate::emit::diagnostics::unsupported_type_param("csharp"),
         Ty::SelfInstance => {
             return crate::emit::diagnostics::unsupported_self_instance_ty("csharp");
         }

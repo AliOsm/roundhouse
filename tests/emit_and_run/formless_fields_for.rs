@@ -12,8 +12,7 @@ fn what_it_does_not_write_is_reported() {
         "fields_for :card, @cards.first, index: 3",
         "fields_for :loan",
         "fields_for :loan, Loan.find_by(name: \"n\")",
-        "fields_for \"cards[]\", @cards.first",
-        "fields_for \"\", @cards.first",
+        "fields_for nil, @cards.first",
     ] {
         let page = format!("<%= {call} do |f| %><%= f.text_field :id %><% end %><%= @loan.name %>");
         let (_emitted, errors) = app().write("app/views/loans/new.html.erb", &page).emit(roundhouse::project::BuildTarget::Ruby);
@@ -30,6 +29,10 @@ const HANDED_TWICE: &str = r##"<%= fields_for :outer, @cards.first do |f| %><%= 
 
 /// The inner one on the outer builder, which nothing numbered.
 const HANDED_ON_ITS_OWN: &str = r##"<%= fields_for :outer, @cards.first do |f| %><%= f.fields_for :inner, @cards.last do |f| %><%= render "loans/card", f: f %><% end %><%= render "loans/card", f: f %><% end %>
+"##;
+
+/// Three of one name, each with a field after the one inside it, and the outer builder read in the inner one's arguments.
+const THREE_DEEP: &str = r##"<%= form_with(model: @loan, url: "/loans") do |f| %><%= f.fields_for :a, @cards.first do |f| %><%= f.fields_for :b, @cards.last do |f| %><%= f.text_field :tag1 %><% end %><%= f.text_field :tag1 %><%= f.fields_for :c, f.object do |f| %><%= render "loans/card", f: f %><% end %><% end %><%= f.text_field :name %><% end %>
 "##;
 
 const REBOUND: &str = r##"<%= fields_for :card, @cards.first do |f| %><% ["x"].each do |f| %><i><%= f %></i><% end %><%= f.text_field :tag1 %><% end %>
@@ -50,9 +53,8 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
 end
 "##;
 
-/// The Ruby family hands the partial Rails' object; no other target carries one.
 #[test]
-fn its_builder_is_handed_to_a_partial_or_the_page_reported() {
+fn its_builder_is_handed_to_a_partial() {
     let handed = || {
         app()
             .write("app/views/loans/new.html.erb", HANDED_PAGE)
@@ -61,7 +63,7 @@ fn its_builder_is_handed_to_a_partial_or_the_page_reported() {
     };
     handed().run_test(TEST).assert_passes();
     let (_emitted, errors) = handed().emit(roundhouse::project::BuildTarget::Spinel);
-    assert!(errors.iter().any(|e| e.contains("fields_for")), "{errors:?}");
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
@@ -81,4 +83,15 @@ fn builders_of_one_name_are_told_apart() {
     page(REBOUND, "card[tag1]").run_test(TEST).assert_passes();
     let (_emitted, errors) = page(REBOUND, "card[tag1]").emit(roundhouse::project::BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn each_builder_of_one_name_reads_its_own_record() {
+    let test = "require \"test_helper\"\n\nclass LoansControllerTest < ActionDispatch::IntegrationTest\n  test \"values\" do\n    Card.delete_all\n    get \"/loans/new\"\n    assert_response :success\n    fields = response.body.scan(/<input[^>]*type=\"text\"[^>]*>/).map { |tag| [tag[/name=\"([^\"]*)\"/, 1], tag[/value=\"([^\"]*)\"/, 1].to_s] }\n    assert_equal [[\"loan[a][b][tag1]\", \"\"], [\"loan[a][tag1]\", \"a&amp;b\"], [\"loan[a][c][tag1]\", \"a&amp;b\"], [\"loan[name]\", \"n\"]], fields\n  end\nend\n";
+    app()
+        .write("app/views/loans/new.html.erb", THREE_DEEP)
+        .write("app/views/loans/_card.html.erb", "<p><%= f.text_field :tag1, class: \"k\" %></p>\n")
+        .write(TEST, test)
+        .run_test(TEST)
+        .assert_passes();
 }

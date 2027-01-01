@@ -183,6 +183,13 @@ pub struct Column {
     /// (`carry_postgres_check`).
     #[serde(skip)]
     pub collated: bool,
+    /// Sequence-backed PostgreSQL pseudo-type (`t.serial` / `t.bigserial`
+    /// or `serial` / `bigserial` in `structure.sql`). On PostgreSQL DDL
+    /// the column renders as `serial` / `bigserial` (creating the owning
+    /// sequence so `pg_get_serial_sequence` and `DEFAULT` inserts work),
+    /// while SQLite keeps `INTEGER`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub serial: bool,
 }
 
 impl Table {
@@ -213,12 +220,18 @@ impl Schema {
             && !col.primary_key
             && crate::emit::shared::schema_sql::Dialect::current() == crate::emit::shared::schema_sql::Dialect::Postgres
         {
-            return self
+            if let Some(sql) = self
                 .postgres_default_expressions
                 .get(table)
                 .and_then(|cols| cols.get(&col.name))
                 .map(String::as_str)
-                .filter(|sql| is_computed_sql_default(sql));
+                .filter(|sql| is_computed_sql_default(sql))
+            {
+                return Some(sql);
+            }
+            if col.serial {
+                return Some("DEFAULT");
+            }
         }
         None
     }

@@ -27,6 +27,7 @@ pub mod association_new;
 pub mod blank;
 pub mod respond_to;
 pub mod broadcast_calls;
+pub(crate) mod kaminari;
 pub mod module_mixins;
 pub mod broadcasts;
 pub mod chain;
@@ -41,7 +42,12 @@ pub mod model_associations;
 pub mod persistence;
 pub mod controller_to_library;
 pub mod fixture_to_library;
+pub(crate) mod asset_host;
+mod asset_tags;
+mod importmap_map;
+pub(crate) mod importmap_tags;
 pub mod importmap_to_library;
+pub(crate) mod jbuilder_forms;
 pub mod jbuilder_to_library;
 pub mod library_extras;
 pub mod model_to_library;
@@ -71,6 +77,7 @@ pub mod boolean_cast;
 pub mod where_range_split;
 pub mod params_merge;
 pub mod csv_generate;
+pub mod date_select;
 pub mod duration;
 pub mod and_return;
 pub mod case_lambda;
@@ -78,6 +85,7 @@ pub mod first_or_create;
 pub mod default_self_recv;
 mod attr_or_assign;
 mod json_or_assign;
+pub(crate) mod association_built;
 mod system_exception;
 mod case_class_narrow;
 pub(crate) mod reset_counters;
@@ -145,6 +153,8 @@ pub mod to_json;
 pub mod number_to_fs;
 pub mod attribute_aliases;
 pub mod presence_in;
+pub mod shared_relation;
+mod specialize;
 pub mod relation_ivar_materialize;
 pub mod records_to_relation_arg;
 pub mod save_without_validation;
@@ -177,6 +187,7 @@ pub mod sum_symbol;
 pub mod values_at_splat;
 pub mod request_index;
 pub mod arel_attribute;
+pub mod relation_api;
 pub mod relation_class_calls;
 pub mod exclude_predicate;
 pub mod in_predicate;
@@ -184,6 +195,7 @@ pub mod including;
 pub mod enum_symbols;
 pub mod has_json;
 pub mod serialize;
+pub(crate) mod class_side_copies;
 pub mod clock_columns;
 pub mod column_slot;
 pub mod assoc_loaded;
@@ -192,6 +204,7 @@ pub mod nested_def;
 pub mod param_rebind;
 pub mod to_sgid;
 pub mod cable_test_case;
+pub mod view_calls;
 pub mod view_test_case;
 pub mod controller_test_case;
 pub mod current_set;
@@ -219,6 +232,8 @@ pub mod redirect_back;
 mod render_content_type;
 pub mod numeric_unary;
 pub mod tag_builder;
+pub mod turbo_assertions;
+pub mod turbo_stream_forms;
 pub mod view_helper_proxy;
 pub mod kwsplat;
 pub mod arel_sql_order;
@@ -237,6 +252,7 @@ pub mod relation_residue;
 pub mod oj;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ruby_family_gems;
+pub(crate) mod haml_attributes;
 pub(crate) mod ruby_family_url_helpers;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod gem_refusal;
@@ -284,6 +300,7 @@ pub mod view_instrumentation;
 pub mod tag_block_passing;
 pub mod lazy_model_state;
 pub mod missing_attribute;
+pub mod readonly_attributes;
 pub mod ractor_shareable;
 pub(crate) mod eager_load;
 pub mod view_to_library;
@@ -427,6 +444,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Not with `symbolize_keys`: by then `update!(settings: …)`, which says a merge goes into a JSON column, is taken apart.
     ("deep_merge", &["forwarding_keywords", "params_value_reads"]),
     ("json_or_assign", &[]),
+    ("association_built", &[]),
     // Before the fused rewrites, which key on the plain Hash type this pass leaves on an indifferent hash.
     ("indifferent_access", &[]),
     // Independent send rewrites: one fused tree walk in
@@ -585,6 +603,12 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Before `tag_builder`, which takes a `tag.div` call apart.
     ("class_lists", &[]),
     ("view_helper_proxy", &[]),
+    ("turbo_stream_forms", &[]),
+    ("turbo_assertions", &[]),
+    ("asset_tags", &[]),
+    ("importmap_tags", &[]),
+    ("importmap_map", &[]),
+    ("jbuilder_forms", &[]),
     ("tag_builder", &["view_helper_proxy"]),
     // Independent rewrites after tag_builder, before kwsplat: one fused
     // controller/library/model walk in `fused::apply_fused_narrow_rewrites`
@@ -742,6 +766,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // include first.
     ("active_model_model", &["active_model_name"]),
     ("update_kwargs", &["generated_write_guard"]),
+    ("touch_at", &["update_kwargs"]),
     // `record.update!(creator: user)` -> `update!(creator_id: user.id)`.
     // AFTER `update_kwargs`, which INLINES the same shape into typed
     // writer assignments when it can — and a `belongs_to` writer is the
@@ -1063,6 +1088,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         json_or_assign::apply(app);
     }
     ran!("json_or_assign");
+    if target.has_runtime_relation() {
+        association_built::apply(app);
+    }
+    ran!("association_built");
     diags.extend(indifferent_access::apply_indifferent_access_lowering(app));
     ran!("indifferent_access");
     // Not fused: a local bound to `arel_table` is a whole-body fact, which a per-node rewrite cannot see
@@ -1173,7 +1202,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("relation_difference_materialize");
     defined_ivar_memo::apply_defined_ivar_memo_lowering(app);
     ran!("defined_ivar_memo");
-    sti_subclass_callbacks::apply_sti_subclass_callbacks(app);
+    sti_subclass_callbacks::apply_sti_subclass_callbacks(app, target.has_runtime_relation());
     ran!("sti_subclass_callbacks");
     crate::timings::phase("post-analyze: fused pre-tag rewrites", || {
         fused::apply_fused_pre_tag_rewrites(app, target);
@@ -1189,6 +1218,19 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("class_lists");
     diags.extend(view_helper_proxy::apply_view_helper_proxy_lowering(app, target));
     ran!("view_helper_proxy");
+    turbo_stream_forms::apply(app, target);
+    ran!("turbo_stream_forms");
+    turbo_assertions::apply(app, target);
+    ran!("turbo_assertions");
+    diags.extend(asset_tags::apply(app, target));
+    ran!("asset_tags");
+    diags.extend(importmap_tags::apply(app));
+    ran!("importmap_tags");
+    diags.extend(importmap_map::apply(app, target));
+    ran!("importmap_map");
+    diags.extend(jbuilder_to_library::built::apply(app, target));
+    jbuilder_forms::apply(app, target);
+    ran!("jbuilder_forms");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));
     ran!("tag_builder");
     crate::timings::phase("post-analyze: fused narrow rewrites", || {
@@ -1219,7 +1261,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("unscope_check");
     inquiry::apply_inquiry_lowering(app);
     ran!("inquiry");
-    has_one_builder::apply_has_one_builder_lowering(app);
+    has_one_builder::apply_has_one_builder_lowering(app, target.has_runtime_relation());
     ran!("has_one_builder");
     config_reader::apply_config_reader_lowering_for(app, target);
     ran!("config_reader");
@@ -1283,7 +1325,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("errors_add");
     diags.extend(errors_index::apply_errors_index_lowering_for(app, target));
     ran!("errors_index");
-    human_attribute_name::apply_human_attribute_name_lowering(app, target);
+    diags.extend(human_attribute_name::apply_human_attribute_name_lowering(app, target));
     ran!("human_attribute_name");
     i18n_translate::apply_i18n_translate_lowering(app);
     ran!("i18n_translate");
@@ -1291,7 +1333,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("create_rows");
     diags.extend(create_block::apply_create_block_inline_for(app, target.has_runtime_relation()));
     ran!("create_block");
-    diags.extend(params_merge::apply_params_merge_lowering(app));
+    diags.extend(params_merge::apply_params_merge_lowering(app, target));
     ran!("params_merge");
     params_permit::apply_keyed_calls_on_parameters(app);
     ran!("params_keyed_calls");
@@ -1299,7 +1341,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     if !target.has_runtime_relation() {
         diags.extend(as_json_poro::rooted_resources(app, target));
     }
-    as_json_poro::apply_as_json_synthesis(app, registry);
+    as_json_poro::apply_as_json_synthesis(app, registry, target.has_runtime_relation());
     if !target.has_runtime_relation() {
         diags.extend(as_json_poro::encoded_resources(app, target));
     }
@@ -1308,6 +1350,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("active_model_model");
     diags.extend(update_kwargs::apply_update_kwargs_inline(app));
     ran!("update_kwargs");
+    if target.has_runtime_relation() {
+        column_ops::apply_touch_at(app);
+    }
+    ran!("touch_at");
     diags.extend(assoc_attr_key::apply_assoc_attr_key_lowering(app, target.has_runtime_relation()));
     ran!("assoc_attr_key");
     record_validate::apply_record_validate_lowering(app);
@@ -1328,6 +1374,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("current_set");
     diags.extend(mailer_class_side::apply_mailer_class_side(app));
     ran!("mailer_class_side");
+    crate::ingest::delegate_missing::settle(app, target);
     diags.extend(mailer_templates::apply_mailer_templates_for(app, target));
     ran!("mailer_templates");
     // Not on CRuby and JRuby, which replay the declarations, nor on a strict target, which refuses a job object.
@@ -1665,6 +1712,9 @@ pub(crate) fn for_each_sided_hook_body(
                     if let Some(cond) = &mut validation.unless_cond {
                         f(cond);
                     }
+                    if let Some(message) = &mut validation.message_proc {
+                        f(message);
+                    }
                     for rule in &mut validation.rules {
                         if let crate::dialect::ValidationRule::Uniqueness {
                             conditions: Some(cond),
@@ -1847,6 +1897,9 @@ pub(crate) fn for_each_sided_hook_body_ref(
                     }
                     if let Some(cond) = &validation.unless_cond {
                         f(cond);
+                    }
+                    if let Some(message) = &validation.message_proc {
+                        f(message);
                     }
                     for rule in &validation.rules {
                         if let crate::dialect::ValidationRule::Uniqueness {

@@ -373,6 +373,8 @@ fn read_hook<V: Vfs + ?Sized>(
         .map(|body| read_body(vfs, dir, flatten_statements(body), file, loaded, &mut callback, 0))
         .unwrap_or(Ok(()));
     match read {
+        // Nothing is left for the guard of a callback that only sets the query log's tags.
+        Ok(()) if sets_query_logs(call) && callback.reopens.is_empty() && callback.body.iter().all(only_leaves) => {}
         Ok(()) => out.push(callback),
         Err(err) => survey::continue_or_fail(err)?,
     }
@@ -448,6 +450,9 @@ fn read_body<V: Vfs + ?Sized>(
             continue;
         }
         let mut expr = super::expr::ingest_expr(&stmt, file)?;
+        if query_logs_setting(&expr) {
+            continue;
+        }
         if let Some(name) = dynamic_construct(&expr) {
             return Err(unsupported(
                 file,
@@ -462,6 +467,65 @@ fn read_body<V: Vfs + ?Sized>(
         callback.body.push(expr);
     }
     Ok(())
+}
+
+/// `ActiveRecord::QueryLogs.tags = […]`: the comments Rails adds to its SQL, which the emitted program writes none of
+/// (`initializer_ledger` says the same of `config.active_record.query_log_tags`). Not one whose value calls the app.
+fn query_logs_setting(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Assign { target: LValue::Attr { recv, .. }, value } => is_query_logs(recv) && settles_nothing(value),
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. } if method.as_str().ends_with('=') => {
+            is_query_logs(recv) && matches!(args.as_slice(), [value] if settles_nothing(value))
+        }
+        _ => false,
+    }
+}
+
+fn is_query_logs(expr: &Expr) -> bool {
+    matches!(&*expr.node, ExprNode::Const { path }
+        if path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).eq(["ActiveRecord", "QueryLogs"]))
+}
+
+fn settles_nothing(value: &Expr) -> bool {
+    match &*value.node {
+        ExprNode::Lit { .. } | ExprNode::Lambda { .. } => true,
+        ExprNode::Array { elements, .. } => elements.iter().all(settles_nothing),
+        ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| settles_nothing(k) && settles_nothing(v)),
+        // `->(context) { … }`, and what `QueryLogs` answers with literals merged in.
+        ExprNode::Send { recv: None, method, args, .. } => matches!(method.as_str(), "lambda" | "proc") && args.is_empty(),
+        // Not with a block: `merge` runs it at once.
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. } => {
+            is_query_logs(r) && matches!(method.as_str(), "tags" | "taggings") && args.is_empty()
+                || settles_nothing(r) && matches!(method.as_str(), "merge" | "dup" | "+" | "freeze") && args.iter().all(settles_nothing)
+        }
+        _ => false,
+    }
+}
+
+fn sets_query_logs(call: &ruby_prism::CallNode<'_>) -> bool {
+    call.location().as_slice().windows(9).any(|text| text == b"QueryLogs")
+}
+
+/// `return unless Rails.application.config.active_record.query_log_tags_enabled`. Not any setting: one may be an object
+/// of a gem's that answers by doing something.
+fn only_leaves(expr: &Expr) -> bool {
+    fn reads(cond: &Expr, names: &[&str]) -> bool {
+        match (&*cond.node, names) {
+            (ExprNode::Const { path }, []) => path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).eq(["Rails"]),
+            (ExprNode::Send { recv: Some(recv), method, args, block: None, .. }, [rest @ .., last]) => {
+                method.as_str() == *last && args.is_empty() && reads(recv, rest)
+            }
+            _ => false,
+        }
+    }
+    let reads_config = |cond: &Expr| reads(cond, &["application", "config", "active_record", "query_log_tags_enabled"]);
+    let leaves = |branch: &Expr| match &*branch.node {
+        ExprNode::Return { value } => matches!(&*value.node, ExprNode::Lit { .. }),
+        ExprNode::Lit { .. } => true,
+        ExprNode::Seq { exprs } => exprs.is_empty(),
+        _ => false,
+    };
+    matches!(&*expr.node, ExprNode::If { cond, then_branch, else_branch } if reads_config(cond) && leaves(then_branch) && leaves(else_branch))
 }
 
 /// A static part is applied while ingesting, as if it ran first: an

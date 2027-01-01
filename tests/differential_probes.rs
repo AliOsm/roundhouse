@@ -195,11 +195,6 @@ const KNOWN_RUBY_VIEW: &[Known] = &[
         "html:concat(s)#*",
         "concat inside a capture block raises in the emitted view (\"concat outside capture\"): its views write through io<<",
     ),
-    known(
-        "html:form_with{}(s)#*",
-        "form_with with a brace block (the do-block form is lowered): the block's parameter is not bound in the emitted view \
-         (\"undefined local variable or method 'f'\")",
-    ),
 ];
 
 #[test]

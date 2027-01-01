@@ -880,6 +880,21 @@ fn names_in_callbacks(app: &App) -> BTreeSet<String> {
     out
 }
 
+/// Whether a model freezes a record of its own (`after_initialize { freeze if new_record? }`), or a module it may include does.
+fn freezes_itself(app: &App) -> bool {
+    fn freezes(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Send { recv, method, args, .. }
+            if method.as_str() == "freeze" && args.is_empty() && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)));
+        e.node.for_each_child(&mut |c| found = found || freezes(c));
+        found
+    }
+    app.models.iter().flat_map(|model| &model.body).any(|item| match item {
+        ModelBodyItem::Method { method, .. } => freezes(&method.body),
+        ModelBodyItem::Unknown { expr, .. } => freezes(expr),
+        _ => false,
+    }) || app.library_classes.iter().any(|lc| lc.methods().any(|m| freezes(&m.body)))
+}
+
 /// The rest, for a target that does not expand them.
 pub(crate) fn dropped_callbacks(app: &App, expands: bool) -> Vec<crate::diagnostic::Diagnostic> {
     let mut out = Vec::new();
@@ -919,6 +934,7 @@ pub(crate) fn expand(app: &mut App) {
     let mut signatures: Vec<(crate::ident::ClassId, String, crate::ident::ClassId)> = Vec::new();
     let mut called_back: Vec<(crate::ident::ClassId, String, crate::ident::ClassId)> = Vec::new();
     let scopes_without_inverse = app.scopes_without_inverse;
+    let freezes = freezes_itself(app);
     // The lists that give what they make its owner, with those that only save it and hold none of it.
     let mut owning: Vec<(crate::ident::ClassId, String, crate::ident::ClassId)> = Vec::new();
     for model in &mut app.models {
@@ -1037,6 +1053,10 @@ pub(crate) fn expand(app: &mut App) {
             };
             if !inverted || key.as_str() != "id" {
                 own.push_str(&format!("    record.{fk} = {key}\n"));
+            }
+            // Rails gives a record its owner before its `after_initialize`, which may freeze it: by then it has the key it was made with.
+            if freezes {
+                own = own.lines().map(|line| format!("{line} unless record.frozen?\n")).collect();
             }
             // Again as the list takes it, as Rails sets the inverse: a block may have given the record another owner since.
             let seated = if inverted { own.as_str() } else { "" };

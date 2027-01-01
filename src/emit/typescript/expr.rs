@@ -4455,12 +4455,18 @@ fn js_send_inner(
                         js_expr(sup),
                     )
                 };
-                let identity = || Js::binary(span, "===", js_expr(r), js_expr(arg));
+                let or_same = |sub: &str, sup: &str| {
+                    let same = Js::binary(Span::synthetic(), "===", synth_ident(sub), synth_ident(sup));
+                    let below = Js::binary(Span::synthetic(), "instanceof", Js::member(Span::synthetic(), synth_ident(sub), "prototype"), synth_ident(sup));
+                    Js::binary(Span::synthetic(), "||", same, below)
+                };
+                // Not the operands written twice: `next_class <= Base` calls `next_class` once.
+                let once = |body: Js| Js::call(span, arrow2("__l", "__r", body), vec![js_expr(r), js_expr(arg)]);
                 return match method {
                     "<" => strict(r, arg),
-                    "<=" => Js::binary(span, "||", identity(), strict(r, arg)),
+                    "<=" => once(or_same("__l", "__r")),
                     ">" => strict(arg, r),
-                    ">=" => Js::binary(span, "||", identity(), strict(arg, r)),
+                    ">=" => once(or_same("__r", "__l")),
                     _ => unreachable!(),
                 };
             }

@@ -1171,6 +1171,7 @@ class Routing(unittest.TestCase):
                 "stmt_stats",
                 "db_sqlite_concurrency",
                 "spinel_db_contract",
+                "row_from_raw_hash_spinel",
             ],
         )
         for path in [
@@ -1420,6 +1421,8 @@ class Routing(unittest.TestCase):
             "runtime/spinel/http_stub.rbs": "spinel_net_http_start",
             "runtime/spinel/tcp_socket_stub.rb": "spinel_net_http_start",
             "runtime/spinel/tcp_socket_stub.rbs": "spinel_net_http_start",
+            "runtime/gems/webmock/webmock.rb": "spinel_net_http_start",
+            "tests/webmock_forms.rb": "spinel_net_http_start",
             "tests/spinel_net_http_stream.rb": "spinel_net_http_start",
             "tests/spinel_net_http_raise.rb": "spinel_net_http_start",
             "tests/spinel_net_http_transport.rb": "spinel_net_http_start",
@@ -1444,6 +1447,12 @@ class Routing(unittest.TestCase):
                 self.assertIn("spinel-framework", plan["jobs"])
                 self.assertTrue(set(ci.CORE).issubset(plan["jobs"]))
         self.assertIn("spinel_net_http_start", ci.select(["runtime/spinel/net_http.rb"])["spinel_tests"])
+
+    def test_the_sqlite_adapter_selects_the_test_that_reads_how_its_rows_are_typed(self):
+        plan = ci.select(["runtime/spinel/sqlite_adapter.rb"])
+        self.assertIn("row_from_raw_hash_spinel", plan["spinel_tests"])
+        self.assertIn("spinel-framework", plan["jobs"])
+        self.assertNotIn("row_from_raw_hash_spinel", ci.select(["runtime/spinel/db.rb"])["spinel_tests"])
 
     def test_sqlite_date_quote_inputs_select_the_native_regression(self):
         for path in [
@@ -1533,6 +1542,7 @@ class Routing(unittest.TestCase):
                 "stmt_stats",
                 "db_sqlite_concurrency",
                 "spinel_db_contract",
+                "row_from_raw_hash_spinel",
             ],
             "runtime/spinel/active_support_time_parsing.rb": [
                 "spinel_db_lease", *ci.PARAM_BIND_TESTS, "spinel_stmt_cache_lru", "stmt_stats",
@@ -1636,6 +1646,7 @@ class Routing(unittest.TestCase):
                 "stmt_stats",
                 "db_sqlite_concurrency",
                 "spinel_db_contract",
+                "row_from_raw_hash_spinel",
             ],
         )
 

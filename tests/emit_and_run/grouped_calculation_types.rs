@@ -54,6 +54,45 @@ fn a_grouped_calculation_the_runtime_does_not_answer_stays_an_error() {
     }
 }
 
+const ENUM_GROUPS: [&str; 7] = [
+    "Entry.group(:status).count",
+    "Entry.group(:status).sum(:amount)",
+    "Entry.group(:kind, :status).maximum(:amount)",
+    "Entry.group(:status).group(:kind).sum(:amount)",
+    "Entry.by_status.count",
+    "Entry.where(kind: \"credit\").by_status.sum(:amount)",
+    "Entry.per_status.count",
+];
+
+fn enum_app(tally: &str) -> emit_and_run::Overlay {
+    app(tally).write(
+        "app/models/entry.rb",
+        "class Entry < ApplicationRecord\n  enum :status, { open: 0, shut: 1 }\n  scope :by_status, -> { group(:status) }\n\n  def self.per_status = group(:status)\nend\n",
+    )
+}
+
+#[test]
+fn a_calculation_grouped_by_an_enum_is_no_error_of_the_check() {
+    for call in ENUM_GROUPS {
+        let errors = enum_app(call).check_errors();
+        assert!(errors.is_empty(), "{call}: {errors:#?}");
+    }
+}
+
+#[test]
+fn every_target_but_the_ruby_family_refuses_a_calculation_grouped_by_an_enum() {
+    use roundhouse::project::BuildTarget;
+    let answers = [BuildTarget::Spinel, BuildTarget::Ruby, BuildTarget::Jruby];
+    // `Blog` is the app's own source.
+    let targets: Vec<_> = BuildTarget::ALL.iter().copied().filter(|t| *t != BuildTarget::Blog).collect();
+    for call in ENUM_GROUPS {
+        for (target, errors) in targets.iter().zip(enum_app(call).lowering_errors(&targets)) {
+            let refused = errors.iter().any(|e| e.contains("enum `status`") && e.contains(&format!("({})", target.as_str())));
+            assert_eq!(refused, !answers.contains(target), "{call} on {}: {errors:#?}", target.as_str());
+        }
+    }
+}
+
 #[test]
 fn an_app_class_with_its_own_group_is_left_alone() {
     let errors = app("Buckets.new.group(:status).average(:amount)")

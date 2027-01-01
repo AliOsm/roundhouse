@@ -173,6 +173,22 @@ pub(in crate::ingest) struct EnumConstants {
     live_rebinding_taint: crate::det::HashSet<String>,
     /// The part of `foreign_taint` a boot source wrote: its call is not in the compiled app, so no read there sees it.
     boot_taint: crate::det::HashSet<String>,
+    /// Leaf constant names tainted by non-input sources (`record_list_changes`,
+    /// uncertain/dynamic `record_foreign_rebindings`), closed over aliases and
+    /// derived edges in `finish`. Checked alongside `boot_taint` and
+    /// `qualified_mapping_taint` so `EnumConstant::Mapping` never folds a
+    /// mutated or rebound array constant while still preserving lexical
+    /// isolation for input-file qualified reassignments.
+    non_input_mapping_taint: crate::det::HashSet<String>,
+    /// Exact qualified constant or namespace paths (e.g.
+    /// `"Domain::Producers::VALUES"`) rebound in a non-input file
+    /// (`record_foreign_rebindings`).
+    qualified_mapping_taint: crate::det::HashSet<String>,
+    /// Qualified constant names whose `EnumConstant::Mapping` declarations
+    /// were admitted via `record_required_lib` (model/support-required ignored
+    /// `lib/` or out-of-root files). `is_mapping_tainted` is scoped strictly
+    /// to these constants so pre-existing enum inputs keep `main`'s behavior.
+    required_lib_mappings: crate::det::HashSet<String>,
     /// [`Self::reflected`] without the owners only a dynamic `send` reaches.
     reopened: crate::det::HashSet<String>,
     foreign_aliases: Vec<(String, String)>,
@@ -656,6 +672,8 @@ impl EnumConstants {
                     elems.iter().all(|lit| !matches!(lit, crate::expr::Literal::Str { .. }))
                 }))
             || table.frozen_hash_keys.contains(member)
+            || table.hash_int_entries.contains_key(member)
+            || table.element_hash_int_entries.contains_key(member)
             || table.ranges.contains_key(member)
             || table.scalars.get(member).is_some_and(|v| {
                 matches!(
@@ -818,6 +836,28 @@ impl EnumConstants {
         self.resolve_constant(node, owners).or_else(|| self.derived(node, owners))
     }
 
+    pub(super) fn is_mapping_tainted(&self, name: &str) -> bool {
+        if !self.required_lib_mappings.contains(name) {
+            return false;
+        }
+        let member = name.rsplit("::").next().unwrap_or(name);
+        if self.boot_taint.contains(member)
+            || self.foreign_taint.contains(member)
+            || self.non_input_mapping_taint.contains(member)
+            || self.qualified_mapping_taint.contains(name)
+        {
+            return true;
+        }
+        let mut prefix = name;
+        while let Some((parent, _)) = prefix.rsplit_once("::") {
+            if self.qualified_mapping_taint.contains(parent) {
+                return true;
+            }
+            prefix = parent;
+        }
+        false
+    }
+
     fn resolve_constant(
         &self,
         node: &Node<'_>,
@@ -838,7 +878,11 @@ impl EnumConstants {
             return None;
         }
         match self.values.get(&name)? {
-            EnumConstant::Mapping(mapping) if values_receiver.is_none() => Some(mapping.clone()),
+            EnumConstant::Mapping(mapping)
+                if values_receiver.is_none() && !self.is_mapping_tainted(&name) =>
+            {
+                Some(mapping.clone())
+            }
             EnumConstant::Sorbet { members, .. } if values_receiver.is_some() => members
                 .iter()
                 .map(|(_, value)| match value {

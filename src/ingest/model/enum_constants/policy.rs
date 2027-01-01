@@ -20,6 +20,11 @@ impl EnumConstants {
             &self.taint_aliases,
             &self.taint_derived,
         );
+        super::super::ConstTaint::close_aliases(
+            &mut self.non_input_mapping_taint,
+            &self.taint_aliases,
+            &self.taint_derived,
+        );
         // Propagate alias dependencies into `live_rebinding_taint` (actual
         // rebindings/removals only, not value escapes via `foreign_derived`).
         loop {

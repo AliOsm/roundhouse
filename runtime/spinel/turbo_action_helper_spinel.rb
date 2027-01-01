@@ -16,7 +16,7 @@ module Turbo
         ActionView::ViewHelpers.raw(out + "><template>" + template.to_s + "</template></turbo-stream>")
       end
 
-      def turbo_stream_refresh_tag(request_id: nil, **attributes)
+      def turbo_stream_refresh_tag(request_id: Turbo.current_request_id, **attributes)
         id = request_id ? request_id.to_s : ""
         attributes = { "request-id": id }.merge(attributes) unless id.strip.empty?
         turbo_stream_action_tag("refresh", **attributes)

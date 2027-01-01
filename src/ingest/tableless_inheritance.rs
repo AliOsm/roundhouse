@@ -15,8 +15,8 @@
 //! its own declarations and shadow the parent's. This pass prepends the
 //! parent's declarations to the child's body instead: its
 //! `include ActiveModel::*`, `attribute` (unless the child redeclares the
-//! name), `attr_*`, validations (`validates_with` too) and callbacks.
-//! Methods and aliases are not copied: the emitted child is still
+//! name), `attr_*` and validations (`validates_with` too).
+//! Callbacks, methods and aliases are not copied: the emitted child is still
 //! `< Parent`, so Ruby inherits them.
 
 use crate::dialect::{Model, ModelBodyItem};
@@ -199,7 +199,8 @@ fn defines_initialize(model: &Model) -> bool {
 
 fn inherited_item(item: &ModelBodyItem, own_attributes: &[Symbol]) -> bool {
     match item {
-        ModelBodyItem::Validation { .. } | ModelBodyItem::Callback { .. } => true,
+        ModelBodyItem::Validation { .. } => true,
+        // Not a callback: the child's hook calls the parent's with `super`, and a copy would run it twice.
         ModelBodyItem::Unknown { expr, .. } => {
             if active_model_includes(expr).next().is_some() {
                 return true;
@@ -368,4 +369,82 @@ fn active_model_includes(expr: &Expr) -> impl Iterator<Item = &str> {
         ExprNode::Const { path } if path.len() == 2 && path[0].as_str() == "ActiveModel" => Some(path[1].as_str()),
         _ => None,
     })
+}
+
+/// A model under an abstract one answers the scopes and class methods that query through `self` from its own table.
+/// Not left to Ruby's inheritance: a query is written out with the table of the class that holds it, and an abstract one has none.
+pub(super) fn inherit_abstract_parent_queries(app: &mut App) {
+    let index: crate::det::HashMap<String, usize> =
+        app.models.iter().enumerate().map(|(i, m)| (m.name.0.as_str().to_string(), i)).collect();
+    let parents = resolved_parents(app, &index);
+    let is_abstract: Vec<bool> = app.models.iter().map(crate::lower::model_to_library::markers::is_abstract_class).collect();
+    for child in (0..app.models.len()).filter(|&i| !is_abstract[i]) {
+        let mut above: Vec<&Model> = Vec::new();
+        let mut at = parents[child].filter(|&p| is_abstract[p]);
+        while let Some(p) = at.filter(|_| above.len() < 32) {
+            above.push(&app.models[p]);
+            at = parents[p].filter(|&p| is_abstract[p]);
+        }
+        let mut inherited: Vec<ModelBodyItem> = Vec::new();
+        for name in querying_names(&above) {
+            inherited.extend(inherited_definitions(&app.models[child], &above, &name));
+        }
+        let model = &mut app.models[child];
+        for mut item in inherited {
+            if let ModelBodyItem::Method { method, .. } = &mut item {
+                method.enclosing_class = Some(model.name.0.clone());
+            }
+            // The child's own, with its `super` written as a call, in its place.
+            match model.body.iter().position(|own| class_side_name(own).is_some() && class_side_name(own) == class_side_name(&item)) {
+                Some(at) => model.body[at] = item,
+                None => model.body.push(without_layout(item)),
+            }
+        }
+    }
+}
+
+fn class_side_name(item: &ModelBodyItem) -> Option<&Symbol> {
+    match item {
+        ModelBodyItem::Scope { scope, .. } => Some(&scope.name),
+        ModelBodyItem::Method { method, .. } if method.receiver == crate::dialect::MethodReceiver::Class => Some(&method.name),
+        _ => None,
+    }
+}
+
+/// The last one the body writes, as Ruby keeps it.
+fn class_side<'a>(model: &'a Model, name: &Symbol) -> Option<&'a ModelBodyItem> {
+    model.body.iter().rev().find(|item| class_side_name(item) == Some(name))
+}
+
+/// What the child takes of `name`: the nearest class's, then each its `super` reaches.
+fn inherited_definitions(child: &Model, above: &[&Model], name: &Symbol) -> Vec<ModelBodyItem> {
+    let chain: Vec<&ModelBodyItem> = std::iter::once(child).chain(above.iter().copied()).filter_map(|m| class_side(m, name)).collect();
+    if let Some(ModelBodyItem::Scope { .. }) = chain.first() {
+        return if class_side(child, name).is_some() { Vec::new() } else { vec![chain[0].clone()] };
+    }
+    let methods: Vec<&crate::dialect::MethodDef> = chain
+        .iter()
+        .map_while(|item| match item {
+            ModelBodyItem::Method { method, .. } => Some(method),
+            _ => None,
+        })
+        .collect();
+    crate::lower::class_side_copies::copies(&methods, class_side(child, name).is_some(), "__super")
+        .into_iter()
+        .enumerate()
+        .map(|(depth, copied)| {
+            let mut item = chain[depth].clone();
+            if let ModelBodyItem::Method { method, .. } = &mut item {
+                *method = copied;
+            }
+            item
+        })
+        .collect()
+}
+
+/// The scopes of these classes, and their class methods that query through `self`.
+fn querying_names(models: &[&Model]) -> Vec<Symbol> {
+    let scopes = models.iter().flat_map(|m| m.scopes()).map(|s| s.name.clone()).collect();
+    let methods: Vec<_> = models.iter().flat_map(|m| m.methods()).collect();
+    crate::lower::class_side_copies::querying(scopes, &methods)
 }

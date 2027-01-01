@@ -483,7 +483,7 @@ puts "the model's own unscoped"
 fn a_scope_that_names_a_time_seeds_it_through_the_writer() {
     const SCRIPT: &str = r##"song = Song.new(name: "hum")
 raise "no time" if song.aired_at.nil?
-raise "another year" unless song.aired_at.year == Time.now.year
+raise "another time" unless (Time.now - song.aired_at).abs < 60
 puts "a seeded time"
 "##;
     let run = app()

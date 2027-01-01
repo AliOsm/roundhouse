@@ -241,12 +241,12 @@ module RoundhouseSelectorAssertions
     count = matches.size
     if tests[:minimum] && count < tests[:minimum]
       detail = message ? "#{message}. " : ""
-      raise "#{detail}expected at least #{tests[:minimum]} element(s) matching #{selector.inspect}" \
+      raise Minitest::Assertion, "#{detail}expected at least #{tests[:minimum]} element(s) matching #{selector.inspect}" \
             "#{match_with ? " with #{match_with.inspect}" : ""}, found #{count}"
     end
     if tests[:maximum] && count > tests[:maximum]
       detail = message ? "#{message}. " : ""
-      raise "#{detail}expected at most #{tests[:maximum]} element(s) matching #{selector.inspect}" \
+      raise Minitest::Assertion, "#{detail}expected at most #{tests[:maximum]} element(s) matching #{selector.inspect}" \
             "#{match_with ? " with #{match_with.inspect}" : ""}, found #{count}"
     end
 
@@ -574,10 +574,48 @@ module Minitest
   class Assertion < RuntimeError; end unless const_defined?(:Assertion)
 end
 
+# As turbo-rails' engine sets it for a test case.
+Turbo::ThreadDebouncer.debouncer_class = Turbo::ImmediateDebouncer if defined?(Turbo::ThreadDebouncer)
+
 class TestBase
   def before_setup
     nil
   end unless method_defined?(:before_setup)
+
+  # A route helper a test names as it runs (`send("edit_#{name}_url")`); one it names itself is written out.
+  def method_missing(name, *args, **options, &block)
+    path = name.to_s.sub(/_(url|path)\z/, "_path")
+    return super unless name.end_with?("_url", "_path") && RouteHelpers.respond_to?(path)
+    path = options.empty? ? RouteHelpers.public_send(path, *args) : RouteHelpers.public_send(path, *args, **options)
+    name.end_with?("_url") ? ActionView::ViewHelpers.url_for_path(path) : path
+  end
+
+  def respond_to_missing?(name, include_private = false)
+    name = name.to_s
+    (name.end_with?("_url", "_path") && RouteHelpers.respond_to?(name.sub(/_url\z/, "_path"))) || super
+  end
+
+  private
+
+  # The shared harness fails with a String alone, as Spinel has no `Minitest::Assertion`; a test may expect one.
+  def raise(*args, **options)
+    return super if args.empty?
+    if args[0].is_a?(String)
+      failed = caller_locations(1, 1).first&.path.to_s.end_with?("test/test_helper.rb")
+      error = (failed ? Minitest::Assertion : RuntimeError).new(args[0])
+    elsif args[0].respond_to?(:exception)
+      # What is not Kernel's own is the exception's: `raise PolicyError, query: 1`.
+      given = options.reject { |key, _| key == :cause }
+      options = options.slice(:cause)
+      error = args[0].exception(*args[1, 1], **given)
+      error = error.dup if error.frozen?
+    else
+      return super
+    end
+    # Not left to `super`, which would name this method as where it was raised.
+    error.set_backtrace(args[2] || caller(1)) if args[2] || error.backtrace.nil?
+    super(error, **options)
+  end
 end
 
 module RoundhouseAfterTeardown
@@ -810,6 +848,10 @@ class TestBase
 
     def at_css(*args)
       dom_node.at_css(*args)
+    end
+
+    def at(*args)
+      dom_node.at(*args)
     end
 
     def css(*args)
@@ -1983,15 +2025,63 @@ if defined?(RequestDispatch)
   end
 end
 
-# Delegate `controller_path` from the fresh `ActionController::Base` installed by
-# `ActionView::TestCase#setup` back to the test instance when the test defines
-# `controller_path` (e.g. `define_singleton_method(:controller_path) { path }` in
-# helper unit tests).
+# Delegate `controller_path` and test-case helper methods from the fresh
+# `ActionController::Base` installed by `ActionView::TestCase#setup` back to
+# the test instance, preserving the initialized `request` and `controller_path`
+# fallback. Also define `ActionView::TestCase::TestController` for tests that
+# reference it directly.
 if defined?(ActionView::TestCase)
   module ActionView
     class TestCase
       # Every view helper is the test case's own method in Rails.
       include ActionView::ViewDynamicDispatch
+
+      def self.__rh_helper_ivar?(name)
+        ivars = @__rh_helper_ivars
+        !ivars.nil? && ivars[name] == true
+      end
+
+      def self.__rh_valid_ivar_reader?(name)
+        name.to_s.match?(/\A[a-zA-Z_][a-zA-Z0-9_]*\z/)
+      end
+
+      class TestController < ActionController::Base
+        attr_accessor :__rh_test_case
+
+        def method_missing(name, *args, **kwargs, &block)
+          tc = @__rh_test_case
+          if tc && tc.respond_to?(name, true)
+            tc.send(name, *args, **kwargs, &block)
+          elsif name.to_s.end_with?("=") && args.length == 1 && kwargs.empty? && block.nil? &&
+                ActionView::TestCase.__rh_helper_ivar?(name.to_s.delete_suffix("=").to_sym)
+            ivar = :"@#{name.to_s.delete_suffix("=")}"
+            tc.instance_variable_set(ivar, args[0]) if tc
+            instance_variable_set(ivar, args[0])
+          elsif args.empty? && kwargs.empty? && block.nil? && ActionView::TestCase.__rh_valid_ivar_reader?(name) &&
+                ((tc && tc.instance_variable_defined?(:"@#{name}")) || ActionView::TestCase.__rh_helper_ivar?(name))
+            if tc && tc.instance_variable_defined?(:"@#{name}")
+              tc.instance_variable_get(:"@#{name}")
+            else
+              instance_variable_get(:"@#{name}")
+            end
+          else
+            super
+          end
+        end
+
+        def respond_to_missing?(name, include_private = false)
+          tc = @__rh_test_case
+          return true if tc && tc.respond_to?(name, true)
+          if name.to_s.end_with?("=")
+            return true if ActionView::TestCase.__rh_helper_ivar?(name.to_s.delete_suffix("=").to_sym)
+            return super
+          end
+          if ActionView::TestCase.__rh_valid_ivar_reader?(name)
+            return true if (tc && tc.instance_variable_defined?(:"@#{name}")) || ActionView::TestCase.__rh_helper_ivar?(name)
+          end
+          super
+        end
+      end unless const_defined?(:TestController, false)
 
       alias_method :__rh_shared_view_setup, :setup unless method_defined?(:__rh_shared_view_setup)
 
@@ -2005,10 +2095,299 @@ if defined?(ActionView::TestCase)
           ctrl.define_singleton_method(:controller_path) do
             test_case.respond_to?(:controller_path) ? test_case.controller_path : super()
           end
+          ctrl.define_singleton_method(:method_missing) do |name, *args, **kwargs, &block|
+            if test_case.respond_to?(name, true)
+              test_case.send(name, *args, **kwargs, &block)
+            elsif name.to_s.end_with?("=") && args.length == 1 && kwargs.empty? && block.nil? &&
+                  ActionView::TestCase.__rh_helper_ivar?(name.to_s.delete_suffix("=").to_sym)
+              ivar = :"@#{name.to_s.delete_suffix("=")}"
+              test_case.instance_variable_set(ivar, args[0])
+              instance_variable_set(ivar, args[0])
+            elsif args.empty? && kwargs.empty? && block.nil? && ActionView::TestCase.__rh_valid_ivar_reader?(name) &&
+                  (test_case.instance_variable_defined?(:"@#{name}") || ActionView::TestCase.__rh_helper_ivar?(name))
+              if test_case.instance_variable_defined?(:"@#{name}")
+                test_case.instance_variable_get(:"@#{name}")
+              else
+                instance_variable_get(:"@#{name}")
+              end
+            else
+              super(name, *args, **kwargs, &block)
+            end
+          end
+          ctrl.define_singleton_method(:respond_to_missing?) do |name, include_private = false|
+            return true if test_case.respond_to?(name, true)
+            if name.to_s.end_with?("=")
+              return true if ActionView::TestCase.__rh_helper_ivar?(name.to_s.delete_suffix("=").to_sym)
+              return super(name, include_private)
+            end
+            if ActionView::TestCase.__rh_valid_ivar_reader?(name)
+              return true if test_case.instance_variable_defined?(:"@#{name}") || ActionView::TestCase.__rh_helper_ivar?(name)
+            end
+            super(name, include_private)
+          end
         end
       end
     end
   end
+end
+
+# `ViewComponent::TestCase` harness on CRuby (`render_inline`, `rendered_content`,
+# `page`, `assert_selector`, `assert_no_selector`, `refute_selector`, `assert_text`,
+# `assert_no_text`) backed by Nokogiri so ViewComponent unit tests run without
+# pulling Capybara.
+module ViewComponent
+  class RoundhouseRenderedPage
+    attr_reader :native
+
+    def initialize(node, raw_html)
+      @native = node
+      @raw_html = raw_html
+    end
+
+    def text
+      @native.text.to_s
+    end
+
+    def to_html
+      @raw_html.to_s
+    end
+    alias_method :to_s, :to_html
+
+    def css(selector)
+      @native.css(selector)
+    end
+
+    def find(selector)
+      nodes = @native.css(selector)
+      raise Minitest::Assertion, "Unable to find css #{selector.inspect} in #{@raw_html.inspect}" if nodes.empty?
+      nodes.first
+    end
+
+    def all(selector)
+      @native.css(selector).to_a
+    end
+
+    def has_selector?(selector, **opts, &block)
+      matches = ViewComponent::TestCase._rh_filter_selector_nodes(@native.css(selector), opts)
+      matches = matches.select { |node| yield node } if block_given?
+      found = matches.length
+      count, minimum, maximum, between = opts.values_at(:count, :minimum, :maximum, :between)
+      if !count.nil?
+        found == count
+      elsif !between.nil?
+        between.include?(found)
+      elsif !minimum.nil? || !maximum.nil?
+        (minimum.nil? || found >= minimum) && (maximum.nil? || found <= maximum)
+      else
+        found >= 1
+      end
+    end
+    alias_method :has_css?, :has_selector?
+
+    def has_no_selector?(selector, **opts, &block)
+      !has_selector?(selector, **opts, &block)
+    end
+    alias_method :has_no_css?, :has_no_selector?
+
+    def has_text?(expected, exact: false)
+      actual = text.gsub(/\s+/, " ").strip
+      if expected.is_a?(Regexp)
+        expected.match?(actual)
+      elsif exact
+        actual == expected.to_s.gsub(/\s+/, " ").strip
+      else
+        actual.include?(expected.to_s.gsub(/\s+/, " ").strip)
+      end
+    end
+
+    def has_no_text?(expected, exact: false)
+      !has_text?(expected, exact: exact)
+    end
+  end unless const_defined?(:RoundhouseRenderedPage, false)
+
+  class TestCase < (defined?(ActionView::TestCase) ? ActionView::TestCase : TestBase)
+    def self._rh_normalize_ws(str)
+      str.to_s.gsub(/[[:space:]]+/, " ").strip
+    end
+
+    def self._rh_node_hidden?(node)
+      cur = node
+      while cur && cur.respond_to?(:element?) && cur.element?
+        return true if cur.has_attribute?("hidden")
+        return true if cur.name.to_s.downcase == "input" && cur["type"].to_s.downcase == "hidden"
+        style = cur["style"].to_s
+        return true if style.match?(/display\s*:\s*none/i)
+        cur = cur.respond_to?(:parent) ? cur.parent : nil
+      end
+      false
+    end
+
+    def self._rh_filter_selector_nodes(nodes, opts)
+      text = opts[:text]
+      exact_text = opts[:exact_text]
+      visible = opts.key?(:visible) ? opts[:visible] : :visible
+      id_opt = opts[:id]
+      class_opt = opts[:class]
+
+      nodes.select do |node|
+        if visible == :hidden
+          next false unless _rh_node_hidden?(node)
+        elsif visible == :visible || visible == true
+          next false if _rh_node_hidden?(node)
+        end
+
+        if !id_opt.nil?
+          next false unless node["id"].to_s == id_opt.to_s
+        end
+
+        if !class_opt.nil?
+          wanted = class_opt.is_a?(Array) ? class_opt.map(&:to_s) : class_opt.to_s.split
+          have = node["class"].to_s.split
+          next false unless wanted.all? { |c| have.include?(c) }
+        end
+
+        if !exact_text.nil? && exact_text != true && exact_text != false
+          actual = _rh_normalize_ws(node.text)
+          next false unless exact_text.is_a?(Regexp) ? exact_text.match?(actual) : actual == _rh_normalize_ws(exact_text)
+        elsif !text.nil?
+          actual = _rh_normalize_ws(node.text)
+          if text.is_a?(Regexp)
+            next false unless text.match?(actual)
+          elsif exact_text == true
+            next false unless actual == _rh_normalize_ws(text)
+          else
+            next false unless actual.include?(_rh_normalize_ws(text))
+          end
+        end
+
+        true
+      end
+    end
+
+    def render_inline(component, **args, &block)
+      ActionController::Current.controller ||= ActionController::Base.new
+      view_ctx = defined?(ActionView::Base) ? ActionView::Base.new : ActionView::ViewHelpers
+      if view_ctx.respond_to?(:controller=)
+        view_ctx.controller = ActionController::Current.controller
+      end
+      html = if component.respond_to?(:render_in)
+        if args.empty?
+          component.render_in(view_ctx, &block)
+        else
+          component.render_in(view_ctx, **args, &block)
+        end
+      else
+        component.to_s
+      end
+      @__response = nil
+      @rendered_content = html.to_s
+      @rendered = @rendered_content
+      @html_document = _parse_select_html(@rendered_content)
+      @page = ViewComponent::RoundhouseRenderedPage.new(@html_document, @rendered_content)
+      @html_document
+    end
+
+    def rendered_content
+      @rendered_content.to_s
+    end
+
+    def page
+      @page ||= begin
+        doc = @html_document || _parse_select_html(rendered_content)
+        ViewComponent::RoundhouseRenderedPage.new(doc, rendered_content)
+      end
+    end
+
+    def _rh_fail_assertion(message)
+      klass = defined?(Minitest::Assertion) ? Minitest::Assertion : RuntimeError
+      Kernel.raise(klass, message)
+    end
+
+    def assert_selector(selector, text: nil, exact_text: nil, count: nil, minimum: nil, maximum: nil, between: nil, visible: :visible, id: nil, **attrs, &block)
+      root = document_root_element
+      raw_nodes = root ? root.css(selector.to_s) : []
+      filter_opts = { text: text, exact_text: exact_text, visible: visible, id: id }
+      filter_opts[:class] = attrs[:class] if attrs.key?(:class)
+      matches = ViewComponent::TestCase._rh_filter_selector_nodes(raw_nodes, filter_opts)
+      if block_given?
+        prev_doc = @html_document
+        begin
+          matches = matches.select do |node|
+            @html_document = node
+            yield node
+          end
+        ensure
+          @html_document = prev_doc
+        end
+      end
+      found = matches.length
+      if !count.nil?
+        _rh_fail_assertion("expected #{count} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}") unless found == count
+      elsif !between.nil?
+        _rh_fail_assertion("expected between #{between} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}") unless between.include?(found)
+      elsif !minimum.nil? || !maximum.nil?
+        _rh_fail_assertion("expected at least #{minimum} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}") if !minimum.nil? && found < minimum
+        _rh_fail_assertion("expected at most #{maximum} element(s) matching #{selector.inspect}, found #{found} in:\n#{rendered_content}") if !maximum.nil? && found > maximum
+      else
+        _rh_fail_assertion("expected to find css #{selector.inspect}#{text ? " with text #{text.inspect}" : ""}, found 0 in:\n#{rendered_content}") unless found >= 1
+      end
+      matches
+    end
+
+    def assert_no_selector(selector, text: nil, exact_text: nil, count: nil, minimum: nil, maximum: nil, between: nil, visible: :visible, id: nil, **attrs, &block)
+      root = document_root_element
+      raw_nodes = root ? root.css(selector.to_s) : []
+      filter_opts = { text: text, exact_text: exact_text, visible: visible, id: id }
+      filter_opts[:class] = attrs[:class] if attrs.key?(:class)
+      matches = ViewComponent::TestCase._rh_filter_selector_nodes(raw_nodes, filter_opts)
+      if block_given?
+        prev_doc = @html_document
+        begin
+          matches = matches.select do |node|
+            @html_document = node
+            yield node
+          end
+        ensure
+          @html_document = prev_doc
+        end
+      end
+      found = matches.length
+      matched = if !count.nil?
+        found == count
+      elsif !between.nil?
+        between.include?(found)
+      elsif !minimum.nil? || !maximum.nil?
+        (minimum.nil? || found >= minimum) && (maximum.nil? || found <= maximum)
+      else
+        found >= 1
+      end
+      _rh_fail_assertion("expected no element matching #{selector.inspect}#{text ? " with text #{text.inspect}" : ""}, found #{found} in:\n#{rendered_content}") if matched
+      true
+    end
+    alias_method :refute_selector, :assert_no_selector
+
+    def _rh_active_page
+      if @html_document
+        html = @html_document.respond_to?(:to_html) ? @html_document.to_html : rendered_content
+        ViewComponent::RoundhouseRenderedPage.new(@html_document, html)
+      else
+        page
+      end
+    end
+
+    def assert_text(expected, exact: false)
+      target = _rh_active_page
+      _rh_fail_assertion("expected text #{expected.inspect} in:\n#{target.to_html}") unless target.has_text?(expected, exact: exact)
+      true
+    end
+
+    def assert_no_text(expected, exact: false)
+      target = _rh_active_page
+      _rh_fail_assertion("expected no text #{expected.inspect} in:\n#{target.to_html}") unless target.has_no_text?(expected, exact: exact)
+      true
+    end
+    alias_method :refute_text, :assert_no_text
+  end unless const_defined?(:TestCase, false)
 end
 
 # Defer malformed JSON body parse errors until `params` is actually accessed,
@@ -2616,10 +2995,308 @@ if defined?(ActiveRecord::SchemaMigration) && defined?(Rails) && Rails.respond_t
       unless versions.empty?
         sm = ActiveRecord::SchemaMigration.new
         sm.create_table
-        versions.each { |ver| sm.create_version(ver) }
+        conn = ActiveRecord::Base.connection
+        values_sql = versions.map { |ver| "(#{conn.quote(ver.to_s)})" }.join(", ")
+        conn.execute("INSERT INTO \"schema_migrations\" (\"version\") VALUES #{values_sql} ON CONFLICT DO NOTHING")
       end
     end
   rescue StandardError
     nil
+  end
+end
+
+# Warden and Devise integration test helpers (`Warden.test_mode!`,
+# `Warden::Test::Helpers`, `Devise::Test::IntegrationHelpers`) for CRuby
+# apps compiled with `warden` / `devise`. Gated on `defined?(::Warden)` /
+# `defined?(::Devise)` so apps without those gems are unaffected.
+if defined?(::Warden)
+  module ::Warden
+    module Test
+      remove_const(:WardenHelpers) if autoload?(:WardenHelpers)
+      module WardenHelpers
+        def asset_paths
+          @asset_paths ||= [%r{\A/assets/}]
+        end
+
+        def asset_paths=(*vals)
+          @asset_paths = vals
+        end
+
+        def on_next_request(&blk)
+          _on_next_request << blk
+        end
+
+        def test_reset!
+          _on_next_request.clear
+        end
+
+        def _on_next_request
+          @_on_next_request ||= []
+        end
+      end unless const_defined?(:WardenHelpers, false)
+
+      remove_const(:Helpers) if autoload?(:Helpers)
+      module Helpers
+        def self.included(_base)
+          ::Warden.test_mode! if ::Warden.respond_to?(:test_mode!)
+        end
+
+        def login_as(user, opts = {})
+          ::Warden.test_mode! if ::Warden.respond_to?(:test_mode!)
+          ::Warden.on_next_request do |proxy|
+            merged = opts.dup
+            merged[:event] ||= :authentication
+            proxy.set_user(user, merged)
+          end
+        end
+
+        def logout(*scopes)
+          ::Warden.test_mode! if ::Warden.respond_to?(:test_mode!)
+          ::Warden.on_next_request do |proxy|
+            proxy.logout(*scopes)
+          end
+        end
+      end unless const_defined?(:Helpers, false)
+    end
+
+    # Always replace `Warden.test_mode!`: when `warden` is compiled from source,
+    # its original `Warden.extend(Warden::Test::WardenHelpers)` lowers to a
+    # runtime-mixin stub that raises at test boot.
+    def self.test_mode!
+      unless ::Warden::Test::WardenHelpers === ::Warden
+        ::Warden.extend(::Warden::Test::WardenHelpers)
+        if defined?(::Warden::Manager) && ::Warden::Manager.respond_to?(:on_request)
+          ::Warden::Manager.on_request do |proxy|
+            unless proxy.respond_to?(:asset_request?) && proxy.asset_request?
+              while (blk = ::Warden._on_next_request.shift)
+                blk.call(proxy)
+              end
+            end
+          end
+        end
+      end
+      true
+    end
+  end
+
+  if defined?(TestBase)
+    module RoundhouseWardenTestReset
+      def teardown
+        ::Warden.test_reset! if defined?(::Warden) && ::Warden.respond_to?(:test_reset!)
+        super
+      end
+    end
+    TestBase.prepend(RoundhouseWardenTestReset) unless TestBase.ancestors.include?(RoundhouseWardenTestReset)
+  end
+end
+
+if defined?(::Devise)
+  module ::Devise
+    module Test
+      # Devise registers `autoload :IntegrationHelpers`, making `const_defined?`
+      # true without loading it; its real `included` hook calls class-level
+      # `setup`/`teardown` macros that `TestBase` does not provide. Replace both
+      # pending autoloads and already-loaded non-shim modules with a
+      # `TestBase`-compatible helper backed by `Warden::Test::Helpers`.
+      if autoload?(:IntegrationHelpers) ||
+         (const_defined?(:IntegrationHelpers, false) &&
+          !(const_get(:IntegrationHelpers, false).is_a?(Module) &&
+            const_get(:IntegrationHelpers, false).const_defined?(:RH_CRUBY_SHIM, false)))
+        remove_const(:IntegrationHelpers)
+      end
+
+      module IntegrationHelpers
+        RH_CRUBY_SHIM = true
+        include ::Warden::Test::Helpers if defined?(::Warden::Test::Helpers)
+
+        def setup
+          ::Warden.test_mode! if defined?(::Warden) && ::Warden.respond_to?(:test_mode!)
+          super
+        end
+
+        def teardown
+          ::Warden.test_reset! if defined?(::Warden) && ::Warden.respond_to?(:test_reset!)
+          super
+        end
+
+        def sign_in(resource, scope: nil)
+          ::Warden.test_mode! if defined?(::Warden) && ::Warden.respond_to?(:test_mode!)
+          scope ||= ::Devise::Mapping.find_scope!(resource)
+          login_as(resource, scope: scope)
+        end
+
+        def sign_out(resource_or_scope)
+          scope = ::Devise::Mapping.find_scope!(resource_or_scope)
+          logout(scope)
+        end
+      end unless const_defined?(:IntegrationHelpers, false)
+    end
+  end
+end
+
+if defined?(FixtureLoader)
+  module FixtureLoader
+    def self.clear_caches!
+      Object.constants.each do |c|
+        next unless c.to_s.end_with?("Fixtures")
+        mod = Object.const_get(c)
+        next unless mod.is_a?(Module)
+        mod.instance_variables.each do |iv|
+          mod.instance_variable_set(iv, nil) if iv.to_s.start_with?("@__fx_")
+        end
+      end
+      nil
+    end
+  end
+end
+
+# CRuby `ActiveSupport::TestCase` + `test "name" do ... end` macro & autorun for
+# test files that are copied through without a compiled autorun shim (e.g. lint tests).
+if defined?(TestBase)
+  class TestBase
+    def self.test(name, &block)
+      test_name = :"test_#{name.to_s.gsub(/\s+/, "_")}"
+      if block_given?
+        define_method(test_name, &block)
+      else
+        define_method(test_name) { skip("No implementation provided for #{name}") }
+      end
+    end unless respond_to?(:test)
+  end
+
+  unless defined?(ActiveSupport::TestCase)
+    module ActiveSupport
+      class TestCase < ::TestBase
+        @__rh_subclasses = []
+
+        def self.inherited(subclass)
+          super
+          ActiveSupport::TestCase.instance_variable_get(:@__rh_subclasses) << subclass
+        end
+
+        def self.__rh_run_unshimmed_subclasses!
+          classes = @__rh_subclasses.uniq.reject { |c| c.instance_variable_get(:@__rh_shimmed) }
+          return if classes.empty?
+          fixtures_dir = File.expand_path("fixtures", __dir__)
+          if File.directory?(fixtures_dir)
+            Dir.glob(File.join(fixtures_dir, "*.rb")).sort.each { |f| require(f) }
+          end
+          fixtures_dirty = true
+          last_clean_write_epoch = nil
+          total_failed = 0
+          classes.each do |klass|
+            methods = klass.instance_methods(true).select { |m| m.to_s.start_with?("test_") }.sort
+            next if methods.empty?
+            failed = 0
+            skipped = 0
+            methods.each do |m|
+              inst = klass.new
+              inst.name = m.to_s if inst.respond_to?(:name=)
+              use_txn = klass.respond_to?(:use_transactional_tests) && klass.use_transactional_tests
+              custom_run = inst.respond_to?(:run) && defined?(TestBase) && inst.method(:run).owner != TestBase
+              ran_body = false
+              did_skip = false
+              did_fail = false
+              ok = true
+              ran_txn = false
+              run_one = -> do
+                ran_body = true
+                ran = -> do
+                  begin
+                    inst.setup
+                    inst.public_send(m)
+                  rescue TestSkipped => e
+                    ok = false
+                    did_skip = true
+                    skipped += 1
+                    puts "SKIP #{klass}##{m}: #{e.message}"
+                  rescue Exception => e
+                    ok = false
+                    did_fail = true
+                    failed += 1
+                    puts "FAIL #{klass}##{m}: #{e.message}"
+                    frame = (e.backtrace && e.backtrace[0]) ? e.backtrace[0].delete_prefix(Dir.pwd + "/") : "?"
+                    puts "  at #{e.class} #{frame}"
+                  ensure
+                    begin
+                      inst.teardown
+                    rescue Exception => te
+                      if !did_fail
+                        skipped -= 1 if did_skip
+                        ok = false
+                        did_fail = true
+                        failed += 1
+                        puts "FAIL #{klass}##{m} (teardown): #{te.message}"
+                      end
+                    end
+                  end
+                end
+                if use_txn && defined?(ActiveRecord::Base)
+                  ran_txn = true
+                  ActiveRecord::Base.transaction(joinable: false) do
+                    ran.call
+                    raise ActiveRecord::Rollback
+                  end
+                else
+                  ran.call
+                end
+              end
+              begin
+                if (fixtures_dirty || (!last_clean_write_epoch.nil? && defined?(Db) && Db.respond_to?(:_non_txn_write_epoch) && Db._non_txn_write_epoch != last_clean_write_epoch)) && defined?(SchemaSetup)
+                  SchemaSetup.reset!
+                  fixtures_dirty = false
+                  last_clean_write_epoch = (defined?(Db) && Db.respond_to?(:_non_txn_write_epoch)) ? Db._non_txn_write_epoch : nil
+                elsif defined?(FixtureLoader) && FixtureLoader.respond_to?(:clear_caches!)
+                  FixtureLoader.clear_caches!
+                end
+                if inst.respond_to?(:__rh_run_with)
+                  inst.__rh_run_with(&run_one)
+                else
+                  run_one.call
+                end
+                if !ran_body && ok
+                  ok = false
+                  did_fail = true
+                  failed += 1
+                  puts "FAIL #{klass}##{m}: test body did not run"
+                end
+              rescue TestSkipped => e
+                if !did_skip && !did_fail
+                  ok = false
+                  did_skip = true
+                  skipped += 1
+                  puts "SKIP #{klass}##{m}: #{e.message}"
+                end
+              rescue Exception => e
+                if !did_fail
+                  skipped -= 1 if did_skip
+                  ok = false
+                  did_fail = true
+                  failed += 1
+                  puts "FAIL #{klass}##{m}: #{e.message}"
+                  frame = (e.backtrace && e.backtrace[0]) ? e.backtrace[0].delete_prefix(Dir.pwd + "/") : "?"
+                  puts "  at #{e.class} #{frame}"
+                end
+              ensure
+                if !use_txn || !ran_txn || custom_run || (!last_clean_write_epoch.nil? && defined?(Db) && Db.respond_to?(:_non_txn_write_epoch) && Db._non_txn_write_epoch != last_clean_write_epoch) || (defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?)
+                  fixtures_dirty = true
+                end
+              end
+            end
+            if failed > 0
+              total_failed += failed
+              puts "#{klass}: #{failed} of #{methods.size} tests failed"
+            else
+              puts "#{klass}: #{methods.size - skipped} tests passed"
+            end
+          end
+          exit(1) if total_failed > 0
+        end
+      end
+    end
+
+    at_exit do
+      ActiveSupport::TestCase.__rh_run_unshimmed_subclasses! if $!.nil?
+    end
   end
 end

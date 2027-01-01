@@ -33,9 +33,11 @@ struct Call {
     method: String,
     line: usize,
     problem: String,
+    /// A name a template calls without a receiver, which its module does not define.
+    unanswered_in_template: bool,
 }
 
-pub(super) fn findings(index: &Index, classes: &[LibraryClass], files: &[(String, String)]) -> Vec<Diagnostic> {
+pub(super) fn findings(index: &Index, classes: &[LibraryClass], files: &[(String, String)], sources: &[crate::span::SourceFile]) -> Vec<Diagnostic> {
     let mut held: HashMap<&str, Vec<&LibraryClass>> = HashMap::default();
     for lc in classes {
         held.entry(lc.name.0.as_str()).or_default().push(lc);
@@ -43,6 +45,7 @@ pub(super) fn findings(index: &Index, classes: &[LibraryClass], files: &[(String
     let mixed_in = index.mixed_in();
     let names: HashSet<&str> = held.keys().map(|name| last_segment(name)).collect();
     let mut out = Vec::new();
+    let mut shown: Option<HashSet<Template>> = None;
     // Not every file: only calls written in a class of `held` are kept, and most of the tree is a runtime that opens none.
     for (path, text) in files.iter().filter(|(path, text)| path.ends_with(".rb") && opens_one_of(text, &names)) {
         let parsed = ruby_prism::parse(text.as_bytes());
@@ -54,10 +57,133 @@ pub(super) fn findings(index: &Index, classes: &[LibraryClass], files: &[(String
             let Some(lcs) = held.get(call.owner.as_str()) else { continue };
             let total = call.caller.as_ref().and_then(|c| counts.get(&(call.owner.clone(), c.clone(), call.method.clone()))).copied();
             let span = source_span(lcs, &call, total.unwrap_or(0));
-            out.push(warning(span, &call.target, &call.method, format!("{} ({path}:{})", call.problem, call.line)));
+            let mut found = warning(span, &call.target, &call.method, format!("{} ({path}:{})", call.problem, call.line));
+            if call.unanswered_in_template
+                && template_spells(sources, span, &call.method)
+                && call.caller.as_ref().is_some_and(|(name, _)| shown.get_or_insert_with(|| shown_templates(files)).contains(&template(&call.owner, name)))
+            {
+                found.severity = crate::diagnostic::Severity::Error;
+                found.message = format!("the view calls `{}`, which the emitted Ruby defines nowhere it can reach", call.method);
+            }
+            out.push(found);
         }
     }
     out
+}
+
+/// A template's module, and its method without the `_into` of the one that writes to a buffer.
+type Template = (String, String);
+
+/// A module of templates: `Views` alone holds those that stand right under `app/views`.
+pub(super) fn of_views(module: &str) -> bool {
+    module == "Views" || module.starts_with("Views::")
+}
+
+fn template(module: &str, method: &str) -> Template {
+    (module.to_string(), method.strip_suffix("_into").unwrap_or(method).to_string())
+}
+
+/// The templates something outside the views leads to. One nothing renders has no parameter for the locals it reads,
+/// and raises for nobody.
+fn shown_templates(files: &[(String, String)]) -> HashSet<Template> {
+    let mut renders = Renders { owner: String::new(), caller: None, held: HashSet::default(), roots: Vec::new(), calls: HashMap::default(), whole: HashSet::default() };
+    for (_, text) in files.iter().filter(|(path, text)| path.ends_with(".rb") && text.contains("Views")) {
+        renders.visit(&ruby_prism::parse(text.as_bytes()).node());
+    }
+    let mut shown: HashSet<Template> = HashSet::default();
+    let mut next = std::mem::take(&mut renders.roots);
+    next.extend(renders.held.iter().filter(|(module, _)| renders.whole.contains(module)).cloned());
+    while let Some(at) = next.pop() {
+        if shown.insert(at.clone()) {
+            next.extend(renders.calls.get(&at).into_iter().flatten().cloned());
+        }
+    }
+    shown
+}
+
+struct Renders {
+    owner: String,
+    caller: Option<String>,
+    held: HashSet<Template>,
+    roots: Vec<Template>,
+    calls: HashMap<Template, Vec<Template>>,
+    /// Modules named other than to call a method written there (`Views::Books.public_send(name)`).
+    whole: HashSet<String>,
+}
+
+impl Renders {
+    fn body(&mut self, path: &ruby_prism::Node<'_>, body: Option<ruby_prism::Node<'_>>) {
+        let (Some(name), Some(body)) = (const_text(path), body) else { return };
+        let owner = qualify(&self.owner, &name);
+        let owner = std::mem::replace(&mut self.owner, owner);
+        self.visit(&body);
+        self.owner = owner;
+    }
+
+    fn leads_to(&mut self, to: Template) {
+        match &self.caller {
+            Some(from) if of_views(&self.owner) => self.calls.entry(template(&self.owner, from)).or_default().push(to),
+            _ => self.roots.push(to),
+        }
+    }
+
+    fn names(&mut self, node: &ruby_prism::Node<'_>) {
+        // Not `Views` alone, which the runtime names to look a template up in it.
+        if let Some(name) = const_text(node).map(|n| n.trim_start_matches("::").to_string()).filter(|n| n.starts_with("Views::")) {
+            self.whole.insert(name);
+        }
+    }
+}
+
+impl<'pr> Visit<'pr> for Renders {
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        self.body(&node.constant_path(), node.body());
+    }
+
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        self.body(&node.constant_path(), node.body());
+    }
+
+    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+        let name = text_of(&node.name());
+        if of_views(&self.owner) {
+            self.held.insert(template(&self.owner, &name));
+        }
+        let caller = self.caller.replace(name);
+        ruby_prism::visit_def_node(self, node);
+        self.caller = caller;
+    }
+
+    fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
+        self.names(&node.as_node());
+    }
+
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        let method = text_of(&node.name());
+        match node.receiver() {
+            Some(receiver) => match const_text(&receiver).map(|n| n.trim_start_matches("::").to_string()).filter(|n| of_views(n)) {
+                Some(module) if !matches!(method.as_str(), "public_send" | "send" | "__send__" | "method" | "public_method") => self.leads_to(template(&module, &method)),
+                _ => self.visit(&receiver),
+            },
+            None if of_views(&self.owner) => self.leads_to(template(&self.owner.clone(), &method)),
+            None => {}
+        }
+        if let Some(arguments) = node.arguments() {
+            self.visit_arguments_node(&arguments);
+        }
+        if let Some(block) = node.block() {
+            self.visit(&block);
+        }
+    }
+}
+
+/// Whether the app's file at `span` spells `method` as a word of its own. Not a call the compiler wrote, nor a gem's own page.
+fn template_spells(sources: &[crate::span::SourceFile], span: Span, method: &str) -> bool {
+    let Some(file) = (span.file.0 as usize).checked_sub(1).and_then(|i| sources.get(i)).filter(|f| !super::of_a_gem(&f.path)) else { return false };
+    let of_a_name = |c: char| c.is_alphanumeric() || c == '_';
+    file.text.match_indices(method).any(|(at, _)| {
+        !file.text[..at].ends_with(of_a_name) && !file.text[at + method.len()..].starts_with(of_a_name)
+    })
 }
 
 fn last_segment(name: &str) -> &str {
@@ -212,6 +338,18 @@ impl<'pr> Visit<'pr> for Reader<'_> {
         (self.caller, self.tested) = (caller, tested);
     }
 
+    /// `jb_local0_title = title`: written to raise as Rails does where no key given as the page renders names the local.
+    fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+        let name = text_of(&node.name());
+        let given = name.strip_prefix("jb_local").map(|n| n.trim_start_matches(|c: char| c.is_ascii_digit())).and_then(|n| n.strip_prefix('_'));
+        let bare = node.value().as_call_node().filter(|call| call.receiver().is_none() && call.is_variable_call());
+        // `class_` is given as `class`, and a name already taken is numbered.
+        let numbered = |rest: &str| rest.chars().all(|c| c == '_' || c.is_ascii_digit());
+        if !bare.is_some_and(|call| given.and_then(|n| n.strip_prefix(text_of(&call.name()).as_str())).is_some_and(numbered)) {
+            ruby_prism::visit_local_variable_write_node(self, node);
+        }
+    }
+
     /// `defined?(X.y)` asks, and calls nothing that may be missing.
     fn visit_defined_node(&mut self, _: &ruby_prism::DefinedNode<'pr>) {}
 
@@ -228,7 +366,10 @@ impl<'pr> Visit<'pr> for Reader<'_> {
         {
             let start = node.message_loc().unwrap_or_else(|| node.location()).start_offset();
             let line = self.text.as_bytes()[..start].iter().filter(|b| **b == b'\n').count() + 1;
-            self.found.push(Call { owner: self.owner.clone(), caller: self.caller.clone(), nth, target, method: method.clone(), line, problem });
+            let unanswered_in_template = node.receiver().is_none()
+                && of_views(&self.owner)
+                && self.index.defines(&target, &method, true) == Lookup::Missing;
+            self.found.push(Call { owner: self.owner.clone(), caller: self.caller.clone(), nth, target, method: method.clone(), line, problem, unanswered_in_template });
         }
         // `Class.new { … }`, `instance_exec(…) { … }`: the block's bare calls are another object's.
         let other_self = node.block().is_some_and(|b| b.as_block_node().is_some())
@@ -337,7 +478,7 @@ mod tests {
     fn findings(src: &str) -> Vec<String> {
         let classes = crate::ingest::ingest_library_classes(src.as_bytes(), "a.rb").expect("ingest");
         let files = [("a.rb".to_string(), src.to_string())];
-        super::findings(&super::Index::of(&files), &classes, &files).into_iter().map(|d| d.message).collect()
+        super::findings(&super::Index::of(&files), &classes, &files, &[]).into_iter().map(|d| d.message).collect()
     }
 
     #[test]
@@ -489,7 +630,7 @@ mod tests {
         let src = "module Helpers\n  def self.a\n    1\n  end\nend\n\nmodule Holder\n  VALUE = Helpers.missing\nend\n";
         let classes = crate::ingest::ingest_library_classes(src.as_bytes(), "a.rb").expect("ingest");
         let files = [("a.rb".to_string(), src.to_string())];
-        let found = super::findings(&super::Index::of(&files), &classes, &files);
+        let found = super::findings(&super::Index::of(&files), &classes, &files, &[]);
         assert_eq!(found.len(), 1);
         assert!(!found[0].span.is_synthetic());
     }

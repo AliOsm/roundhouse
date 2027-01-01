@@ -36,10 +36,12 @@ module Turbo
         fmt_list << "html" unless fmt_list.include?("html")
 
         candidates = []
+        # Not `_#{base}` for every stem: `_new_into` is a method of `new.html.erb`. The names are `lower::view::MODULE_METHODS`.
+        own = %w[new name class hash method send inspect freeze include extend instance_method].include?(base) ? "_#{base}" : base
         stems = is_partial ? ["#{base}_partial", base] : [base]
         fmt_list.each do |fmt|
           stems.each do |stem|
-            candidates << (fmt == "html" ? stem.to_sym : :"#{stem}_#{fmt}")
+            candidates << (fmt == "html" ? (stem == base ? own : stem).to_sym : :"#{stem}_#{fmt}")
           end
         end
 
@@ -230,6 +232,146 @@ module Turbo
       def broadcast_render_later_to(*streamables, **rendering)
         return nil if _cruby_stream_name(streamables).nil?
         _rh_later("Turbo::Streams::BroadcastJob", -> { broadcast_render_to(*streamables, **rendering) })
+      end
+    end
+  end
+end
+
+# turbo-rails sends the last of a run of refreshes, half a second after it. The shared runtime sends each: Spinel has no timer
+# a request may leave behind.
+module Turbo
+  class Debouncer
+    DEFAULT_DELAY = 0.5
+
+    attr_reader :delay
+
+    def initialize(delay: DEFAULT_DELAY)
+      @delay = delay
+      @lock = Mutex.new
+      @due = nil
+      @timer = nil
+      @work = nil
+    end
+
+    # One thread that sleeps on, and not one a call that kills the last: a killed one may be sending.
+    def debounce(&work)
+      @lock.synchronize do
+        @work = work
+        @due = Process.clock_gettime(Process::CLOCK_MONOTONIC) + delay
+        @timer = Thread.new { run } unless @timer&.alive?
+      end
+      nil
+    end
+
+    def wait
+      @timer&.join(delay + 1)
+      nil
+    end
+
+    private
+
+    def run
+      loop do
+        work = nil
+        left = @lock.synchronize do
+          rest = @due - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          work, @work = @work, nil unless rest.positive?
+          rest
+        end
+        if left.positive?
+          sleep(left)
+          next
+        end
+        begin
+          work&.call
+        rescue StandardError => e
+          Rails.logger.error("Turbo refresh not sent: #{e.class}: #{e.message}")
+        end
+        # Not the thread's end alone: work given while the last was sent has no other thread.
+        return if @lock.synchronize { @work.nil? && (@timer = nil; true) }
+      end
+    end
+  end
+
+  class ImmediateDebouncer
+    def initialize(delay: Debouncer::DEFAULT_DELAY)
+    end
+
+    def debounce
+      yield
+    end
+
+    def wait
+    end
+
+    def complete?
+      true
+    end
+  end
+
+  # One for a key in each thread, which holds it until its work is done.
+  class ThreadDebouncer
+    LOCK = Mutex.new
+
+    class << self
+      attr_writer :debouncer_class
+
+      def debouncer_class = @debouncer_class || Debouncer
+
+      def for(key, delay: Debouncer::DEFAULT_DELAY)
+        # In one Hash of the thread, whose names are Symbols CRuby keeps. An app's test may clear every name of `turbo-…`, as turbo-rails' own does.
+        LOCK.synchronize { (Thread.current[:"turbo-refresh-debouncers"] ||= {})[key] ||= new(key, Thread.current, delay: delay) }
+      end
+
+      def with(debouncer_class:)
+        before = @debouncer_class
+        @debouncer_class = debouncer_class
+        yield
+      ensure
+        @debouncer_class = before
+      end
+
+      private :new
+    end
+
+    def initialize(key, thread, delay:)
+      @key = key
+      @thread = thread
+      @debouncer = self.class.debouncer_class.new(delay: delay)
+    end
+
+    def debounce
+      @debouncer.debounce do
+        yield
+      ensure
+        LOCK.synchronize do
+          held = @thread[:"turbo-refresh-debouncers"]
+          held&.delete(@key)
+          @thread[:"turbo-refresh-debouncers"] = nil if held&.empty?
+        end
+      end
+    end
+
+    def wait = @debouncer.wait
+  end
+
+  class StreamsChannel
+    class << self
+      alias_method :_rh_refresh_later, :broadcast_refresh_later_to
+
+      def broadcast_refresh_later_to(*streamables, **attributes)
+        named = attributes.keys.find { |key| key.to_s.tr("-", "_") == "request_id" }
+        request_id = named ? attributes.delete(named) : Turbo.current_request_id
+        refresh_debouncer_for(*streamables, request_id: request_id).debounce do
+          _rh_refresh_later(*streamables, request_id: request_id, **attributes)
+        end
+        nil
+      end
+
+      def refresh_debouncer_for(*streamables, request_id: nil)
+        # Without the parts the name leaves out, and apart from the request's: "a:b" may end a stream's own.
+        parts = streamables.flatten.reject { |part| part.nil? || part == false || (part.is_a?(String) && part.strip.empty?) }
+        ThreadDebouncer.for("turbo-refresh-debouncer-#{Turbo::Streams::StreamName.stream_name_from(parts)}\0#{request_id}")
       end
     end
   end

@@ -14,11 +14,12 @@ mod send;
 pub(crate) mod util;
 use assign::emit_assign;
 use control::{emit_bool_op, emit_case, emit_if, emit_return, emit_seq, emit_while};
-use literal::{attach_block, emit_array, emit_closure, emit_hash, emit_string_interp};
+use super::ctx::InitializerScope;
+use literal::{emit_array, emit_closure, emit_hash, emit_string_interp};
 pub(super) use control::{owned_literal, with_case_tail_option};
 pub(super) use literal::emit_literal;
 use send::{cast_via_value_for_union, coerce_arg_for_field_ty, emit_send};
-pub(super) use send::{coerce_arg_for_param_ty, rust_emits_session_or_flash_get, value_container_literal};
+pub(super) use send::{aligned_args, coerce_arg_for_param_ty, is_array_index_read, rust_emits_session_or_flash_get, value_container_literal};
 pub(super) use util::sanitize_ident;
 use util::{indent, is_copy_ty, is_option_of, peel_nil, value_narrowing_coercion};
 
@@ -82,6 +83,24 @@ fn mark_iter_mut_param(name: &str) {
     ctx.iter_mut_params.borrow_mut().insert(name.to_string());
 }
 
+pub(super) fn is_nil_test(method: &str, args: &[Expr]) -> bool {
+    (method == "nil?" && args.is_empty()) || (matches!(method, "==" | "!=")
+        && matches!(args, [arg] if matches!(&*arg.node, ExprNode::Lit { value: crate::expr::Literal::Nil })))
+}
+
+// These two Ruby reads have the same missing-key and stored-nil
+// semantics. Keep the validation pass and the emitted nil test in sync.
+pub(super) fn nullable_lookup_value(e: &Expr) -> Option<&crate::Ty> {
+    let ExprNode::Send { recv: Some(map), method, args, block: None, .. } = &*e.node else { return None };
+    match (method.as_str(), args.as_slice()) {
+        ("[]", [_]) => {}
+        ("fetch", [_, default]) if matches!(&*default.node, ExprNode::Lit { value: crate::expr::Literal::Nil }) => {}
+        _ => return None,
+    }
+    let crate::Ty::Hash { value, .. } = map.ty.as_ref()?.peel_nilable() else { return None };
+    Some(value)
+}
+
 fn is_rebound_var(name: &str) -> bool {
     current_emit_ctx()
         .map(|ctx| ctx.rebound_vars.borrow().contains(name))
@@ -104,6 +123,32 @@ pub(super) fn mark_local_var_ty(name: &str, ty: crate::ty::Ty) {
     ctx.local_var_types.borrow_mut().insert(name.to_string(), ty);
 }
 
+/// Rust indexing returns the stored element without Ruby's extra nil
+/// for a missing index. Follow aliases and branches with matching storage.
+pub(super) fn indexed_storage(
+    e: &Expr, local: &impl Fn(&str) -> Option<crate::ty::Ty>,
+) -> Option<crate::ty::Ty> {
+    let ty = e.ty.as_ref()?;
+    match &*e.node {
+        ExprNode::Var { name, .. } => local(name.as_str())
+            .filter(|t| t == ty || is_option_of(ty, t))
+            .or_else(|| util::bounded_class_param(ty).map(|_| ty.clone())),
+        ExprNode::Seq { exprs } => indexed_storage(exprs.last()?, local),
+        ExprNode::If { then_branch, else_branch, .. } => {
+            let t = indexed_storage(then_branch, local)?;
+            (indexed_storage(else_branch, local)? == t).then_some(t)
+        }
+        ExprNode::Case { arms, .. } => {
+            let (first, rest) = arms.split_first()?;
+            let t = indexed_storage(&first.body, local)?;
+            rest.iter().all(|arm| indexed_storage(&arm.body, local).as_ref() == Some(&t)).then_some(t)
+        }
+        _ if is_array_index_read(e) => Some(ty.peel_nilable().clone()),
+        // A typed call in the other arm already has its declared result.
+        _ => util::bounded_class_param(ty).map(|_| ty.clone()),
+    }
+}
+
 /// Lookup a Var's declared type. Returns the function param's declared
 /// Ty if present, else the most recent local assignment's RHS ty
 /// recorded by the Seq emit. Used by the narrowing-aware Var read so
@@ -112,6 +157,27 @@ pub(super) fn mark_local_var_ty(name: &str, ty: crate::ty::Ty) {
 /// `Option<T>` in RBS.
 pub(super) fn var_decl_ty(name: &str) -> Option<crate::ty::Ty> {
     param_ty(name).or_else(|| local_var_ty(name))
+}
+
+// A block parameter shadows the method binding only inside the block.
+// Use the stored element type: Array[T?] binds Option<T> even if a method
+// parameter with the same name is a bare T (and vice versa).
+fn emit_array_body(array: &Expr, param: &str, body: impl FnOnce() -> String) -> String {
+    if let Some(crate::ty::Ty::Array { elem }) = array.ty.as_ref().map(peel_nil)
+        && util::bounded_class_param(elem).is_some()
+        && param != "_"
+        && var_decl_ty(param).is_some()
+        && let Some(ctx) = current_emit_ctx()
+    {
+        let mut types = ctx.param_types.borrow().clone();
+        types.insert(param.to_owned(), (**elem).clone());
+        return with_rebound_vars_scope(|| {
+            ctx.local_var_types.borrow_mut().remove(param);
+            ctx.rebound_vars.borrow_mut().remove(param);
+            with_param_types(types, body)
+        });
+    }
+    body()
 }
 
 /// Shared narrowing-write-back: when the body-typer narrowed `name`
@@ -132,7 +198,13 @@ pub(super) fn narrowed_param_read(
     narrowed_ty: Option<&crate::ty::Ty>,
 ) -> Option<String> {
     let narrowed = narrowed_ty?;
-    let declared = var_decl_ty(name)?;
+    // A local shadow may replace a nullable parameter with a concrete
+    // value, or hold a different Option. Narrow the actual Rust binding.
+    let declared = if is_declared_var(name) {
+        local_var_ty(name).or_else(|| param_ty(name))?
+    } else {
+        var_decl_ty(name)?
+    };
     if is_option_of(&declared, narrowed) && !is_rebound_var(name) {
         return Some(format!("{}.clone().unwrap()", util::escape_rust_keyword(name)));
     }
@@ -453,9 +525,17 @@ pub(super) fn render_self_literal() -> String {
     if fields.is_empty() {
         "Self {}".to_string()
     } else {
-        let fields: Vec<String> = fields.iter().map(|f| crate::emit::rust::expr::util::escape_rust_keyword(f)).collect();
         format!("Self {{ {} }}", fields.join(", "))
     }
+}
+
+pub(super) fn with_constructor_helpers<F, R>(helpers: crate::det::HashMap<String, String>, f: F) -> R
+where F: FnOnce() -> R {
+    let ctx = current_emit_ctx().expect("constructor helpers outside emit context");
+    let prev = ctx.constructor_helpers.replace(helpers);
+    let result = f();
+    ctx.constructor_helpers.replace(prev);
+    result
 }
 
 /// Run `f` with `methods` registered as the current class's static-
@@ -481,6 +561,7 @@ where
 /// `EmitCtx::class_method_param_tys` with save-restore (Phase 2 of
 /// #24). Must be called inside `with_emit_ctx`.
 pub(super) fn with_class_method_param_tys<F, R>(
+    name: &str,
     map: crate::det::HashMap<String, Vec<crate::ty::Ty>>,
     defaults: crate::det::HashMap<String, Vec<Option<Expr>>>,
     f: F,
@@ -489,9 +570,11 @@ where
     F: FnOnce() -> R,
 {
     let ctx = current_emit_ctx().expect("with_class_method_param_tys called outside with_emit_ctx");
+    let enclosing = ctx.enclosing_class.replace(name.to_owned());
     let prev = std::mem::replace(&mut *ctx.class_method_param_tys.borrow_mut(), map);
     let prev_defaults = std::mem::replace(&mut *ctx.class_method_defaults.borrow_mut(), defaults);
     let r = f();
+    ctx.enclosing_class.replace(enclosing);
     *ctx.class_method_param_tys.borrow_mut() = prev;
     *ctx.class_method_defaults.borrow_mut() = prev_defaults;
     r
@@ -779,7 +862,40 @@ pub(super) fn emit_expr(e: &Expr) -> String {
 /// `Seq`'s last expression, `Return`'s value, `If`'s branches when
 /// the `If` itself is in tail position).
 pub(super) fn emit_expr_tail(e: &Expr) -> String {
+    if discarded_initializer_tail() {
+        match &*e.node {
+            ExprNode::Ivar { .. } | ExprNode::Var { .. } | ExprNode::Lit { .. } => return "()".into(),
+            // No aggregate escapes initialize. Evaluate its children in Ruby
+            // order without moving fields into a temporary Vec or HashMap.
+            ExprNode::Array { .. } | ExprNode::Hash { .. } => {
+                let mut statements = Vec::new();
+                e.node.for_each_child(&mut |child| {
+                    let text = emit_expr_tail(child);
+                    if text != "()" {
+                        statements.push(text);
+                    }
+                });
+                // A local introduced in an element remains visible after
+                // the literal. Do not introduce a Rust block around it.
+                return if statements.is_empty() { "()".into() } else { statements.join("; ") };
+            }
+            _ => {}
+        }
+    }
+    // String coloring doesn't propagate an owned expectation into lambdas.
+    // A literal or captured parameter may be borrowed on either exit path.
+    if in_return_tail() && matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Var { .. })
+        && current_emit_ctx().is_some_and(|ctx| ctx.initializer_scope.get() == Some(InitializerScope::Lambda))
+        && current_return_ty().is_some_and(|ty| ty.is_stringish())
+        && e.ty.as_ref().is_some_and(|ty| ty.is_stringish()) && !has_str_coercion(e)
+    {
+        return format!("{}.to_string()", emit_send_recv(e));
+    }
     apply_str_coercion(emit_expr_inner(e), e)
+}
+
+fn discarded_initializer_tail() -> bool {
+    in_return_tail() && current_emit_ctx().is_some_and(|ctx| ctx.initializer_scope.get() == Some(InitializerScope::Method))
 }
 
 /// Wrap `raw` with the str-coercion shape stamped by the decide
@@ -823,17 +939,98 @@ fn with_native_loop<R>(active: bool, f: impl FnOnce() -> R) -> R {
     result
 }
 
+// A borrowed iterator element cannot be stored in an output container
+// or passed to an owned Value parameter. Do not change the borrow mode
+// for calls on the element itself (in particular, mutation of model rows).
+fn item_passed_by_value(body: &Expr, param: &str) -> bool {
+    if let ExprNode::Assign { target: crate::expr::LValue::Index { index, .. }, value } = &*body.node
+        && [index, value].iter().any(|e| matches!(&*e.node, ExprNode::Var { name, .. } if name.as_str() == param))
+    {
+        return true;
+    }
+    // A captured Value is cloned inside a nested iterator. Match its owned
+    // representation on either side of equality (no Value == &Value impl).
+    if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*body.node
+        && matches!(method.as_str(), "==" | "!=")
+        && matches!(&*recv.node, ExprNode::Var { name, .. } if name.as_str() == param)
+        && recv.ty.as_ref().is_some_and(super::ty::rust_value_shaped)
+        && args.first().and_then(|arg| arg.ty.as_ref()).is_some_and(super::ty::rust_value_shaped)
+    {
+        return true;
+    }
+    if let ExprNode::Send { recv, method, args, .. } = &*body.node
+        // Hash#include? probes a borrowed key. Array#include? compares an owned item.
+        && !(method.as_str() == "include?"
+            && matches!(recv.as_ref().and_then(|r| r.ty.as_ref()).map(crate::Ty::peel_nilable),
+                Some(crate::Ty::Hash { .. })))
+        && args.iter().any(|arg| {
+            matches!(&*arg.node, ExprNode::Var { name, .. } if name.as_str() == param)
+                && (matches!(method.as_str(), "[]=" | "<<" | "push" | "include?")
+                    || arg
+                        .ty
+                        .as_ref()
+                        .is_some_and(super::ty::rust_value_shaped))
+        })
+    {
+        return true;
+    }
+    if matches!(&*body.node, ExprNode::Lambda { .. }) {
+        return false;
+    }
+    let mut found = false;
+    body.node
+        .for_each_child(&mut |child| found = found || item_passed_by_value(child, param));
+    found
+}
+
+// Like initialize itself, a loop discards its body's value on each
+// iteration. A predicate or a strict lambda still consumes its result.
+fn emit_iteration_body(body: &Expr) -> String {
+    if current_emit_ctx().is_some_and(|ctx| ctx.initializer_scope.get() == Some(InitializerScope::Method)) {
+        with_return_tail(true, || emit_expr_tail(body))
+    } else {
+        emit_expr(body)
+    }
+}
+
 fn emit_loop_body(body: &Expr, param: Option<&str>) -> String {
     with_native_loop(true, || with_declared_vars_scope(|| {
         if let Some(name) = param {
             declare_var(name.to_owned());
         }
-        emit_expr(body)
+        emit_iteration_body(body)
     }))
+}
+
+/// A generic read keeps its concrete storage up to the method boundary.
+/// Match the same return sites when collecting serialization bounds.
+pub(super) fn boxes_generic_return(e: &Expr, ret: Option<&crate::ty::Ty>) -> bool {
+    let Some(ty) = e.ty.as_ref() else { return false };
+    matches!(ret, Some(crate::ty::Ty::Untyped))
+        && ty.contains_class_param()
+        && match &*e.node {
+            ExprNode::Array { .. } | ExprNode::Hash { .. } => true,
+            // A mixed union is already stored as Value. Preserve the normal
+            // tail read, including the clone required by a borrowed field.
+            ExprNode::Ivar { .. } | ExprNode::Var { .. } | ExprNode::Send { .. } =>
+                !super::ty::rust_value_shaped(ty),
+            _ => false,
+        }
 }
 
 /// Render a Rust expression node after shared complete-call primitive classification.
 fn emit_expr_inner(e: &Expr) -> String {
+    if in_return_tail() && boxes_generic_return(e, current_return_ty().as_ref()) {
+        // Analysis may add nil to a field read even when the declared
+        // field already stores the whole union as a JSON value.
+        if let ExprNode::Ivar { name } = &*e.node
+            && ivar_field_ty(name.as_str()).as_ref().is_some_and(super::ty::rust_value_shaped)
+        {
+            return format!("{}.clone()", emit_expr(e));
+        }
+        // emit_expr clears the tail flag, so the read is borrowed only once.
+        return send::into_value(e, &emit_expr);
+    }
     let native_loop = current_emit_ctx().is_some_and(|ctx| ctx.in_native_loop.get());
     if native_loop && matches!(&*e.node, ExprNode::Lambda { .. } | ExprNode::Send { block: Some(_), .. }) {
         return with_native_loop(false, || emit_expr_inner(e));
@@ -849,6 +1046,17 @@ fn emit_expr_inner(e: &Expr) -> String {
     }
     if let Some(s) = core_calls::emit(e) {
         return s;
+    }
+    // Without an enclosing sequence the whole test (including both
+    // branches of an if) is the scope that needs the receiver's locals.
+    if matches!(&*e.node, ExprNode::If { .. } | ExprNode::Send { .. })
+        && let Some((prefix, test)) = control::split_nil_test(e)
+    {
+        return with_declared_vars_scope(|| {
+            let mut lines: Vec<_> = prefix.iter().map(|stmt| format!("{};", emit_expr(stmt))).collect();
+            lines.push(emit_expr_inner(&test));
+            format!("{{ {} }}", lines.join("\n"))
+        });
     }
     match &*e.node {
         ExprNode::Lit { value } => emit_literal(value),
@@ -977,6 +1185,51 @@ fn emit_expr_inner(e: &Expr) -> String {
         ExprNode::StringInterp { parts } => emit_string_interp(parts),
         ExprNode::If { cond, then_branch, else_branch } => emit_if(cond, then_branch, else_branch),
         ExprNode::Send { recv, method, args, block, .. } => {
+            if is_nil_test(method.as_str(), args) && let Some(r) = recv {
+                let predicate = if method.as_str() == "!=" { "is_some" } else { "is_none" };
+                // A narrowed read can unwrap the stored Option. A hash
+                // lookup also adds an Option for a missing key, even if
+                // the value itself is a non-nullable collection.
+                let optional = |ty: &crate::Ty| util::is_option_ty(ty) && ty.contains_class_param();
+                // [] materializes a missing entry as JSON null. For
+                // fetch(key, nil), both None and Some(Null) mean nil.
+                if let ExprNode::Send { method: lookup, .. } = &*r.node
+                    && nullable_lookup_value(r).is_some_and(|v| v.contains_class_param() && super::ty::rust_value_shaped(v))
+                {
+                    let negation = if method.as_str() == "!=" { "!" } else { "" };
+                    let check = if lookup.as_str() == "fetch" { "is_none_or(|v| v.is_null())" } else { "is_null()" };
+                    return format!("{negation}{}.{check}", emit_expr(r));
+                }
+                let test_option = match &*r.node {
+                    ExprNode::Var { name, .. } => !is_rebound_var(name.as_str())
+                        && local_var_ty(name.as_str()).or_else(|| param_ty(name.as_str())).as_ref().is_some_and(optional),
+                    ExprNode::Ivar { name } => ivar_field_ty(name.as_str()).as_ref().is_some_and(optional),
+                    _ => nullable_lookup_value(r).is_some_and(crate::Ty::contains_class_param)
+                        || r.ty.as_ref().is_some_and(optional),
+                };
+                if test_option {
+                    let value = match &*r.node {
+                        ExprNode::Var { name, .. } => util::escape_rust_keyword(name.as_str()).to_string(),
+                        _ => emit_expr(r),
+                    };
+                    return format!("{value}.{predicate}()");
+                }
+            }
+            if method.as_str() == "any?"
+                && args.is_empty()
+                && let (Some(r), Some(b)) = (recv, block)
+                && matches!(r.ty, Some(crate::Ty::Array { .. }))
+                && current_emit_ctx().is_some_and(|c| c.bound_library)
+                && let ExprNode::Lambda { params, body, .. } = &*b.node
+                && params.len() == 1
+                && body.ty == Some(crate::Ty::Bool)
+            {
+                return format!(
+                    "{}.iter().any({})",
+                    emit_expr(r),
+                    literal::emit_closure(params, body, false)
+                );
+            }
             // `recv.each { ... }` on Hash / Vec — Ruby returns the
             // receiver after iterating; Rust has no `each` method on
             // these types. Emit as `.iter().for_each(...)` (Hash) /
@@ -989,8 +1242,29 @@ fn emit_expr_inner(e: &Expr) -> String {
             // receivers fall through to the generic path (their
             // `.each` shape needs a per-value-shape bridge that's
             // separate work).
-            if method.as_str() == "each" && args.is_empty() && recv.is_some() {
-                let r = recv.as_ref().unwrap();
+            let each = recv.as_ref().filter(|_| method.as_str() == "each" && args.is_empty());
+            let (was_option, declared) = each.map(each_storage).unwrap_or_default();
+            let native = each.is_some() && native_each_loop(e, was_option, declared.as_ref());
+            if !native && let Some(block) = block
+                && !is_strict_lambda(block)
+                && let ExprNode::Lambda { body, .. } = &*block.node
+                && let Some(ctx) = current_emit_ctx()
+                && let Some(scope @ (InitializerScope::Method | InitializerScope::Lambda)) = ctx.initializer_scope.get()
+                && has_return(body, |_| true)
+            {
+                let owner = if scope == InitializerScope::Lambda { "lambda" } else { "initialize" };
+                ctx.initializer_scope.set(Some(InitializerScope::Intercepted(owner)));
+            }
+            let block_body = |body: &Expr| {
+                if block.as_ref().is_some_and(is_strict_lambda) {
+                    emit_lambda_body(body)
+                } else if each.is_some() {
+                    emit_iteration_body(body)
+                } else {
+                    emit_expr(body)
+                }
+            };
+            if let Some(r) = each {
                 let block_lambda: Option<(&[crate::ident::Symbol], &Expr, bool)> =
                     block.as_ref().and_then(|b| match &*b.node {
                         ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } => {
@@ -1003,9 +1277,22 @@ fn emit_expr_inner(e: &Expr) -> String {
                         let recv_s = emit_expr(r);
                         let k = params[0].as_str();
                         let v = params[1].as_str();
-                        let body_s = emit_expr(body);
+                        let mut body_s = block_body(body);
+                        if let Some(crate::ty::Ty::Hash { key, value }) = r.ty.as_ref()
+                            && super::ty::rust_value_shaped(value)
+                        {
+                            if item_passed_by_value(body, v) {
+                                body_s = format!("let {v} = {v}.clone();\n{body_s}");
+                            }
+                            if matches!(**key, crate::ty::Ty::Str | crate::ty::Ty::Sym)
+                                && item_passed_by_value(body, k)
+                            {
+                                body_s = format!("let {k} = {k}.clone();\n{body_s}");
+                            }
+                        }
                         let closure = if body_s.contains('\n') {
-                            format!("|({k}, {v})| {{\n{}\n}}", indent(&body_s, 1))
+                            let end = if body_s.trim_end().ends_with(';') { "" } else { ";" };
+                            format!("|({k}, {v})| {{\n{}{end}\n}}", indent(&body_s, 1))
                         } else {
                             // Trailing `;` on the body so the closure
                             // produces `()`. `.for_each` requires
@@ -1090,24 +1377,6 @@ fn emit_expr_inner(e: &Expr) -> String {
                     // and binds none: the closure's parameter is `_`.
                     if is_array_after_peel && (params.len() == 1 || no_params) {
                         let p = params.first().map_or("_", |s| s.as_str());
-                        // `Option<Vec<T>>` recv (`Union<Nil, Array>`)
-                        // takes the read-only `.iter().flatten()` chain
-                        // below; the mutating no-clone path applies only
-                        // to the plain-Vec `.iter_mut()` case.
-                        let is_option = |t: &crate::ty::Ty| {
-                            matches!(t, crate::ty::Ty::Union { variants }
-                                if variants.iter().any(|v| matches!(v, crate::ty::Ty::Nil)))
-                        };
-                        // An ivar read can carry `| nil` while its field is
-                        // a plain `Vec`; the field table is the authority.
-                        let field_ty = match &*r.node {
-                            ExprNode::Ivar { name } => ivar_field_ty(name.as_str()),
-                            _ => None,
-                        };
-                        let was_option = match field_ty {
-                            Some(t) => is_option(&t),
-                            None => r.ty.as_ref().is_some_and(is_option),
-                        };
                         // A block that mutates its element (calls a
                         // `mutates_self` method on the param — the
                         // `_preload_<assoc>` distribute loop) must
@@ -1129,34 +1398,43 @@ fn emit_expr_inner(e: &Expr) -> String {
                             && each_block_mutates_param(body, p)
                             && matches!(&*r.node, ExprNode::Var { name, .. } if is_mut_var(name.as_str()));
                         let recv_s = if recv_mutated { emit_send_recv(r) } else { emit_expr(r) };
-                        // A `serde_json::Value` an `is_a?(Array)` narrowed, as the Hash case above routes through
-                        // `.as_object()`: the Value itself has no `.iter_mut()`.
-                        let declared = match &*r.node {
-                            ExprNode::Var { name, .. } => var_decl_ty(name.as_str()).filter(super::ty::rust_value_shaped),
-                            _ => None,
-                        };
-                        // A return inside Ruby each exits the surrounding
-                        // method. A for_each closure would catch it. Use a
-                        // loop for scalar arrays so the binding is a value,
-                        // and retain existing storage rules for other types.
-                        if !was_option
-                            && declared.is_none()
-                            && matches!(r.ty.as_ref(), Some(crate::ty::Ty::Array { elem }) if is_copy_ty(elem))
-                            && !block.as_ref().is_some_and(|b| is_strict_lambda(b))
-                            && (contains_jump(body) || contains_each_return(body))
-                        {
+                        if native {
                             let param = (p != "_").then_some(p);
                             let mut assignments = crate::det::HashMap::default();
                             collect_var_assign_counts(body, &mut assignments);
                             let mutable = if param.is_some() && assignments.contains_key(p) { "mut " } else { "" };
                             let name = util::escape_rust_keyword(p);
+                            if initializer_field_loop(r) {
+                                // Borrow only for the current read. A helper can take
+                                // &mut self, and the next iteration sees the live array.
+                                let mut index = "__rh_index".to_string();
+                                let mut reads = crate::det::HashSet::default();
+                                collect_var_reads(body, &mut reads);
+                                while index == p || reads.contains(&index) || assignments.contains_key(&index) {
+                                    index.push('_');
+                                }
+                                let test = if param.is_some() {
+                                    format!("let Some({mutable}{name}) = {recv_s}.get({index}).copied()")
+                                } else {
+                                    format!("{index} < {recv_s}.len()")
+                                };
+                                let body = emit_loop_body(body, param);
+                                return format!(
+                                    "{{ let mut {index} = 0; while {test} {{\n    {index} += 1;\n{};\n}} }}",
+                                    indent(&body, 1)
+                                );
+                            }
                             let body = emit_loop_body(body, param);
+                            let iter = match r.ty.as_ref() {
+                                Some(crate::ty::Ty::Array { elem }) if is_copy_ty(elem) => "iter().copied()",
+                                _ => "iter()",
+                            };
                             return format!(
-                                "for {mutable}{name} in ({recv_s}).iter().copied() {{\n{};\n}}",
+                                "for {mutable}{name} in ({recv_s}).{iter} {{\n{};\n}}",
                                 indent(&body, 1)
                             );
                         }
-                        let body_s = emit_expr(body);
+                        let body_s = emit_array_body(r, p, || block_body(body));
                         let closure = if body_s.contains('\n') {
                             format!("|{p}| {{\n{};\n}}", indent(&body_s, 1))
                         } else {
@@ -1235,7 +1513,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                             let was_option = field_ty.or_else(|| r.ty.clone()).is_some_and(|t| util::is_option_ty(&t));
                             let iter = if was_option { ".iter().flatten()" } else { ".iter()" };
                             // Not the closure's own `&&T`: the body reads the element as the `&T` every other block here binds
-                            return format!("{}{iter}.find(|__x| {{ let {p} = *__x; {} }}).cloned()", emit_expr(r), emit_expr(body));
+                            return format!("{}{iter}.find(|__x| {{ let {p} = *__x; {} }}).cloned()", emit_expr(r), emit_array_body(r, p, || block_body(body)));
                         }
                     }
                 }
@@ -1256,7 +1534,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                         if params.len() == 1 || no_params {
                             let recv_s = emit_expr(r);
                             let p = params.first().map_or("_", |s| s.as_str());
-                            let body_s = emit_expr(body);
+                            let body_s = emit_array_body(r, p, || block_body(body));
                             let closure = if body_s.contains('\n') {
                                 format!("|{p}| {{\n{}\n}}", indent(&body_s, 1))
                             } else {
@@ -1291,24 +1569,29 @@ fn emit_expr_inner(e: &Expr) -> String {
                     }
                 }
             }
-            let base = emit_send(recv.as_ref(), method.as_str(), args, block.as_ref(), e.ty.as_ref());
-            // A Send with attached block becomes a closure passed as
-            // the last arg. `other.each do |k, v| ... end` (Ruby) →
-            // `other.each(|k, v| { ... })` (Rust). Whether the
-            // receiver-type's method actually accepts a closure is
-            // a per-target concern; the emit shape is right and the
-            // type-checker surfaces mismatches when present.
-            match block.as_ref() {
-                None => base,
-                Some(b) => attach_block(&base, b),
+            let call = emit_send(recv.as_ref(), method.as_str(), args, block.as_ref(), e);
+            // The declaration retains its Rust storage layers, but the
+            // caller sees the same single nil as receiver substitution.
+            if let Some(bound @ crate::ty::Ty::Class { id, args }) = recv.as_ref()
+                .and_then(|r| r.ty.as_ref()).map(crate::ty::Ty::peel_nilable)
+                && args.iter().any(|t| matches!(t, crate::ty::Ty::Nil) || util::is_option_ty(t))
+                && let Some(ctx) = current_emit_ctx()
+                && let Some(info) = ctx.generic_classes.get(id.0.as_str().rsplit("::").next().unwrap())
+                && let Some(result) = info.results.get(method.as_str())
+            {
+                let stored = result.subst_self(bound);
+                if let Some(visible) = stored.normalized_result() {
+                    return send::tuple_component(call, &stored, &visible);
+                }
             }
+            call
         }
         ExprNode::Lambda { params, block_param: _, body, .. } => {
             // Standalone lambda (e.g. `-> { ... }` or `lambda { |x| x }`)
             // emits as a Rust closure literal. Block params are
             // re-emitted as bare names; type inference at the call
             // site fills in the rest. Multi-line bodies wrap in `{}`.
-            emit_closure(params, body)
+            emit_closure(params, body, true)
         }
         ExprNode::Yield { args } => {
             // `yield x, y` in Ruby calls the implicit block param.
@@ -1327,13 +1610,37 @@ fn emit_expr_inner(e: &Expr) -> String {
         // whole statement, so every `i += 1` loop counter in a
         // transpiled runtime body never advanced.
         ExprNode::OpAssign { target, op, value } => {
+            // Rust requires both sides of a floating-point update to agree.
+            if let LValue::Var { name, .. } = target
+                && matches!(e.ty, Some(crate::ty::Ty::Float))
+                && matches!(value.ty, Some(crate::ty::Ty::Int))
+                && let Some(binary @ ("+" | "-" | "*" | "/")) = op.binary_op()
+            {
+                // A guard may narrow an Option in place or bind a plain
+                // Float. Use the normal local read and write-back for both.
+                let lhs = narrowed_param_read(name.as_str(), e.ty.as_ref())
+                    .unwrap_or_else(|| util::escape_rust_keyword(name.as_str()));
+                let rhs = format!("{lhs} {binary} ({}) as f64", emit_expr(value));
+                return assign::emit_rendered_assign(target, e, rhs);
+            }
             emit_expr(&crate::expr::desugar_op_assign(target, *op, value, e.span))
+        }
+        // Ruby ignores initialize's result, but evaluates it before exiting.
+        // Keep ordinary return-tail ownership inside compound expressions.
+        ExprNode::Return { value }
+            if current_emit_ctx().is_some_and(|ctx| ctx.initializer_scope.get() == Some(InitializerScope::Method)) =>
+        {
+            if matches!(&*value.node, ExprNode::Ivar { .. } | ExprNode::Lit { value: crate::expr::Literal::Nil }) {
+                return "return".into();
+            }
+            let result = with_return_tail(true, || emit_expr_tail(value));
+            format!("{{ {result}; return; }}")
         }
         ExprNode::Return { value } => emit_return(value),
         ExprNode::Next { value: None } if native_loop => "continue".to_string(),
         ExprNode::Break { value: None } if native_loop => "break".to_string(),
         ExprNode::While { cond, body, until_form } => emit_while(cond, body, *until_form),
-        ExprNode::Hash { entries, .. } => emit_hash(entries),
+        ExprNode::Hash { entries, .. } => emit_hash(entries, e),
         ExprNode::Array { elements, .. } => emit_array(elements, e.ty.as_ref()),
         ExprNode::Range { begin, end, exclusive } => {
             // Ruby `..` is inclusive end; Rust `..=` is inclusive end.
@@ -1377,7 +1684,7 @@ fn emit_expr_inner(e: &Expr) -> String {
         // primitive (an Ivar read of `String`/`i64`/etc.); wrap with
         // `serde_json::Value::from(...)` so the match unifies on
         // `Value` regardless of which arm fired.
-        ExprNode::Case { scrutinee, arms } => emit_case(scrutinee, arms),
+        ExprNode::Case { scrutinee, arms } => emit_case(scrutinee, arms, None),
         // `Cast { value, target_ty }` — explicit type narrowing the
         // model lowerer emits at adapter-row sites. The lowerer's
         // `synth_from_row` wraps each `row.<col>` accessor with a
@@ -1395,6 +1702,15 @@ fn emit_expr_inner(e: &Expr) -> String {
         // renders it as `serde_json::Value` at the param site —
         // `value.as(i64)` then needs `.as_i64().unwrap()`.
         ExprNode::Cast { value, target_ty } => {
+            if current_emit_ctx().is_some_and(|c| c.bound_library)
+                && matches!(target_ty, crate::ty::Ty::Array{elem} if **elem==crate::ty::Ty::Untyped)
+                && value.ty.as_ref().is_some_and(super::ty::rust_value_shaped)
+            {
+                return format!(
+                    "({}).as_array().expect(\"expected array\").clone()",
+                    emit_expr(value)
+                );
+            }
             // Narrowing a nilable to its scalar (`Cast(@col, Int)` where
             // `@col` is `Option<i64>`): the IR only emits this where a
             // preceding `!nil?` conjunct guarantees the value, and `&&`
@@ -1426,6 +1742,14 @@ fn emit_expr_inner(e: &Expr) -> String {
             };
             if nilable_field {
                 return format!("({}).clone().unwrap()", emit_expr(value));
+            }
+            // A model with only integer columns takes a plain i64 in
+            // `[]=`, even when the particular column is nullable.
+            if let ExprNode::Var { name, .. } = &*value.node
+                && is_option_of(target_ty, &crate::ty::Ty::Int)
+                && param_ty(name.as_str()) == Some(crate::ty::Ty::Int)
+            {
+                return format!("Some({})", emit_expr(value));
             }
             // Cast INTO a nilable slot over an ivar (`[]`'s per-column
             // arms read `Cast(@col, Union{[T, Nil]})`): the value stays
@@ -1604,11 +1928,98 @@ fn emit_ensure_only(body: &Expr, ensure: &Expr) -> String {
     format!("{{\n{}\n}}", lines.join("\n"))
 }
 
-fn collect_var_reads(e: &Expr, out: &mut crate::det::HashSet<String>) {
+pub(super) fn collect_var_reads(e: &Expr, out: &mut crate::det::HashSet<String>) {
     if let ExprNode::Var { name, .. } = &*e.node {
         out.insert(name.as_str().to_string());
     }
     e.node.for_each_child(&mut |c| collect_var_reads(c, out));
+}
+
+// A field's actual storage wins over the type at a narrowed read. A
+// narrowed JSON value still needs the JSON iterator bridge.
+fn each_storage(r: &Expr) -> (bool, Option<crate::ty::Ty>) {
+    let optional = |ty: &crate::ty::Ty| matches!(ty, crate::ty::Ty::Union { variants }
+        if variants.iter().any(|v| matches!(v, crate::ty::Ty::Nil)));
+    let field = match &*r.node {
+        ExprNode::Ivar { name } => ivar_field_ty(name.as_str()),
+        _ => None,
+    };
+    let declared = match &*r.node {
+        ExprNode::Var { name, .. } => var_decl_ty(name.as_str()).filter(super::ty::rust_value_shaped),
+        _ => None,
+    };
+    (field.as_ref().or(r.ty.as_ref()).is_some_and(optional), declared)
+}
+
+fn initializer_field_loop(recv: &Expr) -> bool {
+    matches!(&*recv.node, ExprNode::Ivar { .. })
+        && current_emit_ctx().is_some_and(|ctx| matches!(ctx.initializer_scope.get(),
+            Some(InitializerScope::Method | InitializerScope::Lambda)))
+}
+
+// Only a native loop lets a Ruby block return from the enclosing method.
+// Keep the initializer check and the choice of iterator in agreement.
+fn native_each_loop(e: &Expr, optional: bool, declared: Option<&crate::ty::Ty>) -> bool {
+    let ExprNode::Send { recv: Some(r), method, args, block: Some(block), .. } = &*e.node else { return false };
+    let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*block.node else { return false };
+    let unused = no_params_at_all(params, rest_param, extra_params, block_param);
+    // A callback can return directly from a loop over borrowed elements
+    // when it binds none of them, including elements that are not Copy.
+    let borrow = unused && current_emit_ctx().is_some_and(|ctx| ctx.initializer_scope.get() == Some(InitializerScope::Lambda));
+    method.as_str() == "each" && args.is_empty() && !optional && declared.is_none()
+        && matches!(r.ty.as_ref(), Some(crate::ty::Ty::Array { elem }) if is_copy_ty(elem) || borrow)
+        && (params.len() == 1 || unused)
+        && !is_strict_lambda(block)
+        && (initializer_field_loop(r) || contains_jump(body) || contains_each_return(body))
+}
+
+// A local's storage is known only after emitting its assignment. Check
+// each block when choosing its iterator, not in a prepass over the body.
+pub(super) fn emit_initializer_body(body: &Expr) -> Result<String, String> {
+    let ctx = current_emit_ctx().expect("initializer outside with_emit_ctx");
+    let previous = ctx.initializer_scope.replace(Some(InitializerScope::Method));
+    let code = with_current_return_ty(Some(crate::ty::Ty::Nil), || {
+        with_return_tail(true, || emit_expr_tail(body))
+    });
+    if let Some(InitializerScope::Intercepted(owner)) = ctx.initializer_scope.replace(previous) {
+        return Err(format!("{owner}: return from a block emitted as a Rust closure is unsupported"));
+    }
+    Ok(code)
+}
+
+fn emit_lambda_body(body: &Expr) -> String {
+    let Some(ctx) = current_emit_ctx() else { return emit_expr(body) };
+    let Some(owner @ (InitializerScope::Method | InitializerScope::Lambda)) = ctx.initializer_scope.get() else {
+        return emit_expr(body);
+    };
+    ctx.initializer_scope.set(Some(InitializerScope::Lambda));
+    // A bare return needs a unit tail. Otherwise the callback owns its
+    // result type, even inside a unit initializer or another callback.
+    let bare = has_return(body, |v| matches!(&*v.node, ExprNode::Lit { value: crate::expr::Literal::Nil }));
+    let ret = if bare { Some(crate::ty::Ty::Nil) } else { body.ty.clone() };
+    let code = with_current_return_ty(ret, || with_return_tail(true, || emit_expr_tail(body)));
+    if ctx.initializer_scope.get() == Some(InitializerScope::Lambda) {
+        ctx.initializer_scope.set(Some(owner));
+    }
+    code
+}
+
+// A return also crosses any enclosing ordinary blocks, including
+// a native each nested inside a closure. A lambda owns its returns.
+fn has_return(e: &Expr, accepts: fn(&Expr) -> bool) -> bool {
+    match &*e.node {
+        ExprNode::Return { value } if accepts(value) => return true,
+        ExprNode::Lambda { .. } => return false,
+        ExprNode::Send { block: Some(block), .. } if !is_strict_lambda(block) => {
+            if let ExprNode::Lambda { body, .. } = &*block.node && has_return(body, accepts) {
+                return true;
+            }
+        }
+        _ => {}
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || has_return(c, accepts));
+    found
 }
 
 fn is_strict_lambda(block: &Expr) -> bool {

@@ -220,36 +220,35 @@ impl UnreachedGemCode {
                     && (matches!(m.kind, AccessorKind::AttributeReader | AccessorKind::AttributeWriter)
                         || IMPLICIT.contains(&m.name.as_str())
                         || reached.methods.contains(&(owner.to_string(), m.receiver == MethodReceiver::Class, m.name.to_string())));
-                if !kept && !m.body.span.is_synthetic() {
+                if !kept && m.body.span.file.0 != 0 {
                     unreached.push(m.body.span);
                 } else if !reached.may_pass_block(&gems, owner, m.name.as_str()) {
                     block_given_branches(&m.body, &mut unreached);
                 }
             }
             if !class_reached {
-                unreached.extend(c.include_spans().copied().filter(|s| !s.is_synthetic()));
-                unreached.extend(c.constants().map(|(_, v)| v.span).filter(|s| !s.is_synthetic()));
+                unreached.extend(c.include_spans().copied().filter(|s| s.file.0 != 0));
+                unreached.extend(c.constants().map(|(_, v)| v.span).filter(|s| s.file.0 != 0));
             }
         }
-        unreached.extend(app.views.iter().filter(|v| gems.unreached_action_view(v.name.as_str(), &reached)).map(|v| v.body.span).filter(|s| !s.is_synthetic()));
+        unreached.extend(app.views.iter().filter(|v| gems.unreached_action_view(v.name.as_str(), &reached)).map(|v| v.body.span).filter(|s| s.file.0 != 0));
         // Not only library classes: a gem's controller no route dispatches to runs no action either.
         let unrouted = crate::ingest::unreachable_views::unrouted_gem_controllers(app);
         for c in app.controllers.iter().filter(|c| unrouted.contains(c.name.0.as_str())) {
-            unreached.extend(c.actions().map(|a| a.body.span).chain(c.class_methods().map(|m| m.body.span)).filter(|s| !s.is_synthetic()));
+            unreached.extend(c.actions().map(|a| a.body.span).chain(c.class_methods().map(|m| m.body.span)).filter(|s| s.file.0 != 0));
         }
         Some(UnreachedGemCode(unreached))
     }
 
     /// Whether `span` lies in gem code the app does not reach.
     pub fn covers(&self, span: &crate::span::Span) -> bool {
-        self.0.iter().any(|u| u.file == span.file && u.start <= span.start && span.end <= u.end)
+        span.file.0 != 0 && self.0.iter().any(|u| u.file == span.file && u.start <= span.start && span.end <= u.end)
     }
 
     /// [`demote_unreached_gem_errors`] over this code.
     pub fn demote(&self, diags: &mut [crate::diagnostic::Diagnostic]) {
         use crate::diagnostic::Severity;
-        let within = |span: &crate::span::Span| self.0.iter().any(|u| u.file == span.file && u.start <= span.start && span.end <= u.end);
-        for d in diags.iter_mut().filter(|d| d.severity == Severity::Error && !d.span.is_synthetic() && within(&d.span)) {
+        for d in diags.iter_mut().filter(|d| d.severity == Severity::Error && self.covers(&d.span)) {
             d.severity = Severity::Info;
             d.message.push_str(" (in a gem's code the app does not reach: the Spinel tree leaves it out)");
         }
@@ -273,9 +272,11 @@ impl Reached {
 }
 
 fn passes_block(blocks: &HashSet<String>, gems: &Gems<'_>, owner: &str, method: &str) -> bool {
+    // `Pool.new(size: 2) { … }` runs `initialize` with that block.
+    let named = |called: &str| called == method || called == "*" || (called == "new" && method == "initialize");
     blocks.iter().any(|b| match b.split_once('\u{1}') {
-        Some((c, m)) => (m == method || m == "*") && (gems.ancestors(c).iter().any(|a| a == owner) || gems.ancestors(owner).iter().any(|a| a == c)),
-        None => b == method || b == "*",
+        Some((c, m)) => named(m) && (gems.ancestors(c).iter().any(|a| a == owner) || gems.ancestors(owner).iter().any(|a| a == c)),
+        None => named(b),
     })
 }
 
@@ -412,6 +413,30 @@ fn next_definition(lineage: &[String], module: &str, defines: impl Fn(&str) -> b
 }
 
 impl<'a> Gems<'a> {
+    fn is_validator_class(&self, class: &str) -> bool {
+        let mut cur = class.trim_start_matches("::").to_string();
+        let mut seen: HashSet<String> = HashSet::default();
+        for _ in 0..32 {
+            if !seen.insert(cur.clone()) {
+                return false;
+            }
+            let parent = self
+                .entries
+                .get(cur.as_str())
+                .and_then(|es| es.iter().find_map(|c| c.parent.as_ref().map(|p| p.0.as_str().to_string())))
+                .or_else(|| self.app_classes.get(cur.as_str()).and_then(|(p, _)| p.clone()));
+            let Some(next) = parent else { return false };
+            let trimmed = next.trim_start_matches("::");
+            if matches!(trimmed, "ActiveModel::Validator" | "ActiveModel::EachValidator") {
+                return true;
+            }
+            cur = self
+                .resolve(Some(cur.as_str()), next.as_str())
+                .unwrap_or_else(|| trimmed.to_string());
+        }
+        false
+    }
+
     fn is_module(&self, name: &str) -> bool {
         self.entries.get(name).is_some_and(|e| e.iter().any(|c| c.is_module))
     }
@@ -1008,7 +1033,14 @@ impl<'a> Gems<'a> {
             stack.reverse();
             while let Some(m) = stack.pop() {
                 if !out.contains(&m) {
-                    out.push(m.clone());
+                    if !class_side {
+                        for p in self.prepends_of(&m) {
+                            self.module_lineage(&p, &mut out, 0);
+                        }
+                    }
+                    if !out.contains(&m) {
+                        out.push(m.clone());
+                    }
                     let mut more = self.includes_of(&m);
                     more.reverse();
                     stack.extend(more);
@@ -1058,14 +1090,30 @@ impl<'a> Gems<'a> {
         // Not from a gem controller no route dispatches to: what it calls is never run.
         let unrouted = crate::ingest::unreachable_views::unrouted_gem_controllers(app);
         // The controllers' bodies, not their files: a library class beside one in the file is still reached.
-        let dead: Vec<crate::span::Span> = app
-            .controllers
-            .iter()
-            .filter(|c| unrouted.contains(c.name.0.as_str()))
-            .flat_map(|c| c.actions().map(|a| a.body.span).chain(c.class_methods().map(|m| m.body.span)).collect::<Vec<_>>())
-            .filter(|s| !s.is_synthetic())
-            .collect();
-        let in_dead = |span: &crate::span::Span| dead.iter().any(|d| d.file == span.file && d.start <= span.start && span.end <= d.end);
+        // Match fileless (`FileId(0)`) synthesized bodies by pointer identity rather than byte offsets so
+        // unrelated generated snippets (`<validates_with>`, `<delegate>`, ...) never collide on `FileId(0)`.
+        let mut dead_spans: Vec<crate::span::Span> = Vec::new();
+        let mut dead_ptrs: HashSet<*const crate::expr::Expr> = HashSet::default();
+        for c in app.controllers.iter().filter(|c| unrouted.contains(c.name.0.as_str())) {
+            for body in c.actions().map(|a| &a.body).chain(c.class_methods().map(|m| &m.body)) {
+                dead_ptrs.insert(body as *const crate::expr::Expr);
+                if body.span.file.0 != 0 {
+                    dead_spans.push(body.span);
+                }
+            }
+            for param in c.class_methods().flat_map(|m| &m.params) {
+                if let Some(default) = &param.default {
+                    dead_ptrs.insert(default as *const crate::expr::Expr);
+                }
+            }
+        }
+        let in_dead = |e: &crate::expr::Expr| {
+            dead_ptrs.contains(&(e as *const crate::expr::Expr))
+                || (e.span.file.0 != 0
+                    && dead_spans
+                        .iter()
+                        .any(|d| d.file == e.span.file && d.start <= e.span.start && e.span.end <= d.end))
+        };
         // Not every body in a gem's files: what a file runs as it loads (`ingest::gem_load_program`) and its `app/` controllers are no library class's, so the walk never reads them.
         let mut walked: HashMap<FileId, Vec<(u32, u32)>> = HashMap::default();
         for c in app.library_classes.iter().filter(|c| self.is_gem(c)) {
@@ -1073,13 +1121,13 @@ impl<'a> Gems<'a> {
                 .chain(c.constants().map(|(_, v)| v.span))
                 .chain(c.calls().map(|e| e.span))
                 .chain(c.ran.variables().map(|e| e.span));
-            for span in spans.filter(|s| !s.is_synthetic()) {
+            for span in spans.filter(|s| s.file.0 != 0) {
                 walked.entry(span.file).or_default().push((span.start, span.end));
             }
         }
         let in_walked = |span: &crate::span::Span| walked.get(&span.file).is_some_and(|w| w.iter().any(|(start, end)| *start <= span.start && span.end <= *end));
         crate::lower::for_each_emit_body_ref(app, &mut |e| {
-            if (e.span.file.0 == 0 || !mounted(app, e.span.file) || !in_walked(&e.span)) && !in_dead(&e.span) {
+            if (e.span.file.0 == 0 || !mounted(app, e.span.file) || !in_walked(&e.span)) && !in_dead(e) {
                 s.body(e, &[]);
             }
         });
@@ -1127,12 +1175,41 @@ impl<'a> Gems<'a> {
                 if let crate::dialect::ModelBodyItem::Callback { callback, .. } = item {
                     calls.extend(callback.targets.iter().map(|t| (Target::Virtual(m.name.0.to_string(), false), t.to_string())));
                 }
+                // `validates_with` expands after shaking; keep referenced source-gem validators reachable.
+                if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item
+                    && let ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+                    && method.as_str() == "validates_with"
+                {
+                    for arg in args {
+                        if let ExprNode::Const { path } = &*arg.node {
+                            let written = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
+                            if !written.is_empty() {
+                                consts.push((Some(m.name.0.to_string()), written.clone()));
+                                calls.push((Target::Virtual(written.clone(), false), "validate".to_string()));
+                                calls.push((Target::Virtual(written, false), "validate_each".to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // `each_validator::expand` runs after shaking; keep resolved source-gem
+        // `ActiveModel::EachValidator` classes and their entrypoints reachable.
+        for call in &app.each_validator_calls {
+            for (_key, class) in &call.keys {
+                consts.push((None, class.clone()));
+                calls.push((Target::Virtual(class.clone(), false), "validate_each".to_string()));
+                calls.push((Target::Virtual(class.clone(), false), "validate".to_string()));
             }
         }
         // A template runs as a method of `ActionView::Base`: what a gem mixes into it (`on_load(:action_view) { include
         // SimpleForm::ActionViewExtensions::FormHelper }`) answers the template's receiverless calls.
         if !app.views.is_empty() && app.library_classes.iter().any(|c| c.name.0.as_str() == "ActionView::Base") {
             consts.push((None, "ActionView::Base".to_string()));
+        }
+        // And a request answers what a gem's Railtie mixes into it (rack-user_agent's `request.os`).
+        if app.library_classes.iter().any(|c| c.name.0.as_str() == "ActionDispatch::Request") {
+            consts.push((None, "ActionDispatch::Request".to_string()));
         }
         // Not only the app's code: the stack builds each middleware (`Warden::Manager.new(app) { … }`) and calls it.
         for class in app.gem_middlewares.iter().chain(&app.app_outermost_middlewares) {
@@ -1177,6 +1254,15 @@ impl<'a> Gems<'a> {
             }
         }
         let mut s = Scan::new(Some((c, true, "")), Some(self));
+        // A reached validator class (`< ActiveModel::Validator` / `EachValidator`)
+        // is invoked by the framework through instance-side `validate`, `validate_each`,
+        // and `prepare_value_for_validation`. Emit target calls so MRO lookup retains
+        // implementations defined on the validator, its superclasses, or its mixins.
+        if self.is_validator_class(c) {
+            for cb in ["validate", "validate_each", "prepare_value_for_validation"] {
+                s.calls.push((Target::Virtual(c.to_string(), false), cb.to_string()));
+            }
+        }
         for entry in self.entries.get(c).into_iter().flatten() {
             for (_, value) in entry.constants() {
                 scan(value, &mut s);
@@ -2341,6 +2427,11 @@ mod tests {
                             live_methods.insert((c.clone(), m.receiver == MethodReceiver::Class, m.name.to_string()));
                         }
                     }
+                    if gems.is_validator_class(&c) {
+                        for cb in ["validate", "validate_each", "prepare_value_for_validation"] {
+                            calls.push((Target::Virtual(c.clone(), false), cb.to_string()));
+                        }
+                    }
                     for entry in entries.get(&c).into_iter().flatten() {
                         let mut s = Scan::new(Some((c.as_str(), true, "")), Some(gems));
                         for (_, value) in entry.constants() {
@@ -2449,7 +2540,7 @@ mod tests {
     /// real-blog with `gems` installed under `vendor/bundle` and locked as
     /// the app's dependencies, `edits` applied, analyzed and lowered as
     /// the Spinel emit sees it.
-    fn spinel_app(gems: &[(&str, &[&str])], files: &[(&str, &str)], edits: &[(&str, &str, &str)]) -> App {
+    fn unshaken_spinel_app(gems: &[(&str, &[&str])], files: &[(&str, &str)], edits: &[(&str, &str, &str)]) -> App {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
             "roundhouse-gem-shake-{}-{}",
@@ -2477,8 +2568,13 @@ mod tests {
             edit(&dir, path, find, replace);
         }
         let (app, _) = crate::ingest::prism::scope(|| crate::ingest::ingest_app(&dir));
-        let mut app = app.expect("ingest the gem fixture");
+        let app = app.expect("ingest the gem fixture");
         let _ = std::fs::remove_dir_all(&dir);
+        app
+    }
+
+    fn spinel_app(gems: &[(&str, &[&str])], files: &[(&str, &str)], edits: &[(&str, &str, &str)]) -> App {
+        let mut app = unshaken_spinel_app(gems, files, edits);
         crate::session::analyze_and_lower_for(&mut app, BuildTarget::Spinel);
         app
     }
@@ -2791,6 +2887,103 @@ mod tests {
         for (owner, class_side, name) in [("Chime::Soft", false, "tone"), ("Chime::Loud", true, "setting")] {
             assert!(!reached.methods.contains(&method(owner, class_side, name)), "{owner} {name}: {reached:#?}");
         }
+    }
+
+    #[test]
+    fn included_module_prepend_answers_before_module_in_lookup_order() {
+        let app = spinel_app(
+            &[("vcheck (1.0)", &[])],
+            &[
+                ("vcheck-1.0/lib/vcheck.rb", "require \"vcheck/validator\"\n"),
+                (
+                    "vcheck-1.0/lib/vcheck/validator.rb",
+                    "module Vcheck\n  module RejectCheck\n    def validate_each(record, attr, val)\n      record.errors.add(attr, :invalid)\n    end\n  end\n\n  module IncludedCheck\n    prepend RejectCheck\n    def validate_each(record, attr, val)\n      nil\n    end\n  end\n\n  class FooValidator < ActiveModel::EachValidator\n    include IncludedCheck\n  end\nend\n",
+                ),
+            ],
+            &[(
+                "app/models/article.rb",
+                "class Article < ApplicationRecord\n",
+                "class Article < ApplicationRecord\n  validates_with Vcheck::FooValidator, attributes: [:title]\n\n",
+            )],
+        );
+        let reached = reached(&app);
+        assert!(
+            reached.methods.contains(&method("Vcheck::RejectCheck", false, "validate_each")),
+            "expected prepended validate_each on included module to be reached: {reached:#?}"
+        );
+    }
+
+    #[test]
+    fn expanded_validates_with_fileless_body_not_shadowed_by_unrouted_gem_controller() {
+        let mut app = unshaken_spinel_app(
+            &[("vcheck (1.0)", &[])],
+            &[
+                ("vcheck-1.0/lib/vcheck.rb", "require \"vcheck/engine\"\nrequire \"vcheck/validator\"\n"),
+                ("vcheck-1.0/lib/vcheck/engine.rb", "module Vcheck\n  class Engine < ::Rails::Engine\n  end\nend\n"),
+                (
+                    "vcheck-1.0/lib/vcheck/validator.rb",
+                    "module Vcheck\n  class DeadHelper\n    def self.ping\n      :dead\n    end\n  end\n\n  class FooValidator < ActiveModel::EachValidator\n    def validate_each(record, attr, val)\n      record.errors.add(attr, :invalid) if val.blank?\n    end\n  end\nend\n",
+                ),
+                (
+                    "vcheck-1.0/app/controllers/vcheck/unused_controller.rb",
+                    "module Vcheck\n  class UnusedController < ActionController::Base\n    delegate :ping, to: :dead_helper\n\n    def show\n      render plain: \"unused\"\n    end\n\n    private\n\n    def dead_helper\n      Vcheck::DeadHelper\n    end\n  end\nend\n",
+                ),
+            ],
+            &[(
+                "app/models/article.rb",
+                "class Article < ApplicationRecord\n",
+                "class Article < ApplicationRecord\n  validates_with Vcheck::FooValidator, attributes: [:title]\n\n",
+            )],
+        );
+        // Simulate a fileless (`FileId(0)`) synthesized action on the unrouted gem controller
+        // whose byte range overlaps the `<validates_with>` method expanded on `Article`.
+        let synth_span = crate::span::Span { file: FileId(0), start: 1, end: 500 };
+        let ctrl = app
+            .controllers
+            .iter_mut()
+            .find(|c| c.name.0.as_str() == "Vcheck::UnusedController")
+            .expect("Vcheck::UnusedController must exist in unshaken fixture");
+        let dead_call = crate::expr::Expr::new(
+            synth_span,
+            ExprNode::Send {
+                recv: Some(crate::expr::Expr::new(
+                    synth_span,
+                    ExprNode::Const { path: vec![crate::ident::Symbol::from("Vcheck"), crate::ident::Symbol::from("DeadHelper")] },
+                )),
+                method: crate::ident::Symbol::from("ping"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let mut template = ctrl
+            .body
+            .iter()
+            .find(|item| matches!(item, crate::dialect::ControllerBodyItem::Action { .. }))
+            .expect("UnusedController has show action")
+            .clone();
+        if let crate::dialect::ControllerBodyItem::Action { action, .. } = &mut template {
+            action.name = crate::ident::Symbol::from("synthesized_preview");
+            action.name_span = synth_span;
+            action.body = dead_call;
+        }
+        ctrl.body.push(template);
+        // Expand `validates_with` before shaking, matching `session::analyze_and_lower_for`.
+        let diags = crate::ingest::validates_with::expand(&mut app, crate::build_target::BuildTarget::Ruby);
+        assert!(diags.is_empty(), "unexpected validates_with diags: {diags:#?}");
+        let reached = reached(&app);
+        assert!(
+            reached.classes.contains("Vcheck::FooValidator"),
+            "expected source-gem validator reached via fileless validates_with method: {reached:#?}"
+        );
+        assert!(
+            reached.methods.contains(&method("Vcheck::FooValidator", false, "validate_each")),
+            "expected validate_each kept on reached validator: {reached:#?}"
+        );
+        assert!(
+            !reached.classes.contains("Vcheck::DeadHelper"),
+            "unrouted gem controller's fileless action must still stay dead: {reached:#?}"
+        );
     }
 
     /// A call by a name built at run time reaches only the methods that name can be: one its

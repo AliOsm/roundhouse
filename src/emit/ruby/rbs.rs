@@ -365,6 +365,8 @@ fn render_class(
         let last = segments[depth - 1];
         let pad = "  ".repeat(depth - 1);
         match lc.parent.as_ref() {
+            // `DelegateClass(Const)` names a class RBS has no name for.
+            Some(p) if crate::analyze::delegate_target(p.0.as_str()).is_some() => writeln!(s, "{pad}class {last}").unwrap(),
             Some(p) => writeln!(s, "{pad}class {last} < {}", type_name(p.0.as_str(), &segments[..depth - 1])).unwrap(),
             None if lc.data_define().is_some() => writeln!(s, "{pad}class {last} < ::Data").unwrap(),
             None => writeln!(s, "{pad}class {last}").unwrap(),
@@ -902,6 +904,7 @@ fn ty_to_rbs_in(ty: &Ty, enclosing: &[&str]) -> String {
         }
     };
     match ty {
+        Ty::TypeParam { .. } => "untyped".into(),
         Ty::Int => core("Integer"),
         Ty::Float => core("Float"),
         Ty::Bool => "bool".into(),
@@ -971,7 +974,9 @@ fn ty_to_rbs_in(ty: &Ty, enclosing: &[&str]) -> String {
         }
         Ty::Class { id, args } => {
             let name = type_name(id.0.as_str(), enclosing);
-            if args.is_empty() {
+            // Match the arity of the class declaration we emit. External
+            // types keep the arguments from their own RBS contract.
+            if args.is_empty() || super::library::erases_parameters(id.0.as_str()) {
                 name
             } else {
                 let a: Vec<String> = args.iter().map(rbs).collect();

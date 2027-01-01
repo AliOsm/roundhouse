@@ -341,6 +341,9 @@ struct Body<'a> {
     lambdas: HashMap<Symbol, Kind>,
     /// Locals handed to `safe_join`: Arrays whose elements are escaped as they go in.
     joined: HashSet<Symbol>,
+    /// Locals a kept lambda assigns, whenever it is called, that hold markup too: whether each value can be escaped as
+    /// it is assigned.
+    rewritten: HashMap<Symbol, bool>,
     /// What each `return` answers.
     returned: Kind,
     /// Whether the helper answers markup, so each value it returns is made so.
@@ -485,6 +488,7 @@ impl<'a> Body<'a> {
             vars: HashMap::default(),
             lambdas: HashMap::default(),
             joined: HashSet::default(),
+            rewritten: HashMap::default(),
             returned: Kind::Empty,
             markup: false,
             host: Host::Helper,
@@ -520,7 +524,27 @@ impl<'a> Body<'a> {
         for p in &method.params {
             body.joined.remove(&p.name);
         }
+        let mut kept = HashSet::default();
+        assigned_by_kept_lambdas(&method.body, false, &mut kept);
+        for name in kept {
+            let (mut plain, mut markup) = (!method.params.iter().any(|p| p.name == name), false);
+            body.assignments(&method.body, &name, &mut plain, &mut markup);
+            if markup {
+                body.rewritten.insert(name, plain);
+            }
+        }
         body
+    }
+
+    fn assignments(&self, e: &Expr, name: &Symbol, plain: &mut bool, markup: &mut bool) {
+        let var = |target: &LValue| matches!(target, LValue::Var { name: set, .. } if set == name);
+        match &*e.node {
+            ExprNode::Assign { target, value } if var(target) => *markup |= matches!(self.kind(value), Kind::Markup | Kind::Mixed),
+            ExprNode::OpAssign { target, .. } if var(target) => *plain = false,
+            ExprNode::MultiAssign { targets, .. } if targets.iter().any(var) => *plain = false,
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| self.assignments(c, name, plain, markup));
     }
 
     /// Escape text where the body joins it to markup, and answer what the body returns.
@@ -688,7 +712,10 @@ impl<'a> Body<'a> {
                     if self.joined.contains(&name) {
                         self.escape_elements(value);
                     }
-                    let kind = self.kind(value);
+                    if self.rewritten.get(&name) == Some(&true) {
+                        self.escape(value);
+                    }
+                    let kind = if self.rewritten.get(&name) == Some(&true) { Kind::Markup } else { self.kind(value) };
                     if let ExprNode::Lambda { body, .. } = &*value.node {
                         let kind = if self.outside_helpers() { Kind::Text } else { self.kind(body) };
                         self.lambdas.insert(name.clone(), kind);
@@ -792,7 +819,7 @@ impl<'a> Body<'a> {
             let joined = a.clone().join(b.clone());
             // The value of a tail branch is the method's: nothing reads the local after it.
             // Nor outside a helper, where a local is one thing throughout (`settle`).
-            if joined == Kind::Mixed && !tail && !self.outside_helpers() && (a == Kind::Markup) != (b == Kind::Markup) {
+            if joined == Kind::Mixed && self.rewritten.get(name) != Some(&false) && !tail && !self.outside_helpers() && (a == Kind::Markup) != (b == Kind::Markup) {
                 let text_side = if a == Kind::Markup { &mut *else_branch } else { &mut *then_branch };
                 if leaves(text_side) {
                     self.vars.insert(name.clone(), if a == Kind::Markup { a } else { b });
@@ -810,7 +837,18 @@ impl<'a> Body<'a> {
                     ExprNode::Lit { value: Literal::Nil } => Vec::new(),
                     node => vec![Expr { node: Box::new(node), ..old }],
                 };
-                exprs.push(escape);
+                // Not after the branch's own value, which is the `if`'s where that is read.
+                match exprs.pop() {
+                    Some(last) if !mentions(&last, name) => exprs.extend([escape, last]),
+                    Some(last) if !matches!(&*last.node, ExprNode::Assign { .. } | ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. }) => {
+                        let value = Symbol::from("__branch_value");
+                        let var = |ty: &Option<Ty>| Expr { ty: ty.clone(), ..Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: value.clone() }) };
+                        let shown = var(&last.ty);
+                        exprs.push(Expr::new(span, ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: value.clone() }, value: last }));
+                        exprs.extend([escape, shown]);
+                    }
+                    last => exprs.extend(last.into_iter().chain([escape])),
+                }
                 *text_side.node = ExprNode::Seq { exprs };
                 self.vars.insert(name.clone(), Kind::Markup);
             } else {
@@ -824,6 +862,7 @@ impl<'a> Body<'a> {
             return settled.get(name).cloned().unwrap_or(Kind::Text);
         }
         match self.vars.get(name) {
+            Some(Kind::Markup) if self.rewritten.get(name) == Some(&false) => Kind::Mixed,
             Some(kind) => kind.clone(),
             None => match self.params.iter().position(|p| p == name) {
                 Some(at) => Kind::Given(vec![at]),
@@ -849,12 +888,14 @@ impl<'a> Body<'a> {
         let marks = (picks
             && match self.kind(shown) {
                 Kind::Mixed => true,
-                // The walker writes an `if` whose every path is a tag itself, but not one an app helper answers.
-                Kind::Markup => chooses || self.calls_markup_helper(shown),
+                // The walker writes an `if` whose every path is a tag itself, but not one an app helper answers or one marked.
+                Kind::Markup => chooses || self.calls_markup_helper(shown) || marks_text(shown),
                 _ => false,
             })
             || (joins && self.app_helper(&Symbol::from("safe_join")).is_none());
         if marks {
+            // The labels in it, which the tag's own walk stops short of.
+            shown.node.for_each_child_mut(&mut |c| self.tags(c));
             self.flow(shown, false);
             text_or_markup(shown, &|e| self.kind(e));
             self.escape(shown);
@@ -866,6 +907,11 @@ impl<'a> Body<'a> {
                 ExprNode::Send { recv: None, method: Symbol::from("raw"), args: vec![inner], block: None, parenthesized: true },
             );
             shown.ty = Some(Ty::Str);
+            // Not as `flow` left them: a later assignment of the template's own is not followed, and may hold text.
+            let mut assigned = Vec::new();
+            assigned_locals(shown, &mut assigned);
+            assigned.iter().for_each(|name| drop(self.lambdas.remove(name)));
+            self.vars.extend(assigned.into_iter().map(|name| (name, Kind::Text)));
         }
         marks
     }
@@ -884,6 +930,20 @@ impl<'a> Body<'a> {
             if self.mark_shown(shown) {
                 return;
             }
+        }
+        // A label or content picked between markup and text, as the tag above shows one.
+        // Not with a block, which `link_to_if` gives the label itself.
+        if let ExprNode::Send { recv: None, method, args, block: None, .. } = &mut *e.node
+            && let Some(at) = match method.as_str() {
+                "link_to" if args.len() > 1 => Some(0),
+                "link_to_if" | "link_to_unless" | "content_tag" => Some(1),
+                _ => None,
+            }
+            && self.app_helper(method).is_none()
+            && let Some(label) = args.get_mut(at)
+            && matches!(&*unwrapped(label).node, ExprNode::If { .. })
+        {
+            self.mark_shown(label);
         }
         // A tag helper's block that answers its content shows it as a tag would.
         if let ExprNode::Send { recv, method, block: Some(block), .. } = &mut *e.node
@@ -1262,6 +1322,54 @@ fn text_or_markup(e: &mut Expr, kind: &dyn Fn(&Expr) -> Kind) {
         left.node = Box::new(ExprNode::Send { recv: Some(helpers), method: Symbol::from("escaped_or_nil"), args: vec![text], block: None, parenthesized: true });
         left.ty = Some(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() });
     }
+}
+
+fn assigned_locals(e: &Expr, out: &mut Vec<Symbol>) {
+    if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } = &*e.node {
+        out.push(name.clone());
+    }
+    e.node.for_each_child(&mut |c| assigned_locals(c, out));
+}
+
+/// The locals a lambda that is kept assigns (`rewrite = -> { label = name }`). A block runs where it is written.
+fn assigned_by_kept_lambdas(e: &Expr, within: bool, out: &mut HashSet<Symbol>) {
+    match &*e.node {
+        ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } if within => {
+            out.insert(name.clone());
+        }
+        ExprNode::MultiAssign { targets, .. } if within => {
+            out.extend(targets.iter().filter_map(|t| if let LValue::Var { name, .. } = t { Some(name.clone()) } else { None }));
+        }
+        ExprNode::Send { recv, method, args, block: Some(block), .. } => {
+            let keeps = matches!(method.as_str(), "lambda" | "proc" | "new");
+            recv.iter().chain(args).for_each(|c| assigned_by_kept_lambdas(c, within, out));
+            if let ExprNode::Lambda { body, .. } = &*block.node {
+                return assigned_by_kept_lambdas(body, within || keeps, out);
+            }
+            return assigned_by_kept_lambdas(block, within, out);
+        }
+        ExprNode::Lambda { body, .. } => return assigned_by_kept_lambdas(body, true, out),
+        _ => {}
+    }
+    e.node.for_each_child(&mut |c| assigned_by_kept_lambdas(c, within, out));
+}
+
+fn mentions(e: &Expr, name: &Symbol) -> bool {
+    let here = match &*e.node {
+        ExprNode::Var { name: read, .. } => read == name,
+        ExprNode::Assign { target: LValue::Var { name: set, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name: set, .. }, .. } => set == name,
+        ExprNode::MultiAssign { targets, .. } => targets.iter().any(|target| matches!(target, LValue::Var { name: set, .. } if set == name)),
+        _ => false,
+    };
+    let mut found = here;
+    e.node.for_each_child(&mut |child| found |= mentions(child, name));
+    found
+}
+
+fn marks_text(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Send { recv: Some(_), method, args, .. } if method.as_str() == "html_safe" && args.is_empty());
+    e.node.for_each_child(&mut |c| found = found || marks_text(c));
+    found
 }
 
 /// `x.html_safe` as `raw(x)`: a String has no `html_safe` on Spinel.

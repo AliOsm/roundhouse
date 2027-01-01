@@ -83,6 +83,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("key?", Ty::Bool),
         ("has_key?", Ty::Bool),
         ("attribute_names", Ty::Array { elem: std::sync::Arc::new(Ty::Sym) }),
+        ("errors", crate::lower::errors_index::error_array_ty()),
         ("full_messages", str_arr()),
         // `errors[:title]` returns an Array<String> of messages for that attribute.
         ("[]", str_arr()),
@@ -121,6 +122,20 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     classes.insert(
         ClassId(Symbol::from("ActiveModel::Error")),
         error_cls,
+    );
+    let mut presence_validator = ClassInfo::default();
+    presence_validator.parent = Some(ClassId(Symbol::from("ActiveModel::EachValidator")));
+    presence_validator.instance_methods.insert(
+        Symbol::from("attributes"),
+        Ty::Array { elem: std::sync::Arc::new(Ty::Sym) },
+    );
+    presence_validator.instance_methods.insert(
+        Symbol::from("options"),
+        Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) },
+    );
+    classes.insert(
+        ClassId(Symbol::from("ActiveModel::Validations::PresenceValidator")),
+        presence_validator,
     );
     // Not a Hash: only its `[:error]` is grounded, which analyze types where it is asked.
     classes.insert(ClassId(Symbol::from(crate::lower::errors_index::DETAILS_ENTRY)), ClassInfo::default());

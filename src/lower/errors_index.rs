@@ -54,25 +54,188 @@ pub fn apply_errors_index_lowering(app: &mut App) -> Vec<Diagnostic> {
 
 pub fn apply_errors_index_lowering_for(app: &mut App, target: crate::build_target::BuildTarget) -> Vec<Diagnostic> {
     let keep_to_a = target == crate::build_target::BuildTarget::Ruby;
+    let mut owners: crate::det::HashSet<String> = app.models.iter().map(|m| m.name.0.to_string()).collect();
+    owners.insert("ActiveRecord::Base".to_string());
+    for lc in &app.library_classes {
+        if lc.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "error_details") {
+            owners.insert(lc.name.0.to_string());
+        }
+    }
+    loop {
+        let mut added = false;
+        for lc in &app.library_classes {
+            if !owners.contains(lc.name.0.as_str())
+                && lc.parent.as_ref().is_some_and(|s| owners.contains(s.0.as_str()))
+            {
+                owners.insert(lc.name.0.to_string());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
     let mut diags = Vec::new();
-    super::for_each_owned_hook_body(app, &mut |_, body| rewrite_body(body, keep_to_a, &mut diags));
-    super::for_each_test_body(app, &mut |body| rewrite_body(body, keep_to_a, &mut diags));
+    let model_and_lc_names: crate::det::HashSet<String> = app
+        .models
+        .iter()
+        .map(|m| m.name.0.to_string())
+        .chain(app.library_classes.iter().map(|lc| lc.name.0.to_string()))
+        .collect();
+    let rewrite_params = |params: &mut [crate::dialect::Param], self_has: bool, diags: &mut Vec<Diagnostic>| {
+        for p in params {
+            if let Some(default) = &mut p.default {
+                rewrite_body(default, keep_to_a, self_has, &owners, diags);
+            }
+        }
+    };
+    for model in &mut app.models {
+        let model_has = owners.contains(model.name.0.as_str());
+        for item in &mut model.body {
+            match item {
+                crate::dialect::ModelBodyItem::Method { method, .. } => {
+                    let self_has = model_has && method.receiver == crate::dialect::MethodReceiver::Instance;
+                    rewrite_params(&mut method.params, self_has, &mut diags);
+                    rewrite_body(&mut method.body, keep_to_a, self_has, &owners, &mut diags);
+                }
+                crate::dialect::ModelBodyItem::Scope { scope, .. } => {
+                    rewrite_params(&mut scope.params, false, &mut diags);
+                    rewrite_body(&mut scope.body, keep_to_a, false, &owners, &mut diags);
+                }
+                crate::dialect::ModelBodyItem::Callback { callback, .. } => {
+                    if let Some(cond) = &mut callback.condition {
+                        rewrite_body(cond, keep_to_a, model_has, &owners, &mut diags);
+                    }
+                }
+                crate::dialect::ModelBodyItem::Validation { validation, .. } => {
+                    if let Some(cond) = &mut validation.if_cond {
+                        rewrite_body(cond, keep_to_a, model_has, &owners, &mut diags);
+                    }
+                    if let Some(cond) = &mut validation.unless_cond {
+                        rewrite_body(cond, keep_to_a, model_has, &owners, &mut diags);
+                    }
+                    if let Some(message) = &mut validation.message_proc {
+                        rewrite_body(message, keep_to_a, model_has, &owners, &mut diags);
+                    }
+                    for rule in &mut validation.rules {
+                        if let crate::dialect::ValidationRule::Uniqueness { conditions: Some(cond), .. } = rule {
+                            rewrite_body(&mut cond.body, keep_to_a, false, &owners, &mut diags);
+                        }
+                    }
+                }
+                crate::dialect::ModelBodyItem::Unknown { expr, .. } => {
+                    // Block-form lifecycle callbacks (`after_validation { errors.partition { ... } }`,
+                    // `before_save -> { ... }`, and their `if:`/`unless:` procs) become instance hooks
+                    // in `model_to_library`, so their bodies execute in instance context while ordinary
+                    // class-body statements remain class-side.
+                    if crate::lower::model_to_library::markers::block_callback_shape(expr).is_some() {
+                        if let ExprNode::Send { args, block, .. } = &mut *expr.node {
+                            if let Some(b) = block {
+                                rewrite_body(b, keep_to_a, model_has, &owners, &mut diags);
+                                for arg in args.iter_mut() {
+                                    rewrite_callback_opt_arg(arg, keep_to_a, model_has, &owners, &mut diags);
+                                }
+                            } else if let Some((first, rest)) = args.split_first_mut() {
+                                rewrite_body(first, keep_to_a, model_has, &owners, &mut diags);
+                                for arg in rest.iter_mut() {
+                                    rewrite_callback_opt_arg(arg, keep_to_a, model_has, &owners, &mut diags);
+                                }
+                            }
+                        }
+                    } else {
+                        rewrite_body(expr, keep_to_a, false, &owners, &mut diags);
+                    }
+                }
+                crate::dialect::ModelBodyItem::Association {
+                    assoc: crate::dialect::Association::HasMany { extension, .. },
+                    ..
+                } => {
+                    for m in extension {
+                        rewrite_params(&mut m.params, false, &mut diags);
+                        rewrite_body(&mut m.body, keep_to_a, false, &owners, &mut diags);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for default in model.class_attr_defaults.values_mut() {
+            rewrite_body(default, keep_to_a, false, &owners, &mut diags);
+        }
+    }
+    for lc in &mut app.library_classes {
+        let lc_has = owners.contains(lc.name.0.as_str());
+        for method in lc.methods_mut() {
+            let self_has = lc_has && method.receiver == crate::dialect::MethodReceiver::Instance;
+            rewrite_params(&mut method.params, self_has, &mut diags);
+            rewrite_body(&mut method.body, keep_to_a, self_has, &owners, &mut diags);
+        }
+        for (_name, value) in lc.constants_mut() {
+            rewrite_body(value, keep_to_a, false, &owners, &mut diags);
+        }
+        for statement in lc.ran.held_mut() {
+            rewrite_body(statement, keep_to_a, false, &owners, &mut diags);
+        }
+    }
+    super::for_each_owned_hook_body(app, &mut |owner, body| {
+        if owner.is_some_and(|id| model_and_lc_names.contains(id.0.as_str())) {
+            return;
+        }
+        rewrite_body(body, keep_to_a, false, &owners, &mut diags);
+    });
+    super::for_each_test_body(app, &mut |body| rewrite_body(body, keep_to_a, false, &owners, &mut diags));
     for view in &mut app.views {
-        rewrite_body(&mut view.body, keep_to_a, &mut diags);
+        rewrite_body(&mut view.body, keep_to_a, false, &owners, &mut diags);
     }
     diags
 }
 
-fn rewrite_body(body: &mut Expr, keep_to_a: bool, diags: &mut Vec<Diagnostic>) {
+fn rewrite_callback_opt_arg(
+    arg: &mut Expr,
+    keep_to_a: bool,
+    model_has: bool,
+    owners: &crate::det::HashSet<String>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if let ExprNode::Hash { entries, .. } = &mut *arg.node {
+        for (k, v) in entries.iter_mut() {
+            rewrite_body(k, keep_to_a, false, owners, diags);
+            let is_cond = matches!(
+                &*k.node,
+                ExprNode::Lit { value: Literal::Sym { value } }
+                    if matches!(value.as_str(), "if" | "unless")
+            );
+            let proc_or_lambda = matches!(
+                &*v.node,
+                ExprNode::Send { recv: None, method, args, block: Some(_), .. }
+                    if args.is_empty() && matches!(method.as_str(), "lambda" | "proc")
+            );
+            if is_cond && (matches!(&*v.node, ExprNode::Lambda { .. }) || proc_or_lambda) {
+                rewrite_body(v, keep_to_a, model_has, owners, diags);
+            } else {
+                rewrite_body(v, keep_to_a, false, owners, diags);
+            }
+        }
+    } else {
+        rewrite_body(arg, keep_to_a, false, owners, diags);
+    }
+}
+
+fn rewrite_body(
+    body: &mut Expr,
+    keep_to_a: bool,
+    self_has_error_details: bool,
+    error_details_owners: &crate::det::HashSet<String>,
+    diags: &mut Vec<Diagnostic>,
+) {
     rewrite(body, keep_to_a, diags);
     rewrite_whole_messages(body);
     read_errors(body, diags);
-    iterate_details(body);
+    iterate_details(body, keep_to_a, self_has_error_details, error_details_owners, diags);
 }
 
 /// What `errors` answers through Enumerable, over its `ActiveModel::Error`s.
 pub(crate) const ERROR_ITERATORS: &[&str] =
-    &["each", "map", "collect", "select", "filter", "reject", "find", "detect", "any?", "all?", "none?", "count", "first"];
+    &["each", "map", "collect", "select", "filter", "reject", "find", "detect", "any?", "all?", "none?", "count", "first", "partition"];
 
 fn is_error(e: &Expr) -> bool {
     matches!(e.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Error")
@@ -93,6 +256,10 @@ pub(crate) fn reads_detail_type(args: &[Expr]) -> bool {
 /// `ActiveModel::Error#attribute` and `#type` over the `ErrorDetail` an iteration yields.
 fn read_errors(expr: &mut Expr, diags: &mut Vec<Diagnostic>) {
     expr.node.for_each_child_mut(&mut |c| read_errors(c, diags));
+    if let Some(matched) = match_read(expr) {
+        *expr = matched;
+        return;
+    }
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node else { return };
     let entry_type = method.as_str() == "[]" && is_details_entry(r) && reads_detail_type(args);
     if !entry_type && (!args.is_empty() || !is_error(r)) {
@@ -137,6 +304,35 @@ fn read_errors(expr: &mut Expr, diags: &mut Vec<Diagnostic>) {
     }
 }
 
+/// `error.match?(:field)` and `match?(:field, :type)`. Not a String field, which Rails compares with the Symbol it holds.
+/// Not a type asked of an error worked out by a call either: that one is read more than once.
+pub(crate) fn match_grounds(error: &Expr, args: &[Expr]) -> bool {
+    args.first().is_some_and(|field| matches!(field.ty, Some(Ty::Sym)) || sym_lit(field).is_some())
+        && where_args(args).is_some_and(|(_, kind)| kind.is_none() || reads_again(error))
+}
+
+fn match_read(expr: &Expr) -> Option<Expr> {
+    let ExprNode::Send { recv: Some(error), method, args, block: None, .. } = &*expr.node else { return None };
+    if method.as_str() != "match?" || !is_error(error) || !match_grounds(error, args) {
+        return None;
+    }
+    let span = expr.span;
+    let (field, kind) = where_args(args)?;
+    let attr_str = send(span, send(span, error.clone(), "attribute", vec![], Ty::Str), "to_s", vec![], Ty::Str);
+    let on_field = send(span, attr_str, "==", vec![field], Ty::Bool);
+    let Some((symbolic, kind)) = kind else { return Some(on_field) };
+    let mut typed = send(span, error.clone(), "symbolic", vec![], Ty::Bool);
+    if !symbolic {
+        typed = send(span, typed, "!", vec![], Ty::Bool);
+    }
+    let same = send(span, send(span, error.clone(), "kind", vec![], Ty::Str), "==", vec![str_expr(span, &kind)], Ty::Bool);
+    Some([typed, same].into_iter().fold(on_field, |left, right| {
+        let mut both = Expr::new(span, ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: crate::expr::BoolOpSurface::Symbol, left, right });
+        both.ty = Some(Ty::Bool);
+        both
+    }))
+}
+
 fn reads_again(e: &Expr) -> bool {
     match &*e.node {
         ExprNode::Var { .. } | ExprNode::Ivar { .. } => true,
@@ -145,18 +341,96 @@ fn reads_again(e: &Expr) -> bool {
     }
 }
 
-/// `<owner>.errors.<iterator>` → `<owner>.error_details.<iterator>`, and
-/// every `ActiveModel::Error` it yields or answers is an `ErrorDetail`.
-fn iterate_details(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut |c| iterate_details(c));
+/// `<owner>.errors.<iterator>` → `<owner>.error_details.<iterator>`,
+/// `<owner>.errors.errors` → `<owner>.error_details`, and every
+/// `ActiveModel::Error` it yields or answers is an `ErrorDetail`.
+/// Standalone `ActiveModel::Errors#errors` / `#partition` on a non-record
+/// receiver (e.g. a parameter or narrowed local) is answered by CRuby's
+/// `RecordErrors` overlay and refused for other targets.
+fn iterate_details(
+    expr: &mut Expr,
+    keep_to_a: bool,
+    self_has_error_details: bool,
+    error_details_owners: &crate::det::HashSet<String>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    expr.node.for_each_child_mut(&mut |c| iterate_details(c, keep_to_a, self_has_error_details, error_details_owners, diags));
     let error = crate::ident::ClassId(Symbol::from("ActiveModel::Error"));
     let entry = crate::ident::ClassId(Symbol::from(DETAILS_ENTRY));
     let detail = crate::ident::ClassId(Symbol::from("ActiveRecord::ErrorDetail"));
     if let Some(ty) = &expr.ty {
         expr.ty = Some(ty.rebind_class(&error, &detail).rebind_class(&entry, &detail));
     }
-    let ExprNode::Send { recv: Some(reader), method, block, .. } = &mut *expr.node else { return };
-    if !ERROR_ITERATORS.contains(&method.as_str()) || !is_model_errors_read(reader) {
+    let owner_has_details = |owner: &Option<Expr>| match owner.as_ref() {
+        None => self_has_error_details,
+        Some(recv) if matches!(&*recv.node, ExprNode::SelfRef) => self_has_error_details,
+        Some(recv) => {
+            recv.decisions & crate::expr::CLASS_OBJECT_VALUE == 0
+                && matches!(
+                    recv.ty.as_ref().map(Ty::peel_nilable),
+                    Some(Ty::Class { id, .. }) if error_details_owners.contains(id.0.as_str())
+                )
+        }
+    };
+    let ExprNode::Send { recv: Some(reader), method, args, block, .. } = &mut *expr.node else { return };
+    if method.as_str() == "errors" && args.is_empty() && block.is_none() {
+        if is_model_errors_read(reader) {
+            let ExprNode::Send { recv: owner, .. } = &*reader.node else { unreachable!("an errors reader") };
+            if owner_has_details(owner) {
+                if !keep_to_a {
+                    let mut details = super::errors_add::error_details(owner.clone(), expr.span);
+                    details.ty = expr.ty.clone();
+                    *expr = details;
+                }
+                return;
+            }
+        }
+        if matches!(reader.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Errors") {
+            diags.push(Diagnostic::unsupported(
+                expr.span,
+                Some(Symbol::from("non-ruby targets")),
+                "ActiveModel::Errors#errors",
+                "`ActiveModel::Errors#errors` on a standalone errors value runs on CRuby's runtime only",
+            ));
+            return;
+        }
+    }
+    if !ERROR_ITERATORS.contains(&method.as_str()) {
+        return;
+    }
+    if method.as_str() == "partition" && block.is_none() {
+        if is_model_errors_read(reader)
+            || matches!(reader.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Errors")
+        {
+            diags.push(Diagnostic::unsupported(
+                expr.span,
+                None,
+                "ActiveModel::Errors#partition",
+                "`ActiveModel::Errors#partition` without a block is not supported",
+            ));
+        }
+        return;
+    }
+    let lowers_reader = is_model_errors_read(reader) && (method.as_str() != "partition" || {
+        let ExprNode::Send { recv: owner, .. } = &*reader.node else { unreachable!("an errors reader") };
+        owner_has_details(owner)
+    });
+    if !lowers_reader {
+        if method.as_str() == "partition"
+            && matches!(reader.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Errors")
+        {
+            diags.push(Diagnostic::unsupported(
+                expr.span,
+                Some(Symbol::from("non-ruby targets")),
+                "ActiveModel::Errors#partition",
+                "`ActiveModel::Errors#partition` on a standalone errors value runs on CRuby's runtime only",
+            ));
+        }
+        return;
+    }
+    // On CRuby, keep `record.errors.partition { ... }` on `RecordErrors` so raw `errors <<` messages
+    // are included alongside `error_details`, matching standalone `ActiveModel::Errors#partition`.
+    if keep_to_a && method.as_str() == "partition" {
         return;
     }
     // Their own answers when blockless are the accumulator's: the count, or whether there is any message.
@@ -282,19 +556,14 @@ fn rewrite_include(expr: &mut Expr, diags: &mut Vec<Diagnostic>) {
     if !matches!(method.as_str(), "include?" | "key?" | "has_key?") || args.len() != 1 || !is_model_errors_read(reader) {
         return;
     }
-    let field = match &*args[0].node {
-        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
-        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
-        _ => None,
-    };
-    let Some(field) = field else {
+    let Some(field) = field_arg(expr.span, args) else {
         let mut d = crate::lower::residue_diagnostic(
             "errors_index",
             "errors.include?",
             expr.span,
             "dynamic field",
             format!(
-                "`errors.{method}` with a field that is not a literal is not grounded; the error \
+                "`errors.{method}` with a field not typed Symbol or String is not grounded; the error \
                  accumulator's own `{method}` would ask its full messages"
             ),
         );
@@ -303,7 +572,13 @@ fn rewrite_include(expr: &mut Expr, diags: &mut Vec<Diagnostic>) {
         return;
     };
     let ExprNode::Send { recv: owner, .. } = &*reader.node else { unreachable!("an errors reader") };
-    *expr = has_errors_on(owner.clone(), &field, expr.span);
+    *expr = match str_lit(&field) {
+        Some(name) => has_errors_on(owner.clone(), name, expr.span),
+        None => {
+            let found = errors_where(expr.span, reader, field, None, false);
+            send(expr.span, found, "any?", vec![], Ty::Bool)
+        }
+    };
 }
 
 /// `errors.messages_for(:field)` reads as `errors[:field]` does, and `full_messages_for(:field)` the same details' full messages, as Rails' `where(:field).map(&:full_message)`.
@@ -353,9 +628,33 @@ pub(crate) fn field_arg(span: crate::span::Span, args: &[Expr]) -> Option<Expr> 
         _ => match &field.ty {
             Some(Ty::Sym) => Some(send(span, field.clone(), "to_s", vec![], Ty::Str)),
             Some(Ty::Str) => Some(field.clone()),
+            Some(Ty::Union { variants }) if variants.iter().all(|v| matches!(v, Ty::Sym | Ty::Str)) => {
+                Some(send(span, field.clone(), "to_s", vec![], Ty::Str))
+            }
             _ => None,
         },
     }
+}
+
+fn str_lit(e: &Expr) -> Option<&str> {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value),
+        _ => None,
+    }
+}
+
+/// `ActiveSupport.errors_where(<details>, field, symbolic, kind, optionless)`: the errors on a field computed at run time.
+/// Not `details_filter`'s block, which would work the field out once for each error.
+fn errors_where(span: crate::span::Span, reader: &Expr, field: Expr, kind: Option<(bool, String)>, optionless: bool) -> Expr {
+    let detail = Ty::Class { id: crate::ident::ClassId(Symbol::from("ActiveRecord::ErrorDetail")), args: vec![].into() };
+    let mut call = details_call(span, reader, "errors_where", Ty::Array { elem: std::sync::Arc::new(detail) });
+    let ExprNode::Send { args, .. } = &mut *call.node else { unreachable!() };
+    args.push(field);
+    let (symbolic, kind) = kind.unzip();
+    args.push(bool_lit(span, symbolic.unwrap_or(false)));
+    args.push(kind.as_deref().map_or_else(|| nil_lit(span), |kind| str_expr(span, kind)));
+    args.push(bool_lit(span, optionless));
+    call
 }
 
 /// `errors.delete(:field)` → `ActiveSupport.errors_delete(<owner>.errors, <owner>.error_details, "field", false, nil)`,
@@ -372,8 +671,8 @@ fn rewrite_delete(expr: &mut Expr, diags: &mut Vec<Diagnostic>) {
             "errors_index",
             "errors.delete",
             expr.span,
-            "not a literal field on a plain read",
-            "`errors.delete` is grounded only with a literal field, an optional literal type and no options, on a record read without effect".to_string(),
+            "not a field known by its type on a plain read",
+            "`errors.delete` is grounded only with a field that is a literal or typed Symbol or String, an optional literal type and no options, on a record read without effect".to_string(),
         );
         d.severity = crate::diagnostic::Severity::Error;
         diags.push(d);
@@ -385,20 +684,16 @@ fn rewrite_delete(expr: &mut Expr, diags: &mut Vec<Diagnostic>) {
     let mut errors = reader.clone();
     errors.ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Str) });
     args.insert(0, errors);
-    args.push(str_expr(span, &field));
+    args.push(field);
     let (symbolic, kind) = kind.unzip();
     args.push(bool_lit(span, symbolic.unwrap_or(false)));
     args.push(kind.as_deref().map_or_else(|| nil_lit(span), |kind| str_expr(span, kind)));
     *expr = call;
 }
 
-/// The field, whether the type is a Symbol, and the type, when each is a literal.
-fn of_kind_args(args: &[Expr]) -> Option<(String, bool, String)> {
-    let field = match args.first().map(|a| &*a.node) {
-        Some(ExprNode::Lit { value: Literal::Sym { value } }) => value.as_str().to_string(),
-        Some(ExprNode::Lit { value: Literal::Str { value } }) => value.clone(),
-        _ => return None,
-    };
+/// The field as a String, whether the type is a Symbol, and the type, when it is a literal.
+fn of_kind_args(args: &[Expr]) -> Option<(Expr, bool, String)> {
+    let field = field_arg(args.first()?.span, &args[..1])?;
     let (symbolic, kind) = match args.get(1).map(|a| &*a.node) {
         None => (true, "invalid".to_string()),
         Some(ExprNode::Lit { value: Literal::Sym { value } }) => (true, value.as_str().to_string()),
@@ -427,7 +722,7 @@ fn rewrite_of_kind(expr: &mut Expr, diags: &mut Vec<Diagnostic>) {
             if strict { "errors.added?" } else { "errors.of_kind?" },
             expr.span,
             "not literal",
-            format!("`errors.{method}` with a field or type that is not a literal, or with options, is not grounded"),
+            format!("`errors.{method}` with a field not typed Symbol or String, a type that is not a literal, or options, is not grounded"),
         );
         d.severity = crate::diagnostic::Severity::Error;
         diags.push(d);
@@ -436,13 +731,22 @@ fn rewrite_of_kind(expr: &mut Expr, diags: &mut Vec<Diagnostic>) {
     let span = expr.span;
     let ExprNode::Send { recv: owner, .. } = &*reader.node else { unreachable!("an errors reader") };
     if !symbolic {
-        let messages = messages_on(owner.clone(), &field, span);
+        let messages = match str_lit(&field) {
+            Some(name) => messages_on(owner.clone(), name, span),
+            None => field_read(owner.clone(), "error_messages_for", field, span),
+        };
         *expr = send(span, messages, "include?", vec![str_expr(span, &kind)], Ty::Bool);
         let ExprNode::Send { parenthesized, .. } = &mut *expr.node else { unreachable!() };
         *parenthesized = true;
         return;
     }
-    *expr = details_filter(span, owner.clone(), "any?", &field, Some((symbolic, &kind)), strict, Ty::Bool);
+    *expr = match str_lit(&field) {
+        Some(name) => details_filter(span, owner.clone(), "any?", name, Some((symbolic, &kind)), strict, Ty::Bool),
+        None => {
+            let found = errors_where(span, reader, field, Some((symbolic, kind)), strict);
+            send(span, found, "any?", vec![], Ty::Bool)
+        }
+    };
 }
 
 /// `<owner>.error_details.<method> { |error| error.attribute == "field" && <type matches> }`, typed.
@@ -498,13 +802,9 @@ fn details_filter(span: crate::span::Span, owner: Option<Expr>, method: &str, fi
     call
 }
 
-/// The field and the type `errors.where` selects on, when each is a literal.
-pub(crate) fn where_args(args: &[Expr]) -> Option<(String, Option<(bool, String)>)> {
-    let field = match args.first().map(|a| &*a.node) {
-        Some(ExprNode::Lit { value: Literal::Sym { value } }) => value.as_str().to_string(),
-        Some(ExprNode::Lit { value: Literal::Str { value } }) => value.clone(),
-        _ => return None,
-    };
+/// The field as a String and the type `errors.where` selects on, when the type is a literal.
+pub(crate) fn where_args(args: &[Expr]) -> Option<(Expr, Option<(bool, String)>)> {
+    let field = field_arg(args.first()?.span, &args[..1])?;
     let kind = match args.get(1).map(|a| &*a.node) {
         None => None,
         Some(ExprNode::Lit { value: Literal::Sym { value } }) => Some((true, value.as_str().to_string())),
@@ -526,7 +826,7 @@ fn rewrite_where(expr: &mut Expr, diags: &mut Vec<Diagnostic>) {
             "errors.where",
             expr.span,
             "not literal",
-            "`errors.where` with a field or type that is not a literal, or with options, is not grounded".to_string(),
+            "`errors.where` with a field not typed Symbol or String, a type that is not a literal, or options, is not grounded".to_string(),
         );
         d.severity = crate::diagnostic::Severity::Error;
         diags.push(d);
@@ -535,7 +835,10 @@ fn rewrite_where(expr: &mut Expr, diags: &mut Vec<Diagnostic>) {
     let span = expr.span;
     let ExprNode::Send { recv: owner, .. } = &*reader.node else { unreachable!("an errors reader") };
     let ty = expr.ty.clone().unwrap_or_else(error_array_ty);
-    *expr = details_filter(span, owner.clone(), "select", &field, kind.as_ref().map(|(s, k)| (*s, k.as_str())), false, ty);
+    *expr = match str_lit(&field) {
+        Some(name) => details_filter(span, owner.clone(), "select", name, kind.as_ref().map(|(s, k)| (*s, k.as_str())), false, ty),
+        None => errors_where(span, reader, field, kind, false),
+    };
 }
 
 pub(crate) fn error_array_ty() -> Ty {

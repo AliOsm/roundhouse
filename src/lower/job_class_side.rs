@@ -19,10 +19,12 @@
 //! family), a `perform` with keywords gets a wrapper with its own
 //! parameter list that forwards each keyword by name
 //! (`new.perform(article, count: count)`); elsewhere it stays unwrapped
-//! on the residue ledger. A `**rest` keyword, a block,
-//! `...` forwarding or a keyword default that isn't a literal stays
-//! unwrapped on the residue ledger, and each call to the missing
-//! entry point is an error.
+//! on the residue ledger. A keyword default that isn't a literal
+//! (`date: Date.current`) is `perform`'s to work out as the job runs, so
+//! the wrapper notes that the keyword was left out, and the job runs
+//! without it. A `**rest` keyword, a block, `...` forwarding or more than
+//! [`LEFT_OUT`] such defaults stays unwrapped on the residue ledger, and
+//! each call to the missing entry point is an error.
 //!
 //! Structural pass on `app.library_classes` (where `app/jobs/*.rb`
 //! ingest); runs on the post-analyze hook so every target's tree
@@ -35,6 +37,85 @@ use crate::diagnostic::Diagnostic;
 use crate::expr::{Expr, ExprNode};
 use crate::ident::Symbol;
 use crate::ty::{FnTy, Ty};
+
+/// The defaults a wrapper leaves to `perform`, each of which doubles the calls written for it.
+const LEFT_OUT: usize = 3;
+
+/// `call`, or for a keyword left out the same call without it: `if date_left then new.perform(id: id) else …`.
+fn without_left_out(call: Expr, left: &[(Symbol, Symbol)]) -> Expr {
+    let Some(((keyword, flag), rest)) = left.split_first() else { return call };
+    let mut fewer = call.clone();
+    if let ExprNode::Send { args, .. } = &mut *fewer.node
+        && let Some(ExprNode::Hash { entries, .. }) = args.last_mut().map(|last| &mut *last.node)
+    {
+        entries.retain(|(key, _)| !matches!(&*key.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value == keyword));
+        if entries.is_empty() {
+            args.pop();
+        }
+    }
+    let (span, ty) = (call.span, call.ty.clone());
+    let mut cond = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: flag.clone() });
+    cond.ty = Some(Ty::Bool);
+    let mut either = Expr::new(span, ExprNode::If { cond, then_branch: without_left_out(fewer, rest), else_branch: without_left_out(call, rest) });
+    either.ty = ty;
+    either
+}
+
+/// `(date_left = true; nil)`: what a keyword left out is in the wrapper.
+fn noted_left_out(flag: &Symbol, span: crate::span::Span) -> Expr {
+    let mut yes = Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Bool { value: true } });
+    yes.ty = Some(Ty::Bool);
+    let target = crate::expr::LValue::Var { id: crate::ident::VarId(0), name: flag.clone() };
+    let mut note = Expr::new(span, ExprNode::Assign { target, value: yes });
+    note.ty = Some(Ty::Bool);
+    let mut nil = Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil });
+    nil.ty = Some(Ty::Nil);
+    let mut both = Expr::new(span, ExprNode::Seq { exprs: vec![note, nil] });
+    both.ty = Some(Ty::Nil);
+    both
+}
+
+/// The locals a default sets, which the wrapper that repeats it has too.
+fn assigned_locals(e: &Expr, out: &mut Vec<Symbol>) {
+    if let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: crate::expr::LValue::Var { name, .. }, .. } = &*e.node {
+        out.push(name.clone());
+    }
+    e.node.for_each_child(&mut |c| assigned_locals(c, out));
+}
+
+/// `def perform(title) = super`, for a job that leaves `perform` to its parent: what is written for a job is written beside its own
+/// `perform`, and the parent's entry points queue and run the parent.
+fn write_inherited_performs(app: &mut App, jobs: &BTreeSet<String>) {
+    let performs = |lc: &crate::dialect::LibraryClass| {
+        lc.methods().find(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "perform").cloned()
+    };
+    let own: BTreeSet<&str> = app.library_classes.iter().filter(|lc| performs(lc).is_some()).map(|lc| lc.name.0.as_str()).collect();
+    let mut seen = BTreeSet::new();
+    let mut missing = Vec::new();
+    for (i, lc) in app.library_classes.iter().enumerate() {
+        let name = lc.name.0.as_str();
+        if !jobs.contains(name) || own.contains(name) || !seen.insert(name.to_string()) {
+            continue;
+        }
+        // Nor under an entry point the app wrote on a parent: a wrapper of the child's own would hide it.
+        if super::job_payload::ancestry(app, lc).iter().any(|up| {
+            up.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && matches!(m.name.as_str(), "perform_now" | "perform_later"))
+        }) {
+            continue;
+        }
+        // Not past a parent opened twice: `ancestry` walks its first opening, which may not be the one with `perform`.
+        if let Some(mut perform) = super::job_payload::ancestry(app, lc).into_iter().skip(1).find_map(performs) {
+            let mut body = Expr::new(perform.body.span, ExprNode::Super { args: None, block: None });
+            body.ty = perform.body.ty.clone();
+            perform.body = body;
+            perform.enclosing_class = Some(lc.name.0.clone());
+            missing.push((i, perform));
+        }
+    }
+    for (i, perform) in missing {
+        app.library_classes[i].add_methods([perform]);
+    }
+}
 
 /// A value that reads the same wherever and whenever it is evaluated: a literal, or an Array or Hash of them.
 fn is_literal_value(e: &Expr) -> bool {
@@ -80,6 +161,9 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
         }
     }
     resolve_own_class(app, &jobs);
+    if drains {
+        write_inherited_performs(app, &jobs);
+    }
     let workers = sidekiq_workers(app);
     let wrapped = workers_with_positional_perform(app, &workers);
     let has_perform = workers_with_any_perform(app, &workers);
@@ -392,9 +476,18 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
         // of literals, a fresh one per call either way), which reads the
         // same wherever and whenever it is evaluated. `label: Time.now`
         // or `label: default_label` would be evaluated at the wrong time
-        // or not resolve at all.
-        if perform.params.iter().any(|p| p.keyword && p.default.as_ref().is_some_and(|d| !is_literal_value(d))) {
-            diags.push(residue(&perform, "a keyword default that isn't a literal is evaluated by perform, not the wrapper"));
+        // or not resolve at all, so that one stays `perform`'s.
+        let mut names: Vec<Symbol> = perform.params.iter().map(|p| p.name.clone()).collect();
+        perform.params.iter().filter_map(|p| p.default.as_ref()).for_each(|d| assigned_locals(d, &mut names));
+        let names: Vec<&str> = names.iter().map(|name| name.as_str()).collect();
+        let left: Vec<(Symbol, Symbol)> = perform
+            .params
+            .iter()
+            .filter(|p| p.keyword && p.default.as_ref().is_some_and(|d| !is_literal_value(d)))
+            .map(|p| (p.name.clone(), Symbol::from(super::job_payload::fresh_name(&format!("{}_left", p.name), &names).as_str())))
+            .collect();
+        if left.len() > LEFT_OUT {
+            diags.push(residue(&perform, "too many keyword defaults that aren't literals, each evaluated by perform and not the wrapper"));
             refused.insert(own_name, missing);
             continue;
         }
@@ -477,6 +570,7 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
                 },
             );
             body.ty = ret_ty.clone();
+            let body = without_left_out(body, &left);
             // `perform_later` LOGS before dispatching. Rails' test
             // helpers count enqueues, and the inline adapter has no
             // queue to count — so the log is the seam that answers
@@ -698,6 +792,19 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
                 let FnTy { params, block, effects, .. } = &**fn_ty;
                 w.signature = Some(Ty::Fn(Box::new(FnTy { params: params.clone(), block: block.clone(), ret: std::sync::Arc::new(answer), effects: effects.clone() })));
             }
+            for (keyword, flag) in &left {
+                if let Some(param) = w.params.iter_mut().find(|p| p.name == *keyword) {
+                    param.default = Some(noted_left_out(flag, span));
+                }
+                if let Some(Ty::Fn(fn_ty)) = &mut w.signature {
+                    let mut params = fn_ty.params.to_vec();
+                    // Not `String?`: Spinel never runs a default that sets a local under a declared type, and the job got nil.
+                    if let Some(param) = params.iter_mut().find(|p| p.name == *keyword) {
+                        param.ty = Ty::Untyped.into();
+                    }
+                    fn_ty.params = params.into();
+                }
+            }
             wrappers.push(w);
         }
 
@@ -731,6 +838,7 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
             ));
         }
 
+        // One with a default left to `perform` too: its plan fails, which queues the Proc, or reports it where the queue is a store.
         if wrappers.iter().any(|w| w.name.as_str() == "perform_later") {
             payload_jobs.insert(lc.name.0.as_str().to_string());
         }

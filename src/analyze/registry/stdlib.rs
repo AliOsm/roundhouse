@@ -84,6 +84,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("event_reporter", event_reporter.clone()), ("error_reporter", error_reporter.clone()),
         ("event_reporter=", event_reporter.clone()), ("error_reporter=", error_reporter.clone()),
         ("filter_parameters", untyped_arr()), ("filter_parameters=", untyped_arr()),
+        ("cast_datetime", Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }),
     ], &[]);
     register_stdlib_class(classes, "ActiveSupport::EventReporter", &[
         ("new", event_reporter.clone()),
@@ -319,6 +320,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("broadcast_refresh_later_to", Ty::Nil),
         ("broadcast_action_to", Ty::Nil), ("broadcast_action_later_to", Ty::Nil),
         ("broadcast_render_to", Ty::Nil), ("broadcast_render_later_to", Ty::Nil),
+    ], &[]);
+    // The id of the request being served (runtime/spinel/turbo_streams.rb), nil outside one.
+    register_stdlib_class(classes, "Turbo", &[
+        ("current_request_id", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+        ("current_request_id=", Ty::Untyped), ("with_request_id", Ty::Untyped),
     ], &[]);
     // turbo-rails' helper modules, which a component includes (maybe's ApplicationComponent); the runtime defines
     // them empty, as a template's `turbo_frame_tag` is lowered where it is written.
@@ -676,6 +682,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("captures", Ty::Array { elem: std::sync::Arc::new(str_or_nil_m) }),
         ("size", Ty::Int),
         ("length", Ty::Int),
+        // nil for a group that took no part, as `[]`.
+        ("begin", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        ("end", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
     ]);
     // `Zlib` — `crc32` is the whole ported surface (see
     // `runtime/ruby/zlib.rb`); registering only it keeps a call to
@@ -788,7 +797,25 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     }
     register_stdlib_class(classes, "SolidQueue::Deprecator", &[], &[("warn", Ty::Nil)]);
     // importmap-rails' map object (runtime/spinel/importmap.rb), an engine's `mattr_accessor :importmap` default.
-    register_stdlib_class(classes, "Importmap::Map", &[("new", Ty::Class { id: ClassId(Symbol::from("Importmap::Map")), args: vec![].into() })], &[]);
+    let map = Ty::Class { id: ClassId(Symbol::from("Importmap::Map")), args: vec![].into() };
+    let by_name = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Untyped) };
+    register_stdlib_class(
+        classes,
+        "Importmap::Map",
+        &[("new", map.clone())],
+        &[
+            ("draw", map),
+            ("pin", Ty::Untyped),
+            ("pin_all_from", Ty::Untyped),
+            ("enable_integrity!", Ty::Bool),
+            ("packages", by_name.clone()),
+            ("directories", by_name.clone()),
+            ("to_json", Ty::Str),
+            ("digest", Ty::Str),
+            ("preloaded_module_paths", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
+            ("preloaded_module_packages", by_name),
+        ],
+    );
     // Ruby's `Hash.ruby2_keywords_hash(hash)`: a copy of the Hash, flagged to splat as keywords.
     classes.entry(ClassId(Symbol::from("Hash"))).or_default().class_methods.entry(Symbol::from("ruby2_keywords_hash")).or_insert(
         Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) },
@@ -807,6 +834,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         base.class_methods.entry(Symbol::from("queue_adapter_name")).or_insert(Ty::Str);
         base.class_methods.entry(Symbol::from("queue_adapter=")).or_insert(Ty::Nil);
         base.class_methods.entry(Symbol::from("log_arguments=")).or_insert(Ty::Nil);
+    }
+    {
+        let jobs = classes.entry(ClassId(Symbol::from("ActiveJob"))).or_default();
+        jobs.is_module = true;
+        jobs.class_methods.entry(Symbol::from("perform_all_later")).or_insert(Ty::Nil);
     }
     {
         let delivery = classes.entry(ClassId(Symbol::from("ActionMailer::MailDeliveryJob"))).or_default();
@@ -829,7 +861,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("serialize", Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Untyped) }),
             ("run_callbacks", Ty::Untyped),
             ("enqueue_error", opt(Ty::Class { id: ClassId(Symbol::from("ActiveJob::EnqueueError")), args: vec![].into() })),
-            ("concurrency_key", Ty::Nil),
+            ("concurrency_key", opt(Ty::Str)),
+            ("concurrency_key_of", Ty::Str),
             // Not the job's own type or nil: an aborted enqueue answers false.
             ("enqueue", Ty::Untyped),
         ] {
@@ -876,6 +909,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         state.is_module = true;
         state.class_methods.insert(Symbol::from("[]"), Ty::Untyped);
         state.class_methods.insert(Symbol::from("[]="), Ty::Untyped);
+        state.class_methods.insert(Symbol::from("delete"), Ty::Untyped);
+        state.class_methods.insert(Symbol::from("key?"), Ty::Bool);
+        state.class_methods.insert(Symbol::from("clear"), Ty::Nil);
         state.class_methods.insert(Symbol::from("state"), Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) });
     }
     {
@@ -1044,8 +1080,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             info.constants.insert(Symbol::from(name), Ty::Str);
         }
     }
+    let ipaddr_ty = Ty::Class { id: ClassId(Symbol::from("IPAddr")), args: vec![].into() };
     register_stdlib_class(classes, "IPAddr", &[], &[
         ("ipv4?", Ty::Bool), ("ipv6?", Ty::Bool), ("ipv4_mapped?", Ty::Bool),
+        ("native", ipaddr_ty), ("family", Ty::Int),
         ("loopback?", Ty::Bool), ("private?", Ty::Bool), ("link_local?", Ty::Bool),
         ("to_s", Ty::Str),
         ("octets", Ty::Array { elem: std::sync::Arc::new(Ty::Int) }),
@@ -1075,11 +1113,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // ONLY the surface the port implements, the IPAddr rule: campfire's
     // `WebPush::Pool` posts, shuts down, kills and waits on its two
     // pools, and its suite reads `completed_task_count`. `FixedThreadPool`
-    // is the same surface — it IS a `ThreadPoolExecutor` in the gem and
+    // (and `SingleThreadExecutor`) is the same surface — it IS a `ThreadPoolExecutor` in the gem and
     // in the port — registered under its own name because the universal
     // `.new` yields `Class { id: <name> }` and the registry has no
     // subclass walk for stdlib entries.
-    for pool in ["Concurrent::ThreadPoolExecutor", "Concurrent::FixedThreadPool"] {
+    for pool in ["Concurrent::ThreadPoolExecutor", "Concurrent::FixedThreadPool", "Concurrent::SingleThreadExecutor"] {
         register_stdlib_class(classes, pool, &[], &[
             ("post", Ty::Bool),
             ("shutdown", Ty::Nil),
@@ -1102,9 +1140,16 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "Concurrent::Map", &[], &[
         ("[]", Ty::Untyped),
         ("[]=", Ty::Untyped),
+        ("key?", Ty::Bool),
+        ("fetch", Ty::Untyped),
+        ("compute", Ty::Untyped),
         ("compute_if_absent", Ty::Untyped),
+        ("put_if_absent", Ty::Untyped),
+        ("delete", Ty::Untyped),
         ("clear", concurrent_map.clone()),
         ("keys", Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }),
+        ("values", Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }),
+        ("each_value", concurrent_map.clone()),
         ("each_pair", concurrent_map),
     ]);
     register_stdlib_class(classes, "Concurrent::Semaphore", &[], &[
@@ -1123,6 +1168,24 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("wait", concurrent_ivar),
         ("value", Ty::Untyped),
         ("value!", Ty::Untyped),
+        ("reason", Ty::Untyped),
+    ]);
+    // An IVar, without the `set` and `fail` the gem keeps protected on it.
+    let scheduled_task = Ty::Class { id: ClassId(Symbol::from("Concurrent::ScheduledTask")), args: vec![].into() };
+    register_stdlib_class(classes, "Concurrent::ScheduledTask", &[("execute", scheduled_task.clone())], &[
+        ("execute", scheduled_task.clone()),
+        ("cancel", Ty::Bool),
+        ("initial_delay", Ty::Float),
+        ("unscheduled?", Ty::Bool),
+        ("pending?", Ty::Bool),
+        ("processing?", Ty::Bool),
+        ("complete?", Ty::Bool),
+        ("fulfilled?", Ty::Bool),
+        ("rejected?", Ty::Bool),
+        ("wait", scheduled_task),
+        ("value", Ty::Untyped),
+        ("value!", Ty::Untyped),
+        ("reason", Ty::Untyped),
     ]);
     // `Net::HTTP` — a real client on BOTH lanes: CRuby's own stdlib, and
     // spinel's `packages/net` (HTTPS included, since the openssl package
@@ -1146,7 +1209,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("get", Ty::Str),
         ("get_response", http_response.clone()),
         ("post_form", http_response.clone()),
+        ("start", Ty::Untyped),
     ], &[
+        ("start", Ty::Untyped),
         // Writers answer the value assigned. `use_ssl=` really is a bool
         // (`uri.scheme == "https"`); the timeouts take whatever the app
         // hands them — campfire assigns an ActiveSupport::Duration — so
@@ -1400,6 +1465,21 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         classes.entry(ClassId(Symbol::from(exc))).or_default().parent =
             Some(ClassId(Symbol::from(parent)));
     }
+    // `Arel::Visitors::UnsupportedVisitError` (`arel_predicates.rb` on the
+    // Ruby/JRuby overlay): inherits directly from `StandardError` in Rails
+    // (not `Arel::ArelError`), raised when `InfixOperation#to_sql` visits an
+    // unsupported scalar operand.
+    classes.entry(ClassId(Symbol::from("Arel::Visitors"))).or_default().is_module = true;
+    register_stdlib_class(
+        classes,
+        "Arel::Visitors::UnsupportedVisitError",
+        &[],
+        &exception_surface,
+    );
+    classes
+        .entry(ClassId(Symbol::from("Arel::Visitors::UnsupportedVisitError")))
+        .or_default()
+        .parent = Some(ClassId(Symbol::from("StandardError")));
     // `rescue Errno::ENOENT` / `Errno::EIO`: every Errno class that both
     // CRuby (on every POSIX platform) and Spinel's runtime define. The
     // lookup is by exact name, so the family is registered whole.
@@ -1430,11 +1510,13 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActiveRecord::SoleRecordExceeded", None),
         // Not `ActiveRecord::Base`: no instance surface is registered there, so `e.record.errors` would still fail.
         ("ActiveModel::UnknownAttributeError", Some(("attribute", Ty::Str))),
+        ("ActiveModel::StrictValidationFailed", None),
         ("ActiveRecord::RecordInvalid", Some(("record", Ty::Untyped))),
         ("ActiveRecord::RecordNotSaved", Some(("record", Ty::Untyped))),
         ("ActiveRecord::RecordNotDestroyed", Some(("record", Ty::Untyped))),
         ("ActiveRecord::StaleObjectError", Some(("record", Ty::Untyped))),
         ("ActiveRecord::ReadOnlyRecord", None),
+        ("ActiveRecord::ReadonlyAttributeError", None),
         ("ActiveRecord::DeleteRestrictionError", None),
         ("ActiveRecord::IrreversibleMigration", None),
         ("ActiveRecord::ConnectionNotEstablished", None),
@@ -1460,6 +1542,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActionController::InvalidAuthenticityToken", None),
         ("ActionController::InvalidCrossOriginRequest", None),
         ("ActionController::RoutingError", Some(("failures", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }))),
+        ("ActionDispatch::ParamError", None),
         ("AbstractController::ActionNotFound", None),
         ("ActionView::Template::Error", None),
         ("Regexp::TimeoutError", None),
@@ -1569,21 +1652,57 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         &[("new", Ty::Class { id: ClassId(Symbol::from("ActiveSupport::StringInquirer")), args: vec![].into() })],
         &[("local?", Ty::Bool)],
     );
-    // `ActiveRecord::Type::Boolean` is a subclass with the same casting; `deserialize` casts the same way for a boolean.
-    register_stdlib_class(classes, "ActiveRecord::Type::String", &[], &[
-        ("cast", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
-        ("deserialize", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
-    ]);
+    for name in ["ActiveModel::Type::String", "ActiveRecord::Type::String"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+            ("deserialize", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+        ]);
+    }
     // What `Model.type_for_attribute(name)` answers on the ruby family: the column's type name, nil for no column.
     // Not a String for `serialize`: a column without a JSON coder answers the value it was given.
     register_stdlib_class(classes, "ActiveRecord::Type::Value", &[], &[
         ("type", Ty::Union { variants: vec![Ty::Sym, Ty::Nil].into() }),
         ("serialize", Ty::Untyped),
+        ("cast", Ty::Untyped),
+        ("deserialize", Ty::Untyped),
     ]);
-    register_stdlib_class(classes, "ActiveRecord::Type::Integer", &[], &[
-        ("cast", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
-        ("deserialize", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+    register_stdlib_class(classes, "ActiveModel::Type::Value", &[], &[
+        ("cast", Ty::Untyped),
+        ("deserialize", Ty::Untyped),
     ]);
+    register_stdlib_class(classes, "ActiveModel::Type", &[
+        ("lookup", Ty::Class { id: ClassId(Symbol::from("ActiveModel::Type::Value")), args: vec![].into() }),
+    ], &[]);
+    for name in ["ActiveModel::Type::Integer", "ActiveRecord::Type::Integer"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+            ("deserialize", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        ]);
+    }
+    for name in ["ActiveModel::Type::Float", "ActiveRecord::Type::Float"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Union { variants: vec![Ty::Float, Ty::Nil].into() }),
+            ("deserialize", Ty::Union { variants: vec![Ty::Float, Ty::Nil].into() }),
+        ]);
+    }
+    for name in ["ActiveModel::Type::Decimal", "ActiveRecord::Type::Decimal"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Untyped),
+            ("deserialize", Ty::Untyped),
+        ]);
+    }
+    for name in ["ActiveModel::Type::Date", "ActiveRecord::Type::Date"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Untyped),
+            ("deserialize", Ty::Untyped),
+        ]);
+    }
+    for name in ["ActiveModel::Type::DateTime", "ActiveRecord::Type::DateTime"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }),
+            ("deserialize", Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }),
+        ]);
+    }
     for name in ["ActiveModel::Type::Boolean", "ActiveRecord::Type::Boolean"] {
         register_stdlib_class(classes, name, &[], &[
             ("cast", Ty::Union { variants: vec![Ty::Bool, Ty::Nil].into() }),
@@ -1738,8 +1857,19 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("encode_www_form", Ty::Str), ("decode_www_form", Ty::Untyped),
     ], &[]);
     for parser in ["URI::RFC2396_Parser", "URI::RFC3986_Parser"] {
-        register_stdlib_class(classes, parser, &[], &[("escape", Ty::Str), ("unescape", Ty::Str)]);
+        register_stdlib_class(classes, parser, &[], &[
+            ("escape", Ty::Str), ("unescape", Ty::Str),
+            ("make_regexp", Ty::Class { id: ClassId(Symbol::from("Regexp")), args: vec![].into() }),
+        ]);
     }
+    // What the runtime's module defines; nil for nil.
+    let number_text = || Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+    register_stdlib_class(classes, "ActiveSupport::NumberHelper", &[
+        ("number_to_delimited", number_text()), ("number_to_currency", number_text()),
+        ("number_to_percentage", number_text()), ("number_to_phone", number_text()),
+        ("number_to_rounded", number_text()), ("number_to_human", number_text()),
+        ("number_to_human_size", number_text()),
+    ], &[]);
     // `extract` answers the URLs found in a string, as Strings; the block form is typed in
     // `body/send.rs`. RFC3986_Parser's `extract` is an obsolete shim over this one, so it is left out.
     classes.entry(ClassId(Symbol::from("URI::RFC2396_Parser"))).or_default().instance_methods
@@ -1987,13 +2117,31 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         let zip_out = Ty::Class { id: ClassId(Symbol::from("Zip::OutputStream")), args: vec![].into() };
         let str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
 
-        register_stdlib_class(classes, "Zip", &[], &[]);
+        let time = Ty::Class { id: ClassId(Symbol::from("Time")), args: vec![].into() };
+        let strs = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+        let entries = Ty::Array { elem: std::sync::Arc::new(zip_entry.clone()) };
+        let int_or_nil = Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() };
+
+        let mut settings = vec![("default_compression", Ty::Int), ("default_compression=", Ty::Int)];
+        for (reader, writer) in [
+            ("on_exists_proc", "on_exists_proc="),
+            ("continue_on_exists_proc", "continue_on_exists_proc="),
+            ("sort_entries", "sort_entries="),
+            ("unicode_names", "unicode_names="),
+            ("write_zip64_support", "write_zip64_support="),
+            ("warn_invalid_date", "warn_invalid_date="),
+            ("case_insensitive_match", "case_insensitive_match="),
+            ("validate_entry_sizes", "validate_entry_sizes="),
+        ] {
+            settings.extend([(reader, Ty::Bool), (writer, Ty::Bool)]);
+        }
+        register_stdlib_class(classes, "Zip", &settings, &[]);
         classes.entry(ClassId(Symbol::from("Zip"))).or_default().is_module = true;
 
-        for exc in ["Zip::Error", "Zip::CompressionMethodError", "Zip::EntryNameError"] {
+        for exc in ZIP_ERRORS {
             register_stdlib_class(classes, exc, &[], &exception_surface);
-            if exc != "Zip::Error" {
-                classes.entry(ClassId(Symbol::from(exc))).or_default().parent =
+            if *exc != "Zip::Error" {
+                classes.entry(ClassId(Symbol::from(*exc))).or_default().parent =
                     Some(ClassId(Symbol::from("Zip::Error")));
             }
         }
@@ -2003,6 +2151,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ], &[
             ("write", Ty::Int),
             ("<<", zip_buf.clone()),
+            ("print", Ty::Nil),
+            ("puts", Ty::Nil),
+            ("printf", Ty::Nil),
+            ("binmode", zip_buf.clone()),
+            ("flush", zip_buf.clone()),
             ("string", Ty::Str),
             ("bytesize", Ty::Int),
             ("size", Ty::Int),
@@ -2017,6 +2170,16 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
 
         register_stdlib_class(classes, "Zip::EntryInputStream", &[], &[
             ("read", str_or_nil.clone()),
+            ("sysread", str_or_nil.clone()),
+            ("gets", str_or_nil.clone()),
+            ("readline", Ty::Str),
+            ("readlines", strs.clone()),
+            ("each_line", yielding(Ty::Untyped, Ty::Str)),
+            ("lineno", Ty::Int),
+            ("pos", Ty::Int),
+            ("size", Ty::Int),
+            ("rewind", Ty::Int),
+            ("eof", Ty::Bool),
             ("eof?", Ty::Bool),
             ("close", Ty::Nil),
             ("closed?", Ty::Bool),
@@ -2029,45 +2192,106 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ], &[
             ("get_next_entry", Ty::Union { variants: vec![zip_entry.clone(), Ty::Nil].into() }),
             ("read", str_or_nil.clone()),
+            ("sysread", str_or_nil.clone()),
+            ("gets", str_or_nil.clone()),
+            ("readlines", strs),
+            ("each_line", yielding(Ty::Untyped, Ty::Str)),
             ("eof?", Ty::Bool),
             ("rewind", Ty::Int),
             ("close", Ty::Nil),
             ("closed?", Ty::Bool),
         ]);
 
-        register_stdlib_class(classes, "Zip::Entry", &[], &[
+        register_stdlib_class(classes, "Zip::Entry", &[("new", zip_entry.clone())], &[
             ("name", Ty::Str),
+            ("name=", Ty::Str),
+            ("to_s", Ty::Str),
+            ("comment", Ty::Str),
+            ("comment=", Ty::Str),
             ("size", Ty::Int),
             ("compressed_size", Ty::Int),
             ("crc", Ty::Int),
             ("compression_method", Ty::Int),
+            ("compression_method=", Ty::Int),
+            ("compression_level", Ty::Int),
+            ("time", time.clone()),
+            ("time=", time.clone()),
+            ("mtime", time.clone()),
+            ("mtime=", time),
+            ("unix_perms", int_or_nil),
+            ("unix_perms=", Ty::Untyped),
             ("ftype", Ty::Sym),
             ("directory?", Ty::Bool),
             ("file?", Ty::Bool),
             ("symlink?", Ty::Bool),
-            ("get_input_stream", yielding(Ty::Untyped, zip_in)),
+            ("encrypted?", Ty::Bool),
+            ("name_is_directory?", Ty::Bool),
+            ("name_safe?", Ty::Bool),
+            ("parent_as_string", str_or_nil),
+            ("get_input_stream", yielding(Ty::Untyped, zip_in.clone())),
+            ("extract", yielding(zip_entry.clone(), zip_entry.clone())),
+            ("set_extra_attributes_on_path", Ty::Untyped),
         ]);
 
         register_stdlib_class(classes, "Zip::File", &[
             ("new", zip_file.clone()),
             ("open", yielding(Ty::Untyped, zip_file.clone())),
+            ("open_buffer", yielding(Ty::Untyped, zip_file.clone())),
+            ("foreach", yielding(Ty::Untyped, zip_entry.clone())),
+            ("count_entries", Ty::Int),
+            ("extract_all", Ty::Untyped),
+            ("add_recursive", Ty::Untyped),
         ], &[
-            ("entries", Ty::Array { elem: std::sync::Arc::new(zip_entry.clone()) }),
-            ("each", yielding(zip_file, zip_entry.clone())),
-            ("find_entry", Ty::Union { variants: vec![zip_entry, Ty::Nil].into() }),
+            ("name", Ty::Str),
+            ("to_s", Ty::Str),
+            ("comment", Ty::Str),
+            ("comment=", Ty::Str),
+            ("size", Ty::Int),
+            ("entries", entries.clone()),
+            ("each", yielding(entries.clone(), zip_entry.clone())),
+            ("glob", yielding(entries, zip_entry.clone())),
+            ("find_entry", Ty::Union { variants: vec![zip_entry.clone(), Ty::Nil].into() }),
+            ("get_entry", zip_entry.clone()),
+            ("get_input_stream", yielding(Ty::Untyped, zip_in)),
+            ("get_output_stream", yielding(Ty::Untyped, zip_buf.clone())),
             ("read", Ty::Str),
-            ("close", Ty::Nil),
+            ("add", Ty::Untyped),
+            ("add_stored", Ty::Untyped),
+            ("add_recursive", zip_file.clone()),
+            ("mkdir", Ty::Untyped),
+            ("remove", Ty::Untyped),
+            ("rename", Ty::Untyped),
+            ("replace", Ty::Untyped),
+            ("extract", yielding(Ty::Untyped, zip_entry.clone())),
+            ("extract_all", yielding(zip_file, zip_entry.clone())),
+            ("commit", Ty::Untyped),
+            ("commit_required?", Ty::Bool),
+            ("write_buffer", zip_buf.clone()),
+            ("restore_ownership=", Ty::Bool),
+            ("restore_permissions=", Ty::Bool),
+            ("restore_times=", Ty::Bool),
+            ("close", Ty::Untyped),
         ]);
+        let file = classes.entry(ClassId(Symbol::from("Zip::File"))).or_default();
+        file.includes.push(ClassId(Symbol::from("Enumerable")));
+        file.each_forwards_block = true;
 
         register_stdlib_class(classes, "Zip::OutputStream", &[
             ("new", zip_out.clone()),
             ("open", yielding(Ty::Untyped, zip_out.clone())),
-            ("write_buffer", yielding(zip_buf, zip_out.clone())),
+            ("write_buffer", yielding(zip_buf.clone(), zip_out.clone())),
         ], &[
-            ("put_next_entry", Ty::Nil),
+            ("put_next_entry", zip_entry),
             ("write", Ty::Int),
             ("<<", zip_out),
-            ("close", Ty::Nil),
+            ("print", Ty::Nil),
+            ("puts", Ty::Untyped),
+            ("printf", Ty::Nil),
+            ("putc", Ty::Untyped),
+            ("comment", Ty::Str),
+            ("comment=", Ty::Str),
+            ("close", Ty::Untyped),
+            ("close_buffer", zip_buf),
         ]);
     }
     // `IO` / `Process` / `Timeout` — Campfire tip names these as Consts
@@ -2605,6 +2829,11 @@ fn register_application_surface(rails_cls: &mut ClassInfo, classes: &mut HashMap
     // Read as a module, not the runtime's class: only `key_len` is served, so an encryptor of the app's own (`.new(key)`) is reported.
     classes.entry(ClassId(Symbol::from("ActiveSupport::MessageEncryptor"))).or_default().is_module = true;
 }
+
+pub(crate) const ZIP_ERRORS: &[&str] = &[
+    "Zip::Error", "Zip::CompressionMethodError", "Zip::DecompressionError", "Zip::DestinationExistsError",
+    "Zip::DestinationFileExistsError", "Zip::EntryExistsError", "Zip::EntryNameError", "Zip::EntrySizeError",
+];
 
 fn register_stdlib_class(
     classes: &mut HashMap<ClassId, ClassInfo>,

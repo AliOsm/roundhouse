@@ -223,7 +223,7 @@ pub(crate) fn tag_option_parts(key: &str, v: &Expr) -> Option<Vec<InterpPart>> {
 /// whose mere presence is the value. Kept verbatim so the rendering
 /// rule matches Rails for any of them, not just the ones a fixture
 /// happens to use.
-fn is_boolean_attr(key: &str) -> bool {
+pub(crate) fn is_boolean_attr(key: &str) -> bool {
     matches!(
         key,
         "allowfullscreen"
