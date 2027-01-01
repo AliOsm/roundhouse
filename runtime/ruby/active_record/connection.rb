@@ -3381,6 +3381,8 @@ module ActiveRecord
     # guards its index rewrite because boosts touch the message). The
     # bodies are base.rb's, restated for the transaction.
     def touch
+      # Not a child's touch: Rails passes over a parent that is not there.
+      _raise_unless_touchable unless @__touch_unnoted
       _raise_readonly_record_error if readonly?
       pending = changes_to_save["updated_at"]
       before = pending.nil? ? attributes["updated_at"] : pending[0]
@@ -3398,13 +3400,19 @@ module ActiveRecord
       true
     end
 
+    def _raise_unless_touchable
+      return nil if persisted?
+      raise ActiveRecordError, "cannot touch on a new or destroyed record object. Consider using persisted?, new_record?, or destroyed? before touching."
+    end
+
     # `touch(*names, time:)`: each column and `updated_at`, at one time; nil is now.
     def touch_at(names, time)
+      _raise_unless_touchable
       _raise_readonly_record_error if readonly?
       stamp = time.nil? ? ActiveSupport.db_now : time
       columns = names.flatten.map { |name| name.to_s }
       columns.each { |name| self[name] = stamp }
-      @__touch_time = time
+      @__touch_time = stamp
       touch_written(columns)
     ensure
       @__touch_time = nil

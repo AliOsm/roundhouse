@@ -28,6 +28,7 @@ pub fn app() -> emit_and_run::Overlay {
     ActiveJob.perform_all_later(TitledJob.new("c"), HookedJob.new("d"))
     ActiveJob.perform_all_later(%w[e].map { |title| HookedJob.new(title) })
     HookedJob.perform_later("f")
+    raise "not nil" unless ActiveJob.perform_all_later(%w[g].map { |title| TitledJob.new(title) }).nil?
     [answer, jobs.map(&:successfully_enqueued?), HookedJob::SEEN].inspect
   end
 
@@ -40,6 +41,13 @@ pub fn app() -> emit_and_run::Overlay {
   def self.show(article)
     found = Article.find(article.id)
     [found.created_at, found.updated_at, found.seen_at].map { |at| at == OLD ? "old" : (at == GIVEN ? "given" : "now") }.join(" ")
+  end
+
+  def self.refused
+    yield
+    "touched"
+  rescue ActiveRecord::ActiveRecordError
+    "refused"
   end
 
   def self.touches
@@ -67,6 +75,12 @@ pub fn app() -> emit_and_run::Overlay {
     article.title = "pending"
     article.touch(:seen_at, time: GIVEN)
     out << "#{article.changed} #{Article.find(article.id).title}"
+    article = stale
+    options = { time: GIVEN }
+    article.touch(:seen_at, **options)
+    out << show(article)
+    out << refused { Article.new(title: "t").touch }
+    out << refused { Article.new(title: "t").touch(:seen_at, time: GIVEN) }
     out.join("|")
   end
 end
@@ -78,11 +92,11 @@ pub const SCRIPT: &str = r##"
 def check(name, got, want)
   raise "#{name}: #{got}, not #{want}" unless got == want
 end
-check("touches", BulkProbe.touches, "true old given old|old given given|now now now|old now now|old given given|now now now|[\"title\"] t")
+check("touches", BulkProbe.touches, "true old given old|old given given|now now now|old now now|old given given|now now now|[\"title\"] t|old given given|refused|refused")
 Article.delete_all
 ActiveJob.register_drain
 check("jobs", BulkProbe.jobs, "[nil, [true, true], [\"f\"]]")
 ActiveJob.drain
-check("performed", Article.order(:id).pluck(:title).join(" "), "a b c hooked d hooked e hooked f")
+check("performed", Article.order(:id).pluck(:title).join(" "), "a b c hooked d hooked e hooked f g")
 puts "bulk jobs and touches passed"
 "##;

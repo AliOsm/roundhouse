@@ -85,6 +85,13 @@ pub fn apply_touch_at(app: &mut App) {
             }
             time = value.clone();
             names.pop();
+        } else if matches!(names[names.len() - 1].ty, Some(Ty::Hash { .. })) {
+            // `**options`, which reaches here as the Hash itself.
+            let options = names.pop().unwrap();
+            let mut key = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("time") } });
+            key.ty = Some(Ty::Sym);
+            time = Expr::new(span, ExprNode::Send { recv: Some(options), method: Symbol::from("[]"), args: vec![key], block: None, parenthesized: true });
+            time.ty = Some(Ty::Untyped);
         }
         for name in &mut names {
             if let ExprNode::Lit { value: Literal::Sym { value } } = &*name.node {
