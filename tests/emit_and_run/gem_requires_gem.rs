@@ -12,3 +12,10 @@ fn the_spinel_emit_carries_the_files_one_gem_requires_of_another() {
     // `trim` through `format`, and not the file nothing requires.
     assert_eq!((base("format"), base("trim"), base("unused")), (true, true, false));
 }
+
+#[test]
+fn a_require_of_a_file_outside_every_gem_is_not_a_gems() {
+    let host = concat!(env!("CARGO_MANIFEST_DIR"), "/runtime/ruby/rails");
+    let (tree, _errors) = contract::app().write("config/initializers/host.rb", &format!("require \"{host}\"\n")).emit(BuildTarget::Spinel);
+    assert!(tree.join("app/models/paper/base/format.rb").exists());
+}

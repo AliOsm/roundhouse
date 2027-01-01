@@ -121,7 +121,7 @@ pub(super) fn resolve_with<V: Vfs + ?Sized>(
         // Not only what the gem requires: the app's own `require "devise/orm/active_record"` loads that file of the gem too.
         let lib = installed.join("lib");
         let held = |features: &BTreeSet<String>| -> Vec<String> {
-            features.iter().filter(|f| vfs.exists(&lib.join(format!("{f}.rb")))).cloned().collect()
+            features.iter().filter(|f| in_lib(f) && vfs.exists(&lib.join(format!("{f}.rb")))).cloned().collect()
         };
         let mut extra = held(&app_features.required);
         // Nor only what a literal require names: the observed boot loads a file whose path the gem builds (aasm's `require_persistence`).
@@ -148,6 +148,12 @@ pub(super) fn resolve_with<V: Vfs + ?Sized>(
         gems.push(SourceGem { name: name.clone(), mount: dir.join(MOUNT).join(format!("{name}-{version}")), installed, files, lazy, reserved, spinel_only: false });
     }
     Ok(gems)
+}
+
+/// Is `feature` a path that stays below the `lib/` it is joined to?
+// Not an absolute one: `Path::join` drops the `lib/` before it, and a file of the host read as the gem's own.
+fn in_lib(feature: &str) -> bool {
+    Path::new(feature).components().all(|part| matches!(part, std::path::Component::Normal(_)))
 }
 
 /// Adds to each of `gems` the files another of them requires, and what those reach.
@@ -177,6 +183,9 @@ pub(super) fn reach_across<V: Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Option<&L
                 let text = super::ruby_conditions::settled_for(&text, gem.spinel_only).unwrap_or(text);
                 for load in loads(&text).loads.into_iter().filter(|load| !load.relative) {
                     let feature = load.feature.trim_end_matches(".rb").to_string();
+                    if !in_lib(&feature) {
+                        continue;
+                    }
                     let held = owners.entry(feature.clone()).or_insert_with(|| {
                         (0..gems.len()).filter(|i| carries_lib[*i] && vfs.exists(&gems[*i].installed.join(file_of(&feature)))).collect()
                     });
