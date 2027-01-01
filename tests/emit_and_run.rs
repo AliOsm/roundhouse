@@ -26163,6 +26163,8 @@ mod read_local_names;
 mod argument_packets;
 #[path = "emit_and_run/frozen_hash_int_subscripts.rs"]
 mod frozen_hash_int_subscripts;
+#[path = "emit_and_run/enum_constants_required_ignored_lib.rs"]
+mod enum_constants_required_ignored_lib;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
