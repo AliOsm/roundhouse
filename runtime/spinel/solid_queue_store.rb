@@ -230,7 +230,7 @@ module SolidQueueStore
       rescue Exception => e
         warn "[job] a queued job raised: " + e.message
         trace = e.backtrace
-        fail_with(id, e.class.name.to_s, e.message, trace.nil? ? [] : trace)
+        fail_with(id, e.class.name.to_s, e.message, trace.nil? ? "[]" : JSON.generate(trace))
       end
       nil
     end
@@ -240,8 +240,9 @@ module SolidQueueStore
       settle(id) { @connection.rows("UPDATE \"solid_queue_jobs\" SET \"finished_at\" = #{now}, \"updated_at\" = #{now} WHERE \"id\" = #{id}") }
     end
 
+    # `trace` is JSON: an Array[String] and an empty Array are two types to Spinel.
     def fail_with(id, error_class, message, trace)
-      error = JSON.generate({ "exception_class" => error_class, "message" => message, "backtrace" => trace })
+      error = "{\"exception_class\":" + JSON.generate(error_class) + ",\"message\":" + JSON.generate(message) + ",\"backtrace\":" + trace + "}"
       settle(id) { @connection.rows("INSERT INTO \"solid_queue_failed_executions\" (\"job_id\", \"error\", \"created_at\") VALUES (#{id}, #{quote(error)}, #{stamp(Time.now)})") }
     end
 
@@ -281,7 +282,7 @@ module SolidQueueStore
           @connection.rows("DELETE FROM \"solid_queue_processes\" WHERE \"id\" = #{row[0].to_i}")
         end
       end
-      lost.each { |claimed| fail_with(claimed[0].to_i, "SolidQueue::Processes::ProcessPrunedError", "Process was found dead and pruned (last heartbeat at: #{claimed[1]} UTC)", []) }
+      lost.each { |claimed| fail_with(claimed[0].to_i, "SolidQueue::Processes::ProcessPrunedError", "Process was found dead and pruned (last heartbeat at: #{claimed[1]} UTC)", "[]") }
       lost.length
     end
 
