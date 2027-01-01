@@ -419,6 +419,7 @@ fn core_value_type(name: &str) -> Option<Ty> {
 }
 
 const CORE_URI: &str = "roundhouse-core:rbs";
+const IMPLICIT_URI: &str = "roundhouse-implicit:namespaces";
 const RUNTIME_URI_PREFIX: &str = "roundhouse-runtime:";
 
 #[cfg_attr(feature = "memory-census", derive(Clone))]
@@ -1138,6 +1139,7 @@ impl ConstResolverTask {
 /// Ruby core RBS, never from fabricated suffix aliases. App sources keep
 /// their paths as URIs so answers map back to their file IDs.
 fn index_sources(sources: &[SourceFile]) -> Graph {
+    let implicit = implicit_namespaces(sources);
     let mut documents = vec![Document {
         uri_prefix: CORE_URI,
         path: "",
@@ -1163,7 +1165,65 @@ fn index_sources(sources: &[SourceFile]) -> Graph {
                 language: LanguageId::Ruby,
             }),
     );
+    if !implicit.is_empty() {
+        documents.push(Document { uri_prefix: IMPLICIT_URI, path: "", text: &implicit, language: LanguageId::Ruby });
+    }
     index_documents(&documents)
+}
+
+/// The `class`, `module` and assigned constant names of a file: those written at the left margin, and those indented, whose
+/// full names a line does not tell.
+fn header_names(text: &str) -> impl Iterator<Item = (bool, &str)> {
+    text.lines().filter_map(|line| {
+        let code = line.trim_start();
+        let name = match code.strip_prefix("module ").or_else(|| code.strip_prefix("class ")) {
+            Some(rest) => rest.trim_start().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).next()?,
+            None if code.starts_with(|c: char| c.is_ascii_uppercase()) => code.split_once('=')?.0.trim_end(),
+            None => return None,
+        };
+        Some((code.len() == line.len(), name.trim_start_matches("::")))
+    })
+}
+
+/// The namespaces above an app's `module Store::Keys` that none of its files declares: Zeitwerk makes one of a directory,
+/// a gem defines another. Under an undeclared one, Rubydex follows no `include`, so a constant read through it is lost.
+fn implicit_namespaces(sources: &[SourceFile]) -> String {
+    static RUNTIME: std::sync::LazyLock<HashSet<&'static str>> = std::sync::LazyLock::new(|| {
+        std::iter::once(core_rbs())
+            .chain(crate::runtime_files::ruby_sources().map(|(_, text)| text))
+            .flat_map(header_names)
+            .filter(|(margin, _)| *margin)
+            .map(|(_, name)| name.split("::").next().unwrap_or(name))
+            .collect()
+    });
+    let mut defined: HashSet<&str> = HashSet::default();
+    let mut indented: HashSet<&str> = HashSet::default();
+    let mut nested: std::collections::BTreeSet<&str> = Default::default();
+    for (margin, name) in sources.iter().filter(|source| is_indexed(source)).flat_map(|source| header_names(&source.text)) {
+        if margin {
+            defined.insert(name);
+            if name.contains("::") {
+                nested.insert(name);
+            }
+        } else {
+            indented.insert(name.rsplit("::").next().unwrap_or(name));
+        }
+    }
+    let mut out = String::new();
+    let mut made: HashSet<&str> = HashSet::default();
+    for name in nested {
+        if name.split("::").next().is_some_and(|root| RUNTIME.contains(root)) {
+            continue;
+        }
+        for (at, _) in name.match_indices("::") {
+            let namespace = &name[..at];
+            let last = namespace.rsplit("::").next().unwrap_or(namespace);
+            if !defined.contains(namespace) && !indented.contains(last) && made.insert(namespace) {
+                out.push_str(&format!("module {namespace}\nend\n"));
+            }
+        }
+    }
+    out
 }
 
 /// Rubydex resolves names, ownership, and lexical scope. Keep only its

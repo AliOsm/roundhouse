@@ -74,7 +74,7 @@ pub(crate) const GEM_PACKAGES: &[GemPackage] = &[
 pub(crate) const VARIATION_MARKER: &str = "ActiveStorage::Variation.new(";
 
 /// Classes of gems, which an app's own `module Redis::Keys` reopens as such: `module Redis` around it would be a TypeError.
-pub(crate) const GEM_CLASSES: &[&str] = &["Redis"];
+pub(crate) const GEM_CLASSES: &[&str] = &["Redis", "Redis::Namespace", "ConnectionPool"];
 
 /// The gems a ruby-family tree guarded-requires, written once. All but
 /// the runtime's own two wait for the app to have them (`DEMAND_REQUIRES`).
@@ -115,6 +115,8 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "web-push",
     "zip",
     "redis",
+    "redis-namespace",
+    "connection_pool",
     "faye/websocket",
     "eventmachine",
     "faraday",
@@ -158,6 +160,8 @@ pub(crate) const DEMAND_REQUIRES: &[(&str, &str, &str)] = &[
     ("web-push", "WebPush", "web-push"),
     ("zip", "Zip", "rubyzip"),
     ("redis", "Redis", "redis"),
+    ("redis-namespace", "Redis::Namespace", "redis-namespace"),
+    ("connection_pool", "ConnectionPool", "connection_pool"),
     ("marcel", "Marcel", "marcel"),
     ("faraday", "Faraday", "faraday"),
     // Not their own constants: `request :retry` names none.
@@ -201,9 +205,11 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
     // (constant an emitted body names, gem that defines it). Only gems
     // whose absence is a RUNTIME error belong here — the list is the
     // façade's, not a survey of what an app might like.
-    const RUNTIME_GEMS: [(Marker, &str); 37] = [
+    const RUNTIME_GEMS: [(Marker, &str); 39] = [
         // On spinel, `runtime/gems/redis` over spinel-redis (`project::spin_shape`).
         (Marker::Constant("Redis"), "redis"),
+        (Marker::Constant("Redis::Namespace"), "redis-namespace"),
+        (Marker::Constant("ConnectionPool"), "connection_pool"),
         (Marker::Constant("Faye"), "faye-websocket"),
         (Marker::Constant("EventMachine"), "eventmachine"),
         (Marker::Constant("BCrypt"), "bcrypt"),
@@ -1134,7 +1140,9 @@ const FATES: &[(&str, GemFate)] = &[
     ("pretender", GemFate::Modeled), // impersonates with local current_* → true_* wrap + impersonate_*; inherited-only stays unsupported
     ("pushover", GemFate::Modeled),    // catalog/gems: Pushover
     ("rack-mini-profiler", GemFate::Modeled), // catalog/gems: Rack::MiniProfiler
+    ("connection_pool", GemFate::Modeled), // analyze/pool + runtime/gems/connection_pool: ConnectionPool over any object; not ConnectionPool.wrap on Spinel
     ("redis", GemFate::Modeled), // analyze/registry/redis.rbs + runtime/gems/redis: redis-rb 5's client, pipelines, transactions and pub/sub; no Sentinel, cluster, streams or TLS on Spinel
+    ("redis-namespace", GemFate::Modeled), // analyze/registry/redis_namespace.rbs + runtime/gems/redis/namespace.rb: 1.11's Redis::Namespace over a client or another namespace; not over a ConnectionPool on Spinel
     ("rails_pulse", GemFate::Modeled), // runtime/gems/rails_pulse: remote-mode request/operation/heartbeat batching on Spinel
     ("representable", GemFate::Modeled), // ingest/representable: Decorator + JSON, property/collection subset
     ("rest-client", GemFate::Modeled), // catalog/gems: RestClient; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target

@@ -452,7 +452,9 @@ class Routing(unittest.TestCase):
             "runtime/spinel/sidekiq/redis_cable.rb",
             "tests/redis_cable_live/driver.rb",
             "runtime/gems/redis/redis.rb",
+            "runtime/gems/connection_pool/connection_pool.rb",
             "tests/redis_forms.rb",
+            "tests/redis_namespace_forms.rb",
         ]:
             with self.subTest(path=path):
                 plan = ci.select([path])

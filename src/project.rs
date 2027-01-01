@@ -17848,7 +17848,7 @@ fn apply_runtime_gem_wiring(
     // test table had to exclude `test_helper.rb` to avoid.
     // `config/initializers.rb` is the app's boot program, not the runtime: a gem it calls (`WebAuthn.configure`) is one the app loads.
     let app_body_has = |found: &dyn Fn(&str) -> bool| {
-        files.iter().any(|(p, c)| (p.starts_with("app/") || p == "config/initializers.rb") && p.ends_with(".rb") && found(c))
+        files.iter().any(|(p, c)| (p.starts_with("app/") || matches!(p.as_str(), "config/initializers.rb" | "db/seeds.rb")) && p.ends_with(".rb") && found(c))
     };
     let mut needed: Vec<&str> = Vec::new();
     for (marker, gem) in compiler_runtime_gems() {
@@ -19904,6 +19904,11 @@ module ActionMailer\n  module Delivery\n    def self.deliver(method, mail, smtp_
 const ACTION_MAILER_DELIVERY_STUB_RBS: &str = "module ActionMailer\n  module Delivery\n\
     def self.deliver: (Symbol method, Message mail, Hash[Symbol, untyped] smtp_settings) -> bot\n  end\nend\n";
 
+/// The app's own module of a gem's name, which the port's class could not be loaded beside.
+fn declares_module(files: &[(String, String)], name: &str) -> bool {
+    files.iter().any(|(p, c)| !p.starts_with("runtime/") && p.ends_with(".rb") && c.lines().any(|line| line.strip_prefix("module ") == Some(name)))
+}
+
 fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, String> {
     use crate::det::HashSet;
 
@@ -20195,7 +20200,8 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
     // The app's own `Redis`, in redis-rb's forms, over the same package.
     let names_redis = files
         .iter()
-        .any(|(p, c)| ["app/", "lib/", "config/", "db/", "test/"].iter().any(|dir| p.starts_with(dir)) && p.ends_with(".rb") && names_constant(c, "Redis"));
+        .any(|(p, c)| ["app/", "lib/", "config/", "db/", "test/"].iter().any(|dir| p.starts_with(dir)) && p.ends_with(".rb") && names_constant(c, "Redis"))
+        && !declares_module(&files, "Redis");
     if names_redis {
         crate::runtime_files::walk_into("runtime/gems/redis", "runtime/gems/redis/", &mut files)?;
         let (_, active_record) = files
@@ -20203,6 +20209,24 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
             .find(|(p, _)| p == "runtime/active_record.rb")
             .ok_or("spin_shape: the app names Redis but runtime/active_record.rb is not in the spinel file set")?;
         active_record.push_str("require_relative \"gems/redis/redis\"\n");
+        if files.iter().any(|(p, c)| !p.starts_with("runtime/") && p.ends_with(".rb") && c.contains("Redis::Namespace")) {
+            let (_, active_record) = files.iter_mut().find(|(p, _)| p == "runtime/active_record.rb").expect("found above");
+            active_record.push_str("require_relative \"gems/redis/namespace\"\n");
+        } else {
+            files.retain(|(p, _)| p != "runtime/gems/redis/namespace.rb");
+        }
+    }
+    let names_pool = files
+        .iter()
+        .any(|(p, c)| ["app/", "lib/", "config/", "db/", "test/"].iter().any(|dir| p.starts_with(dir)) && p.ends_with(".rb") && names_constant(c, "ConnectionPool"))
+        && !declares_module(&files, "ConnectionPool");
+    if names_pool {
+        crate::runtime_files::walk_into("runtime/gems/connection_pool", "runtime/gems/connection_pool/", &mut files)?;
+        let (_, active_record) = files
+            .iter_mut()
+            .find(|(p, _)| p == "runtime/active_record.rb")
+            .ok_or("spin_shape: the app names ConnectionPool but runtime/active_record.rb is not in the spinel file set")?;
+        active_record.push_str("require \"timeout\"\nrequire_relative \"gems/connection_pool/connection_pool\"\n");
     }
     if needs_redis {
         let client = crate::runtime_files::read_to_string(SIDEKIQ_REDIS_CLIENT)?;
