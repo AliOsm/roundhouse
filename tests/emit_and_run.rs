@@ -911,6 +911,8 @@ mod controller_sibling_classes;
 mod concern_rescue_from;
 #[path = "emit_and_run/i18n_locales.rs"]
 mod i18n_locales;
+#[path = "emit_and_run/i18n_raise.rs"]
+mod i18n_raise;
 #[path = "emit_and_run/i18n_runtime.rs"]
 mod i18n_runtime;
 #[path = "emit_and_run/i18n_runtime_keys.rs"]
