@@ -132,6 +132,10 @@ const CONTROLLER: &str = r##"class NotesController < ApplicationController
   def default_params
     params.require(:note).permit(:title).reverse_merge(state: "draft")
   end
+
+  def merged_params
+    params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7)
+  end
 end
 "##;
 
@@ -297,6 +301,135 @@ fn every_value_is_evaluated_and_assigned_where_the_params_are_asked_for_a_key() 
     );
 }
 
+/// What follows a `reverse_merge`. The next merge answers a Hash of String
+/// keys, on which `except(:user_id)` removed nothing, and the params object
+/// had no `compact`.
+#[test]
+fn the_steps_after_a_reverse_merge_are_taken_in_order() {
+    answers_as_rails(
+        r#"  def merged_and_removed = show(Note.new(params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7).except(:user_id)))
+
+  def sliced = show(Note.new(params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7).slice(:title, :user_id)))
+
+  def defaulted_twice = show(Note.new(params.require(:note).permit(:title).reverse_merge(state: "d").reverse_merge(state: "e", user_id: 1).except(:title)))
+
+  def defaulted_and_replaced = show(Note.new(params.require(:note).permit(:title).reverse_merge(user_id: tick, title: "d").merge(user_id: tick + 5)))
+
+  def default_compacted = show(Note.new(params.require(:note).permit(:title).reverse_merge(state: "d", user_id: nil).compact))
+
+  def nil_compacted_after_a_default = show(Note.new(params.require(:note).permit(:title).merge(state: nil).reverse_merge(user_id: 1, state: "d").compact))
+
+  def defaulted_after_the_nil_is_gone
+    show(Note.new(params.require(:note).permit(:title).merge(title: nil).reverse_merge(user_id: 1).compact.reverse_merge(title: "d", user_id: 2)))
+  end
+
+  def updated_after_a_default
+    note = Note.create!(title: "Old", user_id: 1)
+    note.update!(params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7).except(:user_id))
+    show(note)
+  end
+
+  def read_like_a_hash
+    given = params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7)
+    render plain: [given["title"], given["user_id"], given.keys.size].inspect
+  end
+
+  def compacted_after_a_filter = show(Note.new(params.require(:note).permit(:title, :ip).except(:ip).compact))
+
+  def removed_from_a_helper = show(Note.new(default_params.reverse_merge(user_id: 1).except("state")))
+
+  def removed_from_a_merged_helper = show(Note.new(merged_params.except(:user_id)))
+
+  def removed_from_a_local
+    given = params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7)
+    show(Note.new(given.except(:user_id)))
+  end
+
+  def removed_from_a_local_in_place
+    given = params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7)
+    given = given.except(:user_id)
+    show(Note.new(given))
+  end
+
+  def removed_after_a_compact
+    given = params.require(:note).permit(:title).reverse_merge(state: "d").reverse_merge(user_id: 1).compact
+    show(Note.new(given.except(:user_id)))
+  end
+
+  def removed_from_a_helper_in_a_local
+    given = merged_params
+    show(Note.new(given.except(:user_id)))
+  end
+
+  def removed_from_two_merges_in_a_local
+    given = params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7).merge(ip: "i")
+    show(Note.new(given.except(:user_id, :ip)))
+  end
+
+  def sliced_the_last_merge = show(Note.new(params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7).merge(user_id: 8).slice(:title, :user_id)))
+
+  def sliced_over_the_client
+    given = params.require(:note).permit(:title, :user_id).reverse_merge(ip: "x").merge(state: "open").merge(user_id: 7).slice(:title, :user_id)
+    show(Note.new(given))
+  end
+
+  def sliced_a_nil_over_the_client
+    given = params.require(:note).permit(:title, :user_id).reverse_merge(state: "d").merge(ip: "i").merge(user_id: nil).slice(:user_id, :title)
+    show(Note.new(given.compact))
+  end
+
+  def sliced_after_a_write
+    given = params.require(:note).permit(:title).reverse_merge(state: "d").merge(user_id: 7)
+    given[:user_id] = nil
+    show(Note.new(given.slice(:user_id)))
+  end
+
+  def sliced_a_losing_default = show(Note.new(params.require(:note).permit(:title).reverse_merge(ip: "i").reverse_merge(title: "e", user_id: 1).slice("title", :user_id)))
+
+  # A plain Hash in Rails too: the Symbol does not name the request's key.
+  def merged_into_a_hash = show(Note.new({ state: "d" }.merge(params.require(:note).permit(:title, :user_id)).merge(ip: "z").except(:user_id)))
+
+  def asked_after_a_default
+    given = params.require(:note).permit(:title).reverse_merge(state: "d", ip: nil).merge(user_id: 7).compact.reverse_merge(user_id: 1, ip: "i")
+    given.key?(:ip)
+    show(Note.new(given))
+  end
+
+  def asked_for_a_dropped_key
+    given = params.require(:note).permit(:title).merge(state: nil).reverse_merge(ip: "i", state: "d").compact
+    render plain: [given.key?(:title), given.key?(:state), given.key?(:ip)].inspect
+  end
+"#,
+        &[
+            ("merged_and_removed", r#"["T", "d", nil, nil]"#),
+            ("sliced", r#"["T", nil, 7, nil]"#),
+            ("defaulted_twice", r#"[nil, "d", 1, nil]"#),
+            ("defaulted_and_replaced", r#"["T", nil, 7, nil]"#),
+            ("default_compacted", r#"["T", "d", nil, nil]"#),
+            ("nil_compacted_after_a_default", r#"["T", nil, 1, nil]"#),
+            ("defaulted_after_the_nil_is_gone", r#"["d", nil, 1, nil]"#),
+            ("updated_after_a_default", r#"["T", "d", 1, nil]"#),
+            ("read_like_a_hash", r#"["T", 7, 3]"#),
+            ("compacted_after_a_filter", r#"["T", nil, nil, nil]"#),
+            ("removed_from_a_helper", r#"["T", nil, 1, nil]"#),
+            ("removed_from_a_merged_helper", r#"["T", "d", nil, nil]"#),
+            ("removed_from_a_local", r#"["T", "d", nil, nil]"#),
+            ("removed_from_a_local_in_place", r#"["T", "d", nil, nil]"#),
+            ("removed_after_a_compact", r#"["T", "d", nil, nil]"#),
+            ("removed_from_a_helper_in_a_local", r#"["T", "d", nil, nil]"#),
+            ("removed_from_two_merges_in_a_local", r#"["T", "d", nil, nil]"#),
+            ("sliced_the_last_merge", r#"["T", nil, 8, nil]"#),
+            ("sliced_over_the_client", r#"["T", nil, 7, nil]"#),
+            ("sliced_a_nil_over_the_client", r#"["T", nil, nil, nil]"#),
+            ("sliced_after_a_write", "[nil, nil, nil, nil]"),
+            ("sliced_a_losing_default", r#"["T", nil, 1, nil]"#),
+            ("merged_into_a_hash", r#"["T", "d", 99, "z"]"#),
+            ("asked_after_a_default", r#"["T", "d", 7, "i"]"#),
+            ("asked_for_a_dropped_key", "[true, false, true]"),
+        ],
+    );
+}
+
 /// A date the action writes or merges over the parts of a date select is not
 /// read as parts. Rails assigns the parts last (`2024-05-06`), which is not
 /// modeled: the server's date stays. The parts written back over themselves
@@ -388,7 +521,8 @@ fn a_value_written_over_the_parts_of_a_date_select_is_kept() {
 
 /// On Spinel only a String counts as sent, so `update!` skipped a number merged
 /// over a permitted key. A date written over the parts of a
-/// date select is kept there too, where Rails takes the parts.
+/// date select is kept there too, where Rails takes the parts. What follows a
+/// `reverse_merge` is taken there as well.
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn a_number_and_a_date_the_server_gives_are_assigned_on_spinel() {
@@ -414,6 +548,12 @@ fn a_number_and_a_date_the_server_gives_are_assigned_on_spinel() {
     render plain: "#{note.title} #{note.due}"
   end
 
+  def filter
+    removed = Note.new(params.require(:note).permit(:title).reverse_merge(ip: "d").merge(size: 7).except(:size))
+    compacted = Note.new(params.require(:note).permit(:title, :ip).reverse_merge(size: 4).compact)
+    render plain: "#{removed.title} #{removed.ip} #{removed.size.to_i} #{compacted.title} #{compacted.size}"
+  end
+
   private
 
   def note_params
@@ -422,7 +562,7 @@ fn a_number_and_a_date_the_server_gives_are_assigned_on_spinel() {
 end
 "##,
         )
-        .write("config/routes.rb", "Rails.application.routes.draw do\n  post \"/change\", to: \"notes#change\"\n  post \"/date\", to: \"notes#date\"\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  post \"/change\", to: \"notes#change\"\n  post \"/date\", to: \"notes#date\"\n  post \"/filter\", to: \"notes#filter\"\nend\n")
         .run_spinel_with_db(
             r##"
 c = NotesController.new
@@ -433,6 +573,10 @@ c = NotesController.new
 c.params = { "note" => { "title" => "T", "due(1i)" => "2024", "due(2i)" => "5", "due(3i)" => "6" } }
 c.process_action(:date)
 raise "got #{c.response_body}" unless c.response_body == "T 2030-01-02"
+c = NotesController.new
+c.params = { "note" => { "title" => "T", "size" => "3" } }
+c.process_action(:filter)
+raise "got #{c.response_body}" unless c.response_body == "T d 0 T 4"
 puts "assigned"
 "##,
         )

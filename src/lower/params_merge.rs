@@ -63,10 +63,11 @@
 //! the source shape in place and files a residue diagnostic. Emitting a
 //! setter that doesn't exist would trade a named gap for a silent one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use crate::det::HashMap;
 
 use crate::app::App;
+use crate::build_target::BuildTarget;
 use crate::diagnostic::Diagnostic;
 use crate::dialect::{MethodDef, Model};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
@@ -75,21 +76,22 @@ use crate::span::Span;
 use crate::ty::{FnTy, Ty};
 
 use super::controller_to_library::params::{
-    collect_specs, helper_spec_map, model_from_params_name, params_source_class, reverse_merge_class, ParamsSpec,
+    body_tail, collect_specs, helper_spec_map, model_from_params_name, params_source_class, reverse_merge_class, ParamsSpec,
     ParamsSpecs,
 };
 
 /// `(callee class, method, parameter index)`.
 type BindKey = (Symbol, Symbol, usize);
 
-pub fn apply_params_merge_lowering(app: &mut App) -> Vec<Diagnostic> {
+pub fn apply_params_merge_lowering(app: &mut App, target: BuildTarget) -> Vec<Diagnostic> {
     let specs = collect_specs(&app.controllers);
     if specs.iter().next().is_none() {
         return Vec::new();
     }
     // Before the binding scan, and outside its early return: these sites
     // need no binding to prove, because the callee is the runtime's own.
-    convert_attributes_assignments(app, &specs);
+    let ruby = matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel);
+    convert_attributes_assignments(app, &specs, ruby);
     let bindings = scan_bindings(app, &specs);
     if bindings.is_empty() {
         return Vec::new();
@@ -815,7 +817,7 @@ const RUNTIME_ATTRS_SLOTS: &[&str] = &[
     "create_or_find_by!",
 ];
 
-fn convert_attributes_assignments(app: &mut App, specs: &ParamsSpecs) {
+fn convert_attributes_assignments(app: &mut App, specs: &ParamsSpecs, ruby: bool) {
     for controller in &mut app.controllers {
         let actions: Vec<crate::dialect::Action> = controller.actions().cloned().collect();
         let mut helpers: BTreeMap<Symbol, ClassId> = helper_spec_map(&actions, specs)
@@ -839,6 +841,161 @@ fn convert_attributes_assignments(app: &mut App, specs: &ParamsSpecs) {
             };
             convert_attributes_in(&mut action.body, &helpers, specs);
         }
+        if ruby {
+            filter_merged_hashes(controller, &helpers, specs);
+        }
+    }
+}
+
+/// The Hashes a controller merges params into, as Rails' Parameters answer
+/// any of these: `<params>.merge(k: v)` outside the chains that are built as
+/// one params object, with String keys, and `<it>.reverse_merge(k: v)`, whose
+/// keys are both, as ingest writes it `{ k: v }.merge(<it>)`.
+struct MergedHashes<'a> {
+    helpers: &'a BTreeMap<Symbol, ClassId>,
+    specs: &'a ParamsSpecs,
+    /// The controller's methods and the action's locals that hold one.
+    methods: &'a BTreeSet<Symbol>,
+    locals: BTreeSet<Symbol>,
+}
+
+impl MergedHashes<'_> {
+    fn is_params(&self, e: &Expr) -> bool {
+        let e = unfiltered(e);
+        params_source_class(e, self.helpers, self.specs).is_some()
+            // Not `{ k: v }.merge(<permit>)` as the app writes it: a plain Hash in Rails.
+            || e.decisions & crate::expr::REVERSE_MERGE != 0 && reverse_merge_class(e, self.specs).is_some()
+    }
+
+    fn holds(&self, e: &Expr) -> bool {
+        let e = unfiltered(e);
+        match &*e.node {
+            ExprNode::Var { name, .. } => self.locals.contains(name),
+            ExprNode::Send { recv: Some(recv), method, args, .. } if method.as_str() == "merge" && args.len() == 1 => {
+                let merged = |e: &Expr| self.is_params(e) || self.holds(e);
+                let reversed = e.decisions & crate::expr::REVERSE_MERGE != 0;
+                !self.is_params(e) && (merged(recv) || reversed && merged(&args[0]))
+            }
+            ExprNode::Send { recv, method, args, block: None, .. } => {
+                recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+                    && args.is_empty()
+                    && self.methods.contains(method)
+            }
+            _ => false,
+        }
+    }
+
+    /// The keys of `<params>.merge(..)`, and of the merges written on it,
+    /// that stand last as Symbols: those a merge after the first one wrote.
+    /// Every other key is a String. `None` where that is not known: after a
+    /// `reverse_merge`, and for what a local or a method holds.
+    fn symbol_keys(&self, e: &Expr) -> Option<BTreeSet<Symbol>> {
+        let e = unfiltered(e);
+        let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node else { return None };
+        let ("merge", [arg]) = (method.as_str(), args.as_slice()) else { return None };
+        if self.is_params(e) {
+            return None;
+        }
+        if self.is_params(recv) {
+            return Some(BTreeSet::new());
+        }
+        let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
+        let mut keys = self.symbol_keys(recv)?;
+        for (key, _) in entries {
+            let ExprNode::Lit { value: Literal::Sym { value } } = &*key.node else { return None };
+            keys.insert(value.clone());
+        }
+        Some(keys)
+    }
+
+    /// An `except` on such a Hash names each key as a String and as a Symbol,
+    /// a `slice` as the one that holds its value.
+    fn name_keys_as_held(&self, e: &mut Expr) {
+        e.node.for_each_child_mut(&mut |c| self.name_keys_as_held(c));
+        let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *e.node else { return };
+        let symbols = match method.as_str() {
+            "except" if self.holds(recv) => None,
+            "slice" => match self.symbol_keys(recv) {
+                Some(keys) => Some(keys),
+                None => return,
+            },
+            _ => return,
+        };
+        let mut both = Vec::new();
+        for arg in args.iter_mut() {
+            let name = match &*arg.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => value.clone(),
+                ExprNode::Lit { value: Literal::Str { value } } => Symbol::from(value.as_str()),
+                _ => continue,
+            };
+            let mut symbol = Expr::new(arg.span, ExprNode::Lit { value: Literal::Sym { value: name.clone() } });
+            symbol.ty = Some(Ty::Sym);
+            let mut string = Expr::new(arg.span, ExprNode::Lit { value: Literal::Str { value: name.as_str().to_string() } });
+            string.ty = Some(Ty::Str);
+            match &symbols {
+                Some(keys) => *arg = if keys.contains(&name) { symbol } else { string },
+                None => {
+                    *arg = string;
+                    both.push(symbol);
+                }
+            }
+        }
+        args.extend(both);
+    }
+}
+
+/// See [`MergedHashes`].
+fn filter_merged_hashes(
+    controller: &mut crate::dialect::Controller,
+    helpers: &BTreeMap<Symbol, ClassId>,
+    specs: &ParamsSpecs,
+) {
+    let none = BTreeSet::new();
+    let merges = MergedHashes { helpers, specs, methods: &none, locals: BTreeSet::new() };
+    let methods: BTreeSet<Symbol> = controller
+        .actions()
+        .filter(|action| merges.holds(body_tail(&action.body)))
+        .map(|action| action.name.clone())
+        .collect();
+    let merges = MergedHashes { methods: &methods, ..merges };
+    for item in &mut controller.body {
+        let crate::dialect::ControllerBodyItem::Action { action, .. } = item else {
+            continue;
+        };
+        let (mut held, mut other) = (BTreeSet::new(), BTreeSet::new());
+        walk(&action.body, &mut |e| match &*e.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } if merges.holds(value) => {
+                held.insert(name.clone());
+            }
+            // `given = given.except(:k)` leaves it one.
+            ExprNode::Assign { target: LValue::Var { name, .. }, value }
+                if matches!(&*unfiltered(value).node, ExprNode::Var { name: own, .. } if own == name) => {}
+            ExprNode::Assign { target: LValue::Var { name, .. }, .. }
+            | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
+                other.insert(name.clone());
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for target in targets {
+                    if let LValue::Var { name, .. } = target {
+                        other.insert(name.clone());
+                    }
+                }
+            }
+            ExprNode::Lambda { params, .. } => other.extend(params.iter().cloned()),
+            _ => {}
+        });
+        let locals = held.difference(&other).cloned().collect();
+        MergedHashes { helpers, specs, methods: &methods, locals }.name_keys_as_held(&mut action.body);
+    }
+}
+
+/// What a params object is read from, below its filters.
+fn unfiltered(e: &Expr) -> &Expr {
+    match &*e.node {
+        ExprNode::Send { recv: Some(recv), method, .. } if matches!(method.as_str(), "except" | "slice" | "compact") => {
+            unfiltered(recv)
+        }
+        _ => e,
     }
 }
 

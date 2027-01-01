@@ -105,6 +105,9 @@ pub struct ParamsSpec {
     /// Some call site calls `<params>.merge(other)` — synthesize `merge`,
     /// returning a String-keyed Hash combining `to_h` and `other.to_h`.
     pub wants_merge: bool,
+    /// Whether `.compact` is called on the params object rather than on its
+    /// permit, where `rewrite_to_from_raw` handles it (Ruby family).
+    pub wants_compact: bool,
     /// Proven membership calls that require scalar presence and value lookup.
     pub lookup_methods: std::collections::BTreeSet<Symbol>,
     /// Writes and unsupported filters prevent use of the value map.
@@ -1305,6 +1308,7 @@ fn scan_create_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
     let mut to_attrs: Vec<ClassId> = Vec::new();
     let mut as_json: Vec<ClassId> = Vec::new();
     let mut except: Vec<ClassId> = Vec::new();
+    let mut compact: Vec<ClassId> = Vec::new();
     let mut merge: Vec<ClassId> = Vec::new();
     let mut assign: Vec<ClassId> = Vec::new();
     // Read-only for the whole walk; the demand lists are applied
@@ -1341,6 +1345,14 @@ fn scan_create_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 if method.as_str() == "except" {
                     if let Some(class) = sources.class(recv, specs_ro) {
                         except.push(class);
+                    }
+                }
+                if method.as_str() == "compact"
+                    && args.is_empty()
+                    && match_permit_call(recv, specs_ro.strict_dynamic_expect).is_none()
+                {
+                    if let Some(class) = sources.class(recv, specs_ro) {
+                        compact.push(class);
                     }
                 }
                 if method.as_str() == "merge" && args.len() == 1 {
@@ -1422,6 +1434,11 @@ fn scan_create_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
             spec.wants_except = true;
         }
     }
+    for class_id in compact {
+        if let Some(spec) = specs.specs.iter_mut().find(|s| s.class_id == class_id) {
+            spec.wants_compact = true;
+        }
+    }
     for class_id in merge {
         if let Some(spec) = specs.specs.iter_mut().find(|s| s.class_id == class_id) {
             spec.wants_merge = true;
@@ -1483,6 +1500,7 @@ pub fn specs_from_lists(lists: &[(Symbol, Vec<Symbol>)]) -> ParamsSpecs {
                 wants_to_attrs: false,
                 wants_as_json: false,
                 wants_merge: false,
+                wants_compact: false,
                 lookup_methods: Default::default(),
                 lookup_blocked: false,
                 delete_blocked: false,
@@ -1551,6 +1569,7 @@ fn record(
                 wants_to_attrs: false,
                 wants_as_json: false,
                 wants_merge: false,
+                wants_compact: false,
                 lookup_methods: Default::default(),
                 lookup_blocked: false,
                 delete_blocked: false,
@@ -2522,7 +2541,7 @@ pub(crate) fn reverse_merge_class(expr: &Expr, specs: &ParamsSpecs) -> Option<Cl
 
 /// The expression a body returns: the last statement, through nested Seqs
 /// and an explicit `return`.
-pub(super) fn body_tail(body: &Expr) -> &Expr {
+pub(crate) fn body_tail(body: &Expr) -> &Expr {
     match &*body.node {
         ExprNode::Seq { exprs } if !exprs.is_empty() => body_tail(&exprs[exprs.len() - 1]),
         ExprNode::Return { value } => body_tail(value),
@@ -2844,10 +2863,15 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         if spec.wants_to_attrs {
             methods.push(synth_to_attrs(spec));
         }
-        if (spec.wants_except || spec.preserve_nil_index)
+        let compacts = (spec.wants_compact || spec.preserve_nil_index) && spec.ruby_values
+            && !spec.fields.iter().any(|f| matches!(f.as_str(), "compact" | "except"));
+        if (spec.wants_except || spec.preserve_nil_index || compacts)
             && !spec.fields.iter().any(|f| f.as_str() == "except")
         {
             methods.push(synth_except(spec));
+        }
+        if compacts {
+            methods.push(super::params_values::compact_method(spec));
         }
     }
 
@@ -3098,7 +3122,7 @@ fn synth_except(spec: &ParamsSpec) -> MethodDef {
             },
         ));
     }
-    if spec.preserve_nil_index || spec.wants_except {
+    if spec.preserve_nil_index || spec.wants_except || spec.wants_compact {
         let mp_fields = multiparameter_fields_field();
         let mp_unsup = multiparameter_unsupported_field();
         let fields_ty = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
