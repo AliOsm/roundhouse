@@ -297,6 +297,56 @@ copied = Zip::OutputStream.write_buffer do |zos|
 end
 show "copied", Zip::File.open_buffer(copied.string).entries.map { |e| [e.name, e.size] }
 
+# Written twice, over itself, and under a name it has.
+pair = Zip::OutputStream.write_buffer do |zos|
+  zos.put_next_entry("a", nil, nil, Zip::Entry::STORED)
+  zos.write("A")
+  zos.put_next_entry("b", nil, nil, Zip::Entry::STORED)
+  zos.write("B")
+end
+twice = Zip::File.open_buffer(pair.string)
+twice.remove("a")
+first = twice.write_buffer(StringIO.new).string
+second = twice.write_buffer(StringIO.new).string
+show "written twice", [first, second].map { |b| Zip::File.open_buffer(b).read("b") }
+File.binwrite(at("over.zip"), pair.string)
+Zip::File.open(at("over.zip")) { |zip| zip.get_output_stream(zip.get_entry("a")) { |o| o.write("anew") } }
+show "over its own entry", [body(at("over.zip"), "a"), names(at("over.zip"))]
+tagged = Zip::File.open_buffer(pair.string) { |zip| zip.comment = "tag" }
+show "a String's answer", Zip::File.open_buffer(tagged.string).comment
+same = Zip::OutputStream.write_buffer do |zos|
+  zos.put_next_entry("a.txt")
+  zos.write("first")
+  zos.put_next_entry("b.txt")
+  zos.put_next_entry("a.txt")
+  zos.write("last")
+end
+show "a name twice", Zip::File.open_buffer(same.string).entries.map { |e| [e.name, e.size] }
+
+# Archives of other tools: a field of their own, a name in another encoding, ZIP64 though small.
+def hand_made(name, extra, wide)
+  local = [0x04034B50, 20, 0, 0, 0, 0x21, 0x8CDC1683, 1, 1, name.bytesize, 0].pack("VvvvvvVVVvv") + name.b + "x"
+  central = [0x02014B50, 0x0314, 20, 0, 0, 0, 0x21, 0x8CDC1683, 1, 1, name.bytesize, extra.bytesize, 0, 0, 0, 0x81A40000, 0].pack("VvvvvvvVVVvvvvvVV") + name.b + extra.b
+  at = local.bytesize
+  size = central.bytesize
+  out = (local + central).b
+  if wide
+    out << [0x06064B50, 44, 0, 45, 45, 0, 0, 1, 0, 1, 0, size, 0, at, 0].pack("VVVvvVVVVVVVVVV")
+    out << [0x07064B50, 0, at + size, 0, 1].pack("VVVVV")
+    out << [0x06054B50, 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0].pack("VvvvvVVv")
+  else
+    out << [0x06054B50, 0, 0, 1, 1, size, at, 0].pack("VvvvvVVv")
+  end
+  out
+end
+show "ZIP64", Zip::File.open_buffer(hand_made("a", "", true)).read("a")
+legacy = Zip::File.open_buffer(hand_made("caf\xE9.txt".b, "", false))
+show "another encoding", [legacy.entries[0].name.bytes, legacy.read(legacy.entries[0])]
+File.binwrite(at("field.zip"), hand_made("a", [0xCAFE, 3].pack("vv") + "tag", false))
+Zip::File.open(at("field.zip")) { |zip| zip.rename("a", "renamed") }
+show "its field", File.binread(at("field.zip")).include?([0xCAFE, 3].pack("vv") + "tag")
+Zip::File.open(made) { |zip| zip.get_input_stream("a.txt") { |i| show "to a limit", [i.gets(nil, 4), i.gets("\n", 3), i.gets] } }
+
 # Entries made by hand, and their times.
 entry = Zip::Entry.new("x.zip", "by/hand.txt", comment: "mine", time: STAMP)
 show "by hand", [entry.name, entry.comment, entry.size, entry.compression_method, entry.ftype, entry.time.strftime("%F %T"), entry.parent_as_string]

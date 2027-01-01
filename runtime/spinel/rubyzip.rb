@@ -296,11 +296,12 @@ module Zip
       read(length, buffer)
     end
 
-    def gets(separator = "\n", chomp: false)
+    def gets(separator = "\n", limit = nil, chomp: false)
       return nil if eof?
       rest = @data.byteslice(@pos, @data.bytesize - @pos).to_s
       at = separator.nil? ? nil : rest.b.index(separator.b)
       line = at.nil? || separator.nil? ? rest : rest.byteslice(0, at + separator.bytesize).to_s
+      line = line.byteslice(0, limit).to_s if !limit.nil? && line.bytesize > limit
       @pos += line.bytesize
       @lineno += 1
       chomp && !separator.nil? ? line.chomp(separator) : line
@@ -507,6 +508,9 @@ module Zip
       @restore_ownership = false
       # Where its content is: an archive's bytes, a file, or what has been written to it.
       @archive = nil
+      @raw_at = 0
+      @raw_size = 0
+      @raw_method = STORED
       @filepath = nil
       @written = nil
     end
@@ -514,6 +518,10 @@ module Zip
     # As a central directory names it.
     def read_from(archive, method, crc, compressed_size, size, offset, made_by, attributes, flags, date, time, extra, comment)
       @archive = archive
+      # Kept apart from what a write sets: an archive may be written twice.
+      @raw_at = offset
+      @raw_size = compressed_size
+      @raw_method = method
       @compression_method = method
       @compression_level = Zlib::DEFAULT_COMPRESSION
       @crc = crc
@@ -646,6 +654,9 @@ module Zip
     end
 
     def write_to(stream)
+      @dirty = true
+      @archive = nil
+      @filepath = nil
       @written = stream
     end
 
@@ -671,6 +682,8 @@ module Zip
         @time = RoundhouseZipIO.mtime(source)
         @unix_perms = RoundhouseZipIO.mode(source)
       end
+      @archive = nil
+      @written = nil
       @filepath = source
       nil
     end
@@ -773,17 +786,17 @@ module Zip
 
     def raw_content
       archive = @archive.to_s
-      at = @local_header_offset
+      at = @raw_at
       if at < 0 || at + 30 > archive.bytesize || Binary.u32(archive, at) != 0x04034B50
         raise Error, "Zip local header magic not found at location '#{at}'"
       end
       from = at + 30 + Binary.u16(archive, at + 26) + Binary.u16(archive, at + 28)
-      raise Error, "Premature end of file. Not enough data for zip entry local header" if from + @compressed_size > archive.bytesize
-      @compressed_size == 0 ? "" : archive.byteslice(from, @compressed_size).to_s
+      raise Error, "Premature end of file. Not enough data for zip entry local header" if from + @raw_size > archive.bytesize
+      @raw_size == 0 ? "" : archive.byteslice(from, @raw_size).to_s
     end
 
     def stored_method
-      @compression_method
+      @raw_method
     end
 
     def content
@@ -796,8 +809,8 @@ module Zip
       return "" if @archive.nil?
       raise Error, "A password is required to decode this zip file." if encrypted?
       raw = raw_content
-      return raw if @compression_method == STORED
-      raise CompressionMethodError.new(@compression_method) if @compression_method != DEFLATED
+      return raw if @raw_method == STORED
+      raise CompressionMethodError.new(@raw_method) if @raw_method != DEFLATED
       raw.empty? ? "" : Binary.inflate(raw)
     end
 
@@ -835,9 +848,17 @@ module Zip
       end
     end
 
+    # The modification time as it is now, then what else its archive held: not a ZIP64 field, whose sizes are of that archive.
     def local_extra
-      return "".b unless @absolute
       out = +"".b
+      at = 0
+      while at + 4 <= @extra.bytesize
+        id = Binary.u16(@extra, at)
+        length = Binary.u16(@extra, at + 2)
+        out << @extra.byteslice(at, 4 + length).to_s.b unless id == 0x5455 || id == 1
+        at += 4 + length
+      end
+      return out unless @absolute
       out << "UT"
       out << Binary.pack_u16(5)
       out << 1.chr
@@ -871,8 +892,8 @@ module Zip
       zf = new("", create: create, bytes: source.is_a?(String) ? source : source.string)
       return zf unless block_given?
       yield(zf)
-      zf.write_buffer(source) unless source.is_a?(String)
-      source
+      return zf.write_buffer(BufferIO.new(source)) if source.is_a?(String)
+      zf.write_buffer(source)
     end
 
     def self.foreach(path, &block)
@@ -1077,7 +1098,14 @@ module Zip
 
       count = Binary.u16(buf, pos + 10)
       offset = Binary.u32(buf, pos + 16)
-      raise Error, "ZIP64 archives are not supported" if count == 0xFFFF || offset == 0xFFFFFFFF
+      # A ZIP64 locator, just before, names the record that has the wide ones.
+      if pos >= 20 && Binary.u32(buf, pos - 20) == 0x07064B50
+        wide = Binary.u64(buf, pos - 12)
+        if wide + 56 <= pos && Binary.u32(buf, wide) == 0x06064B50
+          count = Binary.u64(buf, wide + 32)
+          offset = Binary.u64(buf, wide + 48)
+        end
+      end
       comment_size = Binary.u16(buf, pos + 20)
       cur = offset
       i = 0
@@ -1090,7 +1118,7 @@ module Zip
         extra_size = Binary.u16(buf, cur + 30)
         note_size = Binary.u16(buf, cur + 32)
         raise Error, "Truncated cdir zip entry header" if cur + 46 + name_size + extra_size + note_size > total
-        name = buf.byteslice(cur + 46, name_size).to_s.dup.force_encoding("UTF-8").tr("\\", "/")
+        name = buf.byteslice(cur + 46, name_size).to_s.b.tr("\\", "/").force_encoding("UTF-8")
         extra = buf.byteslice(cur + 46 + name_size, extra_size).to_s
         note = buf.byteslice(cur + 46 + name_size + extra_size, note_size).to_s.dup.force_encoding("UTF-8")
         stored = Binary.u32(buf, cur + 20)
@@ -1151,9 +1179,8 @@ module Zip
       end
       return if data.empty?
       @create = false
-      found = []
-      @comment = Zip::File.each_entry(data) { |entry| found << entry }
-      @entries = found
+      @entries = []
+      @comment = Zip::File.each_entry(data) { |entry| put(entry) }
       @dirty = false
     end
 
@@ -1269,9 +1296,9 @@ module Zip
       read(length)
     end
 
-    def gets(separator = "\n", chomp: false)
+    def gets(separator = "\n", limit = nil, chomp: false)
       return nil if @closed || @current_stream.nil?
-      @current_stream.gets(separator, chomp: chomp)
+      @current_stream.gets(separator, limit, chomp: chomp)
     end
 
     def readlines(separator = "\n", chomp: false)
@@ -1345,6 +1372,7 @@ module Zip
       @comment = ""
       @offset = 0
       @records = []
+      @names = []
       @current = nil
       @current_chunks = []
       @closed = false
@@ -1452,7 +1480,15 @@ module Zip
         raise Error, "ZIP64 archives (>=4 GiB) are not supported by OutputStream"
       end
       @offset += entry.write_local(@io, @offset, bytes, method, size, crc)
-      @records << entry.central_header
+      header = entry.central_header
+      key = entry.name.chomp("/")
+      at = @names.index(key)
+      if at.nil?
+        @names << key
+        @records << header
+      else
+        @records[at] = header
+      end
     end
 
     def write_central_directory

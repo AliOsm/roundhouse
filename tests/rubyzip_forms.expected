@@ -123,6 +123,14 @@ from an IO: ["given.txt", "to an IO of ours"]
 open_buffer: "kept in memory"
 open_buffer changed: ["in/memory.txt", "more.txt"]
 copied: [["one.txt", 26], ["two.txt", 13], ["three.txt", 1000], ["empty.txt", 0]]
+written twice: ["B", "B"]
+over its own entry: ["anew", ["a", "b"]]
+a String's answer: "tag"
+a name twice: [["a.txt", 4], ["b.txt", 0]]
+ZIP64: "x"
+another encoding: [[99, 97, 102, 233, 46, 116, 120, 116], "x"]
+its field: true
+to a limit: ["text", " of", " a\n"]
 by hand: ["by/hand.txt", "mine", 0, 8, :file, "2024-05-06 07:08:10", "by/"]
 hand: [["by/hand.txt", "mine", "2024-05-06 07:08:10", 7]]
 timed: [["2024-05-06 07:08:10", "640", "noted"]]
