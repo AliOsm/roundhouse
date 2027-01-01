@@ -2041,6 +2041,10 @@ if defined?(ActionView::TestCase)
         !ivars.nil? && ivars[name] == true
       end
 
+      def self.__rh_valid_ivar_reader?(name)
+        name.to_s.match?(/\A[a-zA-Z_][a-zA-Z0-9_]*\z/)
+      end
+
       class TestController < ActionController::Base
         attr_accessor :__rh_test_case
 
@@ -2048,18 +2052,18 @@ if defined?(ActionView::TestCase)
           tc = @__rh_test_case
           if tc && tc.respond_to?(name, true)
             tc.send(name, *args, **kwargs, &block)
-          elsif args.empty? && kwargs.empty? && block.nil? &&
+          elsif name.to_s.end_with?("=") && args.length == 1 && kwargs.empty? && block.nil? &&
+                ActionView::TestCase.__rh_helper_ivar?(name.to_s.delete_suffix("=").to_sym)
+            ivar = :"@#{name.to_s.delete_suffix("=")}"
+            tc.instance_variable_set(ivar, args[0]) if tc
+            instance_variable_set(ivar, args[0])
+          elsif args.empty? && kwargs.empty? && block.nil? && ActionView::TestCase.__rh_valid_ivar_reader?(name) &&
                 ((tc && tc.instance_variable_defined?(:"@#{name}")) || ActionView::TestCase.__rh_helper_ivar?(name))
             if tc && tc.instance_variable_defined?(:"@#{name}")
               tc.instance_variable_get(:"@#{name}")
             else
               instance_variable_get(:"@#{name}")
             end
-          elsif name.to_s.end_with?("=") && args.length == 1 && kwargs.empty? && block.nil? &&
-                ActionView::TestCase.__rh_helper_ivar?(name.to_s.delete_suffix("=").to_sym)
-            ivar = :"@#{name.to_s.delete_suffix("=")}"
-            tc.instance_variable_set(ivar, args[0]) if tc
-            instance_variable_set(ivar, args[0])
           else
             super
           end
@@ -2067,11 +2071,15 @@ if defined?(ActionView::TestCase)
 
         def respond_to_missing?(name, include_private = false)
           tc = @__rh_test_case
-          (tc && tc.respond_to?(name, true)) ||
-            (tc && tc.instance_variable_defined?(:"@#{name}")) ||
-            ActionView::TestCase.__rh_helper_ivar?(name) ||
-            (name.to_s.end_with?("=") && ActionView::TestCase.__rh_helper_ivar?(name.to_s.delete_suffix("=").to_sym)) ||
-            super
+          return true if tc && tc.respond_to?(name, true)
+          if name.to_s.end_with?("=")
+            return true if ActionView::TestCase.__rh_helper_ivar?(name.to_s.delete_suffix("=").to_sym)
+            return super
+          end
+          if ActionView::TestCase.__rh_valid_ivar_reader?(name)
+            return true if (tc && tc.instance_variable_defined?(:"@#{name}")) || ActionView::TestCase.__rh_helper_ivar?(name)
+          end
+          super
         end
       end unless const_defined?(:TestController, false)
 
@@ -2090,28 +2098,32 @@ if defined?(ActionView::TestCase)
           ctrl.define_singleton_method(:method_missing) do |name, *args, **kwargs, &block|
             if test_case.respond_to?(name, true)
               test_case.send(name, *args, **kwargs, &block)
-            elsif args.empty? && kwargs.empty? && block.nil? &&
+            elsif name.to_s.end_with?("=") && args.length == 1 && kwargs.empty? && block.nil? &&
+                  ActionView::TestCase.__rh_helper_ivar?(name.to_s.delete_suffix("=").to_sym)
+              ivar = :"@#{name.to_s.delete_suffix("=")}"
+              test_case.instance_variable_set(ivar, args[0])
+              instance_variable_set(ivar, args[0])
+            elsif args.empty? && kwargs.empty? && block.nil? && ActionView::TestCase.__rh_valid_ivar_reader?(name) &&
                   (test_case.instance_variable_defined?(:"@#{name}") || ActionView::TestCase.__rh_helper_ivar?(name))
               if test_case.instance_variable_defined?(:"@#{name}")
                 test_case.instance_variable_get(:"@#{name}")
               else
                 instance_variable_get(:"@#{name}")
               end
-            elsif name.to_s.end_with?("=") && args.length == 1 && kwargs.empty? && block.nil? &&
-                  ActionView::TestCase.__rh_helper_ivar?(name.to_s.delete_suffix("=").to_sym)
-              ivar = :"@#{name.to_s.delete_suffix("=")}"
-              test_case.instance_variable_set(ivar, args[0])
-              instance_variable_set(ivar, args[0])
             else
               super(name, *args, **kwargs, &block)
             end
           end
           ctrl.define_singleton_method(:respond_to_missing?) do |name, include_private = false|
-            test_case.respond_to?(name, true) ||
-              test_case.instance_variable_defined?(:"@#{name}") ||
-              ActionView::TestCase.__rh_helper_ivar?(name) ||
-              (name.to_s.end_with?("=") && ActionView::TestCase.__rh_helper_ivar?(name.to_s.delete_suffix("=").to_sym)) ||
-              super(name, include_private)
+            return true if test_case.respond_to?(name, true)
+            if name.to_s.end_with?("=")
+              return true if ActionView::TestCase.__rh_helper_ivar?(name.to_s.delete_suffix("=").to_sym)
+              return super(name, include_private)
+            end
+            if ActionView::TestCase.__rh_valid_ivar_reader?(name)
+              return true if test_case.instance_variable_defined?(:"@#{name}") || ActionView::TestCase.__rh_helper_ivar?(name)
+            end
+            super(name, include_private)
           end
         end
       end
@@ -2156,7 +2168,17 @@ module ViewComponent
     end
 
     def has_selector?(selector, **opts)
-      !ViewComponent::TestCase._rh_filter_selector_nodes(@native.css(selector), opts).empty?
+      found = ViewComponent::TestCase._rh_filter_selector_nodes(@native.css(selector), opts).length
+      count, minimum, maximum, between = opts.values_at(:count, :minimum, :maximum, :between)
+      if !count.nil?
+        found == count
+      elsif !between.nil?
+        between.include?(found)
+      elsif !minimum.nil? || !maximum.nil?
+        (minimum.nil? || found >= minimum) && (maximum.nil? || found <= maximum)
+      else
+        found >= 1
+      end
     end
     alias_method :has_css?, :has_selector?
 
@@ -2202,7 +2224,7 @@ module ViewComponent
       class_opt = opts[:class]
 
       nodes.select do |node|
-        if visible == :hidden || visible == false
+        if visible == :hidden
           next false unless _rh_node_hidden?(node)
         elsif visible == :visible || visible == true
           next false if _rh_node_hidden?(node)

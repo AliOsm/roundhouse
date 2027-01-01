@@ -21,9 +21,6 @@ module I18n
     @locale_name: String
     def initialize: (?String locale_name) -> void
     def locale_name: () -> String
-    def locale: () -> Symbol
-    def locale=: ((String | Symbol)? value) -> Symbol
-    def enforce_available_locales: () -> bool
     def default_locale: () -> Symbol
     def available_locales: () -> Array[Symbol]
   end

@@ -1684,12 +1684,40 @@ module I18n
   end unless const_defined?(:RoundhouseBackend, false)
 
   class Config
+    def locale
+      if !@locale_name.to_s.empty?
+        found = I18n.available_named(@locale_name)
+        return found unless found.nil?
+        I18nHost.locale_symbol(@locale_name)
+      else
+        default_locale
+      end
+    end unless method_defined?(:locale)
+
+    def locale=(value)
+      if value.nil?
+        @locale_name = ""
+        I18nHost.set_locale_name("")
+        return default_locale
+      end
+      checked = I18n.checked_locale(value)
+      @locale_name = checked.to_s
+      I18nHost.set_locale_name(@locale_name)
+      checked
+    end unless method_defined?(:locale=)
+
+    def enforce_available_locales
+      I18n.enforce_available_locales
+    end unless method_defined?(:enforce_available_locales)
+
     def backend
-      @backend ||= I18n::RoundhouseBackend.new
+      stored = I18n::Config.instance_variable_get(:@rh_backend)
+      return stored unless stored.nil?
+      I18n::Config.instance_variable_set(:@rh_backend, I18n::RoundhouseBackend.new)
     end unless method_defined?(:backend)
 
     def backend=(value)
-      @backend = value
+      I18n::Config.instance_variable_set(:@rh_backend, value)
     end unless method_defined?(:backend=)
 
     def available_locales_set
@@ -1711,16 +1739,31 @@ module I18n
     end unless method_defined?(:clear_available_locales_set)
 
     def exception_handler
-      @exception_handler ||= (defined?(I18n::ExceptionHandler) ? I18n::ExceptionHandler.new : nil)
+      if I18n::Config.instance_variable_defined?(:@rh_exception_handler)
+        return I18n::Config.instance_variable_get(:@rh_exception_handler)
+      end
+      default = defined?(I18n::ExceptionHandler) ? I18n::ExceptionHandler.new : nil
+      I18n::Config.instance_variable_set(:@rh_exception_handler, default)
     end unless method_defined?(:exception_handler)
 
     def exception_handler=(value)
-      @exception_handler = value
+      I18n::Config.instance_variable_set(:@rh_exception_handler, value)
     end unless method_defined?(:exception_handler=)
 
     def interpolation_patterns
-      @interpolation_patterns ||= [defined?(I18n::DEFAULT_INTERPOLATION_PATTERNS) ? I18n::DEFAULT_INTERPOLATION_PATTERNS : /%\{([^}]+)\}/]
+      stored = I18n::Config.instance_variable_get(:@rh_interpolation_patterns)
+      return stored unless stored.nil?
+      default = if defined?(I18n::DEFAULT_INTERPOLATION_PATTERNS)
+        Array(I18n::DEFAULT_INTERPOLATION_PATTERNS).dup
+      else
+        [/%\{([^}]+)\}/]
+      end
+      I18n::Config.instance_variable_set(:@rh_interpolation_patterns, default)
     end unless method_defined?(:interpolation_patterns)
+
+    def interpolation_patterns=(value)
+      I18n::Config.instance_variable_set(:@rh_interpolation_patterns, value)
+    end unless method_defined?(:interpolation_patterns=)
   end
 end
 

@@ -43,9 +43,7 @@ fn rails_env_setter_and_i18n_config_and_request_format_extension() {
 
   def self.check_i18n_config
     cfg = I18n.config
-    loc = cfg.locale
-    enforce = cfg.enforce_available_locales
-    [loc, enforce, cfg.default_locale]
+    [cfg.default_locale, cfg.available_locales]
   end
 end
 "#,
@@ -56,16 +54,33 @@ end
 prod, staging, restored = RuntimeParityProbe.check_env
 raise "Rails.env= failed: #{[prod, staging, restored].inspect}" unless prod && staging && restored
 
-# 2. I18n::Config#locale, #enforce_available_locales, #backend
-loc, enforce, def_loc = RuntimeParityProbe.check_i18n_config
-raise "I18n::Config failed: #{[loc, enforce, def_loc].inspect}" unless loc == :en && enforce == true && def_loc == :en
+# 2. I18n::Config#locale, #locale=, #enforce_available_locales, #backend persistence, flat interpolation_patterns
+def_loc, avail = RuntimeParityProbe.check_i18n_config
+raise "I18n::Config default_locale failed: #{[def_loc, avail].inspect}" unless def_loc == :en && avail.include?(:en)
+cfg = I18n.config
+raise "I18n::Config#locale failed: #{cfg.locale.inspect}" unless cfg.locale == :en
+raise "I18n::Config#enforce_available_locales failed" unless cfg.enforce_available_locales == true
+cfg.locale = :en
+raise "I18n::Config#locale= failed: #{I18n.locale.inspect}" unless I18n.locale == :en
 translated = I18n.config.backend.translate(:en, "probes.hello", { name: "Ada" })
 raise "I18n.config.backend.translate failed: #{translated.inspect}" unless translated == "Hello Ada"
 raise "I18n.config.available_locales_set failed" unless I18n.config.available_locales_set.include?(:en)
+orig_backend = I18n.config.backend
+custom_backend = Object.new
+I18n.config.backend = custom_backend
+raise "I18n.config.backend= did not persist across I18n.config reads" unless I18n.config.backend.equal?(custom_backend)
+I18n.config.backend = orig_backend
+raise "interpolation_patterns must be flat Regexp array" unless I18n.config.interpolation_patterns.all? { |p| p.is_a?(Regexp) }
 
-# 3. ActionDispatch::Request#format path extension fallback
+# 3. ActionDispatch::Request#format path extension fallback (anchored + below valid Accept)
 png_req = ActionDispatch::Request.for({ "PATH_INFO" => "/assets/sample.png" }, {})
 raise "expected :png, got #{png_req.format.ref.inspect}" unless png_req.format.ref == :png
+trailing_slash_req = ActionDispatch::Request.for({ "PATH_INFO" => "/assets/sample.png/" }, {})
+raise "expected :html for trailing slash, got #{trailing_slash_req.format.ref.inspect}" unless trailing_slash_req.format.ref == :html
+trailing_dot_req = ActionDispatch::Request.for({ "PATH_INFO" => "/assets/sample.png." }, {})
+raise "expected :html for trailing dot, got #{trailing_dot_req.format.ref.inspect}" unless trailing_dot_req.format.ref == :html
+accept_over_ext_req = ActionDispatch::Request.for({ "PATH_INFO" => "/assets/sample.png", "HTTP_ACCEPT" => "application/json" }, {})
+raise "expected Accept :json over .png ext, got #{accept_over_ext_req.format.ref.inspect}" unless accept_over_ext_req.format.ref == :json
 dotted_req = ActionDispatch::Request.for({ "PATH_INFO" => "/users/jane.doe" }, {})
 raise "expected :html for unknown ext, got #{dotted_req.format.ref.inspect}" unless dotted_req.format.ref == :html
 json_req = ActionDispatch::Request.for({ "PATH_INFO" => "/api/items", "HTTP_ACCEPT" => "application/json" }, {})
@@ -149,6 +164,9 @@ class BadgeNoticeHelperTest < ActionView::TestCase
     assert_equal "default-banner", current_banner_label
     @banner_notice = "custom-banner"
     assert_equal "custom-banner", current_banner_label
+    assert_equal false, ActionController::Current.controller.respond_to?(:missing?)
+    assert_equal true, ActionController::Current.controller.respond_to?(:banner_notice=)
+    assert_equal false, ActionController::Current.controller.respond_to?(:unknown_writer=)
     assert_raises(NoMethodError) { ActionController::Current.controller.nonexistent_typo_method }
   end
 end
@@ -162,6 +180,9 @@ class SampleBadgeTest < ViewComponent::TestCase
   test "render_inline and selector assertions" do
     render_inline(SampleBadge.new(label: "Ready", dot: true))
     assert_selector "span.badge.dot", text: "Ready"
+    assert_selector "span.badge.dot", visible: false
+    assert_equal true, page.has_selector?("span.badge.dot", count: 1)
+    assert_equal false, page.has_selector?("span.badge.dot", count: 2)
     assert_no_selector "span.missing"
     assert_text "Ready"
     assert_no_text "Absent"
