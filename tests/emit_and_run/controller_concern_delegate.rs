@@ -68,3 +68,20 @@ fn a_controllers_def_below_its_delegate_wins() {
         .run_test("test/controllers/articles_controller_test.rb")
         .assert_passes();
 }
+
+/// A concern's `included` delegate runs at the `include`: a `def` below it wins, one above it is replaced.
+#[test]
+fn a_controllers_def_wins_over_an_included_delegate_only_from_below() {
+    let own = "  def label(size = 3)\n    \"own \" + size.to_s\n  end\n";
+    for (body, want) in [(format!("  include CardPrinting\n\n{own}"), "own 3, own 4"), (format!("{own}\n  include CardPrinting\n"), "card 3, card 4")] {
+        super::controller_delegate_shapes_app::app()
+            .write(
+                "app/controllers/concerns/card_printing.rb",
+                "module CardPrinting\n  extend ActiveSupport::Concern\n\n  included do\n    delegate :label, :stamp, :fold, to: :printer\n  end\nend\n",
+            )
+            .edit("app/controllers/articles_controller.rb", "  delegate :label, :stamp, :fold, to: :printer\n", &body)
+            .edit("test/controllers/articles_controller_test.rb", "card 3, card 4", want)
+            .run_test("test/controllers/articles_controller_test.rb")
+            .assert_passes();
+    }
+}
