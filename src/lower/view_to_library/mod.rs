@@ -443,7 +443,7 @@ impl<'a> ViewLowerCtx<'a> {
             kept_empty_columns: std::rc::Rc::new(kept_empty_column_names(app)),
             time_columns: std::rc::Rc::new(time_column_names(app)),
             store_readers: std::rc::Rc::new(store_reader_names(app)),
-            partial_form_bindings: partial_form_bindings(&app.views, &app.library_classes),
+            partial_form_bindings: partial_form_bindings_for_app(app),
             i18n: std::rc::Rc::new(crate::i18n::FormI18n::of(app)),
             route_helper_names: std::rc::Rc::new(
                 route_helpers.iter().map(|(n, _, _)| n.clone()).collect(),
@@ -3544,16 +3544,36 @@ pub(crate) struct PartialFormBinding {
     pub(crate) index_local: Option<String>,
 }
 
+fn app_defines_fields_helper(app: &crate::App) -> bool {
+    let fields = Symbol::from("fields");
+    app.helper_method_index.contains_key(&fields)
+        || app.view_visible_controller_methods.contains(&fields)
+}
+
+fn library_defines_fields_helper(library_classes: &[crate::dialect::LibraryClass]) -> bool {
+    library_classes.iter().any(|lc| {
+        lc.is_module
+            && lc.name.0.as_str().ends_with("Helper")
+            && lc.methods().any(|m| m.name.as_str() == "fields")
+    })
+}
+
+pub(crate) fn partial_form_bindings_for_app(
+    app: &crate::App,
+) -> crate::det::HashMap<ViewKey, PartialFormBinding> {
+    partial_form_bindings_and_conflicts(&app.views, &app.library_classes, app_defines_fields_helper(app)).0
+}
+
 pub(crate) fn partial_form_bindings(
     views: &[View],
     library_classes: &[crate::dialect::LibraryClass],
 ) -> crate::det::HashMap<ViewKey, PartialFormBinding> {
-    partial_form_bindings_and_conflicts(views, library_classes).0
+    partial_form_bindings_and_conflicts(views, library_classes, library_defines_fields_helper(library_classes)).0
 }
 
 /// Not left silent: an unbound partial's builder calls and its callers' `f: f` name a local nothing defines.
 pub(crate) fn conflicting_partial_form_bindings(app: &crate::App) -> Vec<crate::diagnostic::Diagnostic> {
-    let (_, poisoned) = partial_form_bindings_and_conflicts(&app.views, &app.library_classes);
+    let (_, poisoned) = partial_form_bindings_and_conflicts(&app.views, &app.library_classes, app_defines_fields_helper(app));
     let stems = PartialStems::of(&app.views);
     let mut out = Vec::new();
     for view in &app.views {
@@ -3577,6 +3597,7 @@ pub(crate) fn conflicting_partial_form_bindings(app: &crate::App) -> Vec<crate::
 fn partial_form_bindings_and_conflicts(
     views: &[View],
     library_classes: &[crate::dialect::LibraryClass],
+    app_defines_fields: bool,
 ) -> (crate::det::HashMap<ViewKey, PartialFormBinding>, crate::det::HashSet<ViewKey>) {
     use crate::det::{HashMap, HashSet};
     let overrides = crate::lower::view::form_builder_overrides_in(library_classes);
@@ -3614,6 +3635,7 @@ fn partial_form_bindings_and_conflicts(
         id_prefix: &str,
         form: &FormScope,
         stems: &PartialStems,
+        app_defines_fields: bool,
         out: &mut Vec<(ViewKey, PartialFormBinding)>,
     ) {
         if let ExprNode::Send { recv: None, method, args, .. } = &*e.node {
@@ -3757,7 +3779,7 @@ fn partial_form_bindings_and_conflicts(
             }
         }
         if let ExprNode::Send { recv, method, block: Some(block), .. } = &*e.node
-            && (method.as_str() == "fields_for" || (recv.is_none() && method.as_str() == "fields"))
+            && (method.as_str() == "fields_for" || (recv.is_none() && method.as_str() == "fields" && !app_defines_fields))
             && let ExprNode::Lambda { params, extra_params, body, .. } = &*block.node
             && extra_params.is_empty()
             && let Some(param) = params.first()
@@ -3773,13 +3795,13 @@ fn partial_form_bindings_and_conflicts(
             };
             // A form's `namespace:` is its builder's, and no other's.
             let id_prefix = if recv.is_some() { id_prefix } else { "" };
-            render_edges(body, own_dir, param.as_str(), &HashSet::default(), id_prefix, &nested, stems, out);
+            render_edges(body, own_dir, param.as_str(), &HashSet::default(), id_prefix, &nested, stems, app_defines_fields, out);
             if param.as_str() == form_param {
                 return;
             }
         }
         e.node.for_each_child(&mut |c| {
-            render_edges(c, own_dir, form_param, record_refs, id_prefix, form, stems, out)
+            render_edges(c, own_dir, form_param, record_refs, id_prefix, form, stems, app_defines_fields, out)
         });
     }
 
@@ -3803,12 +3825,13 @@ fn partial_form_bindings_and_conflicts(
         own_dir: Option<&str>,
         stems: &PartialStems,
         overrides: &crate::det::HashMap<String, crate::det::HashSet<String>>,
+        app_defines_fields: bool,
         out: &mut Vec<(ViewKey, PartialFormBinding)>,
     ) {
         // `fields_for "loan[cards][0]", card do |f|` / `fields :scope, model: card do |f|` outside a form: `render_edges` binds it as it does a form's own.
-        if matches!(&*e.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if matches!(method.as_str(), "fields_for" | "fields")) {
+        if matches!(&*e.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if method.as_str() == "fields_for" || (method.as_str() == "fields" && !app_defines_fields)) {
             let outside = FormScope { model_name: None, model_class: None, scoped: false, recordless: true, builder: None, options: Vec::new(), nested: false };
-            render_edges(e, own_dir, "", &HashSet::default(), "", &outside, stems, out);
+            render_edges(e, own_dir, "", &HashSet::default(), "", &outside, stems, app_defines_fields, out);
             return;
         }
         if let ExprNode::Send { recv: None, method, args, block: Some(block), .. } = &*e.node {
@@ -3894,13 +3917,14 @@ fn partial_form_bindings_and_conflicts(
                             &id_prefix,
                             &scope,
                             stems,
+                            app_defines_fields,
                             out,
                         );
                     }
                 }
             }
         }
-        e.node.for_each_child(&mut |c| seed_scopes(c, own_dir, stems, overrides, out));
+        e.node.for_each_child(&mut |c| seed_scopes(c, own_dir, stems, overrides, app_defines_fields, out));
     }
 
     let stems = PartialStems::of(views);
@@ -3908,7 +3932,7 @@ fn partial_form_bindings_and_conflicts(
     for v in views {
         let (dir, _) = split_view_name(v.name.as_str());
         let own = (!dir.is_empty()).then_some(dir);
-        seed_scopes(&v.body, own, &stems, &overrides, &mut edges);
+        seed_scopes(&v.body, own, &stems, &overrides, app_defines_fields, &mut edges);
     }
 
     let mut out: HashMap<ViewKey, PartialFormBinding> = HashMap::default();
@@ -3968,6 +3992,7 @@ fn partial_form_bindings_and_conflicts(
                     &binding.id_prefix,
                     &FormScope { model_name: Some(binding.model_name.clone()), model_class: binding.model_class.clone(), scoped: binding.scoped, recordless: binding.recordless, builder: binding.builder.clone(), options: binding.builder_options.clone(), nested: false },
                     &stems,
+                    app_defines_fields,
                     &mut next,
                 );
             }
@@ -5845,7 +5870,7 @@ pub(super) fn partial_extras_map(
     let collection_locals = collection_element_locals(&app.views, app);
     let ivar_records = ivar_record_partials(&app.views, &app.controllers, &app.library_classes);
     let request_context = request_context_views(&app.views);
-    let form_bindings = partial_form_bindings(&app.views, &app.library_classes);
+    let form_bindings = partial_form_bindings_for_app(app);
     let mut out: crate::det::HashMap<(String, String), Vec<String>> =
         crate::det::HashMap::default();
     for view in &app.views {

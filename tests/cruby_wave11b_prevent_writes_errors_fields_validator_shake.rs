@@ -170,11 +170,13 @@ end
 <% end %>
 <div class="captured"><%= sections %></div>
 <div class="model-only"><%= fields model: @item do |f| %><%= f.text_field :code %><% end %></div>
+<div class="nil-scope"><%= fields nil, model: @item do |f| %><%= f.text_field :code %><% end %></div>
 <div class="scope-only"><%= fields :filter do |f| %><%= f.text_field :q %><% end %></div>
 <div class="str-block"><%= fields(:inline_str) { |f| "hello <tag>" } %></div>
 <% rh_dropped = 99 %>
 <div class="int-block"><%= fields(:inline_int) { |f| 1 + 1 } %></div>
 <div class="kept-local"><%= rh_dropped %></div>
+<div class="fallback-block"><%= fields :profile do |f| %><% if params[:show].present? %>shown<% end %><% "fallback" %><% end %></div>
 "#,
         )
 }
@@ -265,10 +267,18 @@ raise "expected 200, got #{status}: #{html}" unless status == 200
 raise "missing profile[code] in captured fields: #{html}" unless html.include?('name="profile[code]"') && html.include?('value="A1"')
 raise "missing profile[note] from partial: #{html}" unless html.include?('name="profile[note]"') && html.include?('value="hello"')
 raise "missing model-only item[code]: #{html}" unless html.include?('name="item[code]"')
+raise "missing nil-scope item[code]: #{html}" unless html.include?('<div class="nil-scope">') && html.split('<div class="nil-scope">', 2).last.include?('name="item[code]"')
 raise "missing scope-only filter[q]: #{html}" unless html.include?('name="filter[q]"')
 raise "missing escaped string-returning fields block: #{html}" unless html.include?('<div class="str-block">hello &lt;tag&gt;</div>')
 raise "non-string fields block should render empty: #{html}" unless html.include?('<div class="int-block"></div>')
 raise "non-string fields block must not clobber local named rh_dropped: #{html}" unless html.include?('<div class="kept-local">99</div>')
+raise "empty template capture in fields must keep fallback return: #{html}" unless html.include?('<div class="fallback-block">fallback</div>')
+
+res_show = Main.dispatch_core({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/items/#{item.id}/edit", "QUERY_STRING" => "show=1" }, "")
+status_show, body_show, _ = res_show
+html_show = body_show.respond_to?(:join) ? body_show.join : body_show.to_s
+raise "expected 200 for show=1, got #{status_show}" unless status_show == 200
+raise "non-empty template capture in fields must not append fallback: #{html_show}" unless html_show.include?('<div class="fallback-block">shown</div>')
 
 puts "wave11b_ok"
 "#,
@@ -466,34 +476,99 @@ fn single_db_prevent_writes_and_standalone_errors_refuse_honestly_off_supported_
         "overridden/non-AR/instance current_preventing_writes should not be refused: {safe_cpw_msgs:#?}"
     );
 
-    // Application-defined `fields` helper yielding a value passed to a partial is not treated as a Rails FormBuilder.
+    // Application-defined `fields` helper yielding a string passed to a partial and calling string methods
+    // must keep the helper's yield type, emit cleanly for `--target ruby`, and not be treated as a Rails FormBuilder.
     let mut helper_fields_tree: HashMap<PathBuf, Vec<u8>> = HashMap::new();
     helper_fields_tree.insert(
         PathBuf::from("db/schema.rb"),
         b"ActiveRecord::Schema.define do\n  create_table \"items\" do |t|\n    t.string \"code\"\n  end\nend\n".to_vec(),
     );
     helper_fields_tree.insert(
-        PathBuf::from("app/helpers/application_helper.rb"),
-        b"module ApplicationHelper\n  def fields(&block)\n    yield \"ok\"\n  end\nend\n".to_vec(),
+        PathBuf::from("app/helpers/boxes_helper.rb"),
+        b"module BoxesHelper\n  def fields\n    content_tag(:p, yield(\"hello\"))\n  end\nend\n".to_vec(),
     );
     helper_fields_tree.insert(
-        PathBuf::from("app/views/items/_badge.html.erb"),
-        b"<span><%= label %></span>\n".to_vec(),
+        PathBuf::from("app/views/items/_cell.html.erb"),
+        b"<p><%= label_text %></p>\n".to_vec(),
     );
     helper_fields_tree.insert(
         PathBuf::from("app/views/items/show.html.erb"),
-        b"<%= fields do |label| %><%= render \"items/badge\", label: label %><% end %>\n".to_vec(),
+        b"<%= fields do |f| %><%= render \"items/cell\", label_text: f.upcase %><% end %>\n".to_vec(),
     );
     let mut hf_app = roundhouse::ingest::ingest_app_from_tree(helper_fields_tree).expect("ingest");
     let mut hf_diags = roundhouse::session::analyze_and_lower(&mut hf_app);
     hf_diags.extend(roundhouse::analyze::diagnose(&hf_app));
-    let hf_msgs: Vec<String> = hf_diags
+    let hf_errors: Vec<String> = hf_diags
         .iter()
-        .filter(|d| d.to_string().contains("FormBuilder"))
+        .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error)
         .map(ToString::to_string)
         .collect();
     assert!(
-        hf_msgs.is_empty(),
-        "app-defined fields helper should not be refused as FormBuilder: {hf_msgs:#?}"
+        hf_errors.is_empty(),
+        "app-defined fields helper yielding String should analyze cleanly without FormBuilder errors: {hf_errors:#?}"
     );
+    let (_emitted_boxes, boxes_errors) = build_app()
+        .write(
+            "app/helpers/boxes_helper.rb",
+            "module BoxesHelper\n  def fields\n    content_tag(:p, yield(\"hello\"))\n  end\nend\n",
+        )
+        .write(
+            "app/views/items/_cell.html.erb",
+            "<p><%= label_text %></p>\n",
+        )
+        .write(
+            "app/views/items/edit.html.erb",
+            "<%= fields do |f| %><%= render \"items/cell\", label_text: f %><% end %>\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        boxes_errors.is_empty(),
+        "app-defined BoxesHelper#fields rendering partial with yielded string must emit cleanly for --target ruby: {boxes_errors:#?}"
+    );
+
+    // Model overriding `self.while_preventing_writes` keeps its own return type instead of adopting the block's type,
+    // and an AR model overriding `self.current_preventing_writes` with `super` still produces a refusal in check mode.
+    let mut override_tree: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+    override_tree.insert(
+        PathBuf::from("db/schema.rb"),
+        b"ActiveRecord::Schema.define do\n  create_table \"items\" do |t|\n    t.string \"code\"\n  end\nend\n".to_vec(),
+    );
+    override_tree.insert(
+        PathBuf::from("app/models/application_record.rb"),
+        b"class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n".to_vec(),
+    );
+    override_tree.insert(
+        PathBuf::from("app/models/item.rb"),
+        b"class Item < ApplicationRecord\n  def self.while_preventing_writes\n    yield\n    \"done\"\n  end\n  def self.use_override\n    while_preventing_writes { 1 }.upcase\n  end\n  def self.current_preventing_writes\n    super\n  end\n  def self.errors\n    new.errors\n  end\n  def self.class_entries\n    [errors.errors, Item.errors.errors]\n  end\nend\n".to_vec(),
+    );
+    let override_base = roundhouse::ingest::ingest_app_from_tree(override_tree).expect("ingest");
+    {
+        let mut app = override_base.clone();
+        let mut diags = roundhouse::session::analyze_and_lower(&mut app);
+        diags.extend(roundhouse::analyze::diagnose(&app));
+        let msgs: Vec<String> = diags.iter().map(ToString::to_string).collect();
+        assert!(
+            !msgs.iter().any(|m| m.contains("upcase")),
+            "overridden while_preventing_writes should keep String return type: {msgs:#?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m.contains("current_preventing_writes")),
+            "super-calling current_preventing_writes override should stay refused in check mode: {msgs:#?}"
+        );
+    }
+    {
+        let mut app = override_base.clone();
+        let mut diags = roundhouse::session::analyze_and_lower_for(&mut app, BuildTarget::Spinel);
+        diags.extend(roundhouse::analyze::diagnose(&app));
+        roundhouse::session::drop_answered_by_target(&app, BuildTarget::Spinel, &mut diags);
+        let msgs: Vec<String> = diags
+            .iter()
+            .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error)
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            msgs.iter().filter(|m| m.contains("ActiveModel::Errors#errors")).count() >= 2,
+            "class-side errors.errors and Item.errors.errors must refuse on Spinel instead of lowering to error_details: {msgs:#?}"
+        );
+    }
 }

@@ -76,9 +76,91 @@ pub fn apply_errors_index_lowering_for(app: &mut App, target: crate::build_targe
         }
     }
     let mut diags = Vec::new();
+    let model_and_lc_names: crate::det::HashSet<String> = app
+        .models
+        .iter()
+        .map(|m| m.name.0.to_string())
+        .chain(app.library_classes.iter().map(|lc| lc.name.0.to_string()))
+        .collect();
+    let rewrite_params = |params: &mut [crate::dialect::Param], self_has: bool, diags: &mut Vec<Diagnostic>| {
+        for p in params {
+            if let Some(default) = &mut p.default {
+                rewrite_body(default, keep_to_a, self_has, &owners, diags);
+            }
+        }
+    };
+    for model in &mut app.models {
+        let model_has = owners.contains(model.name.0.as_str());
+        for item in &mut model.body {
+            match item {
+                crate::dialect::ModelBodyItem::Method { method, .. } => {
+                    let self_has = model_has && method.receiver == crate::dialect::MethodReceiver::Instance;
+                    rewrite_params(&mut method.params, self_has, &mut diags);
+                    rewrite_body(&mut method.body, keep_to_a, self_has, &owners, &mut diags);
+                }
+                crate::dialect::ModelBodyItem::Scope { scope, .. } => {
+                    rewrite_params(&mut scope.params, false, &mut diags);
+                    rewrite_body(&mut scope.body, keep_to_a, false, &owners, &mut diags);
+                }
+                crate::dialect::ModelBodyItem::Callback { callback, .. } => {
+                    if let Some(cond) = &mut callback.condition {
+                        rewrite_body(cond, keep_to_a, model_has, &owners, &mut diags);
+                    }
+                }
+                crate::dialect::ModelBodyItem::Validation { validation, .. } => {
+                    if let Some(cond) = &mut validation.if_cond {
+                        rewrite_body(cond, keep_to_a, model_has, &owners, &mut diags);
+                    }
+                    if let Some(cond) = &mut validation.unless_cond {
+                        rewrite_body(cond, keep_to_a, model_has, &owners, &mut diags);
+                    }
+                    if let Some(message) = &mut validation.message_proc {
+                        rewrite_body(message, keep_to_a, model_has, &owners, &mut diags);
+                    }
+                    for rule in &mut validation.rules {
+                        if let crate::dialect::ValidationRule::Uniqueness { conditions: Some(cond), .. } = rule {
+                            rewrite_body(&mut cond.body, keep_to_a, false, &owners, &mut diags);
+                        }
+                    }
+                }
+                crate::dialect::ModelBodyItem::Unknown { expr, .. } => {
+                    rewrite_body(expr, keep_to_a, false, &owners, &mut diags);
+                }
+                crate::dialect::ModelBodyItem::Association {
+                    assoc: crate::dialect::Association::HasMany { extension, .. },
+                    ..
+                } => {
+                    for m in extension {
+                        rewrite_params(&mut m.params, false, &mut diags);
+                        rewrite_body(&mut m.body, keep_to_a, false, &owners, &mut diags);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for default in model.class_attr_defaults.values_mut() {
+            rewrite_body(default, keep_to_a, false, &owners, &mut diags);
+        }
+    }
+    for lc in &mut app.library_classes {
+        let lc_has = owners.contains(lc.name.0.as_str());
+        for method in lc.methods_mut() {
+            let self_has = lc_has && method.receiver == crate::dialect::MethodReceiver::Instance;
+            rewrite_params(&mut method.params, self_has, &mut diags);
+            rewrite_body(&mut method.body, keep_to_a, self_has, &owners, &mut diags);
+        }
+        for (_name, value) in lc.constants_mut() {
+            rewrite_body(value, keep_to_a, false, &owners, &mut diags);
+        }
+        for statement in lc.ran.held_mut() {
+            rewrite_body(statement, keep_to_a, false, &owners, &mut diags);
+        }
+    }
     super::for_each_owned_hook_body(app, &mut |owner, body| {
-        let self_has = owner.is_some_and(|id| owners.contains(id.0.as_str()));
-        rewrite_body(body, keep_to_a, self_has, &owners, &mut diags);
+        if owner.is_some_and(|id| model_and_lc_names.contains(id.0.as_str())) {
+            return;
+        }
+        rewrite_body(body, keep_to_a, false, &owners, &mut diags);
     });
     super::for_each_test_body(app, &mut |body| rewrite_body(body, keep_to_a, false, &owners, &mut diags));
     for view in &mut app.views {
@@ -231,10 +313,13 @@ fn iterate_details(
     let owner_has_details = |owner: &Option<Expr>| match owner.as_ref() {
         None => self_has_error_details,
         Some(recv) if matches!(&*recv.node, ExprNode::SelfRef) => self_has_error_details,
-        Some(recv) => matches!(
-            recv.ty.as_ref().map(Ty::peel_nilable),
-            Some(Ty::Class { id, .. }) if error_details_owners.contains(id.0.as_str())
-        ),
+        Some(recv) => {
+            recv.decisions & crate::expr::CLASS_OBJECT_VALUE == 0
+                && matches!(
+                    recv.ty.as_ref().map(Ty::peel_nilable),
+                    Some(Ty::Class { id, .. }) if error_details_owners.contains(id.0.as_str())
+                )
+        }
     };
     let ExprNode::Send { recv: Some(reader), method, args, block, .. } = &mut *expr.node else { return };
     if method.as_str() == "errors" && args.is_empty() && block.is_none() {
