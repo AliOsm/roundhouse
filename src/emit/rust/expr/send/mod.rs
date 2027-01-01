@@ -496,6 +496,17 @@ fn emit_send_base(
     //    `external_class_method_param_tys` covers Db today; future
     //    modules add entries as their sites surface.
     let mut recv_s = emit_send_recv(r);
+    // A bare parameter receives the call directly. Its binding must allow
+    // an &mut self borrow even when Ruby never reassigns the local.
+    if let ExprNode::Var { name, .. } = &*r.node
+        && let Some(crate::ty::Ty::Class { id, .. }) = super::param_ty(name.as_str())
+        && super::current_emit_ctx().is_some_and(|ctx| {
+            let class = id.0.as_str().rsplit("::").next().unwrap();
+            ctx.generic_classes.get(class).is_some_and(|info| info.mutating.contains(method))
+        })
+    {
+        super::mark_iter_mut_param(name.as_str());
+    }
     let final_args: Vec<String> = if matches!(&*r.node, ExprNode::SelfRef) {
         let mut out: Vec<String> = args
             .iter()
