@@ -2535,3 +2535,7 @@ mod token_for_include;
 
 #[path = "spinel_toolchain/view_compact_blank.rs"]
 mod view_compact_blank;
+#[path = "support/useragent_version_port_app.rs"]
+mod useragent_version_port_app;
+#[path = "spinel_toolchain/useragent_version_port.rs"]
+mod useragent_version_port;

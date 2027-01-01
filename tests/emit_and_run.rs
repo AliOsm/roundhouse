@@ -26173,6 +26173,10 @@ mod argument_packets;
 mod frozen_hash_int_subscripts;
 #[path = "emit_and_run/enum_constants_required_ignored_lib.rs"]
 mod enum_constants_required_ignored_lib;
+#[path = "support/useragent_version_port_app.rs"]
+mod useragent_version_port_app;
+#[path = "emit_and_run/useragent_version_port.rs"]
+mod useragent_version_port;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
