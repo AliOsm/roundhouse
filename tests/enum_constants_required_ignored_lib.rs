@@ -544,7 +544,6 @@ end
             r#"{extra_req}class Post < ApplicationRecord
   validates :kind, inclusion: {{ in: PostKinds::KINDS }}
   validates :control, inclusion: {{ in: PostKinds::CONTROL }}
-  enum :kind, PostKinds::KINDS.index_with(&:itself)
 end
 "#
         )
@@ -559,10 +558,6 @@ end
     assert!(clean_gaps.is_empty(), "control must fold cleanly: {clean_gaps:#?}");
     assert_eq!(
         inclusion_values(&clean_app, "Post", "kind"),
-        Some(vec!["news".into(), "blog".into()])
-    );
-    assert_eq!(
-        enum_labels(&clean_app, "Post", "kind"),
         Some(vec!["news".into(), "blog".into()])
     );
 
@@ -1189,5 +1184,138 @@ end
             .iter()
             .any(|g| g.contains("validates :code, length:")),
         "expected length validation refusal: {rebound_gaps:#?}"
+    );
+}
+
+/// Regression (Opus review Round 2): an admitted ignored-lib list mutated in
+/// (1) its own ignored-lib file, (2) an Input file (`app/services/mutator.rb`),
+/// or (3) a controller (`app/controllers/widgets_controller.rb`) enters
+/// `foreign_taint` and MUST refuse stale folding in BOTH `validates inclusion:`
+/// AND `enum`, while an untouched sibling constant still folds cleanly.
+#[test]
+fn admitted_ignored_lib_enum_refuses_self_input_and_controller_mutations() {
+    let widget = r#"require "domain/producers"
+
+class Widget < ApplicationRecord
+  validates :language, inclusion: { in: Domain::Producers::VALUES }
+  validates :control, inclusion: { in: Domain::Producers::CONTROL }
+  enum :producer, Domain::Producers::VALUES.index_with(&:itself)
+end
+"#;
+
+    // Positive control: untouched unfrozen list folds in both validation and enum.
+    let (clean_app, clean_gaps) = ingest_tree(&[
+        ("config/application.rb", DOMAIN_APP_CONFIG),
+        ("lib/domain/producers.rb", PRODUCERS_UNFROZEN),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert!(clean_gaps.is_empty(), "control must fold cleanly: {clean_gaps:#?}");
+    assert_eq!(
+        inclusion_values(&clean_app, "Widget", "language"),
+        Some(vec!["alpha".into(), "beta".into()])
+    );
+    assert_eq!(
+        enum_labels(&clean_app, "Widget", "producer"),
+        Some(vec!["alpha".into(), "beta".into()])
+    );
+
+    // 1. Self-mutation inside the admitted ignored-lib file itself.
+    let self_mutated_producers = r#"module Domain
+  module Producers
+    VALUES = %w[alpha beta]
+    VALUES << "gamma"
+    CONTROL = %w[ok].freeze
+  end
+end
+"#;
+    let (self_app, self_gaps) = ingest_tree(&[
+        ("config/application.rb", DOMAIN_APP_CONFIG),
+        ("lib/domain/producers.rb", self_mutated_producers),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert_eq!(
+        inclusion_values(&self_app, "Widget", "language"),
+        None,
+        "self-mutated ignored-lib list must not fold statically"
+    );
+    assert_eq!(
+        enum_labels(&self_app, "Widget", "producer"),
+        None,
+        "self-mutated ignored-lib list must not fold into a stale enum"
+    );
+    assert!(
+        self_gaps.iter().any(|g| g.contains("enum :producer mapping")),
+        "expected enum refusal gap for self-mutation: {self_gaps:#?}"
+    );
+    assert_eq!(
+        inclusion_values(&self_app, "Widget", "control"),
+        Some(vec!["ok".into()]),
+        "clean sibling CONTROL must still fold"
+    );
+
+    // 2. Mutation in an autoloaded Input file (`app/services/mutator.rb`).
+    let mutator_service = r#"class Mutator
+  def self.add_gamma
+    Domain::Producers::VALUES << "gamma"
+  end
+end
+"#;
+    let (input_app, input_gaps) = ingest_tree(&[
+        ("config/application.rb", DOMAIN_APP_CONFIG),
+        ("lib/domain/producers.rb", PRODUCERS_UNFROZEN),
+        ("app/services/mutator.rb", mutator_service),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert_eq!(
+        inclusion_values(&input_app, "Widget", "language"),
+        None,
+        "service-mutated ignored-lib list must not fold statically"
+    );
+    assert_eq!(
+        enum_labels(&input_app, "Widget", "producer"),
+        None,
+        "service-mutated ignored-lib list must not fold into a stale enum"
+    );
+    assert!(
+        input_gaps.iter().any(|g| g.contains("enum :producer mapping")),
+        "expected enum refusal gap for input mutation: {input_gaps:#?}"
+    );
+    assert_eq!(
+        inclusion_values(&input_app, "Widget", "control"),
+        Some(vec!["ok".into()]),
+        "clean sibling CONTROL must still fold"
+    );
+
+    // 3. Direct mutation in a controller (`app/controllers/widgets_controller.rb`).
+    let mutating_controller = r#"class WidgetsController < ApplicationController
+  def create
+    Domain::Producers::VALUES << "gamma"
+  end
+end
+"#;
+    let (ctrl_app, ctrl_gaps) = ingest_tree(&[
+        ("config/application.rb", DOMAIN_APP_CONFIG),
+        ("lib/domain/producers.rb", PRODUCERS_UNFROZEN),
+        ("app/controllers/widgets_controller.rb", mutating_controller),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert_eq!(
+        inclusion_values(&ctrl_app, "Widget", "language"),
+        None,
+        "controller-mutated ignored-lib list must not fold statically"
+    );
+    assert_eq!(
+        enum_labels(&ctrl_app, "Widget", "producer"),
+        None,
+        "controller-mutated ignored-lib list must not fold into a stale enum"
+    );
+    assert!(
+        ctrl_gaps.iter().any(|g| g.contains("enum :producer mapping")),
+        "expected enum refusal gap for controller mutation: {ctrl_gaps:#?}"
+    );
+    assert_eq!(
+        inclusion_values(&ctrl_app, "Widget", "control"),
+        Some(vec!["ok".into()]),
+        "clean sibling CONTROL must still fold"
     );
 }

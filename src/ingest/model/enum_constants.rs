@@ -842,6 +842,7 @@ impl EnumConstants {
         }
         let member = name.rsplit("::").next().unwrap_or(name);
         if self.boot_taint.contains(member)
+            || self.foreign_taint.contains(member)
             || self.non_input_mapping_taint.contains(member)
             || self.qualified_mapping_taint.contains(name)
         {
