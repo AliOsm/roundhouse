@@ -2516,6 +2516,10 @@ mod request_variant;
 mod variant_templates_app;
 #[path = "spinel_toolchain/variant_templates.rs"]
 mod variant_templates;
+#[path = "support/delegated_alias_app.rs"]
+mod delegated_alias_app;
+#[path = "spinel_toolchain/delegated_alias.rs"]
+mod delegated_alias;
 #[path = "support/reopened_mixins_app.rs"]
 mod reopened_mixins_app;
 #[path = "spinel_toolchain/reopened_mixins.rs"]

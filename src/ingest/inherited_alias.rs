@@ -132,6 +132,7 @@ pub(super) fn settle(app: &mut App, held: Vec<Held>) {
                     call.span == *span
                         && alias_call(call).is_some_and(|(receiver, _, from)| {
                             ancestor_method(&candidates, lc, from, receiver, call.span).is_some()
+                                || (receiver == MethodReceiver::Instance && delegated_above(&candidates, lc, from))
                                 || answered_outside_the_app(&candidates, lc, from, receiver)
                         })
                 })
@@ -416,6 +417,56 @@ fn ancestor_method<'a>(
         class = resolved;
     }
     None
+}
+
+/// Whether a superclass of `lc` makes `name` with a `delegate`, which is no method yet when [`settle`] looks.
+fn delegated_above(app: &[&LibraryClass], lc: &LibraryClass, name: &str) -> bool {
+    let mut class = lc.name.0.as_str().to_string();
+    for _ in 0..32 {
+        let Some(written) = named(app, &class).into_iter().filter(|c| !c.is_module).find_map(|c| c.parent.clone()) else { return false };
+        match superclass(app, &class, written.0.as_str()).filter(|resolved| *resolved != class) {
+            Some(resolved) => class = resolved,
+            None => return false,
+        }
+        if named(app, &class).into_iter().flat_map(|c| c.calls()).any(|call| delegates(call, name)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Does `call` read `delegate :a, to: :b, prefix: …` with `name` among the methods it makes?
+fn delegates(call: &Expr, name: &str) -> bool {
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { return false };
+    if method.as_str() != "delegate" {
+        return false;
+    }
+    let text = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.to_string()),
+        _ => None,
+    };
+    let option = |key: &str| {
+        args.iter().find_map(|arg| match &*arg.node {
+            ExprNode::Hash { entries, .. } => entries.iter().find(|(k, _)| text(k).as_deref() == Some(key)).map(|(_, v)| v),
+            _ => None,
+        })
+    };
+    let prefix = match option("prefix") {
+        None => String::new(),
+        Some(value) => match &*value.node {
+            ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil } => String::new(),
+            ExprNode::Lit { value: Literal::Bool { value: true } } => match option("to").and_then(text) {
+                Some(to) => format!("{to}_"),
+                None => return false,
+            },
+            _ => match text(value) {
+                Some(prefix) => format!("{prefix}_"),
+                None => return false,
+            },
+        },
+    };
+    args.iter().filter_map(text).any(|made| format!("{prefix}{made}") == name)
 }
 
 /// Whether Ruby resolves the alias's original outside the app's classes: a module the class includes defines it, or
