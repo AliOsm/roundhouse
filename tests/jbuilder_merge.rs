@@ -311,7 +311,7 @@ fn jbuilder_merge_bang_of_a_splat_is_refused() {
         .write("app/views/gizmos/index.json.jbuilder", "json.merge!(*@args)\njson.id 1\n")
         .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :gizmos, only: %i[index]\nend\n")
         .emit(roundhouse::project::BuildTarget::Ruby);
-    assert!(errors.is_empty(), "{errors:?}");
+    assert!(errors.len() == 1 && errors[0].contains("jbuilder merge! not supported"), "{errors:?}");
     let view = std::fs::read_to_string(tree.join("app/views/gizmos/index_json.rb")).expect("view emitted");
     assert!(
         view.contains("jbuilder merge! not supported") && !view.contains("merge_hash"),

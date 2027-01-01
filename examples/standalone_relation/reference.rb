@@ -9,6 +9,7 @@ module ActiveRecord
 end
 
 class Article
+  def self.primary_key = "id"
   def self._table_sql = "entries"
   def self._sti_type_names = []
   def self._columns_sql = "id, title, subtitle, published, rank"
@@ -34,7 +35,7 @@ end.enable do
   raise unless missing.to_a.empty?
   raise if missing.first
   rows = root.where("id >= ?", 7)
-  raise unless rows.first
+  raise unless rows.first.start_with?("7|")
   rows.to_a.clear
   raise unless rows.first && rows.to_a.length == 2
   system("sqlite3", "entries.db", "UPDATE entries SET title='edited' WHERE id=7", exception: true)

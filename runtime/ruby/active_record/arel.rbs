@@ -126,6 +126,14 @@ module Arel
       def initialize: (String | Symbol name, Array[String | Arel::Nodes::Node] exprs) -> void
       def to_s: () -> String
     end
+
+    class True < Node
+      def to_s: () -> String
+    end
+
+    class False < Node
+      def to_s: () -> String
+    end
   end
 end
 

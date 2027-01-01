@@ -1996,6 +1996,57 @@ if defined?(ActionView::Base)
   end
 end
 
+module ActionController
+  module Current
+    # Dispatch a controller `helper_method` invoked through `helpers.<name>`
+    # only when the live controller belongs to one of the method's declaring
+    # classes/modules (`ActionController::Base.rh_controller_helper_methods`);
+    # otherwise fall back to `ActionView::ViewHelpers` so a controller-scoped
+    # helper (e.g. `helper_method :sanitize` on ControllerA) does not break
+    # unrelated controllers rendering the same component.
+    def self.dispatch_helper(name, *args, **kwargs, &block)
+      ctrl = controller
+      if ctrl && ctrl.respond_to?(name, true)
+        declarers = defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_controller_helper_methods) ?
+                      ActionController::Base.rh_controller_helper_methods[name.to_s] : nil
+        allowed = if declarers == true
+          true
+        elsif declarers.is_a?(Array)
+          declarers.any? do |entry|
+            if entry.is_a?(String)
+              ctrl.class.ancestors.any? { |a| a.name == entry }
+            elsif entry.is_a?(Module)
+              ctrl.is_a?(entry)
+            else
+              false
+            end
+          end
+        else
+          false
+        end
+        if allowed
+          return kwargs.empty? ? ctrl.send(name, *args, &block) : ctrl.send(name, *args, **kwargs, &block)
+        end
+      end
+      if defined?(ActionController::Base)
+        key = name.to_s
+        owner = ActionController::Base.respond_to?(:rh_helper_method_owners) ? ActionController::Base.rh_helper_method_owners[key] : nil
+        if owner && owner.respond_to?(name)
+          return kwargs.empty? ? owner.public_send(name, *args, &block) : owner.public_send(name, *args, **kwargs, &block)
+        end
+        if ActionController::Base.respond_to?(:rh_helper_modules)
+          ActionController::Base.rh_helper_modules.each do |mod|
+            if mod.respond_to?(name)
+              return kwargs.empty? ? mod.public_send(name, *args, &block) : mod.public_send(name, *args, **kwargs, &block)
+            end
+          end
+        end
+      end
+      kwargs.empty? ? ActionView::ViewHelpers.public_send(name, *args, &block) : ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
+    end
+  end
+end
+
 module ActionView
   class Resolver
   end unless const_defined?(:Resolver, false)

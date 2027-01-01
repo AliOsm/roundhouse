@@ -141,10 +141,8 @@ pub(super) fn specialize(app: &mut App) {
         });
         let declared = variants.iter().any(|&i| {
             app.views[i]
-                .strict_locals
-                .iter()
-                .flatten()
-                .any(|p| shapes.iter().flatten().any(|s| s.name() == Some(&p.name)))
+                .strict_local_names()
+                .any(|n| shapes.iter().flatten().any(|s| s.name() == Some(n)))
         });
         if assigns || declared {
             continue;
@@ -162,12 +160,17 @@ pub(super) fn specialize(app: &mut App) {
                 if let Some(locals) = &mut copy.strict_locals
                     && let Some(at) = locals.iter().position(|p| p.name == local)
                 {
+                    let was_header = copy.header_strict_locals.iter().any(|h| h == &local);
+                    copy.header_strict_locals.retain(|h| h != &local);
                     locals.remove(at);
                     for slot in shape.iter().rev() {
                         if let Some(name) = slot.name()
                             && !locals.iter().any(|p| &p.name == name)
                         {
                             locals.insert(at, Param::keyword(name.clone(), None));
+                            if was_header && !copy.header_strict_locals.iter().any(|h| h == name) {
+                                copy.header_strict_locals.push(name.clone());
+                            }
                         }
                     }
                 }
@@ -280,7 +283,7 @@ fn render_target<'a>(args: &'a [Expr], dir: &str) -> Option<(String, &'a [(Expr,
 }
 
 /// Whether a `render` names `partial` as its first argument or as `partial:`/`layout:`.
-fn names_partial(args: &[Expr], dir: &str, partial: &str) -> bool {
+pub(super) fn names_partial(args: &[Expr], dir: &str, partial: &str) -> bool {
     // The String pieces a target is built from: a literal, or the text and literals of a computed name.
     fn pieces(e: &Expr, out: &mut Vec<String>) {
         match &*e.node {

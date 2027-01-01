@@ -2398,13 +2398,20 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 let classes_for_inner =
                     library::ClassScope::with_extra(&app.library_classes, &extra_inner_classes);
                 for inner in &lowered.inner_classes {
-                    let inner_rb_path = PathBuf::from("test")
-                        .join(format!("{}_inner.rb", test_file_stem(inner.name.0.as_str())));
+                    let inner_stem = format!("{}_inner.rb", test_file_stem(inner.name.0.as_str()));
+                    let inner_rbs_path = PathBuf::from("test").join(&inner_stem);
+                    // Emit the spliced inner class relative to the test file's actual directory
+                    // (`test/models/`, `test/controllers/`, …) so `__dir__` / `SOURCE_FILE_PATH`
+                    // expansions inside spliced test helpers resolve from the enclosing test file.
+                    let inner_rb_path = test_rb_path
+                        .parent()
+                        .unwrap_or(std::path::Path::new("test"))
+                        .join(&inner_stem);
                     let inner_emitted = library::emit_library_class_decl_with_synthesized_in(
                         inner,
                         app,
                         classes_for_inner,
-                        inner_rb_path.clone(),
+                        inner_rb_path,
                         &fixture_siblings,
                     );
                     let stripped = strip_require_headers(&inner_emitted.content);
@@ -2439,7 +2446,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                     // the stand-in's `[]` itself and mis-compiles the
                     // heterogeneous `Integer | String` return as one C
                     // type (matz/spinel#1255).
-                    files.push(library::emit_rbs_sidecar(inner, app, &inner_rb_path));
+                    files.push(library::emit_rbs_sidecar(inner, app, &inner_rbs_path));
                 }
                 // `Bid.prepend(BidHooks)` from the test class body, after
                 // the modules it names: the model keeps them for the run,

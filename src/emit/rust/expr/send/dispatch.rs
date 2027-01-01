@@ -546,12 +546,14 @@ pub(super) fn dispatch_method_by_recv_ty(
             )),
             _ => None,
         },
-        Some(Ty::Hash { .. }) => match method {
+        Some(Ty::Hash { key, .. }) => match method {
             // `key?` / `has_key?` / `include?` all probe key presence.
             "key?" | "has_key?" | "include?" if args.len() == 1 => {
-                // Not the argument as emitted: `name.to_s` emits an owned String, and contains_key takes a borrow, as `delete` below does.
-                let owned_str = matches!(args[0].ty, Some(Ty::Str | Ty::Sym)) && args_s[0].ends_with(".to_string()");
-                let key = if owned_str { format!("&*({})", args_s[0]) } else { args_s[0].clone() };
+                // A loop key can be borrowed or owned when another use stores it.
+                // Reborrow either form, including a clone emitted for a repeated use.
+                let borrow = (key.is_stringish() && matches!(&*args[0].node, ExprNode::Var { .. }))
+                    || (matches!(args[0].ty, Some(Ty::Str | Ty::Sym)) && args_s[0].ends_with(".to_string()"));
+                let key = if borrow { format!("&*({})", args_s[0]) } else { args_s[0].clone() };
                 Some(format!("{recv_s}.contains_key({key})"))
             }
             "empty?" if args.is_empty() => Some(format!("{recv_s}.is_empty()")),

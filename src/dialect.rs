@@ -190,7 +190,8 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub select_aliases: Vec<SelectAlias>,
 
-    /// Spans of the class-body calls `ingest::class_macros` refused and reported itself.
+    /// Spans of the class-body statements another pass answered for: one `ingest::class_macros` refused and reported
+    /// itself, a local `ingest::paperclip` wrote out where it was read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_class_macros: Vec<crate::span::Span>,
 
@@ -3007,12 +3008,26 @@ pub struct View {
     /// Rails strict-locals declaration from a leading `<%# locals:
     /// (comment:, was_merged: false, …) -%>` header, in declaration
     /// order. Each entry is a KEYWORD `Param` — required (`comment:`)
-    /// or defaulted (`was_merged: false`). When present it fixes the
-    /// partial's signature exactly (the render call sites bind by name),
-    /// superseding the convention-inferred record arg + closure. `None`
-    /// for the overwhelmingly common headerless partial/view.
+    /// or defaulted (`was_merged: false`), NEVER including a trailing
+    /// `**kwrest` parameter. When present it fixes the partial's signature
+    /// exactly (the render call sites bind by name), superseding the
+    /// convention-inferred record arg + closure. `None` for the
+    /// overwhelmingly common headerless partial/view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict_locals: Option<Vec<Param>>,
+    /// Trailing `**kwrest` catch-all name from a `<%# locals: (..., **attrs) %>`
+    /// header, if declared. Stored separately from `strict_locals` so named
+    /// locals and keyword-rest capture are never conflated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_kwrest: Option<Symbol>,
+    /// Parse-time header-declared named strict-local names (cloned with
+    /// copies and updated when `form_record_lists` replaces a header local).
+    /// Distinguishes user-declared required locals (which use `.fetch(:name)`
+    /// on Ruby-family `**kwrest` splats) from compiler-injected synthetic
+    /// locals (`_rh_rec`, `yield_body`, `__<f>_object`/`_name`/`_index`,
+    /// `__yieldK_*`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub header_strict_locals: Vec<Symbol>,
     /// Ingested for the analyzer only: a template whose Ruby the type
     /// checks and the IDE should see, but which no emitter renders. No
     /// ingest sets it today (a mailer's `.text.erb` renders, through
@@ -3035,9 +3050,27 @@ pub struct View {
     /// TEXT and goes through the view walker like any other template.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub jbuilder: bool,
+    /// Synthesized by `lower::view_calls` (`stream_calls/_call_*` for controller
+    /// `render turbo_stream:` calls, `test_calls/_call_*` for `ActionView::TestCase`
+    /// helper calls). Real app templates — even if an app has a directory named
+    /// `app/views/stream_calls/` or `app/views/test_calls/` — keep this `false`
+    /// so template HTML-escaping and directory lookup prefixes are never keyed
+    /// off a folder name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synthetic_view_call: bool,
 }
 
 impl View {
+    /// Every local name declared by a `<%# locals: (...) %>` header,
+    /// including a trailing `**kwrest` parameter if present.
+    pub fn strict_local_names(&self) -> impl Iterator<Item = &Symbol> {
+        self.strict_locals
+            .iter()
+            .flatten()
+            .map(|p| &p.name)
+            .chain(self.strict_kwrest.iter())
+    }
+
     /// The other files a template Rails picks by locale renders from:
     /// `ingest::locale_templates` makes `show.en.html.erb` and
     /// `show.de.html.erb` one view, whose body (the default locale's

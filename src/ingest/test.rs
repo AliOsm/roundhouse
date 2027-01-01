@@ -2066,6 +2066,31 @@ fn static_class_body(class: &ruby_prism::ClassNode<'_>) -> bool {
     })
 }
 
+/// The guard `setup(if: …, unless: …) do` runs its block under. Any other argument is refused by name.
+fn setup_condition(call: &ruby_prism::CallNode<'_>, file: &str) -> IngestResult<Option<Expr>> {
+    let refuse = |what: &str| IngestError::Unsupported {
+        file: file.into(),
+        message: format!("test setup not modeled: `{what}` on `setup do … end`"),
+    };
+    let text = |node: &Node<'_>| String::from_utf8_lossy(node.location().as_slice()).into_owned();
+    let mut guard: Option<Expr> = None;
+    for arg in call.arguments().into_iter().flat_map(|a| a.arguments().iter()) {
+        let Some(options) = arg.as_keyword_hash_node() else { return Err(refuse(&text(&arg))) };
+        for element in options.elements().iter() {
+            let assoc = element.as_assoc_node().ok_or_else(|| refuse(&text(&element)))?;
+            let key = assoc.key().as_symbol_node().map(|k| String::from_utf8_lossy(k.unescaped()).into_owned());
+            let Some(option @ ("if" | "unless")) = key.as_deref() else { return Err(refuse(&text(&element))) };
+            let cond = super::model::condition_option(option, &assoc.value(), file).ok_or_else(|| refuse(&text(&element)))?;
+            let cond = if option == "unless" { super::model::negate_condition(cond) } else { cond };
+            guard = Some(match guard.take() {
+                Some(earlier) => super::model::and_condition(earlier, cond),
+                None => cond,
+            });
+        }
+    }
+    Ok(guard)
+}
+
 fn ingest_setup_hoisting(
     stmt: &Node<'_>,
     file: &str,
@@ -2107,7 +2132,19 @@ fn ingest_setup_hoisting(
                     },
                     None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
                 };
-                return Ok(Some(body));
+                // Not the body as written: it is spliced ahead of the test's, where a `next` has no block to leave.
+                let body = super::controller::restructure_next_in_block(&body).unwrap_or_else(|| isolate_callback_next(body));
+                return Ok(Some(match setup_condition(&call, file)? {
+                    Some(cond) => Expr::new(
+                        Span::synthetic(),
+                        ExprNode::If {
+                            cond,
+                            then_branch: body,
+                            else_branch: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
+                        },
+                    ),
+                    None => body,
+                }));
             }
         }
         if call.block().is_none() && call.arguments().is_some() {

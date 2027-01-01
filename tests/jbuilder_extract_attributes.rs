@@ -203,7 +203,7 @@ end
 puts "ALL OK"
 "##
         ))
-        .assert_passes();
+        .assert_runs_reporting("jbuilder ");
 }
 
 /// The same app and requests under Rails itself, with those the emitted app refuses or raises on beside them.
@@ -261,7 +261,7 @@ end
 puts "ALL OK"
 "##
         ))
-        .assert_passes();
+        .assert_runs_reporting("jbuilder ");
 }
 
 /// The record of a run-time `extract!` is evaluated once, before the
@@ -293,7 +293,7 @@ raise "empty array! #{{got.inspect}}" unless got == [200, %([])]
 puts "ALL OK"
 "##
         ))
-        .assert_passes();
+        .assert_runs_reporting("jbuilder ");
 }
 
 /// The unit half: a String name whose `record.<name>` read could not be
@@ -330,7 +330,7 @@ raise "rows #{{probe("/rows").inspect}}" unless probe("/rows") == [200, %([{{"na
 puts "ALL OK"
 "##
         ))
-        .assert_passes();
+        .assert_runs_reporting("jbuilder ");
 }
 
 /// A Hash beside the attribute names that is not `partial:` + `as:`
@@ -351,7 +351,7 @@ raise "partial_list #{{got.inspect}}" unless got == [200, %([{{"name":"alpha","s
 puts "ALL OK"
 "##
         ))
-        .assert_passes();
+        .assert_runs_reporting("jbuilder ");
 }
 
 /// A list of names known at run time keeps `list || []`, which TypeScript has, where only a value that may be one name

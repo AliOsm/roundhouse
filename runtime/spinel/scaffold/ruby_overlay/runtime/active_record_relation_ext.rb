@@ -483,14 +483,14 @@ module ActiveRecord
 
     def find_by(conditions = nil, *args, **kwargs)
       if conditions.is_a?(String) || conditions.is_a?(Array)
-        return where(conditions, *args).limit(1).first
+        return where(conditions, *args).take
       end
       if conditions.nil? && !kwargs.empty?
-        return where(kwargs).limit(1).first
+        return where(kwargs).take
       end
       if conditions.is_a?(Hash)
         conds = kwargs.empty? ? conditions : conditions.merge(kwargs)
-        return where(conds).limit(1).first
+        return where(conds).take
       end
       rh_shared_find_by(conditions)
     end
@@ -1319,6 +1319,10 @@ module ActiveRecord
     alias_method :rh_shared_where_args!, :where_args!
 
     def where_args!(condition, args)
+      if condition.is_a?(Array) && args.empty?
+        return self if condition.empty?
+        condition, *args = condition if condition[0].is_a?(String)
+      end
       resolved = resolve_belongs_to_conditions(condition)
       prev = @__rh_cond_resolved
       @__rh_cond_resolved = true
@@ -1332,6 +1336,10 @@ module ActiveRecord
     alias_method :rh_shared_not, :not
 
     def not(condition = nil, *args)
+      if condition.is_a?(Array) && args.empty?
+        return spawn if condition.empty?
+        condition, *args = condition if condition[0].is_a?(String)
+      end
       rh_shared_not(resolve_belongs_to_conditions(condition), *args)
     end
 
@@ -1341,6 +1349,10 @@ module ActiveRecord
     alias_method :rh_shared_add_condition, :add_condition
 
     def add_condition(condition, args, negate)
+      if condition.is_a?(Array) && args.empty?
+        return false if condition.empty?
+        condition, *args = condition if condition[0].is_a?(String)
+      end
       return rh_shared_add_condition(condition, args, negate) if @__rh_cond_resolved
       resolved = resolve_belongs_to_conditions(condition)
       prev = @__rh_cond_resolved

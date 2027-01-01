@@ -273,7 +273,16 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
     self.__rh_values.each do |key, value|
       values[key.to_sym] = value
     end
-    values
+"#);
+        for (field, kind) in &spec.temporal_fields {
+            source.push_str(&format!(
+                "    values[:{field}] = Params.multiparameter_temporal(self.{slot}.to_s, \"{kind}\") if Params.any_of(self.{parts}, [\"{field}\"])\n",
+                slot = super::params::slot_name(field).as_str(),
+                parts = super::params::multiparameter_fields_field().as_str(),
+                field = field.as_str(),
+            ));
+        }
+        source.push_str(r#"    values
   end
 "#);
         signatures.push_str("  def to_attrs: () -> Hash[Symbol, Roundhouse::ParamValue]\n");

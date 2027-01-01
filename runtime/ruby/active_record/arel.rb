@@ -396,6 +396,18 @@ module Arel
         "#{@name}(#{@exprs.join(", ")})"
       end
     end
+
+    class True < Node
+      def to_s
+        "TRUE"
+      end
+    end
+
+    class False < Node
+      def to_s
+        "FALSE"
+      end
+    end
   end
 end
 

@@ -30,6 +30,7 @@ use super::library_class::{
     classify_class_file_with_siblings, ingest_concern_class_method_spans,
     ingest_concern_filters, ingest_concern_included_redefs,
     ingest_concern_model_items_with_constants, ingest_helper_method_names,
+    ingest_helper_method_names_by_module,
     ingest_library_classes, ingest_library_classes_beside, ingest_nested_library_classes,
     ingest_rails_application_singleton_methods,
 };
@@ -1005,6 +1006,8 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         if dumped { primary_schema_has(&factory_vfs, dir, named_schema.primary.as_ref(), "audits") } else { migrated_schema_has(&factory_vfs, dir, "audits") }
     });
     factory_vfs.files.extend(audits);
+    let rows = super::active_hash::model_files(&factory_vfs, dir, lock.as_ref())?;
+    factory_vfs.files.extend(rows);
     let (alias_vfs, file_alias_uses) = super::file_alias::resolve(&factory_vfs, dir, &app_roots(&factory_vfs, dir, &path_gems));
     let vfs = &alias_vfs;
     let engine_config_libs: Vec<PathBuf> = std::iter::once(dir.join("lib")).chain(path_gems.iter().map(|gem| gem.join("lib"))).collect();
@@ -1678,6 +1681,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         boot_required.iter().chain(&required_lib_files).cloned().collect(),
     ));
     let mut held_aliases: Vec<super::inherited_alias::Held> = Vec::new();
+    let mut pending_lib_helper_methods: Vec<(crate::ident::ClassId, Vec<crate::ident::Symbol>)> = Vec::new();
     for (sub, support_dir, entries) in support_batches {
         let sub = sub.as_str();
         for entry in entries {
@@ -1968,6 +1972,11 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                         app.concern_included_redefs.entry(id).or_default().push(name);
                     }
                     concern_enums.extend(append_concern_items(&mut app, scan, |_| true));
+                    for (declarer, helper_names) in ingest_helper_method_names_by_module(&source) {
+                        if !helper_names.is_empty() {
+                            pending_lib_helper_methods.push((declarer, helper_names));
+                        }
+                    }
                 }
                 Err(err) => record_library_ingest_failure(&mut app, &path_str, &err),
             }
@@ -3012,6 +3021,102 @@ end
         }
     }
     rename_colliding_struct_bases(&mut app, &initializer_defined);
+    // Register `helper_method` declarations from lib/ and source-gem concerns
+    // (such as Pundit::Authorization's `helper_method :policy, :pundit_user`)
+    // only for modules actually included/prepended into at least one controller
+    // (transitively), so unused gem modules never pollute view-visible helpers.
+    if !pending_lib_helper_methods.is_empty() {
+        let known_modules: crate::det::HashSet<String> = app
+            .library_classes
+            .iter()
+            .map(|lc| lc.name.0.as_str().trim_start_matches("::").to_string())
+            .collect();
+        let push_lexical = |owner: &str, included: &str, queue: &mut Vec<String>| {
+            if let Some(rooted) = included.strip_prefix("::") {
+                queue.push(rooted.to_string());
+                return;
+            }
+            let mut scope = owner.trim_start_matches("::");
+            while !scope.is_empty() {
+                let cand = format!("{scope}::{included}");
+                if known_modules.contains(&cand) {
+                    queue.push(cand);
+                    return;
+                }
+                scope = scope.rsplit_once("::").map_or("", |(prefix, _)| prefix);
+            }
+            queue.push(included.to_string());
+        };
+        let controller_names: crate::det::HashSet<String> = app
+            .controllers
+            .iter()
+            .map(|c| c.name.0.as_str().trim_start_matches("::").to_string())
+            .collect();
+        let mut reachable_modules: crate::det::HashSet<String> = Default::default();
+        let mut queue: Vec<String> = Vec::new();
+        for c in &app.controllers {
+            for item in &c.body {
+                if let crate::dialect::ControllerBodyItem::Unknown { expr, .. } = item
+                    && let crate::expr::ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+                    && matches!(method.as_str(), "include" | "prepend")
+                {
+                    for arg in args {
+                        if let crate::expr::ExprNode::Const { path } = &*arg.node {
+                            let joined: String = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+                            if !joined.is_empty() {
+                                push_lexical(c.name.0.as_str(), &joined, &mut queue);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for m in &app.module_mixins {
+            if controller_names.contains(m.target.as_str().trim_start_matches("::")) {
+                queue.push(m.module.as_str().trim_start_matches("::").to_string());
+            }
+        }
+        while let Some(mod_name) = queue.pop() {
+            if !reachable_modules.insert(mod_name.clone()) {
+                continue;
+            }
+            for lc in app
+                .library_classes
+                .iter()
+                .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == mod_name)
+            {
+                for inc in lc.includes() {
+                    push_lexical(lc.name.0.as_str(), inc.0.as_str(), &mut queue);
+                }
+                for call in lc.calls() {
+                    if let crate::expr::ExprNode::Send { recv: None, method, args, .. } = &*call.node
+                        && method.as_str() == "prepend"
+                    {
+                        for arg in args {
+                            if let crate::expr::ExprNode::Const { path } = &*arg.node {
+                                let joined: String = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+                                if !joined.trim_start_matches("::").is_empty() {
+                                    push_lexical(lc.name.0.as_str(), &joined, &mut queue);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for mixin in app
+                .module_mixins
+                .iter()
+                .filter(|m| m.target.as_str().trim_start_matches("::") == mod_name)
+            {
+                queue.push(mixin.module.as_str().trim_start_matches("::").to_string());
+            }
+        }
+        for (declarer, names) in pending_lib_helper_methods {
+            if reachable_modules.contains(declarer.0.as_str().trim_start_matches("::")) {
+                app.declare_helper_methods(names, &[declarer]);
+            }
+        }
+    }
 
     let mut model_files = Vec::new();
     for root in &roots {
@@ -3877,7 +3982,6 @@ end
     app.vite_manifest = super::vite::read_manifest(vfs, dir);
     let vite_digest = app.vite_manifest.as_ref().map(|m| m.digest.clone());
     app.inertia = super::inertia::load_inertia_config(vfs, dir, vite_digest.as_deref())?;
-    app.pagy = super::pagy::load_settings(vfs, dir)?;
 
     // An engine's initializers run at boot as the host's do, and the boot
     // program takes their top-level constant writes
@@ -3897,6 +4001,10 @@ end
             }
         }
     }
+
+    // After engine initializers are registered so any diagnostic span points
+    // to a registered file, and before `sources::snapshot()` below.
+    app.pagy = super::pagy::load_settings(vfs, dir, &path_gems)?;
 
     // A component's sidecar template, whose `call` view_component_templates compiles after the drain.
     for template in component_templates(vfs, &dir.join("app/components")) {
@@ -3925,6 +4033,7 @@ end
         false
     };
     let callbacks = super::after_initialize::read_all(vfs, dir, &app.library_class_files)?;
+    let tag_builder_included_namespaces = super::load_hooks::prepare_turbo_streams_tag_builder(&mut app);
     let sources = std::sync::Arc::new(super::sources::snapshot());
     let const_resolver =
         crate::analyze::ConstResolverTask::start(std::sync::Arc::clone(&sources));
@@ -4179,6 +4288,20 @@ end
     // dropped whole and the method is inferred as before.
     let external_methods: HashSet<_> = app.rbs_signatures.iter()
         .flat_map(|(owner, methods)| methods.keys().map(move |name| (owner.clone(), name.clone()))).collect();
+    // A `sig` in a class-body branch annotates only where the class was
+    // read with its load-time conditionals, from this very file: a model
+    // refuses them, and a refused file holds no class at all, though
+    // another file may open the class. The file must declare the class
+    // itself as a library class: a model file that declares another
+    // class beside the model is read, but not the model's body.
+    let admits_branches: HashSet<crate::ident::ClassId> = app.library_classes.iter()
+        .filter(|class| !class.conditional_definitions.is_empty())
+        .map(|class| class.name.clone())
+        .collect();
+    let read_openings: HashSet<(String, crate::ident::ClassId)> = app.library_class_files.iter()
+        .flat_map(|(path, classes)| classes.iter().map(move |class| (path.clone(), class.clone())))
+        .collect();
+    let mut reads = Vec::new();
     for root in ["app", "lib"] {
         let tree = dir.join(root);
         if !vfs.is_dir(&tree) {
@@ -4187,26 +4310,79 @@ end
         let Ok(entries) = read_rb_files(vfs, &tree) else { continue };
         for entry in entries {
             let Ok(source) = vfs.read(&entry) else { continue };
-            let ((signatures, abstracts), spellings) =
-                crate::rbs::collect_spellings(|| super::sorbet_sig::declarations_for_libraries(&source, Some(&mut receivers)));
-            drop_abstract_stubs(&mut app, &abstracts);
-            for (class_id, methods) in &signatures {
-                let declared = app.rbs_signatures.entry(class_id.clone()).or_default();
-                for (name, ty) in methods {
-                    declared.entry(name.clone()).or_insert_with(|| ty.clone());
+            let (read, spellings) =
+                crate::rbs::collect_spellings(|| super::sorbet_sig::ingest_sorbet_file(&source, Some(&mut receivers)));
+            reads.push((entry.display().to_string(), read, spellings));
+        }
+    }
+    // How many files define each method: a branch's signature holds only
+    // while no other file defines it, since which definition holds then
+    // depends on load order.
+    let mut defining: HashMap<(crate::ident::ClassId, crate::ident::Symbol), usize> = HashMap::default();
+    // And on which sides, across every file: the table keys a signature
+    // by name alone, so a branch's signature for one side would also
+    // type another file's method of that name on the other.
+    let mut sides: HashMap<(crate::ident::ClassId, crate::ident::Symbol), (bool, bool)> = HashMap::default();
+    for (_, read, _) in &reads {
+        for key in &read.defined {
+            *defining.entry(key.clone()).or_default() += 1;
+        }
+        for (key, (instance, singleton)) in &read.sides {
+            let both = sides.entry(key.clone()).or_default();
+            both.0 |= instance;
+            both.1 |= singleton;
+        }
+    }
+    for (path, read, spellings) in reads {
+        let super::sorbet_sig::SorbetDeclarations { mut signatures, abstracts, from_branch, .. } = read;
+        // A signature dropped here leaves the spelling of the one it
+        // would have replaced as it was.
+        let mut dropped: HashSet<(crate::ident::ClassId, crate::ident::Symbol)> = HashSet::default();
+        // A name some file defines on each side keeps no signature at all,
+        // as within one file: a property's or an instance method's would
+        // type another file's class method of that name too.
+        for (owner, methods) in signatures.iter_mut() {
+            methods.retain(|name, _| {
+                let key = (owner.clone(), name.clone());
+                let both = sides.get(&key).is_some_and(|(instance, singleton)| *instance && *singleton);
+                if both {
+                    dropped.insert(key);
                 }
+                !both
+            });
+        }
+        for ((owner, name), branch) in &from_branch {
+            let key = (owner.clone(), name.clone());
+            // Which of two files' definitions holds depends on load order.
+            let shared = defining.get(&key).is_some_and(|files| *files > 1);
+            if shared
+                || !admits_branches.contains(&branch.holder)
+                || !read_openings.contains(&(path.clone(), branch.holder.clone()))
+            {
+                if let Some(methods) = signatures.get_mut(owner) {
+                    methods.remove(name);
+                }
+                dropped.insert(key);
             }
-            // Provenance follows definitions, even when the shared signature
-            // table keeps an earlier seed. Sidecars and façades still win.
-            for (class_id, methods) in spellings {
-                for (name, mut spelled) in methods {
-                    if external_methods.contains(&(class_id.clone(), name.clone())) { continue; }
-                    let current = signatures.get(&class_id).and_then(|m| m.get(&name));
-                    let selected = app.rbs_signatures.get(&class_id).and_then(|m| m.get(&name));
-                    if selected.is_none() { continue; }
-                    if current != selected { spelled.clear(); }
-                    app.rbs_spellings.entry(class_id.clone()).or_default().insert(name, spelled);
-                }
+        }
+        drop_abstract_stubs(&mut app, &abstracts);
+        for (class_id, methods) in &signatures {
+            let declared = app.rbs_signatures.entry(class_id.clone()).or_default();
+            for (name, ty) in methods {
+                declared.entry(name.clone()).or_insert_with(|| ty.clone());
+            }
+        }
+        // Provenance follows definitions, even when the shared signature
+        // table keeps an earlier seed. Sidecars and façades still win.
+        for (class_id, methods) in spellings {
+            for (name, mut spelled) in methods {
+                if external_methods.contains(&(class_id.clone(), name.clone())) { continue; }
+                if dropped.contains(&(class_id.clone(), name.clone())) { continue; }
+                let current = signatures.get(&class_id).and_then(|m| m.get(&name));
+                let selected = app.rbs_signatures.get(&class_id).and_then(|m| m.get(&name));
+                if selected.is_none() { continue; }
+                if current != selected { spelled.clear(); }
+                app.rbs_spellings.entry(class_id.clone()).or_default().insert(name, spelled);
             }
         }
     }
@@ -4251,7 +4427,13 @@ end
         let name = c.name.0.as_str();
         name.split("::").next().unwrap_or(name).to_string()
     }));
+    callback_constants.extend(tag_builder_included_namespaces);
     let class_evals_taken = keep_initializer_defined(&mut app, dir, &sources, &gem_mounts, initializer_defined, &initializer_mixed_in, class_eval_openings, &callback_constants);
+    // After every library class (app/models, lib/, source gems, and
+    // initializer-defined modules) is in `app.library_classes`, check included
+    // modules for reserved `Turbo::Streams::TagBuilder` overrides and commit
+    // admitted reopens.
+    super::load_hooks::finalize_turbo_streams_tag_builder(&mut app);
     // `self.queue_adapter =` on ApplicationJob (see `App::queue_adapter`).
     apply_application_job_queue_adapter(&mut app);
     // Solid Queue's recurring tasks (`recurring_schedule`), started by the
@@ -4289,6 +4471,7 @@ end
         ));
     }
     super::propshaft::ingest(vfs, dir, &mut app)?;
+    app.jbuilder_defaults = super::jbuilder_defaults::read(vfs, dir)?;
     // The after_initialize callbacks (read before the source snapshot):
     // applied once every library class exists, so a reopen finds its module.
     super::after_initialize::apply(&mut app, callbacks)?;
@@ -4581,6 +4764,7 @@ end
     // The blocks of what an `on_load` hook or another class's body included since.
     super::included_blocks::carry(&mut app, &sources, &const_resolver.for_sources(&sources), &mut carried_blocks);
     class_methods_includes(&mut app, &mut concern_class_method_spans);
+    inline_model_variant_dim_constants(&mut app);
     splice_concerns_into_models(&mut app, &concern_class_method_spans, &hook_include_hops);
     splice_concern_class_methods_into_includers(&mut app, &concern_class_method_spans);
     // After both splices: a concern's `included do self.table_name = compute_…` and the class method it calls are the model's now.
@@ -4677,6 +4861,10 @@ end
     super::impersonates::lower_impersonates(&mut app);
     super::inertia::lower_inertia(&mut app);
     super::vite::lower_vite_tags(&mut app);
+    super::rendered_builder::rewrite(&mut app);
+    super::render_object_locals::rewrite(&mut app);
+    super::collection_counters::rewrite(&mut app);
+    super::whole_local_assigns::expand(&mut app);
     super::form_record_lists::specialize_view_locals(&mut app);
     super::form_record_lists::specialize(&mut app);
     super::view_defs::lower(&mut app);
@@ -4816,6 +5004,7 @@ end
     super::helper_method_delegates::drop_declared(&mut app);
     super::partial_name_locals::expand(&mut app);
     super::formless_fields::stamp(&mut app);
+    super::bare_form_fields::rewrite(&mut app);
     gap_uniqueness_on_polymorphic_attribute(&mut app);
     // After every model and library class: a custom `validates` key is
     // kept only when it names an app `EachValidator`.
@@ -6041,6 +6230,9 @@ fn splice_concerns_into_models_named(
         })
         .filter(|(_, consts)| !consts.is_empty())
         .collect();
+    // All literal 2-element positive-integer dimension constants across
+    // concerns/modules/models, for `inline_variant_dim_constants`.
+    let (variant_dim_consts, variant_dim_namespaces) = collect_variant_dim_constants(app);
 
     let dependencies = concern_dependencies(app, carriers);
     let facts = super::gem_hooks::Facts::of(app);
@@ -6356,6 +6548,7 @@ fn splice_concerns_into_models_named(
                     for item in plain {
                         let mut item = rehome_default_fk(item, id, &model_name);
                         if let ModelBodyItem::Unknown { expr, .. } = &mut item {
+                            inline_variant_dim_constants(expr, id, &variant_dim_consts, &variant_dim_namespaces);
                             qualify_carried_constants(expr, id.0.as_str(), &defined);
                             if let Some(consts) = literals.get(id) {
                                 inline_concern_literals(expr, consts);
@@ -6490,6 +6683,8 @@ fn splice_concerns_into_models_named(
                     facts: &super::gem_hooks::Facts,
                     defined: &crate::det::HashSet<String>,
                     literals: &crate::det::HashMap<crate::ident::ClassId, Vec<(crate::ident::Symbol, crate::expr::Expr)>>,
+                    variant_dim_consts: &VariantDimConstMap,
+                    variant_dim_namespaces: &crate::det::HashSet<String>,
                     spliced: &mut crate::det::HashSet<crate::ident::ClassId>,
                     run_order: &mut Vec<crate::ident::ClassId>,
                     concern_seeded: &mut crate::det::HashSet<crate::ident::Symbol>,
@@ -6516,6 +6711,8 @@ fn splice_concerns_into_models_named(
                                 facts,
                                 defined,
                                 literals,
+                                variant_dim_consts,
+                                variant_dim_namespaces,
                                 spliced,
                                 run_order,
                                 concern_seeded,
@@ -6613,6 +6810,7 @@ fn splice_concerns_into_models_named(
                     for (pos, raw_item) in ordered.iter().enumerate() {
                         let mut item = rehome_default_fk(raw_item, id, model_name);
                         if let ModelBodyItem::Unknown { expr, .. } = &mut item {
+                            inline_variant_dim_constants(expr, id, variant_dim_consts, variant_dim_namespaces);
                             qualify_carried_constants(expr, id.0.as_str(), defined);
                             if let Some(consts) = literals.get(id) {
                                 inline_concern_literals(expr, consts);
@@ -6739,6 +6937,8 @@ fn splice_concerns_into_models_named(
                                 facts,
                                 defined,
                                 literals,
+                                variant_dim_consts,
+                                variant_dim_namespaces,
                                 spliced,
                                 run_order,
                                 concern_seeded,
@@ -6783,6 +6983,8 @@ fn splice_concerns_into_models_named(
                                 facts,
                                 defined,
                                 literals,
+                                variant_dim_consts,
+                                variant_dim_namespaces,
                                 spliced,
                                 run_order,
                                 concern_seeded,
@@ -6809,6 +7011,8 @@ fn splice_concerns_into_models_named(
                         &facts,
                         &defined,
                         &literals,
+                        &variant_dim_consts,
+                        &variant_dim_namespaces,
                         &mut spliced,
                         &mut run_order,
                         &mut concern_seeded,
@@ -7034,6 +7238,219 @@ fn inline_concern_literals(
     if let ExprNode::Send { recv: None, args, .. } = &mut *expr.node {
         for arg in args.iter_mut() {
             inline(arg, consts);
+        }
+    }
+}
+
+type VariantDimConstMap =
+    crate::det::HashMap<crate::ident::ClassId, crate::det::HashMap<crate::ident::Symbol, (i64, i64)>>;
+
+/// Unwraps any trailing `.freeze` calls and extracts a 2-element positive
+/// integer literal array (`[1280, 720].freeze` -> `Some((1280, 720))`).
+fn literal_dim_pair(mut expr: &crate::expr::Expr) -> Option<(i64, i64)> {
+    use crate::expr::{ExprNode, Literal};
+    loop {
+        match &*expr.node {
+            ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+                if method.as_str() == "freeze" && args.is_empty() =>
+            {
+                expr = inner;
+            }
+            _ => break,
+        }
+    }
+    let ExprNode::Array { elements, .. } = &*expr.node else { return None };
+    if elements.len() != 2 {
+        return None;
+    }
+    let (
+        ExprNode::Lit { value: Literal::Int { value: w } },
+        ExprNode::Lit { value: Literal::Int { value: h } },
+    ) = (&*elements[0].node, &*elements[1].node)
+    else {
+        return None;
+    };
+    (*w > 0 && *h > 0).then_some((*w, *h))
+}
+
+/// Collects each class/module/model's own 2-int literal dimension constants,
+/// plus the set of all known class/module/model names for ambiguity checks.
+fn collect_variant_dim_constants(app: &App) -> (VariantDimConstMap, crate::det::HashSet<String>) {
+    use crate::dialect::ModelBodyItem;
+    use crate::expr::{ExprNode, LValue};
+
+    let mut consts: VariantDimConstMap = Default::default();
+    let mut namespaces: crate::det::HashSet<String> = Default::default();
+
+    for class in &app.library_classes {
+        namespaces.insert(class.name.0.as_str().to_string());
+        let entry = consts.entry(class.name.clone()).or_default();
+        for (name, value) in class.constants() {
+            if let Some(pair) = literal_dim_pair(value) {
+                entry.insert(name.clone(), pair);
+            } else {
+                entry.remove(name);
+            }
+        }
+    }
+    for model in &app.models {
+        namespaces.insert(model.name.0.as_str().to_string());
+        let entry = consts.entry(model.name.clone()).or_default();
+        for item in &model.body {
+            let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            if let ExprNode::Assign { target: LValue::Const { path }, value } = &*expr.node
+                && let [name] = path.as_slice()
+            {
+                if let Some(pair) = literal_dim_pair(value) {
+                    entry.insert(name.clone(), pair);
+                } else {
+                    entry.remove(name);
+                }
+            }
+        }
+    }
+    consts.retain(|_, map| !map.is_empty());
+    (consts, namespaces)
+}
+
+/// Resolves a constant standing as a variant resize dimension value:
+/// - Bare `CONST` (`path.len() == 1`): checks ONLY `owner`'s own constants.
+/// - Rooted `::A::B::CONST`: exact lookup on `A::B`.
+/// - Relative qualified `A::CONST`: exact lookup on `A` when Rubydex resolved
+///   it (`RESOLVED_MIXIN`), or when `A` does not ambiguously match >1 namespace
+///   suffix in the app.
+fn resolve_variant_dim_const(
+    owner: &crate::ident::ClassId,
+    path: &[crate::ident::Symbol],
+    decisions: u64,
+    dim_consts: &VariantDimConstMap,
+    namespaces: &crate::det::HashSet<String>,
+) -> Option<(i64, i64)> {
+    if path.is_empty() {
+        return None;
+    }
+    if path.len() == 1 {
+        return dim_consts.get(owner)?.get(&path[0]).copied();
+    }
+    if path[0].as_str().is_empty() {
+        if path.len() < 3 {
+            return None;
+        }
+        let ns = path[1..path.len() - 1]
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join("::");
+        let name = &path[path.len() - 1];
+        return dim_consts
+            .get(&crate::ident::ClassId(crate::ident::Symbol::from(ns.as_str())))?
+            .get(name)
+            .copied();
+    }
+    let ns = path[..path.len() - 1]
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join("::");
+    let name = &path[path.len() - 1];
+    if decisions & crate::expr::RESOLVED_MIXIN == 0 {
+        let suffix = format!("::{ns}");
+        let matches = namespaces
+            .iter()
+            .filter(|cand| cand.as_str() == ns || cand.ends_with(&suffix))
+            .count();
+        if matches > 1 {
+            return None;
+        }
+    }
+    dim_consts
+        .get(&crate::ident::ClassId(crate::ident::Symbol::from(ns.as_str())))?
+        .get(name)
+        .copied()
+}
+
+/// Replaces resolved dimension constants inside a `has_one_attached` block's
+/// `attachable.variant` resize options with literal `[w, h]` arrays in-place,
+/// so `claims()`, `unclaimed_calls()`, `attached_variations()`, and
+/// `variations_ruby_source()` all read the exact same resolved AST.
+fn inline_variant_dim_constants(
+    expr: &mut crate::expr::Expr,
+    owner: &crate::ident::ClassId,
+    dim_consts: &VariantDimConstMap,
+    namespaces: &crate::det::HashSet<String>,
+) {
+    use crate::expr::{Expr, ExprNode, Literal};
+    let ExprNode::Send { recv: None, method, block: Some(block), .. } = &mut *expr.node else { return };
+    if method.as_str() != "has_one_attached" {
+        return;
+    }
+    let ExprNode::Lambda { extra_params, params, body, .. } = &mut *block.node else { return };
+    if !extra_params.is_empty() || params.len() != 1 {
+        return;
+    }
+    let attachable = params[0].clone();
+    let inline_stmt = |stmt: &mut Expr| {
+        let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *stmt.node else { return };
+        let ExprNode::Var { name, .. } = &*recv.node else { return };
+        if *name != attachable || method.as_str() != "variant" || args.len() != 2 {
+            return;
+        }
+        let ExprNode::Hash { entries, .. } = &mut *args[1].node else { return };
+        for (k, v) in entries.iter_mut() {
+            let is_resize = matches!(
+                &*k.node,
+                ExprNode::Lit { value: Literal::Sym { value } }
+                    if matches!(value.as_str(), "resize_to_limit" | "resize_to_fit" | "resize_to_fill")
+            );
+            if !is_resize {
+                continue;
+            }
+            let resolved = match &*v.node {
+                ExprNode::Const { path } => {
+                    resolve_variant_dim_const(owner, path, v.decisions, dim_consts, namespaces)
+                }
+                _ => None,
+            };
+            if let Some((w, h)) = resolved {
+                let span = v.span;
+                *v = Expr::new(
+                    span,
+                    ExprNode::Array {
+                        elements: vec![
+                            Expr::new(span, ExprNode::Lit { value: Literal::Int { value: w } }),
+                            Expr::new(span, ExprNode::Lit { value: Literal::Int { value: h } }),
+                        ],
+                        style: Default::default(),
+                    },
+                );
+            }
+        }
+    };
+    match &mut *body.node {
+        ExprNode::Seq { exprs } => {
+            for stmt in exprs.iter_mut() {
+                inline_stmt(stmt);
+            }
+        }
+        _ => inline_stmt(body),
+    }
+}
+
+/// Inline dimension constants in model-owned `has_one_attached` blocks
+/// (before concern splicing so a model's constants never resolve a concern's
+/// spliced block).
+fn inline_model_variant_dim_constants(app: &mut App) {
+    use crate::dialect::ModelBodyItem;
+    let (dim_consts, namespaces) = collect_variant_dim_constants(app);
+    if dim_consts.is_empty() {
+        return;
+    }
+    for model in &mut app.models {
+        let owner = model.name.clone();
+        for item in &mut model.body {
+            if let ModelBodyItem::Unknown { expr, .. } = item {
+                inline_variant_dim_constants(expr, &owner, &dim_consts, &namespaces);
+            }
         }
     }
 }
@@ -10722,12 +11139,28 @@ fn qualify_model_class_method_ar_calls(app: &mut App, resolver: &crate::analyze:
         let qualify = |expr: &mut Expr| {
             fn walk(
                 expr: &mut Expr,
-                recv: &Expr,
+                model_recv: Option<&Expr>,
                 owner: &crate::ident::ClassId,
                 classes: &crate::det::HashMap<crate::ident::ClassId, crate::analyze::ClassInfo>,
                 resolver: &crate::analyze::ConstResolver,
             ) {
-                expr.node.for_each_child_mut(&mut |c| walk(c, recv, owner, classes, resolver));
+                // The receiver and arguments still run on the caller. Inside
+                // the block, leave implicit calls to the analyzer, which can
+                // resolve the new self (including a receiver held in a local).
+                // Explicit model constants still need finder normalization.
+                if let ExprNode::Send { recv: Some(target), method, args, block: Some(block), .. } = &mut *expr.node
+                    && crate::lower::scope_chain::rebinds_self(method.as_str())
+                    && !matches!(&*target.node, ExprNode::SelfRef)
+                    && matches!(&*block.node, ExprNode::Lambda { .. })
+                {
+                    walk(target, model_recv, owner, classes, resolver);
+                    for arg in args {
+                        walk(arg, model_recv, owner, classes, resolver);
+                    }
+                    walk(block, None, owner, classes, resolver);
+                    return;
+                }
+                expr.node.for_each_child_mut(&mut |c| walk(c, model_recv, owner, classes, resolver));
                 // Do this before query classification: a dynamic finder
                 // must consume the caller's threaded relation too.
                 // Only class-object syntax is proven at ingest. Chained
@@ -10741,9 +11174,15 @@ fn qualify_model_class_method_ar_calls(app: &mut App, resolver: &crate::analyze:
                                 _ => false,
                             }));
                 let class_receiver = finder_send && match &mut *expr.node {
+                    ExprNode::Send { recv: slot @ None, .. } if model_recv.is_none() => {
+                        // Later finder normalization needs a typed receiver.
+                        // Let analysis type self in the block's own context.
+                        *slot = Some(Expr::new(expr.span, ExprNode::SelfRef));
+                        false
+                    }
                     ExprNode::Send { recv: None, .. } => true,
                     ExprNode::Send { recv: Some(r), .. } => match &*r.node {
-                        ExprNode::SelfRef => true,
+                        ExprNode::SelfRef => model_recv.is_some(),
                         ExprNode::Const { path } => {
                             // Constant spelling alone is not ownership:
                             // Category inside Forum can name Forum::Category.
@@ -10761,6 +11200,7 @@ fn qualify_model_class_method_ar_calls(app: &mut App, resolver: &crate::analyze:
                 if class_receiver {
                     crate::lower::arel::normalize_dynamic_finder_send(expr, classes, Some(owner), true);
                 }
+                let Some(recv) = model_recv else { return };
                 let ExprNode::Send { recv: r @ None, method, .. } = &mut *expr.node else {
                     return;
                 };
@@ -10776,7 +11216,7 @@ fn qualify_model_class_method_ar_calls(app: &mut App, resolver: &crate::analyze:
                 }
                 *r = Some(qualified);
             }
-            walk(expr, &recv, &model.name, &classes, resolver);
+            walk(expr, Some(&recv), &model.name, &classes, resolver);
         };
         for item in &mut model.body {
             let ModelBodyItem::Method { method, .. } = item else { continue };
@@ -26111,5 +26551,42 @@ mod show_exceptions_tests {
         assert!(method.contains("ENV[\"RESCUE\"]"), "{method}");
         let method = read("  mode = :rescuable\n  config.action_dispatch.show_exceptions = mode\n").unwrap();
         assert!(method.contains("mode = :rescuable"), "{method}");
+    }
+}
+
+#[cfg(test)]
+mod variant_dim_const_tests {
+    use super::{VariantDimConstMap, resolve_variant_dim_const};
+    use crate::ident::{ClassId, Symbol};
+
+    #[test]
+    fn refuses_ambiguous_unresolved_relative_qualified_paths() {
+        let mut consts: VariantDimConstMap = Default::default();
+        consts
+            .entry(ClassId(Symbol::from("Sizes")))
+            .or_default()
+            .insert(Symbol::from("THUMB"), (111, 222));
+        consts
+            .entry(ClassId(Symbol::from("Media::Sizes")))
+            .or_default()
+            .insert(Symbol::from("THUMB"), (320, 180));
+        let mut namespaces = crate::det::HashSet::default();
+        namespaces.insert("Sizes".to_string());
+        namespaces.insert("Media::Sizes".to_string());
+        let owner = ClassId(Symbol::from("Channel"));
+
+        // Unresolved relative `Sizes::THUMB` matches both `Sizes` and `Media::Sizes` -> refused!
+        let rel = [Symbol::from("Sizes"), Symbol::from("THUMB")];
+        assert_eq!(resolve_variant_dim_const(&owner, &rel, 0, &consts, &namespaces), None);
+
+        // Once Rubydex canonicalizes & marks RESOLVED_MIXIN, exact lookup succeeds.
+        assert_eq!(
+            resolve_variant_dim_const(&owner, &rel, crate::expr::RESOLVED_MIXIN, &consts, &namespaces),
+            Some((111, 222))
+        );
+
+        // Explicitly rooted `::Sizes::THUMB` always resolves unambiguously.
+        let rooted = [Symbol::from(""), Symbol::from("Sizes"), Symbol::from("THUMB")];
+        assert_eq!(resolve_variant_dim_const(&owner, &rooted, 0, &consts, &namespaces), Some((111, 222)));
     }
 }

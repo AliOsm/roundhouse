@@ -417,6 +417,9 @@ fn emit_form_inline(
             };
             let mut opts_expr = rewrite_helpers_in_expr(raw_opts, ctx);
             opts_expr.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+            if let ExprNode::Hash { kwargs, .. } = &mut *opts_expr.node {
+                *kwargs = false;
+            }
             let opts_var = Symbol::from(format!("{}_opts_rh", form_param.as_str()));
             let mut out: Vec<Expr> = form_with_entry(ctx).into_iter().collect();
             out.push(Expr::new(
@@ -3353,6 +3356,8 @@ mod tests {
             nested_assigned_locals: Vec::new(),
             arg_name: String::new(),
             resource_dir: String::new(),
+            synthetic_view_call: false,
+            lookup_prefixes: Vec::new(),
             view_name: String::new(),
             accumulator: "io".to_string(),
             form_records: Vec::new(),
@@ -3380,6 +3385,7 @@ mod tests {
             route_helper_names: Default::default(),
             app_helper_names: Default::default(),
             view_context_helpers: Default::default(),
+            custom_turbo_stream_actions: Default::default(),
             direct_route_helpers: Default::default(),
             i18n: Default::default(),
             route_helper_arity: Default::default(),

@@ -275,6 +275,10 @@ mod importmap_map;
 mod asset_host_app;
 #[path = "spinel_toolchain/asset_host.rs"]
 mod asset_host;
+#[path = "support/jbuilder_forms_app.rs"]
+mod jbuilder_forms_app;
+#[path = "spinel_toolchain/jbuilder_forms.rs"]
+mod jbuilder_forms;
 #[path = "support/command_argument_parens_app.rs"]
 mod command_argument_parens_app;
 #[path = "spinel_toolchain/command_argument_parens.rs"]
@@ -775,6 +779,14 @@ mod each_with_index;
 mod index_with_contract;
 #[path = "support/interpolated_constantize_app.rs"]
 mod interpolated_constantize_app;
+#[path = "support/constantize_anywhere_app.rs"]
+mod constantize_anywhere_app;
+#[path = "spinel_toolchain/constantize_anywhere.rs"]
+mod constantize_anywhere;
+#[path = "support/local_assigns_app.rs"]
+mod local_assigns_app;
+#[path = "spinel_toolchain/local_assigns.rs"]
+mod local_assigns;
 #[path = "spinel_toolchain/interpolated_constantize.rs"]
 mod interpolated_constantize;
 #[path = "support/controller_reader_overrides_app.rs"]
@@ -1213,6 +1225,26 @@ mod paginate_array;
 mod turbo_frame_splat_app;
 #[path = "spinel_toolchain/turbo_frame_splat.rs"]
 mod turbo_frame_splat;
+#[path = "support/render_value_app.rs"]
+mod render_value_app;
+#[path = "spinel_toolchain/render_value.rs"]
+mod render_value;
+#[path = "support/bare_form_fields_app.rs"]
+mod bare_form_fields_app;
+#[path = "spinel_toolchain/bare_form_fields.rs"]
+mod bare_form_fields;
+#[path = "support/rendered_builder_app.rs"]
+mod rendered_builder_app;
+#[path = "spinel_toolchain/rendered_builder.rs"]
+mod rendered_builder;
+#[path = "support/option_marks_app.rs"]
+mod option_marks_app;
+#[path = "spinel_toolchain/option_marks.rs"]
+mod option_marks;
+#[path = "support/collection_counter_app.rs"]
+mod collection_counter_app;
+#[path = "spinel_toolchain/collection_counter.rs"]
+mod collection_counter;
 #[path = "support/sti_with_options_app.rs"]
 mod sti_with_options_app;
 #[path = "spinel_toolchain/sti_with_options.rs"]
@@ -1998,6 +2030,10 @@ mod find_a_list_app;
 mod find_a_list;
 #[path = "spinel_toolchain/bare_render.rs"]
 mod bare_render;
+#[path = "support/active_hash_app.rs"]
+mod active_hash_app;
+#[path = "spinel_toolchain/active_hash.rs"]
+mod active_hash;
 #[path = "support/activerecord_import_app.rs"]
 mod activerecord_import_app;
 #[path = "spinel_toolchain/activerecord_import.rs"]
@@ -2108,6 +2144,14 @@ mod view_begin_rescue;
 mod paginate_helper_app;
 #[path = "spinel_toolchain/paginate_helper.rs"]
 mod paginate_helper;
+#[path = "support/page_links_app.rs"]
+mod page_links_app;
+#[path = "spinel_toolchain/page_links.rs"]
+mod page_links;
+#[path = "support/date_select_app.rs"]
+mod date_select_app;
+#[path = "spinel_toolchain/date_select.rs"]
+mod date_select;
 #[path = "support/date_input_app.rs"]
 mod date_input_app;
 #[path = "spinel_toolchain/date_input.rs"]

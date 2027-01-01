@@ -8,12 +8,14 @@ mod prerequisite;
 use std::process::{Command, Output};
 
 /// Each suite with what its runner loads.
-const SUITES: [(&str, &str, &str); 6] = [
+const SUITES: [(&str, &str, &str); 8] = [
+    ("active_hash", "require 'rspec'; require 'sqlite3'", "ruby with the rspec and sqlite3 gems"),
     ("activesupport", "require 'minitest'; require 'sqlite3'", "ruby with the minitest and sqlite3 gems"),
     ("audited", "require 'rspec'; require 'sqlite3'", "ruby with the rspec and sqlite3 gems"),
     ("delayed_job", "require 'rspec'; require 'active_record'; require 'sqlite3'", "ruby with the rspec, activerecord and sqlite3 gems"),
     ("globalid", "require 'minitest'; require 'sqlite3'", "ruby with the minitest and sqlite3 gems"),
     ("haml", "require 'minitest'; require 'sqlite3'", "ruby with the minitest and sqlite3 gems"),
+    ("kaminari", "require 'minitest'; require 'active_support/all'", "ruby with the minitest and activesupport gems"),
     (
         "kt-paperclip",
         "require 'rspec'; require 'active_record'; require 'sqlite3'; require 'marcel'; exit system('convert -version', out: File::NULL) && system('identify -version', out: File::NULL)",
@@ -47,6 +49,14 @@ fn every_suite_has_a_test() {
 }
 
 #[test]
+fn kaminaris_array_tests_pass() {
+    let Some(output) = upstream_suite(&["kaminari"]) else { return };
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("array_test.rb: 33/33 pass"), "{text}");
+}
+
+#[test]
 fn kt_paperclips_specs_match_their_ledger() {
     let Some(output) = upstream_suite(&["kt-paperclip"]) else { return };
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
@@ -61,6 +71,15 @@ fn auditeds_specs_match_their_ledger() {
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "{text}");
     assert!(text.contains("spec/audited/auditor_spec.rb: 65/142 pass"), "{text}");
+}
+
+/// Against the classes the compiler wrote from each example's own declarations.
+#[test]
+fn active_hashs_specs_match_their_ledger() {
+    let Some(output) = upstream_suite(&["active_hash"]) else { return };
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("spec/active_hash/base_spec.rb: 177/232 pass"), "{text}");
 }
 
 #[test]

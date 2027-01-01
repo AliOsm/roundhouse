@@ -84,6 +84,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("event_reporter", event_reporter.clone()), ("error_reporter", error_reporter.clone()),
         ("event_reporter=", event_reporter.clone()), ("error_reporter=", error_reporter.clone()),
         ("filter_parameters", untyped_arr()), ("filter_parameters=", untyped_arr()),
+        ("cast_datetime", Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }),
     ], &[]);
     register_stdlib_class(classes, "ActiveSupport::EventReporter", &[
         ("new", event_reporter.clone()),
@@ -1106,11 +1107,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // ONLY the surface the port implements, the IPAddr rule: campfire's
     // `WebPush::Pool` posts, shuts down, kills and waits on its two
     // pools, and its suite reads `completed_task_count`. `FixedThreadPool`
-    // is the same surface — it IS a `ThreadPoolExecutor` in the gem and
+    // (and `SingleThreadExecutor`) is the same surface — it IS a `ThreadPoolExecutor` in the gem and
     // in the port — registered under its own name because the universal
     // `.new` yields `Class { id: <name> }` and the registry has no
     // subclass walk for stdlib entries.
-    for pool in ["Concurrent::ThreadPoolExecutor", "Concurrent::FixedThreadPool"] {
+    for pool in ["Concurrent::ThreadPoolExecutor", "Concurrent::FixedThreadPool", "Concurrent::SingleThreadExecutor"] {
         register_stdlib_class(classes, pool, &[], &[
             ("post", Ty::Bool),
             ("shutdown", Ty::Nil),
@@ -1133,9 +1134,16 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "Concurrent::Map", &[], &[
         ("[]", Ty::Untyped),
         ("[]=", Ty::Untyped),
+        ("key?", Ty::Bool),
+        ("fetch", Ty::Untyped),
+        ("compute", Ty::Untyped),
         ("compute_if_absent", Ty::Untyped),
+        ("put_if_absent", Ty::Untyped),
+        ("delete", Ty::Untyped),
         ("clear", concurrent_map.clone()),
         ("keys", Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }),
+        ("values", Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }),
+        ("each_value", concurrent_map.clone()),
         ("each_pair", concurrent_map),
     ]);
     register_stdlib_class(classes, "Concurrent::Semaphore", &[], &[
@@ -1154,6 +1162,24 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("wait", concurrent_ivar),
         ("value", Ty::Untyped),
         ("value!", Ty::Untyped),
+        ("reason", Ty::Untyped),
+    ]);
+    // An IVar, without the `set` and `fail` the gem keeps protected on it.
+    let scheduled_task = Ty::Class { id: ClassId(Symbol::from("Concurrent::ScheduledTask")), args: vec![].into() };
+    register_stdlib_class(classes, "Concurrent::ScheduledTask", &[("execute", scheduled_task.clone())], &[
+        ("execute", scheduled_task.clone()),
+        ("cancel", Ty::Bool),
+        ("initial_delay", Ty::Float),
+        ("unscheduled?", Ty::Bool),
+        ("pending?", Ty::Bool),
+        ("processing?", Ty::Bool),
+        ("complete?", Ty::Bool),
+        ("fulfilled?", Ty::Bool),
+        ("rejected?", Ty::Bool),
+        ("wait", scheduled_task),
+        ("value", Ty::Untyped),
+        ("value!", Ty::Untyped),
+        ("reason", Ty::Untyped),
     ]);
     // `Net::HTTP` — a real client on BOTH lanes: CRuby's own stdlib, and
     // spinel's `packages/net` (HTTPS included, since the openssl package
@@ -1494,6 +1520,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActionController::InvalidAuthenticityToken", None),
         ("ActionController::InvalidCrossOriginRequest", None),
         ("ActionController::RoutingError", Some(("failures", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }))),
+        ("ActionDispatch::ParamError", None),
         ("AbstractController::ActionNotFound", None),
         ("ActionView::Template::Error", None),
         ("Regexp::TimeoutError", None),
@@ -1603,21 +1630,57 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         &[("new", Ty::Class { id: ClassId(Symbol::from("ActiveSupport::StringInquirer")), args: vec![].into() })],
         &[("local?", Ty::Bool)],
     );
-    // `ActiveRecord::Type::Boolean` is a subclass with the same casting; `deserialize` casts the same way for a boolean.
-    register_stdlib_class(classes, "ActiveRecord::Type::String", &[], &[
-        ("cast", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
-        ("deserialize", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
-    ]);
+    for name in ["ActiveModel::Type::String", "ActiveRecord::Type::String"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+            ("deserialize", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+        ]);
+    }
     // What `Model.type_for_attribute(name)` answers on the ruby family: the column's type name, nil for no column.
     // Not a String for `serialize`: a column without a JSON coder answers the value it was given.
     register_stdlib_class(classes, "ActiveRecord::Type::Value", &[], &[
         ("type", Ty::Union { variants: vec![Ty::Sym, Ty::Nil].into() }),
         ("serialize", Ty::Untyped),
+        ("cast", Ty::Untyped),
+        ("deserialize", Ty::Untyped),
     ]);
-    register_stdlib_class(classes, "ActiveRecord::Type::Integer", &[], &[
-        ("cast", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
-        ("deserialize", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+    register_stdlib_class(classes, "ActiveModel::Type::Value", &[], &[
+        ("cast", Ty::Untyped),
+        ("deserialize", Ty::Untyped),
     ]);
+    register_stdlib_class(classes, "ActiveModel::Type", &[
+        ("lookup", Ty::Class { id: ClassId(Symbol::from("ActiveModel::Type::Value")), args: vec![].into() }),
+    ], &[]);
+    for name in ["ActiveModel::Type::Integer", "ActiveRecord::Type::Integer"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+            ("deserialize", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        ]);
+    }
+    for name in ["ActiveModel::Type::Float", "ActiveRecord::Type::Float"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Union { variants: vec![Ty::Float, Ty::Nil].into() }),
+            ("deserialize", Ty::Union { variants: vec![Ty::Float, Ty::Nil].into() }),
+        ]);
+    }
+    for name in ["ActiveModel::Type::Decimal", "ActiveRecord::Type::Decimal"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Untyped),
+            ("deserialize", Ty::Untyped),
+        ]);
+    }
+    for name in ["ActiveModel::Type::Date", "ActiveRecord::Type::Date"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Untyped),
+            ("deserialize", Ty::Untyped),
+        ]);
+    }
+    for name in ["ActiveModel::Type::DateTime", "ActiveRecord::Type::DateTime"] {
+        register_stdlib_class(classes, name, &[], &[
+            ("cast", Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }),
+            ("deserialize", Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }),
+        ]);
+    }
     for name in ["ActiveModel::Type::Boolean", "ActiveRecord::Type::Boolean"] {
         register_stdlib_class(classes, name, &[], &[
             ("cast", Ty::Union { variants: vec![Ty::Bool, Ty::Nil].into() }),

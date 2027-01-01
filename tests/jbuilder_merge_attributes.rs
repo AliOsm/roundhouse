@@ -93,7 +93,7 @@ raise "clash #{refused.inspect}" unless refused.to_s.include?("merge! not suppor
 puts "ALL OK"
 "##,
         )
-        .assert_passes();
+        .assert_runs_reporting("jbuilder merge! ");
 }
 
 /// Rails leaves a model's `ignored_columns` out of `attributes`; the
@@ -128,5 +128,5 @@ raise "ignored_columns #{refused.inspect}" unless refused.to_s.include?("merge! 
 puts "ALL OK"
 "##,
         )
-        .assert_runs_reporting("`ignored_columns=` in the body of `Widget`");
+        .assert_runs_reporting("not supported (all targets)");
 }
