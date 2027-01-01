@@ -397,9 +397,10 @@ fn parameter_defaults_are_prepared_on_the_copy_and_checked_before_the_body() {
     let app = analyze(
         r#"
       def read(row = Article.where("id = ?", 1).first); row; end
-      def bad(row: Article.order(:id)); row; end
+      def ordered(row: Article.order(:id).second); row; end
+      def bad(row: Article.order(:id, :lol)); row; end
       scope :lookup, ->(rows = where("id = ?", 1)) { rows }
-      scope :bad_lookup, ->(rows = Article.order(:id)) { rows }
+      scope :bad_lookup, ->(rows = Article.order(:id, :lol)) { rows }
     "#,
         "",
     );
@@ -411,6 +412,9 @@ fn parameter_defaults_are_prepared_on_the_copy_and_checked_before_the_body() {
     send(send(row, "first", "Article?"), "where_sql", ROWS);
     let original = source.params[0].default.as_ref().unwrap();
     send(send(original, "first", "Article?"), "where", "Relation[Article]");
+    let ordered = api.lower_method(&app, &m.name, method(&app, "ordered")).unwrap();
+    let default = ordered.params[0].default.as_ref().unwrap();
+    send(send(default, "second", "Article?"), "order", ROWS);
     assert_eq!(api.lower_method(&app, &m.name, method(&app, "bad")).unwrap_err().as_str(), "order");
     assert_eq!(m.scopes().count(), 2);
     for s in m.scopes() {

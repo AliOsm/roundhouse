@@ -138,6 +138,7 @@ fn incompatible_or_ambiguous_exports_are_rejected() {
         "%a{roundhouse:public map}\n def by: (Integer n) -> M",
         "%a{roundhouse:public map}\n def by: (Hash[Integer, untyped]) -> M",
         "%a{roundhouse:call by_sql bound}\n def by: (String query) -> M",
+        "%a{roundhouse:call by_sql bound}\n def by: (String query, *Integer args) -> M",
         "%a{roundhouse:public bad.path.not map}\n def not: (Hash[String | Symbol, untyped]) -> M",
         "%a{roundhouse:public}\n def one: () -> M\n def one: () -> Integer",
         "%a{roundhouse:public}\n %a{roundhouse:public}\n def one: () -> M",

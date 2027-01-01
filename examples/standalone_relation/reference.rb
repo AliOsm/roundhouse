@@ -51,6 +51,9 @@ File.write("trace.txt", visited.to_a.sort.join(" "))
 # order and a sibling's order intact, including after loading a window.
 Article.quiet!
 root = ActiveRecord::Relation.new(Article, false)
+unordered_sibling = root.limit(1)
+raise unless root.last.start_with?("8|")
+raise unless unordered_sibling.first.start_with?("7|")
 ordered = root.order_sql(root.key_order("ASC"))
 sibling = ordered.limit(1)
 raise unless ordered.last.start_with?("8|")
