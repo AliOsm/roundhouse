@@ -4835,6 +4835,7 @@ end
     // After the passes that make methods an alias may name, and before
     // the concern splices copy a class's methods into its includers.
     super::inherited_alias::resolve(&mut app);
+    super::superclass_constants::resolve(&mut app);
     // Channels, before the concern splices for the same reason `Current`
     // is: this turns a class-body macro into real methods, and every
     // later pass reads methods.

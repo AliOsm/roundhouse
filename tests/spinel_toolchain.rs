@@ -44,6 +44,10 @@ mod concern_block_variables;
 mod macro_argument_block_app;
 #[path = "spinel_toolchain/macro_argument_block.rs"]
 mod macro_argument_block;
+#[path = "support/superclass_constants_app.rs"]
+mod superclass_constants_app;
+#[path = "spinel_toolchain/superclass_constants.rs"]
+mod superclass_constants;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "spinel_toolchain/relation_argument_forms.rs"]

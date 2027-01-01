@@ -31,6 +31,7 @@ pub(crate) mod assoc_pluck;
 mod enum_raw_input;
 pub(crate) use enum_raw_input::{generated_reads, raw_input_columns, roda_generated_reads};
 mod body;
+pub(crate) use body::lexical_class;
 pub(crate) use body::some_operands_take_it;
 mod class_configuration;
 mod class_state;
