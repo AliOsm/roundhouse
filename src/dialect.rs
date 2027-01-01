@@ -190,7 +190,8 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub select_aliases: Vec<SelectAlias>,
 
-    /// Spans of the class-body calls `ingest::class_macros` refused and reported itself.
+    /// Spans of the class-body statements another pass answered for: one `ingest::class_macros` refused and reported
+    /// itself, a local `ingest::paperclip` wrote out where it was read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_class_macros: Vec<crate::span::Span>,
 
