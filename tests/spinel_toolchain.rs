@@ -98,11 +98,20 @@ mod helper_method_params_app;
 mod helper_method_params;
 #[path = "support/rack_escape_html.rs"]
 mod rack_escape_html;
+#[path = "support/rack_utils_port.rs"]
+mod rack_utils_port;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn rack_escape_html_runs_with_the_shared_port() {
     rack_escape_html::app().run_spinel_slim(&[], rack_escape_html::ASSERTIONS).assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn rack_utils_port_runs_with_the_shared_port() {
+    // Full Spinel boot so `ActionController.symbol_status_code` is compiled alongside `Rack::Utils`.
+    rack_utils_port::app().run_spinel(rack_utils_port::ASSERTIONS).assert_passes();
 }
 
 #[path = "spinel_toolchain/rack_mounts.rs"]

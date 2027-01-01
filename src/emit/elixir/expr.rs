@@ -737,6 +737,12 @@ fn branch_rebinds(e: &Expr, out: &mut Vec<String>) {
                 block_accumulators(body, params).into_iter().for_each(add);
             }
         }
+        // `{record, _} = save(record)`. Not the value beside it: the other branch may have none.
+        ExprNode::MultiAssign { targets, .. }
+            if matches!(targets.first(), Some(LValue::Var { name, .. }) if name.as_str() == "record") =>
+        {
+            add("record".to_string());
+        }
         _ => {
             if let Some(v) = rebound_local(e) {
                 add(v);

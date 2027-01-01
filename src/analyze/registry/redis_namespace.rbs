@@ -1,0 +1,19 @@
+class Redis::Namespace
+  def initialize: (untyped namespace, ?redis: untyped, ?warning: untyped, ?deprecations: untyped) -> void
+  def redis: () -> untyped
+  def warning: () -> bool
+  def warning?: () -> bool
+  def deprecations?: () -> bool
+  def warning=: (untyped value) -> untyped
+  def namespace=: (untyped value) -> untyped
+  def namespace: (?untyped desired) ?{ (Redis::Namespace) -> untyped } -> untyped
+  def full_namespace: () -> String
+  def clear: () -> nil
+  def pipelined: () { (Redis::NamespacedPipeline) -> untyped } -> Array[untyped]
+  def multi: () { (Redis::NamespacedPipeline) -> untyped } -> Array[untyped]?
+end
+
+class Redis::NamespacedPipeline
+  def pipelined: () { (Redis::NamespacedPipeline) -> untyped } -> untyped
+  def multi: () { (Redis::NamespacedPipeline) -> untyped } -> untyped
+end

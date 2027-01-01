@@ -18,7 +18,7 @@
 use crate::dialect::{AccessorKind, MethodDef, MethodReceiver, Model, ModelBodyItem, Param, Touch};
 use crate::schema::Schema;
 use crate::effect::EffectSet;
-use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::expr::{BoolOpKind, Expr, ExprNode, LValue, Literal};
 use crate::ident::{Symbol, VarId};
 use crate::span::Span;
 use crate::ty::Ty;
@@ -2673,16 +2673,183 @@ fn callback_owner_tag(class: &str) -> String {
     out
 }
 
-/// A block's `next`, which leaves the block, is the `return` of the method it becomes; not one of a loop or inner block.
-fn next_as_return(e: &mut Expr) {
-    match &*e.node {
-        ExprNode::Lambda { .. } | ExprNode::While { .. } => {}
-        ExprNode::Next { value } => {
-            let value = value.clone().unwrap_or_else(|| Expr::new(e.span, ExprNode::Lit { value: Literal::Nil }));
-            *e = Expr::new(e.span, ExprNode::Return { value });
-        }
-        _ => e.node.for_each_child_mut(&mut next_as_return),
+/// A block's `next`, or a lambda's `break`, which leaves it, is the `return` of the method it becomes; not one of a loop
+/// or inner block. Nothing reads that method's value, and a strict target's answers none: a value is only run, except for
+/// an `operand` of `and`, `or` or `rescue`, where a statement of its own has no place. In a loop only a `return` leaves
+/// the callback.
+fn next_as_return(e: &mut Expr, operand: bool, in_loop: bool) {
+    if matches!(&*e.node, ExprNode::Lambda { .. }) {
+        return;
     }
+    let operand_below = operand || matches!(&*e.node, ExprNode::BoolOp { .. } | ExprNode::RescueModifier { .. });
+    let loop_below = in_loop || matches!(&*e.node, ExprNode::While { .. });
+    e.node.for_each_child_mut(&mut |c| next_as_return(c, operand_below, loop_below));
+    let value = match &*e.node {
+        ExprNode::Next { value } | ExprNode::Break { value } if !in_loop => value.clone(),
+        ExprNode::Return { value } => Some(value.clone()),
+        _ => return,
+    };
+    // `return *list`: a splat is no statement, its list is. Not an object, whose own `to_a` runs.
+    let value = value.map(|v| match &*v.node {
+        ExprNode::Splat { value } if !may_be_an_object(value) => value.clone(),
+        ExprNode::Splat { .. } => Expr::new(v.span, ExprNode::Array { elements: vec![v.clone()], style: crate::expr::ArrayStyle::Brackets }),
+        _ => v,
+    });
+    let value = value.filter(|v| !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::SelfRef));
+    let span = e.span;
+    let leave = |value| Expr::new(span, ExprNode::Return { value });
+    let nil = Expr::new(span, ExprNode::Lit { value: Literal::Nil });
+    *e = match value {
+        Some(value) if operand => leave(value),
+        Some(value) => seq(vec![value, leave(nil)]),
+        None => leave(nil),
+    };
+}
+
+/// Whether `*e` may call a `to_a` the app defines.
+fn may_be_an_object(e: &Expr) -> bool {
+    let is_object = |ty: &Ty| matches!(ty, Ty::Class { .. } | Ty::SelfInstance | Ty::Untyped | Ty::Var { .. });
+    match &*e.node {
+        ExprNode::Array { .. } | ExprNode::Hash { .. } | ExprNode::Lit { .. } | ExprNode::StringInterp { .. } => false,
+        ExprNode::Seq { exprs } => exprs.last().is_some_and(may_be_an_object),
+        ExprNode::If { then_branch, else_branch, .. } => may_be_an_object(then_branch) || may_be_an_object(else_branch),
+        _ => match e.ty.as_ref() {
+            Some(Ty::Union { variants }) => variants.iter().any(is_object),
+            Some(ty) => is_object(ty),
+            None => true,
+        },
+    }
+}
+
+/// A statement `a and next b` is `if a`, and `(a and next b) or c` that guard with `c` after it: what leaves the callback
+/// is then a statement too, in an operand at any depth. Not with an exit of a loop beside it: TypeScript's `next`
+/// statement leaves the method.
+fn exits_as_conditions(e: &mut Expr, in_loop: bool) {
+    if let ExprNode::BoolOp { op, left, right, .. } = &*e.node
+        && leaves_early(e, in_loop)
+        && !(in_loop && leaves_loop(e))
+    {
+        let nil = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil });
+        let (truthy, falsy) = match op {
+            BoolOpKind::And => (right.clone(), nil),
+            BoolOpKind::Or => (nil, right.clone()),
+        };
+        *e = seq(decide(left, truthy, falsy));
+    }
+    match &mut *e.node {
+        ExprNode::Seq { exprs } => {
+            exprs.iter_mut().for_each(|e| exits_as_conditions(e, in_loop));
+            // Not a sequence in a sequence: Elixir takes the statements after a guard as its `else`.
+            *exprs = std::mem::take(exprs)
+                .into_iter()
+                .flat_map(|mut e| match &mut *e.node {
+                    ExprNode::Seq { exprs } => std::mem::take(exprs),
+                    _ => vec![e],
+                })
+                .collect();
+        }
+        ExprNode::If { then_branch, else_branch, .. } => {
+            exits_as_conditions(then_branch, in_loop);
+            exits_as_conditions(else_branch, in_loop);
+        }
+        ExprNode::Case { arms, .. } => arms.iter_mut().for_each(|arm| exits_as_conditions(&mut arm.body, in_loop)),
+        ExprNode::While { body, .. } => exits_as_conditions(body, true),
+        ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
+            exits_as_conditions(body, in_loop);
+            rescues.iter_mut().for_each(|rescue| exits_as_conditions(&mut rescue.body, in_loop));
+            for branch in [else_branch, ensure].into_iter().flatten() {
+                exits_as_conditions(branch, in_loop);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The statements of `if cond then truthy else falsy`, where an operand of `cond` may leave the callback.
+fn decide(cond: &Expr, truthy: Expr, falsy: Expr) -> Vec<Expr> {
+    match &*cond.node {
+        ExprNode::BoolOp { op, left, right, .. } if leaves_early(cond, false) => match op {
+            BoolOpKind::And => {
+                let then = seq(decide(right, truthy, falsy.clone()));
+                decide(left, then, falsy)
+            }
+            BoolOpKind::Or => {
+                let otherwise = seq(decide(right, truthy.clone(), falsy));
+                decide(left, truthy, otherwise)
+            }
+        },
+        // `a and return` is an `if` by now.
+        ExprNode::If { cond: test, then_branch, else_branch } if leaves_early(cond, false) => {
+            let then = seq(decide(then_branch, truthy.clone(), falsy.clone()));
+            let otherwise = seq(decide(else_branch, truthy, falsy));
+            decide(test, then, otherwise)
+        }
+        ExprNode::Seq { exprs } if exprs.is_empty() || leaves_early(cond, false) => match exprs.split_last() {
+            Some((last, before)) => before.iter().cloned().chain(decide(last, truthy, falsy)).collect(),
+            None => vec![falsy],
+        },
+        ExprNode::Lit { value: Literal::Nil } => vec![falsy],
+        _ if always_exits(cond) => vec![cond.clone()],
+        _ => {
+            let nil = || Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil });
+            let [truthy, falsy] = [truthy, falsy].map(|e| if is_nil(&e) { nil() } else { e });
+            // Not `!cond`: a strict target negates only a boolean.
+            let (then_branch, else_branch, rest) = if always_exits(&truthy) && !is_nil(&falsy) {
+                (truthy, nil(), Some(falsy))
+            } else if always_exits(&falsy) && !is_nil(&truthy) {
+                (nil(), falsy, Some(truthy))
+            } else {
+                (truthy, falsy, None)
+            };
+            let guard = Expr::new(cond.span, ExprNode::If { cond: cond.clone(), then_branch, else_branch });
+            std::iter::once(guard).chain(rest).collect()
+        }
+    }
+}
+
+/// Whether a `next` or `break` in `e` is one of the loop around it.
+fn leaves_loop(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Next { .. } | ExprNode::Break { .. } => return true,
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => return false,
+        _ => {}
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || leaves_loop(c));
+    found
+}
+
+/// Whether `e` is a `nil`, alone or as a sequence of nothing else.
+fn is_nil(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Nil } => true,
+        ExprNode::Seq { exprs } => exprs.iter().all(is_nil),
+        _ => false,
+    }
+}
+
+/// Whether nothing runs after the statement `e`.
+fn always_exits(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Return { .. } | ExprNode::Next { .. } | ExprNode::Break { .. } => true,
+        ExprNode::Seq { exprs } => exprs.iter().any(always_exits),
+        ExprNode::If { then_branch, else_branch, .. } => always_exits(then_branch) && always_exits(else_branch),
+        _ => false,
+    }
+}
+
+/// Whether a callback's body may leave it early: a `return`, or a `next` or `break` that is not one of a loop or inner
+/// block.
+fn leaves_early(e: &Expr, nested: bool) -> bool {
+    let nested = match &*e.node {
+        ExprNode::Return { .. } => return true,
+        ExprNode::Next { .. } | ExprNode::Break { .. } if !nested => return true,
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => true,
+        _ => nested,
+    };
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || leaves_early(c, nested));
+    found
 }
 
 fn is_transaction_hook(hook: &str) -> bool {
@@ -2742,8 +2909,11 @@ pub(crate) fn model_chain_defines_hook(models: &[Model], class: &crate::ident::C
     false
 }
 
+/// Starts the name of the method a callback's block was moved to.
+pub(crate) const BLOCK_CALLBACK_PREFIX: &str = "_callback_";
+
 /// The hooks the runtime fires, which a subclass's override has to chain to its parent's with `super`.
-pub(super) const RUNTIME_CALLBACK_HOOKS: &[&str] = &[
+pub(crate) const RUNTIME_CALLBACK_HOOKS: &[&str] = &[
     "after_initialize",
     "before_validation",
     "after_validation",
@@ -3526,11 +3696,15 @@ fn push_block_callback(
         }
 
         let lifecycles = lifecycle_hooks(hook_name);
-        if lifecycles.iter().any(|h| is_transaction_hook(h)) {
+        let transaction = lifecycles.iter().any(|h| is_transaction_hook(h));
+        if transaction || leaves_early(&lambda_body, false) {
             // Not inlined into the lifecycle's hook: its locals would meet the other callbacks', and a `return` would skip them.
-            let prefix = format!("__commit_callback{}_", callback_owner_tag(model.name.0.as_str()));
+            // One underscore: Elixir does not take a changed record from a call to a `__` name.
+            let kind = if transaction { "__commit_callback" } else { "_callback" };
+            let prefix = format!("{kind}{}_", callback_owner_tag(model.name.0.as_str()));
             let mut lambda_body = lambda_body;
-            next_as_return(&mut lambda_body);
+            exits_as_conditions(&mut lambda_body, false);
+            next_as_return(&mut lambda_body, false, false);
             // Not a count of the prefix: a method the model writes may already hold the next number.
             let name = (0..)
                 .map(|n| Symbol::from(format!("{prefix}{n}")))
@@ -3568,7 +3742,11 @@ fn push_block_callback(
                         parenthesized: false,
                     },
                 );
-                fold_callback(methods, model, hook, call);
+                if transaction {
+                    fold_callback(methods, model, hook, call);
+                } else {
+                    fold_into_or_push_at(methods, model, hook, call, prepend, Some(fn_sig(vec![], Ty::Nil)));
+                }
             }
             return;
         }

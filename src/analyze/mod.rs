@@ -31,6 +31,7 @@ pub(crate) mod assoc_pluck;
 mod enum_raw_input;
 pub(crate) use enum_raw_input::{generated_reads, raw_input_columns, roda_generated_reads};
 mod body;
+pub(crate) use body::ENUMERABLE_METHODS;
 pub(crate) use body::some_operands_take_it;
 mod class_configuration;
 mod class_state;
@@ -87,6 +88,7 @@ mod parallel;
 mod inferred_types;
 pub mod inquiry;
 pub mod indifferent;
+pub mod pool;
 pub mod promise;
 pub(crate) mod hash_keys;
 pub use inferred_types::inferred_types;
@@ -1428,6 +1430,15 @@ impl Analyzer {
         }
         if crate::ingest::lockbox::used(app) {
             registry::ar::register_lockbox(&mut classes);
+        }
+        if app.gem_lock.as_ref().is_some_and(|lock| lock.has("redis")) && !app.defines_root("Redis") {
+            registry::ar::register_redis(&mut classes);
+        }
+        if app.gem_lock.as_ref().is_some_and(|lock| lock.has("redis-namespace")) && !app.defines_root("Redis") {
+            registry::ar::register_redis_namespace(&mut classes);
+        }
+        if app.gem_lock.as_ref().is_some_and(|lock| lock.has("connection_pool")) && !app.defines_root(pool::CLASS) {
+            registry::ar::register_connection_pool(&mut classes);
         }
         if crate::lower::kaminari::locked(app) {
             registry::ar::register_kaminari(&mut classes);

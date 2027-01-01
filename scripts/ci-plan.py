@@ -218,6 +218,14 @@ SIDEKIQ_LIVE_INPUTS = (SIDEKIQ_WORKER_INPUTS - {"runtime/spinel/sidekiq_redis.rb
     "tests/sidekiq_worker_live.rs",
     "runtime/spinel/sidekiq/redis_cable.rb",
     "tests/redis_cable_live.rs",
+    "runtime/gems/connection_pool/connection_pool.rb",
+    "runtime/gems/redis/namespace.rb",
+    "runtime/gems/redis/redis.rb",
+    "tests/redis_forms.expected",
+    "tests/redis_forms.rb",
+    "tests/redis_forms.rs",
+    "tests/redis_namespace_forms.expected",
+    "tests/redis_namespace_forms.rb",
     "tests/redis_cable/rails.json",
 }
 # Seconds each suite took in spinel-framework (main run 38936441376, its
