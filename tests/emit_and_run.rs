@@ -24803,6 +24803,8 @@ mod deprecation_assertions;
 mod enqueued_jobs_with;
 #[path = "emit_and_run/execution_context_per_test.rs"]
 mod execution_context_per_test;
+#[path = "emit_and_run/validates_strict.rs"]
+mod validates_strict;
 #[path = "emit_and_run/setup_block_next_and_condition.rs"]
 mod setup_block_next_and_condition;
 #[path = "emit_and_run/included_setup_block_self.rs"]
