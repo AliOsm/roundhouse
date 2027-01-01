@@ -441,7 +441,7 @@ module SolidQueueStore
         unblock(held[0][0].to_s, held[0][1].to_s) if held.length > 0 && held[0][1].to_s != ""
       end
       # Not before its claims are failed: they are found through its row, and one that could not be written is left for the next prune.
-      @connection.transaction { dead.each { |row| @connection.rows("DELETE FROM \"solid_queue_processes\" WHERE \"id\" = #{row[0].to_i}") } }
+      @connection.transaction { dead.each { |row| @connection.rows("DELETE FROM \"solid_queue_processes\" WHERE \"id\" = #{row[0].to_i} AND \"last_heartbeat_at\" <= #{cutoff}") } }
       lost.length
     end
 
