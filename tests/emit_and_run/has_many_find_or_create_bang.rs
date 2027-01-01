@@ -18,26 +18,46 @@ fn unmapped_find_or_create_bang_shapes_stay_errors() {
         ("a block that writes the owner", "scores.where(points: 1).find_or_create_by!(act: act) { |score| score.room = Room.first }"),
         ("the owner's own key under a scope", "scores.where(points: 1).order(:id).find_or_create_by!(room_id: 1, act: act)"),
         ("a block that writes the owner, through a typed owner", "Room.find(id).scores.where(points: 1).order(:id).find_or_create_by!(act: act) { |score| score.room_id = 1 }"),
-        ("a through association under a scope", "acts.where(name: \"y\").order(:id).find_or_create_by!(name: \"x\")"),
-        ("a through association", "acts.find_or_create_by!(name: \"x\")"),
+        ("a through association whose scope says more than equalities", "loud_acts.find_or_create_by!(name: \"x\")"),
     ] {
-        let (_, errors) =
-            app().edit("app/models/room.rb", "    scores.find_or_create_by!(act: act)\n", &format!("    {call}\n")).emit(roundhouse::project::BuildTarget::Ruby);
+        let (_, errors) = app()
+            .edit("app/models/room.rb", "  has_many :acts, through: :scores\n", "  has_many :acts, through: :scores\n  has_many :loud_acts, -> { where.not(name: \"\") }, through: :scores, source: :act\n")
+            .edit("app/models/room.rb", "    scores.find_or_create_by!(act: act)\n", &format!("    {call}\n"))
+            .emit(roundhouse::project::BuildTarget::Ruby);
         assert!(errors.iter().any(|e| e.contains("scoped find-or-create cannot be lowered safely")), "{label}: {errors:?}");
     }
 }
 
-/// `room.acts` is a through association though `Shelf` declares a plain has_many of that name.
+/// An act found or created through its room's scores is joined to the room, once. `room.acts` is that list though `Shelf`
+/// declares a plain has_many of that name.
 #[test]
-fn a_through_association_named_like_another_models_has_many_stays_an_error() {
-    let (_, errors) = app()
+fn a_through_association_creates_the_row_that_joins_its_record() {
+    app()
         .edit("db/schema.rb", "  create_table :acts do |t|\n", "  create_table :acts do |t|\n    t.integer :shelf_id\n")
         .write("app/models/shelf.rb", "class Shelf < ApplicationRecord\n  has_many :acts\nend\n")
         .edit("db/schema.rb", "  create_table :rooms do |t|\n", "  create_table :shelves do |t|\n    t.string :name\n  end\n  create_table :rooms do |t|\n")
-        .edit("app/models/room.rb", "    scores.find_or_create_by!(act: act)\n", "    acts.find_or_create_by!(name: \"x\")\n")
-        .emit(roundhouse::project::BuildTarget::Ruby);
-    assert!(errors.iter().any(|e| e.contains("scoped find-or-create cannot be lowered safely")), "{errors:?}");
+        .edit("app/models/room.rb", "    scores.find_or_create_by!(act: act)\n", "    acts.where(name: \"x\").order(:id).find_or_create_by!(name: \"x\")\n")
+        .edit("app/models/room.rb", "    scores.record(act)\n", "    acts.find_or_create_by!(name: act.name)\n")
+        .run_ruby(THROUGH)
+        .assert_passes();
 }
+
+const THROUGH: &str = r##"
+Act.create!(name: "x")
+room = Room.create!(name: "r")
+x = room.score_for(nil)
+got = [Act.count, Score.pluck(:room_id, :act_id), room.score_for(nil).id == x.id, room.recorded(x).id == x.id, Score.count]
+raise "found or created under a scope: #{got.inspect}" unless got == [2, [[room.id, x.id]], true, true, 1]
+y = room.recorded(Act.new(name: "y"))
+got = [room.acts.order(:id).map(&:name), Score.count, room.recorded(y).id == y.id, Score.count]
+raise "found or created: #{got.inspect}" unless got == [%w[x y], 2, true, 2]
+begin
+  Room.new(name: "n").recorded(x)
+  raise "an unsaved owner did not raise"
+rescue ActiveRecord::RecordNotSaved
+end
+puts "PASS"
+"##;
 
 /// The runtime reads a value, an owner and a block once, whatever they run.
 #[test]

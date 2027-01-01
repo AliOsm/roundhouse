@@ -2129,6 +2129,8 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     app.wrap_parameters_by_default = read_wrap_parameters_by_default(vfs, dir);
     // Not for an app with no `config/application.rb`: the runtime's defaults are `load_defaults` 8.1's.
     app.hidden_field_autocomplete = vfs.exists(&dir.join("config/application.rb")) && !read_remove_hidden_field_autocomplete(vfs, dir);
+    app.scopes_without_inverse = vfs.exists(&dir.join("config/application.rb"))
+        && !read_framework_default(vfs, dir, "active_record.automatic_scope_inversing", 7.0);
     app.executor_around_test_case = read_executor_around_test_case(vfs, dir);
     let commit_callbacks_reversed = vfs.exists(&dir.join("config/application.rb"))
         && !read_framework_default(vfs, dir, "active_record.run_after_transaction_callbacks_in_order_defined", 7.1);
@@ -4836,6 +4838,7 @@ end
     // After the passes that make methods an alias may name, and before
     // the concern splices copy a class's methods into its includers.
     super::inherited_alias::resolve(&mut app);
+    super::superclass_constants::resolve(&mut app, &const_resolver.for_sources(&sources));
     // Channels, before the concern splices for the same reason `Current`
     // is: this turns a class-body macro into real methods, and every
     // later pass reads methods.

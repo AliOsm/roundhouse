@@ -260,7 +260,7 @@ pub(super) fn push_association_methods(
                     scope.as_ref(),
                     through_relation,
                     keeps_nil,
-                    model.methods().any(|m| m.name.as_str() == format!("__hold_{name}")),
+                    !through_relation && model.methods().any(|m| m.name.as_str() == format!("__hold_{name}")),
                     models.iter().find(|m| m.name == *target).is_some_and(|m| crate::lower::default_scope::default_scope(m).is_some()),
                 );
                 if crate::lower::default_scope::reader_replaces_scope(models, assoc) {
@@ -370,7 +370,12 @@ pub(super) fn push_association_methods(
                                     m.name == writer_name && m.receiver == MethodReceiver::Instance
                                 })
                             {
-                                methods.push(synth_through_collection_writer(owner, name, target, model_defines_instance_method(model, &Symbol::from(format!("__build_{}", name.as_str())))));
+                                methods.push(synth_through_collection_writer(owner, name, target));
+                                // The Ruby family's list that holds what app code starts on it saves what it was given
+                                // too, in its own place among the callbacks (`ingest::has_many_hold`).
+                                if keeps_rows(model, name) {
+                                    continue;
+                                }
                                 methods.push(synth_through_sync(
                                     owner,
                                     name,
@@ -1066,7 +1071,9 @@ fn synth_has_many_reader(
     // reader that materializes its rows merges: a scoped association's
     // reader answers a Relation (the scope's chain), which a merged Array
     // would not be, so it keeps its rows as the query answered them.
-    // One whose class has a default scope answers a Relation too, which merges itself.
+    // One whose class has a default scope answers a Relation too, which merges itself; so does a keyed one, by the SQL text
+    // `guard_nil_owner_key` adds.
+    let answers_relation = answers_relation || owner_key.as_str() != "id";
     let lazy_query = if held && scope.is_none() && answers_relation {
         let span = Span::synthetic();
         let own = Expr::new(span, ExprNode::SelfRef);
@@ -1930,6 +1937,9 @@ pub(in crate::lower::model_to_library) fn clear_loaded_flag_assigns(
             } => name,
             _ => continue,
         };
+        if keeps_rows(model, name) {
+            continue;
+        }
         out.push(Expr::new(
             Span::synthetic(),
             ExprNode::Assign {
@@ -1955,6 +1965,46 @@ pub(in crate::lower::model_to_library) fn clear_loaded_flag_assigns(
         }
     }
     out
+}
+
+/// Whether the list `name`, which runs `through:` a join, keeps the rows it has yet to write (`ingest::has_many_hold`).
+pub(in crate::lower::model_to_library) fn keeps_rows(model: &Model, name: &Symbol) -> bool {
+    model_defines_instance_method(model, &Symbol::from(format!("__let_go_{name}")))
+}
+
+/// Such a list, forgotten with its rows by a record whose row was read again; a save of the list that is running keeps them
+/// to its end. Not by one whose row was not found: `reload` raises then, and Rails has dropped nothing yet.
+pub(in crate::lower::model_to_library) fn forget_kept_list(model: &Model, name: &Symbol) -> Vec<Expr> {
+    if !keeps_rows(model, name) {
+        return Vec::new();
+    }
+    let mut out = set_ivars(vec![(loaded_ivar(name), lit_bool(false)), (Symbol::from(format!("__held_{name}")), nil_lit())]);
+    out.push(super::with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(Expr::new(Span::synthetic(), ExprNode::SelfRef)),
+                method: Symbol::from(format!("__forget_{name}_rows")),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        ),
+        Ty::Nil,
+    ));
+    out
+}
+
+/// The same for a copy, which has no row and is in the middle of no save, whatever the record it was made from is.
+pub(in crate::lower::model_to_library) fn clear_kept_list(name: &Symbol) -> Vec<Expr> {
+    let nils = ["__held", "__rows", "__rowed", "__paired"].map(|kept| (Symbol::from(format!("{kept}_{name}")), nil_lit()));
+    let saves = ["__rows", "__held"].map(|kept| (Symbol::from(format!("{kept}_{name}_saving")), lit_bool(false)));
+    set_ivars([(loaded_ivar(name), lit_bool(false))].into_iter().chain(nils).chain(saves).collect())
+}
+
+fn set_ivars(values: Vec<(Symbol, Expr)>) -> Vec<Expr> {
+    let set = |(name, value)| Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name }, value });
+    values.into_iter().map(set).collect()
 }
 
 /// Body-typer ivar bindings for a model's has_many eager-load caches
@@ -2571,7 +2621,7 @@ fn synth_belongs_to_writer(
 /// `_preload_<name>` use, so a read-after-write returns the assigned
 /// collection without touching the DB (Rails: the writer marks the
 /// target loaded). `_sync_<name>` consumes the stale flag at save.
-fn synth_through_collection_writer(owner: &ClassId, name: &Symbol, target: &ClassId, drops_built: bool) -> MethodDef {
+fn synth_through_collection_writer(owner: &ClassId, name: &Symbol, target: &ClassId) -> MethodDef {
     let values = Symbol::from("values");
     let values_ty = Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: target.clone(), args: vec![].into() }) };
     let ivar_assign = |ivar: String, value: Expr| {
@@ -2583,10 +2633,7 @@ fn synth_through_collection_writer(owner: &ClassId, name: &Symbol, target: &Clas
     let bool_lit = |value: bool| {
         Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value } })
     };
-    // Not kept past a replacement: a record `build` staged and the new collection leaves out is no longer the owner's
-    // (`ingest::has_many_hold`'s `__build_<name>`), and one it keeps is the writer's to save.
-    let drop_built = drops_built.then(|| ivar_assign(format!("__built_{}", name.as_str()), Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })));
-    let body = seq(drop_built.into_iter().chain(vec![
+    let body = seq(vec![
         ivar_assign(
             format!("{}_cache", name.as_str()),
             Expr::new(
@@ -2632,7 +2679,7 @@ fn synth_through_collection_writer(owner: &ClassId, name: &Symbol, target: &Clas
             },
         ),
         Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
-    ]).collect());
+    ]);
     MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
         unsupported_formals: None,

@@ -40,6 +40,8 @@ pub(crate) struct Call {
     dynamic: Option<(Vec<InterpPart>, String)>,
     /// `locale:`, when the call names one.
     locale: Option<Locale>,
+    /// `raise:` with a truthy literal (`raise: true`, etc.): always raises on missing.
+    raise_always: bool,
 }
 
 /// A `locale:` option: a literal (`:pl`, `"pl"`), or a value read when
@@ -832,12 +834,64 @@ fn counted_by_rule(call: &Call, catalog: &Catalog) -> bool {
     call.lookup.counted && !catalog.plurals.is_empty()
 }
 
+/// Validate any literal `raise:` entry before dynamic-key or dynamic-option
+/// paths can route the call to `I18n.translate_runtime`.
+fn check_raise_entries(entries: &[(Expr, Expr)], template: bool) -> Result<(), String> {
+    for (k, v) in entries {
+        if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "raise") {
+            if !matches!(&*v.node, ExprNode::Lit { .. }) {
+                return Err("a `raise:` option computed at run time".into());
+            }
+            if template && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil }) {
+                return Err("the `raise:` option in a view with a value other than `true`".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_raise_option(opts: &Expr, template: bool) -> Result<(), String> {
+    match &*opts.node {
+        ExprNode::Hash { entries, .. } => check_raise_entries(entries, template),
+        ExprNode::ForwardKeywordsWithPairs { entries } if template => check_raise_entries(entries, true),
+        ExprNode::KeywordSplat { value } if template => check_view_raise_expr(value),
+        ExprNode::Send { recv: Some(r), method, args, .. } if template && method.as_str() == "merge" => {
+            check_view_raise_expr(r)?;
+            for arg in args {
+                check_view_raise_expr(arg)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_view_raise_expr(expr: &Expr) -> Result<(), String> {
+    match &*expr.node {
+        ExprNode::Hash { entries, .. } | ExprNode::ForwardKeywordsWithPairs { entries } => {
+            check_raise_entries(entries, true)
+        }
+        ExprNode::KeywordSplat { value } => check_view_raise_expr(value),
+        ExprNode::Send { recv: Some(r), method, args, .. } if method.as_str() == "merge" => {
+            check_view_raise_expr(r)?;
+            for arg in args {
+                check_view_raise_expr(arg)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn parse_args(args: &[Expr], view: Option<&str>, template: bool) -> Result<Call, String> {
     let (key, opts) = match args {
         [key] => (key, None),
         [key, opts] => (key, Some(opts)),
         _ => return Err("an argument shape other than (key, **options)".into()),
     };
+    if let Some(opts) = opts {
+        check_raise_option(opts, template)?;
+    }
     let (key, dynamic) = match literal_text(key) {
         Some(key) => (key, None),
         None => {
@@ -852,6 +906,7 @@ fn parse_args(args: &[Expr], view: Option<&str>, template: bool) -> Result<Call,
         order: Vec::new(),
         dynamic,
         locale: None,
+        raise_always: false,
     };
     let Some(opts) = opts else { return Ok(call) };
     let ExprNode::Hash { entries, .. } = &*opts.node else {
@@ -904,7 +959,13 @@ fn parse_args(args: &[Expr], view: Option<&str>, template: bool) -> Result<Call,
                     }
                 });
             }
-            "raise" | "throw" | "separator" | "exception_handler" | "fallback" => {
+            "raise" => {
+                call.raise_always = !matches!(
+                    &*v.node,
+                    ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil }
+                );
+            }
+            "throw" | "separator" | "exception_handler" | "fallback" => {
                 return Err(format!("the `{name}:` option"));
             }
             _ => {
@@ -1377,11 +1438,7 @@ fn runtime_call(span: Span, args: &[Expr], catalog: &Catalog, site: Site<'_>) ->
         _ => lit(span, String::new()),
     };
     let in_view = site.in_view();
-    let mut raises = const_send(span, "I18n", "missing_raises", vec![
-        Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: catalog.missing.raises } }),
-        lit(span, catalog.missing.flipped.join(",")),
-    ]);
-    raises.ty = Some(Ty::Bool);
+    let raises = missing_raises_expr(span, &catalog.missing, false);
     let flag = Expr { ty: Some(Ty::Bool), ..Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: in_view } }) };
     // Not always a String: where the key may name an Array, a number or a boolean the catalog holds, I18n answers that.
     let any = !in_view && runtime_key_may_name_a_value(catalog, args, site);
@@ -1583,11 +1640,7 @@ fn table_site(call: &Call, locales: &[(String, Vec<(Plan, Vec<Variant>)>)], span
         true => missing_details(span, &call),
         false => lit(span, String::new()),
     };
-    let mut raises = const_send(span, "I18n", "missing_raises", vec![
-        Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: catalog.missing.raises } }),
-        lit(span, catalog.missing.flipped.join(",")),
-    ]);
-    raises.ty = Some(Ty::Bool);
+    let raises = missing_raises_expr(span, &catalog.missing, call.raise_always);
     let bool_lit = |value: bool| Expr { ty: Some(Ty::Bool), ..Expr::new(span, ExprNode::Lit { value: Literal::Bool { value } }) };
     let escape_plain = in_view && (dynamic || static_html || any_missing);
     let mut site = typed(const_send(span, "I18n", "translate_site", vec![
@@ -1944,6 +1997,7 @@ impl Call {
             order: self.order.clone(),
             dynamic: self.dynamic.clone(),
             locale: self.locale.clone(),
+            raise_always: self.raise_always,
         }
     }
 }
@@ -2011,17 +2065,28 @@ fn raw(span: Span, folded: Expr) -> Expr {
     }))
 }
 
+fn missing_raises_expr(span: Span, policy: &crate::i18n::MissingPolicy, raise_always: bool) -> Expr {
+    if raise_always {
+        return Expr {
+            ty: Some(Ty::Bool),
+            ..Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } })
+        };
+    }
+    let mut raises = const_send(span, "I18n", "missing_raises", vec![
+        Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: policy.raises } }),
+        lit(span, policy.flipped.join(",")),
+    ]);
+    raises.ty = Some(Ty::Bool);
+    raises
+}
+
 /// `I18n.missing_translation(key, raises)` (`missing_translation_among`
 /// when I18n lists the `default:` keys it also considered), or in a
 /// template the debug span Action View renders, titled with the call's
 /// options in order: ActionView tries each default key itself and names
 /// only the first key in the span.
 fn missing(span: Span, key: Expr, considered: &[String], call: &Call, in_view: bool, policy: &crate::i18n::MissingPolicy) -> Expr {
-    let mut raises = const_send(span, "I18n", "missing_raises", vec![
-        Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: policy.raises } }),
-        lit(span, policy.flipped.join(",")),
-    ]);
-    raises.ty = Some(Ty::Bool);
+    let raises = missing_raises_expr(span, policy, call.raise_always);
     if !in_view && !considered.is_empty() {
         let rest: String = considered.iter().map(|k| format!("\n- {k}")).collect();
         return typed(const_send(span, "I18n", "missing_translation_among", vec![key, lit(span, rest), raises]));
@@ -2296,7 +2361,7 @@ mod phase_cache_tests {
         };
         let (first, second) = (catalog("first"), catalog("second"));
         let call = Call { lookup: Translate { key: "label".into(), ..Default::default() },
-            count: None, values: vec![], order: vec![], dynamic: None, locale: None };
+            count: None, values: vec![], order: vec![], dynamic: None, locale: None, raise_always: false };
         let (of_first, of_second) = (plans(&first, &call, false).unwrap(), plans(&second, &call, false).unwrap());
         assert_ne!(of_first, of_second);
         with_plan_cache(|| {
@@ -2362,7 +2427,7 @@ mod phase_cache_tests {
             std::sync::Arc::new(c)
         };
         let call = Call { lookup: Translate { key: "label".into(), ..Default::default() },
-            count: None, values: vec![], order: vec![], dynamic: None, locale: None };
+            count: None, values: vec![], order: vec![], dynamic: None, locale: None, raise_always: false };
         let planned_in_a_phase = || {
             let before = computed();
             with_catalog_plans(&catalog, || plans_at(&catalog, &call, false).unwrap());
@@ -2390,7 +2455,7 @@ mod phase_cache_tests {
             std::sync::Arc::new(c)
         };
         let call = Call { lookup: Translate { key: "label".into(), ..Default::default() },
-            count: None, values: vec![], order: vec![], dynamic: None, locale: None };
+            count: None, values: vec![], order: vec![], dynamic: None, locale: None, raise_always: false };
         with_session_plans(|| {
             let before = with_catalog_plans(&catalog, || plans_at(&catalog, &call, false).unwrap());
             assert_eq!(before, plans(&catalog, &call, false).unwrap());
@@ -2414,7 +2479,7 @@ mod phase_cache_tests {
         };
         let (first, second) = (catalog("first"), catalog("second"));
         let call = Call { lookup: Translate { key: "label".into(), ..Default::default() },
-            count: None, values: vec![], order: vec![], dynamic: None, locale: None };
+            count: None, values: vec![], order: vec![], dynamic: None, locale: None, raise_always: false };
         with_plan_cache(|| {
             let expected = plans(&first, &call, false).unwrap();
             assert_eq!(plans_at(&first, &call, false).unwrap(), expected);
@@ -2433,7 +2498,7 @@ mod phase_cache_tests {
         };
         let first = catalog("first");
         let call = |locale: Option<&str>| Call { lookup: Translate { key: "label".into(), ..Default::default() },
-            count: None, values: vec![], order: vec![], dynamic: None, locale: locale.map(|l| Locale::Literal(l.into())) };
+            count: None, values: vec![], order: vec![], dynamic: None, locale: locale.map(|l| Locale::Literal(l.into())), raise_always: false };
         let (en, fr) = (call(None), call(Some("fr")));
         let (plans_en, plans_fr) = (plans(&first, &en, false).unwrap(), plans(&first, &fr, false));
         let refusal = plans_fr.clone().map(|_| ());
@@ -2464,7 +2529,7 @@ mod phase_cache_tests {
         // Equal to `first`, but another catalog: identity, not content, decides.
         let twin = std::sync::Arc::new((*first).clone());
         let call = Call { lookup: Translate { key: "label".into(), ..Default::default() },
-            count: None, values: vec![], order: vec![], dynamic: None, locale: None };
+            count: None, values: vec![], order: vec![], dynamic: None, locale: None, raise_always: false };
         let expected = plans(&first, &call, false).unwrap();
         // How many times a phase over `over` had to plan the call: 0 when it read a kept answer.
         let planned_in_a_phase_over = |over: &std::sync::Arc<Catalog>| {
@@ -2503,7 +2568,7 @@ mod phase_cache_tests {
         };
         let (first, second) = (catalog("first"), catalog("second"));
         let call = Call { lookup: Translate { key: "label".into(), ..Default::default() },
-            count: None, values: vec![], order: vec![], dynamic: None, locale: None };
+            count: None, values: vec![], order: vec![], dynamic: None, locale: None, raise_always: false };
         let (of_first, of_second) = (plans(&first, &call, false).unwrap(), plans(&second, &call, false).unwrap());
         assert_ne!(of_first, of_second);
         with_session_plans(|| {
@@ -2517,6 +2582,123 @@ mod phase_cache_tests {
             });
             assert_eq!(computed(), before + 2);
         });
+    }
+}
+
+#[cfg(test)]
+mod raise_option_tests {
+    use super::*;
+
+    fn sym(name: &str) -> Expr {
+        Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } })
+    }
+
+    fn bool_lit(value: bool) -> Expr {
+        Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value } })
+    }
+
+    fn nil_lit() -> Expr {
+        Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
+    }
+
+    fn int_lit(value: i64) -> Expr {
+        Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value } })
+    }
+
+    fn var(name: &str) -> Expr {
+        Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(name) })
+    }
+
+    fn hash(entries: Vec<(Expr, Expr)>) -> Expr {
+        Expr::new(Span::synthetic(), ExprNode::Hash { entries, kwargs: true })
+    }
+
+    fn merge(recv: Expr, arg: Expr) -> Expr {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(recv),
+                method: Symbol::from("merge"),
+                args: vec![arg],
+                block: None,
+                parenthesized: true,
+            },
+        )
+    }
+
+    #[test]
+    fn parse_args_handles_literal_raise_and_duplicates() {
+        for truthy in [bool_lit(true), int_lit(1), int_lit(0), lit(Span::synthetic(), "no".into()), sym("yes")] {
+            let call = parse_args(&[lit(Span::synthetic(), "probe.missing".into()), hash(vec![(sym("raise"), truthy)])], None, false).unwrap();
+            assert!(call.raise_always);
+        }
+        for falsy in [bool_lit(false), nil_lit()] {
+            let call = parse_args(&[lit(Span::synthetic(), "probe.missing".into()), hash(vec![(sym("raise"), falsy)])], None, false).unwrap();
+            assert!(!call.raise_always);
+        }
+        let dup_false = parse_args(
+            &[lit(Span::synthetic(), "probe.missing".into()), hash(vec![(sym("raise"), bool_lit(true)), (sym("raise"), bool_lit(false))])],
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!dup_false.raise_always);
+        let dup_true = parse_args(
+            &[lit(Span::synthetic(), "probe.missing".into()), hash(vec![(sym("raise"), bool_lit(false)), (sym("raise"), bool_lit(true))])],
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(dup_true.raise_always);
+        assert!(dup_true.clone_for("probe.other").raise_always);
+    }
+
+    #[test]
+    fn parse_args_refuses_dynamic_raise_and_view_non_truthy_raise_before_runtime_paths() {
+        let non_lit_err = "a `raise:` option computed at run time";
+        let view_err = "the `raise:` option in a view with a value other than `true`";
+
+        // Dynamic key + non-literal raise: must refuse before dynamic_key().
+        assert_eq!(parse_args(&[var("key"), hash(vec![(sym("raise"), var("flag"))])], None, false).err().as_deref(), Some(non_lit_err));
+        // Dynamic scope + non-literal raise: must refuse before option loop's scope: bailout.
+        assert_eq!(
+            parse_args(&[lit(Span::synthetic(), "k".into()), hash(vec![(sym("scope"), var("s")), (sym("raise"), var("flag"))])], None, false)
+                .err()
+                .as_deref(),
+            Some(non_lit_err)
+        );
+        // View truthy literal is accepted.
+        let view_true = parse_args(&[lit(Span::synthetic(), "k".into()), hash(vec![(sym("raise"), bool_lit(true))])], Some("articles/index"), true).unwrap();
+        assert!(view_true.raise_always);
+        // View falsy literals and keyword-splat / forward-keywords mixes are refused before runtime routing.
+        assert_eq!(parse_args(&[var("key"), hash(vec![(sym("raise"), bool_lit(false))])], Some("articles/index"), true).err().as_deref(), Some(view_err));
+        assert_eq!(parse_args(&[var("key"), hash(vec![(sym("raise"), nil_lit())])], Some("articles/index"), true).err().as_deref(), Some(view_err));
+        assert_eq!(
+            parse_args(
+                &[lit(Span::synthetic(), "k".into()), Expr::new(Span::synthetic(), ExprNode::ForwardKeywordsWithPairs { entries: vec![(sym("raise"), bool_lit(false))] })],
+                Some("articles/index"),
+                true,
+            )
+            .err()
+            .as_deref(),
+            Some(view_err)
+        );
+        let splat_before = Expr::new(Span::synthetic(), ExprNode::KeywordSplat { value: merge(hash(vec![(sym("raise"), bool_lit(false))]), var("opts")) });
+        let splat_after = Expr::new(Span::synthetic(), ExprNode::KeywordSplat { value: merge(var("opts"), hash(vec![(sym("raise"), bool_lit(false))])) });
+        assert_eq!(parse_args(&[lit(Span::synthetic(), "k".into()), splat_before], Some("articles/index"), true).err().as_deref(), Some(view_err));
+        assert_eq!(parse_args(&[lit(Span::synthetic(), "k".into()), splat_after], Some("articles/index"), true).err().as_deref(), Some(view_err));
+    }
+
+    #[test]
+    fn missing_raises_expr_emits_bool_literal_when_raise_always() {
+        let policy = crate::i18n::MissingPolicy::default();
+        let always = missing_raises_expr(Span::synthetic(), &policy, true);
+        assert_eq!(always.ty, Some(Ty::Bool));
+        assert!(matches!(&*always.node, ExprNode::Lit { value: Literal::Bool { value: true } }));
+
+        let by_policy = missing_raises_expr(Span::synthetic(), &policy, false);
+        assert_eq!(by_policy.ty, Some(Ty::Bool));
+        assert!(matches!(&*by_policy.node, ExprNode::Send { method, .. } if method.as_str() == "missing_raises"));
     }
 }
 
