@@ -24,6 +24,35 @@ fn a_jobs_limit_blocks_or_discards_what_is_past_it() {
     assert!(run.stdout.contains("the limits passed"), "{}", run.stdout);
 }
 
+// Not on Spinel: its jobs are read back by the types of the calls it compiled.
+#[test]
+fn a_job_no_payload_was_planned_for_is_kept_in_the_tables() {
+    let run = own_database()
+        .write("app/jobs/several_job.rb", "class SeveralJob < ApplicationJob\n  def perform(title, times = 1)\n    times.times { Article.create!(title: title, body: \"written by a job\") }\n  end\nend\n")
+        .write("app/models/several.rb", "class Several\n  def self.send_all\n    SeveralJob.perform_later(\"one\")\n    SeveralJob.perform_later(\"two\", 2)\n  end\nend\n")
+        .run_ruby(
+            r##"
+class LocalJob < ApplicationJob
+  def perform(title, loud: false)
+    Article.create!(title: loud ? title.upcase : title, body: "written by a job")
+  end
+end
+Several.send_all
+LocalJob.perform_later("local", loud: true)
+LocalJob.set(wait: 3600).perform_later("later")
+db = SQLite3::Database.new("storage/queue.sqlite3")
+rows = db.execute("SELECT class_name FROM solid_queue_jobs ORDER BY id").map { |row| row[0] }
+raise rows.inspect unless rows == %w[SeveralJob SeveralJob LocalJob LocalJob]
+raise "scheduled" unless db.get_first_value("SELECT COUNT(*) FROM solid_queue_scheduled_executions") == 1
+ran = SolidQueueStore.current.drain
+raise ran.to_s unless ran == 3
+titles = Article.order(:id).last(4).map(&:title)
+raise titles.inspect unless titles == %w[one two two LOCAL]
+"##,
+        );
+    run.assert_passes();
+}
+
 #[test]
 fn a_queue_that_cannot_be_read_is_said_to_stay_in_the_process() {
     const JOB: &str = "class HelloJob < ApplicationJob\n  def perform\n  end\nend\n";

@@ -406,6 +406,53 @@ module ActiveJob
     end
   end
 
+  class ConfiguredJob
+    def initialize(job_class, options)
+      @job_class = job_class
+      @options = options
+    end
+
+    def perform_later(*args, **kwargs)
+      @job_class.rh_enqueue_with(@options, args, kwargs)
+    end
+
+    def perform_now(*args, **kwargs)
+      @job_class.perform_now(*args, **kwargs)
+    end
+  end
+
+  # Prepended onto `JobRegistry.singleton_class`, for a job that `rh_unplanned?` queued: its class is found as Rails finds it, among the jobs alone.
+  module UnplannedJobs
+    def accepts?(job_class, args)
+      super || rh_unplanned(job_class) != nil
+    end
+
+    def perform(job_class, args, job_data = nil)
+      return true if super
+      klass = rh_unplanned(job_class)
+      return false if klass.nil?
+      data = job_data || { "job_class" => job_class, "arguments" => args }
+      prev_data = Fiber[:rh_executing_job_data]
+      prev_raw = Fiber[:rh_deserialize_raw_serialized_args]
+      Fiber[:rh_executing_job_data] = data
+      Fiber[:rh_deserialize_raw_serialized_args] = true
+      begin
+        klass.new.perform
+      ensure
+        Fiber[:rh_executing_job_data] = prev_data
+        Fiber[:rh_deserialize_raw_serialized_args] = prev_raw
+      end
+      true
+    end
+
+    def rh_unplanned(job_class)
+      klass = Object.const_get(job_class.to_s)
+      klass.is_a?(Class) && klass < ActiveJob::Base && !respond_to?(klass.rh_payload_method_name) ? klass : nil
+    rescue NameError
+      nil
+    end
+  end
+
   module ClassErrorHandling
     DEFAULT_CONCURRENCY_GROUP = ->(*) { self.class.name }
     CONCURRENCY_ON_CONFLICT_BEHAVIOUR = %i[block discard].freeze
@@ -523,8 +570,18 @@ module ActiveJob
     end
 
     # A limit's key is the job object's to answer.
-    def rh_enqueues_object?
-      rh_has_lifecycle_hooks? || (defined?(SolidQueueStore) && !concurrency_key.nil?)
+    def rh_enqueues_object?(args, kwargs)
+      rh_has_lifecycle_hooks? || (defined?(SolidQueueStore) && !concurrency_key.nil?) || rh_unplanned?(args, kwargs)
+    end
+
+    # A job whose calls the compiler typed no payload from: solid_queue's tables keep it all the same where its arguments can be written.
+    def rh_unplanned?(args, kwargs)
+      return false if JobRegistry.respond_to?(rh_payload_method_name)
+      return false unless defined?(SolidQueueRunner) || (defined?(SolidQueueStore) && SolidQueueStore.current)
+      ActiveJob::Arguments.serialize(kwargs.empty? ? args : [*args, Hash.ruby2_keywords_hash(kwargs)])
+      true
+    rescue ActiveJob::SerializationError
+      false
     end
 
     def rh_has_lifecycle_hooks?
@@ -664,10 +721,8 @@ module ActiveJob
       :"payload_#{name.to_s.gsub('::', '__').gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase}"
     end
 
-    # Not for a job whose arguments no payload carries: its Proc waits in the process.
     def rh_store
-      return nil unless defined?(SolidQueueStore) && JobRegistry.respond_to?(rh_payload_method_name)
-      SolidQueueStore.current
+      defined?(SolidQueueStore) ? SolidQueueStore.current : nil
     end
 
     def rh_enqueue_solid_queue_retry(queue_name, at, next_exec, next_exc_execs, args, kwargs, serialized_retry = nil, deser_payload_failed: false)
@@ -677,11 +732,10 @@ module ActiveJob
         serialized_retry.dup.merge("job_class" => name.to_s)
       else
         meth = rh_payload_method_name
-        return false unless JobRegistry.respond_to?(meth)
-        raw = if kwargs.empty?
+        raw = if kwargs.empty? && JobRegistry.respond_to?(meth)
           JobRegistry.public_send(meth, *args)
         else
-          ActiveJob::Payload.build(name.to_s, queue_name, JSON.generate(ActiveJob::Arguments.serialize([*args, Hash.ruby2_keywords_hash(kwargs)])))
+          ActiveJob::Payload.build(name.to_s, queue_name, JSON.generate(ActiveJob::Arguments.serialize(kwargs.empty? ? args : [*args, Hash.ruby2_keywords_hash(kwargs)])))
         end
         parsed = JSON.parse(raw)
         if serialized_retry.is_a?(Hash)
@@ -1260,6 +1314,26 @@ module ActiveJob
       job
     end
 
+    # For a job that the compiler did not see, as one written inside a test class; the others get their own.
+    def self.perform_later(*args, **kwargs)
+      rh_enqueue_with({}, args, kwargs)
+    end
+
+    def self.set(options = {})
+      ActiveJob::ConfiguredJob.new(self, options)
+    end
+
+    def self.rh_enqueue_with(options, args, kwargs)
+      job = kwargs.empty? ? new(*args) : new(*args, **kwargs)
+      job.instance_variable_set(:@_rh_raw_args, args)
+      job.instance_variable_set(:@_rh_raw_kwargs, kwargs)
+      job.enqueue(options)
+    end
+
+    def self.perform_now(*args, **kwargs)
+      kwargs.empty? ? new.perform(*args) : new.perform(*args, **kwargs)
+    end
+
     def self.singleton_method_added(meth)
       super
       return if @_rh_wrapping_perform_later
@@ -1268,7 +1342,7 @@ module ActiveJob
         begin
           singleton_class.alias_method :__rh_raw_perform_later, :perform_later
           define_singleton_method(:perform_later) do |*args, **kwargs|
-            if !_rh_hold_for_test_adapter? && ActiveJob.takes_payloads && !rh_enqueues_object? &&
+            if !_rh_hold_for_test_adapter? && ActiveJob.takes_payloads && !rh_enqueues_object?(args, kwargs) &&
                instance_method(:serialize).owner == ActiveJob::ConcurrencyControls
               return kwargs.empty? ? __rh_raw_perform_later(*args) : __rh_raw_perform_later(*args, **kwargs)
             end
@@ -1285,7 +1359,7 @@ module ActiveJob
         begin
           singleton_class.alias_method :__rh_raw_perform_later_with, :perform_later_with
           define_singleton_method(:perform_later_with) do |at, queue, *args, **kwargs|
-            if !_rh_hold_for_test_adapter? && ActiveJob.takes_payloads && !rh_enqueues_object? &&
+            if !_rh_hold_for_test_adapter? && ActiveJob.takes_payloads && !rh_enqueues_object?(args, kwargs) &&
                instance_method(:serialize).owner == ActiveJob::ConcurrencyControls
               return kwargs.empty? ? __rh_raw_perform_later_with(at, queue, *args) : __rh_raw_perform_later_with(at, queue, *args, **kwargs)
             end
