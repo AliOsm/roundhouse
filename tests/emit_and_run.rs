@@ -24371,6 +24371,8 @@ mod render_layout_choice;
 mod route_protocol;
 #[path = "emit_and_run/render_object.rs"]
 mod render_object;
+#[path = "emit_and_run/render_object_dynamic_locals.rs"]
+mod render_object_dynamic_locals;
 #[path = "support/ordered_options_app.rs"]
 mod ordered_options_app;
 #[path = "emit_and_run/ordered_options.rs"]
@@ -26109,6 +26111,8 @@ mod read_local_names;
 
 #[path = "emit_and_run/argument_packets.rs"]
 mod argument_packets;
+#[path = "emit_and_run/frozen_hash_int_subscripts.rs"]
+mod frozen_hash_int_subscripts;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]

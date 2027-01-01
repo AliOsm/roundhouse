@@ -61,6 +61,7 @@ class Pagy
   def previous: () -> Integer?
   def next: () -> Integer?
   def in_page: () -> Integer
+  def in: () -> Integer
   def info_tag: () -> String
   def series_nav: () -> String
   def series_items: () -> Array[Integer]
@@ -109,6 +110,7 @@ class Pagy
     def previous: () -> Integer?
     def next: () -> Integer?
     def in_page: () -> Integer
+    def in: () -> Integer
     def info_tag: () -> String
     def series_nav: () -> String
     def series_items: () -> Array[Integer]
