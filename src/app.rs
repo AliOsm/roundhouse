@@ -1031,6 +1031,13 @@ pub struct App {
     /// only, never to the module itself (`lower::spliced_concern_bodies`).
     #[serde(default, skip_serializing_if = "crate::det::HashSet::is_empty")]
     pub concern_class_side_spans: crate::det::HashSet<crate::span::Span>,
+    /// Methods pruned off concern modules by `lower::spliced_concern_bodies`
+    /// (`class_methods` / `module ClassMethods` husks and controller-spliced
+    /// instance copies), preserved by name and receiver side so downstream
+    /// provenance checks (`analyze::forwarding`) still see every method name
+    /// a module declared.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub pruned_concern_methods: HashMap<ClassId, BTreeSet<(crate::dialect::MethodReceiver, Symbol)>>,
     /// Model DSL declared inside a concern module's `included do`
     /// (`Account::Associations` → its `has_many :statuses` etc.),
     /// keyed by the module and classified as the same
@@ -2106,6 +2113,7 @@ impl App {
             helper_views: Default::default(),
             concern_spliced_class_methods: HashMap::default(),
             concern_class_side_spans: crate::det::HashSet::default(),
+            pruned_concern_methods: HashMap::default(),
             concern_model_items: HashMap::default(),
             concern_guarded_items: HashMap::default(),
             concern_class_attr_defaults: HashMap::default(),

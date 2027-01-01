@@ -291,6 +291,8 @@ mod jbuilder_forms;
 mod propshaft_tags_app;
 #[path = "spinel_toolchain/propshaft_tags.rs"]
 mod propshaft_tags;
+#[path = "spinel_toolchain/cached_times.rs"]
+mod cached_times;
 #[path = "support/solid_cache_app.rs"]
 mod solid_cache_app;
 #[path = "support/solid_queue_store_app.rs"]

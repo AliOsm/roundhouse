@@ -681,7 +681,7 @@ pub(super) fn emit_instance_method(
     // Return arm in `emit_expr` so `return nil` in a method typed
     // `-> T?` emits as `return None` instead of bare `return` (the
     // latter is E0069 in non-Unit-returning functions).
-    let return_ty = effective_return_ty(m);
+    let return_ty = effective_return_ty(m).filter(|_| !is_writer_name(m.name.as_str()));
     // Build the param-name → declared-Ty map for the String coercion
     // logic in `emit_assign`. The body-typer doesn't always propagate
     // Option-ness from RBS to Var reads inside the body, so this is
@@ -700,7 +700,7 @@ pub(super) fn emit_instance_method(
     } else {
         None
     };
-    let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone().filter(|_| !is_writer_name(m.name.as_str())), || super::expr::with_method_scope(&m.body, || {
+    let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone(), || super::expr::with_method_scope(&m.body, || {
         Ok::<_, String>(if let Some((_, _, body)) = &initializer {
             super::expr::emit_initializer_body(body)?
         } else if is_init {
