@@ -76,17 +76,51 @@ module Rack
     end
   end
 
+  class QueryParser
+    class ParameterTypeError < TypeError
+      include BadRequest
+    end
+
+    class InvalidParameterError < ArgumentError
+      include BadRequest
+    end
+
+    class QueryLimitError < RangeError
+      include BadRequest
+    end
+
+    class ParamsTooDeepError = QueryLimitError
+  end
+
   module Utils
-    def self.status_code: (Integer | Symbol status) -> Integer
+    class ParameterTypeError = QueryParser::ParameterTypeError
+    class InvalidParameterError = QueryParser::InvalidParameterError
+    class ParamsTooDeepError = QueryParser::ParamsTooDeepError
+
+    def self.status_code: (Integer | Symbol | String | Float | nil status) -> Integer
     def self.q_values: (String? q_value_header) -> Array[[String?, Float]]
     def self.select_best_encoding: (Array[String] available_encodings, Array[[String?, Float]] accept_encoding) -> String?
     def self.unescape_path: (String s) -> String
     def self.path_hex_value: (Integer b) -> Integer
     def self.escape_html: (::Object? value) -> String
     def self.escape: (untyped s) -> String
+    def self.encoding_name: (untyped s) -> String
     def self.unescape: (String s) -> String
-    def self.parse_query: (String? qs) -> Hash[String, (String | Array[String?])?]
+    def self.validate_query_separator: (String d) -> String
+    def self.sep_contains_byte?: (String sep, Integer byte) -> bool
+    def self.split_query_pairs: (String qs, String sep, Integer limit) -> Array[String]
+    def self.count_query_seps: (String text, String sep) -> Integer
+    def self.strip_leading_spaces: (String pair) -> String
+    def self.prepare_query_pairs: (String qs, String? d) -> Array[String]
+    def self.parse_query: (String? qs, ?String? d) ?{ (String) -> String } -> Hash[String, (String | Array[String?])?]
     def self.query_lists: () -> Hash[String, Array[String?]]
+    def self.parse_nested_query: (String? qs, ?String? d) -> Hash[String, untyped]
+    def self.nested_params_hash: () -> Hash[String, untyped]
+    def self.nested_params_array: () -> Array[untyped]
+    def self.find_byte: (String s, Integer target, Integer from) -> Integer
+    def self.param_type_error: (String expected, untyped got, String key) -> Rack::QueryParser::ParameterTypeError
+    def self.has_key_path?: (Hash[String, untyped] hash, String key) -> bool
+    def self.normalize_params: (Hash[String, untyped] params, String name, String? v, Integer depth) -> (Hash[String, untyped] | Array[String?])
     def self.build_query: (Hash[String | Symbol, (String | Array[String?])?] params) -> String
     def self.query_pair: (String | Symbol k, (String | Array[String?])? v) -> String
     def self.secure_compare: (String a, String b) -> bool

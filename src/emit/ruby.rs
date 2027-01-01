@@ -28,8 +28,8 @@ mod decimal_columns;
 mod frozen_literals;
 mod inverse_seating;
 mod library;
-pub(crate) use library::{is_view_helper_element, is_view_helper_markup};
 mod list_writes;
+pub(crate) use view_helpers::{is_view_helper_element, is_view_helper_markup};
 mod par_render;
 pub(crate) use library::{install_lookup_indexes, UserInputTrackingGuard};
 pub(crate) use library::app_presents_time_zoned;
@@ -47,6 +47,7 @@ pub mod shake;
 mod shared;
 pub mod source_markers;
 mod type_hints;
+mod view_helpers;
 
 /// Render a `Ty` to its RBS string form (`String`, `Array[Comment]`,
 /// `Article`, `Integer?`). Re-exported for non-emit consumers — e.g. the

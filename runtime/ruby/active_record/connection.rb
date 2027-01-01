@@ -3507,6 +3507,8 @@ module ActiveRecord
         raise ActiveModel::MissingAttributeError, "can't write unknown attribute `#{name}`" unless known
         self[name] = stamp
       end
+      # Nothing to write, a lock's version included.
+      return true if columns.empty? && self.class.schema_columns.none? { |column| column == :updated_at || column == :updated_on }
       @__touch_time = stamp
       touch_written(columns)
     ensure

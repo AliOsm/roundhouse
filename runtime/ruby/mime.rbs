@@ -17,6 +17,7 @@ module Mime
     def to_sym: () -> Symbol?
     def ref: () -> (Symbol | String)
     def ==: (untyped other) -> bool
+    def all?: () -> bool
     def atom?: () -> bool
     def bmp?: () -> bool
     def css?: () -> bool
@@ -66,5 +67,13 @@ module Mime
     def self.valid?: (String? string) -> bool
   end
 
-  def self.[]: (String | Symbol extension) -> Mime::Type?
+  class AllType < Type
+    def initialize: () -> void
+    def all?: () -> bool
+    def html?: () -> bool
+  end
+
+  ALL: Mime::AllType
+
+  def self.[]: (String | Symbol | Mime::Type | nil type) -> Mime::Type?
 end

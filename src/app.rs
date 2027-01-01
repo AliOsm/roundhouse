@@ -1588,6 +1588,11 @@ impl ImportmapPin {
 }
 
 impl App {
+    /// Whether the application itself declares the top-level constant, which a gem's then does not replace.
+    pub fn defines_root(&self, root: &str) -> bool {
+        self.library_classes.iter().map(|lc| &lc.name).chain(self.models.iter().map(|m| &m.name)).any(|name| name.0.as_str() == root)
+    }
+
     /// The stylesheets on Propshaft's load path, the gems' the app links included, by file name; empty without Propshaft.
     pub fn every_stylesheet(&self) -> Vec<String> {
         let file = |s: &String| if s.ends_with(".css") { s.clone() } else { format!("{s}.css") };

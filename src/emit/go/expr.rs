@@ -84,6 +84,9 @@ pub(super) struct EmitCtx {
     /// needed. `None` when no signature is set or the method is
     /// void.
     pub return_ty: Option<Ty>,
+    /// What a `return` with no value answers inside a closure that has a
+    /// result, in a void method: Go rejects the bare `return` there.
+    pub closure_return: Option<String>,
     /// Names of real (non-attr) instance methods on the enclosing
     /// class. Used to decide whether `self.foo` (0-arg implicit-self
     /// Send to a non-stdlib method) emits as a field read
@@ -135,6 +138,7 @@ impl EmitCtx {
             in_module_singleton: false,
             self_methods: None,
             return_ty: None,
+            closure_return: None,
             is_ar_class: false,
             current_pkg: "v2",
         }
@@ -183,6 +187,15 @@ impl EmitCtx {
         let mut child = self.enter_scope();
         child.void_method = false;
         child.return_ty = None;
+        child.closure_return = Some("nil".to_string());
+        child
+    }
+
+    /// The body of a loop or `case` closure, which answers `value` on an
+    /// early `return`.
+    pub fn closure_scope(&self, value: &str) -> Self {
+        let mut child = self.enter_scope();
+        child.closure_return = Some(value.to_string());
         child
     }
 }
@@ -326,14 +339,15 @@ pub(super) fn emit_expr(ctx: &EmitCtx, e: &Expr) -> String {
                 emit_return_at(ctx, value, &mut out, 0);
                 out.trim_end().to_string()
             } else if truly_void && matches!(&*value.node, ExprNode::Lit { value: Literal::Nil }) {
-                "return".to_string()
+                ctx.closure_return.as_ref().map_or("return".to_string(), |v| format!("return {v}"))
             } else {
                 format!("return {}", coerce_return_value(ctx, emit_expr(ctx, value)))
             }
         }
         ExprNode::Seq { exprs } => exprs
             .iter()
-            .map(|sub| emit_expr(ctx, sub))
+            .enumerate()
+            .map(|(i, sub)| if i + 1 < exprs.len() { emit_discarded(ctx, sub) } else { emit_expr(ctx, sub) })
             .collect::<Vec<_>>()
             .join("; "),
         ExprNode::While { cond, body, until_form } => {
@@ -619,6 +633,7 @@ pub(super) fn emit_expr(ctx: &EmitCtx, e: &Expr) -> String {
                 } else {
                     let mut body_ctx = ctx.enter_scope();
                     body_ctx.return_ty = Some((**ret).clone());
+                    body_ctx.closure_return = None;
                     for name in params {
                         body_ctx.declare_param(name.as_str());
                     }
@@ -630,6 +645,9 @@ pub(super) fn emit_expr(ctx: &EmitCtx, e: &Expr) -> String {
             }
         }
         ExprNode::Cast { value, target_ty } => emit_cast(ctx, value, target_ty),
+        // Read as a value: the arms of a void method would drop what they answer. Not one of no value, whose
+        // arms may call what has no result.
+        ExprNode::Case { scrutinee, arms } if ctx.void_method && !matches!(e.ty, None | Some(Ty::Nil)) => emit_case(&ctx.value_iife(), scrutinee, arms, e.ty.as_ref()),
         ExprNode::Case { scrutinee, arms } => emit_case(ctx, scrutinee, arms, e.ty.as_ref()),
         // Ruby `next` inside a block → Go `continue`. The `each`/`map`
         // block emit wraps the body in a real `for … range` loop (not a
@@ -811,13 +829,18 @@ fn block_tail(body: &Expr) -> &Expr {
 
 fn emit_predicate_block(ctx: &EmitCtx, method: &str, recv: &Expr, elem: &Ty, param: &str, body: &Expr, result_ty: Option<&Ty>) -> String {
     let recv_s = emit_expr(ctx, recv);
-    let body_ctx = ctx.enter_scope();
+    let answer = match method {
+        "find" | "detect" => super::ty::go_zero_value(&super::ty::go_ty_stub(result_ty)).to_string(),
+        "select" | "filter" | "reject" => "out".to_string(),
+        _ => "false".to_string(),
+    };
+    let body_ctx = ctx.closure_scope(&answer);
     body_ctx.declare_param(param);
     let var = super::library::sanitize(param);
     let mut lines = Vec::new();
     if let ExprNode::Seq { exprs } = &*body.node {
         for st in &exprs[..exprs.len().saturating_sub(1)] {
-            lines.push(emit_expr(&body_ctx, st));
+            lines.push(emit_discarded(&body_ctx, st));
         }
     }
     let cond = emit_expr(&body_ctx, block_tail(body));
@@ -852,6 +875,7 @@ fn emit_ensure_only(ctx: &EmitCtx, body: &Expr, ensure: &Expr, ty: Option<&Ty>) 
     if void {
         inner.void_method = true;
         inner.return_ty = Some(Ty::Nil);
+        inner.closure_return = None;
     } else {
         inner.return_ty = ty.cloned();
     }
@@ -927,6 +951,21 @@ fn emit_case(
     arms: &[crate::expr::Arm],
     result_ty: Option<&Ty>,
 ) -> String {
+    let go_ret = super::ty::go_ty_stub(result_ty);
+    let switch = emit_switch(ctx, scrutinee, arms, || ctx.closure_scope(go_case_zero(result_ty)));
+    let mut out = format!("func() {go_ret} {{\n{switch}");
+    // Not after a default when every arm returns: `go vet` fails on the unreachable statement
+    let defaults = arms.iter().any(|a| !matches!(a.pattern, crate::expr::Pattern::Lit { .. }));
+    let leaves = if ctx.void_method { always_leaves } else { always_returns };
+    if !(defaults && arms.iter().all(|a| leaves(&a.body))) {
+        out.push_str(&format!("\treturn {}\n", go_case_zero(result_ty)));
+    }
+    out.push_str("}()");
+    out
+}
+
+/// The `switch` of a `case`, each arm in a scope of its own.
+fn emit_switch(ctx: &EmitCtx, scrutinee: &Expr, arms: &[crate::expr::Arm], arm_scope: impl Fn() -> EmitCtx) -> String {
     let scrutinee_s = emit_expr(ctx, scrutinee);
     // Not the pointer: Go compares it with no literal, and the boxed value matches a `when` only when present
     let boxed = nullable_read_go_ty(scrutinee).and_then(|ptr| any_helper(&ptr));
@@ -934,8 +973,7 @@ fn emit_case(
         Some(any) => format!("{any}({scrutinee_s})"),
         None => scrutinee_s,
     };
-    let go_ret = super::ty::go_ty_stub(result_ty);
-    let mut out = format!("func() {go_ret} {{\n\tswitch {scrutinee_s} {{\n");
+    let mut out = format!("\tswitch {scrutinee_s} {{\n");
     // Use the tail-aware return emitter for each arm body so Assign
     // tails (Article#OpSet's `case :id then @id = value` shape) emit
     // as `self.ID = converted; return self.ID` rather than the
@@ -943,8 +981,7 @@ fn emit_case(
     // as an expression). Each arm gets a fresh ctx scope so sibling
     // `:=` declarations don't leak across cases.
     for arm in arms {
-        let arm_ctx = ctx.enter_scope();
-        let body_s = emit_return_body(&arm_ctx, &arm.body);
+        let body_s = emit_return_body(&arm_scope(), &arm.body);
         match &arm.pattern {
             crate::expr::Pattern::Lit { value } => {
                 let pat_s = match value {
@@ -965,13 +1002,32 @@ fn emit_case(
         }
     }
     out.push_str("\t}\n");
-    // Not after a default when every arm returns: `go vet` fails on the unreachable statement
-    let defaults = arms.iter().any(|a| !matches!(a.pattern, crate::expr::Pattern::Lit { .. }));
-    if !(defaults && arms.iter().all(|a| always_returns(&a.body))) {
-        out.push_str(&format!("\treturn {}\n", go_case_zero(result_ty)));
-    }
-    out.push_str("}()");
     out
+}
+
+/// Whether `e` leaves the loop around it with `break`.
+fn breaks_loop(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Break { .. } => true,
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => false,
+        _ => {
+            let mut found = false;
+            e.node.for_each_child(&mut |c| found |= breaks_loop(c));
+            found
+        }
+    }
+}
+
+/// As `always_returns`, in a void method: a value there returns nothing.
+fn always_leaves(body: &Expr) -> bool {
+    match &*body.node {
+        ExprNode::Seq { exprs } => exprs.last().is_some_and(always_leaves),
+        ExprNode::Let { body, .. } => always_leaves(body),
+        ExprNode::If { then_branch, else_branch, .. } => always_leaves(then_branch) && always_leaves(else_branch),
+        ExprNode::Return { .. } | ExprNode::Raise { .. } => true,
+        ExprNode::Send { recv: None, method, .. } => method.as_str() == "raise",
+        _ => false,
+    }
 }
 
 fn always_returns(body: &Expr) -> bool {
@@ -1101,6 +1157,8 @@ fn emit_interp_appends(ctx: &EmitCtx, var: &str, parts: &[crate::expr::InterpPar
 /// returns. `interface{}` slot → `nil`; primitives → typed zero.
 fn go_case_zero(ty: Option<&Ty>) -> &'static str {
     match ty {
+        // Not `nil`: a String or Time that may be nil is one by its empty value.
+        Some(Ty::Time | Ty::Union { .. }) => super::ty::go_zero_value(&super::ty::go_ty_stub(ty)),
         Some(Ty::Int) => "0",
         Some(Ty::Float) => "0.0",
         Some(Ty::Bool) => "false",
@@ -1289,7 +1347,8 @@ pub(super) fn emit_send(
                     let key_s = &args_s[0];
                     let var_name = super::library::sanitize(params[0].as_str());
                     // IIFE introduces a fresh Go scope — clone declared.
-                    let body_ctx = ctx.enter_scope();
+                    let mut body_ctx = ctx.enter_scope();
+                    body_ctx.closure_return = None;
                     body_ctx.declare_param(params[0].as_str());
                     let body_s = emit_block_body(&body_ctx, body);
                     return format!(
@@ -1345,7 +1404,7 @@ pub(super) fn emit_send(
                 // new variable, which Go rejects). >2 params is
                 // unmappable; emit a TODO so the gap is loudly visible.
                 // IIFE introduces fresh Go scope.
-                let body_ctx = ctx.enter_scope();
+                let body_ctx = ctx.closure_scope("nil");
                 let range_vars = match params.len() {
                     0 if no_params => String::new(),
                     0 => {
@@ -1441,7 +1500,7 @@ pub(super) fn emit_send(
                 let no_params = params.is_empty() && rest_param.is_none() && extra_params.is_empty() && block_param.is_none();
                 let recv_s = emit_expr(ctx, recv_e);
                 // IIFE introduces fresh Go scope.
-                let body_ctx = ctx.enter_scope();
+                let body_ctx = ctx.closure_scope("nil");
                 let range_vars = match params.len() {
                     0 if no_params => String::new(),
                     0 => {
@@ -4069,14 +4128,191 @@ pub(super) fn emit_block_body(ctx: &EmitCtx, e: &Expr) -> String {
     raw.lines().map(|l| format!("\t{l}")).collect::<Vec<_>>().join("\n")
 }
 
+/// `emit_expr` where nothing reads the value: a `case` in a void method is a
+/// plain `switch`, and what Go takes for no statement is assigned to `_`.
+fn emit_discarded(ctx: &EmitCtx, e: &Expr) -> String {
+    match &*e.node {
+        // Not in a closure: an arm's `return` leaves the method. A `break` would leave the `switch` instead of its loop.
+        ExprNode::Case { scrutinee, arms } if ctx.void_method && !arms.iter().any(|arm| breaks_loop(&arm.body)) => {
+            emit_switch(ctx, scrutinee, arms, || ctx.enter_scope()).trim().to_string()
+        }
+        ExprNode::Case { scrutinee, arms } => emit_case(ctx, scrutinee, arms, e.ty.as_ref()),
+        // A class is a type in Go, and no value; one of Ruby's own is not even that.
+        ExprNode::Const { path } => match class_constant(path) {
+            Some((ident, _)) => format!("_ = {ident}"),
+            None if crate::gems::is_core_constant(&path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).collect::<Vec<_>>()) => String::new(),
+            None => format!("_ = (*{})(nil)", path.iter().map(|s| s.as_str()).collect::<String>()),
+        },
+        ExprNode::Seq { exprs } => exprs.iter().map(|sub| emit_discarded(ctx, sub)).collect::<Vec<_>>().join("; "),
+        ExprNode::Ivar { .. } => format!("_ = {}", emit_expr(ctx, e)),
+        // `!a` only runs `a`, and Go negates no pointer.
+        ExprNode::Send { recv: Some(a), method, args, .. } if method.as_str() == "!" && args.is_empty() => match &*a.node {
+            ExprNode::Var { .. } => format!("_ = {}", emit_expr(ctx, a)),
+            _ => emit_discarded(ctx, a),
+        },
+        ExprNode::Send { .. } | ExprNode::BoolOp { .. } | ExprNode::StringInterp { .. } | ExprNode::Array { .. } | ExprNode::Hash { .. } => {
+            let s = emit_expr(ctx, e);
+            if reads_field(ctx, e) || is_bare_value(&s) { format!("_ = {s}") } else { s }
+        }
+        _ => emit_expr(ctx, e),
+    }
+}
+
+/// A model's field, or a conversion of one that may print the field alone.
+fn reads_field(ctx: &EmitCtx, e: &Expr) -> bool {
+    let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return false };
+    let method = method.as_str();
+    args.is_empty()
+        && match recv {
+            Some(recv) => {
+                reads_model_field(recv, method)
+                    || nullable_read_go_ty(e).is_some()
+                    || (matches!(method, "to_s" | "to_str" | "to_i" | "to_f") && reads_field(ctx, recv))
+            }
+            None => reads_own_field(ctx, method),
+        }
+}
+
+/// Whether a bare `method` reads a field of the model being emitted.
+fn reads_own_field(ctx: &EmitCtx, method: &str) -> bool {
+    let (Some(class), Some(methods)) = (&ctx.class_name, &ctx.self_methods) else { return false };
+    !ctx.in_class_method
+        && !methods.contains(method)
+        && !ctx.declared.borrow().contains(method)
+        && ALL_MODEL_FIELDS.with(|c| c.borrow().iter().any(|(m, field)| field == method.trim_end_matches('?') && super::library::sanitize_type_name(m) == *class))
+}
+
+/// Whether Go text is a value that is no statement: `a + b`, `len(x)`,
+/// `x[0]`. A call is a statement, and so is an assignment. A lone name is
+/// left to the caller, as the text does not say what it names.
+fn is_bare_value(text: &str) -> bool {
+    const OPERATORS: [&str; 18] =
+        ["+", "-", "*", "/", "%", "==", "!=", "<", ">", "<=", ">=", "&&", "||", "&", "|", "^", "<<", ">>"];
+    const NO_CALLS: [&str; 15] = [
+        "", "any", "append", "bool", "byte", "cap", "float64", "int", "int32", "int64", "len", "make", "new", "rune", "string",
+    ];
+    let Some(outline) = outline(text.trim()) else { return false };
+    let mut words = outline.split_whitespace();
+    if words.clone().any(|w| w.ends_with('=') && !OPERATORS.contains(&w))
+        || matches!(words.next(), Some("if" | "for" | "switch" | "select" | "return" | "var" | "defer" | "go"))
+    {
+        return false;
+    }
+    if matches!(outline.as_str(), "true" | "false") || words.any(|w| OPERATORS.contains(&w)) || outline.starts_with(['!', '-', '*', '&']) || outline.ends_with([']', '}', '"']) {
+        return true;
+    }
+    outline.strip_suffix("()").is_some_and(|callee| {
+        NO_CALLS.contains(&callee) || callee.ends_with('.') || (callee.starts_with('[') && !callee.contains('.')) || (callee.ends_with('}') && !callee.starts_with("func("))
+    })
+}
+
+/// Go text with what its brackets and strings hold left out: `f(a + b)` is
+/// `f()`. `None` for more than one statement.
+fn outline(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '`' | '\'' => {
+                loop {
+                    match chars.next()? {
+                        '\\' if c != '`' => {
+                            chars.next();
+                        }
+                        end if end == c => break,
+                        _ => {}
+                    }
+                }
+                if depth == 0 {
+                    out.push_str("\"\"");
+                }
+            }
+            '/' if matches!(chars.peek(), Some('/' | '*')) => {
+                if depth == 0 {
+                    return None;
+                }
+                if chars.next() == Some('/') {
+                    chars.by_ref().find(|c| *c == '\n');
+                } else {
+                    while !(chars.next()? == '*' && chars.peek() == Some(&'/')) {}
+                    chars.next();
+                }
+            }
+            '(' | '[' | '{' => {
+                if depth == 0 {
+                    out.push(c);
+                }
+                depth += 1;
+            }
+            ')' | ']' | '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    out.push(c);
+                }
+            }
+            '\n' | ';' if depth == 0 => return None,
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(out)
+}
+
+#[cfg(test)]
+mod bare_value_tests {
+    use super::is_bare_value;
+
+    #[test]
+    fn a_value_is_told_from_a_statement() {
+        for value in [
+            "self.ID + 1",
+            "!(self.Locked)",
+            "len(self.Tags()) == 0",
+            "int64(len([]int64{1, 2}))",
+            "self.Tags()[0]",
+            "[]int64{1}",
+            "[]byte(name)",
+            "self.Yes() && self.Save()",
+            "(self.Name != nil && *self.Name == \"x\")",
+            "map[string]int64{\"a\": 1}",
+            "\"a(\"",
+            "x.(string)",
+            "false",
+            "func() *string {\n\treturn nil // isn't\n}() == nil",
+        ] {
+            assert!(is_bare_value(value), "{value}");
+        }
+        for statement in [
+            "self.OpGet(\"saved\")",
+            "self.Look()",
+            "(*x).Look()",
+            "[]*Record{record}[0].MarkPersistedBang()",
+            "fmt.Println(a + b)",
+            "func() *string {\n\treturn a + b // isn't\n}()",
+            "saved := self.Yes() && self.Save()",
+            "self.Fine = a == b",
+            "m[\"a\"] = 1",
+            "total += 1",
+            "_ = self.ID",
+            "if a == b {\n\tf()\n}",
+            "f()\ng() + 1",
+            "self.Name",
+        ] {
+            assert!(!is_bare_value(statement), "{statement}");
+        }
+    }
+}
+
 /// `e` emitted where its value is discarded. A zero-arg send there
 /// reads as a field (`recv.Foo`), which Go rejects as unused; in
 /// statement position it can only be a call.
 pub(super) fn emit_stmt(ctx: &EmitCtx, e: &Expr) -> String {
-    let s = emit_expr(ctx, e);
+    let s = emit_discarded(ctx, e);
     match &*e.node {
         ExprNode::Send { recv: Some(_), args, block: None, .. }
             if args.is_empty()
+                && !s.starts_with("_ = ")
                 && !s.ends_with(')')
                 && s.rsplit('.').next().is_some_and(|last| {
                     !last.is_empty() && last.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -4101,14 +4337,15 @@ pub(super) fn emit_map_block_body(ctx: &EmitCtx, e: &Expr) -> String {
             let last = exprs.len() - 1;
             let stmts: Vec<String> = exprs[..last]
                 .iter()
-                .map(|sub| emit_expr(ctx, sub))
+                .map(|sub| emit_discarded(ctx, sub))
                 .collect();
             (stmts, emit_expr(ctx, &exprs[last]))
         }
         _ => (Vec::new(), emit_expr(ctx, e)),
     };
     let mut lines: Vec<String> = stmts;
-    lines.push(format!("out = append(out, {tail})"));
+    let leaves = matches!(&*block_tail(e).node, ExprNode::Return { .. });
+    lines.push(if leaves { tail } else { format!("out = append(out, {tail})") });
     lines
         .iter()
         .flat_map(|s| s.lines().map(|l| format!("\t\t{l}")).collect::<Vec<_>>())
@@ -4586,7 +4823,7 @@ fn emit_return_at(ctx: &EmitCtx, e: &Expr, out: &mut String, depth: usize) {
                     emit_return_at(active_ctx, sub, out, depth);
                 } else {
                     indent(out, depth);
-                    out.push_str(&emit_expr(active_ctx, sub));
+                    out.push_str(&emit_discarded(active_ctx, sub));
                     out.push('\n');
                 }
                 // After emitting the first expr, if it matched the
@@ -4624,7 +4861,8 @@ fn emit_return_at(ctx: &EmitCtx, e: &Expr, out: &mut String, depth: usize) {
             // Void methods elide the value entirely.
             if ctx.void_method {
                 indent(out, depth);
-                out.push_str("return\n");
+                let answer = ctx.closure_return.as_ref().map(|v| format!(" {v}")).unwrap_or_default();
+                out.push_str(&format!("return{answer}\n"));
             } else {
                 let v = emit_expr(ctx, value);
                 let v = coerce_return_value(ctx, v);
@@ -4900,7 +5138,8 @@ thread_local! {
 pub(super) fn set_class_constants(classes: &[&crate::dialect::LibraryClass], readers: &[&crate::dialect::LibraryClass]) {
     fn reads(e: &Expr, scope: &str, out: &mut HashSet<String>) {
         if let ExprNode::Const { path } = &*e.node {
-            let full = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+            let segments = crate::lower::rooted_constants::const_segments(path);
+            let full = segments.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
             out.insert(format!("{scope}::{full}"));
             out.insert(full);
         }
@@ -4949,8 +5188,10 @@ pub(super) fn enter_constant_scope(class: &str) {
 }
 
 pub(super) fn class_constant(path: &[crate::ident::Symbol]) -> Option<(String, String)> {
-    let full = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
-    let scoped = CONSTANT_SCOPE.with(|c| format!("{}::{full}", c.borrow()));
+    let segments = crate::lower::rooted_constants::const_segments(path);
+    let full = segments.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+    // Not in the class's own scope for `::A`, which starts at the top level.
+    let scoped = CONSTANT_SCOPE.with(|c| if segments.len() == path.len() { format!("{}::{full}", c.borrow()) } else { full.clone() });
     CLASS_CONSTANTS.with(|c| {
         let c = c.borrow();
         let found = c.iter().find(|(k, ..)| *k == scoped).or_else(|| c.iter().find(|(k, ..)| *k == full));
@@ -4988,6 +5229,23 @@ fn raised_error_class(ctx: &EmitCtx, path: &[crate::ident::Symbol]) -> Option<St
 
 pub(super) fn set_all_nullable_columns(columns: Vec<(String, String, String)>) {
     ALL_NULLABLE_COLUMNS.with(|c| *c.borrow_mut() = columns);
+}
+
+thread_local! {
+    /// `(Model path, field)` for every field a model's struct has.
+    static ALL_MODEL_FIELDS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn set_all_model_fields(fields: Vec<(String, String)>) {
+    ALL_MODEL_FIELDS.with(|c| *c.borrow_mut() = fields);
+}
+
+/// Whether `recv.method` reads a field off the struct, and not by a reader
+/// the model defines over it.
+fn reads_model_field(recv: &Expr, method: &str) -> bool {
+    recv_model_id(recv).is_some_and(|id| {
+        !recv_model_defines(recv, method) && ALL_MODEL_FIELDS.with(|c| c.borrow().iter().any(|(m, field)| m == id.0.as_str() && field == method.trim_end_matches('?')))
+    })
 }
 
 thread_local! {

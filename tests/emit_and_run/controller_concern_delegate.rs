@@ -21,3 +21,17 @@ fn an_included_delegate_to_a_constant_is_the_controllers_method() {
     let controller = std::fs::read_to_string(emitted.join("app/controllers/articles_controller.rb")).expect("controller");
     assert!(controller.contains("def boxes\n    Registry.boxes\n  end"), "{controller}");
 }
+
+/// Another class passes the method an argument, so the forwarder takes whatever it is given: the controller's own call,
+/// which passes none, still runs.
+#[test]
+fn a_controllers_delegate_takes_what_its_target_does() {
+    emit_and_run::real_blog()
+        .write("app/services/card_printer.rb", "class CardPrinter\n  def label(size = 3)\n    \"card \" + size.to_s\n  end\nend\n")
+        .write("app/services/card_desk.rb", "class CardDesk\n  def both\n    printer = CardPrinter.new\n    [printer.label, printer.label(5)]\n  end\nend\n")
+        .edit("app/controllers/articles_controller.rb", "class ArticlesController < ApplicationController\n", "class ArticlesController < ApplicationController\n  delegate :label, to: :printer\n")
+        .edit("app/controllers/articles_controller.rb", "  def index\n", "  def printer = CardPrinter.new\n\n  def index\n    response.headers[\"X-Cards\"] = [label, CardDesk.new.both.last].join(\", \")\n")
+        .edit("test/controllers/articles_controller_test.rb", "    get articles_url\n    assert_response :success\n", "    get articles_url\n    assert_response :success\n    assert_equal \"card 3, card 5\", response.headers[\"X-Cards\"]\n")
+        .run_test("test/controllers/articles_controller_test.rb")
+        .assert_passes();
+}
