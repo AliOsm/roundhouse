@@ -59,8 +59,9 @@ fn a_queue_schema_from_before_batches_is_enough() {
         }
         batches &= line != "  end";
     }
-    let errors = solid_queue_worker::app().write("db/queue_schema.rb", &before).check_errors();
-    assert!(errors.is_empty(), "{errors:#?}");
+    let run = solid_queue_worker::app().write("db/queue_schema.rb", &before).run_ruby(&solid_queue_worker::assertions());
+    run.assert_passes();
+    assert!(run.stdout.contains("solid_queue worker passed"), "{}", run.stdout);
 }
 
 #[test]

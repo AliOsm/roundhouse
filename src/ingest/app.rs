@@ -981,7 +981,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         && (vfs.exists(&dir.join("db/queue_schema.rb")) || primary_schema_has(vfs, dir, named_schema.primary.as_ref(), "solid_queue_jobs")))
         .then(|| super::source_gems::framework_models(vfs, dir, lock.as_ref(), "solid_queue"))
         .flatten();
-    if solid_queue_models.is_none() && has_jobs(vfs, dir) && read_queue_adapter(vfs, dir).as_deref() == Some("solid_queue") {
+    if solid_queue_models.is_none() && has_jobs(vfs, dir) && effective_queue_adapter(vfs, dir).as_deref() == Some("solid_queue") {
         let detail = "its jobs wait in the process that sends them, not in solid_queue's tables: a restart loses them, and no other process runs them";
         let mut d = crate::diagnostic::Diagnostic::unsupported(crate::span::Span::synthetic(), None, "solid_queue", detail.to_string());
         d.severity = crate::diagnostic::Severity::Warning;
@@ -21771,7 +21771,7 @@ fn has_jobs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
             file.file_name().is_some_and(|name| name != "application_job.rb") && vfs.read(file).is_ok_and(|text| {
                 let has = |needle: &[u8]| text.windows(needle.len()).any(|w| w == needle);
                 // Not one with an adapter of its own: `:inline` and `:test` leave nothing waiting.
-                has(b"def perform") && !has(b"queue_adapter")
+                has(b"def perform") && (!has(b"self.queue_adapter =") || has(b"self.queue_adapter = :solid_queue"))
             })
         })
 }
