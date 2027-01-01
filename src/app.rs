@@ -2349,8 +2349,9 @@ pub struct SolidCacheConfig {
 /// Kaminari's `config.max_per_page` and `config.max_pages`, and where a model declares a limit of its own.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct KaminariLimits {
-    pub max_per_page: Option<u64>,
-    pub max_pages: Option<u64>,
+    /// Ruby text: a number, or an expression over ENV, which the emitted app reads as it starts.
+    pub max_per_page: Option<String>,
+    pub max_pages: Option<String>,
     pub declared: Vec<crate::span::Span>,
 }
 

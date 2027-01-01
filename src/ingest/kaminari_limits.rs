@@ -17,24 +17,66 @@ use crate::vfs::Vfs;
 
 const MACROS: [(&str, &str); 3] = [("paginates_per", "default_per_page"), ("max_paginates_per", "max_per_page"), ("max_pages", "max_pages")];
 
-/// `(recognized, max_per_page, max_pages)` of an initializer's `Kaminari.configure`.
-pub(super) fn configured(source: &[u8], file: &str) -> (bool, Option<u64>, Option<u64>) {
-    let (mut read, mut per_page, mut pages) = (false, None, None);
-    for (name, value) in super::app::kaminari_settings(source, file) {
-        let slot = match name.as_str() {
-            "max_per_page" => &mut per_page,
-            "max_pages" => &mut pages,
-            _ => continue,
-        };
-        let number = super::app::integer_literal(&value);
-        // A `nil` written out is the gem's own default, which no method has to say.
-        if number.is_none() && value != "nil" {
-            continue;
+/// What an initializer's `Kaminari.configure` says of the two limits, in order: `Some(None)` is a `nil` written out, and a
+/// value this cannot carry is `Err`.
+type Setting = (&'static str, Result<Option<String>, String>);
+
+fn settings(source: &[u8], file: &str) -> Vec<Setting> {
+    super::app::kaminari_settings(source, file)
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let name = ["max_per_page", "max_pages"].into_iter().find(|n| *n == name)?;
+            let read = if value == "nil" {
+                Ok(None)
+            } else if let Some(n) = super::app::integer_literal(&value) {
+                Ok(Some(n.to_string()))
+            } else if reads_env_alone(&value) {
+                Ok(Some(value))
+            } else {
+                Err(value)
+            };
+            Some((name, read))
+        })
+        .collect()
+}
+
+/// `ENV.fetch("MAX", 50).to_i`, `ENV["MAX"]&.to_i`, `(ENV["MAX"] || 50).to_i`: an Integer or nil, naming nothing of the initializer's.
+fn reads_env_alone(value: &str) -> bool {
+    fn env(node: &ruby_prism::Node<'_>) -> bool {
+        if let Some(p) = node.as_parentheses_node() {
+            let inner: Vec<_> = p.body().and_then(|b| b.as_statements_node()).map(|s| s.body().iter().collect()).unwrap_or_default();
+            return matches!(inner.as_slice(), [one] if env(one));
         }
-        read = true;
-        *slot = number;
+        if let Some(or) = node.as_or_node() {
+            return env(&or.left()) && plain(&or.right());
+        }
+        let Some(call) = node.as_call_node() else { return false };
+        let from_env = call.receiver().and_then(|r| r.as_constant_read_node()).is_some_and(|c| c.name().as_slice() == b"ENV");
+        from_env
+            && call.block().is_none()
+            && matches!(call.name().as_slice(), b"[]" | b"fetch")
+            && call.arguments().is_some_and(|a| a.arguments().iter().all(|a| plain(&a)))
     }
-    (read, per_page, pages)
+    fn plain(node: &ruby_prism::Node<'_>) -> bool {
+        node.as_string_node().is_some() || node.as_integer_node().is_some()
+    }
+    let result = super::prism::parse(value.as_bytes(), "<kaminari>");
+    let root = result.node();
+    let Some(program) = root.as_program_node() else { return false };
+    let body: Vec<_> = program.statements().body().iter().collect();
+    let [node] = body.as_slice() else { return false };
+    node.as_call_node().is_some_and(|call| {
+        call.name().as_slice() == b"to_i" && call.arguments().is_none() && call.block().is_none() && call.receiver().is_some_and(|r| env(&r))
+    })
+}
+
+/// Whether the initializer sets either limit to something this carries.
+pub(super) fn configured(source: &[u8], file: &str) -> bool {
+    settings(source, file).iter().any(|(_, value)| value.is_ok())
+}
+
+pub(super) fn carried(source: &[u8], file: &str) -> bool {
+    settings(source, file).iter().all(|(_, value)| value.is_ok())
 }
 
 fn value(expr: &Expr) -> Option<String> {
@@ -58,11 +100,11 @@ fn declared(expr: &Expr) -> Option<(&'static str, String)> {
 }
 
 fn fallback(reader: &str, limits: &KaminariLimits) -> String {
-    let or_nil = |n: Option<u64>| n.map_or("nil".to_string(), |n| n.to_string());
+    let or_nil = |text: &Option<String>| text.clone().unwrap_or("nil".to_string());
     match reader {
         "default_per_page" => "Rails.application.default_per_page".to_string(),
-        "max_per_page" => or_nil(limits.max_per_page),
-        _ => or_nil(limits.max_pages),
+        "max_per_page" => or_nil(&limits.max_per_page),
+        _ => or_nil(&limits.max_pages),
     }
 }
 
@@ -74,10 +116,14 @@ pub(super) fn expand(app: &mut App, vfs: &dyn Vfs, dir: &std::path::Path) -> sup
     if vfs.is_dir(&init_dir) {
         for entry in super::app::read_rb_files(vfs, &init_dir)? {
             let Ok(bytes) = vfs.read(&entry) else { continue };
-            let (read, per_page, pages) = configured(&bytes, &entry.display().to_string());
-            if read {
-                app.kaminari_limits.max_per_page = per_page.or(app.kaminari_limits.max_per_page);
-                app.kaminari_limits.max_pages = pages.or(app.kaminari_limits.max_pages);
+            let file = entry.display().to_string();
+            for (name, value) in settings(&bytes, &file) {
+                // The ledger reports a value that is not carried.
+                let value = value.unwrap_or(None);
+                match name {
+                    "max_per_page" => app.kaminari_limits.max_per_page = value,
+                    _ => app.kaminari_limits.max_pages = value,
+                }
             }
         }
     }

@@ -34,8 +34,12 @@ const CLASS_METHODS: [&str; 3] = ["default_per_page", "max_per_page", "max_pages
 const RELATION_METHODS: [&str; 4] = ["padding", "without_count", "max_paginates_per", "current_per_page"];
 
 fn is_limited_call(app: &App, e: &Expr) -> bool {
-    let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node else { return false };
+    let ExprNode::Send { recv, method, args, .. } = &*e.node else { return false };
+    // Within the model itself; another class's method of the name carries the file for nothing.
+    let Some(recv) = recv else { return args.is_empty() && CLASS_METHODS.contains(&method.as_str()) };
     match &recv.ty {
+        // `per(n, max_per_page: most)`.
+        Some(Ty::Relation { .. }) if method.as_str() == "per" => args.len() == 2,
         Some(Ty::Relation { .. }) => RELATION_METHODS.contains(&method.as_str()),
         Some(Ty::Class { id, .. }) => {
             matches!(&*recv.node, ExprNode::Const { .. } | ExprNode::SelfRef)
@@ -72,7 +76,7 @@ pub(crate) fn limits(app: &App) -> bool {
 pub(crate) fn configured(app: &App) -> String {
     let limits = &app.kaminari_limits;
     let mut text = String::new();
-    for (name, value) in [("max_per_page", limits.max_per_page), ("max_pages", limits.max_pages)] {
+    for (name, value) in [("max_per_page", &limits.max_per_page), ("max_pages", &limits.max_pages)] {
         if let Some(n) = value {
             text.push_str(&format!("    def self.{name}\n      {n}\n    end\n"));
         }

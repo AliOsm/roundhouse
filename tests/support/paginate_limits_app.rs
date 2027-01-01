@@ -12,6 +12,7 @@ pub fn app() -> Overlay {
         .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/shelves\", to: \"shelves#index\"\nend\n")
         .write("config/application.rb", "require_relative \"boot\"\nrequire \"rails/all\"\n\nmodule Shelves\n  class Application < Rails::Application\n  end\nend\n")
         .write("config/initializers/kaminari_config.rb", CONFIG)
+        .write("config/initializers/z_kaminari.rb", "Kaminari.configure { |config| config.max_pages = nil }\n")
         .write("db/schema.rb", SCHEMA)
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
         .write("app/models/concerns/paged.rb", "module Paged\n  extend ActiveSupport::Concern\n\n  included do\n    paginates_per 3\n    max_pages 2\n  end\nend\n")
@@ -26,7 +27,7 @@ pub fn app() -> Overlay {
         .write(TEST, ANSWERS)
 }
 
-const CONFIG: &str = "Kaminari.configure do |config|\n  config.default_per_page = 10\n  config.max_per_page = 12\n  # config.window = 4\nend\n";
+const CONFIG: &str = "Kaminari.configure do |config|\n  config.default_per_page = 10\n  config.max_per_page = ENV.fetch(\"MAX_PER_PAGE\", \"12\").to_i\n  config.max_pages = 1\n  # config.window = 4\nend\n";
 
 const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
   create_table "shelves" do |t|
@@ -72,6 +73,7 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
     assert_equal [10, 12, 12], [Plant.default_per_page, Plant.max_per_page, Plant.page(1).per(100).limit_value]
     assert_nil Plant.max_pages
     assert_equal 15, Plant.page(1).max_paginates_per(15).per(100).limit_value
+    assert_equal 7, Plant.page(1).per(50, max_per_page: 7).limit_value
   end
 
   test "the most pages" do

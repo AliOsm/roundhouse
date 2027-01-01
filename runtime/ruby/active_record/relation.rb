@@ -5492,9 +5492,10 @@ module ActiveRecord
         # Keep an explicit projection so HAVING can name selected
         # aliases (`select("COUNT(*) AS n").having("n > 1")`).
         cols = @select_sql.nil? ? "1 AS one" : @select_sql
-        # Not DISTINCT: of a constant, or of equal projections, it makes one row of several groups.
+        # Not of the constant: it makes one row of every group.
+        dist = @distinct && !@select_sql.nil? ? "DISTINCT " : ""
         inner = append_group_having(
-          append_join_where("#{cte_prefix}SELECT #{cols} FROM #{from_source}")
+          append_join_where("#{cte_prefix}SELECT #{dist}#{cols} FROM #{from_source}")
         )
         return "SELECT COUNT(*) AS n FROM (#{inner}) AS __rh_count"
       end

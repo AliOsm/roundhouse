@@ -28,9 +28,10 @@ module ActiveRecord
       limit(size).offset!((n - 1) * size)
     end
 
-    def per(num)
+    def per(num, max_per_page: nil)
       text = num.to_s
-      most = @page_max
+      most = max_per_page
+      most = @page_max if most.nil?
       most = @model.max_per_page if most.nil?
       unless text.match?(/\A\d/)
         return unloaded_spawn.asked_per!(num.nil? ? @model.default_per_page : text.to_i)
