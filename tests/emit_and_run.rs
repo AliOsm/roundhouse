@@ -45,6 +45,10 @@ mod concern_block_variables;
 mod macro_argument_block_app;
 #[path = "emit_and_run/macro_argument_block.rs"]
 mod macro_argument_block;
+#[path = "support/macro_names_app.rs"]
+mod macro_names_app;
+#[path = "emit_and_run/macro_names.rs"]
+mod macro_names;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "emit_and_run/relation_argument_forms.rs"]
@@ -711,6 +715,10 @@ mod auto_source_gem;
 mod gem_autoload_helper_contract;
 #[path = "emit_and_run/gem_autoload_helper.rs"]
 mod gem_autoload_helper;
+#[path = "support/gem_requires_gem.rs"]
+mod gem_requires_gem_contract;
+#[path = "emit_and_run/gem_requires_gem.rs"]
+mod gem_requires_gem;
 #[path = "support/gem_method_require.rs"]
 mod gem_method_require_contract;
 #[path = "emit_and_run/gem_method_require.rs"]
@@ -905,6 +913,8 @@ mod controller_sibling_classes;
 mod concern_rescue_from;
 #[path = "emit_and_run/i18n_locales.rs"]
 mod i18n_locales;
+#[path = "emit_and_run/i18n_raise.rs"]
+mod i18n_raise;
 #[path = "emit_and_run/i18n_runtime.rs"]
 mod i18n_runtime;
 #[path = "emit_and_run/i18n_runtime_keys.rs"]
@@ -26174,6 +26184,10 @@ mod delegate_class;
 mod plain_attr_app;
 #[path = "emit_and_run/plain_attr.rs"]
 mod plain_attr;
+#[path = "support/delegated_alias_app.rs"]
+mod delegated_alias_app;
+#[path = "emit_and_run/delegated_alias.rs"]
+mod delegated_alias;
 #[path = "support/reopened_mixins_app.rs"]
 mod reopened_mixins_app;
 #[path = "emit_and_run/reopened_mixins.rs"]
@@ -26198,6 +26212,10 @@ mod argument_packets;
 mod frozen_hash_int_subscripts;
 #[path = "emit_and_run/enum_constants_required_ignored_lib.rs"]
 mod enum_constants_required_ignored_lib;
+#[path = "support/useragent_version_port_app.rs"]
+mod useragent_version_port_app;
+#[path = "emit_and_run/useragent_version_port.rs"]
+mod useragent_version_port;
 #[path = "emit_and_run/redis_client.rs"]
 mod redis_client;
 #[path = "emit_and_run/arel_infix_and_math.rs"]

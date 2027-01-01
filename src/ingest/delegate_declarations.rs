@@ -34,14 +34,14 @@ pub(super) struct Delegation {
 }
 
 #[derive(Default)]
-pub(super) struct CallShapes {
+pub(in crate::ingest) struct CallShapes {
     pub(super) positional_arities: HashSet<usize>,
     pub(super) has_block: bool,
     /// A call passed keywords, which a positional forwarder would hand on as a Hash.
     pub(super) keywords: bool,
 }
 
-pub(super) type CallsWithArguments = HashMap<String, CallShapes>;
+pub(in crate::ingest) type CallsWithArguments = HashMap<String, CallShapes>;
 
 struct ParsedDeclaration {
     names: Vec<Symbol>,
@@ -70,6 +70,8 @@ pub(super) struct DelegateEligibility<'a> {
     method_targets: &'a HashSet<String>,
     sources: &'a [crate::span::SourceFile],
     class_shapes: Option<&'a HashMap<String, Option<usize>>>,
+    app_calls: Option<&'a CallsWithArguments>,
+    yielders: &'a [&'a str],
     visibility_cache: HashMap<crate::span::FileId, HashMap<usize, MethodVisibility>>,
 }
 
@@ -91,6 +93,8 @@ impl<'a> DelegateEligibility<'a> {
             method_targets,
             sources,
             class_shapes: None,
+            app_calls: None,
+            yielders: &[],
             visibility_cache: HashMap::default(),
         }
     }
@@ -103,6 +107,44 @@ impl<'a> DelegateEligibility<'a> {
     pub(super) fn with_class_shapes(mut self, class_shapes: Option<&'a HashMap<String, Option<usize>>>) -> Self {
         self.class_shapes = class_shapes;
         self
+    }
+
+    pub(super) fn with_app_calls(mut self, calls: &'a CallsWithArguments, yielders: &'a [&'a str]) -> Self {
+        self.app_calls = Some(calls);
+        self.yielders = yielders;
+        self
+    }
+
+    /// `(block, arity, all)` of an instance forwarder: the shape its class's own calls give it, widened where a call
+    /// elsewhere in the app passes what that shape does not take.
+    fn instance_shape(&self, name: &str, method: &str, target: &str) -> Option<(bool, usize, bool)> {
+        // Not widened where the class's own calls give no shape: the declaration stays one, which a view's helpers
+        // (`delegate :tag, to: :context`) are lowered from.
+        let own = self.call_shape(name, method, false)?;
+        let fixed = Some((own.0, own.1, false));
+        let Some(calls) = self.app_calls.and_then(|calls| calls.get(name)) else { return fixed };
+        if method.ends_with('=') || super::operator_forwarder("", method).is_some() || matches!(method, "!" | "~" | "+@" | "-@") {
+            return fixed;
+        }
+        // Not `each` and the methods Enumerable gives a block: some class of the app always calls one with an argument,
+        // and a collection whose `each` takes anything has no element type.
+        if own.0 && self.yielders.contains(&name) {
+            return fixed;
+        }
+        // Not by the name alone where the target is an association: another class's method of that name takes them too.
+        if !self.method_targets.contains(target)
+            && self.supported_target_methods.is_some_and(|supported| !supported.iter().any(|(t, m, arity)| *arity > 0 && t == target && m == method))
+        {
+            return fixed;
+        }
+        let bare = !calls.keywords && calls.positional_arities.iter().all(|n| *n == 0);
+        match own {
+            (true, 0) if bare => fixed,
+            (false, 0) if bare => Some((calls.has_block, 0, false)),
+            (false, arity) if !calls.has_block && !calls.keywords && calls.positional_arities.iter().all(|n| *n == arity) => fixed,
+            // Not a count the calls agree on: they may be another class's, and the one here passes none.
+            _ => Some((false, 0, true)),
+        }
     }
 
     /// Whether the class defines a method `name` for `receiver` between `after` and `before` in the same file.
@@ -272,14 +314,15 @@ impl<'a> DelegateEligibility<'a> {
                 && super::operator_forwarder("", method.as_str()).is_none()
                 && !matches!(method.as_str(), "!" | "~" | "+@" | "-@")
                 && !method.as_str().ends_with('=');
-            let Some((block, arity)) = (match class_shape {
-                _ if all => Some((false, 0)),
+            let Some((block, arity, all)) = (match class_shape {
+                _ if all => Some((false, 0, true)),
                 // Not the class method's own arity for an operator or a setter: their forwarder's signature is fixed.
                 Some(shape) if super::operator_forwarder("", method.as_str()).is_some() || method.as_str().ends_with('=') => {
-                    (*shape == Some(synthesized_arity(method.as_str()))).then_some((false, 0))
+                    (*shape == Some(synthesized_arity(method.as_str()))).then_some((false, 0, false))
                 }
-                Some(shape) => shape.map(|arity| (false, arity)),
-                None => self.call_shape(&name, method.as_str(), class_side),
+                Some(shape) => shape.map(|arity| (false, arity, false)),
+                None if class_side => self.call_shape(&name, method.as_str(), true).map(|(block, arity)| (block, arity, false)),
+                None => self.instance_shape(&name, method.as_str(), declaration.target.as_str()),
             }) else { return None };
             entries.push(Delegation {
                 method: method.clone(),
@@ -300,6 +343,8 @@ impl<'a> DelegateEligibility<'a> {
         if self.supported_target_methods.is_some_and(|supported| {
             entries.iter().any(|entry| {
                 !self.method_targets.contains(entry.target.as_str())
+                    // `instance_shape` has found the target's method among them.
+                    && !entry.all
                     && !supported.contains(&(
                     entry.target.as_str().to_string(),
                     entry.method.as_str().to_string(),
@@ -733,9 +778,32 @@ fn valid_identifier(name: &str) -> bool {
         && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
 }
 
+/// How the app calls each method name, whatever the receiver. A call of an alias counts for what the alias copies.
+pub(in crate::ingest) fn calls_in_app(app: &crate::App) -> CallsWithArguments {
+    let mut out = CallsWithArguments::default();
+    crate::lower::for_each_emit_body_ref(app, &mut |body| collect_calls(body, &mut out, true));
+    let aliases: Vec<(&str, &str)> = app.library_classes.iter().flat_map(|lc| lc.calls()).filter_map(super::super::inherited_alias::alias_names).collect();
+    // Again for an alias of an alias.
+    for _ in 0..2 {
+        for (to, from) in &aliases {
+            let Some(CallShapes { positional_arities, has_block, keywords }) = out.get(*to) else { continue };
+            let (arities, has_block, keywords) = (positional_arities.clone(), *has_block, *keywords);
+            let into = out.entry(from.to_string()).or_default();
+            into.positional_arities.extend(arities);
+            into.has_block |= has_block;
+            into.keywords |= keywords;
+        }
+    }
+    out
+}
+
 fn collect_calls_with_args(expr: &Expr, out: &mut CallsWithArguments) {
+    collect_calls(expr, out, false);
+}
+
+fn collect_calls(expr: &Expr, out: &mut CallsWithArguments, any_receiver: bool) {
     expr.node
-        .for_each_child(&mut |child| collect_calls_with_args(child, out));
+        .for_each_child(&mut |child| collect_calls(child, out, any_receiver));
     let ExprNode::Send {
         recv,
         method,
@@ -746,7 +814,7 @@ fn collect_calls_with_args(expr: &Expr, out: &mut CallsWithArguments) {
     else {
         return;
     };
-    let instance_call = recv
+    let instance_call = any_receiver || recv
         .as_ref()
         .is_none_or(|recv| matches!(&*recv.node, ExprNode::SelfRef));
     if instance_call && (!args.is_empty() || block.is_some()) {

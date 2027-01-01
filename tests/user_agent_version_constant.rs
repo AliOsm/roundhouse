@@ -77,7 +77,6 @@ fn policy(dir: &std::path::Path) -> String {
 }
 
 #[test]
-#[ignore = "fork spec: postgresql"]
 fn the_class_body_versions_compile_and_answer_like_the_gem_on_the_postgresql_tree() {
     for rbi in [false, true] {
         let (dir, errors) = app(rbi, true).emit(BuildTarget::Ruby);
@@ -89,10 +88,12 @@ fn the_class_body_versions_compile_and_answer_like_the_gem_on_the_postgresql_tre
         assert!(!policy.contains("roundhouse:"), "rbi={rbi}: {policy}");
         assert!(policy.contains("VERSION_46 = ::UserAgent::Version.new(\"46\")"), "rbi={rbi}: {policy}");
         assert!(policy.contains("UserAgent::Version.new(version) >= Cspish::Policy::VERSION_46"), "rbi={rbi}: {policy}");
-        assert!(dir.join("runtime/user_agent_version.rb").exists(), "rbi={rbi}");
+        let user_agent_rt = std::fs::read_to_string(dir.join("runtime/user_agent.rb")).expect("runtime/user_agent.rb");
+        assert!(user_agent_rt.contains("class Version"), "rbi={rbi}");
+        assert!(!dir.join("runtime/user_agent_version.rb").exists(), "rbi={rbi}");
 
         // The class body runs where the emitted model loads it: the tree's
-        // user_agent port (which requires its Version), then the file.
+        // user_agent port (which defines `UserAgent::Version`), then the file.
         let out = emit_and_run::ruby()
             .current_dir(&*dir)
             .args([
@@ -143,18 +144,21 @@ fn the_installed_gem_answers_the_same_comparisons() {
     assert_eq!(stdout, "[true, false, \"UserAgent::Version\"]\n[\"46\", [10], \"0\"]\n");
 }
 
-/// A SQLite CRuby tree and a Spinel tree do not carry the Version file, so
-/// they refuse the read by name rather than emit a constant that raises
-/// NameError at load.
+/// `UserAgent::Version` is ported directly inside `runtime/ruby/user_agent.rb`
+/// rather than as a PostgreSQL-only raw gem file, so SQLite CRuby and Spinel
+/// trees both resolve `UserAgent::Version` without an unsupported-constant
+/// error and carry `class Version` in `runtime/user_agent.rb` (with no
+/// `runtime/user_agent_version.rb`).
 #[test]
-#[ignore = "fork spec: postgresql"]
-fn trees_without_the_version_file_refuse_the_read() {
+fn sqlite_and_spinel_trees_carry_ported_version_without_unsupported_constant_error() {
     for target in [BuildTarget::Ruby, BuildTarget::Spinel] {
         let (dir, errors) = app(false, false).emit(target);
         assert!(!dir.join("runtime/user_agent_version.rb").exists(), "{target:?}");
+        let user_agent_rt = std::fs::read_to_string(dir.join("runtime/user_agent.rb")).expect("runtime/user_agent.rb");
+        assert!(user_agent_rt.contains("class Version"), "{target:?}");
         assert!(
-            errors.iter().any(|e| e.contains("UserAgent::Version is declared by the Ruby-family runtime (runtime/user_agent_version.rb)")),
-            "{target:?}: {errors:#?}"
+            !errors.iter().any(|e| e.contains("UserAgent::Version")),
+            "{target:?}: unexpected UserAgent::Version error: {errors:#?}"
         );
     }
 }

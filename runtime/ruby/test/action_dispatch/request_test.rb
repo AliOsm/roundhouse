@@ -485,4 +485,183 @@ class ActionDispatchRequestTest < Minitest::Test
     assert_equal filter, req.delete_header("action_dispatch.parameter_filter")
     assert_nil req.get_header("action_dispatch.parameter_filter")
   end
+
+  def with_app_filter_parameters(filters)
+    Rails::Application.alias_method :_rh_orig_config_filter_parameters, :config_filter_parameters
+    Rails::Application.define_method(:config_filter_parameters) { filters }
+    yield
+  ensure
+    if Rails::Application.method_defined?(:_rh_orig_config_filter_parameters)
+      Rails::Application.alias_method :config_filter_parameters, :_rh_orig_config_filter_parameters
+      Rails::Application.remove_method :_rh_orig_config_filter_parameters
+    end
+  end
+
+  def test_filtered_path_empty_and_unfiltered_query_strings
+    with_app_filter_parameters([:passw, :token]) do
+      empty = ActionDispatch::Request.for({ "PATH_INFO" => "/posts", "QUERY_STRING" => "" })
+      assert_equal "/posts", empty.filtered_path
+      assert_equal empty.fullpath, empty.filtered_path
+
+      unfiltered = ActionDispatch::Request.for({ "PATH_INFO" => "/posts", "QUERY_STRING" => "page=2&sort=asc" })
+      assert_equal "/posts?page=2&sort=asc", unfiltered.filtered_path
+      assert_equal unfiltered.fullpath, unfiltered.filtered_path
+    end
+  end
+
+  def test_filtered_path_symbol_string_dotted_regexp_and_proc_filters
+    two_arg = ->(k, v) do
+      if k == "a"
+        k.replace("Z")
+        v.replace("Y")
+      end
+    end
+    seen_orig = nil
+    three_arg = ->(k, v, orig) do
+      if k == "note"
+        seen_orig = orig
+        v.replace("REDACTED")
+      end
+    end
+    rest_args = nil
+    rest_proc = ->(*args) do
+      if args[0] == "rest"
+        rest_args = args.dup
+        args[1].replace("REST")
+      end
+    end
+
+    with_app_filter_parameters([:passw, "token", "a.b", /\bapi_key(?!_id\b)/, two_arg, three_arg, rest_proc]) do
+      req = ActionDispatch::Request.for({
+        "PATH_INFO" => "/search",
+        "QUERY_STRING" => "password=p1&token=t1&a.b=dotted&a[b]=bracket&api_key=k1&api_key_id=42&a=orig&note=hello&rest=val&ok=1",
+      })
+      assert_equal(
+        "/search?password=[FILTERED]&token=[FILTERED]&a.b=[FILTERED]&a[b]=bracket&api_key=[FILTERED]&api_key_id=42&a=Y&note=REDACTED&rest=REST&ok=1",
+        req.filtered_path,
+      )
+      assert_equal({ "note" => "hello" }, seen_orig)
+      assert_equal(["rest", "REST", { "rest" => "val" }], rest_args)
+      assert req.filtered_path != req.fullpath
+    end
+  end
+
+  def test_filtered_path_delimiters_bare_flags_multiple_equals_and_empty_parts
+    with_app_filter_parameters([:password, :token]) do
+      # Leading, trailing, consecutive, and mixed `&` / `;` delimiters are preserved verbatim.
+      assert_equal(
+        "/p?&token=[FILTERED]&&;q=2&;",
+        ActionDispatch::Request.for({ "PATH_INFO" => "/p", "QUERY_STRING" => "&token=1&&;q=2&;" }).filtered_path,
+      )
+      assert_equal(
+        "/p?&&;&;",
+        ActionDispatch::Request.for({ "PATH_INFO" => "/p", "QUERY_STRING" => "&&;&;" }).filtered_path,
+      )
+      assert_equal(
+        "/p?;token=[FILTERED];",
+        ActionDispatch::Request.for({ "PATH_INFO" => "/p", "QUERY_STRING" => ";token=1;" }).filtered_path,
+      )
+
+      # Bare flags without `=` are never filtered even when matching a filter name.
+      assert_equal(
+        "/p?password&token=[FILTERED]&bare",
+        ActionDispatch::Request.for({ "PATH_INFO" => "/p", "QUERY_STRING" => "password&token=1&bare" }).filtered_path,
+      )
+
+      # Multiple `=` split on the first `=` only.
+      assert_equal(
+        "/p?token=[FILTERED]&q=x=y",
+        ActionDispatch::Request.for({ "PATH_INFO" => "/p", "QUERY_STRING" => "token=a=b=c&q=x=y" }).filtered_path,
+      )
+
+      # Duplicate keys, leading/embedded `?`, and newlines in query values.
+      assert_equal(
+        "/p?token=[FILTERED]&token=[FILTERED]",
+        ActionDispatch::Request.for({ "PATH_INFO" => "/p", "QUERY_STRING" => "token=1&token=2" }).filtered_path,
+      )
+      assert_equal(
+        "/p??token=[FILTERED]&q=2",
+        ActionDispatch::Request.for({ "PATH_INFO" => "/p", "QUERY_STRING" => "?token=1&q=2" }).filtered_path,
+      )
+      assert_equal(
+        "/p?a=1?2&token=[FILTERED]",
+        ActionDispatch::Request.for({ "PATH_INFO" => "/p", "QUERY_STRING" => "a=1?2&token=secret" }).filtered_path,
+      )
+      assert_equal(
+        "/p?a=1\n&token=[FILTERED]",
+        ActionDispatch::Request.for({ "PATH_INFO" => "/p", "QUERY_STRING" => "a=1\n&token=secret" }).filtered_path,
+      )
+    end
+
+    # Empty keys and empty values, including matching the empty key via `/^$/`.
+    with_app_filter_parameters([:a]) do
+      assert_equal(
+        "/p?=&==&a=[FILTERED]&=b",
+        ActionDispatch::Request.for({ "PATH_INFO" => "/p", "QUERY_STRING" => "=&==&a=&=b" }).filtered_path,
+      )
+    end
+    with_app_filter_parameters([/^$/]) do
+      assert_equal(
+        "/p?=[FILTERED]&=[FILTERED]&a=&=[FILTERED]",
+        ActionDispatch::Request.for({ "PATH_INFO" => "/p", "QUERY_STRING" => "=&==&a=&=b" }).filtered_path,
+      )
+    end
+  end
+
+  def test_filtered_path_does_not_percent_decode_keys_or_delimiters
+    with_app_filter_parameters([:passw, :token, :secret]) do
+      assert_equal(
+        "/p?user[password]=[FILTERED]&user%5Bpassword%5D=[FILTERED]&pass%77ord=xyz",
+        ActionDispatch::Request.for({
+          "PATH_INFO" => "/p",
+          "QUERY_STRING" => "user[password]=abc&user%5Bpassword%5D=abc&pass%77ord=xyz",
+        }).filtered_path,
+      )
+      assert_equal(
+        "/p?token%3D1&a=b%26c&secret=[FILTERED]",
+        ActionDispatch::Request.for({
+          "PATH_INFO" => "/p",
+          "QUERY_STRING" => "token%3D1&a=b%26c&secret=x%3By",
+        }).filtered_path,
+      )
+    end
+  end
+
+  def test_filtered_path_handles_utf8_and_binary_query_strings
+    with_app_filter_parameters([:pass]) do
+      utf8_req = ActionDispatch::Request.for({
+        "PATH_INFO" => "/p",
+        "QUERY_STRING" => "كلمة_pass=سر&عادي=قيمة",
+      })
+      assert_equal "/p?كلمة_pass=[FILTERED]&عادي=قيمة", utf8_req.filtered_path
+
+      bin_req = ActionDispatch::Request.for({
+        "PATH_INFO" => "/p",
+        "QUERY_STRING" => "tok\xFF=1&pass=\xFF\xFE&ok=\xFF".b,
+      })
+      assert_equal "/p?tok\xFF=1&pass=[FILTERED]&ok=\xFF".b, bin_req.filtered_path
+    end
+  end
+
+  def test_filtered_path_honors_per_request_env_parameter_filter_override
+    with_app_filter_parameters([:passw]) do
+      # Narrow frozen Regexp array `[ // ].freeze` masks every key=value segment.
+      all_masked = ActionDispatch::Request.for({
+        "PATH_INFO" => "/mcp",
+        "QUERY_STRING" => "a=1&b=2&bare",
+        "action_dispatch.parameter_filter" => [ // ].freeze,
+      })
+      assert_equal "/mcp?a=[FILTERED]&b=[FILTERED]&bare", all_masked.filtered_path
+      assert all_masked.filtered_path != all_masked.fullpath
+
+      # Empty array override clears app-level filters.
+      cleared = ActionDispatch::Request.for({
+        "PATH_INFO" => "/mcp",
+        "QUERY_STRING" => "password=secret",
+        "action_dispatch.parameter_filter" => [],
+      })
+      assert_equal "/mcp?password=secret", cleared.filtered_path
+      assert_equal cleared.fullpath, cleared.filtered_path
+    end
+  end
 end
