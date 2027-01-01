@@ -26172,6 +26172,10 @@ mod delegate_class;
 mod plain_attr_app;
 #[path = "emit_and_run/plain_attr.rs"]
 mod plain_attr;
+#[path = "support/delegated_alias_app.rs"]
+mod delegated_alias_app;
+#[path = "emit_and_run/delegated_alias.rs"]
+mod delegated_alias;
 #[path = "support/reopened_mixins_app.rs"]
 mod reopened_mixins_app;
 #[path = "emit_and_run/reopened_mixins.rs"]
