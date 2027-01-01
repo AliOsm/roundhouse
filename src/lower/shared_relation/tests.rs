@@ -207,7 +207,7 @@ fn group_only_folds_symbol_guards_on_a_read_only_list() {
         ("@groups << (p.is_a?(Symbol)", "@groups << (p.is_a?(String)"),
         ("def group_parts!(parts)", "def group_parts!(*parts)"),
         ("def group_parts!(parts)", "def group_parts!(parts = [:id])"),
-        ("p.is_a?(Symbol) ? aggregate_column(p.to_s) : p.to_s",
+        ("p.is_a?(Symbol) ? group_column_sql(p.to_s) : p.to_s",
          "p.is_a?(Symbol) ? ->(p) { p.is_a?(Symbol) ? 1 : 0 } : nil"),
     ] {
         let changed = SOURCE.replacen(old, new, 1);

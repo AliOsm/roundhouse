@@ -1790,13 +1790,19 @@ module ActiveRecord
       spawn.group_parts!(parts)
     end
 
+    # A qualified symbol names a table (or FROM alias) and a column.
+    # Quoting both as one identifier would group by a constant on SQLite.
+    def group_column_sql(column)
+      column.include?(".") ? quote_qualified_ident(column) : aggregate_column(column)
+    end
+
     def group_parts!(parts)
       unload_records
       # Quote symbol columns against the current source, just as for
       # calculations. Strings remain caller-supplied SQL expressions.
       own_groups
       parts.each do |p|
-        @groups << (p.is_a?(Symbol) ? aggregate_column(p.to_s) : p.to_s)
+        @groups << (p.is_a?(Symbol) ? group_column_sql(p.to_s) : p.to_s)
       end
       self
     end
@@ -4039,7 +4045,7 @@ module ActiveRecord
         names << name
         selects << "#{group} AS #{name}"
       end
-      col_sql = column.include?(".") ? quote_qualified_ident(column) : aggregate_column(column)
+      col_sql = group_column_sql(column)
       selects << "#{function}(#{col_sql}) AS value"
       selects.unshift(@select_sql) if @havings.length > 0 && !@select_sql.nil?
       scoped = reselect(selects.join(", "))
@@ -6664,10 +6670,10 @@ module ActiveRecord
       parts.join(", ")
     end
 
-    # `table.col` (already accepted by `sql_ident`) with each part quoted.
+    # Quote the qualifier and column separately, including FROM aliases.
     def quote_qualified_ident(name)
-      table, column = name.split(".", 2)
-      "#{ActiveRecord.adapter.quote_column_name(table)}.#{ActiveRecord.adapter.quote_column_name(column)}"
+      parts = name.split(".", 2)
+      "#{ActiveRecord.adapter.quote_column_name(parts[0].to_s)}.#{ActiveRecord.adapter.quote_column_name(parts[1].to_s)}"
     end
   end
 end

@@ -640,7 +640,7 @@ fn prepare_source(source: &str) -> Result<LibraryClass, String> {
 }
 
 const WINDOW: &str = "
-    group group_parts! own_groups from_names_table? having having_args! own_havings
+    group group_parts! group_column_sql quote_qualified_ident own_groups from_names_table? having having_args! own_havings
     or or! own_lists take_query_lists copy_symbol_list copy_scope_attributes
     merge_reference_names! reference_names own_references where_clauses common_seeds scope_attributes
     order_sql reorder_sql clear_ordering reordered! limit limit! offset offset! take second find_nth

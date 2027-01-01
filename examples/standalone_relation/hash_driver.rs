@@ -244,5 +244,8 @@ fn main() {
     read(r#"ALTER TABLE entries ADD COLUMN "order" INTEGER"#.into());
     read(r#"UPDATE entries SET "order" = rank"#.into());
     let by_order = articles.group(vec!["order".into()]).order_sql(&articles.column_order("order", "ASC"));
-    assert_eq!(read(by_order.pluck_projection_sql(vec![articles.qualified_column_sql("order")])), [0, 2]);
+    let order = articles.qualified_column_sql("order");
+    assert_eq!(read(by_order.pluck_projection_sql(vec![order.clone()])), [0, 2]);
+    let qualified = articles.group(vec!["entries.order".into()]).order_sql(&articles.column_order("order", "ASC"));
+    assert_eq!(read(qualified.pluck_projection_sql(vec![order])), [0, 2]);
 }
