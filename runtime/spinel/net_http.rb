@@ -123,7 +123,11 @@ module Net
       http.read_timeout = read_timeout
       http.write_timeout = write_timeout
       http.max_retries = max_retries
-      http.start { |h| yield h }
+      if block_given?
+        http.start { |h| yield h }
+      else
+        http.start
+      end
     end
 
     # A timeout option as the package's whole seconds: an Integer, a

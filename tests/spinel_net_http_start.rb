@@ -71,6 +71,13 @@ check "a lazily started session serves a stubbed request", http.request(Net::HTT
 http.finish
 check "finish closes a lazily started session", !http.started?
 
+session = Net::HTTP.start("widgets.example", 80, max_retries: 0)
+check "a block-less Net::HTTP.start answers the started session", session.is_a?(Net::HTTP) && session.started?
+check "its session takes the options", session.max_retries == 0
+check "its session serves a stubbed request", session.request(Net::HTTP::Get.new("/gadget")).body == "gadget body"
+session.finish
+check "finish closes its session", !session.started?
+
 # A second #start on an already-open session raises IOError, matching
 # CRuby's own guard (`raise IOError, 'HTTP session already opened' if
 # @started`, checked ahead of connecting or yielding), and leaves the
