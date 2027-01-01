@@ -2460,6 +2460,60 @@ fn ship_asset_host(files: &mut Vec<(String, String)>, app: &App) -> Result<(), S
     inject_asset_host_require(files)
 }
 
+/// `Rails.cache` over solid_cache's table, for an app that names the store in an environment.
+fn ship_solid_cache(files: &mut Vec<(String, String)>, app: &App, flavor: Option<RubyFlavor>) -> Result<(), String> {
+    use crate::emit::ruby::expr::ruby_str_literal;
+    const HEAD: &str = "\n# >>> generated: Rails.cache\n";
+    if app.solid_cache.is_empty() {
+        files.retain(|(p, _)| p != "runtime/solid_cache.rb");
+        return Ok(());
+    }
+    // JRuby has no sqlite3 gem to open a second database with (`report_solid_cache`).
+    let carried = app.solid_cache.iter().filter(|c| flavor != Some(RubyFlavor::JRuby) || c.database_file.is_none());
+    let stores: String = carried
+        .map(|c| {
+            let connection = c.database_file.as_ref().map_or("SolidCache::AppConnection.new".to_string(), |file| format!("SolidCache::Connection.new({})", ruby_str_literal(file)));
+            format!(
+                "    when {}\n      SolidCache::Store.new({connection}, namespace: {}, max_age: {}, max_size: {}, max_entries: {}, batch: {})\n",
+                ruby_str_literal(&c.env), ruby_str_literal(&c.namespace), c.max_age, c.max_size, c.max_entries, c.batch
+            )
+        })
+        .collect();
+    let memory = if flavor.is_some() { "MemoryStore.new" } else { "Cache.new" };
+    let chosen = if stores.is_empty() { format!("    {memory}\n") } else { format!("    case Rails.env.to_s\n{stores}    else\n      {memory}\n    end\n") };
+    let (_, text) = files.iter_mut().find(|(p, _)| p == "runtime/solid_cache.rb").ok_or("ship_solid_cache: no runtime/solid_cache.rb")?;
+    text.truncate(text.find(HEAD).unwrap_or(text.len()));
+    text.push_str(&format!("{HEAD}module Rails\n  def self.cache\n    @cache_store ||= configured_cache_store\n  end\n\n  def self.configured_cache_store\n{chosen}  end\nend\n"));
+    const REQUIRE: &str = "require_relative \"runtime/solid_cache\"\n";
+    let (_, boot) = files.iter_mut().find(|(p, _)| p == "boot.rb").ok_or("ship_solid_cache: no boot.rb")?;
+    if boot.contains(REQUIRE) {
+        return Ok(());
+    }
+    // After the store it stands in for, whose `Rails.cache` is the one replaced.
+    let anchor = if flavor.is_some() { "require_relative \"runtime/rails_cache\"\n" } else { "require_relative \"runtime/fragment_cache\"\n" };
+    let at = boot.find(anchor).ok_or_else(|| format!("boot.rb has no {anchor:?}"))?;
+    boot.insert_str(at + anchor.len(), REQUIRE);
+    Ok(())
+}
+
+fn report_solid_cache(app: &App, target: BuildTarget) {
+    let carried = |c: &crate::app::SolidCacheConfig| match target {
+        BuildTarget::Ruby | BuildTarget::Spinel | BuildTarget::Blog | BuildTarget::Futamura => true,
+        BuildTarget::Jruby => c.database_file.is_none(),
+        _ => false,
+    };
+    for config in app.solid_cache.iter().filter(|c| !carried(c)) {
+        let mut d = crate::diagnostic::Diagnostic::unsupported(
+            crate::span::Span::synthetic(),
+            Some(crate::ident::Symbol::from(target.as_str())),
+            "solid_cache",
+            format!("Rails.cache stays in each process in {}", config.env),
+        );
+        d.severity = crate::diagnostic::Severity::Warning;
+        crate::emit::diagnostics::push(d);
+    }
+}
+
 /// What Propshaft's helper answers beside a path, for an app of its own that names one.
 fn ship_propshaft_helper(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
     files.retain(|(p, _)| p != "runtime/propshaft_helper.rbs");
@@ -5664,6 +5718,7 @@ fn target_files_inner(
     report_array_columns(app, target);
     report_hstore_columns(app, target);
     report_asset_host(app, target);
+    report_solid_cache(app, target);
     report_serialized_hstore_columns(app, target);
     report_forgery_protection(app, target);
     if !matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura) {
@@ -8070,6 +8125,7 @@ fn ruby_family_runtime_files(
     inject_importmap_map_require(&mut files)?;
     inject_asset_host_require(&mut files)?;
     inject_propshaft_helper_require(&mut files)?;
+    ship_solid_cache(&mut files, app, Some(flavor))?;
     inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
     // coders over CRuby's Psych.
@@ -13188,7 +13244,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
 fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'static str> {
     // Spinel recognizes GeneratorError only as a literal rescue name.
     if target == "spinel" {
-        // The Arel ordering/predicate nodes (`arel_predicates.rb`) and
+        // The Arel predicate nodes (`arel_predicates.rb`) and
         // ActiveModel/ActiveRecord overlay classes (`active_record_bang.rb`)
         // live on the Ruby/JRuby overlay.
         if matches!(
@@ -13206,9 +13262,6 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
                 | "ActiveRecord::Type::Float"
                 | "ActiveRecord::Type::Decimal"
                 | "ActiveRecord::Type::Date"
-                | "Arel::Nodes::Ordering"
-                | "Arel::Nodes::Ascending"
-                | "Arel::Nodes::Descending"
                 | "Arel::Nodes::Predicate"
                 | "Arel::Nodes::Grouping"
         ) {
@@ -16307,6 +16360,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     ship_importmap_map(&mut files, app, cruby)?;
     ship_asset_host(&mut files, app)?;
     ship_propshaft_helper(&mut files, app)?;
+    ship_solid_cache(&mut files, app, None)?;
     apply_test_caching(&mut files);
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);

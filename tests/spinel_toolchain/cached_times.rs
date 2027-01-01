@@ -19,8 +19,9 @@ class CachedTimesTest < ActiveSupport::TestCase
     assert_equal "2026-01-02 03:04:05 UTC", Rails.cache.read("at").inspect
     Rails.cache.write("within", { "at" => [at] })
     assert_equal '{"at" => [2026-01-02 03:04:05 UTC]}', Rails.cache.read("within").inspect
-    Rails.cache.write("gone", at, expires_in: 0.01)
-    sleep 0.05
+    Rails.cache.write("gone", at, expires_in: 0.5)
+    assert_equal at, Rails.cache.read("gone")
+    sleep 0.6
     assert_nil Rails.cache.read("gone")
   end
 end

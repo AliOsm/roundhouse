@@ -1514,10 +1514,23 @@ pub fn ingest_model_value_classes(source: &[u8], file: &str, outer: &str) -> Vec
 
 /// The class of a model's `X = Struct.new(:a)` without a block, which the model walk keeps as the model's constant.
 /// The analyzer reads the class in its place ([`crate::app::App::struct_constants_kept`]), and `session` drops it before
-/// anything is written.
+/// anything is written. Not when the body writes `X` again: the constant is then the last one written.
 fn kept_struct_class(statement: &ruby_prism::Node<'_>, enclosing: &[ruby_prism::Node<'_>], owner: &ClassId, file: &str) -> Option<Vec<LibraryClass>> {
     let spec = struct_constant(statement, enclosing).filter(|spec| spec.body.is_none())?;
-    struct_constant_class(owner, spec, file).ok()
+    let mut bindings = ConstantBindings { name: spec.name.as_str(), count: 0 };
+    for stmt in enclosing {
+        ruby_prism::Visit::visit(&mut bindings, stmt);
+    }
+    if bindings.count != 1 {
+        return None;
+    }
+    let mut classes = struct_constant_class(owner, spec, file).ok()?;
+    for class in &mut classes {
+        if let Some(crate::dialect::LibraryClassOrigin::StructConstant { kept, .. }) = &mut class.origin {
+            *kept = true;
+        }
+    }
+    Some(classes)
 }
 
 /// The classes [`model_value_class`] statements of `owner`'s body declare,
@@ -3441,6 +3454,7 @@ fn struct_constant_shell(id: &ClassId, spec: &StructConstant<'_>) -> (Option<Lib
         members: spec.members.clone(),
         keyword_init: spec.keyword_init,
         positional_written: spec.positional_written,
+        kept: false,
     };
     if !spec.own_initialize {
         return (None, struct_class(id.clone(), &spec.members, spec.keyword_init, origin));

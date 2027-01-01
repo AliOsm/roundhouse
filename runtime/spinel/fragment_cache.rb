@@ -237,7 +237,7 @@ module Rails
         return false unless storable?(value.default, left, depth + 1)
         return value.all? { |name, item| storable?(name, left, depth + 1) && storable?(item, left, depth + 1) }
       end
-      value.nil? || value == true || value == false || value.is_a?(String) || value.is_a?(Symbol) || value.is_a?(Integer) || value.is_a?(Float) || value.is_a?(Time)
+      value.nil? || value == true || value == false || value.is_a?(String) || value.is_a?(Symbol) || value.is_a?(Integer) || value.is_a?(Float) || value.instance_of?(Time)
     end
 
     def delete(key, opts = {})

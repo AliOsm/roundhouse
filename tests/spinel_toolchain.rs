@@ -251,6 +251,14 @@ mod aasm;
 mod route_redirect_location_app;
 #[path = "spinel_toolchain/route_redirect_location.rs"]
 mod route_redirect_location;
+#[path = "support/written_partial_names_app.rs"]
+mod written_partial_names_app;
+#[path = "spinel_toolchain/written_partial_names.rs"]
+mod written_partial_names;
+#[path = "support/field_of_many_columns_app.rs"]
+mod field_of_many_columns_app;
+#[path = "spinel_toolchain/field_of_many_columns.rs"]
+mod field_of_many_columns;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "spinel_toolchain/nested_record_form.rs"]
@@ -285,6 +293,10 @@ mod propshaft_tags_app;
 mod propshaft_tags;
 #[path = "spinel_toolchain/cached_times.rs"]
 mod cached_times;
+#[path = "support/solid_cache_app.rs"]
+mod solid_cache_app;
+#[path = "spinel_toolchain/solid_cache.rs"]
+mod solid_cache;
 #[path = "support/command_argument_parens_app.rs"]
 mod command_argument_parens_app;
 #[path = "spinel_toolchain/command_argument_parens.rs"]

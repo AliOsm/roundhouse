@@ -449,7 +449,7 @@ impl<'a> ViewLowerCtx<'a> {
                 route_helpers.iter().map(|(n, _, _)| n.clone()).collect(),
             ),
             app_helper_names: std::rc::Rc::new(
-                app.helper_method_index.keys().map(|n| n.as_str().to_string()).collect(),
+                app.helper_method_index.keys().chain(&app.view_visible_controller_methods).map(|n| n.as_str().to_string()).collect(),
             ),
             view_context_helpers: std::rc::Rc::new(view_context_helpers(app)),
             custom_turbo_stream_actions: std::rc::Rc::new(

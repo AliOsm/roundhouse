@@ -1203,7 +1203,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("get", Ty::Str),
         ("get_response", http_response.clone()),
         ("post_form", http_response.clone()),
+        ("start", Ty::Untyped),
     ], &[
+        ("start", Ty::Untyped),
         // Writers answer the value assigned. `use_ssl=` really is a bool
         // (`uri.scheme == "https"`); the timeouts take whatever the app
         // hands them — campfire assigns an ActiveSupport::Duration — so

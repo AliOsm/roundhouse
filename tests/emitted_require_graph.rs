@@ -394,9 +394,6 @@ end
                 "ActiveRecord::Type::Float",
                 "ActiveRecord::Type::Decimal",
                 "ActiveRecord::Type::Date",
-                "Arel::Nodes::Ordering",
-                "Arel::Nodes::Ascending",
-                "Arel::Nodes::Descending",
                 "Arel::Nodes::Predicate",
                 "Arel::Nodes::Grouping",
             ];
