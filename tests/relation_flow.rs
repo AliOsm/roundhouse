@@ -1038,7 +1038,27 @@ fn association_paths_and_outer_projection_types_come_from_the_schema() {
             def negative; Article.left_joins(:notes).where.not(notes: {id: nil}).pluck(:id); end
             def wrong_predicate; Article.left_joins(:notes).where(replies: {id: 1}).pluck(:id); end
             def unknown_key; Article.joins(:notes).where(notes: {missing: true}).pluck(:id); end
-            def ambiguous; Article.joins(:notes).joins(:replies).pluck(notes: :id); end
+            def assigned
+              rows = Article.left_joins(:notes)
+              values = rows.pluck(notes: :id)
+              values
+            end
+            def stale
+              rows = Article.left_joins(:notes)
+              unrelated = 1
+              values = rows.pluck(notes: :id)
+              values
+            end
+            def shared_prefix; Article.joins(:notes).joins(:replies).pluck(notes: :id); end
+            def repeated; Article.left_joins(:notes).joins(:notes).pluck(notes: :id); end
+            def reversed; Article.joins(:notes).left_joins(:notes).pluck(notes: :id); end
+            def presence; Article.where.associated(:notes).pluck(notes: :id); end
+            def absent; Article.where.missing(:notes).pluck(notes: :id); end
+            def explicit_helper; ActiveSupport.pluck(Article.where.associated(:notes), :id); end
+            def reused; Article.left_joins(:notes).where.associated(:notes).pluck(notes: :id); end
+            def converted; Article.left_joins(:notes).pluck(notes: :flagged); end
+            has_many :other_notes, class_name: "Note", foreign_key: :id
+            def ambiguous; Article.joins(:notes).joins(:other_notes).pluck(notes: :id); end
             def foreign; Article.joins(:notes).pluck(replies: :id); end
             def missing; Article.joins(:notes).pluck(notes: :absent); end
             def dynamic(key); Article.joins(:notes).pluck(notes: key); end
@@ -1114,12 +1134,37 @@ fn association_paths_and_outer_projection_types_come_from_the_schema() {
     for name in ["wrong_predicate", "unknown_key"] {
         assert_eq!(lower(name).unwrap_err().as_str(), "where", "{name}");
     }
-    for name in ["foreign", "missing", "dynamic", "no_fields", "rebound", "ambiguous"] {
+    let explicit = lower("explicit_helper").unwrap();
+    let N::Send { recv: Some(helper), args, .. } = &*explicit.body.node else { panic!() };
+    assert!(matches!(&*helper.node, N::Const { path } if path[0].as_str() == "ActiveSupport"));
+    assert_eq!(args.len(), 2);
+    let assigned = lower("assigned").unwrap();
+    let N::Seq { exprs } = &*assigned.body.node else { panic!() };
+    let N::Assign { value, .. } = &*exprs[1].node else { panic!() };
+    send(value, "pluck", "Array[Integer?]");
+    for name in ["shared_prefix", "repeated", "reversed", "presence"] {
+        send(&lower(name).unwrap().body, "pluck", "Array[Integer]");
+    }
+    for name in ["absent", "reused"] {
+        send(&lower(name).unwrap().body, "pluck", "Array[Integer?]");
+    }
+    for name in ["foreign", "missing", "dynamic", "no_fields", "rebound", "ambiguous", "converted", "stale"] {
         assert_eq!(lower(name).unwrap_err().as_str(), "pluck", "{name}");
     }
     for name in ["unknown", "incomplete", "raw", "bad_key", "scoped"] {
         assert_eq!(lower(name).unwrap_err().as_str(), "joins", "{name}");
     }
+
+    // A qualified enum label cannot be compared directly to its stored integer.
+    let mut coded = ingest_app_from_tree(files.into_iter().map(|(p, s)| {
+        let source = s.replace("class Note < ApplicationRecord;",
+            "class Note < ApplicationRecord; enum :article_id, { published: 1 };")
+            .replace("notes: {flagged: true}", "notes: {article_id: 'published'}");
+        (p.into(), source.into_bytes())
+    }).collect()).unwrap();
+    let _ = analyze_and_lower_for(&mut coded, BuildTarget::Rust);
+    assert_eq!(api.lower_method(&coded, &article(&coded).name, method(&coded, "filtered"))
+        .unwrap_err().as_str(), "where");
 
     // The same signature on an application method does not prove a SQL join.
     let mut overridden = ingest_app_from_tree(files.into_iter().map(|(p, s)| {

@@ -162,7 +162,7 @@ pub(super) fn fields(arg: &Expr) -> Option<Vec<(&Symbol, &Symbol)>> {
 }
 
 // Only follow the bound receiver, never a predicate or subquery argument.
-// A second join to the same table would require resolving a SQL alias.
+// Reusing the same edge needs no alias. Different keys to one table do.
 pub(super) fn tables<'a, 'e>(
     app: &'a App,
     owner: &ClassId,
@@ -170,7 +170,7 @@ pub(super) fn tables<'a, 'e>(
     mut prior: Option<&'e Expr>,
 ) -> Option<Vec<(&'a Model, bool)>> {
     let root = app.models.iter().find(|m| m.name == *owner)?;
-    let mut tables = vec![(root, false)];
+    let mut paths = Vec::new();
     loop {
         if let N::Var { name, id } = &*receiver.node
             && let Some(previous) = prior.take()
@@ -200,7 +200,7 @@ pub(super) fn tables<'a, 'e>(
             break;
         };
         match method.as_str() {
-            "joins" | "left_joins" | "left_outer_joins" => {
+            "joins" | "left_joins" | "left_outer_joins" | "where_associated" | "where_missing" => {
                 // An application class method named joins may just return all.
                 if base.ty.as_ref() != Some(&super::relation_ty(owner))
                     && crate::analyze::source_class_method(app, owner, method.as_str())
@@ -214,12 +214,7 @@ pub(super) fn tables<'a, 'e>(
                 else {
                     return None;
                 };
-                for step in join_path(app, owner, value.as_str())? {
-                    if tables.iter().any(|(m, _)| m.table == step.target.table) {
-                        return None;
-                    }
-                    tables.push((step.target, method.as_str() != "joins"));
-                }
+                paths.push((method.as_str(), join_path(app, owner, value.as_str())?));
             }
             "order" | "reorder" | "limit" | "offset" | "where" | "where_not" | "all"
             | "distinct" => {}
@@ -227,7 +222,31 @@ pub(super) fn tables<'a, 'e>(
         }
         receiver = base;
     }
-    (tables.len() > 1).then_some(tables)
+    // Replay in call order. An explicit inner join always wins, while
+    // where.associated reuses an existing left join for an OR sibling.
+    let mut edges: Vec<(JoinEdge<'a>, bool)> = Vec::new();
+    for (method, path) in paths.into_iter().rev() {
+        for step in path {
+            if let Some((old, outer)) = edges.iter_mut().find(|(e, _)| e.target.table == step.target.table) {
+                if old.owner.name != step.owner.name || old.owner_key != step.owner_key
+                    || old.target.name != step.target.name || old.target_key != step.target_key
+                {
+                    return None;
+                }
+                if method == "joins" {
+                    *outer = false;
+                }
+            } else {
+                edges.push((step, !matches!(method, "joins" | "where_associated")));
+            }
+        }
+    }
+    if edges.is_empty() {
+        return None;
+    }
+    let mut tables = vec![(root, false)];
+    tables.extend(edges.into_iter().map(|(edge, outer)| (edge.target, outer)));
+    Some(tables)
 }
 
 // Normalize the single joined field of where(notes: { id: value }) to
@@ -267,7 +286,8 @@ pub(super) fn predicate(
         return Err(());
     };
     let field = symbol(column).ok_or(())?;
-    if super::stored_column(app, &target.name, column).is_none()
+    if !super::plain_model(app, &target.name)
+        || super::stored_column(app, &target.name, column).is_none()
         || matches!(&*value.node, N::Hash { .. })
     {
         return Err(());

@@ -145,6 +145,10 @@ fn integer_column(app: &crate::App, owner: &ClassId, arg: &Expr) -> bool {
     {
         return false;
     }
+    plain_model(app, owner)
+}
+
+fn plain_model(app: &crate::App, owner: &ClassId) -> bool {
     fn changes_read_type(e: &Expr) -> bool {
         if matches!(&*e.node, N::Send { method, .. }
             if matches!(method.as_str(), "serialize" | "store" | "encrypts" | "alias_attribute"
@@ -212,6 +216,18 @@ fn projection(
         let tables = joins::tables(app, owner, receiver, prior)?;
         for (table, column) in joins::fields(arg)? {
             let (source, outer) = tables.iter().find(|(m, _)| m.table.0 == *table)?;
+            // The standalone reader cannot apply a joined model's casts.
+            // Accept only values already returned in their Ruby representation.
+            if source.name != *owner {
+                use crate::schema::ColumnType::*;
+                let table = app.schema.tables.get(&source.table.0)?;
+                let col = table.columns.iter().find(|c| c.name == *column)?;
+                if !plain_model(app, &source.name)
+                    || !matches!(col.col_type, Integer | BigInt | Float | String { .. } | Text)
+                {
+                    return None;
+                }
+            }
             fields.push(stored_projection(app, source, column.clone(), *outer)?);
         }
     } else {

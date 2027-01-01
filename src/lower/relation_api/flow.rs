@@ -238,7 +238,7 @@ impl<'a> Flow<'a> {
             let through = method.as_str() == "pluck"
                 || (projecting && matches!(method.as_str(), "order" | "having"));
             self.receiver(recv, method, Root { projecting: through, prior, ..root })?;
-            for arg in args {
+            for arg in args.iter_mut() {
                 self.visit(arg, root)?;
             }
             if let Some(block) = block {
@@ -275,7 +275,19 @@ impl<'a> Flow<'a> {
                 }
                 self.visit(block, root)?;
             }
+            // enumerable_ext rewrites untyped receivers to ActiveSupport.pluck
+            // using the whole call span. Restore the receiver only after it
+            // binds as a Relation. An explicit ActiveSupport call stays intact.
+            if method.as_str() == "pluck" && recv.span == e.span && args.len() >= 2
+                && matches!(&*recv.node, N::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport")
+                && result_type(&args[0]).and_then(row_type).is_some()
+            {
+                *recv = args.remove(0);
+            }
             self.send(e, projecting, prior)?;
+        } else if let N::Assign { target: LValue::Var { .. }, value } = &mut *e.node {
+            // The RHS can still read the immediately preceding local.
+            self.visit(value, Root { in_local: true, prior, ..root })?;
         } else if let N::Seq { exprs } = &mut *e.node {
             for i in 0..exprs.len() {
                 let (before, tail) = exprs.split_at_mut(i);
@@ -283,9 +295,7 @@ impl<'a> Flow<'a> {
             }
         } else {
             let local = match &*e.node {
-                N::Assign { target, .. } | N::OpAssign { target, .. } => {
-                    matches!(target, LValue::Var { .. })
-                }
+                N::OpAssign { target, .. } => matches!(target, LValue::Var { .. }),
                 N::MultiAssign { targets, .. } => {
                     targets.iter().any(|t| matches!(t, LValue::Var { .. }))
                 }
