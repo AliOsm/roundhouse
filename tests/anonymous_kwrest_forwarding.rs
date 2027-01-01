@@ -185,6 +185,7 @@ fn anonymous_keywords_and_runtime_guards_are_honest_target_boundaries() {
         ("class Probe; def self.call; defined?(MissingPr197); end; end", "runtime defined? query"),
         ("class Probe; LOADED = defined?(MissingPr197); end", "runtime defined? query"),
         ("class Probe; def call; defined?(@@missing); end; end", "runtime defined? query"),
+        ("class Probe; LOADED = defined?(@@missing); end", "runtime defined? query"),
         ("class Probe; def call; @@count ||= 11; @@count; end; end", "class variable write"),
         ("class Probe; def call; @@count &&= 11; @@count; end; end", "class variable write"),
         ("class Probe; def call; @@count += 3; @@count; end; end", "class variable write"),
@@ -205,13 +206,14 @@ fn anonymous_keywords_and_runtime_guards_are_honest_target_boundaries() {
             // Spinel answers `defined?` of a constant path as CRuby does once
             // the program has loaded (missing constants included), so in a
             // method body it is not a gate there; in a constant initializer,
-            // which runs while the program loads, and `defined?(@@missing)`
-            // it still is.
+            // which runs while the program loads, it still is.
+            // So too for `defined?(@@missing)`.
             // Spinel carries class variables as Ruby does (its test/class_var_* suite).
             if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby)
                 || (matches!(target, BuildTarget::Spinel)
                     && (construct == "anonymous keyword forwarding"
                         || construct.starts_with("class variable")
+                        || source.contains("def call; defined?(@@missing)")
                         || source.contains("def self.call; defined?(MissingPr197)")))
             {
                 assert!(gates.is_empty(), "{target:?}: {diags:?}");

@@ -116,11 +116,12 @@ use const_resolution::ResolvedConstant;
 mod narrowing;
 mod pagy;
 mod association_relation;
-mod send;
+pub(crate) mod send;
 pub(crate) use send::HashEnumerator;
+pub(crate) use send::is_bigdecimal;
 mod active_storage;
 mod buffered_stdlib;
-pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE, is_param_value};
+pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE, is_param_value, is_request_row};
 pub(crate) use send::{creates_rows, indexed_pluck, string_answers};
 #[cfg(test)]
 pub(crate) use send::counted_first_last;
@@ -182,6 +183,8 @@ pub struct Ctx {
     /// assignments accumulated through a `Seq`, and block parameters
     /// seeded from a receiver-aware dispatch.
     pub local_bindings: HashMap<Symbol, Ty>,
+    /// Tuple aliases follow the same nested scopes as local bindings.
+    pub tuple_flow: TupleFlow,
     /// Locals whose assigned value is proven to be a class/module object.
     /// Nominal instance types alone do not establish this identity.
     pub class_objects: crate::det::HashSet<Symbol>,
@@ -261,6 +264,35 @@ pub struct Ctx {
     pub helper_body: bool,
     /// The method whose body this is (its class, name and side), which a `super` in it continues.
     pub super_method: Option<(ClassId, Symbol, bool)>,
+}
+
+impl Ctx {
+    /// Runtime files and application libraries share receiver and argument binding.
+    pub(crate) fn library_method(
+        owner: &ClassId,
+        binder: Option<&std::sync::Arc<crate::ty::ClassParams>>,
+        m: &crate::dialect::MethodDef,
+        ivars: &HashMap<Symbol, Ty>,
+    ) -> Self {
+        let mut ctx = Self::default();
+        ctx.annotate_self_dispatch = true;
+        ctx.ivar_bindings = ivars.clone();
+        ctx.self_ty = Some(Ty::Class { id: owner.clone(), args: Default::default() });
+        if let Some(binder) = binder {
+            ctx.class_side = m.receiver == crate::dialect::MethodReceiver::Class;
+            ctx.instance_body = !ctx.class_side;
+            ctx.super_method = Some((owner.clone(), m.name.clone(), ctx.class_side));
+            if ctx.instance_body {
+                ctx.self_ty = Some(binder.instance_type());
+            }
+        }
+        if let Some(Ty::Fn(sig)) = &m.signature {
+            for (p, t) in m.params.iter().zip(&sig.params) {
+                ctx.local_bindings.insert(p.name.clone(), (*t.ty).clone());
+            }
+        }
+        ctx
+    }
 }
 
 /// User-class dispatch data: table name (if any), instance shape,
@@ -401,6 +433,8 @@ pub struct ClassInfo {
     /// answers its Array, an unclassified one is assumed to still be a
     /// query and re-wraps as the relation.
     pub materializing_scopes: crate::det::HashSet<Symbol>,
+    /// Scopes and class methods whose own chain has a `group(...)`.
+    pub grouping_scopes: crate::det::HashSet<Symbol>,
     /// Methods whose every return is the value of the BLOCK they were
     /// called with — `yield` on each path, or the block handed on to
     /// another such method (lobsters' `get_from_cache(opts, &)`, which
@@ -674,6 +708,7 @@ pub struct BodyTyper<'a> {
     typed_constants: Option<&'a IdentityHashMap<DeclarationId, Ty>>,
     data_factories: Option<&'a HashMap<crate::span::Span, Ty>>,
     class_factories: Option<&'a HashMap<crate::span::Span, Ty>>,
+    class_object_readers: Option<&'a HashMap<(ClassId, crate::dialect::MethodReceiver, Symbol), super::ClassObjectReaderKind>>,
     /// Instance methods whose body is a literal `true` or `false` and whose name nothing else defines.
     constant_predicates: Option<&'a HashMap<(ClassId, Symbol), bool>>,
     predicate_bodies: Option<&'a HashMap<(ClassId, Symbol), (Vec<Symbol>, Expr)>>,
@@ -691,6 +726,10 @@ pub struct BodyTyper<'a> {
     /// dynamic `x.as_json` on an untyped receiver is not flagged as an
     /// unsupported ActiveSupport `Object#as_json` extension.
     app_defines_as_json: bool,
+    /// Per-controller Pagy 43 `def pagy` wrapper signature classification.
+    pagy_wrappers: Option<&'a HashMap<ClassId, super::PagyWrapperKind>>,
+    /// Default Pagy 43 page size (`Pagy::OPTIONS[:limit]` or 20).
+    pagy_default_limit: i64,
     /// Methods whose value is an ActiveSupport inquirer (see
     /// [`crate::analyze::inquiry`]); empty for the bare constructor,
     /// which the runtime-source typer and tests use.
@@ -994,6 +1033,7 @@ impl<'a> BodyTyper<'a> {
             typed_constants: None,
             data_factories: None,
             class_factories: None,
+            class_object_readers: None,
             constant_predicates: None,
             predicate_bodies: None,
             relation_params: None,
@@ -1002,6 +1042,8 @@ impl<'a> BodyTyper<'a> {
             ractor_lowered: false,
             native_object_extend: false,
             app_defines_as_json: false,
+            pagy_wrappers: None,
+            pagy_default_limit: 20,
             inquirers: None,
             i18n: None,
             helper_modules: None,
@@ -1242,6 +1284,14 @@ impl<'a> BodyTyper<'a> {
         self
     }
 
+    pub(super) fn with_class_object_readers(
+        mut self,
+        readers: &'a HashMap<(ClassId, crate::dialect::MethodReceiver, Symbol), super::ClassObjectReaderKind>,
+    ) -> Self {
+        self.class_object_readers = Some(readers);
+        self
+    }
+
     pub(super) fn with_constant_predicates(mut self, predicates: &'a HashMap<(ClassId, Symbol), bool>) -> Self {
         self.constant_predicates = Some(predicates);
         self
@@ -1274,6 +1324,16 @@ impl<'a> BodyTyper<'a> {
 
     pub(super) fn with_app_defines_as_json(mut self, defines: bool) -> Self {
         self.app_defines_as_json = defines;
+        self
+    }
+
+    pub(super) fn with_pagy(
+        mut self,
+        wrappers: &'a HashMap<ClassId, super::PagyWrapperKind>,
+        default_limit: i64,
+    ) -> Self {
+        self.pagy_wrappers = Some(wrappers);
+        self.pagy_default_limit = default_limit;
         self
     }
 
@@ -1385,6 +1445,7 @@ impl<'a> BodyTyper<'a> {
             }
             _ => ty,
         };
+        let ty = send::kept_list_find(expr, self.list_find_of_a_class(expr, ty, ctx));
         expr.ty = Some(ty.clone());
         expr.decisions &= !crate::expr::CLASS_OBJECT_VALUE;
         if self.is_class_object(expr, ctx) || self.each_branch_is_class_object(expr, ctx) {
@@ -1705,18 +1766,35 @@ impl<'a> BodyTyper<'a> {
         {
             return None;
         }
-        let ExprNode::StringInterp { parts } = &*recv.node else { return None };
         // An interpolation is a hole that may stand for any text, `::` and "" included, not one constant segment.
         let mut pieces: Vec<Option<String>> = Vec::new();
-        for part in parts {
-            match part {
-                crate::expr::InterpPart::Text { value } => match pieces.last_mut() {
-                    Some(Some(text)) => text.push_str(value),
-                    _ => pieces.push(Some(value.clone())),
-                },
-                crate::expr::InterpPart::Expr { .. } => pieces.push(None),
+        fn read(name: &Expr, pieces: &mut Vec<Option<String>>) {
+            let text = |value: &str, pieces: &mut Vec<Option<String>>| match pieces.last_mut() {
+                Some(Some(text)) => text.push_str(value),
+                _ => pieces.push(Some(value.to_string())),
+            };
+            match &*name.node {
+                ExprNode::StringInterp { parts } => {
+                    for part in parts {
+                        match part {
+                            crate::expr::InterpPart::Text { value } => text(value, pieces),
+                            crate::expr::InterpPart::Expr { .. } => pieces.push(None),
+                        }
+                    }
+                }
+                ExprNode::Lit { value: crate::expr::Literal::Str { value } } => text(value, pieces),
+                ExprNode::Send { recv: Some(left), method, args, block: None, .. } if method.as_str() == "+" && args.len() == 1 => {
+                    read(left, pieces);
+                    read(&args[0], pieces);
+                }
+                _ => pieces.push(None),
             }
         }
+        // Not a lone literal: that name is one constant, which the lookup of a plain literal settles.
+        if !matches!(&*recv.node, ExprNode::StringInterp { .. } | ExprNode::Send { .. }) {
+            return None;
+        }
+        read(recv, &mut pieces);
         if !pieces.iter().any(|p| p.as_ref().is_some_and(|t| t.chars().any(|c| c.is_ascii_alphanumeric()))) {
             return None;
         }
@@ -2231,6 +2309,34 @@ impl<'a> BodyTyper<'a> {
         false
     }
 
+    fn is_reflection_klass_send(&self, expr: &Expr) -> bool {
+        matches!(
+            &*expr.node,
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if args.is_empty()
+                    && method.as_str() == "klass"
+                    && matches!(
+                        r.ty.as_ref().map(Ty::peel_nilable),
+                        Some(Ty::Class { id, .. })
+                            if matches!(
+                                id.0.as_str(),
+                                "ActiveRecord::Reflection::AssociationReflection" | "ActiveRecord::Relation"
+                            )
+                    )
+                    && !self.owns_operator(r.ty.as_ref(), method, false)
+        )
+    }
+
+    fn is_proven_class_object_reader(&self, method: &Symbol, ctx: &Ctx) -> bool {
+        match self.is_class_object_reader(method, ctx) {
+            Some(super::ClassObjectReaderKind::NonNil) => true,
+            Some(super::ClassObjectReaderKind::NilableStable) => {
+                !ctx.local_bindings.contains_key(method) && ctx.query_class_objects.contains(method)
+            }
+            Some(super::ClassObjectReaderKind::NilableVolatile) | None => false,
+        }
+    }
+
     fn each_branch_is_class_object(&self, expr: &Expr, ctx: &Ctx) -> bool {
         match &*expr.node {
             ExprNode::If { then_branch, else_branch, .. } => {
@@ -2238,7 +2344,131 @@ impl<'a> BodyTyper<'a> {
             }
             // A local that already answers Module queries passes that on, not an identity.
             ExprNode::Var { name, .. } if ctx.query_class_objects.contains(name) => true,
+            ExprNode::Send { recv: None, method, args, block: None, .. }
+                if args.is_empty() && self.is_proven_class_object_reader(method, ctx) => true,
+            _ if self.is_reflection_klass_send(expr) => true,
             _ => self.is_class_object(expr, ctx),
+        }
+    }
+
+    fn is_class_object_reader(&self, name: &Symbol, ctx: &Ctx) -> Option<super::ClassObjectReaderKind> {
+        let readers = self.class_object_readers?;
+        let side = if ctx.class_side {
+            crate::dialect::MethodReceiver::Class
+        } else {
+            crate::dialect::MethodReceiver::Instance
+        };
+        let Some(Ty::Class { id, .. }) = &ctx.self_ty else {
+            return None;
+        };
+        let mut cursor = Some(id.clone());
+        for _ in 0..16 {
+            let Some(cur) = cursor else { break };
+            if let Some(&kind) = readers.get(&(cur.clone(), side, name.clone())) {
+                return Some(kind);
+            }
+            // Stop at the nearest class that defines `name` on this side so an
+            // uncertified subclass override cannot inherit an ancestor's proof.
+            if let Some(info) = self.classes.get(&cur) {
+                let defines = if ctx.class_side {
+                    info.class_methods.contains_key(name) || info.source_class_methods.contains(name)
+                } else {
+                    info.instance_methods.contains_key(name) || info.attributes.fields.contains_key(name)
+                };
+                if defines {
+                    return None;
+                }
+                cursor = info.parent.clone();
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    fn narrow_class_object_readers(&self, cond: &Expr, then_branch: bool, ctx: &mut Ctx) {
+        if self.class_object_readers.is_none() {
+            return;
+        }
+        match &*cond.node {
+            ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+                if then_branch
+                    && self.is_class_object_reader(method, ctx) == Some(super::ClassObjectReaderKind::NilableStable)
+                {
+                    ctx.query_class_objects.insert(method.clone());
+                }
+            }
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. } if args.is_empty() => {
+                match method.as_str() {
+                    "!" => self.narrow_class_object_readers(r, !then_branch, ctx),
+                    "nil?" => {
+                        if !then_branch
+                            && let ExprNode::Send { recv: None, method: name, args, block: None, .. } = &*r.node
+                            && args.is_empty()
+                            && self.is_class_object_reader(name, ctx) == Some(super::ClassObjectReaderKind::NilableStable)
+                        {
+                            ctx.query_class_objects.insert(name.clone());
+                        }
+                    }
+                    "present?" => {
+                        if then_branch
+                            && let ExprNode::Send { recv: None, method: name, args, block: None, .. } = &*r.node
+                            && args.is_empty()
+                            && self.is_class_object_reader(name, ctx) == Some(super::ClassObjectReaderKind::NilableStable)
+                        {
+                            ctx.query_class_objects.insert(name.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ExprNode::Assign { target: LValue::Var { name, .. }, value }
+                if name.as_str().starts_with("__safe_nav") =>
+            {
+                // The safe-navigation temp holds one evaluated value, so narrowing
+                // the temp itself is always sound; narrowing the underlying reader
+                // only applies when the reader is monotone (`NilableStable`).
+                if then_branch
+                    && let ExprNode::Send { recv: None, method, args, block: None, .. } = &*value.node
+                    && args.is_empty()
+                    && self.is_class_object_reader(method, ctx).is_some()
+                {
+                    ctx.query_class_objects.insert(name.clone());
+                }
+                self.narrow_class_object_readers(value, then_branch, ctx);
+            }
+            ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, left, right, .. } if then_branch => {
+                self.narrow_class_object_readers(left, true, ctx);
+                self.narrow_class_object_readers(right, true, ctx);
+            }
+            ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, left, right, .. } if !then_branch => {
+                self.narrow_class_object_readers(left, false, ctx);
+                self.narrow_class_object_readers(right, false, ctx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Where `cond` answered `holds`, a local that said yes to `e.respond_to?(:response)` though nothing `e` can be
+    /// answers it is a value the inference has not seen: untyped, not the class the call would fail on.
+    fn untype_answering_locals(&self, cond: &Expr, holds: bool, ctx: &mut Ctx) {
+        match &*cond.node {
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. } if method.as_str() == "!" && args.is_empty() => {
+                self.untype_answering_locals(r, !holds, ctx);
+            }
+            ExprNode::BoolOp { op, left, right, .. } if holds == matches!(op, crate::expr::BoolOpKind::And) => {
+                self.untype_answering_locals(left, holds, ctx);
+                self.untype_answering_locals(right, holds, ctx);
+            }
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. } if holds && method.as_str() == "respond_to?" => {
+                if let ExprNode::Var { name, .. } = &*r.node
+                    && let Some(ExprNode::Lit { value: Literal::Sym { value: asked } }) = args.first().map(|a| &*a.node)
+                    && ctx.local_bindings.get(name).is_some_and(|ty| self.never_responds(ty, asked))
+                {
+                    ctx.local_bindings.insert(name.clone(), Ty::Untyped);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2252,11 +2482,15 @@ impl<'a> BodyTyper<'a> {
         match &*expr.node {
             ExprNode::Send { recv: Some(r), method, args, block: None, .. } if args.is_empty() => match method.as_str() {
                 "class" => !self.owns_operator(r.ty.as_ref(), method, self.is_class_object(r, ctx)),
+                "klass" => self.is_reflection_klass_send(expr),
                 // `safe_constantize` is left out: it answers nil for a name nothing defines.
                 "constantize" => matches!(r.ty.as_ref(), Some(Ty::Str))
                     && !self.owns_operator(Some(&Ty::Class { id: ClassId(Symbol::from("String")), args: vec![].into() }), method, false),
                 _ => false,
             },
+            ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+                self.is_proven_class_object_reader(method, ctx)
+            }
             ExprNode::Var { name, .. } => ctx.query_class_objects.contains(name)
                 || matches!(ty, Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "Class" | "Module")),
             _ => false,
@@ -3139,6 +3373,7 @@ impl<'a> BodyTyper<'a> {
                     }
                     _ => seeded.clone(),
                 };
+                self.untype_answering_locals(left, matches!(op, crate::expr::BoolOpKind::And), &mut right_ctx);
                 // A narrowed `x.attr` stays valid only while `x` is not
                 // rebound or written through between the guard and the use.
                 narrowing::drop_unstable_members(&mut right_ctx, &[&*left, &*right]);
@@ -3224,6 +3459,7 @@ impl<'a> BodyTyper<'a> {
             ExprNode::Let { name, value, body, .. } => {
                 let v_ty = self.analyze_expr(value, ctx);
                 let mut inner = ctx.clone();
+                inner.tuple_flow.bind(&(false, name.clone()), None);
                 inner.local_bindings.insert(name.clone(), v_ty);
                 inner.class_objects.remove(name);
                 inner.query_class_objects.remove(name);
@@ -3233,7 +3469,7 @@ impl<'a> BodyTyper<'a> {
                 self.analyze_expr(body, &inner)
             }
 
-            ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } => {
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
                 let mut inner = ctx.clone();
                 for name in params.iter().chain(rest_param.iter()).chain(block_param.iter()) {
                     inner.class_objects.remove(name);
@@ -3286,6 +3522,13 @@ impl<'a> BodyTyper<'a> {
                 if let Some(seeds) = &seeds {
                     seeds.bind_keywords(&mut inner, extra_params);
                 }
+                // Captures can change on an earlier invocation. Parameters
+                // are fresh each time, so preserve their slots until a write.
+                let mut fresh: Vec<Symbol> = params.iter().chain(rest_param.iter()).chain(block_param.iter())
+                    .chain(block_locals.iter()).chain(extra_params.iter().map(|p| &p.name))
+                    .cloned().collect();
+                for name in &fresh { inner.tuple_flow.bind(&(false, name.clone()), None); }
+                widen_mutated_tuples(body, &mut inner, &mut fresh);
                 let body_ty = self.analyze_expr(body, &inner);
                 self.block_depth.set(self.block_depth.get() - 1);
                 // A block's parameter types were seeded into `ctx` and are
@@ -3552,6 +3795,17 @@ impl<'a> BodyTyper<'a> {
                     }
                     _ => recv_ty,
                 };
+                let recv_ty = match recv.as_mut() {
+                    Some(r) => match self.found_by_a_sent_list(r, method, ctx) {
+                        Some(list) => {
+                            r.ty = Some(list.clone());
+                            crate::expr::ExprCold::update(&mut r.cold, |c| c.finds_a_list = true);
+                            Some(list)
+                        }
+                        None => recv_ty,
+                    },
+                    None => recv_ty,
+                };
                 // `t("term.js").to_json`: the Hash a key naming a node of Strings answers, written as JSON, which `lower::i18n_translate` folds to its text.
                 if method.as_str() == "to_json" && args.is_empty() && block.is_none()
                     && let Some(r) = recv.as_mut()
@@ -3606,6 +3860,20 @@ impl<'a> BodyTyper<'a> {
                 // itself stays `SelfInstance`, so the method still answers
                 // the receiving class.
                 let recv_ty = match (recv_ty, &ctx.self_ty) {
+                    // In new(...).foo, the constructor is an intermediate
+                    // receiver even in an untyped method. Bind its arguments
+                    // here without changing a factory returning new directly.
+                    (Some(Ty::SelfInstance), Some(Ty::Class { id, .. }))
+                        if ctx.class_side
+                            && let Some(r) = recv.as_mut()
+                            && let ExprNode::Send { recv: target, method, args, .. } = &*r.node
+                            && method.as_str() == "new"
+                            && target.as_ref().is_none_or(|t| matches!(&*t.node, ExprNode::SelfRef))
+                            && let Some(applied) = self.generic_instance_type(id, args) =>
+                    {
+                        r.ty = Some(applied.clone());
+                        Some(applied)
+                    }
                     (Some(t), Some(self_ty @ Ty::Class { .. })) if ctx.class_side => {
                         Some(t.subst_self(self_ty))
                     }
@@ -3639,35 +3907,6 @@ impl<'a> BodyTyper<'a> {
                         detail: format!("{owner}.new lacks a shared runtime constructor implementation"),
                     }));
                 }
-                // A self known only as some class or module (a `Class.new`
-                // block, a singleton class): what its `new` builds has no name.
-                if ctx.class_side
-                    && matches!(method.as_str(), "new" | "allocate")
-                    && recv.as_ref().map_or(true, |r| matches!(&*r.node, ExprNode::SelfRef))
-                    && matches!(&recv_ty, Some(Ty::Class { id, args: targs }) if targs.is_empty() && matches!(id.0.as_str(), "Class" | "Module"))
-                {
-                    for a in args.iter_mut() {
-                        self.analyze_expr(a, ctx);
-                    }
-                    return Ty::Untyped;
-                }
-                // `new` on the implicit or explicit `self` of a class-side
-                // method builds an instance of the class that RECEIVED the
-                // call: `CurrencyDb.load` runs `YamlDb.load` with `self ==
-                // CurrencyDb`. Typing it as the class the `def` sits in made
-                // every subclass factory answer the base class.
-                // (`allocate` skips the declared-constructor check: it never runs `initialize`)
-                if ctx.class_side
-                    && ((method.as_str() == "new" && !self.has_declared_constructor(recv_ty.as_ref()))
-                        || (method.as_str() == "allocate" && args.is_empty() && !self.defines_class_method(recv_ty.as_ref(), "allocate")))
-                    && recv.as_ref().map_or(true, |r| matches!(&*r.node, ExprNode::SelfRef))
-                    && matches!(&recv_ty, Some(Ty::Class { id, args }) if !(id.0.as_str() == "Class" && args.len() == 1))
-                {
-                    for a in args.iter_mut() {
-                        self.analyze_expr(a, ctx);
-                    }
-                    return Ty::SelfInstance;
-                }
                 for a in args.iter_mut() {
                     self.analyze_expr(a, ctx);
                 }
@@ -3685,11 +3924,8 @@ impl<'a> BodyTyper<'a> {
                         if !params.chains(method, i) {
                             continue;
                         }
-                        match self.relation_argument(a, ctx) {
-                            Some(Ok(rel)) => {
-                                a.ty = Some(rel);
-                                a.decisions |= crate::expr::RELATION_ARGUMENT;
-                            }
+                        match self.mark_relation_argument(a, ctx) {
+                            Some(Ok(rel)) => a.ty = Some(rel),
                             Some(Err(())) => a.set_diagnostic(Some(crate::diagnostic::DiagnosticKind::Unsupported {
                                 target: None,
                                 construct: Symbol::from("records passed as a relation"),
@@ -3834,6 +4070,43 @@ impl<'a> BodyTyper<'a> {
                 } else {
                     None
                 };
+                // Resolve class-side factories after typing their arguments and attached block.
+                // A self known only as some class or module (a `Class.new`
+                // block, a singleton class): what its `new` builds has no name.
+                if ctx.class_side
+                    && matches!(method.as_str(), "new" | "allocate")
+                    && recv.as_ref().map_or(true, |r| matches!(&*r.node, ExprNode::SelfRef))
+                    && matches!(&recv_ty, Some(Ty::Class { id, args: targs }) if targs.is_empty() && matches!(id.0.as_str(), "Class" | "Module"))
+                {
+                    return Ty::Untyped;
+                }
+                // `new` on the implicit or explicit `self` of a class-side
+                // method builds an instance of the class that RECEIVED the
+                // call: `CurrencyDb.load` runs `YamlDb.load` with `self ==
+                // CurrencyDb`. Typing it as the class the `def` sits in made
+                // every subclass factory answer the base class.
+                // (`allocate` skips the declared-constructor check: it never runs `initialize`)
+                if ctx.class_side
+                    && ((method.as_str() == "new" && !self.has_declared_constructor(recv_ty.as_ref()))
+                        || (method.as_str() == "allocate" && args.is_empty() && !self.defines_class_method(recv_ty.as_ref(), "allocate")))
+                    && recv.as_ref().map_or(true, |r| matches!(&*r.node, ExprNode::SelfRef))
+                    && matches!(&recv_ty, Some(Ty::Class { id, args }) if !(id.0.as_str() == "Class" && args.len() == 1))
+                {
+                    // A concrete method can use new(...) as an intermediate
+                    // receiver too (new(42).value). Keep inferred factories
+                    // and RBS `instance` late-bound for subclass dispatch.
+                    if method.as_str() == "new"
+                        && let Some((owner, name, true)) = &ctx.super_method
+                        && let Some(Ty::Class { id, args: params }) = &recv_ty
+                        && id == owner && params.is_empty()
+                        && let Some(Ty::Fn(sig)) = self.classes().get(id).and_then(|c| c.class_methods.get(name))
+                        && !matches!(sig.ret.as_ref(), Ty::SelfInstance | Ty::Untyped | Ty::Var { .. })
+                        && let Some(applied) = self.generic_instance_type(id, args)
+                    {
+                        return applied;
+                    }
+                    return Ty::SelfInstance;
+                }
                 // `Current.set(attr: val) { |ctx| ... }` is lowered by
                 // `lower::current_set` after analysis, so type the exact
                 // lowered shape here (const receiver, literal keyword hash,
@@ -4152,6 +4425,15 @@ impl<'a> BodyTyper<'a> {
                 ) {
                     return t;
                 }
+                // `ApplicationController.render(…)`, the class's own renderer, answers the text: the table's `render` is an
+                // action's, which writes the response and answers nothing.
+                if method.as_str() == "render"
+                    && !args.is_empty()
+                    && matches!(recv.as_ref().map(|r| &*r.node), Some(ExprNode::Const { path }) if path.last().is_some_and(|s| s.as_str().ends_with("Controller")))
+                    && !self.defines_class_method(recv_ty.as_ref(), "render")
+                {
+                    return Ty::Str;
+                }
                 // `async_count` answers a Promise of that same count.
                 if let Some(t) = self.async_count_ty(
                     recv.as_ref(),
@@ -4357,7 +4639,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 if block.is_none()
                     && let Some(r) = recv.as_ref()
-                    && let Some(rel) = self.association_scope_relation(r, method, &dispatched)
+                    && let Some(rel) = self.association_scope_relation(r, method, &dispatched, ctx)
                 {
                     dispatched = rel;
                 }
@@ -4486,7 +4768,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 if let Some(receiver) = recv.as_mut() {
                     receiver.decisions &= !(crate::expr::RESOLVED_OPERATOR_RECEIVER | crate::expr::NILABLE_OPERATOR_RECEIVER);
-                    if matches!(method.as_str(), "+" | "-" | "*" | "/" | "**" | "%" | "<" | "<=" | ">" | ">=") {
+                    if matches!(method.as_str(), "class" | "+" | "-" | "*" | "/" | "**" | "%" | "<" | "<=" | ">" | ">=") {
                         let class_object = self.is_class_object(receiver, ctx);
                         if self.owns_operator(recv_ty.as_ref(), method, class_object) {
                             receiver.decisions |= crate::expr::RESOLVED_OPERATOR_RECEIVER;
@@ -4534,10 +4816,11 @@ impl<'a> BodyTyper<'a> {
                 {
                     return ty;
                 }
-                // Not a Float argument: CRuby's `BigDecimal(Float)` needs a precision and spinel's package has none.
+                // Not a Float argument: CRuby's `BigDecimal(Float)` needs a precision, and raises. Any other answers a
+                // BigDecimal or raises, whatever it is, but for `exception: false`.
                 if recv.is_none() && method.as_str() == "BigDecimal" && args.len() == 1 && block.is_none()
                     && matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
-                    && matches!(args[0].ty.as_ref(), Some(Ty::Str | Ty::Int))
+                    && !matches!(args[0].ty.as_ref(), Some(Ty::Float)) && !matches!(&*args[0].node, ExprNode::Hash { .. })
                     && !self.app_defines(ctx.self_ty.as_ref(), method)
                 {
                     return send::bigdecimal();
@@ -4682,7 +4965,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 if method.as_str() == "human_attribute_name"
                     && matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
-                    && crate::lower::human_attribute_name::literal_attribute(args).is_some()
+                    && (crate::lower::human_attribute_name::literal_attribute(args).is_some() || crate::lower::human_attribute_name::computed_attribute(args))
                     && match recv.as_ref() {
                         Some(r) => crate::lower::human_attribute_name::receiver_model(r),
                         None if ctx.class_side => match ctx.self_ty.as_ref() {
@@ -4691,7 +4974,7 @@ impl<'a> BodyTyper<'a> {
                         },
                         None => None,
                     }
-                    .is_some_and(|id| self.classes.get(&id).is_some_and(|c| c.table.is_some() || c.includes.iter().any(|m| m.0.as_str().starts_with("ActiveModel::"))))
+                    .is_some_and(|id| self.classes.get(&id).is_some_and(|c| c.active_record_model || crate::lower::human_attribute_name::literal_attribute(args).is_some() && (c.table.is_some() || c.includes.iter().any(|m| m.0.as_str().starts_with("ActiveModel::")))))
                 {
                     return Ty::Str;
                 }
@@ -4760,6 +5043,13 @@ impl<'a> BodyTyper<'a> {
                 {
                     return Ty::Bool;
                 }
+                if method.as_str() == "match?"
+                    && block.is_none()
+                    && matches!(recv_ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Error")
+                    && recv.as_ref().is_some_and(|r| crate::lower::errors_index::match_grounds(r, args))
+                {
+                    return Ty::Bool;
+                }
                 if method.as_str() == "full_message"
                     && matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
                     && matches!(recv_ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Errors")
@@ -4780,6 +5070,48 @@ impl<'a> BodyTyper<'a> {
                     && let Some(ty) = self.constantized_candidates(r, method)
                 {
                     return ty;
+                }
+                if matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
+                    && self.inquirers.is_some()
+                    && block.is_none()
+                    && recv.is_some()
+                    && matches!(method.as_str(), "reflect_on_all_associations" | "reflect_on_association")
+                    && !self.classes.iter().any(|(id, c)| {
+                        id.0.as_str() != "ActiveRecord::Base"
+                            && (c.class_methods.contains_key(method) || c.instance_methods.contains_key(method))
+                    })
+                {
+                    let assoc_refl = Ty::Class {
+                        id: ClassId(Symbol::from("ActiveRecord::Reflection::AssociationReflection")),
+                        args: vec![].into(),
+                    };
+                    if method.as_str() == "reflect_on_all_associations" {
+                        return Ty::Array { elem: std::sync::Arc::new(assoc_refl) };
+                    }
+                    if method.as_str() == "reflect_on_association" {
+                        return Ty::Union { variants: vec![assoc_refl, Ty::Nil].into() };
+                    }
+                }
+                if matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
+                    && self.inquirers.is_some()
+                    && block.is_none()
+                    && recv.is_some()
+                    && matches!(method.as_str(), "reflect_on_all_attachments" | "reflect_on_attachment")
+                    && !self.classes.iter().any(|(id, c)| {
+                        id.0.as_str() != "ActiveRecord::Base"
+                            && (c.source_class_methods.contains(method) || c.source_instance_methods.contains(method))
+                    })
+                {
+                    let att_refl = Ty::Class {
+                        id: ClassId(Symbol::from("ActiveStorage::Reflection::HasAttachedReflection")),
+                        args: vec![].into(),
+                    };
+                    if method.as_str() == "reflect_on_all_attachments" {
+                        return Ty::Array { elem: std::sync::Arc::new(att_refl) };
+                    }
+                    if method.as_str() == "reflect_on_attachment" {
+                        return Ty::Union { variants: vec![att_refl, Ty::Nil].into() };
+                    }
                 }
                 // Kernel#proc / Kernel#lambda with a literal block answer
                 // the Proc that block becomes: the value `->(x) { … }` is,
@@ -4933,7 +5265,7 @@ impl<'a> BodyTyper<'a> {
                             Some(id.0.as_str())
                         }
                         Some(Ty::Str)
-                            if matches!(method.as_str(), "to_date" | "to_time" | "to_datetime" | "in_time_zone" | "tableize")
+                            if matches!(method.as_str(), "to_date" | "to_time" | "to_datetime" | "in_time_zone")
                                 || (method.as_str() == "as_json" && !self.native_object_extend) =>
                         {
                             Some("String extension")
@@ -5073,23 +5405,16 @@ impl<'a> BodyTyper<'a> {
                     Some(p) => narrowing::apply_narrowing(&base, p, true),
                     None => base.clone(),
                 };
-                // `if e.respond_to?(:response)` where nothing `e` can be answers it: the branch is for a value the
-                // inference has not seen, so `e` is untyped there rather than the class it would fail on.
-                if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*cond.node
-                    && method.as_str() == "respond_to?"
-                    && let ExprNode::Var { name, .. } = &*r.node
-                    && let Some(ExprNode::Lit { value: Literal::Sym { value: asked } }) = args.first().map(|a| &*a.node)
-                    && let Some(ty) = base.local_bindings.get(name)
-                    && self.never_responds(ty, asked)
-                {
-                    then_ctx.local_bindings.insert(name.clone(), Ty::Untyped);
-                }
+                self.narrow_class_object_readers(cond, true, &mut then_ctx);
+                self.untype_answering_locals(cond, true, &mut then_ctx);
                 narrowing::drop_unstable_members(&mut then_ctx, &[&*cond, &*then_branch]);
                 let t = self.analyze_expr(then_branch, &then_ctx);
                 let mut else_ctx = match &pred {
                     Some(p) => narrowing::apply_narrowing(&base, p, false),
                     None => base.clone(),
                 };
+                self.narrow_class_object_readers(cond, false, &mut else_ctx);
+                self.untype_answering_locals(cond, false, &mut else_ctx);
                 narrowing::drop_unstable_members(&mut else_ctx, &[&*cond, &*else_branch]);
                 let e = self.analyze_expr(else_branch, &else_ctx);
                 // Not joined with the else branch: no value reaches it.
@@ -5098,12 +5423,19 @@ impl<'a> BodyTyper<'a> {
 
             ExprNode::Case { scrutinee, arms } => {
                 self.analyze_expr(scrutinee, ctx);
-                let mut branch_tys = Vec::new();
                 for arm in arms.iter_mut() {
-                    let pred = if let crate::expr::Pattern::Expr { expr: class } = &mut arm.pattern
+                    if let crate::expr::Pattern::Expr { expr: class } = &mut arm.pattern
                         && matches!(&*class.node, ExprNode::Const { .. })
                     {
                         self.analyze_expr(class, ctx);
+                    }
+                }
+                self.drop_redundant_time_with_zone_arms(arms);
+                let mut branch_tys = Vec::new();
+                for arm in arms.iter_mut() {
+                    let pred = if let crate::expr::Pattern::Expr { expr: class } = &arm.pattern
+                        && matches!(&*class.node, ExprNode::Const { .. })
+                    {
                         let reader = |name: &Symbol| self.self_attribute_ty(name, ctx);
                         (self.is_class_object(class, ctx)
                             && !self.owns_operator(class.ty.as_ref(), &Symbol::from("==="), true)).then(|| {
@@ -5418,6 +5750,12 @@ impl<'a> BodyTyper<'a> {
                     }
                     let (head_exprs, tail_exprs) = exprs.split_at_mut(i + 1);
                     let e = &mut head_exprs[i];
+                    // Assignment effects precede rebinding (u = u.shift).
+                    // Branch effects must instead follow the join below.
+                    let assigning = matches!(&*e.node, ExprNode::Assign { .. } | ExprNode::MultiAssign { .. });
+                    if assigning {
+                        widen_mutated_tuples(e, &mut local_ctx, &mut Vec::new());
+                    }
                     if let ExprNode::Assign { .. } = &*e.node {
                         let mut targets: Vec<(bool, Symbol)> = Vec::new();
                         let mut rhs: &Expr = e;
@@ -5428,6 +5766,10 @@ impl<'a> BodyTyper<'a> {
                                 _ => {}
                             }
                             rhs = value;
+                        }
+                        let source = local_ctx.tuple_flow.source(rhs);
+                        for slot in &targets {
+                            local_ctx.tuple_flow.bind(slot, source.as_ref());
                         }
                         let mut read_structurally_later: Option<bool> = None;
                         for (is_ivar, name) in targets {
@@ -5585,20 +5927,29 @@ impl<'a> BodyTyper<'a> {
                     // a target with no usable RHS signal is unknown, not
                     // what it held before.
                     if let ExprNode::MultiAssign { targets, value } = &*e.node {
+                        // Parallel assignment reads all sources before overwriting
+                        // any binding. In t, u = pair, t the old t survives as u.
+                        let sources: Vec<_> = match &*value.node {
+                            ExprNode::Array { elements, .. } => elements.iter()
+                                .map(|rhs| local_ctx.tuple_flow.source(rhs)).collect(),
+                            _ => Vec::new(),
+                        };
                         for (i, target) in targets.iter().enumerate() {
                             let ty = multiassign_target_ty(value, i).unwrap_or_else(unknown);
-                            match target {
-                                LValue::Ivar { name } => {
-                                    local_ctx.ivar_bindings.insert(name.clone(), ty);
-                                }
-                                LValue::Var { name, .. } => {
-                                    local_ctx.local_bindings.insert(name.clone(), ty);
-                                }
-                                _ => {}
-                            }
+                            let slot = match target {
+                                LValue::Ivar { name } => (true, name.clone()),
+                                LValue::Var { name, .. } => (false, name.clone()),
+                                _ => continue,
+                            };
+                            local_ctx.tuple_flow.bind(&slot, sources.get(i).and_then(Option::as_ref));
+                            let bindings = if slot.0 { &mut local_ctx.ivar_bindings } else { &mut local_ctx.local_bindings };
+                            bindings.insert(slot.1, ty);
                         }
                     }
                     self.propagate_match_bindings(e, &mut local_ctx, true);
+                    if !assigning {
+                        widen_mutated_tuples(e, &mut local_ctx, &mut Vec::new());
+                    }
                     // Container element write — `hash[k] ||= []` /
                     // `hash[k] = v`. Widen the container's value type so
                     // a following `hash[k].push x` / `.join` in the same
@@ -5878,6 +6229,8 @@ impl<'a> BodyTyper<'a> {
                             if let Some(pred) = narrowing::extract_narrowing_with(cond, &narrowing::Probe { class_side: ctx.class_side, ..narrowing::Probe::without_members(&|n| self.self_attribute_ty(n, ctx)) }) {
                                 local_ctx = narrowing::apply_narrowing(&local_ctx, &pred, false);
                             }
+                            self.narrow_class_object_readers(cond, false, &mut local_ctx);
+                            self.untype_answering_locals(cond, false, &mut local_ctx);
                         }
                         // The mirror image is `unless`, which the ingest
                         // spells `if cond; <nothing>; else <diverge>; end`:
@@ -5893,6 +6246,8 @@ impl<'a> BodyTyper<'a> {
                             if let Some(pred) = narrowing::extract_narrowing_with(cond, &narrowing::Probe { class_side: ctx.class_side, ..narrowing::Probe::without_members(&|n| self.self_attribute_ty(n, ctx)) }) {
                                 local_ctx = narrowing::apply_narrowing(&local_ctx, &pred, true);
                             }
+                            self.narrow_class_object_readers(cond, true, &mut local_ctx);
+                            self.untype_answering_locals(cond, true, &mut local_ctx);
                         }
                     }
                 }
@@ -5936,9 +6291,17 @@ impl<'a> BodyTyper<'a> {
                 // Exprs + walk value. Short-circuit-aware type
                 // narrowing (suppressing the union-widen on `||=` when
                 // the target is already non-Option) is a follow-on;
-                // for now the analyzer treats the result as the value
-                // expression's type, which matches naive desugar.
+                // most operators still use the right operand as a fallback.
                 let value_ty = self.analyze_expr(value, ctx);
+                // A Float counter remains Float after e.g. n -= 1. Its
+                // binding must survive the loop even with an Integer step.
+                if let LValue::Var { name, .. } = &*target
+                    && matches!(value_ty, Ty::Int)
+                    && matches!(op.binary_op(), Some("+" | "-" | "*" | "/"))
+                    && matches!(ctx.local_bindings.get(name), Some(Ty::Float))
+                {
+                    return Ty::Float;
+                }
                 // `@x ||= {}` answers `@x` whenever it is set, so it is the
                 // slot's container, as `x || {}` is (the BoolOp arm): a
                 // memoizing reader `def _kinds = @kinds ||= {}` reads the
@@ -6042,8 +6405,12 @@ impl<'a> BodyTyper<'a> {
             }
 
             ExprNode::While { cond, body, .. } => {
-                self.analyze_expr(cond, ctx);
-                self.analyze_expr(body, ctx);
+                // Both the test and the body may observe an earlier iteration's writes.
+                let mut repeated = ctx.clone();
+                widen_mutated_tuples(cond, &mut repeated, &mut Vec::new());
+                widen_mutated_tuples(body, &mut repeated, &mut Vec::new());
+                self.analyze_expr(cond, &repeated);
+                self.analyze_expr(body, &repeated);
                 Ty::Nil
             }
 
@@ -6755,6 +7122,131 @@ fn collect_array_pushes(expr: &Expr, out: &mut Vec<(bool, Symbol, Ty)>) {
         }
     }
     expr.node.for_each_child(&mut |child| collect_array_pushes(child, out));
+}
+
+// (is_ivar, name), as in the sequence's assignment targets.
+type TupleSlot = (bool, Symbol);
+
+fn tuple_slot(expr: &Expr) -> Option<TupleSlot> {
+    match &*expr.node {
+        ExprNode::Var { name, .. } => Some((false, name.clone())),
+        ExprNode::Ivar { name } => Some((true, name.clone())),
+        _ => None,
+    }
+}
+
+/// A copied array shares its identity. A copied closure instead writes to
+/// the captured names, even if those names have since been rebound.
+enum TupleSource {
+    Array,
+    Closure(Vec<TupleSlot>),
+}
+
+#[derive(Clone, Default)]
+pub struct TupleFlow {
+    bindings: Vec<(TupleSlot, std::sync::Arc<TupleSource>)>,
+}
+
+impl TupleFlow {
+    fn get(&self, slot: &TupleSlot) -> Option<&std::sync::Arc<TupleSource>> {
+        self.bindings.iter().find(|(s, _)| s == slot).map(|(_, value)| value)
+    }
+
+    fn bind(&mut self, slot: &TupleSlot, source: Option<&std::sync::Arc<TupleSource>>) {
+        self.bindings.retain(|(s, _)| s != slot);
+        if let Some(value) = source {
+            self.bindings.push((slot.clone(), value.clone()));
+        }
+    }
+
+    fn source(&mut self, rhs: &Expr) -> Option<std::sync::Arc<TupleSource>> {
+        if let Some(slot) = tuple_slot(rhs) {
+            if let Some(value) = self.get(&slot) { return Some(value.clone()); }
+            // A parameter may be read before any assignment in this scope.
+            if matches!(rhs.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Tuple { .. })) {
+                let value = std::sync::Arc::new(TupleSource::Array);
+                self.bind(&slot, Some(&value));
+                return Some(value);
+            }
+        } else if matches!(&*rhs.node, ExprNode::Lambda { .. }) {
+            let mut writes = Vec::new();
+            collect_tuple_writes(rhs, self, &mut Vec::new(), &mut writes);
+            if !writes.is_empty() { return Some(std::sync::Arc::new(TupleSource::Closure(writes))); }
+        } else if matches!(rhs.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Tuple { .. })) {
+            return Some(std::sync::Arc::new(TupleSource::Array));
+        }
+        None
+    }
+}
+
+/// Ruby tuples are arrays. A write, removal or reorder can invalidate
+/// even a literal index through any name for the same array.
+fn widen_mutated_tuples(expr: &Expr, ctx: &mut Ctx, shadowed: &mut Vec<Symbol>) {
+    let mut writes = Vec::new();
+    collect_tuple_writes(expr, &ctx.tuple_flow, shadowed, &mut writes);
+    for slot in writes {
+        let source = ctx.tuple_flow.get(&slot);
+        let aliases = ctx.tuple_flow.bindings.iter().filter_map(|(other, value)| {
+            (other != &slot && source.is_some_and(|s| std::sync::Arc::ptr_eq(s, value))).then_some(other)
+        });
+        for (is_ivar, name) in std::iter::once(&slot).chain(aliases) {
+            let bindings = if *is_ivar { &mut ctx.ivar_bindings } else { &mut ctx.local_bindings };
+            if let Some(ty) = bindings.get_mut(name) && let Ty::Tuple { elems } = ty.peel_nilable() {
+                let array = send::tuple_as_array(elems);
+                *ty = if matches!(ty, Ty::Union { .. }) { union_of(array, Ty::Nil) } else { array };
+            }
+        }
+    }
+}
+
+fn collect_tuple_writes(expr: &Expr, flow: &TupleFlow, shadowed: &mut Vec<Symbol>, writes: &mut Vec<TupleSlot>) {
+    let outer = shadowed.len();
+    match &*expr.node {
+        ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } => {
+            shadowed.extend(params.iter().chain(rest_param).chain(block_param).chain(block_locals).cloned());
+            shadowed.extend(extra_params.iter().map(|p| p.name.clone()));
+        }
+        ExprNode::Let { name, value, body, .. } => {
+            collect_tuple_writes(value, flow, shadowed, writes);
+            shadowed.push(name.clone());
+            collect_tuple_writes(body, flow, shadowed, writes);
+            shadowed.truncate(outer);
+            return;
+        }
+        _ => {}
+    }
+    let visible = |(ivar, name): &TupleSlot| *ivar || !shadowed.contains(name);
+    let mut widen = |recv: &Expr| {
+        if let Some(slot) = tuple_slot(recv).filter(visible) { writes.push(slot); }
+    };
+    match &*expr.node {
+        ExprNode::MultiAssign { targets, .. } => {
+            for target in targets {
+                if let LValue::Index { recv, .. } = target { widen(recv); }
+            }
+        }
+        ExprNode::Assign { target: LValue::Index { recv, .. }, .. }
+        | ExprNode::OpAssign { target: LValue::Index { recv, .. }, .. } => widen(recv),
+        ExprNode::Send { recv: Some(recv), method, .. }
+            if matches!(method.as_str(), "call" | "[]" | "yield" | "===") && !flow.bindings.is_empty() => {
+                if let Some(slot) = tuple_slot(recv).filter(visible)
+                    && let Some(TupleSource::Closure(captured)) = flow.get(&slot).map(AsRef::as_ref)
+                {
+                    writes.extend(captured.iter().cloned());
+                }
+            }
+        ExprNode::Send { recv: Some(recv), method, .. }
+            if matches!(method.as_str(),
+                "reverse!" | "rotate!" | "shuffle!" | "sort!" | "sort_by!" | "slice!"
+                | "map!" | "collect!" | "compact!" | "flatten!" | "uniq!" | "select!" | "reject!" | "filter!"
+                | "[]=" | "store" | "<<" | crate::emit::shared::core_calls::APPEND_VALUE
+                | "push" | "append" | "concat" | "unshift" | "prepend" | "insert"
+                | "replace" | "fill" | "clear" | "pop" | "shift" | "delete"
+                | "delete_at" | "delete_if" | "keep_if") => widen(recv),
+        _ => {}
+    };
+    expr.node.for_each_child(&mut |child| collect_tuple_writes(child, flow, shadowed, writes));
+    shadowed.truncate(outer);
 }
 
 /// Every `flatten!` in statement `stmt` whose receiver is a plain local or
@@ -10051,6 +10543,91 @@ fn time_parse_ty(recv: &Expr, method: &Symbol, args: &[Expr]) -> Option<Ty> {
 }
 
 impl BodyTyper<'_> {
+    /// `when ActiveSupport::TimeWithZone, Time` shares one arm for both names:
+    /// Roundhouse represents zoned times as `Time`, so when `ActiveSupport::TimeWithZone`
+    /// is unmodeled (not an app-defined class) and shares a `when` clause with Ruby's
+    /// `Time` (separated only by pure constant/literal patterns), drop the redundant
+    /// `TimeWithZone` arm so `when Time` handles both without inventing an empty
+    /// `ActiveSupport::TimeWithZone` class. Standalone uses (`is_a?`, a `when` arm of
+    /// its own) remain unresolved errors.
+    fn drop_redundant_time_with_zone_arms(&self, arms: &mut Vec<crate::expr::Arm>) {
+        let is_unmodeled_twz = |arm: &crate::expr::Arm| -> bool {
+            if arm.guard.is_some() {
+                return false;
+            }
+            let crate::expr::Pattern::Expr { expr } = &arm.pattern else {
+                return false;
+            };
+            let ExprNode::Const { path } = &*expr.node else {
+                return false;
+            };
+            if written_class_id(path).0.as_str() != "ActiveSupport::TimeWithZone" {
+                return false;
+            }
+            matches!(expr.ty.as_ref(), Some(Ty::Var { .. }))
+                || (expr.decisions & crate::expr::RESOLVED_CLASS_REF == 0
+                    && matches!(
+                        expr.ty.as_ref(),
+                        Some(Ty::Class { id, args }) if args.is_empty() && id.0.as_str() == "ActiveSupport::TimeWithZone"
+                    )
+                    && !self.classes().contains_key(&ClassId(Symbol::from("ActiveSupport::TimeWithZone"))))
+        };
+        let is_ruby_time = |arm: &crate::expr::Arm| -> bool {
+            if arm.guard.is_some() {
+                return false;
+            }
+            let crate::expr::Pattern::Expr { expr } = &arm.pattern else {
+                return false;
+            };
+            let ExprNode::Const { path } = &*expr.node else {
+                return false;
+            };
+            if written_class_id(path).0.as_str() != "Time" {
+                return false;
+            }
+            crate::expr::ExprCold::diagnostic(&expr.cold).is_none()
+                && matches!(
+                    expr.ty.as_ref(),
+                    Some(Ty::Class { id, args }) if args.is_empty() && id.0.as_str() == "Time"
+                )
+        };
+        let is_pure_pattern = |arm: &crate::expr::Arm| -> bool {
+            match &arm.pattern {
+                crate::expr::Pattern::Lit { .. } => true,
+                crate::expr::Pattern::Expr { expr } => matches!(&*expr.node, ExprNode::Const { .. }),
+                _ => false,
+            }
+        };
+        let same_when_arm = |a: &crate::expr::Arm, b: &crate::expr::Arm| -> bool {
+            a.guard.is_none()
+                && b.guard.is_none()
+                && a.body.span == b.body.span
+                && a.body == b.body
+        };
+
+        let mut drop_indices = Vec::new();
+        for (i, arm) in arms.iter().enumerate() {
+            if !is_unmodeled_twz(arm) {
+                continue;
+            }
+            let has_sibling_time = arms.iter().enumerate().any(|(j, other)| {
+                if j == i || !is_ruby_time(other) || !same_when_arm(arm, other) {
+                    return false;
+                }
+                let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                arms[lo + 1..hi]
+                    .iter()
+                    .all(|mid| same_when_arm(arm, mid) && is_pure_pattern(mid))
+            });
+            if has_sibling_time {
+                drop_indices.push(i);
+            }
+        }
+        for i in drop_indices.into_iter().rev() {
+            arms.remove(i);
+        }
+    }
+
     // A declared constructor can return another class. Only the default
     // Class#new operation promises an instance of the receiving class.
     fn defines_class_method(&self, ty: Option<&Ty>, name: &str) -> bool {
@@ -10066,6 +10643,21 @@ impl BodyTyper<'_> {
             next = class.parent.as_ref();
         }
         false
+    }
+
+    fn generic_instance_type(&self, id: &crate::ident::ClassId, args: &[Expr]) -> Option<Ty> {
+        let methods = &self.classes().get(id)?.instance_methods;
+        let init = methods.get(&Symbol::from("initialize"))?;
+        if let Some(ty) = init.constructed_type(id, args) {
+            return Some(ty);
+        }
+        // Concrete initializer arguments supply no evidence for T. Recover
+        // the binder from a sibling, but never mask a failed generic match.
+        if !matches!(init, Ty::Fn(_)) || init.contains_class_param() {
+            return None;
+        }
+        let binder = methods.values().find_map(|sig| sig.class_binder(id))?;
+        Some(Ty::Class { id: id.clone(), args: vec![Ty::Untyped; binder.names.len()].into() })
     }
 
     fn has_declared_constructor(&self, ty: Option<&Ty>) -> bool {
@@ -10356,7 +10948,7 @@ fn literal_extremum_ty(recv: Option<&Expr>, recv_ty: &Ty, method: &Symbol, args:
 }
 
 // Exact top-level stdlib names used by receiver dispatch.
-pub(super) const RUBY_TOP_LEVEL: &[&str] = &[
+pub(crate) const RUBY_TOP_LEVEL: &[&str] = &[
     "Base64", "Benchmark", "BigDecimal", "CGI", "CSV", "Comparable", "Complex", "Coverage",
     "Date", "DateTime", "Digest", "Dir", "ERB", "Encoding", "Enumerable", "Errno", "Etc",
     "Fiber", "File", "FileUtils", "Find", "Forwardable", "GC", "IO", "IPAddr", "JSON",
@@ -10405,6 +10997,9 @@ pub(crate) fn resolve_declared_type(
                 let raw = id.0.as_str();
                 let rooted = raw.starts_with("::");
                 let trimmed = raw.trim_start_matches("::");
+                if trimmed == "ActiveSupport::TimeWithZone" && resolve_id(id).is_none() {
+                    return Ty::Time;
+                }
                 for suffix in ["::PrivateRelation", "::PrivateAssociationRelation", "::PrivateCollectionProxy"] {
                     if let Some(owner_str) = trimmed.strip_suffix(suffix)
                         && !owner_str.is_empty()

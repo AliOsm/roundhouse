@@ -9,7 +9,8 @@
 //! `ApplicationController`. A class with no call of its own keeps its
 //! parent's call, conditions included, and never looks for a template of
 //! its own name. A String names the template, a Symbol is a method Rails
-//! calls on each render (read here only when its body is a literal),
+//! calls on each render (read here only when its answer turns on nothing but
+//! the action and the controller),
 //! `false` is no layout and `nil` the default lookup. `render layout:`
 //! takes a String, `true` (the default layout, which must exist) and
 //! `false` / `nil`; Rails raises for a Symbol.
@@ -21,6 +22,8 @@
 //! Analysis, view reachability, the ruby family's layout wrap and the
 //! other targets' refusals all ask this one resolver, so what a page is
 //! typed against, emitted in and refused for is the same layout.
+
+mod answer;
 
 use crate::det::{HashMap, HashSet};
 use crate::diagnostic::Diagnostic;
@@ -271,7 +274,15 @@ impl<'a> Layouts<'a> {
 
     /// Whether `action` is a public action of `class`, its own or inherited.
     pub fn is_action(&self, class: &str, action: &str) -> bool {
-        self.actions(class).contains(&action)
+        let mut current = Some(class);
+        for _ in 0..64 {
+            let Some(class) = current.and_then(|c| self.classes.get(c)) else { return false };
+            if let Some((_, public)) = class.methods.iter().find(|(own, _)| own.name.as_str() == action) {
+                return *public;
+            }
+            current = class.parent;
+        }
+        false
     }
 
     /// The render sites of every controller method.
@@ -336,15 +347,15 @@ impl<'a> Layouts<'a> {
                 ),
                 false,
             )],
-            LayoutValue::Method { name } => match self.method_literal(instance, name.as_str()) {
-                Some(Some(Literal::Str { value })) => vec![(self.named(value, call.span), false)],
+            LayoutValue::Method { name } => match self.method_answer(instance, action, name.as_str()) {
+                Some(Some(Literal::Str { value })) => vec![(self.named(&value, call.span), false)],
                 Some(Some(Literal::Nil)) => self.default_lookup(k, instance, action, depth),
                 Some(Some(Literal::Bool { value: false })) => vec![(Layout::None, false)],
                 _ => vec![(
                     unsupported(
                         call.span,
                         format!(
-                            "`layout :{0}` calls `{0}` on each render, and only a controller method whose body is a String literal, `nil` or `false` is read before the request",
+                            "`layout :{0}` calls `{0}` on each render, and only a controller method that answers a String literal, `nil` or `false` by the action alone is read before the request",
                             name.as_str()
                         ),
                     ),
@@ -416,18 +427,18 @@ impl<'a> Layouts<'a> {
         None
     }
 
-    /// The literal body of the method `name` as `instance` resolves it:
-    /// `None` when no app controller defines it, `Some(None)` when its
-    /// body is not a literal.
-    fn method_literal(&self, instance: &str, name: &str) -> Option<Option<&'a Literal>> {
+    /// What the method `name` answers in `action` of `instance`: `None`
+    /// when no app controller defines it, `Some(None)` when that turns on
+    /// more than the action and the controller.
+    fn method_answer(&self, instance: &str, action: &str, name: &str) -> Option<Option<Literal>> {
         let mut current = Some(instance);
         for _ in 0..64 {
             let class = self.classes.get(current?)?;
-            if let Some((action, _)) = class.methods.iter().rev().find(|(a, _)| a.name.as_str() == name) {
-                if !action.params.fields.is_empty() {
+            if let Some((method, _)) = class.methods.iter().rev().find(|(a, _)| a.name.as_str() == name) {
+                if !method.params.fields.is_empty() {
                     return Some(None);
                 }
-                return Some(literal_body(&action.body));
+                return Some(answer::of(&method.body, action, &controller_path(instance)));
             }
             current = class.parent;
         }
@@ -574,14 +585,6 @@ fn calls_super(body: &Expr) -> bool {
     let mut found = matches!(&*body.node, ExprNode::Super { .. });
     body.node.for_each_child(&mut |c| found = found || calls_super(c));
     found
-}
-
-fn literal_body(body: &Expr) -> Option<&Literal> {
-    match &*body.node {
-        ExprNode::Lit { value } => Some(value),
-        ExprNode::Seq { exprs } if exprs.len() == 1 => literal_body(&exprs[0]),
-        _ => None,
-    }
 }
 
 /// Template renders in `body`, with their `layout:` option. Renders that

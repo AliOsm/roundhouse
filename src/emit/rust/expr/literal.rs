@@ -17,7 +17,30 @@ use super::{
 /// Empty literals become `HashMap::new()`. Heterogeneous-value tuples
 /// get `.to_string()` coercion to keep type unification happy when the
 /// surrounding map is String-typed.
-pub(super) fn emit_hash(entries: &[(Expr, Expr)]) -> String {
+pub(super) fn emit_hash(entries: &[(Expr, Expr)], literal: &Expr) -> String {
+    use crate::ty::Ty;
+
+    // The destination may be wider than the literal, e.g. Hash[String, T?]
+    // for a body containing only T. Outside a return, keep the inferred
+    // storage type for generic fields such as @items = {"x" => nil}.
+    let declared = in_return_tail().then(current_return_ty).flatten();
+    let destination = declared.as_ref().map(Ty::peel_nilable).filter(|ty| matches!(ty, Ty::Hash { .. }));
+    if let Some(ty @ Ty::Hash { .. }) = destination.or(literal.ty.as_ref())
+        && ty.contains_class_param()
+    {
+        return super::send::generic_value(literal, ty);
+    }
+    let return_hash_kv = match declared {
+        Some(Ty::Hash { key, value }) => Some((std::sync::Arc::unwrap_or_clone(key), std::sync::Arc::unwrap_or_clone(value))),
+        _ => None,
+    };
+    render_hash(entries, return_hash_kv)
+}
+
+pub(super) fn render_hash(
+    entries: &[(Expr, Expr)],
+    return_hash_kv: Option<(crate::ty::Ty, crate::ty::Ty)>,
+) -> String {
     if entries.is_empty() {
         return "std::collections::HashMap::new()".to_string();
     }
@@ -29,19 +52,6 @@ pub(super) fn emit_hash(entries: &[(Expr, Expr)]) -> String {
         !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } })
             && matches!(v.ty.as_ref(), Some(crate::ty::Ty::Str) | Some(crate::ty::Ty::Sym))
     });
-    // Tail-position return-type coercion: when the literal is the
-    // method body's tail AND the declared return is `Hash<String, V>`,
-    // coerce keys to String and values to V's storage. Without this,
-    // tuple inference picks the first value's type and trips E0308.
-    let return_hash_kv: Option<(crate::ty::Ty, crate::ty::Ty)> = if in_return_tail() {
-        match current_return_ty() {
-            Some(crate::ty::Ty::Hash { key, value }) => Some((std::sync::Arc::unwrap_or_clone(key), std::sync::Arc::unwrap_or_clone(value))),
-            _ => None,
-        }
-    } else {
-        None
-    };
-
     // Heterogeneous primitive-value detection. When entries mix a
     // string-typed value (Ty::Str / Sym) with a non-string primitive
     // (Ty::Int / Bool / Float), `HashMap::from([(k, v), ...])` infers
@@ -106,7 +116,13 @@ pub(super) fn emit_hash(entries: &[(Expr, Expr)]) -> String {
                 // strip any prior STR_BORROW bit so the value is
                 // owned String at the storage slot. Other v_ty shapes
                 // fall through to the param-position coerce.
-                if matches!(v_ty, crate::ty::Ty::Str | crate::ty::Ty::Sym)
+                if super::util::is_option_ty(v_ty) && super::util::peel_nil(v_ty).is_stringish()
+                    && matches!(v.ty, Some(crate::ty::Ty::Str | crate::ty::Ty::Sym))
+                {
+                    format!("Some(({v_raw}).to_string())")
+                } else if let (ExprNode::Hash { entries, .. }, crate::ty::Ty::Hash { key, value }) = (&*v.node, v_ty) {
+                    render_hash(entries, Some(((**key).clone(), (**value).clone())))
+                } else if matches!(v_ty, crate::ty::Ty::Str | crate::ty::Ty::Sym)
                     && matches!(
                         &*v.node,
                         ExprNode::Ivar { .. } | ExprNode::Var { .. } | ExprNode::Send { .. }
@@ -177,6 +193,41 @@ pub(super) fn emit_array(elements: &[Expr], ty: Option<&crate::ty::Ty>) -> Strin
     } else {
         None
     };
+    let inferred = match ty {
+        Some(crate::ty::Ty::Array { elem }) => Some(elem.as_ref()),
+        _ => None,
+    };
+    if let Some(elem) = return_elem_ty.as_ref().or(inferred)
+        && elem.contains_class_param()
+    {
+        return emit_owned_array(elements, ty, elem);
+    }
+    render_array(elements, ty, return_elem_ty, &emit_expr)
+}
+
+/// Generic arguments own their strings, including inside nested arrays.
+/// Share the normal array renderer for optional and mixed elements.
+pub(super) fn emit_owned_array(elements: &[Expr], ty: Option<&crate::ty::Ty>, param: &crate::ty::Ty) -> String {
+    // After conflicting bindings widen T to Value, nil is JSON null.
+    // The literal's original optionality must not wrap it in Option.
+    if super::super::ty::rust_value_shaped(param) {
+        let items: Vec<_> = elements.iter().map(|e| super::send::into_value(e, &emit_expr)).collect();
+        return format!("vec![{}]", items.join(", "));
+    }
+    // An explicit T? already wraps each argument in coerce_arg_for_param_ty.
+    // A literal and a typed tuple can have different inferred types
+    // while both emit into the same tuple storage.
+    let pinned = (super::util::is_option_ty(param) || matches!(param, crate::ty::Ty::Tuple { .. }))
+        .then(|| param.clone());
+    render_array(elements, ty, pinned, &|e| super::send::generic_value(e, param))
+}
+
+fn render_array(
+    elements: &[Expr],
+    ty: Option<&crate::ty::Ty>,
+    return_elem_ty: Option<crate::ty::Ty>,
+    render: &dyn Fn(&Expr) -> String,
+) -> String {
     // Not the bare elements: `vec!` takes one Rust type
     if return_elem_ty.is_none() && let Some(crate::ty::Ty::Array { elem }) = ty {
         if matches!(&**elem, crate::ty::Ty::Union { .. }) && super::super::ty::rust_value_shaped(elem) {
@@ -191,7 +242,7 @@ pub(super) fn emit_array(elements: &[Expr], ty: Option<&crate::ty::Ty>) -> Strin
                     _ if is_nil(e) => "None".to_string(),
                     Some(t) if super::util::is_option_ty(t) => emit_expr(e),
                     Some(t) if t.is_stringish() => format!("Some(({}).to_string())", emit_expr(e)),
-                    _ => format!("Some({})", emit_expr(e)),
+                    _ => format!("Some({})", render(e)),
                 })
                 .collect();
             return format!("vec![{}]", items.join(", "));
@@ -221,7 +272,7 @@ pub(super) fn emit_array(elements: &[Expr], ty: Option<&crate::ty::Ty>) -> Strin
                     return coerce_arg_for_param_ty(e, ty);
                 }
             }
-            let raw = emit_expr(e);
+            let raw = render(e);
             if coerce_to_string_elem
                 && matches!(
                     &*e.node,
@@ -245,9 +296,9 @@ pub(super) fn emit_array(elements: &[Expr], ty: Option<&crate::ty::Ty>) -> Strin
 /// `{ ... }`. No type annotations on params — call-site inference
 /// handles the cases we hit; explicit types come later when generic
 /// Lambda usage forces them.
-pub(super) fn emit_closure(params: &[crate::ident::Symbol], body: &Expr) -> String {
+pub(super) fn emit_closure(params: &[crate::ident::Symbol], body: &Expr, strict: bool) -> String {
     let ps: Vec<String> = params.iter().map(|p| p.to_string()).collect();
-    let body_s = emit_expr(body);
+    let body_s = if strict { super::emit_lambda_body(body) } else { emit_expr(body) };
     if body_s.contains('\n') {
         format!("|{}| {{\n{}\n}}", ps.join(", "), indent(&body_s, 1))
     } else {
@@ -265,7 +316,7 @@ pub(super) fn emit_closure(params: &[crate::ident::Symbol], body: &Expr) -> Stri
 ///     param (see `render_block_param_placeholder` in method.rs).
 pub(super) fn attach_block(base: &str, block: &Expr) -> String {
     let closure = match &*block.node {
-        ExprNode::Lambda { params, body, .. } => emit_closure(params, body),
+        ExprNode::Lambda { params, body, .. } => emit_closure(params, body, super::is_strict_lambda(block)),
         ExprNode::Var { name, .. } => name.as_str().to_string(),
         _ => crate::emit::diagnostics::report_unsupported(block.span, "rust", block.node.kind_str(), "block argument"),
     };
@@ -410,6 +461,17 @@ pub(super) fn string_interp_fmt_and_args(parts: &[InterpPart]) -> (String, Vec<S
                 // annotation imprecisely marks an actually-`&String`
                 // closure param as Untyped.
                 let arg = emit_expr(expr);
+                // Narrowing the expression does not change the stored field.
+                // Ruby interpolates nil as the empty string.
+                if let ExprNode::Ivar { name } = expr.node.as_ref()
+                    && !super::in_constructor() && !super::in_module_singleton()
+                    && let Some(field) = super::ivar_field_ty(name.as_str())
+                    && super::util::is_option_ty(&field)
+                    && matches!(super::util::peel_nil(&field), crate::ty::Ty::Int)
+                {
+                    args.push(format!("({arg}).map(|n| n.to_string()).unwrap_or_default()"));
+                    continue;
+                }
                 // Fire on Untyped / Record (method-style; those files
                 // import `RubyToS`) and on other rust_value_shaped
                 // types via UFCS so ActionController compiles without
@@ -435,6 +497,21 @@ pub(super) fn string_interp_fmt_and_args(parts: &[InterpPart]) -> (String, Vec<S
                     }
                     _ if expr_recv_is_value(expr) => {
                         args.push(format!("({arg}).ruby_to_s()"));
+                    }
+                    Some(ty) if super::util::is_option_ty(ty) && super::util::bounded_class_param(ty).is_some() => {
+                        let optional = match &*expr.node {
+                            ExprNode::Send { recv: Some(array), method, .. } if method.as_str() == "[]" =>
+                                super::send::array_element_is_optional(array),
+                            ExprNode::Ivar { name } => super::ivar_field_ty(name.as_str()).as_ref().map(super::util::is_option_ty),
+                            // An indexed local can shadow an optional parameter. Branches
+                            // selecting indexed values have the same storage as their arms.
+                            _ => super::indexed_storage(expr, &super::local_var_ty).as_ref().map(super::util::is_option_ty),
+                        };
+                        if optional == Some(false) {
+                            args.push(format!("({arg}).to_string()"));
+                        } else {
+                            args.push(format!("({arg}).as_ref().map(|v| v.to_string()).unwrap_or_default()"));
+                        }
                     }
                     // Not every optional: one the typer calls nilable may be held as the bare value.
                     Some(ty) if super::util::is_option_ty(ty) && is_held_as_option(expr) => {

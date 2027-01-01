@@ -24,7 +24,7 @@ const MODELS: &[(&str, &str, &str)] = &[
     ("Seeded", "ApplicationRecord", "  @seed = \"class seed\"\n  attribute :title, default: -> { @seed }\n"),
     // A block that rebinds `self`.
     ("Rebound", "ApplicationRecord", "  attribute :title, default: -> { String.instance_eval { name } }\n"),
-    // A temporal column: modelled by the Ruby-family constructor (which formats the default), refused by a strict
+    // A temporal column: modelled on the Ruby family (which formats the default), refused by a strict
     // target's (`stamped_temporal_default_is_modelled_on_ruby_and_refused_on_rust`).
     ("Stamped", "ApplicationRecord", "  attribute :published_at, :datetime, default: -> { Time.now }\n"),
     // The framework's configuration.
@@ -146,4 +146,21 @@ fn an_array_columns_default_is_not_cast_to_its_element() {
     assert!(post.contains("__rh_attr_default_score") && !post.contains("__rh_attr_default_tag_ids"), "{post}");
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&out);
+}
+
+/// The constructor of an encrypted text column with a declared type applies no default, so one is reported.
+#[test]
+fn a_typed_encrypted_columns_default_stays_reported() {
+    let src = scratch::dir("roundhouse-encrypted-default-src");
+    write(&src, "Gemfile", "source \"https://rubygems.org\"\ngem \"rails\"\n");
+    write(&src, "db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"secrets\", force: :cascade do |t|\n    t.text \"score\"\n    t.text \"rate\"\n    t.text \"rank\"\n    t.text \"note\"\n  end\nend\n");
+    write(&src, "app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n");
+    write(&src, "app/models/secret.rb", "class Secret < ApplicationRecord\n  attribute :score, :integer, default: 5\n  attribute :rate, :decimal, scale: 2, default: -> { 1.5 }\n  attribute :rank, :integer\n  attribute :note, :string, default: \"n\"\n  encrypts :score, :rate, :rank, :note\nend\n");
+    let run = Command::new(env!("CARGO_BIN_EXE_roundhouse")).arg("check").arg(&src).output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+    for attr in ["score", "rate"] {
+        assert!(said.contains(&format!("the `default:` of `{attr}`")), "{attr}: {said}");
+    }
+    assert!(said.contains(" 2 error(s)"), "{said}");
+    let _ = fs::remove_dir_all(&src);
 }

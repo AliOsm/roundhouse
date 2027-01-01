@@ -62,7 +62,7 @@ pub(super) fn constant_classes(
             constants,
             unknown_calls,
             class_body_calls: _,
-            class_attributes: _, noted: _, conditional_definitions,
+            class_attributes: _, noted: _, conditional_definitions, is_sorbet_generic, includes_view_helpers,
         }) = walk_decl_body(block_body, &id, file, DeclBodyMode::Instance)
         else {
             continue;
@@ -75,6 +75,8 @@ pub(super) fn constant_classes(
                 parent_span: node_span(&parent_node, file),
                  ran,
                 conditional_definitions,
+                is_sorbet_generic,
+                includes_view_helpers,
                 ..LibraryClass::new(id)
             }.with_methods(methods),
         ));

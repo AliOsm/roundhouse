@@ -373,7 +373,7 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                 // interpolate none of Rails' `%{value}` / `%{attribute}` /
                 // `%{model}`, so a message using one is not emitted, the way
                 // a guarded validation is not.
-                if validation.message.as_deref().is_some_and(|m| m.contains("%{")) {
+                if validation.message.as_deref().is_some_and(|m| m.contains("%{")) || validation.message_proc.is_some() {
                     validate_lines.push(format!(
                         "    # ROUNDHOUSE-TODO: validation on :{} with an interpolated message not emitted",
                         validation.attribute
@@ -403,26 +403,32 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                         // `:allow_nil` here would claim that match. The
                         // field is named so the drop is visible.
                         ValidationRule::Length { min, max, is, message, allow_nil: _ } => {
-                            let msg = message
-                                .as_ref()
-                                .map(|m| format!(", message: {}", crate::emit::ruby::expr::ruby_str_literal(m)))
-                                .unwrap_or_else(|| custom.clone());
+                            let msg = |count: &u32| {
+                                message
+                                    .as_ref()
+                                    .map(|m| m.replace("%{count}", &count.to_string()))
+                                    .map(|m| format!(", message: {}", crate::emit::ruby::expr::ruby_str_literal(&m)))
+                                    .unwrap_or_else(|| custom.clone())
+                            };
                             if let Some(min) = min {
                                 validate_lines.push(format!(
-                                    "    validates_min_length {min}, :{}{msg}",
-                                    validation.attribute
+                                    "    validates_min_length {min}, :{}{}",
+                                    validation.attribute,
+                                    msg(min)
                                 ));
                             }
                             if let Some(max) = max {
                                 validate_lines.push(format!(
-                                    "    validates_max_length {max}, :{}{msg}",
-                                    validation.attribute
+                                    "    validates_max_length {max}, :{}{}",
+                                    validation.attribute,
+                                    msg(max)
                                 ));
                             }
                             if let Some(is) = is {
                                 validate_lines.push(format!(
-                                    "    validates_exact_length {is}, :{}{msg}",
-                                    validation.attribute
+                                    "    validates_exact_length {is}, :{}{}",
+                                    validation.attribute,
+                                    msg(is)
                                 ));
                             }
                         }
@@ -1594,7 +1600,7 @@ fn unconverted_comment(stmt: &Expr) -> Vec<String> {
 /// wrong.
 const RAILS_VOCABULARY: &[&str] = &[
     // persistence
-    "save", "save!", "update", "update!", "update_attribute", "update_attributes",
+    "save", "save!", "update", "update!", "update_attribute", "update_attribute!", "update_attributes",
     "update_column", "update_columns", "touch", "reload", "becomes", "toggle!",
     "increment!", "decrement!", "destroy_all", "delete_all", "record_timestamps=",
     "valid?", "invalid?", "errors", "full_messages", "transaction",

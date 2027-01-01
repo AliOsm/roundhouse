@@ -724,6 +724,28 @@ fn replace_route_reads(e: &mut Expr, locals: &[crate::ident::Symbol], literal: &
     e.node.for_each_child_mut(&mut |c| replace_route_reads(c, locals, literal));
 }
 
+/// Devise 5's FailureApp takes its status from `ActionDispatch::Response.try(:rack_status_code, status) || Rack::Utils.status_code(status)`:
+/// Rails' method only renames `:unprocessable_entity` or `:unprocessable_content` to the one the Rack knows without a warning, and
+/// `Rack::Utils.status_code` answers 422 for both here.
+pub(super) fn fold_devise_rack_status(app: &mut App) {
+    fn fold(e: &mut Expr) {
+        e.node.for_each_child_mut(&mut |c| fold(c));
+        if let ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, left, right, .. } = &*e.node
+            && let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*left.node
+            && method.as_str() == "try"
+            && matches!(args.first().map(|a| &*a.node), Some(ExprNode::Lit { value: Literal::Sym { value } }) if value.as_str() == "rack_status_code")
+            && matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).eq(["ActionDispatch", "Response"]))
+        {
+            *e = right.clone();
+        }
+    }
+    for lc in app.library_classes.iter_mut().filter(|c| c.name.0.as_str() == "Devise::FailureApp") {
+        for m in lc.methods_mut() {
+            fold(&mut m.body);
+        }
+    }
+}
+
 /// Devise's `rails/warden_compat.rb` reopens `Warden::Mixins::Common` after Warden has loaded (`devise.rb` requires
 /// warden first and `devise/rails` last), so its `request` (an `ActionDispatch::Request` over the env, whose params
 /// are Rails') and `reset_session!` are the ones Ruby keeps. The reopens are not held in load order, so Warden's own
@@ -1460,8 +1482,10 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
             && c.methods()
                 .any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "__vc_compile")
     });
+    // Not `child.name` in `inherited`, as the gem has it: any gem's own `name` that may change a class would leave every
+    // component's constructor unknown.
     let hook = if is_v4 {
-        "module ViewComponent\n  class Compiler\n    def compile(raise_errors: false, force: false)\n      return if compiled? && !force\n      return if @component == ViewComponent::Base\n      @component.__vc_validate_initialization_parameters! if raise_errors\n      @component.__vc_register_default_slots\n      @component.__vc_build_i18n_backend\n      CompileCache.register(@component)\n      @component.after_compile if @component.respond_to?(:after_compile)\n    end\n  end\n\n  module CacheDigest\n    def self.install!\n      nil\n    end\n  end\n\n  class Base\n    def render_template_for(variant = nil, format = nil)\n      call\n    end\n\n    def self.inherited(child)\n      __vc_compile\n      location = caller_locations(1, 10).to_a.reject { |l| l.base_label == \"inherited\" }.first\n      child.identifier = location.nil? ? nil : location.path\n      child.virtual_path = child.name ? child.name.underscore : nil\n      child.with_collection_parameter __vc_provided_collection_parameter\n      child.registered_slots = registered_slots.clone\n      super\n    end\n\n    def self.renders_one(slot_name, callable = nil)\n      __vc_validate_singular_slot_name(slot_name)\n      __vc_validate_plural_slot_name(ActiveSupport::Inflector.pluralize(slot_name).to_sym)\n      __vc_register_slot(slot_name, collection: false, callable: callable)\n    end\n\n    def self.renders_many(slot_name, callable = nil)\n      __vc_validate_plural_slot_name(slot_name)\n      __vc_validate_singular_slot_name(ActiveSupport::Inflector.singularize(slot_name).to_sym)\n      __vc_register_slot(slot_name, collection: true, callable: callable)\n    end\n\n    def self.__vc_define_slot(slot_name, collection:, callable:)\n      slot = {collection: collection}\n      return slot unless callable\n      if callable.is_a?(Module) && callable.method_defined?(:render_in)\n        slot[:renderable] = callable\n      elsif callable.is_a?(String)\n        slot[:renderable_class_name] = callable\n      elsif callable.respond_to?(:call)\n        slot[:renderable_function] = slot_name\n      else\n        raise(InvalidSlotDefinitionError)\n      end\n      slot\n    end\n\n    def self.__vc_register_polymorphic_slot(slot_name, types, collection:)\n      raise NotImplementedError, \"roundhouse: polymorphic slots are not supported\"\n    end\n\n    def self.use_helper(helper_method, from: nil, prefix: false)\n      raise NotImplementedError, \"roundhouse: use_helpers is not supported\"\n    end\n\n    def __vc_call_slot_function(slot_name, *args, **kwargs, &block)\n      raise(InvalidSlotDefinitionError)\n    end\n\n    def __vc_slot_component_new(slot_name, *args, **kwargs)\n      raise(InvalidSlotDefinitionError)\n    end\n\n    def __vc_slot_component_dynamic(slot_name, *args, **kwargs)\n      slot_definition = self.class.registered_slots[slot_name]\n      return slot_definition[:renderable].new(*args, **kwargs) if slot_definition[:renderable]\n      self.class.const_get(slot_definition[:renderable_class_name]).new(*args, **kwargs)\n    end\n\n    def self.__vc_build_i18n_backend\n      nil\n    end\n\n    def self.translate(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n\n    def self.t(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n  end\n\n  module Translatable\n    def translate(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n\n    def t(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n  end\n\n  module Slotable\n    def __vc_set_slot(slot_name, slot_definition = nil, *args, **kwargs, &block)\n      slot_definition ||= self.class.registered_slots[slot_name]\n      slot = Slot.new(self)\n      slot.__vc_content_block = block if block\n      if slot_definition[:renderable]\n        slot.__vc_component_instance = __vc_slot_component_new(slot_name, *args, **kwargs)\n      elsif slot_definition[:renderable_class_name]\n        slot.__vc_component_instance = __vc_slot_component_new(slot_name, *args, **kwargs)\n      elsif slot_definition[:renderable_function]\n        renderable_value =\n          if block\n            __vc_call_slot_function(slot_definition[:renderable_function], *args, **kwargs) do |*rargs|\n              view_context.capture(*rargs, &block)\n            end\n          else\n            __vc_call_slot_function(slot_definition[:renderable_function], *args, **kwargs)\n          end\n        if renderable_value.respond_to?(:render_in)\n          slot.__vc_component_instance = renderable_value\n        else\n          slot.__vc_content = renderable_value\n        end\n      end\n      @__vc_set_slots ||= {}\n      if slot_definition[:collection]\n        @__vc_set_slots[slot_name] ||= []\n        @__vc_set_slots[slot_name].push(slot)\n      else\n        @__vc_set_slots[slot_name] = slot\n      end\n      slot\n    end\n  end\n\n  class Slot\n    def to_s\n      return @content if defined?(@content)\n      view_context = @parent.send(:view_context)\n      if defined?(@__vc_content_block) && defined?(@__vc_content_set_by_with_content)\n        raise DuplicateSlotContentError.new(self.class.name)\n      end\n      @content =\n        if __vc_component_instance?\n          @__vc_component_instance.__vc_original_view_context = @parent.__vc_original_view_context\n          if defined?(@__vc_content_block)\n            @__vc_component_instance.render_in(view_context) do |*args|\n              @__vc_content_block.call(*args)\n            end\n          else\n            @__vc_component_instance.render_in(view_context)\n          end\n        elsif defined?(@__vc_content)\n          @__vc_content\n        elsif defined?(@__vc_content_block)\n          view_context.capture(&@__vc_content_block)\n        elsif defined?(@__vc_content_set_by_with_content)\n          @__vc_content_set_by_with_content\n        end\n      @content = @content.to_s\n    end\n  end\nend\n"
+        "module ViewComponent\n  class Compiler\n    def compile(raise_errors: false, force: false)\n      return if compiled? && !force\n      return if @component == ViewComponent::Base\n      @component.__vc_validate_initialization_parameters! if raise_errors\n      @component.__vc_register_default_slots\n      @component.__vc_build_i18n_backend\n      CompileCache.register(@component)\n      @component.after_compile if @component.respond_to?(:after_compile)\n    end\n  end\n\n  module CacheDigest\n    def self.install!\n      nil\n    end\n  end\n\n  class Base\n    def render_template_for(variant = nil, format = nil)\n      call\n    end\n\n    def self.inherited(child)\n      __vc_compile\n      location = caller_locations(1, 10).to_a.reject { |l| l.base_label == \"inherited\" }.first\n      child.identifier = location.nil? ? nil : location.path\n      child.with_collection_parameter __vc_provided_collection_parameter\n      child.registered_slots = registered_slots.clone\n      super\n    end\n\n    def self.virtual_path\n      @virtual_path ||= name ? name.underscore : nil\n    end\n\n    def self.renders_one(slot_name, callable = nil)\n      __vc_validate_singular_slot_name(slot_name)\n      __vc_validate_plural_slot_name(ActiveSupport::Inflector.pluralize(slot_name).to_sym)\n      __vc_register_slot(slot_name, collection: false, callable: callable)\n    end\n\n    def self.renders_many(slot_name, callable = nil)\n      __vc_validate_plural_slot_name(slot_name)\n      __vc_validate_singular_slot_name(ActiveSupport::Inflector.singularize(slot_name).to_sym)\n      __vc_register_slot(slot_name, collection: true, callable: callable)\n    end\n\n    def self.__vc_define_slot(slot_name, collection:, callable:)\n      slot = {collection: collection}\n      return slot unless callable\n      if callable.is_a?(Module) && callable.method_defined?(:render_in)\n        slot[:renderable] = callable\n      elsif callable.is_a?(String)\n        slot[:renderable_class_name] = callable\n      elsif callable.respond_to?(:call)\n        slot[:renderable_function] = slot_name\n      else\n        raise(InvalidSlotDefinitionError)\n      end\n      slot\n    end\n\n    def self.__vc_register_polymorphic_slot(slot_name, types, collection:)\n      raise NotImplementedError, \"roundhouse: polymorphic slots are not supported\"\n    end\n\n    def self.use_helper(helper_method, from: nil, prefix: false)\n      raise NotImplementedError, \"roundhouse: use_helpers is not supported\"\n    end\n\n    def __vc_call_slot_function(slot_name, *args, **kwargs, &block)\n      raise(InvalidSlotDefinitionError)\n    end\n\n    def __vc_slot_component_new(slot_name, *args, **kwargs)\n      raise(InvalidSlotDefinitionError)\n    end\n\n    def __vc_slot_component_dynamic(slot_name, *args, **kwargs)\n      slot_definition = self.class.registered_slots[slot_name]\n      return slot_definition[:renderable].new(*args, **kwargs) if slot_definition[:renderable]\n      self.class.const_get(slot_definition[:renderable_class_name]).new(*args, **kwargs)\n    end\n\n    def self.__vc_build_i18n_backend\n      nil\n    end\n\n    def self.translate(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n\n    def self.t(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n  end\n\n  module Translatable\n    def translate(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n\n    def t(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n  end\n\n  module Slotable\n    def __vc_set_slot(slot_name, slot_definition = nil, *args, **kwargs, &block)\n      slot_definition ||= self.class.registered_slots[slot_name]\n      slot = Slot.new(self)\n      slot.__vc_content_block = block if block\n      if slot_definition[:renderable]\n        slot.__vc_component_instance = __vc_slot_component_new(slot_name, *args, **kwargs)\n      elsif slot_definition[:renderable_class_name]\n        slot.__vc_component_instance = __vc_slot_component_new(slot_name, *args, **kwargs)\n      elsif slot_definition[:renderable_function]\n        renderable_value =\n          if block\n            __vc_call_slot_function(slot_definition[:renderable_function], *args, **kwargs) do |*rargs|\n              view_context.capture(*rargs, &block)\n            end\n          else\n            __vc_call_slot_function(slot_definition[:renderable_function], *args, **kwargs)\n          end\n        if renderable_value.respond_to?(:render_in)\n          slot.__vc_component_instance = renderable_value\n        else\n          slot.__vc_content = renderable_value\n        end\n      end\n      @__vc_set_slots ||= {}\n      if slot_definition[:collection]\n        @__vc_set_slots[slot_name] ||= []\n        @__vc_set_slots[slot_name].push(slot)\n      else\n        @__vc_set_slots[slot_name] = slot\n      end\n      slot\n    end\n  end\n\n  class Slot\n    def to_s\n      return @content if defined?(@content)\n      view_context = @parent.send(:view_context)\n      if defined?(@__vc_content_block) && defined?(@__vc_content_set_by_with_content)\n        raise DuplicateSlotContentError.new(self.class.name)\n      end\n      @content =\n        if __vc_component_instance?\n          @__vc_component_instance.__vc_original_view_context = @parent.__vc_original_view_context\n          if defined?(@__vc_content_block)\n            @__vc_component_instance.render_in(view_context) do |*args|\n              @__vc_content_block.call(*args)\n            end\n          else\n            @__vc_component_instance.render_in(view_context)\n          end\n        elsif defined?(@__vc_content)\n          @__vc_content\n        elsif defined?(@__vc_content_block)\n          view_context.capture(&@__vc_content_block)\n        elsif defined?(@__vc_content_set_by_with_content)\n          @__vc_content_set_by_with_content\n        end\n      @content = @content.to_s\n    end\n  end\nend\n"
     } else {
         "module ViewComponent\n  class Compiler\n    def compile(raise_errors: false, force: false)\n      return if compiled? && !force\n      return if @component == ViewComponent::Base\n      @component.validate_initialization_parameters! if raise_errors\n      @component.register_default_slots\n      @component.build_i18n_backend\n      CompileCache.register(@component)\n    end\n  end\n\n  class Base\n    def render_template_for(variant = nil, format = nil)\n      call\n    end\n\n    def self.inherited(child)\n      compile\n      location = caller_locations(1, 10).to_a.reject { |l| l.base_label == \"inherited\" }.first\n      child.identifier = location.nil? ? nil : location.path\n      if defined?(Rails) && Rails.application && !child.identifier.nil?\n        child.virtual_path = child.identifier.gsub(/(.*#{Regexp.quote(ViewComponent::Base.config.view_component_path)})|(\\.rb)/, \"\")\n      end\n      child.with_collection_parameter provided_collection_parameter\n      child.registered_slots = registered_slots.clone\n      super\n    end\n\n    def self.renders_one(slot_name, callable = nil)\n      validate_singular_slot_name(slot_name)\n      validate_plural_slot_name(ActiveSupport::Inflector.pluralize(slot_name).to_sym)\n      register_slot(slot_name, collection: false, callable: callable)\n    end\n\n    def self.renders_many(slot_name, callable = nil)\n      validate_plural_slot_name(slot_name)\n      validate_singular_slot_name(ActiveSupport::Inflector.singularize(slot_name).to_sym)\n      register_slot(slot_name, collection: true, callable: callable)\n    end\n\n    def self.define_slot(slot_name, collection:, callable:)\n      slot = {collection: collection}\n      return slot unless callable\n      if callable.is_a?(Module) && callable.method_defined?(:render_in)\n        slot[:renderable] = callable\n      elsif callable.is_a?(String)\n        slot[:renderable_class_name] = callable\n      elsif callable.respond_to?(:call)\n        slot[:renderable_function] = slot_name\n      else\n        raise(InvalidSlotDefinitionError)\n      end\n      slot\n    end\n\n    def self.register_polymorphic_slot(slot_name, types, collection:)\n      raise NotImplementedError, \"roundhouse: polymorphic slots are not supported\"\n    end\n\n    def self.use_helper(helper_method, from: nil, prefix: false)\n      raise NotImplementedError, \"roundhouse: use_helpers is not supported\"\n    end\n\n    def __vc_call_slot_function(slot_name, *args, **kwargs, &block)\n      raise(InvalidSlotDefinitionError)\n    end\n\n    def __vc_slot_component_new(slot_name, *args, **kwargs)\n      raise(InvalidSlotDefinitionError)\n    end\n\n    def __vc_slot_component_dynamic(slot_name, *args, **kwargs)\n      slot_definition = self.class.registered_slots[slot_name]\n      return slot_definition[:renderable].new(*args, **kwargs) if slot_definition[:renderable]\n      self.class.const_get(slot_definition[:renderable_class_name]).new(*args, **kwargs)\n    end\n\n    def self.build_i18n_backend\n      nil\n    end\n\n    def self.translate(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n\n    def self.t(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n  end\n\n  module Translatable\n    def translate(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n\n    def t(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n  end\n\n  module Slotable\n    def set_slot(slot_name, slot_definition = nil, *args, **kwargs, &block)\n      slot_definition ||= self.class.registered_slots[slot_name]\n      slot = Slot.new(self)\n      slot.__vc_content_block = block if block\n      if slot_definition[:renderable]\n        slot.__vc_component_instance = __vc_slot_component_new(slot_name, *args, **kwargs)\n      elsif slot_definition[:renderable_class_name]\n        slot.__vc_component_instance = __vc_slot_component_new(slot_name, *args, **kwargs)\n      elsif slot_definition[:renderable_function]\n        renderable_value =\n          if block\n            __vc_call_slot_function(slot_definition[:renderable_function], *args, **kwargs) do |*rargs|\n              view_context.capture(*rargs, &block)\n            end\n          else\n            __vc_call_slot_function(slot_definition[:renderable_function], *args, **kwargs)\n          end\n        if renderable_value.respond_to?(:render_in)\n          slot.__vc_component_instance = renderable_value\n        else\n          slot.__vc_content = renderable_value\n        end\n      end\n      @__vc_set_slots ||= {}\n      if slot_definition[:collection]\n        @__vc_set_slots[slot_name] ||= []\n        @__vc_set_slots[slot_name].push(slot)\n      else\n        @__vc_set_slots[slot_name] = slot\n      end\n      slot\n    end\n  end\n\n  class Slot\n    def to_s\n      return @content if defined?(@content)\n      view_context = @parent.send(:view_context)\n      if defined?(@__vc_content_block) && defined?(@__vc_content_set_by_with_content)\n        raise DuplicateSlotContentError.new(self.class.name)\n      end\n      @content =\n        if __vc_component_instance?\n          @__vc_component_instance.__vc_original_view_context = @parent.__vc_original_view_context\n          if defined?(@__vc_content_block)\n            @__vc_component_instance.render_in(view_context) do |*args|\n              @__vc_content_block.call(*args)\n            end\n          else\n            @__vc_component_instance.render_in(view_context)\n          end\n        elsif defined?(@__vc_content)\n          @__vc_content\n        elsif defined?(@__vc_content_block)\n          view_context.capture(&@__vc_content_block)\n        elsif defined?(@__vc_content_set_by_with_content)\n          @__vc_content_set_by_with_content\n        end\n      @content = @content.to_s\n    end\n  end\nend\n"
     };
@@ -1498,10 +1522,25 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
         });
     }
     let files: Vec<(String, Vec<crate::ident::ClassId>)> = app.library_class_files.iter().filter(|(path, _)| path.starts_with("app/components/") || path.contains("/app/components/")).cloned().collect();
+    let mut class_to_file: crate::det::HashMap<crate::ident::ClassId, String> = Default::default();
+    for (path, names) in files.iter().chain(app.library_class_files.iter()) {
+        for class in names {
+            class_to_file.entry(class.clone()).or_insert_with(|| path.clone());
+        }
+    }
+    let mut children_by_parent: crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> = Default::default();
+    for lc in &app.library_classes {
+        if let Some(parent) = &lc.parent {
+            children_by_parent.entry(parent.clone()).or_default().push(lc.name.clone());
+        }
+    }
+    let mut sidecar_cache: crate::det::HashMap<String, bool> = Default::default();
     for (path, names) in files {
         let Some(file_stem) = path.strip_suffix(".rb") else { continue };
         let file_leaf = file_stem.rsplit_once('/').map_or(file_stem, |(_, n)| n);
         for class in &names {
+            let has_sidecar = component_lineage_has_sidecar_locales(app, vfs, class, &class_to_file, &mut sidecar_cache)
+                || component_descendants_have_sidecar_locales(vfs, class, &children_by_parent, &class_to_file, &mut sidecar_cache);
             if renders_as_component(app, class) {
                 // Base.inherited's `child.include Rails.application.routes.url_helpers unless child < url_helpers`, which a
                 // tree's ancestry fixes as it builds (Spinel's): a component under another already has them.
@@ -1520,10 +1559,17 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
                 view_component_slots(app, vfs, &path, class, is_v4);
                 let instance = translations_answered(app, class, crate::dialect::MethodReceiver::Instance);
                 let singleton = translations_answered(app, class, crate::dialect::MethodReceiver::Class);
-                for lc in app.library_classes.iter().filter(|c| &c.name == class) {
-                    for m in lc.methods() {
-                        let answered = if m.receiver == crate::dialect::MethodReceiver::Class { &singleton } else { &instance };
-                        report_component_translations(&m.body, answered);
+                let instance_blocked = descendant_translation_overrides(app, class, crate::dialect::MethodReceiver::Instance, &children_by_parent);
+                let singleton_blocked = descendant_translation_overrides(app, class, crate::dialect::MethodReceiver::Class, &children_by_parent);
+                for lc in app.library_classes.iter_mut().filter(|c| &c.name == class) {
+                    for m in lc.methods_mut() {
+                        let is_instance = m.receiver != crate::dialect::MethodReceiver::Class;
+                        let (answered, blocked) = if !is_instance {
+                            (&singleton, &singleton_blocked)
+                        } else {
+                            (&instance, &instance_blocked)
+                        };
+                        lower_or_report_component_translations(&mut m.body, answered, blocked, has_sidecar, is_instance, &app.i18n);
                     }
                 }
             }
@@ -1552,6 +1598,7 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
                 continue;
             }
             let answered_here = translations_answered(app, class, crate::dialect::MethodReceiver::Instance);
+            let blocked_here = descendant_translation_overrides(app, class, crate::dialect::MethodReceiver::Instance, &children_by_parent);
             let Some(lc) = app.library_classes.iter_mut().find(|c| &c.name == class) else { continue };
             if lc.methods().any(|m| m.name.as_str() == "call" && m.receiver == crate::dialect::MethodReceiver::Instance) {
                 continue;
@@ -1560,7 +1607,7 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
             let (compiled, map) = crate::erb::compile_erb_mapped(&source);
             let Ok(mut body) = super::expr::ingest_ruby_program(&compiled, &template) else { continue };
             crate::erb::translate_spans(&mut body, &map);
-            report_component_translations(&body, &answered_here);
+            lower_or_report_component_translations(&mut body, &answered_here, &blocked_here, has_sidecar, true, &app.i18n);
             // Not its own file's: one outside the app's `app/components` (a gem's) was not registered before the index.
             if late {
                 synthetic_constants(&mut body);
@@ -1618,6 +1665,111 @@ fn synthetic_constants(e: &mut Expr) {
 /// `*.yml` loaded into an `I18n::Backend::Simple` subclass) is not modelled.
 /// Which of `t` / `translate` a component's own lineage answers below `ViewComponent::Base` (its own class, an
 /// `ApplicationComponent` it extends) on `receiver`'s side, each apart: one does not answer the other's calls.
+fn resolve_mixin_const_id(
+    app: &App,
+    owner: &crate::ident::ClassId,
+    path: &[crate::ident::Symbol],
+    already_resolved: bool,
+) -> Option<crate::ident::ClassId> {
+    let rooted = already_resolved || path.first().is_some_and(|p| p.as_str().is_empty());
+    let written = path
+        .iter()
+        .filter(|p| !p.as_str().is_empty())
+        .map(|p| p.as_str())
+        .collect::<Vec<_>>()
+        .join("::");
+    if written.is_empty() {
+        return None;
+    }
+    if !rooted {
+        let mut prefix = owner.0.as_str();
+        loop {
+            let candidate = format!("{prefix}::{written}");
+            if let Some(found) = app.library_classes.iter().find(|c| c.name.0.as_str() == candidate) {
+                return Some(found.name.clone());
+            }
+            let Some((parent, _)) = prefix.rsplit_once("::") else { break };
+            prefix = parent;
+        }
+    }
+    app.library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == written)
+        .map(|c| c.name.clone())
+}
+
+/// Collect `t` / `translate` methods defined by `class` or any module
+/// transitively mixed into it (`include`/`prepend` on the instance side,
+/// `extend` -> module instance methods on the class side), excluding
+/// `ViewComponent::Base` and `ViewComponent::Translatable`.
+fn collect_class_and_mixin_translations(
+    app: &App,
+    class: &crate::ident::ClassId,
+    receiver: crate::dialect::MethodReceiver,
+    out: &mut Vec<&'static str>,
+) {
+    let mut visited: crate::det::HashSet<(crate::ident::ClassId, crate::dialect::MethodReceiver)> = Default::default();
+    let mut queue: Vec<(crate::ident::ClassId, crate::dialect::MethodReceiver)> = vec![(class.clone(), receiver)];
+    while let Some((name, recv)) = queue.pop() {
+        if matches!(name.0.as_str(), "ViewComponent::Base" | "ViewComponent::Translatable")
+            || !visited.insert((name.clone(), recv))
+        {
+            continue;
+        }
+        for c in app.library_classes.iter().filter(|c| c.name == name) {
+            for method in ["t", "translate"] {
+                if c.methods().any(|m| m.receiver == recv && m.name.as_str() == method)
+                    && !out.contains(&method)
+                {
+                    out.push(method);
+                }
+            }
+            if recv == crate::dialect::MethodReceiver::Instance {
+                for inc in c.includes() {
+                    queue.push((inc.clone(), crate::dialect::MethodReceiver::Instance));
+                }
+                for call in c.calls() {
+                    if let ExprNode::Send { recv: None, method, args, .. } = &*call.node
+                        && method.as_str() == "prepend"
+                    {
+                        for arg in args {
+                            if let ExprNode::Const { path } = &*arg.node
+                                && let Some(mod_id) = resolve_mixin_const_id(
+                                    app,
+                                    &name,
+                                    path,
+                                    arg.decisions & crate::expr::RESOLVED_MIXIN != 0,
+                                )
+                            {
+                                queue.push((mod_id, crate::dialect::MethodReceiver::Instance));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for call in c.calls() {
+                    if let ExprNode::Send { recv: None, method, args, .. } = &*call.node
+                        && method.as_str() == "extend"
+                    {
+                        for arg in args {
+                            if let ExprNode::Const { path } = &*arg.node
+                                && let Some(mod_id) = resolve_mixin_const_id(
+                                    app,
+                                    &name,
+                                    path,
+                                    arg.decisions & crate::expr::RESOLVED_MIXIN != 0,
+                                )
+                            {
+                                queue.push((mod_id, crate::dialect::MethodReceiver::Instance));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn translations_answered(app: &App, class: &crate::ident::ClassId, receiver: crate::dialect::MethodReceiver) -> Vec<&'static str> {
     let mut answered = Vec::new();
     let mut current = Some(class.clone());
@@ -1626,34 +1778,279 @@ fn translations_answered(app: &App, class: &crate::ident::ClassId, receiver: cra
         if name.0.as_str() == "ViewComponent::Base" {
             break;
         }
-        let mut parent = None;
-        for c in app.library_classes.iter().filter(|c| c.name == name) {
-            for method in ["t", "translate"] {
-                if c.methods().any(|m| m.receiver == receiver && m.name.as_str() == method) && !answered.contains(&method) {
-                    answered.push(method);
-                }
-            }
-            parent = parent.or_else(|| c.parent.clone());
-        }
-        current = parent;
+        collect_class_and_mixin_translations(app, &name, receiver, &mut answered);
+        current = app.library_classes.iter().filter(|c| c.name == name).find_map(|c| c.parent.clone());
     }
     answered
 }
 
-fn report_component_translations(body: &Expr, answered: &[&str]) {
-    if let ExprNode::Send { recv: None, method, .. } = &*body.node
+/// Whether `stem` (e.g. `app/components/foo_component`) has any ViewComponent
+/// sidecar locale file (`foo_component.yml`, `foo_component.en.yml`,
+/// `foo_component/foo_component.en.yaml`, etc.).
+fn stem_has_sidecar_locales<V: crate::vfs::Vfs + ?Sized>(
+    vfs: &V,
+    stem: &str,
+    cache: &mut crate::det::HashMap<String, bool>,
+) -> bool {
+    if let Some(&cached) = cache.get(stem) {
+        return cached;
+    }
+    let is_locale_for = |file_name: &str, leaf: &str| {
+        let Some(rest) = file_name.strip_prefix(leaf) else { return false };
+        rest.starts_with('.') && (rest.ends_with(".yml") || rest.ends_with(".yaml"))
+    };
+    let (dir, leaf) = stem.rsplit_once('/').unwrap_or((".", stem));
+    let beside = vfs.read_dir(std::path::Path::new(dir)).ok().is_some_and(|entries| {
+        entries.iter().any(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| is_locale_for(n, leaf)))
+    });
+    let nested = !beside
+        && vfs.is_dir(std::path::Path::new(stem))
+        && vfs.read_dir(std::path::Path::new(stem)).ok().is_some_and(|entries| {
+            entries.iter().any(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| is_locale_for(n, leaf)))
+        });
+    let found = beside || nested;
+    cache.insert(stem.to_string(), found);
+    found
+}
+
+/// Whether `class` or any ancestor component below `ViewComponent::Base` has a
+/// sidecar locale file.
+fn component_lineage_has_sidecar_locales<V: crate::vfs::Vfs + ?Sized>(
+    app: &App,
+    vfs: &V,
+    class: &crate::ident::ClassId,
+    class_to_file: &crate::det::HashMap<crate::ident::ClassId, String>,
+    cache: &mut crate::det::HashMap<String, bool>,
+) -> bool {
+    let mut current = Some(class.clone());
+    for _ in 0..32 {
+        let Some(name) = current else { break };
+        if name.0.as_str() == "ViewComponent::Base" {
+            break;
+        }
+        if let Some(path) = class_to_file.get(&name)
+            && let Some(file_stem) = path.strip_suffix(".rb")
+        {
+            let file_leaf = file_stem.rsplit_once('/').map_or(file_stem, |(_, n)| n);
+            let class_leaf = crate::naming::underscore(name.0.as_str().rsplit("::").next().unwrap_or(name.0.as_str()));
+            let stem = if class_leaf == file_leaf { file_stem.to_string() } else { format!("{file_stem}/{class_leaf}") };
+            if stem_has_sidecar_locales(vfs, &stem, cache) {
+                return true;
+            }
+        }
+        current = app.library_classes.iter().filter(|c| c.name == name).find_map(|c| c.parent.clone());
+    }
+    false
+}
+
+/// Whether any strict descendant of `class` has a sidecar locale file.
+fn component_descendants_have_sidecar_locales<V: crate::vfs::Vfs + ?Sized>(
+    vfs: &V,
+    class: &crate::ident::ClassId,
+    children_by_parent: &crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>>,
+    class_to_file: &crate::det::HashMap<crate::ident::ClassId, String>,
+    cache: &mut crate::det::HashMap<String, bool>,
+) -> bool {
+    let mut seen: crate::det::HashSet<crate::ident::ClassId> = Default::default();
+    let mut queue: Vec<crate::ident::ClassId> = children_by_parent.get(class).cloned().unwrap_or_default();
+    while let Some(name) = queue.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        if let Some(path) = class_to_file.get(&name)
+            && let Some(file_stem) = path.strip_suffix(".rb")
+        {
+            let file_leaf = file_stem.rsplit_once('/').map_or(file_stem, |(_, n)| n);
+            let class_leaf = crate::naming::underscore(name.0.as_str().rsplit("::").next().unwrap_or(name.0.as_str()));
+            let stem = if class_leaf == file_leaf { file_stem.to_string() } else { format!("{file_stem}/{class_leaf}") };
+            if stem_has_sidecar_locales(vfs, &stem, cache) {
+                return true;
+            }
+        }
+        if let Some(kids) = children_by_parent.get(&name) {
+            queue.extend(kids.iter().cloned());
+        }
+    }
+    false
+}
+
+/// Which of `t` / `translate` any strict descendant of `class` defines on
+/// `receiver`'s side (so rewriting the parent's body to `I18n.t` would bypass
+/// the descendant's override).
+fn descendant_translation_overrides(
+    app: &App,
+    class: &crate::ident::ClassId,
+    receiver: crate::dialect::MethodReceiver,
+    children_by_parent: &crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>>,
+) -> Vec<&'static str> {
+    let mut overridden = Vec::new();
+    let mut seen: crate::det::HashSet<crate::ident::ClassId> = Default::default();
+    let mut queue: Vec<crate::ident::ClassId> = children_by_parent.get(class).cloned().unwrap_or_default();
+    while let Some(name) = queue.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        collect_class_and_mixin_translations(app, &name, receiver, &mut overridden);
+        if let Some(kids) = children_by_parent.get(&name) {
+            queue.extend(kids.iter().cloned());
+        }
+    }
+    overridden
+}
+
+/// Whether a `default:` translation option value is guaranteed not to resolve
+/// to an HTML-safe fallback key (only literal strings, non-relative non-HTML
+/// literal symbols, or literal arrays of those).
+fn safe_non_html_default(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Lit { value: crate::expr::Literal::Str { .. } } => true,
+        ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => {
+            let s = value.as_str();
+            !s.is_empty() && !s.starts_with('.') && !is_html_translation_key(s)
+        }
+        ExprNode::Array { elements, .. } => elements.iter().all(safe_non_html_default),
+        _ => false,
+    }
+}
+
+/// A non-relative, non-HTML literal translation key (`"shared.saving"`,
+/// `:cancel`) whose options cannot select an HTML-safe fallback key via
+/// `default:` or forwarded/splatted kwargs, matching `ViewComponent::Translatable#translate`'s
+/// direct `::I18n.translate` fallback when no sidecar locale files exist.
+fn plain_global_translation_key(args: &[Expr]) -> bool {
+    let Some(first) = args.first() else { return false };
+    let key = match &*first.node {
+        ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value.as_str(),
+        ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str(),
+        _ => return false,
+    };
+    if key.is_empty() || key.starts_with('.') || is_html_translation_key(key) {
+        return false;
+    }
+    for arg in &args[1..] {
+        match &*arg.node {
+            ExprNode::KeywordSplat { .. }
+            | ExprNode::ForwardKeywords
+            | ExprNode::ForwardKeywordsWithPairs { .. }
+            | ExprNode::Splat { .. } => return false,
+            ExprNode::Hash { entries, .. } => {
+                for (k, v) in entries {
+                    let is_default = match &*k.node {
+                        ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str() == "default",
+                        ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value == "default",
+                        _ => return false,
+                    };
+                    if is_default && !safe_non_html_default(v) {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// `ViewComponent::Translatable::HTML_SAFE_TRANSLATION_KEY`, `/(?:_|\b)html\z/`:
+/// `html` at the end of the key, preceded by `_`, a non-word character, or start of string.
+fn is_html_translation_key(key: &str) -> bool {
+    key.strip_suffix("html")
+        .is_some_and(|prefix| prefix.chars().last().is_none_or(|c| !c.is_alphanumeric()))
+}
+
+/// For an instance-side component `t`/`translate`, ViewComponent delegates to
+/// ActionView's `TranslationHelper`, whose missing-key output is a
+/// `<span class="translation_missing">` rather than `I18n.t`'s plain string.
+/// Only rewrite to `I18n.t` when missing-key rendering cannot fire: a literal
+/// String `default:` is given, `raise: true` is set, or the key exists in
+/// every loaded locale without dynamic `scope:`/`locale:`/`count:` modifiers.
+fn instance_translation_cannot_miss(args: &[Expr], i18n: &crate::i18n::Catalog) -> bool {
+    let Some(first) = args.first() else { return false };
+    let key = match &*first.node {
+        ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value.as_str(),
+        ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str(),
+        _ => return false,
+    };
+    let mut has_string_default = false;
+    let mut has_raise = false;
+    let mut has_lookup_modifier = false;
+    for arg in &args[1..] {
+        if let ExprNode::Hash { entries, .. } = &*arg.node {
+            for (k, v) in entries {
+                let kname = match &*k.node {
+                    ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str(),
+                    ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value.as_str(),
+                    _ => return false,
+                };
+                match kname {
+                    "default" => {
+                        if matches!(&*v.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } }) {
+                            has_string_default = true;
+                        } else if let ExprNode::Array { elements, .. } = &*v.node
+                            && elements.iter().any(|e| matches!(&*e.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } }))
+                        {
+                            has_string_default = true;
+                        }
+                    }
+                    "raise" => {
+                        if matches!(&*v.node, ExprNode::Lit { value: crate::expr::Literal::Bool { value: true } }) {
+                            has_raise = true;
+                        }
+                    }
+                    "scope" | "locale" | "count" => has_lookup_modifier = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if has_string_default || has_raise {
+        return true;
+    }
+    if has_lookup_modifier {
+        return false;
+    }
+    let locales = i18n.locales();
+    !locales.is_empty()
+        && locales
+            .iter()
+            .all(|loc| i18n.catalog_for(loc).is_some_and(|cat| cat.lookup(key).is_some()))
+}
+
+fn lower_or_report_component_translations(
+    body: &mut Expr,
+    answered: &[&str],
+    descendant_overrides: &[&str],
+    has_sidecar_locales: bool,
+    is_instance: bool,
+    i18n: &crate::i18n::Catalog,
+) {
+    let span = body.span;
+    if let ExprNode::Send { recv, method, args, .. } = &mut *body.node
+        && recv.is_none()
         && matches!(method.as_str(), "t" | "translate")
         && !answered.contains(&method.as_str())
-        && !body.span.is_synthetic()
+        && !span.is_synthetic()
     {
-        super::prism::push(crate::diagnostic::Diagnostic::unsupported(
-            body.span,
-            None,
-            "view_component",
-            "a component's translation (its sidecar locale files read through the gem's I18n backend) is not supported",
-        ));
+        if !has_sidecar_locales
+            && !descendant_overrides.contains(&method.as_str())
+            && plain_global_translation_key(args)
+            && (!is_instance || instance_translation_cannot_miss(args, i18n))
+        {
+            *recv = Some(Expr::new(
+                crate::span::Span::synthetic(),
+                ExprNode::Const { path: vec![crate::ident::Symbol::from("I18n")] },
+            ));
+        } else {
+            super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                span,
+                None,
+                "view_component",
+                "a component's translation (its sidecar locale files read through the gem's I18n backend) is not supported",
+            ));
+        }
     }
-    body.node.for_each_child(&mut |c| report_component_translations(c, answered));
+    body.node
+        .for_each_child_mut(&mut |c| lower_or_report_component_translations(c, answered, descendant_overrides, has_sidecar_locales, is_instance, i18n));
 }
 
 fn unsupported_component_macro(call: &ruby_prism::CallNode<'_>) -> Option<&'static str> {
@@ -1872,26 +2269,28 @@ fn view_component_slots<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, pat
     // Placed just ahead of the first `renders_*` call: the call, replayed where it stands, registers a lambda slot
     // through its `_call_<name>`, which has to exist by then, as the gem's `define_method` made it.
     let first = calls.iter().map(|(_, _, call, _, _)| call.span).min_by_key(|span| span.start);
+    let is_first = |call: &Expr| first.is_some_and(|span| call.span == span);
     for mut generated in classes {
         for mut method in generated.take_methods() {
             synthetic_constants(&mut method.body);
             if let Some(first) = first {
-                method.name_span = crate::span::Span { file: first.file, start: first.start.saturating_sub(1), end: first.start.saturating_sub(1) };
+                method.name_span = first;
             }
             // Not the first file's dispatcher alone: a reopening's lambda slots join it (rebuilt below).
             if matches!(method.name.as_str(), "__vc_call_slot_function" | "__vc_slot_component_new") {
                 lc.retain_methods(|m| m.name != method.name);
             }
             if !lc.methods().any(|m| m.name == method.name && m.receiver == method.receiver) {
-                lc.add_method(method);
+                lc.ran.insert_methods([method], |s| s.call().is_some_and(is_first));
             }
         }
         for mut call in generated.ran.calls().cloned().collect::<Vec<_>>() {
             synthetic_constants(&mut call);
             if let Some(first) = first {
-                call.span = crate::span::Span { file: first.file, start: first.start.saturating_sub(1), end: first.start.saturating_sub(1) };
+                call.span = first;
             }
-            lc.add_call(call);
+            let there = lc.calls().position(is_first);
+            lc.insert_calls(there.unwrap_or(usize::MAX), [call]);
         }
     }
     for (_, _, mut call, lambda, _) in calls {

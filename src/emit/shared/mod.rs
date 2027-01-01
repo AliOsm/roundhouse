@@ -32,3 +32,27 @@ pub mod sub;
 pub mod truth;
 
 pub mod utf8_chr;
+
+/// Keep conventional T, K, V binders. Longer RBS names can shadow a
+/// target type or trait (Long, Clone, String). Ruby constants cannot
+/// begin with underscores, so the generated names stay distinct.
+pub(crate) fn class_param_name(binder: &crate::ty::ClassParams, index: usize) -> String {
+    let name = binder.names[index].as_str();
+    if name.len() == 1 && binder.owner.0.as_str().rsplit("::").next() != Some(name) {
+        name.to_owned()
+    } else {
+        format!("__RhParam{index}")
+    }
+}
+
+/// Before nominal bounds were recognized, the entire constrained
+/// declaration was gradual. Preserve that contract on backends without
+/// class generics, including unbounded siblings in the same declaration.
+/// Plain, unconstrained generics still reach the existing diagnostic.
+pub(crate) fn gradual_bound(ty: &crate::ty::Ty) -> &crate::ty::Ty {
+    use crate::ty::Ty;
+    match ty {
+        Ty::TypeParam { binder, .. } if !binder.upper_bounds.is_empty() => &Ty::Untyped,
+        _ => ty,
+    }
+}

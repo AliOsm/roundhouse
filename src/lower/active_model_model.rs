@@ -122,26 +122,37 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
             ));
             continue;
         }
-        let (writers, custom_setters) = attribute_writers(lc.methods());
-        let owner = lc.name.clone();
-        if !defines(lc, "initialize") {
-            lc.add_method(attributes_initialize(&owner, Span::synthetic(), &writers, &custom_setters, &custom_setters));
+        synthesize(lc);
+    }
+    // Not one it declines: no app is refused for its test's class, which stays as it was written.
+    for lc in app.test_modules.iter_mut().flat_map(|tm| &mut tm.inner_classes) {
+        let reads_errors = lc.methods().any(|m| reads_errors(&m.body).is_some());
+        if lc.includes().any(|i| i.0.as_str() == MODULE) && !reads_errors && decline_reason(lc).is_none() {
+            synthesize(lc);
         }
-        if !defines(lc, "assign_attributes") {
-            lc.add_method(attributes_assign_attributes(&owner, Span::synthetic(), &writers));
-        }
-        if !defines(lc, "valid?") {
-            lc.add_method(constant_predicate(&owner, "valid?", true));
-        }
-        if !defines(lc, "invalid?") {
-            lc.add_method(constant_predicate(&owner, "invalid?", false));
-        }
-        if !defines(lc, "persisted?") {
-            lc.add_method(constant_predicate(&owner, "persisted?", false));
-        }
-        lc.retain_includes(|i| i.0.as_str() != MODULE);
     }
     diags
+}
+
+fn synthesize(lc: &mut LibraryClass) {
+    let (writers, custom_setters) = attribute_writers(lc.methods());
+    let owner = lc.name.clone();
+    if !defines(lc, "initialize") {
+        lc.add_method(attributes_initialize(&owner, Span::synthetic(), &writers, &custom_setters, &custom_setters));
+    }
+    if !defines(lc, "assign_attributes") {
+        lc.add_method(attributes_assign_attributes(&owner, Span::synthetic(), &writers));
+    }
+    if !defines(lc, "valid?") {
+        lc.add_method(constant_predicate(&owner, "valid?", true));
+    }
+    if !defines(lc, "invalid?") {
+        lc.add_method(constant_predicate(&owner, "invalid?", false));
+    }
+    if !defines(lc, "persisted?") {
+        lc.add_method(constant_predicate(&owner, "persisted?", false));
+    }
+    lc.retain_includes(|i| i.0.as_str() != MODULE);
 }
 
 /// Does a module the class includes, or one its ancestors do, define `errors`?

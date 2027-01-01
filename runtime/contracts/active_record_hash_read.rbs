@@ -1,0 +1,17 @@
+# A read on the model's own scalar columns. The application binder checks
+# each key and value against the schema before selecting this instance.
+module ActiveRecord
+  class Relation[M < Base]
+    def where: (Hash[String, Integer | String | bool | nil | Array[untyped]] condition, *Integer args) -> Relation[M]
+    def not: (Hash[String, Integer | String | bool | nil | Array[untyped]] condition, *Integer args) -> Relation[M]
+    def where_args!: (Hash[String, Integer | String | bool | nil | Array[untyped]] condition, Array[Integer] args) -> Relation[M]
+    def add_condition: (Hash[String, Integer | String | bool | nil | Array[untyped]] condition, Array[Integer] args, bool negate) -> bool
+    def hash_conditions: (Hash[String, Integer | String | bool | nil | Array[untyped]] hash) -> String
+    def column_predicate: (String col, (Integer | String | bool | nil | Array[untyped]) val) -> String
+    def value_predicate: (String col, String qcol, (Integer | String | bool | nil | Array[untyped]) val) -> String
+    def list_predicate: (String col, String qcol, Array[untyped] val) -> String
+    def array_with_ranges_predicate: (String qcol, Array[untyped] vals) -> String
+    def escape_list: (Array[untyped] vals, ?String separator) -> String
+    def bound_text: ((Integer | String | bool | nil) value) -> String
+  end
+end

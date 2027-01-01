@@ -231,6 +231,24 @@ class SafeString < String
     String.instance_method(:concat).bind_call(self, value.to_s)
   end
 
+  # ActionView::OutputBuffer / ViewComponent compatibility: temporarily swap
+  # buffer contents while yielding, returning what was accumulated and
+  # restoring the prior contents in `ensure`.
+  def with_buffer(buf = nil)
+    new_buf = buf.nil? ? +"" : buf.to_s
+    old = dup
+    old_safe = @html_safe
+    String.instance_method(:replace).bind_call(self, new_buf)
+    @html_safe = true
+    begin
+      yield
+      dup
+    ensure
+      String.instance_method(:replace).bind_call(self, old)
+      @html_safe = old_safe
+    end
+  end
+
   # Rails' `SafeBuffer#<<` / `concat` / `replace` / `insert` / `prepend` / `[]=`:
   # escape untrusted writes while the buffer is safe, matching `safe_string_spinel.rb`.
   def <<(other)
@@ -1629,6 +1647,162 @@ module I18n
       false
     end
   end
+
+  # CRuby `I18n::Config` parity for gems (e.g. `i18n` gem's `I18n::Base#translate`)
+  # that read `config.backend`, `config.available_locales_set`, `config.exception_handler`,
+  # and `config.interpolation_patterns` directly on `I18n.config`.
+  class RoundhouseBackend
+    def translate(locale, key, options = {})
+      opts = options.is_a?(Hash) ? options.merge(locale: locale) : { locale: locale }
+      I18n.translate_any(key, opts, "", false, true)
+    rescue I18n::MissingTranslationData
+      if defined?(I18n::MissingTranslation)
+        throw(:exception, I18n::MissingTranslation.new(locale, key, opts))
+      end
+      raise
+    end
+
+    def exists?(locale, key, options = {})
+      opts = options.is_a?(Hash) ? options : {}
+      I18n.exists?(key, locale: locale, scope: opts[:scope])
+    end
+
+    def localize(locale, object, format = :default, options = {})
+      I18n.localize(object, format: format, locale: locale)
+    end
+
+    def transliterate(locale, string, replacement = nil)
+      I18n.transliterate(string, locale: locale, replacement: replacement)
+    end
+
+    def available_locales
+      I18n.available_locales
+    end
+
+    def reload!; nil; end
+    def eager_load!; nil; end
+  end unless const_defined?(:RoundhouseBackend, false)
+
+  module RoundhouseCrubyConfigIdentity
+    def config
+      return super unless defined?(I18nHost)
+      active = Thread.current[:__rh_i18n_config]
+      host_name = I18nHost.config_name
+      host_locale = I18nHost.locale_name
+      if active.nil? || config_name_of(active) != host_name
+        active = config_named(host_name, host_locale)
+        Thread.current[:__rh_i18n_config] = active
+      elsif active.locale_name != host_locale
+        active.instance_variable_set(:@locale_name, host_locale)
+      end
+      active
+    end
+
+    def config=(value)
+      return super unless defined?(I18nHost)
+      prev = Thread.current[:__rh_i18n_config]
+      if !prev.nil? && !prev.equal?(value)
+        prev.instance_variable_set(:@locale_name, I18nHost.locale_name)
+      end
+      Thread.current[:__rh_i18n_config] = value
+      if value.nil?
+        I18nHost.set_config_name("")
+        I18nHost.set_locale_name("")
+      else
+        I18nHost.set_config_name(config_name_of(value))
+        I18nHost.set_locale_name(value.locale_name)
+      end
+      value
+    end
+  end
+  singleton_class.prepend(RoundhouseCrubyConfigIdentity) unless singleton_class < RoundhouseCrubyConfigIdentity
+
+  class Config
+    def locale
+      if equal?(Thread.current[:__rh_i18n_config])
+        @locale_name = I18nHost.locale_name
+      end
+      if !@locale_name.to_s.empty?
+        found = I18n.available_named(@locale_name)
+        return found unless found.nil?
+        I18nHost.locale_symbol(@locale_name)
+      else
+        default_locale
+      end
+    end unless method_defined?(:locale)
+
+    def locale=(value)
+      active = equal?(Thread.current[:__rh_i18n_config])
+      if value.nil?
+        @locale_name = ""
+        I18nHost.set_locale_name("") if active
+        return default_locale
+      end
+      checked = I18n.checked_locale(value)
+      @locale_name = checked.to_s
+      I18nHost.set_locale_name(@locale_name) if active
+      checked
+    end unless method_defined?(:locale=)
+
+    def enforce_available_locales
+      I18n.enforce_available_locales
+    end unless method_defined?(:enforce_available_locales)
+
+    def backend
+      stored = I18n::Config.instance_variable_get(:@rh_backend)
+      return stored unless stored.nil?
+      I18n::Config.instance_variable_set(:@rh_backend, I18n::RoundhouseBackend.new)
+    end unless method_defined?(:backend)
+
+    def backend=(value)
+      I18n::Config.instance_variable_set(:@rh_backend, value)
+    end unless method_defined?(:backend=)
+
+    def available_locales_set
+      require "set"
+      set = Set.new
+      available_locales.each do |loc|
+        set << loc.to_sym
+        set << loc.to_s
+      end
+      set
+    end unless method_defined?(:available_locales_set)
+
+    def available_locales_initialized?
+      true
+    end unless method_defined?(:available_locales_initialized?)
+
+    def clear_available_locales_set
+      nil
+    end unless method_defined?(:clear_available_locales_set)
+
+    def exception_handler
+      if I18n::Config.instance_variable_defined?(:@rh_exception_handler)
+        return I18n::Config.instance_variable_get(:@rh_exception_handler)
+      end
+      default = defined?(I18n::ExceptionHandler) ? I18n::ExceptionHandler.new : nil
+      I18n::Config.instance_variable_set(:@rh_exception_handler, default)
+    end unless method_defined?(:exception_handler)
+
+    def exception_handler=(value)
+      I18n::Config.instance_variable_set(:@rh_exception_handler, value)
+    end unless method_defined?(:exception_handler=)
+
+    def interpolation_patterns
+      stored = I18n::Config.instance_variable_get(:@rh_interpolation_patterns)
+      return stored unless stored.nil?
+      default = if defined?(I18n::DEFAULT_INTERPOLATION_PATTERNS)
+        Array(I18n::DEFAULT_INTERPOLATION_PATTERNS).dup
+      else
+        [/%\{([^}]+)\}/]
+      end
+      I18n::Config.instance_variable_set(:@rh_interpolation_patterns, default)
+    end unless method_defined?(:interpolation_patterns)
+
+    def interpolation_patterns=(value)
+      I18n::Config.instance_variable_set(:@rh_interpolation_patterns, value)
+    end unless method_defined?(:interpolation_patterns=)
+  end
 end
 
 # ActiveSupport's `core_ext/object/json.rb`: `#as_json(options = nil)` on Ruby
@@ -2446,7 +2620,7 @@ if defined?(ActiveSupport::Notifications)
           end
           if @monotonic
             @listener.call(name, start, finish, nil, payload)
-          elsif @listener.arity == 1
+          elsif (@listener.respond_to?(:arity) ? @listener.arity : @listener.method(:call).arity) == 1
             cpu_ms = Thread.current[:active_support_event_cpu_ms] || 0.0
             gc_ms = Thread.current[:active_support_event_gc_ms] || 0.0
             @listener.call(Event.new(name, Time.at(wall + start), Time.at(wall + finish), nil, payload, finish - start, cpu_ms, gc_ms))
@@ -2761,14 +2935,26 @@ module ActiveSupport
   # under `:__current_attrs_*`) after each request and around each test.
   def self.reset_current_attributes!
     thread = Thread.current
-    thread.keys.each do |key|
-      next unless key.to_s.start_with?("__current_attrs_")
-      instance = thread[key]
-      if instance.respond_to?(:reset)
-        instance.reset
-      else
-        thread[key] = nil
+    cache = (@__rh_ca_key_cache ||= {})
+    keys = thread.keys
+    i = 0
+    n = keys.length
+    while i < n
+      key = keys[i]
+      is_ca = cache[key]
+      if is_ca.nil?
+        is_ca = key.name.start_with?("__current_attrs_")
+        cache[key] = is_ca if cache.size < 256
       end
+      if is_ca
+        instance = thread[key]
+        if instance.respond_to?(:reset)
+          instance.reset
+        else
+          thread[key] = nil
+        end
+      end
+      i += 1
     end
     nil
   end

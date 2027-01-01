@@ -61,13 +61,6 @@ const TEMPLATES: &[(&str, &str)] = &[
         "opts_var_block",
         "opts = { partial: \"widgets/widget\", as: :widget }\njson.count @widgets.size\njson.widgets(@widgets, opts) do |widget|\n  json.label widget.name\nend\n",
     ),
-    // `set!` with no value and a block that names a parameter: jbuilder
-    // yields the builder to it (`_merge_block`), and its calls go
-    // through `g`, not `json`.
-    (
-        "set_block_param",
-        "json.count @widgets.size\njson.set!(:gadget) do |g|\n  g.name \"g\"\nend\n",
-    ),
     // An inline partial whose `cached:` is a call: jbuilder evaluates
     // it (and raises `RuntimeError: bad` here); the lowered call to the
     // partial would not. Both spellings.
@@ -78,12 +71,6 @@ const TEMPLATES: &[(&str, &str)] = &[
     (
         "set_partial_cached_call",
         "json.count @widgets.size\njson.set! :gadget, @widgets.first, partial: \"widgets/widget\", as: :widget, cached: raise(\"bad\")\n",
-    ),
-    // Any other key is a local jbuilder hands the partial; the lowered
-    // call passes only the record.
-    (
-        "partial_local",
-        "json.count @widgets.size\njson.gadget @widgets.first, partial: \"widgets/widget\", as: :widget, label: @widgets.size\n",
     ),
     // A partial path built at run time is lowered to a switch over the
     // partials it may name (#360) only with some fixed text, outside the
@@ -124,6 +111,12 @@ const INLINE_PARTIAL: &[(&str, &str, &str)] = &[
         "partial_collection",
         "json.count @widgets.size\njson.gadgets @widgets, partial: \"widgets/widget\", as: :widget\n",
         r#"{"count":2,"gadgets":[{"id":1,"name":"a"},{"id":2,"name":"b"}]}"#,
+    ),
+    // Any other key is a local of the partial.
+    (
+        "partial_local",
+        "json.count @widgets.size\njson.gadget @widgets.first, partial: \"widgets/labelled\", as: :widget, label: @widgets.size\n",
+        r#"{"count":2,"gadget":{"id":1,"label":2}}"#,
     ),
     (
         "set_partial_collection",
@@ -168,6 +161,12 @@ const SET_BANG: &[(&str, &str, &str)] = &[
         "json.count @widgets.size\njson.set!(:gadget) do\n  json.name \"g\"\nend\n",
         r#"{"count":2,"gadget":{"name":"g"}}"#,
     ),
+    // Jbuilder hands the builder to the block, whose calls go through `g`.
+    (
+        "set_block_param",
+        "json.count @widgets.size\njson.set!(:gadget) do |g|\n  g.name \"g\"\nend\n",
+        r#"{"count":2,"gadget":{"name":"g"}}"#,
+    ),
     // A String key is the same key.
     (
         "set_string_key",
@@ -208,6 +207,7 @@ fn app() -> roundhouse::App {
         ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n"),
         ("app/controllers/widgets_controller.rb", controller.as_str()),
         ("app/views/widgets/_widget.json.jbuilder", PARTIAL),
+        ("app/views/widgets/_labelled.json.jbuilder", "json.id widget.id\njson.label label\n"),
     ] {
         files.insert(PathBuf::from(path), source.as_bytes().to_vec());
     }
@@ -248,6 +248,7 @@ fn render_all(tag: &str, files: &[(String, String)]) -> HashMap<String, String> 
         "require {:?}\n",
         dir.join("app/views/widgets/_widget_json.rb").display().to_string()
     ));
+    script.push_str(&format!("require {:?}\n", dir.join("app/views/widgets/_labelled_json.rb").display().to_string()));
     script.push_str("Widget = Struct.new(:id, :name)\nwidgets = [Widget.new(1, \"a\"), Widget.new(2, \"b\")]\n");
     for name in TEMPLATES
         .iter()
@@ -316,8 +317,7 @@ fn an_unrecognised_json_call_is_refused_where_it_stands() {
 /// On CRuby each template raises the refusal. Jbuilder raises
 /// `RuntimeError: bad` on `options_raise` and the two `cached:` calls
 /// and renders the others; before
-/// the fix the first four rendered `{"count":2}` and `set_block_param`
-/// raised `NoMethodError` mapping over the Symbol `:gadget`.
+/// the fix the first four rendered `{"count":2}`.
 #[test]
 fn an_unrecognised_json_call_raises_when_rendered() {
     let out = render_all("refused", &emitted());

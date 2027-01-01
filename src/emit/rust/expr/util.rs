@@ -43,6 +43,18 @@ pub(crate) fn is_option_ty(ty: &crate::ty::Ty) -> bool {
     )
 }
 
+// Array[T?] indexing adds another nil for a missing element. The
+// conversion requirement belongs to T irrespective of those nil arms.
+pub(in crate::emit::rust) fn bounded_class_param(mut ty: &crate::ty::Ty) -> Option<(crate::ident::ClassId, usize)> {
+    while is_option_ty(ty) {
+        ty = ty.peel_nilable();
+    }
+    let crate::ty::Ty::TypeParam { binder, index } = ty else { return None };
+    // A bound on any slot makes the entire declaration generic, including
+    // siblings which used to be erased with the rest of the declaration.
+    binder.upper_bounds.iter().any(Option::is_some).then(|| (binder.owner.clone(), *index))
+}
+
 pub(crate) fn is_option_of(outer: &crate::ty::Ty, inner: &crate::ty::Ty) -> bool {
     let crate::ty::Ty::Union { variants } = outer else {
         return false;
@@ -308,6 +320,17 @@ pub(crate) fn sanitize_ident(name: &str) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// Operators like [] must be translated while the Ruby name is intact.
+/// A prefixed Rust keyword no longer needs its raw identifier marker.
+pub(in crate::emit::rust) fn method_alias(
+    prefix: &str, name: &str, occupied: &mut crate::det::HashSet<String>,
+) -> String {
+    let name = sanitize_ident(name);
+    let mut alias = format!("{prefix}{}", name.strip_prefix("r#").unwrap_or(&name));
+    while !occupied.insert(alias.clone()) { alias.push('_'); }
+    alias
 }
 
 /// Ruby method names → Rust analog. Generic (recv-type-agnostic)

@@ -2120,7 +2120,7 @@ end
 "#);
     write(&src, "app/models/application_record.rb", b"class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n");
     write(&src, "app/models/post.rb", b"class Post < ApplicationRecord\nend\n");
-    write(&src, "app/models/unrelated.rb", b"class Unrelated < ApplicationRecord\n  validates :title, length: { maximum: 100 }, strict: true\nend\n");
+    write(&src, "app/models/unrelated.rb", b"class Unrelated < ApplicationRecord\n  validates :title, length: { maximum: 100 }, strict: Rails.env.test?\nend\n");
     write(&src, "app/models/legacy_constraint.rb", br#"module LegacyConstraint
   def self.matches?(request)
     request.get? && request.path == "/old-posts"

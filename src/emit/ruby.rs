@@ -30,7 +30,7 @@ mod inverse_seating;
 mod library;
 pub(crate) use library::{is_view_helper_element, is_view_helper_markup};
 mod par_render;
-pub(crate) use library::install_lookup_indexes;
+pub(crate) use library::{install_lookup_indexes, UserInputTrackingGuard};
 pub(crate) use library::app_presents_time_zoned;
 pub(crate) use library::zoneless_in_time_zone;
 pub(crate) use library::is_time_zone_call;
@@ -163,9 +163,14 @@ pub fn emit_method(m: &MethodDef) -> String {
 /// routes, views, fixtures, importmap, schema) and emits only one
 /// `.rb` file per `LibraryClass`. Mirrors `typescript::emit_library`.
 pub use library::record_rendered;
+pub(crate) use library::app_uses_user_input_tracking;
 
 pub fn emit_library(app: &App) -> Vec<EmittedFile> {
     library::emit_library_class_decls(app)
+}
+
+pub fn emit_library_for_target(app: &App, cruby: bool) -> Vec<EmittedFile> {
+    library::emit_library_class_decls_for_target(app, cruby)
 }
 
 /// Swap façade-fated extras emits (Sponge) for their raising façades —
@@ -303,6 +308,8 @@ fn materialize_models_with_param_binds(
 }
 
 pub fn emit_lowered_models(app: &App) -> Vec<EmittedFile> {
+    let _indexes = library::install_lookup_indexes(app);
+    let _tracking = library::UserInputTrackingGuard::install(app);
     let (lcs, params_specs) = lowered_model_lcs(app);
     emit_model_classes(&lcs, app, &params_specs)
 }
@@ -312,6 +319,8 @@ fn emit_lowered_models_with_param_binds_and_lcs(
     param_binds: bool,
     cruby: bool,
 ) -> (Vec<EmittedFile>, Vec<LibraryClass>) {
+    let _indexes = library::install_lookup_indexes(app);
+    let _tracking = library::UserInputTrackingGuard::install(app);
     let (lcs, params_specs) = lowered_model_lcs_with_param_binds(app, param_binds, cruby);
     let files = emit_model_classes(&lcs, app, &params_specs);
     (files, lcs)
@@ -360,9 +369,11 @@ fn lowered_model_lcs_with_param_binds(
     if cruby {
         let keeps_defaults = crate::lower::model_to_library::hydration_keeps_defaults(app);
         let keeps_defaults_hard = crate::lower::model_to_library::hydration_keeps_defaults_hard(app);
-        record_reads::apply(&mut lcs, &app.library_classes, &keeps_defaults, &keeps_defaults_hard);
+        record_reads::apply(&mut lcs, app, &app.library_classes, &keeps_defaults, &keeps_defaults_hard);
         widen_cruby_dirty_predicates(&mut lcs);
     }
+    // Last: the passes above know a column's reader, writer and hydration by the ivar.
+    crate::lower::model_to_library::late_defaults::guard_ivars(&mut lcs, app);
     (lcs, params_specs)
 }
 
@@ -574,6 +585,7 @@ pub(crate) fn apply_model_lowering(mut lcs: &mut Vec<LibraryClass>, app: &App) {
     // A partial `select`'s left-out column raises from its generated
     // reader. After every pass that rewrites a reader body by its shape.
     crate::lower::missing_attribute::apply(&mut lcs, app);
+    crate::lower::readonly_attributes::apply(&mut lcs, app);
     // A has_many cache is made on first read rather than at construction,
     // and the constructor's `attrs = {}` default is one shared frozen Hash
     // (`lower::lazy_model_state`) — nine Arrays and a Hash per hydrated
@@ -1725,6 +1737,7 @@ fn emit_spinel_in_scope(app: &App, param_binds: bool, cruby: bool) -> Vec<Emitte
 
 fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
     let _indexes = library::install_lookup_indexes(app);
+    let _tracking = library::UserInputTrackingGuard::install(app);
     let mut files = Vec::new();
     files.extend(emit_lowered_schema_pair(app));
     files.extend(emit_lowered_migrations_pair(app));
@@ -1995,30 +2008,52 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
     // the same gate). Abstract parents like ApplicationRecord have no
     // table → no truncate method → calling it falls through to
     // ActiveRecord::Base and raises NotImplementedError. Skip them.
-    let mut truncate_lines: Vec<String> = app
-        .models
-        .iter()
-        .filter(|m| app.schema.tables.contains_key(&m.table.0))
-        .map(|m| format!("{}._adapter_truncate", m.name.0.as_str()))
-        .collect();
-    // A table with NO model still holds rows a test wrote, and
-    // reloading fixtures on top of them is the same bug the shared list
-    // above exists to prevent. campfire's `message_search_index` is the
-    // case: an fts5 virtual table the app keeps in step by hand
-    // (`Message::Searchable`), so every message insert added a row that
-    // nothing cleared, and the second fixture load hit `constraint
-    // failed` on a rowid it had already used.
-    //
-    // `DELETE FROM` rather than a synthesized `_adapter_truncate`:
-    // there is no model to synthesize it onto, and a virtual table has
-    // no AUTOINCREMENT sequence to reset.
-    let modelled: crate::det::HashSet<&str> =
-        app.models.iter().map(|m| m.table.0.as_str()).collect();
-    for (name, _table) in &app.schema.tables {
-        if !modelled.contains(name.as_str()) {
-            truncate_lines.push(format!("Db.exec(\"DELETE FROM {}\")", name.as_str()));
+    let is_pg_test = crate::emit::shared::schema_sql::Dialect::for_app(app)
+        == crate::emit::shared::schema_sql::Dialect::Postgres;
+    let mut truncate_lines: Vec<String> = if is_pg_test {
+        // PostgreSQL truncates all tables in one round-trip with
+        // `RESTART IDENTITY CASCADE`, avoiding N separate `TRUNCATE` round-trips
+        // per test case and keeping emitted test shims compact.
+        let tables: Vec<String> = app
+            .schema
+            .tables
+            .iter()
+            .filter(|(_, t)| t.view.is_none() && t.virtual_module.is_none())
+            .map(|(name, _)| format!("\"{}\"", name.as_str().replace('"', "\"\"")))
+            .collect();
+        if tables.is_empty() {
+            Vec::new()
+        } else {
+            let sql = format!("TRUNCATE TABLE {} RESTART IDENTITY CASCADE", tables.join(", "));
+            vec![format!("Db.exec({})", expr::ruby_str_literal(&sql))]
         }
-    }
+    } else {
+        let mut lines: Vec<String> = app
+            .models
+            .iter()
+            .filter(|m| app.schema.tables.contains_key(&m.table.0))
+            .map(|m| format!("{}._adapter_truncate", m.name.0.as_str()))
+            .collect();
+        // A table with NO model still holds rows a test wrote, and
+        // reloading fixtures on top of them is the same bug the shared list
+        // above exists to prevent. campfire's `message_search_index` is the
+        // case: an fts5 virtual table the app keeps in step by hand
+        // (`Message::Searchable`), so every message insert added a row that
+        // nothing cleared, and the second fixture load hit `constraint
+        // failed` on a rowid it had already used.
+        //
+        // `DELETE FROM` rather than a synthesized `_adapter_truncate`:
+        // there is no model to synthesize it onto, and a virtual table has
+        // no AUTOINCREMENT sequence to reset.
+        let modelled: crate::det::HashSet<&str> =
+            app.models.iter().map(|m| m.table.0.as_str()).collect();
+        for (name, _table) in &app.schema.tables {
+            if !modelled.contains(name.as_str()) {
+                lines.push(format!("Db.exec(\"DELETE FROM {}\")", name.as_str()));
+            }
+        }
+        lines
+    };
 
     // Test bootstrap. The canonical content (LOAD_PATH wiring,
     // SqliteAdapter setup, RequestDispatch + ActionResponse +
@@ -2028,9 +2063,14 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
     // carries blog-shaped stand-ins for — see `render_test_helper`.
     // Emitted unconditionally — every spinel project carries the helper
     // even when no test files are produced yet.
+    let helper_ivars = if cruby {
+        library::helper_and_view_ivars(app)
+    } else {
+        Vec::new()
+    };
     files.push(EmittedFile {
         path: PathBuf::from("test/test_helper.rb"),
-        content: render_test_helper(&fixture_lcs, &truncate_lines, cruby),
+        content: render_test_helper(&fixture_lcs, &truncate_lines, &helper_ivars, cruby),
     });
 
     // Test fixtures — one `<Plural>Fixtures` LibraryClass per YAML file
@@ -2073,10 +2113,16 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
         // `unsupported` entries into campfire's ledger — the same gaps,
         // counted twice, which is worse than not knowing.
         let model_registry = crate::lower::model_to_library::request_finder_registry(&app.models, &app.schema, false);
+        let subclasses = crate::lower::test_module_to_library::model_subclasses::model_subclasses(app, &model_registry);
+        let mut test_models = std::borrow::Cow::Borrowed(&app.models[..]);
+        if !subclasses.is_empty() {
+            test_models.to_mut().extend(subclasses.iter().map(|(model, _)| model.clone()));
+        }
         let fixture_extras: Vec<(crate::ident::ClassId, crate::analyze::ClassInfo)> = fixture_lcs
             .iter()
             .map(|lc| (lc.name.clone(), crate::lower::class_info_from_library_class(lc)))
             .chain(model_registry.iter().map(|(id, info)| (id.clone(), info.clone())))
+            .chain(subclasses.into_iter().map(|(model, info)| (model.name, info)))
             .collect();
         // A test body's `_url` answers absolute, on the session's host,
         // as the Ruby family's jbuilder `_url` does (see the pass).
@@ -2085,7 +2131,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
         let mut test_lowered = crate::lower::test_module_to_library::lower_test_modules_with_inner_full(
             &test_modules,
             &app.fixtures,
-            &app.models,
+            &test_models,
             fixture_extras,
             &crate::lower::routes::ruby_family_helper_id_segments(app),
             &crate::lower::routes::direct_helper_names(app),
@@ -2357,13 +2403,20 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 let classes_for_inner =
                     library::ClassScope::with_extra(&app.library_classes, &extra_inner_classes);
                 for inner in &lowered.inner_classes {
-                    let inner_rb_path = PathBuf::from("test")
-                        .join(format!("{}_inner.rb", test_file_stem(inner.name.0.as_str())));
+                    let inner_stem = format!("{}_inner.rb", test_file_stem(inner.name.0.as_str()));
+                    let inner_rbs_path = PathBuf::from("test").join(&inner_stem);
+                    // Emit the spliced inner class relative to the test file's actual directory
+                    // (`test/models/`, `test/controllers/`, …) so `__dir__` / `SOURCE_FILE_PATH`
+                    // expansions inside spliced test helpers resolve from the enclosing test file.
+                    let inner_rb_path = test_rb_path
+                        .parent()
+                        .unwrap_or(std::path::Path::new("test"))
+                        .join(&inner_stem);
                     let inner_emitted = library::emit_library_class_decl_with_synthesized_in(
                         inner,
                         app,
                         classes_for_inner,
-                        inner_rb_path.clone(),
+                        inner_rb_path,
                         &fixture_siblings,
                     );
                     let stripped = strip_require_headers(&inner_emitted.content);
@@ -2398,7 +2451,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                     // the stand-in's `[]` itself and mis-compiles the
                     // heterogeneous `Integer | String` return as one C
                     // type (matz/spinel#1255).
-                    files.push(library::emit_rbs_sidecar(inner, app, &inner_rb_path));
+                    files.push(library::emit_rbs_sidecar(inner, app, &inner_rbs_path));
                 }
                 // `Bid.prepend(BidHooks)` from the test class body, after
                 // the modules it names: the model keeps them for the run,
@@ -2836,6 +2889,10 @@ fn render_autorun_shim(
     }
     writeln!(s, "__failed = 0").unwrap();
     writeln!(s, "__skipped = 0").unwrap();
+    if cruby && transactional {
+        writeln!(s, "__fixtures_dirty = true").unwrap();
+        writeln!(s, "__last_clean_write_epoch = nil").unwrap();
+    }
     for tm in &test_methods {
         // Zero-arg `.new` — mirrors Crystal's `@type.new.test_X` shape.
         // Spinel doesn't propagate inherited `Minitest::Test#
@@ -2917,11 +2974,25 @@ fn render_autorun_shim(
             writeln!(s, "}}").unwrap();
             writeln!(s, "begin").unwrap();
             if !reset_lines.is_empty() {
-                writeln!(s, "  FixtureLoader.with_foreign_keys_deferred do").unwrap();
-                for line in reset_lines {
-                    writeln!(s, "    {line}").unwrap();
+                if transactional {
+                    writeln!(s, "  if __fixtures_dirty || (!__last_clean_write_epoch.nil? && defined?(Db) && Db.respond_to?(:_non_txn_write_epoch) && Db._non_txn_write_epoch != __last_clean_write_epoch)").unwrap();
+                    writeln!(s, "    FixtureLoader.with_foreign_keys_deferred do").unwrap();
+                    for line in reset_lines {
+                        writeln!(s, "      {line}").unwrap();
+                    }
+                    writeln!(s, "    end").unwrap();
+                    writeln!(s, "    __fixtures_dirty = false").unwrap();
+                    writeln!(s, "    __last_clean_write_epoch = (defined?(Db) && Db.respond_to?(:_non_txn_write_epoch)) ? Db._non_txn_write_epoch : nil").unwrap();
+                    writeln!(s, "  elsif defined?(FixtureLoader) && FixtureLoader.respond_to?(:clear_caches!)").unwrap();
+                    writeln!(s, "    FixtureLoader.clear_caches!").unwrap();
+                    writeln!(s, "  end").unwrap();
+                } else {
+                    writeln!(s, "  FixtureLoader.with_foreign_keys_deferred do").unwrap();
+                    for line in reset_lines {
+                        writeln!(s, "    {line}").unwrap();
+                    }
+                    writeln!(s, "  end").unwrap();
                 }
-                writeln!(s, "  end").unwrap();
             }
             writeln!(s, "  if __t.respond_to?(:__rh_run_with)").unwrap();
             writeln!(s, "    __t.__rh_run_with(&__run_one)").unwrap();
@@ -2955,6 +3026,12 @@ fn render_autorun_shim(
             writeln!(s, "    puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
             write_failure_origin(&mut s);
             writeln!(s, "  end").unwrap();
+            if transactional {
+                writeln!(s, "ensure").unwrap();
+                writeln!(s, "  if !__ran_txn || !__t.class.use_transactional_tests || (__t.respond_to?(:run) && defined?(TestBase) && __t.method(:run).owner != TestBase) || (!__last_clean_write_epoch.nil? && defined?(Db) && Db.respond_to?(:_non_txn_write_epoch) && Db._non_txn_write_epoch != __last_clean_write_epoch) || (defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?)").unwrap();
+                writeln!(s, "    __fixtures_dirty = true").unwrap();
+                writeln!(s, "  end").unwrap();
+            }
             writeln!(s, "end").unwrap();
         } else {
             if transactional {
@@ -3222,6 +3299,7 @@ fn fixture_file_stem(class_name: &str) -> String {
 fn render_test_helper(
     fixture_lcs: &[LibraryClass],
     truncate_lines: &[String],
+    helper_ivars: &[String],
     cruby: bool,
 ) -> String {
     // (1) The require chain. The source list is a hand-maintained
@@ -3408,6 +3486,13 @@ end
                 .unwrap();
             }
             out.push_str("end\n");
+        }
+        if !helper_ivars.is_empty() {
+            out.push_str("\nif defined?(ActionView::TestCase)\n  ActionView::TestCase.instance_variable_set(:@__rh_helper_ivars, {\n");
+            for name in helper_ivars {
+                writeln!(out, "    {name:?}.to_sym => true,").unwrap();
+            }
+            out.push_str("  }.freeze)\nend\n");
         }
     }
     out

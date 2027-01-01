@@ -60,6 +60,16 @@ fn an_app_that_names_no_solid_queue_class_keeps_the_stand_in() {
 }
 
 #[test]
+fn jobs_that_only_the_process_holds_are_said_to_be() {
+    let warned = |job: &str| {
+        let diags = emit_and_run::real_blog().write("app/jobs/hello_job.rb", job).ingest_diagnostics();
+        diags.iter().any(|d| d.to_string().contains("a restart loses them"))
+    };
+    assert!(warned("class HelloJob < ApplicationJob\n  def perform\n  end\nend\n"));
+    assert!(!warned("class HelloJob < ApplicationJob\n  self.queue_adapter = :inline\n\n  def perform\n  end\nend\n"));
+}
+
+#[test]
 fn application_jobs_own_adapter_carries_the_models() {
     let errors = solid_queue_worker::app()
         .edit(

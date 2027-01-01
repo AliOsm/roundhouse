@@ -1760,7 +1760,7 @@ fn strip_nullable(ty: Option<&Ty>) -> Option<Ty> {
 /// Not every value: a String or an Integer needs no conversion, and would pay for the call.
 fn str_differs_from_to_s(e: &Expr) -> bool {
     fn may_differ(ty: &Ty) -> bool {
-        match ty {
+        match crate::emit::shared::gradual_bound(ty) {
             Ty::Bool | Ty::Nil | Ty::Untyped | Ty::Var { .. } => true,
             Ty::Union { variants } => variants.iter().any(may_differ),
             _ => false,

@@ -260,7 +260,7 @@ puts "ALL OK"
 "##,
             bodies = rails_bodies(),
         ))
-        .assert_passes();
+        .assert_runs_reporting("jbuilder ");
 }
 
 /// A path with two interpolations whose class has no partial raises `ActionView::MissingTemplate` with
@@ -282,7 +282,7 @@ raise "key_after_literal: #{{error.inspect}}" unless error && error[1].include?(
 puts "ALL OK"
 "##
         ))
-        .assert_passes();
+        .assert_runs_reporting("jbuilder ");
 }
 
 /// The Rails side of `RAILS`: the oracle renders `ACTIONS` and

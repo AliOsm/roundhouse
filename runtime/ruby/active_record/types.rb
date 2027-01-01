@@ -58,5 +58,15 @@ module ActiveRecord
         cast(value)
       end
     end
+
+    class DateTime
+      def cast(value)
+        ActiveSupport.cast_datetime(value)
+      end
+
+      def deserialize(value)
+        cast(value)
+      end
+    end
   end
 end

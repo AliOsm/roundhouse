@@ -136,14 +136,14 @@ fn a_strict_target_refuses_a_yaml_or_typed_serialize() {
     }
 }
 
-/// What these coders do not model stays reported: a `type:` other than Array or Hash, a `type:` over an app's coder, a
+/// What these coders do not model stays reported: a `type:` other than Array or Hash (over YAML or an app's coder), a
 /// `default:` over a stdlib coder, a bare positional `YAML`, and a bare `YAML`, `Psych`, `Array` or `Hash` the model
 /// shadows with a constant of its own (Ruby reads `coder: YAML` after `YAML = Args` as `Args`).
 #[test]
 fn an_unmodelled_yaml_or_typed_serialize_stays_reported() {
     for decl in [
         "serialize :options, type: OpenStruct, coder: YAML",
-        "serialize :options, type: Array, coder: Args",
+        "serialize :options, type: OpenStruct, coder: Args",
         "serialize :options, coder: YAML, default: []",
         "serialize :options, type: Array, coder: JSON, default: [1]",
         "serialize :options, YAML",

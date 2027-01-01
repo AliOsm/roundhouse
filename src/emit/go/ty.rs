@@ -34,7 +34,7 @@ pub fn go_zero_value(ty_str: &str) -> &'static str {
 }
 
 pub fn go_ty_stub(ty: Option<&Ty>) -> String {
-    match ty {
+    match ty.map(crate::emit::shared::gradual_bound) {
         Some(ty) if ty.is_stringish() => "string".to_string(),
         Some(Ty::Int) => "int64".to_string(),
         Some(Ty::Float) => "float64".to_string(),
@@ -65,6 +65,7 @@ pub fn go_ty_stub(ty: Option<&Ty>) -> String {
         // above, the permissive stub renderer must not absorb it into
         // `interface{}` — that would hide a defect behind a
         // valid-looking stub.
+        Some(Ty::TypeParam { .. }) => crate::emit::diagnostics::unsupported_type_param("go"),
         Some(Ty::SelfInstance) => {
             crate::emit::diagnostics::unsupported_self_instance_ty("go")
         }
@@ -136,7 +137,7 @@ pub fn go_ty_stub(ty: Option<&Ty>) -> String {
 /// used by `src/emit/go.rs::emit_method` for the runtime-extraction
 /// pipeline.
 pub fn go_ty(ty: &Ty) -> String {
-    match ty {
+    match crate::emit::shared::gradual_bound(ty) {
         Ty::Int => "int64".to_string(),
         Ty::Float => "float64".to_string(),
         Ty::Bool => "bool".to_string(),
@@ -151,6 +152,7 @@ pub fn go_ty(ty: &Ty) -> String {
         // A self type the analyzer should have substituted with the
         // receiving class (see `Ty::SelfInstance`). Reaching here is a
         // defect: report, never guess a struct.
+        Ty::TypeParam { .. } => crate::emit::diagnostics::unsupported_type_param("go"),
         Ty::SelfInstance => {
             return crate::emit::diagnostics::unsupported_self_instance_ty("go");
         }

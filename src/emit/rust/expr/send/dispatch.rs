@@ -266,7 +266,9 @@ pub(super) fn dispatch_method_by_recv_ty(
     // before the per-method bridge appends `.<rust_method>(...)`.
     // Mirrors the bare-var clone-suppression path too.
     let raw_recv_s = super::super::emit_send_recv(recv);
-    let args_s: Vec<String> = args.iter().map(emit_expr).collect();
+    // A non-matching bridge falls through to typed argument rendering.
+    // Avoid declaring locals in an argument we are going to discard.
+    let args_s = std::cell::LazyCell::new(|| args.iter().map(emit_expr).collect::<Vec<_>>());
     // Peel `Union<T, Nil>` to `T` for dispatch. The body-typer reports
     // Ruby's nil-on-miss shape but rust emits panic-on-miss, so the
     // runtime value really is `T`. Matching `Some(Ty::Str)` directly
@@ -339,6 +341,11 @@ pub(super) fn dispatch_method_by_recv_ty(
         .filter(|t| super::super::super::ty::rust_ty(t) == "serde_json::Value")
         .filter(|_| recv_ty.is_some_and(|t| super::super::super::ty::rust_ty(t) != "serde_json::Value"));
     let recv_ty = if bound_value_ty.is_some() { bound_value_ty.as_ref() } else { recv_ty };
+    // nil.dup and nil.clone return nil. Copy the receiver before array
+    // operations unwrap it. A narrowed read already emits the inner value.
+    if matches!(recv_ty, Some(Ty::Array { .. })) && matches!(method, "dup" | "clone") && args.is_empty() {
+        return Some(format!("{raw_recv_s}.clone()"));
+    }
     // A record's reader typed `String | nil` (a nullable string column,
     // `article.title`) returns `Option<String>`. The String methods nil
     // has no answer for read the value, and a nil column panics, where
@@ -514,6 +521,18 @@ pub(super) fn dispatch_method_by_recv_ty(
             "to_s" if args.is_empty() => Some(ruby_to_s_emit(recv, &recv_s, false)),
             _ => None,
         },
+        // A nilable pair is an Option, but a union of multiple container
+        // types shares one JSON representation. Only bridge operations
+        // that are defined on every member of that union.
+        Some(ty @ Ty::Union { variants })
+            if args.is_empty()
+                && matches!(method, "length" | "size" | "empty?")
+                && super::super::super::ty::rust_value_shaped(ty)
+                && variants.iter().all(|t| matches!(t, Ty::Str | Ty::Array { .. } | Ty::Hash { .. })) =>
+        {
+            let op = if method == "empty?" { "is_empty" } else { "length" };
+            Some(format!("crate::param_value::{op}(&({recv_s}))"))
+        }
         // Heterogeneous unions / ParamValue / Var that rust-emit as
         // Value (e.g. `optional_value_attr`'s column union). Fully-
         // qualified so files that don't `use RubyToS` still compile
@@ -527,12 +546,14 @@ pub(super) fn dispatch_method_by_recv_ty(
             )),
             _ => None,
         },
-        Some(Ty::Hash { .. }) => match method {
+        Some(Ty::Hash { key, .. }) => match method {
             // `key?` / `has_key?` / `include?` all probe key presence.
             "key?" | "has_key?" | "include?" if args.len() == 1 => {
-                // Not the argument as emitted: `name.to_s` emits an owned String, and contains_key takes a borrow, as `delete` below does.
-                let owned_str = matches!(args[0].ty, Some(Ty::Str | Ty::Sym)) && args_s[0].ends_with(".to_string()");
-                let key = if owned_str { format!("&*({})", args_s[0]) } else { args_s[0].clone() };
+                // A loop key can be borrowed or owned when another use stores it.
+                // Reborrow either form, including a clone emitted for a repeated use.
+                let borrow = (key.is_stringish() && matches!(&*args[0].node, ExprNode::Var { .. }))
+                    || (matches!(args[0].ty, Some(Ty::Str | Ty::Sym)) && args_s[0].ends_with(".to_string()"));
+                let key = if borrow { format!("&*({})", args_s[0]) } else { args_s[0].clone() };
                 Some(format!("{recv_s}.contains_key({key})"))
             }
             "empty?" if args.is_empty() => Some(format!("{recv_s}.is_empty()")),

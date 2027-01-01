@@ -45,11 +45,9 @@ pub fn is_active() -> bool {
 /// Probe with the same strict/survey parsing semantics, without publishing
 /// duplicate errors. Preserve all entries recorded before the probe.
 pub(super) fn without_recording<T>(f: impl FnOnce() -> T) -> T {
-    let length = SURVEY_STATE.with(|s| s.borrow().as_ref().map(Vec::len));
+    let recorded = mark();
     let result = f();
-    if let Some(length) = length {
-        SURVEY_STATE.with(|s| s.borrow_mut().as_mut().unwrap().truncate(length));
-    }
+    rewind(recorded);
     result
 }
 
@@ -59,6 +57,13 @@ pub(super) fn surveying<T>(f: impl FnOnce() -> T) -> T {
     let result = f();
     SURVEY_STATE.with(|s| *s.borrow_mut() = saved);
     result
+}
+
+/// What `f` records whether or not survey mode is on, for the caller to report.
+pub(crate) fn gaps_of<T>(f: impl FnOnce() -> T) -> (T, Vec<IngestError>) {
+    let saved = SURVEY_STATE.with(|s| s.borrow_mut().replace(Vec::new()));
+    let result = f();
+    (result, SURVEY_STATE.with(|s| std::mem::replace(&mut *s.borrow_mut(), saved)).unwrap_or_default())
 }
 
 /// Run `f` with survey mode temporarily off so `ingest_expr` fails closed
@@ -76,7 +81,7 @@ pub(super) fn strictly<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// How many errors are recorded so far, for `rewind`.
-pub(super) fn mark() -> Option<usize> {
+pub(crate) fn mark() -> Option<usize> {
     SURVEY_STATE.with(|s| s.borrow().as_ref().map(Vec::len))
 }
 
@@ -87,7 +92,7 @@ pub(super) fn first_since(mark: Option<usize>) -> Option<String> {
 }
 
 /// Forget what was recorded since `mark`: an ingest pass that is run again.
-pub(super) fn rewind(mark: Option<usize>) {
+pub(crate) fn rewind(mark: Option<usize>) {
     if let Some(length) = mark {
         SURVEY_STATE.with(|s| s.borrow_mut().as_mut().map(|buf| buf.truncate(length)));
     }

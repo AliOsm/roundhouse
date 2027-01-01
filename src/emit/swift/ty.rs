@@ -14,7 +14,7 @@
 use crate::ty::{FnTy, Ty};
 
 pub fn swift_ty(t: &Ty) -> String {
-    match t {
+    match crate::emit::shared::gradual_bound(t) {
         Ty::Int => "Int".to_string(),
         Ty::Float => "Double".to_string(),
         Ty::Bool => "Bool".to_string(),
@@ -41,6 +41,7 @@ pub fn swift_ty(t: &Ty) -> String {
         // A self type the analyzer should have substituted with
         // the receiving class (see `Ty::SelfInstance`). Reaching
         // here is a defect: report, never guess a class.
+        Ty::TypeParam { .. } => crate::emit::diagnostics::unsupported_type_param("swift"),
         Ty::SelfInstance => {
             return crate::emit::diagnostics::unsupported_self_instance_ty("swift");
         }

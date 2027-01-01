@@ -1,0 +1,676 @@
+//! Exercise the same analyzed application trees that a provider receives.
+use roundhouse::{
+    App, Ty,
+    dialect::MethodDef,
+    expr::{Expr, ExprNode as N},
+    ingest::ingest_app_from_tree,
+    lower::relation_api::RelationApi,
+    project::BuildTarget,
+    rbs::print_ty,
+    session::analyze_and_lower_for,
+};
+
+fn api() -> RelationApi {
+    RelationApi::parse(include_str!("../runtime/contracts/active_record.rbs")).unwrap()
+}
+
+fn analyze(article: &str, service: &str) -> App {
+    analyze_with_action(article, service, "")
+}
+
+fn analyze_with_action(article: &str, service: &str, action: &str) -> App {
+    analyze_app(article, service, action, "")
+}
+
+fn analyze_app(article: &str, service: &str, action: &str, parent: &str) -> App {
+    let base = format!(
+        "class ApplicationRecord < ActiveRecord::Base\n self.abstract_class = true\n{parent}\nend"
+    );
+    let source = format!("class Article < ApplicationRecord\n{article}\nend");
+    let files = [
+        (
+            "db/schema.rb",
+            r#"ActiveRecord::Schema[8.1].define(version: 1) do
+          create_table "articles" do |t|
+            t.boolean "lol", null: false, default: false
+            t.integer "group_id"
+          end
+        end"#,
+        ),
+        ("app/models/application_record.rb", base.as_str()),
+        ("app/models/article.rb", &source),
+        ("app/models/article_filter.rb", service),
+        ("app/controllers/articles_controller.rb", action),
+    ];
+    let mut app = ingest_app_from_tree(
+        files.into_iter().map(|(p, s)| (p.into(), s.as_bytes().to_vec())).collect(),
+    )
+    .unwrap();
+    // Ordinary target diagnostics remain in force. Only exercise the opt-in IR here.
+    let _ = analyze_and_lower_for(&mut app, BuildTarget::Rust);
+    app
+}
+
+fn article(app: &App) -> &roundhouse::dialect::Model {
+    app.models.iter().find(|m| m.name.0.as_str() == "Article").unwrap()
+}
+
+fn method<'a>(app: &'a App, name: &str) -> &'a MethodDef {
+    article(app).methods().find(|m| m.name.as_str() == name).unwrap()
+}
+
+const ROWS: &str = "ActiveRecord::Relation[Article]";
+
+fn send<'a>(e: &'a Expr, name: &str, ty: &str) -> &'a Expr {
+    let N::Send { recv: Some(recv), method, .. } = &*e.node else {
+        panic!("expected {name}, got {:?}", e.node.kind_str())
+    };
+    assert_eq!(method.as_str(), name);
+    assert_eq!(print_ty(e.ty.as_ref().unwrap()), ty);
+    recv
+}
+
+#[test]
+fn scope_and_chain_preserve_the_model_arguments_and_receiver() {
+    let app = analyze(
+        r#"
+      scope :lol, -> { where(lol: true) }
+      scope :active, -> { where.not(group_id: nil) }
+      def get_first(id_or_ids)
+        Article.lol.where(id: id_or_ids).where.not(id: self.id).first
+      end
+    "#,
+        "",
+    );
+    let api = api();
+    let model = article(&app);
+    assert_eq!(model.scopes().count(), 2);
+    for scope in model.scopes() {
+        let bound = api.lower_scope(&app, model, scope).unwrap();
+        let name = if scope.name.as_str() == "lol" { "where" } else { "where_not" };
+        let base = send(&bound.body, name, ROWS);
+        assert!(matches!(&*base.node, N::Const { path } if *path == model.name.const_path()));
+    }
+    let source = method(&app, "get_first");
+    let bound = api.lower_method(&app, &article(&app).name, source).unwrap();
+    let excluded = send(&bound.body, "first", "Article?");
+    let filtered = send(excluded, "where_not", ROWS);
+    let scope = send(filtered, "where", ROWS);
+    let base = send(scope, "lol", ROWS);
+    assert!(matches!(&*base.node, N::Const { path } if *path == model.name.const_path()));
+    let original = send(&source.body, "first", "Article?");
+    let original_marker = send(original, "not", "Relation[Article]");
+    let original_filter = send(original_marker, "where", "Relation[Article]");
+    for (before, after) in [(original, excluded), (original_filter, filtered)] {
+        let (N::Send { args: a, .. }, N::Send { args: b, .. }) = (&*before.node, &*after.node)
+        else {
+            unreachable!()
+        };
+        assert_eq!(a, b);
+    }
+}
+
+#[test]
+fn conditional_reassignment_and_helper_returns_stay_lazy() {
+    let app = analyze(
+        r#"
+      def enabled
+        Article.where(lol: true)
+      end
+      def filtered(group)
+        rows = enabled
+        rows = rows.where(group_id: group) if group
+        rows
+      end
+      def query(group)
+        filtered(group).first
+      end
+    "#,
+        "",
+    );
+    let api = api();
+    let filtered = api.lower_method(&app, &article(&app).name, method(&app, "filtered")).unwrap();
+    let N::Seq { exprs } = &*filtered.body.node else { panic!() };
+    assert_eq!(print_ty(filtered.body.ty.as_ref().unwrap()), ROWS);
+    assert_eq!(exprs.len(), 3);
+    assert!(matches!(&*exprs[1].node, N::If { .. }));
+    let mut calls = vec![];
+    fn collect(e: &Expr, calls: &mut Vec<String>) {
+        if let N::Send { method, .. } = &*e.node {
+            calls.push(method.as_str().to_owned());
+        }
+        if matches!(&*e.node, N::Assign { .. } | N::Send { .. })
+            || matches!(&*e.node,N::Var{name,..} if name.as_str()=="rows")
+        {
+            assert_eq!(print_ty(e.ty.as_ref().unwrap()), ROWS);
+        }
+        e.node.for_each_child(&mut |c| collect(c, calls));
+    }
+    collect(&filtered.body, &mut calls);
+    assert_eq!(calls, ["enabled", "where"]);
+    let query = api.lower_method(&app, &article(&app).name, method(&app, "query")).unwrap();
+    let helper = send(&query.body, "first", "Article?");
+    assert_eq!(print_ty(helper.ty.as_ref().unwrap()), ROWS);
+}
+
+#[test]
+fn service_state_and_the_service_method_named_all_keep_their_owners() {
+    let app = analyze(
+        r#"
+      def query
+        filters = ArticleFilter.new
+        filters.enabled
+        filters.all.first
+      end
+    "#,
+        r#"
+      class ArticleFilter
+        def initialize
+          @rows = Article.all
+        end
+        def enabled
+          @rows = @rows.where(lol: true)
+          self
+        end
+        def all
+          @rows
+        end
+      end
+    "#,
+    );
+    let api = api();
+    let service =
+        app.library_classes.iter().find(|c| c.name.0.as_str() == "ArticleFilter").unwrap();
+    let lower = |name| {
+        api.lower_method(
+            &app,
+            &service.name,
+            service.methods().find(|m| m.name.as_str() == name).unwrap(),
+        )
+        .unwrap()
+        .body
+    };
+    let init = lower("initialize");
+    let N::Assign { value, .. } = &*init.node else { panic!() };
+    send(value, "all", ROWS);
+    let enabled = lower("enabled");
+    let N::Seq { exprs } = &*enabled.node else { panic!() };
+    let N::Assign { value, .. } = &*exprs[0].node else { panic!() };
+    let rows = send(value, "where", ROWS);
+    assert!(matches!(&*rows.node, N::Ivar { .. }));
+    assert_eq!(rows.ty, lower("all").ty);
+    assert_eq!(print_ty(rows.ty.as_ref().unwrap()), ROWS);
+    let query = api.lower_method(&app, &article(&app).name, method(&app, "query")).unwrap();
+    let N::Seq { exprs } = &*query.body.node else { panic!() };
+    let filters = send(send(exprs.last().unwrap(), "first", "Article?"), "all", ROWS);
+    assert_eq!(print_ty(filters.ty.as_ref().unwrap()), "ArticleFilter");
+}
+
+#[test]
+fn unsupported_links_fail_without_rewriting_arrays_or_nullable_state() {
+    let app = analyze(
+        r#"
+      def ordinary
+        [1, 2].first
+      end
+      def ordered
+        Article.where(lol: true).order(:id, :lol).first
+      end
+      def initialize_rows
+        @rows = Article.all
+      end
+      def filter
+        @rows.where(lol: true)
+      end
+    "#,
+        "",
+    );
+    let api = api();
+    let ordinary = method(&app, "ordinary");
+    assert_eq!(api.lower_method(&app, &article(&app).name, ordinary).unwrap().body, ordinary.body);
+    for (name, reason) in [("ordered", "order"), ("filter", "where")] {
+        let source = method(&app, name);
+        assert_eq!(
+            api.lower_method(&app, &article(&app).name, source).unwrap_err().as_str(),
+            reason
+        );
+    }
+    assert!(matches!(&method(&app, "filter").body.ty, Some(Ty::Relation { .. })));
+}
+
+#[test]
+fn implicit_and_explicit_class_receivers_follow_the_same_contract() {
+    let app = analyze(
+        r#"
+      scope :recent, -> { order(:id).where(lol: true) }
+      scope :old, -> { self.limit(3) }
+      def self.drafts
+        where.not(lol: true)
+      end
+      def self.by_rank
+        self.where("group_id = ?", 3)
+      end
+      def self.restricted
+        order(:id)
+      end
+    "#,
+        "",
+    );
+    let api = api();
+    let model = article(&app);
+    assert_eq!(model.scopes().count(), 2);
+    for scope in model.scopes() {
+        let bound = api.lower_scope(&app, model, scope).unwrap();
+        let base = if scope.name.as_str() == "recent" {
+            send(send(&bound.body, "where", ROWS), "order", ROWS)
+        } else {
+            send(&bound.body, "limit", ROWS)
+        };
+        assert!(matches!(&*base.node,N::Const{path} if *path==model.name.const_path()));
+    }
+    let lower = |name| api.lower_method(&app, &model.name, method(&app, name));
+    send(&lower("restricted").unwrap().body, "order", ROWS);
+    for (name, expected) in [("drafts", "where_not"), ("by_rank", "where_sql")] {
+        let bound = lower(name).unwrap();
+        let base = send(&bound.body, expected, ROWS);
+        assert!(matches!(&*base.node,N::Const{path} if *path==model.name.const_path()));
+        if name == "by_rank" {
+            let N::Send { args, .. } = &*bound.body.node else { panic!() };
+            assert!(matches!(&*args[1].node, N::Array{elements,..} if elements.len()==1));
+        }
+    }
+}
+
+#[test]
+fn optional_and_nested_relations_keep_their_shape_across_the_signature() {
+    let app = analyze("def rows; Article.all; end", "");
+    let model = article(&app);
+    let mut source = method(&app, "rows").clone();
+    let rows = Ty::Relation { of: model.name.clone() };
+    let optional = Ty::Union { variants: vec![rows, Ty::Nil].into() };
+    let nested = Ty::Array { elem: optional.clone().into() };
+    source.signature =
+        Some(roundhouse::lower::typing::fn_sig(vec![("rows".into(), nested)], optional));
+    let bound = api().lower_method(&app, &model.name, &source).unwrap();
+    let Some(Ty::Fn(sig)) = bound.signature else { panic!() };
+    assert_eq!(print_ty(&sig.ret), format!("{ROWS}?"));
+    assert_eq!(print_ty(&sig.params[0].ty), format!("Array[{ROWS}?]"));
+}
+
+#[test]
+fn a_model_override_is_not_a_query_forward_or_a_dotted_marker() {
+    let app = analyze(
+        r#"
+      def self.where
+        Article.all
+      end
+      def self.call_override
+        Article.where
+      end
+      def self.exclude
+        Article.where.not(lol: false)
+      end
+    "#,
+        "",
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    let body = lower("call_override").unwrap().body;
+    assert!(
+        matches!(&*body.node,N::Send{method,args,..} if method.as_str()=="where" && args.is_empty())
+    );
+    assert!(lower("exclude").is_err());
+}
+
+#[test]
+fn the_class_does_not_forward_every_relation_method() {
+    let app = analyze("def bad; Article.to_a; end\n def good; Article.all.to_a; end", "");
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    assert_eq!(lower("bad").unwrap_err().as_str(), "to_a");
+    let good = lower("good").unwrap();
+    send(send(&good.body, "to_a", "Array[Article]"), "all", ROWS);
+}
+
+#[test]
+fn a_sequence_receiver_uses_its_last_value_without_repeating_the_assignment() {
+    let app = analyze(
+        r#"
+      def read
+        (rows = Article.all; rows).where("id = ?", 1)
+      end
+      def unsupported
+        (rows = Article.all; rows).order(:id, :lol)
+      end
+    "#,
+        "",
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    let read = lower("read").unwrap();
+    let sequence = send(&read.body, "where_sql", ROWS);
+    assert!(matches!(&*sequence.node,N::Seq{exprs} if exprs.len()==2));
+    assert_eq!(print_ty(sequence.ty.as_ref().unwrap()), ROWS);
+    assert_eq!(lower("unsupported").unwrap_err().as_str(), "order");
+}
+
+#[test]
+fn controller_filters_keep_the_request_and_the_lazy_receiver() {
+    let app = analyze_with_action(
+        "",
+        "",
+        r#"
+      class ArticlesController < ActionController::Base
+        def index
+          category = params[:category]
+          rows = Article.where(lol: true)
+          rows = rows.where.not(group_id: category) if category
+          @article = rows.first
+        end
+      end
+    "#,
+    );
+    let source = &app
+        .controllers
+        .iter()
+        .flat_map(|c| c.actions())
+        .find(|a| a.name.as_str() == "index")
+        .unwrap()
+        .body;
+    let original = source.clone();
+    let prepared = api().lower_action(&app, source).unwrap();
+    let N::Seq { exprs } = &*prepared.node else { panic!() };
+    let N::Seq { exprs: before } = &*original.node else { panic!() };
+    assert_eq!(exprs[0], before[0]);
+    let N::If { then_branch, .. } = &*exprs[2].node else { panic!() };
+    let N::Assign { value, .. } = &*then_branch.node else { panic!() };
+    let refined = send(value, "where_not", ROWS);
+    assert_eq!(print_ty(refined.ty.as_ref().unwrap()), ROWS);
+    let N::Assign { value, .. } = &*exprs[3].node else { panic!() };
+    let rows = send(value, "first", "Article?");
+    assert_eq!(print_ty(rows.ty.as_ref().unwrap()), ROWS);
+    assert_eq!(source, &original);
+}
+
+#[test]
+fn parameter_defaults_are_prepared_on_the_copy_and_checked_before_the_body() {
+    let app = analyze(
+        r#"
+      def read(row = Article.where("id = ?", 1).first); row; end
+      def ordered(row: Article.order(:id).second); row; end
+      def bad(row: Article.order(:id, :lol)); row; end
+      scope :lookup, ->(rows = where("id = ? AND title = ?", 1, "O'Hare")) { rows }
+      scope :bad_lookup, ->(rows = Article.order(:id, :lol)) { rows }
+    "#,
+        "",
+    );
+    let api = api();
+    let m = article(&app);
+    let source = method(&app, "read");
+    let prepared = api.lower_method(&app, &m.name, source).unwrap();
+    let row = prepared.params[0].default.as_ref().unwrap();
+    send(send(row, "first", "Article?"), "where_sql", ROWS);
+    let original = source.params[0].default.as_ref().unwrap();
+    send(send(original, "first", "Article?"), "where", "Relation[Article]");
+    let ordered = api.lower_method(&app, &m.name, method(&app, "ordered")).unwrap();
+    let default = ordered.params[0].default.as_ref().unwrap();
+    send(send(default, "second", "Article?"), "order", ROWS);
+    assert_eq!(api.lower_method(&app, &m.name, method(&app, "bad")).unwrap_err().as_str(), "order");
+    assert_eq!(m.scopes().count(), 2);
+    for s in m.scopes() {
+        let bound = api.lower_scope(&app, m, s);
+        if s.name.as_str() == "lookup" {
+            send(bound.unwrap().params[0].default.as_ref().unwrap(), "where_sql", ROWS);
+        } else {
+            assert_eq!(bound.unwrap_err().as_str(), "order");
+        }
+    }
+}
+
+#[test]
+fn inherited_overrides_keep_their_ownership_including_dotted_markers() {
+    let app = analyze_app(
+        r#"
+      def self.explicit; Article.where("id = ?", 1); end
+      def self.implicit; where("id = ?", 1); end
+      def self.exclude; Article.where.not(id: 1); end
+      def self.custom; Article.order(:id); end
+    "#,
+        "",
+        "",
+        r#"
+      def self.where(*args); Article.all; end
+      scope :order, ->(key) { all }
+    "#,
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    for (name, expected) in [("explicit", "where"), ("implicit", "where"), ("custom", "order")] {
+        let bound = lower(name).unwrap();
+        assert!(matches!(&*bound.body.node,N::Send {method, ..} if method.as_str() == expected));
+    }
+    assert!(lower("exclude").is_err());
+}
+
+#[test]
+fn class_objects_are_distinct_from_instances_and_ambiguous_classes() {
+    let app = analyze(
+        r#"
+      RECORD = Article.new
+      def record; RECORD.where("id = ?", 1); end
+      def nullable(flag); klass = flag ? Article : nil; klass.where(id: 1); end
+      def local; klass = Article; klass.where("id = ?", 1); end
+      def absolute; ::Article.where("id = ?", 1); end
+      def instance; Article.new.where("id = ?", 1); end
+      def ambiguous(flag); (flag ? Article : Comment).where("id = ?", 1); end
+    "#,
+        "class Comment < ApplicationRecord; end",
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    let local = lower("local").unwrap();
+    let N::Seq { exprs } = &*local.body.node else { panic!() };
+    assert!(matches!(&*send(&exprs[1], "where_sql", ROWS).node, N::Var { .. }));
+    send(&lower("absolute").unwrap().body, "where_sql", ROWS);
+    assert!(
+        matches!(&*lower("instance").unwrap().body.node,N::Send{method,..} if method.as_str()=="where")
+    );
+    assert!(
+        matches!(&*lower("record").unwrap().body.node, N::Send {method, ..} if method.as_str() == "where")
+    );
+    assert_eq!(lower("nullable").unwrap_err().as_str(), "where");
+    assert_eq!(lower("ambiguous").unwrap_err().as_str(), "where");
+}
+
+#[test]
+fn eval_and_exec_rebind_only_the_block_and_preserve_explicit_constants() {
+    let app = analyze(
+        r#"
+      def self.read
+        Comment.instance_exec(where(id: 1)) { Article.where(id: 1); where(id: 1).first }
+      end
+      def self.other; Comment.class_eval { self.where.not(id: 1) }; end
+      def self.unknown(obj); obj.instance_eval { where(id: 1) }; end
+    "#,
+        "class Comment < ApplicationRecord; end",
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    let read = lower("read").unwrap();
+    assert_eq!(print_ty(read.body.ty.as_ref().unwrap()), "Comment?");
+    let N::Send { args, block: Some(block), .. } = &*read.body.node else { panic!() };
+    send(&args[0], "where", ROWS);
+    let N::Lambda { body, .. } = &*block.node else { panic!() };
+    let N::Seq { exprs } = &*body.node else { panic!() };
+    send(&exprs[0], "where", ROWS);
+    let comments = "ActiveRecord::Relation[Comment]";
+    let base = send(send(&exprs[1], "first", "Comment?"), "where", comments);
+    assert!(matches!(&*base.node,N::Const{path} if path[0].as_str()=="Comment"));
+    let other = lower("other").unwrap();
+    let N::Send { block: Some(block), .. } = &*other.body.node else { panic!() };
+    let N::Lambda { body, .. } = &*block.node else { panic!() };
+    send(body, "where_not", comments);
+    assert_eq!(lower("unknown").unwrap_err().as_str(), "where");
+}
+
+#[test]
+fn application_eval_overrides_keep_the_lexical_model_on_the_correct_side() {
+    let app = analyze(
+        r#"
+      def self.via_instance; Runner.new.instance_exec { where("id = ?", 1) }; end
+      def self.via_class; Runner.class_eval { where("id = ?", 1) }; end
+      def self.builtin; Runner.instance_exec { where(id: 1) }; end
+    "#,
+        r#"
+      class Runner
+        def instance_exec; yield; end
+        def self.class_eval; yield; end
+      end
+    "#,
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    for name in ["via_instance", "via_class"] {
+        let prepared = lower(name).unwrap();
+        let N::Send { block: Some(block), .. } = &*prepared.body.node else { panic!() };
+        let N::Lambda { body, .. } = &*block.node else { panic!() };
+        let base = send(body, "where_sql", ROWS);
+        assert!(
+            matches!(&*base.node, N::Const { path } if *path == article(&app).name.const_path())
+        );
+    }
+    assert_eq!(lower("builtin").unwrap_err().as_str(), "where");
+}
+
+#[test]
+fn an_untyped_scope_default_respects_a_class_side_eval_override() {
+    let app = analyze(
+        r#"scope :active, ->(rows = Comment.class_eval { where("id = ?", 1) }) { rows }"#,
+        "class Comment < ApplicationRecord; def self.class_eval; yield; end; end",
+    );
+    let model = article(&app);
+    let scope = api().lower_scope(&app, model, model.scopes().next().unwrap()).unwrap();
+    let default = scope.params[0].default.as_ref().unwrap();
+    let N::Send { block: Some(block), .. } = &*default.node else { panic!() };
+    let N::Lambda { body, .. } = &*block.node else { panic!() };
+    let base = send(body, "where_sql", ROWS);
+    assert!(matches!(&*base.node, N::Const { path } if *path == model.name.const_path()));
+}
+
+#[test]
+fn rebound_queries_cannot_leave_locals_with_the_enclosing_model_type() {
+    let app = analyze(
+        r#"
+      def self.implicit; Comment.class_eval { rows = where(id: 1); rows.first }; end
+      def self.dotted; Comment.instance_exec { rows = self.where.not(id: 1); rows.first }; end
+      def self.conditional(flag); Comment.module_exec { rows = where(id: 1) if flag; rows }; end
+      def self.outside; rows = Comment.class_eval { where(id: 1) }; rows.first; end
+      def self.explicit; Comment.class_eval { id = 1; rows = Article.where(id: id); rows.first }; end
+      def self.ordinary; rows = where(id: 1); rows.first; end
+      def self.direct; Comment.instance_eval { id = 1; where(id: id).first }; end
+    "#,
+        "class Comment < ApplicationRecord; end",
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    for name in ["implicit", "dotted", "conditional", "outside"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "where", "{name}");
+    }
+    for (name, ty) in [("explicit", "Article?"), ("ordinary", "Article?"), ("direct", "Comment?")] {
+        assert_eq!(print_ty(lower(name).unwrap().body.ty.as_ref().unwrap()), ty, "{name}");
+    }
+}
+
+#[test]
+fn eval_and_exec_cannot_bypass_the_relation_contract() {
+    let app = analyze(
+        r#"
+      def direct; Article.all.instance_exec { 1 }; end
+      def nullable(flag); rows = flag ? Article.all : nil; rows.instance_eval { 1 }; end
+    "#,
+        "",
+    );
+    let api = api();
+    for (name, message) in [("direct", "instance_exec"), ("nullable", "instance_eval")] {
+        let source = method(&app, name);
+        if name == "nullable" {
+            let N::Seq { exprs } = &*source.body.node else { panic!() };
+            let N::Send { recv: Some(recv), .. } = &*exprs[1].node else { panic!() };
+            assert!(
+                matches!(&recv.ty, Some(Ty::Union { variants }) if variants.iter().any(|t| matches!(t, Ty::Relation { .. })))
+            );
+        }
+        assert_eq!(
+            api.lower_method(&app, &article(&app).name, source).unwrap_err().as_str(),
+            message
+        );
+    }
+}
+
+#[test]
+fn conditional_relation_keeps_block_model_for_first() {
+    let app = analyze(
+        r#"
+      def self.read(flag)
+        Comment.class_eval { flag ? where(id: 1) : where(id: 2) }.first
+      end
+      "#,
+        "class Comment < ApplicationRecord; end",
+    );
+    let lower = api().lower_method(&app, &article(&app).name, method(&app, "read")).unwrap();
+    let N::Send { recv: Some(eval), .. } = &*lower.body.node else { panic!("expected first") };
+    let N::Send { block: Some(block), .. } = &*eval.node else { panic!("expected class_eval") };
+    let N::Lambda { body, .. } = &*block.node else { panic!("expected block") };
+    let N::If { then_branch, else_branch, .. } = &*body.node else { panic!("expected condition") };
+    let comments = "ActiveRecord::Relation[Comment]";
+    for branch in [then_branch, else_branch] {
+        let base = send(branch, "where", comments);
+        assert!(matches!(&*base.node, N::Const { path } if path[0].as_str() == "Comment"));
+    }
+    assert_eq!(print_ty(body.ty.as_ref().unwrap()), comments);
+    assert_eq!(print_ty(eval.ty.as_ref().unwrap()), comments);
+    send(&lower.body, "first", "Comment?");
+}
+
+#[test]
+fn ordered_windows_and_independent_counts_stay_lazy() {
+    let app = analyze(
+        r#"
+      def mixed
+        Article.where("id <> ? AND name = ?", 1, "O'Hare").exists?
+      end
+      def window
+        Article.order(id: :desc).limit(3).offset(1).second
+      end
+      def counts
+        rows = Article.where(lol: true)
+        before = rows.count
+        [before, rows.where(group_id: 1).count, rows.count]
+      end
+      def lookup
+        Article.find_by(id: 1)
+      end
+    "#,
+        "",
+    );
+    let api = api();
+    let lower =
+        |name| api.lower_method(&app, &article(&app).name, method(&app, name)).unwrap().body;
+    let mixed = lower("mixed");
+    let filter = send(&mixed, "exists?", "bool");
+    send(filter, "where_sql", ROWS);
+    let N::Send { args, .. } = &*filter.node else { unreachable!() };
+    assert!(matches!(&args[1].ty, Some(Ty::Array {elem})
+        if matches!(&**elem, Ty::Union {variants} if variants.as_slice() == [Ty::Int,Ty::Str])));
+    let window = lower("window");
+    let offset = send(&window, "second", "Article?");
+    send(send(send(offset, "offset", ROWS), "limit", ROWS), "order", ROWS);
+    send(&lower("lookup"), "find_by", "Article?");
+    let counts = lower("counts");
+    let N::Seq { exprs } = &*counts.node else { panic!() };
+    let N::Assign { value, .. } = &*exprs[1].node else { panic!() };
+    send(value, "count", "Integer");
+    let N::Array { elements, .. } = &*exprs[2].node else { panic!() };
+    send(send(&elements[1], "count", "Integer"), "where", ROWS);
+    assert_eq!(print_ty(send(&elements[2], "count", "Integer").ty.as_ref().unwrap()), ROWS);
+}

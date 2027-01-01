@@ -1,4 +1,7 @@
 module ActionDispatch
+  class ParamError < StandardError
+  end
+
   class RemoteIp
     class IpSpoofAttackError < StandardError
     end

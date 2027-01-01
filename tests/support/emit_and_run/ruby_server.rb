@@ -18,7 +18,9 @@ module RoundhouseRubyServer
   class << self
     def serve(path)
       PRELOAD.each { |lib| require lib }
-      server = UNIXServer.new(path)
+      # Not at `path` at once: the file is there before the socket listens, and a client that sees it is refused.
+      server = UNIXServer.new("#{path}.new")
+      File.rename("#{path}.new", path)
       trap(:TERM) { exit }
       parent = $$
       at_exit { warn "ruby server: #{@counts[:served]} served, #{@counts[:fresh]} left to a fresh ruby" if $$ == parent }

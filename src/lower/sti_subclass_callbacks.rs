@@ -74,7 +74,7 @@ fn hook_method(name: &str) -> Option<&'static str> {
     })
 }
 
-pub fn apply_sti_subclass_callbacks(app: &mut App) {
+pub fn apply_sti_subclass_callbacks(app: &mut App, runtime_relation: bool) {
     let models: crate::det::HashSet<ClassId> =
         app.models.iter().map(|m| m.name.clone()).collect();
     // The type stamp asks a NARROWER question than the callback fold:
@@ -85,6 +85,7 @@ pub fn apply_sti_subclass_callbacks(app: &mut App) {
     let sti: crate::det::HashSet<ClassId> =
         crate::lower::sti_bases(app).into_keys().collect();
     let tables = subclass_tables(app);
+    let mut waiting: Vec<(ClassId, Symbol)> = Vec::new();
     for lc in &mut app.library_classes {
         // An STI subclass is a library class whose parent IS a model.
         if !lc.parent.as_ref().is_some_and(|p| models.contains(p)) {
@@ -128,23 +129,75 @@ pub fn apply_sti_subclass_callbacks(app: &mut App) {
                 None => true,
             });
         }
-        // Not every declaration of a column: Rails' last replaces the earlier ones, whose lambdas never run.
-        let mut last: Vec<(Symbol, Expr)> = Vec::new();
-        for (name, default) in defaults {
-            last.retain(|(n, _)| *n != name);
-            last.push((name, default));
+        let mut last = last_of_each(defaults);
+        // Run at the first read, by the base's own methods.
+        if let Some(base) = tables.get(&lc.name).filter(|_| runtime_relation) {
+            let (late, literal): (Vec<_>, Vec<_>) = last.into_iter().partition(|default| waits(default, base));
+            last = literal;
+            for (name, default) in late {
+                push_late_default(lc, &name, default);
+                waiting.push((base.name.clone(), name));
+            }
         }
         synthesize_initialize(lc, sti.contains(&lc.name), None, &last);
     }
+    for (base, column) in waiting {
+        if let Some(model) = app.models.iter_mut().find(|m| m.name == base) {
+            model.subclass_late_defaults.insert(column);
+        }
+    }
+}
+
+/// `def _take_late_code; self.code = …; nil; end` and `def _declares_late_code; true; end` over the base's
+/// (`model_to_library::late_defaults`).
+fn push_late_default(lc: &mut crate::dialect::LibraryClass, column: &Symbol, default: Expr) {
+    use crate::lower::model_to_library::late_defaults::{declares_name, take_name};
+    let span = crate::span::Span::synthetic();
+    let write = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(Expr::new(span, ExprNode::SelfRef)),
+            method: Symbol::from(format!("{}=", column.as_str())),
+            args: vec![default],
+            block: None,
+            parenthesized: false,
+        },
+    );
+    let nil = Expr::new(span, ExprNode::Lit { value: Literal::Nil });
+    let enclosing = lc.name.0.clone();
+    let method = |name: Symbol, body: Expr, writes: bool| crate::dialect::MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: span,
+        name,
+        receiver: crate::dialect::MethodReceiver::Instance,
+        params: Vec::new(),
+        body,
+        signature: None,
+        effects: crate::effect::EffectSet::default(),
+        enclosing_class: Some(enclosing.clone()),
+        kind: crate::dialect::AccessorKind::Method,
+        is_async: false,
+        mutates_self: writes,
+        block_param: None,
+    };
+    lc.add_overridable_methods([
+        method(take_name(column), Expr::new(span, ExprNode::Seq { exprs: vec![write, nil] }), true),
+        method(declares_name(column), Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }), false),
+    ]);
 }
 
 /// What a subclass's column default is read against: its base's table and enums, and the columns whose default the
 /// subclass may not take over.
 struct SubclassBase {
+    name: ClassId,
+    /// The columns whose default can wait for the first read.
+    waits: crate::det::HashSet<Symbol>,
     table: crate::schema::Table,
     enums: indexmap::IndexMap<Symbol, Vec<(String, Literal)>>,
     /// A `default_scope` literal (it stays above the subclass's default) or a base default that is not a literal
-    /// (`super` would run it first): Rails' order is not kept, so the declaration stays reported.
+    /// (a literal of the subclass's would be written and then replaced by it): the declaration stays reported.
     held: crate::det::HashSet<Symbol>,
     /// The base runs `after_initialize`, which would see the base's value before the subclass's.
     after_initialize: bool,
@@ -154,6 +207,43 @@ struct SubclassBase {
     own_constructor: bool,
     /// The base's own writers (`def title=`): the subclass default would run through them, which Rails does not.
     base_writers: crate::det::HashSet<String>,
+}
+
+/// Not every declaration of a column: Rails' last replaces the earlier ones, whose lambdas never run.
+fn last_of_each(defaults: impl IntoIterator<Item = (Symbol, Expr)>) -> Vec<(Symbol, Expr)> {
+    let mut last: Vec<(Symbol, Expr)> = Vec::new();
+    for (name, default) in defaults {
+        last.retain(|(n, _)| *n != name);
+        last.push((name, default));
+    }
+    last
+}
+
+/// Whether a subclass's default runs at the first read.
+fn waits((name, default): &(Symbol, Expr), base: &SubclassBase) -> bool {
+    !matches!(&*default.node, ExprNode::Lit { .. }) && base.waits.contains(name)
+}
+
+/// The bases of the subclasses whose default is to run at the first read, asked before [`apply_sti_subclass_callbacks`]
+/// has written it.
+pub(crate) fn bases_with_late_defaults(app: &App) -> Vec<ClassId> {
+    let declares = |call: &Expr| matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "attribute");
+    if !app.library_classes.iter().any(|lc| lc.calls().any(declares)) {
+        return Vec::new();
+    }
+    let tables = subclass_tables(app);
+    app.library_classes
+        .iter()
+        .filter_map(|lc| {
+            let base = tables.get(&lc.name)?;
+            // A subclass's own subclass is given no default.
+            if lc.parent.as_ref() != Some(&base.name) {
+                return None;
+            }
+            let defaults = lc.calls().filter_map(|call| subclass_column_default(call, lc.methods(), base));
+            last_of_each(defaults).iter().any(|default| waits(default, base)).then(|| base.name.clone())
+        })
+        .collect()
 }
 
 /// Each model subclass's base, by subclass.
@@ -182,7 +272,13 @@ fn subclass_tables(app: &App) -> crate::det::HashMap<ClassId, SubclassBase> {
                 .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str().ends_with('='))
                 .map(|m| m.name.as_str().to_string())
                 .collect();
-            Some((sub, SubclassBase { table, enums: model.enums.clone(), held, after_initialize, own_constructor, base_writers }))
+            let waits = table
+                .columns
+                .iter()
+                .filter(|col| crate::lower::model_to_library::late_defaults::waits(model, col))
+                .map(|col| col.name.clone())
+                .collect();
+            Some((sub, SubclassBase { name: base, waits, table, enums: model.enums.clone(), held, after_initialize, own_constructor, base_writers }))
         })
         .collect()
 }
@@ -329,7 +425,7 @@ fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool
         }));
     }
     let body = syn(ExprNode::Seq { exprs });
-    lc.prepend_methods([
+    lc.add_overridable_methods([
         crate::dialect::MethodDef {
             visibility: crate::dialect::MethodVisibility::Private,
             unsupported_formals: None,

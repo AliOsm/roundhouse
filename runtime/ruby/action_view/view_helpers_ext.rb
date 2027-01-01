@@ -104,6 +104,17 @@ module ActionView
       referrer
     end
 
+    # `current_page?` where no view hands over its request (an `app/helpers` method), and with `check_parameters:`.
+    # Rails answers nil through `url_for({})`, the page itself.
+    def self.current_page?(path, check_parameters: false)
+      request = ActionController::Current.request
+      raise "You cannot use helpers that need to determine the current page unless your view context provides a Request object in a #request method" if request.nil?
+      target = path.nil? ? request.path : path
+      raise ArgumentError, "current_page? takes a path or a URL here" unless target.is_a?(String)
+      here = check_parameters ? request.fullpath : request.path
+      current_page_match?(request.request_method, here, request.fullpath, request.protocol + request.host_with_port, target)
+    end
+
     # Not url_for_path's host: a class that defines `default_url_options` names the host its `_url` helpers answer on, as Rails' url_for merges them
     def self.url_for_options(path, options)
       host = options[:host]
@@ -157,6 +168,11 @@ module ActionView
       request = ActionController::Current.request
       return path if request.nil?
       request.base_url + path
+    end
+
+    # Rails' other name for `asset_path`.
+    def self.path_to_asset(source, skip_pipeline: false)
+      asset_path(source, skip_pipeline: skip_pipeline)
     end
 
     def self.digested_asset_path(source)

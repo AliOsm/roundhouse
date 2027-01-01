@@ -923,7 +923,18 @@ fn untyped_subexpressions_baseline() {
     // Together: 1994.
     // Together: 2072.
     // Together: 2074.
-    const CEILING: usize = 2074;
+    // Measured 2094 with `_run_before_commits_from` (active_record/connection.rb), +36: the blog has no `before_commit`, and the
+    // enlisted records it walks are unseeded here; connection.rbs types it for the RBS-paired gate.
+    // Together with what an `attr_readonly` column's writer asks (+6, connection.rb): 2100.
+    // Measured 2106 with `_each_attribute_given` and `update_attribute!` (active_record/connection.rb), +6: no blog code calls
+    // either, so what they are given is unseeded here; connection.rbs types it for the RBS-paired gate.
+    // Measured 2107 with `find_list` (active_record/relation.rb), +1: no blog code calls it, so its ids are unseeded here;
+    // relation.rbs types them for the RBS-paired gate.
+    // Measured 2124 with `_given_by_symbol` (active_record/connection.rb) and `keep_in_list` (active_record/relation.rb): no blog
+    // code calls either, so what they are given is unseeded here; the rbs files type it for the RBS-paired gate.
+    // Measured 2129 with `Transaction#open?` (active_record/connection.rb), +5: no blog code calls it, so its depth/joinable
+    // check is unseeded here; connection.rbs types it for the RBS-paired gate.
+    const CEILING: usize = 2129;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

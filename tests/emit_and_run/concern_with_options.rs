@@ -29,7 +29,7 @@ fn a_concern_with_options_association_reads_its_class() {
     app().write("test/models/notes_test.rb", test).run_test("test/models/notes_test.rb").assert_passes();
 }
 
-const GAPPED_BLOCK: &str = "with_options if: :title? do\n  validates :title, presence: true, strict: true\n  validates :body, presence: true\nend\n";
+const GAPPED_BLOCK: &str = "with_options if: :title? do\n  validates :title, presence: true, strict: Rails.env.test?\n  validates :body, presence: true\nend\n";
 
 /// The `--survey` gaps and the warnings ingest records for an app whose
 /// `Article` has `block` written in its own body, or in a concern's
@@ -63,7 +63,7 @@ fn findings(block: &str, in_concern: bool) -> (Vec<String>, Vec<String>) {
     (gaps, warnings)
 }
 
-/// A `validates` option the block's merge drops (`strict:`) is a survey
+/// A `validates` option the block's merge drops (a computed `strict:`) is a survey
 /// gap in a concern as in the model; its sibling is still merged.
 #[test]
 fn a_gap_in_a_concern_with_options_block_is_recorded() {
@@ -77,7 +77,7 @@ fn a_gap_in_a_concern_with_options_block_is_recorded() {
 /// merge.
 #[test]
 fn a_gap_in_a_declined_concern_with_options_block_is_recorded_once() {
-    let block = "with_options if: :title? do\n  validates :title, presence: true, strict: true\n  after_save do\n    title\n  end\nend\n";
+    let block = "with_options if: :title? do\n  validates :title, presence: true, strict: Rails.env.test?\n  after_save do\n    title\n  end\nend\n";
     let (gaps, warnings) = findings(block, true);
     let strict = |found: &[String]| found.iter().filter(|g| g.contains("validates :title, strict: not supported")).count();
     assert_eq!(strict(&gaps), 1, "{gaps:?}");

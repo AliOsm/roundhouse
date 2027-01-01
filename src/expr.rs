@@ -49,7 +49,7 @@ pub const INDEXER_INSTANCE_VALUE: u64 = 1 << 39;
 /// A class-valued query, possibly an unknown subclass. Unlike
 /// `CLASS_OBJECT_VALUE`, this does not establish exact class identity.
 pub const INDEXER_CLASS_QUERY_VALUE: u64 = 1 << 38;
-/// This receiver's operator call is backed by a registered method definition.
+/// This receiver's operator or `class` call is backed by a registered method definition.
 pub const RESOLVED_OPERATOR_RECEIVER: u64 = 1 << 6;
 /// The cast's type was declared by source, rather than synthesized by lowering.
 pub const SOURCE_TYPE_ASCRIPTION: u64 = 1 << 7;
@@ -192,6 +192,8 @@ pub const BODY_STATEMENT: u64 = 1 << 27;
 /// Ruby every Ruby-family tree runs, Spinel's too, so each writes it back
 /// where the source has it, among the constants it reads and writes.
 pub const CONSTANT_STATEMENT: u64 = 1 << 40;
+/// A class-body statement the emitted class runs where the source has it, however it was found.
+pub const RUNS_IN_CLASS_BODY: u64 = REPLAYED_CLASS_BODY | BODY_STATEMENT | CONSTANT_STATEMENT;
 
 /// On a body statement or a constant's value: the source wrote it inside
 /// the class's own `class << self`, where Ruby runs it with the singleton
@@ -259,12 +261,26 @@ pub const NILABLE_OPERATOR_RECEIVER: u64 = 1 << 43;
 pub const COERCED_OPERAND: u64 = 1 << 44;
 /// On `x ||= v` where analyze typed the local `x` as never nil nor false: Ruby never assigns, so `v` is dead.
 pub const DEAD_OR_ASSIGN: u64 = 1 << 58;
+/// On the view call a `render_to_string` of a template became, where Rails wraps it in the layout `render` would: every
+/// call without `layout: false`. The Ruby family's layout pass reads it. Shares its bit with [`DEAD_OR_ASSIGN`], which
+/// only an `||=` carries: every bit is taken.
+pub const STRING_IN_LAYOUT: u64 = DEAD_OR_ASSIGN;
 /// A class-body `include M` / `prepend M` standing for a file's top-level `X.include(M)` / `X.prepend(M)`: the
 /// opening of `X` it sits in waits for `X`'s declaration to give it its kind (`ingest::top_level_mixins`).
 pub const TOP_LEVEL_MIXIN: u64 = 1 << 62;
 /// A read of a platform's own constant (`Socket::SOL_TCP`) in a load-time branch its `Socket.const_defined?` guards:
 /// it runs only where the platform defines it (`ingest::platform_guards`).
 pub const PLATFORM_GUARDED_CONST: u64 = 1 << 63;
+
+/// Stamped by `lower::try_guard` onto a `BoolOp::And` nil-guard fallback
+/// (`recv && recv.m(...)`) for `try` (never `try!`) when narrowing did not
+/// cover the definers and `m` is not answered by every `Object`. On
+/// Ruby-family targets (`carries_body_statements`), `emit::ruby::expr`
+/// guards the call with `respond_to?` so non-answering receivers (e.g.
+/// `Integer` on `x.try(:id) || x`) return `nil` as Rails' `Object#try` does.
+/// Shares its bit with [`WRITTEN_EMPTY_PARENS`], which only lives on `Send`
+/// (and `NORMALIZED_TRAILING_KWARGS`, which only lives on `Hash`).
+pub const TRY_FALLBACK_GUARD: u64 = WRITTEN_EMPTY_PARENS;
 /// On a receiverless call of an Action View helper's name: a method of the app's own answers it, or which one does was
 /// refused (`ingest::helper_overrides`), so nothing reads it as Action View's. Shares its bit with
 /// [`PLATFORM_GUARDED_CONST`], which only a constant read carries: every bit is taken.
@@ -302,6 +318,13 @@ pub fn ractor_shareable_proc_block(e: &Expr) -> Option<&Expr> {
     let ExprNode::Send { recv: Some(r), method, args, block: Some(block), .. } = &*e.node else { return None };
     (method.as_str() == "shareable_proc" && is_ractor(r) && args.is_empty() && matches!(&*block.node, ExprNode::Lambda { .. }))
         .then_some(block)
+}
+
+/// Every name a block binds for its body: its parameters of each kind and its block locals.
+pub fn lambda_names(expr: &Expr, mut each: impl FnMut(&Symbol)) {
+    if let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } = &*expr.node {
+        params.iter().chain(rest_param).chain(extra_params.iter().map(|p| &p.name)).chain(block_param).chain(block_locals).for_each(&mut each);
+    }
 }
 
 /// Whether `expr` is a [`SELF_BINDING`] cast.
@@ -470,6 +493,9 @@ pub struct ExprCold {
     /// may replace (`**coins.presence`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keyword_splat: bool,
+    /// A `find(ids)` analyze typed as a list of records (`analyze::body::send::kept_list_find`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finds_a_list: bool,
     /// Where a class macro's call ran this statement of the class body.
     /// Its `span` is where it is written, which in a macro says nothing of
     /// when it runs.
@@ -497,6 +523,7 @@ static EMPTY_COLD: ExprCold = ExprCold {
     url_options: false,
     query_data: false,
     keyword_splat: false,
+    finds_a_list: false,
     macro_step: None,
 };
 
@@ -510,6 +537,7 @@ impl ExprCold {
             && !self.url_options
             && !self.query_data
             && !self.keyword_splat
+            && !self.finds_a_list
             && self.macro_step.is_none()
     }
 
@@ -618,6 +646,16 @@ impl Expr {
             cold: None,
             decisions: 0,
         }
+    }
+
+    /// This argument as a value of its own: a bare keyword hash
+    /// (`eq("id" => 1)`) becomes a braced one, for a lowering that moves
+    /// it out of the argument list (`x == { "id" => 1 }`, `y = { "id" => 1 }`).
+    pub fn braced(mut self) -> Self {
+        if let ExprNode::Hash { kwargs, .. } = &mut *self.node {
+            *kwargs = false;
+        }
+        self
     }
 
     /// The rarely-set annotations; all `None` when the node has none.

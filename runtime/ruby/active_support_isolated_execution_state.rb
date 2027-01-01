@@ -17,6 +17,19 @@ module ActiveSupport
       bucket_for(key)[key.to_s] = value
     end
 
+    def self.delete(key)
+      bucket_for(key).delete(key.to_s)
+    end
+
+    def self.key?(key)
+      bucket_for(key).key?(key.to_s)
+    end
+
+    def self.clear
+      state.clear
+      nil
+    end
+
     def self.bucket_for(key)
       bucket(key.is_a?(Symbol) ? "sym" : "str")
     end

@@ -85,8 +85,11 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
             return;
         }
     }
-    if let ExprNode::Send { recv: Some(r), method, .. } = &mut *expr.node {
+    if let ExprNode::Send { recv: Some(r), method, args, .. } = &mut *expr.node {
         if is_time_const(r) && method.as_str() == "use_zone" {
+            for zone in args {
+                *zone = zone_name_arg(zone);
+            }
             *r = Expr::new(r.span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] });
             return;
         }
@@ -469,22 +472,31 @@ fn rewrite_date_value(expr: &mut Expr, r: &Expr, method: &str, args: &[Expr]) {
         return;
     }
     // `Date + n` / `Date - n` — Spinel Date has no arithmetic; ground to day shifts.
-    // Leave `Date - Date` alone (Rational day count; not modeled).
+    // Leave `Date - Date` alone (Rational day count; not modeled). For `-`, require a
+    // proven integer RHS so an untyped `Date - other_date` stays on Ruby's `Date#-`.
     if matches!(method, "+" | "-")
-        && args.len() == 1
-        && args[0]
-            .ty
-            .as_ref()
-            .is_none_or(|t| matches!(t, Ty::Int | Ty::Var { .. }))
+        && let [rhs] = args
     {
-        let target = if method == "+" {
-            "date_days_since"
-        } else {
-            "date_days_ago"
+        let rhs_is_days = match method {
+            "-" => {
+                matches!(rhs.ty, Some(Ty::Int))
+                    || matches!(&*rhs.node, ExprNode::Lit { value: Literal::Int { .. } })
+            }
+            _ => rhs
+                .ty
+                .as_ref()
+                .is_none_or(|t| matches!(t, Ty::Int | Ty::Var { .. })),
         };
-        *expr.node = active_support_call(target, vec![r.clone(), args[0].clone()]);
-        expr.ty = Some(Ty::Date);
-        return;
+        if rhs_is_days {
+            let target = if method == "+" {
+                "date_days_since"
+            } else {
+                "date_days_ago"
+            };
+            *expr.node = active_support_call(target, vec![r.clone(), rhs.clone()]);
+            expr.ty = Some(Ty::Date);
+            return;
+        }
     }
     if let Some(parts) = (method == "advance").then(|| advance_args(args, false)).flatten() {
         *expr.node = active_support_call("date_advance", std::iter::once(r.clone()).chain(parts).collect());

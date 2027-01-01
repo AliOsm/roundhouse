@@ -13,12 +13,17 @@ gem install --no-document rspec -v 3.13.2
 # The Rails the fixture locks (see generate-fixture), whole: the native Rails controls need
 # actionpack, actionview, actioncable and railties too, and skip without them.
 gem install --no-document rails -v 8.1.4
+# factory_bot: an emitted RSpec suite's factories are built by it (tests/emit_and_run/rspec_specs.rs). Not above Rails: it
+# would bring in a newer Active Support than that Rails takes.
+gem install --no-document factory_bot
 # jbuilder for the Jbuilder oracle (tests/jbuilder_dynamic_partial_forms.rs), at the release it
 # renders with; its actionview and activesupport are the Rails above.
 gem install --no-document jbuilder -v 2.15.1
 gem install --no-document sequel -v 5.99.0
 # solid_queue's record models, at the fixture's locked version (tests/support/solid_queue_worker.rs).
 gem install --no-document --ignore-dependencies solid_queue -v "$(sed -n 's/^    solid_queue (\(.*\))$/\1/p' fixtures/real-blog/Gemfile.lock)"
+# turbo-rails' tag builder, at the fixture's locked version (tests/emit_and_run/turbo_streams_tag_builder.rs).
+gem install --no-document --ignore-dependencies turbo-rails -v "$(sed -n 's/^    turbo-rails (\(.*\))$/\1/p' fixtures/real-blog/Gemfile.lock)"
 # audited, whose answers the emitted program is compared with (tests/emit_and_run/audited.rs).
 gem install --no-document --ignore-dependencies audited -v 5.8.0
 # delayed_job, whose worker runs the rows the emitted program writes (tests/emit_and_run/delayed_job.rs).
@@ -31,8 +36,13 @@ gem install --no-document --ignore-dependencies rack-attack -v 6.7.0
 # addressable and its public_suffix, compiled from source (tests/emit_and_run/addressable.rs).
 gem install --no-document --ignore-dependencies public_suffix -v 7.0.5
 gem install --no-document --ignore-dependencies addressable -v 2.9.0
+# webmock, over that addressable: what an emitted RSpec suite's stub_request runs through (tests/emit_and_run/rspec_specs.rs).
+gem install --no-document webmock
+# faker, over the emitted I18n (tests/emit_and_run/rspec_specs.rs).
+gem install --no-document faker -v 3.8.0
 # devise and what it requires, compiled from source (tests/emit_and_run/devise.rs).
 gem install --no-document --ignore-dependencies devise -v 4.9.4
+gem install --no-document --ignore-dependencies devise -v 5.0.4
 gem install --no-document --ignore-dependencies warden -v 1.2.9
 gem install --no-document --ignore-dependencies orm_adapter -v 0.5.0
 gem install --no-document --ignore-dependencies responders -v 3.1.1

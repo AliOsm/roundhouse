@@ -13,6 +13,24 @@ module RoundhouseJsonColumn
   def self.hold_coded: (untyped coder, String? serialized, Held? held, bool fresh, untyped default, bool has_default, bool default_proc) -> Held
   def self.settle_coded: (untyped coder, String? serialized, Held? held, bool fresh, untyped default, bool has_default, bool default_proc) -> String?
   def self.settle_store: (String? serialized, Held? held) -> String?
+  def self.array_coder: (untyped coder) -> TypedArrayCoder
+  def self.hash_coder: (untyped coder) -> TypedHashCoder
+
+  class TypedArrayCoder
+    @coder: untyped
+    def initialize: (untyped coder) -> void
+    def load: (String? raw) -> Array[untyped]
+    def dump: (untyped value) -> String?
+    def forces_equality?: (untyped value) -> bool
+  end
+
+  class TypedHashCoder
+    @coder: untyped
+    def initialize: (untyped coder) -> void
+    def load: (String? raw) -> Hash[untyped, untyped]
+    def dump: (untyped value) -> String?
+    def forces_equality?: (untyped value) -> bool
+  end
 
   class Held
     attr_reader value: untyped

@@ -48,6 +48,7 @@
 //! - rspec-mocks read into Mocha chains for `lower::mocha` (`allow` /
 //!   `expect(...).to receive`, counts, `with` and its common argument
 //!   matchers, `and_return` / `and_raise` / `and_yield`, `receive_messages`,
+//!   `have_received`,
 //!   `*_any_instance_of`, `double` / `instance_double` as `stub`).
 
 use crate::det::HashMap;
@@ -215,6 +216,8 @@ struct Ctx<'a> {
     /// A bare `response` is the integration session's last response (a
     /// request spec that defines no `response` of its own).
     session_response: bool,
+    /// `webmock/rspec` gives the examples `stub_request`.
+    webmock: bool,
 }
 
 /// One example group on the way down: what it adds to the groups around it.
@@ -681,12 +684,26 @@ impl Reader<'_> {
             here.append(&mut included);
             included = here;
         }
+        let mut gem_modules: Vec<ClassId> = Vec::new();
+        for (filter, name) in &self.config.includes {
+            if GEM_MODULES.contains(&name.0.as_str())
+                && types.iter().any(|t| filter.applies_to(*t))
+                && !gem_modules.contains(name)
+            {
+                gem_modules.push(name.clone());
+            }
+        }
         // Not the session's `response` when the group, or a module it includes, defines its own.
         let session_response = request
             && !lets.iter().any(|(n, _, _)| n == "response")
             && !defs.iter().any(|d| d.name.as_str() == "response")
             && !included.iter().any(|lc| lc.methods().any(|m| m.name.as_str() == "response"));
-        let ctx = Ctx { described: described.as_deref(), custom_matchers: &self.config.custom_matchers, session_response };
+        // A group's own `stub_request` answers before the one `webmock/rspec` mixes in.
+        let webmock = self.config.webmock
+            && !lets.iter().any(|(n, _, _)| n == "stub_request")
+            && !defs.iter().any(|d| d.name.as_str() == "stub_request")
+            && !included.iter().any(|lc| lc.methods().any(|m| m.name.as_str() == "stub_request"));
+        let ctx = Ctx { described: described.as_deref(), custom_matchers: &self.config.custom_matchers, session_response, webmock };
         let rewrite = |e: &Expr| -> Result<Expr, String> { desugar(e, &ctx) };
         let mut helpers = Vec::new();
         for (let_name, body, span) in &lets {
@@ -718,6 +735,7 @@ impl Reader<'_> {
         }
 
         let mut setup_stmts = Vec::new();
+        setup_stmts.extend(self.config.net_disabled());
         // `config.before` hooks run ahead of every group's own.
         let global_befores = self.config.befores.iter().filter(|(f, _)| f.applies_to(spec_type)).map(|(_, h)| h);
         for hook in global_befores.chain(chain.iter().flat_map(|f| f.hooks.iter())) {
@@ -815,7 +833,7 @@ impl Reader<'_> {
             body_classes: Vec::new(),
             helpers,
             constants: Vec::new(),
-            includes: Vec::new(),
+            includes: gem_modules,
             prepends: Vec::new(),
             unharnessed: None,
             top_level_loads: Vec::new(),
@@ -836,12 +854,13 @@ impl Reader<'_> {
             }
         }
         // The helpers' expectations read in this group's context: `response` is its own where it defines one.
-        let helper_ctx = Ctx { described: described.as_deref(), custom_matchers: &self.config.custom_matchers, session_response };
+        let helper_ctx = Ctx { described: described.as_deref(), custom_matchers: &self.config.custom_matchers, session_response, webmock };
         for h in module.helpers.iter_mut().skip(own) {
             if let Ok(body) = desugar(&h.body, &helper_ctx) {
                 h.body = body;
             }
         }
+        rename_harness_names(&mut module);
         self.modules.push(module);
         Ok(())
     }
@@ -908,6 +927,17 @@ pub fn helper_file_name(required: &str) -> Option<&'static str> {
     }
 }
 
+/// Modules of gems the emitted Ruby test helper loads: each group's test class includes the gem's own.
+/// (`lower::ruby_family_gems` refuses them on a target that does not run the gem.)
+const GEM_MODULES: &[&str] = &["FactoryBot::Syntax::Methods"];
+
+/// What `FactoryBot::Syntax::Methods` defines.
+const FACTORY_BOT_METHODS: &[&str] = &[
+    "attributes_for", "attributes_for_list", "attributes_for_pair", "build", "build_list", "build_pair", "build_stubbed",
+    "build_stubbed_list", "build_stubbed_pair", "create", "create_list", "create_pair", "generate", "generate_list", "null",
+    "null_list", "null_pair",
+];
+
 /// Configuration blocks that set up only matchers, which a spec reaches by name (refused there).
 const MATCHER_LIBRARIES: &[&str] = &["Shoulda::Matchers"];
 
@@ -923,6 +953,15 @@ impl TypeFilter {
             Some(t) => spec_type == Some(t.as_str()),
         }
     }
+}
+
+/// What `VCR.configure` says of a request no cassette or stub answers.
+#[derive(Clone, Debug, Default)]
+struct Vcr {
+    hooked: bool,
+    open: bool,
+    localhost: bool,
+    hosts: Vec<String>,
 }
 
 /// What the suite's helper files configure for every example: what
@@ -951,6 +990,11 @@ pub struct SpecConfig {
     support_modules: Vec<LibraryClass>,
     /// `RSpec::Matchers.define` names, refused where a spec uses them.
     custom_matchers: Vec<String>,
+    /// `webmock/rspec` is loaded: it gives the examples `stub_request` and stops real requests.
+    webmock: bool,
+    /// The `WebMock.disable_net_connect!` in force, run ahead of every example's hooks.
+    net_disabled: Option<Expr>,
+    vcr: Vcr,
     /// Items refused in survey mode: the examples they apply to are
     /// left out.
     refused: Vec<TypeFilter>,
@@ -1008,7 +1052,8 @@ impl SpecConfig {
 
     /// Once every helper file is read: a `config.include` of a module no
     /// support file defines is refused, unless it is one Rails already
-    /// mixes into its test cases (the harness's TestBase provides it).
+    /// mixes into its test cases (the harness's TestBase provides it) or
+    /// one of `GEM_MODULES`.
     /// Expectations in the helper methods read like those in examples.
     pub fn finish(&mut self, file: &str) -> IngestResult<()> {
         const PROVIDED: [&str; 2] = ["ActiveSupport::Testing::TimeHelpers", "ActiveJob::TestHelper"];
@@ -1017,7 +1062,7 @@ impl SpecConfig {
             if PROVIDED.contains(&name.0.as_str()) {
                 continue;
             }
-            if self.support_modules.iter().any(|lc| lc.name == name) {
+            if GEM_MODULES.contains(&name.0.as_str()) || self.support_modules.iter().any(|lc| lc.name == name) {
                 kept.push((filter, name));
                 continue;
             }
@@ -1031,6 +1076,24 @@ impl SpecConfig {
             self.refused.push(filter);
         }
         self.includes = kept;
+        // A helper's own `create` is copied onto the test class, ahead of the gem's whatever Ruby's order (and its `super`
+        // would find none).
+        let gem_filters: Vec<TypeFilter> =
+            self.includes.iter().filter(|(_, n)| GEM_MODULES.contains(&n.0.as_str())).map(|(f, _)| f.clone()).collect();
+        if !gem_filters.is_empty() {
+            let own = self
+                .includes
+                .iter()
+                .flat_map(|(_, name)| support_ancestors(&self.support_modules, name))
+                .flat_map(|lc| lc.methods().map(|m| m.name.clone()).collect::<Vec<_>>())
+                .chain(self.helper_defs.iter().map(|d| d.name.clone()))
+                .find(|m| FACTORY_BOT_METHODS.contains(&m.as_str()));
+            if let Some(own) = own {
+                for filter in gem_filters {
+                    self.refuse_helper(file, &format!("a helper method `{}` beside FactoryBot's", own.as_str()), filter)?;
+                }
+            }
+        }
         // A helper body this subset cannot read is left as written: the
         // call it makes (`expect`, `described_class`) is then an analysis
         // error in every module that reaches it.
@@ -1096,8 +1159,15 @@ impl SpecConfig {
                     {
                         load(self, Load::Helper(name.to_string()))?;
                     }
+                    if required_feature(&call).as_deref() == Some("webmock/rspec") {
+                        self.webmock = true;
+                    }
                 }
                 (None, "puts" | "print" | "warn") => {}
+                (Some("WebMock"), "disable_net_connect!") if allows_literal_hosts(&call) => {
+                    self.net_disabled = Some(ingest_expr(&stmt, file)?);
+                }
+                (Some("VCR"), "configure") => self.read_vcr(&call, file, &at)?,
                 // `:raise` turns a potential false positive into a failure RSpec reports, which the emitted test cannot.
                 (Some("RSpec::Expectations.configuration"), "on_potential_false_positives=") if t.contains(":raise") => {
                     self.refuse_all(file, "`on_potential_false_positives = :raise`")?;
@@ -1163,6 +1233,87 @@ impl SpecConfig {
                 _ => self.refuse_helper(file, &at, TypeFilter(None))?,
             }
         }
+        Ok(())
+    }
+
+    /// What keeps an example off the network, if anything does. VCR hooked into WebMock decides alone: it answers
+    /// `WebMock.net_connect_allowed?` itself.
+    fn net_disabled(&self) -> Option<Expr> {
+        if !self.vcr.hooked {
+            let span = Span::synthetic();
+            let bare = || send(Some(constant(&["WebMock".to_string()], span)), "disable_net_connect!", Vec::new(), span);
+            return self.net_disabled.clone().or_else(|| self.webmock.then(bare));
+        }
+        if self.vcr.open {
+            return None;
+        }
+        let span = Span::synthetic();
+        let lit = |value| Expr::new(span, ExprNode::Lit { value });
+        let key = |name: &str| lit(Literal::Sym { value: Symbol::from(name) });
+        let mut entries = Vec::new();
+        if self.vcr.localhost {
+            entries.push((key("allow_localhost"), lit(Literal::Bool { value: true })));
+        }
+        if !self.vcr.hosts.is_empty() {
+            let elements = self.vcr.hosts.iter().map(|h| lit(Literal::Str { value: h.clone() })).collect();
+            entries.push((key("allow"), Expr::new(span, ExprNode::Array { elements, style: Default::default() })));
+        }
+        let args = if entries.is_empty() { Vec::new() } else { vec![Expr::new(span, ExprNode::Hash { entries, kwargs: true })] };
+        Some(send(Some(constant(&["WebMock".to_string()], span)), "disable_net_connect!", args, span))
+    }
+
+    /// `VCR.configure do |c| ... end`, on top of the blocks before it. An example that uses a cassette is refused itself
+    /// (`:vcr`, `VCR.use_cassette`), so only the settings that stop or allow other requests reach the ones read.
+    fn read_vcr(&mut self, call: &ruby_prism::CallNode<'_>, file: &str, at: &str) -> IngestResult<()> {
+        // `ignore_request`'s block is not read: a request only it lets through raises (docs/guide/roundhouse-yml.md).
+        const CASSETTE_SETTINGS: &[&str] = &[
+            "before_playback", "before_record", "cassette_library_dir=", "configure_rspec_metadata!",
+            "default_cassette_options=", "define_cassette_placeholder", "filter_sensitive_data", "ignore_request",
+            "preserve_exact_body_bytes",
+        ];
+        let block = call.block().and_then(|b| b.as_block_node());
+        let mut read = block.is_some();
+        let settings: Vec<Node<'_>> = block.and_then(|b| b.body()).map(flatten_statements).unwrap_or_default();
+        let mut vcr = self.vcr.clone();
+        for setting in &settings {
+            let Some(c) = setting.as_call_node().filter(|c| c.receiver().is_some_and(|r| r.as_local_variable_read_node().is_some()))
+            else {
+                read = false;
+                break;
+            };
+            let name = constant_id_str(&c.name());
+            let args: Vec<Node<'_>> = c.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+            let literal_bool = match args.as_slice() {
+                [a] if a.as_true_node().is_some() => Some(true),
+                [a] if a.as_false_node().is_some() => Some(false),
+                _ => None,
+            };
+            match (name, literal_bool) {
+                // Another library's hook is one the emitted suite does not stub.
+                ("hook_into", _) => {
+                    vcr.hooked = true;
+                    read &= !args.is_empty() && args.iter().all(|a| symbol_or_string(a).as_deref() == Some("webmock"));
+                }
+                ("allow_http_connections_when_no_cassette=", Some(b)) => vcr.open = b,
+                ("ignore_localhost=", Some(b)) => {
+                    vcr.localhost = b;
+                    if !b {
+                        vcr.hosts.retain(|h| !["localhost", "127.0.0.1", "0.0.0.0"].contains(&h.as_str()));
+                    }
+                }
+                ("ignore_hosts", _) => {
+                    let hosts: Option<Vec<String>> =
+                        args.iter().map(|a| a.as_string_node().map(|s| String::from_utf8_lossy(s.unescaped()).into_owned())).collect();
+                    read &= hosts.is_some();
+                    vcr.hosts.extend(hosts.unwrap_or_default());
+                }
+                _ => read &= CASSETTE_SETTINGS.contains(&name),
+            }
+        }
+        if !read {
+            return self.refuse_helper(file, at, TypeFilter(None));
+        }
+        self.vcr = vcr;
         Ok(())
     }
 
@@ -1521,6 +1672,48 @@ fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default().trim()
 }
 
+/// `VCR` or a constant under it, also inside a nested `defined?`.
+fn names_vcr(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Const { path } => path.iter().find(|s| !s.as_str().is_empty()).is_some_and(|s| s.as_str() == "VCR"),
+        ExprNode::Defined { operand } => names_vcr(operand),
+        ExprNode::Send { recv, args, .. } => recv.as_ref().is_some_and(names_vcr) || args.iter().any(names_vcr),
+        _ => false,
+    }
+}
+
+/// The String a `require` names.
+fn required_feature(call: &ruby_prism::CallNode<'_>) -> Option<String> {
+    let arg = call.arguments()?.arguments().iter().next()?;
+    arg.as_string_node().map(|s| String::from_utf8_lossy(s.unescaped()).into_owned())
+}
+
+/// `disable_net_connect!`'s options, as far as every target reads them (`lower::webmock`): `allow:` hosts written out
+/// and `allow_localhost:` a literal.
+fn allows_literal_hosts(call: &ruby_prism::CallNode<'_>) -> bool {
+    let args: Vec<Node<'_>> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+    let options = match args.as_slice() {
+        [] => return call.block().is_none(),
+        [options] => options.as_keyword_hash_node(),
+        _ => None,
+    };
+    call.block().is_none()
+        && options.is_some_and(|h| {
+            h.elements().iter().all(|e| {
+                let Some(assoc) = e.as_assoc_node() else { return false };
+                let value = assoc.value();
+                match symbol_or_string(&assoc.key()).as_deref() {
+                    Some("allow_localhost") => value.as_true_node().is_some() || value.as_false_node().is_some(),
+                    Some("allow") => {
+                        value.as_string_node().is_some()
+                            || value.as_array_node().is_some_and(|a| a.elements().iter().all(|h| h.as_string_node().is_some()))
+                    }
+                    _ => false,
+                }
+            })
+        })
+}
+
 /// Add the helper files' top-level `def`s a module reaches (its own code
 /// names them, or a def it took names them) and does not define itself.
 fn splice_helper_defs(module: &mut TestModule, defs: &[MethodDef], included: &[LibraryClass]) {
@@ -1554,6 +1747,63 @@ fn splice_helper_defs(module: &mut TestModule, defs: &[MethodDef], included: &[L
         if !grew {
             break;
         }
+    }
+}
+
+/// Methods the emitted test's driver calls on the test itself, as
+/// Minitest does. To RSpec they are names like any other, and a group's
+/// `def run(message)` or `let(:setup)` would be taken for the hook. Not
+/// `teardown`: the helper of that name is the group's `after` hooks.
+const HARNESS_HOOKS: &[&str] = &["run", "setup"];
+
+/// A group's own method of a [`HARNESS_HOOKS`] name, under a name the
+/// driver does not call, at its definition and at every call on the
+/// example.
+fn rename_harness_names(module: &mut TestModule) {
+    let own: Vec<Symbol> = module.helpers.iter().map(|h| h.name.clone()).collect();
+    let taken: Vec<(Symbol, Symbol)> = own
+        .iter()
+        .filter(|n| HARNESS_HOOKS.contains(&n.as_str()))
+        .map(|n| {
+            let mut free = Symbol::from(format!("spec_{n}"));
+            while own.contains(&free) {
+                free = Symbol::from(format!("spec_{free}"));
+            }
+            (n.clone(), free)
+        })
+        .collect();
+    if taken.is_empty() {
+        return;
+    }
+    let renamed = |name: &Symbol| taken.iter().find(|(from, _)| from == name).map(|(_, to)| to.clone());
+    for t in &mut module.tests {
+        rename_own_calls(&mut t.body, &renamed);
+    }
+    if let Some(setup) = &mut module.setup {
+        rename_own_calls(setup, &renamed);
+    }
+    for h in &mut module.helpers {
+        rename_own_calls(&mut h.body, &renamed);
+        if let Some(name) = renamed(&h.name) {
+            h.name = name;
+        }
+    }
+}
+
+fn rename_own_calls(expr: &mut Expr, renamed: &dyn Fn(&Symbol) -> Option<Symbol>) {
+    expr.node.for_each_child_mut(&mut |c| rename_own_calls(c, renamed));
+    let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else { return };
+    if recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)) {
+        return;
+    }
+    if let Some(name) = renamed(method) {
+        *method = name;
+    } else if matches!(method.as_str(), "send" | "__send__" | "public_send" | "method" | "respond_to?")
+        && let Some(first) = args.first_mut()
+        && let ExprNode::Lit { value: Literal::Sym { value } } = &mut *first.node
+        && let Some(name) = renamed(value)
+    {
+        *value = name;
     }
 }
 
@@ -1737,6 +1987,17 @@ fn desugar(expr: &Expr, ctx: &Ctx<'_>) -> Result<Expr, String> {
                     None => Err("`described_class` in a group that describes no constant".into()),
                 };
             }
+            // `webmock/rspec` mixes `WebMock::API` into the examples.
+            "stub_request" if ctx.webmock => {
+                let args = args.iter().map(|a| desugar(a, ctx)).collect::<Result<Vec<_>, _>>()?;
+                return Ok(send(Some(constant(&["WebMock".to_string()], expr.span)), "stub_request", args, expr.span));
+            }
+            // Not Rails' `stub_const(Owner, :NAME, value) { }`: this one names the constant whole and
+            // lasts until the example ends.
+            "stub_const" if args.len() == 2 => {
+                let args = args.iter().map(|a| desugar(a, ctx)).collect::<Result<Vec<_>, _>>()?;
+                return Ok(send(None, "stub_const_until_teardown", args, expr.span));
+            }
             "double" | "instance_double" | "class_double" => return test_double(expr.span, method.as_str(), args, ctx),
             "expect" | "is_expected" | "expect_any_instance_of" | "allow" | "allow_any_instance_of"
             | "object_double" | "spy" | "instance_spy" | "class_spy" | "pending" | "skip"
@@ -1745,6 +2006,10 @@ fn desugar(expr: &Expr, ctx: &Ctx<'_>) -> Result<Expr, String> {
             }
             _ => {}
         }
+    }
+    // The child walk below skips a `defined?` operand.
+    if names_vcr(expr) || matches!(&*expr.node, ExprNode::Defined { operand } if names_vcr(operand)) {
+        return Err("`VCR`, whose cassettes the emitted suite does not play,".into());
     }
     if let ExprNode::Send { recv: None, method, block: Some(_), .. } = &*expr.node {
         if method.as_str() == "expect" {
@@ -1810,7 +2075,7 @@ fn expectation(expr: &Expr, ctx: &Ctx<'_>) -> Result<Option<Expr>, String> {
         return Err(format!("`{}` with a matcher other than `receive`", target_method.as_str()));
     }
     let actual = match (target_method.as_str(), target_args.as_slice(), target_block) {
-        ("expect", [actual], None) => desugar(actual, ctx)?,
+        ("expect", [actual], None) => desugar(actual, ctx)?.braced(),
         ("is_expected", [], None) => self_call("subject", target.span),
         ("expect", [], Some(block)) => {
             let body = lambda_body(&desugar(block, ctx)?)?;
@@ -1825,7 +2090,7 @@ fn expectation(expr: &Expr, ctx: &Ctx<'_>) -> Result<Option<Expr>, String> {
             return Ok(Some(assertion));
         }
     }
-    let conditions = matcher_conditions(matcher, actual, ctx)?;
+    let conditions = matcher_conditions(matcher, actual, positive, ctx)?;
     // `include(a, b)` holds when every value is included; its negation
     // when none is, so each value is its own assertion either way.
     let mut asserts: Vec<Expr> = conditions
@@ -1898,6 +2163,8 @@ fn mock_expectation(
     }
     match base_method.as_str() {
         "receive" => {}
+        "have_received" if target == "expect" => return spy_expectation(span, head, positive, matcher, base, ctx),
+        "have_received" => return Err(format!("`{target}(...).to have_received` (RSpec refuses it too)")),
         "receive_messages" => {
             if !allow || !positive || !std::ptr::eq(base, matcher) {
                 return Err("`receive_messages` other than `allow(x).to receive_messages(...)`".into());
@@ -1919,32 +2186,14 @@ fn mock_expectation(
             return Ok(Expr::new(span, ExprNode::Seq { exprs: stubs }));
         }
         "receive_message_chain" => return Err("`receive_message_chain`".into()),
-        // A spy check reads the calls made so far; Mocha keeps none.
-        other => return Err(format!("`{other}` (test spies)")),
+        other => return Err(format!("`{other}`")),
     }
-    let [name] = base_args.as_slice() else {
-        return Err("`receive` without exactly one message name".into());
-    };
-    let name = match &*name.node {
-        ExprNode::Lit { value: Literal::Sym { .. } } => name.clone(),
-        ExprNode::Lit { value: Literal::Str { value } } => {
-            Expr::new(name.span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(value.as_str()) } })
-        }
-        _ => return Err("`receive` with a message name that is not a literal".into()),
-    };
+    let name = message_name("receive", base_args)?;
     if allow && !positive {
         return Err("`allow(...).not_to receive` (RSpec refuses it too)".into());
     }
 
-    // The qualifiers, innermost first.
-    let mut qualifiers: Vec<&Expr> = Vec::new();
-    let mut node = matcher;
-    while !std::ptr::eq(node, base) {
-        let ExprNode::Send { recv: Some(inner), .. } = &*node.node else { break };
-        qualifiers.insert(0, node);
-        node = inner;
-    }
-
+    let qualifiers = matcher_qualifiers(matcher, base);
     let mut chain = send(Some(head), if allow { "stubs" } else { "expects" }, vec![name], span);
     let mut counted = false;
     let mut pending_count: Option<(String, Expr)> = None;
@@ -1985,12 +2234,7 @@ fn mock_expectation(
                 let n = one(q_name)?;
                 // `at_least(:once)` reads without `.times`.
                 if let ExprNode::Lit { value: Literal::Sym { value } } = &*n.node {
-                    let count = match value.as_str() {
-                        "once" => 1,
-                        "twice" => 2,
-                        "thrice" => 3,
-                        _ => return Err(format!("`{q_name}(:{})`", value.as_str())),
-                    };
+                    let count = named_count(value.as_str()).ok_or_else(|| format!("`{q_name}(:{})`", value.as_str()))?;
                     counted = true;
                     chain = count_qualifier(chain, q_name, int_lit(count, span), span);
                 } else {
@@ -2017,6 +2261,185 @@ fn mock_expectation(
         chain = send(Some(chain), "never", Vec::new(), span);
     }
     Ok(chain)
+}
+
+/// The one message name `receive` / `have_received` takes, as a Symbol.
+fn message_name(matcher: &str, args: &[Expr]) -> Result<Expr, String> {
+    let [name] = args else {
+        return Err(format!("`{matcher}` without exactly one message name"));
+    };
+    match &*name.node {
+        ExprNode::Lit { value: Literal::Sym { .. } } => Ok(name.clone()),
+        ExprNode::Lit { value: Literal::Str { value } } => Ok(sym_lit(value.as_str(), name.span)),
+        _ => Err(format!("`{matcher}` with a message name that is not a literal")),
+    }
+}
+
+/// The calls chained on `base` up to `matcher`, innermost first.
+fn matcher_qualifiers<'a>(matcher: &'a Expr, base: &Expr) -> Vec<&'a Expr> {
+    let mut qualifiers: Vec<&Expr> = Vec::new();
+    let mut node = matcher;
+    while !std::ptr::eq(node, base) {
+        let ExprNode::Send { recv: Some(inner), .. } = &*node.node else { break };
+        qualifiers.insert(0, node);
+        node = inner;
+    }
+    qualifiers
+}
+
+fn named_count(name: &str) -> Option<i64> {
+    match name {
+        "once" => Some(1),
+        "twice" => Some(2),
+        "thrice" => Some(3),
+        _ => None,
+    }
+}
+
+/// `expect(x).to have_received(:m)`: a check, where it stands, of the
+/// calls a stub filed earlier has answered.
+///
+/// ```ruby
+/// expect(x).to have_received(:m)                 # MochaBridge.received(x, :m, :exactly, 1)
+/// expect(x).to have_received(:m).with(1).twice   # MochaBridge.received(x, :m, :exactly, 2, [1])
+/// expect(x).not_to have_received(:m)             # MochaBridge.received(x, :m, :exactly, 0)
+/// ```
+///
+/// Mocha records each call with its arguments but has no such check, so
+/// the Ruby family's bridge reads them (`project::MOCHA_BRIDGE_REPLAY`)
+/// and `lower::mocha` leaves a spied message's stubs to the gem. The
+/// arguments are compared by rspec's rules (`===`, into Hashes and
+/// Arrays), not Mocha's: what `with` refuses on `receive` is read here.
+fn spy_expectation(span: Span, object: Expr, positive: bool, matcher: &Expr, base: &Expr, ctx: &Ctx<'_>) -> Result<Expr, String> {
+    let ExprNode::Send { args: base_args, .. } = &*base.node else {
+        unreachable!("mock_base answers a Send");
+    };
+    let name = message_name("have_received", base_args)?;
+    let mut count: Option<(&str, Expr)> = None;
+    let mut arguments: Option<Expr> = None;
+    let mut with_first = false;
+    for q in matcher_qualifiers(matcher, base) {
+        let ExprNode::Send { method, args, block, .. } = &*q.node else { unreachable!() };
+        let q_name = method.as_str();
+        if block.is_some() {
+            return Err(format!("a block on `{q_name}`"));
+        }
+        let args = args.iter().map(|a| desugar(a, ctx)).collect::<Result<Vec<_>, _>>()?;
+        let given = match (q_name, args.as_slice()) {
+            ("with", [_, ..]) if arguments.is_none() => {
+                arguments = Some(spy_arguments(args, span)?);
+                continue;
+            }
+            ("times" | "time", []) if count.is_some() => continue,
+            ("once" | "twice" | "thrice", []) => ("exactly", int_lit(named_count(q_name).unwrap(), span)),
+            ("exactly" | "at_least" | "at_most", [n]) => {
+                let n = match &*n.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => {
+                        int_lit(named_count(value.as_str()).ok_or_else(|| format!("`{q_name}(:{})`", value.as_str()))?, span)
+                    }
+                    _ => n.clone(),
+                };
+                (q_name, n)
+            }
+            _ => return Err(format!("`have_received(...).{q_name}` in this form")),
+        };
+        if given.0 == "at_least" && matches!(&*given.1.node, ExprNode::Lit { value: Literal::Int { value: 0 } }) {
+            return Err("`at_least(0)` (RSpec refuses it too)".into());
+        }
+        with_first = arguments.is_some();
+        if count.replace(given).is_some() {
+            return Err("`have_received` with two counts".into());
+        }
+    }
+    let (bound, n) = match count {
+        Some(_) if !positive => return Err("`not_to have_received` with a count (RSpec refuses it too)".into()),
+        Some(count) => count,
+        None => ("exactly", int_lit(i64::from(positive), span)),
+    };
+    let received = |object: Expr, arguments: Option<Expr>| {
+        let mut call = vec![object, name.clone(), sym_lit(bound, span), n.clone()];
+        call.extend(arguments);
+        send(Some(mocha_bridge(span)), "received", call, span)
+    };
+    // `with(a).exactly(n)` evaluates `a` ahead of `n`, which the call takes the other way round.
+    Ok(match arguments {
+        Some(arguments) if with_first && !matches!(&*n.node, ExprNode::Lit { .. }) => {
+            let (spied, with) = (format!("__rspec_spied_{}", span.start), format!("__rspec_with_{}", span.start));
+            let check = received(var(&spied, span), Some(var(&with, span)));
+            Expr::new(span, ExprNode::Seq { exprs: vec![assign_var(&spied, object, span), assign_var(&with, arguments, span), check] })
+        }
+        arguments => received(object, arguments),
+    })
+}
+
+fn mocha_bridge(span: Span) -> Expr {
+    constant(&["MochaBridge".to_string()], span)
+}
+
+fn sym_lit(name: &str, span: Span) -> Expr {
+    Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } })
+}
+
+/// `with(...)` on `have_received`, as the Array the bridge compares.
+fn spy_arguments(args: Vec<Expr>, span: Span) -> Result<Expr, String> {
+    let lone = args.len() == 1;
+    let mut any_args = false;
+    let mut elements = Vec::new();
+    for arg in args {
+        elements.push(match &*arg.node {
+            _ if is_bare_call(&arg, "no_args") && lone => continue,
+            _ if is_bare_call(&arg, "any_args") && !any_args => {
+                any_args = true;
+                send(Some(mocha_bridge(span)), "argument", vec![sym_lit("any_args", span)], arg.span)
+            }
+            // rspec drops the keyword flag here, unlike on `receive`: `with(a: 1)` is met by a positional Hash too.
+            ExprNode::Hash { entries, kwargs: true } => {
+                spy_argument(Expr::new(arg.span, ExprNode::Hash { entries: entries.clone(), kwargs: false }))?
+            }
+            _ => spy_argument(arg)?,
+        });
+    }
+    Ok(Expr::new(span, ExprNode::Array { elements, style: Default::default() }))
+}
+
+/// One expected value, its argument matchers read at any depth of a
+/// Hash's values or an Array's elements, as rspec compares them.
+fn spy_argument(arg: Expr) -> Result<Expr, String> {
+    let span = arg.span;
+    Ok(match &*arg.node {
+        ExprNode::Hash { entries, kwargs } => {
+            let entries = entries
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), spy_argument(v.clone())?)))
+                .collect::<Result<Vec<_>, String>>()?;
+            Expr::new(span, ExprNode::Hash { entries, kwargs: *kwargs })
+        }
+        // rspec-support 3.13.7 went from `===` to `==` here, so the same check answers differently across its versions.
+        ExprNode::Range { .. } => return Err("a Range as a `have_received` argument (rspec's versions compare it differently)".into()),
+        ExprNode::Array { elements, style } => {
+            let elements = elements.iter().cloned().map(spy_argument).collect::<Result<Vec<_>, _>>()?;
+            Expr::new(span, ExprNode::Array { elements, style: *style })
+        }
+        ExprNode::Send { recv: None, method, args, block, .. } if is_argument_matcher(method.as_str()) => {
+            let name = match method.as_str() {
+                "an_instance_of" => "instance_of",
+                "a_kind_of" => "kind_of",
+                other => other,
+            };
+            let operand = match (name, args.as_slice()) {
+                _ if block.is_some() => return Err(format!("a block on `{name}`")),
+                ("anything", []) => None,
+                ("instance_of" | "kind_of", [a]) if !matches!(&*a.node, ExprNode::Lit { .. }) => Some(a.clone()),
+                ("a_string_including" | "a_string_matching", [a]) => Some(a.clone()),
+                ("hash_including", [a]) if matches!(&*a.node, ExprNode::Hash { .. }) => Some(spy_argument(a.clone())?),
+                _ => return Err(format!("the argument matcher `{method}` in this form")),
+            };
+            let mut call = vec![sym_lit(name, span)];
+            call.extend(operand);
+            send(Some(mocha_bridge(span)), "argument", call, span)
+        }
+        _ => arg,
+    })
 }
 
 fn int_lit(n: i64, span: Span) -> Expr {
@@ -2531,7 +2954,7 @@ fn change_expectation(
             _ => return Err(format!("`change.{qualifier}` here")),
         };
         let bound = name(slot);
-        stmts.push(assign_var(&bound, arg.clone(), span));
+        stmts.push(assign_var(&bound, arg.clone().braced(), span));
         let read = var(&bound, span);
         match slot {
             "by" => by = Some((qualifier.clone(), read)),
@@ -2639,12 +3062,37 @@ fn assign_var(name: &str, value: Expr, span: Span) -> Expr {
     )
 }
 
+/// `include(*names)`: `[*names].map { |n| actual.include?(n) }.uniq == [true]`, or `[false]` against
+/// `not_to`. RSpec refuses an `include` of nothing, so an empty list holds for neither.
+fn splat_included(call: &dyn Fn(&str, Vec<Expr>) -> Expr, splat: Expr, positive: bool, span: Span) -> (Expr, bool) {
+    let list = |elements| Expr::new(span, ExprNode::Array { elements, style: Default::default() });
+    let block = Expr::new(
+        span,
+        ExprNode::Lambda {
+            params: vec![Symbol::from("__included")],
+            rest_param: None,
+            extra_params: Vec::new(),
+            block_param: None,
+            block_locals: Vec::new(),
+            body: call("include?", vec![var("__included", span)]),
+            block_style: crate::expr::BlockStyle::Brace,
+        },
+    );
+    let each = Expr::new(
+        span,
+        ExprNode::Send { recv: Some(list(vec![splat])), method: Symbol::from("map"), args: Vec::new(), block: Some(block), parenthesized: false },
+    );
+    let want = list(vec![Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: positive } })]);
+    (send(Some(send(Some(each), "uniq", Vec::new(), span)), "==", vec![want], span), positive)
+}
+
 /// What `matcher` checks of `actual`, as conditions that hold when the
 /// matcher matches: `(cond, true)` means the match is `cond` being truthy,
 /// `(cond, false)` that it is `cond` being falsy (`be_falsey`).
 fn matcher_conditions(
     matcher: &Expr,
     actual: Expr,
+    positive: bool,
     ctx: &Ctx<'_>,
 ) -> Result<Vec<(Expr, bool)>, String> {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*matcher.node else {
@@ -2659,7 +3107,7 @@ fn matcher_conditions(
     let call = |m: &str, args: Vec<Expr>| send(Some(actual.clone()), m, args, span);
     let one = |args: &[Expr]| -> Result<Expr, String> {
         match args {
-            [a] => Ok(a.clone()),
+            [a] => Ok(a.clone().braced()),
             _ => Err(format!("`{name}` without exactly one argument")),
         }
     };
@@ -2676,7 +3124,9 @@ fn matcher_conditions(
             if args.iter().any(|a| matches!(&*a.node, ExprNode::Hash { .. })) {
                 return Err("`include` with a Hash (key/value inclusion)".into());
             }
-            args.into_iter().map(|a| (call("include?", vec![a]), true)).collect()
+            args.into_iter()
+                .map(|a| if matches!(&*a.node, ExprNode::Splat { .. }) { splat_included(&call, a, positive, span) } else { (call("include?", vec![a]), true) })
+                .collect()
         }
         // `be_true` / `be_false` left RSpec in 3.0; `be_truthy` replaced them.
         "be_true" | "be_false" => return Err(format!("`{name}` (removed in RSpec 3)")),
@@ -3419,7 +3869,8 @@ end
     #[test]
     fn unread_helper_items_are_refused() {
         for (find, replace) in [
-            ("config.include JsonHelpers, type: :request", "config.include FactoryBot::Syntax::Methods"),
+            ("config.include JsonHelpers, type: :request", "config.include Capybara::DSL"),
+            ("config.filter_rails_from_backtrace!\n", "config.include FactoryBot::Syntax::Methods\nend\ndef create(name)\n  name\nend\nRSpec.configure do |config|\n"),
             ("config.filter_rails_from_backtrace!", "config.around { |example| example.run }"),
             ("config.filter_rails_from_backtrace!", "config.around(:each) { |example| example.run }"),
             ("config.filter_rails_from_backtrace!", "config.around(:each, type: :model) { |example| example.run }"),
@@ -3432,9 +3883,61 @@ end
             ("def count_things", "if ENV[\"CI\"]\n  SimpleCov.start\n  Time.zone = \"UTC\"\nend\ndef count_things"),
             ("def count_things", "if configure_suite\n  SimpleCov.start\nend\ndef count_things"),
             ("def count_things", "Timecop.safe_mode = true\ndef count_things"),
+            ("def count_things", "WebMock.allow_net_connect!\ndef count_things"),
+            ("def count_things", "WebMock.disable_net_connect!(allow: /a/)\ndef count_things"),
+            ("def count_things", "VCR.configure { |c| c.hook_into :faraday }\ndef count_things"),
+            ("def count_things", "VCR.configure { |c| c.hook_into }\ndef count_things"),
+            ("def count_things", "VCR.configure(&method(:configure_vcr))\ndef count_things"),
+            ("def count_things", "VCR.configure { |c| c.ignore_hosts(*HOSTS) }\ndef count_things"),
+            ("def count_things", "VCR.configure { |c| c.allow_http_connections_when_no_cassette = ENV[\"X\"] }\ndef count_things"),
         ] {
             let helper = RAILS_HELPER.replacen(find, replace, 1);
             assert!(config(&helper, SUPPORT).is_err(), "{replace}");
+        }
+    }
+
+    const VCR: &str = "VCR.configure do |c|\n  c.cassette_library_dir = \"spec/cassettes\"\n  c.hook_into :webmock\n  c.ignore_localhost = true\n  c.allow_http_connections_when_no_cassette = false\n  c.ignore_request { |r| r.uri.include?(\"metadata\") }\n  c.configure_rspec_metadata!\nend\n";
+
+    #[test]
+    fn a_helper_that_stops_real_requests_stops_them_in_every_example() {
+        let first_setup = |items: &str| {
+            let config = config(&RAILS_HELPER.replacen("def count_things", &format!("{items}\ndef count_things"), 1), SUPPORT).expect(items);
+            let tms = with_config(&config, "describe Article do\n  it(\"x\") { stub_request(:get, \"http://a.test\") }\nend\n", "/app/spec/models/article_spec.rb");
+            let setup = tms[0].setup.as_ref().expect("setup");
+            let ExprNode::Seq { exprs } = &*setup.node else { panic!("{setup:?}") };
+            (crate::emit::ruby::emit_expr(&exprs[0]), crate::emit::ruby::emit_expr(&tms[0].tests[0].body))
+        };
+        for (items, expected) in [
+            ("require \"webmock/rspec\"".to_string(), "WebMock.disable_net_connect!"),
+            ("WebMock.disable_net_connect!(allow: [\"a.test\"])".to_string(), "WebMock.disable_net_connect!(allow: [\"a.test\"])"),
+            // VCR's rule answers, whichever is written first.
+            (format!("{VCR}WebMock.disable_net_connect!(allow: [\"a.test\"])"), "WebMock.disable_net_connect! allow_localhost: true"),
+            (format!("{VCR}VCR.configure {{ |c| c.ignore_localhost = false }}"), "WebMock.disable_net_connect!"),
+            (format!("{VCR}VCR.configure {{ |c| c.ignore_hosts \"a.test\" }}"), "WebMock.disable_net_connect! allow_localhost: true, allow: [\"a.test\"]"),
+            (VCR.to_string(), "WebMock.disable_net_connect! allow_localhost: true"),
+        ] {
+            let (setup, _) = first_setup(&items);
+            assert_eq!(setup, expected, "{items}");
+        }
+        assert!(first_setup("require \"webmock/rspec\"").1.starts_with("WebMock.stub_request"));
+        // Lets every request through: nothing is stopped.
+        let open = VCR.replacen("no_cassette = false", "no_cassette = true", 1);
+        assert!(!first_setup(&open).0.contains("WebMock"));
+        assert!(!first_setup(&format!("{VCR}VCR.configure {{ |c| c.allow_http_connections_when_no_cassette = true }}")).0.contains("WebMock"));
+        // `webmock/rspec` gives `stub_request`, not the setting, and a group's own answers before it.
+        assert!(first_setup("WebMock.disable_net_connect!").1.starts_with("stub_request"));
+        let config = config(&RAILS_HELPER.replacen("def count_things", "require \"webmock/rspec\"\ndef count_things", 1), SUPPORT).unwrap();
+        let own = "describe Article do\n  def stub_request(verb, url) = raise(\"own\")\n  it(\"x\") { stub_request(:get, \"http://a.test\") }\nend\n";
+        let tms = with_config(&config, own, "/app/spec/models/article_spec.rb");
+        assert!(crate::emit::ruby::emit_expr(&tms[0].tests[0].body).starts_with("stub_request"));
+    }
+
+    #[test]
+    fn an_example_that_names_vcr_is_refused() {
+        for body in ["VCR.use_cassette(\"a\") { Article.first }", "expect(defined?(VCR)).to be_nil"] {
+            let src = format!("describe Article do\n  it(\"x\") {{ {body} }}\nend\n");
+            let err = ingest_spec_files(src.as_bytes(), "/app/spec/models/article_spec.rb").unwrap_err();
+            assert!(err.to_string().contains("`VCR`"), "{err}");
         }
     }
 
@@ -3555,9 +4058,33 @@ end
     }
 
     #[test]
+    fn a_spy_check_reads_the_calls_the_bridge_kept() {
+        for (body, says) in [
+            ("to have_received(:find)", "MochaBridge.received Article, :find, :exactly, 1"),
+            ("to have_received(\"find\").with(1).at_least(2).times", "MochaBridge.received Article, :find, :at_least, 2, [1]"),
+            ("not_to have_received(:find).with(no_args)", "MochaBridge.received Article, :find, :exactly, 0, []"),
+            ("to have_received(:find).with(/x/, { a: 1 }).at_most(:twice)", "MochaBridge.received Article, :find, :at_most, 2, [/x/, { a: 1 }]"),
+            ("to have_received(:find).with(a: [an_instance_of(Article)])", "MochaBridge.received Article, :find, :exactly, 1, [{ a: [(MochaBridge.argument :instance_of, Article)] }]"),
+        ] {
+            let tms = ingest(&example(&format!("expect(Article).{body}")));
+            assert_eq!(crate::emit::ruby::emit_expr(&tms[0].tests[0].body).trim(), says, "{body}");
+        }
+    }
+
+    #[test]
     fn unread_mock_forms_are_refused() {
         for (body, says) in [
-            ("expect(Article).to have_received(:count)", "spies"),
+            ("allow(Article).to have_received(:count)", "have_received"),
+            ("expect(Article).not_to have_received(:count).once", "count"),
+            ("expect(Article).to have_received(:count).once.twice", "two counts"),
+            ("expect(Article).to have_received(:count).ordered", "ordered"),
+            ("expect(Article).to have_received(:count).at_least(0).times", "at_least(0)"),
+            ("expect(Article).to have_received(:count) { 1 }", "block"),
+            ("expect(Article).to have_received(:find).with(array_including(1))", "array_including"),
+            ("expect(Article).to have_received(:find).with(1, no_args)", "no_args"),
+            ("expect(Article).to have_received(:find).with(any_args, any_args)", "any_args"),
+            ("expect(Article).to have_received(:find).with([any_args])", "any_args"),
+            ("expect(Article).to have_received(:find).with(ids: 1..9)", "Range"),
             ("allow(Article).to receive(:count).and_call_original", "and_call_original"),
             ("allow(Article).not_to receive(:count)", "allow"),
             ("allow(Article).to receive(:count) { 1 }", "block"),

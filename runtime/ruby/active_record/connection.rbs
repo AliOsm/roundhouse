@@ -112,6 +112,7 @@ module ActiveRecord
 
   class Transaction
     def after_commit: (^() -> nil work) -> nil
+    def open?: () -> bool
   end
 
   class EnlistedRecord
@@ -139,6 +140,11 @@ module ActiveRecord
     def readonly!: () -> Base
     def _eager_row?: () -> bool
     def _eager_row!: () -> Base
+    def self.readonly_attributes: () -> Array[String]
+    def self.readonly_attribute?: (String name) -> bool
+    def _readonly_attributes?: () -> bool
+    def _assigned_readonly: (String name) -> nil
+    def _verify_readonly_attribute: (String name) -> nil
     def _raise_readonly_record_error: () -> nil
     def _add_in_list: (Symbol _name, Base _record) -> nil
     def _save_in_list: (Symbol name, Base record, bool bang) -> bool
@@ -147,6 +153,10 @@ module ActiveRecord
     def _assign_attributes_hash: (Hash[String | Symbol, untyped] attributes) -> nil
     def _assign_mass_attribute: (String name, untyped value) -> nil
     def _assign_unlisted_attribute: (Symbol name, untyped value) -> nil
+    def _given_by_symbol: (untyped attrs) -> untyped
+    def _each_attribute_given: (Hash[Symbol, untyped] attrs) { (Symbol, Hash[Symbol, untyped]) -> void } -> nil
+    def _each_attribute_in_turn: (Hash[Symbol, untyped] attrs) { (Symbol) -> void } -> nil
+    def _assign_undeclared_attribute: (String name, untyped value) -> nil
     def _unknown_mass_attribute: (String name) -> nil
     def read_attribute: (Symbol | String name) -> untyped
     def _read_attribute: (Symbol | String name) ?{ (Symbol | String) -> untyped } -> untyped
@@ -233,6 +243,7 @@ module ActiveRecord
     def stamps_timestamps?: () -> bool
     def update_column: (String | Symbol name, untyped value) -> bool
     def update_attribute: (String | Symbol name, untyped value) -> bool
+    def update_attribute!: (String | Symbol name, untyped value) -> bool?
     def _run_save_callbacks: () ?{ () -> untyped } -> untyped
     def _run_create_callbacks: () ?{ () -> untyped } -> untyped
     def _run_update_callbacks: () ?{ () -> untyped } -> untyped
@@ -343,13 +354,16 @@ module ActiveRecord
     NO_TYPED_STORE_STORED: Hash[String, String?]
     def _typed_store_stored: () -> Hash[String, String?]
     def _settle_held_columns: () -> nil
+    def _take_late_defaults: () -> nil
     def _reread_held_columns: () -> nil
     def _dirty_baseline: () -> Hash[String, untyped]?
     def _clear_lazy_dirty: () -> nil
     def _note_hydrated: () -> void
     def initialize_dup: (Base other) -> nil
+    def _take_errors: (Base other) -> nil
     def _note_reloaded: () -> nil
     def id_previously_was: () -> untyped
+    def saved_change_to_id: () -> untyped
     def _note_unloaded: (Hash[String, untyped] row) -> nil
     def has_attribute?: (Symbol name) -> bool
     def _missing_attribute: (Symbol name) -> nil
@@ -387,6 +401,7 @@ module ActiveRecord
     def save_after_validation: () -> bool
     def save_after_validation!: () -> Base
     def _halted_by_abort: () { () -> untyped } -> bool
+    def _around_exits: () -> nil
     def _restrict_dependent_destroy_error: (String _assoc_name, String kind, String human_record) -> nil
     def touch: () -> bool
     def _touch_unnoted: () -> bool
@@ -401,6 +416,9 @@ module ActiveRecord
     def touch_later: () -> bool
     def self._flush_deferred_touches: () -> nil
     def self._flush_deferred_touches_from: (Integer from) -> nil
+    def self._run_before_commits_from: (Integer from) -> nil
+    def _before_commits?: () -> bool
+    def _before_commit: (Integer _kind) -> nil
     def _save_committed: (bool was_new) -> void
     def _destroy_committed: () -> void
     def _enlist_or_run: (Integer kind) -> nil

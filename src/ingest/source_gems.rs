@@ -1188,6 +1188,7 @@ impl<V: Vfs + ?Sized> MountVfs<'_, V> {
 
     fn as_loaded(&self, text: String, spinel_only: bool) -> String {
         let text = super::ruby_conditions::settled_for(&text, spinel_only).unwrap_or(text);
+        let text = super::filled_constants::written_whole(&text).unwrap_or(text);
         if !text.contains("LoadError") {
             return text;
         }

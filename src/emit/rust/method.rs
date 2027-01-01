@@ -71,6 +71,12 @@ fn render_self_receiver(mutates: bool) -> &'static str {
 /// so no extra `mod NAME { ... }` wrapping is needed — callers use
 /// `crate::inflector::pluralize(...)`.
 pub(super) fn emit_module_method(m: &MethodDef) -> Result<String, String> {
+    emit_module_method_as(m, &super::expr::sanitize_ident(m.name.as_str()))
+}
+
+// Keep the Ruby name for writer semantics, even when Rust needs a
+// different identifier for a class method and an instance method.
+pub(super) fn emit_module_method_as(m: &MethodDef, fn_name: &str) -> Result<String, String> {
     if !matches!(m.receiver, MethodReceiver::Class) {
         return Err(format!(
             "rust::emit_module_method: only class methods supported in Module mode, \
@@ -79,9 +85,10 @@ pub(super) fn emit_module_method(m: &MethodDef) -> Result<String, String> {
         ));
     }
     let mut out = String::new();
-    let return_ty = effective_return_ty(m);
+    let is_setter = is_writer_name(m.name.as_str());
+    let return_ty = effective_return_ty(m).filter(|_| !is_setter);
     let param_types = collect_param_types(m);
-    let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone().filter(|_| !is_writer_name(m.name.as_str())), || super::expr::with_class_method_scope(|| {
+    let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone(), || super::expr::with_class_method_scope(|| {
         super::expr::with_method_scope(&m.body, || {
             // Same as emit_instance_method: enable the return-tail
             // flag so the body's top-level expression (Seq tail / If
@@ -93,7 +100,6 @@ pub(super) fn emit_module_method(m: &MethodDef) -> Result<String, String> {
     }))));
     let params = render_params(m, &mut_params);
     let ret_clause = render_return(m);
-    let fn_name = super::expr::sanitize_ident(m.name.as_str());
     writeln!(out, "pub fn {fn_name}{params}{ret_clause} {{").unwrap();
     // Function-tail Some(...) wrap — same logic as emit_instance_method.
     // Class methods that return Option<T> need their last expression
@@ -110,7 +116,6 @@ pub(super) fn emit_module_method(m: &MethodDef) -> Result<String, String> {
     // empty per the spinel-AOT comment) take this path.
     let body = synthesize_default_body_if_empty(body, return_ty.as_ref());
     // A writer is emitted void (`render_return`), so a tail that is a value is a statement there, as in emit_instance_method
-    let is_setter = is_writer_name(m.name.as_str());
     let lines: Vec<&str> = body.lines().collect();
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim_end();
@@ -125,37 +130,11 @@ pub(super) fn emit_module_method(m: &MethodDef) -> Result<String, String> {
 }
 
 fn render_params(m: &MethodDef, mut_params: &crate::det::HashSet<String>) -> String {
-    // Pull positional + kwarg sig params (filter Block — handled separately).
-    // The Ruby `def` syntax omits `&block` from `m.params` but the
-    // RBS-derived signature appends a `Block` Param at the end. Without
-    // this filter, `def self.form_with(model:, ...)` (5 params) +
-    // RBS-block (6th sig param) trips the length-mismatch fallback
-    // and renders every param as `()`.
-    let (sig_params_filtered, block_param): (
-        Option<Vec<&crate::ty::Param>>,
-        Option<&crate::ty::Param>,
-    ) = match m.signature.as_ref() {
-        Some(Ty::Fn(fn_ty)) => {
-            let FnTy { params, .. } = &**fn_ty;
-            let non_block: Vec<&crate::ty::Param> = params
-                .iter()
-                .filter(|p| !matches!(p.kind, crate::ty::ParamKind::Block))
-                .collect();
-            let block = params
-                .iter()
-                .find(|p| matches!(p.kind, crate::ty::ParamKind::Block));
-            (Some(non_block), block)
-        }
-        _ => (None, None),
-    };
-
+    let (sig_params, block_param) = signature_params(m);
     if m.params.is_empty() && block_param.is_none() && m.block_param.is_none() {
         return "()".to_string();
     }
 
-    let sig_params = sig_params_filtered
-        .as_ref()
-        .filter(|sp| sp.len() == m.params.len());
     let mut parts: Vec<String> = m
         .params
         .iter()
@@ -288,7 +267,7 @@ fn render_block_closure_param(name: &str, block_ty: &Ty, repeated: bool) -> Stri
 
 /// `def x=` / `def []=` / `attr_writer`: an assignment writer, not a
 /// comparison operator (`==`, `<=`, `>=`, `!=`), which also end in `=`.
-fn is_writer_name(name: &str) -> bool {
+pub(super) fn is_writer_name(name: &str) -> bool {
     name.ends_with('=') && !matches!(name, "==" | "!=" | "<=" | ">=" | "===")
 }
 
@@ -314,12 +293,28 @@ fn render_return(m: &MethodDef) -> String {
 /// The declared return type, or for a method without a signature its
 /// body's type when the typer settled one: an app method answers its
 /// body's value as Ruby's does.
-fn effective_return_ty(m: &MethodDef) -> Option<Ty> {
+pub(super) fn effective_return_ty(m: &MethodDef) -> Option<Ty> {
     match m.signature.as_ref() {
         Some(Ty::Fn(fn_ty)) => Some((*fn_ty.ret).clone()),
         Some(_) => None,
         None if m.name.as_str() == "initialize" || is_writer_name(m.name.as_str()) => None,
-        None => m.body.ty.clone().filter(|t| settled_for_rust(t) && !matches!(t, Ty::Bottom | Ty::Nil)),
+        // A raw generic receiver stores its parameters as Value. A
+        // parameter getter therefore has a known Rust return type even
+        // when there is no RBS type argument for the analyzer to expose.
+        None => {
+            if matches!(m.body.ty, Some(Ty::Untyped))
+                && let crate::expr::ExprNode::Send { recv: Some(r), method, .. } = &*m.body.node
+                && r.decisions & crate::expr::CLASS_OBJECT_VALUE == 0
+                && let Some(Ty::Class { id, args }) = &r.ty
+                && args.is_empty()
+                && let Some(ctx) = super::expr::current_emit_ctx()
+                && let Some(info) = ctx.generic_classes.get(id.0.as_str().rsplit("::").next().unwrap())
+                && matches!(info.results.get(method.as_str()).map(|r| r.as_ref()), Some(Ty::TypeParam { .. }))
+            {
+                return Some(Ty::Untyped);
+            }
+            m.body.ty.clone().filter(|t| settled_for_rust(t) && !matches!(t, Ty::Bottom | Ty::Nil))
+        }
     }
 }
 
@@ -360,6 +355,32 @@ pub(crate) fn rust_param_ty(ty: &Ty) -> String {
         ty if ty.is_stringish() => "&str".to_string(),
         other => rust_ty(other),
     }
+}
+
+/// A direct Array[T] lookup returning T? must preserve a missing element.
+/// Restrict this to a whole-method read so an enclosing branch cannot
+/// wrap the result in Some again.
+fn optional_element(body: &crate::expr::Expr, ret: Option<&Ty>) -> Option<String> {
+    use crate::expr::ExprNode;
+    use super::expr::util::{is_option_ty, peel_nil};
+    let ExprNode::Send { recv: Some(rows), method, args, block: None, .. } = body.node.as_ref() else { return None };
+    let [index] = args.as_slice() else { return None };
+    let Ty::Array { elem } = rows.ty.as_ref()? else { return None };
+    let result = ret?;
+    if method.as_str() != "[]" || !matches!(**elem, Ty::TypeParam { .. })
+        || !is_option_ty(result) || peel_nil(result) != elem.as_ref()
+        || !matches!(rows.node.as_ref(), ExprNode::Var { .. })
+        || !matches!(index.node.as_ref(), ExprNode::Var { .. } | ExprNode::Lit { .. })
+        || index.ty != Some(Ty::Int) || body.ty.as_ref() != Some(result)
+    {
+        return None;
+    }
+    Some(format!(
+        "{{ let (__rows, __i) = (&({}), {}); \
+         let pos = if __i < 0 {{ __rows.len() as i64 + __i }} else {{ __i }}; \
+         usize::try_from(pos).ok().and_then(|i| __rows.get(i)).cloned() }}",
+        emit_expr(rows), emit_expr(index)
+    ))
 }
 
 /// `true` when:
@@ -406,7 +427,13 @@ fn needs_function_tail_some_wrap(body: &crate::expr::Expr, return_ty: Option<&Ty
     // `Option<String>` slot). The expression's own `ty` can have been
     // narrowed to the inner type by then, so the field table is the
     // authority, same as the `Cast` arm in expr/mod.rs.
-    if let ExprNode::Ivar { name } = &*tail.node {
+    // A Ruby writer expression also evaluates to its original RHS.
+    let value = match &*tail.node {
+        ExprNode::Send { method, args, .. } if is_writer_name(method.as_str())
+            && return_ty.is_some_and(Ty::contains_class_param) => args.last().unwrap_or(tail),
+        _ => tail,
+    };
+    if let ExprNode::Ivar { name } = &*value.node {
         if super::expr::ivar_field_ty(name.as_str())
             .map(|t| matches!(t, Ty::Union { ref variants } if variants.iter().any(|v| matches!(v, Ty::Nil))))
             .unwrap_or(false)
@@ -414,11 +441,11 @@ fn needs_function_tail_some_wrap(body: &crate::expr::Expr, return_ty: Option<&Ty
             return false;
         }
     }
-    let tail_is_option = matches!(
-        tail.ty.as_ref(),
+    let value_is_option = matches!(
+        value.ty.as_ref(),
         Some(Ty::Union { variants }) if variants.iter().any(|v| matches!(v, Ty::Nil))
-    ) || matches!(tail.ty.as_ref(), Some(Ty::Nil) | Some(Ty::Bottom));
-    tail.ty.is_some() && !tail_is_option
+    ) || matches!(value.ty.as_ref(), Some(Ty::Nil) | Some(Ty::Bottom));
+    value.ty.is_some() && !value_is_option
 }
 
 fn case_tail_option(body: &crate::expr::Expr, return_ty: Option<&Ty>) -> bool {
@@ -515,22 +542,94 @@ fn wrap_last_expression_with_some(body: &str, ir: &crate::expr::Expr) -> String 
     lines.join("\n")
 }
 
+pub(super) struct ReceiverInit {
+    pub name: String,
+    pub helper: String,
+}
+
+/// Seed leading parameter stores directly in the literal. In particular a
+/// generic field initialized from an argument need not implement Default.
+/// The remaining statements run in source order on the instance.
+fn constructor_seed(
+    body: &mut crate::expr::Expr,
+    params: &crate::det::HashMap<String, Ty>,
+    ivars: &[(String, Ty)],
+    helper: &str,
+) -> Result<String, String> {
+    use super::expr::util::escape_rust_keyword;
+    use crate::expr::{ExprNode, LValue};
+    let mut inputs = crate::det::HashMap::default();
+    if let ExprNode::Seq { exprs } = &mut *body.node {
+        // Lowering prepends p = p for parameters mutated later. Leave those
+        // local bindings in the helper and consume only the adjacent stores.
+        let start = exprs.iter().take_while(|expr| {
+            matches!(&*expr.node, ExprNode::Assign {
+                target: LValue::Var { id, name }, value,
+            } if params.contains_key(name.as_str())
+                && matches!(&*value.node, ExprNode::Var { id: read, name: src }
+                    if read == id && src == name))
+        }).count();
+        for expr in &exprs[start..] {
+            let ExprNode::Assign {
+                target: LValue::Ivar { name },
+                value,
+            } = &*expr.node
+            else {
+                break;
+            };
+            let ExprNode::Var { name: param, .. } = &*value.node else {
+                break;
+            };
+            let Some(ty) = params.get(param.as_str()) else {
+                break;
+            };
+            if inputs.contains_key(name.as_str())
+                || !ivars.iter().any(|(n, t)| n == name.as_str() && t == ty)
+            {
+                break;
+            }
+            let arg = escape_rust_keyword(param.as_str());
+            let input = match ty {
+                t if t.is_stringish() => format!("{arg}.to_string()"),
+                t if super::expr::util::is_copy_ty(t) => arg,
+                _ => format!("{arg}.clone()"),
+            };
+            inputs.insert(name.as_str().to_string(), input);
+        }
+        exprs.drain(start..start + inputs.len());
+        // Every top-level statement result is discarded, including the
+        // implicit return. A standalone field read needs no move or clone.
+        exprs.retain(|stmt| !matches!(&*stmt.node, ExprNode::Ivar { .. }));
+    }
+    let mut fields = Vec::new();
+    for (name, ty) in ivars {
+        let value = match inputs.remove(name) {
+            Some(input) => input,
+            None if needs_generic_default(ty, None) => {
+                return Err(format!("initialize calls {helper} before its instance is available: @{name} needs an initial value"));
+            }
+            None => default_value_for_ty(ty),
+        };
+        fields.push(format!("{}: {value}", escape_rust_keyword(name)));
+    }
+    Ok(fields.join(", "))
+}
+
 /// Emit a single instance method. `mutates_self` decides the
 /// receiver token (`&self` vs `&mut self`). `def initialize` is
 /// special-cased to `pub fn new(...) -> Self` — Rust constructors
 /// don't take a self receiver and return the constructed value.
 ///
-/// The `_struct_name` and `_ivars` params are passed for the
-/// `initialize → new` body synthesis (next commit's scope): the
-/// constructor needs to render the user's body then close with a
-/// `Self { f1, f2, .. }` literal initialized from the ivars. For
-/// now they're unused — `initialize` emits the body as-is and the
-/// resulting Rust will fail to compile until that synthesis lands.
+/// A marker field retains any type arguments absent from the stored fields.
+/// Constructors that call instance helpers allocate the receiver first;
+/// simple initializers can still build their final struct from locals.
 pub(super) fn emit_instance_method(
     m: &MethodDef,
     mutates_self: bool,
     is_static: bool,
-    _struct_name: &str,
+    helper_name: Option<&str>,
+    marker: Option<&str>,
+    receiver_init: Option<&ReceiverInit>,
     ivars: &[(String, Ty)],
 ) -> Result<String, String> {
     if !matches!(m.receiver, MethodReceiver::Instance) {
@@ -541,7 +640,8 @@ pub(super) fn emit_instance_method(
     }
     let mut out = String::new();
     let is_init = m.name.as_str() == "initialize";
-    let sanitized = super::expr::sanitize_ident(m.name.as_str());
+    let sanitized = helper_name.map(str::to_owned)
+        .unwrap_or_else(|| super::expr::sanitize_ident(m.name.as_str()));
     // `pub fn new(...)` constructors and static-safe methods both
     // drop the `&self` receiver — the latter were identified by
     // `library.rs::method_reads_self`. Call sites for static methods
@@ -581,15 +681,35 @@ pub(super) fn emit_instance_method(
     // Return arm in `emit_expr` so `return nil` in a method typed
     // `-> T?` emits as `return None` instead of bare `return` (the
     // latter is E0069 in non-Unit-returning functions).
-    let return_ty = effective_return_ty(m);
+    let return_ty = effective_return_ty(m).filter(|_| !is_writer_name(m.name.as_str()));
     // Build the param-name → declared-Ty map for the String coercion
     // logic in `emit_assign`. The body-typer doesn't always propagate
     // Option-ness from RBS to Var reads inside the body, so this is
     // the authoritative source for "is this param Option-typed".
     let param_types = collect_param_types(m);
-    let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone().filter(|_| !is_writer_name(m.name.as_str())), || super::expr::with_method_scope(&m.body, || {
-        if is_init {
-            let fields: Vec<String> = ivars.iter().map(|(n, _)| n.clone()).collect();
+    let initializer = if let Some(init) = receiver_init.filter(|_| is_init) {
+        let mut body = m.body.clone();
+        let mut seed = constructor_seed(&mut body, &param_types, ivars, &init.helper)?;
+        if let Some(field) = marker {
+            if !seed.is_empty() {
+                seed.push_str(", ");
+            }
+            write!(seed, "{field}: std::marker::PhantomData").unwrap();
+        }
+        Some((&init.name, seed, body))
+    } else {
+        None
+    };
+    let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone(), || super::expr::with_method_scope(&m.body, || {
+        Ok::<_, String>(if let Some((_, _, body)) = &initializer {
+            super::expr::emit_initializer_body(body)?
+        } else if is_init {
+            let mut fields: Vec<_> = ivars.iter()
+                .map(|(n, _)| super::expr::util::escape_rust_keyword(n)).collect();
+            // An early return constructs the same Self as the normal exit.
+            if let Some(field) = marker {
+                fields.push(format!("{field}: std::marker::PhantomData"));
+            }
             // Constructor mode renders field writes as `let` bindings
             // feeding the final `Self { … }` literal — a conditional
             // field write can't be expressed (an If would emit a
@@ -603,6 +723,8 @@ pub(super) fn emit_instance_method(
             // untouched.
             let body = strip_guarded_writer_routes(&m.body);
             super::expr::with_constructor_mode(fields, || emit_expr(&body))
+        } else if let Some(read) = optional_element(&m.body, return_ty.as_ref()) {
+            read
         } else {
             // Body root is a function return position — let the
             // `Ivar` arm see `IN_RETURN_TAIL=true` so a getter shaped
@@ -613,15 +735,46 @@ pub(super) fn emit_instance_method(
             super::expr::with_case_tail_option(case_tail_option(&m.body, return_ty.as_ref()), || {
                 super::expr::with_return_tail(true, || super::expr::emit_expr_tail(&m.body))
             })
-        }
+        })
     }))));
+    let body = body?;
+    if let Some((init, seed, _)) = initializer {
+        // The helper has an ordinary receiver, so assignments before and
+        // after another instance method call observe the same storage.
+        let params = render_instance_params(m, None, block_param.as_deref(), &Default::default());
+        let helper = render_instance_params(m, Some("&mut self"), block_param.as_deref(), &mut_params);
+        let mut args = m.params.iter().map(|p| super::expr::util::escape_rust_keyword(p.name.as_str()))
+            .collect::<Vec<_>>();
+        if let Some(bp) = &block_param {
+            let name = if bp.starts_with("mut f:") { "f" }
+                else { m.block_param.as_ref().map_or("f", |p| p.name.as_str()) };
+            args.push(super::expr::util::escape_rust_keyword(name));
+        }
+        let mut instance = "instance".to_string();
+        while args.contains(&instance) {
+            instance.push('_');
+        }
+        writeln!(out, "pub fn new{params} -> Self {{").unwrap();
+        writeln!(out, "    let mut {instance} = Self {{ {seed} }};").unwrap();
+        writeln!(out, "    {instance}.{init}({});", args.join(", ")).unwrap();
+        writeln!(out, "    {instance}\n}}\n").unwrap();
+        writeln!(out, "fn {init}{helper} {{").unwrap();
+        let mut lines = body.trim_end().trim_end_matches(';').lines().peekable();
+        while let Some(line) = lines.next() {
+            let end = if lines.peek().is_none() { ";" } else { "" };
+            writeln!(out, "    {line}{end}").unwrap();
+        }
+        out.push_str("}\n");
+        return Ok(out);
+    }
     let params = render_instance_params(m, receiver, block_param.as_deref(), &mut_params);
     let ret_clause = if is_init {
         " -> Self".to_string()
     } else {
         render_return(m)
     };
-    writeln!(out, "pub fn {fn_name}{params}{ret_clause} {{").unwrap();
+    let visibility = if helper_name.is_some() { "" } else { "pub " };
+    writeln!(out, "{visibility}fn {fn_name}{params}{ret_clause} {{").unwrap();
     // Function-tail Some(...) wrap: if the method returns Option<T>
     // and the body's tail expression is T-typed (non-Option), wrap
     // the last line in `Some(...)`. The Ruby idiom returns the last
@@ -690,8 +843,9 @@ pub(super) fn emit_instance_method(
         let needs_terminator = is_init
             && i == last_idx
             && !line.trim_end().ends_with(';')
-            && !line.trim_end().ends_with('{')
-            && !line.trim_end().ends_with('}');
+            // The final } can close a multiline match on the RHS of
+            // a let. Constructor statements never supply the return value.
+            && !line.trim_end().ends_with('{');
         if needs_terminator || needs_unit_terminator {
             writeln!(out, "    {line};").unwrap();
         } else {
@@ -716,6 +870,9 @@ pub(super) fn emit_instance_method(
             collect_ivars_assigned_in_body(&m.body);
         for (fname, fty) in ivars {
             if !assigned.contains(fname) {
+                if needs_generic_default(fty, None) {
+                    return Err(format!("generic field @{fname} needs an assignment in initialize"));
+                }
                 writeln!(
                     out,
                     "    let {}: {} = {};",
@@ -726,7 +883,10 @@ pub(super) fn emit_instance_method(
                 .unwrap();
             }
         }
-        let fields: Vec<String> = ivars.iter().map(|(n, _)| crate::emit::rust::expr::util::escape_rust_keyword(n)).collect();
+        let mut fields: Vec<String> = ivars.iter().map(|(n, _)| crate::emit::rust::expr::util::escape_rust_keyword(n)).collect();
+        if let Some(field) = marker {
+            fields.push(format!("{field}: std::marker::PhantomData"));
+        }
         writeln!(out, "    Self {{ {} }}", fields.join(", ")).unwrap();
     }
     out.push_str("}\n");
@@ -831,6 +991,19 @@ fn synthesize_default_body_if_empty(body: String, return_ty: Option<&Ty>) -> Str
     default_value_for_ty(ret)
 }
 
+// Tuple defaults construct every element, unlike an empty map, list or None.
+pub(super) fn needs_generic_default(ty: &Ty, param: Option<&Ty>) -> bool {
+    let needs = |arg: &Ty| needs_generic_default(arg, param);
+    match ty {
+        Ty::TypeParam { .. } => param.is_none_or(|p| ty == p),
+        // Derived Default on an emitted class requires Default on its
+        // arguments. Box<Vec<T>> only needs Vec<T>: Default.
+        Ty::Class { id, args } => super::ty::retains_class_args(id) && args.iter().any(needs),
+        Ty::Tuple { elems } => elems.iter().any(needs),
+        _ => false,
+    }
+}
+
 fn default_value_for_ty(ty: &Ty) -> String {
     match ty {
         Ty::Int => "0_i64".to_string(),
@@ -848,21 +1021,26 @@ fn default_value_for_ty(ty: &Ty) -> String {
     }
 }
 
+// RBS appends the block to the signature. Ruby keeps it separate from
+// positional and keyword parameters, even for an implicit yield.
+fn signature_params(m: &MethodDef) -> (Option<&[crate::ty::Param]>, Option<&crate::ty::Param>) {
+    let Some(Ty::Fn(sig)) = &m.signature else { return (None, None) };
+    let (values, block) = match sig.params.split_last() {
+        Some((p, rest)) if p.kind == crate::ty::ParamKind::Block => (rest, Some(p)),
+        _ => (sig.params.as_slice(), None),
+    };
+    ((values.len() == m.params.len()).then_some(values), block)
+}
+
 /// Build a map from each declared parameter name to its RBS-declared
 /// Ty for the supplied method. Empty when the method has no
 /// signature or no params. Used to thread param-shape information
 /// into `emit_assign`'s coercion logic — the body-typer doesn't
 /// always set the Option-ness on Var reads, so the param table is
 /// the authoritative source.
-fn collect_param_types(m: &MethodDef) -> crate::det::HashMap<String, Ty> {
+pub(super) fn collect_param_types(m: &MethodDef) -> crate::det::HashMap<String, Ty> {
     let mut out = crate::det::HashMap::default();
-    let Some(Ty::Fn(fn_ty)) = m.signature.as_ref() else {
-        return out;
-    };
-    let FnTy { params, .. } = &**fn_ty;
-    if params.len() != m.params.len() {
-        return out;
-    }
+    let Some(params) = signature_params(m).0 else { return out };
     for (p, sig_p) in m.params.iter().zip(params.iter()) {
         out.insert(p.name.as_str().to_string(), (*sig_p.ty).clone());
     }
@@ -875,10 +1053,7 @@ fn render_instance_params(
     block_param: Option<&str>,
     mut_params: &crate::det::HashSet<String>,
 ) -> String {
-    let sig_params = match m.signature.as_ref() {
-        Some(Ty::Fn(fn_ty)) if fn_ty.params.len() == m.params.len() => Some(&fn_ty.params),
-        _ => None,
-    };
+    let (sig_params, _) = signature_params(m);
     let mut parts: Vec<String> = Vec::new();
     if let Some(r) = receiver {
         parts.push(r.to_string());
@@ -1181,7 +1356,7 @@ mod tests {
             block_param: Some(Param::positional(Symbol::from("blk"))),
         };
         let emitted = with_emit_ctx(EmitCtx::default(), || {
-            emit_instance_method(&m, false, false, "Dummy", &[])
+            emit_instance_method(&m, false, false, None, None, None, &[])
         })
         .expect("emit");
         assert!(

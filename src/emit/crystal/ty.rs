@@ -12,7 +12,7 @@
 use crate::ty::{FnTy, Ty};
 
 pub fn crystal_ty(t: &Ty) -> String {
-    match t {
+    match crate::emit::shared::gradual_bound(t) {
         Ty::Int => "Int64".to_string(),
         Ty::Float => "Float64".to_string(),
         Ty::Bool => "Bool".to_string(),
@@ -29,6 +29,7 @@ pub fn crystal_ty(t: &Ty) -> String {
         // A self type the analyzer should have substituted with
         // the receiving class (see `Ty::SelfInstance`). Reaching
         // here is a defect: report, never guess a class.
+        Ty::TypeParam { .. } => crate::emit::diagnostics::unsupported_type_param("crystal"),
         Ty::SelfInstance => {
             return crate::emit::diagnostics::unsupported_self_instance_ty("crystal");
         }
@@ -107,7 +108,7 @@ fn render_union(variants: &[Ty]) -> String {
 /// Used to decide whether a method signature should be emitted with
 /// type annotations or left bare for Crystal inference.
 pub fn has_untyped(t: &Ty) -> bool {
-    match t {
+    match crate::emit::shared::gradual_bound(t) {
         Ty::Untyped => true,
         Ty::Array { elem } => has_untyped(elem),
         Ty::Hash { key, value } => has_untyped(key) || has_untyped(value),

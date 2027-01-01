@@ -677,3 +677,81 @@ fn core_feature_probes_answer_as_settled() {
 fn core_feature_probes_answer_as_settled_in_native_spinel() {
     stdlib_app().write("app/services/core_probe.rb", CORE_PROBE_SOURCE).run_spinel(CORE_PROBE_SCRIPT).assert_passes();
 }
+
+/// net-http-persistent's `TimedStackMulti` over connection_pool 3's `TimedStack`: the parent hands its `**` to methods the
+/// child wrote with `options = {}`.
+const OPTIONS_HASH_SOURCE: &str = r##"class DeskStack
+  attr_reader :log
+
+  def initialize
+    @log = []
+  end
+
+  def push(name, **)
+    store(name, **)
+  end
+
+  def pop(timeout: 0.5, **)
+    stored?(**) && fetch(**)
+  end
+
+  def tagged(name, **)
+    store(name, room: "own", **)
+  end
+
+  def store(name, **)
+    @log << "desk #{name}"
+  end
+
+  def stored?(**)
+    !@log.empty?
+  end
+
+  def fetch(**)
+    @log.pop
+  end
+end
+
+class RoomStack < DeskStack
+  def store(name, options = {})
+    @log << "#{name} in #{options[:room]}"
+  end
+
+  def stored?(options = {})
+    @log.any? { |line| line.end_with?(options[:room].to_s) }
+  end
+
+  def fetch(options = {})
+    @log.delete_at(@log.index { |line| line.end_with?(options[:room].to_s) } || 0)
+  end
+end
+"##;
+
+const OPTIONS_HASH_SCRIPT: &str = r##"
+desks = DeskStack.new
+desks.push("a")
+desks.push("b", room: "x")
+got = [desks.pop(timeout: 1), desks.log]
+raise got.inspect unless got == ["desk b", ["desk a"]]
+rooms = RoomStack.new
+rooms.push("a", room: "x")
+rooms.push("b", room: "y")
+rooms.push("c")
+rooms.tagged("d")
+rooms.tagged("e", room: "z")
+raise rooms.log.inspect unless rooms.log == ["a in x", "b in y", "c in ", "d in own", "e in z"]
+got = [rooms.pop(room: "x"), rooms.pop(timeout: 2, room: "y"), rooms.pop(room: "none"), rooms.pop]
+raise got.inspect unless got == ["a in x", "b in y", false, "c in "]
+puts "options hash passed"
+"##;
+
+#[test]
+fn anonymous_keywords_arrive_as_an_options_hash() {
+    stdlib_app().write("app/services/desk_stack.rb", OPTIONS_HASH_SOURCE).run_ruby(OPTIONS_HASH_SCRIPT).assert_passes();
+}
+
+#[test]
+#[ignore = "requires the native Spinel compiler; set SPINEL"]
+fn anonymous_keywords_arrive_as_an_options_hash_in_native_spinel() {
+    stdlib_app().write("app/services/desk_stack.rb", OPTIONS_HASH_SOURCE).run_spinel(OPTIONS_HASH_SCRIPT).assert_passes();
+}

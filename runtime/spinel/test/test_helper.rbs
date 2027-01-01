@@ -239,6 +239,8 @@ class TestBase
   def assert_not_empty: (untyped obj, ?String? msg) -> void
   def assert_not_includes: (untyped collection, untyped obj, ?String? msg) -> void
   def assert_not_same: (untyped exp, untyped act, ?String? msg) -> void
+  def assert_path_exists: (untyped path, ?String? msg) -> void
+  def refute_path_exists: (untyped path, ?String? msg) -> void
 
   # ---- Declared because an UNDECLARED body is not a free pass -----
   #
@@ -263,6 +265,7 @@ class TestBase
   def travel: (untyped duration) ?{ () -> void } -> void
   def freeze_time: () ?{ () -> void } -> void
   def stub_const: (untyped mod, Symbol constant, untyped value) ?{ () -> void } -> void
+  def stub_const_until_teardown: (String path, untyped value) -> void
   def travel_back: () -> void
 
   # `assert_difference -> { Model.count }, +1 do … end`. The expression

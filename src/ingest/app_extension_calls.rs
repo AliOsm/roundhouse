@@ -128,11 +128,7 @@ pub(super) fn mark(app: &mut App) {
             // The receiver is written back as the constant it resolved
             // to: the emitted body loads that constant's file, and the
             // app's top-level `Format` is not the gem's `Kitgem::Format`.
-            let on_app_class = recv.as_ref().and_then(|r| match &*r.node {
-                ExprNode::Const { path } => resolve_from(&owner, path, &|name| singletons.contains_key(name))
-                    .filter(|name| singletons[name].contains(method.as_str())),
-                _ => None,
-            });
+            let on_app_class = app_class_called(&owner, recv.as_ref(), method, &singletons);
             let replays = own_call || through_own_reader || on_app_class.is_some();
             // A block only to the class's own class method (OmniAuth's `uid do … end`, spliced from the Strategy's
             // ClassMethods), which takes it as Ruby hands it over.
@@ -146,10 +142,8 @@ pub(super) fn mark(app: &mut App) {
                 { continue; }
                 expr.decisions |= crate::expr::REPLAYED_CLASS_BODY;
                 if local_new { expr.decisions |= crate::expr::INHERITED_CLASS_BODY; }
-                if let (Some(name), ExprNode::Send { recv: Some(r), .. }) = (on_app_class, &mut *expr.node) {
-                    if let ExprNode::Const { path } = &mut *r.node {
-                        *path = name.split("::").map(crate::ident::Symbol::from).collect();
-                    }
+                if let Some(name) = on_app_class {
+                    write_receiver_as(expr, &name);
                 }
             }
         }
@@ -168,6 +162,15 @@ pub(super) fn mark(app: &mut App) {
             && lock.gemfile_requires.get("paper_trail").is_none_or(|features| !features.is_empty())
     });
     let mut setter_calls = Vec::new();
+    // A model also calls other models' class methods. Its own by name stays reported: the replay would skip the
+    // definition-order checks a `self` call gets.
+    let mut with_models = singletons.clone();
+    for model in &app.models {
+        with_models
+            .entry(model.name.0.as_str().to_string())
+            .or_default()
+            .extend(model.methods().filter(|m| m.receiver == MethodReceiver::Class).map(|m| m.name.as_str().to_string()));
+    }
     for model in &mut app.models {
         let owner = model.name.0.as_str().to_string();
         let mut extended: Vec<usize> = Vec::new();
@@ -261,6 +264,28 @@ pub(super) fn mark(app: &mut App) {
             if let Some(recv) = recv
                 && !(method.as_str() == "extend" && block.is_none() && matches!(&*recv.node, ExprNode::SelfRef))
             {
+                // A model calls another of the app's classes, or what its own reader answers, as a library class
+                // does. Not with a local of the class body, which a model does not carry.
+                let on_app_class = app_class_called(&owner, Some(recv), method, &with_models)
+                    .filter(|name| *name != owner);
+                // A Concern's block names a constant from the Concern, so one the includer would answer
+                // differently (its own `Admin::Registry`) is not what Ruby calls.
+                let shadowed = expr.span.file != model.span.file
+                    && on_app_class.as_ref().is_some_and(|name| !crate::lower::model_to_library::written_as(recv, name));
+                if (on_app_class.is_some() || reads_through_own(recv, &direct))
+                    && !shadowed
+                    && block.is_none()
+                    && reads_no_local(recv)
+                    && args.iter().all(reads_no_local)
+                    && !expr.span.is_synthetic()
+                    // The class-ivar path carries such a statement already: marked here too, it would run twice.
+                    && !crate::lower::model_to_library::touches_class_ivar(expr)
+                {
+                    expr.decisions |= crate::expr::REPLAYED_CLASS_BODY;
+                    if let Some(name) = on_app_class {
+                        write_receiver_as(expr, &name);
+                    }
+                }
                 continue;
             }
             if method.as_str() == "extend" {
@@ -660,6 +685,26 @@ fn literal_argument(expr: &crate::expr::Expr) -> bool {
     let mut allowed = matches!(&*expr.node, ExprNode::Lit { .. } | ExprNode::Array { .. });
     expr.node.for_each_child(&mut |child| allowed &= literal_argument(child));
     allowed
+}
+
+/// The app class whose class method `recv.method` calls, as `owner`'s body names it.
+fn app_class_called(
+    owner: &str,
+    recv: Option<&crate::expr::Expr>,
+    method: &crate::ident::Symbol,
+    singletons: &std::collections::BTreeMap<String, HashSet<String>>,
+) -> Option<String> {
+    let ExprNode::Const { path } = &*recv?.node else { return None };
+    resolve_from(owner, path, &|name| singletons.contains_key(name)).filter(|name| singletons[name].contains(method.as_str()))
+}
+
+/// Writes the call's receiver as the constant it resolved to: the emitted body loads that constant's file.
+fn write_receiver_as(expr: &mut crate::expr::Expr, name: &str) {
+    if let ExprNode::Send { recv: Some(r), .. } = &mut *expr.node
+        && let ExprNode::Const { path } = &mut *r.node
+    {
+        *path = name.split("::").map(crate::ident::Symbol::from).collect();
+    }
 }
 
 /// The constant a path written in `owner`'s body names, as Ruby's

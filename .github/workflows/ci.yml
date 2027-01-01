@@ -385,6 +385,21 @@ jobs:
           path: wasm/target/wasm32-wasip1/release/roundhouse_wasm.wasm
           retention-days: 1
 
+  # Not build-wasm for every src/ change: its release build takes 12 to 14
+  # minutes. A check alone tells whether a change named a module that wasm32
+  # leaves out, which reached main green once (#3543).
+  wasm-check:
+    needs: plan
+    if: ${{ contains(fromJSON(needs.plan.outputs.jobs), 'wasm-check') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-wasm
+        with:
+          check: 'true'
+
   # -------------------------------------------------------------------
   # Build the spinel AOT compiler from matz/spinel@master and publish
   # the toolchain as an artifact. Downstream spinel-toolchain /
@@ -579,6 +594,14 @@ jobs:
           name: real-blog-fixture
       - name: Extract fixture
         run: tar -xzf real-blog.tar.gz
+      - name: Add swap for the library's test build
+        # Not left to the runner's 16 GB: passing builds came within 0.14 GB of it, and others were killed (exit 143).
+        run: |
+          sudo fallocate -l 8G /swapfile-unit-build
+          sudo chmod 600 /swapfile-unit-build
+          sudo mkswap /swapfile-unit-build
+          sudo swapon /swapfile-unit-build
+          free -h
       - name: Build the complete test archive and inventory
         run: |
           python3 scripts/ci-resources.py --out "$RUNNER_TEMP/unit-build-resources/build" -- \
@@ -5183,6 +5206,15 @@ jobs:
               curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                 "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" -o "spinel-roll-logs/$shard.log" || rm -f "spinel-roll-logs/$shard.log"
             done
+          # Not only the artifact: a Campfire job whose runner is shut down uploads none, and how it ended is all there is to say.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | test("spinel-roll \\(Campfire build\\)$")) | select(.conclusion != "success") | {id, conclusion, steps: [.steps[] | {name, conclusion, started_at, completed_at}]}' \
+            > spinel-roll-logs/campfire-job.json || rm -f spinel-roll-logs/campfire-job.json
+          id=$(jq -r '.id // empty' spinel-roll-logs/campfire-job.json 2> /dev/null || true)
+          if [ -n "$id" ]; then
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" -o spinel-roll-logs/campfire.log || rm -f spinel-roll-logs/campfire.log
+          fi
           ls -la spinel-roll-logs
       - name: Compare the candidate with the pinned Spinel
         id: verdict
@@ -5590,7 +5622,7 @@ jobs:
   # Informational validation summary; no branch-protection or merge policy.
   ci-summary:
     name: CI summary
-    needs: [plan, generate-fixture, unit-build, unit, build-roundhouse, store-check, compare, compare-ruby, compare-ruby-next, browser-smoke-typescript, campfire-conformance, writebook-conformance, campfire-compare, compact-required, compare-extra, differential-probes, strict-compile, compare-jruby, build-wasm, browser-smoke-ide, build-site, smoke, smoke-extra, spinel-build, spinel-framework, sidekiq-live, campfire-spinel-build, campfire-spinel-compare, campfire-spinel-db, spinel-toolchain-build, spinel-toolchain-plan, spinel-toolchain, spinel-compare, spinel-smoke, campfire-archive-build, campfire-smoke, campfire-smoke-docker, spinel-timings, archive-results, docs-site, assemble-site, spinel-build-baseline, spinel-roll-work, spinel-roll-campfire, spinel-roll-verdict, spinel-objects]
+    needs: [plan, generate-fixture, unit-build, unit, build-roundhouse, store-check, compare, compare-ruby, compare-ruby-next, browser-smoke-typescript, campfire-conformance, writebook-conformance, campfire-compare, compact-required, compare-extra, differential-probes, strict-compile, compare-jruby, build-wasm, wasm-check, browser-smoke-ide, build-site, smoke, smoke-extra, spinel-build, spinel-framework, sidekiq-live, campfire-spinel-build, campfire-spinel-compare, campfire-spinel-db, spinel-toolchain-build, spinel-toolchain-plan, spinel-toolchain, spinel-compare, spinel-smoke, campfire-archive-build, campfire-smoke, campfire-smoke-docker, spinel-timings, archive-results, docs-site, assemble-site, spinel-build-baseline, spinel-roll-work, spinel-roll-campfire, spinel-roll-verdict, spinel-objects]
     # Report selected failures and expected skips; stop on workflow cancellation.
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest

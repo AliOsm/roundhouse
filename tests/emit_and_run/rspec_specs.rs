@@ -184,6 +184,60 @@ fn a_failing_expectation_fails_the_emitted_test() {
     assert!(!run.program_succeeded(), "a false `eq` passed:\n{}\n{}", run.stdout, run.stderr);
 }
 
+// A bare hash is an argument in the source and an operand (`x == { "id" => 1 }`)
+// or a value bound to a local in the emitted test, where Ruby needs its braces.
+// Passes under rspec-expectations 3.13 on CRuby.
+const BARE_HASH: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  it "matches a bare hash" do
+    counts = { "id" => 1, total: 2 }
+    expect(counts).to eq("id" => 1, total: 2)
+    expect(counts).not_to eq("id" => 1)
+    expect(counts).to eql("id" => 1, total: 2)
+    expect(counts).not_to be("id" => 1, total: 2)
+    expect("id" => 1, total: 2).to eq(counts)
+    expect { counts = { "id" => 2 } }.to change { counts }.from("id" => 1, total: 2).to("id" => 2)
+  end
+end
+"#;
+
+#[test]
+fn a_bare_hash_is_compared_with_its_braces() {
+    let file = "test/models/models_article_spec_test.rb";
+    app(BARE_HASH).run_test(file).assert_passes();
+    for (find, wrong) in [
+        ("to eq(\"id\" => 1, total: 2)", "to eq(\"id\" => 9, total: 2)"),
+        ("to eq(counts)", "not_to eq(counts)"),
+        (".to(\"id\" => 2)", ".to(\"id\" => 3)"),
+    ] {
+        let run = app(&BARE_HASH.replacen(find, wrong, 1)).run_test(file);
+        assert!(run.errors.is_empty(), "{wrong}: {:?}", run.errors);
+        assert!(run.stdout.contains("assertion failed") || run.stdout.contains("refute failed"), "{wrong}:\n{}\n{}", run.stdout, run.stderr);
+    }
+}
+
+#[test]
+fn a_minitest_assertion_compares_a_bare_hash_with_its_braces() {
+    let file = "test/models/article_hash_test.rb";
+    let test = r#"require "test_helper"
+
+class ArticleHashTest < ActiveSupport::TestCase
+  test "a bare hash as the last argument" do
+    counts = { "id" => 1 }
+    assert_equal counts, "id" => 1
+    assert_not_equal counts, "id" => 2
+    assert_not_same counts, "id" => 1
+    assert_includes [counts], "id" => 1
+  end
+end
+"#;
+    let run = |source: &str| emit_and_run::real_blog().write(file, source).run_test(file);
+    run(test).assert_passes();
+    let wrong = run(&test.replacen("assert_equal counts, \"id\" => 1", "assert_equal counts, \"id\" => 9", 1));
+    assert!(wrong.stdout.contains("assert_equal failed"), "{}\n{}", wrong.stdout, wrong.stderr);
+}
+
 // Two files can give one module name (`article/comments_spec.rb` and
 // `article_comments_spec.rb` are both `ModelsArticleComments`). Each
 // keeps its own test file: the second is numbered, and its failing
@@ -206,6 +260,48 @@ fn spec_files_with_the_same_module_name_keep_their_own_tests() {
 }
 
 // The block expectations fail where RSpec's do.
+#[test]
+fn a_helper_that_stops_real_requests_stops_them_in_the_emitted_test() {
+    const SUPPORT: &str = r#"require "webmock/rspec"
+require "vcr"
+
+WebMock.disable_net_connect!(allow_localhost: true)
+
+VCR.configure do |c|
+  c.cassette_library_dir = "spec/cassettes"
+  c.hook_into :webmock
+  c.ignore_localhost = true
+  c.configure_rspec_metadata!
+end
+"#;
+    const SPEC_BODY: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  it "answers a stubbed request" do
+    stub_request(:get, "http://news.test/a").to_return(status: 200, body: "stubbed")
+    expect(Net::HTTP.get(URI("http://news.test/a"))).to eq("stubbed")
+  end
+
+  it "stops one nothing stubs, the stub of the example before included" do
+    expect { Net::HTTP.get(URI("http://news.test/a")) }.to raise_error(/http:\/\/news\.test\/a/)
+  end
+end
+"#;
+    let overlay = |support: &str| {
+        app(SPEC).write("spec/support/net.rb", support).write("spec/models/article_net_spec.rb", SPEC_BODY)
+    };
+    let file = "test/models/models_article_net_spec_test.rb";
+    overlay(SUPPORT).run_test(file).assert_passes();
+    overlay(&SUPPORT.replacen("WebMock.disable_net_connect!(allow_localhost: true)\n", "", 1)).run_test(file).assert_passes();
+    // VCR's rule alone, with nothing of WebMock's own.
+    let vcr = SUPPORT.replacen("require \"webmock/rspec\"\n", "", 1).replacen("WebMock.disable_net_connect!(allow_localhost: true)\n", "", 1);
+    let (stubbed, stopped) = (SPEC_BODY.find("  it \"answers").unwrap(), SPEC_BODY.find("  it \"stops").unwrap());
+    let only_stopped = format!("{}{}", &SPEC_BODY[..stubbed], &SPEC_BODY[stopped..]);
+    overlay(&vcr).write("spec/models/article_net_spec.rb", &only_stopped).run_test(file).assert_passes();
+    let (_, errors) = overlay(SUPPORT).emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 #[test]
 fn failing_block_expectations_fail_the_emitted_test() {
     for (find, replace) in [
@@ -446,6 +542,191 @@ fn app_method_stubs_from_specs_pass_in_the_spinel_build() {
     );
 }
 
+// Test spies: the calls the stubs answered, read back where the check
+// stands. What each line answers was taken from rspec-mocks 3.13.9.
+const NOTIFIER: &str = r##"class Notifier
+  def self.deliver(to, subject: nil, body: nil)
+    "real"
+  end
+
+  def log(text)
+    "real " + text
+  end
+
+  def pair(left, right)
+    [left, right]
+  end
+
+  def quiet
+    "real"
+  end
+end
+"##;
+
+const SPY_SETUP: &str = r##"require "rails_helper"
+
+RSpec.describe Notifier do
+  let(:notifier) { Notifier.new }
+
+  before do
+    allow(Notifier).to receive(:deliver).and_return("stubbed")
+    allow(notifier).to receive(:log)
+    allow(notifier).to receive_messages(pair: nil, quiet: nil)
+    Notifier.deliver("ann", subject: "Hello there", body: "x")
+    Notifier.deliver("bob", subject: "Bye")
+    notifier.log("3 sent, 1 failed")
+    notifier.pair(1, { "id" => 7, "tags" => ["a", "b"] })
+  end
+
+"##;
+
+const TRUE_SPY_CHECKS: &str = r##"  it "holds each true check" do
+    expect(Notifier).to have_received(:deliver).twice
+    expect(Notifier).to have_received(:deliver).exactly(2).times
+    expect(Notifier).to have_received(:deliver).at_least(:once)
+    expect(Notifier).to have_received(:deliver).at_most(2).times
+    expect(Notifier).to have_received(:deliver).with("bob", subject: "Bye")
+    expect(Notifier).to have_received(:deliver).with("ann", hash_including(subject: a_string_including("Hello")))
+    expect(Notifier).to have_received(:deliver).with("ann", subject: /there/, body: anything)
+    expect(Notifier).to have_received(:deliver).with("ann", { subject: "Hello there", body: "x" }).once
+    expect(Notifier).to have_received(:deliver).with(String, any_args).twice
+    expect(Notifier).not_to have_received(:deliver).with("cat", any_args)
+    expect(Notifier).not_to have_received(:deliver).with("ann")
+    expect(notifier).to have_received(:log)
+    expect(notifier).to have_received(:log).with(/\d sent, 1 failed/)
+    expect(notifier).to have_received(:log).with(instance_of(String))
+    expect(notifier).to have_received(:log).with(a_string_matching(/failed\z/))
+    expect(notifier).to have_received(:pair).with(Integer, { "id" => Integer, "tags" => ["a", kind_of(String)] })
+    expect(notifier).to_not have_received(:quiet)
+    expect(notifier).not_to have_received(:log).with(no_args)
+    count = 2
+    expect(Notifier).to have_received(:deliver).exactly(count).times.with((count += 1) && String, any_args)
+    expect(notifier).to have_received(:pair).with(1, "id" => 7, "tags" => ["a", "b"])
+    thing = double("thing", ring: 1)
+    thing.ring(2)
+    expect(thing).to have_received(:ring).with(2)
+    expect(thing).not_to have_received(:ring).with(3)
+  end
+"##;
+
+const FALSE_SPY_CHECKS: &[&str] = &[
+    r##"expect(Notifier).to have_received(:deliver)"##,
+    r##"expect(Notifier).to have_received(:deliver).once"##,
+    r##"expect(Notifier).to have_received(:deliver).at_least(3).times"##,
+    r##"expect(Notifier).to have_received(:deliver).at_most(:once)"##,
+    r##"expect(Notifier).not_to have_received(:deliver)"##,
+    r##"expect(Notifier).to have_received(:deliver).with("bob")"##,
+    r##"expect(Notifier).to have_received(:deliver).with("bob", subject: "Other")"##,
+    r##"expect(Notifier).to have_received(:deliver).with("ann", subject: "Hello there")"##,
+    r##"expect(Notifier).to have_received(:deliver).with("ann", hash_including(cc: anything))"##,
+    r##"expect(Notifier).not_to have_received(:deliver).with("ann", any_args)"##,
+    r##"expect(notifier).to have_received(:log).with(/nothing like it/)"##,
+    r##"expect(notifier).to have_received(:log).with(Integer)"##,
+    r##"expect(notifier).to have_received(:pair).with(1, { "id" => 7, "tags" => ["a"] })"##,
+    r##"expect(notifier).to have_received(:quiet)"##,
+    r##"expect(notifier).to have_received(:object_id)"##,
+    r##"expect(notifier).not_to have_received(:object_id)"##,
+    r##"expect(Notifier).not_to have_received(:new)"##,
+    r##"expect(notifier).to receive(:quiet)
+    notifier.quiet
+    expect(notifier).to have_received(:quiet)"##,
+    // `with` is evaluated ahead of the count that follows it: two calls are expected.
+    r##"count = 1
+    expect(notifier).to have_received(:pair).with(count += 0, anything).exactly(count += 1).times"##,
+    r##"count = 3
+    expect(notifier).to have_received(:pair).with(count -= 2, anything).exactly(count + 1).times"##,
+    r##"none = 0
+    expect(notifier).to have_received(:quiet).at_least(none).times"##,
+];
+
+fn spy_app(examples: &str) -> emit_and_run::Run {
+    app(SPEC)
+        .write("app/models/notifier.rb", NOTIFIER)
+        .write("spec/models/notifier_spec.rb", &format!("{SPY_SETUP}{examples}end\n"))
+        .run_test("test/models/models_notifier_spec_test.rb")
+}
+
+#[test]
+fn have_received_reads_the_calls_the_stubs_answered_on_ruby() {
+    spy_app(TRUE_SPY_CHECKS).assert_passes();
+}
+
+#[test]
+fn each_false_have_received_fails_its_example_on_ruby() {
+    let examples: String =
+        FALSE_SPY_CHECKS.iter().enumerate().map(|(i, line)| format!("  it \"false {i}\" do\n    {line}\n  end\n\n")).collect();
+    let run = spy_app(&examples);
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    for (i, line) in FALSE_SPY_CHECKS.iter().enumerate() {
+        let failed = run.stdout.lines().find(|l| l.contains("FAIL ") && l.contains(&format!("#test_false_{i}:")));
+        // By the check itself, not by an error on the way to it.
+        assert!(failed.is_some_and(|l| l.contains("received")), "`{line}` ({failed:?}):\n{}\n{}", run.stdout, run.stderr);
+    }
+}
+
+// A model class method a scope reaches is passed the relation too, which is not an argument the spec's call has.
+#[test]
+fn have_received_leaves_out_the_relation_a_scoped_call_passes_on_ruby() {
+    let spec = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  it "reads the scoped call as the app wrote it" do
+    allow(Article).to receive(:find_by_slug)
+    Article.titled_slug("scoped")
+    Article.find_by_slug("direct")
+    expect(Article).to have_received(:find_by_slug).with("scoped")
+    expect(Article).to have_received(:find_by_slug).with("direct")
+    expect(Article).not_to have_received(:find_by_slug).with("scoped", anything)
+  end
+
+  it "reads one with a keyword" do
+    allow(Article).to receive(:by_limit)
+    Article.titled_limit
+    expect(Article).to have_received(:by_limit).with("k", limit: 1)
+  end
+
+  it "reads one with a rest parameter" do
+    model = Article
+    allow(model).to receive(:tagged)
+    Article.titled_tags
+    expect(model).to have_received(:tagged).with("a", "b")
+    expect(model).to have_received(:tagged).with(no_args)
+  end
+
+  it "counts one with an optional parameter" do
+    allow(Article).to receive(:newest)
+    Article.titled_newest
+    Article.newest(2)
+    expect(Article).to have_received(:newest).twice
+  end
+FALSE
+end
+"#;
+    let run = |examples: &str| app(SPEC)
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  scope :titled, -> { where.not(title: nil) }\n\n  def self.find_by_slug(slug)\n    where(title: slug).first\n  end\n\n  def self.titled_slug(slug)\n    titled.find_by_slug(slug)\n  end\n\n  def self.by_limit(slug, limit: 5)\n    where(title: slug).limit(limit).to_a\n  end\n\n  def self.titled_limit\n    titled.by_limit(\"k\", limit: 1)\n  end\n\n  def self.tagged(*tags)\n    where(title: tags).to_a\n  end\n\n  def self.titled_tags\n    titled.tagged(\"a\", \"b\")\n    titled.tagged\n  end\n\n  def self.newest(count = 3)\n    order(id: :desc).limit(count).to_a\n  end\n\n  def self.titled_newest\n    titled.newest\n  end\n\n",
+        )
+        .write("spec/models/article_scoped_spy_spec.rb", &spec.replace("FALSE", examples))
+        .run_test("test/models/models_article_scoped_spy_spec_test.rb");
+    run("").assert_passes();
+    // None of these passes: the first four calls were made, and the last cannot be told from the record.
+    let falses = [
+        "allow(Article).to receive(:find_by_slug)\n    Article.titled_slug(\"x\")\n    expect(Article).not_to have_received(:find_by_slug).with(\"x\")",
+        "allow(Article).to receive(:by_limit)\n    Article.titled_limit\n    expect(Article).not_to have_received(:by_limit).with(\"k\", limit: 1)",
+        "allow(Article).to receive(:tagged)\n    Article.titled_tags\n    expect(Article).not_to have_received(:tagged).with(\"a\", \"b\")",
+        "allow(Article).to receive(:tagged)\n    Article.titled_tags\n    expect(Article).not_to have_received(:tagged).with(no_args)",
+        "allow(Article).to receive(:newest)\n    Article.titled_newest\n    expect(Article).not_to have_received(:newest).with(no_args)",
+    ];
+    let failing = run(&falses.iter().enumerate().map(|(i, body)| format!("\n  it \"false {i}\" do\n    {body}\n  end\n")).collect::<String>());
+    assert!(failing.errors.is_empty(), "{:?}", failing.errors);
+    for (i, body) in falses.iter().enumerate() {
+        let failed = failing.stdout.lines().find(|l| l.contains("FAIL ") && l.contains(&format!("#test_false_{i}:")));
+        assert!(failed.is_some_and(|l| l.contains("received")), "`{body}` ({failed:?}):\n{}\n{}", failing.stdout, failing.stderr);
+    }
+}
+
 // A spec whose only Mocha call is a `double` still gets Mocha's helper wiring.
 #[test]
 fn a_double_only_spec_runs_on_ruby() {
@@ -515,6 +796,34 @@ fn request_app(spec: &str) -> emit_and_run::Overlay {
 #[test]
 fn request_specs_run_as_integration_tests() {
     request_app(REQUEST_SPEC).run_test("test/models/requests_articles_spec_test.rb").assert_passes();
+}
+
+/// `include(*names)` asks for each of the names, and `not_to` for none.
+#[test]
+fn include_takes_a_splat() {
+    const SPEC_BODY: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  let(:words) { %w[alpha beta] }
+  let(:absent) { %w[gamma delta] }
+
+  it "includes each" do
+    expect("alpha beta").to include(*words)
+    expect("alpha beta").to include("alpha", *words)
+    expect(%w[beta alpha]).to include(*words)
+    expect("alpha beta").not_to include(*absent)
+  end
+end
+"#;
+    let overlay = |spec: &str| app(SPEC).write("spec/models/article_splat_spec.rb", spec);
+    let file = "test/models/models_article_splat_spec_test.rb";
+    overlay(SPEC_BODY).run_test(file).assert_passes();
+    // One missing, one present, and nothing to look for, which RSpec refuses.
+    for (from, to) in [("%w[alpha beta] }", "%w[alpha gamma] }"), ("%w[gamma delta] }", "%w[gamma beta] }"), ("%w[gamma delta] }", "[] }")] {
+        let run = overlay(&SPEC_BODY.replacen(from, to, 1)).run_test(file);
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        assert!(run.stdout.contains("test_includes_each: assertion failed"), "{}\n{}", run.stdout, run.stderr);
+    }
 }
 
 #[test]
@@ -677,6 +986,48 @@ end
         .write("spec/models/article_spec.rb", spec)
         .run_test("test/models/models_article_picks_spec_test.rb")
         .assert_passes();
+}
+
+/// `run` and `setup` are what the emitted driver calls on a test, and
+/// ordinary names to RSpec.
+#[test]
+fn a_group_s_methods_may_have_the_names_the_test_driver_calls() {
+    const SPEC_BODY: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  let(:setup) { [] }
+  let(:spec_run) { "another method" }
+
+  def run(title)
+    setup << title
+    Article.new(title: title, body: "Long enough for the validation")
+  end
+
+  it "takes arguments" do
+    expect(run("First").title).to eq("First")
+    expect(send(:run, "Second").title).to eq("Second")
+    expect(setup).to eq(["First", "Second"])
+    expect(spec_run).to eq("another method")
+  end
+
+  describe "without arguments" do
+    def run = Article.new(title: "Bare", body: "Long enough for the validation").title
+
+    it "still runs the example" do
+      expect(run).to eq("Bare")
+    end
+  end
+end
+"#;
+    let overlay = |spec: &str| app(SPEC).write("spec/models/article_names_spec.rb", spec);
+    let outer = "test/models/models_article_names_spec_test.rb";
+    let nested = "test/models/models_article_names_without_arguments_spec_test.rb";
+    overlay(SPEC_BODY).run_test(outer).assert_passes();
+    overlay(SPEC_BODY).run_test(nested).assert_passes();
+    let wrong = SPEC_BODY.replacen("eq(\"Bare\")", "eq(\"Other\")", 1);
+    let run = overlay(&wrong).run_test(nested);
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    assert!(run.stdout.contains("test_still_runs_the_example: assertion failed"), "failed for another reason:\n{}\n{}", run.stdout, run.stderr);
 }
 
 /// Two support files that open one module: both openings' methods reach the example, the later definition of a name
@@ -874,6 +1225,39 @@ fn a_wrong_element_fails_its_own_example() {
 
 // A lambda owns its `return` however it is written: the example goes on
 // after it, to a last expectation that fails when it is false.
+/// RSpec's `stub_const` names the constant whole and holds until the
+/// example ends; Rails' takes a block.
+#[test]
+fn stub_const_holds_until_the_example_ends() {
+    const SPEC_BODY: &str = r#"require "rails_helper"
+
+RSpec.describe Limits do
+  it "a: replaces constants" do
+    stub_const("ENV", ENV.to_hash.merge("LIMITS_KEY" => "from the stub"))
+    stub_const("Limits::SIZE", 2)
+    expect(stub_const("Limits::SIZE", 3)).to eq(3)
+    stub_const("Limits::Missing::DEPTH", 7)
+    expect(Limits.key).to eq("from the stub")
+    expect(Limits.size).to eq(3)
+    expect(Limits::Missing::DEPTH).to eq(7)
+  end
+
+  it "b: finds them as they were" do
+    expect(Limits.key).to eq("unset")
+    expect(Limits.size).to eq(10)
+    expect(Limits.const_defined?(:Missing)).to eq(false)
+  end
+end
+"#;
+    const LIMITS: &str = "class Limits\n  SIZE = 10\n\n  def self.size = SIZE\n\n  def self.key = ENV.fetch(\"LIMITS_KEY\", \"unset\")\nend\n";
+    let overlay = |spec: &str| app(SPEC).write("app/models/limits.rb", LIMITS).write("spec/models/limits_spec.rb", spec);
+    let file = "test/models/models_limits_spec_test.rb";
+    overlay(SPEC_BODY).run_test(file).assert_passes();
+    let run = overlay(&SPEC_BODY.replacen("eq(7)", "eq(8)", 1)).run_test(file);
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    assert!(run.stdout.contains("1 of 2 tests failed") || run.stderr.contains("1 of 2 tests failed"), "{}\n{}", run.stdout, run.stderr);
+}
+
 #[test]
 fn a_return_a_lambda_owns_does_not_end_the_example() {
     let spec = r#"require "rails_helper"
@@ -893,4 +1277,179 @@ end
     let wrong = run(&spec.replace("[1, 2, 3, 5]", "[1, 2, 3, 6]"));
     assert!(wrong.errors.is_empty(), "{:?}", wrong.errors);
     assert!(!wrong.program_succeeded(), "the expectation did not run:\n{}\n{}", wrong.stdout, wrong.stderr);
+}
+
+// Factories from `spec/factories`, built by the factory_bot gem over the emitted models.
+const ARTICLE_FACTORY: &str = r#"FactoryBot.define do
+  factory :article do
+    sequence(:title) { |n| "Article #{n}" }
+    body { "A body that is long enough." }
+
+    trait :short do
+      body { "Short" }
+    end
+
+    trait :commented do
+      after(:create) { |article| create(:comment, article: article) }
+    end
+  end
+
+  factory :comment do
+    commenter { "Ann" }
+    body { "A comment that is long enough." }
+    article
+  end
+end
+"#;
+
+const FACTORY_SPEC: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  let(:article) { create(:article, title: "Named") }
+
+  it "creates a record" do
+    expect { article }.to change(Article, :count).by(1)
+    expect(article).to be_persisted
+    expect(article.title).to eq("Named")
+  end
+
+  it "builds without saving" do
+    draft = build(:article, :short)
+    expect(draft).to be_new_record
+    expect(draft).not_to be_valid
+    expect(draft.errors[:body].size).to eq(1)
+  end
+
+  it "runs a trait's callback" do
+    expect(create(:article, :commented).comments.count).to eq(1)
+  end
+
+  it "creates a list, and an association's own record" do
+    titles = create_list(:article, 3).map(&:title)
+    expect(titles.uniq.size).to eq(3)
+    expect(create(:comment).article).to be_persisted
+    expect(attributes_for(:article)[:body]).to eq("A body that is long enough.")
+  end
+end
+"#;
+
+const FACTORY_SUPPORT: &str = "RSpec.configure do |config|\n  config.include FactoryBot::Syntax::Methods\nend\n";
+
+fn factory_app(spec: &str) -> emit_and_run::Overlay {
+    app(SPEC)
+        .write("spec/support/factory_bot.rb", FACTORY_SUPPORT)
+        .write("spec/factories/articles.rb", ARTICLE_FACTORY)
+        .write("spec/models/article_factory_spec.rb", spec)
+}
+
+#[test]
+fn factory_bot_builds_the_records_of_an_example() {
+    let file = "test/models/models_article_factory_spec_test.rb";
+    factory_app(FACTORY_SPEC).run_test(file).assert_passes();
+    // Without the trait, the record no longer has the comment.
+    let run = factory_app(&FACTORY_SPEC.replacen("create(:article, :commented)", "create(:article)", 1)).run_test(file);
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    assert!(!run.program_succeeded(), "the example passed without its trait:\n{}\n{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn factory_bot_reads_a_single_factories_file() {
+    app(SPEC)
+        .write("spec/support/factory_bot.rb", FACTORY_SUPPORT)
+        .write("spec/factories.rb", ARTICLE_FACTORY)
+        .write("spec/models/article_factory_spec.rb", FACTORY_SPEC)
+        .run_test("test/models/models_article_factory_spec_test.rb")
+        .assert_passes();
+}
+
+#[test]
+fn factory_bot_is_declared_on_ruby_and_refused_where_the_gem_does_not_run() {
+    use roundhouse::project::BuildTarget;
+    for target in [BuildTarget::Ruby, BuildTarget::Jruby] {
+        let (emitted, errors) = factory_app(FACTORY_SPEC).emit(target);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(std::fs::read_to_string(emitted.join("Gemfile")).unwrap().contains("gem \"factory_bot\""));
+    }
+    for target in [BuildTarget::Spinel, BuildTarget::Go] {
+        let (_, errors) = factory_app(FACTORY_SPEC).emit(target);
+        assert!(errors.iter().any(|e| e.contains("FactoryBot::Syntax::Methods")), "{errors:?}");
+    }
+}
+
+#[test]
+fn factory_bot_reaches_only_the_groups_its_include_names() {
+    // Loaded with no factory of its own, too: the include names the gem's module.
+    const OTHER: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :other do
+  it "has no factory methods" do
+    expect(respond_to?(:create, true)).to eq(false)
+  end
+end
+"#;
+    let typed = FACTORY_SUPPORT.replacen("Methods", "Methods, type: :model", 1);
+    let (other, model) = ("test/models/models_article_other_spec_test.rb", "test/models/models_article_factory_spec_test.rb");
+    let overlay = || factory_app(FACTORY_SPEC).write("spec/support/factory_bot.rb", &typed).write("spec/models/article_other_spec.rb", OTHER);
+    overlay().run_test(other).assert_passes();
+    overlay().run_test(model).assert_passes();
+    app(SPEC)
+        .write("spec/support/factory_bot.rb", FACTORY_SUPPORT)
+        .write("spec/models/plain_spec.rb", "require \"rails_helper\"\n\nRSpec.describe Article do\n  it(\"runs\") { expect(1).to eq(1) }\nend\n")
+        .run_test("test/models/models_plain_spec_test.rb")
+        .assert_passes();
+}
+
+#[test]
+fn the_gemfile_names_factory_bot_for_a_minitest_suites_factories() {
+    let (emitted, errors) =
+        emit_and_run::real_blog().write("test/factories.rb", ARTICLE_FACTORY).emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(std::fs::read_to_string(emitted.join("Gemfile")).unwrap().contains("gem \"factory_bot\""));
+}
+
+#[test]
+fn faker_reads_its_translations_beside_the_apps_i18n() {
+    const FACTORY: &str = r##"FactoryBot.define do
+  factory :article do
+    title { Faker::Lorem.sentence(word_count: 4) }
+    body { "#{Faker::Name.name} wrote #{Faker::Lorem.paragraph} at length" }
+  end
+end
+"##;
+    const SPEC_BODY: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  it "fills a factory" do
+    expect(create(:article).title.split.length).to eq(4)
+  end
+
+  it "answers in another locale, and in English where that has no translation" do
+    Faker::Config.locale = :"pt-BR"
+    expect(Faker::Address.country).to eq("Lugar Nenhum")
+    expect(Faker::Creature::Bird.common_name).to be_a(String)
+    Faker::Config.locale = nil
+    expect(Faker::Address.country).not_to eq("Lugar Nenhum")
+  end
+
+  it "keeps the app's own translations" do
+    expect(I18n.t("greeting")).to eq("Hello from the app")
+    expect(Faker::Internet.email).to include("@")
+  end
+end
+"#;
+    let file = "test/models/models_article_factory_spec_test.rb";
+    let overlay = || {
+        factory_app(SPEC_BODY)
+            .write("spec/factories/articles.rb", FACTORY)
+            .write("config/locales/greeting.en.yml", "en:\n  greeting: Hello from the app\n")
+            .write("config/locales/faker.pt-BR.yml", "pt-BR:\n  faker:\n    address:\n      country: [Lugar Nenhum]\n")
+    };
+    overlay().run_test(file).assert_passes();
+    // Named by the factory alone.
+    let only_factory = "require \"rails_helper\"\n\nRSpec.describe Article, type: :model do\n  it(\"fills\") { expect(create(:article).title).to be_present }\nend\n";
+    let app = overlay().write("spec/models/article_factory_spec.rb", only_factory);
+    let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(std::fs::read_to_string(emitted.join("Gemfile")).unwrap().contains("gem \"faker\""));
+    overlay().write("spec/models/article_factory_spec.rb", only_factory).run_test(file).assert_passes();
 }

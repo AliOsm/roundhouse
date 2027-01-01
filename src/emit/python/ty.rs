@@ -5,7 +5,7 @@ use crate::ty::Ty;
 // Types ----------------------------------------------------------------
 
 pub fn python_ty(ty: &Ty) -> String {
-    match ty {
+    match crate::emit::shared::gradual_bound(ty) {
         Ty::Int => "int".to_string(),
         Ty::Float => "float".to_string(),
         Ty::Bool => "bool".to_string(),
@@ -20,6 +20,7 @@ pub fn python_ty(ty: &Ty) -> String {
         // A self type the analyzer should have substituted with
         // the receiving class (see `Ty::SelfInstance`). Reaching
         // here is a defect: report, never guess a class.
+        Ty::TypeParam { .. } => crate::emit::diagnostics::unsupported_type_param("python"),
         Ty::SelfInstance => {
             return crate::emit::diagnostics::unsupported_self_instance_ty("python");
         }

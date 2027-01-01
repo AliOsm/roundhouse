@@ -158,7 +158,7 @@ fn register_record_key_surface(classes: &mut HashMap<ClassId, ClassInfo>) {
     let id = ClassId(Symbol::from("ActiveRecord::Base"));
     for (rbs, class_side, instance) in [
         (BASE, &["primary_key", "table_name"][..], BASE_INSTANCE),
-        (KEYS, &["base_class"][..], &[][..]),
+        (KEYS, &["base_class", "polymorphic_name"][..], &[][..]),
     ] {
         let Ok(parsed) = crate::rbs::parse_app_signatures(rbs) else { continue };
         let Some(methods) = parsed.get(&id) else { continue };
@@ -262,6 +262,31 @@ pub(in crate::analyze) fn register_lockbox(classes: &mut HashMap<ClassId, ClassI
     for (name, parent) in [("Lockbox::Error", "StandardError"), ("Lockbox::DecryptionError", "Lockbox::Error")] {
         classes.entry(ClassId(Symbol::from(name))).or_default().parent = Some(ClassId(Symbol::from(parent)));
     }
+}
+
+/// kaminari's `paginate_array` and the page of a loaded Array it answers, as the shipped runtime declares them.
+pub(in crate::analyze) fn register_kaminari(classes: &mut HashMap<ClassId, ClassInfo>) {
+    const RBS: &str = include_str!("../../../runtime/gems/kaminari/kaminari.rbs");
+    let class = |name: &str| ClassId(Symbol::from(name));
+    let Ok(mut parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
+    if let Some(methods) = parsed.remove(&class("Kaminari")) {
+        classes.entry(class("Kaminari")).or_default().class_methods.extend(methods);
+    }
+    if let Some(methods) = parsed.remove(&class("Kaminari::Helpers")) {
+        classes.entry(class("Kaminari::Helpers")).or_default().class_methods.extend(methods);
+    }
+    let page = classes.entry(class(crate::lower::kaminari::ARRAY)).or_default();
+    if let Some(methods) = parsed.remove(&class(crate::lower::kaminari::ARRAY)) {
+        page.instance_methods.extend(methods);
+    }
+    page.includes.push(class("Enumerable"));
+    page.each_forwards_block = true;
+    for name in ["Kaminari::Helpers::Paginator", "Kaminari::Helpers::PageProxy"] {
+        if let Some(methods) = parsed.remove(&class(name)) {
+            classes.entry(class(name)).or_default().instance_methods.extend(methods);
+        }
+    }
+    classes.entry(class("Kaminari::ZeroPerPageOperation")).or_default().parent = Some(class("ZeroDivisionError"));
 }
 
 /// activerecord-import's class methods, which every model answers in an app that locks the gem.
@@ -383,17 +408,62 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         // Base itself so concern bodies typed with `self =
         // ActiveRecord::Base` (sole includer of a load-hook module)
         // do not ledger "lacks a shared runtime" for live AR API.
+        let assoc_refl = Ty::Class {
+            id: ClassId(Symbol::from(
+                "ActiveRecord::Reflection::AssociationReflection",
+            )),
+            args: vec![].into(),
+        };
         base.class_methods
             .entry(Symbol::from("reflect_on_association"))
-            .or_insert(Ty::Class {
-                id: ClassId(Symbol::from(
-                    "ActiveRecord::Reflection::AssociationReflection",
-                )),
-                args: vec![].into(),
+            .or_insert(assoc_refl.clone());
+        base.class_methods
+            .entry(Symbol::from("reflect_on_all_associations"))
+            .or_insert(Ty::Array { elem: std::sync::Arc::new(assoc_refl) });
+        let att_refl = Ty::Class {
+            id: ClassId(Symbol::from("ActiveStorage::Reflection::HasAttachedReflection")),
+            args: vec![].into(),
+        };
+        let variation_ty = Ty::Class {
+            id: ClassId(Symbol::from("ActiveStorage::Variation")),
+            args: vec![].into(),
+        };
+        base.class_methods
+            .entry(Symbol::from("reflect_on_attachment"))
+            .or_insert(att_refl.clone());
+        base.class_methods
+            .entry(Symbol::from("reflect_on_all_attachments"))
+            .or_insert(Ty::Array { elem: std::sync::Arc::new(att_refl) });
+        base.class_methods
+            .entry(Symbol::from("_attachment_names"))
+            .or_insert(Ty::Array { elem: std::sync::Arc::new(Ty::Sym) });
+        base.class_methods
+            .entry(Symbol::from("_attachment_macros"))
+            .or_insert(Ty::Array { elem: std::sync::Arc::new(Ty::Sym) });
+        base.class_methods
+            .entry(Symbol::from("_attachment_variations"))
+            .or_insert(Ty::Array {
+                elem: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(variation_ty) }),
             });
         base.class_methods
             .entry(Symbol::from("strict_loading_by_default"))
             .or_insert(Ty::Bool);
+    }
+
+    {
+        let refl = classes
+            .entry(ClassId(Symbol::from("ActiveRecord::Reflection::AssociationReflection")))
+            .or_default();
+        for m in ["name", "macro"] {
+            refl.instance_methods.entry(Symbol::from(m)).or_insert(Ty::Sym);
+        }
+        for m in ["foreign_key", "counter_cache_column"] {
+            refl.instance_methods.entry(Symbol::from(m)).or_insert(Ty::Str);
+        }
+        for m in ["polymorphic?", "belongs_to?"] {
+            refl.instance_methods.entry(Symbol::from(m)).or_insert(Ty::Bool);
+        }
+        refl.instance_methods.entry(Symbol::from("klass")).or_insert(Ty::Untyped);
     }
 
     {
@@ -536,6 +606,13 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         let variant_id = ClassId(Symbol::from("ActiveStorage::VariantWithRecord"));
         let service_id = ClassId(Symbol::from("ActiveStorage::Service"));
         let analyzer_id = ClassId(Symbol::from("ActiveStorage::ImageAnalyzer"));
+        let variation_id = ClassId(Symbol::from("ActiveStorage::Variation"));
+        let one_attachment_id = ClassId(Symbol::from("ActiveStorage::OneAttachment"));
+        let saver_options_id = ClassId(Symbol::from("ActiveStorage::SaverOptions"));
+        let variant_transforms_id = ClassId(Symbol::from("ActiveStorage::VariantTransformations"));
+        let named_variant_id = ClassId(Symbol::from("ActiveStorage::NamedVariant"));
+        let has_attached_refl_id = ClassId(Symbol::from("ActiveStorage::Reflection::HasAttachedReflection"));
+        let ar_base_id = ClassId(Symbol::from("ActiveRecord::Base"));
         let class_ty = |id: &ClassId| Ty::Class { id: id.clone(), args: vec![].into() };
         let nilable = |ty: Ty| Ty::Union { variants: vec![ty, Ty::Nil].into() };
         let nilable_str = nilable(Ty::Str);
@@ -544,6 +621,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         for (m, ty) in [
             ("attached?", Ty::Bool),
             ("blob", nilable(class_ty(&blob_id))),
+            ("attachment", nilable(class_ty(&one_attachment_id))),
+            ("record", nilable(class_ty(&ar_base_id))),
+            ("record_id", nilable(Ty::Int)),
+            ("mark_pending_purge", Ty::Nil),
             ("filename", nilable(class_ty(&filename_id))),
             ("content_type", nilable_str.clone()),
             ("download", nilable_str.clone()),
@@ -561,6 +642,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("variant", class_ty(&variant_id)),
             ("representation", class_ty(&variant_id)),
             ("preview", class_ty(&variant_id)),
+            ("find_variation", nilable(class_ty(&variation_id))),
             ("url", nilable_str.clone()),
             ("route_url", Ty::Str),
             ("attach_blob", Ty::Nil),
@@ -573,9 +655,49 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         }
         attached.instance_methods.insert(
             Symbol::from("variations"),
-            Ty::Array { elem: std::sync::Arc::new(class_ty(&ClassId(Symbol::from("ActiveStorage::Variation")))) },
+            Ty::Array { elem: std::sync::Arc::new(class_ty(&variation_id)) },
         );
+        attached.instance_methods.insert(
+            Symbol::from("preprocessed_variations"),
+            Ty::Array { elem: std::sync::Arc::new(class_ty(&variation_id)) },
+        );
+        classes.insert(ClassId(Symbol::from("ActiveStorage::Attached::One")), attached.clone());
         classes.insert(attached_id.clone(), attached);
+
+        let mut one_attachment = ClassInfo::default();
+        for (m, ty) in [
+            ("id", nilable(Ty::Int)),
+            ("name", Ty::Str),
+            ("record_type", Ty::Str),
+            ("record_id", nilable(Ty::Int)),
+            ("blob_id", Ty::Int),
+            ("blob", nilable(class_ty(&blob_id))),
+            ("record", nilable(class_ty(&ar_base_id))),
+            ("filename", nilable(class_ty(&filename_id))),
+            ("content_type", nilable_str.clone()),
+            ("byte_size", Ty::Int),
+            ("metadata", class_ty(&metadata_id)),
+            ("key", Ty::Str),
+            ("signed_id", Ty::Str),
+            ("download", nilable_str.clone()),
+            ("video?", Ty::Bool),
+            ("image?", Ty::Bool),
+            ("audio?", Ty::Bool),
+            ("variable?", Ty::Bool),
+            ("previewable?", Ty::Bool),
+            ("representable?", Ty::Bool),
+            ("find_variation", nilable(class_ty(&variation_id))),
+            ("variant", class_ty(&variant_id)),
+            ("representation", class_ty(&variant_id)),
+            ("preview", class_ty(&variant_id)),
+            ("url", nilable_str.clone()),
+            ("route_url", Ty::Str),
+            ("purge", Ty::Nil),
+            ("purge_later", Ty::Nil),
+        ] {
+            one_attachment.instance_methods.insert(Symbol::from(m), ty);
+        }
+        classes.insert(one_attachment_id, one_attachment);
 
         // `has_many_attached` proxy — `attachments` answers
         // `ManyAttachment` (runtime join-row value), not the
@@ -689,6 +811,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             many.instance_methods.insert(Symbol::from("first"), nilable(class_ty(&many_row_id)));
             many.instance_methods.insert(Symbol::from("last"), nilable(class_ty(&many_row_id)));
             many.instance_methods.insert(Symbol::from("destroy"), Ty::Nil);
+            classes.insert(ClassId(Symbol::from("ActiveStorage::Attached::Many")), many.clone());
             classes.insert(many_id, many);
         }
 
@@ -753,7 +876,6 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         // variant record's own attachment once processed (nil for the
         // identity variant), `blob` the ORIGINAL, `image_blob` the
         // transformed one.
-        let variation_id = ClassId(Symbol::from("ActiveStorage::Variation"));
         let mut variant = ClassInfo::default();
         for (m, ty) in [
             ("processed", class_ty(&variant_id)),
@@ -777,15 +899,18 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         variant_record.class_methods.insert(Symbol::from("count"), Ty::Int);
         classes.insert(ClassId(Symbol::from("ActiveStorage::VariantRecord")), variant_record);
 
-        // One `attachable.variant :name, resize_to_limit: [w, h],
-        // format: :f` declaration, constructed into the reader by
-        // `lower::attached`.
+        // One `attachable.variant :name, ...` declaration, constructed into the
+        // reader and attachment reflection hooks by `lower::attached`.
         let mut variation = ClassInfo::default();
         for (m, ty) in [
             ("name", Ty::Str),
             ("width", Ty::Int),
             ("height", Ty::Int),
             ("format", Ty::Str),
+            ("resize_mode", Ty::Str),
+            ("saver_strip", nilable(Ty::Bool)),
+            ("saver_quality", nilable(Ty::Int)),
+            ("preprocessed", nilable(Ty::Bool)),
             ("resize?", Ty::Bool),
             ("output_format", Ty::Str),
             ("output_content_type", Ty::Str),
@@ -795,7 +920,87 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             variation.instance_methods.insert(Symbol::from(m), ty);
         }
         variation.class_methods.insert(Symbol::from("decode"), nilable(class_ty(&variation_id)));
-        classes.insert(variation_id, variation);
+        variation.class_methods.insert(Symbol::from("decode_legacy"), nilable(class_ty(&variation_id)));
+        variation.class_methods.insert(Symbol::from("decode_format_token"), nilable_str.clone());
+        classes.insert(variation_id.clone(), variation);
+
+        let mut saver_options = ClassInfo::default();
+        saver_options.instance_methods.insert(Symbol::from("strip"), nilable(Ty::Bool));
+        saver_options.instance_methods.insert(Symbol::from("quality"), nilable(Ty::Int));
+        saver_options.instance_methods.insert(Symbol::from("key?"), Ty::Bool);
+        saver_options.instance_methods.insert(
+            Symbol::from("[]"),
+            Ty::Union { variants: vec![Ty::Bool, Ty::Int, Ty::Nil].into() },
+        );
+        saver_options.instance_methods.insert(
+            Symbol::from("fetch"),
+            Ty::Union { variants: vec![Ty::Bool, Ty::Int].into() },
+        );
+        classes.insert(saver_options_id.clone(), saver_options);
+
+        let mut variant_transforms = ClassInfo::default();
+        variant_transforms.instance_methods.insert(Symbol::from("to_variation"), class_ty(&variation_id));
+        variant_transforms.instance_methods.insert(Symbol::from("key?"), Ty::Bool);
+        variant_transforms.instance_methods.insert(
+            Symbol::from("[]"),
+            Ty::Union {
+                variants: vec![
+                    Ty::Array { elem: std::sync::Arc::new(Ty::Int) },
+                    Ty::Sym,
+                    class_ty(&saver_options_id),
+                    Ty::Nil,
+                ]
+                .into(),
+            },
+        );
+        variant_transforms.instance_methods.insert(
+            Symbol::from("fetch"),
+            Ty::Union {
+                variants: vec![
+                    Ty::Array { elem: std::sync::Arc::new(Ty::Int) },
+                    Ty::Sym,
+                    class_ty(&saver_options_id),
+                ]
+                .into(),
+            },
+        );
+        classes.insert(variant_transforms_id.clone(), variant_transforms);
+
+        let mut named_variant = ClassInfo::default();
+        named_variant
+            .instance_methods
+            .insert(Symbol::from("transformations"), class_ty(&variant_transforms_id));
+        named_variant
+            .instance_methods
+            .insert(Symbol::from("preprocessed"), nilable(Ty::Bool));
+        classes.insert(named_variant_id.clone(), named_variant);
+
+        let mut has_attached_refl = ClassInfo::default();
+        has_attached_refl.instance_methods.insert(Symbol::from("name"), Ty::Sym);
+        has_attached_refl.instance_methods.insert(Symbol::from("macro"), Ty::Sym);
+        has_attached_refl.instance_methods.insert(
+            Symbol::from("named_variants"),
+            Ty::Hash {
+                key: std::sync::Arc::new(Ty::Sym),
+                value: std::sync::Arc::new(class_ty(&named_variant_id)),
+            },
+        );
+        classes.insert(has_attached_refl_id.clone(), has_attached_refl);
+        for sub in [
+            "ActiveStorage::Reflection::HasOneAttachedReflection",
+            "ActiveStorage::Reflection::HasManyAttachedReflection",
+        ] {
+            let mut sub_cls = ClassInfo::default();
+            sub_cls.parent = Some(has_attached_refl_id.clone());
+            classes.insert(ClassId(Symbol::from(sub)), sub_cls);
+        }
+
+        for job in ["ActiveStorage::PurgeJob", "ActiveStorage::TransformJob"] {
+            let mut job_cls = ClassInfo::default();
+            job_cls.instance_methods.insert(Symbol::from("perform"), Ty::Nil);
+            job_cls.class_methods.insert(Symbol::from("perform_later"), Ty::Nil);
+            classes.insert(ClassId(Symbol::from(job)), job_cls);
+        }
 
         // The pixel seam: bytes in, bytes out; raises in the shared
         // runtime, reopened over ruby-vips by the ruby family.
@@ -915,6 +1120,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
 
     let quoted = Ty::Class { id: ClassId(Symbol::from("Arel::Nodes::Quoted")), args: vec![].into() };
     let case_node = Ty::Class { id: ClassId(Symbol::from("Arel::Nodes::Case")), args: vec![].into() };
+    let asc_node = Ty::Class { id: ClassId(Symbol::from("Arel::Nodes::Ascending")), args: vec![].into() };
+    let desc_node = Ty::Class { id: ClassId(Symbol::from("Arel::Nodes::Descending")), args: vec![].into() };
     let pred_and_alias: Vec<(&str, Ty)> = vec![
         ("eq", arel_node.clone()),
         ("not_eq", arel_node.clone()),
@@ -926,6 +1133,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("not_in", arel_node.clone()),
         ("matches", arel_node.clone()),
         ("as", sql_literal.clone()),
+        ("asc", asc_node.clone()),
+        ("desc", desc_node.clone()),
         ("to_s", Ty::Str),
         ("to_sql", Ty::Str),
     ];
@@ -938,7 +1147,45 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_node(classes, "Arel::Nodes::SqlLiteral", &[], &sql_lit_methods);
     register_node(classes, "Arel::Nodes::Quoted", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
     register_node(classes, "Arel::Nodes::Not", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
+    register_node(classes, "Arel::Nodes::As", &[], &pred_and_alias);
+    register_node(classes, "Arel::Nodes::Union", &[], &pred_and_alias);
+    register_node(classes, "Arel::Nodes::UnionAll", &[], &pred_and_alias);
+    register_node(classes, "Arel::Nodes::On", &[], &[("expr", arel_node.clone()), ("to_s", Ty::Str), ("to_sql", Ty::Str)]);
+    for join in [
+        "Arel::Nodes::Join",
+        "Arel::Nodes::InnerJoin",
+        "Arel::Nodes::OuterJoin",
+        "Arel::Nodes::RightOuterJoin",
+        "Arel::Nodes::FullOuterJoin",
+        "Arel::Nodes::StringJoin",
+    ] {
+        register_node(
+            classes,
+            join,
+            &[],
+            &[
+                ("left", Ty::Untyped),
+                ("right", Ty::Untyped),
+                ("to_s", Ty::Str),
+                ("to_sql", Ty::Str),
+            ],
+        );
+    }
+    register_node(
+        classes,
+        "Arel::Nodes::TableAlias",
+        &[],
+        &[
+            ("[]", arel_attribute_ty.clone()),
+            ("attribute", arel_attribute_ty.clone()),
+            ("name", Ty::Str),
+            ("to_s", Ty::Str),
+            ("to_sql", Ty::Str),
+        ],
+    );
     register_node(classes, "Arel::Nodes::NamedFunction", &[], &pred_and_alias);
+    register_node(classes, "Arel::Nodes::True", &[], &pred_and_alias);
+    register_node(classes, "Arel::Nodes::False", &[], &pred_and_alias);
     // An ordering's `expr` is what it sorts by: the column's attribute
     // for a term `relation.order_values` builds from a Symbol or Hash,
     // or the SQL literal an app ordering wraps
@@ -966,6 +1213,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         predicate_methods.push((comb, arel_node.clone()));
     }
     register_node(classes, "Arel::Nodes::Predicate", &[], &predicate_methods);
+    register_node(classes, "Arel::Nodes::In", &[], &predicate_methods);
+    register_node(classes, "Arel::Nodes::NotIn", &[], &predicate_methods);
     let mut grouping_methods = pred_and_alias.clone();
     grouping_methods.push(("expr", Ty::Untyped));
     register_node(classes, "Arel::Nodes::Grouping", &[], &grouping_methods);
@@ -981,7 +1230,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     let mut arel_table = ClassInfo::default();
     arel_table.instance_methods.insert(Symbol::from("[]"), arel_attribute_ty.clone());
     for m in [
-        "project", "where", "order", "group", "having", "join", "on",
+        "project", "where", "order", "group", "having", "join", "outer_join", "on",
         "take", "skip", "from", "distinct",
     ] {
         arel_table.instance_methods.insert(Symbol::from(m), arel_select_mgr.clone());
@@ -993,10 +1242,12 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     for pred in [
         "eq", "not_eq", "in", "not_in", "gt", "gteq", "lt", "lteq",
         "matches", "does_not_match", "between", "eq_any", "in_any",
-        "asc", "desc", "count", "sum", "minimum", "maximum", "average", "as",
+        "count", "sum", "minimum", "maximum", "average", "lower", "as",
     ] {
         arel_attribute.instance_methods.insert(Symbol::from(pred), arel_node.clone());
     }
+    arel_attribute.instance_methods.insert(Symbol::from("asc"), asc_node);
+    arel_attribute.instance_methods.insert(Symbol::from("desc"), desc_node);
     arel_attribute.instance_methods.insert(Symbol::from("name"), Ty::Str);
     arel_attribute.instance_methods.insert(Symbol::from("to_s"), Ty::Str);
     arel_attribute.instance_methods.insert(Symbol::from("to_sql"), Ty::Str);
@@ -1021,9 +1272,13 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     let mut arel_select = ClassInfo::default();
     arel_select.instance_methods.insert(Symbol::from("exists"), arel_node.clone());
     arel_select.instance_methods.insert(Symbol::from("as"), sql_literal);
+    arel_select.instance_methods.insert(
+        Symbol::from("join_sources"),
+        Ty::Array { elem: std::sync::Arc::new(arel_node.clone()) },
+    );
     arel_select.instance_methods.insert(Symbol::from("to_s"), Ty::Str);
     arel_select.instance_methods.insert(Symbol::from("to_sql"), Ty::Str);
-    for m in ["where", "project", "join", "on", "group", "order", "take", "skip"] {
+    for m in ["from", "where", "project", "join", "outer_join", "on", "group", "having", "order", "distinct", "take", "skip"] {
         arel_select.instance_methods.insert(Symbol::from(m), arel_select_mgr.clone());
     }
     classes.insert(ClassId(Symbol::from("Arel::SelectManager")), arel_select);

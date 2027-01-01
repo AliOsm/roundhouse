@@ -742,6 +742,61 @@ end
     assert!(refusals.is_empty(), "{refusals:#?}");
 }
 
+/// Two openings of a class that each include a module: which one loads first matters only for a name both bring.
+#[test]
+fn openings_that_include_modules_of_no_common_name_keep_the_constructor_verified() {
+    let refused = |first: &str, second: &str| {
+        let source = format!(
+            r#"
+module Named
+  def label = "named"
+end
+
+module Priced
+  def price = 1
+end
+
+module Tagged
+  def label = "tagged"
+end
+
+module Sorted
+  include Comparable
+end
+
+class Shelf
+  {first}
+
+  def initialize(**args)
+    @size = args[:size]
+  end
+end
+
+class Shelf
+  {second}
+end
+
+class ShelfMaker
+  def self.build
+    Shelf.new(size: 3)
+  end
+end
+"#
+        );
+        !constructor_refusals(&source, "included_twice.rb").is_empty()
+    };
+    for (first, second, clash) in [
+        ("include Named", "include Priced", false),
+        ("include Named", "include Named", false),
+        ("include Named", "include Tagged", true),
+        ("include Tagged\n  include Named", "include Named", true),
+        ("include Named", "include Sorted", true),
+        ("include Named", "include Elsewhere", true),
+    ] {
+        assert_eq!(refused(first, second), clash, "{first} / {second}");
+    }
+}
+
 #[test]
 fn removing_or_undefining_initialize_blocks_stale_constructor_contracts() {
     for mutation in ["remove_method :initialize", "undef_method :initialize"] {

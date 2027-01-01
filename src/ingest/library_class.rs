@@ -295,6 +295,8 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             class_body_calls: _,
             class_attributes: _, noted: _,
             conditional_definitions,
+            is_sorbet_generic: _,
+            includes_view_helpers,
         } = match walk_decl_body(block.body(), &owner, file, DeclBodyMode::Instance) {
             Ok(body) => body,
             Err(_) => continue,
@@ -304,6 +306,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
         let opening = LibraryClass {
              ran,
             conditional_definitions,
+            includes_view_helpers,
             ..LibraryClass::new(owner)
         }.with_methods(methods);
         out.push(ClassEvalOpening { start: node.location().start_offset() as u32, phase, opening, bare_constants, rooted_constants });
@@ -1001,11 +1004,11 @@ fn ingest_library_classes_impl(
                 // The emitter interleaves these declarations by their source spans.
                 let class_name = class.name.clone();
                 for mut reopening in out.extract_if(.., |other| other.name == class_name) {
-                    class.add_methods(reopening.take_methods());
+                    // Its methods come with its list.
                     for call in reopening.ran.calls_mut() {
                         call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
                     }
-                    class.ran.insert(reopening.ran.into_statements());
+                    class.ran.insert_written(reopening.ran.into_statements());
                 }
                 class.edit_methods(|methods| methods.sort_by_key(|method| method.name_span.start));
                 let factory_body = file_data_declaration(&statement).and_then(|(_, call)| call.block())
@@ -1278,13 +1281,14 @@ fn data_block_classes(
         let name = ClassId(Symbol::from(format!("{}::{}", owner.0.as_str(), constant_id_str(&cw.name()))));
         // Not a carried marker: a Data block's `private_class_method :new` names the constructor Data defines.
         let visibility = Visibility::resolve_library(block.body().as_ref(), file, None, Some(&name))?;
-        let DeclBody { includes, mut ran, methods, constants, unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions } =
+        let DeclBody { includes, mut ran, methods, constants, unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions, is_sorbet_generic: _, includes_view_helpers } =
             walk_decl_body_with_visibility(block.body(), &name, file, DeclBodyMode::Instance, &visibility)?;
         debug_assert!(includes.is_empty() && constants.is_empty() && unknown_calls.is_empty());
         ran.take_walked(constants, includes, unknown_calls);
         out.push(LibraryClass {
              ran,
             conditional_definitions,
+            includes_view_helpers,
             ..LibraryClass::new(name)
         }.with_methods(methods));
     }
@@ -1396,7 +1400,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }
     }
     let visibility = Visibility::resolve_data(body().as_ref(), file, &owner)?;
-    let DeclBody { includes, mut ran, methods, constants, mut unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions } =
+    let DeclBody { includes, mut ran, methods, constants, mut unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions, is_sorbet_generic: _, includes_view_helpers } =
         walk_decl_body_with_visibility(body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     for call in &mut unknown_calls {
@@ -1415,6 +1419,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
             superclass_of: None,
         }),
         conditional_definitions,
+        includes_view_helpers,
         ..LibraryClass::new(owner)
     }.with_methods(methods)))
 }
@@ -1507,11 +1512,35 @@ pub fn ingest_model_value_classes(source: &[u8], file: &str, outer: &str) -> Vec
         .collect()
 }
 
+/// The class of a model's `X = Struct.new(:a)` without a block, which the model walk keeps as the model's constant.
+/// The analyzer reads the class in its place ([`crate::app::App::struct_constants_kept`]), and `session` drops it before
+/// anything is written. Not when the body writes `X` again: the constant is then the last one written.
+fn kept_struct_class(statement: &ruby_prism::Node<'_>, enclosing: &[ruby_prism::Node<'_>], owner: &ClassId, file: &str) -> Option<Vec<LibraryClass>> {
+    let spec = struct_constant(statement, enclosing).filter(|spec| spec.body.is_none())?;
+    let mut bindings = ConstantBindings { name: spec.name.as_str(), count: 0 };
+    for stmt in enclosing {
+        ruby_prism::Visit::visit(&mut bindings, stmt);
+    }
+    if bindings.count != 1 {
+        return None;
+    }
+    let mut classes = struct_constant_class(owner, spec, file).ok()?;
+    for class in &mut classes {
+        if let Some(crate::dialect::LibraryClassOrigin::StructConstant { kept, .. }) = &mut class.origin {
+            *kept = true;
+        }
+    }
+    Some(classes)
+}
+
 /// The classes [`model_value_class`] statements of `owner`'s body declare,
-/// in source order.
+/// and those of the structs it keeps, in source order.
 fn model_value_classes(owner: &ClassId, class: &ruby_prism::ClassNode<'_>, file: &str) -> Vec<LibraryClass> {
     let statements = class.body().map(flatten_statements).unwrap_or_default();
-    statements.iter().filter_map(|s| model_value_class_of(s, &statements, owner, file)).flatten().collect()
+    statements.iter()
+        .filter_map(|s| model_value_class_of(s, &statements, owner, file).or_else(|| kept_struct_class(s, &statements, owner, file)))
+        .flatten()
+        .collect()
 }
 
 /// A file whose only statement is `X = Struct.new(…)` or `A::X = Struct.new(…)`,
@@ -1860,6 +1889,7 @@ pub(super) fn library_class_and_struct_base(
         constant_path_of(&n)
             .or_else(|| super::engine_config::folded_superclass(&n))
             .map(|p| ClassId(Symbol::from(p.join("::"))))
+            .or_else(|| delegate_class(&n))
     });
     // A superclass EXPRESSION — `class Image < Struct.new(:asset_path,
     // :width, :height)`. `constant_path_of` has no answer for a call
@@ -1901,6 +1931,8 @@ pub(super) fn library_class_and_struct_base(
         mut unknown_calls,
         class_body_calls: _,
         class_attributes: _, noted: _, conditional_definitions,
+        is_sorbet_generic,
+        includes_view_helpers,
     } = walk_decl_body(class.body(), &owner, file, DeclBodyMode::Instance)?;
     // Not the write under a superclass: Ruby skips `X = … unless defined?(X)` when the parent holds `X`, which this body cannot see.
     if class.superclass().is_some()
@@ -2012,6 +2044,8 @@ pub(super) fn library_class_and_struct_base(
             },
              ran,
             conditional_definitions,
+            is_sorbet_generic,
+            includes_view_helpers,
             ..LibraryClass::new(owner)
         }.with_methods(methods),
         base,
@@ -2840,6 +2874,19 @@ fn data_superclass(owner: &ClassId, node: &ruby_prism::Node<'_>, file: &str) -> 
     Some(struct_library_class(ClassId(Symbol::from(format!("{}Data", owner.0.as_str()))), Vec::new(), origin))
 }
 
+/// The superclass `DelegateClass(Const)`, as it is written: Ruby and Spinel both take the header as it is, and no
+/// constant names the class it makes.
+fn delegate_class(node: &Node<'_>) -> Option<ClassId> {
+    let call = node.as_call_node()?;
+    if call.receiver().is_some() || call.block().is_some() || constant_id_str(&call.name()) != "DelegateClass" {
+        return None;
+    }
+    let args: Vec<Node<'_>> = call.arguments()?.arguments().iter().collect();
+    let [target] = &args[..] else { return None };
+    constant_path_of(target)?;
+    Some(ClassId(Symbol::from(format!("DelegateClass({})", String::from_utf8_lossy(target.location().as_slice())))))
+}
+
 /// The name given to the anonymous struct that stood in superclass
 /// position: a SIBLING of the class it serves, not a nested constant.
 /// `Sound::Image` gets `Sound::ImageStruct` — nesting it would put a
@@ -3272,10 +3319,13 @@ fn struct_constant_spec<'pr>(value: &ruby_prism::Node<'pr>, enclosing: &[ruby_pr
                 }
                 // Not over a member: Ruby's block `attr_accessor :a` replaces the member's reader with one of `@a`, which this class cannot tell from the member.
                 if statements.body().iter().any(|stmt| {
-                    stmt.as_call_node().is_some_and(|call| {
-                        matches!(constant_id_str(&call.name()).as_ref(), "attr_reader" | "attr_writer" | "attr_accessor" | "delegate")
-                            && call.arguments().is_some_and(|a| a.arguments().iter().any(|arg| symbol_value(&arg).is_some_and(|n| members.iter().any(|m| m.as_str() == n))))
-                    })
+                    visibility::inline_accessor(&stmt)
+                        .map(|(_, call)| call)
+                        .or_else(|| stmt.as_call_node())
+                        .is_some_and(|call| {
+                            matches!(constant_id_str(&call.name()).as_ref(), "attr_reader" | "attr_writer" | "attr_accessor" | "delegate")
+                                && call.arguments().is_some_and(|a| a.arguments().iter().any(|arg| symbol_value(&arg).is_some_and(|n| members.iter().any(|m| m.as_str() == n))))
+                        })
                 }) {
                     return None;
                 }
@@ -3418,6 +3468,7 @@ fn struct_constant_shell(id: &ClassId, spec: &StructConstant<'_>) -> (Option<Lib
         members: spec.members.clone(),
         keyword_init: spec.keyword_init,
         positional_written: spec.positional_written,
+        kept: false,
     };
     if !spec.own_initialize {
         return (None, struct_class(id.clone(), &spec.members, spec.keyword_init, origin));
@@ -3458,9 +3509,9 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
     let (base, mut class) = struct_constant_shell(&id, &spec);
     if spec.body.is_some() {
         let body = walk_decl_body(spec.body, &id, file, DeclBodyMode::Instance)?;
-        class.add_methods(body.methods);
-        class.ran = body.ran;
+        class.replace_body(body.ran);
         class.ran.take_walked(body.constants, body.includes, body.unknown_calls);
+        class.add_methods(body.methods);
     }
     Ok(base.into_iter().chain([class]).collect())
 }
@@ -3517,6 +3568,8 @@ pub(super) fn library_class_from_module_node_with_scope(
         mut unknown_calls,
         class_body_calls: _,
         class_attributes: _, noted: _, conditional_definitions,
+        is_sorbet_generic: _,
+        includes_view_helpers,
     } = walk_decl_body_with_visibility(module.body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     let mut methods = methods;
@@ -3526,6 +3579,7 @@ pub(super) fn library_class_from_module_node_with_scope(
         is_module: true,
          ran,
         conditional_definitions,
+        includes_view_helpers,
         ..LibraryClass::new(owner)
     }.with_methods(methods))
 }
@@ -3628,11 +3682,204 @@ fn drop_followed_autoload_registrations(module: &ruby_prism::ModuleNode<'_>, met
     }
 }
 
+/// Whether a class-body statement touches the class's state and so has to
+/// run where it stands: the syntax half of `touches_class_state`, asked first
+/// because ingesting a statement records what it cannot express. A direct
+/// `@@x = …` and a call on `@@x` itself have their own rules in the walk.
+/// `cvars` is whether the class runs `@@` statements; a model does not.
+pub(super) fn runs_for_state(stmt: &ruby_prism::Node<'_>, cvars: bool) -> bool {
+    use crate::lower::model_to_library::{METHOD_BODY_CALLS, PLAIN_CALLS};
+    struct Found(bool);
+    impl<'pr> ruby_prism::Visit<'pr> for Found {
+        fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) {}
+        fn visit_class_node(&mut self, _: &ruby_prism::ClassNode<'pr>) {}
+        fn visit_module_node(&mut self, _: &ruby_prism::ModuleNode<'pr>) {}
+        fn visit_singleton_class_node(&mut self, _: &ruby_prism::SingletonClassNode<'pr>) {}
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if !METHOD_BODY_CALLS.contains(&constant_id_str(&node.name())) {
+                return ruby_prism::visit_call_node(self, node);
+            }
+            if let Some(receiver) = node.receiver() {
+                ruby_prism::Visit::visit(self, &receiver);
+            }
+            if let Some(arguments) = node.arguments() {
+                ruby_prism::Visit::visit_arguments_node(self, &arguments);
+            }
+        }
+        fn visit_instance_variable_read_node(&mut self, _: &ruby_prism::InstanceVariableReadNode<'pr>) {
+            self.0 = true;
+        }
+        fn visit_instance_variable_write_node(&mut self, _: &ruby_prism::InstanceVariableWriteNode<'pr>) {
+            self.0 = true;
+        }
+        fn visit_instance_variable_target_node(&mut self, _: &ruby_prism::InstanceVariableTargetNode<'pr>) {
+            self.0 = true;
+        }
+        fn visit_instance_variable_operator_write_node(&mut self, _: &ruby_prism::InstanceVariableOperatorWriteNode<'pr>) {
+            self.0 = true;
+        }
+        fn visit_instance_variable_and_write_node(&mut self, _: &ruby_prism::InstanceVariableAndWriteNode<'pr>) {
+            self.0 = true;
+        }
+        fn visit_instance_variable_or_write_node(&mut self, _: &ruby_prism::InstanceVariableOrWriteNode<'pr>) {
+            self.0 = true;
+        }
+    }
+    // A definition and a macro of the class are walked by their own rules.
+    if stmt.as_def_node().is_some()
+        || stmt.as_class_node().is_some()
+        || stmt.as_module_node().is_some()
+        || stmt.as_singleton_class_node().is_some()
+        || stmt.as_constant_write_node().is_some()
+        || stmt.as_constant_path_write_node().is_some()
+        || stmt.as_class_variable_write_node().is_some()
+        || stmt.as_call_node().is_some_and(|call| match call.receiver() {
+            None => !PLAIN_CALLS.contains(&constant_id_str(&call.name())),
+            Some(r) if r.as_self_node().is_some() => !PLAIN_CALLS.contains(&constant_id_str(&call.name())),
+            Some(r) => call.block().is_none() && r.as_class_variable_read_node().is_some(),
+        })
+        || stmt.as_call_or_write_node().is_some_and(|w| w.receiver().is_some_and(|r| r.as_self_node().is_some()))
+        || stmt.as_call_and_write_node().is_some_and(|w| w.receiver().is_some_and(|r| r.as_self_node().is_some()))
+        || stmt.as_call_operator_write_node().is_some_and(|w| w.receiver().is_some_and(|r| r.as_self_node().is_some()))
+    {
+        return false;
+    }
+    let mut found = Found(false);
+    ruby_prism::Visit::visit(&mut found, stmt);
+    found.0 || (cvars && refers_to_class_variable(stmt))
+}
+
+/// The locals of the class body `stmt` names. Prism's `depth` says whose a
+/// local is, so a block's own parameter is not one.
+fn body_locals_named(stmt: &ruby_prism::Node<'_>) -> HashSet<Vec<u8>> {
+    #[derive(Default)]
+    struct Locals {
+        /// Blocks and lambdas entered: a local of this depth is the class body's.
+        nesting: u32,
+        named: HashSet<Vec<u8>>,
+    }
+    impl Locals {
+        fn name(&mut self, name: &[u8], depth: u32) {
+            if depth == self.nesting {
+                self.named.insert(name.to_vec());
+            }
+        }
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Locals {
+        fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) {}
+        fn visit_class_node(&mut self, _: &ruby_prism::ClassNode<'pr>) {}
+        fn visit_module_node(&mut self, _: &ruby_prism::ModuleNode<'pr>) {}
+        fn visit_singleton_class_node(&mut self, _: &ruby_prism::SingletonClassNode<'pr>) {}
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            self.nesting += 1;
+            ruby_prism::visit_block_node(self, node);
+            self.nesting -= 1;
+        }
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            self.nesting += 1;
+            ruby_prism::visit_lambda_node(self, node);
+            self.nesting -= 1;
+        }
+        fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            self.name(node.name().as_slice(), node.depth());
+        }
+        fn visit_local_variable_target_node(&mut self, node: &ruby_prism::LocalVariableTargetNode<'pr>) {
+            self.name(node.name().as_slice(), node.depth());
+        }
+        fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            self.name(node.name().as_slice(), node.depth());
+            ruby_prism::visit_local_variable_write_node(self, node);
+        }
+        fn visit_local_variable_operator_write_node(&mut self, node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>) {
+            self.name(node.name().as_slice(), node.depth());
+            ruby_prism::visit_local_variable_operator_write_node(self, node);
+        }
+        fn visit_local_variable_and_write_node(&mut self, node: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
+            self.name(node.name().as_slice(), node.depth());
+            ruby_prism::visit_local_variable_and_write_node(self, node);
+        }
+        fn visit_local_variable_or_write_node(&mut self, node: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
+            self.name(node.name().as_slice(), node.depth());
+            ruby_prism::visit_local_variable_or_write_node(self, node);
+        }
+    }
+    let mut locals = Locals::default();
+    ruby_prism::Visit::visit(&mut locals, stmt);
+    locals.named
+}
+
+/// The locals named by the statements of a body that are not run as written:
+/// those dropped, or replayed to build a constant.
+pub(super) fn unkept_locals<'a, 'pr: 'a>(statements: impl IntoIterator<Item = &'a ruby_prism::Node<'pr>>, cvars: bool) -> HashSet<Vec<u8>> {
+    statements.into_iter().filter(|s| !runs_for_state(s, cvars)).flat_map(body_locals_named).collect()
+}
+
+/// Whether a state statement shares a local with a statement the emitted class
+/// does not run as written, so that it cannot be run without it.
+pub(super) fn shares_an_unkept_local(stmt: &ruby_prism::Node<'_>, unkept: &HashSet<Vec<u8>>) -> bool {
+    !unkept.is_empty() && !body_locals_named(stmt).is_disjoint(unkept)
+}
+
+/// Reports a state statement that cannot run where it stands.
+pub(super) fn refuse_state_statement(stmt: &ruby_prism::Node<'_>, file: &str, why: &str) {
+    super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+        super::util::node_span(stmt, file),
+        None,
+        "class-body statement",
+        why,
+    ));
+}
+
+pub(super) const SHARES_A_LOCAL: &str =
+    "it shares a local with a statement of the class body that the emitted class does not run as written";
+
+/// Keeps a statement [`runs_for_state`] picks, or reports why it cannot run
+/// where it stands. It is never dropped without one of the two.
+fn take_state_statement(
+    stmt: &ruby_prism::Node<'_>,
+    file: &str,
+    mode: DeclBodyMode,
+    unkept: &HashSet<Vec<u8>>,
+    out: &mut DeclBody,
+) -> IngestResult<bool> {
+    if !runs_for_state(stmt, true) {
+        return Ok(false);
+    }
+    let refuse = |why: &str| refuse_state_statement(stmt, file, why);
+    if mode.is_class_side() {
+        refuse("it changes the singleton class's own state, which the emitted class does not run");
+        return Ok(true);
+    }
+    if shares_an_unkept_local(stmt, unkept) {
+        refuse(SHARES_A_LOCAL);
+        return Ok(true);
+    }
+    let write = match ingest_expr(stmt, file) {
+        Ok(write) => write,
+        Err(err) => {
+            refuse(&err.to_string());
+            return Ok(true);
+        }
+    };
+    if let ExprNode::OpAssign { target: LValue::Var { .. }, value, .. } = &*write.node
+        && !is_order_safe_value(value)
+    {
+        return Err(IngestError::Unsupported {
+            file: file.into(),
+            message: "class-variable initializer with a non-literal value".into(),
+        });
+    }
+    // With the body's `@x = …` writes, or else with its `@@` initializers.
+    if crate::lower::model_to_library::touches_class_ivar(&write) {
+        out.unknown_calls.push(write);
+    } else {
+        out.variable(write);
+    }
+    Ok(true)
+}
+
 fn take_class_ivar_initializers(calls: &mut Vec<Expr>) -> Vec<Expr> {
-    calls.extract_if(.., |expr| matches!(&*expr.node,
-        ExprNode::Assign { target: LValue::Ivar { .. }, .. }
-        | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. }
-    )).collect()
+    calls.extract_if(.., |expr| crate::lower::model_to_library::touches_class_ivar(expr)).collect()
 }
 
 /// Walk a class or module body, collecting `include` directives and
@@ -3681,6 +3928,10 @@ pub(super) struct DeclBody {
     pub(super) class_attributes: HashSet<Symbol>,
     /// The load-time conditionals whose branches define `methods`.
     pub(super) conditional_definitions: Vec<crate::dialect::ConditionalDefinitions>,
+    /// The body itself says `extend T::Generic` (`LibraryClass::is_sorbet_generic`).
+    pub(super) is_sorbet_generic: bool,
+    /// The body included an `ActionView::Helpers::*` marker module (`LibraryClass::includes_view_helpers`).
+    pub(super) includes_view_helpers: bool,
 }
 
 impl DeclBody {
@@ -3698,8 +3949,8 @@ impl DeclBody {
     /// A write to a class variable, after what the walk has taken.
     fn variable(&mut self, write: Expr) {
         self.note();
-        let at = write.span.start;
-        self.ran.push(crate::class_body::BodyStatement { item: crate::class_body::BodyItem::Variable(write), at });
+        let by = crate::class_body::RanBy::Class;
+        self.ran.push(crate::class_body::BodyStatement { item: crate::class_body::BodyItem::Variable(write), by });
     }
 
     /// The same for what was put anywhere in the lists, not at their ends:
@@ -3710,7 +3961,7 @@ impl DeclBody {
         self.noted = [0; 4];
         self.note();
         let late = std::mem::take(&mut self.ran).into_statements();
-        walked.insert(late.into_iter().filter(|s| !known.contains(&s.span())));
+        walked.insert_written(late.into_iter().filter(|s| !known.contains(&s.span())));
         self.ran = walked;
     }
 
@@ -3800,7 +4051,7 @@ impl DeclBody {
         // Not only literals: a value that reads no class variable, ivar, local or implicit-self method sees the same constants in the emitted order, which keeps the source's (tzinfo's `@@search_path = DEFAULT_SEARCH_PATH.dup`).
         let order_independent = self.constants.iter().all(|(_, value)| is_order_safe_value(value))
             && self.ran.variables().all(|expr| match &*expr.node {
-                ExprNode::Assign { value, .. } => is_order_safe_value(value),
+                ExprNode::Assign { value, .. } | ExprNode::OpAssign { value, .. } => is_order_safe_value(value),
                 _ => is_cvar_mutation(expr),
             });
         let literal_inits = self.ran.variables().all(|expr| match &*expr.node {
@@ -3856,7 +4107,7 @@ impl DeclBody {
             _ => false,
         });
         let safe_inits = self.ran.variables().all(|expr| match &*expr.node {
-            ExprNode::Assign { value, .. } => is_order_safe_value(value),
+            ExprNode::Assign { value, .. } | ExprNode::OpAssign { value, .. } => is_order_safe_value(value),
             _ => is_cvar_mutation(expr),
         });
         // Not an ancestor whose `@@x` this body's would share: Ruby's own mixins hold none.
@@ -3931,6 +4182,9 @@ fn is_order_safe_value(e: &Expr) -> bool {
             closes_over_nothing(block)
         }
         ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef => false,
+        // `defined?` observes whether its operand exists at this point. Its operand is syntax,
+        // so the generic child traversal does not visit it.
+        ExprNode::Defined { operand } => is_order_safe_value(operand),
         ExprNode::Send { recv: None, .. } => false,
         ExprNode::Send { block: Some(_), .. } => false,
         _ => {
@@ -4008,7 +4262,8 @@ fn is_relocatable_mattr_seed(expr: &Expr, class_attributes: &HashSet<Symbol>) ->
 
 /// A load-time conditional's record (`ConditionalDefinitions`), its
 /// branches' methods pushed onto `methods`: each `def`, each accessor
-/// half, and the methods of the conditionals nested in a branch.
+/// half, and the methods of the conditionals nested in a branch. `walked`
+/// takes where each of those and each kept statement is, in order.
 fn conditional_definitions(
     statement: &ruby_prism::Node<'_>,
     owner: &ClassId,
@@ -4016,6 +4271,7 @@ fn conditional_definitions(
     class_side: bool,
     visibility: &Visibility,
     methods: &mut Vec<MethodDef>,
+    walked: &mut Vec<Span>,
 ) -> IngestResult<crate::dialect::ConditionalDefinitions> {
     let (negated, arms) = visibility::conditional_definition(statement).expect("a conditional definition");
     let mut record = crate::dialect::ConditionalDefinitions {
@@ -4034,7 +4290,9 @@ fn conditional_definitions(
         };
         for stmt in stmts {
             if visibility::self_write(&stmt).is_some() || visibility::branch_load(&stmt).is_some() {
-                arm.statements.push(ingest_expr(&stmt, file)?);
+                let kept = ingest_expr(&stmt, file)?;
+                walked.push(kept.span);
+                arm.statements.push(kept);
                 continue;
             }
             // Its library class is ingested by `conditional_declaration_classes`.
@@ -4050,10 +4308,10 @@ fn conditional_definitions(
                 continue;
             }
             if visibility::conditional_definition(&stmt).is_some() {
-                arm.nested.push(conditional_definitions(&stmt, owner, file, class_side, visibility, methods)?);
+                arm.nested.push(conditional_definitions(&stmt, owner, file, class_side, visibility, methods, walked)?);
                 continue;
             }
-            if let Some(call) = visibility::conditional_accessor(&stmt) {
+            if let Some((_, call)) = visibility::conditional_accessor(&stmt) {
                 let kw = constant_id_str(&call.name());
                 let name_span = super::util::node_span(&stmt, file);
                 for arg in call.arguments().into_iter().flat_map(|a| a.arguments().iter()) {
@@ -4070,6 +4328,7 @@ fn conditional_definitions(
                         method.name_span = name_span;
                         visibility.apply(&stmt, &mut method);
                         arm.methods.push(crate::dialect::ConditionalMember::of(&method));
+                        walked.push(method.name_span);
                         methods.push(method);
                     }
                 }
@@ -4082,6 +4341,7 @@ fn conditional_definitions(
                 m.receiver = MethodReceiver::Class;
             }
             arm.methods.push(crate::dialect::ConditionalMember::of(&m));
+            walked.push(m.name_span);
             methods.push(m);
         }
         record.arms.push(arm);
@@ -4256,6 +4516,18 @@ pub(super) fn is_sorbet_annotation_mixin(call: &ruby_prism::CallNode<'_>) -> boo
     let Some(path) = only.as_constant_path_node() else { return false };
     let written = constant_path_written(&path);
     matches!(written.as_str(), "T::Sig" | "T::Helpers" | "T::Generic")
+}
+
+/// `extend T::Generic` (with or without a leading `::`): the one mixin of
+/// [`is_sorbet_annotation_mixin`] that makes the class a Sorbet generic.
+fn is_sorbet_generic_extend(call: &ruby_prism::CallNode<'_>) -> bool {
+    if constant_id_str(&call.name()) != "extend" || !is_sorbet_annotation_mixin(call) {
+        return false;
+    }
+    let Some(arguments) = call.arguments() else { return false };
+    let args: Vec<_> = arguments.arguments().iter().collect();
+    let [only] = args.as_slice() else { return false };
+    only.as_constant_path_node().is_some_and(|path| constant_path_written(&path) == "T::Generic")
 }
 
 /// `T::Sig` — the constant path as written.
@@ -4448,21 +4720,24 @@ fn reject_conditional_accessor(node: &ruby_prism::Node<'_>, file: &str) -> Inges
     fn body_declares(body: Option<ruby_prism::Node<'_>>) -> bool {
         body.is_some_and(|body| {
             flatten_statements(body).iter().any(|stmt| {
-                stmt.as_call_node().is_some_and(|call| {
-                    call.receiver().is_none()
-                        && matches!(
-                            constant_id_str(&call.name()),
-                            "attr_reader"
-                                | "attr_writer"
-                                | "attr_accessor"
-                                | "cattr_reader"
-                                | "cattr_writer"
-                                | "cattr_accessor"
-                                | "mattr_reader"
-                                | "mattr_writer"
-                                | "mattr_accessor"
-                        )
-                })
+                visibility::inline_accessor(stmt)
+                    .map(|(_, call)| call)
+                    .or_else(|| stmt.as_call_node())
+                    .is_some_and(|call| {
+                        call.receiver().is_none()
+                            && matches!(
+                                constant_id_str(&call.name()),
+                                "attr_reader"
+                                    | "attr_writer"
+                                    | "attr_accessor"
+                                    | "cattr_reader"
+                                    | "cattr_writer"
+                                    | "cattr_accessor"
+                                    | "mattr_reader"
+                                    | "mattr_writer"
+                                    | "mattr_accessor"
+                            )
+                    })
             })
         })
     }
@@ -4506,6 +4781,40 @@ pub(super) fn walk_decl_body<'pr>(
     walk_decl_body_with_visibility(body, owner, file, mode, &visibility)
 }
 
+/// Walk the Prism statement body of an `ActiveSupport.on_load(:turbo_streams_tag_builder)`
+/// block directly (without synthetic `class ... end` string wrapping) into a
+/// `Turbo::Streams::TagBuilder` reopen `LibraryClass`.
+pub(super) fn walk_tag_builder_block(
+    body: Option<ruby_prism::Node<'_>>,
+    file: &str,
+    span: Span,
+) -> IngestResult<LibraryClass> {
+    let owner = ClassId(Symbol::from(super::load_hooks::TURBO_STREAMS_TAG_BUILDER_CLASS));
+    let visibility = Visibility::resolve_library_carrying(body.as_ref(), file, None, Some(&owner))?;
+    let DeclBody {
+        includes,
+        mut ran,
+        methods,
+        constants,
+        unknown_calls,
+        class_body_calls: _,
+        class_attributes: _,
+        noted: _,
+        conditional_definitions,
+        is_sorbet_generic: _,
+        includes_view_helpers,
+    } = walk_decl_body_with_visibility(body, &owner, file, DeclBodyMode::Instance, &visibility)?;
+    ran.take_walked(constants, includes, unknown_calls);
+    Ok(LibraryClass {
+        parent_span: span,
+        ran,
+        conditional_definitions,
+        includes_view_helpers,
+        ..LibraryClass::new(owner)
+    }
+    .with_methods(methods))
+}
+
 /// A `class << self` an `included do` block may hoist: nothing in it but
 /// `def`s, visibility markers and `define_method` loops the decl walk
 /// unrolls (`define_method_loop`). Any other statement the walk would drop.
@@ -4532,10 +4841,34 @@ fn only_defs(body: Option<ruby_prism::Node<'_>>) -> bool {
 fn concern_carrier_def_names(body: Option<ruby_prism::Node<'_>>, names: &mut HashSet<String>) {
     let Some(body) = body else { return };
     for stmt in flatten_statements(body) {
-        let definition = visibility::definition(&stmt).map(|d| d.as_node());
-        let Some(def) = definition.as_ref().unwrap_or(&stmt).as_def_node() else { continue };
-        if def.receiver().is_none() {
-            names.insert(constant_id_str(&def.name()).to_string());
+        let unwrapped = visibility::unwrap_inline(&stmt);
+        let target = unwrapped.as_ref().unwrap_or(&stmt);
+        if let Some(def) = target.as_def_node() {
+            if def.receiver().is_none() {
+                names.insert(constant_id_str(&def.name()).to_string());
+            }
+            continue;
+        }
+        if let Some(call) = target.as_call_node()
+            && call.receiver().is_none()
+            && matches!(
+                constant_id_str(&call.name()).as_ref(),
+                "attr_reader" | "attr_writer" | "attr_accessor"
+            )
+        {
+            let kw = constant_id_str(&call.name());
+            if let Some(args) = call.arguments() {
+                for arg in args.arguments().iter() {
+                    if let Some(attr) = symbol_value(&arg) {
+                        if kw != "attr_writer" {
+                            names.insert(attr.clone());
+                        }
+                        if kw != "attr_reader" {
+                            names.insert(format!("{attr}="));
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -4608,8 +4941,8 @@ fn walk_decl_body_hosted<'pr>(
     let defined_instance_methods: HashSet<String> = statements
         .iter()
         .flat_map(|stmt| {
-            let definition = visibility::definition(stmt).map(|d| d.as_node());
-            let node = definition.as_ref().unwrap_or(stmt);
+            let unwrapped = visibility::unwrap_inline(stmt);
+            let node = unwrapped.as_ref().unwrap_or(stmt);
             let mut names = Vec::new();
             if let Some(def) = node.as_def_node()
                 && def.receiver().is_none()
@@ -4723,6 +5056,7 @@ fn walk_decl_body_hosted<'pr>(
     // A module mixed in before `X = … unless defined?(X)` may hold `X` already.
     let mut mixed_in = false;
     let const_locals = constant_body_locals(&statements);
+    let unkept = unkept_locals(&statements, true);
     // `extend self` closing the body (auto_html's `TagHelper`) reaches the defs above it: Ruby looks a singleton method up when it is called.
     // Those defs keep their instance form (the module may be included as well) and gain a class-method copy; the defs
     // below the line took the class-method form alone before this and still do.
@@ -4746,6 +5080,7 @@ fn walk_decl_body_hosted<'pr>(
             && !statement.as_multi_write_node().is_some_and(|write| super::multi_constants::names_constant(&write))
             && statement.as_def_node().is_none()
             && reads_local(&statement, &const_locals)
+            && !runs_for_state(&statement, true)
         {
             local_history.push(ingest_expr(&statement, file)?);
             continue;
@@ -4806,7 +5141,11 @@ fn walk_decl_body_hosted<'pr>(
         // defines it (`ConditionalDefinitions`).
         if visibility.admits_conditionals() && visibility::conditional_definition(&statement).is_some() {
             let class_side = mode.is_class_side() || module_function_active || extend_self_active;
-            let record = conditional_definitions(&statement, owner, file, class_side, visibility, &mut out.methods)?;
+            out.note();
+            let mut walked = Vec::new();
+            let record = conditional_definitions(&statement, owner, file, class_side, visibility, &mut out.methods, &mut walked)?;
+            out.ran.extend(walked.into_iter().filter(|s| !s.is_synthetic()).map(crate::class_body::BodyStatement::own));
+            out.settle();
             out.conditional_definitions.push(record);
             continue;
         }
@@ -4821,11 +5160,14 @@ fn walk_decl_body_hosted<'pr>(
         if statement.as_if_node().is_some() || statement.as_unless_node().is_some() {
             Visibility::reject_conditional_declaration(&statement, file)?;
             reject_conditional_accessor(&statement, file)?;
+            take_state_statement(&statement, file, mode, &unkept, &mut out)?;
             continue;
         }
         let definition = visibility::definition(&statement).map(|d| d.as_node());
-        let stmt = definition.as_ref().unwrap_or(&statement);
-        if stmt.as_def_node().is_none() && statement.as_call_node().is_some_and(|c| visibility::marker(&c)) {
+        let inline_acc = visibility::inline_accessor(&statement).map(|(_, c)| c.as_node());
+        let is_inline = definition.is_some() || inline_acc.is_some();
+        let stmt = definition.as_ref().or(inline_acc.as_ref()).unwrap_or(&statement);
+        if !is_inline && statement.as_call_node().is_some_and(|c| visibility::marker(&c)) {
             // Only bare instance-visibility markers end Ruby's module_function
             // mode. Named and inline forms don't change that lexical mode.
             let call = statement.as_call_node().unwrap();
@@ -4955,15 +5297,9 @@ fn walk_decl_body_hosted<'pr>(
             }
             continue;
         }
-        // A direct write initializes this class/module object. Inside
-        // `class << self` the receiver is its singleton class instead.
-        if !mode.is_class_side()
-            && (stmt.as_instance_variable_write_node().is_some()
-                || stmt.as_instance_variable_or_write_node().is_some()
-                || stmt.as_instance_variable_and_write_node().is_some()
-                || stmt.as_instance_variable_operator_write_node().is_some())
-        {
-            out.unknown_calls.push(ingest_expr(&stmt, file)?);
+        // Whatever else names the class's state: `@x = 1`, `@l << 1`,
+        // `@@n += 1`, `3.times { @l << 1 }`.
+        if take_state_statement(&stmt, file, mode, &unkept, &mut out)? {
             continue;
         }
         // `self.strict ||= :on`: a compound write through a class-side
@@ -5458,12 +5794,14 @@ fn walk_decl_body_hosted<'pr>(
                     for inner in inner_stmts {
                         // `attr_reader :name` here defines the reader on the includer: the module's reader, so its ivar is typed.
                         if hoisted_alias_target(&inner, &alias_targets)
-                            && let Some(call) = inner.as_call_node()
+                            && let Some(call) = visibility::inline_accessor(&inner)
+                                .map(|(_, c)| c)
+                                .or_else(|| inner.as_call_node())
                         {
                             let span = Span {
                                 file: super::sources::file_id(file),
-                                start: call.location().start_offset() as u32,
-                                end: call.location().end_offset() as u32,
+                                start: inner.location().start_offset() as u32,
+                                end: inner.location().end_offset() as u32,
                             };
                             for name in call.arguments().into_iter().flat_map(|a| a.arguments().iter()).filter_map(|a| a.as_symbol_node()) {
                                 let name = String::from_utf8_lossy(name.unescaped()).into_owned();
@@ -5500,12 +5838,28 @@ fn walk_decl_body_hosted<'pr>(
                             && concern_class_defs.as_ref().is_none_or(|carrier| {
                                 let Some(body) = sc.body() else { return true };
                                 !flatten_statements(body).iter().any(|stmt| {
-                                    let definition = visibility::definition(stmt).map(|d| d.as_node());
-                                    let Some(def) = definition.as_ref().unwrap_or(stmt).as_def_node() else {
-                                        return false;
-                                    };
-                                    def.receiver().is_none()
-                                        && carrier.contains(constant_id_str(&def.name()))
+                                    let unwrapped = visibility::unwrap_inline(stmt);
+                                    let target = unwrapped.as_ref().unwrap_or(stmt);
+                                    if let Some(def) = target.as_def_node() {
+                                        return def.receiver().is_none()
+                                            && carrier.contains(constant_id_str(&def.name()));
+                                    }
+                                    if let Some(call) = target.as_call_node()
+                                        && call.receiver().is_none()
+                                        && matches!(
+                                            constant_id_str(&call.name()),
+                                            "attr_reader" | "attr_writer" | "attr_accessor"
+                                        )
+                                    {
+                                        let kw = constant_id_str(&call.name());
+                                        return call.arguments().into_iter().flat_map(|a| a.arguments().iter()).any(|arg| {
+                                            symbol_value(&arg).is_some_and(|attr| {
+                                                (kw != "attr_writer" && carrier.contains(&attr))
+                                                    || (kw != "attr_reader" && carrier.contains(&format!("{attr}=")))
+                                            })
+                                        });
+                                    }
+                                    false
                                 })
                             })
                         {
@@ -5670,8 +6024,11 @@ fn walk_decl_body_hosted<'pr>(
                                     // sibling.
                                     let segs: Vec<&str> =
                                         path.iter().map(|p| p.as_str()).collect();
-                                    if crate::ingest::util::is_view_helper_marker_include(&segs)
-                                        || crate::ingest::util::is_serialization_marker_include(&segs)
+                                    if crate::ingest::util::is_view_helper_marker_include(&segs) {
+                                        out.includes_view_helpers = true;
+                                        continue;
+                                    }
+                                    if crate::ingest::util::is_serialization_marker_include(&segs)
                                         || crate::ingest::util::is_concern_marker_include(&segs)
                                     {
                                         continue;
@@ -5801,10 +6158,13 @@ fn walk_decl_body_hosted<'pr>(
                         };
                         // Keep generated accessors at their source declaration when
                         // initializers and methods are emitted in body order.
+                        // Use outer `statement.location()` so inline wrappers
+                        // (`private attr_reader :x`) cover the full statement span,
+                        // matching `conditional_definitions` and `included_blocks`.
                         let name_span = Span {
                             file: super::sources::file_id(file),
-                            start: call.location().start_offset() as u32,
-                            end: call.location().end_offset() as u32,
+                            start: statement.location().start_offset() as u32,
+                            end: statement.location().end_offset() as u32,
                         };
                         for name in &names {
                             let want_reader = is_identified_by || kw.ends_with("_reader") || kw.ends_with("_accessor");
@@ -5930,6 +6290,9 @@ fn walk_decl_body_hosted<'pr>(
                         // side reports the gap. That keeps a single
                         // exotic call in one library class from taking
                         // the app's ingest down.
+                        if is_sorbet_generic_extend(&call) {
+                            out.is_sorbet_generic = true;
+                        }
                         if !POSITION_SENSITIVE_MARKERS.contains(&kw)
                             && !SORBET_ANNOTATIONS.contains(&kw)
                             && !is_sorbet_annotation_mixin(&call)
@@ -7004,7 +7367,12 @@ pub(crate) const COMPARABLE_METHODS: &[(&str, &str, &str)] = &[
 fn block_attr_readers(stmts: &[ruby_prism::Node<'_>]) -> crate::det::HashSet<String> {
     let mut out = crate::det::HashSet::default();
     for stmt in stmts {
-        let Some(call) = stmt.as_call_node() else { continue };
+        let Some(call) = visibility::inline_accessor(stmt)
+            .map(|(_, c)| c)
+            .or_else(|| stmt.as_call_node())
+        else {
+            continue;
+        };
         if call.receiver().is_some() || !matches!(constant_id_str(&call.name()), "attr_reader" | "attr_accessor") {
             continue;
         }
@@ -7030,7 +7398,9 @@ fn block_alias_targets(stmts: &[ruby_prism::Node<'_>], readers: &crate::det::Has
             let name = constant_id_str(&def.name()).to_string();
             bound.insert(name.clone(), false);
             redefined.insert(name);
-        } else if let Some(call) = stmt.as_call_node()
+        } else if let Some(call) = visibility::inline_accessor(stmt)
+            .map(|(_, c)| c)
+            .or_else(|| stmt.as_call_node())
             && call.receiver().is_none()
             && matches!(constant_id_str(&call.name()), "attr_reader" | "attr_accessor")
         {
@@ -7052,7 +7422,12 @@ fn block_alias_targets(stmts: &[ruby_prism::Node<'_>], readers: &crate::det::Has
 
 /// An `attr_reader` (not `attr_accessor`, whose writer stays the includer's) every name of which an alias targets.
 fn hoisted_alias_target(stmt: &ruby_prism::Node<'_>, targets: &crate::det::HashSet<String>) -> bool {
-    let Some(call) = stmt.as_call_node() else { return false };
+    let Some(call) = visibility::inline_accessor(stmt)
+        .map(|(_, c)| c)
+        .or_else(|| stmt.as_call_node())
+    else {
+        return false;
+    };
     if call.receiver().is_some() || constant_id_str(&call.name()) != "attr_reader" {
         return false;
     }
@@ -8513,6 +8888,152 @@ pub fn ingest_helper_method_names(source: &[u8]) -> Vec<Symbol> {
     visitor.names
 }
 
+/// Like [`ingest_helper_method_names`], but attributes each `helper_method`
+/// call only to its lexically enclosing `module` declaration so sibling
+/// modules in the same file do not inherit each other's declarations.
+pub fn ingest_helper_method_names_by_module(source: &[u8]) -> Vec<(ClassId, Vec<Symbol>)> {
+    fn literal_name(node: &ruby_prism::Node<'_>) -> Option<Symbol> {
+        if let Some(sym) = node.as_symbol_node() {
+            return Some(Symbol::from(String::from_utf8_lossy(sym.unescaped()).as_ref()));
+        }
+        node.as_string_node().map(|s| Symbol::from(String::from_utf8_lossy(s.unescaped()).as_ref()))
+    }
+
+    fn literal_const_path(node: &ruby_prism::Node<'_>) -> Option<(bool, Vec<String>)> {
+        if let Some(c) = node.as_constant_read_node() {
+            return Some((false, vec![constant_id_str(&c.name()).to_string()]));
+        }
+        let path = node.as_constant_path_node()?;
+        let (rooted, mut parts) = match path.parent() {
+            None => (true, Vec::new()),
+            Some(parent) => literal_const_path(&parent)?,
+        };
+        parts.push(constant_id_str(&path.name()?).to_string());
+        Some((rooted, parts))
+    }
+
+    struct ScopedHelperMethodVisitor {
+        scope: Vec<String>,
+        declarer_stack: Vec<Option<ClassId>>,
+        lists_stack: Vec<HashMap<String, Vec<Symbol>>>,
+        by_module: HashMap<ClassId, Vec<Symbol>>,
+        order: Vec<ClassId>,
+    }
+
+    impl ScopedHelperMethodVisitor {
+        fn visit_declaration(
+            &mut self,
+            path: ruby_prism::Node<'_>,
+            body: Option<ruby_prism::Node<'_>>,
+            is_module: bool,
+        ) {
+            let outer_scope = self.scope.clone();
+            let declarer = match literal_const_path(&path) {
+                Some((rooted, parts)) => {
+                    if rooted {
+                        self.scope.clear();
+                    }
+                    self.scope.extend(parts);
+                    if is_module && !self.scope.is_empty() {
+                        Some(ClassId(Symbol::from(self.scope.join("::"))))
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            self.declarer_stack.push(declarer);
+            self.lists_stack.push(HashMap::default());
+            if let Some(body) = body {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.lists_stack.pop();
+            self.declarer_stack.pop();
+            self.scope = outer_scope;
+        }
+    }
+
+    impl<'pr> ruby_prism::Visit<'pr> for ScopedHelperMethodVisitor {
+        fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+            self.visit_declaration(node.constant_path(), node.body(), true);
+        }
+
+        fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+            if let Some(superclass) = node.superclass() {
+                ruby_prism::Visit::visit(self, &superclass);
+            }
+            self.visit_declaration(node.constant_path(), node.body(), false);
+        }
+
+        fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+            self.lists_stack.push(HashMap::default());
+            ruby_prism::visit_def_node(self, node);
+            self.lists_stack.pop();
+        }
+
+        fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            if let Some(lists) = self.lists_stack.last_mut() {
+                let name = constant_id_str(&node.name()).to_string();
+                let list = node
+                    .value()
+                    .as_array_node()
+                    .and_then(|a| a.elements().iter().map(|e| literal_name(&e)).collect::<Option<Vec<_>>>());
+                match list {
+                    Some(list) => {
+                        lists.insert(name, list);
+                    }
+                    None => {
+                        lists.remove(&name);
+                    }
+                }
+            }
+            ruby_prism::visit_local_variable_write_node(self, node);
+        }
+
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if node.receiver().is_none()
+                && constant_id_str(&node.name()) == "helper_method"
+                && let Some(Some(owner)) = self.declarer_stack.last()
+                && let Some(args) = node.arguments()
+            {
+                let mut found = Vec::new();
+                for arg in args.arguments().iter() {
+                    if let Some(name) = literal_name(&arg) {
+                        found.push(name);
+                    } else if let Some(splat) = arg.as_splat_node()
+                        && let Some(local) = splat.expression().and_then(|e| e.as_local_variable_read_node())
+                        && let Some(list) = self.lists_stack.last().and_then(|m| m.get(constant_id_str(&local.name())))
+                    {
+                        found.extend(list.iter().cloned());
+                    }
+                }
+                if !found.is_empty() {
+                    if !self.by_module.contains_key(owner) {
+                        self.order.push(owner.clone());
+                    }
+                    self.by_module.entry(owner.clone()).or_default().extend(found);
+                }
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+
+    let result = parse(source);
+    let mut visitor = ScopedHelperMethodVisitor {
+        scope: Vec::new(),
+        declarer_stack: Vec::new(),
+        lists_stack: vec![HashMap::default()],
+        by_module: HashMap::default(),
+        order: Vec::new(),
+    };
+    ruby_prism::Visit::visit(&mut visitor, &result.node());
+    visitor
+        .order
+        .into_iter()
+        .filter_map(|owner| visitor.by_module.remove(&owner).map(|names| (owner, names)))
+        .collect()
+}
+
 /// Definition identities, not just names: a module singleton with the
 /// same name as a carrier method is a separate, non-inherited method.
 /// Keep bridge identities and actual nested-carrier declarations too,
@@ -8531,13 +9052,15 @@ pub struct ConcernClassMethodSpans {
     /// The module's own `class << self` defs among `methods`: Ruby defines
     /// them on the module itself, which ingest also copies onto includers.
     pub own_singleton: Vec<Span>,
+    /// The `alias` / `alias_method` statements among `methods`.
+    pub aliases: Vec<Span>,
 }
 
 pub fn ingest_concern_class_method_spans(
     source: &[u8],
     file: &str,
 ) -> (Vec<ConcernClassMethodSpans>, HashSet<ClassId>) {
-    fn defs_in(body: Option<ruby_prism::Node<'_>>, file: &str, out: &mut Vec<Span>) {
+    fn defs_in(body: Option<ruby_prism::Node<'_>>, file: &str, out: &mut Vec<Span>, aliases: &mut Vec<Span>) {
         let Some(body) = body else { return };
         let statements = flatten_statements(body);
         let lists = class_attribute_lists(&statements);
@@ -8553,6 +9076,16 @@ pub fn ingest_concern_class_method_spans(
                 // class methods. Its own singletons do not cross.
                 if def.receiver().is_none() {
                     out.push(super::util::def_name_span(&def, file));
+                }
+            } else {
+                // Any other statement that defines a method (`alias`, `alias_method`,
+                // `attr_accessor`) gives it the statement's span.
+                let span = super::util::node_span(&stmt, file);
+                out.push(span);
+                if stmt.as_alias_method_node().is_some()
+                    || stmt.as_call_node().is_some_and(|c| constant_id_str(&c.name()) == "alias_method")
+                {
+                    aliases.push(span);
                 }
             }
         }
@@ -8582,11 +9115,12 @@ pub fn ingest_concern_class_method_spans(
         let mut concern_calls = Vec::new();
         let mut has_other_extensions = false;
         let mut own_singleton: Vec<Span> = Vec::new();
+        let mut aliases: Vec<Span> = Vec::new();
         for stmt in flatten_statements(body) {
             if let Some(m) = stmt.as_module_node() {
                 if module_name_path(&m).as_deref() == Some(&["ClassMethods".to_string()]) {
                     has_nested_carrier = true;
-                    defs_in(m.body(), file, &mut spans);
+                    defs_in(m.body(), file, &mut spans, &mut aliases);
                 }
                 continue;
             }
@@ -8618,7 +9152,7 @@ pub fn ingest_concern_class_method_spans(
                     && constant_id_str(&call.name()) == "class_methods"
                 {
                     if let Some(block) = call.block().and_then(|b| b.as_block_node()) {
-                        defs_in(block.body(), file, &mut spans);
+                        defs_in(block.body(), file, &mut spans, &mut aliases);
                     }
                 }
                 // `included do class << self … end; def self.x … end end`:
@@ -8633,7 +9167,7 @@ pub fn ingest_concern_class_method_spans(
                             && sc.expression().as_self_node().is_some()
                             && only_defs(sc.body())
                         {
-                            defs_in(sc.body(), file, &mut spans);
+                            defs_in(sc.body(), file, &mut spans, &mut aliases);
                         } else if let Some(def) = visibility::definition(&inner)
                             && def.receiver().is_some_and(|r| r.as_self_node().is_some())
                         {
@@ -8662,8 +9196,8 @@ pub fn ingest_concern_class_method_spans(
                 // defs so an includer receives them. `module_function`
                 // is not this node and stays on the module.
                 if singleton.expression().as_self_node().is_some() {
-                    defs_in(singleton.body(), file, &mut own_singleton);
-                    defs_in(singleton.body(), file, &mut spans);
+                    defs_in(singleton.body(), file, &mut own_singleton, &mut aliases);
+                    defs_in(singleton.body(), file, &mut spans, &mut aliases);
                     // Except the module's own `def included(base)`: that
                     // hook runs when the module is included and is not
                     // copied onto includers, the same as
@@ -8682,14 +9216,14 @@ pub fn ingest_concern_class_method_spans(
                         // `class << base` inside the hook defines includer
                         // class methods, as in the `def self.included` form.
                         if let Some(singleton_body) = included_hook_class_methods_body(&def, true) {
-                            defs_in(Some(singleton_body), file, &mut spans);
+                            defs_in(Some(singleton_body), file, &mut spans, &mut aliases);
                         }
                     }
                 }
             }
             if let Some(def) = super::visibility::definition(&stmt) {
                 if let Some(singleton_body) = included_hook_class_methods_body(&def, false) {
-                    defs_in(Some(singleton_body), file, &mut spans);
+                    defs_in(Some(singleton_body), file, &mut spans, &mut aliases);
                 }
                 if is_class_methods_bridge(&def, false) {
                     bridges.push(super::util::def_name_span(&def, file));
@@ -8708,6 +9242,7 @@ pub fn ingest_concern_class_method_spans(
                 concern_calls,
                 has_other_extensions,
                 own_singleton,
+                aliases,
             });
         }
     }
@@ -9856,13 +10391,15 @@ pub(in crate::ingest) fn ingest_concern_included_redefs(source: &[u8], file: &st
             let mut stmts = Vec::new();
             walk_dsl_stmts(block_body, &mut stmts);
             for inner in stmts {
-                if let Some(def) = inner.as_def_node() {
+                let unwrapped = visibility::unwrap_inline(&inner);
+                let target = unwrapped.as_ref().unwrap_or(&inner);
+                if let Some(def) = target.as_def_node() {
                     if def.receiver().is_none() {
                         out.push((id.clone(), Symbol::from(constant_id_str(&def.name()))));
                     }
                     continue;
                 }
-                let Some(c) = inner.as_call_node() else { continue };
+                let Some(c) = target.as_call_node() else { continue };
                 if c.receiver().is_some() {
                     continue;
                 }
@@ -10002,7 +10539,9 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                     hook_definers.extend(hook_statement_definers(&direct, file).into_iter().map(|(name, span)| (name, at(span))));
                     for inner in &direct {
                         let Some(call) = inner.as_call_node().filter(|c| c.receiver().is_none()) else { continue };
-                        if matches!(&*constant_id_str(&call.name()), "include" | "extend") || super::visibility::marker(&call) {
+                        if matches!(&*constant_id_str(&call.name()), "include" | "extend")
+                            || (super::visibility::marker(&call) && super::visibility::inline_accessor(inner).is_none())
+                        {
                             continue;
                         }
                         dropped.push(at(super::util::node_span(inner, file)));
@@ -10438,6 +10977,21 @@ pub(super) fn hook_statement_definers(stmts: &[ruby_prism::Node<'_>], file: &str
         if let Some(def) = visibility::definition(stmt) {
             if def.receiver().is_none() {
                 push(Some(constant_id_str(&def.name()).to_string()));
+            }
+        } else if let Some((_, call)) = visibility::inline_accessor(stmt) {
+            let name = constant_id_str(&call.name());
+            for attr in call
+                .arguments()
+                .into_iter()
+                .flat_map(|a| a.arguments().iter())
+                .filter_map(|a| super::util::symbol_value(&a))
+            {
+                if name != "attr_writer" {
+                    push(Some(attr.clone()));
+                }
+                if name != "attr_reader" {
+                    push(Some(format!("{attr}=")));
+                }
             }
         } else if let Some(alias) = stmt.as_alias_method_node() {
             push(alias_keyword_name(&alias.new_name()));

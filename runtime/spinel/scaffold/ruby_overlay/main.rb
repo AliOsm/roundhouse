@@ -34,6 +34,7 @@ require_relative "boot"
 
 module Main
   GEM_STACK_LOCK = Mutex.new
+  EMPTY_COOKIES = {}.freeze
 
   # The framework class used by the nominal ParseError fallback.
   FrameworkParseError = ActionDispatch::Http::Parameters::ParseError
@@ -145,7 +146,8 @@ module Main
     end
 
     # Not beside the controller below: a request constraint reads the session before its route is chosen.
-    Main.restore_session(env, request[:cookies] || {})
+    # Deferred lazily on CRuby when `ActionDispatch::Session._rh_lazy` is available: decrypts only if read.
+    Main.restore_session(env, request[:cookies] || EMPTY_COOKIES)
     # Not the parsed request alone, whose verb parse_request may have overridden already: the controller's request reads
     # the env's, as after Rack::MethodOverride.
     if env["REQUEST_METHOD"] == "POST" && request[:method] != "POST"
@@ -309,9 +311,8 @@ module Main
 
     env["roundhouse.path_params"] ||= matched.path_params
     controller = endpoint.nil? ? Main.instantiate_controller(matched.controller) : endpoint[0]
-    merged = matched.path_params.dup
     # Rails' `params.merge!(path_parameters)`: a captured segment wins over the query and body.
-    request[:params].each { |k, v| merged[k] = v unless matched.path_params.key?(k) }
+    merged = request[:params].merge(Main.route_parameters(controller, matched))
     RouteTable.route_defaults(matched.defaults, merged, matched.path_params)
     controller.params  = merged
     controller.path_parameters = matched.path_params
@@ -351,7 +352,9 @@ module Main
     inbound_flash = {}
     host_flash = env["roundhouse.flash"]
     if host_flash.nil?
-      ActionDispatch::CookieStore.inbound_flash(restored).each { |key, value| inbound_flash[key] = value }
+      unless restored.respond_to?(:_rh_empty_unloaded?) && restored._rh_empty_unloaded?
+        ActionDispatch::CookieStore.inbound_flash(restored).each { |key, value| inbound_flash[key] = value }
+      end
     else
       host_flash.each { |k, v| inbound_flash[k.to_s] = v }
     end
@@ -391,11 +394,13 @@ module Main
     controller.request = ActionDispatch::Request.new(env.to_h, merged)
     req_ext = explicit_format.empty? && !matched.req_format.nil? ? matched.req_format.to_s : explicit_format
     controller.request.format = req_ext unless req_ext.empty?
-    if explicit_format.empty? && matched.req_format.nil? &&
-       controller.respond_to?(:request_format) && controller.respond_to?(:request_format=) &&
-       controller.request_format == :html
+    if explicit_format.empty? && matched.req_format.nil? && request_format == :html
       first_accepted = controller.accepted_format_names.first
-      controller.request_format = ActionDispatch::MimeNegotiation.format_symbol(first_accepted.to_s, :html)
+      resolved_format = ActionDispatch::MimeNegotiation.format_symbol(first_accepted.to_s, :html)
+      if resolved_format != :html
+        controller.assign_request_format(resolved_format) if controller.respond_to?(:assign_request_format)
+        controller.request.format = resolved_format.to_s
+      end
     end
     # Not read back from the controller: Devise's FailureApp delegates `flash` to the request.
     controller.request.flash = flash
@@ -491,12 +496,16 @@ module Main
     ActionDispatch::CookieStore.commit_flash(controller.session, controller.flash) if host_flash.nil?
     # Not here under `run_rack`, and not encoded for it: Rails commits above the gems' middleware (`Main.commit_session`), which encodes the session it finds there.
     if !host_session.nil? || !env["roundhouse.session.above"]
-      session_out = ActionDispatch::CookieStore.payload(controller.session)
-      if !host_session.nil?
-        env["roundhouse.session.out"] = controller.session.to_hash if session_out != session_in && !controller.request.session_skip?
-      elsif session_out != session_in && !controller.request.session_skip?
-        out_cookies[session_cookie] =
-          controller.session.to_hash.empty? ? nil : ActionDispatch::CookieStore.cookie_value(controller.session, session_cookie)
+      sess = controller.session
+      if !sess.respond_to?(:_rh_mutated?) || sess._rh_mutated?
+        session_in_val = (sess.respond_to?(:_rh_initial_payload) && sess._rh_initial_payload) || session_in
+        session_out = ActionDispatch::CookieStore.payload(sess)
+        if !host_session.nil?
+          env["roundhouse.session.out"] = sess.to_hash if session_out != session_in_val && !controller.request.session_skip?
+        elsif session_out != session_in_val && !controller.request.session_skip?
+          out_cookies[session_cookie] =
+            sess.to_hash.empty? ? nil : ActionDispatch::CookieStore.cookie_value(sess, session_cookie)
+        end
       end
     end
     is_redirect = controller.status >= 300 && controller.status < 400 && !controller.head_response?
@@ -597,7 +606,9 @@ module Main
     started = ActionDispatch::Runtime.clock_time
     env["action_dispatch.request_id"] = ActionDispatch::RequestId.make(env["HTTP_X_REQUEST_ID"].to_s)
     # Not restored in dispatch_core alone: Rails' session middleware sits above Warden's, which reads `rack.session`.
-    Main.restore_session(env, CgiIo.parse_cookies(env["HTTP_COOKIE"].to_s))
+    raw_cookie_hdr = env["HTTP_COOKIE"]
+    rack_cookies = (raw_cookie_hdr.nil? || raw_cookie_hdr.empty?) ? EMPTY_COOKIES : CgiIo.parse_cookies(raw_cookie_hdr)
+    Main.restore_session(env, rack_cookies)
     # Not a bare `||=`: two first requests at once would each build the stack and finalize the routes, one before the other is done.
     @gem_stack || GEM_STACK_LOCK.synchronize { @gem_stack ||= GemMiddleware.wrap(->(inner_env) { Main.run_app(inner_env) }) }
     env["roundhouse.session.above"] = true unless env.key?("roundhouse.session")
@@ -629,12 +640,22 @@ module Main
     session_cookie = Rails.application.session_cookie_key
     host_session = env["roundhouse.session"]
     restored = if host_session.nil?
-      ActionDispatch::CookieStore.restore(cookies[session_cookie.to_sym].to_s, session_cookie)
+      raw = cookies.empty? ? "" : cookies[session_cookie.to_sym].to_s
+      if ActionDispatch::Session.respond_to?(:_rh_lazy)
+        ActionDispatch::Session._rh_lazy(raw, session_cookie)
+      else
+        ActionDispatch::CookieStore.restore(raw, session_cookie)
+      end
     else
-      ActionDispatch::Session.new(host_session)
+      s = ActionDispatch::Session.new(host_session)
+      s._rh_mark_clean if s.respond_to?(:_rh_mark_clean)
+      s
     end
     # The plain JSON, not the cookie: a fresh IV makes every encryption of the same session differ.
-    env["roundhouse.session.in"] = ActionDispatch::CookieStore.payload(restored)
+    # For lazy CRuby sessions, `_rh_note_mutation` snapshots the initial payload only if a write happens.
+    unless restored.respond_to?(:_rh_mutated?)
+      env["roundhouse.session.in"] = ActionDispatch::CookieStore.payload(restored)
+    end
     # Not left to the controller's request: it holds a copy of the env, and the commit above the stack reads this Hash.
     env["rack.session.options"] ||= {}
     env["rack.session"] = restored
@@ -643,8 +664,10 @@ module Main
   def self.commit_session(env, headers)
     session = env["rack.session"]
     return unless session.is_a?(ActionDispatch::Session)
+    return if session.respond_to?(:_rh_mutated?) && !session._rh_mutated?
     out = ActionDispatch::CookieStore.payload(session)
-    return if out == env["roundhouse.session.in"].to_s || env["rack.session.options"].to_h[:skip] == true
+    initial_in = (session.respond_to?(:_rh_initial_payload) && session._rh_initial_payload) || env["roundhouse.session.in"].to_s
+    return if out == initial_in || env["rack.session.options"].to_h[:skip] == true
     name = Rails.application.session_cookie_key
     https = Main.cookie_https?(env)
     line = if session.to_hash.empty?
@@ -728,15 +751,14 @@ module Main
   end
 
   # Rails' `request.path_parameters`: the route's captures, with the
-  # controller and action the request was dispatched to. The
-  # controller's own `path_parameters` and params keep the captures alone.
+  # controller and action the request was dispatched to, first as in
+  # Rails. The controller's own `path_parameters` keeps the captures alone.
   def self.route_parameters(controller, matched)
     out = {}
-    matched.path_params.each { |k, v| out[k] = v }
-    # The dispatched controller and action win over a capture of the same
-    # name: Rails dispatches by these two, so they name what ran.
     out["controller"] = controller.controller_path
     out["action"] = matched.action.to_s
+    # Not over the dispatched controller and action: Rails dispatches by these two, so they name what ran.
+    matched.path_params.each { |k, v| out[k] = v unless k == "controller" || k == "action" }
     out
   end
 

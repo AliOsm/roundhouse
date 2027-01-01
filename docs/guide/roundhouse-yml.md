@@ -183,8 +183,22 @@ The supported subset:
   is dropped). In `with`, `anything`, `instance_of`, `kind_of`,
   `any_args`, `no_args` and `hash_including` keep their meaning; other
   argument matchers, and a constant, Regexp or Range argument (RSpec
-  matches it with `===`, Mocha with `==`), are refused, as are spies
-  (`have_received`), `and_call_original` and block implementations.
+  matches it with `===`, Mocha with `==`), are refused, as are
+  `and_call_original` and block implementations.
+  `expect(x).to have_received(:m)` checks, where it stands, the calls
+  the example's stubs of `m` on `x` have answered, on the Ruby family
+  only (on Spinel it raises where it runs): exactly once unless `once`,
+  `twice`, `thrice`, `exactly`, `at_least` or `at_most` says otherwise,
+  and never for `not_to`. Its `with` compares as RSpec does, with `===`
+  into Hashes and Arrays, so a constant or a Regexp is read there (a
+  Range is refused: RSpec's versions compare it differently), and so are `anything`, `instance_of`, `kind_of`, `hash_including`,
+  `a_string_including`, `a_string_matching`, `any_args` and `no_args`.
+  As in RSpec, a message that is not stubbed on `x`, or that an
+  `expect(x).to receive` watches, fails the check, negated or not; one
+  stubbed through `allow_any_instance_of` counts as not stubbed on `x`
+  (RSpec reads that one), and `with` fails on a call through a relation
+  of a model class method with optional parameters, whose left-out
+  arguments Roundhouse fills in. `ordered`, a block, and `spy` are refused.
   What Roundhouse serves of Mocha on each target is what these chains
   get. An app method (a model's or a plain class's, instance or class
   side) answers from a typed slot on every target, Spinel included, when
@@ -220,7 +234,10 @@ the file alone, unrequired, registers nothing, as in RSpec), and the
 form:
 
 - in `RSpec.configure`: `before` and `after` hooks (also `prepend_` and
-  `append_`), `include` of a module a support file defines,
+  `append_`), `include` of a module a support file defines or of
+  `FactoryBot::Syntax::Methods` (Ruby and JRuby, which run the gem over
+  `spec/factories/` or `spec/factories.rb`, loading `faker` where those
+  or an example name it; the `include` is refused on other targets),
   `infer_spec_type_from_file_location!`, and settings that change no
   verdict (fixture paths, ordering, backtraces, formatters, the
   transaction mode);
@@ -234,7 +251,14 @@ form:
   which changes no verdict, and `include` of `ActiveJob::TestHelper`,
   which every emitted test has;
 - `RSpec::Matchers.define`, so a spec that uses the custom matcher is
-  refused rather than misread.
+  refused rather than misread;
+- `require "webmock/rspec"` and `WebMock.disable_net_connect!` (with
+  literal `allow:` hosts and `allow_localhost:`), ahead of every
+  example, and `stub_request` in the examples;
+- `VCR.configure` that hooks into WebMock, for what it does to an
+  example with no cassette: a request nothing stubs raises. The error is
+  WebMock's, and a request only an `ignore_request` block lets through
+  raises too. An example that names `VCR` is refused.
 
 Every example starts from an emptied database with `test/fixtures`
 loaded, whatever the transaction mode. A `spec/fixtures` folder is not
@@ -245,7 +269,7 @@ Anything else is refused by name: `roundhouse check` reports it, and
 that need it. Not read yet: `spy`, `instance_spy`, `class_spy` and
 `object_double`, shared examples and contexts,
 `around` hooks, `before(:all)` and `before(:suite)`, and modules from
-gems (`config.include FactoryBot::Syntax::Methods`),
+other gems (`config.include Capybara::DSL`),
 `config.define_derived_metadata`, and a shared context that its own
 metadata includes (`RSpec.shared_context "setup", type: :service`, unless
 `shared_context_metadata_behavior` is `:apply_to_host_groups`).

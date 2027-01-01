@@ -137,16 +137,16 @@ fn through_class_follows_rails_source_reflection_rules() {
     assert_eq!(targets["items"], "Item", "{targets:?}");
 }
 
-/// The through reader, preload and join do not apply the scope of the
-/// source association, so a scoped source refuses instead of answering
-/// the rows the scope filters out.
+/// A scope of the source association that is more than conditions and an
+/// order is not made part of the through association's, so the source
+/// refuses instead of answering the rows the scope filters out.
 #[test]
 fn has_many_through_a_scoped_source_refuses() {
     let (_emitted, errors) = shelved_blog()
         .edit(
             "app/models/article.rb",
             "  has_many :remarks, class_name: \"Comment\"\n",
-            "  has_many :remarks, class_name: \"Comment\"\n  has_many :bo_remarks, -> { where(commenter: \"bo\") }, class_name: \"Comment\"\n",
+            "  has_many :remarks, class_name: \"Comment\"\n  has_many :bo_remarks, -> { where(commenter: \"bo\").limit(1) }, class_name: \"Comment\"\n",
         )
         .edit(
             "app/models/shelf.rb",

@@ -120,8 +120,66 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
         .iter()
         .map(|c| (c.name.0.as_str().to_string(), c.includes().map(|m| m.0.as_str().trim_start_matches("::").to_string()).collect()))
         .collect();
+    // ActionView helpers lowered by `tag_builder` / `capture_inline` after this
+    // pass runs: a ViewComponent / ActionView / ActionController class whose
+    // hierarchy defines `method_missing` must leave these calls intact so
+    // `tag_builder` sees bare `tag.span(...)` rather than `method_missing(:tag)`.
+    const ACTION_VIEW_LOWERED_HELPERS: &[&str] = &[
+        "tag",
+        "content_tag",
+        "turbo_frame_tag",
+        "button_tag",
+        "stylesheet_link_tag",
+        "link_to",
+        "button_to",
+        "safe_join",
+        "raw",
+        "capture",
+        "concat",
+    ];
+    let view_helper_flagged: crate::det::HashSet<String> = app
+        .library_classes
+        .iter()
+        .filter(|c| c.includes_view_helpers)
+        .map(|c| c.name.0.as_str().to_string())
+        .collect();
+    let view_helper_host = |id: &ClassId| -> bool {
+        let (chain, root) = chain_of(id);
+        let is_view_root = |name: &str| {
+            matches!(name, "ViewComponent::Base" | "ActionView::Base" | "ActionController::Base")
+                || view_helper_flagged.contains(name)
+        };
+        if is_view_root(&root) || chain.iter().any(|c| is_view_root(c)) {
+            return true;
+        }
+        let mut pending: Vec<String> = chain
+            .iter()
+            .chain(std::iter::once(&root))
+            .flat_map(|c| includes.get(c).into_iter().flatten().cloned())
+            .collect();
+        let mut seen = crate::det::HashSet::default();
+        while let Some(m) = pending.pop() {
+            if !seen.insert(m.clone()) {
+                continue;
+            }
+            if m == "ActionView::Helpers"
+                || m.starts_with("ActionView::Helpers::")
+                || m == "Turbo::FramesHelper"
+                || view_helper_flagged.contains(&m)
+            {
+                return true;
+            }
+            if let Some(sub) = includes.get(&m) {
+                pending.extend(sub.iter().cloned());
+            }
+        }
+        false
+    };
     let module_answers = |id: &ClassId, method: &str| {
         if active_record(id, method) {
+            return true;
+        }
+        if ACTION_VIEW_LOWERED_HELPERS.contains(&method) && view_helper_host(id) {
             return true;
         }
         let mut current = Some(id.0.as_str().to_string());
@@ -141,6 +199,34 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
         }
         false
     };
+    if target == crate::build_target::BuildTarget::Spinel {
+        // A Hash method that Spinel's class does not define would read a key of that name, or answer as a plain object.
+        fn refuse_hash_methods(e: &mut Expr, unanswered: &dyn Fn(&ClassId, &Symbol) -> bool) {
+            e.node.for_each_child_mut(&mut |c| refuse_hash_methods(c, unanswered));
+            if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
+                && r.decisions & crate::expr::CLASS_OBJECT_VALUE == 0
+                && !matches!(&*r.node, ExprNode::Const { .. })
+                && matches!(r.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if unanswered(id, method))
+            {
+                let detail = format!("`{method}` on an `ActiveSupport::OrderedOptions`: Spinel's class is not a Hash and does not define it (call it on `to_h`)");
+                e.set_diagnostic(Some(crate::diagnostic::DiagnosticKind::Unsupported {
+                    target: Some(Symbol::from("spinel")),
+                    construct: Symbol::from("ordered_options"),
+                    detail,
+                }));
+            }
+        }
+        let unanswered = |id: &ClassId, method: &Symbol| {
+            root_of(id) == "ActiveSupport::OrderedOptions"
+                && (crate::ruby_core::instance_methods::HASH.contains(&method.as_str()) && !crate::ruby_core::instance_methods::OBJECT.contains(&method.as_str())
+                    || super::active_support_instance_methods::reads_hash_entries(method.as_str())
+                    // Object answers these, but not as the Hash does (a `dup` would share the entries).
+                    || matches!(method.as_str(), "==" | "!=" | "eql?" | "is_a?" | "kind_of?" | "instance_of?" | "to_s" | "inspect" | "dup" | "clone" | "send" | "public_send"))
+                && !module_answers(id, method.as_str())
+                && !crate::analyze::diagnostics::method_registered_on(registry, Some(&Ty::Class { id: id.clone(), args: vec![].into() }), method)
+        };
+        crate::lower::for_each_emit_body(app, &mut |body| refuse_hash_methods(body, &unanswered));
+    }
     // The instance methods each class's subclasses define: a receiverless call in the class reaches one of them on a
     // subclass's instance (view_component's `render_template_for` calls the `call` each component defines), which
     // Ruby dispatches before `method_missing`.

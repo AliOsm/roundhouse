@@ -132,7 +132,7 @@ fn construction_stamps_the_type_instead_of_filtering() {
 #[test]
 fn a_subclass_constructor_stamps_the_type_for_inherited_call_sites() {
     let mut app = app("1");
-    roundhouse::lower::apply_sti_subclass_callbacks(&mut app);
+    roundhouse::lower::apply_sti_subclass_callbacks(&mut app, true);
     let open = app
         .library_classes
         .iter()

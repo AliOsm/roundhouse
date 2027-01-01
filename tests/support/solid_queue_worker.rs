@@ -14,7 +14,7 @@ use super::emit_and_run;
 
 const HELLO_JOB: &str = "class HelloJob < ApplicationJob\n  def perform(name)\n    Rails.logger.info(\"hello #{name}\")\n  end\nend\n";
 const BOOM_JOB: &str = "class BoomJob < ApplicationJob\n  def perform(name)\n    raise ArgumentError, \"boom #{name}\"\n  end\nend\n";
-const QUEUE_STATS: &str = "class QueueStats\n  def self.jobs\n    SolidQueue::Job.count\n  end\n\n  def self.enqueue_both\n    HelloJob.perform_later(\"a\")\n    BoomJob.perform_later(\"b\")\n  end\nend\n";
+const QUEUE_STATS: &str = "class QueueStats\n  def self.jobs\n    SolidQueue::Job.count\n  end\n\n  def self.enqueue_both\n    HelloJob.perform_later(\"a\")\n    BoomJob.perform_later(\"b\")\n  end\n\n  def self.enqueue_later\n    HelloJob.set(wait: 1.hour).perform_later(\"c\")\n  end\nend\n";
 
 /// The solid_queue the fixture's lockfile pins, as the ruby on PATH has it installed.
 pub fn installed_solid_queue() -> (String, PathBuf) {
@@ -85,6 +85,11 @@ begin
   raise "no error"
 DISCARD_RESCUE
 end
+QueueStats.enqueue_later
+check("later", [SolidQueue::ScheduledExecution.count, SolidQueue::ReadyExecution.count], [1, 1])
+check("later is not due", SolidQueue::ScheduledExecution.due.count, 0)
+SolidQueue::ScheduledExecution.update_all(scheduled_at: Time.now - 1)
+check("due", [SolidQueue::ScheduledExecution.dispatch_next_batch(100), SolidQueue::ScheduledExecution.count, SolidQueue::ReadyExecution.count], [1, 0, 2])
 puts "solid_queue worker passed"
 "##;
 

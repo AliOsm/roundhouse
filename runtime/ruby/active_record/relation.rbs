@@ -142,6 +142,8 @@ module ActiveRecord
     @inverse_name: Symbol?
     @list_target: Array[Base]?
     @list_seeds: Hash[Symbol, untyped]
+    @owner_key: Symbol?
+    @owner_type: Symbol?
     @reordering: bool
     # Rails NullRelation — `none` / empty IN. Kept across spawn/chain.
     @null: bool
@@ -343,7 +345,7 @@ module ActiveRecord
     # array. Same over-claim as `map`/`collect` below.
     def preloaded: (untyped records, bool loaded) -> Relation
     def take_rows: (Array[Base] rows) -> Relation
-    def _null_without: (Symbol key) -> Relation
+    def _null_without: (Symbol key, ?Symbol? type) -> Relation
     def refuse_unsaved_owner: () -> void
     def list_owner: () -> Base?
     def list_name: () -> Symbol?
@@ -458,7 +460,6 @@ module ActiveRecord
     def first_rows: (Integer count) -> Array[Base]
     def key_model: () -> Base
     def key_table: () -> String
-    def unordered?: () -> bool
     def key_sql: () -> String
     def key_order: (String direction) -> String
     def key_condition: (untyped key) -> String
@@ -581,13 +582,18 @@ module ActiveRecord
     def friendly_find: (?(Integer | Float | String | Array[Integer | Float | String] | nil) id) -> (Base | Array[Base])
     def friendly_first: (?String id) -> Base?
     def friendly_history_first: (?String id) -> Base?
+    def find_list: (Integer | Float | String | Array[Integer | Float | String] | nil ids) -> Array[Base]
     def find_ids: (Array[Integer | Float | String] ids) -> Array[Base]
     def with_borrowed_condition: (Hash[Symbol, untyped] | String | nil conditions) { () -> untyped } -> untyped
     def find_by: (Hash[Symbol, untyped] | String | nil conditions) -> Base?
     def find_by!: (Hash[Symbol, untyped] | String | nil conditions) -> Base
     def sole: () -> Base
     def find_sole_by: (Hash[Symbol, untyped] | String | nil conditions) -> Base
-    def first_or_initialize: () -> Base
+    def first_or_initialize: (?Hash[Symbol, untyped] attributes) ?{ (Base) -> void } -> Base
+    def first_or_create: (?Hash[Symbol, untyped] attributes) ?{ (Base) -> void } -> Base
+    def first_or_create!: (?Hash[Symbol, untyped] attributes) ?{ (Base) -> void } -> Base
+    def new_in_scope: (Hash[Symbol, untyped] attributes) -> Base
+    def keep_owner: (Base made, Symbol? key) -> nil
     def find_or_create_by: (Hash[Symbol, untyped] conditions, ?Hash[Symbol, Symbol] lookup_keys) ?{ (Base) -> void } -> Base
     def create: (?Hash[Symbol, untyped] conditions) -> Base
     def create!: (?Hash[Symbol, untyped] conditions) -> Base
@@ -600,6 +606,8 @@ module ActiveRecord
     def bound_sql: () -> String
     def to_subquery_sql: () -> String
     def select_sql_with: (String default_cols) -> String
+    def projected_sql: (String cols, bool unique, Array[String] orders) -> String
+    def append_ordered_window: (String sql, Array[String] orders) -> String
     def sql_comment: (String comment) -> String
     def append_window: (String sql) -> String
     def append_join_where: (String sql) -> String

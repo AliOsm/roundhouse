@@ -80,7 +80,7 @@ pub(super) fn ingest_on_load_reopens(source: &[u8], file: &str, app: &mut App) {
             continue;
         }
         let Some(recv) = call.receiver() else { continue };
-        if constant_path_of(&recv).map(|p| p.join("::")).as_deref() != Some("ActiveSupport") {
+        if constant_path_of(&recv).map(|p| p.join("::").trim_start_matches("::").to_string()).as_deref() != Some("ActiveSupport") {
             continue;
         }
         let hook = call
@@ -88,6 +88,10 @@ pub(super) fn ingest_on_load_reopens(source: &[u8], file: &str, app: &mut App) {
             .and_then(|args| args.arguments().iter().next())
             .and_then(|a| a.as_symbol_node().map(|s| String::from_utf8_lossy(s.unescaped()).into_owned()))
             .unwrap_or_else(|| "?".to_string());
+        if hook == super::load_hooks::TURBO_STREAMS_TAG_BUILDER_HOOK {
+            super::load_hooks::ingest_turbo_streams_tag_builder_call(&call, &scope, source, file, app);
+            continue;
+        }
         let Some(body) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body()) else {
             continue;
         };
@@ -108,6 +112,9 @@ pub(super) fn ingest_on_load_reopens(source: &[u8], file: &str, app: &mut App) {
                     continue;
                 }
                 let Some(include) = stmt.as_call_node() else { continue };
+                if hook_class(&hook).is_some() {
+                    carry_evaluated_includes(&include, &scope, file, app);
+                }
                 if hook == "active_record" {
                     for id in extended_modules(&include) {
                         if !app.load_hook_extended_macros.contains(&id) {
@@ -209,11 +216,14 @@ thread_local! {
 /// Forget the refusals of an earlier ingest.
 pub(super) fn reset() {
     REFUSED.with(|r| r.borrow_mut().clear());
+    super::load_hooks::reset_tag_builder_pending();
 }
 
 /// Whether every statement of `body` is an `ActiveSupport.on_load(:hook)`
 /// whose block holds only what this file carries: `include M` for a hook
-/// with a class, and `Const.extend M`, each of literal constants.
+/// with a class, `Const.extend M`, or (for `:turbo_streams_tag_builder`)
+/// purely syntactic non-reserved `def` / `include` / visibility / `alias`
+/// declarations.
 pub(super) fn carries_all(body: Node<'_>, path: &str) -> bool {
     let refused = REFUSED.with(|r| r.borrow().iter().filter(|(file, _)| file == path || file.ends_with(&format!("/{path}"))).map(|(_, at)| *at).collect::<Vec<_>>());
     let statements = flatten_statements(body);
@@ -221,13 +231,27 @@ pub(super) fn carries_all(body: Node<'_>, path: &str) -> bool {
         && statements.iter().all(|stmt| {
             let Some(call) = stmt.as_call_node() else { return false };
             if constant_id_str(&call.name()) != "on_load"
-                || call.receiver().and_then(|r| constant_path_of(&r)).is_none_or(|p| p != ["ActiveSupport"])
+                || call.receiver().and_then(|r| constant_path_of(&r)).is_none_or(|p| {
+                    p.iter().map(String::as_str).filter(|s| !s.is_empty()).ne(["ActiveSupport"])
+                })
             {
                 return false;
             }
             let args: Vec<Node<'_>> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
             let [hook] = args.as_slice() else { return false };
             let Some(hook) = hook.as_symbol_node().map(|s| String::from_utf8_lossy(s.unescaped()).into_owned()) else { return false };
+            if hook == super::load_hooks::TURBO_STREAMS_TAG_BUILDER_HOOK {
+                // Purely syntactic check: `engine_config::prepare` runs before
+                // `on_load_reopen` ingests anything, so this must not read `REFUSED`
+                // or any other post-ingest state.
+                let Some(block) = call.block().and_then(|b| b.as_block_node()) else { return false };
+                if block.parameters().is_some() {
+                    return false;
+                }
+                return block
+                    .body()
+                    .is_none_or(|inner| flatten_statements(inner).iter().all(super::load_hooks::tag_builder_statement_ok));
+            }
             let Some(inner) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body()) else { return false };
             flatten_statements(inner).iter().all(|stmt| {
                 let Some(call) = stmt.as_call_node() else { return false };
@@ -424,6 +448,7 @@ fn hook_class(hook: &str) -> Option<&'static str> {
         "action_mailer" => "ActionMailer::Base",
         "active_job" => "ActiveJob::Base",
         "active_record" => "ActiveRecord::Base",
+        "turbo_streams_tag_builder" => "Turbo::Streams::TagBuilder",
         _ => return None,
     })
 }
@@ -461,12 +486,35 @@ fn carry_framework_include(call: &ruby_prism::CallNode<'_>, scope: &[String], fi
     if constant_id_str(&call.name()) != "include" {
         return false;
     }
-    let Some(receiver) = call.receiver() else { return false };
-    let Some(written) = constant_path_of(&receiver) else { return false };
-    let class = written.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
-    if !hook_classes().contains(&class.as_str()) {
-        return false;
+    let Some(class) = call.receiver().and_then(|r| framework_class(&r)) else { return false };
+    carry_include_into(&class, call, scope, file, app)
+}
+
+fn framework_class(receiver: &Node<'_>) -> Option<String> {
+    let class = constant_path_of(receiver)?.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+    hook_classes().contains(&class.as_str()).then_some(class)
+}
+
+/// The `include M`s of `ActionDispatch::Request.class_eval do … end` in a load hook's block (rack-user_agent's Railtie),
+/// when its block holds nothing else.
+fn carry_evaluated_includes(stmt: &ruby_prism::CallNode<'_>, scope: &[String], file: &str, app: &mut App) {
+    if !matches!(constant_id_str(&stmt.name()).as_ref(), "class_eval" | "class_exec") || stmt.arguments().is_some() {
+        return;
     }
+    let Some(class) = stmt.receiver().and_then(|r| framework_class(&r)) else { return };
+    let Some(body) = stmt.block().and_then(|b| b.as_block_node()).and_then(|b| b.body()) else { return };
+    let calls: Vec<_> = flatten_statements(body).iter().filter_map(|s| s.as_call_node()).collect();
+    for call in &calls {
+        if call.receiver().is_some() || constant_id_str(&call.name()) != "include" || !carry_include_into(&class, call, scope, file, app) {
+            survey::record(&IngestError::Unsupported {
+                file: file.into(),
+                message: format!("`{}` in `{class}.class_eval` of a load hook is not carried", String::from_utf8_lossy(call.location().as_slice())),
+            });
+        }
+    }
+}
+
+fn carry_include_into(class: &str, call: &ruby_prism::CallNode<'_>, scope: &[String], file: &str, app: &mut App) -> bool {
     // As Ruby resolves the module from where the statement is written (`include RailsHelper` inside `module Vendor`).
     let mixins: Option<Vec<String>> = call
         .arguments()
@@ -495,7 +543,7 @@ fn carry_framework_include(call: &ruby_prism::CallNode<'_>, scope: &[String], fi
         Ok(mut classes) => {
             for lc in &mut classes {
                 let there: Vec<_> = lc.include_entries().map(|include| crate::dialect::Include { span: call_span, ..include.clone() }).collect();
-                lc.ran = crate::class_body::ClassBody::of_includes(there);
+                lc.replace_body(crate::class_body::ClassBody::of_includes(there));
             }
             // `top_level_mixins::openings` also records a top-level
             // `Framework::Base.include(M)` statement as an opening of the

@@ -980,6 +980,14 @@ end
 # `Room::PushMessageJob.perform_later`) that made this necessary.
 ActiveJob.enqueue_without_running
 
+# What a test of a broadcast includes; the harness has its methods.
+module Turbo
+  module Broadcastable
+    module TestHelper
+    end
+  end
+end
+
 # ---- ActionCable::TestHelper ----------------------------------------
 #
 # `assert_broadcasts stream, 1 do … end`. Reads `Broadcasts::LOG` — the
@@ -1032,9 +1040,16 @@ module ActionCable
         else
           Broadcasts.log.select { |entry| entry[:stream] == stream }
         end
+      # As the text it goes out as: a Turbo action is logged as its parts, and `pubsub` writes the two alike.
       want = JSON.parse(ActionCable.payload_json(data))
-      payloads = entries.map { |entry| entry[:payload] }.compact
-      return if payloads.any? { |payload| JSON.parse(payload.to_s) == want }
+      payloads = entries.map do |entry|
+        if entry[:action] == :message
+          entry[:payload].to_s
+        else
+          JSON.generate(Broadcasts.render_fragment(action: entry[:action], target: entry[:target], html: entry[:html], attributes: entry[:attributes].to_s))
+        end
+      end
+      return if payloads.any? { |payload| JSON.parse(payload) == want }
       raise "assert_broadcast_on failed: no broadcast to #{stream.inspect} carried #{JSON.generate(want)}; " \
             "got #{payloads.inspect}"
     end
@@ -1517,6 +1532,11 @@ class TestBase
           "the stub changes the constant's type, or names a constant the lowering could not find"
   end
 
+  # RSpec's `stub_const("Owner::NAME", value)`, for the same reason.
+  def stub_const_until_teardown(path, _value)
+    raise "stub_const(#{path.inspect}) has no compiled form here"
+  end
+
   # Minitest's `assert_nothing_raised`: the block runs, and an exception
   # from it fails the test by propagating, as any error does here.
   def assert_nothing_raised(*_exceptions)
@@ -1605,6 +1625,16 @@ class TestBase
   def assert_not_same(exp, act, msg = nil)
     return unless exp.equal?(act)
     raise(msg || "Expected #{act.inspect} to not be the same object as #{exp.inspect}")
+  end
+
+  def assert_path_exists(path, msg = nil)
+    return if File.exist?(path.to_s)
+    raise(msg || "Expected path '#{path}' to exist")
+  end
+
+  def refute_path_exists(path, msg = nil)
+    return unless File.exist?(path.to_s)
+    raise(msg || "Expected path '#{path}' to not exist")
   end
 
   # ---- ActiveSupport::Testing::Assertions ------------------------
@@ -1715,6 +1745,8 @@ class TestBase
         payload = entry[:payload].to_s
         html = payload.start_with?("\"") ? JSON.parse(payload).to_s : payload
         TurboStreamElement.scan(html, elements)
+      elsif entry[:action] == :__document
+        TurboStreamElement.scan(entry[:html].to_s, elements)
       else
         action = entry[:action].to_s
         elements << TurboStreamElement.new(action, action == "refresh" ? nil : entry[:target].to_s, entry[:html].to_s)
@@ -1723,15 +1755,21 @@ class TestBase
     elements
   end
 
-  def assert_turbo_stream_broadcasts(streamables, count: 1, &block)
+  # With no `count:`, one or more. -1 and not nil: Spinel types `count` as the Integer every other call gives.
+  def assert_turbo_stream_broadcasts(streamables, count: -1, &block)
     actual = capture_turbo_stream_broadcasts(streamables, &block).length
+    name = turbo_stream_name(streamables).inspect
+    if count < 0
+      raise("Expected at least one broadcast on #{name}, but there were none") if actual == 0
+      return
+    end
     return if actual == count
-    raise("assert_turbo_stream_broadcasts failed: expected #{count} " \
-          "broadcast(s) to #{turbo_stream_name(streamables).inspect}, got #{actual}")
+    raise("Expected #{count} Turbo Stream #{count == 1 ? "broadcast" : "broadcasts"} on #{name}, but there were #{actual}")
   end
 
   def assert_no_turbo_stream_broadcasts(streamables, &block)
-    assert_turbo_stream_broadcasts(streamables, count: 0, &block)
+    actual = capture_turbo_stream_broadcasts(streamables, &block).length
+    raise("Expected no broadcasts on #{turbo_stream_name(streamables).inspect}, but there were #{actual}") unless actual == 0
   end
 
   # One broadcast as the `<turbo-stream>` element it went out as: the
@@ -1739,11 +1777,57 @@ class TestBase
   # is what Nokogiri's `element["name"]` answers. `Broadcasts.
   # render_fragment` writes `action` always and `target` for every
   # action but `refresh`.
+  class StreamTemplate
+    def initialize(html)
+      @html = html
+    end
+
+    def inner_html
+      @html
+    end
+
+    # The elements at the top of the markup, each its start tag's.
+    def element_children
+      found = []
+      depth = 0
+      at = 0
+      while (lt = @html.index("<", at))
+        close = @html.index(">", lt)
+        break if close.nil?
+        tag = @html[lt, close - lt + 1].to_s
+        at = close + 1
+        next if tag.start_with?("<!")
+        if tag.start_with?("</")
+          depth -= 1
+        else
+          found << TurboStreamElement.new("", "", "", tag) if depth == 0
+          name = tag[1, tag.length].to_s.split(/[ >\/]/).first.to_s.downcase
+          depth += 1 unless tag.end_with?("/>") || VOID.include?(name)
+        end
+      end
+      found
+    end
+
+    VOID = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]
+  end
+
   class TurboStreamElement
-    def initialize(action, target, html = "")
+    # `tag`: the start tag of an element inside a stream, which is one of these too. Not a class of its own: Spinel types the
+    # whole program at once, and one more `[]` retypes the calls of it elsewhere.
+    def initialize(action, target, html = "", tag = "")
       @action = action
       @target = target
       @html = html
+      @tag = tag
+    end
+
+    def tag_attribute(name)
+      open = " " + name + "=\""
+      at = @tag.index(open)
+      return nil if at.nil?
+      from = at + open.length
+      close = @tag.index("\"", from)
+      close.nil? ? nil : @tag[from, close - from]
     end
 
     # Each `<turbo-stream …>` start tag in `html`, appended to `into`.
@@ -1775,6 +1859,12 @@ class TestBase
         end
       end
       into
+    end
+
+    # `at("template")`, the one element of its own a stream holds: nil for an action that renders none.
+    def at(name)
+      return nil if name != "template" || @action == "remove" || @action == "refresh"
+      StreamTemplate.new(@html)
     end
 
     # The elements whose content an HTML parser reads as text.
@@ -1896,6 +1986,7 @@ class TestBase
     end
 
     def [](name)
+      return tag_attribute(name.to_s) unless @tag.empty?
       case name.to_s
       when "action" then @action
       when "target" then @target
@@ -2985,6 +3076,22 @@ module RequestDispatch
     if as == :turbo_stream && headers.keys.none? { |k| env_key(k.to_s) == "HTTP_ACCEPT" }
       headers = headers.merge("HTTP_ACCEPT" => "text/vnd.turbo-stream.html,text/html")
     end
+    # Rails' `ActionDispatch::RequestEncoder::JsonEncoder` (`as: :json`):
+    # sends JSON (on body-bearing methods) and accepts JSON unless the caller
+    # overrides `Accept` or `Content-Type` in `headers:` / `env:`. Setting them
+    # before `GemMiddleware.around(rack_env)` ensures middleware (such as
+    # Devise's `FailureApp`) negotiates `:json` and answers 401 rather than 302.
+    if as == :json
+      if headers.keys.none? { |k| env_key(k.to_s) == "HTTP_ACCEPT" } &&
+         raw_env.keys.none? { |k| k.to_s == "HTTP_ACCEPT" }
+        headers = headers.merge("HTTP_ACCEPT" => "application/json")
+      end
+      if method != "GET" && method != "HEAD" &&
+         headers.keys.none? { |k| env_key(k.to_s) == "CONTENT_TYPE" } &&
+         raw_env.keys.none? { |k| k.to_s == "CONTENT_TYPE" }
+        headers = headers.merge("CONTENT_TYPE" => "application/json")
+      end
+    end
     require_relative "../config/routes"
     # Controllers load on demand (the CRuby target's routes.rb no longer
     # eager-requires them; they're lazy-loaded at dispatch). The blog's
@@ -3053,9 +3160,9 @@ module RequestDispatch
     rack_env["rack.session"] = @__session ||= ActionDispatch::Session.new
     asked.session = @__session
     @__routed = false
+    @__response = nil
     @__rack_env = nil
     answered = GemMiddleware.around(rack_env) do |env|
-      @__routed = true
       @__rack_env = env
       env.each { |k, v| asked.env[k] = v }
       # Not left at the test's own: a middleware above may have put another session in its place.
@@ -3079,11 +3186,13 @@ module RequestDispatch
             headers: {},
           )
           @response = @__response
+          @__routed = true
           next [404, { "Content-Type" => ActionDispatch::PublicExceptions.content_type(json) }, [@__response.body]]
         end
         raise "No route matches #{method} #{path}"
       end
       if matched.controller == :__rh_rack_endpoint && _rh_dispatch_rack_endpoint(matched, env, method, params, as, headers)
+        @__routed = true
         next [@__response.status, @__response.headers, [@__response.body.to_s]]
       end
       controller = case matched.controller
@@ -3092,19 +3201,48 @@ module RequestDispatch
                    else ActiveStorage::Routes.instantiate_controller(matched.controller)
                    end
       run_controller(controller, matched.action, matched.path_params, matched.req_format, method, wire_method, path, query, params, headers, as, matched.defaults, raw_env)
+      @__routed = true
       [@__response.status, @__response.headers, [@__response.body.to_s]]
     end
-    return @__response if @__routed
-    # A middleware answered before the routes (a throttle's 429): its Rack response is the test's.
+    return @__response if @__routed && !@__response.nil?
+    # A middleware answered before the routes (a throttle's 429 or a caught throw(:warden)):
+    # its Rack response is the test's, including any Set-Cookie writes it emitted.
     status, answer_headers, chunks = answered
     text = +""
     chunks.each { |chunk| text << chunk.to_s }
+    pending_cookies = {}
+    answer_headers.each do |k, v|
+      next unless k.to_s.downcase == "set-cookie"
+      cookie_lines = v.is_a?(Array) ? v : v.to_s.split("\n")
+      cookie_lines.each do |line|
+        parts = line.to_s.split(";")
+        pair = parts[0].to_s
+        eq = pair.index("=")
+        next if eq.nil?
+        cname = pair[0, eq].strip
+        cval = pair[(eq + 1)..-1].to_s.strip
+        next if cname.empty?
+        expired = cval.empty?
+        pi = 1
+        while !expired && pi < parts.length
+          expired = true if parts[pi].strip.downcase == "max-age=0"
+          pi += 1
+        end
+        pending_cookies[cname] = expired ? "" : CgiIo.url_decode(cval)
+      end
+    end
+    unless pending_cookies.empty?
+      carried = @__cookies.nil? ? {} : @__cookies.to_h
+      @__cookies = ActionController::CookieJar.new(accept_cookies(carried, pending_cookies))
+    end
+    response_cookies = ActionController::CookieJar.new(pending_cookies)
+    pending_cookies.each { |k, v| response_cookies.delete(k) if v == "" }
     @__response = ActionResponse.new(
       status: status.to_i,
       body: text,
       location: answer_headers["Location"] || answer_headers["location"],
       flash: ActionDispatch::Flash.new,
-      cookies: ActionController::CookieJar.new({}),
+      cookies: response_cookies,
       content_type: (answer_headers["Content-Type"] || answer_headers["content-type"] || "text/html").to_s,
       headers: answer_headers,
     )
@@ -3397,6 +3535,7 @@ module RequestDispatch
     # Raw query for path-option redirects that keep it — same slot every
     # target's dispatcher seeds (`query_string` on the controller).
     controller.query_string = request_query
+    controller.assign_action_name(action) if controller.respond_to?(:assign_action_name)
     # Same object where module-function helpers reach it, and the
     # controller alongside — mirrors the dispatcher's pair.
     ActionController::Current.request = controller.request
@@ -3537,7 +3676,12 @@ module RequestDispatch
   end
 
   def dispatch_controller_action(controller, action)
-    controller.process_action(action)
+    Thread.current[:turbo_request_over] = false
+    begin
+      controller.process_action(action)
+    ensure
+      Thread.current[:turbo_request_over] = true
+    end
   end
 
   # A `headers:` key as the env spells it — Rails' `Http::Headers#

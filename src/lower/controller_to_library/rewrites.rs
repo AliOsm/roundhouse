@@ -17,6 +17,30 @@ use crate::ty::Ty;
 use super::params::{ParamsSpec, ParamsSpecs};
 use super::util::{map_expr, map_expr_mut};
 
+thread_local! {
+    static CUSTOM_TURBO_STREAM_ACTIONS: std::cell::RefCell<HashSet<String>> =
+        std::cell::RefCell::new(HashSet::default());
+}
+
+pub(super) fn with_custom_turbo_stream_actions<T>(
+    actions: &HashSet<String>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Reset(HashSet<String>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CUSTOM_TURBO_STREAM_ACTIONS.with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let prev = CUSTOM_TURBO_STREAM_ACTIONS.with(|c| std::mem::replace(&mut *c.borrow_mut(), actions.clone()));
+    let _reset = Reset(prev);
+    f()
+}
+
+fn is_custom_turbo_stream_action(name: &str) -> bool {
+    CUSTOM_TURBO_STREAM_ACTIONS.with(|c| c.borrow().contains(name))
+}
+
 // ---------------------------------------------------------------------------
 // Render-template-as-Views-call rewrite. Spinel doesn't have Rails'
 // implicit-render-of-eponymous-template; every render goes through an
@@ -84,7 +108,7 @@ fn bare_partial_module<'a>(
 /// record position fell to `nil` and the emit called
 /// `Views::…Rooms.direct(nil)`, which renders an empty row instead of
 /// failing. `locals:` still wins when it names the record.
-pub(super) fn partial_view_call_with_record(
+pub(crate) fn partial_view_call_with_record(
     partial: &str,
     locals: &[(Symbol, Expr)],
     record_override: Option<&Expr>,
@@ -114,9 +138,13 @@ pub(super) fn partial_view_call_with_record(
             .find(|(k, _)| k.as_str() == name)
             .map(|(_, v)| v.clone())
     };
-    let mut view_args: Vec<Expr> = vec![lookup(&contract.record)
-        .or_else(|| record_override.cloned())
-        .unwrap_or_else(|| nil_expr(span))];
+    let mut view_args: Vec<Expr> = vec![if contract.record == crate::lower::view_to_library::SYNTH_KWREST_REC {
+        nil_expr(span)
+    } else {
+        lookup(&contract.record)
+            .or_else(|| record_override.cloned())
+            .unwrap_or_else(|| nil_expr(span))
+    }];
     for n in &contract.closure {
         view_args.push(ivar(n.as_str(), span));
     }
@@ -156,7 +184,7 @@ pub(super) fn partial_view_call_with_record(
                 .map(|slot| flash_lookup(span, slot)),
         }
     };
-    view_args.extend(contract.extras_args(lookup, request_value, None, || nil_expr(span), span));
+    view_args.extend(contract.extras_args(lookup, request_value, Some(locals), None, || nil_expr(span), span));
     Some(Expr::new(
         span,
         ExprNode::Send {
@@ -512,6 +540,32 @@ pub(super) fn rewrite_render_to_views(
         expr
     };
     let hoisted: std::cell::RefCell<crate::det::HashSet<Symbol>> = Default::default();
+    // `render_to_string` with no target is the action's own template, as `render` is.
+    let named;
+    let expr = if is_action && !current_action.is_empty() {
+        named = map_expr(expr, &|e: &Expr| {
+            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*e.node else { return None };
+            let options_alone = match args.as_slice() {
+                [] => true,
+                [one] => matches!(&*one.node, ExprNode::Hash { entries, kwargs: true } if entries.iter().all(|(k, _)| {
+                    matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "layout" | "formats" | "status" | "locals"))
+                })),
+                _ => false,
+            };
+            if method.as_str() != "render_to_string" || !options_alone {
+                return None;
+            }
+            let mut call = e.clone();
+            if let ExprNode::Send { args, parenthesized, .. } = &mut *call.node {
+                args.insert(0, Expr::new(e.span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(current_action.as_str()) } }));
+                *parenthesized = true;
+            }
+            Some(call)
+        });
+        &named
+    } else {
+        expr
+    };
     let lower = |e: &Expr| match &*e.node {
         ExprNode::Send { recv: None, method, args, block, .. }
             if (method.as_str() == "render" || method.as_str() == "render_to_string")
@@ -2200,6 +2254,16 @@ pub(super) fn rewrite_render_to_views(
             if to_string {
                 // `render_to_string action: "tree"` — the view call IS
                 // the string; response options don't apply.
+                let mut view_call = view_call;
+                let bare = source_items.iter().any(|item| {
+                    matches!(item, RenderSourceItem::OptionEntry { key, val, .. }
+                        if matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "layout")
+                            && matches!(&*val.node, ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil }))
+                });
+                // Nor a template of another format: the layouts here are HTML's.
+                if !bare && content_type.is_none() {
+                    view_call.decisions |= crate::expr::STRING_IN_LAYOUT;
+                }
                 return Some(wrap_binds(view_call));
             }
             let mut new_args = vec![view_call];
@@ -3402,6 +3466,26 @@ fn match_params_helper<'a>(
     helper_specs.get(method).copied()
 }
 
+/// The spec of a permit chain that `rewrite_to_from_raw` made statements
+/// of (`_p = <Class>.from_raw(@params); _p.k = v; …; _p`) or a value map
+/// with defaults, alone or under a filter.
+fn merged_chain_spec<'a>(arg: &Expr, params_specs: &'a ParamsSpecs) -> Option<&'a ParamsSpec> {
+    match &*arg.node {
+        ExprNode::Seq { exprs } => match (&*exprs.first()?.node, &*exprs.last()?.node) {
+            (ExprNode::Assign { target: LValue::Var { name: set, .. }, value }, ExprNode::Var { name, .. })
+                if set == name => match_params_helper(value, &BTreeMap::new(), params_specs),
+            _ => None,
+        },
+        ExprNode::Send { recv: Some(recv), method, block: None, .. } => match method.as_str() {
+            "__rh_reverse_merge" => match_params_helper(recv, &BTreeMap::new(), params_specs)
+                .or_else(|| merged_chain_spec(recv, params_specs)),
+            "except" | "slice" | "compact" => merged_chain_spec(recv, params_specs),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether `<model_class>.<factory>` exists for this params class: the
 /// model lowerer synthesizes the typed factories only on the model a
 /// list's resource names, so `has_many :comments, class_name:
@@ -3949,6 +4033,17 @@ pub(super) fn rewrite_update_to_typed_variant(
             return None;
         }
         let spec = match_params_helper(&args[0], &helper_specs, params_specs)
+            // A chain with merges or defaults written in the call. A receiver
+            // known to be something else (another model, a Hash) keeps its
+            // `update`, and so does one that may be a Hash: only `update!`
+            // is a record's alone.
+            .or_else(|| merged_chain_spec(&args[0], params_specs).filter(|spec| {
+                match recv.ty.as_ref().map(Ty::peel_nilable) {
+                    None | Some(Ty::Untyped | Ty::Var { .. }) => bang,
+                    Some(Ty::Class { id, .. }) => has_typed_factory(id.0.as_str(), spec),
+                    Some(_) => false,
+                }
+            }))
             // Not a Hash's own `update`.
             .or_else(|| params_specs.by_class(&sources.class(&args[0], params_specs).filter(|_| !sources.is_hash(recv))?))?;
         // The variant exists only on the model the resource is named
@@ -4423,7 +4518,14 @@ pub(super) fn rewrite_redirect_to(
             // so we don't accidentally mangle an idiom we don't handle.
             let first = &args[0];
             let new_first = match &*first.node {
-                ExprNode::Ivar { name } => polymorphic_path(name, e.span, route_helpers),
+                // Not a String (`redirect_to @url`), nor a name no route has: both are the runtime's to answer.
+                ExprNode::Ivar { name }
+                    if !matches!(first.ty, Some(crate::ty::Ty::Str))
+                        // Empty where the target does not hand its routes over.
+                        && (route_helpers.is_empty() || route_helpers.contains_key(&format!("{}_path", name.as_str()))) =>
+                {
+                    polymorphic_path(name, e.span, route_helpers)
+                }
                 // `redirect_to @mod_mail_message.mod_mail` — a reader on
                 // an ivar, polymorphic the same way, when a one-segment
                 // `<reader>_path` helper exists to name it. That gate is
@@ -5506,10 +5608,16 @@ fn turbo_stream_render_body(
             },
         ));
     }
-    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*value.node else {
+    let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*value.node else {
         return Err("the value is not a `turbo_stream.<action>(…)` builder call; markup built by \
                     app code (a responder, a helper) is not lowered");
     };
+    // One `lower::view_calls` gave a partial of its own.
+    if block.is_none()
+        && matches!(&*recv.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str()).eq(["Views", "StreamCalls"]))
+    {
+        return Ok(value.clone());
+    }
     let is_builder = match &*recv.node {
         ExprNode::Send { recv: None, method, args, block: None, .. } => {
             method.as_str() == "turbo_stream" && args.is_empty()
@@ -5522,6 +5630,17 @@ fn turbo_stream_render_body(
                     app code (a responder, a helper) is not lowered");
     }
     let action = method.as_str();
+    // Custom `ActiveSupport.on_load(:turbo_streams_tag_builder)` action when
+    // `view_calls` declined (e.g. ivar mutation or `self` reference): keep the
+    // `turbo_stream.<custom>(*args, &block)` call so the CRuby/JRuby overlay's
+    // `ActionController::TurboStreamRenderCruby#turbo_stream` runs it directly.
+    if is_custom_turbo_stream_action(action) {
+        return Ok(value.clone());
+    }
+    if block.is_some() {
+        return Err("the value is not a `turbo_stream.<action>(…)` builder call; markup built by \
+                    app code (a responder, a helper) is not lowered");
+    }
     if !matches!(action, "append" | "prepend" | "replace" | "update" | "before" | "after" | "remove") {
         return Err("only append, prepend, replace, update, before, after and remove are \
                     lowered (`*_all` targets a selector, and the rest are custom actions)");
@@ -5627,13 +5746,16 @@ fn turbo_stream_render_body(
             return Err("the partial is not a template this app defines");
         };
         // A local the partial does not declare would be silently dropped
-        // (the partial's lowered function has no parameter for it).
-        if locals.iter().any(|(name, _)| {
-            let n = name.as_str();
-            n != contract.record
-                && !contract.closure.iter().any(|c| c == n)
-                && !contract.extras.iter().any(|c| c == n)
-        }) {
+        // (the partial's lowered function has no parameter for it), unless
+        // the partial accepts trailing `**kwrest`.
+        if !contract.has_kwrest
+            && locals.iter().any(|(name, _)| {
+                let n = name.as_str();
+                n != contract.record
+                    && !contract.closure.iter().any(|c| c == n)
+                    && !contract.extras.iter().any(|c| c == n)
+            })
+        {
             return Err("`locals:` names a local the partial does not declare");
         }
         let qualified = format!("{}/{}", crate::naming::underscore(&module), stem);

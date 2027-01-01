@@ -945,6 +945,92 @@ pub fn survey_assoc_class_methods(
             &mut model_demand,
         );
     }
+    // When a public class method `name` is demanded on a relation for at least
+    // one model (e.g. a concern class method like `find_public!(id)`), dynamic
+    // relations such as `policy_scope(OtherModel).find_public!(id)` dispatch
+    // through the generated `Relation#name` delegate on `klass.name`. Propagate
+    // demand to sibling models that declare the same public class method with
+    // identical required-positional-only arity (matching `render_class_method_delegate`),
+    // are not scopes, and are not blocked.
+    {
+        let required_positional_arity = |params: &[crate::dialect::Param]| -> Option<usize> {
+            if params.iter().any(|p| {
+                p.default.is_some()
+                    || p.keyword
+                    || p.rest
+                    || p.forwarding
+                    || p.name.as_str().is_empty()
+            }) {
+                None
+            } else {
+                Some(params.len())
+            }
+        };
+        let mut demanded_arities: HashMap<Symbol, Option<usize>> = HashMap::default();
+        let mut record_arity = |target: &ClassId, mname: &Symbol| {
+            if is_relation_chain_method(mname.as_str())
+                || crate::catalog::is_relation_context_builder(mname.as_str())
+                || scopes.get(target).is_some_and(|s| s.contains_key(mname))
+            {
+                return;
+            }
+            let Some((_, method)) = class_method_owner(&app.models, target, mname) else {
+                return;
+            };
+            if method.visibility == crate::dialect::MethodVisibility::Private {
+                return;
+            }
+            let arity = required_positional_arity(&method.params);
+            demanded_arities
+                .entry(mname.clone())
+                .and_modify(|existing| {
+                    if *existing != arity {
+                        *existing = None;
+                    }
+                })
+                .or_insert(arity);
+        };
+        for (target, mname) in &model_demand {
+            record_arity(target, mname);
+        }
+        for (aname, mname) in &demand {
+            for owner in &app.models {
+                if let Some((target, _)) = assocs.has_many_fk(&owner.name, aname)
+                    && !assocs.is_unseedable(Some(&owner.name), aname)
+                {
+                    record_arity(target, mname);
+                }
+            }
+        }
+        let mut sibling_additions: Vec<(ClassId, Symbol)> = Vec::new();
+        for (mname, arity) in demanded_arities {
+            let Some(arity) = arity else { continue };
+            for model in &app.models {
+                if model_demand.contains(&(model.name.clone(), mname.clone()))
+                    || scopes.get(&model.name).is_some_and(|s| s.contains_key(&mname))
+                {
+                    continue;
+                }
+                let Some((owner_model, method)) = class_method_owner(&app.models, &model.name, &mname) else {
+                    continue;
+                };
+                if method.visibility == crate::dialect::MethodVisibility::Private {
+                    continue;
+                }
+                if required_positional_arity(&method.params) != Some(arity) {
+                    continue;
+                }
+                if matches!(
+                    assoc_scope_shape(method, &owner_model.name, scopes, assocs),
+                    AssocScopeShape::Blocked(_)
+                ) {
+                    continue;
+                }
+                sibling_additions.push((model.name.clone(), mname.clone()));
+            }
+        }
+        model_demand.extend(sibling_additions);
+    }
     // A scope body runs with its relation as the current scope, so a
     // class method it calls at implicit self runs there too: campfire's
     // `scope :last_page, -> { last_page_of(PAGE_SIZE) }`
@@ -1607,10 +1693,8 @@ pub struct AssocRegistry {
     /// (model, association name) -> `"<target_table> ON <cond>"`; the
     /// rewrite prefixes `INNER JOIN` / `LEFT OUTER JOIN` by call. Direct
     /// `belongs_to`/`has_many`/`has_one`, plus resolvable `has_many
-    /// :through` — a through tail carries its own second `INNER JOIN`, so
-    /// a `left_outer_joins(:through_assoc)` would outer-join only the
-    /// first hop (no such call exists in the exercised apps; revisit if
-    /// one appears). Habtm and unresolvable through shapes stay absent,
+    /// :through` — a through tail carries its own second `INNER JOIN`,
+    /// which takes the call's kind too (`single_join_sql`). Habtm and unresolvable through shapes stay absent,
     /// so their `joins(:sym)` is left untouched (visible at runtime
     /// rather than silently mis-joined).
     join_tails: HashMap<(ClassId, Symbol), String>,
@@ -1739,6 +1823,8 @@ pub struct AssocRegistry {
     /// Declining leaves the pre-existing NoMethodError-on-Array, which is
     /// loud and locatable. Wrong rows are neither.
     has_many_unseedable: crate::det::HashSet<(ClassId, Symbol)>,
+    /// Of those, the scopes written out whole (`-> { order :id }`): a chain on the implicit receiver over literals.
+    has_many_written_scope: HashMap<(ClassId, Symbol), Expr>,
     /// `(model, has_many name)` pairs whose scope is not neutral for
     /// `build`/`create`/`create!` (`!scope_is_build_neutral`). Ordering-only
     /// scopes (`-> { order(number: :desc) }`) are unseedable for queries,
@@ -1793,6 +1879,8 @@ pub struct AssocRegistry {
     has_many_held: HashSet<(ClassId, Symbol)>,
     /// Of those, the ones whose `create` runs an association callback before the save (`__create_<name>`).
     has_many_called_back: HashSet<(ClassId, Symbol)>,
+    /// The models whose record runs its computed defaults when an association builds it (`lower::association_built`).
+    run_when_built: HashSet<ClassId>,
     /// (model, has_many name, prefix): `<prefix><name>` is a method of the model a call that takes from, or adds to, the
     /// association goes to (`ingest::collection_writes`).
     has_many_writes: HashSet<(ClassId, Symbol, &'static str)>,
@@ -2403,6 +2491,7 @@ impl AssocRegistry {
             unseedable_names: _,
             tables: _,
             has_many_unseedable,
+            has_many_written_scope,
             has_many_build_unseedable,
             build_unseedable_names: _,
             has_many_reader_counts,
@@ -2411,6 +2500,7 @@ impl AssocRegistry {
             has_many_inverse,
             has_many_held,
             has_many_called_back,
+            run_when_built: _,
             has_many_writes,
             through_built,
             has_many_through,
@@ -2436,6 +2526,7 @@ impl AssocRegistry {
         has_many_fk.remove(&key);
         has_many_deleting.remove(&key);
         has_many_unseedable.remove(&key);
+        has_many_written_scope.remove(&key);
         has_many_build_unseedable.remove(&key);
         has_many_owner_key.remove(&key);
         has_many_held.remove(&key);
@@ -2531,6 +2622,100 @@ pub(crate) fn scope_is_row_preserving(scope: &Expr) -> bool {
     walk(scope)
 }
 
+/// The columns a written-out scope compares: Rails' association puts its own in place of a default scope's.
+fn where_columns(scope: &Expr) -> Vec<Symbol> {
+    /// `where(loans: { reader: "ann" })` compares `reader`.
+    fn keys(condition: &Expr, out: &mut Vec<Symbol>) {
+        if let ExprNode::Hash { entries, .. } = &*condition.node {
+            out.extend(entries.iter().filter_map(|(k, _)| match &*k.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+                ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
+                _ => None,
+            }));
+        }
+        condition.node.for_each_child(&mut |c| keys(c, out));
+    }
+    let mut out = Vec::new();
+    let mut at = Some(scope);
+    while let Some(ExprNode::Send { recv, method, args, .. }) = at.map(|e| &*e.node) {
+        // Not `order(reader: :desc)`'s.
+        args.iter().filter(|_| method.as_str() == "where").for_each(|arg| keys(arg, &mut out));
+        at = recv.as_ref();
+    }
+    out
+}
+
+/// A chain of query methods on the lambda's own receiver, every argument a literal.
+fn scope_is_written_out(scope: &Expr) -> bool {
+    fn literal(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Lit { .. } => true,
+            ExprNode::Array { elements, .. } => elements.iter().all(literal),
+            ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| literal(k) && literal(v)),
+            _ => false,
+        }
+    }
+    match &*scope.node {
+        ExprNode::Send { recv, method, args, block: None, .. } => {
+            // Not `unscope`, `rewhere` or the rest: one that takes the owner's key back out answers other owners' rows.
+            matches!(method.as_str(), "where" | "order" | "reorder" | "limit" | "offset" | "distinct" | "readonly")
+                && args.iter().all(literal)
+                && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef) || scope_is_written_out(r))
+        }
+        _ => false,
+    }
+}
+
+/// `article.comments` as the seed of a plain has_many and its scope after it, for one whose scope the seed does not carry.
+/// Not the reader's answer: a loaded association's is an Array.
+fn written_scope_query(ctx: &Ctx, read: &Expr) -> Option<Expr> {
+    let ExprNode::Send { recv: Some(owner), method: aname, args, block: None, .. } = &*read.node else { return None };
+    if !args.is_empty() || !(matches!(&*owner.node, ExprNode::Ivar { .. } | ExprNode::Var { .. } | ExprNode::SelfRef) || owner_reads_once(owner)) {
+        return None;
+    }
+    let owner_model = match &*owner.node {
+        ExprNode::SelfRef => ctx.instance_self.clone()?,
+        _ => match ctx.assocs.owner_models(owner, aname)?.as_slice() {
+            [one] => (*one).clone(),
+            _ => return None,
+        },
+    };
+    let declaring = ctx.assocs.declaring_class(&owner_model, aname)?.clone();
+    let scope = ctx.assocs.has_many_written_scope.get(&(declaring.clone(), aname.clone()))?;
+    let (target, fk) = ctx.assocs.has_many_fk(&declaring, aname)?.clone();
+    // `foreign_key: :parent` names an association: the guard looks for the column `where` asks.
+    let fk = ctx.assocs.belongs_to_fk(&target, &fk).cloned().unwrap_or(fk);
+    let span = read.span;
+    let (first, rest) = if ctx.owner_objects { owner_read_once(owner, aname, span) } else { (owner.clone(), owner.clone()) };
+    let id = syn(span, ExprNode::Send {
+        recv: Some(first),
+        method: ctx.assocs.has_many_owner_key(Some(&declaring), aname),
+        args: vec![],
+        block: None,
+        parenthesized: false,
+    });
+    let seed = build_association_seed(span, &target, fk, id, None, &rest, aname, false, ctx.owner_objects);
+    // The scope goes before the rows the owner has loaded, which are its already: after them, a `where` would drop them.
+    let mut loaded = Vec::new();
+    let mut query = seed;
+    while let ExprNode::Send { recv: Some(recv), method, args, .. } = &*query.node
+        && matches!(method.as_str(), "preloaded" | "_inversed_from")
+    {
+        loaded.push((method.clone(), args.clone()));
+        query = recv.clone();
+    }
+    let mut steps = Vec::new();
+    let mut at = Some(scope);
+    while let Some(ExprNode::Send { recv, method, args, .. }) = at.map(|e| &*e.node) {
+        steps.push((method.clone(), args.clone()));
+        at = recv.as_ref();
+    }
+    for (method, args) in steps.into_iter().rev().chain(loaded.into_iter().rev()) {
+        query = syn(span, ExprNode::Send { recv: Some(query), method, args, block: None, parenthesized: true });
+    }
+    Some(query)
+}
+
 /// Does this association-scope lambda leave what `<assoc>.<call>`
 /// builds (`build`, `new`, `create`, `create!`) or finds (`find`,
 /// `find_by`) as it would be without it?
@@ -2576,6 +2761,17 @@ pub(crate) fn association_primary_key(
         .cloned()
         .or_else(|| models.iter().find(|o| &o.name == target).and_then(|o| o.primary_key.clone()))
         .unwrap_or_else(|| Symbol::from("id"))
+}
+
+/// The model whose name a polymorphic `*_type` holds for `model`'s rows: the root of those that share its table.
+pub(crate) fn table_base<'a>(models: &'a [Model], model: &'a Model) -> &'a Model {
+    let mut base = model;
+    while let Some(parent) =
+        base.parent.as_ref().and_then(|p| models.iter().find(|x| &x.name == p)).filter(|p| p.table == base.table)
+    {
+        base = parent;
+    }
+    base
 }
 
 /// Build the association registry. Table names use the same
@@ -2705,6 +2901,7 @@ pub fn belongs_to_inverse(models: &[Model], owner: &Model, assoc: &Association) 
 pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
     let resolver = app.const_resolver.for_sources(&app.sources);
     let mut reg = build_assoc_registry(&app.models).with_finder_classes(&crate::analyze::source_finder_classes(app, &resolver));
+    reg.run_when_built = super::association_built::models_with_late_defaults(app);
     reg.stubbed_class_methods = super::arel::collect_stubbed_model_class_methods_for_app(app);
     for model in &app.models {
         for (name, scale) in app.schema.tables.get(&model.table.0).into_iter().flat_map(crate::lower::sum_symbol::decimal_columns) {
@@ -2850,15 +3047,7 @@ impl AssocRegistry {
                             excluded.insert(key);
                             continue;
                         }
-                        let mut base = m;
-                        while let Some(parent) = base
-                            .parent
-                            .as_ref()
-                            .and_then(|p| models.iter().find(|x| &x.name == p))
-                            .filter(|p| p.table == base.table)
-                        {
-                            base = parent;
-                        }
+                        let base = table_base(models, m);
                         let table = self.table_for(target);
                         has_one_poly.insert(
                             (m.name.clone(), name.clone()),
@@ -3154,6 +3343,18 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     }
                     if scope.as_ref().is_some_and(|s| !scope_is_row_preserving(s)) {
                         reg.has_many_unseedable.insert((m.name.clone(), name.clone()));
+                        if let Some(scope) = scope.as_ref().filter(|s| {
+                            // Nor where a scope of its own names the owner's key, which the association's stands in for,
+                            // nor past a method of the association's extension.
+                            as_interface.is_none()
+                                && extension.is_empty()
+                                && scope_is_written_out(s)
+                                && !crate::lower::default_scope::names_key(s, foreign_key)
+                                && !crate::lower::default_scope::default_names_key(models, target, foreign_key)
+                                && !where_columns(s).iter().any(|column| crate::lower::default_scope::default_names_key(models, target, column))
+                        }) {
+                            reg.has_many_written_scope.insert((m.name.clone(), name.clone()), scope.clone());
+                        }
                     }
                     if scope
                         .as_ref()
@@ -3165,16 +3366,7 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                         reg.has_many_reader_counts.insert((m.name.clone(), name.clone()));
                     }
                     if let Some(interface) = as_interface {
-                        // Rails stores the base class: an STI subclass's rows name its table's root model
-                        let mut base = m;
-                        while let Some(parent) = base
-                            .parent
-                            .as_ref()
-                            .and_then(|p| models.iter().find(|x| &x.name == p))
-                            .filter(|p| p.table == base.table)
-                        {
-                            base = parent;
-                        }
+                        let base = table_base(models, m);
                         reg.has_many_poly.insert(
                             (m.name.clone(), name.clone()),
                             (Symbol::from(format!("{}_type", interface.as_str())), base.name.0.as_str().to_string()),
@@ -3239,15 +3431,7 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     let poly_sql = as_interface
                         .as_ref()
                         .map(|interface| {
-                            let mut base = m;
-                            while let Some(parent) = base
-                                .parent
-                                .as_ref()
-                                .and_then(|p| models.iter().find(|x| &x.name == p))
-                                .filter(|p| p.table == base.table)
-                            {
-                                base = parent;
-                            }
+                            let base = table_base(models, m);
                             format!(" AND {qa}.{}_type = '{}'", interface.as_str(), base.name.0.as_str())
                         })
                         .unwrap_or_default();
@@ -3286,6 +3470,8 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                         target: thr_target,
                         foreign_key: thr_fk,
                         through: None,
+                        scope: thr_scope,
+                        as_interface: thr_as,
                         ..
                     }) =
                         m.associations()
@@ -3306,11 +3492,29 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     let thr_table = reg.table_for(thr_target);
                     let target_table = reg.table_for(target);
                     let src_pk = association_primary_key(models, target, src_pk.as_ref());
+                    let conditions = |table: &str, joined: &ClassId, scope: &Option<Expr>| -> Option<String> {
+                        let Some(scope) = scope else { return Some(String::new()) };
+                        let joined = models.iter().find(|m| &m.name == joined)?;
+                        super::default_scope::join_scope_conditions(joined, Vec::new(), scope)?
+                            .iter()
+                            .map(|(col, lit)| super::default_scope::sql_predicate(table, col, lit).map(|p| format!(" AND {p}")))
+                            .collect()
+                    };
+                    let (Some(thr_scope), Some(own_scope)) =
+                        (conditions(&thr_table, thr_target, thr_scope), conditions(&target_table, target, scope))
+                    else {
+                        reg.unrenderable_join_scopes.insert((m.name.clone(), name.clone()));
+                        continue;
+                    };
+                    let thr_type = thr_as
+                        .as_ref()
+                        .map(|on| format!(" AND {thr_table}.{on}_type = '{}'", table_base(models, m).name.0.as_str()))
+                        .unwrap_or_default();
                     reg.join_tails.insert(
                         (m.name.clone(), name.clone()),
                         format!(
-                            "{thr_table} ON {thr_table}.{thr_fk} = {own}.id \
-                             INNER JOIN {target_table} ON {target_table}.{src_pk} = {thr_table}.{src_fk}"
+                            "{thr_table} ON {thr_table}.{thr_fk} = {own}.id{thr_type}{thr_scope} \
+                             INNER JOIN {target_table} ON {target_table}.{src_pk} = {thr_table}.{src_fk}{own_scope}"
                         ),
                     );
                     reg.assoc_table
@@ -4241,6 +4445,7 @@ pub fn mentions_model_chain_start(expr: &Expr, models: &HashSet<ClassId>) -> boo
                 || CLASS_ROOT_TERMINALS.contains(&method.as_str())
                 // The condition may name a polymorphic association, which only the rewriter knows.
                 || matches!(method.as_str(), "find_by" | "find_by!") && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Hash { .. }))
+                || finds_a_list(e).is_some()
                 || counted_terminal(method, args, block.as_ref()).is_some())
                 && const_model(r, models).is_some()
             {
@@ -4338,6 +4543,7 @@ pub fn mentions_bare_chain_start(expr: &Expr, own_unscoped: bool) -> bool {
                 && (is_relation_chain_method(method.as_str())
                     || method.as_str() == "all"
                     || (!own_unscoped && is_unscoped_root(method, args, block.as_ref()))
+                    || finds_a_list(e).is_some()
                     || (recv.is_none() && counted_terminal(method, args, block.as_ref()).is_some()))
             {
                 *found = true;
@@ -4425,7 +4631,7 @@ const SCOPED_TERMINALS: &[&str] = &[
 ];
 
 /// A call a block's own receiver answers (`[1, 2].instance_exec { take(1) }`), not the class the block is written in.
-fn rebinds_self(method: &str) -> bool {
+pub(crate) fn rebinds_self(method: &str) -> bool {
     matches!(method, "instance_eval" | "instance_exec" | "class_eval" | "class_exec" | "module_eval" | "module_exec")
 }
 
@@ -5438,6 +5644,10 @@ fn dispatch_undecided_owner(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> 
             arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Expr { expr: const_expr(expr.span, &class) }, guard: None, body: unread(expr, &read, given, is_alias) });
             continue;
         }
+        // `rewrite` sees the `case` alone.
+        if builds_in_a_list(expr, ctx) {
+            super::association_built::run_defaults(&mut body, &ctx.assocs.run_when_built);
+        }
         answered.push(model);
         arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Expr { expr: const_expr(expr.span, &class) }, guard: None, body });
     }
@@ -5531,13 +5741,14 @@ fn build_association_seed(
         // An owner not saved yet has no `id`: its list is empty
         // (`null_scope?` in Rails), where `fk: nil` would find the rows of
         // nobody. The relation looks at the key it was just given: naming
-        // the owner here would run it once more.
+        // the owner here would run it once more. An `as:` list has the owner's class in another.
+        let owner_keys = std::iter::once(key).chain(type_entry.map(|(column, _)| column)).collect();
         seed = syn(
             span,
             ExprNode::Send {
                 recv: Some(seed),
                 method: Symbol::from("_null_without"),
-                args: vec![key],
+                args: owner_keys,
                 block: None,
                 parenthesized: true,
             },
@@ -6123,7 +6334,15 @@ fn single_join_sql(
     seen: &mut JoinsSeen,
     ctx: &Ctx,
 ) -> Option<(String, Option<String>)> {
+    // A through association's second join too: an INNER one there drops the rows the first kept.
     let tail = ctx.assocs.join_tail(model, assoc)?;
+    // Not in a quoted value of a condition: every other piece between quotes.
+    let tail = tail
+        .split('\'')
+        .enumerate()
+        .map(|(i, piece)| if i % 2 == 0 { piece.replace(" INNER JOIN ", &format!(" {kind} ")) } else { piece.to_string() })
+        .collect::<Vec<_>>()
+        .join("'");
     let target_table = ctx.assocs.assoc_table(model, assoc).map(|s| s.as_str().to_string());
     let from_table = ctx.assocs.table_for(model);
     let from_ref = parent_alias.unwrap_or(&from_table);
@@ -6980,7 +7199,7 @@ fn memoize_finder_owner(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Opti
     let declaring = declaring?;
     if ctx.assocs.is_unseedable(Some(&declaring), association)
         || !matches!(owner.ty.as_ref(), Some(crate::ty::Ty::Class { .. }))
-        || !(matches!(method.as_str(), "find_by" | "find_by!") || method.as_str().starts_with("find_by_")
+        || !(matches!(method.as_str(), "find" | "find_by" | "find_by!") || method.as_str().starts_with("find_by_")
             || ctx.assoc_class_method_params(&target, method).is_some()) { return None; }
     let span = expr.span;
     let mut used = HashSet::default();
@@ -7011,6 +7230,8 @@ fn memoize_finder_owner(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Opti
                 for value in elements { bind(value, span, used, params, arguments); }
                 return;
             }
+            // Not the splat itself: the call would spread it over the parameters.
+            ExprNode::Splat { value } => return bind(value, span, used, params, arguments),
             ExprNode::Lit { .. } => return,
             _ => {}
         }
@@ -7099,7 +7320,24 @@ fn scoped_add(expr: &Expr, ctx: &Ctx) -> Option<(Expr, &'static str, Symbol)> {
     }
 }
 
+/// `list.new(…)` on what is no class: a relation, which is written out as its model's own `new`. Whether it is an
+/// association's, whose record Rails runs the defaults of at once, is not known of a local or a method's answer, so any relation's does.
+fn builds_in_a_list(expr: &Expr, ctx: &Ctx) -> bool {
+    !ctx.assocs.run_when_built.is_empty()
+        && matches!(&*expr.node, ExprNode::Send { recv: Some(list), method, .. }
+            if matches!(method.as_str(), "build" | "new") && !matches!(&*list.node, ExprNode::Const { .. } | ExprNode::SelfRef))
+}
+
 pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
+    let in_a_list = builds_in_a_list(expr, ctx);
+    let model = rewrite_added(expr, ctx, locals);
+    if in_a_list {
+        super::association_built::run_defaults(expr, &ctx.assocs.run_when_built);
+    }
+    model
+}
+
+fn rewrite_added(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
     let Some((owner, prefix, name)) = scoped_add(expr, ctx) else { return rewrite_as_written(expr, ctx, locals) };
     let after_block = expr.decisions & crate::expr::ADDED_AFTER_BLOCK != 0;
     let model = rewrite_as_written(expr, ctx, locals);
@@ -7341,6 +7579,11 @@ fn model_query(expr: &Expr, ctx: &Ctx) -> Option<ClassId> {
 /// A has_many read analyze typed as the relation a parameter takes (`analyze::relation_params`): `<read>.all`, which
 /// the seed arm lowers to the association's relation. A local analyze typed so that the pass did not see bound to such a read is refused.
 fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
+    if let ExprNode::If { then_branch, else_branch, .. } = &mut *arg.node {
+        relation_argument(then_branch, ctx, locals);
+        relation_argument(else_branch, ctx, locals);
+        return;
+    }
     let read = self_qualified_assoc_read(arg.clone(), ctx);
     let key = |e: &Expr| match &*e.node {
         ExprNode::Var { name, .. } => Some(alias_key(name, false)),
@@ -7352,6 +7595,14 @@ fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
     if settled == Some(&Bound::Relation)
         || ctx.assocs.reads_through(&read, ctx.instance_self.as_ref())
     {
+        return;
+    }
+    if name.is_none()
+        && arg.decisions & crate::expr::RELATION_ARGUMENT != 0
+        && let Some(mut query) = written_scope_query(ctx, &read)
+    {
+        query.ty = arg.ty.clone();
+        *arg = query;
         return;
     }
     let held = name.as_ref().filter(|k| locals.assoc.contains_key(*k)).and_then(|k| locals.held.get(k));
@@ -7397,9 +7648,70 @@ fn is_unscoped_root(method: &Symbol, args: &[Expr], block: Option<&Expr>) -> boo
 }
 
 fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
-    match dispatch_undecided_owner(expr, ctx, locals) {
+    let list = finds_a_list(expr).cloned();
+    let model = match dispatch_undecided_owner(expr, ctx, locals) {
         Some(model) => model,
         None => rewrite_send_to_one(expr, ctx, locals),
+    };
+    if let Some(of) = list {
+        find_a_list(expr, &of, ctx, locals);
+    }
+    model
+}
+
+/// The model of a `find(ids)` the analyzer typed as a list of records.
+fn finds_a_list(expr: &Expr) -> Option<&ClassId> {
+    match (&*expr.node, expr.ty.as_ref()) {
+        (ExprNode::Send { method, args, block: None, .. }, Some(crate::ty::Ty::Array { elem })) if method.as_str() == "find" && args.len() == 1 => match &**elem {
+            crate::ty::Ty::Class { id, .. } => Some(id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `normal`, or `stubbed` while a test's `stub` answers `method` on the class `r`.
+fn unless_stubbed(span: crate::span::Span, r: Expr, method: Symbol, stubbed: Expr, normal: Expr) -> Expr {
+    let send = |recv, name, arg| ExprNode::Send { recv: Some(recv), method: Symbol::from(name), args: vec![syn(span, ExprNode::Lit { value: arg })], block: None, parenthesized: true };
+    let own = syn(span, send(r, "singleton_methods", Literal::Bool { value: false }));
+    let cond = syn(span, send(own, "include?", Literal::Sym { value: method }));
+    syn(span, ExprNode::If { cond, then_branch: stubbed, else_branch: normal })
+}
+
+/// `Book.find(ids)` → `Relation.new(Book).find(ids)`: the class's own takes one id. And `find_list` where only the type
+/// says a list was given, which a later typing of the argument would not.
+fn find_a_list(expr: &mut Expr, of: &ClassId, ctx: &Ctx, locals: &Locals) {
+    let before = expr.clone();
+    let mut stubbed = None;
+    let span = expr.span;
+    let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else { return };
+    if method.as_str() != "find" {
+        return;
+    }
+    let own = match recv.as_ref() {
+        None => ctx.class_self.as_ref() == Some(of),
+        Some(r) if matches!(&*r.node, ExprNode::SelfRef) => ctx.class_self.as_ref() == Some(of),
+        Some(r) => const_model(r, ctx.models).as_ref() == Some(of),
+    };
+    if own {
+        if crate::analyze::ClassInfo::source_class_method(&ctx.assocs.finder_classes, of, method) {
+            return;
+        }
+        if ctx.owner_objects && ctx.assocs.stubbed_class_methods.contains(&(of.clone(), method.clone())) && let Some(class) = recv.clone() {
+            stubbed = Some((class, method.clone(), before));
+        }
+        *recv = Some(relation_new(span, of));
+    } else if !recv.as_ref().is_some_and(|r| is_relation_expr(r, ctx, locals)) {
+        return;
+    }
+    if !matches!(args[0].ty, Some(crate::ty::Ty::Array { .. })) {
+        *method = Symbol::from("find_list");
+    }
+    expr.ty = Some(crate::ty::Ty::Array { elem: std::sync::Arc::new(crate::ty::Ty::Class { id: of.clone(), args: vec![].into() }) });
+    if let Some((class, method, before)) = stubbed {
+        let ty = expr.ty.clone();
+        *expr = unless_stubbed(span, class, method, before, expr.clone());
+        expr.ty = ty;
     }
 }
 
@@ -7782,30 +8094,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                         put(span, Some(seed), method.clone(), args, block, parenthesized)
                     };
                     if let Some(stub_call) = stub_call {
-                        let singleton_methods = put(
-                            span,
-                            Some(r),
-                            Symbol::from("singleton_methods"),
-                            vec![syn(span, ExprNode::Lit { value: Literal::Bool { value: false } })],
-                            None,
-                            true,
-                        );
-                        let has_stub = put(
-                            span,
-                            Some(singleton_methods),
-                            Symbol::from("include?"),
-                            vec![syn(span, ExprNode::Lit { value: Literal::Sym { value: method } })],
-                            None,
-                            true,
-                        );
-                        *expr = syn(
-                            span,
-                            ExprNode::If {
-                                cond: has_stub,
-                                then_branch: stub_call,
-                                else_branch: normal_call,
-                            },
-                        );
+                        *expr = unless_stubbed(span, r, method, stub_call, normal_call);
                     } else {
                         *expr = normal_call;
                     }

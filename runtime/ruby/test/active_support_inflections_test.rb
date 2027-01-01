@@ -12,7 +12,7 @@ class Integer
 end
 
 # Rails 8.1.4 default-config differential only. Custom acronym tables,
-# `classify`/`tableize`, locale mutation, constantization, transliteration,
+# `classify`, locale mutation, constantization, transliteration,
 # and parameterization catalogs remain explicit unsupported boundaries.
 module ActiveSupport::Inflector
   class << self
@@ -23,6 +23,13 @@ module ActiveSupport::Inflector
     alias_method :rails_814_downcase_first, :downcase_first
   end
 end
+
+# Not asked in the test: Rails' `tableize` calls helpers the runtime replaces.
+TABLEIZED = (%w[
+  BookShelf Person ham_and_egg Loan::Note Box HTMLPage APIKey Status Category Child Analysis Matrix Quiz Series News
+  Man Octopus Bus Ox Mouse Movie Address Datum Life book-shelf books BookShelves Equipment Money Sheep Jean Day Toy
+  Admin::Person ::Loan Loan2 loan_2 café
+] + ["", "Two words", "a b/c d"]).to_h { |text| [text, ActiveSupport::Inflector.tableize(text)] }.freeze
 
 require_relative "../active_support_inflections"
 
@@ -40,6 +47,11 @@ class ActiveSupportInflectionsTest < Minitest::Test
       assert_equal expected, ActiveSupport::Inflector.camelize(text, uppercase_first_letter),
         "camelize(#{text.inspect}, #{uppercase_first_letter.inspect})"
     end
+  end
+
+  def test_tableize_matches_rails
+    TABLEIZED.each { |text, expected| assert_equal expected, ActiveSupport.tableize(text), "tableize(#{text.inspect})" }
+    assert_raises(NoMethodError) { ActiveSupport.tableize(nil) }
   end
 
   def test_deconstantize_matches_rails

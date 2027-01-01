@@ -137,11 +137,13 @@ pub fn ingest_roda_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestR
         enum_defaults: indexmap::IndexMap::new(),
         enum_validated: Default::default(),
         attribute_defaults: indexmap::IndexMap::new(),
+        subclass_late_defaults: Default::default(),
         class_attr_defaults: indexmap::IndexMap::new(),
         lexical_shadows: Vec::new(),
         shares_attributes_with_clones: false,
         imported_by_gem: false,
         commit_callbacks_reversed: false,
+        suppressed_broadcasts: Vec::new(),
         singleton_coders: Vec::new(),
         sti_subclass_names: Vec::new(),
         mixin_sends: Vec::new(),
@@ -233,6 +235,7 @@ pub fn ingest_roda_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestR
                         .map(|n| crate::dialect::Param::keyword(n.clone(), None))
                         .collect(),
                 );
+                view.header_strict_locals = locals.iter().cloned().collect();
             }
         }
     }

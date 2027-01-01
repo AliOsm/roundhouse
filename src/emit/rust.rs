@@ -24,6 +24,64 @@ pub(crate) mod ty;
 
 pub use runtime_method::emit_method;
 
+/// Render a library unit with the same cross-class constructor signatures
+/// used in project emission.
+pub fn emit_library_classes(classes: &[crate::dialect::LibraryClass]) -> Result<String, String> {
+    emit_library_classes_with_imports(classes, "")
+}
+
+/// Include generic types provided by the embedding Rust program in the
+/// library's type registry. Their method bodies live outside this unit.
+/// External classes require invariant parameters with at most a simple nominal upper bound.
+pub fn emit_library_classes_with_imports(
+    classes: &[crate::dialect::LibraryClass],
+    imports: &str,
+) -> Result<String, String> {
+    emit_imported(classes, imports, false)
+}
+fn emit_imported(
+    classes: &[crate::dialect::LibraryClass],
+    imports: &str,
+    bound_library: bool,
+) -> Result<String, String> {
+    let mut classes = classes.to_vec();
+    let registry = decide::str_color::build_registry(&classes, &[]);
+    decide::str_color::color_classes(&mut classes, &registry);
+    crate::analyze::mutates_self::propagate(&mut classes);
+    decide::decide_classes(&mut classes);
+    let mut ctx = collect_global_class_methods(&[], None, None, &[], &[], &[], &classes);
+    ctx.bound_library = bound_library;
+    if !imports.is_empty() {
+        // Rust's generic registry uses short names. Reserve plain imports too,
+        // otherwise they can silently acquire another class's type arguments.
+        let mut occupied: crate::det::HashSet<_> = classes.iter()
+            .map(|c| c.name.0.as_str().rsplit("::").next().unwrap().to_owned()).collect();
+        for (owner, import) in crate::rbs::import_arities(imports)? {
+            let arity = import.arity;
+            if let Some(local) = classes.iter().find(|c| c.name == owner) {
+                if arity > 0 && local.class_params().map_or(0, |p| p.names.len()) != arity {
+                    return Err(format!("conflicting generic arities for {}", owner.0.as_str()));
+                }
+                continue;
+            }
+            if import.unsupported_params {
+                return Err(format!("unsupported type parameters for generic import {}", owner.0.as_str()));
+            }
+            let name = owner.0.as_str().rsplit("::").next().unwrap();
+            let fresh = occupied.insert(name.to_owned());
+            if ctx.generic_classes.contains_key(name) || (arity > 0 && !fresh) {
+                return Err(format!("ambiguous generic import {name}"));
+            }
+            if arity > 0 {
+                ctx.generic_classes.insert(name.to_owned(), ctx::GenericClass { arity, ..Default::default() });
+            }
+        }
+    }
+    expr::with_emit_ctx(ctx, || {
+        classes.iter().map(library::emit_library_class).collect()
+    })
+}
+
 pub(crate) use ctx::EmitCtx;
 
 // Not `library::emit_module` itself: it needs an emit context, which a test outside the crate cannot make.
@@ -300,6 +358,65 @@ pub(crate) const MODEL_SHIM_INSTANCE_METHODS: &[&str] = &[
     "id_previously_changed?", "attribute_previously_was",
 ];
 
+// Rust owns the copied collection elements. A block parameter is
+// borrowed by each(), irrespective of its spelling in the Ruby source.
+fn own_read_inputs(e: &mut crate::expr::Expr, borrowed: &[crate::Symbol]) {
+    use crate::{
+        Ty,
+        expr::{Expr, ExprNode as N},
+    };
+    if let N::Lambda { params, body, .. } = &mut *e.node {
+        own_read_inputs(body, params);
+        return;
+    }
+    e.node.for_each_child_mut(&mut |child| own_read_inputs(child, borrowed));
+    if let N::Send { recv, method, args, .. } = &mut *e.node {
+        if method.as_str() == "clone" && recv.is_none() {
+            *recv = Some(Expr::new(e.span, N::SelfRef))
+        }
+        // Copy borrowed inputs at owned parameter and list boundaries.
+        for arg in args {
+            if matches!(&*arg.node, N::Ivar { .. })
+                && matches!(arg.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Str | Ty::Array { .. }))
+                || (matches!(method.as_str(), "<<" | "escape_value")
+                    && matches!(&*arg.node, N::Var { name, .. } if borrowed.contains(name)))
+            {
+                let old = arg.clone();
+                *arg.node = N::Send {
+                    recv: Some(old),
+                    method: "clone".into(),
+                    args: vec![],
+                    block: None,
+                    parenthesized: true,
+                };
+            }
+        }
+    }
+}
+
+/// Compile the standalone read contract.
+pub fn emit_relation_library() -> Result<String, String> {
+    emit_prepared_relation(crate::lower::shared_relation::prepare()?)
+}
+
+/// Include flat hash reads for callers with schema-checked scalar values.
+pub fn emit_hash_relation_library() -> Result<String, String> {
+    emit_prepared_relation(crate::lower::shared_relation::prepare_hash()?)
+}
+
+pub(crate) fn emit_prepared_relation(mut relation: crate::dialect::LibraryClass) -> Result<String, String> {
+    use crate::lower::shared_relation::CONTRACT;
+    for m in relation.methods_mut() {
+        own_read_inputs(&mut m.body, &[]);
+    }
+    let (code, diagnostics) =
+        super::diagnostics::scope(|| emit_imported(&[relation], CONTRACT, true));
+    if !diagnostics.is_empty() {
+        return Err(format!("{diagnostics:?}"));
+    }
+    code
+}
+
 pub fn emit(app: &App) -> Vec<EmittedFile> {
     // Wedge 2b: route-bearing apps get a real `src/main.rs` that
     // boots tokio + axum and calls `server::start(router::router(),
@@ -550,13 +667,15 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     let (mut model_lcs, model_registry): (
         Vec<crate::dialect::LibraryClass>,
         crate::det::HashMap<crate::ident::ClassId, crate::analyze::ClassInfo>,
-    ) = if !app.models.is_empty() {
-        let (mut lcs, registry) = crate::lower::lower_models_with_registry_params_and_views(
-            &app.models,
-            &app.schema,
-            &app.views,
-            vec![],
-            &params_specs,
+    ) = if app.models.is_empty() && !app.library_classes.iter().any(|lc| {
+        crate::lower::model_to_library::emits_generic_class(app, lc)
+    }) {
+        // With no model namespace, framework tests must use their RBS
+        // signatures. A synthetic model registry would shadow those entries.
+        (Vec::new(), crate::det::HashMap::default())
+    } else {
+        let (mut lcs, registry) = crate::lower::model_to_library::lower_with_generic_classes(
+            app, vec![], &params_specs,
         );
         let str_color_registry = crate::emit::rust::decide::str_color::build_registry(&lcs, &[]);
         crate::emit::rust::decide::str_color::color_classes(&mut lcs, &str_color_registry);
@@ -564,8 +683,6 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         crate::analyze::block_refine::propagate(&mut lcs);
         decide::decide_classes(&mut lcs);
         (lcs, registry)
-    } else {
-        (Vec::new(), crate::det::HashMap::default())
     };
 
     let route_helper_funcs = crate::lower::lower_rust_route_helpers(app);
@@ -1153,6 +1270,9 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             view_entries.push((stem, struct_name));
         }
         files.push(emit_views_mod_rs(&view_entries));
+    } else if !model_lcs.is_empty() {
+        // MODEL_IMPORTS includes crate::views even for a library-only project.
+        files.push(emit_views_mod_rs(&[]));
     }
 
     // Controllers — controller LCs with `origin: None` go to
@@ -2365,10 +2485,10 @@ fn emit_models_mod_rs(lcs: &[crate::dialect::LibraryClass]) -> EmittedFile {
     // in Comment's own belongs_to validate, `Vec<Comment>` in
     // Article#comments) compiles without per-target use plumbing.
     for (stem, _) in &entries {
-        lines.push(format!("pub mod {stem};"));
+        lines.push(format!("pub mod {};", expr::util::escape_rust_keyword(stem)));
     }
     for (stem, name) in &entries {
-        lines.push(format!("pub use {stem}::{name};"));
+        lines.push(format!("pub use {}::{name};", expr::util::escape_rust_keyword(stem)));
     }
     EmittedFile {
         path: PathBuf::from("src/models/mod.rs"),
@@ -2528,7 +2648,7 @@ fn collect_global_class_methods(
         // name call across the recv kinds. The downstream caller
         // (emit_send Const-recv arm) picks the entry by method name;
         // it doesn't care about receiver kind.
-        for m in lc.methods() {
+        for (m, key) in LibraryClass::parameter_keys(lc.methods()) {
             if m.mutates_self {
                 out_mutating.insert(m.name.as_str().to_string());
             }
@@ -2567,12 +2687,12 @@ fn collect_global_class_methods(
             // syntactic difference; Rust always names the constructor
             // `new`). Mirrors the same alias in `collect_class_method
             // _param_tys` (library.rs) used for self-class lookups.
-            if m.name.as_str() == "initialize" {
+            if m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "initialize" {
                 entry.insert("new".to_string(), params.clone());
                 defaults_entry.insert("new".to_string(), defaults.clone());
             }
-            entry.insert(m.name.as_str().to_string(), params);
-            defaults_entry.insert(m.name.as_str().to_string(), defaults);
+            entry.insert(key.to_string(), params);
+            defaults_entry.insert(key.into_owned(), defaults);
         }
     }
 
@@ -2611,7 +2731,35 @@ fn collect_global_class_methods(
     for lc in runtime_lcs {
         collect_one(lc, &mut out, &mut out_defaults, &mut out_mutating, &mut out_instance);
     }
+    let mut generic_classes = crate::det::HashMap::default();
+    for class in model_lcs.iter().chain(runtime_lcs) {
+        let Some(params) = class.class_params() else { continue };
+        let name = class.name.0.as_str().rsplit("::").next().unwrap();
+        let mut info = ctx::GenericClass { arity: params.names.len(), ..Default::default() };
+        let mut occupied: crate::det::HashSet<String> = class.methods()
+            .map(|m| expr::sanitize_ident(m.name.as_str())).collect();
+        for method in class.methods() {
+            let key = method.name.as_str();
+            if method.receiver == crate::dialect::MethodReceiver::Instance {
+                if let Some(Ty::Fn(sig)) = &method.signature
+                    && sig.ret.contains_class_param()
+                {
+                    info.results.insert(key.to_owned(), sig.ret.clone());
+                }
+            } else if out_instance[name].contains(key) {
+                let alias = expr::util::method_alias("class_", key, &mut occupied);
+                info.aliases.insert(key.to_owned(), alias);
+            }
+        }
+        generic_classes.insert(name.to_owned(), info);
+    }
+    let (generic_hash_keys, generic_hash_defaults, generic_json) =
+        library::generic_bounds(model_lcs.iter().chain(runtime_lcs), &out);
     EmitCtx {
+        generic_classes,
+        generic_hash_keys,
+        generic_hash_defaults,
+        generic_json,
         global_class_methods: out,
         global_class_method_defaults: out_defaults,
         global_mutating_methods: out_mutating,

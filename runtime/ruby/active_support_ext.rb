@@ -386,6 +386,16 @@ module ActiveSupport
     out.freeze
   end
 
+  def self.errors_where(details, attribute, type_symbolic, type_kind, optionless)
+    out = []
+    details.each do |detail|
+      next unless detail.attribute == attribute
+      next unless type_kind.nil? || (detail.symbolic == type_symbolic && detail.kind == type_kind)
+      out << detail if detail.optionless || !optionless
+    end
+    out
+  end
+
   # Not a `reject!` on each: `errors` holds each detail's full message index for index, so both lose the same entries.
   # A nil `type_kind` is Rails' `delete(attribute)`, every error on it; otherwise only the entries
   # whose type is that one — a Symbol type (type_symbolic true), or the message a String type was
@@ -1756,6 +1766,8 @@ module ActiveSupport
     v = raw.nil? || raw == false ? value : raw
     return nil if v.nil?
     return v if v.is_a?(Integer) || v.is_a?(Float)
+    # A Rational, whose text (`1/4`) is no number.
+    return v.to_f if v.is_a?(Rational)
     text = v.to_s
     return text.to_i if text.match?(/\A[+-]?\d+\z/)
     return nil if text.match?(/\A[+-]?0[xX]/)

@@ -94,3 +94,69 @@ raise "sql #{seen.inspect}" if seen.empty?
         )
         .assert_passes();
 }
+
+/// `order` takes a column's `asc` and `desc`, with `nulls_first` and
+/// `nulls_last`, beside a fragment and a Symbol. The expected rows are
+/// ActiveRecord 8.1.4's answers.
+fn ordered_app() -> emit_and_run::Overlay {
+    emit_and_run::empty_app()
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+        )
+        .write(
+            "db/schema.rb",
+            r#"ActiveRecord::Schema.define do
+  create_table "notes", force: :cascade do |t|
+    t.string "title"
+    t.integer "pin"
+    t.integer "rank"
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/note.rb",
+            r#"class Note < ApplicationRecord
+  def self.waiting
+    where.not(title: "gone").order(Arel.sql("pin IS NULL"), Note.arel_table[:rank].desc.nulls_last, :id)
+  end
+
+  def self.ranked = order(arel_table[:rank].asc.nulls_last, :id)
+
+  def self.unranked_first = order(arel_table[:rank].desc.nulls_first, :id)
+
+  def self.lowest_first = order(arel_table[:rank].asc)
+end
+"#,
+        )
+}
+
+const ORDERED: &str = r##"
+Note.create!(title: "none")
+Note.create!(title: "low", rank: 1)
+Note.create!(title: "high", rank: 2)
+Note.create!(title: "pinned", pin: 1)
+Note.create!(title: "gone", pin: 1, rank: 3)
+def check(label, notes, want)
+  got = notes.map(&:title)
+  raise "#{label}: #{got.inspect}" unless got == want
+end
+check("waiting", Note.waiting, ["pinned", "high", "low", "none"])
+raise "first" unless Note.waiting.first.title == "pinned"
+check("ranked", Note.ranked, ["low", "high", "gone", "none", "pinned"])
+check("reversed", Note.ranked.reverse_order, ["pinned", "none", "gone", "high", "low"])
+check("unranked first", Note.unranked_first, ["none", "pinned", "gone", "high", "low"])
+check("lowest first", Note.lowest_first.where.not(rank: nil), ["low", "high", "gone"])
+"##;
+
+#[test]
+fn a_column_orders_and_places_its_nulls() {
+    ordered_app().run_ruby(ORDERED).assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_column_orders_and_places_its_nulls_on_spinel() {
+    ordered_app().run_spinel_with_db(ORDERED).assert_passes();
+}

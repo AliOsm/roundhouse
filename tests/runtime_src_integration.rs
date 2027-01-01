@@ -1684,7 +1684,18 @@ fn every_runtime_method_body_concretely_typed() {
     // it is whether it is an Array.
     // MEASURED 1697 with `csrf_token_hidden_input_option` (view_helpers.rb), +4: a form's dynamic `authenticity_token:` option may be
     // `String | bool | nil` at runtime and is dispatched dynamically like `csrf_token_hidden_input_with`.
-    const CEILING: usize = 1697;
+    // MEASURED 1698 with `ReadonlyAttributeError` (errors.rb), +1: its `super(message)`, as in each error class beside it.
+    // MEASURED 1700 with `update_attribute!` and `_each_attribute_given` (connection.rb), +2: what an attribute is given is of its
+    // column's class.
+    // MEASURED 1703 with `first_or_create`, `first_or_create!` and `first_or_initialize`'s block (relation.rb), +3: each hands its new
+    // record to the block, as `find_or_create_by` does.
+    // MEASURED 1711 with `_given_by_symbol` (connection.rb) and `keep_in_list` (relation.rb): what `new` or `update` is given may be
+    // permitted parameters, and a list's own value is of its column's class.
+    // MEASURED 1721 with `haml_attrs` and `haml_merge` (view_helpers.rb), +10: an attribute's value is a String, a number, true, false
+    // or nil, and which one decides whether it is written.
+    // MEASURED 1722 with `Integer#cast`'s `value.to_i` (active_record/types.rb), +1: past `return nil unless value.respond_to?(:to_i)` the
+    // value is of a class the inference has not seen, as in the branch of an `if` that asks the same.
+    const CEILING: usize = 1722;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

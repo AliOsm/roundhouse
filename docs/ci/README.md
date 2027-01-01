@@ -89,6 +89,12 @@ left out where the required `compare` already builds it (`compare-extra` is
 advisory, so its targets are not). Pushes to main and focus labels do not
 select it. CLI help and other `src/bin/roundhouse.rs` edits stay on the Ruby
 floor.
+A change to `src/`, `Cargo.toml`, `Cargo.lock`, `build.rs` or the
+`build-wasm` action runs `wasm-check` (required), on pull requests and on
+main: `cargo check` of the browser compiler for `wasm32-wasip1`, which is
+the whole crate with some modules left out. Where `build-wasm` is selected
+(`wasm/`, `site/`, `docs/guide/`, full validation), its release build
+answers the same and `wasm-check` is not run.
 The planner diffs the PR merge tree (or the PR head) against its base,
 includes both sides of a rename, and does not expand to extra SDKs when
 the trees cannot be identified. A newer main than the event's `base.sha`
@@ -245,7 +251,9 @@ both hold:
 - nothing is left undecided: a shard that did not report, a ninth failure in
   one shard, a test the limit stopped on the pinned revision that did not
   pass on the candidate either, compile work that was not counted, a Campfire build without an answer, or a failed `spinel-build` or `spinel-compare` (those
-  two have no second run).
+  two have no second run). A Campfire job that left no result, as one whose
+  runner was shut down, is named with how it ended: its conclusion, the step,
+  the minutes and the job's first error line.
 
 A test that fails on both revisions does not hold the pin: the failure is
 Roundhouse's, or one Spinel already had. The report quotes what each

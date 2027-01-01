@@ -141,10 +141,8 @@ pub(super) fn specialize(app: &mut App) {
         });
         let declared = variants.iter().any(|&i| {
             app.views[i]
-                .strict_locals
-                .iter()
-                .flatten()
-                .any(|p| shapes.iter().flatten().any(|s| s.name() == Some(&p.name)))
+                .strict_local_names()
+                .any(|n| shapes.iter().flatten().any(|s| s.name() == Some(n)))
         });
         if assigns || declared {
             continue;
@@ -162,12 +160,17 @@ pub(super) fn specialize(app: &mut App) {
                 if let Some(locals) = &mut copy.strict_locals
                     && let Some(at) = locals.iter().position(|p| p.name == local)
                 {
+                    let was_header = copy.header_strict_locals.iter().any(|h| h == &local);
+                    copy.header_strict_locals.retain(|h| h != &local);
                     locals.remove(at);
                     for slot in shape.iter().rev() {
                         if let Some(name) = slot.name()
                             && !locals.iter().any(|p| &p.name == name)
                         {
                             locals.insert(at, Param::keyword(name.clone(), None));
+                            if was_header && !copy.header_strict_locals.iter().any(|h| h == name) {
+                                copy.header_strict_locals.push(name.clone());
+                            }
                         }
                     }
                 }
@@ -280,7 +283,7 @@ fn render_target<'a>(args: &'a [Expr], dir: &str) -> Option<(String, &'a [(Expr,
 }
 
 /// Whether a `render` names `partial` as its first argument or as `partial:`/`layout:`.
-fn names_partial(args: &[Expr], dir: &str, partial: &str) -> bool {
+pub(super) fn names_partial(args: &[Expr], dir: &str, partial: &str) -> bool {
     // The String pieces a target is built from: a literal, or the text and literals of a computed name.
     fn pieces(e: &Expr, out: &mut Vec<String>) {
         match &*e.node {
@@ -383,6 +386,113 @@ fn shape_of(list: &Expr) -> Option<Shape> {
                 .enumerate()
                 .all(|(i, n)| !names[..i].contains(n))
         })
+}
+
+/// The start of a local's name that holds an element of a list, `__rlist_route_1` for the second of `route`'s.
+const HELD_ELEMENT: &str = "__rlist_";
+
+/// `route = [:admin, @card.loan]` → `__rlist_route_1 = @card.loan; route = [:admin, __rlist_route_1]`.
+// Not read again where the form runs: the association may have changed by then, and a `build` would make a second.
+fn hold_elements(e: &mut Expr, local: &Symbol, k: &mut usize) {
+    if let ExprNode::Seq { exprs } = &mut *e.node {
+        // Beside the assignment, not in a sequence of their own, whose locals the analysis does not read outside it.
+        for mut stmt in std::mem::take(exprs) {
+            exprs.extend(held_elements(&mut stmt, local, k));
+            hold_elements(&mut stmt, local, k);
+            exprs.push(stmt);
+        }
+        return;
+    }
+    let mut held = held_elements(e, local, k);
+    if held.is_empty() {
+        e.node.for_each_child_mut(&mut |c| hold_elements(c, local, k));
+        return;
+    }
+    let span = e.span;
+    held.push(std::mem::replace(e, Expr::new(span, ExprNode::Seq { exprs: vec![] })));
+    *e = Expr::new(span, ExprNode::Seq { exprs: held });
+}
+
+/// The assignments of the elements of the list `e` assigns `local`, which now names them.
+fn held_elements(e: &mut Expr, local: &Symbol, k: &mut usize) -> Vec<Expr> {
+    let span = e.span;
+    let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } = &mut *e.node else { return vec![] };
+    let ExprNode::Array { elements, .. } = &mut *value.node else { return vec![] };
+    if name != local || !elements.iter().any(called) {
+        return vec![];
+    }
+    hold(elements, local.as_str(), span, k)
+}
+
+/// A local for each element that is no literal, in their order, and the list naming those locals.
+fn hold(elements: &mut [Expr], of: &str, span: crate::span::Span, k: &mut usize) -> Vec<Expr> {
+    let held = elements.iter_mut().filter(|e| !matches!(&*e.node, ExprNode::Lit { .. })).map(|element| {
+        *k += 1;
+        let name = Symbol::from(format!("{HELD_ELEMENT}{of}_{k}"));
+        let read = Expr::new(element.span, ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
+        let value = std::mem::replace(element, read);
+        Expr::new(span, ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name }, value })
+    });
+    held.collect()
+}
+
+/// `<%= form_with model: [@card.loan, @card] do … %>`: the list's elements are held ahead of the statement, as a local's are.
+fn hold_form_lists(e: &mut Expr, k: &mut usize) {
+    fn ahead(stmt: &mut Expr, k: &mut usize) -> Vec<Expr> {
+        let span = stmt.span;
+        let Some(ExprNode::Send { method, args, .. }) = output_form(stmt).map(|form| &mut *form.node) else { return vec![] };
+        let form_with = method.as_str() == "form_with";
+        let Some(ExprNode::Array { elements, .. }) = form_model_mut(args, form_with).map(|model| &mut *model.node) else { return vec![] };
+        // Not for the record alone, `[@article, Comment.new]`: the form binds that one itself.
+        let parents = elements.len().saturating_sub(1).max(1);
+        if elements[..parents.min(elements.len())].iter().any(called) { hold(elements, "form", span, k) } else { vec![] }
+    }
+    if let ExprNode::Seq { exprs } = &mut *e.node {
+        for mut stmt in std::mem::take(exprs) {
+            exprs.extend(ahead(&mut stmt, k));
+            hold_form_lists(&mut stmt, k);
+            exprs.push(stmt);
+        }
+        return;
+    }
+    if matches!(&*e.node, ExprNode::Assign { .. }) {
+        let mut held = ahead(e, k);
+        if !held.is_empty() {
+            let span = e.span;
+            hold_form_lists(e, k);
+            held.push(std::mem::replace(e, Expr::new(span, ExprNode::Seq { exprs: vec![] })));
+            *e = Expr::new(span, ExprNode::Seq { exprs: held });
+            return;
+        }
+    }
+    e.node.for_each_child_mut(&mut |c| hold_form_lists(c, k));
+}
+
+/// The form a template's statement writes out: `_buf = _buf + form_with(…).to_s`. Not one under a condition of the statement's own.
+fn output_form(e: &mut Expr) -> Option<&mut Expr> {
+    let form = |method: &Symbol| matches!(method.as_str(), "form_with" | "form_for");
+    if matches!(&*e.node, ExprNode::Send { recv: None, method, .. } if form(method)) {
+        return Some(e);
+    }
+    match &mut *e.node {
+        ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } if name.as_str() == "_buf" => output_form(value),
+        ExprNode::Send { recv: Some(recv), method, args, .. } => match method.as_str() {
+            "+" => args.first_mut().and_then(output_form),
+            "to_s" if args.is_empty() => output_form(recv),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A local [`hold`] made.
+pub(crate) fn held(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Var { name, .. } if name.as_str().starts_with(HELD_ELEMENT))
+}
+
+/// `@card.loan`: a call on something.
+fn called(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: Some(_), block: None, .. })
 }
 
 /// A list's elements, or the record itself when the render passed it bare.
@@ -730,11 +840,19 @@ fn substitute(e: &mut Expr, local: &Symbol, shape: &Shape) {
 /// place, as Rails reads whichever list the local holds when the form runs.
 pub(super) fn specialize_view_locals(app: &mut App) {
     for view in &mut app.views {
+        unwrap_lists_of_one(&mut view.body);
         let mut lists: crate::det::HashMap<Symbol, Option<Vec<Expr>>> =
             crate::det::HashMap::default();
         list_assignments(&view.body, false, &mut lists);
         let mut used = Vec::new();
         form_list_locals(&view.body, &mut used);
+        let mut k = 0;
+        hold_form_lists(&mut view.body, &mut k);
+        for local in used.iter().filter(|local| matches!(lists.get(*local), Some(Some(_)))) {
+            hold_elements(&mut view.body, local, &mut k);
+        }
+        lists.clear();
+        list_assignments(&view.body, false, &mut lists);
         let mut writes: crate::det::HashMap<String, usize> = crate::det::HashMap::default();
         count_writes(&view.body, &mut writes);
         for local in used {
@@ -823,7 +941,7 @@ fn list_assignments(
         } => {
             let entry = out.entry(name.clone()).or_insert_with(|| Some(Vec::new()));
             match (&*value.node, in_block, entry.as_mut()) {
-                (ExprNode::Array { .. }, false, Some(lists)) if shape_of(value).is_some() => {
+                (ExprNode::Array { elements, .. }, false, Some(lists)) if shape_of(value).is_some() || elements.iter().any(called) && elements.iter().all(|e| called(e) || matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { .. } } | ExprNode::Ivar { .. }) || local_read(e).is_some()) => {
                     lists.push(value.clone())
                 }
                 _ => *entry = None,
@@ -972,6 +1090,32 @@ fn reads_form_list(e: &Expr, local: &Symbol) -> bool {
     found
 }
 
+/// Rails' `model: [x]` is `model: x`.
+fn only_element(list: &Expr) -> Option<&Expr> {
+    match &*list.node {
+        ExprNode::Array { elements, .. } => match elements.as_slice() {
+            // Not a held one: the form lowering reads its model from the list.
+            [one] if !matches!(&*one.node, ExprNode::Lit { .. } | ExprNode::Splat { .. }) && !called(one) && !held(one) => Some(one),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn unwrap_lists_of_one(e: &mut Expr) {
+    if let ExprNode::Send { recv: None, method, args, .. } = &mut *e.node
+        && matches!(method.as_str(), "form_with" | "form_for")
+    {
+        let form_with = method.as_str() == "form_with";
+        if let Some(model) = form_model_mut(args, form_with)
+            && let Some(one) = only_element(model).cloned()
+        {
+            *model = one;
+        }
+    }
+    e.node.for_each_child_mut(&mut unwrap_lists_of_one);
+}
+
 fn write_form_list(e: &mut Expr, local: &Symbol, list: &Expr) {
     if lambda_binds(e, local) {
         return;
@@ -981,16 +1125,7 @@ fn write_form_list(e: &mut Expr, local: &Symbol, list: &Expr) {
     {
         let form_with = method.as_str() == "form_with";
         if let Some(model) = form_model_mut(args, form_with) {
-            // Rails' `model: [x]` is `model: x`.
-            *model = match &*list.node {
-                ExprNode::Array { elements, .. }
-                    if elements.len() == 1
-                        && !matches!(&*elements[0].node, ExprNode::Lit { .. }) =>
-                {
-                    elements[0].clone()
-                }
-                _ => list.clone(),
-            };
+            *model = only_element(list).unwrap_or(list).clone();
         }
     }
     e.node
