@@ -1031,7 +1031,7 @@ fn parse_uniqueness_conditions(
     node: &Node<'_>,
     file: &str,
 ) -> Option<crate::dialect::UniquenessConditions> {
-    use crate::expr::{Expr, ExprNode, LValue};
+    use crate::expr::ExprNode;
     let before = super::super::survey::recorded().len();
     let expr = super::super::expr::ingest_expr(node, file).ok()?;
     if super::super::survey::recorded().len() != before {
@@ -1062,38 +1062,7 @@ fn parse_uniqueness_conditions(
     if !extra_params.is_empty() || params.len() > 1 || numbered_parameters(node).is_some_and(|n| n > 0) {
         return None;
     }
-    fn unmovable_lvalue(lv: &LValue) -> bool {
-        match lv {
-            LValue::Ivar { .. } => true,
-            LValue::Attr { recv, .. } => unmovable(recv),
-            LValue::Index { recv, index } => unmovable(recv) || unmovable(index),
-            LValue::Var { .. } | LValue::Const { .. } => false,
-        }
-    }
-    fn unmovable(e: &Expr) -> bool {
-        match &*e.node {
-            ExprNode::Ivar { .. }
-            | ExprNode::Return { .. }
-            | ExprNode::Next { .. }
-            | ExprNode::Break { .. } => return true,
-            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
-                if unmovable_lvalue(target) {
-                    return true;
-                }
-            }
-            ExprNode::MultiAssign { targets, .. } => {
-                if targets.iter().any(unmovable_lvalue) {
-                    return true;
-                }
-            }
-            ExprNode::Defined { operand } => return unmovable(operand),
-            _ => {}
-        }
-        let mut found = false;
-        e.node.for_each_child(&mut |c| found = found || unmovable(c));
-        found
-    }
-    if unmovable(body) {
+    if unmovable_lambda_body(body) {
         return None;
     }
     Some(crate::dialect::UniquenessConditions {
@@ -1924,16 +1893,8 @@ fn class_side_lambda_body(node: &Node<'_>, file: &str) -> Option<crate::expr::Ex
     if !params.is_empty() || !extra_params.is_empty() || numbered_parameters(node).is_some_and(|n| n > 0) {
         return None;
     }
-    // Not a body that reads an ivar (the class's, there) or leaves the lambda (`return`), which no assignment can hold.
-    fn unmovable(e: &Expr) -> bool {
-        if matches!(&*e.node, ExprNode::Ivar { .. } | ExprNode::Return { .. } | ExprNode::Next { .. } | ExprNode::Break { .. }) {
-            return true;
-        }
-        let mut found = false;
-        e.node.for_each_child(&mut |c| found = found || unmovable(c));
-        found
-    }
-    if unmovable(body) {
+    // Not a body that reads/writes an ivar (the class's, there) or jumps out of the lambda.
+    if unmovable_lambda_body(body) {
         return None;
     }
     let mut body = body.clone();
@@ -2403,22 +2364,28 @@ fn inclusion_values(node: &Node<'_>, class_consts: &super::ClassConsts) -> Optio
     }))
 }
 
-/// `in: ->(record) { body }`, `in: -> { body }`, `lambda { |r| … }`,
-/// `proc { … }` or `in: :method` (Rails' `ResolveValue`): a zero-arity
-/// callable runs on the record (`instance_exec`), so its body reads as
-/// written in the record's method; a one-parameter callable is called
-/// with the record (`value.call(record)`), so its parameter becomes
-/// `self`; a Symbol is that method of the record. A one-parameter body
-/// keeps the class body's `self` in Rails, so one that calls a method
-/// without a receiver or reads `self` would run on the record here, not
-/// the class: it stays a gap, as does anything else (more parameters, a
-/// body ingest can't read).
+/// `in: ->(record) { body }`, `in: -> { body }`, `in: ->(*) { body }`,
+/// `in: ->(*_) { body }`, `in: ->(record, *) { body }`, `lambda { |*| … }`,
+/// `proc { |*_| … }`, `Proc.new { |*_| … }` or `in: :method` (Rails'
+/// `ResolveValue`): a zero-arity callable runs on the record
+/// (`instance_exec`), so its body reads as written in the record's method;
+/// a one-parameter or rest-parameter callable is called with the record
+/// (`value.call(record)`), so its leading parameter (if any) becomes
+/// `self`; a Symbol is that method of the record. A callable invoked via
+/// `value.call(record)` keeps the class body's `self` in Rails, so one
+/// that calls a method without a receiver or reads `self` would run on the
+/// record here, not the class: it stays a gap, as does a rest parameter
+/// referenced by its body, post-rest parameters, unmovable ivar/jump
+/// constructs, or more than one required parameter.
 fn inclusion_call(
     node: &Node<'_>,
     file: &str,
     class_consts: Option<&super::ClassConsts>,
 ) -> Option<InclusionSpec> {
     use crate::expr::{Expr, ExprNode};
+    if let Some(inner) = super::single_parenthesized(node) {
+        return inclusion_call(&inner, file, class_consts);
+    }
     if let Some(name) = symbol_value(node) {
         return Some(InclusionSpec::Call(Expr::new(
             crate::span::Span::synthetic(),
@@ -2472,10 +2439,10 @@ fn inclusion_call(
         }
         _ => return None,
     };
-    let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*lambda.node else {
+    let ExprNode::Lambda { params, rest_param, extra_params, block_param: None, body, .. } = &*lambda.node else {
         return None;
     };
-    if !extra_params.is_empty() || params.len() > 1 {
+    if !extra_params.is_empty() || params.len() > 1 || has_post_params(node) {
         return None;
     }
     // `-> { _1.allowed }` takes one parameter (arity 1, so Rails calls it
@@ -2486,6 +2453,15 @@ fn inclusion_call(
         Some(1) => Some(Symbol::from("_1")),
         Some(_) => return None,
     };
+    if let Some(rest_name) = rest_param {
+        if numbered.is_some()
+            || references_var(body, rest_name)
+            || reads_implicit_self(body)
+            || unmovable_lambda_body(body)
+        {
+            return None;
+        }
+    }
     let mut body = body.clone();
     if let Some(param) = params.first().or(numbered.as_ref()) {
         if reads_implicit_self(&body) {
@@ -2516,22 +2492,185 @@ fn rooted_at_a_value_constant(e: &crate::expr::Expr) -> bool {
     }
 }
 
+/// The raw Prism parameters node of a lambda literal or a
+/// `lambda`/`proc`/`Proc.new` block (unwrapping grouping parentheses), or
+/// `None` when `node` is another shape.
+fn raw_callable_params<'pr>(node: &Node<'pr>) -> Option<Option<Node<'pr>>> {
+    if let Some(inner) = super::single_parenthesized(node) {
+        return raw_callable_params(&inner);
+    }
+    if let Some(lambda) = node.as_lambda_node() {
+        return Some(lambda.parameters());
+    }
+    Some(node.as_call_node()?.block()?.as_block_node()?.parameters())
+}
+
 /// The highest numbered parameter (`_1`, `_2`, …) a lambda literal or a
 /// `lambda`/`proc`/`Proc.new` block reads, or `None` when it declares none.
 fn numbered_parameters(node: &Node<'_>) -> Option<u8> {
-    let params = if let Some(lambda) = node.as_lambda_node() {
-        lambda.parameters()
-    } else {
-        node.as_call_node()?.block()?.as_block_node()?.parameters()
-    };
-    Some(params?.as_numbered_parameters_node()?.maximum())
+    Some(raw_callable_params(node)??.as_numbered_parameters_node()?.maximum())
 }
 
-/// Whether `e` calls a method without a receiver or reads `self`.
+/// Whether a lambda literal or `lambda`/`proc`/`Proc.new` block declares
+/// post-rest parameters (`->(*, last)`, `->(*, (a, b))`). Fails closed if
+/// `node`'s raw Prism parameter list cannot be inspected.
+fn has_post_params(node: &Node<'_>) -> bool {
+    let Some(params) = raw_callable_params(node) else {
+        return true;
+    };
+    params
+        .and_then(|p| p.as_block_parameters_node())
+        .and_then(|bpn| bpn.parameters())
+        .is_some_and(|pn| pn.posts().iter().next().is_some())
+}
+
+/// Whether `e` cannot be inlined out of a lambda into the validating
+/// record's method: instance-variable reads/writes would touch the record's
+/// ivars instead of the class's, and non-local control flow (`return`,
+/// `next`, `break`, `super`, `yield`, `redo`, `retry`) would target the
+/// enclosing validation method instead of the lambda.
+fn unmovable_lambda_body(e: &crate::expr::Expr) -> bool {
+    use crate::expr::{ExprNode, LValue};
+    fn unmovable_lvalue(lv: &LValue) -> bool {
+        match lv {
+            LValue::Ivar { .. } => true,
+            LValue::Attr { recv, .. } => unmovable_lambda_body(recv),
+            LValue::Index { recv, index } => {
+                unmovable_lambda_body(recv) || unmovable_lambda_body(index)
+            }
+            LValue::Var { .. } | LValue::Const { .. } => false,
+        }
+    }
+    match &*e.node {
+        ExprNode::Ivar { .. }
+        | ExprNode::Return { .. }
+        | ExprNode::Next { .. }
+        | ExprNode::Break { .. }
+        | ExprNode::Super { .. }
+        | ExprNode::Yield { .. }
+        | ExprNode::Redo
+        | ExprNode::Retry => return true,
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
+            if unmovable_lvalue(target) {
+                return true;
+            }
+        }
+        ExprNode::MultiAssign { targets, .. } => {
+            if targets.iter().any(unmovable_lvalue) {
+                return true;
+            }
+        }
+        ExprNode::Defined { operand } => return unmovable_lambda_body(operand),
+        _ => {}
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || unmovable_lambda_body(c));
+    found
+}
+
+/// Whether `e` reads, writes, or binds `target` in the enclosing scope
+/// (including inside `defined?(…)`, `rescue => name`, `Let`, and pattern
+/// bindings), respecting shadowing only inside inner lambdas whose own
+/// parameters or block locals declare `target`.
+fn references_var(e: &crate::expr::Expr, target: &Symbol) -> bool {
+    use crate::expr::{ExprNode, LValue, MatchPattern, Pattern};
+    fn lvalue_binds(lv: &LValue, target: &Symbol) -> bool {
+        match lv {
+            LValue::Var { name, .. } => name == target,
+            LValue::Ivar { .. }
+            | LValue::Attr { .. }
+            | LValue::Index { .. }
+            | LValue::Const { .. } => false,
+        }
+    }
+    fn pattern_binds(p: &Pattern, target: &Symbol) -> bool {
+        match p {
+            Pattern::Bind { name } => name == target,
+            Pattern::Array { elems, rest } => {
+                rest.as_ref() == Some(target) || elems.iter().any(|e| pattern_binds(e, target))
+            }
+            Pattern::Record { fields, .. } => fields.iter().any(|(_, p)| pattern_binds(p, target)),
+            Pattern::Wildcard | Pattern::Lit { .. } | Pattern::Expr { .. } => false,
+        }
+    }
+    fn match_pattern_binds(p: &MatchPattern, target: &Symbol) -> bool {
+        let mut names = Vec::new();
+        p.bound_names(&mut names);
+        names.contains(target)
+    }
+    match &*e.node {
+        ExprNode::Var { name, .. } if name == target => return true,
+        ExprNode::Let { name, .. } if name == target => return true,
+        ExprNode::Assign { target: lv, .. } | ExprNode::OpAssign { target: lv, .. }
+            if lvalue_binds(lv, target) =>
+        {
+            return true;
+        }
+        ExprNode::MultiAssign { targets, .. }
+            if targets.iter().any(|lv| lvalue_binds(lv, target)) =>
+        {
+            return true;
+        }
+        ExprNode::BeginRescue { rescues, .. }
+            if rescues.iter().any(|r| r.binding.as_ref() == Some(target)) =>
+        {
+            return true;
+        }
+        ExprNode::Case { arms, .. }
+            if arms.iter().any(|arm| pattern_binds(&arm.pattern, target)) =>
+        {
+            return true;
+        }
+        ExprNode::CaseMatch { arms, .. }
+            if arms.iter().any(|arm| match_pattern_binds(&arm.pattern, target)) =>
+        {
+            return true;
+        }
+        ExprNode::MatchPredicate { pattern, .. } | ExprNode::MatchRequired { pattern, .. }
+            if match_pattern_binds(pattern, target) =>
+        {
+            return true;
+        }
+        ExprNode::Defined { operand } => return references_var(operand, target),
+        ExprNode::Lambda {
+            params,
+            rest_param,
+            extra_params,
+            block_param,
+            block_locals,
+            ..
+        } if params.contains(target)
+            || rest_param.as_ref() == Some(target)
+            || block_param.as_ref() == Some(target)
+            || block_locals.contains(target)
+            || extra_params.iter().any(|p| p.name == *target) =>
+        {
+            // Defaults of earlier optional/keyword parameters still evaluate in
+            // the enclosing scope when a later parameter shadows `target`
+            // (e.g. `->(x = args, *args) { x }`).
+            return !params.contains(target)
+                && extra_params
+                    .iter()
+                    .take_while(|p| p.name != *target)
+                    .any(|p| p.default.as_ref().is_some_and(|d| references_var(d, target)));
+        }
+        _ => {}
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || references_var(c, target));
+    found
+}
+
+/// Whether `e` calls a method without a receiver, binds a method on implicit
+/// `self`, or reads `self` (including inside `defined?(…)`).
 fn reads_implicit_self(e: &crate::expr::Expr) -> bool {
     use crate::expr::ExprNode;
-    if matches!(&*e.node, ExprNode::SelfRef | ExprNode::Send { recv: None, .. }) {
-        return true;
+    match &*e.node {
+        ExprNode::SelfRef
+        | ExprNode::Send { recv: None, .. }
+        | ExprNode::MethodRef { recv: None, .. } => return true,
+        ExprNode::Defined { operand } => return reads_implicit_self(operand),
+        _ => {}
     }
     let mut found = false;
     e.node.for_each_child(&mut |c| found = found || reads_implicit_self(c));

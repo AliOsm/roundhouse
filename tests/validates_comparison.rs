@@ -73,3 +73,77 @@ fn a_comparison_reads_its_bounds_on_the_record_on_spinel() {
     run.assert_passes();
     assert!(run.stdout.contains("comparison passed"), "{}", run.stdout);
 }
+
+const REST_BOUND_COLUMNS: &str = "create_table \"articles\", force: :cascade do |t|\n    t.integer \"num_const\"\n    t.integer \"num_rec\"\n    t.integer \"cmp_const\"\n    t.integer \"cmp_rec\"";
+
+const REST_BOUND_MODEL: &str = r#"class Article < ApplicationRecord
+  has_many :comments, dependent: :destroy
+  validates :num_const, numericality: { greater_than: ->(*) { 5 } }, allow_nil: true
+  validates :num_rec, numericality: { greater_than: ->(r, *) { r.lo } }, allow_nil: true
+  validates :cmp_const, comparison: { greater_than: ->(*) { 5 } }, allow_nil: true
+  validates :cmp_rec, comparison: { greater_than: ->(r, *) { r.lo } }, allow_nil: true
+
+  def lo
+    10
+  end
+"#;
+
+fn rest_bound_app() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit("db/schema.rb", "create_table \"articles\", force: :cascade do |t|", REST_BOUND_COLUMNS)
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n",
+            REST_BOUND_MODEL,
+        )
+}
+
+#[test]
+fn numericality_and_comparison_bounds_accept_unused_rest_params_on_ruby() {
+    let warnings = rest_bound_app().ingest_warnings();
+    assert!(
+        !warnings.iter().any(|w| w.contains("numericality:") || w.contains("comparison:")),
+        "{warnings:#?}"
+    );
+    let run = rest_bound_app().run_ruby(
+        r##"
+Db.configure(":memory:")
+Schema.statements.each { |sql| Db.exec(sql) }
+def check(label, got, want)
+  raise "#{label}: #{got.inspect} (want #{want.inspect})" unless got == want
+end
+base = { title: "Bounds", body: "A body long enough to validate." }
+
+check("num ->(*) ok", Article.new(**base, num_const: 6).valid?, true)
+check("num ->(*) bad", Article.new(**base, num_const: 5).valid?, false)
+check("num ->(r, *) ok", Article.new(**base, num_rec: 11).valid?, true)
+check("num ->(r, *) bad", Article.new(**base, num_rec: 10).valid?, false)
+
+check("cmp ->(*) ok", Article.new(**base, cmp_const: 6).valid?, true)
+check("cmp ->(*) bad", Article.new(**base, cmp_const: 5).valid?, false)
+check("cmp ->(r, *) ok", Article.new(**base, cmp_rec: 11).valid?, true)
+check("cmp ->(r, *) bad", Article.new(**base, cmp_rec: 10).valid?, false)
+puts "rest bounds passed"
+"##,
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("rest bounds passed"), "{}", run.stdout);
+}
+
+#[test]
+fn numericality_and_comparison_rest_bounds_reading_implicit_self_stay_gaps() {
+    let overlay = emit_and_run::real_blog()
+        .edit(
+            "db/schema.rb",
+            "create_table \"articles\", force: :cascade do |t|",
+            "create_table \"articles\", force: :cascade do |t|\n    t.integer \"num_gap\"\n    t.integer \"cmp_gap\"",
+        )
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n",
+            "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n  def self.lo = 10\n  validates :num_gap, numericality: { greater_than: ->(*) { lo } }, allow_nil: true\n  validates :cmp_gap, comparison: { greater_than: ->(*) { lo } }, allow_nil: true\n",
+        );
+    let warnings = overlay.ingest_warnings();
+    assert!(warnings.iter().any(|w| w.contains("numericality: greater_than")), "{warnings:#?}");
+    assert!(warnings.iter().any(|w| w.contains("comparison: greater_than")), "{warnings:#?}");
+}

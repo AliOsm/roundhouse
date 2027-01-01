@@ -15,7 +15,7 @@
 #[allow(dead_code)]
 mod emit_and_run;
 
-const COLUMNS: &str = "create_table \"articles\", force: :cascade do |t|\n    t.string \"type\"\n    t.string \"category\"\n    t.string \"tone\"\n    t.string \"mood\"\n    t.string \"word\"\n    t.string \"code\"";
+const COLUMNS: &str = "create_table \"articles\", force: :cascade do |t|\n    t.string \"type\"\n    t.string \"category\"\n    t.string \"tone\"\n    t.string \"mood\"\n    t.string \"word\"\n    t.string \"code\"\n    t.string \"region\"";
 
 const MODEL: &str = r#"class Article < ApplicationRecord
   has_many :comments, dependent: :destroy
@@ -27,6 +27,7 @@ const MODEL: &str = r#"class Article < ApplicationRecord
   validates :mood, inclusion: { in: :allowed_moods }
   validates :word, exclusion: { in: ->(record) { record.reserved_words } }
   validates :code, inclusion: { in: ->(a) { a.no_codes } }, if: -> { code == "check" }
+  validates :region, inclusion: { in: ->(*) { %w(us eu) } }, allow_nil: true
 
   def allowed_moods
     %w(happy)
@@ -95,6 +96,11 @@ class ArticleInclusionCallableTest < ActiveSupport::TestCase
   test "a nil set raises as Rails does" do
     assert_raises(NoMethodError) { article(code: "check").valid? }
   end
+
+  test "an unused rest parameter lambda lowers cleanly" do
+    assert article(region: "us").valid?
+    assert_not article(region: "jp").valid?
+  end
 end
 "#;
 
@@ -124,6 +130,8 @@ rescue NoMethodError
   "NoMethodError"
 end
 check("nil set", raised, "NoMethodError")
+check("unused rest accepts", Article.new(**valid, region: "us").valid?, true)
+check("unused rest rejects", Article.new(**valid, region: "jp").valid?, false)
 puts "callable in: passed"
 "##;
 
@@ -347,4 +355,212 @@ fn a_set_computed_from_constants_is_asked_on_spinel() {
     let run = computed_app().run_spinel_with_db(COMPUTED_SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("computed in: passed"), "{}", run.stdout);
+}
+
+// Unused rest parameters (`->(*)`, `->(*_)`, `->(r, *)`, `lambda { |*| … }`,
+// `proc { |*_| … }`, `Proc.new { |*_| … }`): Rails' `Clusivity` calls them
+// with the record (arity < 0, keeping class-body `self`), so they lower when
+// the rest parameter is unused, there are no post-rest parameters, and the
+// body neither reads implicit `self` nor contains unmovable ivars/jumps.
+const LOCALE_PREF_MODEL: &str = r#"class LocalePreference
+  include ActiveModel::API
+  attr_accessor :locale
+
+  validates :locale, inclusion: { in: ->(*) { I18n.available_locales.map(&:to_s) } }, allow_blank: true
+end
+"#;
+
+fn locale_rest_app() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .write("config/locales/en.yml", "en:\n  hello: \"Hello\"\n")
+        .write("config/locales/pl.yml", "pl:\n  hello: \"Czesc\"\n")
+        .edit(
+            "config/application.rb",
+            "    # config.time_zone",
+            "    config.i18n.available_locales = %i[en pl]\n    config.i18n.default_locale = :en\n    # config.time_zone",
+        )
+        .edit(
+            "db/schema.rb",
+            "create_table \"articles\", force: :cascade do |t|",
+            "create_table \"articles\", force: :cascade do |t|\n    t.string \"locale\"",
+        )
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n",
+            "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n  validates :locale, inclusion: { in: ->(*) { I18n.available_locales.map(&:to_s) } }, allow_blank: true\n",
+        )
+        .write("app/models/locale_preference.rb", LOCALE_PREF_MODEL)
+}
+
+#[test]
+fn unused_rest_param_with_available_locales_validates_active_model_and_active_record() {
+    let warnings = locale_rest_app().ingest_warnings();
+    assert!(
+        !warnings.iter().any(|w| w.contains("inclusion: in") || w.contains("validates :locale")),
+        "{warnings:#?}"
+    );
+    let run = locale_rest_app().run_ruby(
+        r##"
+Db.configure(":memory:")
+Schema.statements.each { |sql| Db.exec(sql) }
+def check(label, got, want)
+  raise "#{label}: #{got.inspect} (want #{want.inspect})" unless got == want
+end
+base = { title: "Locale", body: "A body long enough to validate." }
+
+check("AR valid en", Article.new(**base, locale: "en").valid?, true)
+check("AR valid pl", Article.new(**base, locale: "pl").valid?, true)
+ar_bad = Article.new(**base, locale: "fr")
+check("AR invalid", ar_bad.valid?, false)
+check("AR message", ar_bad.errors.full_messages, ["Locale is not included in the list"])
+check("AR blank empty", Article.new(**base, locale: "").valid?, true)
+check("AR blank spaces", Article.new(**base, locale: "   ").valid?, true)
+check("AR blank nil", Article.new(**base, locale: nil).valid?, true)
+
+check("AM valid en", LocalePreference.new(locale: "en").valid?, true)
+check("AM valid pl", LocalePreference.new(locale: "pl").valid?, true)
+am_bad = LocalePreference.new(locale: "fr")
+check("AM invalid", am_bad.valid?, false)
+check("AM message", am_bad.errors.full_messages, ["Locale is not included in the list"])
+check("AM blank empty", LocalePreference.new(locale: "").valid?, true)
+check("AM blank spaces", LocalePreference.new(locale: "   ").valid?, true)
+check("AM blank nil", LocalePreference.new(locale: nil).valid?, true)
+puts "locale rest passed"
+"##,
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("locale rest passed"), "{}", run.stdout);
+}
+
+const REST_SHAPES_COLUMNS: &str = "create_table \"articles\", force: :cascade do |t|\n    t.string \"named_rest\"\n    t.string \"excluded_word\"\n    t.string \"record_rest\"\n    t.string \"lam_rest\"\n    t.string \"proc_rest\"\n    t.string \"proc_new_rest\"\n    t.string \"shadowed_rest\"";
+
+const REST_SHAPES_MODEL: &str = r#"class Article < ApplicationRecord
+  has_many :comments, dependent: :destroy
+  validates :named_rest, inclusion: { in: ->(*_) { %w[a b] } }, allow_nil: true
+  validates :excluded_word, exclusion: { in: ->(*) { %w[admin root] } }, allow_nil: true
+  validates :record_rest, inclusion: { in: ->(r, *) { r.allowed_moods } }, allow_nil: true
+  validates :lam_rest, inclusion: { in: lambda { |*| %w[x y] } }, allow_nil: true
+  validates :proc_rest, inclusion: { in: proc { |*_| %w[p q] } }, allow_nil: true
+  validates :proc_new_rest, inclusion: { in: Proc.new { |*_| %w[m n] } }, allow_nil: true
+  validates :shadowed_rest, inclusion: { in: ->(*_) { %w[a b].map { |_| _.upcase } } }, allow_nil: true
+
+  def allowed_moods
+    %w[happy calm]
+  end
+"#;
+
+fn rest_shapes_app() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit("db/schema.rb", "create_table \"articles\", force: :cascade do |t|", REST_SHAPES_COLUMNS)
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n",
+            REST_SHAPES_MODEL,
+        )
+}
+
+#[test]
+fn unused_rest_param_callable_shapes_validate_on_ruby() {
+    let warnings = rest_shapes_app().ingest_warnings();
+    assert!(
+        !warnings.iter().any(|w| w.contains("inclusion: in") || w.contains("exclusion: in")),
+        "{warnings:#?}"
+    );
+    let run = rest_shapes_app().run_ruby(
+        r##"
+Db.configure(":memory:")
+Schema.statements.each { |sql| Db.exec(sql) }
+def check(label, got, want)
+  raise "#{label}: #{got.inspect} (want #{want.inspect})" unless got == want
+end
+base = { title: "Rest", body: "A body long enough to validate." }
+check("named rest ok", Article.new(**base, named_rest: "a").valid?, true)
+check("named rest bad", Article.new(**base, named_rest: "z").valid?, false)
+check("exclusion rest ok", Article.new(**base, excluded_word: "member").valid?, true)
+check("exclusion rest bad", Article.new(**base, excluded_word: "admin").valid?, false)
+check("record + rest ok", Article.new(**base, record_rest: "happy").valid?, true)
+check("record + rest bad", Article.new(**base, record_rest: "sad").valid?, false)
+check("lambda rest ok", Article.new(**base, lam_rest: "x").valid?, true)
+check("lambda rest bad", Article.new(**base, lam_rest: "z").valid?, false)
+check("proc named rest ok", Article.new(**base, proc_rest: "p").valid?, true)
+check("proc named rest bad", Article.new(**base, proc_rest: "z").valid?, false)
+check("Proc.new named rest ok", Article.new(**base, proc_new_rest: "m").valid?, true)
+check("Proc.new named rest bad", Article.new(**base, proc_new_rest: "z").valid?, false)
+check("inner lambda shadows _ ok", Article.new(**base, shadowed_rest: "A").valid?, true)
+check("inner lambda shadows _ bad", Article.new(**base, shadowed_rest: "a").valid?, false)
+puts "rest shapes passed"
+"##,
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("rest shapes passed"), "{}", run.stdout);
+}
+
+#[test]
+fn disallowed_rest_param_callables_stay_reported_as_gaps() {
+    let cases = [
+        ("two_required", "validates :mood, inclusion: { in: ->(a, b, *) { %w[a b] } }"),
+        ("reads_rest", "validates :mood, inclusion: { in: ->(*args) { args.first.allowed_moods } }"),
+        ("writes_rest", "validates :mood, inclusion: { in: ->(*args) { args = 1; %w[a b] } }"),
+        ("op_assign_rest", "validates :mood, inclusion: { in: ->(*args) { args ||= []; %w[a b] } }"),
+        ("rescue_binds_rest", "validates :mood, inclusion: { in: ->(*args) { begin; %w[a b]; rescue => args; []; end } }"),
+        ("defined_reads_rest", "validates :mood, inclusion: { in: ->(*args) { defined?(args.first) ? %w[a b] : [] } }"),
+        ("pattern_binds_rest", "validates :mood, inclusion: { in: ->(*args) { case [1]; in *args; %w[a b]; end } }"),
+        ("default_reads_outer_rest", "validates :mood, inclusion: { in: ->(*args) { ->(x = args, *args) { x }.call } }"),
+        ("post_param", "validates :mood, inclusion: { in: ->(*, last) { %w[a b] } }"),
+        ("destructured_post_param", "validates :mood, inclusion: { in: ->(*, (a, b)) { %w[a b] } }"),
+        ("proc_destructured_post_param", "validates :mood, inclusion: { in: proc { |*, (a, b)| %w[a b] } }"),
+        ("implicit_self", "validates :mood, inclusion: { in: ->(*) { allowed_moods } }"),
+        ("defined_implicit_self", "validates :mood, inclusion: { in: ->(*) { defined?(allowed_moods.first) ? %w[a b] : [] } }"),
+        ("method_ref_implicit_self", "validates :mood, inclusion: { in: ->(*) { %w[a b].select(&method(:ok?)) } }"),
+        ("ivar_read", "validates :mood, inclusion: { in: ->(*) { @cached } }"),
+        ("ivar_op_assign", "validates :mood, inclusion: { in: ->(*) { @cached ||= %w[a b] } }"),
+        ("ivar_multi_assign", "validates :mood, inclusion: { in: ->(*) { @a, @b = [1, 2]; %w[a b] } }"),
+        ("return_jump", "validates :mood, inclusion: { in: ->(*) { return %w[a b] } }"),
+        ("super_call", "validates :mood, inclusion: { in: ->(*) { super() } }"),
+        ("yield_call", "validates :mood, inclusion: { in: ->(*) { yield } }"),
+    ];
+    for (label, rule) in cases {
+        let model = format!(
+            "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n  def self.allowed_moods = %w[a b]\n  def self.ok?(v) = !v.nil?\n  {rule}\n"
+        );
+        let warnings = emit_and_run::real_blog()
+            .edit("db/schema.rb", "create_table \"articles\", force: :cascade do |t|", "create_table \"articles\", force: :cascade do |t|\n    t.string \"mood\"")
+            .edit("app/models/article.rb", "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n", &model)
+            .ingest_warnings();
+        assert!(
+            warnings.iter().any(|w| w.contains("inclusion: in")),
+            "{label}: expected `inclusion: in` gap warning, got {warnings:#?}"
+        );
+    }
+}
+
+#[test]
+fn unused_rest_param_emits_cleanly_on_strict_target() {
+    let overlay = || {
+        emit_and_run::real_blog()
+            .edit(
+                "db/schema.rb",
+                "create_table \"articles\", force: :cascade do |t|",
+                "create_table \"articles\", force: :cascade do |t|\n    t.string \"locale\"",
+            )
+            .edit(
+                "app/models/article.rb",
+                "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n",
+                "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n  validates :locale, inclusion: { in: ->(*) { %w[en ar] } }\n",
+            )
+    };
+    let ingest_warnings = overlay().ingest_warnings();
+    assert!(
+        !ingest_warnings.iter().any(|w| w.contains("validates :locale") || w.contains("inclusion: in")),
+        "{ingest_warnings:#?}"
+    );
+    let (_emitted, errors) = overlay().emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let emit_warnings: Vec<String> = overlay()
+        .emit_warnings(roundhouse::project::BuildTarget::Rust)
+        .into_iter()
+        .map(|d| d.message)
+        .filter(|m| m.starts_with("validates :"))
+        .collect();
+    assert!(emit_warnings.is_empty(), "{emit_warnings:#?}");
 }
