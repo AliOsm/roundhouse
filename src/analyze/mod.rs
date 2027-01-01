@@ -18429,11 +18429,12 @@ fn answers_open_call(
 ) -> bool {
     if let Some(open_ivars) = ivars
         && let Some(sides) = number_operands(value)
-    {
-        return sides.into_iter().any(|side| {
+        && sides.into_iter().any(|side| {
             matches!(&*side.node, ExprNode::Ivar { name } if m.receiver == crate::dialect::MethodReceiver::Instance && open_ivars.contains(&(owner.clone(), name.clone())))
                 || answers_open_call(side, owner, m, open, ivars, read)
-        });
+        })
+    {
+        return true;
     }
     let mut any = |values: Vec<&Expr>| values.into_iter().any(|v| answers_open_call(v, owner, m, open, ivars, read));
     match &*value.node {

@@ -127,3 +127,13 @@ end
         ],
     );
 }
+
+/// An operator the app's own class defines is a call to that method, whatever its operands are.
+#[test]
+fn an_apps_own_operator_widens_its_caller() {
+    let app = emit_and_run::real_blog().write(
+        "app/models/number_box.rb",
+        "class NumberBox\n  def +(other) = 2 * other\n  def total = NumberBox.new + 0\n  def given(json) = NumberBox.new + json[\"n\"]\nend\n",
+    );
+    assert_lines(app, "app/models/number_box.rbs", &["def +: (untyped other) -> untyped", "def total: () -> untyped"]);
+}
