@@ -3,19 +3,19 @@
 //! Keep the anonymous contract intact instead of synthesizing capturable locals.
 //!
 //! ONE NARROW EXCEPTION, for the anonymous positional rest `def f(*)`: when
-//! the body never forwards it (no bare `*` splat anywhere in the def), the
-//! rest is unreachable from the body, so binding it to a generated name
-//! that the source does not use (checked like the multi-write temps)
-//! changes nothing a program can observe but its arity, which it keeps.
-//! campfire's `ApplicationHelper#token_tag(*)` is that shape. In a model or
-//! controller method a body that forwards (`foo(*)`) still reports
-//! `AnonymousRest`: the ingest would turn that bare splat into `*nil`.
+//! neither its optional keyword defaults nor its body forward it (no bare `*`
+//! splat anywhere in them), the rest is unreachable from the body, so binding
+//! it to a generated name that the source does not use (checked like the
+//! multi-write temps) changes nothing a program can observe but its arity,
+//! which it keeps. campfire's `ApplicationHelper#token_tag(*)` is that shape.
 //!
-//! A LIBRARY method that forwards it (`def deserialize(*, **, &)` calling
-//! `other.deserialize(*, **, &)`) takes the same generated name
-//! (`Formals::forwarded_rest_name`), and the bare `*` splats in its body
-//! read that name (`ingest::expr::with_anonymous_rest`): `def f(*r)` /
-//! `g(*r)` binds and passes on exactly what `def f(*)` / `g(*)` do.
+//! A library, model, or controller method that forwards it (`def
+//! deserialize(*, **, &)` calling `other.deserialize(*, **, &)`, or a keyword
+//! default like `def f(*, k: [*])`) takes the same generated name
+//! (`Formals::forwarded_rest_name`), and bare `*` splats in its optional
+//! keyword defaults and body read that name (`ingest::expr::with_anonymous_rest`):
+//! `def f(*r)` / `g(*r)` binds and passes on exactly what `def f(*)` / `g(*)`
+//! do. `runtime_src` still keeps `AnonymousRest` unsupported.
 
 use super::{IngestError, IngestResult};
 use crate::dialect::UnsupportedFormal;
@@ -33,7 +33,7 @@ pub(crate) struct Formals {
     /// module doc); `None` when there is no such rest.
     pub anonymous_rest_name: Option<crate::ident::Symbol>,
     /// The generated name a FORWARDED anonymous `*` binds to (see the
-    /// module doc); only the library method ingest consumes it.
+    /// module doc); library, model, and controller ingesters consume it.
     pub forwarded_rest_name: Option<crate::ident::Symbol>,
 }
 
@@ -97,7 +97,12 @@ pub(crate) fn parse(def: &ruby_prism::DefNode<'_>) -> Formals {
         p.as_rest_parameter_node()
             .is_some_and(|p| p.name().is_none())
     });
-    let forwarded = anonymous_rest && def.body().is_some_and(|b| forwards_anonymous_rest(&b));
+    let forwarded_in_kw_defaults = pn.keywords().iter().any(|kw| {
+        kw.as_optional_keyword_parameter_node()
+            .is_some_and(|okw| forwards_anonymous_rest(&okw.value()))
+    });
+    let forwarded = anonymous_rest
+        && (forwarded_in_kw_defaults || def.body().is_some_and(|b| forwards_anonymous_rest(&b)));
     let has_non_simple_positional = pn
         .requireds()
         .iter()
@@ -112,13 +117,13 @@ pub(crate) fn parse(def: &ruby_prism::DefNode<'_>) -> Formals {
                 .any(|p| p.as_required_parameter_node().is_none() && p.as_multi_target_node().is_none()))
     {
         Some(UnsupportedFormal::Destructured)
-    } else if forwarded {
-        Some(UnsupportedFormal::AnonymousRest)
     } else if pn
         .keyword_rest()
         .is_some_and(|p| p.as_no_keywords_parameter_node().is_some())
     {
         Some(UnsupportedFormal::NoKeywords)
+    } else if forwarded {
+        Some(UnsupportedFormal::AnonymousRest)
     } else {
         None
     };
