@@ -4341,6 +4341,10 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (None, "URI") if admitted => Some("Kernel#URI"),
                 // Lowering's spelling of an admitted `Pathname(path)`.
                 (Some(_), "new") if admitted => Some("Kernel#Pathname"),
+                // runtime/spinel/active_job_enqueue.rb, which only the ruby family and spinel load.
+                (Some(r), "perform_all_later") if matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).eq(["ActiveJob"])) => {
+                    Some("ActiveJob.perform_all_later")
+                }
                 (None, "throw") if kernel.contains(&"throw") => Some("Kernel#throw"),
                 (None, "catch") if kernel.contains(&"catch") => Some("Kernel#catch"),
                 (_, name @ ("update_attribute" | "update_attribute!")) if kernel.contains(&name) => Some("ActiveRecord::Base#update_attribute"),

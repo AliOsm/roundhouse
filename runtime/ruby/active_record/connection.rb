@@ -3398,12 +3398,26 @@ module ActiveRecord
       true
     end
 
+    # `touch(*names, time:)`: each column and `updated_at`, at one time; nil is now.
+    def touch_at(names, time)
+      _raise_readonly_record_error if readonly?
+      stamp = time.nil? ? ActiveSupport.db_now : time
+      columns = names.flatten.map { |name| name.to_s }
+      columns.each { |name| self[name] = stamp }
+      @__touch_time = time
+      touch_written(columns)
+    ensure
+      @__touch_time = nil
+    end
+
     # Not every pending column: `names` and `updated_at` alone, as Rails' touch writes. Another change stays pending.
     def touch_written(names)
       _raise_readonly_record_error if readonly?
       self.class.transaction do
         _enlist_direct_write
         fill_timestamps(false)
+        at = @__touch_time
+        self[:updated_at] = at if !at.nil? && self.class.schema_columns.include?(:updated_at)
         lock = self.class._lock_column
         written = names.map { |name| self.class._resolve_attribute_alias(name) }
         written.push("updated_at") if self.class.schema_columns.include?(:updated_at) && !written.include?("updated_at")

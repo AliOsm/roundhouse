@@ -22890,6 +22890,10 @@ mod propshaft_tags_app;
 mod propshaft_tags;
 #[path = "support/solid_cache_app.rs"]
 mod solid_cache_app;
+#[path = "support/bulk_jobs_and_touch.rs"]
+mod bulk_jobs_and_touch_app;
+#[path = "emit_and_run/bulk_jobs_and_touch.rs"]
+mod bulk_jobs_and_touch;
 #[path = "emit_and_run/solid_cache.rs"]
 mod solid_cache;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
