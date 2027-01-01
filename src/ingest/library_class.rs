@@ -4154,6 +4154,9 @@ fn is_order_safe_value(e: &Expr) -> bool {
             closes_over_nothing(block)
         }
         ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef => false,
+        // `defined?` observes whether its operand exists at this point. Its operand is syntax,
+        // so the generic child traversal does not visit it.
+        ExprNode::Defined { operand } => is_order_safe_value(operand),
         ExprNode::Send { recv: None, .. } => false,
         ExprNode::Send { block: Some(_), .. } => false,
         _ => {

@@ -2684,6 +2684,34 @@ fn native_classvar_initialization_uses_owned_initializer_ir() {
     }
 }
 
+#[test]
+fn native_classvar_initialization_rejects_order_dependent_defined_constants() {
+    for kind in ["class", "module"] {
+        for value in [
+            r#"defined?(@@size) ? "set" : "unset""#,
+            "defined?(@@size)",
+            "[defined?(@@size)]",
+        ] {
+            for source in [
+                format!("{kind} Guarded; @@size = 3; AFTER = {value}; end"),
+                format!("{kind} Guarded; AFTER = {value}; @@size = 3; end"),
+            ] {
+                let err = roundhouse::ingest::ingest_library_classes(source.as_bytes(), "guarded.rb")
+                    .expect_err("defined? must preserve the order relative to class-variable writes");
+                assert!(err.to_string().contains("requires source ordering"), "{source}: {err}");
+            }
+        }
+        let source = format!(
+            "{kind} Guarded; @@size = 3; AFTER = 1; DEFERRED = -> {{ defined?(@@size) }}; end"
+        );
+        roundhouse::ingest::ingest_library_classes(source.as_bytes(), "guarded.rb")
+            .expect("constants that do not immediately query class variables remain accepted");
+        let source = format!("{kind} Guarded; AFTER = defined?(@@size); end");
+        roundhouse::ingest::ingest_library_classes(source.as_bytes(), "guarded.rb")
+            .expect("defined? without a neighboring class-variable write remains accepted");
+    }
+}
+
 /// simple_form's module body: ActiveSupport::Autoload's `autoload :X` and `eager_autoload do … end`, class variables
 /// written a block that closes over nothing, and a call of the module's own class method at its end, which the
 /// emitter replays in source order. A block that reads a local of the class body is not carried.
