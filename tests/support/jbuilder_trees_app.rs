@@ -34,6 +34,8 @@ pub const TEMPLATES: &[(&str, &str, &str)] = &[
     ("in_order", "json.one @comments.shift, partial: \"comment\", as: :comment, loud: @comments.shift.content\n", r#"{"one":{"content":"hello","loud":"world"}}"#),
     ("shared_list", "json.array! @comments, partial: \"seen\", as: :comment, seen: []\n", r#"[{"seen":1},{"seen":2}]"#),
     ("cached", "json.cache_if! @comments.size > 1, \"key\", expires_in: 60 do\n  json.a 1\nend\njson.b 2\n", r#"{"a":1,"b":2}"#),
+    ("same_name", "json.data do |json|\n  json.array!(@comments) do |comment|\n    json.extract! comment, :id\n    json.more do |json|\n      json.text comment.content\n    end\n  end\nend\njson.hasNext false\n", r#"{"data":[{"id":1,"more":{"text":"hello"}},{"id":2,"more":{"text":"world"}}],"hasNext":false}"#),
+    ("own_name", "json.data do |inner|\n  inner.a 1\n  json.b 2\n  inner.list do |more|\n    more.child! { |one| one.c 3 }\n    more.child! { json.c [4, 5].map { |one| one + 1 } }\n  end\nend\njson.set!(\"k\") { |k| k.d 4 }\n", r#"{"data":{"a":1,"b":2,"list":[{"c":3},{"c":[5,6]}]},"k":{"d":4}}"#),
     ("time", "json.at Time.utc(2018, 5, 13, 11, 51, 0)\n", r#"{"at":"2018-05-13T11:51:00.000Z"}"#),
 ];
 

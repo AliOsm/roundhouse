@@ -31,7 +31,8 @@ const DEFAULTS: &[(&str, Fact)] = &[
     ("readonly", Fact::Bool(false)),
     ("select_sql", Fact::Nil),
     ("from", Fact::Nil),
-    ("offset", Fact::Nil),
+    ("distinct", Fact::Bool(false)),
+    ("groups", Fact::EmptyList),
     ("inverse_owner", Fact::Nil),
     ("inverse_name", Fact::Nil),
     ("lock_clause", Fact::EmptyString),
@@ -43,8 +44,29 @@ fn invariant(name: &str) -> Option<Fact> {
     DEFAULTS.iter().find(|(field, _)| *field == name).map(|(_, fact)| *fact)
 }
 
+// In the integer overload the result of sql_limit(n) is n itself.
+fn integer_limit(e: &mut Expr, param: &crate::Symbol) {
+    if let N::Send { recv, method, args, block: None, .. } = &*e.node
+        && recv.as_ref().is_none_or(|r| matches!(&*r.node, N::SelfRef))
+        && method.as_str() == "sql_limit"
+        && let [n] = args.as_slice()
+        && matches!(&*n.node, N::Var {name,..} if name == param)
+    {
+        *e = n.clone();
+    } else {
+        e.node.for_each_child_mut(&mut |c| integer_limit(c, param));
+    }
+}
+
 fn input(e: &Expr) -> Option<Fact> {
     match &*e.node {
+        N::Send { recv, method, args, block: None, .. }
+            if method.as_str() == "block_given?"
+                && args.is_empty()
+                && recv.as_ref().is_none_or(|r| matches!(&*r.node, N::SelfRef)) =>
+        {
+            Some(Fact::Bool(false))
+        }
         N::Ivar { name } => invariant(name.as_str()),
         N::Const { path }
             if matches!(path.as_slice(), [name]
@@ -68,9 +90,23 @@ fn visit(e: &Expr, f: &mut impl FnMut(&Expr)) {
     e.node.for_each_child(&mut |c| visit(c, f));
 }
 
-fn check_inputs(relation: &LibraryClass) -> Result<(), String> {
-    let mut pending: std::collections::BTreeSet<_> = DEFAULTS.iter().map(|(name, _)| *name).collect();
+fn fixed_read(e: &Expr) -> Option<Fact> {
+    match &*e.node {
+        N::Ivar { name } if name.as_str() == "offset" => Some(Fact::Nil),
+        _ => input(e),
+    }
+}
+
+fn check_inputs(relation: &LibraryClass, window: bool) -> Result<(), String> {
+    let invariant = |name: &str| {
+        if !window && name == "offset" { Some(Fact::Nil) } else { invariant(name) }
+    };
+    let mut pending: std::collections::BTreeSet<_> =
+        DEFAULTS.iter().map(|(name, _)| *name).collect();
     pending.insert("model");
+    if !window {
+        pending.insert("offset");
+    }
     let mut lists = false;
     for m in relation.methods() {
         let init = m.name.as_str() == "initialize";
@@ -103,12 +139,16 @@ fn check_inputs(relation: &LibraryClass) -> Result<(), String> {
                     continue;
                 };
                 let valid = match (invariant(name.as_str()), &*value.node) {
-                    (Some(Fact::EmptyList), N::Array { elements, .. }) => !init && elements.is_empty(),
+                    (Some(Fact::EmptyList), N::Array { elements, .. }) => {
+                        !init && elements.is_empty()
+                    }
                     (Some(Fact::EmptyString), N::Lit { value: Literal::Str { value } }) => {
                         init && value.is_empty()
                     }
                     (Some(Fact::Nil), N::Lit { value: Literal::Nil }) => init,
-                    (Some(Fact::Bool(false)), N::Lit { value: Literal::Bool { value: false } }) => init,
+                    (Some(Fact::Bool(false)), N::Lit { value: Literal::Bool { value: false } }) => {
+                        init
+                    }
                     (None, N::Var { name: arg, .. }) if name.as_str() == "model" => {
                         init && i == 0 && m.params.first().is_some_and(|p| p.name == *arg)
                     }
@@ -132,6 +172,10 @@ fn check_inputs(relation: &LibraryClass) -> Result<(), String> {
 }
 
 fn specialize(m: &mut MethodDef) -> Result<(), String> {
+    specialize_read(m, input)
+}
+
+fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Result<(), String> {
     // Element type facts require a read-only list of positional binds.
     // Unknown calls, aliases and mutations could invalidate that contract.
     if m.name.as_str() == "substitute_binds" {
@@ -151,11 +195,32 @@ fn specialize(m: &mut MethodDef) -> Result<(), String> {
             _ => {}
         });
         if references != reads || super::params_permit::assigns_local(&m.body, &binds.name) {
-            return Err("Relation#substitute_binds: expected read-only integer binds".into());
+            return Err("Relation#substitute_binds: expected read-only scalar binds".into());
         }
     }
     let mut facts = Facts::new(m, input);
     let mut removed = None;
+    match m.name.as_str() {
+        "exists?" => {
+            let [rest] = m.params.as_slice() else {
+                return Err("expected exists?(*conditions)".into());
+            };
+            if !rest.rest {
+                return Err("expected rest argument for exists?".into());
+            }
+            removed = Some(rest.name.clone());
+            facts.bind(&rest.name, Fact::EmptyList);
+            m.params.clear();
+            if let Some(Ty::Fn(f)) = &mut m.signature {
+                f.params.clear();
+            }
+        }
+        "limit!" | "last_n" => {
+            let name = &m.params[0].name;
+            integer_limit(&mut m.body, name);
+        }
+        _ => {}
+    }
     if m.name.as_str() == "initialize" {
         let Some(Ty::Fn(f)) = &mut m.signature else {
             return Err("untyped Relation#initialize".into());
@@ -192,15 +257,24 @@ fn specialize(m: &mut MethodDef) -> Result<(), String> {
         });
         exprs.push(tail);
     }
+    if matches!(m.name.as_str(), "count_rows" | "probe_existence") {
+        type_scalar_rows(&mut m.body, &mut None);
+    }
+    type_model_reads(&mut m.body);
     // A surviving read can indicate mutation, escape, a changed guard or
     // a widened argument type. Never emit a half-specialized method.
     let mut error = None;
     visit(&m.body, &mut |e| {
         let reason = match &*e.node {
-            N::Var { name, .. } if Some(name) == removed.as_ref() => {
-                "use of the removed constructor argument"
+            N::Var { name, .. } if Some(name) == removed.as_ref() => "use of a removed argument",
+            N::Ivar { name } if input(e).is_some() => name.as_str(),
+            N::Send { method, args, .. }
+                if m.name.as_str() == "value_predicate"
+                    && method.as_str() == "is_a?"
+                    && matches!(args.as_slice(),[class] if matches!(&*class.node,N::Const{path} if matches!(path.as_slice(),[name] if name.as_str()=="Array"))) =>
+            {
+                return;
             }
-            N::Ivar { name } if invariant(name.as_str()).is_some() => name.as_str(),
             N::Send { method, .. }
                 if matches!(
                     method.as_str(),
@@ -217,18 +291,43 @@ fn specialize(m: &mut MethodDef) -> Result<(), String> {
             }
             _ => return,
         };
-        error.get_or_insert_with(|| format!("Relation#{}: cannot specialize {reason} for this read", m.name));
+        error.get_or_insert_with(|| {
+            format!("Relation#{}: cannot specialize {reason} for this read", m.name)
+        });
     });
     if let Some(err) = error {
         return Err(err);
     }
-    type_model_reads(&mut m.body);
     Ok(())
+}
+
+// Only count and the existence probe ask the host for named scalar
+// rows. Their single result column is non-null and represented as text.
+fn type_scalar_rows(e: &mut Expr, local: &mut Option<crate::Symbol>) {
+    let rows = Ty::Array { elem: Ty::Hash { key: Ty::Str.into(), value: Ty::Str.into() }.into() };
+    e.node.for_each_child_mut(&mut |c| type_scalar_rows(c, local));
+    match &*e.node {
+        N::Send { method, .. } if method.as_str() == "select_rows" => e.ty = Some(rows),
+        N::Assign { target: LValue::Var { name, .. }, value }
+            if value.ty.as_ref() == Some(&rows) =>
+        {
+            *local = Some(name.clone());
+            e.ty = Some(rows);
+        }
+        N::Var { name, .. } if Some(name) == local.as_ref() => e.ty = Some(rows),
+        N::Send { recv: Some(r), method, .. } if method.as_str() == "[]" => match &r.ty {
+            Some(Ty::Array { elem }) => e.ty = Some((**elem).clone()),
+            Some(Ty::Hash { value, .. }) => e.ty = Some((**value).clone()),
+            _ => {}
+        },
+        _ => {}
+    }
 }
 
 // The descriptor is provided by the embedding application.
 fn type_model_reads(e: &mut Expr) {
     match &*e.node {
+        N::Ivar { name } if name.as_str() == "distinct" => *e = super::typing::lit_bool(false),
         N::Ivar { name } if name.as_str() == "table" => e.ty = Some(Ty::Str),
         N::Send { method, .. } if matches!(method.as_str(), "_table_sql" | "_columns_sql" | "primary_key") => {
             e.ty = Some(Ty::Str)
@@ -263,7 +362,7 @@ fn unused_default(e: &Expr, fields: &std::collections::BTreeSet<String>) -> bool
 }
 
 pub(crate) fn prepare_hash() -> Result<LibraryClass, String> {
-    let mut relation = prepare()?;
+    let mut relation = prepare_read(SOURCE, true)?;
     hash::extend(&mut relation, SOURCE)?;
     Ok(relation)
 }
@@ -273,19 +372,36 @@ pub(crate) fn prepare() -> Result<crate::dialect::LibraryClass, String> {
 }
 
 fn prepare_source(source: &str) -> Result<LibraryClass, String> {
+    prepare_read(source, false)
+}
+
+const WINDOW: &str = "
+    order_sql limit limit! offset offset! take second find_nth
+    last last_n loaded_tail reverse_order_term reverse_one_order_term
+    count count_rows capped_limit windowed_count bound_count_sql exists? probe_existence bound_exists_sql
+";
+
+fn prepare_read(source: &str, window: bool) -> Result<LibraryClass, String> {
+    let extra = if window { WINDOW } else { "" };
+    let methods = format!("{METHODS} {extra}");
     let sig = format!(
         "{}\n{CONTRACT}\n{}",
         include_str!("../../runtime/ruby/active_record/relation.rbs"),
         include_str!("../../runtime/contracts/active_record_read.rbs")
     );
+    let sig = if window {
+        format!("{sig}\n{}", include_str!("../../runtime/contracts/active_record_window.rbs"))
+    } else {
+        sig
+    };
     let mut relation =
         parse_library_with_rbs(source.as_bytes(), &sig, "runtime/ruby/active_record/relation.rb")?
             .into_iter()
             .find(|c| c.name.0.as_str() == "ActiveRecord::Relation")
             .ok_or("missing Relation")?;
-    relation.retain_methods(|m| METHODS.split_whitespace().any(|k| k == m.name.as_str()));
+    relation.retain_methods(|m| methods.split_whitespace().any(|k| k == m.name.as_str()));
     relation.retain_constants(|_| false);
-    for name in METHODS.split_whitespace() {
+    for name in methods.split_whitespace() {
         let mut definitions = relation.methods().filter(|m| m.name.as_str() == name);
         let Some(m) = definitions.next() else {
             return Err(format!("missing Relation#{name}"));
@@ -294,9 +410,9 @@ fn prepare_source(source: &str) -> Result<LibraryClass, String> {
             return Err(format!("expected a single source definition for Relation#{name}"));
         }
     }
-    check_inputs(&relation)?;
+    check_inputs(&relation, window)?;
     for m in relation.methods_mut() {
-        specialize(m)?;
+        specialize_read(m, if window { input } else { fixed_read })?;
     }
     // An unused field can itself have been the last reader of another
     // default (for example the association seeds).

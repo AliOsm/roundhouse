@@ -230,6 +230,14 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
         let storage = param_ty.argument_storage_type(arg);
         return generic_value(arg, storage.as_ref().unwrap_or(param_ty));
     }
+    if matches!(param_ty,Ty::Array{elem} if **elem==Ty::Untyped)
+        && super::super::current_emit_ctx().is_some_and(|c| c.bound_library)
+        && let ExprNode::Cast { value, target_ty } = &*arg.node
+        && target_ty == param_ty
+        && value.ty.as_ref().is_some_and(super::super::super::ty::rust_value_shaped)
+    {
+        return emit_expr(arg);
+    }
     // A nested elsif or case may supply nil without a literal nil at
     // the outer node. Let the destination drive every arm.
     if is_option_ty(param_ty) && matches!(&*arg.node, ExprNode::If { .. } | ExprNode::Case { .. }) {

@@ -72,6 +72,7 @@ pub(crate) mod forwarding;
 mod private_calls;
 mod filter_targets;
 mod unresolved_mixins;
+pub(crate) use unresolved_mixins::delegate_target;
 pub mod graphql;
 mod harvest_return;
 mod fixpoint_bound;
@@ -2840,7 +2841,7 @@ impl Analyzer {
         self.sidecar_slots.settle();
         let SidecarSlots { slots, elements, .. } = std::mem::take(&mut self.sidecar_slots);
         let marked: BTreeSet<_> = slots.iter().chain(&elements).map(|(key, i)| (key.clone(), Some(*i))).collect();
-        let marked = forwarded_from_uncalled(app, marked, self.returns_beyond_registry(app));
+        let marked = forwarded_from_uncalled(app, marked, self.returns_beyond_registry(app), true);
         let declared: crate::det::HashSet<ParamKey> = methods()
             .filter(|(_, m)| m.signature.is_some())
             .map(|(owner, m)| (owner.clone(), m.name.clone(), m.receiver))
@@ -2909,7 +2910,7 @@ impl Analyzer {
                 }
             }
         }
-        let gradual = if app.pins_unresolved_params { forwarded_from_uncalled(app, BTreeSet::new(), self.returns_beyond_registry(app)) } else { BTreeSet::new() };
+        let gradual = if app.pins_unresolved_params { forwarded_from_uncalled(app, BTreeSet::new(), self.returns_beyond_registry(app), false) } else { BTreeSet::new() };
         for (owner, methods) in app.library_classes.iter_mut().map(|lc| (lc.name.clone(), lc.methods_mut().collect::<Vec<_>>()))
             .chain(app.test_modules.iter_mut().map(|module| (module.name.clone(), module.helpers.iter_mut().collect()))) {
             let registered = self.classes.get(&owner);
@@ -18108,7 +18109,7 @@ mod library_reads_tests {
 /// reader of an ivar such a parameter is assigned to. The join dropped that pending argument beside the typed callers,
 /// so the analysis keeps their type; only the sidecar, which Spinel trusts, stops claiming it. `returns` are the methods
 /// already known to answer more than the analysis kept; the ones that answer their calls join them.
-fn forwarded_from_uncalled(app: &App, marked: BTreeSet<(ParamKey, Option<usize>)>, returns: BTreeSet<(ParamKey, Option<usize>)>) -> BTreeSet<(ParamKey, Option<usize>)> {
+fn forwarded_from_uncalled(app: &App, marked: BTreeSet<(ParamKey, Option<usize>)>, returns: BTreeSet<(ParamKey, Option<usize>)>, sidecar: bool) -> BTreeSet<(ParamKey, Option<usize>)> {
     use crate::dialect::{MethodDef, MethodReceiver};
     let sent = sent_calls(app);
     let mut defs: Vec<(&ClassId, &MethodDef)> = Vec::new();
@@ -18170,7 +18171,7 @@ fn forwarded_from_uncalled(app: &App, marked: BTreeSet<(ParamKey, Option<usize>)
                                         || out.contains(&(own_key.clone(), Some(j)))
                                 }
                                 // A value typed nowhere, whoever calls the method: a block's parameter (`names.each { |name| add(name) }`).
-                                None => matches!(a.ty, Some(Ty::Var { .. })),
+                                None => matches!(a.ty, Some(Ty::Var { .. })) || sidecar && open_number(a, m, &|i| out.contains(&(own_key.clone(), Some(i))), &mut Vec::new()),
                             };
                             if let Some(i) = open.then(|| find(&callee).and_then(|d| slot_of(d, pos))).flatten() {
                                 found.push((callee.clone(), Some(i)));
@@ -18200,6 +18201,24 @@ fn forwarded_from_uncalled(app: &App, marked: BTreeSet<(ParamKey, Option<usize>)
             }
         });
     }
+    if sidecar {
+        for (owner, m) in &defs {
+            let own_key: ParamKey = ((*owner).clone(), m.name.clone(), m.receiver);
+            let marked: Vec<bool> = (0..m.params.len()).map(|i| out.contains(&(own_key.clone(), Some(i)))).collect();
+            let open_param = |i: usize| marked[i];
+            visit_exprs(&m.body, &mut |e| {
+                if m.receiver == MethodReceiver::Instance
+                    && let ExprNode::Assign { target: LValue::Ivar { name }, value } = &*e.node
+                    && value_leaves(value, false).into_iter().any(|v| open_number(v, m, &open_param, &mut Vec::new()))
+                {
+                    ivars.insert(((*owner).clone(), name.clone()));
+                }
+            });
+            if return_leaves(&m.body).into_iter().any(|leaf| open_number(leaf, m, &open_param, &mut Vec::new())) {
+                out.insert((own_key, None));
+            }
+        }
+    }
     for (owner, m) in &defs {
         if m.receiver == MethodReceiver::Instance
             && m.params.is_empty()
@@ -18217,7 +18236,7 @@ fn forwarded_from_uncalled(app: &App, marked: BTreeSet<(ParamKey, Option<usize>)
         let before = out.len();
         for (owner, m) in &defs {
             let key = (((*owner).clone(), m.name.clone(), m.receiver), None);
-            if !out.contains(&key) && return_leaves(&m.body).into_iter().any(|leaf| answers_open_call(leaf, owner, m, &|class, method, side| resolve(class, method, side).is_some_and(|key| out.contains(&(key, None))), &mut Vec::new())) {
+            if !out.contains(&key) && return_leaves(&m.body).into_iter().any(|leaf| answers_open_call(leaf, owner, m, &|class, method, side| resolve(class, method, side).is_some_and(|key| out.contains(&(key, None))), sidecar.then_some(&ivars), &mut Vec::new())) {
                 out.insert(key);
             }
         }
@@ -18373,15 +18392,52 @@ fn answers_written_ivar<'a>(method: &crate::dialect::MethodDef, methods: impl It
     written
 }
 
+fn number_operands(value: &Expr) -> Option<[&Expr; 2]> {
+    let ExprNode::Send { recv: Some(recv), method, args, .. } = &*value.node else { return None };
+    let [other] = args.as_slice() else { return None };
+    (matches!(method.as_str(), "+" | "-" | "*" | "/" | "%" | "**") && matches!(value.ty, Some(Ty::Int | Ty::Float))).then_some([recv, other])
+}
+
+/// A number typed Integer or Float only because the analysis guesses the other operand is no wider: `400 * rate` is a
+/// Float where an untyped `rate` is one.
+fn open_number(value: &Expr, m: &crate::dialect::MethodDef, open_param: &dyn Fn(usize) -> bool, read: &mut Vec<Symbol>) -> bool {
+    if let Some([recv, other]) = number_operands(value) {
+        return other.ty.as_ref().is_none_or(Ty::has_unknown_arm)
+            || [recv, other].into_iter().any(|side| {
+                matches!(&*side.node, ExprNode::Var { name, .. } if m.params.iter().position(|p| p.name == *name).is_some_and(open_param))
+                    || open_number(side, m, open_param, read)
+            });
+    }
+    match &*value.node {
+        ExprNode::Var { name, .. } if !read.contains(name) => {
+            read.push(name.clone());
+            let mut written = Vec::new();
+            local_writes(&m.body, name, &mut written);
+            written.into_iter().any(|v| open_number(v, m, open_param, read))
+        }
+        _ => false,
+    }
+}
+
 /// Whether `value`, in `m`'s body, can be what a method `open` answers for returns.
 fn answers_open_call(
     value: &Expr,
     owner: &ClassId,
     m: &crate::dialect::MethodDef,
     open: &dyn Fn(ClassId, &Symbol, crate::dialect::MethodReceiver) -> bool,
+    ivars: Option<&BTreeSet<(ClassId, Symbol)>>,
     read: &mut Vec<Symbol>,
 ) -> bool {
-    let mut any = |values: Vec<&Expr>| values.into_iter().any(|v| answers_open_call(v, owner, m, open, read));
+    if let Some(open_ivars) = ivars
+        && let Some(sides) = number_operands(value)
+        && sides.into_iter().any(|side| {
+            matches!(&*side.node, ExprNode::Ivar { name } if m.receiver == crate::dialect::MethodReceiver::Instance && open_ivars.contains(&(owner.clone(), name.clone())))
+                || answers_open_call(side, owner, m, open, ivars, read)
+        })
+    {
+        return true;
+    }
+    let mut any = |values: Vec<&Expr>| values.into_iter().any(|v| answers_open_call(v, owner, m, open, ivars, read));
     match &*value.node {
         ExprNode::BoolOp { left, right, .. } => any([left, right].into_iter().flat_map(|side| value_leaves(side, false)).collect()),
         ExprNode::Assign { value, .. } | ExprNode::OpAssign { value, .. } => any(value_leaves(value, false)),
@@ -18389,7 +18445,7 @@ fn answers_open_call(
             read.push(name.clone());
             let mut written = Vec::new();
             local_writes(&m.body, name, &mut written);
-            written.into_iter().any(|v| answers_open_call(v, owner, m, open, read))
+            written.into_iter().any(|v| answers_open_call(v, owner, m, open, ivars, read))
         }
         ExprNode::Send { recv, method, .. } => {
             use crate::dialect::MethodReceiver;

@@ -27,7 +27,7 @@
 # `increment` with `expires_in:` through the typed store protocol;
 # `decrement` is not here. Instrumentation (`cache_read.active_support`)
 # is not carried. Non-String values are limited to recursively copied
-# Arrays/Hashes and immutable scalars; other object types fail closed
+# Arrays/Hashes, Times and immutable scalars; other object types fail closed
 # rather than being retained by reference. Rails counts a Marshal dump for
 # non-Strings; this port counts the copied value's `to_s` bytes.
 #
@@ -309,6 +309,8 @@ module ActiveSupport
         end
         return value if value.nil? || value.equal?(true) || value.equal?(false)
         return value if value.instance_of?(Integer) || value.instance_of?(Float) || value.instance_of?(Symbol)
+        # Not itself: `utc` and `localtime` change a Time where it stands.
+        return value.dup if value.instance_of?(Time)
         raise ArgumentError, "MemoryStore cannot safely copy this value type"
       end
 

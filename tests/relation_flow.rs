@@ -214,7 +214,7 @@ fn unsupported_links_fail_without_rewriting_arrays_or_nullable_state() {
         [1, 2].first
       end
       def ordered
-        Article.where(lol: true).order(:id).first
+        Article.where(lol: true).order(:id, :lol).first
       end
       def initialize_rows
         @rows = Article.all
@@ -260,11 +260,16 @@ fn implicit_and_explicit_class_receivers_follow_the_same_contract() {
     let model = article(&app);
     assert_eq!(model.scopes().count(), 2);
     for scope in model.scopes() {
-        let expected = if scope.name.as_str() == "recent" { "order" } else { "limit" };
-        assert_eq!(api.lower_scope(&app, model, scope).unwrap_err().as_str(), expected);
+        let bound = api.lower_scope(&app, model, scope).unwrap();
+        let base = if scope.name.as_str() == "recent" {
+            send(send(&bound.body, "where", ROWS), "order", ROWS)
+        } else {
+            send(&bound.body, "limit", ROWS)
+        };
+        assert!(matches!(&*base.node,N::Const{path} if *path==model.name.const_path()));
     }
     let lower = |name| api.lower_method(&app, &model.name, method(&app, name));
-    assert_eq!(lower("restricted").unwrap_err().as_str(), "order");
+    send(&lower("restricted").unwrap().body, "order", ROWS);
     for (name, expected) in [("drafts", "where_not"), ("by_rank", "where_sql")] {
         let bound = lower(name).unwrap();
         let base = send(&bound.body, expected, ROWS);
@@ -335,7 +340,7 @@ fn a_sequence_receiver_uses_its_last_value_without_repeating_the_assignment() {
         (rows = Article.all; rows).where("id = ?", 1)
       end
       def unsupported
-        (rows = Article.all; rows).order(:id)
+        (rows = Article.all; rows).order(:id, :lol)
       end
     "#,
         "",
@@ -392,9 +397,10 @@ fn parameter_defaults_are_prepared_on_the_copy_and_checked_before_the_body() {
     let app = analyze(
         r#"
       def read(row = Article.where("id = ?", 1).first); row; end
-      def bad(row: Article.order(:id)); row; end
-      scope :lookup, ->(rows = where("id = ?", 1)) { rows }
-      scope :bad_lookup, ->(rows = Article.order(:id)) { rows }
+      def ordered(row: Article.order(:id).second); row; end
+      def bad(row: Article.order(:id, :lol)); row; end
+      scope :lookup, ->(rows = where("id = ? AND title = ?", 1, "O'Hare")) { rows }
+      scope :bad_lookup, ->(rows = Article.order(:id, :lol)) { rows }
     "#,
         "",
     );
@@ -406,6 +412,9 @@ fn parameter_defaults_are_prepared_on_the_copy_and_checked_before_the_body() {
     send(send(row, "first", "Article?"), "where_sql", ROWS);
     let original = source.params[0].default.as_ref().unwrap();
     send(send(original, "first", "Article?"), "where", "Relation[Article]");
+    let ordered = api.lower_method(&app, &m.name, method(&app, "ordered")).unwrap();
+    let default = ordered.params[0].default.as_ref().unwrap();
+    send(send(default, "second", "Article?"), "order", ROWS);
     assert_eq!(api.lower_method(&app, &m.name, method(&app, "bad")).unwrap_err().as_str(), "order");
     assert_eq!(m.scopes().count(), 2);
     for s in m.scopes() {
@@ -621,4 +630,47 @@ fn conditional_relation_keeps_block_model_for_first() {
     assert_eq!(print_ty(body.ty.as_ref().unwrap()), comments);
     assert_eq!(print_ty(eval.ty.as_ref().unwrap()), comments);
     send(&lower.body, "first", "Comment?");
+}
+
+#[test]
+fn ordered_windows_and_independent_counts_stay_lazy() {
+    let app = analyze(
+        r#"
+      def mixed
+        Article.where("id <> ? AND name = ?", 1, "O'Hare").exists?
+      end
+      def window
+        Article.order(id: :desc).limit(3).offset(1).second
+      end
+      def counts
+        rows = Article.where(lol: true)
+        before = rows.count
+        [before, rows.where(group_id: 1).count, rows.count]
+      end
+      def lookup
+        Article.find_by(id: 1)
+      end
+    "#,
+        "",
+    );
+    let api = api();
+    let lower =
+        |name| api.lower_method(&app, &article(&app).name, method(&app, name)).unwrap().body;
+    let mixed = lower("mixed");
+    let filter = send(&mixed, "exists?", "bool");
+    send(filter, "where_sql", ROWS);
+    let N::Send { args, .. } = &*filter.node else { unreachable!() };
+    assert!(matches!(&args[1].ty, Some(Ty::Array {elem})
+        if matches!(&**elem, Ty::Union {variants} if variants.as_slice() == [Ty::Int,Ty::Str])));
+    let window = lower("window");
+    let offset = send(&window, "second", "Article?");
+    send(send(send(offset, "offset", ROWS), "limit", ROWS), "order", ROWS);
+    send(&lower("lookup"), "find_by", "Article?");
+    let counts = lower("counts");
+    let N::Seq { exprs } = &*counts.node else { panic!() };
+    let N::Assign { value, .. } = &*exprs[1].node else { panic!() };
+    send(value, "count", "Integer");
+    let N::Array { elements, .. } = &*exprs[2].node else { panic!() };
+    send(send(&elements[1], "count", "Integer"), "where", ROWS);
+    assert_eq!(print_ty(send(&elements[2], "count", "Integer").ty.as_ref().unwrap()), ROWS);
 }

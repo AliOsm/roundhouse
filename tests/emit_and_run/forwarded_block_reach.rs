@@ -87,3 +87,20 @@ fn a_block_forwarded_from_a_method_given_one_is_passed() {
     let registry = emitted_registry(&emitted);
     assert!(registry.contains("block_given?"), "{registry}");
 }
+
+/// connection_pool's `raise ArgumentError, "…" unless block_given?` in `initialize`: a block given to `new` is its.
+#[test]
+fn a_block_given_to_new_is_initializes() {
+    let drawer = "class Registry\n  def initialize(size:, &block)\n    raise ArgumentError, \"no block\" unless block_given?\n    \
+                  @papers = Array.new(size, &block)\n  end\n\n  def papers = @papers\nend\n";
+    let gem = "vendor/bundle/ruby/3.4.0/gems/registry-1.0/lib/registry";
+    let (emitted, errors) = app("  DRAWER = Registry.new(size: 2) { |i| \"paper #{i}\" }\n\n  def self.papers = DRAWER.papers\n")
+        .write("roundhouse.yml", "extensions:\n  - config/roundhouse\n")
+        .write("config/roundhouse/gems.yml", "source_gems:\n  - {gem: \"registry\"}\n")
+        .write(&format!("{gem}.rb"), drawer)
+        .write(&format!("{gem}/setup.rb"), "")
+        .emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let registry = std::fs::read_to_string(emitted.join("app/models/registry.rb")).expect("the emitted registry");
+    assert!(registry.contains("block_given?"), "{registry}");
+}

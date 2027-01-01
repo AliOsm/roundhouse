@@ -3,6 +3,13 @@
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+mod errors_ext {
+    pub struct ArgumentError;
+    pub fn raise_msg(_: ArgumentError, message: String) -> ! {
+        panic!("{message}")
+    }
+}
+
 struct ActiveRecord;
 impl ActiveRecord {
     fn adapter() -> Self {
@@ -15,6 +22,9 @@ impl ActiveRecord {
             Value::Number(v) => v.as_i64().unwrap().to_string(),
             other => panic!("unexpected scalar {other}"),
         }
+    }
+    fn select_rows(&self, sql: impl Into<String>) -> Vec<HashMap<String, String>> {
+        read(sql.into()).into_iter().map(|n| HashMap::from([("n".into(), n.to_string())])).collect()
     }
     fn quote_column_name(&self, name: String) -> String {
         format!("\"{}\"", name.replace('"', "\"\""))
@@ -68,7 +78,47 @@ fn main() {
     assert_eq!(ids, [7, 8]);
     let missing = filter(&[("subtitle", Value::Null), ("published", json!(false))]);
     assert_eq!(articles.filter_hash(missing, vec![]).to_a(), [7]);
-    let mut ranked = articles.r#where("rank = ?", vec![0]);
+    // Lists use the same methods as scalar equality. Check both the
+    // normal list and the nullable arm under positive and negated filters.
+    let mut listed = articles.filter_hash(filter(&[("id", json!([8, 7, 7]))]), vec![]);
+    let mut ids = listed.to_a();
+    ids.sort();
+    assert_eq!(ids, [7, 8]);
+    let quoted = filter(&[("title", json!(["O'Hare", "absent"]))]);
+    assert_eq!(articles.filter_hash(quoted, vec![]).to_a(), [9]);
+    let nullable = filter(&[("subtitle", json!(["sub", null]))]);
+    assert!(articles.exclude_hash(nullable.clone(), vec![]).to_a().is_empty());
+    assert_eq!(articles.filter_hash(nullable, vec![]).to_a().len(), 3);
+    let empty = filter(&[("id", json!([]))]);
+    assert!(articles.filter_hash(empty.clone(), vec![]).to_a().is_empty());
+    assert_eq!(articles.exclude_hash(empty, vec![]).to_a().len(), 3);
+    let mut ascending = articles.order_sql(&articles.key_order("ASC"));
+    assert_eq!(ascending.second(), Some(8));
+    assert_eq!(ascending.take(), Some(7));
+    assert_eq!(ascending.last(), Some(9));
+    assert_eq!(ascending.first(), Some(7));
+    let mut window = ascending.offset(1).limit(1);
+    assert_eq!(window.first(), Some(8));
+    assert_eq!(window.second(), None);
+    assert_eq!(ascending.limit(i64::MIN).second(), None);
+    assert_eq!(ascending.limit(2).second(), Some(8));
+    assert_eq!(window.last(), Some(8));
+    assert_eq!(window.count(), 1);
+    assert!(window.exists_pred());
+    assert!(!ascending.limit(0).exists_pred());
+    assert_eq!(ascending.offset(2).count(), 1);
+    assert_eq!(ascending.limit(0).count(), 0);
+    assert!(!ascending.offset(3).exists_pred());
+    assert_eq!(ascending.count(), 3);
+    assert_eq!(ascending.filter_hash(filter(&[("published", json!(true))]), vec![]).count(), 2);
+    assert_eq!(ascending.count(), 3);
+    assert_eq!(ascending.to_a(), [7, 8, 9]);
+    assert_eq!(ascending.last(), Some(9));
+    assert_eq!(ascending.second(), Some(8));
+    assert!(
+        articles.r#where("id <> ? AND title = ?", vec![json!(7), json!("O'Hare")]).exists_pred()
+    );
+    let mut ranked = articles.r#where("rank = ?", vec![json!(0)]);
     assert_eq!(ranked.exclude_hash(filter(&[("id", json!(7))]), vec![]).to_a(), [9]);
     assert_eq!(published.to_a().len(), 2);
     assert_eq!(articles.filter_hash(filter(&[("id", json!(13))]), vec![]).first(), None);
