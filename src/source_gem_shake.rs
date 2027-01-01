@@ -412,6 +412,30 @@ fn next_definition(lineage: &[String], module: &str, defines: impl Fn(&str) -> b
 }
 
 impl<'a> Gems<'a> {
+    fn is_validator_class(&self, class: &str) -> bool {
+        let mut cur = class.trim_start_matches("::").to_string();
+        let mut seen: HashSet<String> = HashSet::default();
+        for _ in 0..32 {
+            if !seen.insert(cur.clone()) {
+                return false;
+            }
+            let parent = self
+                .entries
+                .get(cur.as_str())
+                .and_then(|es| es.iter().find_map(|c| c.parent.as_ref().map(|p| p.0.as_str().to_string())))
+                .or_else(|| self.app_classes.get(cur.as_str()).and_then(|(p, _)| p.clone()));
+            let Some(next) = parent else { return false };
+            let trimmed = next.trim_start_matches("::");
+            if matches!(trimmed, "ActiveModel::Validator" | "ActiveModel::EachValidator") {
+                return true;
+            }
+            cur = self
+                .resolve(Some(cur.as_str()), next.as_str())
+                .unwrap_or_else(|| trimmed.to_string());
+        }
+        false
+    }
+
     fn is_module(&self, name: &str) -> bool {
         self.entries.get(name).is_some_and(|e| e.iter().any(|c| c.is_module))
     }
@@ -1008,7 +1032,14 @@ impl<'a> Gems<'a> {
             stack.reverse();
             while let Some(m) = stack.pop() {
                 if !out.contains(&m) {
-                    out.push(m.clone());
+                    if !class_side {
+                        for p in self.prepends_of(&m) {
+                            self.module_lineage(&p, &mut out, 0);
+                        }
+                    }
+                    if !out.contains(&m) {
+                        out.push(m.clone());
+                    }
                     let mut more = self.includes_of(&m);
                     more.reverse();
                     stack.extend(more);
@@ -1159,6 +1190,10 @@ impl<'a> Gems<'a> {
         if !app.views.is_empty() && app.library_classes.iter().any(|c| c.name.0.as_str() == "ActionView::Base") {
             consts.push((None, "ActionView::Base".to_string()));
         }
+        // And a request answers what a gem's Railtie mixes into it (rack-user_agent's `request.os`).
+        if app.library_classes.iter().any(|c| c.name.0.as_str() == "ActionDispatch::Request") {
+            consts.push((None, "ActionDispatch::Request".to_string()));
+        }
         // Not only the app's code: the stack builds each middleware (`Warden::Manager.new(app) { … }`) and calls it.
         for class in app.gem_middlewares.iter().chain(&app.app_outermost_middlewares) {
             consts.push((None, class.clone()));
@@ -1202,6 +1237,15 @@ impl<'a> Gems<'a> {
             }
         }
         let mut s = Scan::new(Some((c, true, "")), Some(self));
+        // A reached validator class (`< ActiveModel::Validator` / `EachValidator`)
+        // is invoked by the framework through instance-side `validate`, `validate_each`,
+        // and `prepare_value_for_validation`. Emit target calls so MRO lookup retains
+        // implementations defined on the validator, its superclasses, or its mixins.
+        if self.is_validator_class(c) {
+            for cb in ["validate", "validate_each", "prepare_value_for_validation"] {
+                s.calls.push((Target::Virtual(c.to_string(), false), cb.to_string()));
+            }
+        }
         for entry in self.entries.get(c).into_iter().flatten() {
             for (_, value) in entry.constants() {
                 scan(value, &mut s);
@@ -2366,6 +2410,11 @@ mod tests {
                             live_methods.insert((c.clone(), m.receiver == MethodReceiver::Class, m.name.to_string()));
                         }
                     }
+                    if gems.is_validator_class(&c) {
+                        for cb in ["validate", "validate_each", "prepare_value_for_validation"] {
+                            calls.push((Target::Virtual(c.clone(), false), cb.to_string()));
+                        }
+                    }
                     for entry in entries.get(&c).into_iter().flatten() {
                         let mut s = Scan::new(Some((c.as_str(), true, "")), Some(gems));
                         for (_, value) in entry.constants() {
@@ -2816,6 +2865,30 @@ mod tests {
         for (owner, class_side, name) in [("Chime::Soft", false, "tone"), ("Chime::Loud", true, "setting")] {
             assert!(!reached.methods.contains(&method(owner, class_side, name)), "{owner} {name}: {reached:#?}");
         }
+    }
+
+    #[test]
+    fn included_module_prepend_answers_before_module_in_lookup_order() {
+        let app = spinel_app(
+            &[("vcheck (1.0)", &[])],
+            &[
+                ("vcheck-1.0/lib/vcheck.rb", "require \"vcheck/validator\"\n"),
+                (
+                    "vcheck-1.0/lib/vcheck/validator.rb",
+                    "module Vcheck\n  module RejectCheck\n    def validate_each(record, attr, val)\n      record.errors.add(attr, :invalid)\n    end\n  end\n\n  module IncludedCheck\n    prepend RejectCheck\n    def validate_each(record, attr, val)\n      nil\n    end\n  end\n\n  class FooValidator < ActiveModel::EachValidator\n    include IncludedCheck\n  end\nend\n",
+                ),
+            ],
+            &[(
+                "app/models/article.rb",
+                "class Article < ApplicationRecord\n",
+                "class Article < ApplicationRecord\n  validates_with Vcheck::FooValidator, attributes: [:title]\n\n",
+            )],
+        );
+        let reached = reached(&app);
+        assert!(
+            reached.methods.contains(&method("Vcheck::RejectCheck", false, "validate_each")),
+            "expected prepended validate_each on included module to be reached: {reached:#?}"
+        );
     }
 
     /// A call by a name built at run time reaches only the methods that name can be: one its

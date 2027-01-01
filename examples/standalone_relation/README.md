@@ -1,7 +1,11 @@
 # A standalone Ruby Relation in Rust
 
 Run `cargo test --test rust_library_imports --test rust_standalone_relation`.
-Set `ROUNDHOUSE_REQUIRE_PREREQUISITES=1` to require Ruby and the sqlite3 command.
+Set `ROUNDHOUSE_REQUIRE_PREREQUISITES=1` to require Ruby and the sqlite3 command for that run.
+
+Run `cargo test --test rust_standalone_relation -- --ignored` for the Cargo-backed
+examples. The scalar hash example always requires the `sqlite3` command and a
+local Cargo cache with `serde_json` and its dependencies for offline builds.
 
 | Case | Expected result |
 | --- | --- |
@@ -19,7 +23,7 @@ identifier quoting and a reader for a fixed five-column fixture. The demo uses
 the SQLite command with controlled input and delimiter-free text.
 
 The example specializes the checked-in Ruby class for one unscoped model.
-It reads the normal sidecar, the public read contract and [read.rbs](read.rbs)
+It reads the normal sidecar, the public read contract and [the string read signatures](../../runtime/contracts/active_record_read.rbs)
 in order. The last file narrows the predicate to a trusted SQL string and
 positional integers. The Ruby methods still handle substitution, chaining,
 query construction and caching.
@@ -40,7 +44,7 @@ existing type erasure behavior.
 
 The example explicitly selects methods and folds branches for this fixture.
 It assumes a plain model with no STI, default scope, associations or custom
-projection. The Rust constructor fixes the second argument to false. Only
+projection. The Rust constructor fixes the second argument to false. In the original example
 `where`, `first` and `to_a` are exercised as public operations. Ruby TracePoint
 checks the method list against the actual read. The test compares statements
 and checks row values, lazy construction, cache reuse and a fresh read.
@@ -48,3 +52,40 @@ and checks row values, lazy construction, cache reuse and a fresh read.
 The original Ruby runtime rereads on a second `first` if `to_a` has not loaded
 the relation. Rails 8.0.4 memoizes that call. The example preserves the Ruby
 runtime's behavior. It does not enable this path for generated applications.
+
+
+## Scalar hash reads
+
+The separate [hash driver](hash_driver.rs) calls the same Ruby `where` and
+`not` bodies compiled with the [hash signatures](../../runtime/contracts/active_record_hash_read.rbs).
+It exercises equality, nulls, quoted strings, multiple columns under one
+negation, chaining, and reuse of the original relation. Ruby still owns
+the SQL predicates. The host escapes scalars and supplies a SQLite reader.
+
+The caller supplies flat, schema-checked column names and matching integer,
+boolean, string or nil values. This closed read excludes aliases, casts,
+codecs, enums, associations, lists, and writes. The example checks the
+selected operations and does not change application emission.
+
+## Binding Ruby calls from RBS
+
+The [public contract](../../runtime/contracts/active_record.rbs) marks the
+instance methods that a typed provider may expose. For example, an empty
+`where` followed by `not(id: id)` maps to the `where_not` form. An ordinary
+`where(id: id)` uses the hash form and `where("id = ?", id)` uses the
+`where_sql` form with a list of integer binds.
+
+[RelationApi](../../src/lower/relation_api.rs) prepares a copy of the
+analyzed code when requested. A provider can inspect each link before
+deciding whether to execute the method.
+
+```ruby
+rows = Article.where(published: true)  # ActiveRecord::Relation[Article]
+rows = rows.where.not(id: id) if id   # ActiveRecord::Relation[Article]
+rows.first                            # Article?
+```
+
+This step preserves lazy receivers and checks the public call shape.
+The provider still has to validate columns and argument types and supply
+the corresponding implementation. Application emission and existing
+diagnostics are unchanged. See [the flow tests](../../tests/relation_flow.rs).

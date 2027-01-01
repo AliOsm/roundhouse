@@ -538,7 +538,7 @@ fn controller_state_ivars(files: &mut [(String, String)]) -> Result<(), String> 
 
 /// The builder of a template not written as text, only where a view makes one.
 fn ship_jbuilder(files: &mut Vec<(String, String)>) -> Result<(), String> {
-    if files.iter().any(|(p, text)| p.starts_with("app/views/") && text.contains("Jbuilder.new")) {
+    if files.iter().any(|(p, text)| p.ends_with(".rb") && !p.starts_with("runtime/") && text.contains("Jbuilder.new")) {
         return Ok(());
     }
     files.retain(|(p, _)| p != "runtime/jbuilder.rb");
@@ -1831,6 +1831,37 @@ fn report_block_render_partials(app: &App, target: BuildTarget) {
     }
 }
 
+/// Strict-locals `**kwrest` (`<%# locals: (..., **attrs) %>`) is supported
+/// only on the Ruby-family view targets (`Blog | Ruby | Jruby | Spinel |
+/// Futamura`). Refuse it explicitly on all other targets.
+fn report_strict_kwrest_partials(app: &App, target: BuildTarget) {
+    if matches!(
+        target,
+        BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Futamura
+    ) {
+        return;
+    }
+    for view in &app.views {
+        if view.strict_kwrest.is_none() {
+            continue;
+        }
+        let mut d = crate::diagnostic::Diagnostic::unsupported(
+            view.body.span,
+            Some(crate::ident::Symbol::from(target.as_str())),
+            "strict locals **kwrest",
+            format!(
+                "`{}` declares strict locals `**kwrest`, which target `{}` does not support",
+                view.name.as_str(),
+                target.as_str(),
+            ),
+        );
+        if app.unreachable_views.contains(&view.name) {
+            d.severity = crate::diagnostic::Severity::Warning;
+        }
+        emit::diagnostics::push(d);
+    }
+}
+
 /// Off the ruby family a target wraps every html response in
 /// `layouts/application` when the app has it, and in nothing when it
 /// does not; it has no layout per controller or action. A render that
@@ -2429,6 +2460,43 @@ fn ship_asset_host(files: &mut Vec<(String, String)>, app: &App) -> Result<(), S
     inject_asset_host_require(files)
 }
 
+/// What Propshaft's helper answers beside a path, for an app of its own that names one.
+fn ship_propshaft_helper(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    files.retain(|(p, _)| p != "runtime/propshaft_helper.rbs");
+    let own = |(p, text): &(String, String)| p.ends_with(".rb") && !p.starts_with("runtime/") && !p.starts_with("test/") && ["integrity", "compute_asset_path", "all_stylesheets_paths", "app_stylesheets_paths"].iter().any(|name| text.contains(name));
+    let locked = app.gem_lock.as_ref().is_some_and(|lock| lock.has("propshaft"));
+    if !locked || !files.iter().any(own) {
+        files.retain(|(p, _)| p != "runtime/propshaft_helper.rb");
+        return Ok(());
+    }
+    if let Some(why) = app.asset_tables.unread.as_ref().filter(|_| files.iter().any(|f| own(f) && f.1.contains("integrity"))) {
+        return Err(format!("an asset's integrity is written: {why}"));
+    }
+    let quote = |s: &str| format!("{s:?}").replace('#', "\\#");
+    let hashes: String = app.asset_tables.assets.iter().map(|(path, hash)| format!("      {} => {},\n", quote(path), quote(hash.as_deref().unwrap_or("")))).collect();
+    let listed = |sheets: &[String]| sheets.iter().map(|s| quote(&if s.ends_with(".css") { s.clone() } else { format!("{s}.css") })).collect::<Vec<_>>().join(", ");
+    let (_, text) = files.iter_mut().find(|(p, _)| p == "runtime/propshaft_helper.rb").ok_or("ship_propshaft_helper: no runtime file")?;
+    text.push_str(&format!("\nmodule ActionView\n  module ViewHelpers\n    ASSET_INTEGRITY = {{\n{hashes}    }}\n    ALL_STYLESHEETS = [{}]\n    APP_STYLESHEETS = [{}]\n  end\nend\n", listed(&app.every_stylesheet()), listed(&app.asset_tables.app_sheets)));
+    files.push(("sig/runtime/propshaft_helper.rbs".to_string(), crate::runtime_files::read_to_string("runtime/spinel/propshaft_helper.rbs")?));
+    inject_propshaft_helper_require(files)
+}
+
+/// Both Spinel and the ruby overlay call this.
+fn inject_propshaft_helper_require(files: &mut [(String, String)]) -> Result<(), String> {
+    const REQUIRE: &str = "require_relative \"runtime/propshaft_helper\"\n";
+    if !files.iter().any(|(p, _)| p == "runtime/propshaft_helper.rb") {
+        return Ok(());
+    }
+    let (_, boot) = files.iter_mut().find(|(p, _)| p == "boot.rb").ok_or("boot.rb missing for the asset integrity's require")?;
+    if boot.contains(REQUIRE) {
+        return Ok(());
+    }
+    let anchor = "require_relative \"runtime/action_controller\"\n";
+    let at = boot.find(anchor).ok_or("boot.rb missing the action_controller require (asset integrity anchor)")?;
+    boot.insert_str(at + anchor.len(), REQUIRE);
+    Ok(())
+}
+
 /// Both Spinel and the ruby overlay call this.
 fn inject_asset_host_require(files: &mut [(String, String)]) -> Result<(), String> {
     const REQUIRE: &str = "require \"zlib\"\nrequire_relative \"runtime/asset_host\"\n";
@@ -2453,7 +2521,7 @@ fn ship_importmap_map(files: &mut Vec<(String, String)>, app: &App, cruby: bool)
     // Not both in one file: a factory can make the map another class pins to.
     let own = |calls: &[&str]| files.iter().any(|(p, text)| p.ends_with(".rb") && !p.starts_with("runtime/") && calls.iter().any(|call| text.contains(call)));
     let builds = own(&["Importmap::Map.new"]) && own(&[".pin(", ".pin ", ".pin_all_from", "Importmap::Map.new.draw(", ".draw(Rails.root"]);
-    if let Some(why) = app.importmap_tables.unread.as_ref().filter(|_| builds && own(&[".enable_integrity!"])) {
+    if let Some(why) = app.asset_tables.unread.as_ref().filter(|_| builds && own(&[".enable_integrity!"])) {
         return Err(format!("an import map built at run time enables integrity: {why}"));
     }
     if !(builds && cruby) {
@@ -2465,7 +2533,7 @@ fn ship_importmap_map(files: &mut Vec<(String, String)>, app: &App, cruby: bool)
         return Ok(());
     }
     let quote = |s: &str| format!("{s:?}").replace('#', "\\#");
-    let tables = &app.importmap_tables;
+    let tables = &app.asset_tables;
     let listed: Vec<String> = tables.files.iter().map(|f| format!("    {},\n", quote(f))).collect();
     // A gem's own bundle is in no table of the app's.
     let locked = |gem: &str| app.gem_lock.as_ref().is_some_and(|lock| lock.has(gem));
@@ -5217,11 +5285,14 @@ fn without_auto_source_gems(app: &App, target: BuildTarget) -> Option<App> {
             })
         })
     };
+    // Not left to the real gem: its Railtie includes the module, and the emitted tree loads no Railtie.
+    let mixed_into_requests =
+        |c: &crate::dialect::LibraryClass| c.name.0.as_str() == "ActionDispatch::Request" && c.includes().next().is_some() && c.methods().next().is_none();
     let mut trimmed = app.clone();
     let dropped: crate::det::HashSet<String> = app
         .library_classes
         .iter()
-        .filter(|c| file_of_class(c).is_some_and(mounted))
+        .filter(|c| !mixed_into_requests(c) && file_of_class(c).is_some_and(mounted))
         .map(|c| c.name.0.to_string())
         .collect();
     // A partless class (a bare namespace reopening, a `Struct.new` constant) has no file to tell, so the gem's own namespace decides.
@@ -5230,7 +5301,7 @@ fn without_auto_source_gems(app: &App, target: BuildTarget) -> Option<App> {
         dropped.contains(name) || dropped.contains(outer) || dropped.iter().any(|d| d.starts_with(&format!("{name}::")))
     };
     trimmed.library_classes.retain(|c| match file_of_class(c) {
-        Some(file) => !mounted(file),
+        Some(file) => !mounted(file) || mixed_into_requests(c),
         None => !under_dropped(c.name.0.as_str()),
     });
     trimmed.models.retain(|m| !mounted(m.parent_span.file));
@@ -5526,6 +5597,7 @@ fn target_files_inner(
     report_tzinfo_reads(app, target);
     report_seed_helpers(app, target);
     report_block_render_partials(app, target);
+    report_strict_kwrest_partials(app, target);
     report_current_page_calls(app, target);
     report_view_request_reads(app, target);
     report_time_tag_calls(app, target);
@@ -5545,6 +5617,9 @@ fn target_files_inner(
     // `acceptance:` on an `attribute :x, :boolean`, left out where the
     // writer cannot keep Rails' nil.
     for d in crate::lower::validations::acceptance_gaps_for_target(app, target) {
+        emit::diagnostics::push(d);
+    }
+    for d in crate::lower::validations::strict_gaps_for_target(app, target) {
         emit::diagnostics::push(d);
     }
     // `presence:` on a NOT NULL number with no default, which a strict
@@ -7933,6 +8008,7 @@ fn ruby_family_runtime_files(
     apply_ruby_family_controller_autoloads(&mut files, app);
     apply_cruby_test_support(&mut files, app);
     apply_minitest_mock(&mut files);
+    apply_test_caching(&mut files);
     apply_route_table_root(&mut files, app);
     rack_mounts::apply(&mut files, app, true)?;
     apply_cable_strip(&mut files, app)?;
@@ -7977,6 +8053,7 @@ fn ruby_family_runtime_files(
     inject_hstore_column_require(&mut files)?;
     inject_importmap_map_require(&mut files)?;
     inject_asset_host_require(&mut files)?;
+    inject_propshaft_helper_require(&mut files)?;
     inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
     // coders over CRuby's Psych.
@@ -10696,15 +10773,25 @@ fn apply_job_registry_locate(files: &mut [(String, String)], app: &App) {
     if !calls_arguments_deserialize(app) && app.job_plans.is_empty() {
         return;
     }
-    let mut generated = format!("{HEAD}  def self.locate(model_name, id)\n    case model_name\n");
     // Not a model with neither a table nor its own `self.find` (MissionControl::Jobs::RecurringTask): Rails' locator raises for it too.
     let finds = |m: &crate::dialect::Model| {
         !m.attributes.fields.is_empty()
             || m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Method { method, .. }
                 if method.name.as_str() == "find" && method.receiver == crate::dialect::MethodReceiver::Class))
     };
-    for model in app.models.iter().filter(|m| finds(m) && !crate::lower::model_to_library::markers::is_abstract_class(m)) {
-        let name = model.name.0.as_str();
+    let locatable: Vec<&str> = app
+        .models
+        .iter()
+        .filter(|m| finds(m) && !crate::lower::model_to_library::markers::is_abstract_class(m))
+        .map(|m| m.name.0.as_str())
+        .collect();
+    // Ruby 4.0 rejects a `case` with no `when`/`in` clause; leave the scaffold's
+    // direct `raise NameError` body in place when no model is locatable.
+    if locatable.is_empty() {
+        return;
+    }
+    let mut generated = format!("{HEAD}  def self.locate(model_name, id)\n    case model_name\n");
+    for name in locatable {
         generated.push_str(&format!(
             "    when \"{name}\"\n      {name}.find(GlobalID::Locator.cast_id(id))\n"
         ));
@@ -12304,6 +12391,16 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         for declarer in declarers {
             entry.insert(declarer.0.as_str().to_string());
         }
+        match crate::ingest::helper_method_scope::Exposing::of(app, method).controllers() {
+            Some(indices) => {
+                for &idx in indices {
+                    entry.insert(app.controllers[idx].name.0.as_str().to_string());
+                }
+            }
+            None => {
+                entry.insert(crate::ingest::helper_method_scope::EVERY_CONTROLLER.to_string());
+            }
+        }
     }
     for (method, owner) in &app.helper_method_index {
         if controller_names.contains(owner) {
@@ -12414,6 +12511,17 @@ fn apply_cruby_test_support(files: &mut [(String, String)], app: &App) {
                 helper.push_str(&stmt);
             }
         }
+    }
+}
+
+/// The harness turns fragment caching off for every test; an app whose `config/environments/test.rb` says otherwise has it its way.
+fn apply_test_caching(files: &mut [(String, String)]) {
+    let set = files.iter().any(|(path, text)| {
+        path == "config/application.rb"
+            && text.split_once("def action_controller_perform_caching").is_some_and(|(_, body)| body.split("\n    def ").next().is_some_and(|b| b.contains("\"test\"")))
+    });
+    if set && let Some((_, helper)) = files.iter_mut().find(|(p, _)| p == "test/test_helper.rb") {
+        *helper = helper.replacen("\nActionController::Base.perform_caching = false\n", "\n", 1);
     }
 }
 
@@ -12948,6 +13056,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::InvalidAuthenticityToken",
     "ActionController::InvalidCrossOriginRequest",
     "ActionController::RoutingError",
+    "ActionDispatch::ParamError",
     "ActionDispatch::Http::Parameters::ParseError",
     "AbstractController::ActionNotFound",
     "ActionView::MissingTemplate",
@@ -12967,12 +13076,15 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "Arel::Nodes::Not",
     "Arel::Nodes::Case",
     "Arel::Nodes::NamedFunction",
+    "Arel::Nodes::True",
+    "Arel::Nodes::False",
     "Arel::Nodes::Ordering",
     "Arel::Nodes::Ascending",
     "Arel::Nodes::Descending",
     "Arel::Nodes::Predicate",
     "Arel::Nodes::Grouping",
     "ActiveModel::UnknownAttributeError",
+    "ActiveModel::Validations::PresenceValidator",
     // `runtime/ruby/active_record/connection_not_established.rb`,
     // `encryption_errors.rb` and `stale_object_error.rb`. A rescue of
     // ConnectionNotEstablished catches the two children. Strict targets
@@ -12995,6 +13107,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     // lowerer; these two classes are the ruby-family casters.
     "ActiveRecord::Type::String",
     "ActiveRecord::Type::Integer",
+    "ActiveRecord::Type::DateTime",
     "ActiveRecord::Type::Value",
     // Thread-local state and the notification fan-out. ruby family and
     // spinel, required from rails.rb. ConfigurationFile parses YAML and is
@@ -13012,6 +13125,8 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     // resolves its enclosing namespace as a value, which needs the same
     // runtime availability policy as the error itself.
     "ActiveStorage::Analyzer",
+    "ActiveStorage::Attached::One",
+    "ActiveStorage::Attached::Many",
     "ActiveStorage::Analyzer::NullAnalyzer",
     "ActiveStorage::Transformers",
     "ActiveStorage::Transformers::Transformer",
@@ -13033,6 +13148,18 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     // `runtime/ruby/active_job.rb`.
     "ActiveJob::EnqueueError",
     "ActiveJob::Continuable",
+    // Ruby/JRuby overlay (`active_record_bang.rb`).
+    "ActiveModel::Type",
+    "ActiveModel::Type::Value",
+    "ActiveModel::Type::String",
+    "ActiveModel::Type::Integer",
+    "ActiveModel::Type::Float",
+    "ActiveModel::Type::Decimal",
+    "ActiveModel::Type::Date",
+    "ActiveModel::Type::DateTime",
+    "ActiveRecord::Type::Float",
+    "ActiveRecord::Type::Decimal",
+    "ActiveRecord::Type::Date",
 ];
 
 /// Availability policy for class/module *values* that inference
@@ -13045,13 +13172,24 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
 fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'static str> {
     // Spinel recognizes GeneratorError only as a literal rescue name.
     if target == "spinel" {
-        // The Arel ordering and predicate nodes live on the CRuby overlay (`arel_predicates.rb`).
+        // The Arel predicate nodes (`arel_predicates.rb`) and
+        // ActiveModel/ActiveRecord overlay classes (`active_record_bang.rb`)
+        // live on the Ruby/JRuby overlay.
         if matches!(
             name,
             "ActiveSupport::ConfigurationFile"
-                | "Arel::Nodes::Ordering"
-                | "Arel::Nodes::Ascending"
-                | "Arel::Nodes::Descending"
+                | "ActiveModel::Validations::PresenceValidator"
+                | "ActiveModel::Type"
+                | "ActiveModel::Type::Value"
+                | "ActiveModel::Type::String"
+                | "ActiveModel::Type::Integer"
+                | "ActiveModel::Type::Float"
+                | "ActiveModel::Type::Decimal"
+                | "ActiveModel::Type::Date"
+                | "ActiveModel::Type::DateTime"
+                | "ActiveRecord::Type::Float"
+                | "ActiveRecord::Type::Decimal"
+                | "ActiveRecord::Type::Date"
                 | "Arel::Nodes::Predicate"
                 | "Arel::Nodes::Grouping"
         ) {
@@ -16149,6 +16287,8 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_pay_demand(&mut files, app)?;
     ship_importmap_map(&mut files, app, cruby)?;
     ship_asset_host(&mut files, app)?;
+    ship_propshaft_helper(&mut files, app)?;
+    apply_test_caching(&mut files);
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
     drop_solid_queue_standin(app, &mut files);

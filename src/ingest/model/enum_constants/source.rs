@@ -613,6 +613,7 @@ impl EnumConstants {
                                     || table.lists.contains_key(&member)
                                     || table.ranges.contains_key(&member)
                                     || table.hash_keys.contains_key(&member)
+                                    || table.hash_int_entries.contains_key(&member)
                                     || table.regexes.contains_key(&member)
                                     || table.integers.contains_key(&member)
                                 {

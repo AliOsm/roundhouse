@@ -171,7 +171,7 @@ fn hoistable_call_key(e: &Expr) -> Option<String> {
     if ASSET_HOST.with(|h| h.get()) && !matches!(method.as_str(), "content_tag" | "hidden_field_tag") {
         return None;
     }
-    if args.iter().any(has_nonce_option) {
+    if args.iter().any(has_nonce_option) || args.iter().any(has_integrity_option) {
         return None;
     }
     let mut key = format!("{}(", method.as_str());
@@ -181,6 +181,16 @@ fn hoistable_call_key(e: &Expr) -> Option<String> {
     }
     key.push(')');
     Some(key)
+}
+
+/// Propshaft writes an `integrity:` only on a page the browser trusts, which the request says.
+fn has_integrity_option(e: &Expr) -> bool {
+    let ExprNode::Hash { entries, .. } = &*e.node else { return false };
+    entries.iter().any(|(k, _)| match &*k.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str() == "integrity",
+        ExprNode::Lit { value: Literal::Str { value } } => value.as_str() == "integrity",
+        _ => false,
+    })
 }
 
 /// An options Hash given `nonce:`: the tag carries the request's CSP nonce.

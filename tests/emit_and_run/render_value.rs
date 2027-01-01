@@ -10,9 +10,9 @@ fn a_records_partials_are_a_value() {
 #[test]
 fn a_rendered_list_asked_whether_it_shows_is_reported() {
     let run = app()
-        .write("app/views/shelves/index.js.erb", "<% held = render(@books) %><%= held || \"none\" %>\n<%= \"some\" if render(@books) %>\n")
+        .write("app/views/shelves/index.js.erb", "<% held = render(@books) %><%= held || \"none\" %>\n<%= \"some\" if render(@books) %>\n<% while held %>x<% end %>\n<%= render(partial: \"books/book\", collection: @books, cached: true) || \"none\" %>\n")
         .run_ruby("puts 1\n");
-    assert_eq!(run.errors.iter().filter(|e| e.contains("a rendered list as a condition")).count(), 2, "{:#?}", run.errors);
+    assert_eq!(run.errors.iter().filter(|e| e.contains("a rendered list as a condition")).count(), 4, "{:#?}", run.errors);
 }
 
 /// A model's own path is not read; a model under another is shown as before.

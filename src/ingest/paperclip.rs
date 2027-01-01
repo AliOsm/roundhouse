@@ -310,6 +310,7 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, bucket: bool,
         })
         .collect();
     let mut additions: Vec<(usize, Vec<ModelBodyItem>)> = Vec::new();
+    let locals = body_locals(model);
     for (at, name, options, span) in calls {
         let options = match options {
             Some(options) => match with_locals_written_out(options, model, at) {
@@ -384,6 +385,33 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, bucket: bool,
         replaced.push((model.body.splice(at..=at, items.clone()).next().expect("the declaration's item"), items));
     }
     expand_validators(model, schema, replaced);
+    // A local read by nothing but what was written out is in that already: the model has no statement to run for it.
+    loop {
+        let left = |name: &Symbol| unknown(model).any(|expr| !model.refused_class_macros.contains(&expr.span) && reads_local(expr, name));
+        let Some((_, span)) = locals.iter().find(|(name, span)| !model.refused_class_macros.contains(span) && !left(name)) else { break };
+        model.refused_class_macros.push(*span);
+    }
+}
+
+fn unknown(model: &Model) -> impl Iterator<Item = &Expr> {
+    model.body.iter().filter_map(|item| if let ModelBodyItem::Unknown { expr, .. } = item { Some(expr) } else { None })
+}
+
+/// The locals the class body assigns and reads, each with its assignment.
+fn body_locals(model: &Model) -> Vec<(Symbol, crate::span::Span)> {
+    unknown(model)
+        .filter_map(|expr| match &*expr.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, .. } => Some((name.clone(), expr.span)),
+            _ => None,
+        })
+        .filter(|(name, _)| unknown(model).any(|expr| reads_local(expr, name)))
+        .collect()
+}
+
+fn reads_local(expr: &Expr, name: &Symbol) -> bool {
+    let mut found = matches!(&*expr.node, ExprNode::Var { name: n, .. } if n == name);
+    expr.node.for_each_child(&mut |child| found = found || reads_local(child, name));
+    found
 }
 
 /// `validates_attachment_content_type`, `_size` and `_presence`, `validates_attachment` and

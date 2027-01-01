@@ -2610,6 +2610,11 @@ module ActiveStorage
     end
   end
 
+  class Attached
+    One = Attached
+    Many = AttachedMany
+  end
+
   # Rails' `ActiveStorage::VariantRecord`, the model behind
   # `active_storage_variant_records`, as far as a test reads it:
   # campfire asserts that serving a poster made when the message was

@@ -3401,6 +3401,7 @@ mod tests {
             ground_blank_calls: false,
             model_param_keys: Default::default(),
             stylesheets: Vec::new(),
+            every_stylesheet: Vec::new(),
             lexxy: false,
             lexxy_editor_adapter: false,
             partial_ivars: Default::default(),

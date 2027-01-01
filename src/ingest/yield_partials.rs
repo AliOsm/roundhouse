@@ -48,25 +48,38 @@ pub(super) fn specialize(app: &mut App) {
             let format = view.format.clone();
             let mut counts = Counts::default();
             names(&view.body, &mut counts);
-            // A declared local is the caller's even where only the block uses it.
-            for p in view.strict_locals.iter().flatten() {
-                *counts.entry(p.name.as_str().to_string()).or_default() += 1;
+            // A declared local (including `**kwrest`) is the caller's even where only the block uses it.
+            for name in view.strict_local_names() {
+                *counts.entry(name.as_str().to_string()).or_default() += 1;
             }
             let leaf = view.name.as_str().rsplit('/').next().unwrap_or("");
             let loose_partial = leaf.starts_with('_') && view.strict_locals.is_none();
             // A copy reads the locals its original is passed.
             let key = origin.get(view.name.as_str()).cloned().unwrap_or_else(|| view.name.as_str().to_string());
-            // Captured at the render site only where every render passes it, so it is a local there, not a call.
-            let (mut caller_locals, mut maybe_locals) = match passed.get(key.as_str()) {
-                Some(p) => (
-                    p.by.iter().filter(|(_, n)| **n == p.renders).map(|(k, _)| k.clone()).collect::<crate::det::HashSet<String>>(),
-                    p.by.keys().cloned().collect::<crate::det::HashSet<String>>(),
-                ),
-                None => Default::default(),
+            // When a template declares strict locals, its ONLY locals are its
+            // declared strict names (including `**kwrest`), never extra kwargs
+            // callers happen to pass into `**kwrest` or convention names from
+            // `passed_locals`.
+            let (caller_locals, maybe_locals) = if view.strict_locals.is_some() {
+                let declared: crate::det::HashSet<String> =
+                    view.strict_local_names().map(|n| n.as_str().to_string()).collect();
+                (declared.clone(), declared)
+            } else {
+                match passed.get(key.as_str()) {
+                    Some(p) => (
+                        p.by.iter().filter(|(_, n)| **n == p.renders).map(|(k, _)| k.clone()).collect::<crate::det::HashSet<String>>(),
+                        p.by.keys().cloned().collect::<crate::det::HashSet<String>>(),
+                    ),
+                    None => Default::default(),
+                }
             };
-            let declared = view.strict_locals.iter().flatten().map(|p| p.name.as_str().to_string());
-            caller_locals.extend(declared.clone());
-            maybe_locals.extend(declared);
+            let caller_strict_named: crate::det::HashSet<String> = view
+                .strict_locals
+                .iter()
+                .flatten()
+                .map(|p| p.name.as_str().to_string())
+                .collect();
+            let caller_strict_kwrest = view.strict_kwrest.clone();
             let mut cx = Cx {
                 dir: &dir,
                 format: &format,
@@ -75,6 +88,8 @@ pub(super) fn specialize(app: &mut App) {
                 loose_partial,
                 caller_locals: &caller_locals,
                 maybe_locals: &maybe_locals,
+                caller_strict_named: &caller_strict_named,
+                caller_strict_kwrest: caller_strict_kwrest.as_ref(),
                 copies: &mut copies,
                 next: &mut next,
                 spans: &mut spans,
@@ -122,6 +137,10 @@ struct Cx<'a> {
     caller_locals: &'a crate::det::HashSet<String>,
     /// Those some render passes: a call of one that not every render passes may be a helper, evaluated in the block.
     maybe_locals: &'a crate::det::HashSet<String>,
+    /// Named strict locals declared by the calling template (excluding `**kwrest`).
+    caller_strict_named: &'a crate::det::HashSet<String>,
+    /// Trailing `**kwrest` declared by the calling template, if any.
+    caller_strict_kwrest: Option<&'a Symbol>,
     copies: &'a mut Vec<View>,
     next: &'a mut usize,
     spans: &'a mut Vec<crate::span::Span>,
@@ -187,6 +206,178 @@ fn str_lit(e: &Expr) -> Option<&str> {
     }
 }
 
+enum CallLocals {
+    Literal(Vec<(Expr, Expr)>),
+    Dynamic(Expr),
+}
+
+fn reads_ident(e: &Expr, name: &str) -> bool {
+    match &*e.node {
+        ExprNode::Var { name: n, .. } => n.as_str() == name,
+        ExprNode::Send { recv: None, method, args, block: None, parenthesized: false } => {
+            args.is_empty() && method.as_str() == name
+        }
+        _ => false,
+    }
+}
+
+fn reads_kwrest_link(e: &Expr, kwrest: &Symbol) -> bool {
+    if reads_ident(e, kwrest.as_str()) {
+        return true;
+    }
+    matches!(
+        &*e.node,
+        ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, left, right, .. }
+            if reads_ident(left, kwrest.as_str())
+                && matches!(&*right.node, ExprNode::Hash { entries, .. } if entries.is_empty())
+    )
+}
+
+fn flatten_merge_chain<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match &*e.node {
+        ExprNode::KeywordSplat { value } => flatten_merge_chain(value, out),
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "merge" && args.len() == 1 =>
+        {
+            flatten_merge_chain(r, out);
+            flatten_merge_chain(&args[0], out);
+        }
+        _ => out.push(e),
+    }
+}
+
+/// Whether local `n` can safely remain unrenamed inside the inlined block
+/// (keeping a single compile-time `FormScope` local on the specialized copy):
+/// `(n, n)` must appear in the call's literal hash AND cannot be overridden by
+/// any subsequent merge link — either it is in the last link, or every later
+/// link is a literal Hash without key `:n` or is the caller's own `strict_kwrest`
+/// (which cannot hold `:n` when the caller itself declares `n`).
+fn can_keep_form_unrenamed(
+    locals: &CallLocals,
+    n: &str,
+    caller_kwrest: Option<&Symbol>,
+    caller_declared_named: bool,
+) -> bool {
+    let last_entry_reads_n = |entries: &[(Expr, Expr)]| -> Option<bool> {
+        entries
+            .iter()
+            .rev()
+            .find_map(|(k, v)| match &*k.node {
+                ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == n => {
+                    Some(reads_ident(v, n))
+                }
+                _ => None,
+            })
+    };
+    match locals {
+        CallLocals::Literal(entries) => last_entry_reads_n(entries) == Some(true),
+        CallLocals::Dynamic(expr) => {
+            let mut links = Vec::new();
+            flatten_merge_chain(expr, &mut links);
+            let Some((idx, reads_self)) = links.iter().enumerate().rev().find_map(|(i, link)| {
+                let ExprNode::Hash { entries, .. } = &*link.node else { return None };
+                last_entry_reads_n(entries).map(|ok| (i, ok))
+            }) else {
+                return false;
+            };
+            if !reads_self {
+                return false;
+            }
+            links[idx + 1..].iter().all(|later| match &*later.node {
+                ExprNode::Hash { entries, .. } => entries.iter().all(|(k, _)| match &*k.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => value.as_str() != n,
+                    ExprNode::Lit { value: Literal::Str { .. } } => true,
+                    _ => false,
+                }),
+                _ => {
+                    caller_declared_named
+                        && caller_kwrest.is_some_and(|kw| reads_kwrest_link(later, kw))
+                }
+            })
+        }
+    }
+}
+
+fn locals_carries_key(locals: &CallLocals, key: &str) -> bool {
+    let has_key = |entries: &[(Expr, Expr)]| {
+        entries.iter().any(|(k, _)| {
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key)
+        })
+    };
+    match locals {
+        CallLocals::Literal(entries) => has_key(entries),
+        CallLocals::Dynamic(expr) => {
+            let mut links = Vec::new();
+            flatten_merge_chain(expr, &mut links);
+            links.iter().any(|link| {
+                matches!(&*link.node, ExprNode::Hash { entries, .. } if has_key(entries))
+            })
+        }
+    }
+}
+
+/// Whether `e` assigns `name` or rebinds `name` in any nested block, pattern,
+/// or rescue parameter anywhere inside the callee body (because `replace_yields`
+/// recurses into nested blocks).
+fn callee_rebinds(e: &Expr, name: &str) -> bool {
+    if assigned(e, name) {
+        return true;
+    }
+    fn pattern_binds(p: &crate::expr::Pattern, name: &str) -> bool {
+        match p {
+            crate::expr::Pattern::Bind { name: n } => n.as_str() == name,
+            crate::expr::Pattern::Array { elems, rest } => {
+                elems.iter().any(|e| pattern_binds(e, name))
+                    || rest.as_ref().is_some_and(|r| r.as_str() == name)
+            }
+            crate::expr::Pattern::Record { fields, .. } => {
+                fields.iter().any(|(_, p)| pattern_binds(p, name))
+            }
+            crate::expr::Pattern::Wildcard
+            | crate::expr::Pattern::Lit { .. }
+            | crate::expr::Pattern::Expr { .. } => false,
+        }
+    }
+    fn binds_param(e: &Expr, name: &str) -> bool {
+        let mut found = match &*e.node {
+            ExprNode::Lambda {
+                params,
+                rest_param,
+                extra_params,
+                block_param,
+                block_locals,
+                ..
+            } => {
+                params
+                    .iter()
+                    .chain(rest_param)
+                    .chain(block_param)
+                    .chain(block_locals)
+                    .any(|p| p.as_str() == name)
+                    || extra_params.iter().any(|p| p.name.as_str() == name)
+            }
+            ExprNode::BeginRescue { rescues, .. } => rescues
+                .iter()
+                .any(|r| r.binding.as_ref().is_some_and(|b| b.as_str() == name)),
+            ExprNode::Case { arms, .. } => arms.iter().any(|a| pattern_binds(&a.pattern, name)),
+            _ => false,
+        };
+        if !found {
+            e.node.for_each_child(&mut |c| found = found || binds_param(c, name));
+        }
+        found
+    }
+    binds_param(e, name)
+}
+
+fn is_merge_chain(e: &Expr) -> bool {
+    matches!(
+        &*e.node,
+        ExprNode::Send { recv: Some(_), method, args, block: None, .. }
+            if method.as_str() == "merge" && args.len() == 1
+    )
+}
+
 fn specialized(stmt: &Expr, cx: &mut Cx) -> Option<(Expr, crate::span::Span)> {
     let (dir, format, views) = (cx.dir, cx.format, cx.views);
     let call = appended(stmt)?;
@@ -194,13 +385,21 @@ fn specialized(stmt: &Expr, cx: &mut Cx) -> Option<(Expr, crate::span::Span)> {
     if method.as_str() != "render" {
         return None;
     }
-    // `render "p"[, locals]` or `render layout: "p"[, locals: {…}]`.
-    let (name, locals): (&str, Vec<(Expr, Expr)>) = match args.as_slice() {
+    // `render "p"[, locals]` or `render layout: "p"[, locals: {…} | dyn]`.
+    let (name, locals): (&str, CallLocals) = match args.as_slice() {
         [first] | [first, _] if str_lit(first).is_some() => {
-            let locals = match args.get(1).map(|a| &*a.node) {
-                None => Vec::new(),
-                Some(ExprNode::Hash { entries, .. }) => entries.clone(),
-                Some(_) => return None,
+            let locals = match args.get(1) {
+                None => CallLocals::Literal(Vec::new()),
+                Some(h) => match &*h.node {
+                    ExprNode::Hash { entries, .. } => CallLocals::Literal(entries.clone()),
+                    ExprNode::KeywordSplat { value } => CallLocals::Dynamic(value.clone()),
+                    _ if (h.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0)
+                        || matches!(&*h.node, ExprNode::Send { method, .. } if method.as_str() == "merge") =>
+                    {
+                        CallLocals::Dynamic(h.clone())
+                    }
+                    _ => return None,
+                },
             };
             (str_lit(first)?, locals)
         }
@@ -210,10 +409,12 @@ fn specialized(stmt: &Expr, cx: &mut Cx) -> Option<(Expr, crate::span::Span)> {
                 return None;
             }
             let layout = str_lit(sym_key(entries, "layout")?)?;
-            let locals = match sym_key(entries, "locals").map(|l| &*l.node) {
-                None => Vec::new(),
-                Some(ExprNode::Hash { entries, .. }) => entries.clone(),
-                Some(_) => return None,
+            let locals = match sym_key(entries, "locals") {
+                None => CallLocals::Literal(Vec::new()),
+                Some(l) => match &*l.node {
+                    ExprNode::Hash { entries, .. } => CallLocals::Literal(entries.clone()),
+                    _ => CallLocals::Dynamic(l.clone()),
+                },
             };
             (layout, locals)
         }
@@ -226,6 +427,10 @@ fn specialized(stmt: &Expr, cx: &mut Cx) -> Option<(Expr, crate::span::Span)> {
     let (pdir, base) = name.rsplit_once('/').map(|(d, b)| (d.to_string(), b.to_string())).unwrap_or((dir.to_string(), name.to_string()));
     let full = format!("{pdir}/_{base}");
     let partial = views.iter().find(|v| v.name.as_str() == full && v.format == *format)?;
+    // Dynamic/splatted locals are only modeled for strict-locals callees.
+    if matches!(locals, CallLocals::Dynamic(_)) && partial.strict_locals.is_none() {
+        return None;
+    }
     let mut yields = Vec::new();
     if !only_output_yields(&partial.body, &mut yields) || yields.is_empty() {
         return None;
@@ -273,8 +478,52 @@ fn specialized(stmt: &Expr, cx: &mut Cx) -> Option<(Expr, crate::span::Span)> {
     if bare.iter().any(|n| !views.iter().any(|v| v.name.as_str() == format!("{dir}/_{n}"))) {
         return None;
     }
+    // Keep a form-builder local unrenamed when the callee carries `__<n>_object`,
+    // the call passes `(n, n)` with no later merge link able to override `:n`,
+    // and the callee body never assigns or rebinds `n` (e.g. `fields_for do |form|`),
+    // so the specialized copy retains a single compile-time `FormScope`.
+    let mut keep_unrenamed: crate::det::HashSet<String> = crate::det::HashSet::default();
+    if let Some(callee_strict) = &partial.strict_locals {
+        for n in free.iter().chain(&called) {
+            let obj_name = format!("__{n}_object");
+            if callee_strict.iter().any(|p| p.name.as_str() == obj_name)
+                && !bound.contains(n.as_str())
+            {
+                if can_keep_form_unrenamed(
+                    &locals,
+                    n,
+                    cx.caller_strict_kwrest,
+                    cx.caller_strict_named.contains(n.as_str()),
+                ) && !callee_rebinds(&partial.body, n)
+                {
+                    keep_unrenamed.insert(n.clone());
+                } else if locals_carries_key(&locals, &obj_name) {
+                    // `n` is a compile-time `form_with` builder handed alongside
+                    // `__{n}_object` (`form_partial_record`), which has no runtime
+                    // value once stripped by `partial_form_bindings`. Since `n`
+                    // cannot stay unrenamed here, renaming it to `__yield{k}_{n}`
+                    // would reference the erased `n` and give the specialized copy
+                    // two form-builder locals. Decline specialization so
+                    // `emit_layout_block` lowers the block in the caller's own
+                    // `FormScope` (or `unmodeled_block_renders` refuses if not
+                    // capturable).
+                    return None;
+                }
+            }
+        }
+    }
+    free.retain(|n| !keep_unrenamed.contains(n));
+    called.retain(|n| !keep_unrenamed.contains(n));
+
     let mut inlined = body.clone();
-    rename(&mut inlined, &renamed);
+    let rename_inlined = |n: &str| {
+        if keep_unrenamed.contains(n) {
+            Symbol::from(n)
+        } else {
+            renamed(n)
+        }
+    };
+    rename(&mut inlined, &rename_inlined);
     calls_to_locals(&mut inlined, &called, &renamed);
     qualify_renders(&mut inlined, dir);
     // Each yield runs the block in a fresh scope, where the block's own locals start out nil.
@@ -296,20 +545,84 @@ fn specialized(stmt: &Expr, cx: &mut Cx) -> Option<(Expr, crate::span::Span)> {
     cx.originals.insert(partial.name.clone());
     cx.copies.push(copy);
     let span = call.span;
-    let mut entries = locals;
+    let mut captured: Vec<(Expr, Expr)> = Vec::new();
     for n in &free {
         let key = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: renamed(n) } });
         let value = Expr::new(span, ExprNode::Var { id: VarId(0), name: Symbol::from(n.as_str()) });
-        entries.push((key, value));
+        captured.push((key, value));
     }
     for n in &called {
         let key = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: renamed(n) } });
         let value = Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from(n.as_str()), args: Vec::new(), block: None, parenthesized: false });
-        entries.push((key, value));
+        captured.push((key, value));
     }
     let target = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: format!("{pdir}/{base}__yield{k}") } });
-    let hash = Expr::new(span, ExprNode::Hash { entries, kwargs: true });
-    let render = Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from("render"), args: vec![target, hash], block: None, parenthesized: true });
+    let (prelude, arg1) = match locals {
+        CallLocals::Literal(mut entries) => {
+            entries.extend(captured);
+            (None, Expr::new(span, ExprNode::Hash { entries, kwargs: true }))
+        }
+        CallLocals::Dynamic(dyn_expr) => {
+            let dyn_expr = match *dyn_expr.node {
+                ExprNode::KeywordSplat { value } => value,
+                node => Expr { node: Box::new(node), ..dyn_expr },
+            };
+            if captured.is_empty() {
+                (None, Expr::new(span, ExprNode::KeywordSplat { value: dyn_expr }))
+            } else if is_merge_chain(&dyn_expr) {
+                let merged = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(dyn_expr),
+                        method: Symbol::from("merge"),
+                        args: vec![Expr::new(span, ExprNode::Hash { entries: captured, kwargs: false })],
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                (None, Expr::new(span, ExprNode::KeywordSplat { value: merged }))
+            } else {
+                let tmp = Symbol::from(format!("__yield{k}_locals"));
+                let bind_tmp = Expr::new(
+                    span,
+                    ExprNode::Assign {
+                        target: LValue::Var { id: VarId(0), name: tmp.clone() },
+                        value: dyn_expr,
+                    },
+                );
+                let tmp_read = || Expr::new(span, ExprNode::Var { id: VarId(0), name: tmp.clone() });
+                let guarded = Expr::new(
+                    span,
+                    ExprNode::If {
+                        cond: Expr::new(
+                            span,
+                            ExprNode::Send {
+                                recv: Some(tmp_read()),
+                                method: Symbol::from("nil?"),
+                                args: Vec::new(),
+                                block: None,
+                                parenthesized: false,
+                            },
+                        ),
+                        then_branch: Expr::new(span, ExprNode::Hash { entries: Vec::new(), kwargs: false }),
+                        else_branch: tmp_read(),
+                    },
+                );
+                let merged = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(guarded),
+                        method: Symbol::from("merge"),
+                        args: vec![Expr::new(span, ExprNode::Hash { entries: captured, kwargs: false })],
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                (Some(bind_tmp), Expr::new(span, ExprNode::KeywordSplat { value: merged }))
+            }
+        }
+    };
+    let render = Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from("render"), args: vec![target, arg1], block: None, parenthesized: true });
     let mut out = stmt.clone();
     if let ExprNode::Assign { value, .. } = &mut *out.node
         && let ExprNode::Send { args, .. } = &mut *value.node
@@ -318,6 +631,10 @@ fn specialized(stmt: &Expr, cx: &mut Cx) -> Option<(Expr, crate::span::Span)> {
     {
         *inner = render;
     }
+    let out = match prelude {
+        Some(bind_tmp) => Expr::new(span, ExprNode::Seq { exprs: vec![bind_tmp, out] }),
+        None => out,
+    };
     Some((out, span))
 }
 

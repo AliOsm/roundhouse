@@ -2063,9 +2063,14 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
     // carries blog-shaped stand-ins for — see `render_test_helper`.
     // Emitted unconditionally — every spinel project carries the helper
     // even when no test files are produced yet.
+    let helper_ivars = if cruby {
+        library::helper_and_view_ivars(app)
+    } else {
+        Vec::new()
+    };
     files.push(EmittedFile {
         path: PathBuf::from("test/test_helper.rb"),
-        content: render_test_helper(&fixture_lcs, &truncate_lines, cruby),
+        content: render_test_helper(&fixture_lcs, &truncate_lines, &helper_ivars, cruby),
     });
 
     // Test fixtures — one `<Plural>Fixtures` LibraryClass per YAML file
@@ -2398,13 +2403,20 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 let classes_for_inner =
                     library::ClassScope::with_extra(&app.library_classes, &extra_inner_classes);
                 for inner in &lowered.inner_classes {
-                    let inner_rb_path = PathBuf::from("test")
-                        .join(format!("{}_inner.rb", test_file_stem(inner.name.0.as_str())));
+                    let inner_stem = format!("{}_inner.rb", test_file_stem(inner.name.0.as_str()));
+                    let inner_rbs_path = PathBuf::from("test").join(&inner_stem);
+                    // Emit the spliced inner class relative to the test file's actual directory
+                    // (`test/models/`, `test/controllers/`, …) so `__dir__` / `SOURCE_FILE_PATH`
+                    // expansions inside spliced test helpers resolve from the enclosing test file.
+                    let inner_rb_path = test_rb_path
+                        .parent()
+                        .unwrap_or(std::path::Path::new("test"))
+                        .join(&inner_stem);
                     let inner_emitted = library::emit_library_class_decl_with_synthesized_in(
                         inner,
                         app,
                         classes_for_inner,
-                        inner_rb_path.clone(),
+                        inner_rb_path,
                         &fixture_siblings,
                     );
                     let stripped = strip_require_headers(&inner_emitted.content);
@@ -2439,7 +2451,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                     // the stand-in's `[]` itself and mis-compiles the
                     // heterogeneous `Integer | String` return as one C
                     // type (matz/spinel#1255).
-                    files.push(library::emit_rbs_sidecar(inner, app, &inner_rb_path));
+                    files.push(library::emit_rbs_sidecar(inner, app, &inner_rbs_path));
                 }
                 // `Bid.prepend(BidHooks)` from the test class body, after
                 // the modules it names: the model keeps them for the run,
@@ -3287,6 +3299,7 @@ fn fixture_file_stem(class_name: &str) -> String {
 fn render_test_helper(
     fixture_lcs: &[LibraryClass],
     truncate_lines: &[String],
+    helper_ivars: &[String],
     cruby: bool,
 ) -> String {
     // (1) The require chain. The source list is a hand-maintained
@@ -3473,6 +3486,13 @@ end
                 .unwrap();
             }
             out.push_str("end\n");
+        }
+        if !helper_ivars.is_empty() {
+            out.push_str("\nif defined?(ActionView::TestCase)\n  ActionView::TestCase.instance_variable_set(:@__rh_helper_ivars, {\n");
+            for name in helper_ivars {
+                writeln!(out, "    {name:?}.to_sym => true,").unwrap();
+            }
+            out.push_str("  }.freeze)\nend\n");
         }
     }
     out

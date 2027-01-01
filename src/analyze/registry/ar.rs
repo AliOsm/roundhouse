@@ -661,6 +661,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             Symbol::from("preprocessed_variations"),
             Ty::Array { elem: std::sync::Arc::new(class_ty(&variation_id)) },
         );
+        classes.insert(ClassId(Symbol::from("ActiveStorage::Attached::One")), attached.clone());
         classes.insert(attached_id.clone(), attached);
 
         let mut one_attachment = ClassInfo::default();
@@ -810,6 +811,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             many.instance_methods.insert(Symbol::from("first"), nilable(class_ty(&many_row_id)));
             many.instance_methods.insert(Symbol::from("last"), nilable(class_ty(&many_row_id)));
             many.instance_methods.insert(Symbol::from("destroy"), Ty::Nil);
+            classes.insert(ClassId(Symbol::from("ActiveStorage::Attached::Many")), many.clone());
             classes.insert(many_id, many);
         }
 
@@ -1131,8 +1133,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("not_in", arel_node.clone()),
         ("matches", arel_node.clone()),
         ("as", sql_literal.clone()),
-        ("asc", asc_node),
-        ("desc", desc_node),
+        ("asc", asc_node.clone()),
+        ("desc", desc_node.clone()),
         ("to_s", Ty::Str),
         ("to_sql", Ty::Str),
     ];
@@ -1182,6 +1184,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ],
     );
     register_node(classes, "Arel::Nodes::NamedFunction", &[], &pred_and_alias);
+    register_node(classes, "Arel::Nodes::True", &[], &pred_and_alias);
+    register_node(classes, "Arel::Nodes::False", &[], &pred_and_alias);
     // An ordering's `expr` is what it sorts by: the column's attribute
     // for a term `relation.order_values` builds from a Symbol or Hash,
     // or the SQL literal an app ordering wraps
@@ -1238,10 +1242,12 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     for pred in [
         "eq", "not_eq", "in", "not_in", "gt", "gteq", "lt", "lteq",
         "matches", "does_not_match", "between", "eq_any", "in_any",
-        "asc", "desc", "count", "sum", "minimum", "maximum", "average", "lower", "as",
+        "count", "sum", "minimum", "maximum", "average", "lower", "as",
     ] {
         arel_attribute.instance_methods.insert(Symbol::from(pred), arel_node.clone());
     }
+    arel_attribute.instance_methods.insert(Symbol::from("asc"), asc_node);
+    arel_attribute.instance_methods.insert(Symbol::from("desc"), desc_node);
     arel_attribute.instance_methods.insert(Symbol::from("name"), Ty::Str);
     arel_attribute.instance_methods.insert(Symbol::from("to_s"), Ty::Str);
     arel_attribute.instance_methods.insert(Symbol::from("to_sql"), Ty::Str);

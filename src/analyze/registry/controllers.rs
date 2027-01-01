@@ -315,6 +315,7 @@ pub(in crate::analyze) fn register(
             ("pages", Ty::Int),
             ("from", Ty::Int),
             ("to", Ty::Int),
+            ("in", Ty::Int),
             ("previous", nullable_int.clone()),
             ("next", nullable_int.clone()),
             ("series_nav", Ty::Str),

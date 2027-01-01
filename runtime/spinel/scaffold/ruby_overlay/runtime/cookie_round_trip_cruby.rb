@@ -410,7 +410,70 @@ if defined?(ActionController::CookieJar)
         "#{base}#{q_sep}#{filtered_pairs.join("&")}#{frag_sep}#{frag}"
       end
 
+      def _rh_resolve_redirect_target(target)
+        return target if target.nil? || target.is_a?(String) || target.is_a?(Hash)
+        return target unless defined?(RouteHelpers)
+        is_record_like = lambda do |obj|
+          return false if obj.nil? || obj.is_a?(String) || obj.is_a?(Symbol) || obj.is_a?(Hash)
+          model = obj.respond_to?(:to_model) ? obj.to_model : obj
+          model.is_a?(Class) ? model.respond_to?(:model_name) : (model.respond_to?(:model_name) || model.class.respond_to?(:model_name))
+        end
+        parts = if target.is_a?(Array)
+          return target if target.empty?
+          target.compact
+        elsif is_record_like.call(target)
+          [target]
+        else
+          return target
+        end
+        return target if parts.empty?
+        route_opts = parts.last.is_a?(Hash) ? parts.pop : nil
+        return target if parts.empty?
+        return target unless parts.any? { |part| is_record_like.call(part) }
+        args = []
+        last_idx = parts.length - 1
+        names = parts.each_with_index.map do |raw_part, i|
+          if raw_part.is_a?(Symbol) || raw_part.is_a?(String)
+            next raw_part.to_s
+          end
+          part = raw_part.respond_to?(:to_model) ? raw_part.to_model : raw_part
+          mn = if part.is_a?(Class)
+            return target unless part.respond_to?(:model_name)
+            part.model_name
+          elsif part.respond_to?(:model_name)
+            part.model_name
+          elsif part.class.respond_to?(:model_name)
+            part.class.model_name
+          else
+            return target
+          end
+          member = !part.is_a?(Class) && (!part.respond_to?(:persisted?) || part.persisted?)
+          if i < last_idx || member
+            param = part.respond_to?(:to_param) ? part.to_param : (part.respond_to?(:id) ? part.id.to_s : part.to_s)
+            return target if param.nil?
+            args << param
+            mn.singular_route_key
+          else
+            mn.route_key
+          end
+        end
+        helper = :"#{names.join("_")}_path"
+        return target unless RouteHelpers.respond_to?(helper)
+        if route_opts && !route_opts.empty?
+          RouteHelpers.public_send(helper, *args, **route_opts)
+        else
+          RouteHelpers.public_send(helper, *args)
+        end
+      end
+
       def redirect_to(*args, **kwargs)
+        if !args.empty?
+          resolved = _rh_resolve_redirect_target(args[0])
+          if !resolved.equal?(args[0])
+            args = args.dup
+            args[0] = resolved
+          end
+        end
         result = kwargs.empty? ? super(*args) : super(*args, **kwargs)
         if defined?(ActiveSupport::Notifications) && location
           payload = { status: status, location: _rh_filter_redirect_location(location) }

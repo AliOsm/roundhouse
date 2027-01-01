@@ -13,25 +13,40 @@ struct Method<'a> {
     body: &'a Expr,
 }
 
-pub(crate) struct QueryArguments<'a> {
-    methods: HashMap<MethodKey, Method<'a>>,
+pub(crate) struct QueryArguments {
     queries: HashMap<MethodKey, HashSet<usize>>,
 }
 
-impl<'a> QueryArguments<'a> {
-    pub(crate) fn build(app: &'a crate::App) -> Self {
-        let mut result = Self {
-            methods: HashMap::default(),
-            queries: HashMap::default(),
-        };
+impl QueryArguments {
+    pub(crate) fn build(app: &crate::App) -> Self {
+        fn insert_method<'a>(
+            methods: &mut HashMap<MethodKey, Method<'a>>,
+            owner: &ClassId,
+            method: &'a MethodDef,
+        ) {
+            if method.unsupported_formals.is_some() {
+                return;
+            }
+            let Some(params) = fixed_params(&method.params) else {
+                return;
+            };
+            methods.insert(
+                (owner.clone(), method.receiver, method.name.clone()),
+                Method {
+                    params,
+                    body: &method.body,
+                },
+            );
+        }
+        let mut methods: HashMap<MethodKey, Method<'_>> = HashMap::default();
         for model in &app.models {
             for method in model.methods() {
-                result.insert(&model.name, method);
+                insert_method(&mut methods, &model.name, method);
             }
         }
         for class in &app.library_classes {
             for method in class.methods() {
-                result.insert(&class.name, method);
+                insert_method(&mut methods, &class.name, method);
             }
         }
         for controller in &app.controllers {
@@ -39,7 +54,7 @@ impl<'a> QueryArguments<'a> {
                 let Some(params) = fixed_params(&action.formal_params()) else {
                     continue;
                 };
-                result.methods.insert(
+                methods.insert(
                     (
                         controller.name.clone(),
                         MethodReceiver::Instance,
@@ -52,9 +67,12 @@ impl<'a> QueryArguments<'a> {
                 );
             }
             for method in controller.class_methods() {
-                result.insert(&controller.name, method);
+                insert_method(&mut methods, &controller.name, method);
             }
         }
+        let mut result = Self {
+            queries: HashMap::default(),
+        };
         // A parameter is a query argument when the method runs a query
         // on it, or passes it where a method it calls takes one. Each
         // body is walked once: what it queries directly, and which of its
@@ -63,7 +81,7 @@ impl<'a> QueryArguments<'a> {
         // re-walked for every parameter a later round finds.
         let mut found: Vec<(MethodKey, usize)> = Vec::new();
         let mut passes: HashMap<(MethodKey, usize), Vec<(MethodKey, usize)>> = HashMap::default();
-        for (key, method) in &result.methods {
+        for (key, method) in &methods {
             let mut blocked = HashSet::default();
             walk(method.body, &mut |expr| match &*expr.node {
                 ExprNode::Assign {
@@ -122,22 +140,6 @@ impl<'a> QueryArguments<'a> {
             }
         }
         result
-    }
-
-    fn insert(&mut self, owner: &ClassId, method: &'a MethodDef) {
-        if method.unsupported_formals.is_some() {
-            return;
-        }
-        let Some(params) = fixed_params(&method.params) else {
-            return;
-        };
-        self.methods.insert(
-            (owner.clone(), method.receiver, method.name.clone()),
-            Method {
-                params,
-                body: &method.body,
-            },
-        );
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -341,7 +343,7 @@ mod tests {
         crate::ingest::ingest_app_from_tree(tree).expect("ingest")
     }
 
-    fn queried(arguments: &QueryArguments<'_>, method: &str) -> Vec<usize> {
+    fn queried(arguments: &QueryArguments, method: &str) -> Vec<usize> {
         let key = (ClassId(Symbol::from("Report")), MethodReceiver::Instance, Symbol::from(method));
         let mut indices: Vec<usize> = arguments.queries.get(&key).into_iter().flatten().copied().collect();
         indices.sort();

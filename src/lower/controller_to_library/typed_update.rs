@@ -37,6 +37,16 @@ pub(super) fn mark_model_resources(
             .map(|m| Symbol::from(crate::naming::snake_case(m.name.0.as_str())))
             .collect(),
     );
+    for spec in &mut specs.specs {
+        let model = models.iter().find(|m| crate::naming::snake_case(m.name.0.as_str()) == spec.resource.as_str());
+        let Some(table) = model.and_then(|m| schema.tables.get(&m.table.0)) else { continue };
+        spec.temporal_fields = table
+            .columns
+            .iter()
+            .filter(|col| spec.fields.contains(&col.name))
+            .filter_map(|col| Some((col.name.clone(), crate::lower::model_to_library::schema::multiparameter_temporal_kind(&col.col_type)?)))
+            .collect();
+    }
 }
 
 /// Whether some model defines `spec`'s typed update variants (true

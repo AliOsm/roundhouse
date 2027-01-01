@@ -6037,6 +6037,15 @@ impl Analyzer {
                     view_ctx.local_bindings.entry(param.name.clone()).or_insert(Ty::Untyped);
                 }
             }
+            if let Some(kwrest) = &view.strict_kwrest {
+                view_ctx.local_bindings.insert(
+                    kwrest.clone(),
+                    Ty::Hash {
+                        key: std::sync::Arc::new(Ty::Sym),
+                        value: std::sync::Arc::new(Ty::Untyped),
+                    },
+                );
+            }
             if let Some(ivars) = partial_ivars_by_name.get(&view.name) {
                 view_ctx.ivar_bindings = ivars.clone();
             }

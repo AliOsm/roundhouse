@@ -4048,12 +4048,14 @@ fn rewrite_library_partial_render(
         .as_deref()
         .filter(|_| in_helper)
         .map(|n| Expr::new(span, ExprNode::Ivar { name: Symbol::from(n) }));
-    view_args.push(
+    view_args.push(if contract.record == crate::lower::view_to_library::SYNTH_KWREST_REC {
+        nil()
+    } else {
         locals_lookup(&contract.record)
             .or(record_ivar)
             .or_else(|| param_lookup(&contract.record))
-            .unwrap_or_else(nil),
-    );
+            .unwrap_or_else(nil)
+    });
     for n in &contract.closure {
         // Not the helper's same-named param: the partial's ivar is the rendering template's, which `rewrite_helper_ivars` reaches.
         let ivar = in_helper.then(|| Expr::new(span, ExprNode::Ivar { name: Symbol::from(n.as_str()) }));
@@ -4064,6 +4066,7 @@ fn rewrite_library_partial_render(
     view_args.extend(contract.extras_args(
         locals_lookup,
         param_lookup,
+        Some(&locals),
         caller_flash.as_ref(),
         nil,
         span,
@@ -4857,145 +4860,198 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     // enqueue Turbo::Streams::ActionBroadcastJob, as turbo-rails does.
     crate::lower::broadcast_job::apply_ruby(lcs, app);
     drop(_span);
+    struct ScopeLoweringSetup {
+        names: crate::det::HashSet<Symbol>,
+        user_returns: crate::lower::scope_chain::UserMethodReturns,
+        unique_keys: crate::lower::scope_chain::UniqueKeys,
+        controller_names: crate::det::HashSet<ClassId>,
+        sole_includers: HashMap<ClassId, ClassId>,
+        shared_concerns: HashMap<ClassId, Vec<ClassId>>,
+    }
+    struct ScopeLoweringShared {
+        scopes: crate::lower::scope_chain::ScopeRegistry,
+        assocs: crate::lower::scope_chain::AssocRegistry,
+        query_arguments: crate::lower::scope_chain::query_arguments::QueryArguments,
+        assoc_class_methods: crate::lower::scope_chain::AssocClassMethods,
+        declined: Vec<crate::lower::scope_chain::DeclinedAssocScope>,
+        models: crate::det::HashSet<ClassId>,
+        cardinality_alone: bool,
+        wants_cardinality: bool,
+        setup: Option<ScopeLoweringSetup>,
+    }
     let _span = crate::timings::begin("scope lowering: registries");
-    let scopes = crate::lower::scope_chain::build_scope_registry(&app.models);
-    let mut assocs = crate::lower::scope_chain::build_assoc_registry_for_app(app);
-    assocs.runtime_ranges = true;
-    let query_arguments = crate::lower::scope_chain::query_arguments::QueryArguments::build(app);
-    // Class methods reached THROUGH an association (`user.sessions
-    // .start!`) — demand-gated on the call sites this app actually
-    // writes, so an app without that shape emits exactly what it did
-    // before. Surveyed over the whole App, not over `lcs`: this pass
-    // runs once for models and again for controllers, and the demand
-    // for `Session.start!` lives in a CONTROLLER while the parameter
-    // has to be inserted on the MODEL.
-    let (assoc_class_methods, declined) =
-        crate::lower::scope_chain::survey_assoc_class_methods(app, &assocs, &scopes);
+    let shared = crate::app_answers::of(app, "scope lowering shared", || {
+        let scopes = crate::lower::scope_chain::build_scope_registry(&app.models);
+        let mut assocs = crate::lower::scope_chain::build_assoc_registry_for_app(app);
+        assocs.runtime_ranges = true;
+        let query_arguments = crate::lower::scope_chain::query_arguments::QueryArguments::build(app);
+        // Class methods reached THROUGH an association (`user.sessions
+        // .start!`) — demand-gated on the call sites this app actually
+        // writes, so an app without that shape emits exactly what it did
+        // before. Surveyed over the whole App, not over `lcs`: this pass
+        // runs once for models and again for controllers, and the demand
+        // for `Session.start!` lives in a CONTROLLER while the parameter
+        // has to be inserted on the MODEL.
+        let (assoc_class_methods, declined) =
+            crate::lower::scope_chain::survey_assoc_class_methods(app, &assocs, &scopes);
+        let models = crate::lower::scope_chain::model_set(&app.models);
+        // A model-root query needs the same Relation seed even when the app
+        // declares no scopes. Otherwise `Widget.order(...)` reaches no method
+        // and `Widget.where.not(...)` reaches Base.where with no argument.
+        // Keep the whole-app gate consistent with the per-body gate below.
+        let mut wants_model_chain = false;
+        let mut wants_assoc_lookup = false;
+        let mut wants_cardinality = false;
+        // Not the hook bodies alone, which leave out the views: `render @shelf.books.order(:title)` may be the app's only chain.
+        let mut visit_body = |body: &crate::expr::Expr| {
+            wants_model_chain = wants_model_chain
+                || crate::lower::scope_chain::mentions_model_chain_start(body, &models);
+            wants_cardinality = wants_cardinality
+                || crate::lower::scope_chain::mentions_assoc_cardinality(body, &assocs);
+            wants_assoc_lookup = wants_assoc_lookup
+                || crate::lower::scope_chain::mentions_assoc_lookup(body, &assocs)
+                || crate::lower::scope_chain::mentions_assoc_constructor(body, &assocs)
+                || crate::lower::scope_chain::mentions_assoc_alias(body, &assocs);
+        };
+        crate::lower::for_each_hook_body_ref(app, &mut |body| visit_body(body));
+        for view in &app.views {
+            visit_body(&view.body);
+        }
+        let has_uniqueness_conditions = app.models.iter().any(|m| {
+            m.body.iter().any(|item| match item {
+                crate::dialect::ModelBodyItem::Validation { validation, .. } => validation
+                    .rules
+                    .iter()
+                    .any(|r| matches!(r, crate::dialect::ValidationRule::Uniqueness { conditions: Some(_), .. })),
+                _ => false,
+            })
+        });
+        let has_restrict_dependent = app.models.iter().any(|m| {
+            m.body.iter().any(|item| matches!(
+                item,
+                crate::dialect::ModelBodyItem::Association {
+                    assoc: crate::dialect::Association::HasMany { dependent, .. }
+                        | crate::dialect::Association::HasOne { dependent, .. },
+                    ..
+                } if matches!(
+                    dependent,
+                    crate::dialect::Dependent::RestrictWithError | crate::dialect::Dependent::RestrictWithException
+                )
+            ))
+        });
+        // An app that asks this pass for nothing but a has_many's `size`, `empty?` and `any?` gets those three rewritten
+        // in its methods, and none of what the pass does to a body whole: no relation seeded from an ivar another method
+        // bound, no copy of a shared concern's methods.
+        let cardinality_alone = !crate::lower::scope_chain::any_scopes(&scopes)
+            && assoc_class_methods.is_empty()
+            && !wants_assoc_lookup
+            // An app with no scopes at all can still declare an association
+            // extension, and its call sites need the same rewrite.
+            && !crate::lower::scope_chain::any_assoc_extensions(&assocs)
+            && !wants_model_chain
+            && !has_uniqueness_conditions
+            && !has_restrict_dependent
+            && query_arguments.is_empty()
+            && app.relation_params.chained.is_empty();
+        let setup = (!(cardinality_alone && !wants_cardinality)).then(|| {
+            let names = crate::lower::scope_chain::all_scope_names(&scopes);
+            let user_returns = crate::lower::scope_chain::build_user_method_returns(&app.models)
+                .with_non_ar_classes(&app.library_classes);
+            let unique_keys = crate::lower::scope_chain::build_unique_keys(app);
+            let controller_names: crate::det::HashSet<ClassId> =
+                app.controllers.iter().map(|c| c.name.clone()).collect();
+            let includers_map = app.includers_of_modules();
+            let sole_includers: HashMap<ClassId, ClassId> = includers_map
+                .iter()
+                .filter_map(|(module, includers)| {
+                    (includers.len() == 1)
+                        .then(|| includers.iter().next().map(|only| (module.clone(), only.clone())))
+                        .flatten()
+                })
+                .collect();
+            // Concern → the models including it, for a concern two or more models
+            // include (see `shared_concern_copies`).
+            let shared_concerns: HashMap<ClassId, Vec<ClassId>> = includers_map
+                .into_iter()
+                .filter_map(|(module, includers)| {
+                    let included_models: Vec<ClassId> =
+                        includers.into_iter().filter(|c| models.contains(c)).collect();
+                    (included_models.len() > 1).then_some((module, included_models))
+                })
+                .collect();
+            ScopeLoweringSetup {
+                names,
+                user_returns,
+                unique_keys,
+                controller_names,
+                sole_includers,
+                shared_concerns,
+            }
+        });
+        ScopeLoweringShared {
+            scopes,
+            assocs,
+            query_arguments,
+            assoc_class_methods,
+            declined,
+            models,
+            cardinality_alone,
+            wants_cardinality,
+            setup,
+        }
+    });
+    let scopes = &shared.scopes;
+    let assocs = &shared.assocs;
+    let query_arguments = &shared.query_arguments;
+    let assoc_class_methods = &shared.assoc_class_methods;
+    let declined = &shared.declined;
+    let models = &shared.models;
+    let cardinality_alone = shared.cardinality_alone;
+    let wants_cardinality = shared.wants_cardinality;
     drop(_span);
     let _span = crate::timings::begin("scope lowering: ground");
     for lc in lcs.iter_mut() {
         for method in lc.methods_mut() {
-            crate::lower::scope_chain::ground_literal_model_dispatch(&mut method.body, app, &assocs);
+            crate::lower::scope_chain::ground_literal_model_dispatch(&mut method.body, app, assocs);
         }
     }
     // Reported by the pass that owns the model's own file — this runs
     // once per emitted family over a different `lcs`, and the ledger
     // line should appear once, beside the class it is about.
-    for d in &declined {
+    for d in declined {
         if lcs.iter().any(|lc| lc.name == d.model) {
             push_assoc_scope_skip(&d.model, &d.method, &d.reason);
         }
     }
-    let models = crate::lower::scope_chain::model_set(&app.models);
-    // A model-root query needs the same Relation seed even when the app
-    // declares no scopes. Otherwise `Widget.order(...)` reaches no method
-    // and `Widget.where.not(...)` reaches Base.where with no argument.
-    // Keep the whole-app gate consistent with the per-body gate below.
-    let mut wants_model_chain = false;
-    // Not the hook bodies alone, which leave out the views: `render @shelf.books.order(:title)` may be the app's only chain.
-    let each_body = |visit: &mut dyn FnMut(&crate::expr::Expr)| {
-        crate::lower::for_each_hook_body_ref(app, &mut |body| visit(body));
-        app.views.iter().for_each(|view| visit(&view.body));
-    };
-    each_body(&mut |body| {
-        wants_model_chain = wants_model_chain
-            || crate::lower::scope_chain::mentions_model_chain_start(body, &models);
-    });
-    // …and an association read continuing into relation surface
-    // (`@user.notifications.offset(n)`) needs the seed whether or not
-    // the app declares a single scope: without this the whole pass was
-    // skipped for a scope-free app, and every such chain stayed on the
-    // has_many reader's Array.
-    // An association CONSTRUCTOR (`@room.messages.create!(…)`) and a
-    // parked association read chained later count too: they are the same
-    // reader-to-relation hop, and a scope-free app that only CREATES
-    // through its associations skipped the pass and called `create!` on
-    // the reader's Array (found building tests/model_scenario_lowerings.rs,
-    // whose app declares no scope; campfire declares several, which is
-    // why it never showed there).
-    let mut wants_assoc_lookup = false;
-    let mut wants_cardinality = false;
-    each_body(&mut |body| {
-        wants_cardinality = wants_cardinality || crate::lower::scope_chain::mentions_assoc_cardinality(body, &assocs);
-        wants_assoc_lookup = wants_assoc_lookup
-            || crate::lower::scope_chain::mentions_assoc_lookup(body, &assocs)
-            || crate::lower::scope_chain::mentions_assoc_constructor(body, &assocs)
-            || crate::lower::scope_chain::mentions_assoc_alias(body, &assocs);
-    });
-    let has_uniqueness_conditions = app.models.iter().any(|m| {
-        m.body.iter().any(|item| match item {
-            crate::dialect::ModelBodyItem::Validation { validation, .. } => validation
-                .rules
-                .iter()
-                .any(|r| matches!(r, crate::dialect::ValidationRule::Uniqueness { conditions: Some(_), .. })),
-            _ => false,
-        })
-    });
-    let has_restrict_dependent = app.models.iter().any(|m| {
-        m.body.iter().any(|item| matches!(
-            item,
-            crate::dialect::ModelBodyItem::Association {
-                assoc: crate::dialect::Association::HasMany { dependent, .. }
-                    | crate::dialect::Association::HasOne { dependent, .. },
-                ..
-            } if matches!(
-                dependent,
-                crate::dialect::Dependent::RestrictWithError | crate::dialect::Dependent::RestrictWithException
-            )
-        ))
-    });
-    // An app that asks this pass for nothing but a has_many's `size`, `empty?` and `any?` gets those three rewritten
-    // in its methods, and none of what the pass does to a body whole: no relation seeded from an ivar another method
-    // bound, no copy of a shared concern's methods.
-    let cardinality_alone = !crate::lower::scope_chain::any_scopes(&scopes)
-        && assoc_class_methods.is_empty()
-        && !wants_assoc_lookup
-        // An app with no scopes at all can still declare an association
-        // extension, and its call sites need the same rewrite.
-        && !crate::lower::scope_chain::any_assoc_extensions(&assocs)
-        && !wants_model_chain
-        && !has_uniqueness_conditions
-        && !has_restrict_dependent
-        && query_arguments.is_empty()
-        && app.relation_params.chained.is_empty();
     if cardinality_alone && !wants_cardinality {
         return;
     }
+    let Some(setup) = shared.setup.as_ref() else {
+        return;
+    };
     drop(_span);
     let _span = crate::timings::begin("scope lowering: setup");
-    let names = crate::lower::scope_chain::all_scope_names(&scopes);
-    let user_returns = crate::lower::scope_chain::build_user_method_returns(&app.models)
-        .with_non_ar_classes(&app.library_classes);
-    let unique_keys = crate::lower::scope_chain::build_unique_keys(app);
+    let names = &setup.names;
+    let user_returns = &setup.user_returns;
+    let unique_keys = &setup.unique_keys;
     let own_readers = crate::lower::scope_chain::OwnReaders::new(app);
     let regs = crate::lower::scope_chain::Registries {
-        scopes: &scopes,
-        models: &models,
-        assocs: &assocs,
-        assoc_class_methods: &assoc_class_methods,
-        user_returns: &user_returns,
-        unique_keys: &unique_keys,
+        scopes,
+        models,
+        assocs,
+        assoc_class_methods,
+        user_returns,
+        unique_keys,
         // The Ruby family's attrs Hash holds a record (see the field).
         owner_objects: true,
         controller_body: false,
         relation_params: Some(&app.relation_params),
         own_readers: Some(&own_readers),
     };
-    let controller_names: crate::det::HashSet<&crate::ident::ClassId> =
-        app.controllers.iter().map(|c| &c.name).collect();
+    let controller_names = &setup.controller_names;
     query_arguments.rewrite(lcs, &regs);
-    let sole_includers = app.sole_includer_of_modules();
-    // Concern → the models including it, for a concern two or more models
-    // include (see `shared_concern_copies`).
-    let shared_concerns: crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> = app
-        .includers_of_modules()
-        .into_iter()
-        .filter_map(|(module, includers)| {
-            let models: Vec<crate::ident::ClassId> =
-                includers.into_iter().filter(|c| model_named.contains_key(c)).collect();
-            (models.len() > 1).then_some((module, models))
-        })
-        .collect();
+    let sole_includers = &setup.sole_includers;
+    let shared_concerns = &setup.shared_concerns;
     drop(_span);
     let _span = crate::timings::begin("scope lowering: bodies");
     let include_graph = crate::app::IncludeGraph::new(&app.library_classes);
@@ -7780,19 +7836,144 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
     // app with no `app/helpers/` directory needs that just as much. The
     // guard that used to stand here made the qualification depend on
     // whether some unrelated file existed.
-    let helper_modules: BTreeSet<ClassId> =
-        app.helper_method_index.values().cloned().collect();
-    PLAIN_HELPERS.with(|p| *p.borrow_mut() = plain_text_helpers(&app.library_classes, &helper_modules, &app.html_safe_method_owners));
-    MARKS_AT_RUN_TIME.with(|m| m.set(app.native_object_extend));
-    ELEMENT_HELPERS.with(|p| *p.borrow_mut() = element_helpers(&app.library_classes, &helper_modules, &app.html_safe_whole_defs, &app.helper_method_index));
-    HELPER_METHODS.with(|p| {
+    struct HelperLoweringShared {
+        helper_modules: BTreeSet<ClassId>,
+        plain_helpers: HashMap<(String, String), HelperReturn>,
+        element_helpers: crate::det::HashSet<(String, String)>,
+        helper_methods: HashMap<String, crate::det::HashSet<String>>,
+        url_helper_classes: crate::det::HashSet<Symbol>,
+        url_option_classes: crate::det::HashSet<Symbol>,
+        view_ivars: BTreeSet<Symbol>,
+        app_defined_all: crate::det::HashSet<String>,
+        app_defined_non_helper: crate::det::HashSet<String>,
+        app_framework_helper_names: BTreeSet<String>,
+        mixed_into: HashMap<ClassId, BTreeSet<ClassId>>,
+        view_context_helpers: crate::det::HashSet<Symbol>,
+        controller_names: crate::det::HashSet<ClassId>,
+        private_helper_methods: crate::det::HashSet<(ClassId, Symbol)>,
+        openings: HashMap<ClassId, Vec<usize>>,
+        model_readers: HashMap<ClassId, crate::det::HashSet<Symbol>>,
+    }
+    let shared = crate::app_answers::of(app, "helper lowering shared", || {
+        let helper_modules: BTreeSet<ClassId> =
+            app.helper_method_index.values().cloned().collect();
+        let plain_helpers = plain_text_helpers(&app.library_classes, &helper_modules, &app.html_safe_method_owners);
+        let element_helpers = element_helpers(&app.library_classes, &helper_modules, &app.html_safe_whole_defs, &app.helper_method_index);
         // Every opening of a module, not the last one's alone.
-        let mut methods: HashMap<String, std::collections::HashSet<String>> = HashMap::default();
+        let mut helper_methods: HashMap<String, crate::det::HashSet<String>> = HashMap::default();
         for lc in app.library_classes.iter().filter(|lc| helper_modules.contains(&lc.name)) {
-            methods.entry(lc.name.0.as_str().to_string()).or_default().extend(lc.methods().map(|m| m.name.as_str().to_string()));
+            helper_methods
+                .entry(lc.name.0.as_str().to_string())
+                .or_default()
+                .extend(lc.methods().map(|m| m.name.as_str().to_string()));
         }
-        *p.borrow_mut() = methods;
+        // App classes that `include Rails.application.routes.url_helpers`
+        // (ingest records the marker as an include of RouteHelpers —
+        // lobsters' Routes). Explicit `X.<helper>` call sites anywhere in
+        // the tree rewrite through RouteHelpers below. Sourced from
+        // `app.library_classes`, not the local `lcs` slice — this pass
+        // also runs over the lowered-models stack, whose slice doesn't
+        // contain the including class itself.
+        let url_helper_classes: crate::det::HashSet<Symbol> = app
+            .library_classes
+            .iter()
+            .filter(|lc| lc.includes().any(|i| i.0.as_str() == "RouteHelpers"))
+            .map(|lc| lc.name.0.clone())
+            .collect();
+        let url_option_classes: crate::det::HashSet<Symbol> = app
+            .library_classes
+            .iter()
+            .filter(|lc| url_helper_classes.contains(&lc.name.0))
+            .filter(|lc| lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "default_url_options"))
+            .map(|lc| lc.name.0.clone())
+            .collect();
+        let view_ivars = view_assigned_ivars(app);
+        let mut app_defined_all: crate::det::HashSet<String> = Default::default();
+        let mut app_defined_non_helper: crate::det::HashSet<String> = Default::default();
+        let mut app_framework_helper_names: BTreeSet<String> = BTreeSet::new();
+        for m in &app.models {
+            for d in m.methods() {
+                let s = d.name.as_str();
+                if is_framework_view_helper(s) {
+                    app_framework_helper_names.insert(s.to_string());
+                }
+                if !app_defined_all.contains(s) {
+                    app_defined_all.insert(s.to_string());
+                }
+                if !app_defined_non_helper.contains(s) {
+                    app_defined_non_helper.insert(s.to_string());
+                }
+            }
+        }
+        let mut openings: HashMap<ClassId, Vec<usize>> = HashMap::default();
+        for (idx, lc) in app.library_classes.iter().enumerate() {
+            openings.entry(lc.name.clone()).or_default().push(idx);
+            let non_helper = !helper_modules.contains(&lc.name) && !app.helper_modules.contains(&lc.name);
+            for m in lc.methods() {
+                let s = m.name.as_str();
+                if is_framework_view_helper(s) {
+                    app_framework_helper_names.insert(s.to_string());
+                }
+                if !app_defined_all.contains(s) {
+                    app_defined_all.insert(s.to_string());
+                }
+                if non_helper && !app_defined_non_helper.contains(s) {
+                    app_defined_non_helper.insert(s.to_string());
+                }
+            }
+        }
+        let mixed_into = app.includers_of_modules();
+        let view_context_helpers: crate::det::HashSet<Symbol> =
+            crate::lower::view_to_library::view_context_helpers(app).into_iter().map(|n| Symbol::from(n.as_str())).collect();
+        let controller_names: crate::det::HashSet<ClassId> = app.controllers.iter().map(|c| c.name.clone()).collect();
+        // Helper module methods declared `private` keep `private_class_method`
+        // visibility after promotion so `Helper.respond_to?(:priv)` stays false and
+        // `public_send` refuses them; cross-module/view calls rewritten via
+        // `helper_method_index` invoke them through `.send(:name, ...)` to match
+        // Rails mixing every helper module into the same `ActionView::Base` instance.
+        let private_helper_methods: crate::det::HashSet<(ClassId, Symbol)> = app
+            .library_classes
+            .iter()
+            .filter(|lc| helper_modules.contains(&lc.name) && !controller_names.contains(&lc.name))
+            .flat_map(|lc| {
+                lc.methods()
+                    .filter(|m| m.visibility == crate::dialect::MethodVisibility::Private)
+                    .map(|m| (lc.name.clone(), m.name.clone()))
+            })
+            .collect();
+        let mut model_readers: HashMap<ClassId, crate::det::HashSet<Symbol>> = HashMap::default();
+        for m in &app.models {
+            use crate::lower::model_to_library::markers::{attr_declared, attribute_api_decls};
+            let mut readers: crate::det::HashSet<Symbol> = attr_declared(m, true).into_iter().collect();
+            readers.extend(attribute_api_decls(&m.body).into_iter().map(|(name, _)| name));
+            readers.extend(m.attributes.fields.keys().cloned());
+            readers.extend(m.associations().map(|a| a.name().clone()));
+            model_readers.entry(m.name.clone()).or_default().extend(readers);
+        }
+        HelperLoweringShared {
+            helper_modules,
+            plain_helpers,
+            element_helpers,
+            helper_methods,
+            url_helper_classes,
+            url_option_classes,
+            view_ivars,
+            app_defined_all,
+            app_defined_non_helper,
+            app_framework_helper_names,
+            mixed_into,
+            view_context_helpers,
+            controller_names,
+            private_helper_methods,
+            openings,
+            model_readers,
+        }
     });
+    let helper_modules = &shared.helper_modules;
+    PLAIN_HELPERS.with(|p| *p.borrow_mut() = shared.plain_helpers.clone());
+    MARKS_AT_RUN_TIME.with(|m| m.set(app.native_object_extend));
+    ELEMENT_HELPERS.with(|p| *p.borrow_mut() = shared.element_helpers.clone());
+    HELPER_METHODS.with(|p| *p.borrow_mut() = shared.helper_methods.clone());
     // Generated route-helper names (`active_path`, `story_path`, …) —
     // bare calls to these in layout/helper bodies resolve to the
     // generated `RouteHelpers` module. (The view walker rewrites route
@@ -7800,32 +7981,12 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
     // unclassified expressions fall through to this pass.)
     let helpers_of_routes = route_helpers_of(app);
     let route_helpers = &helpers_of_routes.names;
-    // App classes that `include Rails.application.routes.url_helpers`
-    // (ingest records the marker as an include of RouteHelpers —
-    // lobsters' Routes). Explicit `X.<helper>` call sites anywhere in
-    // the tree rewrite through RouteHelpers below. Sourced from
-    // `app.library_classes`, not the local `lcs` slice — this pass
-    // also runs over the lowered-models stack, whose slice doesn't
-    // contain the including class itself.
-    let url_helper_classes: crate::det::HashSet<Symbol> = app
-        .library_classes
-        .iter()
-        .filter(|lc| lc.includes().any(|i| i.0.as_str() == "RouteHelpers"))
-        .map(|lc| lc.name.0.clone())
-        .collect();
-    URL_OPTION_CLASSES.with(|c| {
-        *c.borrow_mut() = app
-            .library_classes
-            .iter()
-            .filter(|lc| url_helper_classes.contains(&lc.name.0))
-            .filter(|lc| lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "default_url_options"))
-            .map(|lc| lc.name.0.clone())
-            .collect()
-    });
+    let url_helper_classes = &shared.url_helper_classes;
+    URL_OPTION_CLASSES.with(|c| *c.borrow_mut() = shared.url_option_classes.clone());
     let helper_ivar_data = helper_read_ivars(app);
     let HelperIvars { read: helper_ivars, controller_methods: helper_controller_methods, .. } = &*helper_ivar_data;
     let read_ivars = HelperIvars { written: BTreeMap::new(), computed: false, ..(*helper_ivar_data).clone() };
-    let view_ivars = view_assigned_ivars(app);
+    let view_ivars = &shared.view_ivars;
     let called_by_name = helpers_called_by_name(app);
     // Instance-method names the app defines anywhere that collide with a
     // framework view helper; only these need the ancestry lookup above.
@@ -7835,52 +7996,32 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
     // module per method, so a second helper defining it is only in
     // `app.helper_modules`.
     let defined = |name: &str, in_helpers: bool| {
-        app.models.iter().any(|m| m.methods().any(|d| d.name.as_str() == name))
+        let in_app = if in_helpers {
+            shared.app_defined_all.contains(name)
+        } else {
+            shared.app_defined_non_helper.contains(name)
+        };
+        in_app
             || lcs
                 .iter()
-                .chain(app.library_classes.iter())
                 .filter(|lc| in_helpers || (!helper_modules.contains(&lc.name) && !app.helper_modules.contains(&lc.name)))
                 .any(|lc| lc.methods().any(|m| m.name.as_str() == name))
     };
     let app_defines_pluralize = defined("pluralize", false);
     let inflections: Vec<&'static str> =
         crate::lower::string_core_ext::INFLECTION_ONLY_NAMES.iter().copied().filter(|name| !defined(name, true)).collect();
-    let app_framework_helper_names: BTreeSet<String> = app
-        .models
-        .iter()
-        .flat_map(|m| m.methods().map(|d| d.name.as_str().to_string()).collect::<Vec<_>>())
-        .chain(app.library_classes.iter().flat_map(|c| c.methods().map(|d| d.name.as_str().to_string())))
-        .filter(|n| is_framework_view_helper(n))
-        .collect();
+    let app_framework_helper_names = &shared.app_framework_helper_names;
     let source_methods = crate::analyze::SourceMethodIndex::new(app);
-    let mixed_into = app.includers_of_modules();
-    let view_context_helpers: crate::det::HashSet<Symbol> =
-        crate::lower::view_to_library::view_context_helpers(app).into_iter().map(|n| Symbol::from(n.as_str())).collect();
+    let mixed_into = &shared.mixed_into;
+    let view_context_helpers = &shared.view_context_helpers;
     let no_view_context = crate::det::HashSet::default();
-    let controller_names: crate::det::HashSet<&ClassId> = app.controllers.iter().map(|c| &c.name).collect();
+    let controller_names = &shared.controller_names;
     let view_helper_methods = runtime_view_helper_methods();
     // A helper whose `super` would carry a caller's block: the grounded call can't take it, so such a helper is left out.
     let called_with_block = helpers_called_with_block(lcs, app);
-    // Helper module methods declared `private` keep `private_class_method`
-    // visibility after promotion so `Helper.respond_to?(:priv)` stays false and
-    // `public_send` refuses them; cross-module/view calls rewritten via
-    // `helper_method_index` invoke them through `.send(:name, ...)` to match
-    // Rails mixing every helper module into the same `ActionView::Base` instance.
-    let private_helper_methods: crate::det::HashSet<(ClassId, Symbol)> = app
-        .library_classes
-        .iter()
-        .filter(|lc| helper_modules.contains(&lc.name) && !controller_names.contains(&lc.name))
-        .flat_map(|lc| {
-            lc.methods()
-                .filter(|m| m.visibility == crate::dialect::MethodVisibility::Private)
-                .map(|m| (lc.name.clone(), m.name.clone()))
-        })
-        .collect();
-    // Every opening of each library class, by name: the ancestry walk below runs once per class in `lcs`.
-    let mut openings: HashMap<&ClassId, Vec<&crate::dialect::LibraryClass>> = HashMap::default();
-    for c in &app.library_classes {
-        openings.entry(&c.name).or_default().push(c);
-    }
+    let private_helper_methods = &shared.private_helper_methods;
+    let openings = &shared.openings;
+    let model_readers = &shared.model_readers;
     for lc in lcs.iter_mut() {
         // CONTROLLERS in the index provide `helper_method`s to views:
         // only the call-site rewrite applies to them — their methods
@@ -7971,17 +8112,18 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 if class != &lc.name {
                     order.push(class);
                 }
-                let parts: &[&crate::dialect::LibraryClass] = openings.get(class).map_or(&[], Vec::as_slice);
+                let parts: &[usize] = openings.get(class).map_or(&[], Vec::as_slice);
                 // Popped last-in first: the parent goes on before the modules, which come off last included first.
-                pending.extend(parts.iter().filter_map(|p| p.parent.as_ref()));
-                pending.extend(parts.iter().flat_map(|p| p.includes()));
+                pending.extend(parts.iter().filter_map(|&idx| app.library_classes[idx].parent.as_ref()));
+                pending.extend(parts.iter().flat_map(|&idx| app.library_classes[idx].includes()));
             }
             // Each helper name goes to the first class in `order` that defines it.
             let mut answered = crate::det::HashSet::default();
             for class in &order {
                 // The same test that turns a helper module's methods into its functions (`is_helper_module`).
                 let keeps_call = !helper_modules.contains(*class) || controller_names.contains(*class);
-                for c in openings.get(*class).into_iter().flatten() {
+                for &idx in openings.get(*class).into_iter().flatten() {
+                    let c = &app.library_classes[idx];
                     for m in c.methods() {
                         if m.receiver == MethodReceiver::Instance
                             && app.helper_method_index.contains_key(&m.name)
@@ -7998,22 +8140,15 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             // model's column or association) is never the helper of that
             // name. A class that includes the helper module itself keeps
             // the call the helper's.
-            for includer in mixed_into.get(&lc.name).into_iter().flatten().filter(|c| !controller_names.contains(c)) {
-                let model = app.models.iter().find(|m| &m.name == includer);
-                let declared: Vec<Symbol> = model.map_or_else(Vec::new, |m| {
-                    use crate::lower::model_to_library::markers::{attr_declared, attribute_api_decls};
-                    let mut names = attr_declared(m, true);
-                    names.extend(attribute_api_decls(&m.body).into_iter().map(|(name, _)| name));
-                    names
-                });
-                let is_reader = |name: &Symbol| {
-                    declared.contains(name)
-                        || model.is_some_and(|m| m.attributes.fields.contains_key(name) || m.associations().any(|a| a.name() == name))
-                };
+            for includer in mixed_into.get(&lc.name).into_iter().flatten().filter(|c| !controller_names.contains(*c)) {
+                let readers = model_readers.get(includer);
                 inherited_instance.extend(
                     app.helper_method_index
                         .iter()
-                        .filter(|(name, _)| is_reader(name) || source_methods.instance_method(includer, name.as_str()))
+                        .filter(|(name, _)| {
+                            readers.is_some_and(|r| r.contains(*name))
+                                || source_methods.instance_method(includer, name.as_str())
+                        })
                         .filter(|(_, helper)| !mixed_into.get(helper).is_some_and(|classes| classes.contains(includer)))
                         .map(|(name, _)| name.clone()),
                 );
@@ -8312,6 +8447,22 @@ impl HelperIvars {
 /// Walked once per shared App (`app_answers`): each helper lowering asks.
 fn helper_read_ivars(app: &App) -> std::rc::Rc<HelperIvars> {
     crate::app_answers::of(app, "helper read ivars", || helper_read_ivars_walk(app))
+}
+
+/// Union of controller ivar names that app helpers read or app views assign.
+/// Emitted onto `ActionView::TestCase::ROUNDHOUSE_HELPER_IVARS` on CRuby so
+/// `ActionView::TestCase` / `ViewComponent::TestCase` (whose controller is a
+/// plain `ActionController::Base`, not `ApplicationController`) answer unset
+/// controller ivars with `nil` instead of `NoMethodError`, without swallowing
+/// arbitrary typos.
+pub(super) fn helper_and_view_ivars(app: &App) -> Vec<String> {
+    let helper = helper_read_ivars(app);
+    let view = view_assigned_ivars(app);
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for s in helper.read.iter().chain(view.iter()) {
+        names.insert(s.as_str().to_string());
+    }
+    names.into_iter().collect()
 }
 
 fn helper_read_ivars_walk(app: &App) -> HelperIvars {
@@ -9081,9 +9232,9 @@ thread_local! {
     /// read it (`plain_text_helpers`), set per `apply_helper_lowering` run.
     static PLAIN_HELPERS: std::cell::RefCell<HashMap<(String, String), HelperReturn>> = Default::default();
     /// The app helpers `(module, method)` whose every return is an element (`element_helpers`).
-    static ELEMENT_HELPERS: std::cell::RefCell<std::collections::HashSet<(String, String)>> = Default::default();
+    static ELEMENT_HELPERS: std::cell::RefCell<crate::det::HashSet<(String, String)>> = Default::default();
     /// Each helper module's own methods, and the module whose method body is being rewritten.
-    static HELPER_METHODS: std::cell::RefCell<HashMap<String, std::collections::HashSet<String>>> = Default::default();
+    static HELPER_METHODS: std::cell::RefCell<HashMap<String, crate::det::HashSet<String>>> = Default::default();
     /// Whether the class being lowered is a helper module or a template: Action View's own names are bare in both.
     static VIEW_CONTEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CURRENT_HELPER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -9140,7 +9291,7 @@ fn element_helpers(
     helper_modules: &BTreeSet<ClassId>,
     whole: &BTreeSet<(String, String, bool)>,
     index: &HashMap<Symbol, ClassId>,
-) -> std::collections::HashSet<(String, String)> {
+) -> crate::det::HashSet<(String, String)> {
     fn tails<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
         match &*e.node {
             ExprNode::Seq { exprs } => match exprs.last() {
@@ -9175,8 +9326,8 @@ fn element_helpers(
     let defines = |module: &str, name: &str| methods.iter().any(|(md, m)| md == module && m.name.as_str() == name);
     // Seeded from `html_safe_whole_defs` (every return marked: a tag builder's element), not `html_safe_method_owners`,
     // where one marked branch is enough. A helper module's method of either side is its module function here.
-    let helper_names: std::collections::HashSet<&str> = helper_modules.iter().map(|m| m.0.as_str()).collect();
-    let mut found: std::collections::HashSet<(String, String)> = whole
+    let helper_names: crate::det::HashSet<&str> = helper_modules.iter().map(|m| m.0.as_str()).collect();
+    let mut found: crate::det::HashSet<(String, String)> = whole
         .iter()
         .filter(|(m, _, _)| helper_names.contains(m.as_str()))
         .filter(|(m, n, _)| methods.iter().filter(|(md, o)| md == m && o.name.as_str() == n).count() == 1)
@@ -9699,7 +9850,7 @@ fn ground_helper_super(body: &mut Expr, name: &Symbol, params: &[crate::dialect:
 /// and non-controller classes whose names happen to end in `Controller`.
 fn is_app_controller_dot_helpers(
     node: &ExprNode,
-    controller_names: &crate::det::HashSet<&ClassId>,
+    controller_names: &crate::det::HashSet<ClassId>,
 ) -> bool {
     if let ExprNode::Send { recv: Some(r), method, args, block, .. } = node {
         if method.as_str() == "helpers" && args.is_empty() && block.is_none() {
@@ -10028,7 +10179,7 @@ fn rewrite_helper_calls(
     private_helpers: &crate::det::HashSet<(ClassId, Symbol)>,
     route_helpers: &crate::det::HashSet<Symbol>,
     url_helper_classes: &crate::det::HashSet<Symbol>,
-    controller_names: &crate::det::HashSet<&ClassId>,
+    controller_names: &crate::det::HashSet<ClassId>,
     rewrite_request: bool,
     own_methods: &crate::det::HashSet<Symbol>,
     own_params: &crate::det::HashSet<Symbol>,
@@ -10414,19 +10565,96 @@ fn rewrite_helper_calls(
             *expr = crate::lower::view::pluralize_helper_call(args.pop().unwrap(), word, plural);
             return;
         }
-        if let ExprNode::Send { recv: Some(r), method, .. } = &mut *expr.node {
+        let mut rewritten_helpers_params = false;
+        let mut dispatch_view_visible_helper = false;
+        if let ExprNode::Send { recv: Some(r), method, args, block, .. } = &mut *expr.node {
             let bare_helpers = matches!(&*r.node,
                 ExprNode::Send { recv: None, method: h, args, block: None, .. }
                     if h.as_str() == "helpers" && args.is_empty());
             if bare_helpers {
-                let path = match index.get(method) {
-                    Some(module) => module.0.as_str().split("::").map(Symbol::from).collect(),
-                    // A route helper the view context answers (`helpers.images_path` in a component).
-                    None if route_helpers.contains(method) => vec![Symbol::from("RouteHelpers")],
-                    None => view_helpers_path(),
-                };
-                *r.node = ExprNode::Const { path };
+                let span = r.span;
+                if let Some(module) = index.get(method) {
+                    let path = module.0.as_str().split("::").map(Symbol::from).collect();
+                    *r.node = ExprNode::Const { path };
+                } else if route_helpers.contains(method) {
+                    *r.node = ExprNode::Const { path: vec![Symbol::from("RouteHelpers")] };
+                } else if matches!(method.as_str(), "request" | "controller") && args.is_empty() && block.is_none() {
+                    *r.node = ExprNode::Const {
+                        path: vec![Symbol::from("ActionController"), Symbol::from("Current")],
+                    };
+                } else if matches!(
+                    method.as_str(),
+                    "cookies" | "session" | "flash" | "params" | "controller_path" | "controller_name" | "action_name"
+                ) && args.is_empty()
+                    && block.is_none()
+                {
+                    if method.as_str() == "params" {
+                        rewritten_helpers_params = true;
+                    }
+                    *r.node = ExprNode::Send {
+                        recv: Some(Expr::new(
+                            span,
+                            ExprNode::Const {
+                                path: vec![Symbol::from("ActionController"), Symbol::from("Current")],
+                            },
+                        )),
+                        method: Symbol::from("controller"),
+                        args: vec![],
+                        block: None,
+                        parenthesized: false,
+                    };
+                } else if view_visible.contains(method) {
+                    if MARKS_AT_RUN_TIME.with(|m| m.get()) {
+                        dispatch_view_visible_helper = true;
+                    } else if !is_framework_view_helper(method.as_str()) {
+                        *r.node = ExprNode::Send {
+                            recv: Some(Expr::new(
+                                span,
+                                ExprNode::Const {
+                                    path: vec![Symbol::from("ActionController"), Symbol::from("Current")],
+                                },
+                            )),
+                            method: Symbol::from("controller"),
+                            args: vec![],
+                            block: None,
+                            parenthesized: false,
+                        };
+                    } else {
+                        *r.node = ExprNode::Const { path: view_helpers_path() };
+                    }
+                } else {
+                    *r.node = ExprNode::Const { path: view_helpers_path() };
+                }
             }
+        }
+        if rewritten_helpers_params {
+            expr.ty = Some(crate::ty::Ty::Hash {
+                key: std::sync::Arc::new(crate::ty::Ty::Str),
+                value: std::sync::Arc::new(crate::ty::Ty::Class {
+                    id: ClassId(Symbol::from("Roundhouse::ParamValue")),
+                    args: vec![].into(),
+                }),
+            });
+        } else if dispatch_view_visible_helper {
+            let span = expr.span;
+            let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
+            let ExprNode::Send { method, mut args, block, .. } = node else { unreachable!() };
+            args.insert(
+                0,
+                Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Sym { value: method } }),
+            );
+            *expr.node = ExprNode::Send {
+                recv: Some(Expr::new(
+                    span,
+                    ExprNode::Const {
+                        path: vec![Symbol::from("ActionController"), Symbol::from("Current")],
+                    },
+                )),
+                method: Symbol::from("dispatch_helper"),
+                args,
+                block,
+                parenthesized: true,
+            };
         }
     }
 
@@ -10867,7 +11095,7 @@ fn rewrite_helper_calls(
 /// cannot pick, which ingest reported.
 pub(crate) fn apply_layout_lowering(lcs: &mut [LibraryClass], app: &App, turbo_frame_layout: bool) {
     let layouts = crate::controller_layout::Layouts::new(&app.controllers, &app.views);
-    let closures = crate::lower::view_to_library::view_ivar_closures(&app.views, &app.controllers);
+    let reads = crate::lower::view_to_library::LayoutReads::of(app);
     for lc in lcs.iter_mut() {
         if !layouts.is_controller(lc.name.0.as_str()) {
             continue;
@@ -10880,7 +11108,7 @@ pub(crate) fn apply_layout_lowering(lcs: &mut [LibraryClass], app: &App, turbo_f
         for m in lc.methods_mut() {
             let site = LayoutSite { layouts: &layouts, class: class_name.0.as_str(), method: m.name.as_str(), turbo_frame_layout };
             let mut used_frame_vary = false;
-            rewrite_layout_wrap(&mut m.body, app, &closures, &site, &mut used_frame_vary);
+            rewrite_layout_wrap(&mut m.body, app, &reads, &site, &mut used_frame_vary);
             if used_frame_vary {
                 mark_conditional_get_frame_vary(&mut m.body, &site);
             }
@@ -10966,11 +11194,11 @@ struct LayoutSite<'s, 'a> {
 fn rewrite_layout_wrap(
     expr: &mut Expr,
     app: &App,
-    closures: &crate::det::HashMap<crate::lower::view_to_library::ViewKey, Vec<crate::ident::Symbol>>,
+    reads: &crate::lower::view_to_library::LayoutReads,
     site: &LayoutSite<'_, '_>,
     used_frame_vary: &mut bool,
 ) {
-    expr.node.for_each_child_mut(&mut |c| rewrite_layout_wrap(c, app, closures, site, used_frame_vary));
+    expr.node.for_each_child_mut(&mut |c| rewrite_layout_wrap(c, app, reads, site, used_frame_vary));
     let span = expr.span;
     if matches!(&*expr.node, ExprNode::Send { .. }) && expr.decisions & crate::expr::STRING_IN_LAYOUT != 0 {
         // The layout a `render` of the same view gets, without the response.
@@ -10979,7 +11207,7 @@ fn rewrite_layout_wrap(
         let view = std::mem::replace(expr, Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil }));
         let mut sent =
             Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from("render"), args: vec![view], block: None, parenthesized: true });
-        rewrite_layout_wrap(&mut sent, app, closures, site, used_frame_vary);
+        rewrite_layout_wrap(&mut sent, app, reads, site, used_frame_vary);
         if let ExprNode::Send { args, .. } = *sent.node {
             *expr = args.into_iter().next().expect("the view");
         }
@@ -11207,7 +11435,7 @@ fn rewrite_layout_wrap(
     let explicit_layout = layout_kwarg.is_some();
     let mut wrap = |layout: &crate::controller_layout::Layout, implicit: bool| match layout {
         crate::controller_layout::Layout::Template(name) => {
-            let call = crate::lower::view_to_library::layout_wrap_expr_with(app, closures, name.as_str(), inner.clone())?;
+            let call = crate::lower::view_to_library::layout_wrap_expr_with(app, reads, name.as_str(), inner.clone())?;
             if !explicit_layout && site.turbo_frame_layout && implicit {
                 *used_frame_vary = true;
                 // turbo-rails `Turbo::Frames::FrameRequest`: requests carrying
@@ -17506,8 +17734,8 @@ fn emit_library_class_decl_inner(
         {
             writeln!(s, "{body_pad}def errors").unwrap();
             writeln!(s, "{body_pad}  e = @errors").unwrap();
-            writeln!(s, "{body_pad}  return @errors = ActiveRecord::Base::ErrorMessages.new(self, ActiveRecord::Base::NO_ERROR_MESSAGES) if e.nil?").unwrap();
-            writeln!(s, "{body_pad}  @errors = ActiveRecord::Base::ErrorMessages.new(self, e) if e.instance_of?(Array)").unwrap();
+            writeln!(s, "{body_pad}  return @errors = ActiveRecord::Base::ErrorMessages.new(self, ActiveRecord::Base::NO_ERROR_MESSAGES, record_backed: true) if e.nil?").unwrap();
+            writeln!(s, "{body_pad}  @errors = ActiveRecord::Base::ErrorMessages.new(self, e, record_backed: true) if e.instance_of?(Array)").unwrap();
             writeln!(s, "{body_pad}  @errors").unwrap();
             writeln!(s, "{body_pad}end").unwrap();
             return;
