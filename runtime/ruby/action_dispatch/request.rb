@@ -283,7 +283,7 @@ module ActionDispatch
     # Rails' `request.format`: the negotiated Mime::Type, which answers
     # `== :json` as well as `== "application/json"`.
     def format
-      return Mime::Type.new("*/*", :all) if @format == "*/*" || @format == "all"
+      return Mime::Type.new("*/*", nil) if @format == "*/*" || @format == "all"
       type = Mime::Type.lookup_by_extension(@format)
       return type unless type.nil?
       Mime::Type.new("text/html", :html)
@@ -665,7 +665,8 @@ module ActionDispatch
     # `action_dispatch.parameter_filter` env override) masked via
     # `ActiveSupport::ParameterFilter`. Matches `fullpath` by using `@path`
     # (omitting `@script_name`). Like `filtered_parameters`, this does not
-    # memoize (unlike Rails' memoization during `Instrumentation#process_action`),
+    # memoize (unlike Rails, which memoizes `@filtered_path` on first call —
+    # triggered by `Instrumentation#process_action` before the action runs),
     # and the byte scan does not raise on UTF-8-tagged invalid bytes (Rack
     # delivers `QUERY_STRING` in `ASCII-8BIT`).
     def filtered_path
@@ -718,6 +719,10 @@ module ActionDispatch
       end
     end
 
+    # `value` is typed `untyped` in `request.rbs` so `pair` is
+    # `Hash[String, untyped]` (matching `filtered_parameters`) rather than
+    # `Hash[String, String]`, which does not link against
+    # `ParameterFilter#filter(Hash[untyped, untyped])` on Spinel.
     def filter_query_pair(pf, key, value)
       pair = {}
       pair[key] = value

@@ -7,6 +7,8 @@
 //!   (`tests/params_reverse_merge_in_action.rs`);
 //! * `request.filtered_parameters` (`tests/request_filtered_parameters.rs`),
 //!   whose params and path parameters the server's dispatcher fills;
+//! * `request.filtered_path` (`tests/request_filtered_path.rs`),
+//!   masking configured query-string values on the dispatcher's raw query;
 //! * `json.merge!` of a record's attributes (`tests/jbuilder_merge_attributes.rs`);
 //! * safe navigation through rewritten chains (`tests/safe_nav_rewritten_chains.rs`).
 //!

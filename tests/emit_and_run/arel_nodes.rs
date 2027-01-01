@@ -5,6 +5,9 @@
 
 use super::emit_and_run;
 
+#[path = "../support/prerequisite.rs"]
+mod prerequisite;
+
 #[test]
 fn arel_sql_binds_and_nodes_filter_rows() {
     emit_and_run::empty_app()
@@ -96,8 +99,7 @@ raise "sql #{seen.inspect}" if seen.empty?
 }
 
 /// `order` takes a column's `asc` and `desc`, with `nulls_first` and
-/// `nulls_last`, beside a fragment and a Symbol. The expected rows are
-/// ActiveRecord 8.1.4's answers.
+/// `nulls_last`, beside a fragment and a Symbol.
 fn ordered_app() -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write(
@@ -149,6 +151,13 @@ check("reversed", Note.ranked.reverse_order, ["pinned", "none", "gone", "high", 
 check("unranked first", Note.unranked_first, ["none", "pinned", "gone", "high", "low"])
 check("lowest first", Note.lowest_first.where.not(rank: nil), ["low", "high", "gone"])
 "##;
+
+#[test]
+fn a_column_orders_and_places_its_nulls_under_rails() {
+    if ordered_app().requests_under_rails(&[], ORDERED, &[]).is_none() {
+        prerequisite::missing("Rails comparison: RailsOracle's Rails and sqlite3 >= 2.9 are unavailable");
+    }
+}
 
 #[test]
 fn a_column_orders_and_places_its_nulls() {
