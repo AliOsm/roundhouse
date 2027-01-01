@@ -22894,6 +22894,10 @@ mod propshaft_tags_app;
 mod propshaft_tags;
 #[path = "support/solid_cache_app.rs"]
 mod solid_cache_app;
+#[path = "support/bulk_jobs_and_touch.rs"]
+mod bulk_jobs_and_touch_app;
+#[path = "emit_and_run/bulk_jobs_and_touch.rs"]
+mod bulk_jobs_and_touch;
 #[path = "support/solid_queue_store_app.rs"]
 mod solid_queue_store_app;
 #[path = "emit_and_run/solid_cache.rs"]
@@ -24357,6 +24361,10 @@ mod conditional_model_declaration;
 mod paginate_array_app;
 #[path = "emit_and_run/paginate_array.rs"]
 mod paginate_array;
+#[path = "support/paginate_limits_app.rs"]
+mod paginate_limits_app;
+#[path = "emit_and_run/paginate_limits.rs"]
+mod paginate_limits;
 #[path = "emit_and_run/concern_class_settings.rs"]
 mod concern_class_settings;
 #[path = "emit_and_run/load_time_constants.rs"]
@@ -24441,6 +24449,8 @@ mod array_grep_extract_options;
 mod load_time_string_definer;
 #[path = "emit_and_run/mime_extension_lookup.rs"]
 mod mime_extension_lookup;
+#[path = "emit_and_run/mime_lookup_and_all.rs"]
+mod mime_lookup_and_all;
 #[path = "emit_and_run/self_class_argument.rs"]
 mod self_class_argument;
 #[path = "emit_and_run/form_for_record.rs"]
@@ -25848,6 +25858,8 @@ gem_reader!(a_rooted_name_is_the_view_context_beside_a_shadow, memoized_reader::
 mod handed_values;
 #[path = "emit_and_run/written_forms.rs"]
 mod written_forms;
+#[path = "emit_and_run/webmock_api.rs"]
+mod webmock_api;
 #[path = "emit_and_run/view_constant_duration.rs"]
 mod view_constant_duration;
 #[path = "emit_and_run/bang_statement.rs"]
@@ -26149,6 +26161,10 @@ mod variant_templates;
 mod delegate_class_app;
 #[path = "emit_and_run/delegate_class.rs"]
 mod delegate_class;
+#[path = "support/plain_attr_app.rs"]
+mod plain_attr_app;
+#[path = "emit_and_run/plain_attr.rs"]
+mod plain_attr;
 #[path = "support/delegated_alias_app.rs"]
 mod delegated_alias_app;
 #[path = "emit_and_run/delegated_alias.rs"]
@@ -26177,6 +26193,8 @@ mod argument_packets;
 mod frozen_hash_int_subscripts;
 #[path = "emit_and_run/enum_constants_required_ignored_lib.rs"]
 mod enum_constants_required_ignored_lib;
+#[path = "emit_and_run/arel_infix_and_math.rs"]
+mod arel_infix_and_math;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]

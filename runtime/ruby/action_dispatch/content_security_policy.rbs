@@ -1,20 +1,71 @@
 module ActionDispatch
   class ContentSecurityPolicy
+    class InvalidDirectiveError < StandardError
+    end
+
     @names: Array[String]
     @values: Array[Array[String]]
+    @is_bool: Array[bool]
+    @is_raw: Array[bool]
+    @raw_values: Array[Array[untyped]]
 
     def initialize: () -> void
     def directives: () -> ContentSecurityPolicy
     def []: (String name) -> Array[String]?
     def []=: (String name, Array[String] value) -> nil
     def set_directive: (String name, Array[String] sources) -> nil
-    def worker_src: (String source) -> nil
-    def build: () -> String
+    def set_bool_directive: (String name) -> bool
+    def set_raw_directive: (String name, Array[untyped] raw) -> Array[untyped]
+    def remove_slot: (Integer i) -> nil
+    def delete_mapped_directive: (String name) -> Array[String]?
+    def delete_bool_directive: (String name) -> bool?
+    def delete_raw_directive: (String name) -> Array[untyped]?
+    def delete_directive: (String name) -> (Array[untyped] | bool)?
+    def mapping_for: (Symbol sym) -> String?
+    def apply_mapping_value: (untyped source) -> String
+    def apply_directive: (String directive, Array[untyped] sources) -> Array[String]?
+    def base_uri: (*untyped sources) -> Array[String]?
+    def child_src: (*untyped sources) -> Array[String]?
+    def connect_src: (*untyped sources) -> Array[String]?
+    def default_src: (*untyped sources) -> Array[String]?
+    def font_src: (*untyped sources) -> Array[String]?
+    def form_action: (*untyped sources) -> Array[String]?
+    def frame_ancestors: (*untyped sources) -> Array[String]?
+    def frame_src: (*untyped sources) -> Array[String]?
+    def img_src: (*untyped sources) -> Array[String]?
+    def manifest_src: (*untyped sources) -> Array[String]?
+    def media_src: (*untyped sources) -> Array[String]?
+    def object_src: (*untyped sources) -> Array[String]?
+    def prefetch_src: (*untyped sources) -> Array[String]?
+    def require_trusted_types_for: (*untyped sources) -> Array[String]?
+    def script_src: (*untyped sources) -> Array[String]?
+    def script_src_attr: (*untyped sources) -> Array[String]?
+    def script_src_elem: (*untyped sources) -> Array[String]?
+    def style_src: (*untyped sources) -> Array[String]?
+    def style_src_attr: (*untyped sources) -> Array[String]?
+    def style_src_elem: (*untyped sources) -> Array[String]?
+    def trusted_types: (*untyped sources) -> Array[String]?
+    def worker_src: (*untyped sources) -> Array[String]?
+    def block_all_mixed_content: (?bool? enabled) -> bool?
+    def upgrade_insecure_requests: (?bool? enabled) -> bool?
+    def sandbox: (*untyped values) -> (Array[untyped] | bool)?
+    def plugin_types: (*untyped types) -> Array[untyped]?
+    def require_sri_for: (*untyped types) -> Array[untyped]?
+    def report_uri: (untyped uri) -> Array[untyped]
+    def build: (?ActionController::Base? context, ?String? nonce, ?Array[String]? nonce_directives) -> String
     DYNAMIC_PREFIX: String
     def self.dynamic_source: (Integer index) -> String
+    def dynamic_source_index: (String source) -> Integer
+    def validate_source: (String directive, String source) -> nil
+    def validate_sources: (String directive, Array[String] list) -> Array[String]
     def build_in: (ActionController::Base? controller, String? nonce, Array[String] nonce_directives) -> String
+    def resolve_dynamic_source: (Integer index, ActionController::Base controller) -> Array[String]
     def resolve_sources: (Array[String]? list, ActionController::Base? controller) -> Array[String]
+    def resolve_raw_sources: (Array[untyped] list, ActionController::Base? controller) -> Array[String]
+    def raw_synced?: (Array[untyped] raw, Array[String]? vals) -> bool
+    def copy_raw_values: (Array[untyped] list) -> Array[untyped]
     def dup: () -> ContentSecurityPolicy
+    def clone: () -> ContentSecurityPolicy
     def self.write_header: (ActionController::Base controller) -> nil
     def find_name: (String name) -> Integer
     def copy_sources: (Array[String]? list) -> Array[String]

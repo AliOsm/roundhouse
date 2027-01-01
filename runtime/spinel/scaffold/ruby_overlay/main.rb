@@ -396,10 +396,17 @@ module Main
     controller.request.format = req_ext unless req_ext.empty?
     if explicit_format.empty? && matched.req_format.nil? && request_format == :html
       first_accepted = controller.accepted_format_names.first
-      resolved_format = ActionDispatch::MimeNegotiation.format_symbol(first_accepted.to_s, :html)
-      if resolved_format != :html
-        controller.assign_request_format(resolved_format) if controller.respond_to?(:assign_request_format)
-        controller.request.format = resolved_format.to_s
+      if first_accepted == "*/*" && !accept.strip.empty?
+        # Rails' bare `*/*`: `request.format` is `*/*` (`html?` false); `respond_to`
+        # and the implicit render still pick their first format (`negotiate_in`).
+        controller.assign_request_format(:all) if controller.respond_to?(:assign_request_format)
+        controller.request.format = "*/*"
+      else
+        resolved_format = ActionDispatch::MimeNegotiation.format_symbol(first_accepted.to_s, :html)
+        if resolved_format != :html
+          controller.assign_request_format(resolved_format) if controller.respond_to?(:assign_request_format)
+          controller.request.format = resolved_format.to_s
+        end
       end
     end
     # Not read back from the controller: Devise's FailureApp delegates `flash` to the request.
@@ -766,7 +773,7 @@ module Main
   # tests that load main.rb don't conflict with their own test_helper
   # setup).
   #
-  # When `BLOG_DB` env var names a path, configure SqliteAdapter
+  # When the `DATABASE_PATH` env var names a path, configure SqliteAdapter
   # against that file. Otherwise default to the Rails-traditional
   # `storage/development.sqlite3` — persisted across requests and
   # consistent with every other target's default. The archive ships
@@ -775,8 +782,10 @@ module Main
   # this server default never reaches them (the `adapter.nil?` guard
   # also short-circuits when a test already configured the adapter).
   def self.default_db_path
-    db_path = ENV["BLOG_DB"]
-    return db_path if !db_path.nil? && !db_path.empty?
+    # BLOG_DB, the older name, is not dropped: a deploy that sets it would open another database without an error.
+    db_path = ENV["BLOG_DB"].to_s
+    db_path = ENV["DATABASE_PATH"].to_s if db_path.empty?
+    return db_path if !db_path.empty?
     # config/database.yml for RAILS_ENV, as Rails picks it (boot.rb's
     # AppDatabase, generated from the file at transpile time).
     env = ENV["RAILS_ENV"].to_s

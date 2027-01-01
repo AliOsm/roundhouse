@@ -61,10 +61,16 @@ module ActionController
       @request
     end
 
+    def content_security_policy?
+      r = @request
+      return nil if r.nil?
+      r.content_security_policy
+    end
+
     # The dynamic sources a controller's `content_security_policy` blocks give, by index; each such controller answers
     # its own (`ingest::controller_csp`).
     def content_security_policy_source(index)
-      ""
+      nil
     end
 
     def csrf_header_token

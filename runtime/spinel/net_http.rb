@@ -123,7 +123,11 @@ module Net
       http.read_timeout = read_timeout
       http.write_timeout = write_timeout
       http.max_retries = max_retries
-      http.start { |h| yield h }
+      if block_given?
+        http.start { |h| yield h }
+      else
+        http.start
+      end
     end
 
     # A timeout option as the package's whole seconds: an Integer, a
@@ -204,13 +208,8 @@ module Net
     def request(req, &blk)
       started = @started
       start unless started
-      i = HttpStub.find_for(req.method, stub_url(req.path), req.body)
-      res =
-        if i < 0
-          transport_request(req)
-        else
-          build_response("1.1", HttpStub::STUB_STATUSES[i].to_s, "", HttpStub.headers_at(i), HttpStub::STUB_BODIES[i])
-        end
+      res = stubbed_response(req)
+      res = transport_request(req) if res.nil?
       blk.call(res) unless blk.nil?
       # Keep #1753's body-before-finish guarantee after the live callback.
       res.body
@@ -221,6 +220,13 @@ module Net
       @socket.close unless @socket.nil?
       @socket = nil
       finish if !started && started?
+    end
+
+    # Not in `request`: a test on the WebMock API redefines this alone (`runtime/gems/webmock/net_http.rb`).
+    def stubbed_response(req)
+      i = HttpStub.find_for(req.method, stub_url(req.path), req.body)
+      return nil if i < 0
+      build_response("1.1", HttpStub::STUB_STATUSES[i].to_s, "", HttpStub.headers_at(i), HttpStub::STUB_BODIES[i])
     end
 
     # The package's `connect_with_timeout`, re-stated over one question
