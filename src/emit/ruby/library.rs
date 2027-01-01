@@ -7948,7 +7948,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             readers.extend(attribute_api_decls(&m.body).into_iter().map(|(name, _)| name));
             readers.extend(m.attributes.fields.keys().cloned());
             readers.extend(m.associations().map(|a| a.name().clone()));
-            model_readers.insert(m.name.clone(), readers);
+            model_readers.entry(m.name.clone()).or_default().extend(readers);
         }
         HelperLoweringShared {
             helper_modules,
