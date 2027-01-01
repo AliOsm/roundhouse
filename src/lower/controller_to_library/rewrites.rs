@@ -3319,6 +3319,10 @@ pub(super) fn rewrite_assoc_through_parent_typed(
                 if !has_typed_factory(&model_class, spec) {
                     return None;
                 }
+                let record = spec.defers_callbacks.then(|| LValue::Var {
+                    id: VarId(0),
+                    name: fresh_build_local("record", &mut names.borrow_mut()),
+                });
                 let created = expand_create_typed(
                     &model_class,
                     &fk,
@@ -3326,6 +3330,7 @@ pub(super) fn rewrite_assoc_through_parent_typed(
                     lhs,
                     &outer_args[0],
                     spec,
+                    record,
                     bang,
                     e.span,
                 );
@@ -3543,7 +3548,8 @@ enum AssocKind {
 ///
 /// A model with initialization callbacks runs them after the FK is set, and
 /// an FK they changed is set back, as Rails does where the association has an
-/// inverse.
+/// inverse. The Ruby family does that with `[]`, past the model's own reader,
+/// which may be private, and its own writer, which Rails does not call again.
 pub(super) fn expand_build_typed(
     model_class: &str,
     fk: &str,
@@ -3596,7 +3602,7 @@ pub(super) fn expand_build_typed(
         },
     );
 
-    let mut exprs = vec![lhs_assign, fk_setter.clone()];
+    let mut exprs = vec![lhs_assign, fk_setter];
     if spec.defers_callbacks {
         exprs.push(Expr::new(
             span,
@@ -3608,16 +3614,25 @@ pub(super) fn expand_build_typed(
                 parenthesized: true,
             },
         ));
-        let fk_read = Expr::new(
-            span,
-            ExprNode::Send {
-                recv: Some(build_target_read(lhs, span)),
-                method: Symbol::from(fk),
-                args: vec![],
-                block: None,
-                parenthesized: false,
-            },
-        );
+        let call = |method: &str, args: Vec<Expr>| {
+            Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(build_target_read(lhs, span)),
+                    method: Symbol::from(method),
+                    args,
+                    block: None,
+                    parenthesized: false,
+                },
+            )
+        };
+        let (fk_read, set_back) = if spec.ruby_values {
+            let key = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(fk) } });
+            let target = LValue::Index { recv: build_target_read(lhs, span), index: key.clone() };
+            (call("[]", vec![key]), Expr::new(span, ExprNode::Assign { target, value: parent_id.clone() }))
+        } else {
+            (call(fk, vec![]), exprs[1].clone())
+        };
         let changed = Expr::new(
             span,
             ExprNode::Send {
@@ -3632,7 +3647,7 @@ pub(super) fn expand_build_typed(
             span,
             ExprNode::If {
                 cond: changed,
-                then_branch: fk_setter,
+                then_branch: set_back,
                 else_branch: Expr::new(span, ExprNode::Seq { exprs: vec![] }),
             },
         ));
@@ -3646,6 +3661,9 @@ pub(super) fn expand_build_typed(
 /// `Assign` statement, and `flatten_seqs` splices the Seq into the
 /// action body (a Seq left in expression position renders as
 /// newline-joined lines and binds the wrong value).
+///
+/// Built in `record` where callbacks run on it: a callback that raises
+/// leaves `@<lhs>` as it was.
 #[allow(clippy::too_many_arguments)]
 fn expand_create_typed(
     model_class: &str,
@@ -3654,16 +3672,21 @@ fn expand_create_typed(
     lhs: &Symbol,
     arg: &Expr,
     spec: &ParamsSpec,
+    record: Option<LValue>,
     bang: bool,
     span: Span,
 ) -> Expr {
+    let target = LValue::Ivar { name: lhs.clone() };
     let built = expand_build_typed(
         model_class, fk, &ivar(parent.as_str(), span),
-        &LValue::Ivar { name: lhs.clone() }, arg, spec, span,
+        record.as_ref().unwrap_or(&target), arg, spec, span,
     );
     let ExprNode::Seq { exprs } = &*built.node else { unreachable!("build expands to a Seq") };
     let mut exprs = exprs.clone();
-    exprs.pop().expect("typed build result");
+    let value = exprs.pop().expect("typed build result");
+    if record.is_some() {
+        exprs.push(Expr::new(span, ExprNode::Assign { target, value }));
+    }
     exprs.push(Expr::new(
         span,
         ExprNode::Send {

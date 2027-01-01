@@ -134,10 +134,17 @@ end
 // Only its writer is public.
 const SEALED_ITEM: &str = "class SealedItem < ApplicationRecord
   belongs_to :user, optional: true
-  after_initialize { self.title ||= \"none\" }
+  include SealedKey
+  after_initialize do
+    raise ArgumentError, \"bad\" if title == \"Bad\"
+    self.title = title.to_s + \"!\"
+  end
 
   def owned_by?(user) = user_id == user.id
+end
+";
 
+const SEALED_KEY: &str = "module SealedKey
   private
 
   def user_id
@@ -188,7 +195,7 @@ const CONTROLLER: &str = r##"class NotesController < ApplicationController
   def item_kept
     @user = User.create!(name: "U")
     @item = @user.items.build(item_params)
-    render plain: (@item.user_id == @user.id).to_s
+    render plain: [@item.user_id == @user.id, @item.owner_writes].inspect
   end
 
   def sized
@@ -205,6 +212,15 @@ const CONTROLLER: &str = r##"class NotesController < ApplicationController
     @user = User.create!(name: "U")
     @item = @user.sealed_items.build(sealed_item_params)
     render plain: [@item.title, @item.owned_by?(@user)].inspect
+  end
+
+  def sealed_raises
+    @user = User.create!(name: "U")
+    begin
+      @item = @user.sealed_items.create!(sealed_item_params)
+    rescue ArgumentError
+      render plain: @item.nil?.to_s
+    end
   end
 
   def own_new
@@ -261,12 +277,13 @@ const ANSWERS: &[(&str, &str, &str)] = &[
     ("item_built", "item[title]=Abc", r#"["Abc", "owned Abc", 1]"#),
     ("item_created", "item[title]=Abc", r#"["Abc", "owned Abc"]"#),
     ("item_greeted", "item[title]=Abc", "owned Abc by U"),
-    ("item_kept", "item[title]=Moved", "true"),
+    ("item_kept", "item[title]=Moved", r#"[true, 2]"#),
     ("sized", "sized_item[size]=abc", r#"["none", false]"#),
     ("sized", "sized_item[size]=3", r#"["none", true]"#),
     ("item_made", "item[title]=Abc", "owned Abc"),
     ("extended_new", "made_item[title]=Abc", "Abc"),
-    ("sealed", "sealed_item[title]=Abc", r#"["Abc", true]"#),
+    ("sealed", "sealed_item[title]=Abc", r#"["Abc!", true]"#),
+    ("sealed_raises", "sealed_item[title]=Bad", "true"),
     ("own_new", "plain_item[title]=Abc", "Abc"),
 ];
 
@@ -287,6 +304,7 @@ fn app(verb: &str) -> emit_and_run::Overlay {
         .write("app/models/made_item.rb", MADE_ITEM)
         .write("app/models/made_item_maker.rb", MADE_ITEM_MAKER)
         .write("app/models/sealed_item.rb", SEALED_ITEM)
+        .write("app/models/sealed_key.rb", SEALED_KEY)
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::API\nend\n")
         .write("app/controllers/notes_controller.rb", CONTROLLER)
         .write("config/routes.rb", &format!("Rails.application.routes.draw do\n{routes}end\n"))
@@ -360,7 +378,7 @@ end
     let emitted = roundhouse::emit::typescript::emit(&app);
     let controller = &emitted.iter().find(|file| file.path.ends_with("items_controller.ts")).expect("the controller").content;
     let mut rest = controller.as_str();
-    for step in ["Item.from_deferred_params(", "user_id", ".after_initialize()", "user_id !==", ".save_bang()"] {
+    for step in ["Item.from_deferred_params(", "user_id", ".after_initialize()", "user_id !==", "this.item = ", ".save_bang()"] {
         let at = rest.find(step).unwrap_or_else(|| panic!("`{step}` is missing or too early in:\n{controller}"));
         rest = &rest[at + step.len()..];
     }

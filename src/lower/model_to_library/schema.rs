@@ -4046,20 +4046,15 @@ pub(crate) const DEFER_INITIALIZE_CALLBACKS: &str = "defer_initialize_callbacks"
 
 /// Whether the model's params factories run its initialization callbacks themselves, after the fields are assigned.
 /// Not where it or an ancestor may have a `new` or `initialize` that does not take the parameter: a `def self.new`, or
-/// any module it extends or prepends. Nor where one hides the reader of a `has_many`'s key, which an association build
-/// reads after the callbacks.
+/// any module it extends or prepends. One that an `included` hook extends it with is not seen.
 pub(crate) fn factory_defers_callbacks(models: &[Model], model: &Model) -> bool {
-    use crate::dialect::{Association, MethodVisibility, ModelBodyItem};
-    let is_key = |name: &Symbol| {
-        models.iter().flat_map(|m| m.associations()).any(|a| matches!(a, Association::HasMany { foreign_key, .. } if foreign_key == name))
-    };
+    use crate::dialect::ModelBodyItem;
     crate::lower::first_or_create::defers_initialize_callbacks(models, model)
         && !std::iter::successors(Some(model), |m| m.parent.as_ref().and_then(|parent| models.iter().find(|m| &m.name == parent)))
             .take(models.len())
             .flat_map(|m| &m.body)
             .any(|item| match item {
-                ModelBodyItem::Method { method, .. } if method.receiver == MethodReceiver::Class => method.name.as_str() == "new",
-                ModelBodyItem::Method { method, .. } => method.visibility != MethodVisibility::Public && is_key(&method.name),
+                ModelBodyItem::Method { method, .. } => method.receiver == MethodReceiver::Class && method.name.as_str() == "new",
                 ModelBodyItem::Unknown { expr, .. } => {
                     matches!(&*expr.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "extend" | "prepend"))
                 }
