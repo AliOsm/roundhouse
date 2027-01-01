@@ -1307,6 +1307,10 @@ mod auto_source_gem;
 mod gem_autoload_helper_contract;
 #[path = "spinel_toolchain/gem_autoload_helper.rs"]
 mod gem_autoload_helper;
+#[path = "support/gem_requires_gem.rs"]
+mod gem_requires_gem_contract;
+#[path = "spinel_toolchain/gem_requires_gem.rs"]
+mod gem_requires_gem;
 #[path = "support/gem_method_require.rs"]
 mod gem_method_require_contract;
 #[path = "spinel_toolchain/gem_method_require.rs"]

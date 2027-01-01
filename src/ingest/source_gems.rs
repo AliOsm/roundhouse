@@ -15,6 +15,7 @@ pub(crate) fn file_of(path: &str, gem: &str, version: &str) -> bool {
 }
 
 pub(super) struct SourceGem {
+    name: String,
     pub mount: PathBuf,
     installed: PathBuf,
     files: BTreeSet<PathBuf>,
@@ -59,6 +60,12 @@ impl SourceGem {
 pub(super) struct AppFeatures {
     required: BTreeSet<String>,
     autoloaded: BTreeSet<String>,
+}
+
+impl AppFeatures {
+    pub(super) fn require(&mut self, features: impl IntoIterator<Item = String>) {
+        self.required.extend(features);
+    }
 }
 
 pub(super) fn scan_app_features<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> AppFeatures {
@@ -138,9 +145,75 @@ pub(super) fn resolve_with<V: Vfs + ?Sized>(
         }
         let Reached { files, at_boot, reserved, engine } = reached;
         let lazy = files.iter().filter(|f| !at_boot.contains(*f) && !engine.contains(*f)).cloned().collect();
-        gems.push(SourceGem { mount: dir.join(MOUNT).join(format!("{name}-{version}")), installed, files, lazy, reserved, spinel_only: false });
+        gems.push(SourceGem { name: name.clone(), mount: dir.join(MOUNT).join(format!("{name}-{version}")), installed, files, lazy, reserved, spinel_only: false });
     }
     Ok(gems)
+}
+
+/// Adds to each of `gems` the files another of them requires, and what those reach.
+// Not what a gem's own entry reaches alone: google-apis-core's is an empty module, its files left to the gems that use it.
+pub(super) fn reach_across<V: Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Option<&Lockfile>, gems: &mut [SourceGem]) {
+    let Some(lock) = lock.filter(|_| gems.len() > 1) else { return };
+    let file_of = |feature: &str| Path::new("lib").join(format!("{feature}.rb"));
+    // Not a framework gem's mounted models: nothing of its `lib/` is carried.
+    let carries_lib: Vec<bool> = gems.iter().map(|gem| gem.files.iter().any(|rel| rel.starts_with("lib"))).collect();
+    let mut owners: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut walked = BTreeSet::new();
+    // Not asked twice: a file a native `require` keeps out never joins `files`.
+    let mut asked = BTreeSet::new();
+    let mut native: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    loop {
+        let mut wanted: BTreeMap<(usize, bool), Vec<String>> = BTreeMap::new();
+        for (at, gem) in gems.iter().enumerate() {
+            for rel in &gem.files {
+                let boot = !gem.lazy.contains(rel);
+                if !walked.insert((at, rel.clone(), boot)) {
+                    continue;
+                }
+                let Ok(text) = vfs.read_to_string(&gem.installed.join(rel)) else { continue };
+                if !text.contains("require") && !text.contains("autoload") {
+                    continue;
+                }
+                let text = super::ruby_conditions::settled_for(&text, gem.spinel_only).unwrap_or(text);
+                for load in loads(&text).loads.into_iter().filter(|load| !load.relative) {
+                    let feature = load.feature.trim_end_matches(".rb").to_string();
+                    let held = owners.entry(feature.clone()).or_insert_with(|| {
+                        (0..gems.len()).filter(|i| carries_lib[*i] && vfs.exists(&gems[*i].installed.join(file_of(&feature)))).collect()
+                    });
+                    // Its own file first, which its walk has followed.
+                    if held.contains(&at) {
+                        continue;
+                    }
+                    let Some(&owner) = held.first() else { continue };
+                    let boot = boot && load.constant.is_none() && load.method.is_none();
+                    let rel = file_of(&feature);
+                    let reached = gems[owner].files.contains(&rel) && !(boot && gems[owner].lazy.contains(&rel));
+                    if !reached && asked.insert((owner, boot, feature.clone())) {
+                        wanted.entry((owner, boot)).or_default().push(feature);
+                    }
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        for ((owner, boot), features) in wanted {
+            let gem = &mut gems[owner];
+            let native = native.entry(owner).or_insert_with(|| native_features(vfs, &crate::i18n::gems::gem_roots(vfs, dir), lock, &gem.name));
+            let Ok(more) = required_files(vfs, &gem.installed, &gem.name, Some(&features), &|feature| native.contains(feature)) else { continue };
+            for rel in more.files {
+                if boot && more.at_boot.contains(&rel) {
+                    gem.lazy.remove(&rel);
+                } else if !gem.files.contains(&rel) {
+                    gem.lazy.insert(rel.clone());
+                }
+                gem.files.insert(rel);
+            }
+            if boot {
+                gem.reserved.extend(more.reserved);
+            }
+        }
+    }
 }
 
 /// A framework gem's record models, mounted from its installed source when
@@ -169,6 +242,7 @@ pub(super) fn framework_models<V: Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Optio
         }
     }
     (!files.is_empty()).then(|| SourceGem {
+        name: name.to_string(),
         mount: dir.join(MOUNT).join(format!("{name}-{version}")),
         installed,
         files,

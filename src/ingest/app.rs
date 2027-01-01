@@ -992,6 +992,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             auto_sourced.push(gem.clone());
         }
     }
+    super::source_gems::reach_across(vfs, dir, lock.as_ref(), &mut source_gems);
     // One walk of an unchanging tree: remember what each path answered.
     let cached_vfs = crate::vfs::CachedVfs::new(vfs);
     let framework_libs = super::source_gems::framework_libs(vfs, dir, lock.as_ref());
