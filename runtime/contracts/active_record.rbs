@@ -56,6 +56,8 @@ module ActiveRecord
     def reorder: (*(String | Symbol | Hash[Symbol, Symbol | Hash[Symbol, Symbol]]) parts) -> Relation[M]
     %a{roundhouse:public}
     def none: () -> Relation[M]
+    %a{roundhouse:public zero}
+    def distinct: (?(bool | Symbol | String) value) -> Relation[M]
     %a{roundhouse:public projection}
     def pluck: (*(String | Symbol | Arel::Nodes::SqlLiteral) cols) -> Array[untyped]
   end

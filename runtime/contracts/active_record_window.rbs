@@ -1,6 +1,8 @@
 # Closed scalar reads. Only blockless count and zero-argument exists? are exported.
 module ActiveRecord
   class Relation[M < Base]
+    def distinct: (?bool value) -> Relation[M]
+    def distinct!: (bool value) -> Relation[M]
     def none!: () -> Relation[M]
     def reorder_sql: (String fragment) -> Relation[M]
     def clear_ordering: () -> Relation[M]

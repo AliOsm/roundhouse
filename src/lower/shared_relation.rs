@@ -30,7 +30,6 @@ const DEFAULTS: &[(&str, Fact)] = &[
     ("readonly", Fact::Bool(false)),
     ("select_sql", Fact::Nil),
     ("from", Fact::Nil),
-    ("distinct", Fact::Bool(false)),
     ("groups", Fact::EmptyList),
     ("inverse_owner", Fact::Nil),
     ("inverse_name", Fact::Nil),
@@ -89,8 +88,12 @@ fn visit(e: &Expr, f: &mut impl FnMut(&Expr)) {
     e.node.for_each_child(&mut |c| visit(c, f));
 }
 
-// Windowed reads can change @null through none and @offset through offset.
-const FIXED: &[(&str, Fact)] = &[("null", Fact::Bool(false)), ("offset", Fact::Nil)];
+// These fields can change once the wider read contract is enabled.
+const FIXED: &[(&str, Fact)] = &[
+    ("null", Fact::Bool(false)),
+    ("offset", Fact::Nil),
+    ("distinct", Fact::Bool(false)),
+];
 
 fn fixed_field(name: &str) -> Option<Fact> {
     FIXED.iter().find(|(field, _)| *field == name).map(|(_, fact)| *fact)
@@ -207,6 +210,32 @@ fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Resul
     let mut facts = Facts::new(m, input);
     let mut removed = None;
     match m.name.as_str() {
+        "distinct" => {
+            // The public contract exposes only the no-argument call.
+            // Substitute the Ruby default at the forwarding site. The
+            // mutation still belongs to the original distinct! method.
+            let [param] = m.params.as_slice() else {
+                return Err("expected distinct(value = true)".into());
+            };
+            let Some(default) = &param.default else {
+                return Err("missing distinct default".into());
+            };
+            let N::Send { method, args, block: None, .. } = &mut *m.body.node else {
+                return Err("expected distinct to forward its argument".into());
+            };
+            if method.as_str() != "distinct!"
+                || !matches!(&*default.node, N::Lit { value: Literal::Bool { .. } })
+                || !matches!(args.as_slice(), [value] if matches!(&*value.node, N::Var {name,..} if *name == param.name))
+            {
+                return Err("unsupported distinct default or forwarding call".into());
+            }
+            args[0] = default.clone();
+            removed = Some(param.name.clone());
+            m.params.clear();
+            if let Some(Ty::Fn(f)) = &mut m.signature {
+                f.params.clear();
+            }
+        }
         "exists?" => {
             let [rest] = m.params.as_slice() else {
                 return Err("expected exists?(*conditions)".into());
@@ -266,7 +295,7 @@ fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Resul
     if matches!(m.name.as_str(), "count_rows" | "probe_existence") {
         type_scalar_rows(&mut m.body, &mut None);
     }
-    type_model_reads(&mut m.body);
+    type_model_reads(&mut m.body, input);
     // A surviving read can indicate mutation, escape, a changed guard or
     // a widened argument type. Never emit a half-specialized method.
     let mut error = None;
@@ -336,16 +365,22 @@ fn type_scalar_rows(e: &mut Expr, local: &mut Option<crate::Symbol>) {
 }
 
 // The descriptor is provided by the embedding application.
-fn type_model_reads(e: &mut Expr) {
+fn type_model_reads(e: &mut Expr, input: fn(&Expr) -> Option<Fact>) {
     match &*e.node {
-        N::Ivar { name } if name.as_str() == "distinct" => *e = super::typing::lit_bool(false),
+        N::Ivar { name } if name.as_str() == "distinct" => {
+            if let Some(Fact::Bool(value)) = input(e) {
+                *e = super::typing::lit_bool(value);
+            } else {
+                e.ty = Some(Ty::Bool);
+            }
+        }
         N::Ivar { name } if name.as_str() == "table" => e.ty = Some(Ty::Str),
         N::Send { method, .. } if matches!(method.as_str(), "_table_sql" | "_columns_sql" | "primary_key") => {
             e.ty = Some(Ty::Str)
         }
         _ => {}
     }
-    e.node.for_each_child_mut(&mut type_model_reads);
+    e.node.for_each_child_mut(&mut |child| type_model_reads(child, input));
 }
 
 // Keep fields used by the surviving bodies. An initializer for unused
@@ -389,6 +424,7 @@ fn prepare_source(source: &str) -> Result<LibraryClass, String> {
 const WINDOW: &str = "
     order_sql reorder_sql clear_ordering reordered! limit limit! offset offset! take second find_nth
     none none! mark_null! null_relation? pluck_projection_sql bounds_sql
+    distinct distinct! distinct_count_columns key_sql
     last last_n loaded_tail reverse_order_term reverse_one_order_term
     count count_rows capped_limit windowed_count bound_count_sql exists? probe_existence bound_exists_sql
 ";

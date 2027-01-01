@@ -170,6 +170,7 @@ fn read_shapes_preserve_the_model_until_a_terminal() {
         ("rows.order(:id, :title)", "ActiveRecord::Relation[Article]"),
         ("rows.reorder(id: :asc, title: :desc)", "ActiveRecord::Relation[Article]"),
         ("rows.none", "ActiveRecord::Relation[Article]"),
+        ("rows.distinct", "ActiveRecord::Relation[Article]"),
         ("rows.order(:id)", "ActiveRecord::Relation[Article]"),
         ("rows.order(id: :desc)", "ActiveRecord::Relation[Article]"),
         ("rows.limit(key)", "ActiveRecord::Relation[Article]"),

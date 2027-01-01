@@ -8,6 +8,8 @@ use crate::{
 };
 
 mod flow;
+mod filters;
+pub use filters::RelationFilter;
 
 fn relation_ty(model: &ClassId) -> Ty {
     let row = Ty::Class { id: model.clone(), args: vec![].into() };
@@ -192,8 +194,8 @@ impl RelationApi {
             let words: Vec<_> = method.annotation.split_whitespace().collect();
             let (name, marker, form) = match words.as_slice() {
                 [PUBLIC] if params.is_empty() => (message.clone(), None, Form::NoArgs),
-                // A rest argument or an optional block can both be omitted.
-                [PUBLIC, "zero"] if matches!(params, [p] if matches!(p.kind, ParamKind::Block | ParamKind::Rest)) => {
+                // Rest arguments, optional parameters and optional blocks can be omitted.
+                [PUBLIC, "zero"] if matches!(params, [p] if matches!(p.kind, ParamKind::Block | ParamKind::Rest | ParamKind::Optional)) => {
                     (message.clone(), None, Form::NoArgs)
                 }
                 [PUBLIC, "integer"]

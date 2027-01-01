@@ -63,6 +63,16 @@ fn main() {
     read("INSERT INTO entries VALUES (9, 'O''Hare', NULL, 1, 0)".into());
     let mut articles = Relation::new(ModelDescriptor(Some(read)));
     let id = articles.qualified_column_sql("id");
+    // Two entries have rank zero. Distinct must survive the handoff and
+    // further composition without affecting the original relation.
+    let rank = articles.qualified_column_sql("rank");
+    let order = articles.column_order("rank", "ASC");
+    let mut unique = articles.distinct();
+    assert_eq!(read(unique.order_sql(&order).pluck_projection_sql(vec![rank.clone()])), [0, 2]);
+    assert_eq!(read(articles.order_sql(&order).pluck_projection_sql(vec![rank])), [0, 0, 2]);
+    assert_eq!(unique.count(), 3);
+    assert_eq!(unique.limit(2).count(), 2);
+    assert!(unique.exists_pred());
     let desc = articles.column_order("id", "DESC");
     let mut ranked = articles.order_sql(&articles.column_order("id", "ASC"));
     let mut replaced = ranked.reorder_sql(&desc);

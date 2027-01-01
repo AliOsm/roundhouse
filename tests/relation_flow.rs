@@ -769,3 +769,103 @@ fn projections_decode_temporal_columns_and_keep_database_nullability() {
     );
     assert_eq!(lower("unknown").unwrap_err().as_str(), "pluck");
 }
+
+#[test]
+fn filter_service_preserves_the_relation_across_a_fluent_update_and_handoff() {
+    let app = analyze(
+        "",
+        r#"
+      class ArticleFilter
+        def keep(group)
+          @items = @items.where(group_id: group)
+          self
+        end
+        def rows
+          @items.distinct
+        end
+        def initialize
+          @items = Article.all
+        end
+      end
+    "#,
+    );
+    let source = app
+        .library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "ArticleFilter")
+        .unwrap();
+    let filter = api().lower_filter_class(&app, source).unwrap();
+    assert_eq!(filter.field.as_str(), "items");
+    assert_eq!(filter.model, article(&app).name);
+    let rows = filter
+        .class
+        .methods()
+        .find(|m| m.name.as_str() == "rows")
+        .unwrap();
+    let field = send(&rows.body, "distinct", ROWS);
+    assert_eq!(print_ty(field.ty.as_ref().unwrap()), ROWS);
+    assert!(matches!(&*field.node,N::Ivar{name} if name==&filter.field));
+}
+
+#[test]
+fn filter_candidate_requires_one_initialized_slot_and_fluent_writers() {
+    for body in [
+        "@other = @items.where(lol: true); self",
+        "@items = @items.where(lol: true); nil",
+        "@items = Article.where(lol: true); self",
+        "@items = @items.where(lol: true)",
+        "@items.distinct(false)",
+    ] {
+        let app = analyze(
+            "",
+            &format!(
+                "class ArticleFilter\n def initialize; @items = Article.all; end\n def keep; {body}; end\nend"
+            ),
+        );
+        let source = app
+            .library_classes
+            .iter()
+            .find(|c| c.name.0.as_str() == "ArticleFilter")
+            .unwrap();
+        assert!(api().lower_filter_class(&app, source).is_none(), "{body}");
+    }
+}
+
+#[test]
+fn helper_chain_keeps_lazy_rows_until_each_projection() {
+    let app = analyze(
+        r#"
+      def ids(group)
+        base = enabled(group)
+        [base.where(lol: true).order(:id).pluck(:id), base.order(:id).pluck(:id)]
+      end
+      def enabled(group)
+        grouped(group).where(lol: true)
+      end
+      def grouped(group)
+        Article.where(group_id: group)
+      end
+    "#,
+        "",
+    );
+    let lower = |name| {
+        api()
+            .lower_method(&app, &article(&app).name, method(&app, name))
+            .unwrap()
+    };
+    for name in ["grouped", "enabled"] {
+        assert_eq!(print_ty(lower(name).body.ty.as_ref().unwrap()), ROWS);
+    }
+    let ids = lower("ids");
+    let N::Seq { exprs } = &*ids.body.node else {
+        panic!()
+    };
+    assert_eq!(print_ty(exprs[0].ty.as_ref().unwrap()), ROWS);
+    let N::Array { elements, .. } = &*exprs[1].node else {
+        panic!()
+    };
+    assert_eq!(elements.len(), 2);
+    for e in elements {
+        send(send(e, "pluck", "Array[Integer]"), "order", ROWS);
+    }
+}

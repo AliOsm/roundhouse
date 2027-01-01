@@ -77,6 +77,7 @@ fn check_reads(exports: &str) -> Result<(), String> {
         "order",
         "reorder",
         "none",
+        "distinct",
         "pluck",
     ];
     assert_eq!(methods.len(), reads.len());
