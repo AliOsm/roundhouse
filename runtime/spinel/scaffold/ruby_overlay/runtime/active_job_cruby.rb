@@ -812,8 +812,11 @@ module ActiveJob
         elsif serialized_retry.is_a?(Hash) && rh_store && queue_adapter_name == "solid_queue" && !_rh_hold_for_test_adapter?
           ran_on = job.queue_name
           job.queue_name = handler[:queue].to_s if handler[:queue]
-          key = job.concurrency_key
-          job.queue_name = ran_on
+          begin
+            key = job.concurrency_key
+          ensure
+            job.queue_name = ran_on
+          end
           serialized_retry["concurrency_key"] = key unless key.nil?
         end
         retry_proc = -> {
@@ -1379,8 +1382,10 @@ module ActiveJob
         @_rh_wrapping_perform_later = true
         begin
           singleton_class.alias_method :__rh_raw_perform_later, :perform_later
+          written_for = self
           define_singleton_method(:perform_later) do |*args, **kwargs|
-            if !_rh_hold_for_test_adapter? && ActiveJob.takes_payloads && !rh_enqueues_object?(args, kwargs) &&
+            # Not for a child that gets here by `super`: the payload names this class.
+            if equal?(written_for) && !_rh_hold_for_test_adapter? && ActiveJob.takes_payloads && !rh_enqueues_object?(args, kwargs) &&
                instance_method(:serialize).owner == ActiveJob::ConcurrencyControls
               return kwargs.empty? ? __rh_raw_perform_later(*args) : __rh_raw_perform_later(*args, **kwargs)
             end

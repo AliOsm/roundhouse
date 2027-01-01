@@ -224,3 +224,12 @@ fn a_limit_whose_key_assigns_locals_of_its_own_is_read_on_spinel() {
         .emit_warnings(roundhouse::project::BuildTarget::Spinel);
     assert!(!warnings.iter().any(|w| w.to_string().contains("this declaration is not read")), "{warnings:#?}");
 }
+
+#[test]
+fn a_child_whose_perform_later_calls_super_is_queued_as_itself() {
+    own_database()
+        .write("app/jobs/louder_job.rb", "class LouderJob < TitleJob\n  def self.perform_later(title)\n    super(title.upcase)\n  end\n\n  def perform(title)\n    super(title + \"!\")\n  end\nend\n")
+        .write("app/models/louder.rb", "class Louder\n  def self.go\n    TitleJob.perform_later(\"plain\")\n    LouderJob.perform_later(\"loud\")\n  end\nend\n")
+        .run_ruby("Louder.go\ndb = SQLite3::Database.new(\"storage/queue.sqlite3\")\nnames = db.execute(\"SELECT class_name FROM solid_queue_jobs ORDER BY id\").flatten\nran = SolidQueueStore.current.drain\ntitles = Article.order(:id).last(2).map(&:title)\nraise [names, ran, titles].inspect unless [names, ran, titles] == [%w[TitleJob LouderJob], 2, %w[plain LOUD!]]\n")
+        .assert_passes();
+}

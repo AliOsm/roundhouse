@@ -191,7 +191,14 @@ pub(crate) fn reads_outer_local(expr: &Expr, bound: &mut Vec<Symbol>) -> bool {
             reads
         }
         ExprNode::MultiAssign { targets, value } => {
-            let reads = reads_outer_local(value, bound);
+            let mut reads = reads_outer_local(value, bound);
+            for target in targets {
+                reads = match target {
+                    LValue::Attr { recv, .. } => reads_outer_local(recv, bound),
+                    LValue::Index { recv, index } => reads_outer_local(recv, bound) || reads_outer_local(index, bound),
+                    _ => false,
+                } || reads;
+            }
             bound.extend(targets.iter().filter_map(|target| match target {
                 LValue::Var { name, .. } => Some(name.clone()),
                 _ => None,
