@@ -99,8 +99,8 @@ fn an_untyped_receivers_call_runs_on_spinel_with_its_rbs() {
 /// types. Ruby raises ArgumentError for `put` and `mark` as `Desk` calls them on a shelf, so they are another class's.
 fn shelf_app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
-        .write("app/models/shelf.rb", "class Shelf\n  def put(title, front, room)\n    front ? room : title\n  end\n\n  def mark(title, room: 1)\n    [title, room]\n  end\n\n  def turn(front)\n    front\n  end\n\n  def lean(front)\n    front\n  end\n\n  def tilt(front)\n    front\n  end\n\n  def all\n    [put(\"Emma\", true, 2), mark(\"Emma\", room: 2), turn(true), lean(true), tilt(true)]\n  end\nend\n")
-        .write("app/models/desk.rb", "class Desk\n  def self.fill(x)\n    [x.put(:lamp, { kind: :oak }), x.put(:lamp, kind: :oak), x.mark(:lamp, :oak, :red), x.mark, x.turn(:left), x.public_send(:tilt, :left)]\n  end\n\n  def self.list(x, rows)\n    x.lean(*rows)\n  end\nend\n")
+        .write("app/models/shelf.rb", "class Shelf\n  def put(title, front, room)\n    front ? room : title\n  end\n\n  def mark(title, room: 1)\n    [title, room]\n  end\n\n  def pin(title, room: 1)\n    [title, room]\n  end\n\n  def turn(front)\n    front\n  end\n\n  def lean(front)\n    front\n  end\n\n  def tilt(front)\n    front\n  end\n\n  def all\n    [put(\"Emma\", true, 2), mark(\"Emma\", room: 2), pin(\"Emma\", room: 2), turn(true), lean(true), tilt(true)]\n  end\nend\n")
+        .write("app/models/desk.rb", "class Desk\n  def self.fill(x)\n    [x.put(:lamp, { kind: :oak }), x.put(:lamp, kind: :oak), x.mark(:lamp, :oak, :red), x.mark, x.pin(room: :bad), x.turn(:left), x.public_send(:tilt, :left)]\n  end\n\n  def self.list(x, rows)\n    x.lean(*rows)\n  end\nend\n")
 }
 
 #[test]
@@ -110,6 +110,8 @@ fn a_call_a_method_cannot_take_widens_nothing() {
     let line = |name: &str| text.lines().find(|l| l.contains(&format!("def {name}:"))).unwrap_or_else(|| panic!("{name}: {text}")).to_string();
     assert!(line("put").contains("String title, bool front, Integer room"), "{text}");
     assert!(!line("mark").contains("Symbol"), "{text}");
+    // Nor keywords alone, which a method that takes keywords never reads as its first argument.
+    assert!(!line("pin").contains("Symbol"), "{text}");
     // One it can take still does.
     assert!(line("turn").contains("Symbol"), "{text}");
     // The name `public_send` is given is not one of the arguments.

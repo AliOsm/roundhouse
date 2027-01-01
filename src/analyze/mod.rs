@@ -12864,7 +12864,7 @@ fn takes_count(method: &crate::dialect::MethodDef, site: &SiteKeywords) -> bool 
     let keywords = count(|k| matches!(k, ParamKind::Keyword { .. } | ParamKind::KeywordRest)) > 0;
     let fits = |n: usize| (required..=most).contains(&n);
     // Keywords given to a method that takes none are one more Hash, or nothing where a `**` is empty.
-    fits(positional) && (keywords || !site.group || site.keys.is_empty() || site.splat.is_some()) || site.group && fits(positional + 1)
+    fits(positional) && (keywords || !site.group || site.keys.is_empty() || site.splat.is_some()) || !keywords && site.group && fits(positional + 1)
 }
 
 /// A hash of a site's argument and keyword types for bucketing repeats;
