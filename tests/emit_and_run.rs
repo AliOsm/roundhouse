@@ -25505,6 +25505,14 @@ mod field_of_many_columns;
 mod through_scopes_app;
 #[path = "emit_and_run/through_scopes.rs"]
 mod through_scopes;
+#[path = "support/class_comparison_app.rs"]
+mod class_comparison_app;
+#[path = "emit_and_run/class_comparison.rs"]
+mod class_comparison;
+#[path = "support/respond_to_guards_app.rs"]
+mod respond_to_guards_app;
+#[path = "emit_and_run/respond_to_guards.rs"]
+mod respond_to_guards;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "emit_and_run/marked_for_destruction.rs"]

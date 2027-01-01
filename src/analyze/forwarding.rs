@@ -350,6 +350,20 @@ fn accepts_keywords(method: &MethodDef) -> bool {
     method.params.iter().any(|p| p.forwarding || p.keyword)
 }
 
+/// Whether `call`'s `**` lands in the last parameter of a method that names no keyword, `def store(obj, options = {})`:
+/// Ruby and Spinel both hand the keywords over as that Hash, and nothing when there are none. A target that is not Ruby
+/// refuses the `**` itself.
+fn takes_packet_as_hash(call: &Expr, method: &MethodDef) -> bool {
+    let ExprNode::Send { args, .. } = &*call.node else { return false };
+    let Some((packet, positional)) = args.split_last() else { return false };
+    matches!(&*packet.node, ExprNode::ForwardKeywords | ExprNode::ForwardKeywordsWithPairs { .. })
+        // Not after a splat: how many it hands on is known only when it runs.
+        && !positional.iter().any(|arg| matches!(&*arg.node, ExprNode::Splat { .. }))
+        && method.params.len() == positional.len() + 1
+        && !method.params.iter().any(|p| p.rest || p.keyword || p.forwarding)
+        && method.params.last().is_some_and(|p| p.default.is_some())
+}
+
 /// Fail closed unless a source packet reaches a declaration with preserved
 /// keyword ABI and every reachable model/virtual override retains it. Ordinary
 /// sends use indexed lookup; `super` retains the conservative global source-span
@@ -390,9 +404,10 @@ fn keyword_contract_error(
     let Ok(destinations) = virtual_destinations(contracts, context, call) else {
         return Some(UNKNOWN_DESTINATION);
     };
-    if !accepts_keywords(method)
+    let takes_packet = |m: &MethodDef| accepts_keywords(m) || takes_packet_as_hash(call, m);
+    if !takes_packet(method)
         || destinations.iter().any(|(_, (candidate, _))| {
-            !accepts_keywords(candidate)
+            !takes_packet(candidate)
                 || candidate.unsupported_formals.is_some()
                 || candidate
                     .params
