@@ -270,6 +270,7 @@ pub mod structure_sql;
 pub mod survey;
 mod tableless_inheritance;
 mod sti_validations;
+mod superclass_constants;
 mod with_options;
 pub(crate) mod nested_attributes;
 pub(crate) mod view_columns;
