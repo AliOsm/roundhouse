@@ -663,6 +663,69 @@ pub fn comparable(text: &str) -> String {
         .collect()
 }
 
+/// What an app on shards writes through a has_many `through:` a join, each of
+/// them in one transaction, on the shard it is on.
+pub fn lists_app() -> emit_and_run::Overlay {
+    app(SHARDS, LISTS_REPORT)
+        .remove("app/models/note.rb")
+        .write("app/models/post.rb", "class Post < ApplicationRecord\n  has_many :taggings\n  has_many :tags, through: :taggings\nend\n")
+        .write("app/models/tag.rb", "class Tag < ApplicationRecord\n  validates :name, presence: true\nend\n")
+        .write("app/models/tagging.rb", "class Tagging < ApplicationRecord\n  belongs_to :post\n  belongs_to :tag\nend\n")
+        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table :posts, force: true do |t|\n    t.string :title\n  end\n  create_table :tags, force: true do |t|\n    t.string :name\n  end\n  create_table :taggings, force: true do |t|\n    t.integer :post_id\n    t.integer :tag_id\n  end\nend\n")
+}
+
+const LISTS_REPORT: &str = r##"class RouteReport
+  def self.lists
+    post = Post.create!(title: "p")
+    a = Tag.create!(name: "a")
+    b = Tag.create!(name: "b")
+    c = Tag.create!(name: "c")
+    post.tags << a
+    puts "pushed=#{RouteReport.names(post)}"
+    post.tags.push(b, c)
+    puts "both=#{RouteReport.names(post)}"
+    post.tags.delete(a)
+    puts "deleted=#{RouteReport.names(post)}"
+    post.tags = [a, c]
+    puts "assigned=#{RouteReport.names(post)}"
+    post.tag_ids = [b.id]
+    puts "ids=#{RouteReport.names(post)}"
+    post.tags.destroy_all
+    puts "destroyed=#{RouteReport.names(post)} of #{Tag.count}"
+    begin
+      post.tags << [Tag.new(name: "ok"), Tag.new]
+      puts "one of two not valid=NO ERROR"
+    rescue ActiveRecord::RecordInvalid => e
+      puts "one of two not valid=#{e.message}, #{Tag.count} tags, #{Tagging.count} rows"
+    end
+    fresh = Post.new(title: "q")
+    fresh.tags.build(name: "d")
+    fresh.save!
+    puts "started=#{RouteReport.names(fresh)}"
+  end
+
+  def self.names(post)
+    Tagging.where(post_id: post.id).order(:id).map { |row| Tag.find(row.tag_id).name }.join(",")
+  end
+end
+"##;
+
+pub const LISTS_SCRIPT: &str = "RouteReport.lists\nApplicationRecord.connected_to(shard: :right) { RouteReport.lists }\nputs \"#{Post.count} posts, #{Tagging.count} rows\"\n";
+
+/// The report on each shard, then what the first of them holds.
+pub fn lists_expected() -> String {
+    const ON_ONE: &str = "pushed=a
+both=a,b,c
+deleted=b,c
+assigned=c,a
+ids=b
+destroyed= of 3
+one of two not valid=Validation failed: Name can't be blank, 3 tags, 0 rows
+started=d
+";
+    format!("{ON_ONE}{ON_ONE}2 posts, 1 rows\n")
+}
+
 pub const PARKED_REOPEN_SCRIPT: &str = r##"ActiveRecord::Base.with_connection do
   before = Db.scopes[Db.scopes.length - 1].connection
   Db.close

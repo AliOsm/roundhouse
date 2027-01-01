@@ -4680,7 +4680,8 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                     if matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|c| c.as_str() == "ViewHelpers")) => Some("request variant template"),
                 (Some(_), "ip" | "scheme" | "standard_port?" | "port_string" | "delete?" | "options?" | "xml_http_request?" | "GET" | "POST"
                 | "has_header?" | "local?" | "cookies" | "origin" | "accept" | "accept_language" | "accept_encoding"
-                | "if_none_match" | "x_csrf_token" | "x_forwarded_for" | "variant" | "variant=" | "requested_variant")
+                | "if_none_match" | "x_csrf_token" | "x_forwarded_for" | "variant" | "variant=" | "requested_variant"
+                | "filtered_path")
                     if recv_ty.is_some_and(|t| matches!(t, Ty::Class { id, .. } if id.0.as_str() == "ActionDispatch::Request")) => Some("ActionDispatch::Request reader"),
                 _ => None,
             };

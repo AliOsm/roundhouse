@@ -58,6 +58,6 @@ puts "anchored through writer ok"
     run.assert_passes();
     let article = std::fs::read_to_string(run.emitted.join("app/models/article.rb"))
         .expect("emitted article.rb");
-    assert!(!article.contains("__join.::"), "emitted a `::`-pathed join writer:\n{article}");
-    assert!(article.contains("__join.label_key_id = "), "source belongs_to key not used:\n{article}");
+    assert!(!article.contains("row.::"), "emitted a `::`-pathed join writer:\n{article}");
+    assert!(article.contains("row.label = record"), "the join row is not given its record by the source belongs_to:\n{article}");
 }

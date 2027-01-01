@@ -1,5 +1,5 @@
 //! Specialize the original Relation write methods for schema-checked scalar updates.
-use super::{Expr, LValue, Literal, MethodDef, N, Ty};
+use super::{Expr, Fact, LValue, Literal, MethodDef, N, Ty};
 use crate::{Symbol, det::HashSet, lower::params_permit::assigns_local};
 
 pub(super) const METHODS: &str = "
@@ -7,12 +7,26 @@ pub(super) const METHODS: &str = "
     delete_all update_all scoped_write_where append_window key_row_sql key_names_sql windowed_key_sql
 ";
 
+// A standalone write has no association owner. check_inputs verifies that
+// @inverse_owner, @inverse_name and @whole_list stay nil in this library.
+pub(super) fn input(e: &Expr) -> Option<Fact> {
+    if super::own_call(e, "joined_list?") == Some(&[])
+        || matches!(&*e.node, N::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "equal?"
+                && matches!(&*r.node, N::Ivar { name } if name.as_str() == "whole_list")
+                && matches!(args.as_slice(), [arg] if matches!(&*arg.node, N::SelfRef)))
+    {
+        return Some(Fact::Bool(false));
+    }
+    super::input(e)
+}
+
 pub(super) fn prepare_update(m: &mut MethodDef) -> Result<(), String> {
     // A symbol lookup can fold to false only if converting its argument
     // cannot fail. Prove the local is a string before narrowing the hash.
     string_facts(&mut m.body, &mut HashSet::default());
     scalar_update(m)?;
-    super::specialize_read(m, super::input)?;
+    super::specialize_read(m, input)?;
     write_locals(&mut m.body);
     Ok(())
 }

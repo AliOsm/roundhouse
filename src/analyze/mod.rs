@@ -1219,7 +1219,7 @@ impl Analyzer {
                 // until the extension bodies are typed alongside the
                 // association proxy work. campfire discards all three
                 // (`grant_to`, `revoke_from`, `revise`).
-                if let crate::dialect::Association::HasMany { extension, through, as_interface, scope, .. } = assoc {
+                if let crate::dialect::Association::HasMany { target, extension, through, as_interface, scope, .. } = assoc {
                     if through.is_none()
                         && as_interface.is_none()
                         && scope.as_ref().is_none_or(crate::lower::scope_chain::scope_is_row_preserving)
@@ -1239,9 +1239,14 @@ impl Analyzer {
                             .entry((name.clone(), m.name.clone()))
                             .or_insert(Ty::Untyped);
                     }
-                    // An Array answers no `destroy(record)`: the generated method the call goes to does (`ingest::collection_writes`).
-                    if model.methods().any(|m| m.name.as_str() == format!("{}{name}", crate::ingest::collection_writes::DESTROY)) {
-                        cls.assoc_extensions.entry((name.clone(), Symbol::from("destroy"))).or_insert(ty.clone());
+                    // An Array answers no `destroy(record)`, and its `delete` answers the one or nil: the generated method the
+                    // call goes to answers the records taken off (`ingest::collection_writes`).
+                    use crate::ingest::collection_writes::{DELETE, DESTROY};
+                    for (call, prefix) in [("delete", DELETE), ("destroy", DESTROY)] {
+                        if model.methods().any(|m| m.name.as_str() == format!("{prefix}{name}")) {
+                            let taken = Ty::Array { elem: Ty::Class { id: target.clone(), args: vec![].into() }.into() };
+                            cls.assoc_extensions.entry((name.clone(), Symbol::from(call))).or_insert(taken);
+                        }
                     }
                     // Flat `<name>_loaded?` — same Bool `model_to_library`
                     // synthesizes for emit. Registered here so `check`

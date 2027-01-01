@@ -506,7 +506,7 @@ module ActiveRecord
       return found unless found.nil?
       rec = new_in_scope(attrs.is_a?(Hash) ? attrs : {})
       yield(rec) if block_given?
-      add_in_list(rec)
+      start_in_list(rec)
     end
 
     def extending(*modules, &block)
@@ -1708,8 +1708,8 @@ module ActiveRecord
       if conditions.is_a?(Array)
         return conditions.map { |c| build(c, &block) }
       end
-      attrs = scope_attributes.merge(conditions || {})
       if @__assoc_owner && @__assoc_name
+        attrs = scope_attributes.merge(conditions || {})
         hold_method = :"__hold_#{@__assoc_name}"
         owner_unsaved = @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?
         if owner_unsaved && !@__assoc_owner.respond_to?(hold_method)
@@ -1718,13 +1718,15 @@ module ActiveRecord
         end
         if !owner_unsaved && @__assoc_fk && @__assoc_owner.respond_to?(:_primary_key_value)
           attrs.delete(@__assoc_fk.to_s)
-          attrs[@__assoc_fk] = @__assoc_owner._primary_key_value
+          key = @__assoc_owner.class._list_key(@__assoc_name)
+          attrs[@__assoc_fk] = key.nil? ? @__assoc_owner._primary_key_value : @__assoc_owner.read_attribute(key)
         end
         if @__assoc_type_col
           attrs.delete(@__assoc_type_col.to_s)
           attrs[@__assoc_type_col] = @__assoc_type_val
         end
         rec = @model.new(attrs)
+        list_owner._own_in_list(list_name, rec)
         # Rails reads what the new record changes here, which runs its computed defaults.
         rec._take_late_defaults
         if @inverse_owner && @inverse_name && @inverse_owner.respond_to?(:_set_inverse_from_queries)
@@ -1743,10 +1745,9 @@ module ActiveRecord
         end
         return rec
       end
-      rec = @model.new(attrs)
-      rec._take_late_defaults if list_owner
+      rec = new_in_scope(conditions || {})
       yield rec if block
-      rec
+      start_in_list(rec)
     end
     alias_method :new, :build
 
@@ -1756,14 +1757,14 @@ module ActiveRecord
       end
       refuse_unsaved_owner
       # Not `build`, whose record is added before it is saved: the save runs this association's callbacks around itself.
-      if @__assoc_owner && @__assoc_name && @__assoc_owner.respond_to?(:"__own_#{@__assoc_name}")
-        rec = @__assoc_owner.public_send(:"__own_#{@__assoc_name}", @model.new(scope_attributes.merge(conditions || {})))
-        rec._take_late_defaults
+      if @__assoc_owner && @__assoc_name && @__assoc_owner.respond_to?(:"__create_bang_#{@__assoc_name}")
+        rec = new_in_scope(conditions || {})
         yield rec if block
         save_in_list(rec, bang)
         return rec
       end
-      rec = build(conditions, &block)
+      # Not held by its owner before it is saved, where the list has no attached owner.
+      rec = @__assoc_owner && @__assoc_name ? build(conditions, &block) : new_in_scope(conditions || {}).tap { |made| yield made if block }
       saved = false
       rec.instance_variable_set(:@__rh_creating_through_assoc, [@__assoc_owner, @__assoc_name]) if @__assoc_owner && @__assoc_name
       begin
@@ -1822,35 +1823,134 @@ module ActiveRecord
 
     def <<(*records)
       flat = records.flatten
+      return push_to_list(flat) if joined_list?
+      pushed = true
       begin
         if @__assoc_owner && @__assoc_name
-          push_method = :"__push_#{@__assoc_name}"
+          push_method = :"__push_all_#{@__assoc_name}"
           owner_unsaved = @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?
           if @__assoc_owner.respond_to?(push_method)
-            flat.each { |rec| @__assoc_owner.public_send(push_method, rec) }
-            return self
+            pushed = !@__assoc_owner.public_send(push_method, flat).nil?
+            return pushed ? self : nil
           elsif owner_unsaved
             raise NotImplementedError,
               "<< through a detached association on unsaved #{@__assoc_owner.class}##{@__assoc_name} requires association holding"
           end
         end
         attrs = scope_attributes
-        flat.each do |rec|
-          attrs.each do |k, v|
-            setter = :"#{k}="
-            if rec.respond_to?(setter)
-              rec.public_send(setter, v)
-            else
-              rec[k] = v
+        owned = @__assoc_owner && @__assoc_name
+        # Rails answers nil when one of them is not valid, and writes none; through another list it raises.
+        @model.transaction do
+          flat.each do |rec|
+            attrs.each do |k, v|
+              setter = :"#{k}="
+              if rec.respond_to?(setter)
+                rec.public_send(setter, v)
+              else
+                rec[k] = v
+              end
             end
+            next if owned ? rec.save : rec.save!
+            pushed = false
+            raise Rollback
           end
-          rec.save!
         end
       ensure
         unload_records
       end
-      self
+      pushed ? self : nil
     end
+    alias_method :push, :<<
+    alias_method :append, :<<
+    alias_method :concat, :<<
+
+    # Rails' `CollectionProxy#delete` and `#destroy` take records or ids and answer the records. Any other relation takes ids.
+    alias_method :rh_shared_delete, :delete
+    alias_method :rh_shared_delete_all, :delete_all
+    alias_method :rh_shared_destroy_all, :destroy_all
+
+    def delete(*records)
+      return delete_from_list(_listed(records)) if joined_list?
+      return _leave_owner(_listed(records), _list_dependent) if @__assoc_root
+      rh_shared_delete(records.length == 1 ? records[0] : records)
+    end
+
+    def destroy(*records)
+      return destroy_from_list(_listed(records)) if joined_list?
+      return _leave_owner(_listed(records), :destroy) if @__assoc_root
+      method_missing(:destroy, *records)
+    end
+
+    # On a has_many's whole list, Rails' `delete_all` deletes the rows only as the association's `dependent:` says, or its
+    # argument; else they stay, without their owner.
+    def delete_all(dependent = nil)
+      return rh_shared_delete_all unless @__assoc_root
+      unless [nil, :nullify, :delete_all].include?(dependent)
+        raise ArgumentError, "Valid values are :nullify or :delete_all"
+      end
+      dependent ||= _list_dependent == :nullify ? :nullify : :delete_all
+      gone = _let_go(unloaded_spawn, dependent)
+      @__assoc_owner.instance_variable_set(:"@__held_#{@__assoc_name}", nil)
+      gone
+    end
+
+    # On that list, Rails' `destroy_all` destroys the rows, and lets go of what the owner holds unsaved with no callback.
+    def destroy_all
+      return rh_shared_destroy_all if !@__assoc_root || joined_list?
+      gone = _leave_owner(to_a, :destroy)
+      @__assoc_owner.instance_variable_set(:"@__held_#{@__assoc_name}", nil)
+      gone
+    end
+
+    # A list may have a record not saved yet among its rows in hand, also one whose scope is SQL, which the shared method takes
+    # for no owner's.
+    alias_method :rh_shared_exists?, :exists?
+
+    def exists?(*conditions)
+      return saved_row? if conditions.empty? && @__assoc_owner && @records && !@null && @limit != 0
+      rh_shared_exists?(*conditions)
+    end
+
+    def _listed(records)
+      flat = records.flatten
+      flat.any? { |record| record.is_a?(Integer) || record.is_a?(String) } ? find(flat) : flat
+    end
+    private :_listed
+
+    def _list_dependent
+      @__assoc_owner.class._list_dependent(@__assoc_name)
+    end
+    private :_list_dependent
+
+    # Rails' `delete_records` for a has_many: each of `records` is destroyed, deleted, or left in its table without its owner.
+    def _leave_owner(records, dependent)
+      saved = records.reject(&:new_record?)
+      @model.transaction do
+        if dependent == :destroy
+          saved.each(&:destroy!)
+        elsif !saved.empty?
+          _let_go(where(@model.primary_key => saved.map(&:_primary_key_value)), dependent)
+        end
+      end
+      @records = @__assoc_owner._without(@records, records) if @records
+      [:"@#{@__assoc_name}_cache", :"@__held_#{@__assoc_name}"].each do |list|
+        kept = @__assoc_owner.instance_variable_get(list)
+        @__assoc_owner.instance_variable_set(list, @__assoc_owner._without(kept, records)) if kept
+      end
+      records
+    end
+    private :_leave_owner
+
+    # `rows` of the list deleted or left without their owner, whose `counter_cache:` column goes down with them; how many.
+    def _let_go(rows, dependent)
+      nullified = { @__assoc_fk => nil }
+      nullified[@__assoc_type_col] = nil if @__assoc_type_col
+      gone = dependent == :nullify ? rows.update_all(nullified) : rows.delete_all
+      counter = _list_counter
+      @__assoc_owner.increment!(counter, -gone) if counter && gone > 0
+      gone
+    end
+    private :_let_go
 
     # Delegate model class methods/scopes under `scoping`, and remaining
     # Array/Enumerable methods (`uniq`, `compact`, `min_by`, `reverse`, etc.)
@@ -2986,12 +3086,23 @@ module ActiveRecord
       end
 
       def <<(*records)
-        _load.<<(*records)
-        self
+        _load.<<(*records).nil? ? nil : self
+      end
+      alias_method :push, :<<
+      alias_method :append, :<<
+      alias_method :concat, :<<
+
+      # Of the rows it read, when it did: the relation alone would leave them in this list.
+      def delete(*records)
+        (@_loaded_proxy || _relation).delete(*records)
       end
 
-      def push(*records)
-        _load.<<(*records)
+      def destroy(*records)
+        (@_loaded_proxy || _relation).destroy(*records)
+      end
+
+      def clear
+        delete_all
         self
       end
 
@@ -3136,9 +3247,11 @@ module ActiveRecord
         @_relation_source = other._relation
       end
 
+      # A copy, as Rails' is: what is done to it is not done to the list.
       def to_a
         Array.new(self)
       end
+      alias_method :to_ary, :to_a
 
       def select(*specs, &block)
         return super(&block) if specs.empty? && block_given?
@@ -3283,19 +3396,44 @@ module ActiveRecord
       def <<(*records)
         flat = records.flatten
         begin
-          _relation.<<(*flat)
+          pushed = _relation.<<(*flat)
         ensure
           _reset_owner_cache!
         end
         flat.each do |rec|
           Array.instance_method(:push).bind_call(self, rec) unless any? { |r| r.equal?(rec) }
         end
+        pushed.nil? ? nil : self
+      end
+
+      alias_method :push, :<<
+      alias_method :append, :<<
+      alias_method :concat, :<<
+
+      # Not `Array`'s, which would take the records off this list alone.
+      def delete(*records)
+        _without(_relation.delete(*records))
+      end
+
+      def destroy(*records)
+        _without(_relation.destroy(*records))
+      end
+
+      def clear
+        delete_all
         self
       end
 
-      def delete_all
+      def _without(gone)
+        off = gone.to_h { |record| [record, true] }
+        Array.instance_method(:reject!).bind_call(self) { |record| off.key?(record) } unless frozen?
+        gone
+      end
+      private :_without
+
+      def delete_all(dependent = nil)
         begin
-          _relation.delete_all
+          _relation.delete_all(dependent)
         ensure
           _reset_owner_cache!
           Array.instance_method(:clear).bind_call(self)
@@ -3359,13 +3497,21 @@ module ActiveRecord
 
       def reload
         _reset_owner_cache!
+        _drop_started
         _relation.unload_records
         Array.instance_method(:replace).bind_call(self, _relation.to_a)
         self
       end
 
+      # Rails' target is reset, and the records started on it go with the rest.
+      def _drop_started
+        @_assoc_owner._drop_started(@_assoc_name) unless @_assoc_owner.nil? || @_assoc_name.nil?
+      end
+      private :_drop_started
+
       def reset
         _reset_owner_cache!
+        _drop_started
         _relation.unload_records
         # Not left empty for the next read to fill, as Rails does: a splat or `other + proxy` reads an Array without calling it.
         Array.instance_method(:replace).bind_call(self, _relation.to_a) unless frozen?
@@ -3456,7 +3602,29 @@ module ActiveRecord
     end
   end
 
+  # Ruby's `Array` answers any Array as it is, and a list is one here: `Array(post.tags)` is a copy in Rails, whose `delete` and
+  # `<<` write no row.
+  module ListCopies
+    private
+
+    def Array(value)
+      Associations::CollectionProxy === value ? value.to_a : super
+    end
+  end
+  ::Object.include(ListCopies)
+  ::Kernel.singleton_class.prepend(Module.new { def Array(value) = Associations::CollectionProxy === value ? value.to_a : super })
+
   class Base
+    # What taking a record off this model's has_many `name` does with it: its `dependent:`, or `:nullify`. A model with one that
+    # says so answers it (generated), and the column of a `primary_key:` one, nil for the rest.
+    def self._list_dependent(name)
+      :nullify
+    end
+
+    def self._list_key(name)
+      nil
+    end
+
     # A model may have a `method` column, so the question is Kernel's own.
     KERNEL_METHOD = ::Kernel.instance_method(:method)
     private_constant :KERNEL_METHOD
@@ -4347,8 +4515,7 @@ module ActiveRecord
     def load_records
       rows = super
       if @__assoc_root && @__assoc_owner && @__assoc_name &&
-         @limit.nil? && @offset.nil? &&
-         !(@__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?)
+         @limit.nil? && @offset.nil?
         held_iv = :"@__held_#{@__assoc_name}"
         if @__assoc_owner.instance_variable_defined?(held_iv)
           held = @__assoc_owner.instance_variable_get(held_iv)
@@ -4357,6 +4524,8 @@ module ActiveRecord
             @records = rows
           end
         end
+        # A new owner's list reads rows by a `primary_key:` column that is set, and is read again after its save.
+        return rows if @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?
         preload_m = :"_preload_#{@__assoc_name}"
         if @__assoc_owner.respond_to?(preload_m)
           saved = if @__assoc_owner.instance_variable_defined?(:@__rh_assoc_relations)
@@ -4386,7 +4555,18 @@ module ActiveRecord
                         @__assoc_fk && @joins.empty? && @wheres.length <= 1 &&
                         @group.nil? && !@distinct && @limit.nil? && @offset.nil?
       return nil if @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?
-      return nil unless @model.respond_to?(:_association_counter_caches) &&
+      col = _list_counter
+      return nil unless col
+      base = @__assoc_owner.public_send(col).to_i
+      unsaved_m = :"__held_#{@__assoc_name}_unsaved"
+      unsaved = @__assoc_owner.respond_to?(unsaved_m) ? @__assoc_owner.public_send(unsaved_m).size : 0
+      base + unsaved + waiting_records.length
+    end
+    private :_cached_counter_count
+
+    # The owner's column that counts this list's rows (`counter_cache:`), nil when it has none.
+    def _list_counter
+      return nil unless @__assoc_fk && @model.respond_to?(:_association_counter_caches) &&
                         @model.respond_to?(:_association_foreign_keys) &&
                         @model.respond_to?(:_association_class_names)
       fks = @model._association_foreign_keys
@@ -4408,13 +4588,9 @@ module ActiveRecord
         end
         i += 1
       end
-      return nil unless col && @__assoc_owner.respond_to?(col)
-      base = @__assoc_owner.public_send(col).to_i
-      unsaved_m = :"__held_#{@__assoc_name}_unsaved"
-      unsaved = @__assoc_owner.respond_to?(unsaved_m) ? @__assoc_owner.public_send(unsaved_m).size : 0
-      base + unsaved
+      col if col && @__assoc_owner.respond_to?(col)
     end
-    private :_cached_counter_count
+    private :_list_counter
 
     def size
       c = _cached_counter_count
@@ -4783,7 +4959,8 @@ module ActiveRecord
       nil
     end
 
-    def _adjust_loaded_parent_counter_caches(delta)
+    # Of a record that is not new, only the owners its save gave it: Rails counts it off the ones it left in their rows alone.
+    def _adjust_loaded_parent_counter_caches(delta, given_alone = false)
       klass = self.class
       return unless klass.respond_to?(:_association_counter_caches) &&
                     klass.respond_to?(:_association_names) &&
@@ -4794,7 +4971,7 @@ module ActiveRecord
       i = 0
       while i < ccs.length
         cc = ccs[i]
-        if cc && !cc.empty?
+        if cc && !cc.empty? && (!given_alone || saved_change_to_attribute?(fks[i]))
           cache_iv = :"@#{names[i]}_cache"
           if instance_variable_defined?(cache_iv)
             owner = instance_variable_get(cache_iv)
@@ -4844,7 +5021,7 @@ module ActiveRecord
 
     def __track_saved_changes(was_new)
       res = super
-      _adjust_loaded_parent_counter_caches(1) if was_new
+      _adjust_loaded_parent_counter_caches(1, !was_new)
       _invalidate_auto_cached_parents(was_new)
       res
     end

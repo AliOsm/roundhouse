@@ -36,6 +36,7 @@ const DEFAULTS: &[(&str, Fact)] = &[
     ("from", Fact::Nil),
     ("inverse_owner", Fact::Nil),
     ("inverse_name", Fact::Nil),
+    ("whole_list", Fact::Nil),
     ("lock_clause", Fact::EmptyString),
     ("includes", Fact::EmptyList),
     ("annotations", Fact::EmptyList),
@@ -775,6 +776,7 @@ fn prepare_library(source: &str, contract: Contract) -> Result<LibraryClass, Str
             m.visibility = crate::dialect::MethodVisibility::Private;
         }
         let facts = match m.name.as_str() {
+            "delete_all" => write::input,
             "select_sql_with" if window => selected_input,
             "extreme" | "extreme_cast_column" | "cast_schema_value" if window => integer_input,
             _ if window => input,

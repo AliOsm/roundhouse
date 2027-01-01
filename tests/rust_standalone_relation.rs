@@ -122,6 +122,16 @@ fn main() {
 }
 
 #[test]
+fn standalone_writes_need_no_association_owner() {
+    let source = roundhouse::emit::rust::emit_write_relation_library().unwrap();
+    assert!(source.contains("pub fn update_all("));
+    assert!(source.contains("pub fn delete_all("));
+    for owner_only in ["joined_list_pred", "take_off_list", "whole_list", "self.reset("] {
+        assert!(!source.contains(owner_only), "unexpected owner dependency: {owner_only}");
+    }
+}
+
+#[test]
 #[ignore = "runs the separately compiled write surface against SQLite"]
 fn closed_writes_leave_the_read_only_host_unchanged() {
     let reads = roundhouse::emit::rust::emit_hash_relation_library().unwrap();
