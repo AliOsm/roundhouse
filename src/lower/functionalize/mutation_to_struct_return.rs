@@ -138,7 +138,7 @@ pub fn compute_registry(methods: &[MethodDef]) -> Registry {
             if let Some((recv, callee)) = threaded_call(tail(&m.body)) {
                 if recv == RECORD && reg.is_dual(callee) {
                     reg.record_returning.remove(&name);
-                    reg.dual_return.insert(name);
+                    reg.dual_return.insert(name.clone());
                     changed = true;
                 } else if recv == RECORD
                     && reg.record_returning.contains(callee)
@@ -149,9 +149,23 @@ pub fn compute_registry(methods: &[MethodDef]) -> Registry {
                     // method's value IS the threaded record. (A directly-
                     // mutating method was already classified above by its
                     // own body shape — don't reclassify it here.)
-                    reg.record_returning.insert(name);
+                    reg.record_returning.insert(name.clone());
                     changed = true;
                 }
+            }
+            // A callback hook runs several callbacks: any of them may change
+            // the record, not only the last. Nothing else is classified by a
+            // call in the middle of its body. Nobody reads a hook's value, so
+            // it answers the record alone whatever its last callback does.
+            if is_callback_hook(&name)
+                && should_thread(m)
+                && !reg.dual_return.contains(&name)
+                && !reg.record_returning.contains(&name)
+                && !has_value_return(&m.body)
+                && calls_a_mutator(&m.body, &reg)
+            {
+                reg.record_returning.insert(name);
+                changed = true;
             }
         }
         if !changed {
@@ -159,6 +173,25 @@ pub fn compute_registry(methods: &[MethodDef]) -> Registry {
         }
     }
     reg
+}
+
+fn is_callback_hook(name: &str) -> bool {
+    crate::lower::model_to_library::RUNTIME_CALLBACK_HOOKS.contains(&name)
+}
+
+fn calls_super(e: &Expr) -> bool {
+    let mut found = false;
+    walk(e, &mut |n| found |= matches!(&*n.node, ExprNode::Super { .. }));
+    found
+}
+
+/// Whether the body calls a method of its own record that changes it.
+fn calls_a_mutator(e: &Expr, reg: &Registry) -> bool {
+    let mut found = false;
+    walk(e, &mut |n| {
+        found |= threaded_call(n).is_some_and(|(recv, callee)| recv == RECORD && (reg.is_record_returning(callee) || reg.dual_return.contains(callee)));
+    });
+    found
 }
 
 /// The dual-return (`{record, value}`) method names of a method set,
@@ -339,11 +372,13 @@ fn should_thread(m: &MethodDef) -> bool {
         return false;
     }
     // Must touch instance state (`@ivar` or `self`), and stay in coverage.
-    touches_self(&m.body) && !has_nested_mutation_or_loop(&m.body)
+    // A hook does by the callbacks it calls, `self.` or not; one with a
+    // `super` is left alone, or the unsupported call would go unreported.
+    (touches_self(&m.body) || (is_callback_hook(m.name.as_str()) && !calls_super(&m.body))) && !has_nested_mutation_or_loop(&m.body)
 }
 
 fn rewrite(mut m: MethodDef, reg: &Registry) -> MethodDef {
-    let writes = mutates_record(&m.body);
+    let writes = mutates_record(&m.body) || (is_callback_hook(m.name.as_str()) && reg.is_record_returning(m.name.as_str()));
     let body = rewrite_expr(&m.body);
     // Rebind self-calls to record-threading methods: a bare `validate`
     // statement becomes `record = validate(record)` so the mutation is
@@ -395,12 +430,15 @@ fn rewrite_dual_return(mut m: MethodDef, reg: &Registry) -> MethodDef {
     m
 }
 
-/// If `body` is a `Seq` whose last statement is a bare dual self-call
+/// If `body` is, or is a `Seq` whose last statement is, a bare dual self-call
 /// (`update`'s trailing `save`), split it into (body-without-tail,
 /// tail-call). That tail already yields the `{record, value}` tuple, so it
 /// becomes the method's return verbatim instead of being destructured.
 fn split_dual_tail_call(body: &Expr, reg: &Registry) -> Option<(Expr, Expr)> {
-    let ExprNode::Seq { exprs } = &*body.node else { return None };
+    let exprs = match &*body.node {
+        ExprNode::Seq { exprs } => exprs.as_slice(),
+        _ => std::slice::from_ref(body),
+    };
     let last = exprs.last()?;
     let (recv, callee) = threaded_call(last)?;
     if recv != RECORD || !reg.is_dual(callee) {
@@ -1081,10 +1119,10 @@ fn append_record_return(body: Expr) -> Expr {
                 // Already returns `record` (self) — leave it.
                 Some(e) if is_record_var(e) => return body,
                 // Tail is a guard `if` (`return X if c` → then-branch
-                // returns) — it's the terminal value (both branches yield
-                // record), so don't append. (Constructor-with-loop:
-                // `if is_nil(other) do record else …__loop(record,…) end`.)
-                Some(e) if is_guard_if(e) => return body,
+                // returns) — it's the terminal value, so don't append: both
+                // branches yield record, a missing `else` too. (Constructor-
+                // with-loop: `if is_nil(other) do record else …__loop(record,…) end`.)
+                Some(e) if is_guard_if(e) => return tail_nil_to_record(&body),
                 // Drop a trailing `nil` or a bare local-var read: in a
                 // threaded mutator the method's own return value is
                 // superseded by `record` (e.g. `[]=` returns the assigned

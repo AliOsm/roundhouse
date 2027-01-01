@@ -2675,15 +2675,17 @@ fn callback_owner_tag(class: &str) -> String {
 
 /// A block's `next`, or a lambda's `break`, which leaves it, is the `return` of the method it becomes; not one of a loop
 /// or inner block. Nothing reads that method's value, and a strict target's answers none: a value is only run, except a
-/// splat and an `operand` of `and`, `or` or `rescue`, where a statement of its own has no place.
-fn next_as_return(e: &mut Expr, operand: bool) {
-    if matches!(&*e.node, ExprNode::Lambda { .. } | ExprNode::While { .. }) {
+/// splat and an `operand` of `and`, `or` or `rescue`, where a statement of its own has no place. In a loop only a `return`
+/// leaves the callback.
+fn next_as_return(e: &mut Expr, operand: bool, in_loop: bool) {
+    if matches!(&*e.node, ExprNode::Lambda { .. }) {
         return;
     }
-    let inner = operand || matches!(&*e.node, ExprNode::BoolOp { .. } | ExprNode::RescueModifier { .. });
-    e.node.for_each_child_mut(&mut |c| next_as_return(c, inner));
+    let operand_below = operand || matches!(&*e.node, ExprNode::BoolOp { .. } | ExprNode::RescueModifier { .. });
+    let loop_below = in_loop || matches!(&*e.node, ExprNode::While { .. });
+    e.node.for_each_child_mut(&mut |c| next_as_return(c, operand_below, loop_below));
     let value = match &*e.node {
-        ExprNode::Next { value } | ExprNode::Break { value } => value.clone(),
+        ExprNode::Next { value } | ExprNode::Break { value } if !in_loop => value.clone(),
         ExprNode::Return { value } => Some(value.clone()),
         _ => return,
     };
@@ -2770,7 +2772,7 @@ pub(crate) fn model_chain_defines_hook(models: &[Model], class: &crate::ident::C
 }
 
 /// The hooks the runtime fires, which a subclass's override has to chain to its parent's with `super`.
-pub(super) const RUNTIME_CALLBACK_HOOKS: &[&str] = &[
+pub(crate) const RUNTIME_CALLBACK_HOOKS: &[&str] = &[
     "after_initialize",
     "before_validation",
     "after_validation",
@@ -3560,7 +3562,7 @@ fn push_block_callback(
             let kind = if transaction { "__commit_callback" } else { "_callback" };
             let prefix = format!("{kind}{}_", callback_owner_tag(model.name.0.as_str()));
             let mut lambda_body = lambda_body;
-            next_as_return(&mut lambda_body, false);
+            next_as_return(&mut lambda_body, false, false);
             // Not a count of the prefix: a method the model writes may already hold the next number.
             let name = (0..)
                 .map(|n| Symbol::from(format!("{prefix}{n}")))

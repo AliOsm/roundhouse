@@ -342,3 +342,64 @@ false
 true validation2 record each1 each3 last
 true
 true init validation validation2 first value lambda break and each1 each3 created last";
+
+/// A strict target's text for a model whose callbacks leave early.
+#[test]
+fn a_callback_that_leaves_early_is_valid_on_strict_targets() {
+    let model = r#"class Parent < ApplicationRecord
+  before_save -> { self.note = "changed"; return if locked }
+  before_save -> { return if locked }
+  before_update :rename, :look
+  before_destroy :stamp
+
+  def rename
+    return if locked
+    self.name = "renamed"
+  end
+
+  def look = puts(name)
+
+  def stamp
+    self.note = "stamped"
+    return true
+  end
+end
+"#;
+    let child = r#"class Child < ApplicationRecord
+  before_create -> { next false if label == "a"; while label == "b" do return bump end; next bump }
+
+  def bump = 1
+end
+"#;
+    let files = [
+        ("db/schema.rb", SCHEMA),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n"),
+        ("app/models/parent.rb", model),
+        ("app/models/child.rb", child),
+    ];
+    let tree = files.iter().map(|(path, text)| (std::path::PathBuf::from(path), text.as_bytes().to_vec())).collect();
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+    roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
+    let method = |files: &[roundhouse::emit::EmittedFile], file: &str, def: &str, end: &str| {
+        let text = &files.iter().find(|f| f.path.ends_with(file)).unwrap_or_else(|| panic!("{file}")).content;
+        let rest = text.split(def).nth(1).unwrap_or_else(|| panic!("`{def}` is missing in:\n{text}"));
+        rest.split(end).next().unwrap().to_string()
+    };
+
+    // Elixir's record is a value: the hook answers the one its callbacks changed, also when the last one changes none.
+    let elixir = roundhouse::emit::elixir::emit(&app);
+    let helper = method(&elixir, "parent.ex", "def _callback_parent_0(record) do", "\n  end");
+    assert!(helper.contains("note: \"changed\"") && !helper.contains("nil"), "{helper}");
+    let hook = method(&elixir, "parent.ex", "def before_save(record) do", "\n  end");
+    assert!(hook.contains("record = _callback_parent_0(record)") && hook.trim_end().ends_with("record"), "{hook}");
+    let hook = method(&elixir, "parent.ex", "def before_update(record) do", "\n  end");
+    assert!(hook.contains("record = rename(record)") && hook.trim_end().ends_with("record"), "{hook}");
+
+    let hook = method(&elixir, "parent.ex", "def before_destroy(record) do", "\n  end");
+    assert_eq!(hook.trim(), "stamp(record)", "the callback answers the record and its value");
+
+    // Go's helper has no result to return, in a loop neither.
+    let go = roundhouse::emit::go::emit(&app);
+    let helper = method(&go, "child.go", "CallbackChild0() {", "\n}\n\nfunc ");
+    assert!(helper.contains("for ") && !helper.contains("return "), "{helper}");
+}
