@@ -9280,7 +9280,7 @@ impl Analyzer {
                     let from = caller.filter(|_| on_self && !via_helper_index).cloned();
                     for class_id in recv_classes {
                         if let Some(sent) = sent.as_ref().filter(|_| !sent_to_elements && !self.defines_source_method(&class_id, method, site_recv)) {
-                            out.push((class_id.clone(), sent.clone(), arg_tys[1..].to_vec(), SiteKeywords { loose: kw_tys.loose.sent(), ..kw_tys.clone() }, site_recv, from.clone()));
+                            out.push((class_id.clone(), sent.clone(), arg_tys[1..].to_vec(), SiteKeywords { loose: kw_tys.loose.sent(), positional: kw_tys.positional.map(|n| n.saturating_sub(1)), ..kw_tys.clone() }, site_recv, from.clone()));
                         }
                         if record_initialize
                             && !self.data_factories_without_custom_initialize.contains(&class_id)
