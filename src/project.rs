@@ -12363,6 +12363,16 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         for declarer in declarers {
             entry.insert(declarer.0.as_str().to_string());
         }
+        match crate::ingest::helper_method_scope::Exposing::of(app, method).controllers() {
+            Some(indices) => {
+                for &idx in indices {
+                    entry.insert(app.controllers[idx].name.0.as_str().to_string());
+                }
+            }
+            None => {
+                entry.insert(crate::ingest::helper_method_scope::EVERY_CONTROLLER.to_string());
+            }
+        }
     }
     for (method, owner) in &app.helper_method_index {
         if controller_names.contains(owner) {
@@ -13110,6 +13120,18 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     // `runtime/ruby/active_job.rb`.
     "ActiveJob::EnqueueError",
     "ActiveJob::Continuable",
+    // Ruby/JRuby overlay (`active_record_bang.rb`).
+    "ActiveModel::Type",
+    "ActiveModel::Type::Value",
+    "ActiveModel::Type::String",
+    "ActiveModel::Type::Integer",
+    "ActiveModel::Type::Float",
+    "ActiveModel::Type::Decimal",
+    "ActiveModel::Type::Date",
+    "ActiveModel::Type::DateTime",
+    "ActiveRecord::Type::Float",
+    "ActiveRecord::Type::Decimal",
+    "ActiveRecord::Type::Date",
 ];
 
 /// Availability policy for class/module *values* that inference
@@ -13122,12 +13144,24 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
 fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'static str> {
     // Spinel recognizes GeneratorError only as a literal rescue name.
     if target == "spinel" {
-        // The Arel ordering and predicate nodes live on the CRuby overlay (`arel_predicates.rb`),
-        // and `PresenceValidator` lives on the Ruby/JRuby overlay (`active_record_bang.rb`).
+        // The Arel ordering/predicate nodes (`arel_predicates.rb`) and
+        // ActiveModel/ActiveRecord overlay classes (`active_record_bang.rb`)
+        // live on the Ruby/JRuby overlay.
         if matches!(
             name,
             "ActiveSupport::ConfigurationFile"
                 | "ActiveModel::Validations::PresenceValidator"
+                | "ActiveModel::Type"
+                | "ActiveModel::Type::Value"
+                | "ActiveModel::Type::String"
+                | "ActiveModel::Type::Integer"
+                | "ActiveModel::Type::Float"
+                | "ActiveModel::Type::Decimal"
+                | "ActiveModel::Type::Date"
+                | "ActiveModel::Type::DateTime"
+                | "ActiveRecord::Type::Float"
+                | "ActiveRecord::Type::Decimal"
+                | "ActiveRecord::Type::Date"
                 | "Arel::Nodes::Ordering"
                 | "Arel::Nodes::Ascending"
                 | "Arel::Nodes::Descending"
