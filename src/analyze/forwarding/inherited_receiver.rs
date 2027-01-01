@@ -370,47 +370,269 @@ fn opened_prefixes(lc: &LibraryClass) -> Option<Vec<String>> {
     Some(opened)
 }
 
-/// Resolve a constant spelling `raw` lexically inside `enclosing_lc` against known
-/// `app.library_classes` module names.
+/// Whether an expression is strictly side-effect-free (no method calls,
+/// no diagnostics, no nested defs).
+fn is_pure_value_expr(expr: &Expr) -> bool {
+    if expr.diagnostic().is_some() || expr.nested_def().is_some() {
+        return false;
+    }
+    match &*expr.node {
+        ExprNode::Lit { .. }
+        | ExprNode::Const { .. }
+        | ExprNode::Var { .. }
+        | ExprNode::Ivar { .. }
+        | ExprNode::SelfRef => true,
+        ExprNode::Array { elements, .. } => elements.iter().all(is_pure_value_expr),
+        ExprNode::Hash { entries, .. } => {
+            entries.iter().all(|(k, v)| is_pure_value_expr(k) && is_pure_value_expr(v))
+        }
+        _ => false,
+    }
+}
+
+/// Whether an expression directly constructs a built-in `Array` or `Set`
+/// (`[]`, `Array.new`, `Set.new`) without side effects.
+fn is_builtin_collection_init(expr: &Expr) -> bool {
+    if expr.diagnostic().is_some() || expr.nested_def().is_some() {
+        return false;
+    }
+    match &*expr.node {
+        ExprNode::Array { elements, .. } => elements.iter().all(is_pure_value_expr),
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "new" && args.is_empty() =>
+        {
+            spelling(r).is_some_and(|s| matches!(s.trim_start_matches("::"), "Array" | "Set"))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `Array` and `Set` have not been reopened with custom collection-mutating
+/// or dynamic methods that could turn `<<`/`push`/`add` into arbitrary code execution.
+fn builtin_collections_unmodified(app: &App) -> bool {
+    for lc in &app.library_classes {
+        let name = lc.name.0.as_str().trim_start_matches("::");
+        if !matches!(name, "Array" | "Set") {
+            continue;
+        }
+        if !lc.conditional_definitions.is_empty() || !lc.includes().collect::<Vec<_>>().is_empty() {
+            return false;
+        }
+        for m in lc.methods() {
+            if matches!(m.name.as_str(), "<<" | "push" | "add" | "method_missing")
+                || is_core_lifecycle_callback(m.name.as_str())
+            {
+                return false;
+            }
+        }
+        if lc.calls().next().is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Verify that `ivar_name` on `decls` is initialized to a built-in `Array`/`Set`
+/// and never assigned a non-collection value in class-body writes or methods.
+fn ivar_only_holds_builtin_collection(decls: &[&LibraryClass], ivar_name: &str) -> bool {
+    fn check_writes(expr: &Expr, ivar_name: &str, saw_init: &mut bool, bad: &mut bool) {
+        if *bad {
+            return;
+        }
+        match &*expr.node {
+            ExprNode::Assign { target: LValue::Ivar { name }, value } if name.as_str() == ivar_name => {
+                if is_builtin_collection_init(value) {
+                    *saw_init = true;
+                } else {
+                    *bad = true;
+                }
+            }
+            ExprNode::OpAssign { target: LValue::Ivar { name }, value, .. } if name.as_str() == ivar_name => {
+                if is_builtin_collection_init(value) {
+                    *saw_init = true;
+                } else {
+                    *bad = true;
+                }
+            }
+            _ => {}
+        }
+        expr.node.for_each_child(&mut |c| check_writes(c, ivar_name, saw_init, bad));
+    }
+
+    let mut saw_init = false;
+    let mut bad = false;
+    for lc in decls {
+        for var_expr in lc.ran.variables() {
+            check_writes(var_expr, ivar_name, &mut saw_init, &mut bad);
+        }
+        for call in lc.calls() {
+            check_writes(call, ivar_name, &mut saw_init, &mut bad);
+        }
+        for m in lc.methods() {
+            if m.receiver == MethodReceiver::Class {
+                for p in &m.params {
+                    if let Some(default) = &p.default {
+                        check_writes(default, ivar_name, &mut saw_init, &mut bad);
+                    }
+                }
+                check_writes(&m.body, ivar_name, &mut saw_init, &mut bad);
+            }
+        }
+    }
+    saw_init && !bad
+}
+
+/// Resolve a constant spelling `raw` lexically and through included/prepended
+/// ancestors of `enclosing_lc` against known `app.library_classes` module names.
+/// Returns `None` when constant resolution cannot be established safely (e.g.,
+/// an unknown ancestor module or a shadowing non-module constant/alias).
 /// When `may_be_rooted` is true (used for `lc.includes()`, where ingest strips a
-/// leading `::` from `include ::Helper`), returns both the lexical resolution and
-/// any distinct top-level `::raw` module so neither can slip past inspection.
+/// leading `::` from `include ::Helper`), includes any distinct top-level `::raw`
+/// module alongside lexical/ancestor candidates so neither can slip past inspection.
 fn resolve_module_candidates(
     app: &App,
     enclosing_lc: Option<&LibraryClass>,
     raw: &str,
     may_be_rooted: bool,
-) -> Vec<String> {
+) -> Option<Vec<String>> {
     if let Some(rooted) = raw.strip_prefix("::") {
-        return vec![rooted.to_string()];
+        return Some(vec![rooted.to_string()]);
     }
+    let first_seg = raw.split("::").next().unwrap_or(raw);
     let has_module = |name: &str| {
         app.library_classes
             .iter()
-            .any(|lc| lc.name.0.as_str().trim_start_matches("::") == name)
+            .any(|lc| lc.is_module && lc.name.0.as_str().trim_start_matches("::") == name)
     };
+    let has_any_type = |name: &str| {
+        app.library_classes
+            .iter()
+            .any(|lc| lc.name.0.as_str().trim_start_matches("::") == name)
+            || app.models.iter().any(|m| m.name.0.as_str().trim_start_matches("::") == name)
+            || app.controllers.iter().any(|c| c.name.0.as_str().trim_start_matches("::") == name)
+    };
+    let prefix_defines_own_const = |prefix: &str, seg: &str| {
+        app.library_classes
+            .iter()
+            .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == prefix)
+            .any(|lc| lc.own_constants().any(|(sym, _)| sym.as_str() == seg))
+    };
+
     let mut out = Vec::new();
+    let mut found_lexical = false;
+    let mut ambiguous_lexical = false;
     if let Some(lc) = enclosing_lc {
         match opened_prefixes(lc) {
             Some(prefixes) => {
                 for prefix in prefixes.into_iter().rev() {
+                    if prefix_defines_own_const(&prefix, first_seg) {
+                        return None;
+                    }
                     let candidate = format!("{prefix}::{raw}");
                     if has_module(&candidate) {
                         out.push(candidate);
+                        found_lexical = true;
                         break;
+                    }
+                    let first_cand = format!("{prefix}::{first_seg}");
+                    if has_any_type(&first_cand) {
+                        return None;
                     }
                 }
             }
             None => {
+                ambiguous_lexical = true;
                 // Duplicate segment names in `lc.name`: conservatively include every
                 // matching prefix candidate so we cannot pick the wrong sibling.
                 let mut scope = lc.name.0.as_str().trim_start_matches("::");
                 while !scope.is_empty() {
+                    if prefix_defines_own_const(scope, first_seg) {
+                        return None;
+                    }
                     let candidate = format!("{scope}::{raw}");
                     if has_module(&candidate) && !out.iter().any(|c| c == &candidate) {
                         out.push(candidate);
+                    } else if has_any_type(&format!("{scope}::{first_seg}")) && !has_module(&candidate) {
+                        return None;
                     }
                     scope = scope.rsplit_once("::").map_or("", |(prefix, _)| prefix);
+                }
+            }
+        }
+
+        // Ruby checks included/prepended ancestors before top-level `Object`.
+        if !found_lexical || ambiguous_lexical {
+            let cur_name = lc.name.0.as_str().trim_start_matches("::");
+            let mut anc_visited: HashSet<String> = HashSet::default();
+            let mut anc_queue: Vec<String> = Vec::new();
+            let enqueue_ancestors = |owner_name: &str, owner_lc: &LibraryClass, skip_raw: Option<&str>, q: &mut Vec<String>| {
+                for inc in owner_lc.includes() {
+                    let s = inc.0.as_str().trim_start_matches("::");
+                    if skip_raw != Some(s) && s != owner_name {
+                        q.push(s.to_string());
+                    }
+                }
+                for call in owner_lc.calls() {
+                    if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node
+                        && matches!(method.as_str(), "include" | "prepend")
+                    {
+                        for arg in args {
+                            if let Some(sp) = spelling(arg) {
+                                let s = sp.trim_start_matches("::");
+                                if skip_raw != Some(s) && s != owner_name {
+                                    q.push(s.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                for mixin in &app.module_mixins {
+                    if mixin.target.as_str().trim_start_matches("::") == owner_name {
+                        let s = mixin.module.as_str().trim_start_matches("::");
+                        if skip_raw != Some(s) && s != owner_name {
+                            q.push(s.to_string());
+                        }
+                    }
+                }
+            };
+
+            // Seed from all openings of `enclosing_lc`.
+            for decl in app
+                .library_classes
+                .iter()
+                .filter(|c| c.name.0.as_str().trim_start_matches("::") == cur_name)
+            {
+                enqueue_ancestors(cur_name, decl, Some(raw), &mut anc_queue);
+            }
+
+            while let Some(anc) = anc_queue.pop() {
+                if !anc_visited.insert(anc.clone()) {
+                    continue;
+                }
+                let anc_decls: Vec<&LibraryClass> = app
+                    .library_classes
+                    .iter()
+                    .filter(|c| c.name.0.as_str().trim_start_matches("::") == anc)
+                    .collect();
+                if anc_decls.is_empty()
+                    || anc_decls.iter().any(|c| !c.is_module || !c.conditional_definitions.is_empty())
+                {
+                    // Unknown ancestor: cannot rule out `anc::<raw>` shadowing top-level.
+                    return None;
+                }
+                if prefix_defines_own_const(&anc, first_seg) {
+                    return None;
+                }
+                let candidate = format!("{anc}::{raw}");
+                if has_module(&candidate) {
+                    if !out.iter().any(|c| c == &candidate) {
+                        out.push(candidate);
+                    }
+                } else if has_any_type(&format!("{anc}::{first_seg}")) {
+                    return None;
+                }
+                for anc_lc in anc_decls {
+                    enqueue_ancestors(&anc, anc_lc, None, &mut anc_queue);
                 }
             }
         }
@@ -418,7 +640,7 @@ fn resolve_module_candidates(
     if out.is_empty() || (may_be_rooted && has_module(raw) && !out.iter().any(|c| c == raw)) {
         out.push(raw.to_string());
     }
-    out
+    Some(out)
 }
 
 /// Returns `Some(defined_methods)` iff mixing `module_name` (via `include` or `prepend`)
@@ -482,13 +704,14 @@ fn known_mixin_methods(
                         }
                         defined.insert(name.clone());
                     }
-                    MethodReceiver::Class if check_class_methods => {
+                    MethodReceiver::Class => {
                         if name.as_str() == "method_missing" || is_core_lifecycle_callback(name.as_str()) {
                             return None;
                         }
-                        defined.insert(name.clone());
+                        if check_class_methods {
+                            defined.insert(name.clone());
+                        }
                     }
-                    MethodReceiver::Class => {}
                 }
             }
         }
@@ -549,7 +772,10 @@ fn known_mixin_methods(
                 }
             }
             for inc in lc.includes() {
-                for target in resolve_module_candidates(app, Some(lc), inc.0.as_str(), true) {
+                let Some(targets) = resolve_module_candidates(app, Some(lc), inc.0.as_str(), true) else {
+                    return None;
+                };
+                for target in targets {
                     queue.push((target, false));
                 }
             }
@@ -578,6 +804,178 @@ fn known_mixin_methods(
     Some(defined)
 }
 
+/// Whether a class-method setter body only writes an ivar/var or returns a pure value.
+fn is_pure_setter_body(expr: &Expr) -> bool {
+    if expr.diagnostic().is_some() || expr.nested_def().is_some() {
+        return false;
+    }
+    match &*expr.node {
+        ExprNode::Assign { target: LValue::Ivar { .. } | LValue::Var { .. }, value } => {
+            is_pure_value_expr(value)
+        }
+        ExprNode::Seq { exprs } => exprs.iter().all(is_pure_setter_body),
+        _ => is_pure_value_expr(expr),
+    }
+}
+
+/// Whether a module-body call registers a class-level writer/accessor for `attr_name`.
+fn call_declares_class_writer(call: &Expr, attr_name: &str, allow_recv_var: bool) -> bool {
+    let ExprNode::Send { recv, method, args, block: None, .. } = &*call.node else {
+        return false;
+    };
+    let recv_ok = match recv {
+        None => !allow_recv_var,
+        Some(r) => allow_recv_var && matches!(&*r.node, ExprNode::Var { .. } | ExprNode::SelfRef),
+    };
+    if !recv_ok {
+        return false;
+    }
+    let m = method.as_str();
+    let is_writer_macro = matches!(
+        m,
+        "mattr_writer"
+            | "mattr_accessor"
+            | "cattr_writer"
+            | "cattr_accessor"
+            | "thread_mattr_writer"
+            | "thread_mattr_accessor"
+            | "thread_cattr_writer"
+            | "thread_cattr_accessor"
+            | "class_attribute"
+    );
+    if !is_writer_macro {
+        return false;
+    }
+    args.iter().enumerate().any(|(idx, arg)| {
+        if idx + 1 == args.len() && matches!(&*arg.node, ExprNode::Hash { .. }) {
+            return false;
+        }
+        literal_method_name(arg) == Some(attr_name)
+    })
+}
+
+/// Verify that `self.<setter_name> = <value_expr>` inside `enclosing_lc`'s body
+/// has a side-effect-free RHS and dispatches to either a pure ivar setter or a
+/// verified class-level accessor macro (never an arbitrary custom setter that
+/// could call `class_eval`/`define_method`).
+fn is_verified_self_setter(
+    app: &App,
+    enclosing_lc: &LibraryClass,
+    setter_name: &str,
+    value_expr: &Expr,
+) -> bool {
+    if !setter_name.ends_with('=')
+        || lookup_primitive(setter_name)
+        || is_core_lifecycle_callback(setter_name)
+        || !is_pure_value_expr(value_expr)
+    {
+        return false;
+    }
+    let Some(attr_name) = setter_name.strip_suffix('=') else {
+        return false;
+    };
+    let cur_name = enclosing_lc.name.0.as_str().trim_start_matches("::");
+    let decls: Vec<&LibraryClass> = app
+        .library_classes
+        .iter()
+        .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == cur_name)
+        .collect();
+    if decls.is_empty() {
+        return false;
+    }
+
+    // Check explicit `def self.<setter_name>` definitions on `enclosing_lc`.
+    let mut saw_explicit_setter = false;
+    for lc in &decls {
+        for m in lc.methods() {
+            if m.receiver == MethodReceiver::Class && m.name.as_str() == setter_name {
+                saw_explicit_setter = true;
+                let defaults_ok = m
+                    .params
+                    .iter()
+                    .filter_map(|p| p.default.as_ref())
+                    .all(is_pure_value_expr);
+                if !defaults_ok || !is_pure_setter_body(&m.body) {
+                    return false;
+                }
+            }
+        }
+    }
+    // Also check `ClassMethods` if present on `enclosing_lc`.
+    let cm_name = format!("{cur_name}::ClassMethods");
+    for lc in app
+        .library_classes
+        .iter()
+        .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == cm_name)
+    {
+        for m in lc.methods() {
+            if m.receiver == MethodReceiver::Instance && m.name.as_str() == setter_name {
+                saw_explicit_setter = true;
+                let defaults_ok = m
+                    .params
+                    .iter()
+                    .filter_map(|p| p.default.as_ref())
+                    .all(is_pure_value_expr);
+                if !defaults_ok || !is_pure_setter_body(&m.body) {
+                    return false;
+                }
+            }
+        }
+    }
+    if saw_explicit_setter {
+        return true;
+    }
+
+    // Otherwise require a verified generated class-level writer macro directly
+    // on `enclosing_lc` or installed by an included module's `self.included(base)`.
+    for lc in &decls {
+        if lc.calls().any(|c| call_declares_class_writer(c, attr_name, false)) {
+            return true;
+        }
+    }
+
+    let hook_defines_writer = |expr: &Expr| -> bool {
+        let mut found = false;
+        fn scan(e: &Expr, attr_name: &str, found: &mut bool) {
+            if *found {
+                return;
+            }
+            if call_declares_class_writer(e, attr_name, true) {
+                *found = true;
+                return;
+            }
+            e.node.for_each_child(&mut |c| scan(c, attr_name, found));
+        }
+        scan(expr, attr_name, &mut found);
+        found
+    };
+
+    for lc in &decls {
+        for inc in lc.includes() {
+            let Some(targets) = resolve_module_candidates(app, Some(lc), inc.0.as_str(), true) else {
+                return false;
+            };
+            for target in targets {
+                for inc_lc in app
+                    .library_classes
+                    .iter()
+                    .filter(|c| c.name.0.as_str().trim_start_matches("::") == target)
+                {
+                    for m in inc_lc.methods() {
+                        if m.receiver == MethodReceiver::Class
+                            && matches!(m.name.as_str(), "included" | "append_features")
+                            && hook_defines_writer(&m.body)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Inspect a single class-body call inside a candidate mixin module.
 fn check_module_body_call(
     app: &App,
@@ -587,15 +985,22 @@ fn check_module_body_call(
     defined: &mut HashSet<Symbol>,
 ) -> bool {
     match &*call.node {
-        ExprNode::Assign { target: LValue::Attr { recv, .. }, .. } if matches!(&*recv.node, ExprNode::SelfRef) => true,
+        ExprNode::Assign { target: LValue::Attr { recv, name }, value }
+            if matches!(&*recv.node, ExprNode::SelfRef) =>
+        {
+            is_verified_self_setter(app, enclosing_lc, &format!("{}=", name.as_str()), value)
+        }
         ExprNode::Send { recv, method, args, block, .. } => {
             let m = method.as_str();
             if block.is_some() {
                 return false;
             }
             if let Some(r) = recv {
-                // `self.some_flag = false` inside a concern body.
-                return matches!(&*r.node, ExprNode::SelfRef) && m.ends_with('=') && !lookup_primitive(m);
+                // `self.some_flag = false` inside a concern body: verify both the
+                // setter target and the RHS expression.
+                return matches!(&*r.node, ExprNode::SelfRef)
+                    && args.len() == 1
+                    && is_verified_self_setter(app, enclosing_lc, m, &args[0]);
             }
             match m {
                 "include" | "prepend" => {
@@ -604,7 +1009,10 @@ fn check_module_body_call(
                     }
                     for arg in args {
                         let Some(raw) = spelling(arg) else { return false };
-                        for target in resolve_module_candidates(app, Some(enclosing_lc), &raw, false) {
+                        let Some(targets) = resolve_module_candidates(app, Some(enclosing_lc), &raw, false) else {
+                            return false;
+                        };
+                        for target in targets {
                             queue.push((target, false));
                         }
                     }
@@ -740,24 +1148,81 @@ fn extended_target_has_no_hook(app: &App, module_name: &str) -> bool {
     true
 }
 
-/// Whether `expr` is a pure container expression suitable as the receiver of
-/// `Collection << base` / `Collection.push(base)` inside a transitive `self.included`
-/// hook (a constant, ivar/cvar, or a zero-arg pure attr/mattr class reader on a known module).
-fn is_pure_collection_expr(app: &App, enclosing_lc: &LibraryClass, expr: &Expr) -> bool {
-    if expr.diagnostic().is_some() || expr.nested_def().is_some() {
+/// Whether `expr` provably evaluates to an unmodified built-in `Array` or `Set`
+/// so `expr << base` / `expr.push(base)` / `expr.add(base)` inside a transitive
+/// `self.included` hook cannot invoke a custom `<<`/`push`/`add` method.
+fn is_verified_collection_expr(app: &App, enclosing_lc: &LibraryClass, expr: &Expr) -> bool {
+    if !builtin_collections_unmodified(app) || expr.diagnostic().is_some() || expr.nested_def().is_some() {
         return false;
     }
+    let const_holds_collection = |target_name: &str, const_seg: &str| -> bool {
+        let full = format!("{target_name}::{const_seg}");
+        if app.library_classes.iter().any(|c| c.name.0.as_str().trim_start_matches("::") == full)
+            || app.models.iter().any(|m| m.name.0.as_str().trim_start_matches("::") == full)
+            || app.controllers.iter().any(|c| c.name.0.as_str().trim_start_matches("::") == full)
+        {
+            return false;
+        }
+        let decls: Vec<&LibraryClass> = app
+            .library_classes
+            .iter()
+            .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == target_name)
+            .collect();
+        let mut saw = false;
+        for lc in decls {
+            for (sym, val) in lc.own_constants() {
+                if sym.as_str() == const_seg {
+                    if !is_builtin_collection_init(val) {
+                        return false;
+                    }
+                    saw = true;
+                }
+            }
+        }
+        saw
+    };
+
     match &*expr.node {
-        ExprNode::Const { .. } | ExprNode::Ivar { .. } | ExprNode::Var { .. } => true,
+        ExprNode::Const { .. } => {
+            let Some(raw) = spelling(expr) else { return false };
+            let trimmed = raw.trim_start_matches("::");
+            if app.library_classes.iter().any(|c| c.name.0.as_str().trim_start_matches("::") == trimmed)
+                || app.models.iter().any(|m| m.name.0.as_str().trim_start_matches("::") == trimmed)
+                || app.controllers.iter().any(|c| c.name.0.as_str().trim_start_matches("::") == trimmed)
+            {
+                return false;
+            }
+            if let Some((owner_raw, seg)) = trimmed.rsplit_once("::") {
+                let Some(targets) = resolve_module_candidates(app, Some(enclosing_lc), owner_raw, false) else {
+                    return false;
+                };
+                !targets.is_empty() && targets.iter().all(|t| const_holds_collection(t, seg))
+            } else {
+                const_holds_collection(enclosing_lc.name.0.as_str().trim_start_matches("::"), trimmed)
+            }
+        }
+        ExprNode::Ivar { name } => {
+            let cur = enclosing_lc.name.0.as_str().trim_start_matches("::");
+            let decls: Vec<&LibraryClass> = app
+                .library_classes
+                .iter()
+                .filter(|lc| lc.name.0.as_str().trim_start_matches("::") == cur)
+                .collect();
+            !decls.is_empty() && ivar_only_holds_builtin_collection(&decls, name.as_str())
+        }
         ExprNode::Send { recv: Some(r), method, args, block: None, .. } if args.is_empty() => {
             let targets: Vec<String> = if matches!(&*r.node, ExprNode::SelfRef) {
                 vec![enclosing_lc.name.0.as_str().trim_start_matches("::").to_string()]
             } else if let Some(raw) = spelling(r) {
-                resolve_module_candidates(app, Some(enclosing_lc), &raw, false)
+                let Some(resolved) = resolve_module_candidates(app, Some(enclosing_lc), &raw, false) else {
+                    return false;
+                };
+                resolved
             } else {
                 return false;
             };
             let reader_name = method.as_str();
+            let writer_name = format!("{reader_name}=");
             !targets.is_empty()
                 && targets.iter().all(|target| {
                     let decls: Vec<&LibraryClass> = app
@@ -768,39 +1233,55 @@ fn is_pure_collection_expr(app: &App, enclosing_lc: &LibraryClass, expr: &Expr) 
                     if decls.is_empty() || decls.iter().any(|lc| !lc.conditional_definitions.is_empty()) {
                         return false;
                     }
-                    let mut saw_pure_reader = false;
-                    for lc in decls {
+                    // Reject if any writer exists for this attribute on `target`.
+                    for lc in &decls {
+                        if lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == writer_name) {
+                            return false;
+                        }
+                        if lc.calls().any(|c| call_declares_class_writer(c, reader_name, false)) {
+                            return false;
+                        }
+                    }
+                    let mut saw_verified_reader = false;
+                    for lc in &decls {
                         for m in lc.methods() {
                             if m.receiver == MethodReceiver::Class && m.name.as_str() == reader_name {
-                                let pure_body = m.params.is_empty()
-                                    && matches!(
-                                        &*m.body.node,
-                                        ExprNode::Var { .. }
-                                            | ExprNode::Ivar { .. }
-                                            | ExprNode::Const { .. }
-                                            | ExprNode::Lit { .. }
-                                    );
-                                if !pure_body {
+                                if !m.params.is_empty() {
                                     return false;
                                 }
-                                saw_pure_reader = true;
+                                let body_ok = match &*m.body.node {
+                                    ExprNode::Ivar { name } => {
+                                        ivar_only_holds_builtin_collection(&decls, name.as_str())
+                                    }
+                                    ExprNode::Const { .. } => spelling(&m.body).is_some_and(|sp| {
+                                        let seg = sp.trim_start_matches("::");
+                                        !seg.contains("::") && const_holds_collection(target, seg)
+                                    }),
+                                    _ => false,
+                                };
+                                if !body_ok {
+                                    return false;
+                                }
+                                saw_verified_reader = true;
                             }
                         }
                         for call in lc.calls() {
                             if let ExprNode::Send { recv: None, method: cm, args: cargs, block: None, .. } = &*call.node
                                 && matches!(
                                     cm.as_str(),
-                                    "mattr_reader" | "mattr_accessor" | "cattr_reader" | "cattr_accessor"
-                                        | "thread_mattr_reader" | "thread_mattr_accessor"
-                                        | "thread_cattr_reader" | "thread_cattr_accessor"
+                                    "mattr_reader" | "cattr_reader" | "thread_mattr_reader" | "thread_cattr_reader"
                                 )
                                 && cargs.iter().any(|a| literal_method_name(a) == Some(reader_name))
+                                && let Some(ExprNode::Hash { entries, .. }) = cargs.last().map(|a| &*a.node)
+                                && entries.iter().any(|(k, v)| {
+                                    literal_method_name(k) == Some("default") && is_builtin_collection_init(v)
+                                })
                             {
-                                saw_pure_reader = true;
+                                saw_verified_reader = true;
                             }
                         }
                     }
-                    saw_pure_reader
+                    saw_verified_reader
                 })
         }
         _ => false,
@@ -868,7 +1349,9 @@ fn hook_body_preserves_instance_methods(
                 }
                 for arg in args {
                     let Some(raw) = spelling(arg) else { return false };
-                    let candidates = resolve_module_candidates(app, Some(enclosing_lc), &raw, false);
+                    let Some(candidates) = resolve_module_candidates(app, Some(enclosing_lc), &raw, false) else {
+                        return false;
+                    };
                     if candidates.is_empty() {
                         return false;
                     }
@@ -883,7 +1366,7 @@ fn hook_body_preserves_instance_methods(
                 }
                 true
             } else if matches!(m, "<<" | "push" | "add") && args.len() == 1 {
-                recv.as_ref().is_some_and(|r| is_pure_collection_expr(app, enclosing_lc, r))
+                recv.as_ref().is_some_and(|r| is_verified_collection_expr(app, enclosing_lc, r))
                     && hook_body_preserves_instance_methods(app, enclosing_lc, &args[0], check_class_methods, queue, defined)
             } else {
                 false

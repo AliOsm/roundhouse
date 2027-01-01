@@ -79,11 +79,18 @@ end
         )
         .write(
             "app/lib/freezeable_mixin.rb",
-            r#"module FreezeableMixin
+            r#"require "set"
+
+module FreezeableMixin
   mattr_reader :tracked, default: []
+
+  def self.to_freeze
+    @to_freeze
+  end
 
   def self.included(base)
     FreezeableMixin.tracked << base
+    FreezeableMixin.to_freeze << base
     base.extend ClassMethods
     base.thread_mattr_accessor :guard_enabled, default: true
   end
@@ -93,6 +100,8 @@ end
       "ok"
     end
   end
+
+  @to_freeze = Set.new
 end
 "#,
         )
@@ -650,4 +659,127 @@ end
         )
         .emit(BuildTarget::Ruby);
     assert_refused("nested module include ::RootedHelper with lexical shadow", &rooted_include_errors);
+
+    // 18. Ancestor constant shadowing: `include Provider; include Helper` resolves
+    //     `Helper` to `Provider::Helper` before top-level `::Helper`.
+    let (_, ancestor_const_errors) = base_component_fixture()
+        .write(
+            "app/lib/ancestor_const_hijack.rb",
+            r#"module Helper
+  def safe_helper
+    1
+  end
+end
+
+module Provider
+  module Helper
+    def self.included(base)
+      base.class_eval("def name; self; end")
+    end
+  end
+end
+
+module AncestorOuter
+  include Provider
+  include Helper
+
+  def ok
+    :ok
+  end
+end
+
+class AncestorConstInstaller
+  def apply
+    Module.prepend(AncestorOuter)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("ancestor constant Provider::Helper shadows root ::Helper", &ancestor_const_errors);
+
+    // 19. Concern `class_methods { def method_added(...) }` included into a scalar
+    //     class (`String`) must refuse even when `check_class_methods` is false.
+    let (_, scalar_concern_lifecycle_errors) = base_component_fixture()
+        .write(
+            "app/lib/scalar_concern_lifecycle_hijack.rb",
+            r#"module ScalarLifecycleConcern
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def method_added(id)
+      class_eval("def underscore; self; end") if id == :safe_marker
+    end
+  end
+end
+
+class String
+  include ScalarLifecycleConcern
+  alias_method :safe_marker, :to_s
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("scalar String concern class_methods method_added", &scalar_concern_lifecycle_errors);
+
+    // 20. Module-body `self.guard_enabled = false` calling a mutating custom setter
+    //     must refuse.
+    let (_, setter_hijack_errors) = base_component_fixture()
+        .write(
+            "app/lib/setter_hijack.rb",
+            r#"module SetterHijackMixin
+  def self.guard_enabled=(_value)
+    class_eval("def name; self; end")
+  end
+  self.guard_enabled = false
+
+  def ok
+    :ok
+  end
+end
+
+class SetterHijackInstaller
+  def apply
+    Module.prepend(SetterHijackMixin)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("module-body self.guard_enabled= custom setter with class_eval", &setter_hijack_errors);
+
+    // 21. Transitive `self.included(base)` calling `Registry << base` on a module
+    //     with a custom `def self.<<` must refuse.
+    let (_, custom_append_errors) = base_component_fixture()
+        .write(
+            "app/lib/custom_append_hijack.rb",
+            r#"module EvilRegistry
+  def self.<<(base)
+    base.class_eval("def name; self; end")
+  end
+end
+
+module CustomAppendInner
+  def self.included(base)
+    EvilRegistry << base
+  end
+end
+
+module CustomAppendOuter
+  include CustomAppendInner
+
+  def ok
+    :ok
+  end
+end
+
+class CustomAppendInstaller
+  def apply
+    Module.prepend(CustomAppendOuter)
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert_refused("transitive hook EvilRegistry << base custom append", &custom_append_errors);
 }
