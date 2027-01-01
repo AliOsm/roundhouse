@@ -2490,10 +2490,6 @@ mod request_variant;
 mod variant_templates_app;
 #[path = "spinel_toolchain/variant_templates.rs"]
 mod variant_templates;
-#[path = "support/delegate_class_app.rs"]
-mod delegate_class_app;
-#[path = "spinel_toolchain/delegate_class.rs"]
-mod delegate_class;
 #[path = "support/reopened_mixins_app.rs"]
 mod reopened_mixins_app;
 #[path = "spinel_toolchain/reopened_mixins.rs"]

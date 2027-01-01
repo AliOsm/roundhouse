@@ -9,19 +9,23 @@ fn a_class_made_by_delegate_class_sends_on_what_it_does_not_define() {
 }
 
 #[test]
-fn another_target_reports_it() {
-    let (_, errors) = app().emit(BuildTarget::Typescript);
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("`BookList` inherits from `DelegateClass(::Array)`")),
-        "{errors:#?}"
-    );
+fn a_target_that_does_not_make_the_class_reports_it() {
+    for target in [BuildTarget::Spinel, BuildTarget::Typescript] {
+        let (_, errors) = app().emit(target);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("`BookList` inherits from `DelegateClass(::Array)`")),
+            "{target:?}: {errors:#?}"
+        );
+    }
 }
 
 #[test]
 fn a_class_nothing_defines_is_reported() {
+    // Without a lockfile any gem may define it, and nothing is reported.
     let (_, errors) = app()
+        .write("Gemfile.lock", "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (8.1.4)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rails\n")
         .write(
             "app/services/lost.rb",
             "class Lost < DelegateClass(Elsewhere)\nend\n",

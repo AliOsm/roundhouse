@@ -1260,9 +1260,11 @@ fn report_relation_class_calls(app: &App, target: BuildTarget) {
     }
 }
 
-/// The class `DelegateClass(Const)` makes when the program loads: only Ruby and Spinel make it.
+// Not left to Spinel's own `DelegateClass`: it refuses some of an Array's methods (`to_set`), and a tree that loads its
+// `delegate` took over half an hour to compile.
+/// The class `DelegateClass(Const)` makes when the program loads: only Ruby makes it.
 fn report_delegate_classes(app: &App, target: BuildTarget) {
-    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Futamura) {
+    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Futamura) {
         return;
     }
     for lc in &app.library_classes {
@@ -2337,18 +2339,9 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
     if safe {
         sigs.push("safe_string_spinel");
     }
-    // Not in every tree: Spinel's own `delegate` forwards every call, which a tree with no delegator would compile for nothing.
-    let delegates = own(&|text| text.contains("DelegateClass(") || names_bare(text, "SimpleDelegator"));
     let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else {
         return Err("boot.rb missing for the ActiveSupport requires".into());
     };
-    if delegates {
-        let stand_in = "require_relative \"runtime/delegate_spinel\"\n";
-        if !boot.contains(stand_in) {
-            return Err("boot.rb missing the delegate_spinel require".into());
-        }
-        *boot = boot.replace(stand_in, "require \"delegate\"\n");
-    }
     let anchor = "require_relative \"runtime/rails\"\n";
     let at = boot.find(anchor).ok_or("boot.rb missing the rails require (ActiveSupport anchor)")?;
     boot.insert_str(at + anchor.len(), &requires);
