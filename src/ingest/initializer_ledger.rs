@@ -292,6 +292,12 @@ const RECOGNIZERS: &[Recognizer] = &[
         reads: |p| kaminari_default_per_page(p.text.as_bytes(), PROBE).0,
     },
     Recognizer {
+        name: "max_per_page / max_pages (Kaminari.configure { |c| c.max_per_page = })",
+        origins: INIT,
+        levels: TOP_HOOK,
+        reads: |p| super::kaminari_limits::configured(p.text.as_bytes(), PROBE).0,
+    },
+    Recognizer {
         name: "inertia (InertiaRails.configure)",
         origins: INIT,
         levels: TOP_HOOK,

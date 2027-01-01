@@ -424,6 +424,8 @@ impl Analyzer {
         let token_generators = crate::lower::secure_token::rails_generator_classes(app);
 
         let activerecord_import = if crate::lower::activerecord_import::locked(app) { registry::ar::activerecord_import_methods() } else { Vec::new() };
+        let kaminari = crate::lower::kaminari::locked(app);
+        let opt_int = || Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() };
         for model in &app.models {
             let self_ty = Ty::Class { id: model.name.clone(), args: vec![].into() };
             let array_of_self =
@@ -537,6 +539,11 @@ impl Analyzer {
             // Inherited from Base in a routed app (below); a view's call on the connection class resolves here.
             for (method, ty) in ROUTED_SCOPE_METHODS.iter().filter(|_| app.database_routes.is_some()) {
                 cls.class_methods.insert(Symbol::from(*method), ty.clone());
+            }
+            if kaminari && is_ar_model {
+                for (name, ty) in [("default_per_page", Ty::Int), ("max_per_page", opt_int()), ("max_pages", opt_int())] {
+                    cls.class_methods.entry(Symbol::from(name)).or_insert(ty);
+                }
             }
             for (method, ty) in &activerecord_import {
                 cls.class_methods.insert(method.clone(), ty.clone());

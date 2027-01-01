@@ -1,0 +1,144 @@
+//! Kaminari's page limits: a model's `paginates_per` / `max_paginates_per` / `max_pages`, and the initializer's
+//! `config.max_per_page` / `config.max_pages`, as the class methods `runtime/gems/kaminari/relation.rb` reads.
+//!
+//! ```ruby
+//! paginates_per 10        # def self.default_per_page; 10; end
+//! max_paginates_per MOST  # def self.max_per_page; MOST || <the initializer's>; end
+//! ```
+//!
+//! The gem keeps each in an instance variable of the class that declares it, so a subclass does not take its parent's.
+//! Left as written, and so reported: a value that is neither a literal nor a constant.
+
+use crate::App;
+use crate::app::KaminariLimits;
+use crate::dialect::ModelBodyItem;
+use crate::expr::{Expr, ExprNode, Literal};
+use crate::vfs::Vfs;
+
+const MACROS: [(&str, &str); 3] = [("paginates_per", "default_per_page"), ("max_paginates_per", "max_per_page"), ("max_pages", "max_pages")];
+
+/// `(recognized, max_per_page, max_pages)` of an initializer's `Kaminari.configure`.
+pub(super) fn configured(source: &[u8], file: &str) -> (bool, Option<u64>, Option<u64>) {
+    let (mut read, mut per_page, mut pages) = (false, None, None);
+    for (name, value) in super::app::kaminari_settings(source, file) {
+        let slot = match name.as_str() {
+            "max_per_page" => &mut per_page,
+            "max_pages" => &mut pages,
+            _ => continue,
+        };
+        let number = super::app::integer_literal(&value);
+        // A `nil` written out is the gem's own default, which no method has to say.
+        if number.is_none() && value != "nil" {
+            continue;
+        }
+        read = true;
+        *slot = number;
+    }
+    (read, per_page, pages)
+}
+
+fn value(expr: &Expr) -> Option<String> {
+    match &*expr.node {
+        ExprNode::Lit { value: Literal::Int { value } } => Some(value.to_string()),
+        ExprNode::Lit { value: Literal::Nil } => Some("nil".to_string()),
+        ExprNode::Const { path } => Some(path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::")),
+        _ => None,
+    }
+}
+
+/// The declaration in a class body's item: which method it sets, and to what.
+fn declared(expr: &Expr) -> Option<(&'static str, String)> {
+    let ExprNode::Send { recv, method, args, block: None, .. } = &*expr.node else { return None };
+    if recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)) {
+        return None;
+    }
+    let (_, reader) = MACROS.iter().find(|(name, _)| *name == method.as_str())?;
+    let [arg] = args.as_slice() else { return None };
+    Some((reader, value(arg)?))
+}
+
+fn fallback(reader: &str, limits: &KaminariLimits) -> String {
+    let or_nil = |n: Option<u64>| n.map_or("nil".to_string(), |n| n.to_string());
+    match reader {
+        "default_per_page" => "Rails.application.default_per_page".to_string(),
+        "max_per_page" => or_nil(limits.max_per_page),
+        _ => or_nil(limits.max_pages),
+    }
+}
+
+pub(super) fn expand(app: &mut App, vfs: &dyn Vfs, dir: &std::path::Path) -> super::IngestResult<()> {
+    if !crate::lower::kaminari::locked(app) {
+        return Ok(());
+    }
+    let init_dir = dir.join("config/initializers");
+    if vfs.is_dir(&init_dir) {
+        for entry in super::app::read_rb_files(vfs, &init_dir)? {
+            let Ok(bytes) = vfs.read(&entry) else { continue };
+            let (read, per_page, pages) = configured(&bytes, &entry.display().to_string());
+            if read {
+                app.kaminari_limits.max_per_page = per_page.or(app.kaminari_limits.max_per_page);
+                app.kaminari_limits.max_pages = pages.or(app.kaminari_limits.max_pages);
+            }
+        }
+    }
+    let mut limits = std::mem::take(&mut app.kaminari_limits);
+    let mut readers: Vec<(String, &'static str, String)> = Vec::new();
+    for model in &mut app.models {
+        let name = model.name.0.as_str().to_string();
+        let mut set: Vec<(&'static str, String)> = Vec::new();
+        model.body.retain(|item| {
+            let ModelBodyItem::Unknown { expr, .. } = item else { return true };
+            let Some((reader, value)) = declared(expr) else { return true };
+            limits.declared.push(expr.span);
+            set.retain(|(known, _)| *known != reader);
+            set.push((reader, value));
+            false
+        });
+        for (reader, value) in set {
+            let other = fallback(reader, &limits);
+            let body = if value == "nil" {
+                other
+            } else if value.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+                value
+            } else {
+                format!("{value} || {other}")
+            };
+            readers.push((name.clone(), reader, body));
+        }
+    }
+    let parents = app.class_parents();
+    let mut reset: Vec<(String, &'static str, String)> = Vec::new();
+    for class in parents.keys() {
+        for (_, reader, _) in &readers {
+            let own = |c: &str| readers.iter().any(|(owner, known, _)| owner == c && known == reader);
+            let inherits = !own(class) && crate::app::class_ancestors(&parents, class).any(own);
+            if inherits && !reset.iter().any(|(c, r, _)| c == class && r == reader) {
+                reset.push((class.to_string(), reader, fallback(reader, &limits)));
+            }
+        }
+    }
+    drop(parents);
+    reset.sort();
+    readers.extend(reset);
+    for (class, reader, body) in readers {
+        let source = format!("def self.{reader}\n  {body}\nend\n");
+        let Ok(mut methods) = crate::runtime_src::parse_methods(&source) else {
+            super::survey::record_synthesis_failure("<kaminari>", &format!("{reader} of `{class}`"), &[]);
+            continue;
+        };
+        for method in &mut methods {
+            method.enclosing_class = Some(crate::ident::Symbol::from(class.as_str()));
+        }
+        if let Some(model) = app.models.iter_mut().find(|m| m.name.0.as_str() == class) {
+            model.body.extend(methods.into_iter().map(|method| ModelBodyItem::Method {
+                method,
+                leading_comments: Vec::new(),
+                leading_blank_line: true,
+            }));
+        } else if let Some(lc) = app.library_classes.iter_mut().find(|c| c.name.0.as_str() == class) {
+            lc.add_methods(methods);
+        }
+    }
+    app.kaminari_limits = limits;
+    Ok(())
+}

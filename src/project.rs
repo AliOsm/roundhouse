@@ -3452,6 +3452,46 @@ fn report_aws_s3(app: &App, target: BuildTarget) {
 }
 
 /// The gem's bulk insert on a target whose runtime has none.
+/// `without_count`'s load, by the file of each family.
+fn settle_kaminari_countless(files: &mut Vec<(String, String)>, ruby_family: bool) -> Result<(), String> {
+    const SPINEL: &str = "runtime/gems/kaminari/countless.";
+    const RUBY: &str = "runtime/gems/kaminari/countless_cruby.rb";
+    if !files.iter().any(|(p, _)| p == RUBY) {
+        return Ok(());
+    }
+    if !ruby_family {
+        files.retain(|(p, _)| p != RUBY);
+        return Ok(());
+    }
+    files.retain(|(p, _)| !p.starts_with(SPINEL));
+    if let Some((_, text)) = files.iter_mut().find(|(p, _)| p == "runtime/active_record.rb") {
+        *text = text.replace("require_relative \"gems/kaminari/countless\"\n", "");
+    }
+    const OVERLAY: &str = "require_relative \"runtime/active_record_relation_ext\"\n";
+    let (_, boot) = files.iter_mut().rfind(|(p, _)| p == "boot.rb").ok_or("boot.rb missing for kaminari's relation")?;
+    let at = boot.find(OVERLAY).ok_or("boot.rb has no runtime/active_record_relation_ext require")?;
+    boot.insert_str(at + OVERLAY.len(), "require_relative \"runtime/gems/kaminari/countless_cruby\"\n");
+    Ok(())
+}
+
+fn report_kaminari_limits(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return;
+    }
+    let mut spans = crate::lower::kaminari::limited(app);
+    if spans.is_empty() && !app.kaminari_limits.is_empty() {
+        spans.push(crate::span::Span::synthetic());
+    }
+    for span in spans {
+        emit::diagnostics::report_unsupported(
+            span,
+            target.as_str(),
+            "kaminari",
+            format!("kaminari's page limits, `padding` and `without_count` are the Ruby-family runtime's; the {} runtime ships none", target.as_str()),
+        );
+    }
+}
+
 fn report_activerecord_import(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
         return;
@@ -5720,6 +5760,7 @@ fn target_files_inner(
     report_composite_keys(app, target);
     report_restrict_with_error(app, target);
     report_activerecord_import(app, target);
+    report_kaminari_limits(app, target);
     report_paperclip(app, target);
     report_aws_s3(app, target);
     report_typed_store(app, target);
@@ -8211,6 +8252,7 @@ fn ruby_family_runtime_files(
     inject_propshaft_helper_require(&mut files)?;
     ship_solid_cache(&mut files, app, Some(flavor))?;
     ship_solid_queue_store(&mut files, app, Some(flavor))?;
+    settle_kaminari_countless(&mut files, true)?;
     inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
     // coders over CRuby's Psych.
@@ -16441,6 +16483,9 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_pagination_demand(&mut files)?;
     apply_pagy_demand(&mut files, app)?;
     apply_gem_runtime_demand(&mut files, app)?;
+    if !cruby {
+        settle_kaminari_countless(&mut files, false)?;
+    }
     apply_pay_demand(&mut files, app)?;
     ship_importmap_map(&mut files, app, cruby)?;
     ship_asset_host(&mut files, app)?;
@@ -16690,13 +16735,14 @@ fn apply_pagy_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(),
 /// `GEM_PACKAGES`, which are Spinel's alone and ship on the lockfile's word.
 fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
     let bucket = app.paperclip_bucket;
+    let kaminari_limits = crate::lower::kaminari::limits(app);
     let gems = [
         // Before Paperclip, whose bucket storage calls it.
         ("aws_sdk_s3", bucket || !crate::lower::aws_s3::uses(app).is_empty()),
         ("activerecord_import", crate::lower::activerecord_import::called(app)),
         ("paperclip", crate::ingest::paperclip::used(app)),
         ("lockbox", crate::ingest::lockbox::used(app)),
-        ("kaminari", crate::lower::kaminari::called(app)),
+        ("kaminari", crate::lower::kaminari::called(app) || kaminari_limits),
         ("haml", crate::lower::haml_attributes::used(app)),
     ];
     for (gem, _) in gems.into_iter().filter(|(_, used)| *used) {
@@ -16717,6 +16763,10 @@ fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Res
             .find(|(p, _)| p == "runtime/active_record.rb")
             .ok_or("spinel tree has no runtime/active_record.rb to load a gem's runtime after")?;
         active_record.push_str(&format!("require_relative \"gems/{gem}/{gem}\"\n"));
+        if gem == "kaminari" && kaminari_limits {
+            active_record.push_str("require_relative \"gems/kaminari/relation\"\n");
+            active_record.push_str("require_relative \"gems/kaminari/countless\"\n");
+        }
         if gem == "paperclip" && app.paperclip_stores {
             active_record.push_str("require_relative \"gems/paperclip/storing\"\n");
         }
@@ -16730,6 +16780,12 @@ fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Res
             .find(|(p, _)| p == "runtime/public_files.rb")
             .ok_or("spinel tree has no runtime/public_files.rb to serve a stored file from")?;
         public.push_str("\nActionController::PublicFiles.watch!\n");
+    }
+    if let Some((_, relation)) = files.iter_mut().find(|(p, _)| p == "runtime/gems/kaminari/relation.rb") {
+        relation.push_str(&crate::lower::kaminari::configured(app));
+    }
+    if !kaminari_limits {
+        files.retain(|(p, _)| !p.starts_with("runtime/gems/kaminari/relation.") && !p.starts_with("runtime/gems/kaminari/countless"));
     }
     if !bucket {
         files.retain(|(p, _)| !p.starts_with("runtime/gems/paperclip/s3."));
