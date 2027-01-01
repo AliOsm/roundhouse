@@ -94,3 +94,24 @@ fn an_untyped_receivers_call_runs_on_ruby() {
 fn an_untyped_receivers_call_runs_on_spinel_with_its_rbs() {
     app().run_spinel_with_rbs(SCRIPT).assert_passes();
 }
+
+/// A shelf whose `put` takes three arguments and whose `mark` takes one and a keyword, beside calls on receivers nothing
+/// types. Ruby raises ArgumentError for `put` and `mark` as `Desk` calls them on a shelf, so they are another class's.
+fn shelf_app() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .write("app/models/shelf.rb", "class Shelf\n  def put(title, front, room)\n    front ? room : title\n  end\n\n  def mark(title, room: 1)\n    [title, room]\n  end\n\n  def turn(front)\n    front\n  end\n\n  def lean(front)\n    front\n  end\n\n  def all\n    [put(\"Emma\", true, 2), mark(\"Emma\", room: 2), turn(true), lean(true)]\n  end\nend\n")
+        .write("app/models/desk.rb", "class Desk\n  def self.fill(x)\n    [x.put(:lamp, { kind: :oak }), x.put(:lamp, kind: :oak), x.mark(:lamp, :oak, :red), x.mark, x.turn(:left)]\n  end\n\n  def self.list(x, rows)\n    x.lean(*rows)\n  end\nend\n")
+}
+
+#[test]
+fn a_call_a_method_cannot_take_widens_nothing() {
+    let (tree, _errors) = shelf_app().emit(BuildTarget::Spinel);
+    let text = std::fs::read_to_string(tree.join("app/models/shelf.rbs")).expect("shelf sidecar");
+    let line = |name: &str| text.lines().find(|l| l.contains(&format!("def {name}:"))).unwrap_or_else(|| panic!("{name}: {text}")).to_string();
+    assert!(line("put").contains("String title, bool front, Integer room"), "{text}");
+    assert!(!line("mark").contains("Symbol"), "{text}");
+    // One it can take still does.
+    assert!(line("turn").contains("Symbol"), "{text}");
+    // So does one whose count a splat hides.
+    assert!(line("lean").contains("untyped front"), "{text}");
+}
