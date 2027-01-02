@@ -56,6 +56,10 @@ mod macro_names;
 mod superclass_constants_app;
 #[path = "spinel_toolchain/superclass_constants.rs"]
 mod superclass_constants;
+#[path = "support/namespace_as_value_app.rs"]
+mod namespace_as_value_app;
+#[path = "spinel_toolchain/namespace_as_value.rs"]
+mod namespace_as_value;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "spinel_toolchain/relation_argument_forms.rs"]
@@ -136,6 +140,10 @@ fn rack_utils_port_runs_with_the_shared_port() {
 
 #[path = "spinel_toolchain/rack_mounts.rs"]
 mod rack_mounts;
+#[path = "support/form_list_of_reads_app.rs"]
+mod form_list_of_reads_app;
+#[path = "spinel_toolchain/form_list_of_reads.rs"]
+mod form_list_of_reads;
 #[path = "support/time_change_usec.rs"]
 mod time_change_usec_contract;
 #[path = "spinel_toolchain/time_change_usec.rs"]
@@ -2133,6 +2141,10 @@ mod find_a_list_app;
 mod find_a_list;
 #[path = "spinel_toolchain/bare_render.rs"]
 mod bare_render;
+#[path = "support/inherited_action_app.rs"]
+mod inherited_action_app;
+#[path = "spinel_toolchain/inherited_action.rs"]
+mod inherited_action;
 #[path = "support/partial_prefixes_app.rs"]
 mod partial_prefixes_app;
 #[path = "spinel_toolchain/partial_prefixes.rs"]

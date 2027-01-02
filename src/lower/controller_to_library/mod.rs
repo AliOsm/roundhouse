@@ -50,7 +50,7 @@ use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
 use crate::ty::{FnTy, Ty};
 use crate::lower::controller::body::{
-    has_toplevel_terminal, synthesize_deferred_implicit_render,
+    HAS_TEMPLATE, Templates, has_toplevel_terminal, synthesize_deferred_implicit_render,
     unwrap_respond_to_with_format_dispatch, FormatBreadth,
 };
 
@@ -1129,6 +1129,8 @@ fn reads_instance_state(body: &Expr) -> bool {
     found
 }
 
+const APPLICATION_VIEWS: &str = "Application";
+
 /// Define the virtual template hooks `rewrite_render_to_views` called.
 ///
 /// A body that met `render :show` with no `show` under its own views
@@ -1179,12 +1181,59 @@ fn subclass_template_hooks(
             collect(&m.body, &controller.name, &mut hooks);
         }
     }
+    let mut asked: Vec<(ClassId, Symbol)> = Vec::new();
+    fn collect_asked(e: &Expr, definer: &ClassId, asked: &mut Vec<(ClassId, Symbol)>) {
+        if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
+            && matches!(&*r.node, ExprNode::SelfRef)
+            && method.as_str().starts_with(HAS_TEMPLATE)
+            && !asked.iter().any(|(d, m)| d == definer && m == method)
+        {
+            asked.push((definer.clone(), method.clone()));
+        }
+        e.node.for_each_child(&mut |c| collect_asked(c, definer, asked));
+    }
+    for (methods, controller) in all_methods.iter() {
+        for m in methods {
+            collect_asked(&m.body, &controller.name, &mut asked);
+        }
+    }
+    for (methods, controller) in all_methods.iter_mut() {
+        let module = views_module_name(controller).unwrap_or_else(|| APPLICATION_VIEWS.to_string());
+        let ancestors = ancestor_chain(controller, controllers);
+        let mut answered: Vec<&Symbol> = Vec::new();
+        for (definer, name) in &asked {
+            let is_definer = controller.name == *definer;
+            let action = name.as_str().strip_prefix(HAS_TEMPLATE).unwrap_or_default();
+            let has = view_ivars.contains_key(&(module.clone(), action.to_string()));
+            if answered.contains(&name) || !(is_definer || has && ancestors.iter().any(|p| p.name == *definer)) {
+                continue;
+            }
+            answered.push(name);
+            methods.push(MethodDef {
+                visibility: crate::dialect::MethodVisibility::Public,
+                unsupported_formals: None,
+                has_anonymous_block: false,
+                name_span: crate::span::Span::synthetic(),
+                name: name.clone(),
+                receiver: MethodReceiver::Instance,
+                params: Vec::new(),
+                body: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: has } }),
+                signature: Some(crate::lower::typing::fn_sig(vec![], Ty::Bool)),
+                effects: EffectSet::default(),
+                enclosing_class: Some(controller.name.0.clone()),
+                kind: AccessorKind::Method,
+                is_async: false,
+                mutates_self: false,
+                block_param: None,
+            });
+        }
+    }
     // Aggregate reachable hooks per concrete controller and emitted hook stem
     // before generating methods so multi-level inheritance chains (e.g.
     // Base#a passing locals + Middle#b passing none + Leaf owning the view)
     // emit a single arity-compatible `__template_<stem>` per controller.
     for (methods, controller) in all_methods.iter_mut() {
-        let Some(module) = views_module_name(controller) else { continue };
+        let module = views_module_name(controller).unwrap_or_else(|| APPLICATION_VIEWS.to_string());
         let ancestors = ancestor_chain(controller, controllers);
         // (stem, is_definer, definer_call_span, any_passes_locals, resolved_target)
         let mut merged: Vec<(String, bool, Option<Span>, bool, Option<(String, Option<String>)>)> =
@@ -5062,13 +5111,19 @@ fn lower_action_body(
     // where Rails says UnknownFormat — a closer answer is its own change).
     // Only a genuinely templateless action, like campfire's
     // `Messages::Boosts#destroy`, reaches `head :no_content`.
-    let module_key = views_module_name(controller).unwrap_or_default();
-    let any_template_exists = view_ivars
-        .contains_key(&(module_key.clone(), action_name.to_string()))
-        || variants.iter().any(|v| {
-            view_ivars.contains_key(&(module_key.clone(), format!("{action_name}_{v}")))
-        });
-    let html_exists = view_ivars.contains_key(&(module_key.clone(), action_name.to_string()));
+    // A subclass's template counts: the action it inherits renders it (`rewrite_render_to_views`' subclass hook).
+    let application = (is_public && controller.name.0.as_str() == "ApplicationController").then(|| APPLICATION_VIEWS.to_string());
+    let module_key = views_module_name(controller).or_else(|| application.clone()).unwrap_or_default();
+    let has_template = |module: &String, name: &str| view_ivars.contains_key(&(module.clone(), name.to_string()));
+    let own_html = has_template(&module_key, action_name);
+    let html_exists = own_html || inheritor_modules.iter().any(|module| has_template(module, action_name));
+    let templates = if own_html || variants.iter().any(|v| has_template(&module_key, &format!("{action_name}_{v}"))) {
+        Templates::Own
+    } else if html_exists {
+        Templates::Subclass
+    } else {
+        Templates::None
+    };
     let base = if !is_public {
         unwrapped
     } else if defer_implicit_render {
@@ -5076,18 +5131,19 @@ fn lower_action_body(
         // The tail is about to move to the dispatcher because something else
         // (a subclass past `super`) may respond.
         synthesize_deferred_implicit_render(
-            &unwrapped, action_name, variants, any_template_exists, html_exists, format_breadth.negotiates,
+            &unwrapped, action_name, variants, templates, html_exists, format_breadth.negotiates,
         )
     } else if responds_via_helper {
         crate::lower::controller::body::synthesize_guarded_implicit_render(
-            &unwrapped, action_name, variants, any_template_exists, html_exists, format_breadth.negotiates,
+            &unwrapped, action_name, variants, templates, html_exists, format_breadth.negotiates,
         )
     } else {
         crate::lower::controller::body::synthesize_implicit_render_with_html(
-            &unwrapped, action_name, variants, any_template_exists, html_exists, format_breadth.negotiates, may_be_fresh,
+            &unwrapped, action_name, variants, templates, html_exists, format_breadth.negotiates, may_be_fresh,
         )
     };
-    let module_name = views_module_name(controller);
+    let module_name = views_module_name(controller)
+        .or_else(|| application.filter(|_| templates != Templates::None));
     // Lower polymorphic `location: @ivar` BEFORE `rewrite_render_to_views`
     // so option hoisting captures the lowered route expression (in original
     // source evaluation order) instead of turning `@ivar` into a temp var

@@ -37,6 +37,10 @@ mod child_form_model;
 mod route_params_app;
 #[path = "emit_and_run/route_params.rs"]
 mod route_params;
+#[path = "support/namespace_as_value_app.rs"]
+mod namespace_as_value_app;
+#[path = "emit_and_run/namespace_as_value.rs"]
+mod namespace_as_value;
 #[path = "support/concern_block_variables_app.rs"]
 mod concern_block_variables_app;
 #[path = "emit_and_run/concern_block_variables.rs"]
@@ -102,6 +106,10 @@ mod scratch;
 mod emit_and_run;
 #[path = "emit_and_run/session_read_untyped.rs"]
 mod session_read_untyped;
+#[path = "support/form_list_of_reads_app.rs"]
+mod form_list_of_reads_app;
+#[path = "emit_and_run/form_list_of_reads.rs"]
+mod form_list_of_reads;
 #[path = "support/native_http.rs"]
 #[allow(dead_code)]
 mod native_http;
@@ -911,6 +919,10 @@ mod job_rest_params;
 mod regexp_constants;
 #[path = "emit_and_run/upsert.rs"]
 mod upsert;
+#[path = "support/inherited_action_app.rs"]
+mod inherited_action_app;
+#[path = "emit_and_run/inherited_action.rs"]
+mod inherited_action;
 #[path = "support/partial_prefixes_app.rs"]
 mod partial_prefixes_app;
 #[path = "emit_and_run/partial_prefixes.rs"]
