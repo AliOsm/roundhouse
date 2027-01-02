@@ -711,8 +711,6 @@ pub struct BodyTyper<'a> {
     class_object_readers: Option<&'a HashMap<(ClassId, crate::dialect::MethodReceiver, Symbol), super::ClassObjectReaderKind>>,
     /// Instance methods whose body is a literal `true` or `false` and whose name nothing else defines.
     constant_predicates: Option<&'a HashMap<(ClassId, Symbol), bool>>,
-    /// Returns and parameters may still widen: a receiver's class is not yet all it can be.
-    types_moving: bool,
     partial_returns: Option<&'a std::sync::Mutex<crate::det::HashSet<ClassId>>>,
     predicate_bodies: Option<&'a HashMap<(ClassId, Symbol), (Vec<Symbol>, Expr)>>,
     relation_params: Option<&'a crate::analyze::relation_params::RelationParams>,
@@ -1045,7 +1043,6 @@ impl<'a> BodyTyper<'a> {
             class_factories: None,
             class_object_readers: None,
             constant_predicates: None,
-            types_moving: false,
             partial_returns: None,
             predicate_bodies: None,
             relation_params: None,
@@ -1315,11 +1312,6 @@ impl<'a> BodyTyper<'a> {
     fn holds_more_than(&self, read: &Expr, class: &ClassId) -> bool {
         matches!(&*read.node, ExprNode::Var { .. })
             && self.partial_returns.is_some_and(|classes| classes.lock().unwrap_or_else(|e| e.into_inner()).contains(class))
-    }
-
-    pub(super) fn with_types_moving(mut self, moving: bool) -> Self {
-        self.types_moving = moving;
-        self
     }
 
     pub(super) fn with_constant_predicates(mut self, predicates: &'a HashMap<(ClassId, Symbol), bool>) -> Self {
@@ -2067,10 +2059,6 @@ impl<'a> BodyTyper<'a> {
             && let [name] = args.as_slice()
             && let ExprNode::Lit { value: Literal::Sym { value: asked } } = &*name.node
         {
-            // The fold drops a branch for good, and a later round can widen the class it went by.
-            if self.types_moving {
-                return None;
-            }
             let asked = asked.clone();
             self.analyze_expr(r, ctx);
             return match r.ty.as_ref() {
@@ -2110,9 +2098,6 @@ impl<'a> BodyTyper<'a> {
             && let [name] = args.as_slice()
             && let ExprNode::Lit { value: Literal::Sym { value: asked } } = &*name.node
         {
-            if self.types_moving {
-                return None;
-            }
             let asked = asked.clone();
             self.analyze_expr(r, ctx);
             let try_name = Symbol::from("try");
