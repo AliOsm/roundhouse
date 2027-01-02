@@ -899,6 +899,10 @@ mod upsert;
 mod partial_prefixes_app;
 #[path = "emit_and_run/partial_prefixes.rs"]
 mod partial_prefixes;
+#[path = "support/view_context_markup_app.rs"]
+mod view_context_markup_app;
+#[path = "emit_and_run/view_context_markup.rs"]
+mod view_context_markup;
 #[path = "support/active_hash_app.rs"]
 mod active_hash_app;
 #[path = "emit_and_run/active_hash.rs"]

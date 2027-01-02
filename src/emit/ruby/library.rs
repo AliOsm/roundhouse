@@ -9953,7 +9953,46 @@ fn pluralize_receiver_may_be_string(ty: &crate::ty::Ty) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_helper_calls(
+    expr: &mut Expr,
+    index: &HashMap<Symbol, ClassId>,
+    private_helpers: &crate::det::HashSet<(ClassId, Symbol)>,
+    route_helpers: &crate::det::HashSet<Symbol>,
+    url_helper_classes: &crate::det::HashSet<Symbol>,
+    controller_names: &crate::det::HashSet<ClassId>,
+    rewrite_request: bool,
+    own_methods: &crate::det::HashSet<Symbol>,
+    own_params: &crate::det::HashSet<Symbol>,
+    view_visible: &std::collections::BTreeSet<Symbol>,
+    view_context: &crate::det::HashSet<Symbol>,
+) {
+    // Read before the receiver is rewritten: a template's own call reads the same then, and needs no mark.
+    let outside_a_view = MARKS_AT_RUN_TIME.with(|m| m.get())
+        && matches!(&*expr.node, ExprNode::Send { recv: Some(r), method, .. }
+            if !index.contains_key(method)
+                && !view_visible.contains(method)
+                && (matches!(method.as_str(), "button_to" | "link_to" | "link_to_if" | "mail_to") || method.as_str().ends_with("_tag"))
+                && (is_base_dot_helpers(&r.node)
+                    || !own_methods.contains(&Symbol::from("helpers"))
+                        && matches!(&*r.node, ExprNode::Send { recv: None, method, args, block: None, .. }
+                            if method.as_str() == "helpers" && args.is_empty())));
+    rewrite_helper_call(
+        expr, index, private_helpers, route_helpers, url_helper_classes, controller_names, rewrite_request, own_methods,
+        own_params, view_visible, view_context,
+    );
+    if outside_a_view
+        && matches!(&*expr.node, ExprNode::Send { recv: Some(r), .. }
+            if matches!(&*r.node, ExprNode::Const { path } if *path == view_helpers_path()))
+    {
+        let span = expr.span;
+        let call = std::mem::replace(expr, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+        *expr.node = ExprNode::Send { recv: Some(call), method: Symbol::from("html_safe"), args: vec![], block: None, parenthesized: false };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_helper_call(
     expr: &mut Expr,
     index: &HashMap<Symbol, ClassId>,
     private_helpers: &crate::det::HashSet<(ClassId, Symbol)>,

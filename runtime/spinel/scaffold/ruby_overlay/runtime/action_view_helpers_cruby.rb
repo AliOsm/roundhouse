@@ -1549,6 +1549,17 @@ module ActionView
     rescue StandardError
       ""
     end
+
+    MARKUP_HELPERS = %i[button_to link_to link_to_if mail_to].freeze
+
+    # Not marked in the helpers themselves: a lowered view knows their markup is safe and appends the plain String.
+    def self.answer_outside_a_view(name, args, kwargs, block)
+      return truncate_text(*args, **kwargs, &block) if name == :truncate
+      return simple_format_text(*args, **kwargs) if name == :simple_format
+      value = kwargs.empty? ? public_send(name, *args, &block) : public_send(name, *args, **kwargs, &block)
+      return value unless value.instance_of?(String) && (MARKUP_HELPERS.include?(name) || name.end_with?("_tag"))
+      SafeString.new(value)
+    end
   end
 end
 
@@ -1602,7 +1613,7 @@ module ActionController
         return mod.public_send(name, *args, **kwargs, &block) if mod.respond_to?(name)
       end
       if ActionView::ViewHelpers.respond_to?(name)
-        return ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
+        return ActionView::ViewHelpers.answer_outside_a_view(name, args, kwargs, block)
       end
       if defined?(RouteHelpers) && RouteHelpers.respond_to?(name)
         return RouteHelpers.public_send(name, *args, **kwargs, &block)
@@ -2007,7 +2018,7 @@ if defined?(ActionView::Base)
           return _rh_with_current_controller { kwargs.empty? ? @controller.public_send(name, *args, &block) : @controller.public_send(name, *args, **kwargs, &block) }
         end
         if ActionView::ViewHelpers.respond_to?(name)
-          return _rh_with_current_controller { kwargs.empty? ? ActionView::ViewHelpers.public_send(name, *args, &block) : ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block) }
+          return _rh_with_current_controller { ActionView::ViewHelpers.answer_outside_a_view(name, args, kwargs, block) }
         end
         _rh_ensure_route_helpers
         if defined?(RouteHelpers) && RouteHelpers.respond_to?(name)
