@@ -316,8 +316,8 @@ fn statement(name: &str, mut args: Vec<Expr>, block: Option<Expr>, ctx: &Ctx) ->
         ("child!", 0, Some(block)) if takes(&block, 0) => Some(on("child!", args, Some(block))),
         ("array!", 0, None) => Some(on("concat!", vec![array(Vec::new())], None)),
         ("array!", 1, None) => Some(on("concat!", args, None)),
-        ("array!", 1, Some(block)) if takes(&block, 1) => Some(on("array!", args, Some(block))),
-        ("call", 1, Some(block)) if takes(&block, 1) => Some(on("array!", args, Some(block))),
+        ("array!", 1, Some(block)) if !takes(&block, 0) => Some(on("array!", args, Some(block))),
+        ("call", 1, Some(block)) if !takes(&block, 0) => Some(on("array!", args, Some(block))),
         ("array!", _, None) => {
             literal_attribute_names(&args[1..])?;
             let keys = args[1..].to_vec();
@@ -351,7 +351,7 @@ fn keyed(key: Expr, mut args: Vec<Expr>, block: Option<Expr>, ctx: &Ctx) -> Opti
         (0, None) => Some(nil_lit()),
         (0, Some(block)) if takes(&block, 0) => Some(on("block!", vec![key], Some(block))),
         (1, None) => Some(on("pair!", vec![key, args.remove(0)], None)),
-        (1, Some(block)) if takes(&block, 1) => Some(on("list!", vec![key, args.remove(0)], Some(block))),
+        (1, Some(block)) if !takes(&block, 0) => Some(on("list!", vec![key, args.remove(0)], Some(block))),
         (2.., None) => {
             literal_attribute_names(&args[1..])?;
             let keys = args[1..].to_vec();
