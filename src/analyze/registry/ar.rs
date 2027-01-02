@@ -882,6 +882,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("checksum", Ty::Str),
             ("metadata", class_ty(&metadata_id)),
             ("signed_id", Ty::Str),
+            ("service", class_ty(&service_id)),
             ("download", Ty::Str),
             ("new_record?", Ty::Bool),
             ("destroyed?", Ty::Bool),
@@ -1068,12 +1069,24 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         classes.insert(ClassId(Symbol::from("ActiveStorage::Processor")), processor);
 
         let mut service = ClassInfo::default();
+        service.instance_methods.insert(Symbol::from("root"), Ty::Str);
+        service.instance_methods.insert(Symbol::from("public?"), Ty::Bool);
         service.instance_methods.insert(Symbol::from("path_for"), Ty::Str);
         service.instance_methods.insert(Symbol::from("upload"), Ty::Nil);
         service.instance_methods.insert(Symbol::from("download"), Ty::Str);
         service.instance_methods.insert(Symbol::from("delete"), Ty::Nil);
         service.instance_methods.insert(Symbol::from("exist?"), Ty::Bool);
-        classes.insert(service_id, service);
+        classes.insert(service_id.clone(), service);
+
+        let mut disk_service = ClassInfo::default();
+        disk_service.parent = Some(service_id);
+        disk_service
+            .instance_methods
+            .insert(Symbol::from("root="), nilable_str.clone());
+        classes.insert(
+            ClassId(Symbol::from("ActiveStorage::Service::DiskService")),
+            disk_service,
+        );
 
         let mut analyzer = ClassInfo::default();
         analyzer.class_methods.insert(

@@ -13622,6 +13622,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActiveStorage::Transformers",
     "ActiveStorage::Transformers::Transformer",
     "ActiveStorage::Transformers::ImageProcessingTransformer",
+    "ActiveStorage::Service::DiskService",
     "ActiveStorage::Service::GCSService",
     "ActiveStorage::Error",
     "ActiveStorage::InvariableError",

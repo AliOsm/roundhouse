@@ -2672,3 +2672,7 @@ mod predicate_alias_narrowing;
 mod request_accepts_app;
 #[path = "spinel_toolchain/request_accepts.rs"]
 mod request_accepts;
+#[path = "support/active_storage_disk_service_app.rs"]
+mod active_storage_disk_service_app;
+#[path = "spinel_toolchain/active_storage_disk_service.rs"]
+mod active_storage_disk_service;

@@ -18,6 +18,21 @@ require "json"
 # `storage/files`, and `tmp/storage` under RAILS_ENV=test. The test
 # harness cleans `tmp/storage` between files rather than between tests,
 # which is also what Rails does.
+#
+# Known gaps:
+# - `download` on a missing file raises `Errno::ENOENT` rather than Rails'
+#   `ActiveStorage::FileNotFoundError`.
+# - `Blob.service` is always a `DiskService` on the Ruby family even when
+#   `config/storage.yml` names a non-Disk (e.g. S3 or GCS) service for an
+#   environment, because Roundhouse's Ruby-family runtime always backs blob
+#   storage on disk.
+# - `DiskService#public?` coerces `@public` to a strict `bool`
+#   (`public ? true : false`) for Spinel static typing rather than
+#   preserving arbitrary truthy values as passed to `initialize`.
+# - Passing `root: nil` or assigning `root = nil` falls back to the
+#   default root (`super`), whereas Rails keeps `nil` and fails on first use.
+# - Base `ActiveStorage::Service#public?` returns `false`, whereas Rails
+#   returns `nil`.
 require "digest"
 
 module ActiveStorage
@@ -69,6 +84,26 @@ module ActiveStorage
 
     def exist?(key)
       File.exist?(path_for(key))
+    end
+
+    class DiskService < Service
+      def initialize(root:, public: false, **_options)
+        @root = root.nil? ? nil : root.to_s
+        @public = public ? true : false
+      end
+
+      def root
+        r = @root
+        r.nil? ? super : r
+      end
+
+      def root=(value)
+        @root = value.nil? ? nil : value.to_s
+      end
+
+      def public?
+        @public
+      end
     end
   end
 
@@ -187,12 +222,20 @@ module ActiveStorage
   end
 
   class Blob
+    def self.service
+      cached = @service
+      return cached unless cached.nil?
+      cached = ActiveStorage::Service::DiskService.new(root: nil)
+      @service = cached
+      cached
+    end
+
     def download(&block)
       Blob.service.download(@key, &block)
     end
 
     def service
-      self.class.service
+      Blob.service
     end
 
     def self.compute_checksum(data)

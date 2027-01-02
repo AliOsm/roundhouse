@@ -10,6 +10,15 @@ module ActiveStorage
     def download: (String key) ?{ (String chunk) -> untyped } -> String?
     def delete: (String key) -> nil
     def exist?: (String key) -> bool
+
+    class DiskService < ActiveStorage::Service
+      @root: String?
+      @public: bool
+      def initialize: (root: untyped, ?public: untyped, **untyped _options) -> void
+      def root: () -> String
+      def root=: (untyped value) -> String?
+      def public?: () -> bool
+    end
   end
 
   class Attached
@@ -21,6 +30,9 @@ module ActiveStorage
   end
 
   class Blob
+    self.@service: ActiveStorage::Service::DiskService?
+    def self.service: () -> ActiveStorage::Service
+    def service: () -> ActiveStorage::Service
     def download: () ?{ (String chunk) -> untyped } -> String?
     def self.compute_checksum: (String data) -> String
     def attachable_sgid: () -> String

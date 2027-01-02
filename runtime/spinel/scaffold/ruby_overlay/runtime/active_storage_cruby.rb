@@ -282,7 +282,7 @@ module ActiveStorage
       # Memoize the disk service instance on CRuby so `ActiveStorage::Blob.service.stub(...)`
       # intercepts uploads through the same object returned to callers.
       def service
-        @service ||= Service.new
+        @service ||= Service::DiskService.new(root: nil)
       end
 
       # The projection depends only on the alias (`"b"`, `"blob"`): built
