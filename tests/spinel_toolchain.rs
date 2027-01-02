@@ -174,6 +174,10 @@ mod loaded_framework_branch;
 mod sti_nested_attributes_app;
 #[path = "spinel_toolchain/sti_nested_attributes.rs"]
 mod sti_nested_attributes;
+#[path = "support/nested_through_app.rs"]
+mod nested_through_app;
+#[path = "spinel_toolchain/nested_through.rs"]
+mod nested_through;
 #[path = "support/alias_delegated_method_app.rs"]
 mod alias_delegated_method_app;
 #[path = "spinel_toolchain/alias_delegated_method.rs"]
