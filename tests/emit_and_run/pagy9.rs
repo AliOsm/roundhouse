@@ -408,3 +408,69 @@ puts "PASS"
         );
     run.assert_passes();
 }
+
+/// Multi-model `ActiveRecord::Relation` union (`Article.order(:id)` vs
+/// `Comment.order(:id)`) paginated with Pagy 9 `pagy(scope, limit: 2)`:
+/// page slices and paginator metadata work across both models.
+#[test]
+fn multi_model_relation_union_paginates() {
+    let run = emit_and_run::real_blog()
+        .edit("Gemfile.lock", "    debug (1.11.1)\n", "    pagy (9.3.5)\n    debug (1.11.1)\n")
+        .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  pagy\n")
+        .edit(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\n",
+            "class ApplicationController < ActionController::Base\n  include Pagy::Backend\n",
+        )
+        .edit(
+            "app/helpers/application_helper.rb",
+            "module ApplicationHelper\n",
+            "module ApplicationHelper\n  include Pagy::Frontend\n",
+        )
+        .edit(
+            "app/controllers/articles_controller.rb",
+            "@articles = Article.includes(:comments).order(created_at: :desc)",
+            "@articles = Article.none\n    scope = params[:kind] == \"comments\" ? Comment.order(:id) : Article.order(:id)\n    @pagy, @records = pagy(scope, limit: 2)",
+        )
+        .edit(
+            "app/views/articles/index.html.erb",
+            "  <div id=\"articles\" class=\"min-w-full divide-y divide-gray-200 space-y-5\">\n    <% if @articles.any? %>\n      <%= render @articles %>\n    <% else %>\n      <p class=\"text-center my-10\">No articles found.</p>\n    <% end %>\n  </div>\n</div>",
+            "  <div id=\"records\"><%= @records.map(&:body).join(\"|\") %></div>\n  <div id=\"meta\"><%= @pagy.count %>|<%= @pagy.page %>|<%= @pagy.last %>|<%= @pagy.next %></div>\n</div>",
+        )
+        .run_ruby(
+            r##"
+def get(query)
+  status, _h, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/articles", "QUERY_STRING" => query, "rack.input" => StringIO.new(""))
+  raise "GET /articles?#{query} answered #{status}" unless status == 200
+  body.join
+end
+def div(html, id)
+  m = html.match(%r{<div id="#{id}">(.*?)</div>}m)
+  m && m[1]
+end
+
+Comment.delete_all
+Article.delete_all
+a1 = Article.create!(title: "A1", body: "article body one")
+Article.create!(title: "A2", body: "article body two")
+Article.create!(title: "A3", body: "article body three")
+Article.create!(title: "A4", body: "article body four")
+Article.create!(title: "A5", body: "article body five")
+3.times { |i| Comment.create!(article_id: a1.id, commenter: "c#{i + 1}", body: "comment body #{i + 1}") }
+
+a_p1 = get("kind=articles")
+raise "articles p1: #{div(a_p1, "records").inspect} #{div(a_p1, "meta").inspect}" unless div(a_p1, "records") == "article body one|article body two" && div(a_p1, "meta") == "5|1|3|2"
+
+a_p3 = get("kind=articles&page=3")
+raise "articles p3: #{div(a_p3, "records").inspect} #{div(a_p3, "meta").inspect}" unless div(a_p3, "records") == "article body five" && div(a_p3, "meta") == "5|3|3|"
+
+c_p1 = get("kind=comments")
+raise "comments p1: #{div(c_p1, "records").inspect} #{div(c_p1, "meta").inspect}" unless div(c_p1, "records") == "comment body 1|comment body 2" && div(c_p1, "meta") == "3|1|2|2"
+
+c_p2 = get("kind=comments&page=2")
+raise "comments p2: #{div(c_p2, "records").inspect} #{div(c_p2, "meta").inspect}" unless div(c_p2, "records") == "comment body 3" && div(c_p2, "meta") == "3|2|2|"
+puts "PASS"
+"##,
+        );
+    run.assert_passes();
+}

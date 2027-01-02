@@ -83,6 +83,7 @@ pub(super) fn ingest_singleton_body(
             .map(|()| out);
     }
     let Some(body) = sc.body() else { return Ok(out) };
+    let _no_nesting = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::singleton_no_nesting());
     let statements = flatten_statements(body);
     let named = super::define_method_loop::named_visibility(&statements);
     // The block's own constants shadow the class's, and the loop table

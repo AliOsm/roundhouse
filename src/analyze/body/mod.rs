@@ -4695,6 +4695,11 @@ impl<'a> BodyTyper<'a> {
                     self.dispatch_on(recv_ty.as_ref(), method, block_ret.as_ref(), args, instance_receiver
                         || (receiver_is_instance && matches!(recv_ty.as_ref(), Some(Ty::Union { .. }))))
                 });
+                // Cleared too: an earlier round may not have held the class that defines it.
+                expr.decisions &= !crate::expr::SUBCLASS_CLASS_METHOD;
+                if send::answered_below() {
+                    expr.decisions |= crate::expr::SUBCLASS_CLASS_METHOD;
+                }
                 if matches!(dispatched, Ty::Var { .. })
                     && let Some(r) = recv.as_ref()
                     && let Some(answer) = crate::lower::core_ext_calls::array_answer(r, method, args, block.is_some())

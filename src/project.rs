@@ -4641,6 +4641,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 .flatten();
             let sends_setbyte = sent_name == Some("setbyte");
             let construct = match (recv, method.as_str()) {
+                _ if expr.decisions & crate::expr::SUBCLASS_CLASS_METHOD != 0 => Some("call of a class method that only subclasses define"),
                 (None, "Rational") if kernel.contains(&"Rational") || admitted => Some("Kernel#Rational"),
                 (None, "Integer") if kernel.contains(&"Integer") => Some("Kernel#Integer"),
                 (None, "Float") if kernel.contains(&"Float") => Some("Kernel#Float"),
