@@ -3745,6 +3745,30 @@ impl<'a> BodyTyper<'a> {
                         return below.into_iter().fold(Ty::Bottom, crate::analyze::body::union_of);
                     }
                 }
+                // The same of a class's own `self`, which is the subclass the call runs on (`self.shelved_options`, which a macro
+                // gives each model that calls it, read by a class method of `ApplicationRecord`).
+                if !instance_receiver && !super::class_side_miss::every_class_answers(method) && IMPLICIT_SELF.with(|f| f.get()) && method_missing_ty.is_none() && !kernel_class_side && !class_dynamic_finder && !unknown_named_ancestor {
+                    let classes = self.classes();
+                    let below = self.strict_descendants(id);
+                    let mut answers = below.iter().filter_map(|sub| {
+                        let ty = classes.get(sub)?.class_methods.get(method)?;
+                        Some(unwrap_fn_ret(&ty.subst_self(&Ty::Class { id: sub.clone(), args: Vec::new().into() })))
+                    });
+                    if let Some(first) = answers.next() {
+                        ANSWERED_BELOW.with(|c| c.set(true));
+                        // One of them may answer it with no definition of it, and with any value.
+                        let missing = Symbol::from("method_missing");
+                        if below.iter().filter_map(|sub| classes.get(sub)).any(|info| {
+                            !info.class_methods.contains_key(method) && (info.open || info.unknown_class_side_hook || info.class_methods.contains_key(&missing))
+                        }) {
+                            return Ty::Untyped;
+                        }
+                        return answers.fold(first, |all, ty| match (&all, &ty) {
+                            (Ty::Untyped | Ty::Var { .. }, _) | (_, Ty::Untyped | Ty::Var { .. }) => Ty::Untyped,
+                            _ => crate::analyze::body::union_of(all, ty),
+                        });
+                    }
+                }
                 // Rails synthesizes the same per-column finders on the model
                 // class as on its relations. Keep source definitions above
                 // authoritative; an instance does not get this class-side API.
@@ -4559,6 +4583,8 @@ impl<'a> BodyTyper<'a> {
                 bigdecimal()
             }
             // Not the block form's receiver: without a block `n.times` is the Enumerator over 0...n (`8.times.map { … }`).
+            // With a block the receiver; without one the numbers, as `int_method` has it.
+            Some(Ty::Int) if block_ret.is_some() && matches!(method.as_str(), "upto" | "downto" | "step") => Ty::Int,
             Some(Ty::Int) if method.as_str() == "times" && block_ret.is_none() && args.is_empty() => {
                 Ty::Array { elem: std::sync::Arc::new(Ty::Int) }
             }
@@ -6667,6 +6693,8 @@ pub(crate) const ENUMERABLE_METHODS: &[&str] = &[
 thread_local! {
     /// Set while a receiverless or `self.` call dispatches (`implicit_self_dispatch`).
     static IMPLICIT_SELF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by such a dispatch of a class's own `self` that only its subclasses answer.
+    static ANSWERED_BELOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `f` with the dispatch it runs marked as a call on self.
@@ -6675,6 +6703,11 @@ pub(super) fn implicit_self_dispatch<T>(on_self: bool, f: impl FnOnce() -> T) ->
     let out = f();
     IMPLICIT_SELF.with(|c| c.set(before));
     out
+}
+
+/// Whether the last dispatch on self was answered by subclasses alone; asked once.
+pub(super) fn answered_below() -> bool {
+    ANSWERED_BELOW.with(|c| c.replace(false))
 }
 
 pub(super) fn unwrap_fn_ret(ty: &Ty) -> Ty {

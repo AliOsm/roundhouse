@@ -1,7 +1,11 @@
 //! A `define_method` loop over another class's constant, named by its qualified path, unrolls from that body's
 //! literal, as a loop over the class's own constant does. Spinel refused it as runtime-defined methods.
 
-use super::qualified_loop_app::{app, LIST, SCRIPT};
+use super::qualified_loop_app::{
+    app, concern_hash_app, data_define_array_app, data_define_hash_app, nested_sibling_app,
+    rooted_hash_app, CONCERN_HASH_SCRIPT, DATA_DEFINE_ARRAY_SCRIPT, DATA_DEFINE_HASH_SCRIPT,
+    LIST, NESTED_SIBLING_SCRIPT, ROOTED_HASH_SCRIPT, SCRIPT,
+};
 use roundhouse::project::BuildTarget;
 
 #[test]
@@ -34,4 +38,39 @@ fn a_loop_over_the_nested_path_does_not_unroll_the_top_level_one() {
     let nested = "module Nested\n  class Proxy\n    attr_accessor :status\n\n    Nested::StatusList::STATUSES.each do |status|\n      define_method \"#{status}?\" do\n        self.status == status\n      end\n    end\n  end\nend\n";
     let (_emitted, errors) = app(list).write("app/models/nested/proxy.rb", nested).emit(BuildTarget::Spinel);
     assert_eq!(errors.iter().filter(|e| e.contains("runtime-defined method")).count(), 1, "{errors:#?}");
+}
+
+#[test]
+fn relative_qualified_array_loop_in_data_define_unrolls_and_runs() {
+    let (_emitted, errors) = data_define_array_app().emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    data_define_array_app().run_ruby(DATA_DEFINE_ARRAY_SCRIPT).assert_passes();
+}
+
+#[test]
+fn relative_qualified_array_loop_in_sibling_class_unrolls_and_runs() {
+    let (_emitted, errors) = nested_sibling_app().emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    nested_sibling_app().run_ruby(NESTED_SIBLING_SCRIPT).assert_passes();
+}
+
+#[test]
+fn relative_qualified_hash_loop_in_data_define_unrolls_and_runs() {
+    let (_emitted, errors) = data_define_hash_app().emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    data_define_hash_app().run_ruby(DATA_DEFINE_HASH_SCRIPT).assert_passes();
+}
+
+#[test]
+fn relative_qualified_hash_loop_in_concern_included_into_other_namespace_runs() {
+    let (_emitted, errors) = concern_hash_app().emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    concern_hash_app().run_ruby(CONCERN_HASH_SCRIPT).assert_passes();
+}
+
+#[test]
+fn rooted_qualified_hash_loop_keeps_leading_root_past_nested_shadow() {
+    let (_emitted, errors) = rooted_hash_app().emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    rooted_hash_app().run_ruby(ROOTED_HASH_SCRIPT).assert_passes();
 }
