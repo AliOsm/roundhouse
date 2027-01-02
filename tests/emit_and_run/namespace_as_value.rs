@@ -41,3 +41,17 @@ fn a_gems_module_is_not_the_apps() {
         );
     }
 }
+
+/// A framework class the app nests one in is no module of the app's: a `module` header would fail as the file loads.
+#[test]
+fn a_framework_class_holding_an_apps_class_keeps_its_kind() {
+    app()
+        .write("app/models/action_text/attachment/sketch.rb", "class ActionText::Attachment::Sketch\n  def lines\n    2\n  end\nend\n")
+        .write("app/models/easel.rb", "class Easel\n  TAG = ActionText::Attachment.tag_name\n\n  def sketch\n    ActionText::Attachment::Sketch.new\n  end\nend\n")
+        .write(
+            TEST,
+            "require \"test_helper\"\n\nclass DeskTest < ActiveSupport::TestCase\n  test \"a\" do\n    assert_equal \"action-text-attachment\", Easel::TAG\n    assert_equal 2, Easel.new.sketch.lines\n  end\nend\n",
+        )
+        .run_test(TEST)
+        .assert_passes();
+}

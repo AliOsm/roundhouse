@@ -1610,10 +1610,6 @@ impl Analyzer {
         }
         // A module holding only classes (`module Press; module Forms; class Sheet`) has no declaration of its own here,
         // though the app reads it as a value (`KIT = Press::Forms`). One a gem, modeled or not, or Ruby's own library opens is not the app's to answer for.
-        let opened_elsewhere = |name: &str| {
-            crate::gems::is_stdlib_namespace(name.split("::").next().unwrap_or(name))
-                || app.gem_lock.as_ref().is_some_and(|lock| lock.names_gem(name) || !crate::gems::lock_gems_owning_constant(lock, name).is_empty())
-        };
         let namespaces: std::collections::BTreeSet<&str> = app
             .library_classes
             .iter()
@@ -1623,7 +1619,7 @@ impl Analyzer {
             .collect();
         for name in namespaces {
             let id = ClassId(Symbol::from(name));
-            if !classes.contains_key(&id) && !opened_elsewhere(name) {
+            if !classes.contains_key(&id) && !crate::gems::opens_namespace(app, name) {
                 classes.insert(id, ClassInfo { app_declared: true, is_module: true, holds_only_classes: true, ..Default::default() });
             }
         }

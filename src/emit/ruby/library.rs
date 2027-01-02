@@ -18947,7 +18947,9 @@ fn namespace_read(path: &[String], app: &App, classes: ClassScope<'_>) -> Option
     let joined = path.join("::");
     let name = joined.trim_start_matches("::");
     let declared = is_model_or_library_class(name, app, classes) || is_controller_named(name, app);
-    (!declared && !is_core_class_name(name)).then(|| name.to_string())
+    // Not one the runtime opens: `ActionText::Attachment` is a class, which a `module` header would not reopen.
+    let runtime = || require_path_for_body_const(path, app, classes, "").is_some_and(|anchor| anchor.starts_with("runtime/"));
+    (!declared && !is_core_class_name(name) && !crate::gems::opens_namespace(app, name) && !runtime()).then(|| name.to_string())
 }
 
 /// A file that opens a module holding only classes (`KIT = Press::Forms`): its first class's, no file being the module's

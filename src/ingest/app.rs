@@ -251,7 +251,7 @@ fn names_root_constant(text: &str, name: &str) -> bool {
 }
 
 /// Top-level namespaces the framework defines before any app file loads.
-pub(super) const FRAMEWORK_ROOTS: &[&str] = &[
+pub(crate) const FRAMEWORK_ROOTS: &[&str] = &[
     "Rails", "ActiveRecord", "ActiveSupport", "ActiveModel", "ActiveJob",
     "ActiveStorage", "ActionController", "ActionDispatch", "ActionView",
     "ActionMailer", "ActionMailbox", "ActionCable", "ActionText", "Rack",
