@@ -136,6 +136,10 @@ fn rack_utils_port_runs_with_the_shared_port() {
 
 #[path = "spinel_toolchain/rack_mounts.rs"]
 mod rack_mounts;
+#[path = "support/form_list_of_reads_app.rs"]
+mod form_list_of_reads_app;
+#[path = "spinel_toolchain/form_list_of_reads.rs"]
+mod form_list_of_reads;
 #[path = "support/time_change_usec.rs"]
 mod time_change_usec_contract;
 #[path = "spinel_toolchain/time_change_usec.rs"]

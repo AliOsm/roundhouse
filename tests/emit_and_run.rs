@@ -102,6 +102,10 @@ mod scratch;
 mod emit_and_run;
 #[path = "emit_and_run/session_read_untyped.rs"]
 mod session_read_untyped;
+#[path = "support/form_list_of_reads_app.rs"]
+mod form_list_of_reads_app;
+#[path = "emit_and_run/form_list_of_reads.rs"]
+mod form_list_of_reads;
 #[path = "support/native_http.rs"]
 #[allow(dead_code)]
 mod native_http;
