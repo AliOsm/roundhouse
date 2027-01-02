@@ -4,7 +4,7 @@ use super::emit_and_run::{Overlay, empty_app};
 
 pub fn app() -> Overlay {
     empty_app()
-        .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :books, only: [:index, :show, :edit, :new]\n  resources :maps, only: [:index, :show, :edit]\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :books, only: [:index, :show, :edit, :new] do\n    get :shelf, on: :collection\n  end\n  resources :maps, only: [:index, :show, :edit] do\n    get :shelf, on: :collection\n  end\nend\n")
         .write("db/schema.rb", "ActiveRecord::Schema.define(version: 1) do\n  create_table \"books\" do |t|\n    t.string \"title\"\n  end\nend\n")
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/models/book.rb", "class Book < ApplicationRecord\nend\n")
@@ -17,6 +17,8 @@ pub fn app() -> Overlay {
         .write("app/views/shelving/edit.html.erb", "<h3>edit</h3>\n")
         .write("app/views/books/new.html.erb", "<h4>new</h4>\n")
         .write("app/views/maps/index.html.erb", "<h1>maps</h1>\n")
+        .write("app/views/books/shelf.html.erb", "<h5>books <%= @heading %></h5>\n")
+        .write("app/views/maps/shelf.html.erb", "<h5>maps <%= @heading %></h5>\n")
         .write(TEST, ANSWERS)
 }
 
@@ -33,6 +35,10 @@ const SHELVING: &str = r##"class ShelvingController < ApplicationController
 
   def edit
     return redirect_to("/books") if params[:id] == "0"
+  end
+
+  def shelf
+    @heading = "lower"
   end
 
   private
@@ -60,6 +66,10 @@ class BooksControllerTest < ActionDispatch::IntegrationTest
     assert_redirected_to "/books"
     get "/maps/3/edit"
     assert_select "h3", text: "edit", count: 1
+    get "/books/shelf"
+    assert_select "h5", text: "books lower", count: 1
+    get "/maps/shelf"
+    assert_select "h5", text: "maps lower", count: 1
     get "/books/new"
     assert_select "h4", text: "new", count: 1
   end

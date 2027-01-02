@@ -5062,13 +5062,15 @@ fn lower_action_body(
     // where Rails says UnknownFormat — a closer answer is its own change).
     // Only a genuinely templateless action, like campfire's
     // `Messages::Boosts#destroy`, reaches `head :no_content`.
+    // A subclass's template counts: the action it inherits renders it (`rewrite_render_to_views`' subclass hook).
     let module_key = views_module_name(controller).unwrap_or_default();
-    let any_template_exists = view_ivars
-        .contains_key(&(module_key.clone(), action_name.to_string()))
-        || variants.iter().any(|v| {
-            view_ivars.contains_key(&(module_key.clone(), format!("{action_name}_{v}")))
-        });
-    let html_exists = view_ivars.contains_key(&(module_key.clone(), action_name.to_string()));
+    let has_template = |name: &str| {
+        std::iter::once(&module_key)
+            .chain(inheritor_modules)
+            .any(|module| view_ivars.contains_key(&(module.clone(), name.to_string())))
+    };
+    let html_exists = has_template(action_name);
+    let any_template_exists = html_exists || variants.iter().any(|v| has_template(&format!("{action_name}_{v}")));
     let base = if !is_public {
         unwrapped
     } else if defer_implicit_render {
