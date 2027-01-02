@@ -16365,6 +16365,8 @@ fn emit_library_class_decl_inner(
     // Resolve one referenced constant path to the require it needs, or
     // None: no anchor, this file itself, or a body-only ref into
     // `app/models/*` (which the aggregator loads).
+    // Modules holding only classes that this file reads, each opened ahead of the class, with a member's file for the tail.
+    let opened_namespaces: std::cell::RefCell<BTreeMap<String, String>> = Default::default();
     let resolve = |path: &Vec<String>, load_time: bool| -> Option<String> {
         let first = path.first()?;
         // Synthesized siblings (`<Model>Row`, `<Resource>Params`,
@@ -16379,6 +16381,13 @@ fn emit_library_class_decl_inner(
             .map(|(_, a)| a.clone())
             .or_else(|| require_path_for_body_const(path, app, ClassScope::from_slice(require_classes), name))?;
         if !load_time && !load_time_bodies && anchor.starts_with("app/models/") {
+            return None;
+        }
+        // Not required ahead of this class: the module's only class may inherit from it.
+        if let Some(namespace) = namespace_read(path, app, ClassScope::from_slice(require_classes))
+            && namespace_member_file(&namespace, app, ClassScope::from_slice(require_classes), name).as_ref() == Some(&anchor)
+        {
+            opened_namespaces.borrow_mut().insert(namespace, relpath(&out_dir, &anchor));
             return None;
         }
         // A view never requires the aggregator that loads it: views load
@@ -16869,8 +16878,17 @@ fn emit_library_class_decl_inner(
             }
         }
     }
+    let opened_namespaces = opened_namespaces.into_inner();
+    for namespace in opened_namespaces.keys() {
+        // The opening names the superclass of a class around the module.
+        for (end, _) in namespace.match_indices("::") {
+            let parent = outer_class_parent(&namespace[..end], app, classes).and_then(|parent| require_path_for_parent(&parent, app, classes));
+            body_requires.extend(parent.filter(|anchor| *anchor != self_anchor).map(|anchor| relpath(&out_dir, &anchor)));
+        }
+    }
     body_requires.retain(|r| !requires.contains(r));
     requires.extend(body_requires);
+    tail_requires.extend(opened_namespaces.values().cloned());
     tail_requires.retain(|r| !requires.contains(r) && !deferred_requires.contains(r));
     for r in &requires {
         writeln!(s, "require_relative {r:?}").unwrap();
@@ -16923,7 +16941,7 @@ fn emit_library_class_decl_inner(
     // `Opengraph::Fetch::RedirectDeniedError` nests inside the CLASS
     // `Opengraph::Fetch`, and looking up a bare `Fetch` finds nothing
     // ("Fetch is not a module" at load).
-    let outer_header = |i: usize, seg: &str| {
+    let header_within = |segments: &[&str], i: usize, seg: &str| {
         let qualified = segments[..=i].join("::");
         let parent = outer_class_parent(&qualified, app, classes);
         match (is_app_class(&qualified, app, classes), parent) {
@@ -16942,6 +16960,17 @@ fn emit_library_class_decl_inner(
             (false, _) => format!("module {seg}"),
         }
     };
+    let outer_header = |i: usize, seg: &str| header_within(&segments, i, seg);
+    for namespace in opened_namespaces.keys() {
+        let opened: Vec<&str> = namespace.split("::").collect();
+        for (i, seg) in opened.iter().enumerate() {
+            writeln!(s, "{}{}", "  ".repeat(i), header_within(&opened, i, seg)).unwrap();
+        }
+        for i in (0..opened.len()).rev() {
+            writeln!(s, "{}end", "  ".repeat(i)).unwrap();
+        }
+        writeln!(s).unwrap();
+    }
 
     // A file-level `X = Data.define(…)` assigns the class once, inside
     // the namespace of `X`, and the body reopens it. A block would not
@@ -18869,7 +18898,14 @@ fn first_module_bare_named<'a>(target: &str, app: &'a App, classes: ClassScope<'
     in_base.or_else(|| classes.extra.iter().copied().find(|lc| lc.is_module && bare(lc) == target))
 }
 
-/// Whether `name` is a model or a library class of this app.
+/// The module holding only classes that `path` names, without a root marker.
+fn namespace_read(path: &[String], app: &App, classes: ClassScope<'_>) -> Option<String> {
+    let joined = path.join("::");
+    let name = joined.trim_start_matches("::");
+    let declared = is_model_or_library_class(name, app, classes) || is_controller_named(name, app);
+    (!declared && !is_core_class_name(name)).then(|| name.to_string())
+}
+
 /// A file that opens a module holding only classes (`KIT = Press::Forms`): its first class's, no file being the module's own.
 fn namespace_member_file(name: &str, app: &App, classes: ClassScope<'_>, self_name: &str) -> Option<String> {
     let inside = |full: &str| full.strip_prefix(name).is_some_and(|rest| rest.starts_with("::"));
@@ -18885,6 +18921,7 @@ fn namespace_member_file(name: &str, app: &App, classes: ClassScope<'_>, self_na
     (owner != self_name).then(|| super::class_paths::class_anchor(&owner))
 }
 
+/// Whether `name` is a model or a library class of this app.
 fn is_model_or_library_class(name: &str, app: &App, classes: ClassScope<'_>) -> bool {
     is_model_named(name, app) || !library_classes_named(name, app, classes).is_empty()
 }

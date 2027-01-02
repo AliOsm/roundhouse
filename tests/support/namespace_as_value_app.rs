@@ -7,6 +7,8 @@ pub fn app() -> Overlay {
         .write("app/models/press.rb", PRESS)
         .write("app/models/desk.rb", DESK)
         .write("app/models/catalog/entry.rb", ENTRY)
+        .write("app/models/shelf.rb", SHELF)
+        .write("app/models/fittings/boards/plank.rb", PLANK)
         .write(TEST, ANSWERS)
 }
 
@@ -27,6 +29,31 @@ end
 
 const ENTRY: &str =
     "class Catalog::Entry < ApplicationRecord\n  self.table_name = \"articles\"\nend\n";
+
+/// The module's only class inherits from the class that reads the module.
+const SHELF: &str = r##"class Shelf
+  BOARDS = Fittings::Boards
+
+  def plank
+    BOARDS::Plank.new
+  end
+
+  def rows
+    2
+  end
+end
+"##;
+
+const PLANK: &str = r##"module Fittings
+  module Boards
+    class Plank < Shelf
+      def rows
+        super + 1
+      end
+    end
+  end
+end
+"##;
 
 const DESK: &str = r##"class Desk
   KIT = Press::Forms
@@ -57,6 +84,12 @@ class DeskTest < ActiveSupport::TestCase
     assert_equal "Press::Forms", Desk::KIT.name
     assert_equal "Press::Forms", Desk.kit.name
     assert_equal "Catalog", Desk::LIST.name
+  end
+
+  test "a class of the module inherits from the class that reads it" do
+    assert_equal "Fittings::Boards", Shelf::BOARDS.name
+    assert_equal 3, Shelf.new.plank.rows
+    assert_equal 3, Fittings::Boards::Plank.new.rows
   end
 end
 "##;
