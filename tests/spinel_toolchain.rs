@@ -268,6 +268,8 @@ mod class_param_or_assign;
 mod source_gem_forms_app;
 #[path = "spinel_toolchain/source_gem_forms.rs"]
 mod source_gem_forms;
+#[path = "spinel_toolchain/block_break.rs"]
+mod block_break;
 #[path = "spinel_toolchain/addressable.rs"]
 mod addressable;
 #[path = "support/surfguard_app.rs"]

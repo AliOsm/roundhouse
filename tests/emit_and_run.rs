@@ -23336,6 +23336,8 @@ mod load_calls;
 mod source_gem_forms_app;
 #[path = "emit_and_run/source_gem_forms.rs"]
 mod source_gem_forms;
+#[path = "emit_and_run/block_break.rs"]
+mod block_break;
 #[path = "emit_and_run/addressable.rs"]
 mod addressable;
 #[path = "support/jwt_gem.rs"]

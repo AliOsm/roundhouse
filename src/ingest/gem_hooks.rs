@@ -97,6 +97,12 @@ const RESPELLED: &[(&str, &[(&str, &str)])] = &[
             "\n\n\n\n\n\n\n",
         ),
     ]),
+    // Spinel refuses a `send` of a built name, and a `to_enum` of another method with arguments, in a tree that keeps them.
+    ("chunky_png/chunk.rb", &[
+        ("ChunkyPNG::Canvas.send(decode_method_name, c)", "case bit_depth when 16 then ChunkyPNG::Canvas.send(:decode_png_resample_16bit_value, c) when 8 then ChunkyPNG::Canvas.send(:decode_png_resample_8bit_value, c) when 4 then ChunkyPNG::Canvas.send(:decode_png_resample_4bit_value, c) when 2 then ChunkyPNG::Canvas.send(:decode_png_resample_2bit_value, c) when 1 then ChunkyPNG::Canvas.send(:decode_png_resample_1bit_value, c) else raise(NoMethodError, \"undefined method 'decode_png_resample_#{bit_depth}bit_value' for class ChunkyPNG::Canvas\") end"),
+        ("ChunkyPNG::Canvas.send(:\"decode_png_resample_#{bit_depth}bit_value\", content.unpack(\"n\")[0])", "case bit_depth when 16 then ChunkyPNG::Canvas.send(:decode_png_resample_16bit_value, content.unpack(\"n\")[0]) when 8 then ChunkyPNG::Canvas.send(:decode_png_resample_8bit_value, content.unpack(\"n\")[0]) when 4 then ChunkyPNG::Canvas.send(:decode_png_resample_4bit_value, content.unpack(\"n\")[0]) when 2 then ChunkyPNG::Canvas.send(:decode_png_resample_2bit_value, content.unpack(\"n\")[0]) when 1 then ChunkyPNG::Canvas.send(:decode_png_resample_1bit_value, content.unpack(\"n\")[0]) else raise(NoMethodError, \"undefined method 'decode_png_resample_#{bit_depth}bit_value' for class ChunkyPNG::Canvas\") end"),
+    ]),
+    ("chunky_png/vector.rb", &[("to_enum(:each_edge, close)", "Enumerator.new { |y| each_edge(close) { |a, b| y.yield(a, b) } }")]),
     // matz/spinel#22085: a bare `include?(M)` is refused beside a class with an `include?` of its own. Delete once the pin has it.
     ("liquid/drop.rb", &[("if include?(Enumerable)", "if ancestors.include?(Enumerable)")]),
     // The bounds of a 64-bit Integer, written without the one past them that Spinel's has not.
