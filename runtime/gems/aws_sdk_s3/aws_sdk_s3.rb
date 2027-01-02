@@ -1,12 +1,13 @@
 # frozen_string_literal: true
+require "digest"
 require "net/http"
 require "stringio"
 require "time"
 require "uri"
 require_relative "signer"
-# The aws-sdk-s3 gem (1.x) for what an app asks of a bucket: put, get, head, delete, copy and list an object, and its
-# plain and presigned URLs, through `Aws::S3::Client`, `Resource`, `Bucket` and `Object`. Shipped only for an app that
-# names them. Any other operation of the gem is reported at compile time.
+# The aws-sdk-s3 gem (1.x) for what an app asks of a bucket: put, get, head, delete, batch-delete, copy and list objects,
+# and their plain and presigned URLs, through `Aws::S3::Client`, `Resource`, `Bucket`, `Object` and `Presigner`. Shipped
+# only for an app that names them. Any other operation of the gem is reported at compile time.
 module Aws
   module Errors
     class ServiceError < StandardError
@@ -154,6 +155,37 @@ module Aws
       end
     end
 
+    class DeletedObject
+      attr_reader :key, :version_id, :delete_marker, :delete_marker_version_id
+
+      def initialize(key, version_id, delete_marker, delete_marker_version_id)
+        @key = key
+        @version_id = version_id
+        @delete_marker = delete_marker
+        @delete_marker_version_id = delete_marker_version_id
+      end
+    end
+
+    class DeleteError
+      attr_reader :key, :version_id, :code, :message
+
+      def initialize(key, version_id, code, message)
+        @key = key
+        @version_id = version_id
+        @code = code
+        @message = message
+      end
+    end
+
+    class DeleteOutput
+      attr_reader :deleted, :errors
+
+      def initialize(deleted, errors)
+        @deleted = deleted
+        @errors = errors
+      end
+    end
+
     class Client
       # Each option that is a header of its own.
       HEADERS = {
@@ -171,6 +203,9 @@ module Aws
       PLACE = [:bucket, :key]
       WRITE = PLACE + [:metadata] + HEADERS.keys
       LIST = [:bucket, :prefix, :delimiter, :max_keys, :start_after, :continuation_token]
+      DELETE_BATCH = [:bucket, :delete]
+      DELETE_SPEC = [:objects, :quiet]
+      DELETE_OBJECT = [:key, :version_id]
       ANSWER = [:response_cache_control, :response_content_disposition, :response_content_encoding, :response_content_language, :response_content_type, :response_expires]
       SIGN = ANSWER + HEADERS.keys + [:expires_in]
 
@@ -249,6 +284,58 @@ module Aws
         _call("DELETE", options, "", {}, "")
       end
 
+      def delete_objects(options)
+        Client.check("delete_objects", options, DELETE_BATCH)
+        Client.required(options, [:bucket, :delete])
+        spec = options[:delete]
+        raise ArgumentError, "expected params[:delete] to be a Hash, got #{spec.class}" unless spec.is_a?(Hash)
+        Client.check("delete_objects (delete:)", spec, DELETE_SPEC)
+        objects = spec[:objects]
+        raise ArgumentError, "missing required parameter params[:delete][:objects]" if objects.nil?
+        raise ArgumentError, "expected params[:delete][:objects] to be an Array, got #{objects.class}" unless objects.is_a?(Array)
+        parts = ["<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"]
+        objects.each_with_index do |entry, i|
+          raise ArgumentError, "expected params[:delete][:objects][#{i}] to be a Hash, got #{entry.class}" unless entry.is_a?(Hash)
+          Client.check("delete_objects (delete: objects:)", entry, DELETE_OBJECT)
+          raise ArgumentError, "missing required parameter params[:delete][:objects][#{i}][:key]" if entry[:key].nil?
+          raise ArgumentError, ":key must not be blank" if entry[:key].to_s == ""
+          parts << "<Object><Key>#{Client.escape_xml(entry[:key])}</Key>"
+          parts << "<VersionId>#{Client.escape_xml(entry[:version_id])}</VersionId>" unless entry[:version_id].nil?
+          parts << "</Object>"
+        end
+        unless spec[:quiet].nil?
+          raise ArgumentError, "expected params[:delete][:quiet] to be a Boolean, got #{spec[:quiet].class}" unless spec[:quiet] == true || spec[:quiet] == false
+          parts << "<Quiet>#{spec[:quiet] ? "true" : "false"}</Quiet>"
+        end
+        parts << "</Delete>"
+        xml = parts.join
+        headers = { "content-type" => "application/xml", "content-md5" => Digest::MD5.base64digest(xml) }
+        said = _call("POST", { bucket: options[:bucket], key: "" }, "delete", headers, xml).body.read.to_s
+        deleted = said.scan(%r{<Deleted>.*?</Deleted>}m).map do |one|
+          one = one.to_s
+          version = Client.tag(one, "VersionId")
+          marker = Client.tag(one, "DeleteMarker")
+          marker_version = Client.tag(one, "DeleteMarkerVersionId")
+          DeletedObject.new(
+            Client.tag(one, "Key"),
+            version == "" ? nil : version,
+            marker == "" ? nil : marker == "true",
+            marker_version == "" ? nil : marker_version
+          )
+        end
+        errors = said.scan(%r{<Error>.*?</Error>}m).map do |one|
+          one = one.to_s
+          version = Client.tag(one, "VersionId")
+          DeleteError.new(
+            Client.tag(one, "Key"),
+            version == "" ? nil : version,
+            Client.tag(one, "Code"),
+            Client.tag(one, "Message")
+          )
+        end
+        DeleteOutput.new(deleted, errors)
+      end
+
       def copy_object(options)
         Client.check("copy_object", options, WRITE + [:copy_source])
         Client.required(options, PLACE + [:copy_source])
@@ -285,6 +372,7 @@ module Aws
       end
 
       NAMED = { "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'", "amp" => "&" }
+      XML_ESCAPED = { "&" => "&amp;", "<" => "&lt;", ">" => "&gt;", "\"" => "&quot;", "'" => "&apos;", "\r" => "&#xD;" }
 
       # In one pass: what a reference stands for is not read again.
       def self.unescape(text)
@@ -298,6 +386,10 @@ module Aws
             NAMED.fetch(name, reference)
           end
         end
+      end
+
+      def self.escape_xml(text)
+        text.to_s.gsub(/[&<>"'\r]/) { |ch| XML_ESCAPED.fetch(ch, ch) }
       end
 
       def url_of(bucket, key)
@@ -390,9 +482,11 @@ module Aws
         while true
           response = _send(http_method, options, query, headers, body)
           status = response.code.to_i
+          text = response.body.to_s
           # A copy that fails once under way has answered 200 by then, and an answer cut short tells nothing.
           in_xml = headers.key?("x-amz-copy-source") || query.include?("list-type=2")
-          status = 500 if status == 200 && in_xml && (response.body.to_s.include?("<Error>") || !response.body.to_s.match?(/<\w/))
+          truncated_delete = query == "delete" && !text.include?("</DeleteResult>") && !text.match?(%r{<DeleteResult\b[^>]*/>})
+          status = 500 if status == 200 && ((in_xml && (text.include?("<Error>") || !text.match?(/<\w/))) || truncated_delete)
           break if status < 500 || attempt >= ATTEMPTS
           sleep(rand * (2**(attempt - 1)))
           attempt += 1
@@ -420,6 +514,7 @@ module Aws
         target = query == "" ? path : "#{path}?#{query}"
         request = case http_method
                   when "PUT" then Net::HTTP::Put.new(target)
+                  when "POST" then Net::HTTP::Post.new(target)
                   when "HEAD" then Net::HTTP::Head.new(target)
                   when "DELETE" then Net::HTTP::Delete.new(target)
                   else Net::HTTP::Get.new(target)
@@ -427,9 +522,9 @@ module Aws
         signed.each { |name, value| request[name] = value }
         # Net::HTTP would ask for a compressed answer, and hide its length.
         request["accept-encoding"] = "identity"
-        if http_method == "PUT" && body.is_a?(String)
+        if (http_method == "PUT" || http_method == "POST") && body.is_a?(String)
           request.body = body
-        elsif http_method == "PUT"
+        elsif http_method == "PUT" || http_method == "POST"
           body.rewind
           request["content-length"] = body.size.to_s
           request.body_stream = body

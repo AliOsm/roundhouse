@@ -84,6 +84,28 @@ module Aws
       def initialize: (Array[Aws::S3::Listed] contents, Integer? key_count, bool is_truncated, String? next_continuation_token) -> void
     end
 
+    class DeletedObject
+      def key: () -> String
+      def version_id: () -> String?
+      def delete_marker: () -> bool?
+      def delete_marker_version_id: () -> String?
+      def initialize: (String key, String? version_id, bool? delete_marker, String? delete_marker_version_id) -> void
+    end
+
+    class DeleteError
+      def key: () -> String
+      def version_id: () -> String?
+      def code: () -> String
+      def message: () -> String
+      def initialize: (String key, String? version_id, String code, String message) -> void
+    end
+
+    class DeleteOutput
+      def deleted: () -> Array[Aws::S3::DeletedObject]
+      def errors: () -> Array[Aws::S3::DeleteError]
+      def initialize: (Array[Aws::S3::DeletedObject] deleted, Array[Aws::S3::DeleteError] errors) -> void
+    end
+
     class Client
       HEADERS: Hash[Symbol, String]
       ATTEMPTS: Integer
@@ -91,6 +113,9 @@ module Aws
       PLACE: Array[Symbol]
       WRITE: Array[Symbol]
       LIST: Array[Symbol]
+      DELETE_BATCH: Array[Symbol]
+      DELETE_SPEC: Array[Symbol]
+      DELETE_OBJECT: Array[Symbol]
       ANSWER: Array[Symbol]
       SIGN: Array[Symbol]
 
@@ -101,13 +126,16 @@ module Aws
       def get_object: (Hash[Symbol, untyped] options) -> Aws::S3::Output
       def head_object: (Hash[Symbol, untyped] options) -> Aws::S3::Output
       def delete_object: (Hash[Symbol, untyped] options) -> Aws::S3::Output
+      def delete_objects: (Hash[Symbol, untyped] options) -> Aws::S3::DeleteOutput
       def copy_object: (Hash[Symbol, untyped] options) -> Aws::S3::CopyOutput
       def list_objects_v2: (Hash[Symbol, untyped] options) -> Aws::S3::ListOutput
       NAMED: Hash[String, String]
+      XML_ESCAPED: Hash[String, String]
       def self.required: (Hash[Symbol, untyped] options, Array[Symbol] names) -> void
       def self.named: (Symbol option, untyped value) -> String
       def self.of: (Hash[Symbol, untyped] options) -> Aws::S3::Client
       def self.unescape: (String text) -> String
+      def self.escape_xml: (untyped text) -> String
       def self.tag: (String xml, String name) -> String
       def url_of: (untyped bucket, untyped key) -> String
       def presigned: (String http_method, untyped bucket, untyped key, Hash[Symbol, untyped] options) -> String

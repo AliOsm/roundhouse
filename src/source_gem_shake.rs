@@ -12,7 +12,8 @@
 //! - a class is reached when a reached body names it (a constant), or it
 //!   is the parent, an included module or an enclosing namespace of a
 //!   reached class, or a subclass of a reached class whose `inherited`
-//!   hook hears of it as it loads;
+//!   hook hears of it as it loads, or a class that registers itself with
+//!   a reached one (`Gems::registered_with`);
 //! - a call reaches the method the receiver's class answers it with: the
 //!   named class's class method for `Const.m`, the receiver's type for a
 //!   typed receiver, and `self`'s class and its reached descendants for a
@@ -358,6 +359,14 @@ fn mounted(app: &App, file: FileId) -> bool {
             .iter()
             .any(|gem| lock.version_of(gem).is_some_and(|v| crate::ingest::source_gems::file_of(path, gem, v)))
     })
+}
+
+/// The classes a gem compiled from its source writes.
+pub(crate) fn classes_from_source(app: &App) -> crate::det::HashSet<crate::ident::ClassId> {
+    if app.auto_source_gems.is_empty() {
+        return Default::default();
+    }
+    app.library_classes.iter().filter(|c| file_of_class(c).is_some_and(|f| mounted(app, f))).map(|c| c.name.clone()).collect()
 }
 
 /// The file `c` is written in: a class records no span of its own, so the first real file among its parts says.
@@ -1305,9 +1314,56 @@ impl<'a> Gems<'a> {
             .collect()
     }
 
+    /// The classes each class or module hears of as they load: one whose body hands itself or an instance to a method it has
+    /// from there (jwt's `register_algorithm(new("HS256", …))`), or to that class's own (`Registry.add(self)`).
+    fn registered_with(&self) -> HashMap<String, Vec<String>> {
+        let itself = |e: &Expr| match &*e.node {
+            ExprNode::SelfRef => true,
+            ExprNode::Send { recv, method, .. } => method.as_str() == "new" && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)),
+            _ => false,
+        };
+        // Not the statement alone: jwt's Ecdsa registers one of each curve in an `each_value` block.
+        fn walk<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+            out.push(e);
+            e.node.for_each_child(&mut |child| walk(child, out));
+        }
+        let mut out: HashMap<String, Vec<String>> = HashMap::default();
+        for (name, entries) in &self.entries {
+            if self.unloadable.contains(name) {
+                continue;
+            }
+            let mut ran = Vec::new();
+            entries.iter().flat_map(|c| c.calls()).for_each(|call| walk(call, &mut ran));
+            for call in ran {
+                let ExprNode::Send { recv, args, .. } = &*call.node else { continue };
+                if !args.iter().any(itself) {
+                    continue;
+                }
+                let with: Vec<String> = match recv.as_ref().map(|r| &*r.node) {
+                    None | Some(ExprNode::SelfRef) => self.ancestors(name).iter().filter(|a| *a != name && self.names.contains(*a)).cloned().collect(),
+                    Some(ExprNode::Const { path }) => {
+                        let written = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
+                        // (`::Registry` is the top level's, whatever the class is nested in)
+                        let rooted = path.first().is_some_and(|p| p.as_str().is_empty());
+                        self.resolve((!rooted).then_some(name.as_str()), &written).into_iter().collect()
+                    }
+                    _ => continue,
+                };
+                for w in with {
+                    let heard = out.entry(w).or_default();
+                    if !heard.contains(name) {
+                        heard.push(name.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn reach(&self, app: &App) -> Reached {
         let mut walk = Walk {
             gems: self,
+            registered: self.registered_with(),
             classes: HashSet::default(),
             methods: HashSet::default(),
             calls: HashSet::default(),
@@ -1407,6 +1463,8 @@ impl<'a> Gems<'a> {
 /// two comes second.
 struct Walk<'g, 'a> {
     gems: &'g Gems<'a>,
+    /// [`Gems::registered_with`].
+    registered: HashMap<String, Vec<String>>,
     classes: HashSet<String>,
     methods: HashSet<MethodKey>,
     calls: HashSet<Call>,
@@ -1474,6 +1532,9 @@ impl Walk<'_, '_> {
                 for heir in heirs {
                     self.class(heir);
                 }
+            }
+            for one in self.registered.get(&c).cloned().unwrap_or_default() {
+                self.class(one);
             }
             self.new_classes.push(c);
         }
@@ -2175,6 +2236,68 @@ fn bind_locals(e: &Expr, gems: Option<&Gems<'_>>, context: Option<(&str, bool, &
     e.node.for_each_child(&mut |child| bind_locals(child, gems, context, locals));
 }
 
+/// What a call on `recv` may run on: the class it is of, and the other builtin classes a union receiver may be of
+/// (`length[:dur]` of an Integer, String or bool).
+fn receiver_targets(recv: Option<&Expr>, s: &Scan<'_>) -> (Target, Vec<Target>) {
+    let mut also: Vec<Target> = Vec::new();
+    let target = match recv {
+        None => s.context.map_or(Target::Any, |(c, side, _)| Target::Virtual(c.to_string(), side)),
+        Some(r) => match &*r.node {
+            ExprNode::SelfRef => s.context.map_or(Target::Any, |(c, side, _)| Target::Virtual(c.to_string(), side)),
+            ExprNode::Const { path } => {
+                let name = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
+                Target::Virtual(format!("\u{0}{}\u{0}{name}", s.context.map_or("", |c| c.0)), true)
+            }
+            // `self.class.m` in an instance method: the class side of self's class (rack-attack's `self.class.default_store`).
+            ExprNode::Send { recv: inner, method: m, args: a, .. }
+                if m.as_str() == "class" && a.is_empty() && inner.as_ref().is_none_or(|i| matches!(&*i.node, ExprNode::SelfRef)) =>
+            {
+                s.context.map_or(Target::Any, |(c, side, _)| if side { Target::Any } else { Target::Virtual(c.to_string(), true) })
+            }
+            _ => match r.ty.as_ref().map(Ty::peel_nilable) {
+                // A class value's class: its class methods.
+                Some(Ty::Class { id, args }) if id.0.as_str() == "Class" => match args.first() {
+                    Some(Ty::Class { id, .. }) => Target::Virtual(id.0.to_string(), true),
+                    _ => Target::Any,
+                },
+                Some(Ty::Class { id, .. }) => Target::Virtual(id.0.to_string(), false),
+                // Not any receiver: a builtin's methods are its own, and only a gem reopening that class could answer.
+                Some(Ty::Array { .. } | Ty::Tuple { .. }) => Target::Virtual("Array".to_string(), false),
+                Some(Ty::Hash { .. } | Ty::Record { .. }) => Target::Virtual("Hash".to_string(), false),
+                Some(Ty::Str) => Target::Virtual("String".to_string(), false),
+                Some(Ty::Sym) => Target::Virtual("Symbol".to_string(), false),
+                Some(Ty::Int) => Target::Virtual("Integer".to_string(), false),
+                Some(Ty::Union { variants }) => match builtin_targets(variants) {
+                    Some(mut all) => {
+                        let first = all.remove(0);
+                        also = all;
+                        first
+                    }
+                    None => Target::Any,
+                },
+                _ => Target::Any,
+            },
+        },
+    };
+    (target, also)
+}
+
+/// The methods an assignment to `target` calls: its writer, and its reader too where `read` (`self[:kid] ||= …`).
+fn scan_write(target: &crate::expr::LValue, read: bool, s: &mut Scan<'_>) {
+    let (recv, name) = match target {
+        crate::expr::LValue::Attr { recv, name } => (recv, name.as_str()),
+        crate::expr::LValue::Index { recv, .. } => (recv, "[]"),
+        _ => return,
+    };
+    let (on, also) = receiver_targets(Some(recv), s);
+    for t in std::iter::once(on).chain(also) {
+        if read {
+            s.calls.push((t.clone(), name.to_string()));
+        }
+        s.calls.push((t, format!("{name}=")));
+    }
+}
+
 fn scan(e: &Expr, s: &mut Scan<'_>) {
     match &*e.node {
         ExprNode::Const { path } => {
@@ -2204,48 +2327,8 @@ fn scan(e: &Expr, s: &mut Scan<'_>) {
             }
         }
         ExprNode::Send { recv, method, args, block, .. } => {
-            // The other builtin classes a union receiver may be of (`length[:dur]` of an Integer, String or bool).
-            let mut also: Vec<Target> = Vec::new();
             s.note_described(recv.as_ref(), method.as_str(), args);
-            let target = match recv {
-                None => s.context.map_or(Target::Any, |(c, side, _)| Target::Virtual(c.to_string(), side)),
-                Some(r) => match &*r.node {
-                    ExprNode::SelfRef => s.context.map_or(Target::Any, |(c, side, _)| Target::Virtual(c.to_string(), side)),
-                    ExprNode::Const { path } => {
-                        let name = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
-                        Target::Virtual(format!("\u{0}{}\u{0}{name}", s.context.map_or("", |c| c.0)), true)
-                    }
-                    // `self.class.m` in an instance method: the class side of self's class (rack-attack's `self.class.default_store`).
-                    ExprNode::Send { recv: inner, method: m, args: a, .. }
-                        if m.as_str() == "class" && a.is_empty() && inner.as_ref().is_none_or(|i| matches!(&*i.node, ExprNode::SelfRef)) =>
-                    {
-                        s.context.map_or(Target::Any, |(c, side, _)| if side { Target::Any } else { Target::Virtual(c.to_string(), true) })
-                    }
-                    _ => match r.ty.as_ref().map(Ty::peel_nilable) {
-                        // A class value's class: its class methods.
-                        Some(Ty::Class { id, args }) if id.0.as_str() == "Class" => match args.first() {
-                            Some(Ty::Class { id, .. }) => Target::Virtual(id.0.to_string(), true),
-                            _ => Target::Any,
-                        },
-                        Some(Ty::Class { id, .. }) => Target::Virtual(id.0.to_string(), false),
-                        // Not any receiver: a builtin's methods are its own, and only a gem reopening that class could answer.
-                        Some(Ty::Array { .. } | Ty::Tuple { .. }) => Target::Virtual("Array".to_string(), false),
-                        Some(Ty::Hash { .. } | Ty::Record { .. }) => Target::Virtual("Hash".to_string(), false),
-                        Some(Ty::Str) => Target::Virtual("String".to_string(), false),
-                        Some(Ty::Sym) => Target::Virtual("Symbol".to_string(), false),
-                        Some(Ty::Int) => Target::Virtual("Integer".to_string(), false),
-                        Some(Ty::Union { variants }) => match builtin_targets(variants) {
-                            Some(mut all) => {
-                                let first = all.remove(0);
-                                also = all;
-                                first
-                            }
-                            None => Target::Any,
-                        },
-                        _ => Target::Any,
-                    },
-                },
-            };
+            let (target, also) = receiver_targets(recv.as_ref(), s);
             let by_name = matches!(method.as_str(), "send" | "public_send" | "__send__" | "method" | "public_method" | "respond_to?" | "instance_method");
             s.calls.push((target.clone(), method.as_str().to_string()));
             for t in &also {
@@ -2332,6 +2415,9 @@ fn scan(e: &Expr, s: &mut Scan<'_>) {
                 _ => {}
             }
         }
+        ExprNode::Assign { target, .. } => scan_write(target, false, s),
+        ExprNode::OpAssign { target, .. } => scan_write(target, true, s),
+        ExprNode::MultiAssign { targets, .. } => targets.iter().for_each(|t| scan_write(t, false, s)),
         // `method(:name)` / `recv.method(:name)`: ingest's bound-method reference, a call by name later.
         ExprNode::MethodRef { recv, name } => {
             let target = match recv {
@@ -2381,6 +2467,7 @@ mod tests {
                 c.methods().any(|m| m.name.as_str() == method && (m.receiver == MethodReceiver::Class) == class_side)
             })
         };
+        let registered = gems.registered_with();
         let (mut calls, mut consts, live) = gems.roots(app);
         let mut live_classes: HashSet<String> = live.into_iter().collect();
         let mut live_methods: HashSet<MethodKey> = HashSet::default();
@@ -2405,6 +2492,7 @@ mod tests {
                     if defines(c, true, "inherited") {
                         more.extend(gem_names.iter().filter(|d| *d != c && ancestors(d).contains(c)).cloned());
                     }
+                    more.extend(registered.get(c).into_iter().flatten().cloned());
                     let mut outer = c.as_str();
                     while let Some((o, _)) = outer.rsplit_once("::") {
                         if known(o) {
@@ -2886,6 +2974,50 @@ mod tests {
         }
         for (owner, class_side, name) in [("Chime::Soft", false, "tone"), ("Chime::Loud", true, "setting")] {
             assert!(!reached.methods.contains(&method(owner, class_side, name)), "{owner} {name}: {reached:#?}");
+        }
+    }
+
+    #[test]
+    fn an_assignment_reaches_the_writer_and_reader_it_calls() {
+        let app = spinel_app(
+            &[("slots (1.0)", &[])],
+            &[(
+                "slots-1.0/lib/slots.rb",
+                "module Slots\n  class Key\n    def initialize(held)\n      @held = held\n      self[:kid] ||= 1\n      self.uses += 1\n      self.first, self.last = 1, 2\n    end\n\n    def [](name)\n      @held[name]\n    end\n\n    def []=(name, value)\n      @held[name] = value\n    end\n\n    def uses\n      @uses || 0\n    end\n\n    def uses=(n)\n      @uses = n\n    end\n\n    def first=(n)\n      @first = n\n    end\n\n    def last=(n)\n      @last = n\n    end\n\n    def spare=(n)\n      @spare = n\n    end\n  end\nend\n",
+            )],
+            &[(
+                "app/models/article.rb",
+                "class Article < ApplicationRecord\n",
+                "class Article < ApplicationRecord\n  def slot\n    Slots::Key.new({})\n  end\n\n",
+            )],
+        );
+        let reached = reached(&app);
+        for name in ["[]", "[]=", "uses", "uses=", "first=", "last="] {
+            assert!(reached.methods.contains(&method("Slots::Key", false, name)), "{name}: {reached:#?}");
+        }
+        assert!(!reached.methods.contains(&method("Slots::Key", false, "spare=")), "{reached:#?}");
+    }
+
+    #[test]
+    fn a_class_that_registers_itself_is_reached_with_what_it_registers_with() {
+        let app = spinel_app(
+            &[("signs (1.0)", &[])],
+            &[(
+                "signs-1.0/lib/signs.rb",
+                "module Signs\n  def self.add(one)\n    (@all ||= []) << one\n  end\n\n  def self.all\n    @all\n  end\n\n  class Base\n    def self.register(one)\n      Signs.add(one)\n    end\n  end\n\n  class Other\n    def self.register(one)\n      one\n    end\n  end\n\n  class Hmac < Base\n    def sign\n      1\n    end\n    register(new)\n  end\n\n  class Rsa\n    def sign\n      2\n    end\n    [1, 2].each do |n|\n      Signs.add(self)\n    end\n  end\n\n  class Plain < Base\n    def sign\n      3\n    end\n  end\n\n  class Far < Other\n    def sign\n      4\n    end\n    register(new)\n  end\nend\n",
+            )],
+            &[(
+                "app/models/article.rb",
+                "class Article < ApplicationRecord\n",
+                "class Article < ApplicationRecord\n  def signs\n    Signs::Base\n    Signs.all.map { |one| one.sign }\n  end\n\n",
+            )],
+        );
+        let reached = reached(&app);
+        for name in ["Signs::Hmac", "Signs::Rsa"] {
+            assert!(reached.methods.contains(&method(name, false, "sign")), "{name}: {reached:#?}");
+        }
+        for name in ["Signs::Plain", "Signs::Far"] {
+            assert!(!reached.classes.contains(name), "{name}: {reached:#?}");
         }
     }
 

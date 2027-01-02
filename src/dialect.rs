@@ -162,6 +162,10 @@ pub struct Model {
     /// before 7.1, or it sets `active_record.run_after_transaction_callbacks_in_order_defined = false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub commit_callbacks_reversed: bool,
+    /// This model runs an `after_initialize` callback of an abstract class above it, or one it gives a lambda. Stamped by
+    /// `lower::model_to_library::schema::mark_after_initialize`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runs_after_initialize: bool,
     /// The classes the app keeps quiet with `suppressing_turbo_broadcasts`, stamped after analysis by
     /// `lower::broadcast_calls::suppress`; the lowering of a broadcast asks before it sends for one of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

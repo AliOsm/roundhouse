@@ -9,6 +9,11 @@ use crate::ident::{ClassId, Symbol};
 use crate::ty::Ty;
 
 pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
+    register_beside(classes, &Default::default());
+}
+
+/// [`register`], for an app that compiles `gem_classes` from their gems' source.
+pub(in crate::analyze) fn register_beside(classes: &mut HashMap<ClassId, ClassInfo>, gem_classes: &crate::det::HashSet<ClassId>) {
     // Rails singleton — `Rails.application` / `Rails.logger` /
     // `Rails.cache` / `Rails.env` / `Rails.root` are pervasive
     // call shapes in real Rails code. Each maps to a runtime
@@ -1410,6 +1415,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("Psych::AnchorNotDefined", "Psych::BadAlias"),
         // `rescue WeakRef::RefError` around a read of a collected referent.
         ("WeakRef::RefError", "StandardError"),
+        // `open-uri` exception hierarchy (`require "open-uri"` on the Ruby family;
+        // unavailable on Spinel and strict targets).
+        ("OpenURI::HTTPError", "StandardError"),
+        ("OpenURI::HTTPRedirect", "OpenURI::HTTPError"),
+        ("OpenURI::TooManyRedirects", "OpenURI::HTTPError"),
         // (parented: a bare `rescue` must not catch these as it catches a StandardError)
         ("ScriptError", "Exception"),
         ("SyntaxError", "ScriptError"),
@@ -1488,11 +1498,16 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     }
     register_stdlib_class(classes, "SystemExit", &[], &[("status", Ty::Int), ("success?", Ty::Bool)]);
     register_stdlib_class(classes, "SignalException", &[], &[("signo", Ty::Int), ("signm", Ty::Str)]);
+    register_stdlib_class(classes, "OpenURI::HTTPError", &[], &[("io", Ty::Untyped)]);
+    register_stdlib_class(classes, "OpenURI::HTTPRedirect", &[], &[("io", Ty::Untyped), ("uri", Ty::Untyped)]);
+    register_stdlib_class(classes, "OpenURI::TooManyRedirects", &[], &[("io", Ty::Untyped)]);
     // ECError aliases PKeyError; source may reopen either spelling with different returns.
     let gradual_errors: Vec<_> = exception_surface.iter().map(|(name, _)| (*name, Ty::Untyped)).collect();
     for (exc, parent) in [
         ("OpenSSL::PKey::PKeyError", "OpenSSL::OpenSSLError"),
         ("OpenSSL::PKey::ECError", "OpenSSL::PKey::PKeyError"),
+        ("OpenSSL::PKey::EC::Point::Error", "OpenSSL::OpenSSLError"),
+        ("OpenSSL::HMACError", "OpenSSL::OpenSSLError"),
         ("OpenSSL::Digest::DigestError", "OpenSSL::OpenSSLError"),
         ("OpenSSL::KDF::KDFError", "OpenSSL::OpenSSLError"),
         ("OpenSSL::Cipher::CipherError", "OpenSSL::OpenSSLError"),
@@ -2543,6 +2558,13 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("dsa_sign_asn1", Ty::Str), ("dsa_verify_asn1", Ty::Bool),
     ]);
     register_stdlib_class(classes, "OpenSSL::PKey::EC::Group", &[], &[("curve_name", Ty::Str)]);
+    // The names spinel's openssl package has, as jwt builds a key or a signature from them; their methods are not modeled.
+    for name in [
+        "OpenSSL::ASN1::Sequence", "OpenSSL::ASN1::Integer", "OpenSSL::ASN1::ObjectId", "OpenSSL::ASN1::BitString",
+        "OpenSSL::ASN1::OctetString", "OpenSSL::ASN1::UTF8String", "OpenSSL::PKey::EC::Point", "OpenSSL::X509::Store",
+    ] {
+        register_stdlib_class(classes, name, &[], &[]);
+    }
     // `OpenSSL::HMAC.digest(OpenSSL::Digest.new("sha1"), key, data)`: rotp's one-time codes.
     for name in ["OpenSSL::Digest", "OpenSSL::Digest::SHA1", "OpenSSL::Digest::SHA256", "OpenSSL::Digest::SHA384", "OpenSSL::Digest::SHA512", "OpenSSL::Digest::MD5"] {
         let digest = Ty::Class { id: ClassId(Symbol::from(name)), args: vec![].into() };
@@ -2810,6 +2832,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // Registered like the stdlib singletons — `or_insert`, so a
     // user class of the same name still wins.
     for gem in crate::catalog::GEM_CATALOG {
+        // Not over a class compiled from its source: `or_insert` yields only to the class's own methods, not its modules'.
+        if gem_classes.contains(&ClassId(Symbol::from(gem.name))) {
+            continue;
+        }
         let class_methods: Vec<(&str, Ty)> =
             gem.class_methods.iter().map(|(n, k)| (*n, k.to_ty())).collect();
         let instance_methods: Vec<(&str, Ty)> =

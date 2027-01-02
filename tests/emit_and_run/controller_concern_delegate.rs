@@ -35,3 +35,78 @@ fn a_controllers_delegate_takes_what_its_target_does() {
         .run_test("test/controllers/articles_controller_test.rb")
         .assert_passes();
 }
+
+/// Called in no one shape, the declaration was dropped and the call raised NoMethodError, with nothing reported.
+#[test]
+fn a_controllers_delegate_is_called_in_every_shape() {
+    super::controller_delegate_shapes_app::app()
+        .run_test("test/controllers/articles_controller_test.rb")
+        .assert_passes();
+}
+
+/// A plain class's went missing from the Spinel tree alone: Ruby's ran the declaration.
+#[test]
+fn a_classs_delegate_is_called_in_every_shape() {
+    let run = super::controller_delegate_shapes_app::class_app().run_ruby(super::controller_delegate_shapes_app::SCRIPT);
+    run.assert_passes();
+    let (tree, errors) = super::controller_delegate_shapes_app::class_app().emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let shelf = std::fs::read_to_string(tree.join("app/models/card_shelf.rb")).expect("class");
+    assert!(shelf.contains("def label(*__args"), "{shelf}");
+}
+
+/// The `def` below the declaration replaces the forwarder, as the later definition does in Ruby.
+#[test]
+fn a_controllers_def_below_its_delegate_wins() {
+    super::controller_delegate_shapes_app::app()
+        .edit(
+            "app/controllers/articles_controller.rb",
+            "  def printer = CardPrinter.new\n",
+            "  def printer = CardPrinter.new\n\n  def label(size = 3)\n    \"own \" + size.to_s\n  end\n",
+        )
+        .edit("test/controllers/articles_controller_test.rb", "card 3, card 4", "own 3, own 4")
+        .run_test("test/controllers/articles_controller_test.rb")
+        .assert_passes();
+}
+
+/// A concern's `included` delegate runs at the `include`: a `def` below it wins, one above it is replaced.
+#[test]
+fn a_controllers_def_wins_over_an_included_delegate_only_from_below() {
+    let own = "  def label(size = 3)\n    \"own \" + size.to_s\n  end\n";
+    for (body, want) in [(format!("  include CardPrinting\n\n{own}"), "own 3, own 4"), (format!("{own}\n  include CardPrinting\n"), "card 3, card 4")] {
+        super::controller_delegate_shapes_app::app()
+            .write(
+                "app/controllers/concerns/card_printing.rb",
+                "module CardPrinting\n  extend ActiveSupport::Concern\n\n  included do\n    delegate :label, :stamp, :fold, to: :printer\n  end\nend\n",
+            )
+            .edit("app/controllers/articles_controller.rb", "  delegate :label, :stamp, :fold, to: :printer\n", &body)
+            .edit("test/controllers/articles_controller_test.rb", "card 3, card 4", want)
+            .run_test("test/controllers/articles_controller_test.rb")
+            .assert_passes();
+    }
+}
+
+/// Two concerns' hooks run in the order of their `include`s, and a prefixed forwarder goes by the name it defines.
+#[test]
+fn the_later_hooks_method_wins_and_a_prefixed_delegate_gives_way_to_its_own_name() {
+    let printing = |options: &str| {
+        format!("module CardPrinting\n  extend ActiveSupport::Concern\n\n  included do\n    delegate :label, to: :printer{options}\n  end\nend\n")
+    };
+    let own = "module OwnLabel\n  extend ActiveSupport::Concern\n\n  included do\n    def label(size = 3)\n      \"own \" + size.to_s\n    end\n  end\nend\n";
+    let rest = "  delegate :stamp, :fold, to: :printer\n";
+    let prefixed = "  include CardPrinting\n\n  def printer_label(size = 3)\n    \"own \" + size.to_s\n  end\n";
+    for (body, options, calls, want) in [
+        ("  include CardPrinting\n  include OwnLabel\n", "", "label, label(4)", "own 3, own 4"),
+        ("  include OwnLabel\n  include CardPrinting\n", "", "label, label(4)", "card 3, card 4"),
+        (prefixed, ", prefix: true", "printer_label, printer_label(4)", "own 3, own 4"),
+    ] {
+        super::controller_delegate_shapes_app::app()
+            .write("app/controllers/concerns/card_printing.rb", &printing(options))
+            .write("app/controllers/concerns/own_label.rb", own)
+            .edit("app/controllers/articles_controller.rb", "  delegate :label, :stamp, :fold, to: :printer\n", &format!("{body}{rest}"))
+            .edit("app/controllers/articles_controller.rb", "label, label(4)", calls)
+            .edit("test/controllers/articles_controller_test.rb", "card 3, card 4", want)
+            .run_test("test/controllers/articles_controller_test.rb")
+            .assert_passes();
+    }
+}

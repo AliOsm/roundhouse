@@ -8542,6 +8542,7 @@ fn ruby_family_runtime_files(
         carry_ruby_project_extras(fixture, &mut files)?;
         emit_script_app_shims(&mut files);
     }
+    write_ruby_family_bundled_requires(&mut files, app);
     Ok(files)
 }
 
@@ -11693,14 +11694,14 @@ fn apply_puma_boot_hooks(files: &mut [(String, String)], app: &App, target: Requ
 
 /// Standard libraries in `ingest::app`'s requirable list that the spinel
 /// tree's boot.rb leaves out; the ruby family loads them all. Spinel warns
-/// "is not available in Spinel" for `delegate`, `English`, `etc` and
-/// `io/nonblock`, and `--strict-require` makes that fatal. `ipaddr` stays
-/// on the port the tree carries (`runtime/ruby/ipaddr.rb`): Spinel's
-/// package keeps the address in one Integer, and an IPv6 address passes
-/// 2**64 without `--int-overflow=promote`. `observer` has a package this
-/// tree's shape still trips: `require "observer"` leaves inference
+/// "is not available in Spinel" for `delegate`, `English`, `etc`,
+/// `io/nonblock` and `open-uri`, and `--strict-require` makes that fatal.
+/// `ipaddr` stays on the port the tree carries (`runtime/ruby/ipaddr.rb`):
+/// Spinel's package keeps the address in one Integer, and an IPv6 address
+/// passes 2**64 without `--int-overflow=promote`. `observer` has a package
+/// this tree's shape still trips: `require "observer"` leaves inference
 /// unsettled and fails the C compile once Observable is used.
-const SPINEL_LACKS: &[&str] = &["delegate", "English", "etc", "io/nonblock", "ipaddr", "observer"];
+const SPINEL_LACKS: &[&str] = &["delegate", "English", "etc", "io/nonblock", "ipaddr", "observer", "open-uri"];
 
 /// The app's own standard-library requires ([`App::app_requires`]) at
 /// the head of `boot.rb`, ahead of everything that file loads. Twice on
@@ -13660,13 +13661,17 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         ) {
             return Some("ruby_family_runtime_constant");
         }
-        // `Observable` is `require "observer"`, which `SPINEL_LACKS` keeps
-        // out of the spinel boot.rb. `URI::MailTo` is omitted by spinel's
+        // `Observable` is `require "observer"`, and `OpenURI::*` is
+        // `require "open-uri"`, both of which `SPINEL_LACKS` keeps out of
+        // the spinel boot.rb. `URI::MailTo` is omitted by spinel's
         // `packages/uri`.
         return if matches!(
             name,
             "JSON::GeneratorError"
                 | "Observable"
+                | "OpenURI::HTTPError"
+                | "OpenURI::HTTPRedirect"
+                | "OpenURI::TooManyRedirects"
                 | "URI::MailTo"
                 | "Date::Infinity"
                 | "Net::HTTPAccepted"
@@ -13820,8 +13825,10 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // nothing a WeakRef points at is ever collected there). observer: Ruby's own on the ruby family; spinel's
         // `packages/observer` does not build in a Rails-sized tree yet, so
         // `SPINEL_LACKS` keeps the require out and the spinel branch above
-        // reports the module.
-        | "WeakRef" | "WeakRef::RefError" | "Observable")
+        // reports the module. open-uri: Ruby's default gem on the ruby family;
+        // Spinel and strict targets do not ship it.
+        | "WeakRef" | "WeakRef::RefError" | "Observable"
+        | "OpenURI::HTTPError" | "OpenURI::HTTPRedirect" | "OpenURI::TooManyRedirects")
         // The rexml gem on the ruby family, spinel's `packages/rexml`.
         || name == "REXML"
         || name.starts_with("REXML::")
@@ -17803,6 +17810,7 @@ fn gem_require_block(
             ("commonmarker", "commonmarker"),
             ("zip", "rubyzip"),
             ("surfguard", "surfguard"),
+            ("jwt", "jwt"),
         ] {
             if requires.contains(&req_name)
                 && let Some(ver) = lock.version_of(gem_name)
@@ -17997,7 +18005,7 @@ fn apply_runtime_gem_wiring(
     let mut pinned_from_lock = false;
     if let Some((_, gemfile)) = files.iter_mut().find(|(path, _)| path == "Gemfile") {
         for gem in &needed {
-            let pin = matches!(*gem, "rubyzip" | "surfguard" | "commonmarker");
+            let pin = matches!(*gem, "rubyzip" | "surfguard" | "commonmarker" | "jwt");
             let declaration = runtime_gem_declaration(app.gem_lock.as_ref(), gem, pin)?;
             if app.gem_lock.as_ref().is_some_and(|lock| lock.is_from_git(gem)) {
                 ensure_runtime_gem_declaration(gemfile, gem, &declaration);
@@ -19849,6 +19857,114 @@ fn write_bundled_requires(files: &mut [(String, String)]) {
     apply_bundled_gem_wiring(files);
 }
 
+/// True where `src` opens top-level `konst` (or a constant nested directly
+/// under it) at column 0: `module [::]Konst`, `module [::]Konst::…`, or
+/// `class [::]Konst::…`. Indented nested openings (`  module Konst` inside
+/// another namespace) and prefix-sharing names (`module KonstFoo`) do not
+/// match.
+fn defines_top_level_constant(src: &str, konst: &str) -> bool {
+    if !src.contains(konst) {
+        return false;
+    }
+    src.lines().any(|line| {
+        if let Some(rest) = line.strip_prefix("module ") {
+            let rest = rest.trim_start();
+            let rest = rest.strip_prefix("::").unwrap_or(rest);
+            rest.strip_prefix(konst).is_some_and(|after| {
+                after.is_empty()
+                    || after.starts_with("::")
+                    || after.starts_with(|c: char| c.is_whitespace() || c == ';' || c == '#')
+            })
+        } else if let Some(rest) = line.strip_prefix("class ") {
+            let rest = rest.trim_start();
+            let rest = rest.strip_prefix("::").unwrap_or(rest);
+            rest.strip_prefix(konst).is_some_and(|after| after.starts_with("::"))
+        } else {
+            false
+        }
+    })
+}
+
+/// Ruby-family-only bundled-library requires (`CRuby` and `JRuby`), kept
+/// strictly out of `BUNDLED` so Spinel never receives them.
+///
+/// `open-uri` is a default gem on CRuby and JRuby, but apps often load it
+/// only from `config/application.rb` or a gem rather than `app/`/`lib/`
+/// (`App::app_requires`). Skip injecting `require "open-uri"` only when
+/// `app.app_requires` does not name `"open-uri"` AND production code
+/// replaces `OpenURI` itself:
+///   (i)  a real non-module `class OpenURI` definition (loading stdlib
+///        `module OpenURI` would raise `TypeError`), or
+///   (ii) an app-defined `module OpenURI` together with any of
+///        `OpenURI::HTTPError`, `OpenURI::HTTPRedirect`, or
+///        `OpenURI::TooManyRedirects` declaring an explicit superclass.
+///
+/// `app.test_modules[].inner_classes` is intentionally excluded from the
+/// skip check so a test double cannot suppress requires for production
+/// code. Compact `class OpenURI::HTTPError < StandardError` without an
+/// app-defined `module OpenURI` still receives `require "open-uri"`.
+///
+/// Remaining ambiguity: a nested explicit-superclass reopen
+/// `module OpenURI; class HTTPError < StandardError; ...; end; end` when
+/// `open-uri` is required only from `config/application.rb` or the Gemfile
+/// is indistinguishable from an app-owned `OpenURI` hierarchy and is
+/// skipped.
+fn write_ruby_family_bundled_requires(files: &mut [(String, String)], app: &App) {
+    const KONST: &str = "OpenURI";
+    const REQUIRE_LINE: &str = "require \"open-uri\"";
+    const OPEN_URI_ERRORS: &[&str] = &[
+        "OpenURI::HTTPError",
+        "OpenURI::HTTPRedirect",
+        "OpenURI::TooManyRedirects",
+    ];
+
+    let requires_open_uri = app.app_requires.iter().any(|r| r == "open-uri");
+    let defines_open_uri_class = app.library_classes.iter().any(|lc| {
+        lc.name.0.as_str() == KONST
+            && !lc.is_module
+            && !lc.is_file_constants()
+            && lc.generated_base_owner().is_none()
+    }) || app.models.iter().any(|m| m.name.0.as_str() == KONST)
+        || app.controllers.iter().any(|c| c.name.0.as_str() == KONST)
+        || app.rails_application.as_ref().is_some_and(|c| c.name.0.as_str() == KONST);
+    let defines_open_uri_module = app.library_classes.iter().any(|lc| {
+        lc.name.0.as_str() == KONST && lc.is_module && !lc.is_file_constants()
+    });
+    let is_open_uri_error_with_parent = |lc: &crate::dialect::LibraryClass| {
+        OPEN_URI_ERRORS.contains(&lc.name.0.as_str())
+            && !lc.is_module
+            && !lc.is_file_constants()
+            && lc.parent.is_some()
+    };
+    // `find_all_modules_with_nesting` omits empty namespace wrappers (`module OpenURI`
+    // containing only `class HTTPError < StandardError`), so check both an explicit
+    // `OpenURI` module entry and a nested opening (`unopened_name_segments.is_empty()`),
+    // which still excludes compact `class OpenURI::HTTPError < StandardError`.
+    let defines_nested_open_uri_error = app.library_classes.iter().any(|lc| {
+        is_open_uri_error_with_parent(lc) && lc.unopened_name_segments.is_empty()
+    });
+    let defines_any_open_uri_error_with_parent = app.library_classes.iter().any(is_open_uri_error_with_parent)
+        || app.models.iter().any(|m| OPEN_URI_ERRORS.contains(&m.name.0.as_str()))
+        || app.controllers.iter().any(|c| OPEN_URI_ERRORS.contains(&c.name.0.as_str()));
+
+    if !requires_open_uri
+        && (defines_open_uri_class
+            || defines_nested_open_uri_error
+            || (defines_open_uri_module && defines_any_open_uri_error_with_parent))
+    {
+        return;
+    }
+
+    for (path, content) in files.iter_mut() {
+        if !path.ends_with(".rb") || requires_feature(content, REQUIRE_LINE) {
+            continue;
+        }
+        if names_constant(content, KONST) || defines_top_level_constant(content, KONST) {
+            insert_require_line(content, REQUIRE_LINE);
+        }
+    }
+}
+
 /// Load `runtime/active_support_bigdecimal.rb` from the boot of a tree that uses BigDecimal. Not from every boot:
 /// the file would compile the bigdecimal package into an app that has no decimal.
 fn load_decimal_format(files: &mut [(String, String)]) {
@@ -19989,9 +20105,12 @@ module ActionMailer\n  module Delivery\n    def self.deliver(method, mail, smtp_
 const ACTION_MAILER_DELIVERY_STUB_RBS: &str = "module ActionMailer\n  module Delivery\n\
     def self.deliver: (Symbol method, Message mail, Hash[Symbol, untyped] smtp_settings) -> bot\n  end\nend\n";
 
-/// The app's own module of a gem's name, which the port's class could not be loaded beside.
-fn declares_module(files: &[(String, String)], name: &str) -> bool {
-    files.iter().any(|(p, c)| !p.starts_with("runtime/") && p.ends_with(".rb") && c.lines().any(|line| line.strip_prefix("module ") == Some(name)))
+/// The app's own module, or class under another superclass, of a gem's name: the port's class could not be loaded beside it.
+fn declares_its_own(files: &[(String, String)], name: &str) -> bool {
+    files.iter().any(|(p, c)| !p.starts_with("runtime/") && p.ends_with(".rb") && c.lines().any(|line| {
+            line.strip_prefix("module ") == Some(name)
+                || line.strip_prefix("class ").and_then(|rest| rest.split_once('<')).is_some_and(|(class, _)| class.trim_end() == name)
+        }))
 }
 
 fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, String> {
@@ -20193,7 +20312,16 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
     // Nayuki's qrcodegen in carried C, byte-identical to the gem — and it
     // carries its encoder, so unlike ruby-vips it asks nothing of the
     // machine. Manifest below, git form (matz/spin-index#8).
-    let needs_rqrcode = files
+    // Not where the installed gem is compiled in from its source, which answers more than the package does.
+    // Told by a file of its core's: an app may reopen `RQRCode::QRCode` itself.
+    let compiles_rqrcode = files.iter().any(|(p, _)| p == "app/models/rqrcode_core/qrmath.rb");
+    if compiles_rqrcode {
+        if let Some((_, facade)) = files.iter_mut().find(|(p, _)| p == "runtime/rqrcode_facade.rb") {
+            *facade = "# rqrcode is compiled from its source, in app/models/rqrcode.\n".to_string();
+        }
+        files.retain(|(p, _)| p != "runtime/rqrcode_facade.rbs");
+    }
+    let needs_rqrcode = !compiles_rqrcode && files
         .iter()
         .any(|(p, c)| p.starts_with("app/") && p.ends_with(".rb") && c.contains("RQRCode::"));
     if needs_rqrcode {
@@ -20286,7 +20414,7 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
     let names_redis = files
         .iter()
         .any(|(p, c)| ["app/", "lib/", "config/", "db/", "test/"].iter().any(|dir| p.starts_with(dir)) && p.ends_with(".rb") && names_constant(c, "Redis"))
-        && !declares_module(&files, "Redis");
+        && !declares_its_own(&files, "Redis");
     if names_redis {
         crate::runtime_files::walk_into("runtime/gems/redis", "runtime/gems/redis/", &mut files)?;
         let (_, active_record) = files
@@ -20304,7 +20432,7 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
     let names_pool = files
         .iter()
         .any(|(p, c)| ["app/", "lib/", "config/", "db/", "test/"].iter().any(|dir| p.starts_with(dir)) && p.ends_with(".rb") && names_constant(c, "ConnectionPool"))
-        && !declares_module(&files, "ConnectionPool");
+        && !declares_its_own(&files, "ConnectionPool");
     if names_pool {
         crate::runtime_files::walk_into("runtime/gems/connection_pool", "runtime/gems/connection_pool/", &mut files)?;
         let (_, active_record) = files
@@ -24804,6 +24932,19 @@ mod tests {
             manifest.contains("rqrcode = { git = \"https://github.com/roundhouse-rb/spinel-rqrcode\""),
             "{manifest}"
         );
+
+        let uses = "class QrCodeController\n  def show\n    RQRCode::QRCode.new(url).as_svg\n  end\nend\n";
+        let beside = |path: &str| {
+            let mut files = tree(uses);
+            files.push((path.to_string(), "module RQRCode\nend\n".to_string()));
+            spin_shape(files).unwrap()
+        };
+        // An app's own reopening of the class still runs on the package; the gem's own source replaces it.
+        assert!(get(&beside("app/models/rqrcode/qrcode.rb"), "spin.toml").contains("rqrcode = { git"));
+        let compiled = beside("app/models/rqrcode_core/qrmath.rb");
+        assert!(!get(&compiled, "spin.toml").contains("rqrcode"));
+        assert!(!get(&compiled, "runtime/rqrcode_facade.rb").contains("require"));
+        assert!(!compiled.iter().any(|(p, _)| p.ends_with("rqrcode_facade.rbs")), "sidecar must drop");
 
         let without = spin_shape(tree("class QrCodeController\nend\n")).unwrap();
         assert!(get(&without, "runtime/rqrcode_facade.rb").contains("module RQRCode"));

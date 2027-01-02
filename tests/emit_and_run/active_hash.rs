@@ -60,6 +60,10 @@ fn a_class_not_read_is_reported() {
             "class Genre < ActiveYaml::Base\n  set_root_path \"db/codes\"\nend\n",
         ),
         (
+            "a word in quotes in one row and without them in another",
+            "class Genre < ActiveYaml::Base\n  set_root_path \"db/signs\"\nend\n",
+        ),
+        (
             "a file with ERB",
             "class Genre < ActiveYaml::Base\n  set_root_path \"db/rows\"\nend\n",
         ),
@@ -74,6 +78,7 @@ fn a_class_not_read_is_reported() {
             ("app/models/genre.rb", class),
             ("db/rows/genres.yml", "- id: 1\n  days: <%= 1 + 1 %>\n"),
             ("db/codes/genres.yml", "- id: 1\n  code: 1e3\n"),
+            ("db/signs/genres.yml", "- id: 1\n  sign: \"no\"\n- id: 2\n  sign: no # false\n"),
             (
                 "app/models/book.rb",
                 "class Book < ApplicationRecord\n  validates :title, format: { with: /a/, message: <<~TEXT }\n    one\n    two\n  TEXT\nend\n",

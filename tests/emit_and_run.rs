@@ -43,6 +43,8 @@ mod concern_block_variables_app;
 mod concern_block_variables;
 #[path = "support/macro_argument_block_app.rs"]
 mod macro_argument_block_app;
+#[path = "support/controller_delegate_shapes_app.rs"]
+mod controller_delegate_shapes_app;
 #[path = "emit_and_run/macro_argument_block.rs"]
 mod macro_argument_block;
 #[path = "support/macro_names_app.rs"]
@@ -257,6 +259,10 @@ mod sti_nested_attributes;
 mod resource_defaults_app;
 #[path = "emit_and_run/resource_defaults.rs"]
 mod resource_defaults;
+#[path = "support/nested_through_app.rs"]
+mod nested_through_app;
+#[path = "emit_and_run/nested_through.rs"]
+mod nested_through;
 #[path = "support/layout_controller_name_app.rs"]
 mod layout_controller_name_app;
 #[path = "emit_and_run/layout_controller_name.rs"]
@@ -1512,6 +1518,8 @@ mod respond_to_fold;
 mod attribute_api_boolean_cast;
 #[path = "emit_and_run/hash_fetch_one_arg.rs"]
 mod hash_fetch_one_arg;
+#[path = "support/data_factory_qualified_regex_app.rs"]
+mod data_factory_qualified_regex_app;
 #[path = "emit_and_run/data_factory_qualified_constant.rs"]
 mod data_factory_qualified_constant;
 #[path = "emit_and_run/numericality_unknown_option.rs"]
@@ -22864,6 +22872,10 @@ mod jbuilder_record_values;
 mod jbuilder_trees_app;
 #[path = "emit_and_run/jbuilder_trees.rs"]
 mod jbuilder_trees;
+#[path = "support/jbuilder_names_app.rs"]
+mod jbuilder_names_app;
+#[path = "emit_and_run/jbuilder_names.rs"]
+mod jbuilder_names;
 #[path = "support/jbuilder_cases.rs"]
 mod jbuilder_cases;
 #[path = "emit_and_run/jbuilder_extract_temporal.rs"]
@@ -23290,8 +23302,16 @@ mod request_mixin_gem;
 mod app_middleware;
 #[path = "support/addressable_gem.rs"]
 mod addressable_gem;
+#[path = "support/rqrcode_gem.rs"]
+mod rqrcode_gem;
+#[path = "emit_and_run/rqrcode.rs"]
+mod rqrcode;
 #[path = "emit_and_run/addressable.rs"]
 mod addressable;
+#[path = "support/jwt_gem.rs"]
+mod jwt_gem;
+#[path = "emit_and_run/jwt.rs"]
+mod jwt;
 #[path = "emit_and_run/solid_queue_worker.rs"]
 mod solid_queue_worker;
 #[path = "emit_and_run/recurring_task_api.rs"]
@@ -26246,6 +26266,12 @@ mod redis_client;
 mod arel_infix_and_math;
 #[path = "emit_and_run/time_to_r.rs"]
 mod time_to_r;
+#[path = "support/controller_data_factory.rs"]
+mod controller_data_factory_contract;
+#[path = "emit_and_run/controller_data_factory.rs"]
+mod controller_data_factory;
+#[path = "emit_and_run/open_uri_errors.rs"]
+mod open_uri_errors;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]

@@ -1,9 +1,8 @@
 # frozen_string_literal: true
-# Reopens `OpenSSL::PKey::RSA#initialize` over spinel's `packages/openssl`
-# so CRuby's PEM/DER constructors (`OpenSSL::PKey::RSA.new(pem)` and
-# `OpenSSL::PKey::RSA.new(pem, "")`) parse keys through `OpenSSL::PKey.read`
-# while preserving the package's raw `(n_bytes, e_bytes, private_der = "")`
-# constructor used by `from_public_components`, `from_read`, and `public_key`.
+# Reopens `OpenSSL::PKey::RSA#initialize` over spinel's `packages/openssl`,
+# which reads what CRuby's does but takes no passphrase:
+# `OpenSSL::PKey::RSA.new(pem, "")`. An unencrypted key is read whatever
+# the passphrase, as CRuby reads it; an encrypted one is a PKeyError.
 #
 # THE RUBY FAMILY NEVER LOADS THIS FILE (`project::ruby_family_runtime_files`
 # swaps it for a bare `require "openssl"`).
@@ -12,19 +11,24 @@ require "openssl"
 module OpenSSL
   module PKey
     class RSA
-      def initialize(n_or_pem, e_or_pass = nil, private_der = "")
-        if private_der.empty? && (e_or_pass.nil? || e_or_pass == "" || n_or_pem.to_s.include?("-----BEGIN"))
-          parsed = OpenSSL::PKey.read(n_or_pem.to_s)
-          raise PKeyError, "Neither PUB key nor PRIV key: not an RSA key" unless parsed.is_a?(RSA)
-          @n_bytes = parsed.n_bytes
-          @e_bytes = parsed.e_bytes
-          @private_der = parsed.private? ? parsed.to_der : ""
+      def initialize(source, pass = nil)
+        if source.is_a?(Integer)
+          key = pass.nil? ? RSA.generate(source) : RSA.generate(source, pass)
+          components!(key.n_bytes, key.e_bytes, key.to_der)
           return
         end
-        raise PKeyError, "an RSA public key needs a modulus and an exponent" if n_or_pem.empty? || e_or_pass.empty?
-        @n_bytes = n_or_pem
-        @e_bytes = e_or_pass
-        @private_der = private_der
+        source = OpenSSL.send(:comparison_string, source)
+        blob = Native.pkey_read(source)
+        if blob.empty?
+          key = RSA.pkcs1_public(source)
+          raise PKeyError, "Neither PUB key nor PRIV key" if key.nil?
+        else
+          kind = blob.getbyte(0)
+          raise PKeyError, "incorrect pkey type: id-ecPublicKey" if kind < 2
+          raise PKeyError, "incorrect pkey type: ED25519" if kind >= 4
+          key = RSA.from_read(blob)
+        end
+        components!(key.n_bytes, key.e_bytes, key.private? ? key.to_der : "")
       end
     end
   end
