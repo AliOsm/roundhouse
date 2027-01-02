@@ -26,14 +26,7 @@ fn passed<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<String> {
     for (_, bytes) in &sources {
         found.visit(&ruby_prism::parse(bytes).node());
     }
-    let mut modules: Vec<String> = Vec::new();
-    for (scope, name) in &found.named {
-        let full = (0..=scope.len()).rev().map(|n| [&scope[..n], std::slice::from_ref(name)].concat().join("::")).find(|full| found.modules.contains(full));
-        if let Some(full) = full.filter(|full| !modules.contains(full)) {
-            modules.push(full);
-        }
-    }
-    modules
+    found.passed()
 }
 
 #[derive(Default)]
@@ -42,9 +35,35 @@ struct Passed {
     modules: Vec<String>,
     /// Each name passed as a filter, with the namespaces it is read in.
     named: Vec<(Vec<String>, String)>,
+    /// `FILTERS = [Money].freeze`, and what it lists, read where it stands.
+    lists: Vec<(String, Passed)>,
 }
 
 impl Passed {
+    /// The modules passed, each once, in full.
+    fn passed(&self) -> Vec<String> {
+        let mut modules: Vec<String> = Vec::new();
+        let mut named: Vec<&(Vec<String>, String)> = self.named.iter().rev().collect();
+        let mut opened: Vec<&str> = Vec::new();
+        while let Some((scope, name)) = named.pop() {
+            for full in (0..=scope.len()).rev().map(|n| [&scope[..n], std::slice::from_ref(name)].concat().join("::")) {
+                if self.modules.contains(&full) {
+                    if !modules.contains(&full) {
+                        modules.push(full);
+                    }
+                    break;
+                }
+                if let Some((list, held)) = self.lists.iter().find(|(list, _)| *list == full) {
+                    if !opened.contains(&list.as_str()) {
+                        opened.push(list);
+                        named.extend(held.named.iter().rev());
+                    }
+                    break;
+                }
+            }
+        }
+        modules
+    }
     fn name(&mut self, node: &Node<'_>) {
         if let Some(array) = node.as_array_node() {
             array.elements().iter().for_each(|e| self.name(&e));
@@ -67,6 +86,20 @@ impl<'pr> Visit<'pr> for Passed {
         self.modules.push(self.scope.join("::"));
         ruby_prism::visit_module_node(self, node);
         self.scope.truncate(held);
+    }
+    fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+        let value = node.value();
+        let frozen = value.as_call_node().filter(|c| constant_id_str(&c.name()) == "freeze").and_then(|c| c.receiver());
+        let mut held = Passed { scope: self.scope.clone(), ..Passed::default() };
+        let list = frozen.unwrap_or(value);
+        if list.as_array_node().is_some() {
+            held.name(&list);
+        }
+        if !held.named.is_empty() {
+            let full = [&self.scope[..], &[constant_id_str(&node.name()).to_string()]].concat().join("::");
+            self.lists.push((full, held));
+        }
+        ruby_prism::visit_constant_write_node(self, node);
     }
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
         if matches!(constant_id_str(&node.name()), "register_filter" | "register_filters" | "add_filters")
@@ -152,6 +185,13 @@ mod tests {
         assert_eq!(found.modules, ["Post::Letter::Loud", "Money"]);
         let scope = vec!["Post::Letter".to_string()];
         assert_eq!(found.named, [(scope.clone(), "Loud".to_string()), (scope, "Money".to_string()), (vec![], "Money".to_string())]);
+    }
+
+    #[test]
+    fn a_list_held_in_a_constant_is_what_it_lists() {
+        let mut found = Passed::default();
+        found.visit(&ruby_prism::parse(b"module Money\nend\nclass Page\n  module Loud\n  end\n  FILTERS = [Money, Loud].freeze\n  def go = t.render({}, filters: FILTERS)\nend\n").node());
+        assert_eq!(found.passed(), ["Money", "Page::Loud"]);
     }
 
     #[test]

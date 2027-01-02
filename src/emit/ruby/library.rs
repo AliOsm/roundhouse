@@ -18387,7 +18387,8 @@ fn on_own_private_writer(lc: &LibraryClass, expr: &Expr) -> Option<Expr> {
         _ => return None,
     };
     let own = matches!(&*recv.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::").trim_start_matches("::") == lc.name.0.as_str());
-    if !own || !lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.visibility == MethodVisibility::Private && m.name.as_str() == writer) {
+    // Not a value that reads `self`, which the singleton class's body gives another.
+    if !own || (expr.decisions & crate::expr::SINGLETON_BODY != 0 && reads_self(expr)) || !lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.visibility == MethodVisibility::Private && m.name.as_str() == writer) {
         return None;
     }
     let mut on_self = expr.clone();
@@ -18395,6 +18396,12 @@ fn on_own_private_writer(lc: &LibraryClass, expr: &Expr) -> Option<Expr> {
         *recv = Expr::new(recv.span, ExprNode::SelfRef);
     }
     Some(on_self)
+}
+
+fn reads_self(expr: &Expr) -> bool {
+    let mut found = matches!(&*expr.node, ExprNode::SelfRef);
+    expr.node.for_each_child(&mut |c| found |= reads_self(c));
+    found
 }
 
 /// `text`, the emitted `expr`, inside a `class << self` when the source

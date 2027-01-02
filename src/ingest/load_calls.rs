@@ -130,6 +130,10 @@ fn held_names(class: &ruby_prism::ClassNode<'_>) -> Vec<String> {
 fn names_any(statement: &Node<'_>, held: &[String]) -> bool {
     struct Names<'a>(&'a [String], bool);
     impl<'pr> Visit<'pr> for Names<'_> {
+        // A local of the file's, which no class body sees.
+        fn visit_local_variable_read_node(&mut self, _: &ruby_prism::LocalVariableReadNode<'pr>) {
+            self.1 = true;
+        }
         fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
             self.1 |= self.0.iter().any(|h| h == constant_id_str(&node.name()));
         }
@@ -161,6 +165,7 @@ mod tests {
             "class A\nend\nTags.each { |t| t.add(A) }\n",
             "class A\nend\nfind.add(A)\n",
             "module M\n  class A\n  end\n  Tags.add(self)\nend\n",
+            "key = 1\nclass A\nend\nTags.add(key, A)\n",
             "Tags.add(:a)\nclass A\nend\n",
             "class A\nend\nX = 1\nTags.add(A)\n",
         ] {
