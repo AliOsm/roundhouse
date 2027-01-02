@@ -16366,10 +16366,29 @@ fn emit_library_class_decl_inner(
     // None: no anchor, this file itself, or a body-only ref into
     // `app/models/*` (which the aggregator loads).
     // Modules holding only classes that this file reads, each opened ahead of the class, with a member's file for the tail.
-    let opened_namespaces: std::cell::RefCell<BTreeMap<String, String>> = Default::default();
+    let opened_namespaces: std::cell::RefCell<BTreeMap<String, Option<String>>> = Default::default();
     let called_files: std::cell::RefCell<BTreeSet<String>> = Default::default();
     let resolve = |path: &Vec<String>, load_time: bool| -> Option<String> {
         let first = path.first()?;
+        // Not left to the file its first name resolves to: `press.rb` may say nothing of `Press::Forms`. Nor is the
+        // member's file required ahead of this class, which it may inherit from.
+        let scope = ClassScope::from_slice(require_classes);
+        if let Some(namespace) = namespace_read(path, app, scope)
+            && let Some(member) = namespace_member_file(&namespace, app, scope, name)
+            && (load_time || load_time_bodies || !member.as_ref().is_some_and(|file| file.starts_with("app/models/")))
+        {
+            let looked_up = if load_time {
+                lc.constants().map(|(_, value)| value).chain(lc.calls()).chain(lc.ran.variables()).fold(Members::default(), |found, e| found.and(members_asked_for(e, &namespace)))
+            } else {
+                Members::default()
+            };
+            called_files.borrow_mut().extend(namespace_files(&namespace, &looked_up, app, scope));
+            opened_namespaces.borrow_mut().insert(namespace, member.map(|anchor| relpath(&out_dir, &anchor)));
+            // The file of a module around it, which may be more than a namespace.
+            let outer = (1..path.len()).rev().map(|n| path[..n].join("::")).map(|outer| outer.trim_start_matches("::").to_string()).find(|outer| is_model_or_library_class(outer, app, scope))?;
+            let file = super::class_paths::class_anchor(&file_owner_in(&outer, app, scope));
+            return (load_time && file != self_anchor && !name.starts_with(&format!("{outer}::"))).then(|| relpath(&out_dir, &file));
+        }
         // Synthesized siblings (`<Model>Row`, `<Resource>Params`,
         // `<Plural>Fixtures`) match by exact first-segment name; deeper
         // paths (`X::Y`) don't match here since synthesized classes are
@@ -16382,18 +16401,6 @@ fn emit_library_class_decl_inner(
             .map(|(_, a)| a.clone())
             .or_else(|| require_path_for_body_const(path, app, ClassScope::from_slice(require_classes), name))?;
         if !load_time && !load_time_bodies && anchor.starts_with("app/models/") {
-            return None;
-        }
-        // Not required ahead of this class: the module's only class may inherit from it.
-        if let Some(namespace) = namespace_read(path, app, ClassScope::from_slice(require_classes))
-            && namespace_member_file(&namespace, app, ClassScope::from_slice(require_classes), name).as_ref() == Some(&anchor)
-        {
-            // Not where the file asks for the classes as it loads: they are loaded first.
-            if load_time && lc.constants().map(|(_, value)| value).chain(lc.calls()).chain(lc.ran.variables()).any(|e| asks_for_members(e, &namespace)) {
-                called_files.borrow_mut().extend(namespace_files(&namespace, app, ClassScope::from_slice(require_classes)));
-            } else {
-                opened_namespaces.borrow_mut().insert(namespace, relpath(&out_dir, &anchor));
-            }
             return None;
         }
         // A view never requires the aggregator that loads it: views load
@@ -16895,7 +16902,7 @@ fn emit_library_class_decl_inner(
     }
     body_requires.retain(|r| !requires.contains(r));
     requires.extend(body_requires);
-    tail_requires.extend(opened_namespaces.values().cloned());
+    tail_requires.extend(opened_namespaces.values().flatten().cloned());
     tail_requires.retain(|r| !requires.contains(r) && !deferred_requires.contains(r));
     for r in &requires {
         writeln!(s, "require_relative {r:?}").unwrap();
@@ -18913,8 +18920,9 @@ fn namespace_read(path: &[String], app: &App, classes: ClassScope<'_>) -> Option
     (!declared && !is_core_class_name(name)).then(|| name.to_string())
 }
 
-/// A file that opens a module holding only classes (`KIT = Press::Forms`): its first class's, no file being the module's own.
-fn namespace_member_file(name: &str, app: &App, classes: ClassScope<'_>, self_name: &str) -> Option<String> {
+/// A file that opens a module holding only classes (`KIT = Press::Forms`): its first class's, no file being the module's
+/// own. `Some(None)` where the file being written holds that class itself.
+fn namespace_member_file(name: &str, app: &App, classes: ClassScope<'_>, self_name: &str) -> Option<Option<String>> {
     let inside = |full: &str| full.strip_prefix(name).is_some_and(|rest| rest.starts_with("::"));
     if inside(self_name) {
         return None;
@@ -18925,51 +18933,91 @@ fn namespace_member_file(name: &str, app: &App, classes: ClassScope<'_>, self_na
         .chain(app.models.iter().map(|model| model.name.0.as_str()))
         .find(|full| inside(full))?;
     let owner = file_owner_in(member, app, classes);
-    (owner != self_name).then(|| super::class_paths::class_anchor(&owner))
+    Some((owner != self_name).then(|| super::class_paths::class_anchor(&owner)))
 }
 
-/// The files of every class the module holds.
-fn namespace_files(name: &str, app: &App, classes: ClassScope<'_>) -> BTreeSet<String> {
+/// The files of the module's classes that running the file asks for.
+fn namespace_files(name: &str, asked: &Members, app: &App, classes: ClassScope<'_>) -> BTreeSet<String> {
     classes
         .iter()
         .map(|lc| lc.name.0.as_str())
         .chain(app.models.iter().map(|model| model.name.0.as_str()))
-        .filter(|full| full.strip_prefix(name).is_some_and(|rest| rest.starts_with("::")))
+        .filter(|full| {
+            full.strip_prefix(name).and_then(|rest| rest.strip_prefix("::")).is_some_and(|member| match asked {
+                Members::All => true,
+                // Not every class of the module: another may read the class being written, which has yet to open.
+                Members::Named(named) => named.contains(member),
+            })
+        })
         .map(|member| super::class_paths::class_anchor(&file_owner_in(member, app, classes)))
         .collect()
 }
 
-/// Whether running `expr` needs the module to hold its classes already: one looked up (`Press::Forms.const_get(:Sheet)`),
-/// or the module copied or closed (`Press::Forms.freeze`).
+/// The classes of a module that running some code needs there already.
+enum Members {
+    Named(BTreeSet<String>),
+    All,
+}
+
+impl Default for Members {
+    fn default() -> Self {
+        Members::Named(BTreeSet::new())
+    }
+}
+
+impl Members {
+    fn and(self, other: Members) -> Members {
+        match (self, other) {
+            (Members::Named(mut one), Members::Named(two)) => {
+                one.extend(two);
+                Members::Named(one)
+            }
+            _ => Members::All,
+        }
+    }
+}
+
+/// What running `expr` needs of the module: a class looked up (`Press::Forms.const_get(:Sheet)`), or all of them where
+/// the module is listed, copied or closed (`Press::Forms.freeze`).
 // Not every call on it: `Press::Forms.name` is answered without them, and a class that inherits from the reader could not load yet.
-fn asks_for_members(expr: &Expr, name: &str) -> bool {
+fn members_asked_for(expr: &Expr, name: &str) -> Members {
     let names = |e: &Expr, wanted: &str| {
         matches!(&*e.node, ExprNode::Const { path }
             if path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::").trim_start_matches("::") == wanted)
     };
+    let mut found = Members::default();
+    let mut add = |e: &Expr| found = std::mem::take(&mut found).and(members_asked_for(e, name));
     match &*expr.node {
         // Not a closure's body: one stored as the file loads runs later.
-        ExprNode::Lambda { .. } => false,
+        ExprNode::Lambda { .. } => {}
         ExprNode::Send { recv, method, args, block, .. } => {
-            if matches!(method.as_str(), "const_get" | "const_defined?" | "constants" | "freeze" | "dup" | "clone") && recv.as_ref().is_some_and(|r| names(r, name)) {
-                return true;
-            }
-            let run = |closure: &Expr| match &*closure.node {
-                ExprNode::Lambda { body, .. } => asks_for_members(body, name),
-                _ => asks_for_members(closure, name),
+            let mut run = |closure: &Expr| match &*closure.node {
+                ExprNode::Lambda { body, .. } => add(body),
+                _ => add(closure),
             };
+            recv.iter().for_each(&mut run);
             let stores = matches!(method.as_str(), "proc" | "lambda")
                 || (method.as_str() == "new" && recv.as_ref().is_some_and(|r| names(r, "Proc")));
-            recv.as_ref().is_some_and(&run)
-                || args.iter().any(|arg| asks_for_members(arg, name))
-                || (!stores && block.as_ref().is_some_and(&run))
+            if !stores {
+                block.iter().for_each(&mut run);
+            }
+            args.iter().for_each(&mut add);
+            if recv.as_ref().is_some_and(|r| names(r, name)) {
+                let literal = args.first().and_then(|arg| match &*arg.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+                    ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+                    _ => None,
+                });
+                found = found.and(match (method.as_str(), literal) {
+                    ("const_get" | "const_defined?", Some(member)) => Members::Named(BTreeSet::from([member])),
+                    ("const_get" | "const_defined?" | "constants" | "freeze" | "dup" | "clone", _) => Members::All,
+                    _ => Members::default(),
+                });
+            }
         }
-        _ => {
-            let mut found = false;
-            expr.node.for_each_child(&mut |child| found = found || asks_for_members(child, name));
-            found
-        }
+        _ => expr.node.for_each_child(&mut add),
     }
+    found
 }
 
 /// Whether `name` is a model or a library class of this app.
@@ -20689,7 +20737,7 @@ fn require_path_for_body_const(
         // gem surface (see runtime/ruby/gem_facades.rb). One file
         // hosts every stubbed gem, so all their roots anchor here.
         _ if is_gem_facade_root(first.as_str()) => Some("runtime/gem_facades".to_string()),
-        _ => namespace_member_file(&joined, app, classes, self_name),
+        _ => None,
     }
 }
 
