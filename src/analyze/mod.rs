@@ -1608,6 +1608,21 @@ impl Analyzer {
                 info.app_declared = true;
             }
         }
+        // A module holding only classes (`module Press; module Forms; class Sheet`) has no declaration of its own here,
+        // though the app reads it as a value (`KIT = Press::Forms`). One a gem, modeled or not, or Ruby's own library opens is not the app's to answer for.
+        let namespaces: std::collections::BTreeSet<&str> = app
+            .library_classes
+            .iter()
+            .map(|lc| &lc.name)
+            .chain(app.models.iter().map(|model| &model.name))
+            .flat_map(|name| name.0.as_str().match_indices("::").filter(|(end, _)| *end > 0).map(|(end, _)| &name.0.as_str()[..end]))
+            .collect();
+        for name in namespaces {
+            let id = ClassId(Symbol::from(name));
+            if !classes.contains_key(&id) && !crate::gems::opens_namespace(app, name) {
+                classes.insert(id, ClassInfo { app_declared: true, is_module: true, holds_only_classes: true, ..Default::default() });
+            }
+        }
         let mut by_name: HashMap<&ClassId, Vec<&crate::dialect::LibraryClass>> = HashMap::default();
         for lc in &app.library_classes {
             by_name.entry(&lc.name).or_default().push(lc);

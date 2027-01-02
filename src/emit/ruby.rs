@@ -940,6 +940,16 @@ fn lower_controllers_for_spinel_slice(
         crate::det::HashSet<crate::ident::Symbol>,
     > = crate::det::HashMap::default();
     for r in crate::lower::routes::flatten_routes_reachable(app) {
+        // A route to an action the controller inherits reaches the ancestor that defines it, which renders for it.
+        let defines = |c: &crate::dialect::Controller| c.actions().any(|a| a.name == r.action);
+        let mut at = app.controllers.iter().find(|c| c.name == r.controller);
+        for _ in 0..32 {
+            let Some(controller) = at.filter(|c| !defines(c)) else { break };
+            at = controller.parent.as_ref().and_then(|parent| app.controllers.iter().find(|c| c.name == *parent));
+        }
+        if let Some(definer) = at {
+            routed.entry(definer.name.clone()).or_default().insert(r.action.clone());
+        }
         routed.entry(r.controller).or_default().insert(r.action);
     }
     let route_ids = crate::lower::routes::ruby_family_helper_id_segments(app);

@@ -56,6 +56,10 @@ mod macro_names;
 mod superclass_constants_app;
 #[path = "spinel_toolchain/superclass_constants.rs"]
 mod superclass_constants;
+#[path = "support/namespace_as_value_app.rs"]
+mod namespace_as_value_app;
+#[path = "spinel_toolchain/namespace_as_value.rs"]
+mod namespace_as_value;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "spinel_toolchain/relation_argument_forms.rs"]
@@ -80,6 +84,10 @@ mod formless_builder_handed;
 mod named_for_a_model_app;
 #[path = "spinel_toolchain/named_for_a_model.rs"]
 mod named_for_a_model;
+#[path = "support/builder_computed_partial_app.rs"]
+mod builder_computed_partial_app;
+#[path = "spinel_toolchain/builder_computed_partial.rs"]
+mod builder_computed_partial;
 #[path = "support/record_in_json_arm_app.rs"]
 mod record_in_json_arm_app;
 #[path = "spinel_toolchain/record_in_json_arm.rs"]
@@ -98,6 +106,10 @@ mod emit_and_run;
 mod collection_check_box_values_app;
 #[path = "spinel_toolchain/collection_check_box_values.rs"]
 mod collection_check_box_values;
+#[path = "support/undecided_owner_argument_app.rs"]
+mod undecided_owner_argument_app;
+#[path = "spinel_toolchain/undecided_owner_argument.rs"]
+mod undecided_owner_argument;
 #[path = "support/json_flash.rs"]
 mod json_flash_contract;
 #[path = "support/response_content_type.rs"]
@@ -128,6 +140,10 @@ fn rack_utils_port_runs_with_the_shared_port() {
 
 #[path = "spinel_toolchain/rack_mounts.rs"]
 mod rack_mounts;
+#[path = "support/form_list_of_reads_app.rs"]
+mod form_list_of_reads_app;
+#[path = "spinel_toolchain/form_list_of_reads.rs"]
+mod form_list_of_reads;
 #[path = "support/time_change_usec.rs"]
 mod time_change_usec_contract;
 #[path = "spinel_toolchain/time_change_usec.rs"]
@@ -174,10 +190,18 @@ mod loaded_framework_branch;
 mod sti_nested_attributes_app;
 #[path = "spinel_toolchain/sti_nested_attributes.rs"]
 mod sti_nested_attributes;
+#[path = "support/resource_defaults_app.rs"]
+mod resource_defaults_app;
+#[path = "spinel_toolchain/resource_defaults.rs"]
+mod resource_defaults;
 #[path = "support/nested_through_app.rs"]
 mod nested_through_app;
 #[path = "spinel_toolchain/nested_through.rs"]
 mod nested_through;
+#[path = "support/inherited_concern_macro_app.rs"]
+mod inherited_concern_macro_app;
+#[path = "spinel_toolchain/inherited_concern_macro.rs"]
+mod inherited_concern_macro;
 #[path = "support/alias_delegated_method_app.rs"]
 mod alias_delegated_method_app;
 #[path = "spinel_toolchain/alias_delegated_method.rs"]
@@ -244,6 +268,8 @@ mod class_param_or_assign;
 mod rqrcode_gem;
 #[path = "spinel_toolchain/rqrcode.rs"]
 mod rqrcode;
+#[path = "spinel_toolchain/block_break.rs"]
+mod block_break;
 #[path = "spinel_toolchain/addressable.rs"]
 mod addressable;
 #[path = "support/surfguard_app.rs"]
@@ -2117,6 +2143,14 @@ mod find_a_list_app;
 mod find_a_list;
 #[path = "spinel_toolchain/bare_render.rs"]
 mod bare_render;
+#[path = "support/inherited_action_app.rs"]
+mod inherited_action_app;
+#[path = "spinel_toolchain/inherited_action.rs"]
+mod inherited_action;
+#[path = "support/partial_prefixes_app.rs"]
+mod partial_prefixes_app;
+#[path = "spinel_toolchain/partial_prefixes.rs"]
+mod partial_prefixes;
 #[path = "support/active_hash_app.rs"]
 mod active_hash_app;
 #[path = "spinel_toolchain/active_hash.rs"]
@@ -2622,6 +2656,10 @@ mod data_factory_qualified_regex;
 mod controller_data_factory_contract;
 #[path = "spinel_toolchain/controller_data_factory.rs"]
 mod controller_data_factory;
+#[path = "support/pagy_multi_model_app.rs"]
+mod pagy_multi_model_app;
+#[path = "spinel_toolchain/pagy_multi_model.rs"]
+mod pagy_multi_model;
 #[path = "support/predicate_alias_narrowing_app.rs"]
 mod predicate_alias_narrowing_app;
 #[path = "spinel_toolchain/predicate_alias_narrowing.rs"]

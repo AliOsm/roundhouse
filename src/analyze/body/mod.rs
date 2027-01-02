@@ -83,6 +83,26 @@ fn collect_escaping_block_exit_types(e: &Expr, out: &mut Vec<Ty>) {
     }
 }
 
+/// `ty`, or what a `break` in the call's own block answers in its place: `3.times { |i| break "s" if i == 1 }`.
+fn or_broken_out_of(call: &Expr, ty: Ty) -> Ty {
+    fn breaks(e: &Expr, out: &mut Vec<Ty>) {
+        match &*e.node {
+            ExprNode::Break { value } => out.push(value.as_ref().map_or(Ty::Nil, |v| super::class_object_arg_ty(v, v.ty.clone().unwrap_or(Ty::Untyped)))),
+            ExprNode::Lambda { .. } | ExprNode::While { .. } => {}
+            _ => e.node.for_each_child(&mut |child| breaks(child, out)),
+        }
+    }
+    let ExprNode::Send { recv, method, block: Some(block), .. } = &*call.node else { return ty };
+    let ExprNode::Lambda { body, .. } = &*block.node else { return ty };
+    // Not out of the call that makes the block a value: a lambda's `break` returns from it, and a proc's raises.
+    if ty.is_open() || method.as_str() == "define_method" || recv.is_none() && matches!(method.as_str(), "lambda" | "proc") {
+        return ty;
+    }
+    let mut out = Vec::new();
+    breaks(body, &mut out);
+    out.into_iter().filter(|t| !t.is_open()).fold(ty, union_of)
+}
+
 fn bytes_block_has_escaping_break(e: &Expr) -> bool {
     match &*e.node {
         ExprNode::Break { .. } => true,
@@ -525,6 +545,9 @@ pub struct ClassInfo {
     /// lookup (the lexical scope, then the ancestors), never by its last
     /// segment alone.
     pub app_declared: bool,
+    /// A module no file says anything of but the classes in it (`module Press; class Sheet`): a value where it is read,
+    /// and no type a name in a signature could mean, nor a class a built name could find.
+    pub holds_only_classes: bool,
     /// Declared inside a test file or test support file (`TestModule::inner_classes`),
     /// such as a `Struct.new(...)` or `Data.define(...)` helper class. Kept distinct
     /// from `app_declared` so `respond_to?` folding still treats test classes as open,
@@ -688,7 +711,7 @@ impl ClassInfo {
 /// resolved lexically: `scope::name`, then each enclosing namespace,
 /// and finally the name as written. `None` when no registered class
 /// answers, so an unknown name (a gem's class) is left as written.
-pub(crate) fn lexical_class<T>(
+pub(crate) fn lexical_class<T: NamedInTypes>(
     written: &ClassId,
     scope: &str,
     classes: &HashMap<ClassId, T>,
@@ -697,12 +720,29 @@ pub(crate) fn lexical_class<T>(
     let mut parts: Vec<&str> = scope.split("::").filter(|s| !s.is_empty()).collect();
     while !parts.is_empty() {
         let candidate = ClassId(Symbol::from(format!("{}::{name}", parts.join("::")).as_str()));
-        if classes.contains_key(&candidate) {
+        if classes.get(&candidate).is_some_and(T::named) {
             return Some(candidate);
         }
         parts.pop();
     }
-    classes.contains_key(written).then(|| written.clone())
+    classes.get(written).is_some_and(T::named).then(|| written.clone())
+}
+
+/// What a name written in a signature or a mixin can mean.
+pub(crate) trait NamedInTypes {
+    fn named(&self) -> bool;
+}
+
+impl NamedInTypes for () {
+    fn named(&self) -> bool {
+        true
+    }
+}
+
+impl NamedInTypes for ClassInfo {
+    fn named(&self) -> bool {
+        !self.holds_only_classes
+    }
 }
 
 /// Reusable body-type walker. Holds a borrow of the dispatch table so
@@ -1638,6 +1678,7 @@ impl<'a> BodyTyper<'a> {
             _ => ty,
         };
         let ty = send::kept_list_find(expr, self.list_find_of_a_class(expr, ty, ctx));
+        let ty = or_broken_out_of(expr, ty);
         expr.ty = Some(ty.clone());
         expr.decisions &= !crate::expr::CLASS_OBJECT_VALUE;
         if self.is_class_object(expr, ctx) || self.each_branch_is_class_object(expr, ctx) {
@@ -4972,6 +5013,11 @@ impl<'a> BodyTyper<'a> {
                     self.dispatch_on(recv_ty.as_ref(), method, block_ret.as_ref(), args, instance_receiver
                         || (receiver_is_instance && matches!(recv_ty.as_ref(), Some(Ty::Union { .. }))))
                 });
+                // Cleared too: an earlier round may not have held the class that defines it.
+                expr.decisions &= !crate::expr::SUBCLASS_CLASS_METHOD;
+                if send::answered_below() {
+                    expr.decisions |= crate::expr::SUBCLASS_CLASS_METHOD;
+                }
                 if matches!(dispatched, Ty::Var { .. })
                     && let Some(r) = recv.as_ref()
                     && let Some(answer) = crate::lower::core_ext_calls::array_answer(r, method, args, block.is_some())
@@ -7917,18 +7963,29 @@ fn collect_flatten_bangs(stmt: &Expr) -> Vec<(bool, Symbol, send::FlattenDepth, 
 
 /// Every `map!` / `collect!` in `stmt` on a plain local or ivar, as `(is_ivar, name, element_ty, certain)`.
 fn collect_map_bangs(stmt: &Expr) -> Vec<(bool, Symbol, Ty, bool)> {
+    fn block_breaks(call: &Expr) -> bool {
+        matches!(&*call.node, ExprNode::Send { block: Some(b), .. }
+            if matches!(&*b.node, ExprNode::Lambda { body, .. } if bytes_block_has_escaping_break(body)))
+    }
     fn map_bang(expr: &Expr) -> Option<(bool, Symbol, Ty)> {
         let ExprNode::Send { recv: Some(recv), method, block: Some(_), .. } = &*expr.node else { return None };
         if !matches!(method.as_str(), "map!" | "collect!") {
             return None;
         }
-        let Some(Ty::Array { elem }) = &expr.ty else { return None };
+        let elem = match expr.ty.as_ref()? {
+            Ty::Array { elem } => (**elem).clone(),
+            // What a `break` answers stands beside the array (`or_broken_out_of`).
+            Ty::Union { variants } if block_breaks(expr) => {
+                variants.iter().filter_map(|v| if let Ty::Array { elem } = v { Some((**elem).clone()) } else { None }).reduce(union_of)?
+            }
+            _ => return None,
+        };
         if elem.is_open() {
             return None;
         }
         match &*recv.node {
-            ExprNode::Ivar { name } => Some((true, name.clone(), (**elem).clone())),
-            ExprNode::Var { name, .. } => Some((false, name.clone(), (**elem).clone())),
+            ExprNode::Ivar { name } => Some((true, name.clone(), elem)),
+            ExprNode::Var { name, .. } => Some((false, name.clone(), elem)),
             _ => None,
         }
     }
@@ -7942,9 +7999,7 @@ fn collect_map_bangs(stmt: &Expr) -> Vec<(bool, Symbol, Ty, bool)> {
     stmt.node.for_each_child(&mut |child| nested(child, &mut out));
     if let Some((is_ivar, name, elem)) = map_bang(stmt) {
         // Not certain past a `break`, which leaves the elements after it as they were.
-        let breaks = matches!(&*stmt.node, ExprNode::Send { block: Some(b), .. }
-            if matches!(&*b.node, ExprNode::Lambda { body, .. } if bytes_block_has_escaping_break(body)));
-        out.push((is_ivar, name, elem, !breaks));
+        out.push((is_ivar, name, elem, !block_breaks(stmt)));
     }
     out
 }
@@ -12109,7 +12164,7 @@ pub(crate) fn resolve_declared_type(
         let normalized = ClassId(Symbol::from(trimmed));
         match scope {
             Some(s) if !id.0.as_str().starts_with("::") => lexical_class(&normalized, s, classes),
-            _ => classes.contains_key(&normalized).then_some(normalized),
+            _ => classes.get(&normalized).is_some_and(NamedInTypes::named).then_some(normalized),
         }
     };
     let go = |inner: &Ty| resolve_declared_type(inner, scope, classes);

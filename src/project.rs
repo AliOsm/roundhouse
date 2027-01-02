@@ -1277,11 +1277,12 @@ fn report_delegate_classes(app: &App, target: BuildTarget) {
     }
 }
 
-fn report_unemitted_library_classes(app: &App, target: BuildTarget) {
+fn report_unemitted_library_classes(app: &App, target: BuildTarget, calls:Option<&crate::lower::relation_calls::RelationCalls>) {
     if target_emits_app_library_classes(target) {
         return;
     }
     for lc in &app.library_classes {
+        if calls.is_some_and(|c|c.filters.contains(&lc.name)){continue}
         if lc.is_module || lc.origin.is_some() || !is_plain_ruby_class(app, lc) {
             continue;
         }
@@ -4641,6 +4642,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 .flatten();
             let sends_setbyte = sent_name == Some("setbyte");
             let construct = match (recv, method.as_str()) {
+                _ if expr.decisions & crate::expr::SUBCLASS_CLASS_METHOD != 0 => Some("call of a class method that only subclasses define"),
                 (None, "Rational") if kernel.contains(&"Rational") || admitted => Some("Kernel#Rational"),
                 (None, "Integer") if kernel.contains(&"Integer") => Some("Kernel#Integer"),
                 (None, "Float") if kernel.contains(&"Float") => Some("Kernel#Float"),
@@ -5553,7 +5555,7 @@ pub fn target_files(
     fixture: &Path,
     target: BuildTarget,
 ) -> Result<Vec<(String, String)>, String> {
-    target_files_lent(Lent::Shared(app), fixture, target)
+    target_files_lent(Lent::Shared(app), fixture, target, None)
 }
 
 /// [`target_files`] for a caller that is done with the app's bodies: the
@@ -5565,7 +5567,25 @@ pub fn target_files_lowering_in_place(
     fixture: &Path,
     target: BuildTarget,
 ) -> Result<Vec<(String, String)>, String> {
-    target_files_lent(Lent::Own(app), fixture, target)
+    target_files_lent(Lent::Own(app), fixture, target, None)
+}
+
+/// Use the shared library for reads the target can bind. Only retire a
+/// residue diagnostic once its call has been linked into the output.
+pub fn target_files_with_shared_ar_runtime(
+    app: &mut App,
+    fixture: &Path,
+    target: BuildTarget,
+    diagnostics: &mut Vec<crate::diagnostic::Diagnostic>,
+) -> Result<Vec<(String, String)>, String> {
+    // Skip even the diagnostic scan on targets without a linked provider.
+    if target != BuildTarget::Rust {
+        return target_files_lowering_in_place(app, fixture, target);
+    }
+    let mut calls = crate::lower::relation_calls::RelationCalls::new(diagnostics, target.as_str().into());
+    let files = target_files_lent(Lent::Own(app), fixture, target, Some(&mut calls))?;
+    calls.retain_unbound(diagnostics);
+    Ok(files)
 }
 
 /// The app an emit reads: borrowed, or the caller's own to lower in place.
@@ -5587,6 +5607,7 @@ fn target_files_lent(
     lent: Lent<'_>,
     fixture: &Path,
     target: BuildTarget,
+    relation: Option<&mut crate::lower::relation_calls::RelationCalls>,
 ) -> Result<Vec<(String, String)>, String> {
     let app = lent.get();
     // Stage 0 of the specializer: the identity. Nothing is specialized
@@ -5623,13 +5644,13 @@ fn target_files_lent(
         // verbatim on Ruby-family targets while remaining refused on Spinel.
         namespaces.insert("Rack".to_string());
         return crate::emit::ruby::with_external_gem_namespaces(&namespaces, includes, || {
-            crate::emit::ruby::expr::with_body_statements(|| target_files_inner(lent, fixture, target))
+            crate::emit::ruby::expr::with_body_statements(|| target_files_inner(lent, fixture, target, relation))
         });
     }
     if target == BuildTarget::Spinel {
-        return crate::emit::ruby::expr::with_spinel_app_emit(true, || target_files_inner(lent, fixture, target));
+        return crate::emit::ruby::expr::with_spinel_app_emit(true, || target_files_inner(lent, fixture, target, relation));
     }
-    target_files_inner(lent, fixture, target)
+    target_files_inner(lent, fixture, target, relation)
 }
 
 /// The ruby family runs an automatically sourced gem as the real gem,
@@ -5699,6 +5720,7 @@ fn target_files_inner(
     mut lent: Lent<'_>,
     fixture: &Path,
     target: BuildTarget,
+    relation: Option<&mut crate::lower::relation_calls::RelationCalls>,
 ) -> Result<Vec<(String, String)>, String> {
     let app = lent.get();
     let without_inherited_replay;
@@ -5978,7 +6000,7 @@ fn target_files_inner(
     report_current_page_calls(app, target);
     report_view_request_reads(app, target);
     report_time_tag_calls(app, target);
-    report_unemitted_library_classes(app, target);
+    if relation.is_none(){report_unemitted_library_classes(app,target,None);}
     report_relation_class_calls(app, target);
     report_typescript_error_class(app, target);
     report_typescript_enumerable(app, target);
@@ -6251,7 +6273,12 @@ fn target_files_inner(
         BuildTarget::Go => Ok(sort_files(emit::go::emit(app))),
         BuildTarget::Kotlin => Ok(sort_files(emit::kotlin::emit(app))),
         BuildTarget::Python => Ok(sort_files(emit::python::emit(app))),
-        BuildTarget::Rust => Ok(sort_files(emit::rust::emit(app))),
+        BuildTarget::Rust => {
+            let mut relation=relation;
+            let files=emit::rust::emit_project(app, relation.as_deref_mut())?;
+            if relation.is_some(){report_unemitted_library_classes(app,target,relation.as_deref());}
+            Ok(sort_files(files))
+        },
         BuildTarget::Swift => Ok(sort_files(emit::swift::emit(app))),
         BuildTarget::CSharp => Ok(sort_files(emit::csharp::emit(app))),
         BuildTarget::Typescript => Ok(sort_files(emit::typescript::emit(app))),
@@ -19857,32 +19884,140 @@ fn write_bundled_requires(files: &mut [(String, String)]) {
     apply_bundled_gem_wiring(files);
 }
 
-/// True where `src` opens top-level `konst` (or a constant nested directly
-/// under it) at column 0: `module [::]Konst`, `module [::]Konst::…`, or
-/// `class [::]Konst::…`. Indented nested openings (`  module Konst` inside
-/// another namespace) and prefix-sharing names (`module KonstFoo`) do not
-/// match.
-fn defines_top_level_constant(src: &str, konst: &str) -> bool {
-    if !src.contains(konst) {
+/// `::OpenURI` or `Object::OpenURI`: the top-level constant wherever it is written.
+fn rooted_open_uri(node: &ruby_prism::ConstantPathNode<'_>) -> bool {
+    node.name().is_some_and(|n| n.as_slice() == b"OpenURI")
+        && node.parent().is_none_or(|p| p.as_constant_read_node().is_some_and(|c| c.name().as_slice() == b"Object"))
+}
+
+/// What `eval` runs: a string's content, not its source (a heredoc's location is only its `<<~X` opener).
+fn eval_text(node: &ruby_prism::Node<'_>) -> Option<String> {
+    if let Some(s) = node.as_string_node() {
+        return Some(String::from_utf8_lossy(s.unescaped()).into_owned());
+    }
+    let parts = node.as_interpolated_string_node()?.parts();
+    Some(
+        parts
+            .iter()
+            .filter_map(|p| p.as_string_node())
+            .map(|s| String::from_utf8_lossy(s.unescaped()).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// Where a file reads the top-level `OpenURI`: at load time, or only inside method bodies.
+#[derive(Default)]
+struct OpenUriUses {
+    nested: bool,
+    deferred: bool,
+    load_time_use: bool,
+    deferred_use: bool,
+    requires: bool,
+    own_class: bool,
+}
+
+impl OpenUriUses {
+    fn used(&mut self) {
+        if self.deferred { self.deferred_use = true } else { self.load_time_use = true }
+    }
+
+    // A nested `module OpenURI` names another module, not the library's.
+    fn namespace(&mut self, name: &ruby_prism::Node<'_>, body: Option<ruby_prism::Node<'_>>) {
+        if !self.nested || name.as_constant_read_node().is_none() {
+            ruby_prism::Visit::visit(self, name);
+        }
+        let before = std::mem::replace(&mut self.nested, true);
+        if let Some(body) = body {
+            ruby_prism::Visit::visit(self, &body);
+        }
+        self.nested = before;
+    }
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for OpenUriUses {
+    fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
+        if node.name().as_slice() == b"OpenURI" {
+            self.used();
+        }
+    }
+
+    fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
+        if rooted_open_uri(node) {
+            self.used();
+        }
+        ruby_prism::visit_constant_path_node(self, node);
+    }
+
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        let name = node.constant_path();
+        self.own_class |= name.as_constant_path_node().is_some_and(|p| rooted_open_uri(&p))
+            || (!self.nested && name.as_constant_read_node().is_some_and(|c| c.name().as_slice() == b"OpenURI"));
+        if let Some(parent) = node.superclass() {
+            self.visit(&parent);
+        }
+        self.namespace(&name, node.body());
+    }
+
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        self.namespace(&node.constant_path(), node.body());
+    }
+
+    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+        if let Some(receiver) = node.receiver() {
+            self.visit(&receiver);
+        }
+        let before = std::mem::replace(&mut self.deferred, true);
+        if let Some(params) = node.parameters() {
+            self.visit_parameters_node(&params);
+        }
+        if let Some(body) = node.body() {
+            self.visit(&body);
+        }
+        self.deferred = before;
+    }
+
+    fn visit_defined_node(&mut self, _: &ruby_prism::DefinedNode<'pr>) {}
+
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        let first = node.arguments().and_then(|a| a.arguments().iter().next());
+        let name = node.name().as_slice();
+        if name == b"require" && first.as_ref().and_then(|a| a.as_string_node()).is_some_and(|s| s.unescaped() == b"open-uri") {
+            self.requires = true;
+        }
+        if matches!(name, b"eval" | b"instance_eval" | b"class_eval" | b"module_eval")
+            && first.as_ref().and_then(|a| eval_text(a)).is_some_and(|text| names_constant(&text, "OpenURI"))
+        {
+            self.used();
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
+}
+
+/// Decide whether an emitted or verbatim-carried Ruby file needs a top-level
+/// `require "open-uri"` injected on Ruby-family targets.
+///
+/// Walks the Prism AST under three rules:
+/// - Any load-time read or top-level reopen of `OpenURI` injects
+///   `require "open-uri"` even if the file also requires `"open-uri"` (a
+///   second `require` in Ruby is an idempotent no-op).
+/// - A read that appears only inside `def` bodies (including default
+///   parameters) injects only if the file never calls `require "open-uri"`,
+///   preserving lazy loading. Only `def` bodies count as deferred.
+/// - A top-level `class OpenURI`, `class ::OpenURI`, or `class Object::OpenURI`
+///   never injects, avoiding a `TypeError` against stdlib `module OpenURI`.
+///
+/// Nothing inside `defined?(...)` counts as a read or a require. Non-eval
+/// string and heredoc text is ignored, while `#{...}` interpolations and
+/// `eval` / `instance_eval` / `class_eval` / `module_eval` string content are
+/// checked.
+fn file_needs_open_uri_require(src: &str) -> bool {
+    if !src.contains("OpenURI") {
         return false;
     }
-    src.lines().any(|line| {
-        if let Some(rest) = line.strip_prefix("module ") {
-            let rest = rest.trim_start();
-            let rest = rest.strip_prefix("::").unwrap_or(rest);
-            rest.strip_prefix(konst).is_some_and(|after| {
-                after.is_empty()
-                    || after.starts_with("::")
-                    || after.starts_with(|c: char| c.is_whitespace() || c == ';' || c == '#')
-            })
-        } else if let Some(rest) = line.strip_prefix("class ") {
-            let rest = rest.trim_start();
-            let rest = rest.strip_prefix("::").unwrap_or(rest);
-            rest.strip_prefix(konst).is_some_and(|after| after.starts_with("::"))
-        } else {
-            false
-        }
-    })
+    let mut uses = OpenUriUses::default();
+    ruby_prism::Visit::visit(&mut uses, &ruby_prism::parse(src.as_bytes()).node());
+    !uses.own_class && (uses.load_time_use || (uses.deferred_use && !uses.requires))
 }
 
 /// Ruby-family-only bundled-library requires (`CRuby` and `JRuby`), kept
@@ -19890,9 +20025,11 @@ fn defines_top_level_constant(src: &str, konst: &str) -> bool {
 ///
 /// `open-uri` is a default gem on CRuby and JRuby, but apps often load it
 /// only from `config/application.rb` or a gem rather than `app/`/`lib/`
-/// (`App::app_requires`). Skip injecting `require "open-uri"` only when
-/// `app.app_requires` does not name `"open-uri"` AND production code
-/// replaces `OpenURI` itself:
+/// (`App::app_requires`, populated by `literal_requires`, which walks
+/// top-level and nested class/module bodies in `app/`/`lib/` but not method
+/// bodies, conditional branches, or `config/application.rb`). Skip injecting
+/// `require "open-uri"` at the app level only when `app.app_requires` does not
+/// name `"open-uri"` AND production code replaces `OpenURI` itself:
 ///   (i)  a real non-module `class OpenURI` definition (loading stdlib
 ///        `module OpenURI` would raise `TypeError`), or
 ///   (ii) an app-defined `module OpenURI` together with any of
@@ -19904,11 +20041,24 @@ fn defines_top_level_constant(src: &str, konst: &str) -> bool {
 /// code. Compact `class OpenURI::HTTPError < StandardError` without an
 /// app-defined `module OpenURI` still receives `require "open-uri"`.
 ///
-/// Remaining ambiguity: a nested explicit-superclass reopen
-/// `module OpenURI; class HTTPError < StandardError; ...; end; end` when
-/// `open-uri` is required only from `config/application.rb` or the Gemfile
-/// is indistinguishable from an app-owned `OpenURI` hierarchy and is
-/// skipped.
+/// Per-file injection delegates to [`file_needs_open_uri_require`]: inject
+/// for any load-time read of `OpenURI` (even if the file also requires
+/// `"open-uri"`), inject for `def`-body-only reads when the file never
+/// requires `"open-uri"`, and skip files defining top-level `class OpenURI` /
+/// `::OpenURI` / `Object::OpenURI`.
+///
+/// Remaining ambiguities:
+/// - A nested explicit-superclass reopen
+///   `module OpenURI; class HTTPError < StandardError; ...; end; end` when
+///   `open-uri` is required only from `config/application.rb` or the Gemfile
+///   is indistinguishable from an app-owned `OpenURI` hierarchy and is
+///   skipped.
+/// - Deferred-only uses are checked file-wide without inter-method call-order
+///   analysis (matching prior behavior where a lazy `require "open-uri"` in
+///   one method suppresses top-level injection for a deferred use in another
+///   method).
+/// - Accepted trade-off: a load-time read behind `if defined?(OpenURI)` or in
+///   a method of a file that never requires `"open-uri"` injects the require.
 fn write_ruby_family_bundled_requires(files: &mut [(String, String)], app: &App) {
     const KONST: &str = "OpenURI";
     const REQUIRE_LINE: &str = "require \"open-uri\"";
@@ -19956,10 +20106,10 @@ fn write_ruby_family_bundled_requires(files: &mut [(String, String)], app: &App)
     }
 
     for (path, content) in files.iter_mut() {
-        if !path.ends_with(".rb") || requires_feature(content, REQUIRE_LINE) {
+        if !path.ends_with(".rb") {
             continue;
         }
-        if names_constant(content, KONST) || defines_top_level_constant(content, KONST) {
+        if file_needs_open_uri_require(content) {
             insert_require_line(content, REQUIRE_LINE);
         }
     }
@@ -25780,6 +25930,196 @@ end
             ruby_connection.contains("def self.first: () -> Base?"),
             "CRuby connection.rbs must keep Base.first:()->Base?: {ruby_connection}"
         );
+    }
+
+    #[test]
+    fn open_uri_load_time_vs_lazy_require() {
+        // Class-body load-time constant + method-body lazy require -> must inject.
+        assert!(file_needs_open_uri_require(
+            "class Fetcher\n  ERROR = OpenURI::HTTPError\n  def self.load\n    require \"open-uri\"\n  end\nend\n"
+        ));
+        // Method-body lazy require before class-body load-time constant -> must inject.
+        assert!(file_needs_open_uri_require(
+            "class Fetcher\n  def self.load\n    require \"open-uri\"\n  end\n  ERROR = OpenURI::HTTPError\nend\n"
+        ));
+        // Pure lazy file with defined? probe and method-body require -> stays lazy.
+        assert!(!file_needs_open_uri_require(
+            "class LazyProbe\n  def self.before\n    defined?(OpenURI::HTTPError)\n  end\n  def self.load\n    require \"open-uri\"\n    OpenURI::HTTPError.name\n  end\nend\n"
+        ));
+        // Default method parameter is evaluated at call time, not load time.
+        assert!(!file_needs_open_uri_require(
+            "class LazyDefault\n  def self.check(err = OpenURI::HTTPError)\n    err\n  end\n  def self.load\n    require \"open-uri\"\n  end\nend\n"
+        ));
+        // Deferred-only use with no require anywhere -> must inject.
+        assert!(file_needs_open_uri_require(
+            "class Fetcher\n  def self.err = OpenURI::HTTPError\nend\n"
+        ));
+        // Load-time use injects even when preceded by `require "open-uri"` (second require is a no-op).
+        assert!(file_needs_open_uri_require(
+            "require \"open-uri\"\nERROR = OpenURI::HTTPError\n"
+        ));
+        assert!(file_needs_open_uri_require(
+            "class Fetcher\n  require \"open-uri\"\n  ERROR = OpenURI::HTTPError\nend\n"
+        ));
+        // Load-time require AFTER load-time use -> must inject.
+        assert!(file_needs_open_uri_require(
+            "ERROR = OpenURI::HTTPError\nrequire \"open-uri\"\n"
+        ));
+        assert!(file_needs_open_uri_require(
+            "class Fetcher\n  ERROR = OpenURI::HTTPError\n  require \"open-uri\"\nend\n"
+        ));
+        // Single-quoted, parenthesized, self, Kernel, ::Kernel forms satisfy deferred reads.
+        for req in [
+            "require 'open-uri'",
+            "require(\"open-uri\")",
+            "self.require(\"open-uri\")",
+            "Kernel.require(\"open-uri\")",
+            "::Kernel.require(\"open-uri\")",
+        ] {
+            let src = format!("{req}\ndef self.e = OpenURI::HTTPError\n");
+            assert!(!file_needs_open_uri_require(&src), "expected `{req}` to satisfy deferred use");
+        }
+        // `defined?(require("open-uri"))` does not count as a lazy require.
+        assert!(file_needs_open_uri_require(
+            "class Probe\n  def self.a = defined?(require(\"open-uri\"))\n  def self.b = OpenURI::HTTPError\nend\n"
+        ));
+        // Fast path when OpenURI is absent.
+        assert!(!file_needs_open_uri_require("class Plain\n  def self.x = 1\nend\n"));
+    }
+
+    #[test]
+    fn open_uri_defined_guards_and_pattern_matching() {
+        // Class-body defined? probe + lazy method require stays lazy.
+        assert!(!file_needs_open_uri_require(
+            "class Probe\n  HAS = defined?(OpenURI::HTTPError)\n  def self.load\n    require \"open-uri\"\n    OpenURI::HTTPError.name\n  end\nend\n"
+        ));
+        // `defined?(...)` alone is not a read of OpenURI.
+        assert!(!file_needs_open_uri_require(
+            "HAS = defined?(OpenURI::HTTPError)\n"
+        ));
+        // A load-time read behind `if defined?(OpenURI)` injects conservatively.
+        assert!(file_needs_open_uri_require(
+            "if defined?(OpenURI)\n  A = OpenURI::HTTPError\nend\n"
+        ));
+    }
+
+    #[test]
+    fn open_uri_class_module_and_constant_writes() {
+        // Bare `class OpenURI` / `class ::OpenURI` / `class Object::OpenURI` define a class,
+        // never a reopen of stdlib `module OpenURI` (loading open-uri would raise TypeError).
+        for src in [
+            "class OpenURI\nend\n",
+            "class OpenURI\n  def self.tag = \"script\"\nend\nOpenURI.tag\n",
+            "class ::OpenURI\nend\n",
+            "class ::OpenURI\nend\nOpenURI.new\n",
+            "class Object::OpenURI\nend\n",
+            "class Object::OpenURI\nend\nObject::OpenURI.new\n",
+            "class ::Object::OpenURI\nend\n",
+            "module MyApp\n  module OpenURI\n  end\nend\n",
+            "module OpenURIFoo\nend\n",
+            "class Foo::OpenURI\nend\n",
+            "module Foo::OpenURI\nend\n",
+            "X = Foo::OpenURI\n",
+        ] {
+            assert!(!file_needs_open_uri_require(src), "must NOT inject for:\n{src}");
+        }
+        // A nested `class OpenURI` inside another class/module does not define top-level
+        // `::OpenURI`, so an explicit `::OpenURI::HTTPError` reference still injects.
+        assert!(file_needs_open_uri_require(
+            "class TestDouble\n  class OpenURI\n  end\n  def self.err = ::OpenURI::HTTPError\nend\n"
+        ));
+        // Namespace reopens, subclasses, module OpenURI, singleton class, and singleton def.
+        for src in [
+            "class OpenURI::HTTPError < StandardError\nend\n",
+            "class ::OpenURI::HTTPError\nend\n",
+            "class Object::OpenURI::HTTPError\nend\n",
+            "class Custom < OpenURI::HTTPError\nend\n",
+            "module OpenURI\nend\n",
+            "module ::OpenURI\nend\n",
+            "module Object::OpenURI\nend\n",
+            "module MyApp\n  module ::OpenURI\n  end\nend\n",
+            "class << OpenURI\nend\n",
+            "def OpenURI.redirectable?(_a, _b)\n  true\nend\n",
+        ] {
+            assert!(file_needs_open_uri_require(src), "must inject for:\n{src}");
+        }
+        // Singleton def receiver is evaluated at load time, even with a lazy require.
+        assert!(file_needs_open_uri_require(
+            "def OpenURI.redirectable?(_a, _b) = true\ndef self.load\n  require \"open-uri\"\nend\n"
+        ));
+        // Constant write semantics.
+        assert!(!file_needs_open_uri_require("OpenURI = 1\n"));
+        assert!(!file_needs_open_uri_require("OpenURI ||= 1\n"));
+        assert!(!file_needs_open_uri_require("OpenURI, y = 1, 2\n"));
+        assert!(file_needs_open_uri_require("::OpenURI &&= 1\n"));
+        assert!(file_needs_open_uri_require("OpenURI::X = (require \"open-uri\"; 1)\n"));
+        assert!(file_needs_open_uri_require("OpenURI::X ||= 1\n"));
+        assert!(file_needs_open_uri_require("OpenURI::X, y = 1, 2\n"));
+    }
+
+    #[test]
+    fn open_uri_heredocs_eval_blocks_and_fallback() {
+        // Non-eval heredoc text does not trigger injection.
+        assert!(!file_needs_open_uri_require(
+            "DOC = <<~TEXT\n  Rescue OpenURI::HTTPError when fetching.\nTEXT\n"
+        ));
+        assert!(!file_needs_open_uri_require(
+            "DOC = <<~'TEXT'\n  #{OpenURI::HTTPError}\nTEXT\n"
+        ));
+        // Interpolated heredoc does trigger injection.
+        assert!(file_needs_open_uri_require(
+            "MSG = <<~TEXT\n  class=#{OpenURI::HTTPError}\nTEXT\n"
+        ));
+        // String eval / instance_eval / class_eval / module_eval.
+        assert!(file_needs_open_uri_require(
+            "class_eval <<~RUBY\n  ERROR = OpenURI::HTTPError\nRUBY\n"
+        ));
+        assert!(file_needs_open_uri_require(
+            "module_eval <<~RUBY\n  ERROR = OpenURI::HTTPError\nRUBY\n"
+        ));
+        assert!(file_needs_open_uri_require(
+            "obj.instance_eval(\"OpenURI::HTTPError\")\n"
+        ));
+        assert!(file_needs_open_uri_require(
+            "eval(\"OpenURI::HTTPError\")\n"
+        ));
+        assert!(file_needs_open_uri_require(
+            "class_eval <<~RUBY\n  def #{method_name}\n    OpenURI::HTTPError\n  end\nRUBY\n"
+        ));
+        assert!(!file_needs_open_uri_require(
+            "Foo.class_eval(\"module OpenURI; end\")\n"
+        ));
+        assert!(file_needs_open_uri_require(
+            "eval(\"require 'open-uri'\\nERROR = OpenURI::HTTPError\")\n"
+        ));
+        // Require inside eval does not suppress load-time injection.
+        assert!(file_needs_open_uri_require(
+            "eval(\"require 'open-uri'\")\nERROR = OpenURI::HTTPError\n"
+        ));
+        // Invalid UTF-8 bytes in eval string argument are scanned lossily.
+        assert!(file_needs_open_uri_require(
+            "eval \"\\xff OpenURI::HTTPError\"\n"
+        ));
+        assert!(!file_needs_open_uri_require(
+            "eval \"\\xff no constant here\"\n"
+        ));
+        // Load-time call arguments and non-`def` blocks trigger injection.
+        assert!(file_needs_open_uri_require(
+            "class C\n  rescue_from(OpenURI::HTTPError) { |e| e }\n  def self.load\n    require \"open-uri\"\n  end\nend\n"
+        ));
+        assert!(file_needs_open_uri_require(
+            "class C\n  class_eval { OpenURI::HTTPError }\n  def self.load\n    require \"open-uri\"\n  end\nend\n"
+        ));
+        assert!(file_needs_open_uri_require(
+            "class_eval { require \"open-uri\" }\nERROR = OpenURI::HTTPError\n"
+        ));
+        assert!(file_needs_open_uri_require(
+            "END { require \"open-uri\" }\nERROR = OpenURI::HTTPError\n"
+        ));
+        // Prism's error-recovering AST still finds load-time reads in files with syntax errors.
+        assert!(file_needs_open_uri_require(
+            "ERROR = OpenURI::HTTPError\ndef broken(\n"
+        ));
     }
 }
 

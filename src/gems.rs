@@ -1382,6 +1382,14 @@ impl AbsentGemNamespaces {
     }
 }
 
+/// Whether `name` is the framework's, a gem's or Ruby's own to open, as a class or as a module.
+pub(crate) fn opens_namespace(app: &crate::App, name: &str) -> bool {
+    let root = name.split("::").next().unwrap_or(name);
+    is_stdlib_namespace(root)
+        || crate::ingest::app::FRAMEWORK_ROOTS.contains(&root)
+        || app.gem_lock.as_ref().is_some_and(|lock| lock.names_gem(name) || !lock_gems_owning_constant(lock, name).is_empty())
+}
+
 pub(crate) fn is_stdlib_namespace(root: &str) -> bool {
     // Ruby's core and the standard library it ships, gem-packaged or not.
     const RUBY_OWN: &[&str] = &[

@@ -1547,6 +1547,9 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     if let Some(binding) = form_binding {
         let record_var = Symbol::from(binding.record_local.as_str());
         let form_method_var = Symbol::from("f_method");
+        let form_read = std::iter::once(&rewritten)
+            .chain(params.iter().filter_map(|p| p.default.as_ref()))
+            .any(|e| names_local(e, &binding.form_local));
         let model_name = binding
             .model_class
             .as_ref()
@@ -1656,13 +1659,16 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
                 },
             )
         };
-        prelude.push(Expr::new(
-            Span::synthetic(),
-            ExprNode::Assign {
-                target: LValue::Var { id: VarId(0), name: form_method_var },
-                value: form_method_value,
-            },
-        ));
+        // Not where the partial leaves the builder unread: another render may hand it none, and so no record to ask.
+        if form_read {
+            prelude.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: LValue::Var { id: VarId(0), name: form_method_var },
+                    value: form_method_value,
+                },
+            ));
+        }
     }
 
     let mut body_stmts: Vec<Expr> = Vec::new();
@@ -3569,6 +3575,16 @@ pub(crate) fn partial_form_bindings(
     library_classes: &[crate::dialect::LibraryClass],
 ) -> crate::det::HashMap<ViewKey, PartialFormBinding> {
     partial_form_bindings_and_conflicts(views, library_classes, library_defines_fields_helper(library_classes)).0
+}
+
+fn names_local(e: &Expr, name: &str) -> bool {
+    let mut found = match &*e.node {
+        ExprNode::Var { name: n, .. } => n.as_str() == name,
+        ExprNode::Send { recv: None, method, .. } => method.as_str() == name,
+        _ => false,
+    };
+    e.node.for_each_child(&mut |c| found = found || names_local(c, name));
+    found
 }
 
 /// Not left silent: an unbound partial's builder calls and its callers' `f: f` name a local nothing defines.
