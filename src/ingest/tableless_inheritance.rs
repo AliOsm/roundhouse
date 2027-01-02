@@ -428,10 +428,10 @@ pub(super) fn inherit_association_calls(app: &mut App) {
         }
         // What Ruby finds before it reaches the definition above: its name is taken.
         let mut seen: crate::det::HashSet<Symbol> = own_names(model);
-        seen.extend(mixed_in_methods(app, model));
+        seen.extend(mixed_in_methods(app, model, &["include", "prepend"]));
         let constants = constant_names(app, model);
         for (depth, ancestor) in above.iter().enumerate() {
-            seen.extend(mixed_in_methods(app, ancestor));
+            seen.extend(mixed_in_methods(app, ancestor, &["prepend"]));
             for item in ancestor.body.iter().rev() {
                 let Some(name) = instance_name(item).filter(|name| !seen.contains(*name)) else { continue };
                 let ModelBodyItem::Method { method, .. } = item else { continue };
@@ -451,7 +451,9 @@ pub(super) fn inherit_association_calls(app: &mut App) {
                 }
                 taken.push((child, item));
             }
+            // An included module comes after the class that includes it: its own definitions, a concern's among them, are taken above.
             seen.extend(own_names(ancestor));
+            seen.extend(mixed_in_methods(app, ancestor, &["include"]));
         }
     }
     for (child, item) in taken {
@@ -492,7 +494,18 @@ fn own_names(model: &Model) -> crate::det::HashSet<Symbol> {
 
 /// The constants a class body itself holds, its nested classes included.
 fn constant_names(app: &App, model: &Model) -> crate::det::HashSet<Symbol> {
-    let mut names: crate::det::HashSet<Symbol> = crate::analyze::extract_const_assignments(&model.body).into_keys().collect();
+    // Not `extract_const_assignments`: it lists a constant only once its value has a type, which comes later.
+    let mut names: crate::det::HashSet<Symbol> = model
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
+                ExprNode::Assign { target: crate::expr::LValue::Const { path }, .. } => path.last().cloned(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
     let inside = format!("{}::", model.name.0.as_str());
     let classes = app.library_classes.iter().map(|lc| &lc.name).chain(app.models.iter().map(|m| &m.name));
     names.extend(classes.filter_map(|name| name.0.as_str().strip_prefix(&inside)).map(|rest| Symbol::from(rest.split("::").next().unwrap_or(rest))));
@@ -518,14 +531,14 @@ fn keep_constants(expr: &mut Expr, taken: &crate::det::HashSet<Symbol>, above: &
     all
 }
 
-/// What the modules the model still includes define, which are nearer than its parent.
-fn mixed_in_methods(app: &App, model: &Model) -> crate::det::HashSet<Symbol> {
+/// What the modules the model still mixes in by one of `kinds` define.
+fn mixed_in_methods(app: &App, model: &Model, kinds: &[&str]) -> crate::det::HashSet<Symbol> {
     let included: Vec<&str> = model
         .body
         .iter()
         .filter_map(|item| match item {
             ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
-                ExprNode::Send { recv: None, method, args, .. } if matches!(method.as_str(), "include" | "prepend") => Some(args),
+                ExprNode::Send { recv: None, method, args, .. } if kinds.contains(&method.as_str()) => Some(args),
                 _ => None,
             },
             _ => None,
