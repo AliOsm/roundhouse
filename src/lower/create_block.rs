@@ -15,6 +15,22 @@
 //! everywhere. Semantics match the runtime bodies (yield-before-save;
 //! the bang form's raise-unless-save).
 //!
+//! A record created through an owner's has_many `through:` a join is its
+//! list's to save, with the row that joins it. On the Ruby family, where
+//! that list is a Relation (`emit::ruby::list_writes`):
+//!
+//!   __list = post.tags
+//!   __list.refuse_unsaved_owner
+//!   kv = Tag.new(__list.scope_attributes.merge(attrs))
+//!   <block body>
+//!   __list.save_in_list(kv, true)
+//!   kv
+//!
+//! Through any other has_many it is refused first while its owner is not
+//! saved, as Rails refuses it, where the owner is a name to ask:
+//!
+//!   raise ActiveRecord::RecordNotSaved, "…" unless post.persisted?
+//!
 //! Runs on the post-analyze hook (`apply_post_analyze_lowerings`) so
 //! every target consumes the inlined form, and a model's `new`/`build`
 //! with a block too. On the Ruby family a block that cannot be inlined
@@ -25,11 +41,23 @@
 //! name, not a silence.
 
 use crate::app::App;
+use crate::dialect::{Association, Model};
 use crate::diagnostic::Diagnostic;
 use crate::expr::{Expr, ExprNode, Literal};
-use crate::ident::Symbol;
+use crate::ident::{ClassId, Symbol};
+use crate::ingest::has_many_hold::lineage;
 use crate::lower::typing::with_ty;
 use crate::ty::Ty;
+
+/// Each has_many, by the class that has it or inherits it.
+type Lists = crate::det::HashMap<(ClassId, Symbol), List>;
+
+struct List {
+    /// The class of its records.
+    target: ClassId,
+    /// Whether it runs `through:` a join and its owner holds what is started on it (`ingest::has_many_hold`, the Ruby family).
+    joined: bool,
+}
 
 /// Inline block-form `create`/`create!` sends across every hook body.
 /// Returns the residue ledger: block-carrying factory calls left in
@@ -80,14 +108,15 @@ pub(crate) fn apply_create_block_inline_for(app: &mut App, tap: bool) -> Vec<Dia
         .iter()
         .flat_map(|m| m.methods().filter_map(|d| Some((m.name.clone(), d.name.as_str().strip_prefix("__hold_")?.to_string()))))
         .collect();
+    let lists = lists(&app.models);
     let own: crate::det::HashSet<crate::ident::ClassId> = {
         let index = crate::analyze::SourceMethodIndex::new(app);
         models.iter().filter(|m| ["create", "create!", "new"].iter().any(|name| index.class_method(m, name))).cloned().collect()
     };
-    if called_back.is_empty() && held.is_empty() {
+    if called_back.is_empty() && held.is_empty() && lists.is_empty() {
         let mut inline = |body: &mut Expr, tests: Option<&crate::det::HashSet<crate::ident::ClassId>>| {
             let names = local_name_counts(body);
-            let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &|_| None, holder: &|_| None, unknown: &|_| false, deferred: &deferred, takers: &takers, tap, tests, names: &names };
+            let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &|_| None, holder: &|_| None, unknown: &|_| false, owner: None, lists: &lists, deferred: &deferred, takers: &takers, tap, tests, names: &names };
             rewrite_create_block(body, &cx, &mut diags)
         };
         super::for_each_hook_body(app, &mut |body| inline(body, None));
@@ -106,7 +135,7 @@ pub(crate) fn apply_create_block_inline_for(app: &mut App, tap: bool) -> Vec<Dia
                     && called_back.iter().any(|(_, name)| name == method.as_str()))
         };
         let names = local_name_counts(body);
-        let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &adder, holder: &holder, unknown: &unknown, deferred: &deferred, takers: &takers, tap, tests, names: &names };
+        let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &adder, holder: &holder, unknown: &unknown, owner: class, lists: &lists, deferred: &deferred, takers: &takers, tap, tests, names: &names };
         rewrite_create_block(body, &cx, &mut diags)
     };
     super::for_each_owned_hook_body(app, &mut |class, body| inline(class, body, None));
@@ -166,6 +195,61 @@ fn is_non_model_const(
     false
 }
 
+fn lists(models: &[Model]) -> Lists {
+    let mut lists = Lists::default();
+    for model in models {
+        for class in lineage(models, model) {
+            // The last declaration of a name is the one Rails keeps.
+            for assoc in class.associations().collect::<Vec<_>>().into_iter().rev() {
+                if let Association::HasMany { name, target, through, .. } = assoc {
+                    let joined = through.is_some() && class.methods().any(|m| m.name.as_str() == format!("__hold_{name}"));
+                    lists.entry((model.name.clone(), name.clone())).or_insert_with(|| List { target: target.clone(), joined });
+                }
+            }
+        }
+    }
+    lists
+}
+
+/// The list that `e`, in a body of `owner`, is or is chained from, and what it is read on (none for `self`).
+fn list_read<'a, 'l>(e: &'a Expr, owner: Option<&ClassId>, lists: &'l Lists) -> Option<(Option<&'a Expr>, &'l List)> {
+    let ExprNode::Send { recv, method, args, .. } = &*e.node else { return None };
+    if !matches!(&e.ty, Some(Ty::Relation { .. } | Ty::Array { .. })) {
+        return None;
+    }
+    let class = match recv {
+        Some(r) if !matches!(&*r.node, ExprNode::SelfRef) => match &r.ty {
+            Some(Ty::Class { id, .. }) => Some(id),
+            _ => None,
+        },
+        _ => owner,
+    };
+    match class.filter(|_| args.is_empty()).and_then(|class| lists.get(&(class.clone(), method.clone()))) {
+        Some(list) => Some((recv.as_ref(), list)),
+        None => list_read(recv.as_ref()?, owner, lists),
+    }
+}
+
+/// `raise ActiveRecord::RecordNotSaved, "…" unless owner.persisted?`. None for an owner that is a call, which would run twice.
+fn refuse_unsaved(owner: Option<&Expr>, span: crate::span::Span) -> Option<Expr> {
+    if owner.is_some_and(|o| !matches!(&*o.node, ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef)) {
+        return None;
+    }
+    let send = |recv: Option<Expr>, method: &str, args| {
+        Expr::new(span, ExprNode::Send { recv, method: Symbol::from(method), args, block: None, parenthesized: false })
+    };
+    let error = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("RecordNotSaved")] });
+    let text = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: "You cannot call create unless the parent is saved".to_string() } });
+    Some(Expr::new(
+        span,
+        ExprNode::If {
+            cond: with_ty(send(owner.cloned(), "persisted?", vec![]), Ty::Bool),
+            then_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+            else_branch: send(None, "raise", vec![error, text]),
+        },
+    ))
+}
+
 fn residue(expr: &Expr, reason: &str) -> Diagnostic {
     crate::lower::residue_diagnostic(
         "create_block_inline",
@@ -197,6 +281,9 @@ struct Cx<'a> {
     adder: &'a dyn Fn(&Expr) -> Option<(Expr, String)>,
     holder: &'a dyn Fn(&Expr) -> Option<(Expr, String)>,
     unknown: &'a dyn Fn(&Expr) -> bool,
+    /// The class of the body, and the lists of each.
+    owner: Option<&'a ClassId>,
+    lists: &'a Lists,
     deferred: &'a crate::det::HashSet<crate::ident::ClassId>,
     takers: &'a super::first_or_create::FlagTakers,
     tap: bool,
@@ -440,6 +527,45 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
     };
     let var = |sp| typed(Expr::new(sp, ExprNode::Var { id: var_id, name: name.clone() }), record_ty.clone());
 
+    let read = recv.as_ref().filter(|_| !builds).and_then(|list| list_read(list, cx.owner, cx.lists));
+    let refusal = read.and_then(|(list_owner, _)| refuse_unsaved(list_owner, span));
+    if let Some(list) = recv.as_ref()
+        && let Some((_, List { target, joined: true })) = read
+        && !matches!(args.first(), Some(given) if matches!(&given.ty, Some(Ty::Array { .. })))
+    {
+        let relation = Ty::Relation { of: target.clone() };
+        let record = Ty::Class { id: target.clone(), args: vec![].into() };
+        let kept = Symbol::from(format!("__list_{}", span.start));
+        let send = |recv: Expr, method: &str, args: Vec<Expr>, ty: Ty| {
+            with_ty(Expr::new(span, ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true }), ty)
+        };
+        let assign = |id, name: &Symbol, value: Expr| {
+            let ty = value.ty.clone().expect("typed where it is built");
+            with_ty(Expr::new(span, ExprNode::Assign { target: crate::expr::LValue::Var { id, name: name.clone() }, value }), ty)
+        };
+        let read = || with_ty(Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: kept.clone() }), relation.clone());
+        let attributes = Ty::Hash { key: Ty::Sym.into(), value: Ty::Untyped.into() };
+        let scoped = send(read(), "scope_attributes", vec![], attributes.clone());
+        let given = if args.is_empty() { scoped } else { send(scoped, "merge", args, attributes) };
+        // As below, its initialization callbacks wait for the block.
+        let deferred = cx.deferred.contains(target);
+        let flag = deferred.then(|| with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }), Ty::Bool));
+        let hook = deferred.then(|| send(var(span), "after_initialize", vec![], Ty::Nil));
+        let class = with_ty(Expr::new(span, ExprNode::Const { path: target.0.as_str().split("::").map(Symbol::from).collect() }), record.clone());
+        let bang = with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: method.as_str() == "create!" } }), Ty::Bool);
+        let mut exprs = vec![
+            assign(crate::ident::VarId(0), &kept, with_ty(list.clone(), relation.clone())),
+            send(read(), "refuse_unsaved_owner", vec![], Ty::Nil),
+            assign(var_id, &name, send(class, "new", std::iter::once(given).chain(flag).collect(), record.clone())),
+            body,
+        ];
+        exprs.extend(hook);
+        exprs.extend([send(read(), "save_in_list", vec![var(span), bang], Ty::Bool), var(span)]);
+        *expr.node = ExprNode::Seq { exprs };
+        expr.ty = Some(record);
+        return;
+    }
+
     // In a class-method body `self.new` and bare `new` are identical
     // Ruby; emit the bare form (spinel's explicit-self dispatch fix
     // doesn't cover the builtin `new` yet — noted on matz/spinel#2157).
@@ -569,7 +695,7 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
     } else {
         save
     };
-    let mut exprs = vec![assign, body];
+    let mut exprs: Vec<Expr> = refusal.into_iter().chain([assign, body]).collect();
     if defer {
         let hook = ExprNode::Send { recv: Some(var(span)), method: Symbol::from("after_initialize"), args: vec![], block: None, parenthesized: false };
         exprs.push(with_ty(Expr::new(span, hook), Ty::Nil));

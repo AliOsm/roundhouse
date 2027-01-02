@@ -6980,6 +6980,14 @@ pub(super) fn ingest_method(
     use crate::dialect::{MethodDef, MethodReceiver};
 
     let formals = super::forwarding::parse(def);
+    let unsupported_formals = match formals.unsupported {
+        Some(crate::dialect::UnsupportedFormal::AnonymousRest)
+            if formals.forwarded_rest_name.is_some() =>
+        {
+            None
+        }
+        other => other,
+    };
     let name = Symbol::from(constant_id_str(&def.name()));
     // `def self.foo` / `def Post.foo` have explicit receivers; plain `def foo`
     // is an instance method.
@@ -7003,7 +7011,7 @@ pub(super) fn ingest_method(
                 params.push(crate::dialect::Param::positional(Symbol::from(
                     constant_id_str(&rp.name()),
                 )));
-            } else if formals.unsupported.is_none()
+            } else if unsupported_formals.is_none()
                 && let Some(tmp) = super::expr::destructured_param_temp(&req)
             {
                 params.push(crate::dialect::Param::positional(tmp));
@@ -7011,8 +7019,9 @@ pub(super) fn ingest_method(
         }
         for opt in pn.optionals().iter() {
             if let Some(op) = opt.as_optional_parameter_node() {
-                let mut default = ingest_expr(&op.value(), file)?;
-                if formals.unsupported.is_none() {
+                let mut default =
+                    super::expr::with_anonymous_rest(None, || ingest_expr(&op.value(), file))?;
+                if unsupported_formals.is_none() {
                     default = super::expr::bind_destructured_locals_in_default(&pn, default);
                 }
                 params.push(crate::dialect::Param::with_default(
@@ -7026,13 +7035,18 @@ pub(super) fn ingest_method(
         // the splat left `def tagged` with a body still reading
         // `labels` — an ArgumentError at every call site that passes
         // one, while the same method on a plain class kept it. An
-        // anonymous `*` has no name to bind and is skipped, as the
-        // library-class path skips it.
+        // anonymous `*`, forwarded or not, binds a generated name
+        // (see `forwarding`'s module doc), matching the library-class
+        // path.
         if let Some(rest) = pn.rest() {
             if let Some(loc) = rest.as_rest_parameter_node().and_then(|rp| rp.name()) {
                 params.push(crate::dialect::Param::rest(Symbol::from(constant_id_str(&loc))));
-            } else if let Some(name) = &formals.anonymous_rest_name {
-                // An unforwarded `*`: see `forwarding`'s module doc.
+            } else if let Some(name) = formals
+                .anonymous_rest_name
+                .as_ref()
+                .or(formals.forwarded_rest_name.as_ref())
+            {
+                // An anonymous `*`, forwarded or not: see `forwarding`'s module doc.
                 params.push(crate::dialect::Param::rest(name.clone()));
             }
         }
@@ -7041,7 +7055,7 @@ pub(super) fn ingest_method(
                 params.push(crate::dialect::Param::positional(Symbol::from(
                     constant_id_str(&pp.name()),
                 )));
-            } else if formals.unsupported.is_none()
+            } else if unsupported_formals.is_none()
                 && let Some(tmp) = super::expr::destructured_param_temp(&post)
             {
                 params.push(crate::dialect::Param::positional(tmp));
@@ -7053,8 +7067,11 @@ pub(super) fn ingest_method(
         // `for_user` — an ArgumentError at every kwarg call site.
         for kw in pn.keywords().iter() {
             if let Some(okw) = kw.as_optional_keyword_parameter_node() {
-                let mut default = ingest_expr(&okw.value(), file)?;
-                if formals.unsupported.is_none() {
+                let mut default = super::expr::with_anonymous_rest(
+                    formals.forwarded_rest_name.clone(),
+                    || ingest_expr(&okw.value(), file),
+                )?;
+                if unsupported_formals.is_none() {
                     default = super::expr::bind_destructured_locals_in_default(&pn, default);
                 }
                 params.push(crate::dialect::Param::keyword(
@@ -7140,11 +7157,18 @@ pub(super) fn ingest_method(
     params.extend(formals.anonymous.map(super::forwarding::AnonymousFormal::into_param));
 
     let body = match def.body() {
-        Some(b) => super::expr::with_block_param(super::expr::def_block_param(block_param.as_ref().map(|p| p.name.clone()), Some(&b)), || ingest_expr(&b, file))?,
+        Some(b) => super::expr::with_block_param(
+            super::expr::def_block_param(block_param.as_ref().map(|p| p.name.clone()), Some(&b)),
+            || {
+                super::expr::with_anonymous_rest(formals.forwarded_rest_name.clone(), || {
+                    ingest_expr(&b, file)
+                })
+            },
+        )?,
         None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
     };
     let body = match def.parameters() {
-        Some(pn) if formals.unsupported.is_none() => {
+        Some(pn) if unsupported_formals.is_none() => {
             super::expr::destructure_method_params(&pn, body, file)?
         }
         _ => body,
@@ -7156,7 +7180,7 @@ pub(super) fn ingest_method(
         receiver,
         visibility: crate::dialect::MethodVisibility::Public,
         params,
-        unsupported_formals: formals.unsupported,
+        unsupported_formals,
         has_anonymous_block: formals.has_anonymous_block,
         body,
         signature: None,

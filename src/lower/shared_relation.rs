@@ -22,6 +22,8 @@ pub const METHODS: &str = "
 mod hash;
 #[path = "shared_relation/copies.rs"]
 mod copies;
+#[path = "shared_relation/write.rs"]
+mod write;
 
 use super::specialize::{Fact, Facts};
 
@@ -32,9 +34,9 @@ const DEFAULTS: &[(&str, Fact)] = &[
     ("readonly", Fact::Bool(false)),
     ("select_sql", Fact::Nil),
     ("from", Fact::Nil),
-    ("distinct", Fact::Bool(false)),
     ("inverse_owner", Fact::Nil),
     ("inverse_name", Fact::Nil),
+    ("whole_list", Fact::Nil),
     ("lock_clause", Fact::EmptyString),
     ("includes", Fact::EmptyList),
     ("annotations", Fact::EmptyList),
@@ -67,6 +69,7 @@ fn input(e: &Expr) -> Option<Fact> {
         {
             Some(Fact::Bool(false))
         }
+        N::Ivar { name } if name.as_str() == "distinct" => Some(Fact::Boolean),
         N::Ivar { name } => invariant(name.as_str()),
         N::Const { path }
             if matches!(path.as_slice(), [name]
@@ -90,10 +93,13 @@ fn visit(e: &Expr, f: &mut impl FnMut(&Expr)) {
     e.node.for_each_child(&mut |c| visit(c, f));
 }
 
-// Windowed reads keep group lists through copy-on-write and can change
-// @null through none and @offset through offset.
-const FIXED: &[(&str, Fact)] =
-    &[("null", Fact::Bool(false)), ("offset", Fact::Nil), ("groups", Fact::EmptyList)];
+// These fields can change once the wider read contract is enabled.
+const FIXED: &[(&str, Fact)] = &[
+    ("null", Fact::Bool(false)),
+    ("offset", Fact::Nil),
+    ("groups", Fact::EmptyList),
+    ("distinct", Fact::Bool(false)),
+];
 
 fn fixed_field(name: &str) -> Option<Fact> {
     FIXED.iter().find(|(field, _)| *field == name).map(|(_, fact)| *fact)
@@ -296,6 +302,32 @@ fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Resul
     }
     let mut removed = None;
     match m.name.as_str() {
+        "distinct" => {
+            // The public contract exposes only the no-argument call.
+            // Substitute the Ruby default at the forwarding site. The
+            // mutation still belongs to the original distinct! method.
+            let [param] = m.params.as_slice() else {
+                return Err("expected distinct(value = true)".into());
+            };
+            let Some(default) = &param.default else {
+                return Err("missing distinct default".into());
+            };
+            let N::Send { method, args, block: None, .. } = &mut *m.body.node else {
+                return Err("expected distinct to forward its argument".into());
+            };
+            if method.as_str() != "distinct!"
+                || !matches!(&*default.node, N::Lit { value: Literal::Bool { .. } })
+                || !matches!(args.as_slice(), [value] if matches!(&*value.node, N::Var {name,..} if *name == param.name))
+            {
+                return Err("unsupported distinct default or forwarding call".into());
+            }
+            args[0] = default.clone();
+            removed = Some(param.name.clone());
+            m.params.clear();
+            if let Some(Ty::Fn(f)) = &mut m.signature {
+                f.params.clear();
+            }
+        }
         "exists?" => {
             let [rest] = m.params.as_slice() else {
                 return Err("expected exists?(*conditions)".into());
@@ -388,14 +420,14 @@ fn specialize_read(m: &mut MethodDef, input: fn(&Expr) -> Option<Fact>) -> Resul
     if m.name.as_str() == "extreme" {
         nullable_rows(&mut m.body)?;
     }
-    type_model_reads(&mut m.body);
+    type_model_reads(&mut m.body, input);
     // A surviving read can indicate mutation, escape, a changed guard or
     // a widened argument type. Never emit a half-specialized method.
     let mut error = None;
     visit(&m.body, &mut |e| {
         let reason = match &*e.node {
             N::Var { name, .. } if Some(name) == removed.as_ref() => "use of a removed argument",
-            N::Ivar { name } if input(e).is_some_and(|f| name.as_str() != "null" || f != Fact::Boolean) => name.as_str(),
+            N::Ivar { name } if input(e).is_some_and(|f| f != Fact::Boolean) => name.as_str(),
             N::Send { method, .. } if (method.as_str() == "select_specs!" && m.name.as_str() != "reselect")
                 || (method.as_str() == "reselect" && m.name.as_str() != "extreme")
                 || (matches!(m.name.as_str(), "extreme" | "extreme_cast_column" | "cast_schema_value")
@@ -536,10 +568,23 @@ fn type_scalar_rows(e: &mut Expr, local: &mut Option<crate::Symbol>) {
 }
 
 // The descriptor is provided by the embedding application.
-fn type_model_reads(e: &mut Expr) {
+fn type_model_reads(e: &mut Expr, input: fn(&Expr) -> Option<Fact>) {
     match &*e.node {
-        N::Ivar { name } if name.as_str() == "distinct" => *e = super::typing::lit_bool(false),
+        N::Ivar { name } if name.as_str() == "distinct" => {
+            if let Some(Fact::Bool(value)) = input(e) {
+                *e = super::typing::lit_bool(value);
+            } else {
+                e.ty = Some(Ty::Bool);
+            }
+        }
         N::Ivar { name } if name.as_str() == "table" => e.ty = Some(Ty::Str),
+        N::Ivar { name } if name.as_str() == "joins" => e.ty = Some(Ty::Array { elem: Ty::Str.into() }),
+        N::Send { recv: Some(model), method, args, block: None, .. }
+            if method.as_str() == "_join_tail" && args.len() == 1
+                && matches!(&*model.node, N::Ivar { name } if name.as_str() == "model") =>
+        {
+            e.ty = Some(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() });
+        }
         N::Send { recv: Some(model), method, args, block: None, .. }
             if method.as_str() == "schema_columns" && args.is_empty()
                 && matches!(&*model.node, N::Ivar { name } if name.as_str() == "model") =>
@@ -551,7 +596,7 @@ fn type_model_reads(e: &mut Expr) {
         }
         _ => {}
     }
-    e.node.for_each_child_mut(&mut type_model_reads);
+    e.node.for_each_child_mut(&mut |child| type_model_reads(child, input));
 }
 
 // Keep fields used by the surviving bodies. An initializer for unused
@@ -632,7 +677,13 @@ fn projected_methods(relation: &mut LibraryClass, source: &LibraryClass) -> Resu
 }
 
 pub(crate) fn prepare_hash() -> Result<LibraryClass, String> {
-    let mut relation = prepare_read(SOURCE, true)?;
+    let mut relation = prepare_library(SOURCE, Contract::HashRead)?;
+    hash::extend(&mut relation, SOURCE)?;
+    Ok(relation)
+}
+
+pub(crate) fn prepare_write() -> Result<LibraryClass, String> {
+    let mut relation = prepare_library(SOURCE, Contract::Write)?;
     hash::extend(&mut relation, SOURCE)?;
     Ok(relation)
 }
@@ -642,24 +693,41 @@ pub(crate) fn prepare() -> Result<crate::dialect::LibraryClass, String> {
 }
 
 fn prepare_source(source: &str) -> Result<LibraryClass, String> {
-    prepare_read(source, false)
+    prepare_library(source, Contract::Read)
 }
 
 const WINDOW: &str = "
+    joins left_joins left_outer_joins joins_specs! joins_with_kind! association_join_tail join_fragment_for
+    where_missing where_associated predicate_column_sql
+    own_joins append_join_clauses! split_join_clauses normalize_join_kind join_already_present?
     group group_parts! group_column_sql quote_qualified_ident own_groups from_names_table? having having_args! own_havings
     or or! own_lists take_query_lists copy_symbol_list copy_scope_attributes
     merge_reference_names! reference_names own_references where_clauses common_seeds scope_attributes
     order_sql reorder_sql clear_ordering reordered! limit limit! offset offset! take second find_nth
     none none! mark_null! null_relation? pluck_projection_sql bounds_sql
+    distinct distinct! distinct_count_columns key_sql
     last last_n loaded_tail reverse_order_term reverse_one_order_term
     minimum maximum extreme extreme_cast_column cast_schema_value reselect select_specs! format_select_specs bound_sql
     to_subquery_sql sum_integer sum_sql aggregate_column
     count count_rows capped_limit windowed_count bound_count_sql exists? probe_existence bound_exists_sql
 ";
 
-fn prepare_read(source: &str, window: bool) -> Result<LibraryClass, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Contract {
+    Read,
+    HashRead,
+    Write,
+}
+
+fn prepare_library(source: &str, contract: Contract) -> Result<LibraryClass, String> {
+    let window = contract != Contract::Read;
     let extra = if window { WINDOW } else { "" };
-    let methods = format!("{METHODS} {extra}");
+    let writes = if contract == Contract::Write {
+        write::METHODS
+    } else {
+        ""
+    };
+    let methods = format!("{METHODS} {extra} {writes}");
     let sig = format!(
         "{}\n{CONTRACT}\n{}",
         include_str!("../../runtime/ruby/active_record/relation.rbs"),
@@ -667,6 +735,14 @@ fn prepare_read(source: &str, window: bool) -> Result<LibraryClass, String> {
     );
     let sig = if window {
         format!("{sig}\n{}", include_str!("../../runtime/contracts/active_record_window.rbs"))
+    } else {
+        sig
+    };
+    let sig = if contract == Contract::Write {
+        format!(
+            "{sig}\n{}",
+            include_str!("../../runtime/contracts/active_record_write.rbs")
+        )
     } else {
         sig
     };
@@ -691,17 +767,25 @@ fn prepare_read(source: &str, window: bool) -> Result<LibraryClass, String> {
     }
     check_inputs(&relation, window)?;
     for m in relation.methods_mut() {
-        if window && matches!(m.name.as_str(), "reselect" | "select_specs!" | "format_select_specs"
+        if m.name.as_str() == "update_all" {
+            write::prepare_update(m)?;
+            continue;
+        }
+        if window && matches!(m.name.as_str(), "predicate_column_sql" | "association_join_tail" | "reselect" | "select_specs!" | "format_select_specs"
             | "extreme" | "extreme_cast_column" | "cast_schema_value") {
             m.visibility = crate::dialect::MethodVisibility::Private;
         }
         let facts = match m.name.as_str() {
+            "delete_all" => write::input,
             "select_sql_with" if window => selected_input,
             "extreme" | "extreme_cast_column" | "cast_schema_value" if window => integer_input,
             _ if window => input,
             _ => fixed_read,
         };
         specialize_read(m, facts)?;
+        if matches!(m.name.as_str(), "write_in_batches" | "key_list_condition") {
+            write::string_facts(&mut m.body, &mut Default::default());
+        }
     }
     if window {
         copies::refine_fields(&mut relation)?;

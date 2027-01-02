@@ -753,7 +753,12 @@ module Main
     # Not `request_format` itself, which the not-found page below reads as the format the URL pins.
     if explicit_format.empty? && matched.req_format.nil? && request_format == :html
       first_accepted = controller.accepted_format_names.first.to_s
-      controller.request_format = ActionDispatch::MimeNegotiation.format_symbol(first_accepted, :html)
+      if first_accepted == "*/*" && !controller.accept_header.strip.empty?
+        controller.request_format = :all
+        request_obj.format = "*/*"
+      else
+        controller.request_format = ActionDispatch::MimeNegotiation.format_symbol(first_accepted, :html)
+      end
     end
     # Rails' `Vary: Accept` on a render whose format came from the Accept
     # header (runtime/action_dispatch/mime_negotiation.rb). A `format`

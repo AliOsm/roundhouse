@@ -10,6 +10,7 @@ module ActiveRecord
     def _table_sql: () -> String
     # Generated models can override the default id with a composite key or no key.
     def primary_key: () -> (String | Array[String] | nil)
+    def _join_tail: (Symbol _assoc) -> String?
     def schema_columns: () -> Array[Symbol]
     def instantiate: (Hash[String, untyped] _row) -> M
     def _columns_sql: () -> String
@@ -56,6 +57,8 @@ module ActiveRecord
     def reorder: (*(String | Symbol | Hash[Symbol, Symbol | Hash[Symbol, Symbol]]) parts) -> Relation[M]
     %a{roundhouse:public}
     def none: () -> Relation[M]
+    %a{roundhouse:public zero}
+    def distinct: (?(bool | Symbol | String) value) -> Relation[M]
     %a{roundhouse:public relation}
     def or: (Relation[M] other) -> Relation[M]
     %a{roundhouse:public column}
@@ -72,6 +75,24 @@ module ActiveRecord
     def minimum: (String | Symbol expr) -> Integer?
     %a{roundhouse:public integer_column}
     def maximum: (String | Symbol expr) -> Integer?
+    %a{roundhouse:public join}
+    def joins: (*(String | Symbol) specs) -> Relation[M]
+    %a{roundhouse:public join}
+    def left_joins: (*(String | Symbol) specs) -> Relation[M]
+    %a{roundhouse:public join}
+    def left_outer_joins: (*(String | Symbol) specs) -> Relation[M]
+    %a{roundhouse:public where.missing association}
+    def where_missing: (Symbol association) -> Relation[M]
+    %a{roundhouse:public where.associated association}
+    def where_associated: (Symbol association) -> Relation[M]
+    %a{roundhouse:public integer_ids}
+    def ids: () -> Array[Integer]
+    %a{roundhouse:public}
+    def delete_all: () -> Integer
+    %a{roundhouse:public batch}
+    def in_batches: (?of: Integer, ?order: Symbol) ?{ (Relation[M]) -> void } -> Relation[M]
+    %a{roundhouse:public update}
+    def update_all: (Hash[Symbol, untyped] | String | Array[untyped] updates) -> Integer
     %a{roundhouse:public projection}
     def pluck: (*(String | Symbol | Arel::Nodes::SqlLiteral) cols) -> Array[untyped]
   end

@@ -132,9 +132,36 @@ module ActionDispatch
       all = {}
       @params.each { |k, v| all[k] = v }
       @path_parameters.to_h.each { |k, v| all[k] = v }
+      ActiveSupport::ParameterFilter.new(parameter_filter_list).filter(all)
+    end
+
+    # `request.filtered_path` - see the twin in
+    # runtime/ruby/action_dispatch/request.rb. Like `filtered_parameters`,
+    # this does not memoize (unlike Rails' `ActionDispatch::Http::FilterParameters`,
+    # which memoizes `@filtered_path` on first call — triggered by
+    # `Instrumentation#process_action` before the action runs).
+    def filtered_path
+      qs = query_string
+      return path if qs.empty?
+      "#{path}?#{filtered_query_string}"
+    end
+
+    def filtered_query_string
+      qs = query_string
+      pf = ActiveSupport::ParameterFilter.new(parameter_filter_list)
+      qs.split(/([&;])/).map do |part|
+        if part.include?("=")
+          key, value = part.split("=", 2)
+          pf.filter(key => value).first.join("=")
+        else
+          part
+        end
+      end.join("")
+    end
+
+    def parameter_filter_list
       override = @env["action_dispatch.parameter_filter"]
-      filters = override.is_a?(Array) ? override : Rails.application.config_filter_parameters
-      ActiveSupport::ParameterFilter.new(filters).filter(all)
+      override.is_a?(Array) ? override : Rails.application.config_filter_parameters
     end
 
     def authorization
@@ -277,8 +304,11 @@ module ActionDispatch
         end
         @format = ActionDispatch::MimeNegotiation.format_name(ext, accept, xhr, content_type)
       end
-      if @format.to_s == "*/*"
-        return @format_mime = (defined?(Mime::Type::RH_ALL) ? Mime::Type::RH_ALL : Mime::Type.new("*/*", :all))
+      # Known gap: explicit `?format=all` / `.all` / `format: :all` also maps to
+      # `RH_ALL` here (matching `runtime/ruby/action_dispatch/request.rb`), whereas
+      # Rails returns `Mime::NullType`.
+      if @format.to_s == "*/*" || @format.to_s == "all"
+        return @format_mime = (defined?(Mime::Type::RH_ALL) ? Mime::Type::RH_ALL : Mime::Type.new("*/*", nil))
       end
       @format_mime = Mime::Type.lookup_by_extension(@format.to_s) ||
                      (defined?(Mime::Type::RH_HTML) ? Mime::Type::RH_HTML : Mime::Type.new("text/html", :html))
@@ -802,7 +832,7 @@ if defined?(Mime::Type) && Mime::Type.const_defined?(:CANONICAL, false) && Mime:
       end
 
       RH_HTML = RH_BY_CANONICAL["text/html"] || new("text/html", :html).freeze
-      RH_ALL = new("*/*", :all).freeze
+      RH_ALL = new("*/*", nil).freeze
 
       def self.lookup(string)
         canonical = CANONICAL[string]

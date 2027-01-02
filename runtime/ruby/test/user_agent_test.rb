@@ -159,7 +159,9 @@ class UserAgentTest < Minitest::Test
     assert_equal true, UserAgent.version_below?("17.2", "17.10")
     assert_equal true, UserAgent.version_below?("4.0b2", "4.0")
     assert_equal false, UserAgent.version_below?("121.0.1", "121")
-    assert_equal false, UserAgent.version_below?("Unknown", "1")
+    # Matches live useragent 0.16.11 + ActionPack 8.1 allow_browser:
+    # Version.new("Unknown") < Version.new("1") is true.
+    assert_equal true, UserAgent.version_below?("Unknown", "1")
   end
 
   # actionpack's `BrowserBlocker` over the port: campfire's floors, the
@@ -175,5 +177,184 @@ class UserAgentTest < Minitest::Test
     assert_equal false, ActionController::BrowserBlocker.blocked?("Googlebot/2.1 (+http://www.google.com/bot.html)", floors)
     assert_equal false, ActionController::BrowserBlocker.blocked?(nil, floors)
     assert_equal false, ActionController::BrowserBlocker.blocked?("Roundhouse Test", floors)
+  end
+
+  # Expectations below were generated directly against `useragent 0.16.11`.
+  VERSION_CASES = [
+    [nil, true, [], "", "#<UserAgent::Version >"],
+    ["", true, [], "", "#<UserAgent::Version >"],
+    ["   ", true, [], "   ", "#<UserAgent::Version    >"],
+    ["\t\n", true, [], "\t\n", "#<UserAgent::Version \t\n>"],
+    ["0", false, [0], "0", "#<UserAgent::Version 0>"],
+    ["1", false, [1], "1", "#<UserAgent::Version 1>"],
+    ["1.2", false, [1, 2], "1.2", "#<UserAgent::Version 1.2>"],
+    ["4.0", false, [4, 0], "4.0", "#<UserAgent::Version 4.0>"],
+    ["4.0.0", false, [4, 0, 0], "4.0.0", "#<UserAgent::Version 4.0.0>"],
+    ["4.0b2", false, [4, 0, "b2"], "4.0b2", "#<UserAgent::Version 4.0b2>"],
+    ["4.0b10", false, [4, 0, "b10"], "4.0b10", "#<UserAgent::Version 4.0b10>"],
+    ["4.0a9", false, [4, 0, "a9"], "4.0a9", "#<UserAgent::Version 4.0a9>"],
+    ["17.2", false, [17, 2], "17.2", "#<UserAgent::Version 17.2>"],
+    ["17.10", false, [17, 10], "17.10", "#<UserAgent::Version 17.10>"],
+    ["46", false, [46], "46", "#<UserAgent::Version 46>"],
+    ["121", false, [121], "121", "#<UserAgent::Version 121>"],
+    ["121.0.1", false, [121, 0, 1], "121.0.1", "#<UserAgent::Version 121.0.1>"],
+    ["126.0", false, [126, 0], "126.0", "#<UserAgent::Version 126.0>"],
+    ["1.2.3.4.5.6", false, [1, 2, 3, 4, 5, 6], "1.2.3.4.5.6", "#<UserAgent::Version 1.2.3.4.5.6>"],
+    ["1.2.3.4.5.7", false, [1, 2, 3, 4, 5, 7], "1.2.3.4.5.7", "#<UserAgent::Version 1.2.3.4.5.7>"],
+    ["1.2.3.4.5.6.7", false, [1, 2, 3, 4, 5, 6, 7], "1.2.3.4.5.6.7", "#<UserAgent::Version 1.2.3.4.5.6.7>"],
+    ["1.2.3.4.5.6.8", false, [1, 2, 3, 4, 5, 6, 8], "1.2.3.4.5.6.8", "#<UserAgent::Version 1.2.3.4.5.6.8>"],
+    ["foo\n1.2", false, ["foo", 1, 2], "foo\n1.2", "#<UserAgent::Version foo\n1.2>"],
+    ["\n1", true, [], "\n1", "#<UserAgent::Version \n1>"],
+    ["1\n", false, [1], "1\n", "#<UserAgent::Version 1\n>"],
+    ["a\n\nb", true, [], "a\n\nb", "#<UserAgent::Version a\n\nb>"],
+    ["1\nfoo", false, [1, "foo"], "1\nfoo", "#<UserAgent::Version 1\nfoo>"],
+    ["1.2a_b", false, [1, 2, "b"], "1.2a_b", "#<UserAgent::Version 1.2a_b>"],
+    ["1a", false, ["1a"], "1a", "#<UserAgent::Version 1a>"],
+    ["1.0-alpha-1", false, [1, 0, "alpha-1"], "1.0-alpha-1", "#<UserAgent::Version 1.0-alpha-1>"],
+    ["1.0+build", false, [1, 0, "build"], "1.0+build", "#<UserAgent::Version 1.0+build>"],
+    ["Unknown", false, ["Unknown"], "Unknown", "#<UserAgent::Version Unknown>"],
+  ]
+
+  PAIR_CASES = [
+    ["4.0", "4.0.0", 0, false, false, true, false, true, false, true],
+    ["4.0b2", "4.0", -1, false, false, true, true, true, false, false],
+    ["4.0b2", "4.0b10", 1, false, false, true, false, false, true, true],
+    ["4.0b2", "4.0a9", 1, false, false, true, false, false, true, true],
+    ["17.2", "17.10", -1, false, false, true, true, true, false, false],
+    ["121.0.1", "121", 1, false, false, true, false, false, true, true],
+    ["1.2.3.4.5.6.7", "1.2.3.4.5.6.8", 0, false, false, true, false, true, false, true],
+    ["1.2.3.4.5.6", "1.2.3.4.5.7", -1, false, false, true, true, true, false, false],
+    ["Unknown", "1", -1, false, false, true, true, true, false, false],
+    ["1", "Unknown", 1, false, false, true, false, false, true, true],
+    ["Unknown", "Unknown", 0, true, true, false, false, true, false, true],
+    ["Unknown", "Other", -1, false, false, true, true, true, false, false],
+    ["Other", "Unknown", -1, false, false, true, true, true, false, false],
+    ["0", "", 0, false, false, true, false, true, false, true],
+    ["", "0", -1, false, false, true, true, true, false, false],
+    ["", "", 0, true, true, false, false, true, false, true],
+    ["", "  ", -1, false, false, true, true, true, false, false],
+    ["  ", "", -1, false, false, true, true, true, false, false],
+    ["  ", "  ", 0, true, true, false, false, true, false, true],
+    ["1.0", "1", 0, false, false, true, false, true, false, true],
+    ["foo\n1.2", "1.2", -1, false, false, true, true, true, false, false],
+    ["1.2", "foo\n1.2", 1, false, false, true, false, false, true, true],
+    ["1\nfoo", "1", -1, false, false, true, true, true, false, false],
+    ["1", "1", 0, true, true, false, false, true, false, true],
+  ]
+
+  def test_version_construction_accessors_and_ivars_match_the_gem
+    VERSION_CASES.each do |input, want_nil, want_a, want_str, want_inspect|
+      v = UserAgent::Version.new(input)
+      assert_equal want_nil, v.nil?, "nil? for #{input.inspect}"
+      assert_equal want_a, v.to_a, "to_a for #{input.inspect}"
+      assert_equal want_str, v.to_str, "to_str for #{input.inspect}"
+      assert_equal want_str, v.to_s, "to_s for #{input.inspect}"
+      assert_equal want_inspect, v.inspect, "inspect for #{input.inspect}"
+      assert_equal [:@str, :@nil, :@sequences, :@comparable], v.instance_variables, "ivars for #{input.inspect}"
+    end
+
+    # No-argument default matches nil.
+    d = UserAgent::Version.new
+    assert_equal true, d.nil?
+    assert_equal [], d.to_a
+    assert_equal "", d.to_str
+    assert_equal true, d == nil
+    assert_equal true, d == ""
+
+    # Wrapping an existing whitespace Version preserves its string even though v.nil? is true.
+    v_spaces = UserAgent::Version.new("   ")
+    wrapped = UserAgent::Version.new(v_spaces)
+    assert_equal true, wrapped.nil?
+    assert_equal "   ", wrapped.to_str
+    assert_equal true, wrapped == v_spaces
+    assert_equal true, wrapped.eql?(v_spaces)
+    assert_equal true, wrapped == nil
+
+    # Dup isolation on to_a and to_str.
+    v = UserAgent::Version.new("1.2")
+    a = v.to_a
+    a << 99
+    assert_equal [1, 2], v.to_a
+    s = v.to_str
+    s << ".3"
+    assert_equal "1.2", v.to_str
+
+    # Invalid constructors raise ArgumentError with the gem's exact message.
+    [
+      [123, "invalid value for Version: 123"],
+      [:sym, "invalid value for Version: :sym"],
+      [[], "invalid value for Version: []"],
+      [{}, "invalid value for Version: {}"],
+      [true, "invalid value for Version: true"],
+      [false, "invalid value for Version: false"],
+    ].each do |bad, expected_msg|
+      err = assert_raises(ArgumentError) { UserAgent::Version.new(bad) }
+      assert_equal expected_msg, err.message
+    end
+  end
+
+  def test_version_comparisons_equality_and_between_match_the_gem
+    PAIR_CASES.each do |a, b, cmp, eq, eql, neq, lt, lte, gt, gte|
+      va = UserAgent::Version.new(a)
+      vb = UserAgent::Version.new(b)
+      assert_equal cmp, va <=> vb, "<=> #{a.inspect} vs #{b.inspect}"
+      assert_equal eq, va == vb, "== #{a.inspect} vs #{b.inspect}"
+      assert_equal eql, va.eql?(vb), "eql? #{a.inspect} vs #{b.inspect}"
+      assert_equal neq, va != vb, "!= #{a.inspect} vs #{b.inspect}"
+      assert_equal lt, va < vb, "< #{a.inspect} vs #{b.inspect}"
+      assert_equal lte, va <= vb, "<= #{a.inspect} vs #{b.inspect}"
+      assert_equal gt, va > vb, "> #{a.inspect} vs #{b.inspect}"
+      assert_equal gte, va >= vb, ">= #{a.inspect} vs #{b.inspect}"
+    end
+
+    v = UserAgent::Version.new("4.0")
+    assert_equal [true, false, false, false], [v == "4.0", v == "4.0.0", v == nil, v == 46]
+    assert_equal [false, false, false], [v.eql?("4.0"), v.eql?(nil), v.eql?(46)]
+    assert_equal [0, 0, -1, 1, nil], [v <=> "4.0", v <=> "4.0.0", v <=> "4.1", v <=> nil, v <=> 46]
+
+    ve = UserAgent::Version.new("")
+    vs = UserAgent::Version.new("  ")
+    assert_equal [true, false, true, false, false], [ve == "", ve == "  ", ve == nil, ve.eql?(""), ve.eql?(nil)]
+    assert_equal [true, false, true, false, false], [vs == "  ", vs == "", vs == nil, vs.eql?("  "), vs.eql?(nil)]
+
+    assert_equal true, UserAgent::Version.new("10").between?("5", "20")
+    assert_equal true, UserAgent::Version.new("10").between?(UserAgent::Version.new("10"), "10")
+    assert_equal false, UserAgent::Version.new("4").between?("5", "20")
+    assert_equal false, UserAgent::Version.new("4").between?("5", 46)
+    assert_equal true, UserAgent::Version.new("4.0b2").between?("4.0a9", "4.0")
+  end
+
+  def test_version_cmperr_messages_match_ruby_and_the_gem
+    v = UserAgent::Version.new("1.2")
+    cases = [
+      [46, "comparison of UserAgent::Version with 46 failed"],
+      [-1, "comparison of UserAgent::Version with -1 failed"],
+      [0, "comparison of UserAgent::Version with 0 failed"],
+      [-4611686018427387904, "comparison of UserAgent::Version with -4611686018427387904 failed"],
+      [4611686018427387903, "comparison of UserAgent::Version with 4611686018427387903 failed"],
+      [-4611686018427387905, "comparison of UserAgent::Version with Integer failed"],
+      [4611686018427387904, "comparison of UserAgent::Version with Integer failed"],
+      [2**70, "comparison of UserAgent::Version with Integer failed"],
+      [1.5, "comparison of UserAgent::Version with 1.5 failed"],
+      [1e300, "comparison of UserAgent::Version with 1.0e+300 failed"],
+      [Float::INFINITY, "comparison of UserAgent::Version with Infinity failed"],
+      [Float::NAN, "comparison of UserAgent::Version with NaN failed"],
+      [:sym, "comparison of UserAgent::Version with :sym failed"],
+      [true, "comparison of UserAgent::Version with true failed"],
+      [false, "comparison of UserAgent::Version with false failed"],
+      [[], "comparison of UserAgent::Version with Array failed"],
+      [{}, "comparison of UserAgent::Version with Hash failed"],
+      [Object.new, "comparison of UserAgent::Version with Object failed"],
+      [String, "comparison of UserAgent::Version with Class failed"],
+      [Float, "comparison of UserAgent::Version with Class failed"],
+    ]
+    cases.each do |rhs, expected_msg|
+      %i[< <= > >=].each do |op|
+        err = assert_raises(ArgumentError) { v.public_send(op, rhs) }
+        assert_equal expected_msg, err.message, "for #{op} #{rhs.inspect}"
+      end
+    end
+    err = assert_raises(ArgumentError) { UserAgent::Version.new("10").between?("5", 46) }
+    assert_equal "comparison of UserAgent::Version with 46 failed", err.message
   end
 end

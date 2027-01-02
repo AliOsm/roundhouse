@@ -572,11 +572,32 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // partial read out as `no known method parse on Class {
     // UserAgent }`.
     let user_agent_ty = Ty::Class { id: ClassId(Symbol::from("UserAgent")), args: vec![].into() };
+    let user_agent_version_ty = Ty::Class { id: ClassId(Symbol::from("UserAgent::Version")), args: vec![].into() };
     register_stdlib_class(classes, "UserAgent", &[
         ("parse", user_agent_ty.clone()),
     ], &[
         ("browser", Ty::Str), ("platform", Ty::Str), ("version", Ty::Str),
-        ("os", Ty::Str),
+        ("os", Ty::Str), ("bot?", Ty::Bool),
+    ]);
+    // `UserAgent::Version` matches `runtime/ruby/user_agent.rbs` verbatim.
+    // `clamp` is intentionally omitted (unsupported); `!=` resolves via
+    // `universal_method`.
+    register_stdlib_class(classes, "UserAgent::Version", &[
+        ("new", user_agent_version_ty),
+    ], &[
+        ("nil?", Ty::Bool),
+        ("to_a", Ty::Array { elem: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Int, Ty::Str].into() }) }),
+        ("to_str", Ty::Str),
+        ("to_s", Ty::Str),
+        ("inspect", Ty::Str),
+        ("eql?", Ty::Bool),
+        ("==", Ty::Bool),
+        ("<=>", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        ("<", Ty::Bool),
+        ("<=", Ty::Bool),
+        (">", Ty::Bool),
+        (">=", Ty::Bool),
+        ("between?", Ty::Bool),
     ]);
     register_stdlib_class(classes, "PlatformAgent", &[], &[
         ("browser", Ty::Str), ("version", Ty::Str), ("os", Ty::Str),
@@ -918,13 +939,20 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         let notes = classes.entry(ClassId(Symbol::from("ActiveSupport::Notifications"))).or_default();
         notes.is_module = true;
         notes.class_methods.insert(Symbol::from("subscribe"), Ty::Untyped);
+        notes.class_methods.insert(Symbol::from("monotonic_subscribe"), Ty::Untyped);
         notes.class_methods.insert(Symbol::from("unsubscribe"), Ty::Nil);
         notes.class_methods.insert(Symbol::from("instrument"), Ty::Untyped);
         notes.class_methods.insert(Symbol::from("subscribed"), Ty::Untyped);
     }
+    // `Event#time` and `Event#end` are deliberately omitted: live Rails 8.1
+    // returns monotonic Float seconds while runtime/ruby returns Time.
     register_stdlib_class(classes, "ActiveSupport::Notifications::Event", &[], &[
         ("name", Ty::Str),
         ("payload", Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) }),
+        ("duration", Ty::Float),
+        ("transaction_id", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+        ("cpu_time", Ty::Float),
+        ("gc_time", Ty::Float),
     ]);
     register_stdlib_class(classes, "ActiveSupport::ConfigurationFile", &[
         ("parse", Ty::Untyped),
@@ -1029,11 +1057,34 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     let q_pair = Ty::Tuple {
         elems: vec![Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }, Ty::Float].into(),
     };
+    let query_val = Ty::Union {
+        variants: vec![
+            Ty::Str,
+            Ty::Array { elem: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }) },
+            Ty::Nil,
+        ]
+        .into(),
+    };
+    let parsed_query = Ty::Hash {
+        key: std::sync::Arc::new(Ty::Str),
+        value: std::sync::Arc::new(query_val),
+    };
+    let nested_query = Ty::Hash {
+        key: std::sync::Arc::new(Ty::Str),
+        value: std::sync::Arc::new(Ty::Untyped),
+    };
     register_stdlib_class(classes, "Rack::Utils", &[
+        ("status_code", Ty::Int),
         ("q_values", Ty::Array { elem: std::sync::Arc::new(q_pair) }),
         ("select_best_encoding", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
         ("unescape_path", Ty::Str),
         ("escape_html", Ty::Str),
+        ("escape", Ty::Str),
+        ("unescape", Ty::Str),
+        ("parse_query", parsed_query),
+        ("parse_nested_query", nested_query),
+        ("build_query", Ty::Str),
+        ("secure_compare", Ty::Bool),
     ], &[]);
     // `Rack::BodyProxy`, ported into `runtime/ruby/rack_body_proxy.rb` (the rack gem's own on the ruby family): the
     // body a middleware hands up, its block run once the server closes it.
@@ -1379,11 +1430,27 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("Rack::Multipart::Error", "StandardError"),
         ("Rack::Multipart::MultipartPartLimitError", "Errno::EMFILE"),
         ("Rack::Multipart::MultipartTotalPartLimitError", "StandardError"),
+        // rack 3.2's `Rack::QueryParser` error classes (each includes `Rack::BadRequest`)
+        // and Rack's standard `Rack::Utils::*` aliases. Registered as class entries rather
+        // than `Rack::Utils.constants` so `rescue`, `is_a?` narrowing (`const_to_ty`), and
+        // subclassing all resolve cleanly without redundant constant-table duplication.
+        ("Rack::QueryParser::ParameterTypeError", "TypeError"),
+        ("Rack::QueryParser::InvalidParameterError", "ArgumentError"),
+        ("Rack::QueryParser::QueryLimitError", "RangeError"),
+        ("Rack::QueryParser::ParamsTooDeepError", "Rack::QueryParser::QueryLimitError"),
+        ("Rack::Utils::ParameterTypeError", "Rack::QueryParser::ParameterTypeError"),
+        ("Rack::Utils::InvalidParameterError", "Rack::QueryParser::InvalidParameterError"),
+        ("Rack::Utils::ParamsTooDeepError", "Rack::QueryParser::QueryLimitError"),
     ] {
         register_stdlib_class(classes, exc, &[], &exception_surface);
         classes.entry(ClassId(Symbol::from(exc))).or_default().parent =
             Some(ClassId(Symbol::from(parent)));
     }
+    // `Rack::QueryParser` — class owning Rack 3's query-parser error hierarchy.
+    // Kept with `is_module = false` (a class in Rack) and `gem_boundary = false`
+    // (avoiding the `via_undeclared` subclass escape hatch); constructing or
+    // subclassing it is refused in `diagnostics::query_parser_uses` and `send.rs`.
+    classes.entry(ClassId(Symbol::from("Rack::QueryParser"))).or_default();
     // `Rack::BadRequest` — marker module included by Rack 3's multipart and
     // query-parser errors (`rescue Rack::BadRequest => error`).
     register_stdlib_class(classes, "Rack::BadRequest", &[], &exception_surface);
@@ -1405,6 +1472,13 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         "Rack::Multipart::BoundaryTooLongError",
         "Rack::Multipart::MultipartPartLimitError",
         "Rack::Multipart::MultipartTotalPartLimitError",
+        "Rack::QueryParser::ParameterTypeError",
+        "Rack::QueryParser::InvalidParameterError",
+        "Rack::QueryParser::QueryLimitError",
+        "Rack::QueryParser::ParamsTooDeepError",
+        "Rack::Utils::ParameterTypeError",
+        "Rack::Utils::InvalidParameterError",
+        "Rack::Utils::ParamsTooDeepError",
     ] {
         classes
             .entry(ClassId(Symbol::from(exc)))
@@ -1844,11 +1918,32 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("to_s", Ty::Str), ("to_str", Ty::Str), ("inspect", Ty::Str),
         ("ref", Ty::Union { variants: vec![Ty::Sym, Ty::Str].into() }),
         ("hash", Ty::Int), ("==", Ty::Bool), ("eql?", Ty::Bool),
+        ("all?", Ty::Bool),
     ]);
     // `html?`, `json?`, …: one predicate per registered symbol, as `runtime/ruby/mime.rb` spells them out.
     for format in MIME_PREDICATES {
         classes.entry(ClassId(Symbol::from("Mime::Type"))).or_default().instance_methods.insert(Symbol::from(format!("{format}?")), Ty::Bool);
     }
+    register_stdlib_class(classes, "Mime::AllType", &[], &[]);
+    classes
+        .entry(ClassId(Symbol::from("Mime::AllType")))
+        .or_default()
+        .parent = Some(ClassId(Symbol::from("Mime::Type")));
+    register_stdlib_class(
+        classes,
+        "Mime",
+        &[(
+            "[]",
+            Ty::Union {
+                variants: vec![mime_type.clone(), Ty::Nil].into(),
+            },
+        )],
+        &[],
+    );
+    classes
+        .entry(ClassId(Symbol::from("Mime")))
+        .or_default()
+        .is_module = true;
     // `URI.parse` can return scheme-specific classes beyond HTTP/HTTPS;
     // keep it gradual while class guards recover the readers below.
     register_stdlib_class(classes, "URI", &[

@@ -77,6 +77,7 @@ fn check_reads(exports: &str) -> Result<(), String> {
         "order",
         "reorder",
         "none",
+        "distinct",
         "or",
         "select",
         "group",
@@ -84,7 +85,16 @@ fn check_reads(exports: &str) -> Result<(), String> {
         "sum_integer",
         "minimum",
         "maximum",
+        "joins",
+        "left_joins",
+        "left_outer_joins",
+        "where_missing",
+        "where_associated",
+        "ids",
         "pluck",
+        "update_all",
+        "delete_all",
+        "in_batches",
     ];
     assert_eq!(methods.len(), reads.len());
     for name in reads {
@@ -97,8 +107,14 @@ fn check_reads(exports: &str) -> Result<(), String> {
             .params
             .iter()
             .map(|p| {
-                assert!(!p.keyword);
-                if p.rest {
+                // runtime_src flattens keyword defaults to optional positionals.
+                // Compare both RBS signatures exactly below, and check the
+                // original keyword names and defaults against that projection.
+                if name == "in_batches" && matches!(p.name.as_str(), "of" | "order") {
+                    ParamKind::Keyword {
+                        required: p.default.is_none(),
+                    }
+                } else if p.rest {
                     ParamKind::Rest
                 } else if p.default.is_some() {
                     ParamKind::Optional
@@ -133,6 +149,16 @@ fn check_reads(exports: &str) -> Result<(), String> {
             raw.ty = typed.ty.clone();
         }
         let mut block = original.block.clone();
+        if name == "in_batches" {
+            let Some(Ty::Fn(raw)) = block.as_mut().map(std::sync::Arc::make_mut) else {
+                return Err("missing batch block".into());
+            };
+            if print_ty(&raw.params[0].ty) != "ActiveRecord::Relation" {
+                return Err("batch row".into());
+            }
+            raw.params[0].ty = sig.ret.clone();
+            expected[2].ty = block.clone().unwrap();
+        }
         if name == "count" {
             let Some(Ty::Fn(raw)) = block.as_mut().map(std::sync::Arc::make_mut) else {
                 return Err("missing count block".into());
@@ -160,8 +186,9 @@ fn check_reads(exports: &str) -> Result<(), String> {
             "initialize" => ("nil", "nil"),
             "model" | "klass" => ("Class", "ActiveRecord::ModelDescriptor[M]"),
             "first" | "take" | "second" | "last" | "find_by" => ("ActiveRecord::Base?", "M?"),
+            "ids" => ("Array[Integer]", "Array[Integer]"),
             "pluck" => ("Array[untyped]", "Array[untyped]"),
-            "count" | "sum_integer" => ("Integer", "Integer"),
+            "count" | "update_all" | "delete_all" | "sum_integer" => ("Integer", "Integer"),
             "minimum" | "maximum" => ("untyped", "Integer?"),
             "exists?" => ("bool", "bool"),
             "to_a" => ("Array[ActiveRecord::Base]", "Array[M]"),
@@ -269,7 +296,7 @@ fn descriptor_matches_the_model_class_hooks() {
     let base = &classes[&base_id];
     let descriptor = &contract[&descriptor_id];
     let hooks = [
-        "table_name", "_table_sql", "primary_key", "schema_columns",
+        "table_name", "_table_sql", "primary_key", "schema_columns", "_join_tail",
         "instantiate", "_columns_sql", "_hydrate_all",
     ];
     assert_eq!(descriptor.len(), hooks.len());

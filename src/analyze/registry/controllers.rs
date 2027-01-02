@@ -385,7 +385,7 @@ pub(in crate::analyze) fn register(
         let mut request = ClassInfo::default();
         let str_or_nil = || Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
         for m in [
-            "user_agent", "remote_ip", "ip", "url", "original_url", "fullpath", "path",
+            "user_agent", "remote_ip", "ip", "url", "original_url", "fullpath", "filtered_path", "path",
             "host", "host_with_port", "domain", "protocol", "scheme", "port_string",
             "request_method", "method", "raw_post", "request_id=", "base_url",
             "script_name", "path_info", "query_string", "media_type",
@@ -494,12 +494,55 @@ pub(in crate::analyze) fn register(
         {
             let policy = Ty::Class { id: ClassId(Symbol::from("ActionDispatch::ContentSecurityPolicy")), args: vec![].into() };
             let policy_or_nil = Ty::Union { variants: vec![policy.clone(), Ty::Nil].into() };
+            let str_array = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+            let str_array_or_nil = Ty::Union { variants: vec![str_array, Ty::Nil].into() };
+            let raw_array = Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) };
+            let raw_array_or_nil = Ty::Union { variants: vec![raw_array.clone(), Ty::Nil].into() };
+            let bool_or_nil = Ty::Union { variants: vec![Ty::Bool, Ty::Nil].into() };
+            let sandbox_ret = Ty::Union { variants: vec![raw_array.clone(), Ty::Bool, Ty::Nil].into() };
+
             request.instance_methods.insert(Symbol::from("content_security_policy"), policy_or_nil.clone());
-            request.instance_methods.insert(Symbol::from("content_security_policy="), policy_or_nil);
+            request.instance_methods.insert(Symbol::from("content_security_policy="), policy_or_nil.clone());
+            app_ctrl.class_methods.insert(Symbol::from("content_security_policy?"), policy_or_nil);
+            app_ctrl.class_methods.insert(Symbol::from("content_security_policy_source"), Ty::Untyped);
+
             let csp = classes.entry(ClassId(Symbol::from("ActionDispatch::ContentSecurityPolicy"))).or_default();
-            csp.class_methods.insert(Symbol::from("new"), policy);
+            csp.class_methods.insert(Symbol::from("new"), policy.clone());
             csp.class_methods.insert(Symbol::from("dynamic_source"), Ty::Str);
+            csp.class_methods.insert(Symbol::from("write_header"), Ty::Nil);
+
+            csp.instance_methods.insert(Symbol::from("directives"), policy.clone());
+            csp.instance_methods.insert(Symbol::from("dup"), policy.clone());
+            csp.instance_methods.insert(Symbol::from("clone"), policy);
+            csp.instance_methods.insert(Symbol::from("[]"), str_array_or_nil.clone());
+            csp.instance_methods.insert(Symbol::from("[]="), Ty::Nil);
             csp.instance_methods.insert(Symbol::from("set_directive"), Ty::Nil);
+            csp.instance_methods.insert(Symbol::from("build"), Ty::Str);
+            csp.instance_methods.insert(Symbol::from("build_in"), Ty::Str);
+            for m in [
+                "base_uri", "child_src", "connect_src", "default_src", "font_src",
+                "form_action", "frame_ancestors", "frame_src", "img_src", "manifest_src",
+                "media_src", "object_src", "prefetch_src", "require_trusted_types_for",
+                "script_src", "script_src_attr", "script_src_elem", "style_src",
+                "style_src_attr", "style_src_elem", "trusted_types", "worker_src",
+            ] {
+                csp.instance_methods.insert(Symbol::from(m), str_array_or_nil.clone());
+            }
+            csp.instance_methods.insert(Symbol::from("delete_directive"), sandbox_ret.clone());
+            csp.instance_methods.insert(Symbol::from("sandbox"), sandbox_ret);
+            for m in ["plugin_types", "require_sri_for"] {
+                csp.instance_methods.insert(Symbol::from(m), raw_array_or_nil.clone());
+            }
+            csp.instance_methods.insert(Symbol::from("report_uri"), raw_array);
+            for m in ["block_all_mixed_content", "upgrade_insecure_requests"] {
+                csp.instance_methods.insert(Symbol::from(m), bool_or_nil.clone());
+            }
+            let mut invalid_dir_err = ClassInfo::default();
+            invalid_dir_err.parent = Some(ClassId(Symbol::from("StandardError")));
+            classes.insert(
+                ClassId(Symbol::from("ActionDispatch::ContentSecurityPolicy::InvalidDirectiveError")),
+                invalid_dir_err,
+            );
         }
         classes.insert(request_id.clone(), request);
         let request_ty = Ty::Class { id: request_id, args: vec![].into() };

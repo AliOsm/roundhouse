@@ -183,6 +183,8 @@ module ActiveRecord
     def common_seeds: (Hash[Symbol, untyped] theirs) -> Hash[Symbol, untyped]
     def merge_seedable_scope: (Hash[String | Symbol, untyped] hash, ?bool nested) -> void
     def not: (?(Hash[String | Symbol, untyped] | String | nil) condition, *untyped args) -> Relation
+    def where_missing: (Symbol association) -> Relation
+    def where_associated: (Symbol association) -> Relation
     def excluding: (*untyped records) -> Relation
     def excluding_value!: (untyped val) -> Relation
     def without: (*untyped records) -> Relation
@@ -265,6 +267,7 @@ module ActiveRecord
     def normalize_join_kind: (String frag) -> String
     def join_already_present?: (String frag) -> bool
     def join_fragment: (String | Symbol spec) -> String
+    private def association_join_tail: (Symbol spec) -> String?
     def join_fragment_for: (String kind, String | Symbol spec) -> String
     def left_outer_joins: (*(String | Symbol) specs) -> Relation
     def left_joins: (*(String | Symbol) specs) -> Relation
@@ -351,10 +354,26 @@ module ActiveRecord
     def list_owner: () -> Base?
     def list_name: () -> Symbol?
     def save_in_list: (Base record, bool bang) -> bool
-    def add_in_list: (Base record) -> Base
     def hold_in_list: (Base record) -> void
     def _inversed_from: (Base owner, Symbol name) -> Relation
     def _merged_with_held: (Base owner, Array[Base]? held) -> (Relation | Array[Base])
+    @whole_list: Relation?
+    def _with_held: (Array[Base]? held) -> Relation
+    def any_unsaved?: (Array[Base] rows) -> bool
+    def in_rows?: (Array[Base] rows, Base record) -> bool
+    def rows_with: (Array[Base] rows, Array[Base] added) -> Array[Base]
+    def waiting_records: () -> Array[Base]
+    def load_waiting: () -> nil
+    def saved_row?: () -> bool
+    def start_in_list: (Base record) -> Base
+    def drop_started: () -> void
+    def joined_list?: () -> bool
+    def push_to_list: (Array[Base] records) -> Relation
+    def take_off_list: (Array[Base] records, Symbol how) -> Integer
+    def delete_from_list: (Array[Base] records) -> Array[Base]
+    def destroy_from_list: (Array[Base] records) -> Array[Base]
+    def clear: () -> Relation
+    def leave_rows: (Symbol key, Array[untyped] ids, bool destroy) ?{ (Base) -> void } -> Integer
     def klass: () -> Class
     def model: () -> Class
     def primary_key: () -> String
@@ -412,6 +431,7 @@ module ActiveRecord
     def ensure_batch_order!: (Symbol) -> void
     def batch_records: (Symbol) -> Array[Base]
     def batch_query: (String) -> Array[Base]
+    def write_in_batches: (Integer size, Hash[Symbol, untyped] updates, bool deleting) -> Integer
     def in_batches: (?of: Integer, ?order: Symbol) ?{ (Relation) -> void } -> Relation
     def batch_keys: (Symbol) -> Array[untyped]
     # `map`/`collect` return `untyped`, NOT `Array[untyped]`: the result's
@@ -542,6 +562,7 @@ module ActiveRecord
     def delete_by: (Hash[Symbol, untyped] | String conditions) -> Integer
     def delete: ((Integer | String | Array[Integer | String])? id_or_array) -> Integer
     def update_all: (Hash[Symbol, untyped] | String | Array[untyped] updates) -> Integer
+    def bulk_attributes: () -> Hash[Symbol, untyped]
     def insert_all: (Array[Hash[Symbol | String, untyped]] rows, ?unique_by: (String | Symbol | Array[Symbol | String])?, ?returning: untyped, ?record_timestamps: bool?) -> ActiveRecord::Result
     def insert_all!: (Array[Hash[Symbol | String, untyped]] rows, ?returning: untyped, ?record_timestamps: bool?) -> ActiveRecord::Result
     def insert: (Hash[Symbol | String, untyped] attrs, ?unique_by: (String | Symbol | Array[Symbol | String])?, ?returning: untyped, ?record_timestamps: bool?) -> ActiveRecord::Result
@@ -625,6 +646,7 @@ module ActiveRecord
     def hash_conditions: (Hash[String | Symbol, untyped] hash) -> String
     def table_conditions: (String table, Hash[String | Symbol, untyped] conditions, Array[String] columns) -> String
     def table_relation: (String table) -> Relation?
+    private def predicate_column_sql: (String col) -> String
     def column_predicate: (String col, Relation | Array[untyped] | Hash[String | Symbol, untyped] | Base | String | Integer | Float | bool | nil val) -> String
     def value_predicate: (String col, String qcol, Relation | Array[untyped] | Hash[String | Symbol, untyped] | Base | PolymorphicCondition | String | Integer | Float | bool | nil val) -> String
     def hash_predicate: (String col, String qcol, Hash[String | Symbol, untyped] val) -> String

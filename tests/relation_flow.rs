@@ -771,6 +771,106 @@ fn projections_decode_temporal_columns_and_keep_database_nullability() {
 }
 
 #[test]
+fn filter_service_preserves_the_relation_across_a_fluent_update_and_handoff() {
+    let app = analyze(
+        "",
+        r#"
+      class ArticleFilter
+        def keep(group)
+          @items = @items.where(group_id: group)
+          self
+        end
+        def rows
+          @items.distinct
+        end
+        def initialize
+          @items = Article.all
+        end
+      end
+    "#,
+    );
+    let source = app
+        .library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "ArticleFilter")
+        .unwrap();
+    let filter = api().lower_filter_class(&app, source).unwrap();
+    assert_eq!(filter.field.as_str(), "items");
+    assert_eq!(filter.model, article(&app).name);
+    let rows = filter
+        .class
+        .methods()
+        .find(|m| m.name.as_str() == "rows")
+        .unwrap();
+    let field = send(&rows.body, "distinct", ROWS);
+    assert_eq!(print_ty(field.ty.as_ref().unwrap()), ROWS);
+    assert!(matches!(&*field.node,N::Ivar{name} if name==&filter.field));
+}
+
+#[test]
+fn filter_candidate_requires_one_initialized_slot_and_fluent_writers() {
+    for body in [
+        "@other = @items.where(lol: true); self",
+        "@items = @items.where(lol: true); nil",
+        "@items = Article.where(lol: true); self",
+        "@items = @items.where(lol: true)",
+        "@items.distinct(false)",
+    ] {
+        let app = analyze(
+            "",
+            &format!(
+                "class ArticleFilter\n def initialize; @items = Article.all; end\n def keep; {body}; end\nend"
+            ),
+        );
+        let source = app
+            .library_classes
+            .iter()
+            .find(|c| c.name.0.as_str() == "ArticleFilter")
+            .unwrap();
+        assert!(api().lower_filter_class(&app, source).is_none(), "{body}");
+    }
+}
+
+#[test]
+fn helper_chain_keeps_lazy_rows_until_each_projection() {
+    let app = analyze(
+        r#"
+      def ids(group)
+        base = enabled(group)
+        [base.where(lol: true).order(:id).pluck(:id), base.order(:id).pluck(:id)]
+      end
+      def enabled(group)
+        grouped(group).where(lol: true)
+      end
+      def grouped(group)
+        Article.where(group_id: group)
+      end
+    "#,
+        "",
+    );
+    let lower = |name| {
+        api()
+            .lower_method(&app, &article(&app).name, method(&app, name))
+            .unwrap()
+    };
+    for name in ["grouped", "enabled"] {
+        assert_eq!(print_ty(lower(name).body.ty.as_ref().unwrap()), ROWS);
+    }
+    let ids = lower("ids");
+    let N::Seq { exprs } = &*ids.body.node else {
+        panic!()
+    };
+    assert_eq!(print_ty(exprs[0].ty.as_ref().unwrap()), ROWS);
+    let N::Array { elements, .. } = &*exprs[1].node else {
+        panic!()
+    };
+    assert_eq!(elements.len(), 2);
+    for e in elements {
+        send(send(e, "pluck", "Array[Integer]"), "order", ROWS);
+    }
+}
+
+#[test]
 fn or_keeps_both_relations_on_the_same_model_in_methods_and_scopes() {
     let app = analyze(
         r#"
@@ -952,4 +1052,660 @@ fn integer_aggregates_reject_aliases_and_codecs_including_inherited_ones() {
             assert!(result.is_err(), "{child} / {parent}");
         }
     }
+}
+
+#[test]
+fn qualified_pluck_requires_the_physical_primary_key() {
+    let files = [
+        ("db/schema.rb", r#"ActiveRecord::Schema[8.1].define(version: 1) do
+            create_table "articles" do |t|
+              t.string "name"
+            end
+            create_table "notes", id: false do |t|
+              t.string "uuid", null: false
+              t.integer "article_id"
+            end
+        end"#),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base; self.abstract_class = true; end"),
+        ("app/models/note.rb", r#"class Note < ApplicationRecord; self.primary_key = "uuid"; end"#),
+        ("app/models/article.rb", r#"
+          class Article < ApplicationRecord
+            has_many :notes
+            def absent; Article.joins(:notes).pluck(notes: :id); end
+            def stored; Article.joins(:notes).pluck(notes: :uuid); end
+            def outer; Article.left_joins(:notes).pluck(notes: :uuid); end
+          end
+        "#),
+    ];
+    let mut app = ingest_app_from_tree(
+        files.into_iter().map(|(p, s)| (p.into(), s.as_bytes().to_vec())).collect(),
+    ).unwrap();
+    let _ = analyze_and_lower_for(&mut app, BuildTarget::Rust);
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    assert_eq!(lower("absent").unwrap_err().as_str(), "pluck");
+    send(&lower("stored").unwrap().body, "pluck", "Array[String]");
+    send(&lower("outer").unwrap().body, "pluck", "Array[String?]");
+}
+
+#[test]
+fn association_defaults_require_the_parent_key_in_both_directions() {
+    use roundhouse::lower::relation_api::join_path;
+    let files = [
+        ("db/schema.rb", r#"ActiveRecord::Schema[8.1].define(version: 1) do
+            create_table "articles", primary_key: "article_pk" do |t|
+              t.integer "id"
+            end
+            create_table "notes" do |t|
+              t.integer "article_id"
+            end
+        end"#),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base; self.abstract_class = true; end"),
+        ("app/models/article.rb", r#"class Article < ApplicationRecord
+            has_many :notes
+            has_many :by_id, class_name: "Note", primary_key: :id
+        end"#),
+        ("app/models/note.rb", r#"class Note < ApplicationRecord
+            belongs_to :article
+            belongs_to :by_id, class_name: "Article", foreign_key: :article_id, primary_key: :id
+        end"#),
+    ];
+    let mut app = ingest_app_from_tree(
+        files.into_iter().map(|(p, s)| (p.into(), s.as_bytes().to_vec())).collect(),
+    ).unwrap();
+    let _ = analyze_and_lower_for(&mut app, BuildTarget::Rust);
+    let parent = &article(&app).name;
+    let child = &app.models.iter().find(|m| m.name.0.as_str() == "Note").unwrap().name;
+    // The ordinary id column is valid only when explicitly selected.
+    assert!(join_path(&app, parent, "notes").is_none());
+    assert!(join_path(&app, child, "article").is_none());
+    assert_eq!(join_path(&app, parent, "by_id").unwrap()[0].owner_key.as_str(), "id");
+    assert_eq!(join_path(&app, child, "by_id").unwrap()[0].target_key.as_str(), "id");
+}
+
+#[test]
+fn association_paths_and_outer_projection_types_come_from_the_schema() {
+    use roundhouse::{expr::Literal, lower::relation_api::join_path};
+    let files = [
+        ("db/schema.rb", r#"ActiveRecord::Schema[8.1].define(version: 1) do
+            create_table "articles" do |t|
+              t.string "name"
+            end
+            create_table "notes" do |t|
+              t.integer "article_id", null: false
+              t.boolean "flagged", null: false
+            end
+            create_table "replies" do |t|
+              t.integer "note_id"
+            end
+        end"#),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base; self.abstract_class = true; end"),
+        ("app/models/note.rb", "class Note < ApplicationRecord; belongs_to :article; has_many :replies; end"),
+        ("app/models/reply.rb", "class Reply < ApplicationRecord; belongs_to :note; end"),
+        ("app/models/article.rb", r#"
+          class Article < ApplicationRecord
+            has_many :notes
+            has_many :replies, through: :notes
+            has_many :bad_notes, class_name: "Note", foreign_key: :missing_id
+            has_many :flagged_notes, -> { where(flagged: true) }, class_name: "Note"
+            def absent_notes; Article.where.missing(:notes).order(:id).ids; end
+            def present_notes; Article.where.associated(:notes).order(:id).ids; end
+            def wrong_table; Article.where.associated(:replies).ids; end
+            def dynamic_table(name); Article.where.missing(name).ids; end
+            def direct; Article.joins(:notes).order(:id).pluck(notes: :article_id); end
+            def outer; Article.left_joins(:notes).order(:id).pluck(notes: [:article_id], articles: [:name, :id]); end
+            def mixed(key); Article.left_outer_joins(:notes).where(notes: {id: key}).order(:id).pluck(notes: [:id], articles: [:id]); end
+            def nested; Article.left_joins(notes: :replies).order(:id).pluck(replies: :id); end
+            def through; Article.joins(:replies).pluck(replies: :id); end
+            def lazy
+              rows = Article.left_joins(:notes)
+              rows.order(:id).pluck(notes: :id)
+            end
+            def rebound(flag)
+              rows = Article.left_joins(:notes)
+              rows = Article.all if flag
+              rows.pluck(notes: :id)
+            end
+            def filtered
+              rows = Article.joins(:notes)
+              rows.where(notes: {flagged: true}).pluck(:id)
+            end
+            def negative; Article.left_joins(:notes).where.not(notes: {id: nil}).pluck(:id); end
+            def wrong_predicate; Article.left_joins(:notes).where(replies: {id: 1}).pluck(:id); end
+            def unknown_key; Article.joins(:notes).where(notes: {missing: true}).pluck(:id); end
+            def assigned
+              rows = Article.left_joins(:notes)
+              values = rows.pluck(notes: :id)
+              values
+            end
+            def conflicting_local
+              rows = Article.joins(:notes)
+              rows = rows.joins(:other_notes)
+              rows.pluck(notes: :id)
+            end
+            def partial_local
+              rows = Article.joins(:notes)
+              rows = rows.left_joins(:notes)
+              rows.pluck(notes: :id)
+            end
+            def stale
+              rows = Article.left_joins(:notes)
+              unrelated = 1
+              values = rows.pluck(notes: :id)
+              values
+            end
+            def shared_prefix; Article.joins(:notes).joins(:replies).pluck(notes: :id); end
+            def repeated; Article.left_joins(:notes).joins(:notes).pluck(notes: :id); end
+            def reversed; Article.joins(:notes).left_joins(:notes).pluck(notes: :id); end
+            def partial_or
+              Article.joins(:notes).or(Article.joins(:notes)).left_joins(:notes).pluck(notes: :id)
+            end
+            def conflicting_or
+              Article.joins(:notes).or(Article.joins(:notes)).where("articles.id = ?", 1).joins(:other_notes).pluck(notes: :id)
+            end
+            def root_or
+              Article.joins(:notes).or(Article.joins(:notes)).pluck(:id)
+            end
+            def presence; Article.where.associated(:notes).pluck(notes: :id); end
+            def absent; Article.where.missing(:notes).pluck(notes: :id); end
+            def explicit_helper; ActiveSupport.pluck(Article.where.associated(:notes), :id); end
+            def reused; Article.left_joins(:notes).where.associated(:notes).pluck(notes: :id); end
+            def converted; Article.left_joins(:notes).pluck(notes: :flagged); end
+            has_many :other_notes, class_name: "Note", foreign_key: :id
+            def ambiguous; Article.joins(:notes).joins(:other_notes).pluck(notes: :id); end
+            def foreign; Article.joins(:notes).pluck(replies: :id); end
+            def missing; Article.joins(:notes).pluck(notes: :absent); end
+            def dynamic(key); Article.joins(:notes).pluck(notes: key); end
+            def no_fields; Article.joins(:notes).pluck(notes: []); end
+            def unknown; Article.joins(:absent).pluck(:id); end
+            def incomplete; Article.joins(notes: :absent).pluck(:id); end
+            def raw; Article.joins("notes").pluck(:id); end
+            def bad_key; Article.joins(:bad_notes).pluck(:id); end
+            def scoped; Article.joins(:flagged_notes).pluck(:id); end
+          end
+        "#),
+    ];
+    let mut app = ingest_app_from_tree(
+        files.into_iter().map(|(p, s)| (p.into(), s.as_bytes().to_vec())).collect(),
+    ).unwrap();
+    let _ = analyze_and_lower_for(&mut app, BuildTarget::Rust);
+    let api = api();
+    let owner = &article(&app).name;
+    let lower = |name| api.lower_method(&app, owner, method(&app, name));
+    for path in ["notes.replies", "replies"] {
+        let edges = join_path(&app, owner, path).unwrap();
+        assert_eq!(edges.iter().map(|e| (e.owner.table.0.as_str(), e.owner_key.as_str(),
+            e.target.table.0.as_str(), e.target_key.as_str())).collect::<Vec<_>>(),
+            [("articles", "id", "notes", "article_id"), ("notes", "id", "replies", "note_id")]);
+    }
+    for (name, binding) in [("absent_notes", "where_missing"), ("present_notes", "where_associated")] {
+        let read = lower(name).unwrap();
+        let receiver = send(send(send(&read.body, "ids", "Array[Integer]"), "order", ROWS), binding, ROWS);
+        assert!(matches!(&*receiver.node, N::Const { .. }));
+    }
+    assert_eq!(lower("wrong_table").unwrap_err().as_str(), "associated");
+    assert_eq!(lower("dynamic_table").unwrap_err().as_str(), "missing");
+    send(&lower("direct").unwrap().body, "pluck", "Array[Integer]");
+    send(&lower("through").unwrap().body, "pluck", "Array[Integer]");
+    let nested = lower("nested").unwrap();
+    let join = send(send(&nested.body, "pluck", "Array[Integer?]"), "order", ROWS);
+    let N::Send { args, .. } = &*join.node else { panic!() };
+    assert!(matches!(&*args[0].node, N::Lit { value: Literal::Sym { value } } if value.as_str() == "notes.replies"));
+    for (name, columns, types) in [
+        ("outer", vec!["notes.article_id", "articles.name", "articles.id"], vec!["Integer?", "String?", "Integer"]),
+        ("mixed", vec!["notes.id", "articles.id"], vec!["Integer?", "Integer"]),
+    ] {
+        let e = lower(name).unwrap().body;
+        let Ty::Array { elem } = e.ty.unwrap() else { panic!() };
+        let Ty::Tuple { elems } = &*elem else { panic!() };
+        assert_eq!(elems.iter().map(print_ty).collect::<Vec<_>>(), types);
+        let N::Send { args, .. } = &*e.node else { panic!() };
+        assert_eq!(args.iter().map(|a| match &*a.node {
+            N::Lit { value: Literal::Sym { value } } => value.as_str(),
+            _ => panic!(),
+        }).collect::<Vec<_>>(), columns);
+    }
+    let lazy = lower("lazy").unwrap();
+    let N::Seq { exprs } = &*lazy.body.node else { panic!() };
+    let rows = send(send(&exprs[1], "pluck", "Array[Integer?]"), "order", ROWS);
+    assert!(matches!(&*rows.node, N::Var { name, .. } if name.as_str() == "rows"));
+    for (name, expected, key) in [
+        ("filtered", "where", "notes.flagged"),
+        ("negative", "where_not", "notes.id"),
+    ] {
+        let read = lower(name).unwrap();
+        let tail = match &*read.body.node {
+            N::Seq { exprs } => exprs.last().unwrap(),
+            _ => &read.body,
+        };
+        let filtered = send(tail, "pluck", "Array[Integer]");
+        send(filtered, expected, ROWS);
+        let N::Send { args, .. } = &*filtered.node else { panic!() };
+        let N::Hash { entries, .. } = &*args[0].node else { panic!() };
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(&*entries[0].0.node, N::Lit { value: Literal::Sym { value } } if value.as_str() == key));
+    }
+    for name in ["wrong_predicate", "unknown_key"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "where", "{name}");
+    }
+    let explicit = lower("explicit_helper").unwrap();
+    let N::Send { recv: Some(helper), args, .. } = &*explicit.body.node else { panic!() };
+    assert!(matches!(&*helper.node, N::Const { path } if path[0].as_str() == "ActiveSupport"));
+    assert_eq!(args.len(), 2);
+    let assigned = lower("assigned").unwrap();
+    let N::Seq { exprs } = &*assigned.body.node else { panic!() };
+    let N::Assign { value, .. } = &*exprs[1].node else { panic!() };
+    send(value, "pluck", "Array[Integer?]");
+    for result in [&exprs[1], &exprs[2], &assigned.body] {
+        assert_eq!(print_ty(result.ty.as_ref().unwrap()), "Array[Integer?]");
+    }
+    for name in ["conflicting_local", "partial_local", "partial_or", "conflicting_or"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "pluck", "{name}");
+    }
+    for name in ["shared_prefix", "repeated", "reversed", "presence", "root_or"] {
+        send(&lower(name).unwrap().body, "pluck", "Array[Integer]");
+    }
+    for name in ["absent", "reused"] {
+        send(&lower(name).unwrap().body, "pluck", "Array[Integer?]");
+    }
+    for name in ["foreign", "missing", "dynamic", "no_fields", "rebound", "ambiguous", "converted", "stale"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "pluck", "{name}");
+    }
+    for name in ["unknown", "incomplete", "raw", "bad_key", "scoped"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "joins", "{name}");
+    }
+
+    // A qualified enum label cannot be compared directly to its stored integer.
+    let mut coded = ingest_app_from_tree(files.into_iter().map(|(p, s)| {
+        let source = s.replace("class Note < ApplicationRecord;",
+            "class Note < ApplicationRecord; enum :article_id, { published: 1 };")
+            .replace("notes: {flagged: true}", "notes: {article_id: 'published'}");
+        (p.into(), source.into_bytes())
+    }).collect()).unwrap();
+    let _ = analyze_and_lower_for(&mut coded, BuildTarget::Rust);
+    assert_eq!(api.lower_method(&coded, &article(&coded).name, method(&coded, "filtered"))
+        .unwrap_err().as_str(), "where");
+
+    // The same signature on an application method does not prove a SQL join.
+    let mut overridden = ingest_app_from_tree(files.into_iter().map(|(p, s)| {
+        let source = s.replace("class Article < ApplicationRecord",
+            "class Article < ApplicationRecord; def self.joins(name); Article.all; end");
+        (p.into(), source.into_bytes())
+    }).collect()).unwrap();
+    let _ = analyze_and_lower_for(&mut overridden, BuildTarget::Rust);
+    assert_eq!(api.lower_method(&overridden, &article(&overridden).name, method(&overridden, "direct"))
+        .unwrap_err().as_str(), "pluck");
+}
+
+#[test]
+fn scalar_bulk_writes_preserve_the_relation_until_the_integer_terminal() {
+    for call in [
+        "update_all(group_id: 3, lol: false)",
+        "update_all(group_id: nil)",
+        "delete_all",
+    ] {
+        let app = analyze(
+            &format!("def apply; Article.where(lol: true).{call}; end"),
+            "",
+        );
+        let model = article(&app);
+        let bound = api()
+            .lower_method(&app, &model.name, method(&app, "apply"))
+            .unwrap();
+        let receiver = send(&bound.body, call.split('(').next().unwrap(), "Integer");
+        send(receiver, "where", ROWS);
+    }
+}
+
+#[test]
+fn updates_reject_unknown_keys_and_values_outside_the_scalar_contract() {
+    for arg in [
+        "{}",
+        "id: 3",
+        "missing: 0",
+        "lol: nil",
+        "lol: 1",
+        "group_id: true",
+        "group_id: key",
+        "group_id: [1]",
+        "group_id: { nested: 1 }",
+        "key => 1",
+        r#""lol" => true"#,
+        r#""lol = 1""#,
+        "group_id: 1, group_id: 2",
+    ] {
+        let app = analyze(
+            &format!("def apply(key); Article.where(lol: true).update_all({arg}); end"),
+            "",
+        );
+        let owner = &article(&app).name;
+        assert!(
+            api()
+                .lower_method(&app, owner, method(&app, "apply"))
+                .is_err(),
+            "{arg}"
+        );
+    }
+}
+
+#[test]
+fn the_batch_proxy_cannot_escape_or_drop_its_options() {
+    for call in ["update_all(group_id: 3)", "delete_all"] {
+        let app = analyze(
+            &format!("def apply; Article.where(lol: true).in_batches(of: 3).{call}; end"),
+            "",
+        );
+        let model = article(&app);
+        let bound = api()
+            .lower_method(&app, &model.name, method(&app, "apply"))
+            .unwrap();
+        let receiver = send(&bound.body, call.split('(').next().unwrap(), "Integer");
+        send(receiver, "in_batches", ROWS);
+        let N::Send { args, .. } = &*receiver.node else {
+            panic!()
+        };
+        assert!(matches!(
+            &*args[0].node,
+            N::Lit {
+                value: roundhouse::expr::Literal::Int { value: 3 }
+            }
+        ));
+    }
+    for call in [
+        "in_batches(of: 2)",
+        "in_batches(of: 2).first",
+        "in_batches.delete_all",
+        "in_batches(of: 2).where(group_id: 1).delete_all",
+        "limit(2).in_batches(of: 1).delete_all",
+        "order(:id).in_batches(of: 1).delete_all",
+        "or(Article.where(lol: false)).in_batches(of: 1).delete_all",
+        "select(:id).in_batches(of: 1).update_all(lol: false)",
+        "group(:group_id).in_batches(of: 1).delete_all",
+        "in_batches(of: 0).delete_all",
+        "in_batches(of: -1).delete_all",
+        "in_batches(of: size).delete_all",
+        "in_batches({of: 2}).delete_all",
+        "in_batches(of: 2, order: :desc).delete_all",
+        "in_batches(of: 2).update_all(id: 5)",
+        "in_batches(of: 2) { |b| b.delete_all }",
+    ] {
+        let app = analyze(
+            &format!("def apply(size); Article.where(lol: true).{call}; end"),
+            "",
+        );
+        let owner = &article(&app).name;
+        assert!(
+            api()
+                .lower_method(&app, owner, method(&app, "apply"))
+                .is_err(),
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn batch_and_transaction_filters_must_start_with_a_framework_call() {
+    for name in ["where", "where_not"] {
+        let custom = format!("def self.{name}(conditions); Article.all.limit(1); end");
+        for (local, parent) in [(custom.as_str(), ""), ("", custom.as_str())] {
+            let app = analyze_app(
+                &format!(r#"
+                  {local}
+                  def purge
+                    Article.{name}(lol: true).in_batches(of: 2).delete_all
+                  end
+                  def chained
+                    Article.{name}(lol: true).where(group_id: 1).in_batches(of: 2).delete_all
+                  end
+                  def apply
+                    Article.transaction {{ Article.{name}(lol: true).update_all(group_id: 1) }}
+                  end
+                "#),
+                "",
+                "",
+                parent,
+            );
+            let owner = &article(&app).name;
+            let api = api();
+            let lower = |method_name| api.lower_method(&app, owner, method(&app, method_name));
+            for query in ["purge", "chained"] {
+                assert_eq!(lower(query).unwrap_err().as_str(), "in_batches", "{name} in {query}");
+            }
+            let bound = lower("apply").unwrap();
+            assert!(
+                api.write_transaction(&app, owner, &bound.body).is_none(),
+                "accepted {name} as a transaction filter"
+            );
+        }
+    }
+
+    let app = analyze(
+        "def self.where_not(args); Article.all.limit(1); end
+         def purge; Article.where(lol: true).in_batches(of: 2).delete_all; end",
+        "",
+    );
+    let bound = api().lower_method(&app, &article(&app).name, method(&app, "purge")).unwrap();
+    send(send(&bound.body, "delete_all", "Integer"), "in_batches", ROWS);
+}
+
+#[test]
+fn transaction_candidates_keep_the_owner_order_and_explicit_rollback() {
+    let api = api();
+    for rollback in [false, true] {
+        let last = if rollback {
+            "raise ActiveRecord::Rollback"
+        } else {
+            ""
+        };
+        let app = analyze(
+            &format!(
+                r#"
+            def apply
+              Article.transaction do
+                Article.where(group_id: 1).update_all(lol: false)
+                Article.where(lol: false).where.not(id: 1).delete_all
+                {last}
+              end
+              Article.order(:id).pluck(:id)
+            end
+        "#
+            ),
+            "",
+        );
+        let owner = &article(&app).name;
+        let bound = api
+            .lower_method(&app, owner, method(&app, "apply"))
+            .unwrap();
+        let N::Seq { exprs } = &*bound.body.node else {
+            panic!()
+        };
+        let tx = api.write_transaction(&app, owner, &exprs[0]).unwrap();
+        assert_eq!(tx.writes.len(), 2);
+        assert_eq!(tx.rollback, rollback);
+        send(send(&tx.writes[0], "update_all", "Integer"), "where", ROWS);
+        send(
+            send(&tx.writes[1], "delete_all", "Integer"),
+            "where_not",
+            ROWS,
+        );
+    }
+}
+
+#[test]
+fn unsupported_transactions_are_not_partially_bound() {
+    let api = api();
+    let delete = "Article.where(group_id: 1).delete_all";
+    for body in [
+        format!("Article.transaction(requires_new: true) {{ {delete} }}"),
+        format!("Article.transaction {{ |conn| {delete} }}"),
+        format!("Article.transaction {{ {delete}; raise ArgumentError }}"),
+        format!("Article.transaction {{ raise ActiveRecord::Rollback; {delete} }}"),
+        format!("Article.transaction {{ {delete}; false }}"),
+        format!("Article.transaction {{ Article.transaction {{ {delete} }}; {delete} }}"),
+        format!("Article.transaction {{ {delete}; Article.where(lol: true).first }}"),
+        "Article.transaction { Article.limit(1).where(lol: true).delete_all }".into(),
+        "Article.transaction { raise ActiveRecord::Rollback }".into(),
+    ] {
+        let app = analyze(&format!("def apply; {body}; end"), "");
+        let owner = &article(&app).name;
+        if let Ok(bound) = api.lower_method(&app, owner, method(&app, "apply")) {
+            assert!(
+                api.write_transaction(&app, owner, &bound.body).is_none(),
+                "{body}"
+            );
+        }
+    }
+    for parent in ["def self.transaction; end", ""] {
+        let local = if parent.is_empty() {
+            "def self.transaction; end"
+        } else {
+            ""
+        };
+        let app = analyze_app(
+            &format!("{local}\ndef apply; Article.transaction {{ {delete} }}; end"),
+            "",
+            "",
+            parent,
+        );
+        let owner = &article(&app).name;
+        let bound = api
+            .lower_method(&app, owner, method(&app, "apply"))
+            .unwrap();
+        assert!(api.write_transaction(&app, owner, &bound.body).is_none());
+    }
+}
+
+#[test]
+fn rooted_models_and_rollback_resolve_like_unqualified_constants() {
+    for root in ["", "::"] {
+        let app = analyze(
+            &format!(
+                "def apply; {root}Article.transaction {{ {root}Article.where(lol: true).delete_all; raise {root}ActiveRecord::Rollback }}; end
+                 def remove; {root}Article.where(lol: true).in_batches(of: 3).delete_all; end"
+            ),
+            "",
+        );
+        let owner = &article(&app).name;
+        let api = api();
+        let bound = api
+            .lower_method(&app, owner, method(&app, "apply"))
+            .unwrap();
+        let tx = api.write_transaction(&app, owner, &bound.body).unwrap();
+        assert!(tx.rollback);
+        assert_eq!(tx.writes.len(), 1);
+        let batch = api
+            .lower_method(&app, owner, method(&app, "remove"))
+            .unwrap();
+        send(
+            send(&batch.body, "delete_all", "Integer"),
+            "in_batches",
+            ROWS,
+        );
+    }
+}
+
+#[test]
+fn shadowed_rollback_or_raise_cannot_discard_writes() {
+    for (local, parent) in [
+        ("def self.raise(error); false; end", ""),
+        ("", "def self.raise(error); false; end"),
+        ("def raise(error); false; end", ""),
+        (
+            "module ActiveRecord; class Rollback < StandardError; end; end",
+            "",
+        ),
+        ("module ActiveRecord; end", ""),
+    ] {
+        let app = analyze_app(
+            &format!(
+                "{local}\ndef apply; Article.transaction {{ Article.where(lol: true).delete_all; raise ActiveRecord::Rollback }}; end"
+            ),
+            "",
+            "",
+            parent,
+        );
+        let owner = &article(&app).name;
+        let api = api();
+        let bound = api
+            .lower_method(&app, owner, method(&app, "apply"))
+            .unwrap();
+        assert!(
+            api.write_transaction(&app, owner, &bound.body).is_none(),
+            "{local} / {parent}"
+        );
+    }
+}
+
+#[test]
+fn ordinary_batch_names_keep_their_own_keyword_arguments() {
+    for (receiver, local, service) in [
+        (
+            "ArticleFilter",
+            "",
+            "class ArticleFilter; def self.in_batches(of:); new; end; def delete_all; 42; end; end",
+        ),
+        (
+            "Article",
+            "def self.in_batches(of:); ArticleFilter.new; end",
+            "class ArticleFilter; def delete_all; 42; end; end",
+        ),
+    ] {
+        let app = analyze(
+            &format!("{local}\ndef apply; {receiver}.in_batches(of: 2).delete_all; end"),
+            service,
+        );
+        let owner = &article(&app).name;
+        let bound = api()
+            .lower_method(&app, owner, method(&app, "apply"))
+            .unwrap();
+        let N::Send {
+            recv: Some(proxy), ..
+        } = &*bound.body.node
+        else {
+            panic!()
+        };
+        let N::Send { args, .. } = &*proxy.node else {
+            panic!()
+        };
+        assert!(matches!(&*args[0].node, N::Hash { kwargs: true, .. }));
+    }
+}
+
+#[test]
+fn ordinary_batch_chains_visit_the_receiver_once() {
+    // Re-probing each prefix would traverse the first receiver 2^24 times.
+    let chain = ".in_batches(of: 2).delete_all".repeat(24);
+    let app = analyze(
+        &format!("def apply; ArticleFilter.new{chain}; end"),
+        "class ArticleFilter; def in_batches(of:); self; end; def delete_all; self; end; end",
+    );
+    let original = method(&app, "apply");
+    let lowered = api().lower_method(&app, &article(&app).name, original).unwrap();
+    assert_eq!(lowered.body, original.body);
+}
+
+#[test]
+fn explicit_rails_rollback_bypasses_a_local_namesake() {
+    let app = analyze(
+        r#"
+          module ActiveRecord
+            class Rollback < StandardError; end
+          end
+          def apply
+            ::Article.transaction do
+              ::Article.where(lol: true).delete_all
+              raise ::ActiveRecord::Rollback
+            end
+          end
+        "#,
+        "",
+    );
+    let owner = &article(&app).name;
+    let api = api();
+    let bound = api
+        .lower_method(&app, owner, method(&app, "apply"))
+        .unwrap();
+    let tx = api.write_transaction(&app, owner, &bound.body).unwrap();
+    assert!(tx.rollback);
+    assert_eq!(tx.writes.len(), 1);
 }

@@ -13,12 +13,12 @@
 # The Turbo Rails `:turbo_stream` registration is included as well,
 # since the controller runtime already negotiates that format.
 #
-# Only `lookup`, `lookup_by_extension` and `Mime.[]` are implemented;
-# a call beyond them stays an honest gap rather than a method that
-# types and then raises. Absent on purpose: `register` (the table is
-# frozen at port time, so an app cannot add to it), `parse` and the
-# Accept-header machinery, `SET`/`symbols`, and the `===`/`=~`
-# comparison surface.
+# Only `lookup`, `lookup_by_extension`, `Mime.[]`, and `Mime::ALL`
+# (`Mime::AllType`) are implemented; a call beyond them stays an honest
+# gap rather than a method that types and then raises. Absent on purpose:
+# `register` (the table is frozen at port time, so an app cannot add to
+# it), `parse` and the Accept-header machinery, `SET`/`symbols`, and the
+# `===`/`=~` comparison surface.
 module Mime
   class Type
     class InvalidMimeType < StandardError; end
@@ -204,6 +204,11 @@ module Mime
       return !@symbol.nil? && @symbol == other if other.is_a?(Symbol)
       return @string == other || (!@symbol.nil? && @symbol.to_s == other) if other.is_a?(String)
       other.is_a?(Mime::Type) && to_s == other.to_s
+    end
+
+    # Explicit on `Mime::Type` in Rails (overridden to `true` on `Mime::AllType`).
+    def all?
+      false
     end
 
     # Rails answers `html?`, `json?`, … through `method_missing` for each registered symbol; spelled out
@@ -419,7 +424,34 @@ module Mime
     end
   end
 
-  def self.[](extension)
-    Mime::Type.lookup_by_extension(extension)
+  class AllType < Type
+    def initialize
+      @string = "*/*"
+      @symbol = nil
+    end
+
+    def all?
+      true
+    end
+
+    def html?
+      true
+    end
+  end
+
+  ALL = AllType.new
+
+  # Returns an equal `Mime::Type` rather than the caller's object on Spinel
+  # (and on CRuby for unregistered types) so Spinel keeps the return type
+  # concrete (`Mime::Type?`) instead of widening it via `return type`.
+  # Known gap: a hand-built invalid `Mime::Type.new("garbage")` raises
+  # `InvalidMimeType` via `lookup`.
+  def self.[](type)
+    if type.is_a?(Mime::Type)
+      return ALL if type.is_a?(Mime::AllType)
+      return Mime::Type.lookup(type.to_s)
+    end
+    return nil if type.nil?
+    Mime::Type.lookup_by_extension(type)
   end
 end

@@ -45,6 +45,14 @@ mod concern_block_variables;
 mod macro_argument_block_app;
 #[path = "emit_and_run/macro_argument_block.rs"]
 mod macro_argument_block;
+#[path = "support/macro_names_app.rs"]
+mod macro_names_app;
+#[path = "emit_and_run/macro_names.rs"]
+mod macro_names;
+#[path = "support/superclass_constants_app.rs"]
+mod superclass_constants_app;
+#[path = "emit_and_run/superclass_constants.rs"]
+mod superclass_constants;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "emit_and_run/relation_argument_forms.rs"]
@@ -166,6 +174,8 @@ mod i18n_locales_app;
 mod pundit_app;
 #[path = "emit_and_run/render_notifications.rs"]
 mod render_notifications;
+#[path = "emit_and_run/notifications_monotonic_subscribe.rs"]
+mod notifications_monotonic_subscribe;
 #[path = "emit_and_run/session_cookie_key.rs"]
 mod session_cookie_key;
 #[path = "support/cookie_options_app.rs"]
@@ -709,6 +719,10 @@ mod auto_source_gem;
 mod gem_autoload_helper_contract;
 #[path = "emit_and_run/gem_autoload_helper.rs"]
 mod gem_autoload_helper;
+#[path = "support/gem_requires_gem.rs"]
+mod gem_requires_gem_contract;
+#[path = "emit_and_run/gem_requires_gem.rs"]
+mod gem_requires_gem;
 #[path = "support/gem_method_require.rs"]
 mod gem_method_require_contract;
 #[path = "emit_and_run/gem_method_require.rs"]
@@ -903,6 +917,8 @@ mod controller_sibling_classes;
 mod concern_rescue_from;
 #[path = "emit_and_run/i18n_locales.rs"]
 mod i18n_locales;
+#[path = "emit_and_run/i18n_raise.rs"]
+mod i18n_raise;
 #[path = "emit_and_run/i18n_runtime.rs"]
 mod i18n_runtime;
 #[path = "emit_and_run/i18n_runtime_keys.rs"]
@@ -9409,7 +9425,7 @@ a = Article.create!(title: "A <b>", body: "Long enough body text")
   puts c.body
 end
 "##;
-    let run = json_values_app().run_spinel(script);
+    let run = json_values_app().built_apart("it prints every column of an article, and another app's schema adds some").run_spinel(script);
     run.assert_passes();
     let lines: Vec<&str> = run.stdout.lines().collect();
     assert_eq!(lines.len(), 14, "{}", run.stdout);
@@ -22946,10 +22962,17 @@ mod route_record_to_param;
 mod module_factory;
 #[path = "support/rack_escape_html.rs"]
 mod rack_escape_html;
+#[path = "support/rack_utils_port.rs"]
+mod rack_utils_port;
 
 #[test]
 fn rack_escape_html_runs_with_the_rack_gem() {
     rack_escape_html::app().run_ruby(rack_escape_html::ASSERTIONS).assert_passes();
+}
+
+#[test]
+fn rack_utils_port_runs_with_the_rack_gem() {
+    rack_utils_port::app().run_ruby(rack_utils_port::ASSERTIONS).assert_passes();
 }
 
 #[path = "emit_and_run/spinel_unknown_gem.rs"]
@@ -24449,6 +24472,8 @@ mod array_grep_extract_options;
 mod load_time_string_definer;
 #[path = "emit_and_run/mime_extension_lookup.rs"]
 mod mime_extension_lookup;
+#[path = "emit_and_run/mime_lookup_and_all.rs"]
+mod mime_lookup_and_all;
 #[path = "emit_and_run/self_class_argument.rs"]
 mod self_class_argument;
 #[path = "emit_and_run/form_for_record.rs"]
@@ -24579,6 +24604,22 @@ mod has_many_before_after_add;
 mod has_many_load_merges_held_records;
 #[path = "emit_and_run/has_many_through_before_add.rs"]
 mod has_many_through_before_add;
+#[path = "support/destroyed_record_save_app.rs"]
+mod destroyed_record_save_app;
+#[path = "emit_and_run/destroyed_record_save.rs"]
+mod destroyed_record_save;
+#[path = "support/has_many_through_writes_app.rs"]
+mod has_many_through_writes_app;
+#[path = "emit_and_run/has_many_waiting_records.rs"]
+mod has_many_waiting_records;
+#[path = "support/has_many_waiting_records_app.rs"]
+mod has_many_waiting_records_app;
+#[path = "emit_and_run/has_many_through_writes.rs"]
+mod has_many_through_writes;
+#[path = "support/has_many_direct_writes_app.rs"]
+mod has_many_direct_writes_app;
+#[path = "emit_and_run/has_many_direct_writes.rs"]
+mod has_many_direct_writes;
 #[path = "emit_and_run/has_many_writer_under_overridden_reader.rs"]
 mod has_many_writer_under_overridden_reader;
 #[path = "emit_and_run/has_one_create_bang_holds_record.rs"]
@@ -26163,6 +26204,10 @@ mod delegate_class;
 mod plain_attr_app;
 #[path = "emit_and_run/plain_attr.rs"]
 mod plain_attr;
+#[path = "support/delegated_alias_app.rs"]
+mod delegated_alias_app;
+#[path = "emit_and_run/delegated_alias.rs"]
+mod delegated_alias;
 #[path = "support/reopened_mixins_app.rs"]
 mod reopened_mixins_app;
 #[path = "emit_and_run/reopened_mixins.rs"]
@@ -26187,8 +26232,16 @@ mod argument_packets;
 mod frozen_hash_int_subscripts;
 #[path = "emit_and_run/enum_constants_required_ignored_lib.rs"]
 mod enum_constants_required_ignored_lib;
+#[path = "support/useragent_version_port_app.rs"]
+mod useragent_version_port_app;
+#[path = "emit_and_run/useragent_version_port.rs"]
+mod useragent_version_port;
+#[path = "emit_and_run/redis_client.rs"]
+mod redis_client;
 #[path = "emit_and_run/arel_infix_and_math.rs"]
 mod arel_infix_and_math;
+#[path = "emit_and_run/time_to_r.rs"]
+mod time_to_r;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]

@@ -11,10 +11,6 @@
 //! target alone). The inverse is the automatic one Rails finds
 //! (`scope_chain::automatic_inverse`, `belongs_to_inverse`).
 //!
-//! A list a relation was built off also says how a record created through
-//! it is saved (`Relation#save_in_list`): one that runs `through:` a join
-//! saves the join's row with the record, as Rails' `insert_record` does.
-//!
 //! Ruby family only, and an emit pass rather than a shared lowering:
 //! the seated record holds its owner by reference, which the strict
 //! targets' records do not model.
@@ -23,7 +19,6 @@ use crate::App;
 use crate::dialect::{Association, LibraryClass, MethodDef, MethodReceiver};
 use crate::expr::{Expr, ExprNode, LValue};
 use crate::ident::{ClassId, Symbol, VarId};
-use crate::ingest::has_many_hold::{plain_join, PlainJoin};
 use crate::lower::scope_chain::{automatic_inverse, belongs_to_inverse, explicit_inverse};
 
 /// How many records the seated method hands over.
@@ -69,13 +64,6 @@ pub(crate) fn apply(lcs: &mut [LibraryClass], app: &App) {
         // A name a nearer class declares is that class's, inverse or not
         // (a scoped redeclaration has none).
         let mut from_queries: Vec<&Inverse> = Vec::new();
-        // Each has_many `through:` a join, with the class that declares it.
-        let mut joined: Vec<(&Symbol, &ClassId, PlainJoin)> = Vec::new();
-        // Whether a nearer class declares one of them again: the parent's
-        // `_save_in_list` would still join it.
-        let mut replaced = false;
-        // The ones whose adds run callbacks (`ingest::has_many_hold`), by what it named their save.
-        let mut called_back: Vec<&str> = Vec::new();
         let mut declared: Vec<&Symbol> = Vec::new();
         let mut at = Some(model);
         while let Some(m) = at {
@@ -84,33 +72,11 @@ pub(crate) fn apply(lcs: &mut [LibraryClass], app: &App) {
                     from_queries.push(inv);
                 }
             }
-            // The last declaration of a name is the one Rails keeps.
-            let mut names: Vec<&Symbol> = Vec::new();
-            for assoc in m.associations().collect::<Vec<_>>().into_iter().rev() {
-                if names.contains(&assoc.name()) {
-                    continue;
-                }
-                names.push(assoc.name());
-                let Some(join) = plain_join(&app.models, m, assoc) else { continue };
-                if declared.contains(&assoc.name()) {
-                    replaced = true;
-                } else {
-                    joined.push((assoc.name(), &m.name, join));
-                }
-            }
-            called_back.extend(m.methods().filter_map(|d| d.name.as_str().strip_prefix("__create_bang_")).filter(|n| !declared.iter().any(|d| d.as_str() == *n)));
             declared.extend(m.associations().map(|a| a.name()));
             at = m.parent.as_ref().and_then(|p| app.models.iter().find(|pm| &pm.name == p));
         }
         if !from_queries.is_empty() {
             push_parsed(lc, &set_inverse_from_queries_source(&from_queries));
-        }
-        if !joined.is_empty() || replaced || !called_back.is_empty() {
-            push_parsed(lc, &save_in_list_source(&joined, &called_back));
-        }
-        if !called_back.is_empty() {
-            let arms: String = called_back.iter().map(|name| format!("  when :{name}\n    __hold_{name}(__own_{name}(record))\n")).collect();
-            push_parsed(lc, &format!("def _add_in_list(name, record)\n  case name\n{arms}  end\n  nil\nend\n"));
         }
         // The seat each inverse this model is the target of calls.
         let mut seated: Vec<&Symbol> = Vec::new();
@@ -225,44 +191,7 @@ fn set_inverse_from_queries_source(arms: &[&Inverse]) -> String {
     src
 }
 
-/// The owner's `_save_in_list`: a record created through a has_many that
-/// runs `through:` a join is saved with the join's row, or neither is. The
-/// row is given the records themselves: read by their keys, one outside its
-/// model's default scope would not be found. With no such list, the record
-/// alone, as the runtime's own.
-fn save_in_list_source(joined: &[(&Symbol, &ClassId, PlainJoin)], called_back: &[&str]) -> String {
-    if joined.is_empty() && called_back.is_empty() {
-        return "def _save_in_list(name, record, bang)\n  record.save! if bang\n  bang || record.save\nend\n".to_string();
-    }
-    // A list already loaded reads its rows again, unless one has changes to keep.
-    let reread = |list: &Symbol, added: &str| {
-        format!(
-            "        if @{list}_loaded && {list}_target.any? {{ |kept| kept.changed? }}\n          @{list}_cache = {list}_target + [{added}]\n        else\n          @{list}_loaded = false\n        end\n"
-        )
-    };
-    let mut src = String::from("def _save_in_list(name, record, bang)\n  saved = false\n  case name\n");
-    for (name, class, join) in joined {
-        let class = &class.0;
-        let PlainJoin { hop, join, owner_fk, owner, interface, source, .. } = join;
-        let owned = owner.as_ref().map_or_else(|| format!("{owner_fk} = id"), |o| format!("{o} = self"));
-        let owner_type = interface.as_ref().map(|i| format!("        row.{i}_type = \"{class}\"\n")).unwrap_or_default();
-        src.push_str(&format!(
-            "  when :{name}\n    {class}.transaction do\n      record.save! if bang\n      saved = bang || record.save\n      if saved\n        row = {}.new\n        row.{owned}\n{owner_type}        row.{source} = record\n        row.save!\n{}{}      end\n      raise ActiveRecord::Rollback unless saved\n    end\n",
-            join.0,
-            reread(name, "record"),
-            reread(hop, "row"),
-        ));
-    }
-    for name in called_back {
-        src.push_str(&format!(
-            "  when :{name}\n    if bang\n      __create_bang_{name}(__own_{name}(record))\n    else\n      __create_{name}(__own_{name}(record))\n    end\n    saved = !record.new_record?\n"
-        ));
-    }
-    src.push_str("  else\n    record.save! if bang\n    saved = bang || record.save\n  end\n  saved\nend\n");
-    src
-}
-
-fn push_parsed(lc: &mut LibraryClass, src: &str) {
+pub(super) fn push_parsed(lc: &mut LibraryClass, src: &str) {
     let methods = crate::runtime_src::parse_methods(src)
         .unwrap_or_else(|e| panic!("inverse_seating: generated source failed to parse: {e}\n{src}"));
     for mut m in methods {

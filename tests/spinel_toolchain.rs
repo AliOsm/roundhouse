@@ -44,6 +44,14 @@ mod concern_block_variables;
 mod macro_argument_block_app;
 #[path = "spinel_toolchain/macro_argument_block.rs"]
 mod macro_argument_block;
+#[path = "support/macro_names_app.rs"]
+mod macro_names_app;
+#[path = "spinel_toolchain/macro_names.rs"]
+mod macro_names;
+#[path = "support/superclass_constants_app.rs"]
+mod superclass_constants_app;
+#[path = "spinel_toolchain/superclass_constants.rs"]
+mod superclass_constants;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "spinel_toolchain/relation_argument_forms.rs"]
@@ -98,11 +106,20 @@ mod helper_method_params_app;
 mod helper_method_params;
 #[path = "support/rack_escape_html.rs"]
 mod rack_escape_html;
+#[path = "support/rack_utils_port.rs"]
+mod rack_utils_port;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn rack_escape_html_runs_with_the_shared_port() {
     rack_escape_html::app().run_spinel_slim(&[], rack_escape_html::ASSERTIONS).assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn rack_utils_port_runs_with_the_shared_port() {
+    // Full Spinel boot so `ActionController.symbol_status_code` is compiled alongside `Rack::Utils`.
+    rack_utils_port::app().run_spinel(rack_utils_port::ASSERTIONS).assert_passes();
 }
 
 #[path = "spinel_toolchain/rack_mounts.rs"]
@@ -1195,6 +1212,22 @@ mod inline_batch_walks;
 mod has_many_find_or_create_bang_app;
 #[path = "spinel_toolchain/has_many_find_or_create_bang.rs"]
 mod has_many_find_or_create_bang;
+#[path = "support/destroyed_record_save_app.rs"]
+mod destroyed_record_save_app;
+#[path = "spinel_toolchain/destroyed_record_save.rs"]
+mod destroyed_record_save;
+#[path = "support/has_many_through_writes_app.rs"]
+mod has_many_through_writes_app;
+#[path = "spinel_toolchain/has_many_waiting_records.rs"]
+mod has_many_waiting_records;
+#[path = "support/has_many_waiting_records_app.rs"]
+mod has_many_waiting_records_app;
+#[path = "spinel_toolchain/has_many_through_writes.rs"]
+mod has_many_through_writes;
+#[path = "support/has_many_direct_writes_app.rs"]
+mod has_many_direct_writes_app;
+#[path = "spinel_toolchain/has_many_direct_writes.rs"]
+mod has_many_direct_writes;
 #[path = "support/rich_text_markup_app.rs"]
 mod rich_text_markup_app;
 #[path = "spinel_toolchain/rich_text_markup.rs"]
@@ -1315,6 +1348,10 @@ mod auto_source_gem;
 mod gem_autoload_helper_contract;
 #[path = "spinel_toolchain/gem_autoload_helper.rs"]
 mod gem_autoload_helper;
+#[path = "support/gem_requires_gem.rs"]
+mod gem_requires_gem_contract;
+#[path = "spinel_toolchain/gem_requires_gem.rs"]
+mod gem_requires_gem;
 #[path = "support/gem_method_require.rs"]
 mod gem_method_require_contract;
 #[path = "spinel_toolchain/gem_method_require.rs"]
@@ -2528,6 +2565,10 @@ mod variant_templates;
 mod plain_attr_app;
 #[path = "spinel_toolchain/plain_attr.rs"]
 mod plain_attr;
+#[path = "support/delegated_alias_app.rs"]
+mod delegated_alias_app;
+#[path = "spinel_toolchain/delegated_alias.rs"]
+mod delegated_alias;
 #[path = "support/reopened_mixins_app.rs"]
 mod reopened_mixins_app;
 #[path = "spinel_toolchain/reopened_mixins.rs"]
@@ -2549,3 +2590,11 @@ mod token_for_include;
 mod view_compact_blank;
 #[path = "spinel_toolchain/rubyzip_forms.rs"]
 mod rubyzip_forms;
+#[path = "support/useragent_version_port_app.rs"]
+mod useragent_version_port_app;
+#[path = "spinel_toolchain/useragent_version_port.rs"]
+mod useragent_version_port;
+#[path = "support/forwarded_anonymous_rest_app.rs"]
+mod forwarded_anonymous_rest_app;
+#[path = "spinel_toolchain/forwarded_anonymous_rest.rs"]
+mod forwarded_anonymous_rest;

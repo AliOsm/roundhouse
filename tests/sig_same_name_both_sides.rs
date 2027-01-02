@@ -839,3 +839,60 @@ end
 "#;
     assert!(!declared(source, "Point").contains(&"value".to_string()), "{:?}", declared(source, "Point"));
 }
+
+/// A reload-guarded reopening may not run: where the class is there
+/// already, the earlier `Part#value` (`Integer`) holds, so the guarded
+/// `String` does not type it.
+#[test]
+fn a_reload_guarded_reopening_is_no_sure_replacement() {
+    let source = r#"class Part
+  sig { returns(Integer) }
+  def value; 1; end
+end
+
+class Part
+  sig { returns(String) }
+  def value; "a"; end
+end unless defined?(Part)
+"#;
+    assert_eq!(declared(source, "Part"), Vec::<String>::new());
+}
+
+/// Where the guarded reopening agrees with what came before, the
+/// signature holds whichever runs.
+#[test]
+fn a_reload_guarded_reopening_that_agrees_keeps_the_signature() {
+    let source = r#"class Part
+  sig { returns(Integer) }
+  def value; 1; end
+end
+
+class Part
+  sig { returns(Integer) }
+  def value; 2; end
+end unless defined?(Part)
+"#;
+    assert_eq!(declared(source, "Part"), vec!["value".to_string()]);
+}
+
+/// A `T::Enum` reopening whose members say nothing leaves the generated
+/// names unsigned: the branches' `self.values` signature, read before,
+/// does not survive as one read outside any branch.
+#[test]
+fn an_enum_reopening_clears_what_was_read_for_its_generated_methods() {
+    let source = r#"class Kind < T::Enum
+  if ENV["A"]
+    #: () -> String
+    def self.values; "a"; end
+  else
+    #: () -> String
+    def self.values; "b"; end
+  end
+end
+
+class Kind < T::Enum
+  def marker; 0; end
+end
+"#;
+    assert!(!declared(source, "Kind").contains(&"values".to_string()), "{:?}", declared(source, "Kind"));
+}

@@ -4174,7 +4174,8 @@ fn report_native_ruby_syntax(app: &App, target: BuildTarget) {
                 if name.as_str().starts_with("@@") && target != BuildTarget::Spinel => Some("class variable write"),
             ExprNode::Assign { target: LValue::Var { name, .. }, .. }
             | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. }
-                if name.as_str().starts_with('$') => Some("global variable write"),
+                if name.as_str().starts_with('$')
+                    && (target != BuildTarget::Spinel || !crate::ident::is_plain_global(name.as_str())) => Some("global variable write"),
             ExprNode::Var { name, .. } if name.as_str().starts_with("@@") && target != BuildTarget::Spinel => Some("class variable read"),
             // message_bus's `require "message_bus/backends/#{backend}"`: the tree has no load path, and Spinel resolves a
             // require as it builds, so a name only the run time knows loads nothing (a LoadError where Ruby loads it).
@@ -4552,7 +4553,79 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
             _ => false,
         }
     }
-    fn visit(expr: &crate::expr::Expr, target: BuildTarget, kernel: &[&str], jobs: &crate::det::HashSet<String>) {
+    // Time#to_r answers a Rational, which no strict runtime carries; Time subclasses inherit it unless
+    // they (or an ancestor/mixin below Time) define their own instance `to_r`.
+    let instance_to_r_definers: crate::det::HashSet<&str> = app
+        .library_classes
+        .iter()
+        .filter(|lc| {
+            lc.methods().any(|m| {
+                m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "to_r"
+            })
+        })
+        .map(|lc| lc.name.0.as_str())
+        .collect();
+    let mut library_includes: crate::det::HashMap<&str, Vec<&str>> = crate::det::HashMap::default();
+    for lc in &app.library_classes {
+        let entry = library_includes.entry(lc.name.0.as_str()).or_default();
+        for inc in lc.includes() {
+            entry.push(inc.0.as_str().trim_start_matches("::"));
+        }
+    }
+    let defines_instance_to_r = |class_name: &str| -> bool {
+        let mut stack = vec![class_name];
+        let mut seen = crate::det::HashSet::default();
+        while let Some(name) = stack.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            if instance_to_r_definers.contains(name) {
+                return true;
+            }
+            if let Some(mods) = library_includes.get(name) {
+                stack.extend(mods.iter().copied());
+            }
+        }
+        false
+    };
+    let time_to_r_classes: crate::det::HashSet<String> = app
+        .library_classes
+        .iter()
+        .filter(|lc| {
+            if lc.name.0.as_str() == "Time" {
+                return false;
+            }
+            let mut at = lc.name.0.as_str();
+            for _ in 0..32 {
+                if defines_instance_to_r(at) {
+                    return false;
+                }
+                match parents.get(at) {
+                    Some(&"Time") => return true,
+                    Some(p) => at = p,
+                    None => return false,
+                }
+            }
+            false
+        })
+        .map(|lc| lc.name.0.as_str().to_string())
+        .chain(std::iter::once("Time".to_string()))
+        .collect();
+    fn names_time(ty: &crate::ty::Ty, time_to_r_classes: &crate::det::HashSet<String>) -> bool {
+        match ty {
+            crate::ty::Ty::Time => true,
+            crate::ty::Ty::Class { id, .. } => time_to_r_classes.contains(id.0.as_str()),
+            crate::ty::Ty::Union { variants } => variants.iter().any(|v| names_time(v, time_to_r_classes)),
+            _ => false,
+        }
+    }
+    fn visit(
+        expr: &crate::expr::Expr,
+        target: BuildTarget,
+        kernel: &[&str],
+        jobs: &crate::det::HashSet<String>,
+        time_to_r_classes: &crate::det::HashSet<String>,
+    ) {
         use crate::expr::ExprNode;
         use crate::ty::Ty;
         if let ExprNode::Send { recv, method, args, .. } = &*expr.node {
@@ -4617,6 +4690,13 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (Some(_), "rationalize" | "to_r")
                     if matches!(recv_ty, Some(Ty::Int | Ty::Float))
                         || matches!(recv_ty, Some(Ty::Union { variants }) if variants.iter().all(|v| matches!(v, Ty::Int | Ty::Float))) => Some("Numeric#rationalize"),
+                (Some(r), "to_r")
+                    if r.decisions & crate::expr::CLASS_OBJECT_VALUE == 0
+                        && recv_ty.is_some_and(|t| names_time(t, time_to_r_classes)) => Some("Time#to_r"),
+                (Some(r), _)
+                    if sent_name == Some("to_r")
+                        && r.decisions & crate::expr::CLASS_OBJECT_VALUE == 0
+                        && recv_ty.is_some_and(|t| names_time(t, time_to_r_classes)) => Some("Time#to_r"),
                 // Not on Crystal: its own Array answers these two as Ruby's does.
                 (Some(_), "transpose") if !matches!(target, BuildTarget::Crystal) && matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#transpose"),
                 (Some(_), "shuffle") if !matches!(target, BuildTarget::Crystal) && matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#shuffle"),
@@ -4679,7 +4759,8 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                     if matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|c| c.as_str() == "ViewHelpers")) => Some("request variant template"),
                 (Some(_), "ip" | "scheme" | "standard_port?" | "port_string" | "delete?" | "options?" | "xml_http_request?" | "GET" | "POST"
                 | "has_header?" | "local?" | "cookies" | "origin" | "accept" | "accept_language" | "accept_encoding"
-                | "if_none_match" | "x_csrf_token" | "x_forwarded_for" | "variant" | "variant=" | "requested_variant")
+                | "if_none_match" | "x_csrf_token" | "x_forwarded_for" | "variant" | "variant=" | "requested_variant"
+                | "filtered_path")
                     if recv_ty.is_some_and(|t| matches!(t, Ty::Class { id, .. } if id.0.as_str() == "ActionDispatch::Request")) => Some("ActionDispatch::Request reader"),
                 _ => None,
             };
@@ -4690,9 +4771,9 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 );
             }
         }
-        expr.node.for_each_child(&mut |child| visit(child, target, kernel, jobs));
+        expr.node.for_each_child(&mut |child| visit(child, target, kernel, jobs, time_to_r_classes));
     }
-    crate::lower::for_each_emit_body_ref(app, &mut |expr| visit(expr, target, &kernel, &jobs));
+    crate::lower::for_each_emit_body_ref(app, &mut |expr| visit(expr, target, &kernel, &jobs, &time_to_r_classes));
 }
 
 /// `<=>` where the target's emit has no translation for it is refused here,
@@ -5455,26 +5536,10 @@ pub fn futamura_whole_route(
     // placeholder and keeps going), so they never reach `diags` above;
     // carried separately for `routes::plan` to attribute to the routes
     // whose controller or view they belong to.
-    //
-    // One recorded gap is excluded on purpose: `ingest::app::
-    // CSP_DIVERGENCE_MESSAGE` names a `content_security_policy` block
-    // this ingest can read well enough to know it does nothing but
-    // build a policy object (INTERIM, rubys/roundhouse#58, CSP option
-    // 2 — see `ingest::app::csp_block_is_recognized`'s doc comment).
-    // It still belongs in the survey's punch list (recorded the same
-    // way every other gap is, via `IngestError::Unsupported`, so
-    // `--survey` and `check --continue` show it), but it must not
-    // reach `routes::plan`'s gap-blocking: the directive builders
-    // aren't modelled either way, so the lowered app sends no CSP
-    // header, but that is a recorded DIVERGENCE, not a reason to keep
-    // every route behind it on Rails.
     let gaps = gaps
         .iter()
         .filter_map(|g| match g {
             crate::ingest::IngestError::Unsupported { file, message } => {
-                if message == crate::ingest::app::CSP_DIVERGENCE_MESSAGE {
-                    return None;
-                }
                 Some((file.clone(), message.clone()))
             }
             crate::ingest::IngestError::Io(_) | crate::ingest::IngestError::Parse { .. } => None,
@@ -5878,6 +5943,9 @@ fn target_files_inner(
     report_kaminari_limits(app, target);
     report_paperclip(app, target);
     report_aws_s3(app, target);
+    if target == BuildTarget::Spinel {
+        crate::lower::ported_gems::unported_calls(app).into_iter().for_each(emit::diagnostics::push);
+    }
     report_typed_store(app, target);
     report_rust_session(app, target);
     report_delegate_classes(app, target);
@@ -13704,6 +13772,13 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "Rack::Utils" | "Rack::BodyProxy" | "Rack::BadRequest" | "Rack::Multipart"
         | "Rack::Multipart::Error" | "Rack::Multipart::BoundaryTooLongError"
         | "Rack::Multipart::MultipartPartLimitError" | "Rack::Multipart::MultipartTotalPartLimitError"
+        | "Rack::QueryParser"
+        | "Rack::QueryParser::ParameterTypeError" | "Rack::QueryParser::InvalidParameterError"
+        | "Rack::QueryParser::QueryLimitError" | "Rack::QueryParser::ParamsTooDeepError"
+        | "Rack::Utils::ParameterTypeError" | "Rack::Utils::InvalidParameterError"
+        | "Rack::Utils::ParamsTooDeepError"
+        // `runtime/ruby/mime.rb` ships to the ruby family and spinel only.
+        | "Mime" | "Mime::AllType"
         // `runtime/spinel/rubyzip.rb` on spinel, the rubyzip gem on the ruby family.
         | "Zip" | "Zip::File" | "Zip::Entry" | "Zip::EntryInputStream" | "Zip::InputStream"
         | "Zip::BufferIO" | "Zip::OutputStream"
@@ -17858,7 +17933,7 @@ fn apply_runtime_gem_wiring(
     // test table had to exclude `test_helper.rb` to avoid.
     // `config/initializers.rb` is the app's boot program, not the runtime: a gem it calls (`WebAuthn.configure`) is one the app loads.
     let app_body_has = |found: &dyn Fn(&str) -> bool| {
-        files.iter().any(|(p, c)| (p.starts_with("app/") || p == "config/initializers.rb") && p.ends_with(".rb") && found(c))
+        files.iter().any(|(p, c)| (p.starts_with("app/") || matches!(p.as_str(), "config/initializers.rb" | "db/seeds.rb")) && p.ends_with(".rb") && found(c))
     };
     let mut needed: Vec<&str> = Vec::new();
     for (marker, gem) in compiler_runtime_gems() {
@@ -19914,6 +19989,11 @@ module ActionMailer\n  module Delivery\n    def self.deliver(method, mail, smtp_
 const ACTION_MAILER_DELIVERY_STUB_RBS: &str = "module ActionMailer\n  module Delivery\n\
     def self.deliver: (Symbol method, Message mail, Hash[Symbol, untyped] smtp_settings) -> bot\n  end\nend\n";
 
+/// The app's own module of a gem's name, which the port's class could not be loaded beside.
+fn declares_module(files: &[(String, String)], name: &str) -> bool {
+    files.iter().any(|(p, c)| !p.starts_with("runtime/") && p.ends_with(".rb") && c.lines().any(|line| line.strip_prefix("module ") == Some(name)))
+}
+
 fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, String> {
     use crate::det::HashSet;
 
@@ -20202,6 +20282,37 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
     let needs_redis = files
         .iter()
         .any(|(p, c)| p == "runtime/job_registry.rb" && c.contains(SIDEKIQ_REGISTRY_FLAG));
+    // The app's own `Redis`, in redis-rb's forms, over the same package.
+    let names_redis = files
+        .iter()
+        .any(|(p, c)| ["app/", "lib/", "config/", "db/", "test/"].iter().any(|dir| p.starts_with(dir)) && p.ends_with(".rb") && names_constant(c, "Redis"))
+        && !declares_module(&files, "Redis");
+    if names_redis {
+        crate::runtime_files::walk_into("runtime/gems/redis", "runtime/gems/redis/", &mut files)?;
+        let (_, active_record) = files
+            .iter_mut()
+            .find(|(p, _)| p == "runtime/active_record.rb")
+            .ok_or("spin_shape: the app names Redis but runtime/active_record.rb is not in the spinel file set")?;
+        active_record.push_str("require_relative \"gems/redis/redis\"\n");
+        if files.iter().any(|(p, c)| !p.starts_with("runtime/") && p.ends_with(".rb") && c.contains("Redis::Namespace")) {
+            let (_, active_record) = files.iter_mut().find(|(p, _)| p == "runtime/active_record.rb").expect("found above");
+            active_record.push_str("require_relative \"gems/redis/namespace\"\n");
+        } else {
+            files.retain(|(p, _)| p != "runtime/gems/redis/namespace.rb");
+        }
+    }
+    let names_pool = files
+        .iter()
+        .any(|(p, c)| ["app/", "lib/", "config/", "db/", "test/"].iter().any(|dir| p.starts_with(dir)) && p.ends_with(".rb") && names_constant(c, "ConnectionPool"))
+        && !declares_module(&files, "ConnectionPool");
+    if names_pool {
+        crate::runtime_files::walk_into("runtime/gems/connection_pool", "runtime/gems/connection_pool/", &mut files)?;
+        let (_, active_record) = files
+            .iter_mut()
+            .find(|(p, _)| p == "runtime/active_record.rb")
+            .ok_or("spin_shape: the app names ConnectionPool but runtime/active_record.rb is not in the spinel file set")?;
+        active_record.push_str("require \"timeout\"\nrequire_relative \"gems/connection_pool/connection_pool\"\n");
+    }
     if needs_redis {
         let client = crate::runtime_files::read_to_string(SIDEKIQ_REDIS_CLIENT)?;
         let facade = files
@@ -20378,12 +20489,13 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
              commonmarker = { git = \"https://github.com/roundhouse-rb/spinel-commonmarker\", ref = \"v0.1.0\" }\n",
         );
     }
-    if needs_redis {
+    if needs_redis || names_redis {
         if !manifest.lines().any(|l| l.trim() == "[dependencies]") {
             manifest.push_str("\n[dependencies]\n");
         }
         manifest.push_str(
-            "# Redis, for queue_adapter :sidekiq: jobs are pushed in Sidekiq's\n\
+            "# Redis, for the app's own calls (runtime/gems/redis) and for\n\
+             # queue_adapter :sidekiq: jobs are pushed in Sidekiq's\n\
              # format for a Sidekiq process to run. spinel-redis, pure Ruby over\n\
              # sp_net. Git form, pinned to a tag because `ref` takes a branch\n\
              # or tag, never a SHA. 0.3.0 adds the connect_timeout: and\n\
@@ -20575,7 +20687,7 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
                 "$(BUILD)/spinel-build-flags: export SPINEL_BUILD_FLAGS_NOW = $(SPINEL_BUILD_FLAGS)\n$(BUILD)/spinel-build-flags: FORCE\n\t@mkdir -p $(BUILD)\n\t@printf '%s\\n' \"$$SPINEL_BUILD_FLAGS_NOW\" | cmp -s - $@ || printf '%s\\n' \"$$SPINEL_BUILD_FLAGS_NOW\" > $@\n.PHONY: FORCE\nFORCE:\n\n$(BUILD)/blog: bin/blog.rb $(BUILD)/spinel-build-flags $(RUBY_SRC)",
                 1,
             );
-        } else if needs_bcrypt || needs_vips || needs_rqrcode || needs_nokogiri || needs_webauthn || needs_commonmarker || needs_redis || !extension_packages.is_empty() {
+        } else if needs_bcrypt || needs_vips || needs_rqrcode || needs_nokogiri || needs_webauthn || needs_commonmarker || needs_redis || names_redis || !extension_packages.is_empty() {
             return Err(
                 "spin_shape: Makefile dep-patch anchors not found (scaffold \
                  Makefile changed?) and this tree carries a package"

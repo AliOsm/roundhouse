@@ -286,11 +286,11 @@ pub(super) fn synthesize_process_action(
     }
     // Rails writes the CSP header in middleware, after the controller —
     // including an around_action that served a cached page and did not
-    // yield. Only a chain that narrowed (or consulted)
-    // `content_security_policy` pays for the call; `write_header`
-    // no-ops when the request has no policy.
-    // A halted chain returns before it gets there, so it writes its own.
-    if dispatches && (csp_header || chain_mentions_csp(chain)) {
+    // yield, and outside `rescue_from` so rescued responses still get
+    // the header while `InvalidDirectiveError` / `ArgumentError` raised
+    // during header build are never caught by `rescue_from StandardError`.
+    let writes_csp = dispatches && (csp_header || chain_mentions_csp(chain));
+    if writes_csp && rescues.is_empty() {
         for stmt in stmts.iter_mut().filter(|stmt| is_halt_if_performed(stmt)) {
             if let ExprNode::If { then_branch, .. } = &mut *stmt.node {
                 *then_branch = syn(ExprNode::Seq { exprs: vec![csp_header_stmt(), then_branch.clone()] });
@@ -299,10 +299,17 @@ pub(super) fn synthesize_process_action(
         stmts.push(csp_header_stmt());
     }
 
-    let mut body = match stmts.len() {
-        0 => syn(ExprNode::Seq { exprs: vec![] }),
-        1 => stmts.into_iter().next().unwrap(),
-        _ => syn(ExprNode::Seq { exprs: stmts }),
+    let mut body = if writes_csp && !rescues.is_empty() {
+        // Rewrite early `return if performed?` halts into nested branches so a
+        // halted filter exits `begin ... rescue ... end` cleanly and reaches
+        // `write_header` outside `rescue_from`.
+        halts_as_branches(stmts, false)
+    } else {
+        match stmts.len() {
+            0 => syn(ExprNode::Seq { exprs: vec![] }),
+            1 => stmts.into_iter().next().unwrap(),
+            _ => syn(ExprNode::Seq { exprs: stmts }),
+        }
     };
     // `rescue_from` wraps the WHOLE dispatcher, filters included —
     // Rails registers the handlers on `process_action`, so a filter that
@@ -337,6 +344,9 @@ pub(super) fn synthesize_process_action(
             ensure: None,
             implicit: false,
         });
+        if writes_csp {
+            body = syn(ExprNode::Seq { exprs: vec![body, csp_header_stmt()] });
+        }
     }
 
     if let Some(guard) = not_found_guard {
@@ -1429,7 +1439,7 @@ fn rewrite_process_action_super(
     }
 }
 
-fn expr_reads_local(expr: &Expr, target: &Symbol) -> bool {
+pub(super) fn expr_reads_local(expr: &Expr, target: &Symbol) -> bool {
     let mut found = false;
     fn walk_lv_reads(lv: &crate::expr::LValue, target: &Symbol, found: &mut bool) {
         match lv {
@@ -2003,22 +2013,22 @@ fn case_dispatch(
 // ---------------------------------------------------------------------------
 
 fn chain_mentions_csp(chain: &[PreambleStmt]) -> bool {
+    let mentions = |e: &Expr| {
+        expr_calls(e, "content_security_policy")
+            || expr_calls(e, "content_security_policy=")
+            || expr_calls(e, "content_security_policy?")
+    };
     chain.iter().any(|stmt| match stmt {
         PreambleStmt::Block { body, if_cond_expr, unless_cond_expr, .. } => {
-            expr_calls(body, "content_security_policy")
-                || if_cond_expr.as_ref().is_some_and(|e| expr_calls(e, "content_security_policy"))
-                || unless_cond_expr
-                    .as_ref()
-                    .is_some_and(|e| expr_calls(e, "content_security_policy"))
+            mentions(body)
+                || if_cond_expr.as_ref().is_some_and(mentions)
+                || unless_cond_expr.as_ref().is_some_and(mentions)
         }
         PreambleStmt::Call { filter, .. } => {
-            filter.if_cond_expr.as_ref().is_some_and(|e| expr_calls(e, "content_security_policy"))
-                || filter
-                    .unless_cond_expr
-                    .as_ref()
-                    .is_some_and(|e| expr_calls(e, "content_security_policy"))
+            filter.if_cond_expr.as_ref().is_some_and(mentions)
+                || filter.unless_cond_expr.as_ref().is_some_and(mentions)
         }
-        PreambleStmt::Lead { body } => expr_calls(body, "content_security_policy"),
+        PreambleStmt::Lead { body } => mentions(body),
     })
 }
 

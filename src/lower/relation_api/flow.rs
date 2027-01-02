@@ -38,6 +38,51 @@ impl RelationApi {
         Ok(method)
     }
 
+    /// Inspect a discarded statement in a method already lowered by
+    /// lower_method. Never turn an overridden model method into a transaction.
+    pub fn write_transaction<'a>(
+        &self,
+        app: &App,
+        owner: &ClassId,
+        stmt: &'a Expr,
+    ) -> Option<super::WriteTransaction<'a>> {
+        let N::Send {
+            recv: Some(recv),
+            method,
+            args,
+            block: Some(block),
+            ..
+        } = &*stmt.node
+        else {
+            return None;
+        };
+        if method.as_str() != "transaction"
+            || !args.is_empty()
+            || !matches!(&*recv.node, N::Const { .. })
+        {
+            return None;
+        }
+        let flow = Flow::new(self, app);
+        if &flow.forward(recv, method).ok()??.name != owner {
+            return None;
+        }
+        let tx = super::writes::transaction(block, owner, &flow.resolver, |base, filter| {
+            matches!(flow.forward(base, filter), Ok(Some(model)) if &model.name == owner)
+        })?;
+        // A bare raise can be an application method. The statement API
+        // does not retain the enclosing method side, so check both sides.
+        if tx.rollback && (source_instance_method(app, owner, "raise")
+            || ClassInfo::source_class_method(&flow.classes, owner, &"raise".into())
+            || ClassInfo::class_method_ownership_unknown(&flow.classes, owner, &"raise".into()))
+        {
+            return None;
+        }
+        for write in tx.writes {
+            self.bind_call(write, owner, Some(app), None)?;
+        }
+        Some(tx)
+    }
+
     /// Prepare a controller action without treating implicit sends such as
     /// params as model forwards. Keep rendering and request lowering separate.
     pub fn lower_action(&self, app: &App, source: &Expr) -> Result<Expr, Symbol> {
@@ -99,11 +144,14 @@ struct Root<'a> {
     // A group changes the result of scalar terminals to a hash. Until
     // that shape is modeled, keep groups inside a direct pluck chain.
     projecting: bool,
+    // Only the preceding statement in this sequence can provide a local
+    // join origin. Never substitute its expression into the output.
+    prior: Option<&'a Expr>,
 }
 
 impl<'a> Root<'a> {
     fn outer(model: Option<&'a Model>) -> Self {
-        Self { model, rebound: false, in_local: false, projecting: false }
+        Self { model, rebound: false, in_local: false, projecting: false, prior: None }
     }
 }
 
@@ -113,6 +161,11 @@ fn result_type(e: &Expr) -> Option<&Ty> {
         (None, N::Seq { exprs }) => result_type(exprs.last()?),
         _ => e.ty.as_ref(),
     }
+}
+
+fn bound_pluck(e: &Expr) -> bool {
+    matches!(&*e.node, N::Send { recv: Some(recv), method, .. }
+        if method.as_str() == "pluck" && result_type(recv).and_then(row_type).is_some())
 }
 
 fn row_type(ty: &Ty) -> Option<&ClassId> {
@@ -225,16 +278,45 @@ impl<'a> Flow<'a> {
     }
 
     fn visit(&self, e: &mut Expr, root: Root<'_>) -> Result<(), Symbol> {
+        self.visit_with_parent(e, root, None)
+    }
+
+    fn visit_with_parent(
+        &self, e: &mut Expr, root: Root<'_>, parent: Option<&Symbol>,
+    ) -> Result<(), Symbol> {
         let projecting = root.projecting;
         // A projection applies only to the receiver, never to an argument,
         // block, assignment, conditional branch or subsequent statement.
-        let root = Root { projecting: false, ..root };
+        let prior = root.prior;
+        let root = Root { projecting: false, prior: None, ..root };
         self.qualify(e, root)?;
         if let N::Send { recv: Some(recv), method, args, block, .. } = &mut *e.node {
             let through = method.as_str() == "pluck"
                 || (projecting && matches!(method.as_str(), "order" | "having"));
-            self.receiver(recv, method, Root { projecting: through, ..root })?;
-            for arg in args {
+            self.receiver(recv, method, Root { projecting: through, prior, ..root })?;
+            // Only a Relation immediately followed by a write gets the batch
+            // proxy. Ordinary calls continue below with the same lowered base.
+            if let Some(write) = parent
+                && matches!(write.as_str(), "update_all" | "delete_all")
+                && block.is_none()
+                && self.api.0.iter().any(|entry| entry.message == *method && entry.form == Form::Batch)
+                && let Some(model) = result_type(recv).and_then(row_type)
+            {
+                if !super::writes::filtered(recv, model, |base, filter| {
+                    matches!(self.forward(base, filter), Ok(Some(m)) if &m.name == model)
+                }) {
+                    return Err(method.clone());
+                }
+                let model = model.clone();
+                let call = self.api.bind_call(e, &model, Some(self.app), None)
+                    .filter(|call| call.form == Form::Batch)
+                    .ok_or_else(|| write.clone())?;
+                e.ty = Some(call.result);
+                let N::Send { args, .. } = &mut *e.node else { unreachable!() };
+                args[0] = super::batch_size(&args[0]).ok_or_else(|| write.clone())?.clone();
+                return Ok(());
+            }
+            for arg in args.iter_mut() {
                 self.visit(arg, root)?;
             }
             if let Some(block) = block {
@@ -271,12 +353,43 @@ impl<'a> Flow<'a> {
                 }
                 self.visit(block, root)?;
             }
-            self.send(e, projecting)?;
+            // enumerable_ext rewrites untyped receivers to ActiveSupport.pluck
+            // using the whole call span. Restore the receiver only after it
+            // binds as a Relation. An explicit ActiveSupport call stays intact.
+            if method.as_str() == "pluck" && recv.span == e.span && args.len() >= 2
+                && matches!(&*recv.node, N::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport")
+                && result_type(&args[0]).and_then(row_type).is_some()
+            {
+                *recv = args.remove(0);
+            }
+            self.send(e, projecting, prior)?;
+        } else if let N::Assign { target: LValue::Var { .. }, value } = &mut *e.node {
+            // The RHS can still read the immediately preceding local.
+            self.visit(value, Root { in_local: true, prior, ..root })?;
+            if bound_pluck(value) {
+                e.ty = value.ty.clone();
+            }
+        } else if let N::Seq { exprs } = &mut *e.node {
+            for i in 0..exprs.len() {
+                let (before, tail) = exprs.split_at_mut(i);
+                let current = &mut tail[0];
+                self.visit(current, Root { prior: before.last(), ..root })?;
+                // Only an adjacent read of this exact slot has no intervening
+                // writes or branches. Do not propagate into another scope.
+                if let N::Var { name, id } = &*current.node
+                    && let Some(prev) = before.last()
+                    && let N::Assign { target: LValue::Var { name: local, id: slot }, value } = &*prev.node
+                    && name == local && id == slot && bound_pluck(value)
+                {
+                    current.ty = value.ty.clone();
+                    if tail.len() == 1 {
+                        e.ty = value.ty.clone();
+                    }
+                }
+            }
         } else {
             let local = match &*e.node {
-                N::Assign { target, .. } | N::OpAssign { target, .. } => {
-                    matches!(target, LValue::Var { .. })
-                }
+                N::OpAssign { target, .. } => matches!(target, LValue::Var { .. }),
                 N::MultiAssign { targets, .. } => {
                     targets.iter().any(|t| matches!(t, LValue::Var { .. }))
                 }
@@ -343,7 +456,7 @@ impl<'a> Flow<'a> {
                 return Ok(());
             }
         }
-        self.visit(recv, root)
+        self.visit_with_parent(recv, root, Some(method))
     }
 
     fn forward(&self, recv: &Expr, name: &Symbol) -> Result<Option<&Model>, Symbol> {
@@ -372,7 +485,7 @@ impl<'a> Flow<'a> {
         Ok(None)
     }
 
-    fn send(&self, e: &mut Expr, projecting: bool) -> Result<(), Symbol> {
+    fn send(&self, e: &mut Expr, projecting: bool, prior: Option<&Expr>) -> Result<(), Symbol> {
         let N::Send { recv: Some(recv), method, .. } = &*e.node else {
             return Ok(());
         };
@@ -403,7 +516,16 @@ impl<'a> Flow<'a> {
         {
             return Err(method.clone());
         }
-        let call = self.api.bind_call(e, model, Some(self.app)).ok_or_else(|| method.clone())?;
+        let call = self.api.bind_call(e, model, Some(self.app), prior).ok_or_else(|| method.clone())?;
+        if call.form == Form::Batch { return Err(method.clone()); }
+        let qualified = if call.form == Form::Map && matches!(call.name.as_str(), "where" | "where_not")
+            && let N::Send { args, .. } = &*e.node
+        {
+            super::joins::predicate(self.app, model, call.receiver, prior, &args[0])
+                .map_err(|()| method.clone())?
+        } else {
+            None
+        };
         let dotted = call.marker.is_some();
         let (name, form, result) = (call.name.clone(), call.form, call.result);
         let N::Send { recv, method, args, .. } = &mut *e.node else { unreachable!() };
@@ -414,7 +536,22 @@ impl<'a> Flow<'a> {
             *recv = base.take();
         }
         *method = name;
-        if form == Form::Bound {
+        // Normalize literal hash syntax to the symbol arguments understood
+        // by the Ruby Relation, after checking every table and column.
+        if let Some(condition) = qualified {
+            args[0] = condition;
+        } else if form == Form::Join {
+            let value = super::joins::path_name(&args[0]).ok_or_else(|| method.clone())?;
+            args[0] = with_ty(Expr::new(args[0].span, N::Lit { value: Literal::Sym { value } }), Ty::Sym);
+        } else if form == Form::Projection && let [arg] = args.as_slice()
+            && matches!(&*arg.node, N::Hash { .. })
+        {
+            *args = super::joins::fields(arg).ok_or_else(|| method.clone())?.into_iter()
+                .map(|(table, col)| {
+                    let value = format!("{table}.{col}").into();
+                    with_ty(Expr::new(arg.span, N::Lit { value: Literal::Sym { value } }), Ty::Sym)
+                }).collect();
+        } else if form == Form::Bound {
             let elements = args.split_off(1);
             let elem = if elements.iter().all(|arg| arg.ty == Some(Ty::Int)) {
                 Ty::Int

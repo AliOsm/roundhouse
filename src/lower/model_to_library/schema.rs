@@ -5238,7 +5238,7 @@ fn synth_initialize(
             // every construction path (mirrors cache/loaded below).
             // The flag exists only when `through_joins` already decided
             // a writer. This block does not resolve the join again.
-            if through_joins.writer(name) {
+            if through_joins.writer(name) && !super::associations::keeps_rows(model, name) {
                 let false_lit = with_ty(
                     Expr::new(
                         Span::synthetic(),
@@ -5901,6 +5901,10 @@ fn synth_clear_for_dup(owner: &ClassId, table: &Table, model: &Model, models: &[
             seen.push(assoc.name().clone());
             let n = assoc.name().as_str();
             key.push(assign(Symbol::from(format!("{n}_cache")), nil_lit()));
+            if super::associations::keeps_rows(m, assoc.name()) {
+                key.extend(super::associations::clear_kept_list(assoc.name()));
+                continue;
+            }
             key.push(assign(Symbol::from(format!("{n}_loaded")), bool_lit(false)));
             if let crate::dialect::Association::HasMany { .. } = assoc {
                 key.push(assign(Symbol::from(format!("__held_{n}")), nil_lit()));
