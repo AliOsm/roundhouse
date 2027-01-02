@@ -34,6 +34,7 @@ pub fn ingest_jbuilder(source: &str, rel_path: &Path, file: &str) -> IngestResul
     }
 
     name_the_builder(&mut body);
+    super::jbuilder_names::spell_out(&mut body);
 
     Ok(View {
         name: Symbol::from(name),

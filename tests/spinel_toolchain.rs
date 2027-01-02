@@ -2256,6 +2256,10 @@ mod jbuilder_cases;
 mod jbuilder_trees_app;
 #[path = "spinel_toolchain/jbuilder_trees.rs"]
 mod jbuilder_trees;
+#[path = "support/jbuilder_names_app.rs"]
+mod jbuilder_names_app;
+#[path = "spinel_toolchain/jbuilder_names.rs"]
+mod jbuilder_names;
 #[path = "support/job_keyword_defaults_app.rs"]
 mod job_keyword_defaults_app;
 #[path = "spinel_toolchain/job_keyword_defaults.rs"]

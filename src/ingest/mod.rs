@@ -170,6 +170,7 @@ pub mod invisible_captcha;
 pub mod generated_helpers;
 pub mod jbuilder;
 mod jbuilder_defaults;
+mod jbuilder_names;
 mod solid_cache;
 mod solid_queue;
 mod lexical_constants;
