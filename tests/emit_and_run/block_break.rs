@@ -13,6 +13,13 @@ const MODEL: &str = r#"class Breaks
   def inner = 3.upto(5) { |i| [1].each { |j| break j.to_s } }
   def loops = [1, 2].each { |i| while true do break end }
   def mapped = [1, 2].map { |i| break :none if i == 3; i }
+  def klass = 3.times { |i| break String if i == 1 }
+  def self.install = Breaks.define_method(:late) { break "s" }
+  def banged
+    xs = [1, 2]
+    xs.map! { |i| break :done if i == 2; i.to_s }
+    xs
+  end
 end
 "#;
 
@@ -30,6 +37,9 @@ fn a_call_is_typed_with_what_its_block_breaks_with() {
         "def inner: () -> Integer\n",
         "def loops: () -> Array[Integer]\n",
         "def mapped: () -> (Symbol | Array[Integer])\n",
+        "def klass: () -> (Integer | singleton(String))\n",
+        "def self.install: () -> Symbol\n",
+        "def banged: () -> Array[(Integer | String)]\n",
     ] {
         assert!(rbs.contains(line), "{line}{rbs}");
     }
