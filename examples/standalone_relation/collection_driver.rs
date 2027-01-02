@@ -15,12 +15,14 @@ struct Entry {
 fn entries() -> Relation<Entry> {
     Relation::new(ModelDescriptor {
         key: "id",
+        // Keep each row in one SQLite CLI cell even when the title contains a separator.
+        columns: Some("json_array(id, title, rank)"),
         hydrate: Some(|sql| {
-            read(sql)
+            cells(sql)
                 .into_iter()
-                .map(|id| Entry {
-                    id,
-                    ..Default::default()
+                .map(|row| {
+                    let (id, title, rank) = serde_json::from_str(&row).unwrap();
+                    Entry { id, title, rank, ..Default::default() }
                 })
                 .collect()
         }),

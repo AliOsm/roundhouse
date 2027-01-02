@@ -43,6 +43,7 @@ impl ActiveRecord {
 pub struct ModelDescriptor<M> {
     hydrate: Option<fn(String) -> Vec<M>>,
     key: &'static str,
+    columns: Option<&'static str>,
     preload: Option<fn(Vec<M>, Vec<String>) -> Vec<M>>,
     build: Option<fn(HashMap<String, Value>) -> M>,
     persist: Option<fn(M) -> M>,
@@ -72,7 +73,7 @@ impl<M> ModelDescriptor<M> {
         "entries".into()
     }
     fn _columns_sql(&self) -> String {
-        "id".into()
+        self.columns.unwrap_or("id").into()
     }
     fn _hydrate_all(&self, sql: String) -> Vec<M> {
         (self.hydrate.unwrap())(sql)

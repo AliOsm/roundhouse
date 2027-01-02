@@ -20,6 +20,9 @@ fn scoped_creation() {
     let created = scoped.first_or_create();
     assert_eq!(created.id, 9);
     assert_eq!(created.title, "O'Hare");
-    assert_eq!(scoped.first_or_create().id, created.id);
+    let found = scoped.first_or_create();
+    assert_eq!(found.id, created.id);
+    assert_eq!(found.title, created.title);
+    assert_eq!(found.rank, 42);
     assert_eq!(read("SELECT id FROM entries WHERE rank=42".into()), [9]);
 }
