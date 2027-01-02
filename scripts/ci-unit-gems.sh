@@ -47,6 +47,7 @@ gem install --no-document public_suffix -v 7.0.5
 gem install --no-document http_accept_language -v 2.1.1
 gem install --no-document --ignore-dependencies request_store -v 1.7.0
 gem install --no-document mini_mime -v 1.1.5
+gem install --no-document liquid -v 5.4.0
 # jwt's two majors, compiled from source (tests/emit_and_run/jwt.rs).
 gem install --no-document --ignore-dependencies jwt -v 2.10.3
 gem install --no-document --ignore-dependencies jwt -v 3.3.1

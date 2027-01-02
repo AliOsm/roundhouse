@@ -6,17 +6,18 @@ mod prerequisite;
 use super::emit_and_run;
 
 /// The forms' name, their class's and their text, and what the gem answers.
-const FORMS: [(&str, &str, &str, &str); 7] = [
+const FORMS: [(&str, &str, &str, &str); 8] = [
     ("rqrcode", "RqrcodeForms", include_str!("../source_gem_forms/rqrcode.rb"), include_str!("../source_gem_forms/rqrcode.expected")),
     ("rotp", "RotpForms", include_str!("../source_gem_forms/rotp.rb"), include_str!("../source_gem_forms/rotp.expected")),
     ("htmlentities", "HtmlentitiesForms", include_str!("../source_gem_forms/htmlentities.rb"), include_str!("../source_gem_forms/htmlentities.expected")),
     ("public_suffix", "PublicSuffixForms", include_str!("../source_gem_forms/public_suffix.rb"), include_str!("../source_gem_forms/public_suffix.expected")),
     ("http_accept_language", "HttpAcceptLanguageForms", include_str!("../source_gem_forms/http_accept_language.rb"), include_str!("../source_gem_forms/http_accept_language.expected")),
     ("request_store", "RequestStoreForms", include_str!("../source_gem_forms/request_store.rb"), include_str!("../source_gem_forms/request_store.expected")),
+    ("liquid", "LiquidForms", include_str!("../source_gem_forms/liquid.rb"), include_str!("../source_gem_forms/liquid.expected")),
     ("mini_mime", "MiniMimeForms", include_str!("../source_gem_forms/mini_mime.rb"), include_str!("../source_gem_forms/mini_mime.expected")),
 ];
 /// Each gem to install, and what its lock entry says it needs.
-const GEMS: [(&str, &str, &[&str]); 9] = [
+const GEMS: [(&str, &str, &[&str]); 10] = [
     ("rqrcode", "3.2.0", &["chunky_png", "rqrcode_core"]),
     ("rqrcode_core", "2.1.0", &[]),
     ("chunky_png", "1.4.0", &[]),
@@ -26,6 +27,7 @@ const GEMS: [(&str, &str, &[&str]); 9] = [
     ("http_accept_language", "2.1.1", &[]),
     ("request_store", "1.7.0", &[]),
     ("mini_mime", "1.1.5", &[]),
+    ("liquid", "5.4.0", &[]),
 ];
 
 /// Each gem's forms, after a line that says whose they are.
@@ -79,7 +81,7 @@ pub fn app() -> Option<emit_and_run::Overlay> {
             for path in std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()) {
                 if path.is_dir() {
                     dirs.push(path);
-                } else if path.extension().is_some_and(|e| e == "rb" || e == "db" || e == "txt") {
+                } else if path.extension().is_some_and(|e| ["rb", "db", "txt", "yml"].iter().any(|kind| e == *kind)) {
                     let rel = path.strip_prefix(&gem).unwrap().display().to_string();
                     overlay = overlay.write(&format!("vendor/bundle/ruby/3.4.0/gems/{name}-{version}/{rel}"), &std::fs::read_to_string(&path).unwrap());
                 }

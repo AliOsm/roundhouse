@@ -80,6 +80,8 @@ mod forwardable;
 mod railtie_middleware;
 pub(crate) mod absence_guards;
 mod gem_class_bodies;
+mod liquid_filters;
+mod load_calls;
 mod sent_mixins;
 mod stdlib_features;
 pub(crate) mod source_gem_autoload;

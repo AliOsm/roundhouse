@@ -8800,6 +8800,7 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
             let saved = (depth > 0).then(|| loaded.clone());
             match item {
                 crate::app::ProgramItem::Branch { .. } => unreachable!("flattened by program_steps"),
+                crate::app::ProgramItem::InBody { .. } => {}
                 crate::app::ProgramItem::Declared(names) => {
                     for name in names {
                         let anchor = crate::emit::ruby::library_file_anchor(name.0.as_str(), app);

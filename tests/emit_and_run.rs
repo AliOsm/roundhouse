@@ -23286,6 +23286,8 @@ mod request_mixin_gem;
 mod app_middleware;
 #[path = "support/addressable_gem.rs"]
 mod addressable_gem;
+#[path = "emit_and_run/load_calls.rs"]
+mod load_calls;
 #[path = "support/source_gem_forms.rs"]
 mod source_gem_forms_app;
 #[path = "emit_and_run/source_gem_forms.rs"]

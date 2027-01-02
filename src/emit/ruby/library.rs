@@ -9774,7 +9774,9 @@ fn helper_content_for(
 /// Destructive `<lvalue>.<m>!(args)` on a frozen string raises under
 /// spinel (frozen literals). For the in-place string mutators whose bang
 /// form modifies self and returns self-or-nil, `<lvalue> = <lvalue>.<m>(args)`
-/// is equivalent when the bang's value is unused, and frozen-safe.
+/// takes its place where the String is frozen and the bang's value is unused.
+/// Not where it is not frozen: another holder of the String has to see the
+/// change (Liquid trims the last of its `@nodelist` through a local).
 /// Not where `<lvalue>` never holds a String: a record's `delete!` is a method
 /// of its own, and an Array is reversed in place.
 fn bang_to_reassign(expr: &mut Expr) {
@@ -9813,9 +9815,14 @@ fn bang_to_reassign(expr: &mut Expr) {
         };
     if let Some(base) = bang_rewrite {
         let span = expr.span;
+        let in_place = expr.clone();
         let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
         let ExprNode::Send { recv, args, parenthesized, .. } = node else { unreachable!() };
         let r = recv.unwrap();
+        let frozen = Expr::new(
+            span,
+            ExprNode::Send { recv: Some(r.clone()), method: Symbol::from("frozen?"), args: vec![], block: None, parenthesized: false },
+        );
         let target = match &*r.node {
             ExprNode::Var { id, name } => LValue::Var { id: *id, name: name.clone() },
             ExprNode::Ivar { name } => LValue::Ivar { name: name.clone() },
@@ -9825,7 +9832,11 @@ fn bang_to_reassign(expr: &mut Expr) {
             span,
             ExprNode::Send { recv: Some(r), method: base, args, block: None, parenthesized },
         );
-        *expr.node = ExprNode::Assign { target, value: call };
+        *expr.node = ExprNode::If {
+            cond: frozen,
+            then_branch: Expr::new(span, ExprNode::Assign { target, value: call }),
+            else_branch: in_place,
+        };
     }
 }
 
@@ -17689,7 +17700,11 @@ fn emit_library_class_decl_inner(
                 }
                 BodyItem::Initializer(expr) if ordered_body => {
                     nested.borrow_mut().write_expr(s, depth, lc, expr);
-                    for line in in_singleton_scope(expr, super::emit_expr(&top_level(expr))).lines() {
+                    let written = match on_own_private_writer(lc, expr) {
+                        Some(on_self) => super::emit_expr(&top_level(&on_self)),
+                        None => in_singleton_scope(expr, super::emit_expr(&top_level(expr))),
+                    };
+                    for line in written.lines() {
                         writeln!(s, "{body_pad}{line}").unwrap();
                     }
                 }
@@ -18283,6 +18298,25 @@ fn emit_cruby_struct_methods(s: &mut String, lc: &LibraryClass, pad: &str) {
     writeln!(s, "{pad}  [{vals}]").unwrap();
     writeln!(s, "{pad}end").unwrap();
     writeln!(s, "{pad}protected :_rh_struct_values").unwrap();
+}
+
+/// `Template.tags = …` where `private :tags=` follows it in the source (liquid): the writer is emitted private ahead of every statement,
+/// and Ruby takes a private writer on `self` alone.
+fn on_own_private_writer(lc: &LibraryClass, expr: &Expr) -> Option<Expr> {
+    let (recv, writer) = match &*expr.node {
+        ExprNode::Assign { target: LValue::Attr { recv, name }, .. } => (recv, format!("{name}=")),
+        ExprNode::Send { recv: Some(recv), method, .. } if method.as_str().ends_with('=') => (recv, method.to_string()),
+        _ => return None,
+    };
+    let own = matches!(&*recv.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::").trim_start_matches("::") == lc.name.0.as_str());
+    if !own || !lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.visibility == MethodVisibility::Private && m.name.as_str() == writer) {
+        return None;
+    }
+    let mut on_self = expr.clone();
+    if let ExprNode::Assign { target: LValue::Attr { recv, .. }, .. } | ExprNode::Send { recv: Some(recv), .. } = &mut *on_self.node {
+        *recv = Expr::new(recv.span, ExprNode::SelfRef);
+    }
+    Some(on_self)
 }
 
 /// `text`, the emitted `expr`, inside a `class << self` when the source
@@ -20073,6 +20107,12 @@ fn span_is_rooted(span: Span, app: &App) -> bool {
 
 fn qualify_parent(name: &str, rooted: bool, scopes: &[&str], app: &App, classes: ClassScope<'_>) -> String {
     if rooted && !scopes.is_empty() && !name.starts_with("::") {
+        return format!("::{name}");
+    }
+    // Ingest names a class of the app's in full, so a bare core name is the core's, whatever the namespace calls by it since:
+    // liquid's `I18n::TranslationError` is written before `Liquid::StandardError`.
+    let beside = |name: &str| (1..=scopes.len()).any(|i| declares_constant_path(&format!("{}::{name}", scopes[..i].join("::")), app, classes));
+    if !name.contains("::") && crate::ruby_core::CORE_CONSTANTS.contains(&name) && !declares_constant_path(name, app, classes) && beside(name) {
         return format!("::{name}");
     }
     lexically_qualified(name, scopes, app, classes)

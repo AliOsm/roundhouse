@@ -36,6 +36,64 @@ const RESPELLED: &[(&str, &[(&str, &str)])] = &[
              def encode_named(char)\n",
         ),
     ]),
+    // The class of a render's filters is made as it renders (`liquid_filters`): a list of their modules stands for it, before 5.5 and after.
+    ("liquid/strainer_factory.rb", &[
+        ("strainer_class_cache.clear\n      GlobalCache.add_filter(filter)", "\n      global_filters << filter unless global_filters.include?(filter)"),
+        ("strainer_from_cache(filters).new(context)", "Strainer.new(context, global_filters + filters)"),
+        ("GlobalCache.filter_method_names", "Strainer.names_of(global_filters)"),
+        ("    GlobalCache = Class.new(StrainerTemplate)\n", "\n"),
+        ("    def strainer_from_cache(filters)\n      if filters.empty?\n        GlobalCache\n      else\n        strainer_class_cache[filters] ||= begin\n          klass = Class.new(GlobalCache)\n          filters.each { |f| klass.add_filter(f) }\n          klass\n        end\n      end\n    end\n", "\n\n\n\n\n\n\n\n\n\n\n"),
+        ("    def strainer_class_cache\n      @strainer_class_cache ||= {}", "    def global_filters\n      @global_filters ||= []"),
+    ]),
+    ("liquid/environment.rb", &[
+        ("    attr_accessor :strainer_template\n", "\n"),
+        ("@strainer_template = Class.new(StrainerTemplate).tap do |klass|\n        klass.add_filter(StandardFilters)\n      end", "@filters = [StandardFilters]\n\n"),
+        ("      @strainer_template_class_cache = {}\n", "\n"),
+        ("      @strainer_template_class_cache.clear\n", "\n"),
+        ("@strainer_template.add_filter(filter)", "@filters << filter unless @filters.include?(filter)"),
+        ("filters.each { |f| @strainer_template.add_filter(f) }", "filters.each { |f| register_filter(f) }"),
+        ("return @strainer_template.new(context) if filters.empty?", "Strainer.new(context, @filters + filters)"),
+        ("      strainer_template = @strainer_template_class_cache[filters] ||= begin\n        klass = Class.new(@strainer_template)\n        filters.each { |f| klass.add_filter(f) }\n        klass\n      end\n\n      strainer_template.new(context)\n", "\n\n\n\n\n\n\n"),
+        ("@strainer_template.filter_method_names", "Strainer.names_of(@filters)"),
+    ]),
+    // `disable_tags` prepends to the class that calls it. The gem's one caller says it in its method; an app's is told there is no such method.
+    ("liquid/tag.rb", &[
+        ("      def disable_tags(*tag_names)\n        @disabled_tags ||= []\n        @disabled_tags.concat(tag_names)\n        prepend(Disabler)\n      end\n", "\n\n\n\n\n"),
+        ("      def disable_tags(*tag_names)\n        tag_names += disabled_tags\n        define_singleton_method(:disabled_tags) { tag_names }\n        prepend(Disabler)\n      end\n", "\n\n\n\n\n"),
+    ]),
+    ("liquid/tag/disabler.rb", &[("self.class.disabled_tags", "[]"), ("self.class.send(:disabled_tags)", "[]")]),
+    ("liquid/tags/render.rb", &[
+        ("    disable_tags \"include\"\n", "\n"),
+        ("      render_tag(context, output)\n", "      context.with_disabled_tags([\"include\"]) { render_tag(context, output) }\n"),
+    ]),
+    // `respond_to?(:blank?)`, which Rails has every object answer.
+    ("liquid/condition.rb", &[
+        (
+            "if right.respond_to?(left.method_name)\n          return right.send(left.method_name)\n        else\n          return nil\n        end",
+            "return right.blank? if left.method_name == :blank?\n        return right.respond_to?(:empty?) ? right.empty? : nil\n\n\n",
+        ),
+        (
+            "if left.respond_to?(right.method_name)\n          return left.send(right.method_name)\n        else\n          return nil\n        end",
+            "return left.blank? if right.method_name == :blank?\n        return left.respond_to?(:empty?) ? left.empty? : nil\n\n\n",
+        ),
+    ]),
+    // The caller's line is not known to a compiled program; the warning is given without it.
+    ("liquid/deprecations.rb", &[
+        ("caller_location = caller_locations(2, 1).first", ""),
+        ("Warning.warn(\"[DEPRECATION] #{name} is deprecated. Use #{alternative} instead. Called from #{caller_location}\\n\")", "$stderr.puts(\"[DEPRECATION] #{name} is deprecated. Use #{alternative} instead.\")"),
+    ]),
+    ("lib/liquid.rb", &[
+        ("singleton_class.send(:attr_accessor, :cache_classes)", "class << self; attr_accessor :cache_classes; end"),
+        ("StringScanner.instance_methods.include?(:scan_byte)", "false"),
+    ]),
+    // The bounds of a 64-bit Integer, written without the one past them that Spinel's has not.
+    ("liquid/standardfilters.rb", &[("-(1 << 63)", "-9223372036854775807 - 1"), ("(1 << 63) - 1", "9223372036854775807")]),
+    // Whose `to_s` a Hash's class answers: Ruby's for the two classes an app's hashes are of.
+    ("liquid/utils.rb", &[
+        ("obj.class.instance_method(:to_s) == HASH_TO_S_METHOD", "[\"Hash\", \"ActiveSupport::HashWithIndifferentAccess\"].include?(obj.class.name)"),
+        ("obj.class.instance_method(:inspect) == HASH_INSPECT_METHOD", "[\"Hash\", \"ActiveSupport::HashWithIndifferentAccess\"].include?(obj.class.name)"),
+        ("collection.method(method_name).owner != Range.instance_method(method_name).owner", "!collection.instance_of?(Range)"),
+    ]),
 ];
 
 /// The text of a gem's file as the Spinel tree compiles it, where that is not as written.
