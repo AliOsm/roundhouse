@@ -13829,6 +13829,8 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // Spinel and strict targets do not ship it.
         | "WeakRef" | "WeakRef::RefError" | "Observable"
         | "OpenURI::HTTPError" | "OpenURI::HTTPRedirect" | "OpenURI::TooManyRedirects")
+        // No strict runtime raises or defines one.
+        || name.starts_with("Errno::")
         // The rexml gem on the ruby family, spinel's `packages/rexml`.
         || name == "REXML"
         || name.starts_with("REXML::")
