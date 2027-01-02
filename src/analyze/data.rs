@@ -1,11 +1,11 @@
-//! Class identities for literal Data.define constants on source library classes
-//! and models, and for library classes that a file-level Data.define creates.
+//! Class identities for literal Data.define constants on source library classes,
+//! models, and controllers, and for library classes that a file-level Data.define creates.
 
 use crate::det::{HashMap, HashSet};
 
 use crate::App;
 use crate::diagnostic::Diagnostic;
-use crate::dialect::{LibraryClassOrigin, MethodReceiver, ModelBodyItem};
+use crate::dialect::{ControllerBodyItem, LibraryClassOrigin, MethodReceiver, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, Literal, LValue, RESOLVED_DATA_FACTORY};
 use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
@@ -29,7 +29,7 @@ pub(super) fn register(
     if resolver.has_source_namespace("Data") {
         return factories;
     }
-    let mut register = |owner: &ClassId, name: &Symbol, value: &Expr| {
+    let mut register = |owner: &ClassId, name: &Symbol, value: &Expr, allow_reopened: bool| {
         let ExprNode::Send {
             recv: Some(recv),
             method,
@@ -69,9 +69,10 @@ pub(super) fn register(
         // The main branch also ingests Struct block classes into the same
         // registry. Preserve those generated declarations when a factory
         // adds its constructor and readers.
-        let reopened = app.library_classes.iter().any(|class| {
-            class.name == id && !class.is_module && class.parent.is_none()
-        });
+        let reopened = allow_reopened
+            && app.library_classes.iter().any(|class| {
+                class.name == id && !class.is_module && class.parent.is_none()
+            });
         let sidecar_only = rbs_only_classes.contains(&id)
             && !classes.get(&id).is_some_and(|info| info.app_declared)
             && !app.gem_boundary.classes.contains_key(&id);
@@ -88,18 +89,28 @@ pub(super) fn register(
     };
     for class in &app.library_classes {
         for (name, value) in class.constants() {
-            register(&class.name, name, value);
+            register(&class.name, name, value, true);
         }
     }
-    // Model assignments are absent from the library constant table.
-    // Qualified writes can name another owner, so keep them out of this path.
+    // Model and controller assignments are absent from the library constant
+    // table. Qualified writes can name another owner, so keep them out of this
+    // path. Controllers disallow reopened nested classes because controller
+    // emission has no Data-reopening splice rule.
     for model in &app.models {
         for item in &model.body {
             if let ModelBodyItem::Unknown { expr, .. } = item
-                && let ExprNode::Assign { target: LValue::Const { path }, value } = &*expr.node
-                && let [name] = path.as_slice()
+                && let Some((name, value)) = single_segment_const_write(expr)
             {
-                register(&model.name, name, value);
+                register(&model.name, name, value, true);
+            }
+        }
+    }
+    for controller in &app.controllers {
+        for item in &controller.body {
+            if let ControllerBodyItem::Unknown { expr, .. } = item
+                && let Some((name, value)) = single_segment_const_write(expr)
+            {
+                register(&controller.name, name, value, false);
             }
         }
     }
@@ -254,6 +265,16 @@ fn add_data_methods(app: &App, info: &mut ClassInfo, id: &ClassId, members: impl
         });
     info.instance_methods.entry(Symbol::from("with")).or_insert_with(|| generated("with", MethodReceiver::Instance));
     instance
+}
+
+fn single_segment_const_write(expr: &Expr) -> Option<(&Symbol, &Expr)> {
+    let ExprNode::Assign { target: LValue::Const { path }, value } = &*expr.node else {
+        return None;
+    };
+    let [name] = path.as_slice() else {
+        return None;
+    };
+    Some((name, value))
 }
 
 fn reader_name(member: &str) -> bool {

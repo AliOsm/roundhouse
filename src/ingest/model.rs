@@ -973,11 +973,7 @@ pub(super) fn read_body_form(
             .methods
             .into_iter()
             .map(method)
-            .chain(singleton.class_body.into_iter().map(|mut expr| {
-                // Its constants live on the singleton class, where the Ruby trees read them (`expr::SINGLETON_BODY`).
-                if let ExprNode::Assign { target: crate::expr::LValue::Const { .. }, value } = &mut *expr.node {
-                    value.decisions |= crate::expr::SINGLETON_BODY;
-                }
+            .chain(singleton.class_body.into_iter().map(|expr| {
                 ModelBodyItem::Unknown { expr, leading_comments: Vec::new(), leading_blank_line: false }
             }))
             .collect()
