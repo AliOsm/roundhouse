@@ -56,6 +56,10 @@ mod macro_names;
 mod superclass_constants_app;
 #[path = "spinel_toolchain/superclass_constants.rs"]
 mod superclass_constants;
+#[path = "support/namespace_as_value_app.rs"]
+mod namespace_as_value_app;
+#[path = "spinel_toolchain/namespace_as_value.rs"]
+mod namespace_as_value;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "spinel_toolchain/relation_argument_forms.rs"]

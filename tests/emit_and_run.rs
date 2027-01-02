@@ -37,6 +37,10 @@ mod child_form_model;
 mod route_params_app;
 #[path = "emit_and_run/route_params.rs"]
 mod route_params;
+#[path = "support/namespace_as_value_app.rs"]
+mod namespace_as_value_app;
+#[path = "emit_and_run/namespace_as_value.rs"]
+mod namespace_as_value;
 #[path = "support/concern_block_variables_app.rs"]
 mod concern_block_variables_app;
 #[path = "emit_and_run/concern_block_variables.rs"]
