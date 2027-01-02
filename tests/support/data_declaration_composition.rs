@@ -182,6 +182,25 @@ end
 "###, r###"token = Token.new(0)
 p [Token.send(:label), Token.respond_to?(:label), token.send(:label), token.respond_to?(:label)]
 "###, "[\"two\", true, \"two\", true]\n"),
+    ("qualified regex constant", r###"Point = Data.define(:re)
+Point::PATTERN = /\A[a-z]+\z/i
+"###, r###"puts Point::PATTERN.match?("Abc")
+puts Point::PATTERN.match?("123")
+puts Point::PATTERN.source
+puts Point.new(re: Point::PATTERN).re.match?("xyz")
+"###, "true\nfalse\n\\A[a-z]+\\z\ntrue\n"),
+    ("reopened regex constants and constructor literal", r###"Point = Data.define(:re)
+class Point
+  PATTERN = /\A[a-z]+\z/
+  DEFAULT = new(re: /\A\d+\z/)
+end
+"###, r###"puts Point::PATTERN.match?("abc")
+puts Point::PATTERN.match?("ABC")
+puts Point::PATTERN.source
+puts Point::DEFAULT.re.match?("42")
+puts Point::DEFAULT.re.match?("abc")
+puts Point::DEFAULT.re.source
+"###, "true\nfalse\n\\A[a-z]+\\z\ntrue\nfalse\n\\A\\d+\\z\n"),
 ];
 pub const PRIVATE_ASSERTIONS: &str = r##"token = Token.issue(7)
 p token

@@ -1521,7 +1521,7 @@ fn mailer_layouts(app: &App, class: &str) -> Vec<String> {
 /// The templates a template's renders name, as the view lowering resolves
 /// them: a bare name in the template's own directory, a record by its
 /// plural directory.
-fn template_renders(body: &Expr, dir: &str) -> Vec<(String, Span)> {
+pub(super) fn template_renders(body: &Expr, dir: &str) -> Vec<(String, Span)> {
     fn walk(e: &Expr, dir: &str, out: &mut Vec<(String, Span)>) {
         use crate::lower::view::RenderPartial;
         if let ExprNode::Send { recv, method, args, block, .. } = &*e.node

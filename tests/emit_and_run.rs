@@ -255,6 +255,10 @@ mod singleton_url_options;
 mod sti_nested_attributes_app;
 #[path = "emit_and_run/sti_nested_attributes.rs"]
 mod sti_nested_attributes;
+#[path = "support/nested_through_app.rs"]
+mod nested_through_app;
+#[path = "emit_and_run/nested_through.rs"]
+mod nested_through;
 #[path = "support/layout_controller_name_app.rs"]
 mod layout_controller_name_app;
 #[path = "emit_and_run/layout_controller_name.rs"]
@@ -895,6 +899,10 @@ mod upsert;
 mod form_list_of_reads_app;
 #[path = "emit_and_run/form_list_of_reads.rs"]
 mod form_list_of_reads;
+#[path = "support/partial_prefixes_app.rs"]
+mod partial_prefixes_app;
+#[path = "emit_and_run/partial_prefixes.rs"]
+mod partial_prefixes;
 #[path = "support/active_hash_app.rs"]
 mod active_hash_app;
 #[path = "emit_and_run/active_hash.rs"]
@@ -1514,6 +1522,8 @@ mod respond_to_fold;
 mod attribute_api_boolean_cast;
 #[path = "emit_and_run/hash_fetch_one_arg.rs"]
 mod hash_fetch_one_arg;
+#[path = "support/data_factory_qualified_regex_app.rs"]
+mod data_factory_qualified_regex_app;
 #[path = "emit_and_run/data_factory_qualified_constant.rs"]
 mod data_factory_qualified_constant;
 #[path = "emit_and_run/numericality_unknown_option.rs"]
@@ -22866,6 +22876,10 @@ mod jbuilder_record_values;
 mod jbuilder_trees_app;
 #[path = "emit_and_run/jbuilder_trees.rs"]
 mod jbuilder_trees;
+#[path = "support/jbuilder_names_app.rs"]
+mod jbuilder_names_app;
+#[path = "emit_and_run/jbuilder_names.rs"]
+mod jbuilder_names;
 #[path = "support/jbuilder_cases.rs"]
 mod jbuilder_cases;
 #[path = "emit_and_run/jbuilder_extract_temporal.rs"]
@@ -23292,6 +23306,10 @@ mod request_mixin_gem;
 mod app_middleware;
 #[path = "support/addressable_gem.rs"]
 mod addressable_gem;
+#[path = "support/rqrcode_gem.rs"]
+mod rqrcode_gem;
+#[path = "emit_and_run/rqrcode.rs"]
+mod rqrcode;
 #[path = "emit_and_run/addressable.rs"]
 mod addressable;
 #[path = "support/jwt_gem.rs"]
