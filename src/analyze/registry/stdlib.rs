@@ -939,13 +939,20 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         let notes = classes.entry(ClassId(Symbol::from("ActiveSupport::Notifications"))).or_default();
         notes.is_module = true;
         notes.class_methods.insert(Symbol::from("subscribe"), Ty::Untyped);
+        notes.class_methods.insert(Symbol::from("monotonic_subscribe"), Ty::Untyped);
         notes.class_methods.insert(Symbol::from("unsubscribe"), Ty::Nil);
         notes.class_methods.insert(Symbol::from("instrument"), Ty::Untyped);
         notes.class_methods.insert(Symbol::from("subscribed"), Ty::Untyped);
     }
+    // `Event#time` and `Event#end` are deliberately omitted: live Rails 8.1
+    // returns monotonic Float seconds while runtime/ruby returns Time.
     register_stdlib_class(classes, "ActiveSupport::Notifications::Event", &[], &[
         ("name", Ty::Str),
         ("payload", Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) }),
+        ("duration", Ty::Float),
+        ("transaction_id", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+        ("cpu_time", Ty::Float),
+        ("gc_time", Ty::Float),
     ]);
     register_stdlib_class(classes, "ActiveSupport::ConfigurationFile", &[
         ("parse", Ty::Untyped),

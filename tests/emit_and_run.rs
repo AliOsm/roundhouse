@@ -174,6 +174,8 @@ mod i18n_locales_app;
 mod pundit_app;
 #[path = "emit_and_run/render_notifications.rs"]
 mod render_notifications;
+#[path = "emit_and_run/notifications_monotonic_subscribe.rs"]
+mod notifications_monotonic_subscribe;
 #[path = "emit_and_run/session_cookie_key.rs"]
 mod session_cookie_key;
 #[path = "support/cookie_options_app.rs"]
