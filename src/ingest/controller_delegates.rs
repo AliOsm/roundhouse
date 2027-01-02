@@ -52,6 +52,7 @@ pub(super) fn expand(app: &mut App) {
             sources,
             &[],
             false,
+            true,
             &app_calls,
         );
         if forwarders.is_empty() {
@@ -83,6 +84,7 @@ pub(super) fn expand(app: &mut App) {
 fn method_of(owner: &crate::ident::ClassId, action: &Action) -> MethodDef {
     let mut m = super::library_class::synth_attr_reader(owner, &action.name, MethodReceiver::Instance);
     m.kind = crate::dialect::AccessorKind::Method;
+    m.name_span = action.name_span;
     m.params = action.formal_params();
     m.body = action.body.clone();
     m

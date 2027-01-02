@@ -9905,7 +9905,17 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         for (ran, module) in hooks.iter().enumerate() {
             for call in module_delegates.get(module).into_iter().flatten().filter(|call| alias_runs_here(module, call)) {
                 let Some((to, from)) = alias_symbols(call) else {
-                    methods.push(ControllerBodyItem::Unknown { expr: call.clone(), leading_comments: Vec::new(), leading_blank_line: false });
+                    let mut call = call.clone();
+                    // Not left to `delegate`'s own check: it compares places in one file, and the hook's is the concern's.
+                    let below = include_at(module).map_or(&[][..], |at| &controller.body[at..]).iter().filter_map(|item| match item {
+                        ControllerBodyItem::Action { action, .. } => Some(&action.name),
+                        _ => None,
+                    });
+                    let later = hooks[ran + 1..].iter().flat_map(|hook| hook_methods.get(hook).into_iter().flatten()).map(|def| &def.name);
+                    if !below.chain(later).all(|name| super::delegate::declarations::drop_forwarder(&mut call, name)) {
+                        continue;
+                    }
+                    methods.push(ControllerBodyItem::Unknown { expr: call, leading_comments: Vec::new(), leading_blank_line: false });
                     continue;
                 };
                 let unsupported = |why: &str| {
