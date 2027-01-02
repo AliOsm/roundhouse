@@ -23,3 +23,19 @@ fn a_default_read_from_elsewhere_is_reported() {
         "{errors:?}"
     );
 }
+
+/// As on `scope`: a value no segment of the path holds is not carried to `params`.
+#[test]
+fn a_default_no_segment_holds_is_reported() {
+    let (_emitted, errors) = app()
+        .edit(
+            "config/routes.rb",
+            "defaults: { format: \"json\" }",
+            "defaults: { kind: \"b\" }",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        errors.iter().any(|e| e.contains("carries `kind`")),
+        "{errors:?}"
+    );
+}

@@ -33,7 +33,7 @@ pub const TEST: &str = "test/controllers/shelves_controller_test.rb";
 const ROUTES: &str = r##"Rails.application.routes.draw do
   resources :shelves, only: [:index, :show], defaults: { format: :json } do
     get :late, on: :collection
-    resources :books, only: :index, defaults: { kind: "b" }
+    resources :books, only: :index, defaults: { format: "html" }
   end
   resource :desk, only: :show, defaults: { format: "json" }
   resources :pages, only: :index
@@ -49,7 +49,7 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       response.body
     end
     assert_equal [
-      '{"kind":null}', '{"kind":null}', "html ", '{"kind":null}', '{"kind":"b"}', '{"kind":"q"}', '{"kind":"b"}', '{"kind":null}', "html "
+      '{"kind":null}', '{"kind":null}', "html ", '{"kind":null}', "html ", '{"kind":"q"}', "html q", '{"kind":null}', "html "
     ], answers
     assert_equal ["/shelves", "/shelves/1/books", "/desk"], [shelves_path, shelf_books_path(1), desk_path]
   end
