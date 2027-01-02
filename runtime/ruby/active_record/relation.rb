@@ -3637,10 +3637,11 @@ module ActiveRecord
     end
 
     # `sort` — Rails delegates it to the loaded records, ordered by their
-    # `<=>` (AR core compares ids, in the Ruby-family overlays). The
-    # block form is not here yet.
+    # `<=>` (AR core compares ids, in the Ruby-family overlays), or by
+    # the block.
     def sort
-      to_a.sort
+      return to_a.sort unless block_given?
+      to_a.sort { |a, b| yield(a, b) }
     end
 
     # `inject(initial) { |acc, x| ... }` — the accumulator form the

@@ -3652,6 +3652,11 @@ pub(crate) fn slot_cast(col: &Column, value: Expr) -> Expr {
     } else {
         cast
     };
+    runtime_cast(cast, args, slot_ty)
+}
+
+/// `ActiveSupport.<cast>(…)`, the runtime's cast of a value as Rails' type does it.
+fn runtime_cast(cast: &str, args: Vec<Expr>, ty: Ty) -> Expr {
     with_ty(
         Expr::new(
             Span::synthetic(),
@@ -3663,7 +3668,7 @@ pub(crate) fn slot_cast(col: &Column, value: Expr) -> Expr {
                 parenthesized: true,
             },
         ),
-        slot_ty,
+        ty,
     )
 }
 
@@ -4747,7 +4752,17 @@ fn synth_initialize(
                 // Cast to a `String | nil` slot keeps nil nil. So does a
                 // key nil until saved: a poly `attrs[:id]` left uncast
                 // widens the key's slot (see the pinned branch below).
-                if matches!(col_ty, Ty::Str) || (col.nil_until_saved && col.primary_key) {
+                // One the model declares (`attribute :name, :string`) is cast as its writer casts it.
+                let declared = runtime_relation == super::RuntimeRelation::Present
+                    && matches!(col.col_type, crate::schema::ColumnType::String { .. } | crate::schema::ColumnType::Text)
+                    && col.in_database.is_none()
+                    && !model.enums.contains_key(&col.name)
+                    && super::markers::attribute_api_decls(&model.body).iter().any(|(name, ty)| {
+                        *name == col.name && ty.as_ref().is_some_and(|ty| super::markers::attribute_matches_column(ty.as_str(), col))
+                    });
+                if declared {
+                    runtime_cast("cast_string", vec![lookup], Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() })
+                } else if matches!(col_ty, Ty::Str) || (col.nil_until_saved && col.primary_key) {
                     slot_cast(col, lookup)
                 } else {
                     lookup
@@ -4812,15 +4827,39 @@ fn synth_initialize(
                     parenthesized: false,
                 },
             ));
-            if overrides_default(model, col, has_default, cruby_target) && json_assign_is_none {
-                let given_expr = if cruby_target
+            // On the Ruby family the default above does not give way to an explicit nil, which Rails keeps.
+            let plain = runtime_relation == super::RuntimeRelation::Present
+                && !col.primary_key
+                && col.in_database.is_none()
+                && !col.array
+                && !col.array_stored
+                && !model.enums.contains_key(&col.name);
+            // There the writer of a number or a boolean casts as Rails does: an empty text is nil, "off" is false. The
+            // cast here knows neither.
+            let cast_by_writer = plain
+                && matches!(
+                    col.col_type,
+                    crate::schema::ColumnType::Integer
+                        | crate::schema::ColumnType::BigInt
+                        | crate::schema::ColumnType::Float
+                        | crate::schema::ColumnType::Decimal { .. }
+                        | crate::schema::ColumnType::Boolean
+                );
+            // A reference's default is not read (`schema_default_literal`). The zero in its place gives no way to a nil either.
+            let reference = plain && matches!(col.col_type, crate::schema::ColumnType::Reference { .. }) && col.default.is_some();
+            let text = plain && matches!(col.col_type, crate::schema::ColumnType::String { .. } | crate::schema::ColumnType::Text);
+            if (reference || overrides_default(model, col, has_default, cruby_target || cast_by_writer || text)) && json_assign_is_none {
+                let given_expr = if reference {
+                    runtime_cast("cast_bigint", vec![given], Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() })
+                } else if (cruby_target || cast_by_writer)
                     && !col.primary_key
                     && col.in_database.is_none()
-                    && !matches!(col.col_type, crate::schema::ColumnType::Boolean)
                     // A String column's writer stores what it is given: `Tag.new(name: 999)` holds "999" on Rails.
                     && !matches!(col_ty, Ty::Str)
                 {
                     given
+                } else if text {
+                    runtime_cast("cast_string", vec![given], Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() })
                 } else {
                     slot_cast(col, given)
                 };

@@ -938,7 +938,8 @@ fn requires_relation_receiver(method: &str) -> bool {
 
 /// The finders that build a record of the relation's own conditions, with a block for it or without: Array has none of them.
 fn builds_from_conditions(method: &str) -> bool {
-    matches!(method, "find_or_create_by" | "find_or_create_by!" | "find_or_initialize_by" | "create_or_find_by" | "create_or_find_by!")
+    matches!(method, "find_or_create_by" | "find_or_create_by!" | "find_or_initialize_by" | "create_or_find_by" | "create_or_find_by!"
+        | "first_or_create" | "first_or_create!" | "first_or_initialize")
 }
 
 /// A calculation over a column (`count(:col)`, `maximum(:id)`, `sum(:votes)`, the column a literal or not): the hydrated

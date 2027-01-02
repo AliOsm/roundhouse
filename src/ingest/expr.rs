@@ -4196,11 +4196,12 @@ fn ingest_call_block(
                 // (`map(&:name)`) it's `{ |x| x.name }`; for the 2-arg
                 // accumulator yield of `inject`/`reduce` (`inject(&:+)`)
                 // it's `{ |acc, x| acc.+(x) }` (the symbol names the
-                // operator applied to the memo with the element). A fixed
+                // operator applied to the memo with the element), and for
+                // the two elements `sort` compares (`sort(&:<=>)`). A fixed
                 // 1-param lambda is wrong for the latter — it drops the
                 // element and calls `memo.+` with no argument. Pick the
                 // shape from the receiving method.
-                let two_arg = matches!(enclosing_method, "inject" | "reduce");
+                let two_arg = matches!(enclosing_method, "inject" | "reduce" | "sort" | "sort!");
                 // Anchor the desugared call (and the lambda) at the
                 // `:sym` token: diagnostics inside the expansion (e.g.
                 // missing_preload's access site) then render a real

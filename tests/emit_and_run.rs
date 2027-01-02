@@ -22874,6 +22874,8 @@ mod first_or_create_held_list;
 
 #[path = "emit_and_run/class_first_or_create.rs"]
 mod class_first_or_create;
+#[path = "emit_and_run/where_first_or_create_key.rs"]
+mod where_first_or_create_key;
 #[path = "emit_and_run/record_blocks.rs"]
 mod record_blocks;
 #[path = "emit_and_run/record_class_calls.rs"]

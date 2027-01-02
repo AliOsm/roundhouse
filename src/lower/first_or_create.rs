@@ -20,16 +20,19 @@
 //! trailing `_rec` read (value-preserving), an `x = …` statement
 //! reassigns from `_rec`. Gated on: the receiver chain being
 //! `Const.where(HashLit)` with symbol keys and pure-read values (each
-//! value is evaluated twice — once querying, once seeding), since the
-//! runtime flattens conditions to SQL immediately and can't recover
-//! the pairs later. Anything else keeps the runtime
+//! value is evaluated twice — once querying, once seeding), since a
+//! runtime without that `Relation` flattens conditions to SQL
+//! immediately and can't recover the pairs later. Anything else keeps the runtime
 //! `first_or_initialize` (blank-build residue) or fails resolution
 //! honestly.
 //!
 //! Where the target has the runtime `Relation`, a class whose
 //! `after_initialize` runs is given the pairs in `new`, which its
-//! callback reads. Its `where(..).first_or_*` is left to that relation,
-//! which drops the conditions Rails gives no new record: lists, ranges.
+//! callback reads. There `where(..).first_or_*` is not expanded, on any
+//! model, but for an association with its own `primary_key:`: that
+//! relation keeps the pairs, and gives a new record what Rails does, the
+//! key of an association and not its record, and nothing of a list of
+//! several or of a range.
 //!
 //! Runs on the post-analyze hook (`apply_post_analyze_lowerings`)
 //! with its siblings so every target consumes the grounded form.
@@ -164,9 +167,11 @@ fn takes_two(method: &crate::dialect::MethodDef) -> bool {
     method.params.iter().any(|p| p.forwarding || (p.rest && !p.keyword)) || method.params.iter().filter(|p| !p.keyword).count() > 1
 }
 
-/// What the callbacks that run on initialization ask of the lookups, where the target has the runtime `Relation`.
+/// What the lookups are given where the target has the runtime `Relation`.
 #[derive(Default)]
 struct Callbacks {
+    /// It has.
+    relation: bool,
     /// The classes with such a callback: `new` is given the attributes, which it reads.
     classes: crate::det::HashSet<ClassId>,
     /// The `belongs_to` names, by class, a relation gives no new record as Rails does: another column than the primary key
@@ -175,10 +180,9 @@ struct Callbacks {
 }
 
 impl Callbacks {
-    /// `model`'s class, where it has such a callback.
-    fn class_of(&self, model: &Expr) -> Option<&ClassId> {
-        let ExprNode::Const { path } = &*model.node else { return None };
-        self.classes.get(&ClassId(Symbol::from(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"))))
+    /// Whether `model`'s class has such a callback.
+    fn run_for(&self, model: &Expr) -> bool {
+        named_class(model).is_some_and(|class| self.classes.contains(&class))
     }
 
     /// Whether the call is a `where(..).first_or_*` left to the runtime relation, which knows the conditions Rails does
@@ -187,11 +191,17 @@ impl Callbacks {
         let ExprNode::Send { recv: Some(relation), .. } = &*e.node else { return false };
         let ExprNode::Send { recv: Some(model), args, .. } = &*relation.node else { return false };
         let Some(ExprNode::Hash { entries, .. }) = args.first().map(|arg| &*arg.node) else { return false };
-        let Some(class) = self.class_of(model) else { return false };
-        claims(e).is_some()
+        let Some(class) = named_class(model) else { return false };
+        self.relation
+            && claims(e).is_some()
             && !entries.iter().any(|(key, _)| matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } }
                 if self.other_keys.contains(&(class.clone(), value.clone()))))
     }
+}
+
+fn named_class(model: &Expr) -> Option<ClassId> {
+    let ExprNode::Const { path } = &*model.node else { return None };
+    Some(ClassId(Symbol::from(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"))))
 }
 
 /// Whether the association's key holds another column of the target than its primary key.
@@ -200,23 +210,24 @@ fn holds_another_column(app: &App, target: &ClassId, primary_key: Option<&Symbol
         != super::scope_chain::association_primary_key(&app.models, target, None)
 }
 
-/// `Callbacks::other_keys` for `classes`: each one's own associations and those it inherits, the nearest of a name.
-fn other_keys(app: &App, classes: &crate::det::HashSet<ClassId>) -> crate::det::HashSet<(ClassId, Symbol)> {
+/// `Callbacks::other_keys`: each class's own associations and those it inherits, the nearest of a name.
+fn other_keys(app: &App) -> crate::det::HashSet<(ClassId, Symbol)> {
+    let models: crate::det::HashMap<&ClassId, &crate::dialect::Model> = app.models.iter().map(|model| (&model.name, model)).collect();
+    let parents: crate::det::HashMap<&ClassId, &ClassId> = app.library_classes.iter().map(|lc| (&lc.name, lc.parent.as_ref()))
+        .chain(app.models.iter().map(|model| (&model.name, model.parent.as_ref())))
+        .filter_map(|(name, parent)| Some((name, parent?)))
+        .collect();
     let mut out = crate::det::HashSet::default();
-    for class in classes {
-        let above = |id: &ClassId| match app.models.iter().find(|m| &m.name == id) {
-            Some(model) => model.parent.as_ref(),
-            None => app.library_classes.iter().find(|lc| &lc.name == id).and_then(|lc| lc.parent.as_ref()),
-        };
+    for class in app.models.iter().map(|model| &model.name).chain(app.library_classes.iter().map(|lc| &lc.name)) {
         let mut named = crate::det::HashSet::default();
-        let associations = std::iter::successors(Some(class), |id| above(id))
-            .take(app.models.len() + app.library_classes.len())
-            .filter_map(|id| app.models.iter().find(|m| &m.name == id))
+        let associations = std::iter::successors(Some(class), |id| parents.get(id).copied())
+            .take(parents.len() + 1)
+            .filter_map(|id| models.get(&id).copied())
             .flat_map(|model| model.associations())
             .filter(|assoc| named.insert(assoc.name()));
         for assoc in associations {
-            if let crate::dialect::Association::BelongsTo { name, target, polymorphic: false, primary_key, .. } = assoc
-                && holds_another_column(app, target, primary_key.as_ref())
+            if let crate::dialect::Association::BelongsTo { name, target, polymorphic: false, primary_key: Some(primary_key), .. } = assoc
+                && holds_another_column(app, target, Some(primary_key))
             {
                 out.insert((class.clone(), name.clone()));
             }
@@ -230,7 +241,8 @@ pub fn apply_first_or_create_lowering(app: &mut App, runtime_relation: bool) -> 
     if runtime_relation {
         let FlagTakers { takes, refuses } = flag_takers(app);
         callbacks.classes.extend(takes.into_iter().chain(refuses));
-        callbacks.other_keys = other_keys(app, &callbacks.classes);
+        callbacks.other_keys = other_keys(app);
+        callbacks.relation = true;
     }
     let models = app.models.iter().map(|model| {
         let primary_key = model.primary_key.clone().unwrap_or_else(|| Symbol::from("id"));
@@ -543,7 +555,7 @@ fn inline(e: &Expr, save: bool, callbacks: &Callbacks) -> Vec<Expr> {
         },
     );
 
-    let at_once = callbacks.class_of(model).is_some();
+    let at_once = callbacks.run_for(model);
     let mut new = send(model.clone(), "new");
     if at_once && let ExprNode::Send { args, parenthesized, .. } = &mut *new.node {
         let mut attributes = wargs[0].clone();

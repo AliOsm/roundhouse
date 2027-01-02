@@ -2542,11 +2542,14 @@ association given as `nil` leaves its key without the default, as Rails does,
 except a required key of an inherited one which the model, a concern or a
 subclass of it writes itself, unless the constructor calls the app's writer of
 the association.
-`first_or_create` and `first_or_initialize` after a `where` are left to the
-runtime relation, which also hands them to `new`, without the lists and
-ranges. With a key that is a `belongs_to` with its own `primary_key:` they are
-expanded as the former two. Other blockless non-bang lowering and the runtime
-association finders are unchanged. An argument shape the plain-constructor
+`first_or_create` and `first_or_initialize` after a `where`, on any model, are
+left to the runtime relation, which also hands them to `new`, without the lists
+of several values and the ranges. An association gives the new record its key
+alone, as in Rails: a record which is not saved yet stays so. With a key that is
+a `belongs_to` whose `primary_key:` is not the target's own they are expanded as
+the former two, and the new record keeps and saves the one given. Other
+blockless non-bang lowering and the runtime association finders are unchanged.
+An argument shape the plain-constructor
 rewrite does not admit — a positional value, a splat — is left alone and still raises.
 
 ### A scope-INDIFFERENT class method runs unscoped
