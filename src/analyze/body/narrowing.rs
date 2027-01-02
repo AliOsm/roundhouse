@@ -343,7 +343,7 @@ impl PredAliases {
 
 /// A variable reference that narrowing can target: either a local
 /// binding (`x`) or an instance variable (`@x`).
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) enum VarKey {
     Local(Symbol),
     Ivar(Symbol),
@@ -398,7 +398,7 @@ impl<'a> Probe<'a> {
 /// A condition that narrows a variable's type in the branches of an
 /// `if`. Only nil-shaped and class-shaped predicates are recognized —
 /// more complex conditions fall through with no narrowing applied.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) enum NarrowPred {
     /// A compound condition. `if_true` holds when the whole condition is
     /// true, `if_false` when it is false; every entry is a leaf predicate
@@ -1201,24 +1201,38 @@ fn collect_pred_locals(pred: &NarrowPred, out: &mut crate::det::HashSet<Symbol>)
     }
 }
 
+/// Cap on the total number of distinct leaf facts stored in a single compound
+/// predicate alias. Deduplicating + bounding stored facts prevents exponential
+/// blowup on chains like `a0 = x.nil? || y.nil?; a1 = a0 || a0; ...; a22 = a21 || a21`.
+const MAX_ALIAS_FACTS: usize = 32;
+
 fn filter_compound_list(
     list: Vec<NarrowPred>,
     is_real_local: &dyn Fn(&Symbol) -> bool,
+    remaining: usize,
     out: &mut Vec<NarrowPred>,
-) {
+) -> bool {
     for p in list {
         match p {
             NarrowPred::Compound { if_true, .. } => {
-                filter_compound_list(if_true, is_real_local, out);
+                if !filter_compound_list(if_true, is_real_local, remaining, out) {
+                    return false;
+                }
             }
             NarrowPred::IsFalsy(_) | NarrowPred::IsBlank(_) => {}
             leaf => {
-                if matches!(leaf_var_key(&leaf), Some(VarKey::Local(name)) if is_real_local(name)) {
+                if matches!(leaf_var_key(&leaf), Some(VarKey::Local(name)) if is_real_local(name))
+                    && !out.contains(&leaf)
+                {
+                    if out.len() >= remaining {
+                        return false;
+                    }
                     out.push(leaf);
                 }
             }
         }
     }
+    true
 }
 
 fn filter_local_only(
@@ -1229,8 +1243,12 @@ fn filter_local_only(
         NarrowPred::Compound { if_true, if_false } => {
             let mut t = Vec::new();
             let mut f = Vec::new();
-            filter_compound_list(if_true, is_real_local, &mut t);
-            filter_compound_list(if_false, is_real_local, &mut f);
+            if !filter_compound_list(if_true, is_real_local, MAX_ALIAS_FACTS, &mut t) {
+                return None;
+            }
+            if !filter_compound_list(if_false, is_real_local, MAX_ALIAS_FACTS - t.len(), &mut f) {
+                return None;
+            }
             if t.is_empty() && f.is_empty() {
                 None
             } else {
@@ -2737,5 +2755,174 @@ mod predicate_alias_tests {
             .analyze_expr(&mut expr, &ctx3);
         assert_eq!(ty, Ty::Str);
         assert_eq!(find_send_recv_tys(&expr, "upcase"), vec![Ty::Str]);
+    }
+
+    #[test]
+    fn repeated_or_alias_chain_deduplicates_without_exponential_growth() {
+        // Direct fact-count check on `a0 = x.nil? || y.nil?`, `a1 = a0 || a0`, ..., `a22 = a21 || a21`.
+        let mut locals: crate::det::HashSet<Symbol> = Default::default();
+        locals.insert(Symbol::from("x"));
+        locals.insert(Symbol::from("y"));
+        let mut aliases = PredAliases::default();
+
+        for k in 0..=22 {
+            let name = Symbol::from(format!("a{k}"));
+            let mut rhs = if k == 0 {
+                parse_with_params(&["x", "y"], "x.nil? || y.nil?")
+            } else {
+                let prev = format!("a{}", k - 1);
+                parse_with_params(&[prev.as_str()], &format!("{prev} || {prev}"))
+            };
+            rhs.ty = Some(Ty::Bool);
+            let entry = {
+                let is_local = |n: &Symbol| locals.contains(n);
+                let pred_alias = |n: &Symbol| aliases.resolve(n);
+                let probe = Probe {
+                    reader: &|_| None,
+                    member: &|_, _| None,
+                    is_local: &is_local,
+                    pred_alias: &pred_alias,
+                    class_side: false,
+                };
+                extract_alias_entry(&rhs, &[name.clone()], &[], &aliases, &is_local, &probe)
+            };
+            let entry = entry.unwrap_or_else(|| panic!("expected alias entry for a{k}"));
+            aliases.insert_alias(name.clone(), entry);
+            locals.insert(name);
+        }
+
+        let a22 = aliases.raw_entry(&Symbol::from("a22")).expect("a22 stored");
+        match &a22.pred {
+            NarrowPred::Compound { if_true, if_false } => {
+                assert!(if_true.is_empty(), "expected empty if_true, got {}", if_true.len());
+                assert_eq!(if_false.len(), 2, "expected 2 deduplicated facts in if_false");
+            }
+            _ => panic!("expected Compound predicate for a22"),
+        }
+
+        // End-to-end body-typer check: `a22` still narrows `x` and `y` in `else` with zero errors.
+        let classes = test_classes();
+        let opt_str = union_of(Ty::Str, Ty::Nil);
+        let ctx = ctx_with(&[("x", opt_str.clone()), ("y", opt_str)]);
+        let mut src = String::from("a0 = x.nil? || y.nil?\n");
+        for k in 1..=22 {
+            src.push_str(&format!("a{k} = a{} || a{}\n", k - 1, k - 1));
+        }
+        src.push_str("if a22\n  nil\nelse\n  x.upcase\n  y.upcase\nend\n");
+        let mut expr = parse_with_params(&["x", "y"], &src);
+        BodyTyper::new(&classes).analyze_expr(&mut expr, &ctx);
+        assert_eq!(find_send_recv_tys(&expr, "upcase"), vec![Ty::Str, Ty::Str]);
+        assert!(!has_any_diagnostic(&expr));
+    }
+
+    #[test]
+    fn repeated_and_alias_chain_enforces_max_alias_facts_cap() {
+        // `a0 = x.nil? && y.nil?`, `a1 = a0 && a0`, ..., `a40 = a39 && a39`.
+        // Each `a_k` accumulates `IsTruthy(a_i)` for prior `i < k`, so `a30` hits
+        // 32 facts (`MAX_ALIAS_FACTS`), `a31` is dropped (`None`), `a32` starts fresh
+        // with 1 fact (`IsTruthy(a31)`), `a33` has 2 facts, and every entry stays <= 32.
+        let mut locals: crate::det::HashSet<Symbol> = Default::default();
+        locals.insert(Symbol::from("x"));
+        locals.insert(Symbol::from("y"));
+        let mut aliases = PredAliases::default();
+
+        for k in 0..=40 {
+            let name = Symbol::from(format!("a{k}"));
+            let mut rhs = if k == 0 {
+                parse_with_params(&["x", "y"], "x.nil? && y.nil?")
+            } else {
+                let prev = format!("a{}", k - 1);
+                parse_with_params(&[prev.as_str()], &format!("{prev} && {prev}"))
+            };
+            rhs.ty = Some(Ty::Bool);
+            let entry = {
+                let is_local = |n: &Symbol| locals.contains(n);
+                let pred_alias = |n: &Symbol| aliases.resolve(n);
+                let probe = Probe {
+                    reader: &|_| None,
+                    member: &|_, _| None,
+                    is_local: &is_local,
+                    pred_alias: &pred_alias,
+                    class_side: false,
+                };
+                extract_alias_entry(&rhs, &[name.clone()], &[], &aliases, &is_local, &probe)
+            };
+            if let Some(entry) = entry {
+                let fact_count = match &entry.pred {
+                    NarrowPred::Compound { if_true, if_false } => if_true.len() + if_false.len(),
+                    _ => 1,
+                };
+                assert!(
+                    fact_count <= MAX_ALIAS_FACTS,
+                    "a{k} exceeded MAX_ALIAS_FACTS: {fact_count}"
+                );
+                aliases.insert_alias(name.clone(), entry);
+            }
+            locals.insert(name);
+        }
+
+        let count_facts = |name: &str| -> Option<usize> {
+            aliases.raw_entry(&Symbol::from(name)).map(|e| match &e.pred {
+                NarrowPred::Compound { if_true, if_false } => if_true.len() + if_false.len(),
+                _ => 1,
+            })
+        };
+        assert_eq!(count_facts("a30"), Some(MAX_ALIAS_FACTS));
+        assert_eq!(count_facts("a31"), None);
+        assert_eq!(count_facts("a32"), Some(1));
+        assert_eq!(count_facts("a33"), Some(2));
+        for k in 0..=40 {
+            if let Some(n) = count_facts(&format!("a{k}")) {
+                assert!(n <= MAX_ALIAS_FACTS, "a{k} has {n} facts");
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_facts_past_cap_drop_alias_safely() {
+        let param_names: Vec<String> = (1..=40).map(|i| format!("x{i}")).collect();
+        let param_refs: Vec<&str> = param_names.iter().map(String::as_str).collect();
+        let chain = param_names
+            .iter()
+            .map(|n| format!("{n}.nil?"))
+            .collect::<Vec<_>>()
+            .join(" && ");
+
+        // Direct `extract_alias_entry` check returns `None` when 40 distinct facts exceed cap.
+        let locals: crate::det::HashSet<Symbol> =
+            param_names.iter().map(|n| Symbol::from(n.as_str())).collect();
+        let aliases = PredAliases::default();
+        let mut rhs = parse_with_params(&param_refs, &chain);
+        rhs.ty = Some(Ty::Bool);
+        let is_local = |n: &Symbol| locals.contains(n);
+        let pred_alias = |n: &Symbol| aliases.resolve(n);
+        let probe = Probe {
+            reader: &|_| None,
+            member: &|_, _| None,
+            is_local: &is_local,
+            pred_alias: &pred_alias,
+            class_side: false,
+        };
+        let entry = extract_alias_entry(
+            &rhs,
+            &[Symbol::from("a")],
+            &[],
+            &aliases,
+            &is_local,
+            &probe,
+        );
+        assert!(entry.is_none(), "40 distinct facts must exceed MAX_ALIAS_FACTS and return None");
+
+        // End-to-end body-typer check: `if a` does NOT narrow `x1` (safe fallback).
+        let classes = test_classes();
+        let opt_str = union_of(Ty::Str, Ty::Nil);
+        let mut ctx = Ctx::default();
+        for n in &param_names {
+            ctx.local_bindings.insert(Symbol::from(n.as_str()), opt_str.clone());
+        }
+        let body = format!("a = {chain}\nif a\n  x1.upcase\nend\n");
+        let mut expr = parse_with_params(&param_refs, &body);
+        BodyTyper::new(&classes).analyze_expr(&mut expr, &ctx);
+        assert_eq!(find_send_recv_tys(&expr, "upcase"), vec![opt_str]);
     }
 }
