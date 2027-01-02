@@ -164,6 +164,8 @@ mod tests {
             "class A\nend\nA.include(Mix)\n",
             "class A\nend\nTags.each { |t| t.add(A) }\n",
             "class A\nend\nfind.add(A)\n",
+            "class A\nend\nTags.add(to_s, A)\n",
+            "class A\nend\nTags.add(@token, A)\n",
             "module M\n  class A\n  end\n  Tags.add(self)\nend\n",
             "key = 1\nclass A\nend\nTags.add(key, A)\n",
             "Tags.add(:a)\nclass A\nend\n",

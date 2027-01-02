@@ -39,7 +39,7 @@ const RESPELLED: &[(&str, &[(&str, &str)])] = &[
     // The class of a render's filters is made as it renders (`liquid_filters`): a list of their modules stands for it, before 5.5 and after.
     ("liquid/strainer_factory.rb", &[
         ("strainer_class_cache.clear\n      GlobalCache.add_filter(filter)", "\n      global_filters << filter unless global_filters.include?(filter)"),
-        ("strainer_from_cache(filters).new(context)", "Strainer.new(context, global_filters + filters)"),
+        ("strainer_from_cache(filters).new(context)", "Strainer.new(context, (global_filters + filters).uniq)"),
         ("GlobalCache.filter_method_names", "Strainer.names_of(global_filters)"),
         ("    GlobalCache = Class.new(StrainerTemplate)\n", "\n"),
         ("    def strainer_from_cache(filters)\n      if filters.empty?\n        GlobalCache\n      else\n        strainer_class_cache[filters] ||= begin\n          klass = Class.new(GlobalCache)\n          filters.each { |f| klass.add_filter(f) }\n          klass\n        end\n      end\n    end\n", "\n\n\n\n\n\n\n\n\n\n\n"),
@@ -52,7 +52,7 @@ const RESPELLED: &[(&str, &[(&str, &str)])] = &[
         ("      @strainer_template_class_cache.clear\n", "\n"),
         ("@strainer_template.add_filter(filter)", "@filters << filter unless @filters.include?(filter)"),
         ("filters.each { |f| @strainer_template.add_filter(f) }", "filters.each { |f| register_filter(f) }"),
-        ("return @strainer_template.new(context) if filters.empty?", "Strainer.new(context, @filters + filters)"),
+        ("return @strainer_template.new(context) if filters.empty?", "Strainer.new(context, (@filters + filters).uniq)"),
         ("      strainer_template = @strainer_template_class_cache[filters] ||= begin\n        klass = Class.new(@strainer_template)\n        filters.each { |f| klass.add_filter(f) }\n        klass\n      end\n\n      strainer_template.new(context)\n", "\n\n\n\n\n\n\n"),
         ("@strainer_template.filter_method_names", "Strainer.names_of(@filters)"),
     ]),

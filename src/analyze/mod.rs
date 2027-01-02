@@ -2558,6 +2558,9 @@ impl Analyzer {
             // Not left to the settled round: a return that nests itself (aasm's callbacks answer arrays of what they answer) moves every pass,
             // and so may another gem's row (Liquid's beside rotp's `timeint(time)`): the slot kept the type of the callers that have one.
             if app.pins_unresolved_params && rounds.restamp.passes + 1 >= FIXPOINT_CAP {
+                // Not a row that moved this round: the last pass may yet type it.
+                let rows = &self.inferred_params;
+                self.open_param_slots.retain(|(key, _)| rows.get(key) == before.get(key));
                 self.pin_open_params();
             }
             if rounds.restamp.passes == FIXPOINT_CAP {

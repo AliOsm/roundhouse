@@ -8283,6 +8283,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             }
             for default in m.params.iter_mut().filter_map(|p| p.default.as_mut()) {
                 rewrite_url_helpers_absolute(default);
+                bangs_to_reassigns(default);
                 rewrite_helper_calls(
                     default,
                     &app.helper_method_index,
@@ -9839,6 +9840,9 @@ fn given_to_a_record(expr: &Expr, given: &mut crate::det::HashSet<Symbol>) {
         }
     };
     match &*expr.node {
+        ExprNode::Send { recv: Some(_), method, args, .. } if method.as_str().ends_with('=') && method.as_str().starts_with(|c: char| c.is_alphabetic() || c == '_') => {
+            args.iter().for_each(take);
+        }
         ExprNode::Send { args, .. } => {
             for arg in args {
                 if let ExprNode::Hash { entries, .. } = &*arg.node {
@@ -18442,7 +18446,7 @@ fn on_own_private_writer(lc: &LibraryClass, expr: &Expr) -> Option<Expr> {
 }
 
 fn reads_self(expr: &Expr) -> bool {
-    let mut found = matches!(&*expr.node, ExprNode::SelfRef);
+    let mut found = matches!(&*expr.node, ExprNode::SelfRef | ExprNode::Ivar { .. } | ExprNode::Send { recv: None, .. });
     expr.node.for_each_child(&mut |c| found |= reads_self(c));
     found
 }

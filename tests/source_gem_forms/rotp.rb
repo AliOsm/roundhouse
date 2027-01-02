@@ -28,7 +28,7 @@ class RotpForms
     show("verify after") { totp.verify(totp.at(t), at: t, after: t) }
     show("verify after old") { totp.verify(totp.at(t), at: t, after: t - 60) }
     show("verify int") { totp.verify(123_456, at: t) }
-    show("now") { totp.verify(totp.now).is_a?(Integer) }
+    show("now") { totp.verify(totp.now, drift_behind: 30).is_a?(Integer) }
     show("digits 8") { ROTP::TOTP.new(key, digits: 8).at(t) }
     show("sha256") { ROTP::TOTP.new(key, digest: "sha256").at(t) }
     show("sha512") { ROTP::TOTP.new(key, digest: "sha512", interval: 60).at(t) }

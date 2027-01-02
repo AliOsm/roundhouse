@@ -18,14 +18,22 @@ pub(super) fn strainer<V: Vfs + ?Sized>(path: &Path, vfs: &V, dir: &Path) -> Opt
 }
 
 fn passed<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<String> {
-    let mut sources: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    for root in ["app", "lib", "config", "test", "spec"] {
-        collect_rb(vfs, &dir.join(root), &mut sources);
-    }
-    let mut found = Passed::default();
-    for (_, bytes) in &sources {
-        found.visit(&ruby_prism::parse(bytes).node());
-    }
+    let read = |roots: &[&str]| {
+        let mut sources: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        for root in roots {
+            collect_rb(vfs, &dir.join(root), &mut sources);
+        }
+        let mut found = Passed::default();
+        for (_, bytes) in &sources {
+            found.visit(&ruby_prism::parse(bytes).node());
+        }
+        found
+    };
+    let mut found = read(&["app", "lib", "config"]);
+    // Not a module a test declares: the app loads the strainer's file without it.
+    let tests = read(&["test", "spec"]);
+    found.named.extend(tests.named);
+    found.lists.extend(tests.lists);
     found.passed()
 }
 
@@ -68,9 +76,15 @@ impl Passed {
         if let Some(array) = node.as_array_node() {
             array.elements().iter().for_each(|e| self.name(&e));
         } else if let Some(path) = constant_path_of(node) {
-            self.named.push((self.scope.clone(), path.join("::")));
+            let rooted = node.as_constant_path_node().is_some_and(|p| is_rooted(&p));
+            self.named.push((if rooted { Vec::new() } else { self.scope.clone() }, path.join("::")));
         }
     }
+}
+
+/// `::Money`, `::Shop::Money`.
+fn is_rooted(path: &ruby_prism::ConstantPathNode<'_>) -> bool {
+    path.parent().is_none_or(|p| p.as_constant_path_node().is_some_and(|p| is_rooted(&p)))
 }
 
 impl<'pr> Visit<'pr> for Passed {
@@ -193,6 +207,13 @@ mod tests {
         let mut found = Passed::default();
         found.visit(&ruby_prism::parse(b"module Money\nend\nclass Page\n  module Loud\n  end\n  FILTERS = [Money, Loud].freeze\n  def go = t.render({}, filters: FILTERS)\nend\n").node());
         assert_eq!(found.passed(), ["Money", "Page::Loud"]);
+    }
+
+    #[test]
+    fn a_rooted_name_is_the_top_level_module() {
+        let mut found = Passed::default();
+        found.visit(&ruby_prism::parse(b"module Money\nend\nmodule Shop\n  module Money\n  end\n  class Page\n    def go = t.render({}, filters: [::Money])\n  end\nend\n").node());
+        assert_eq!(found.passed(), ["Money"]);
     }
 
     #[test]

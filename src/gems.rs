@@ -1302,7 +1302,7 @@ pub const CHECKED: &[Checked] = {
         checked("kaminari",               "1.2.2",          Partly,  Partly,  "no page_method_name or computed paginates_per; paginate_array ignores max_per_page"),
         checked("kt-paperclip",           "8.0.0",          Partly,  Partly,  "no reprocess!; tests/upstream/kt-paperclip/ledger.json"),
         checked("message_bus",            "5.0.0",          Partly,  Untried, "publish and backlog over the memory backend"),
-        checked("liquid",                 "5.4.0, 5.12.0, 5.14.1", Same, Same, "a filter module is one the app names where it passes it, and on Spinel two modules share no instance variable; no `disable_tags` of an app's own tag, no `strainer_template`, no operator added by a method's name"),
+        checked("liquid",                 "5.4.0, 5.12.0, 5.14.1", Same, Same, "a filter module is one the app names where it passes it, and on Spinel two modules share no instance variable, nor does a filter calling another of the same name in two modules follow the render's order; no `disable_tags` of an app's own tag, no `strainer_template`, no operator added by a method's name"),
         checked("mini_mime",              "1.1.5",          Same,    Same,    "lookups by file name, extension and content type"),
         checked("propshaft",              "1.3.2",          Partly,  Partly,  "a missing asset links as written where Rails raises"),
         checked("public_suffix",          "6.0.2, 7.0.5",   Same,    Same,    "the list it ships and one parsed"),
