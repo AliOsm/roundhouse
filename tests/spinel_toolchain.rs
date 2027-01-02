@@ -56,6 +56,10 @@ mod macro_names;
 mod superclass_constants_app;
 #[path = "spinel_toolchain/superclass_constants.rs"]
 mod superclass_constants;
+#[path = "support/namespace_as_value_app.rs"]
+mod namespace_as_value_app;
+#[path = "spinel_toolchain/namespace_as_value.rs"]
+mod namespace_as_value;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "spinel_toolchain/relation_argument_forms.rs"]
@@ -174,10 +178,18 @@ mod loaded_framework_branch;
 mod sti_nested_attributes_app;
 #[path = "spinel_toolchain/sti_nested_attributes.rs"]
 mod sti_nested_attributes;
-#[path = "support/namespace_as_value_app.rs"]
-mod namespace_as_value_app;
-#[path = "spinel_toolchain/namespace_as_value.rs"]
-mod namespace_as_value;
+#[path = "support/resource_defaults_app.rs"]
+mod resource_defaults_app;
+#[path = "spinel_toolchain/resource_defaults.rs"]
+mod resource_defaults;
+#[path = "support/nested_through_app.rs"]
+mod nested_through_app;
+#[path = "spinel_toolchain/nested_through.rs"]
+mod nested_through;
+#[path = "support/inherited_concern_macro_app.rs"]
+mod inherited_concern_macro_app;
+#[path = "spinel_toolchain/inherited_concern_macro.rs"]
+mod inherited_concern_macro;
 #[path = "support/alias_delegated_method_app.rs"]
 mod alias_delegated_method_app;
 #[path = "spinel_toolchain/alias_delegated_method.rs"]
@@ -240,6 +252,10 @@ mod controller_build_hash_var;
 mod class_param_or_assign_app;
 #[path = "spinel_toolchain/class_param_or_assign.rs"]
 mod class_param_or_assign;
+#[path = "support/rqrcode_gem.rs"]
+mod rqrcode_gem;
+#[path = "spinel_toolchain/rqrcode.rs"]
+mod rqrcode;
 #[path = "spinel_toolchain/addressable.rs"]
 mod addressable;
 #[path = "support/surfguard_app.rs"]
@@ -2113,6 +2129,10 @@ mod find_a_list_app;
 mod find_a_list;
 #[path = "spinel_toolchain/bare_render.rs"]
 mod bare_render;
+#[path = "support/partial_prefixes_app.rs"]
+mod partial_prefixes_app;
+#[path = "spinel_toolchain/partial_prefixes.rs"]
+mod partial_prefixes;
 #[path = "support/active_hash_app.rs"]
 mod active_hash_app;
 #[path = "spinel_toolchain/active_hash.rs"]
@@ -2264,6 +2284,10 @@ mod jbuilder_cases;
 mod jbuilder_trees_app;
 #[path = "spinel_toolchain/jbuilder_trees.rs"]
 mod jbuilder_trees;
+#[path = "support/jbuilder_names_app.rs"]
+mod jbuilder_names_app;
+#[path = "spinel_toolchain/jbuilder_names.rs"]
+mod jbuilder_names;
 #[path = "support/job_keyword_defaults_app.rs"]
 mod job_keyword_defaults_app;
 #[path = "spinel_toolchain/job_keyword_defaults.rs"]
@@ -2606,3 +2630,11 @@ mod useragent_version_port;
 mod forwarded_anonymous_rest_app;
 #[path = "spinel_toolchain/forwarded_anonymous_rest.rs"]
 mod forwarded_anonymous_rest;
+#[path = "support/data_factory_qualified_regex_app.rs"]
+mod data_factory_qualified_regex_app;
+#[path = "spinel_toolchain/data_factory_qualified_regex.rs"]
+mod data_factory_qualified_regex;
+#[path = "support/controller_data_factory.rs"]
+mod controller_data_factory_contract;
+#[path = "spinel_toolchain/controller_data_factory.rs"]
+mod controller_data_factory;

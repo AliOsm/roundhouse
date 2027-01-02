@@ -241,6 +241,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         crate::ingest::habtm::expand(app);
         crate::ingest::own_serializable_hash::expand(app);
     }
+    crate::lower::model_to_library::schema::mark_after_initialize(app, ruby_family);
     if target.lowers_nested_attributes() {
         crate::ingest::nested_attributes::expand(app);
         crate::ingest::nested_attributes::expand_autosave(app);

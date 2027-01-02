@@ -178,6 +178,7 @@ pub fn synthesize_record_model(app: &mut App) {
         shares_attributes_with_clones: false,
         imported_by_gem: false,
         commit_callbacks_reversed,
+        runs_after_initialize: false,
         singleton_coders: Vec::new(),
     });
 }
