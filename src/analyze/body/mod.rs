@@ -83,6 +83,26 @@ fn collect_escaping_block_exit_types(e: &Expr, out: &mut Vec<Ty>) {
     }
 }
 
+/// `ty`, or what a `break` in the call's own block answers in its place: `3.times { |i| break "s" if i == 1 }`.
+fn or_broken_out_of(call: &Expr, ty: Ty) -> Ty {
+    fn breaks(e: &Expr, out: &mut Vec<Ty>) {
+        match &*e.node {
+            ExprNode::Break { value } => out.push(value.as_ref().map_or(Ty::Nil, |v| super::class_object_arg_ty(v, v.ty.clone().unwrap_or(Ty::Untyped)))),
+            ExprNode::Lambda { .. } | ExprNode::While { .. } => {}
+            _ => e.node.for_each_child(&mut |child| breaks(child, out)),
+        }
+    }
+    let ExprNode::Send { recv, method, block: Some(block), .. } = &*call.node else { return ty };
+    let ExprNode::Lambda { body, .. } = &*block.node else { return ty };
+    // Not out of the call that makes the block a value: a lambda's `break` returns from it, and a proc's raises.
+    if ty.is_open() || method.as_str() == "define_method" || recv.is_none() && matches!(method.as_str(), "lambda" | "proc") {
+        return ty;
+    }
+    let mut out = Vec::new();
+    breaks(body, &mut out);
+    out.into_iter().filter(|t| !t.is_open()).fold(ty, union_of)
+}
+
 fn bytes_block_has_escaping_break(e: &Expr) -> bool {
     match &*e.node {
         ExprNode::Break { .. } => true,
@@ -1499,6 +1519,7 @@ impl<'a> BodyTyper<'a> {
             _ => ty,
         };
         let ty = send::kept_list_find(expr, self.list_find_of_a_class(expr, ty, ctx));
+        let ty = or_broken_out_of(expr, ty);
         expr.ty = Some(ty.clone());
         expr.decisions &= !crate::expr::CLASS_OBJECT_VALUE;
         if self.is_class_object(expr, ctx) || self.each_branch_is_class_object(expr, ctx) {
@@ -7375,18 +7396,29 @@ fn collect_flatten_bangs(stmt: &Expr) -> Vec<(bool, Symbol, send::FlattenDepth, 
 
 /// Every `map!` / `collect!` in `stmt` on a plain local or ivar, as `(is_ivar, name, element_ty, certain)`.
 fn collect_map_bangs(stmt: &Expr) -> Vec<(bool, Symbol, Ty, bool)> {
+    fn block_breaks(call: &Expr) -> bool {
+        matches!(&*call.node, ExprNode::Send { block: Some(b), .. }
+            if matches!(&*b.node, ExprNode::Lambda { body, .. } if bytes_block_has_escaping_break(body)))
+    }
     fn map_bang(expr: &Expr) -> Option<(bool, Symbol, Ty)> {
         let ExprNode::Send { recv: Some(recv), method, block: Some(_), .. } = &*expr.node else { return None };
         if !matches!(method.as_str(), "map!" | "collect!") {
             return None;
         }
-        let Some(Ty::Array { elem }) = &expr.ty else { return None };
+        let elem = match expr.ty.as_ref()? {
+            Ty::Array { elem } => (**elem).clone(),
+            // What a `break` answers stands beside the array (`or_broken_out_of`).
+            Ty::Union { variants } if block_breaks(expr) => {
+                variants.iter().filter_map(|v| if let Ty::Array { elem } = v { Some((**elem).clone()) } else { None }).reduce(union_of)?
+            }
+            _ => return None,
+        };
         if elem.is_open() {
             return None;
         }
         match &*recv.node {
-            ExprNode::Ivar { name } => Some((true, name.clone(), (**elem).clone())),
-            ExprNode::Var { name, .. } => Some((false, name.clone(), (**elem).clone())),
+            ExprNode::Ivar { name } => Some((true, name.clone(), elem)),
+            ExprNode::Var { name, .. } => Some((false, name.clone(), elem)),
             _ => None,
         }
     }
@@ -7400,9 +7432,7 @@ fn collect_map_bangs(stmt: &Expr) -> Vec<(bool, Symbol, Ty, bool)> {
     stmt.node.for_each_child(&mut |child| nested(child, &mut out));
     if let Some((is_ivar, name, elem)) = map_bang(stmt) {
         // Not certain past a `break`, which leaves the elements after it as they were.
-        let breaks = matches!(&*stmt.node, ExprNode::Send { block: Some(b), .. }
-            if matches!(&*b.node, ExprNode::Lambda { body, .. } if bytes_block_has_escaping_break(body)));
-        out.push((is_ivar, name, elem, !breaks));
+        out.push((is_ivar, name, elem, !block_breaks(stmt)));
     }
     out
 }
