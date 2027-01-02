@@ -5705,7 +5705,7 @@ fn dispatch_undecided_owner(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> 
             && let Some(query) = written_scope_query(ctx, &typed)
         {
             *recv = query;
-            model = rewrite_send_to_one(&mut body, ctx, locals).or_else(|| Some(target.clone()));
+            model = rewrite_send_to_one(&mut body, ctx, locals);
         }
         // A scoped or through association the seed cannot reproduce stays with the reader, as when its owner is known.
         let unseeded = matches!(&*body.node, ExprNode::Send { recv: Some(recv), .. } if *recv.node == *typed.node);
