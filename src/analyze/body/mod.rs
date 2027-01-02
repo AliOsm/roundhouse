@@ -10854,8 +10854,8 @@ impl BodyTyper<'_> {
             return false;
         }
         // In unindexed files (e.g. ERB views), `is_class_object` consults
-        // `ctx.constants.get_global("Time")`, so if an app defines any bare value
-        // constant named `Time`, this conservatively refuses the fold there rather
+        // `ctx.constants.get_global("Time")`, so any app value constant whose
+        // bare/last segment is `Time` is conservatively rejected there rather
         // than risking a false positive.
         if expr.decisions & crate::expr::RESOLVED_CLASS_REF == 0
             && let Some(resolver) = self.const_resolver.as_ref()

@@ -966,12 +966,95 @@ puts "dynamic_twz_preserved_ok"
 }
 
 #[test]
+fn disjunctive_time_with_zone_folds_in_erb_view_cruby() {
+    // Positive ERB view test: views are not indexed by the constant resolver (no per-span
+    // answer), yet `||` with sibling `Time` on the same pure receiver must still fold cleanly.
+    let run = emit_and_run::real_blog()
+        .write(
+            "app/controllers/twz_erb_fold_controller.rb",
+            r#"class TwzErbFoldController < ApplicationController
+  def show
+    @val = case params["kind"]
+           when "time" then Time.utc(2026, 5, 1, 12, 0, 0)
+           when "datetime" then DateTime.new(2026, 5, 1, 12, 0, 0)
+           else "nope"
+           end
+    render :show
+  end
+end
+"#,
+        )
+        .write(
+            "app/views/twz_erb_fold/show.html.erb",
+            "<% v = @val %><%= (@val.is_a?(ActiveSupport::TimeWithZone) || @val.is_a?(Time)) ? 'ivar:yes' : 'ivar:no' %>|<%= (v.is_a?(Time) || v.is_a?(DateTime) || v.is_a?(ActiveSupport::TimeWithZone)) ? 'local:yes' : 'local:no' %>\n",
+        )
+        .edit(
+            "config/routes.rb",
+            "root \"articles#index\"",
+            "root \"articles#index\"\n  get \"/twz_erb_fold\", to: \"twz_erb_fold#show\"",
+        )
+        .run_ruby(
+            r#"
+fetch = ->(kind) do
+  status, _h, body = Main.run_rack({
+    "REQUEST_METHOD" => "GET",
+    "PATH_INFO" => "/twz_erb_fold",
+    "QUERY_STRING" => "kind=#{kind}",
+    "rack.input" => StringIO.new("")
+  })
+  [status, body.each.to_a.join]
+end
+
+st_t, html_t = fetch.call("time")
+raise "time view failed: #{st_t} #{html_t.inspect}" unless st_t == 200 && html_t.include?("ivar:yes|local:yes")
+
+st_dt, html_dt = fetch.call("datetime")
+raise "datetime view failed: #{st_dt} #{html_dt.inspect}" unless st_dt == 200 && html_dt.include?("ivar:no|local:yes")
+
+st_n, html_n = fetch.call("nope")
+raise "nope view failed: #{st_n} #{html_n.inspect}" unless st_n == 200 && html_n.include?("ivar:no|local:no")
+
+puts "erb_twz_fold_ok"
+"#,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("erb_twz_fold_ok"), "{}", run.stdout);
+
+    // Confirm the emitted view folded away both `ActiveSupport::TimeWithZone` checks.
+    let mut view_src = None;
+    let mut stack = vec![run.emitted.join("app")];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(src) = std::fs::read_to_string(&path)
+                    && src.contains("ivar:yes")
+                    && src.contains("local:yes")
+                {
+                    view_src = Some((path, src));
+                }
+            }
+        }
+    }
+    let (view_path, view_src) =
+        view_src.expect("expected emitted view file rendering twz_erb_fold/show");
+    assert!(
+        !view_src.contains("ActiveSupport::TimeWithZone"),
+        "expected emitted view {} to fold away ActiveSupport::TimeWithZone:\n{view_src}",
+        view_path.display()
+    );
+}
+
+#[test]
 fn disjunctive_time_with_zone_skips_fold_when_app_overrides_is_a_or_kind_of() {
     // Finding 3: each custom override lives in its OWN isolated real_blog() overlay so it
     // does not contaminate other tests, and must cause the `||` fold to be skipped.
-    let overrides: &[(&str, &str)] = &[
+    let overrides: &[(&str, &str, &str)] = &[
         (
             "def_is_a",
+            "app/lib/custom_proxy.rb",
             r#"class CustomProxy
   def is_a?(_klass)
     false
@@ -981,6 +1064,7 @@ end
         ),
         (
             "define_method_is_a",
+            "app/lib/custom_proxy.rb",
             r#"class CustomDefineProxy
   define_method(:is_a?) { |_klass| false }
 end
@@ -988,6 +1072,7 @@ end
         ),
         (
             "alias_method_kind_of",
+            "app/lib/custom_proxy.rb",
             r#"class CustomAliasProxy
   def fake_kind?(_klass)
     false
@@ -997,11 +1082,22 @@ end
 end
 "#,
         ),
+        (
+            "model_keyword_alias_is_a",
+            "app/models/custom_alias_model.rb",
+            r#"class CustomAliasModel < ApplicationRecord
+  self.table_name = "articles"
+
+  def matches_kind?(_k) = false
+  alias is_a? matches_kind?
+end
+"#,
+        ),
     ];
 
-    for (label, proxy_src) in overrides {
+    for (label, path, proxy_src) in overrides {
         let (_, errors) = emit_and_run::real_blog()
-            .write("app/lib/custom_proxy.rb", proxy_src)
+            .write(path, proxy_src)
             .write(
                 "app/lib/twz_guard_probe.rb",
                 r#"class TwzGuardProbe

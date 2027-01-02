@@ -17917,10 +17917,13 @@ mod finder_reopening_tests {
 
 /// Whether any class/model/controller/test body or load-time statement defines
 /// `is_a?` / `kind_of?` dynamically (`define_method`, `define_singleton_method`,
-/// `alias_method`, nested `def`) or inside a test module/inner class. Regular
-/// `def` / local `alias` / unrolled `define_method` loops enter
+/// `alias_method`, nested `def`), via a model `ModelBodyItem::Alias` (keyword
+/// `alias` or unresolved `alias_method` in a model or concern `included do`),
+/// via a controller `ClassMethod`, or inside a test module/inner class. Regular
+/// `def` and unrolled `define_method` loops enter
 /// `ClassInfo::source_{instance,class}_methods` and are checked lazily in
-/// `BodyTyper::has_custom_is_a`.
+/// `BodyTyper::has_custom_is_a`. Note: method bodies are not scanned for
+/// runtime `self.class.define_method(:is_a?)`.
 fn app_defines_dynamic_is_a(app: &App) -> bool {
     fn expr_defines_custom_is_a(expr: &Expr) -> bool {
         if expr
@@ -17958,13 +17961,21 @@ fn app_defines_dynamic_is_a(app: &App) -> bool {
         .iter()
         .any(|lc| lc.calls().any(expr_defines_custom_is_a))
         || app.models.iter().any(|model| {
-            model.body.iter().any(|item| {
-                matches!(item, ModelBodyItem::Unknown { expr, .. } if expr_defines_custom_is_a(expr))
+            model.body.iter().any(|item| match item {
+                ModelBodyItem::Alias { new, .. } => matches!(new.as_str(), "is_a?" | "kind_of?"),
+                ModelBodyItem::Unknown { expr, .. } => expr_defines_custom_is_a(expr),
+                _ => false,
             })
         })
         || app.controllers.iter().any(|ctl| {
-            ctl.body.iter().any(|item| {
-                matches!(item, crate::dialect::ControllerBodyItem::Unknown { expr, .. } if expr_defines_custom_is_a(expr))
+            ctl.body.iter().any(|item| match item {
+                crate::dialect::ControllerBodyItem::ClassMethod { method, .. } => {
+                    matches!(method.name.as_str(), "is_a?" | "kind_of?")
+                }
+                crate::dialect::ControllerBodyItem::Unknown { expr, .. } => {
+                    expr_defines_custom_is_a(expr)
+                }
+                _ => false,
             })
         })
         || app.test_modules.iter().any(|tm| {
