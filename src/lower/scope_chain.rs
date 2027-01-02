@@ -5697,7 +5697,16 @@ fn dispatch_undecided_owner(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> 
                 *method = Symbol::from(name);
             }
         }
-        let model = rewrite_send_to_one(&mut body, ctx, locals);
+        let mut model = rewrite_send_to_one(&mut body, ctx, locals);
+        // A scope the seed does not carry, written out after it: the reader's answer may be an Array, which takes no query.
+        if let ExprNode::Send { recv: Some(recv), .. } = &mut *body.node
+            && *recv.node == *typed.node
+            && !builds
+            && let Some(query) = written_scope_query(ctx, &typed)
+        {
+            *recv = query;
+            model = rewrite_send_to_one(&mut body, ctx, locals);
+        }
         // A scoped or through association the seed cannot reproduce stays with the reader, as when its owner is known.
         let unseeded = matches!(&*body.node, ExprNode::Send { recv: Some(recv), .. } if *recv.node == *typed.node);
         if unseeded {
@@ -7701,7 +7710,18 @@ fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
             None => ctx.assocs.is_assoc_extension(None, aname, &all),
         }
     });
-    if own_all || (!aliased && seedable_assoc_read(ctx, &read, read.span).is_none()) {
+    // One of several owners whose association has a scope nothing here can write out: its reader may answer an Array.
+    let scoped_owner = seeded(&read).is_some_and(|r| {
+        let ExprNode::Send { recv: Some(owner), method: aname, .. } = &*r.node else { return false };
+        undecided_owners(ctx, owner, aname).is_some_and(|(_, classes)| {
+            classes.iter().any(|class| {
+                ctx.assocs.is_unseedable(Some(class), aname)
+                    && !ctx.assocs.has_many_written_scope.contains_key(&(class.clone(), aname.clone()))
+                    && !ctx.assocs.has_many_through.contains(&(class.clone(), aname.clone()))
+            })
+        })
+    });
+    if own_all || scoped_owner || (!aliased && seedable_assoc_read(ctx, &read, read.span).is_none()) {
         // A name one path bound to an association and another did not: neither the read nor the value is right for both.
         let unsettled = !aliased && name.as_ref().is_some_and(|k| locals.assoc.contains_key(k) || locals.loaded.contains(k));
         if (arg.decisions & crate::expr::RELATION_ARGUMENT == 0 && !unsettled) || model_query(arg, ctx).is_some() {

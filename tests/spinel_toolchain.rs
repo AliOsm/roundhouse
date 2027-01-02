@@ -80,6 +80,10 @@ mod formless_builder_handed;
 mod named_for_a_model_app;
 #[path = "spinel_toolchain/named_for_a_model.rs"]
 mod named_for_a_model;
+#[path = "support/builder_computed_partial_app.rs"]
+mod builder_computed_partial_app;
+#[path = "spinel_toolchain/builder_computed_partial.rs"]
+mod builder_computed_partial;
 #[path = "support/record_in_json_arm_app.rs"]
 mod record_in_json_arm_app;
 #[path = "spinel_toolchain/record_in_json_arm.rs"]
@@ -98,6 +102,10 @@ mod emit_and_run;
 mod collection_check_box_values_app;
 #[path = "spinel_toolchain/collection_check_box_values.rs"]
 mod collection_check_box_values;
+#[path = "support/undecided_owner_argument_app.rs"]
+mod undecided_owner_argument_app;
+#[path = "spinel_toolchain/undecided_owner_argument.rs"]
+mod undecided_owner_argument;
 #[path = "support/json_flash.rs"]
 mod json_flash_contract;
 #[path = "support/response_content_type.rs"]
