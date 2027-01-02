@@ -18996,6 +18996,7 @@ fn members_asked_for(expr: &Expr, name: &str) -> Members {
                 _ => add(closure),
             };
             recv.iter().for_each(&mut run);
+            invoked_lambda(expr).iter().for_each(|(closure, _)| run(closure));
             let stores = matches!(method.as_str(), "proc" | "lambda")
                 || (method.as_str() == "new" && recv.as_ref().is_some_and(|r| names(r, "Proc")));
             if !stores {

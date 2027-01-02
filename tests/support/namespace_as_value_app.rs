@@ -73,6 +73,7 @@ const DESK: &str = r##"class Desk
   ITEM = Press::Papers.const_get(:Thin)
   MAPS = Press::Maps.freeze
   INKS = Press::Inks
+  TINT = proc { Press::Inks.const_get(:Black) }.call
   LEGS = Desk::Legs
 
   def self.kit
@@ -107,6 +108,7 @@ class DeskTest < ActiveSupport::TestCase
 
   test "a class of the module is asked for as the file loads" do
     assert_equal 5, Desk::ITEM.new.sheets
+    assert_equal "Press::Inks::Black", Desk::TINT.name
     assert_equal "Desk", Press::Papers::DeskPad::OWNER.name
     assert_equal 7, Desk::MAPS::Wall.new.folds
   end
