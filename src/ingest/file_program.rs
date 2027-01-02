@@ -222,8 +222,15 @@ fn program_items(
             if !names.is_empty() {
                 items.push(ProgramItem::Declared(names));
             }
-            // What the bodies require as they load, after them.
-            items.extend(late);
+            // What the bodies require and call as they load, after them, in the order written.
+            let mut ran = late;
+            module_body_calls(&stmt, "", file, &mut ran);
+            ran.sort_by_key(|item| match item {
+                ProgramItem::Require { span, .. } | ProgramItem::Autoload { span, .. } => span.start,
+                ProgramItem::InBody { call, .. } | ProgramItem::Statement(call) => call.span.start,
+                _ => u32::MAX,
+            });
+            items.extend(ran);
             continue;
         }
         // A constant rides with the file's classes (`carry_file_constants`).
@@ -712,6 +719,82 @@ fn nestings(stmt: &ruby_prism::Node<'_>) -> Vec<Vec<(String, bool)>> {
     let mut out = Vec::new();
     walk(stmt, &[], &mut out);
     out
+}
+
+/// Whether `stmt` reads the object it runs on: `self`, a call without a receiver, an instance variable. The last two not
+/// in a block, which the method it is given to may run on another object.
+pub(super) fn names_self(stmt: &ruby_prism::Node<'_>) -> bool {
+    #[derive(Default)]
+    struct Names {
+        found: bool,
+        blocks: usize,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Names {
+        fn visit_self_node(&mut self, _: &ruby_prism::SelfNode<'pr>) {
+            self.found = true;
+        }
+        fn visit_instance_variable_read_node(&mut self, _: &ruby_prism::InstanceVariableReadNode<'pr>) {
+            self.found |= self.blocks == 0;
+        }
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            self.found |= self.blocks == 0 && node.receiver().is_none() && !matches!(constant_id_str(&node.name()), "lambda" | "proc");
+            ruby_prism::visit_call_node(self, node);
+        }
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            self.blocks += 1;
+            ruby_prism::visit_block_node(self, node);
+            self.blocks -= 1;
+        }
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            self.blocks += 1;
+            ruby_prism::visit_lambda_node(self, node);
+            self.blocks -= 1;
+        }
+    }
+    let mut names = Names::default();
+    ruby_prism::Visit::visit(&mut names, stmt);
+    names.found
+}
+
+/// Whether `stmt` reads one of `locals`.
+fn reads_any_local(stmt: &ruby_prism::Node<'_>, locals: &[String]) -> bool {
+    struct Reads<'a>(&'a [String], bool);
+    impl<'pr> ruby_prism::Visit<'pr> for Reads<'_> {
+        fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            self.1 |= self.0.iter().any(|l| l == constant_id_str(&node.name()));
+        }
+    }
+    let mut reads = Reads(locals, false);
+    ruby_prism::Visit::visit(&mut reads, stmt);
+    reads.1
+}
+
+/// The calls on a constant that stand in the body of a module `decl` opens. Not a class's: `LibraryClass::ran` holds those.
+fn module_body_calls(decl: &ruby_prism::Node<'_>, outer: &str, file: &str, out: &mut Vec<ProgramItem>) {
+    let Some(module) = decl.as_module_node() else { return };
+    let Some(path) = module_name_path(&module) else { return };
+    let scope = if outer.is_empty() { path.join("::") } else { format!("{outer}::{}", path.join("::")) };
+    let Some(body) = module.body().and_then(|b| b.as_statements_node()) else { return };
+    let locals: Vec<String> = module.locals().iter().map(|l| constant_id_str(&l).to_string()).collect();
+    for stmt in body.body().iter() {
+        if stmt.as_module_node().is_some() {
+            module_body_calls(&stmt, &scope, file, out);
+            continue;
+        }
+        let on_constant = stmt.as_call_node().and_then(|c| c.receiver()).is_some_and(|r| r.as_constant_read_node().is_some() || r.as_constant_path_node().is_some());
+        if on_constant
+            && !is_on_load(&stmt)
+            && !super::top_level_mixins::is_mixin(&stmt)
+            && !declares_inside(&stmt)
+            // `self` is the module there, and the file's own outside it (devise's `Devise::Models.config(self, …)`).
+            && !names_self(&stmt)
+            // Nor is a local of the module's body, which stays there.
+            && !reads_any_local(&stmt, &locals)
+            && let Ok(call) = ingest_expr(&stmt, file)
+        {
+            out.push(ProgramItem::InBody { scope: scope.clone(), call });
+        }
+    }
 }
 
 /// Each `Name = …` a class or module body of `stmt` writes, as its full name, with where it starts.

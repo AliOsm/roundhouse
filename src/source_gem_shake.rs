@@ -50,6 +50,10 @@ const IMPLICIT: &[&str] = &[
     "extended", "prepended", "method_added", "freeze", "dup", "clone",
 ];
 
+const VALUE_CLASSES: &[&str] = &[
+    "Array", "Date", "DateTime", "FalseClass", "Float", "Hash", "Integer", "NilClass", "Numeric", "Object", "Proc", "Range", "String", "Symbol", "Time", "TrueClass",
+];
+
 /// A call by a name built at run time; the prefix and the suffix the name has follow, split by `\u{1}`.
 const DYNAMIC: &str = "\u{0}send ";
 /// A call by the name a method's positional parameter holds: the method and the index follow.
@@ -1251,6 +1255,8 @@ impl<'a> Gems<'a> {
         // Loaded where the app mixes them in; and the models and controllers, so a module's call on `self` reaches them.
         live.extend(self.app_mixins.iter().filter(|m| self.names.contains(*m)).cloned());
         live.extend(self.app_classes.keys().cloned());
+        // Nothing names the class of `1` or of a date column's value, yet a call on a value of no settled type may be on it (Liquid's `Numeric#to_liquid`).
+        live.extend(VALUE_CLASSES.iter().filter(|n| self.names.contains(**n)).map(|n| n.to_string()));
         (calls, consts, live)
     }
 
@@ -1302,11 +1308,16 @@ impl<'a> Gems<'a> {
         (s.calls, s.consts)
     }
 
-    /// The methods of `c`'s own entries a name built as `pattern` ([`DYNAMIC`]'s) may call.
-    fn built(&self, c: &str, pattern: &str) -> Vec<String> {
-        self.entries
-            .get(c)
-            .into_iter()
+    /// The methods of `c` a name built as `pattern` ([`DYNAMIC`]'s) may call: its ancestors' too where the receiver is known to be one, and its own
+    /// alone for any receiver, which each ancestor answers as itself.
+    fn built(&self, target: &Target, c: &str, pattern: &str) -> Vec<String> {
+        let lineage: Rc<[String]> = match target {
+            Target::Virtual(_, side) => self.ancestors_on(c, *side),
+            _ => Rc::from([c.to_string()]),
+        };
+        lineage
+            .iter()
+            .filter_map(|a| self.entries.get(a.as_str()))
             .flatten()
             .flat_map(|entry| entry.methods())
             .filter(|m| built_matches(m.name.as_str(), pattern))
@@ -1624,7 +1635,7 @@ impl Walk<'_, '_> {
                 _ => true,
             };
             if answers {
-                for name in gems.built(&d, &pattern) {
+                for name in gems.built(&target, &d, &pattern) {
                     self.call((target.clone(), name));
                 }
             }
@@ -1672,7 +1683,7 @@ impl Walk<'_, '_> {
                 _ => self.classes.iter().cloned().collect(),
             };
             for c in classes {
-                for name in gems.built(&c, pattern) {
+                for name in gems.built(&target, &c, pattern) {
                     self.call((target.clone(), name));
                 }
             }
@@ -1783,7 +1794,7 @@ impl<'a> Scan<'a> {
     /// A method's or a block of the app's body, its locals its own.
     fn body(&mut self, e: &Expr, params: &'a [crate::dialect::Param]) {
         self.locals = HashMap::default();
-        bind_locals(e, self.gems, self.context, &mut self.locals);
+        bind_locals(e, self.gems, self.context, &mut self.locals, 2);
         self.params = params;
         scan(e, self);
         for p in params.iter().filter_map(|p| p.default.as_ref()) {
@@ -1956,13 +1967,26 @@ fn names_of(e: &Expr, locals: &HashMap<String, Option<Vec<Name>>>, gems: Option<
             _ => None,
         },
         ExprNode::Var { name, .. } => locals.get(name.as_str()).cloned().flatten(),
+        // (a nil is no name: sending it raises)
+        ExprNode::Lit { value: Literal::Nil } | ExprNode::Raise { .. } => Some(Vec::new()),
+        ExprNode::Send { recv: None, method, .. } if method.as_str() == "raise" => Some(Vec::new()),
+        ExprNode::Seq { exprs } => names_of(exprs.last()?, locals, gems, context, depth),
+        ExprNode::If { then_branch, else_branch, .. } => {
+            let mut names = names_of(then_branch, locals, gems, context, depth)?;
+            names.extend(names_of(else_branch, locals, gems, context, depth)?);
+            Some(names)
+        }
+        ExprNode::Case { arms, .. } => arms.iter().try_fold(Vec::new(), |mut all, arm| {
+            all.extend(names_of(&arm.body, locals, gems, context, depth)?);
+            Some(all)
+        }),
         // `route(scope)` whose body is `:"new_#{scope}_session_url"`: the name the method returns.
         ExprNode::Send { recv, method, block: None, .. } if depth > 0 && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) => {
             let (gems, (c, side, _)) = (gems?, context?);
             let body = gems.ancestors(c).iter().find_map(|a| {
                 gems.entries.get(a.as_str()).into_iter().flatten().flat_map(|entry| entry.methods())
                     .find(|m| m.name == *method && (m.receiver == MethodReceiver::Class) == side)
-                    .map(|m| (a.clone(), &m.body))
+                    .map(|m| (a.clone(), &m.body, &m.params))
             })?;
             let mut last = body.1;
             // Not the tail's name alone when a `return` leaves earlier: `return :admin_home if admin?; :user_home`.
@@ -1980,7 +2004,12 @@ fn names_of(e: &Expr, locals: &HashMap<String, Option<Vec<Name>>>, gems: Option<
                     _ => break,
                 }
             }
-            let mut names = names_of(last, &HashMap::default(), Some(gems), owner_ctx, depth - 1)?;
+            // A parameter holds what its caller passes, whatever the body also assigns it.
+            let mut held = body.2.iter().map(|p| (p.name.to_string(), None)).collect();
+            if matches!(&*last.node, ExprNode::Var { .. }) {
+                bind_locals(body.1, Some(gems), owner_ctx, &mut held, depth - 1);
+            }
+            let mut names = names_of(last, &held, Some(gems), owner_ctx, depth - 1)?;
             names.extend(early);
             Some(names)
         }
@@ -2175,7 +2204,7 @@ fn collect_returns<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
 }
 
 /// Every local `e` binds, with the names it may hold; any binding but a plain assignment holds any.
-fn bind_locals(e: &Expr, gems: Option<&Gems<'_>>, context: Option<(&str, bool, &str)>, locals: &mut HashMap<String, Option<Vec<Name>>>) {
+fn bind_locals(e: &Expr, gems: Option<&Gems<'_>>, context: Option<(&str, bool, &str)>, locals: &mut HashMap<String, Option<Vec<Name>>>, depth: u8) {
     use crate::expr::LValue;
     let mut bind = |name: &str, names: Option<Vec<Name>>| {
         let merged = match (locals.remove(name), names) {
@@ -2190,7 +2219,7 @@ fn bind_locals(e: &Expr, gems: Option<&Gems<'_>>, context: Option<(&str, bool, &
     };
     match &*e.node {
         // Not with the locals bound so far: one assigned later in the body may be read before.
-        ExprNode::Assign { target: LValue::Var { name, .. }, value } => bind(name.as_str(), names_of(value, &HashMap::default(), gems, context, 2)),
+        ExprNode::Assign { target: LValue::Var { name, .. }, value } => bind(name.as_str(), names_of(value, &HashMap::default(), gems, context, depth)),
         ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => bind(name.as_str(), None),
         ExprNode::MultiAssign { targets, .. } => {
             for t in targets {
@@ -2212,18 +2241,18 @@ fn bind_locals(e: &Expr, gems: Option<&Gems<'_>>, context: Option<(&str, bool, &
         {
             // Not the receiver's elements where a gem reopens Array with its own iterator of the name.
             let reopened = gems.is_some_and(|g| g.entries.get("Array").into_iter().flatten().any(|c| c.methods().any(|m| m.name == *method)));
-            let names = if reopened { None } else { elems_names(r, gems, context, 2) };
+            let names = if reopened { None } else { elems_names(r, gems, context, depth) };
             bind(first.as_str(), names);
             for p in params.iter().skip(1).chain(extra_params.iter().map(|p| &p.name)).chain(block_param.iter()) {
                 bind(p.as_str(), None);
             }
-            bind_locals(r, gems, context, locals);
+            bind_locals(r, gems, context, locals, depth);
             if let ExprNode::Send { args, .. } = &*e.node {
                 for a in args {
-                    bind_locals(a, gems, context, locals);
+                    bind_locals(a, gems, context, locals, depth);
                 }
             }
-            bind_locals(body, gems, context, locals);
+            bind_locals(body, gems, context, locals, depth);
             return;
         }
         ExprNode::Lambda { params, rest_param, extra_params, block_param, .. } => {
@@ -2233,7 +2262,7 @@ fn bind_locals(e: &Expr, gems: Option<&Gems<'_>>, context: Option<(&str, bool, &
         }
         _ => {}
     }
-    e.node.for_each_child(&mut |child| bind_locals(child, gems, context, locals));
+    e.node.for_each_child(&mut |child| bind_locals(child, gems, context, locals, depth));
 }
 
 /// What a call on `recv` may run on: the class it is of, and the other builtin classes a union receiver may be of
@@ -2551,11 +2580,7 @@ mod tests {
                     _ => live_classes.iter().collect(),
                 };
                 for c in classes {
-                    for entry in entries.get(c.as_str()).into_iter().flatten() {
-                        for m in entry.methods().filter(|m| built_matches(m.name.as_str(), pattern)) {
-                            named.push((target.clone(), m.name.to_string()));
-                        }
-                    }
+                    named.extend(gems.built(target, c, pattern).into_iter().map(|name| (target.clone(), name)));
                 }
             }
             for (target, method) in paired.iter().filter(|(_, m)| !m.starts_with(DYNAMIC)).chain(named.iter()) {
@@ -3160,6 +3185,36 @@ mod tests {
         for (owner, class_side, name) in [("Notify::Mailer", false, "goodbye"), ("Notify::Hooks", false, "on_halt")] {
             assert!(!reached.methods.contains(&method(owner, class_side, name)), "{owner} {name}: {reached:#?}");
         }
+    }
+
+    #[test]
+    fn a_name_sent_to_self_reaches_an_included_module_and_one_a_case_picks_no_other() {
+        let app = spinel_app(
+            &[("strain (1.0)", &[])],
+            &[
+                ("strain-1.0/lib/strain.rb", "require \"strain/filters\"\nrequire \"strain/runner\"\nrequire \"strain/codec\"\nrequire \"strain/core_ext\"\n"),
+                ("strain-1.0/lib/strain/filters.rb", "module Strain\n  module Filters\n    def loud(s)\n      s\n    end\n  end\nend\n"),
+                ("strain-1.0/lib/strain/runner.rb", "module Strain\n  class Runner\n    include Filters\n\n    def run(name, s)\n      send(name, s)\n    end\n  end\nend\n"),
+                ("strain-1.0/lib/strain/codec.rb", "module Strain\n  class Codec\n    def encode(mode, depth)\n      name = encoder(mode, depth)\n      other = case mode\n      when 1 then nil\n      when 2 then :filter_up\n      else raise ArgumentError, \"no\"\n      end\n      send(name, 1)\n      send(other, 1) if other\n    end\n\n    def encoder(mode, depth)\n      name = case mode\n      when 1 then :\"rgb_#{depth}bit\"\n      when 2 then :\"gray_#{depth}bit\"\n      end\n      raise ArgumentError, \"no\" unless respond_to?(name, true)\n      name\n    end\n\n    def rgb_8bit(x)\n      x\n    end\n\n    def gray_8bit(x)\n      x\n    end\n\n    def filter_up(x)\n      x\n    end\n\n    def rotate(x)\n      x\n    end\n  end\nend\n"),
+                ("strain-1.0/lib/strain/core_ext.rb", "class Numeric\n  def to_strained\n    self\n  end\nend\n"),
+            ],
+            &[(
+                "app/models/article.rb",
+                "class Article < ApplicationRecord\n",
+                "class Article < ApplicationRecord\n  def strained(given)\n    [Strain::Runner.new.run(title, \"a\"), Strain::Codec.new.encode(1, 8), given.to_strained]\n  end\n\n",
+            )],
+        );
+        let reached = reached(&app);
+        for (owner, name) in [
+            ("Strain::Filters", "loud"),
+            ("Strain::Codec", "rgb_8bit"),
+            ("Strain::Codec", "gray_8bit"),
+            ("Strain::Codec", "filter_up"),
+            ("Numeric", "to_strained"),
+        ] {
+            assert!(reached.methods.contains(&method(owner, false, name)), "{owner} {name}: {reached:#?}");
+        }
+        assert!(!reached.methods.contains(&method("Strain::Codec", false, "rotate")), "{reached:#?}");
     }
 
     #[test]
