@@ -8,10 +8,10 @@ pub fn app() -> Overlay {
         .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :books, only: :index\nend\n")
         .write("db/schema.rb", SCHEMA)
         .write("app/models/concerns/shelving.rb", SHELVING)
-        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n\n  include Shelving\n\n  def self.described\n    \"a \" + noun + \" of \" + self.noun_size.to_s\n  end\nend\n")
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n\n  include Shelving\n\n  def self.described\n    \"a \" + noun + \" of \" + self.noun_size.to_s\n  end\n\n  def file_slip(note)\n    filing(note).note\n  end\n\n  private\n\n  def filing(note)\n    slips.create(place: 9, note: note)\n  end\nend\n")
         .write("app/models/slip.rb", "class Slip < ApplicationRecord\n  belongs_to :filed, polymorphic: true\nend\n")
         .write("app/models/book.rb", "class Book < ApplicationRecord\n  shelved({\n    columns: [:title].map(&:to_s),\n    under: :genre\n  })\n\n  def self.noun\n    \"book\"\n  end\n\n  def self.noun_size\n    4\n  end\nend\n")
-        .write("app/models/map.rb", "class Map < ApplicationRecord\n  shelved\n\n  def self.noun\n    \"map\"\n  end\n\n  def self.noun_size\n    3\n  end\nend\n")
+        .write("app/models/map.rb", "class Map < ApplicationRecord\n  shelved\n\n  def self.noun\n    \"map\"\n  end\n\n  def self.noun_size\n    3\n  end\n\n  def file_slip(note)\n    super(\"m \" + note)\n  end\nend\n")
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("app/controllers/books_controller.rb", "class BooksController < ApplicationController\n  def index\n    render plain: \"books\"\n  end\nend\n")
         .write(TEST, ANSWERS)
@@ -89,6 +89,13 @@ class BookTest < ActiveSupport::TestCase
 
   test "a class method of the base calls one that each model defines" do
     assert_equal ["a book of 4", "a map of 3"], [Book.described, Map.described]
+  end
+
+  test "a method of the base files a slip on the model it runs on" do
+    book = Book.create!(title: "a", genre: "g")
+    map = Map.create!(title: "m")
+    assert_equal ["x", "m y"], [book.file_slip("x"), map.file_slip("y")]
+    assert_equal [%w[title x], ["all", "m y"]], [book, map].map { |one| one.class.find(one.id).slips.map { |slip| slip.note } }
   end
 
   test "each model keeps its own options" do

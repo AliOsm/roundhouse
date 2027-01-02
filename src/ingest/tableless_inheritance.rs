@@ -403,6 +403,106 @@ pub(super) fn inherit_abstract_parent_queries(app: &mut App) {
     }
 }
 
+/// A model takes as its own an instance method above it that calls something on an association only the model declares
+/// (`slips.create(…)` in `ApplicationRecord`, `has_many :slips` in the model).
+/// Not left to Ruby's inheritance: such a call is written out with the association's class and key, which the class above has not.
+pub(super) fn inherit_association_calls(app: &mut App) {
+    let index: crate::det::HashMap<String, usize> =
+        app.models.iter().enumerate().map(|(i, m)| (m.name.0.as_str().to_string(), i)).collect();
+    let parents = resolved_parents(app, &index);
+    let mut taken: Vec<(usize, ModelBodyItem)> = Vec::new();
+    for (child, model) in app.models.iter().enumerate() {
+        let mut above: Vec<&Model> = Vec::new();
+        let mut at = parents[child];
+        while let Some(p) = at.filter(|_| above.len() < 32) {
+            above.push(&app.models[p]);
+            at = parents[p];
+        }
+        let own: crate::det::HashSet<&Symbol> = model
+            .associations()
+            .map(|assoc| assoc.name())
+            .filter(|name| !above.iter().any(|m| m.associations().any(|assoc| assoc.name() == *name) || instance_definition(m, name).is_some()))
+            .collect();
+        if above.is_empty() || own.is_empty() {
+            continue;
+        }
+        let mixed_in = mixed_in_methods(app, model);
+        let mut seen: crate::det::HashSet<&Symbol> = crate::det::HashSet::default();
+        for item in above.iter().flat_map(|m| m.body.iter().rev()) {
+            let Some(name) = instance_name(item).filter(|name| seen.insert(*name)) else { continue };
+            let ModelBodyItem::Method { method, .. } = item else { continue };
+            if instance_definition(model, name).is_none()
+                && !mixed_in.contains(name)
+                // A copy's `super` would run the method it copies once more.
+                && !contains_super(&method.body)
+                && calls_on(&method.body, &own)
+            {
+                let mut item = without_layout(item.clone());
+                if let ModelBodyItem::Method { method, leading_comments, leading_blank_line } = &mut item {
+                    method.enclosing_class = Some(model.name.0.clone());
+                    leading_comments.clear();
+                    *leading_blank_line = false;
+                }
+                taken.push((child, item));
+            }
+        }
+    }
+    for (child, item) in taken {
+        app.models[child].body.push(item);
+    }
+}
+
+fn instance_name(item: &ModelBodyItem) -> Option<&Symbol> {
+    match item {
+        ModelBodyItem::Method { method, .. } if method.receiver == crate::dialect::MethodReceiver::Instance => Some(&method.name),
+        ModelBodyItem::Alias { new, .. } => Some(new),
+        _ => None,
+    }
+}
+
+fn instance_definition<'a>(model: &'a Model, name: &Symbol) -> Option<&'a ModelBodyItem> {
+    model.body.iter().find(|item| instance_name(item) == Some(name))
+}
+
+/// What the modules the model still includes define, which are nearer than its parent.
+fn mixed_in_methods(app: &App, model: &Model) -> crate::det::HashSet<Symbol> {
+    let included: Vec<&str> = model
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
+                ExprNode::Send { recv: None, method, args, .. } if matches!(method.as_str(), "include" | "prepend") => Some(args),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|arg| match &*arg.node {
+            ExprNode::Const { path } => path.last().map(|leaf| leaf.as_str()),
+            _ => None,
+        })
+        .collect();
+    if included.is_empty() {
+        return crate::det::HashSet::default();
+    }
+    app.library_classes
+        .iter()
+        .filter(|lc| lc.is_module && lc.name.0.as_str().rsplit("::").next().is_some_and(|leaf| included.contains(&leaf)))
+        .flat_map(|lc| lc.methods().map(|m| m.name.clone()))
+        .collect()
+}
+
+/// Whether `expr` calls a method on one of `names`, each read from `self`.
+fn calls_on(expr: &Expr, names: &crate::det::HashSet<&Symbol>) -> bool {
+    let read = |e: &Expr| {
+        matches!(&*e.node, ExprNode::Send { recv, method, args, block: None, .. }
+            if args.is_empty() && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) && names.contains(method))
+    };
+    let mut found = matches!(&*expr.node, ExprNode::Send { recv: Some(recv), .. } if read(recv));
+    expr.node.for_each_child(&mut |child| found = found || calls_on(child, names));
+    found
+}
+
 fn class_side_name(item: &ModelBodyItem) -> Option<&Symbol> {
     match item {
         ModelBodyItem::Scope { scope, .. } => Some(&scope.name),
