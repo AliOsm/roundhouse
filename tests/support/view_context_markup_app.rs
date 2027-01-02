@@ -32,6 +32,11 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
     assert_includes response.body, "a&lt;b</form>"
     assert_select "div.asked form[action='/shelves']", "a<b"
     assert_select "div.set fieldset legend", "a<b"
+    assert_select "div.boxed section.box", "a<b"
+    assert_select "div.pressed form[action='/shelves'] button.go", "a<b"
+    assert_select "div.mailed a.to[href='mailto:a@example.com']", "a<b"
+    assert_select "div.plain", "a<b"
+    assert_select "div.labelled label.l[for='shelf_name']", "a<b"
     assert_select "div.nested form a[href='/shelves']", "a<b"
     assert_select "p.kept a[href='/shelves']", "a<b"
     assert_select "div.list img[src='/shelf.png']", 1
@@ -58,6 +63,11 @@ const CONTROLLER: &str = r##"class ShelvesController < ApplicationController
     @form = view_context.form_tag("/shelves", method: :get) { name }
     @asked = helpers.form_tag("/shelves", method: :get) { name }
     @set = helpers.field_set_tag(name) { name }
+    @boxed = view_context.content_tag(:section, class: "box") { name }
+    @pressed = helpers.button_to("/shelves", class: "go") { name }
+    @mailed = helpers.mail_to("a@example.com", class: "to") { name }
+    @plain = helpers.link_to_if(false, "no", "/shelves") { name }
+    @labelled = view_context.label_tag("shelf[name]", class: "l") { name }
     @nested = view_context.form_tag("/shelves", method: :get) { view_context.link_to(name, "/shelves") }
     @list = [@card.image, view_context.simple_format(name)]
   end
@@ -78,6 +88,11 @@ const PAGE: &str = r##"<p class="link"><%= @link %></p>
 <div class="form"><%= @form %></div>
 <div class="asked"><%= @asked %></div>
 <div class="set"><%= @set %></div>
+<div class="boxed"><%= @boxed %></div>
+<div class="pressed"><%= @pressed %></div>
+<div class="mailed"><%= @mailed %></div>
+<div class="plain"><%= @plain %></div>
+<div class="labelled"><%= @labelled %></div>
 <div class="nested"><%= @nested %></div>
 <p class="kept"><%= @kept %></p>
 <div class="list"><% @list.each do |one| %><%= one %><% end %></div>

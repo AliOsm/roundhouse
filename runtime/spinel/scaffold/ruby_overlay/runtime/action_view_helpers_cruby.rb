@@ -1560,6 +1560,26 @@ module ActionView
       url_field_tag video_tag week_field_tag
     ].freeze
 
+    BLOCK_IS_THE_CONTENT = %i[button_tag button_to content_tag label_tag link_to_if link_to_unless mail_to].freeze
+
+    # Not the helpers' own block: a template's is captured as it is lowered, so these take none.
+    def self._around_a_block(name, args, kwargs, inside)
+      if name == :link_to_if || name == :link_to_unless
+        linked = name == :link_to_if ? args[0] : !args[0]
+        return linked ? link_to(*args.drop(1), **kwargs) : inside.call(args[1])
+      end
+      opts = (args.find { |arg| arg.is_a?(Hash) } || {}).merge(kwargs)
+      case name
+      when :content_tag then content_tag_html(args[0], inside.call, opts)
+      when :button_tag then content_tag_html(:button, inside.call, { name: "button", type: "submit" }.merge(opts))
+      when :label_tag
+        target = args[0].to_s.delete("]").gsub(/[^-a-zA-Z0-9:.]/, "_")
+        content_tag_html(:label, inside.call, target.empty? ? opts : { for: target }.merge(opts))
+      when :button_to then button_to_html(url_for(args[0]), inside.call, opts)
+      else mail_to(args[0], inside.call, opts)
+      end
+    end
+
     # Not marked in the helpers themselves: a lowered view knows their markup is safe and appends the plain String.
     def self.answer_outside_a_view(name, args, kwargs = {}, &block)
       return truncate_text(*args, **kwargs, &block) if name == :truncate
@@ -1567,7 +1587,11 @@ module ActionView
       marked = MARKUP_OUTSIDE_A_VIEW.include?(name)
       # Not the block's own value, which a lowered view has escaped by here: Rails' `capture` escapes it.
       inside = marked && block ? proc { |*yielded| (value = block.call(*yielded)).is_a?(String) ? SafeString.new(html_escape(value)) : "" } : block
-      value = kwargs.empty? ? public_send(name, *args, &inside) : public_send(name, *args, **kwargs, &inside)
+      if inside && BLOCK_IS_THE_CONTENT.include?(name)
+        value = _around_a_block(name, args, kwargs, inside)
+      else
+        value = kwargs.empty? ? public_send(name, *args, &inside) : public_send(name, *args, **kwargs, &inside)
+      end
       marked && value.instance_of?(String) ? SafeString.new(value) : value
     end
   end
