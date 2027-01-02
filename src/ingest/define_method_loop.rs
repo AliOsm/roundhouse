@@ -34,6 +34,7 @@ use ruby_prism::{CallNode, Node};
 use crate::dialect::{MethodDef, MethodReceiver, Param};
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol};
+use crate::ingest::prism_api::PrismLocation;
 use crate::span::Span;
 
 use super::util::{constant_id_str, flatten_statements, node_span, shareable_proc_block};
@@ -78,22 +79,41 @@ pub(super) struct ConstTable {
     owner: Vec<String>,
     map: HashMap<String, Entries>,
     named: HashSet<String>,
+    /// Lexical `Module.nesting` inside this body, innermost first
+    /// (`["Sync::Ownership", "Sync"]`). `None` for bodies that do not opt in
+    /// (block walks, `class << self`, `module ClassMethods`, hoisted singleton
+    /// classes, load hooks), keeping them on plain top-level qualified lookup.
+    nesting: Option<Vec<String>>,
     /// Lookup stops here: the statements read under it (a spliced load
     /// hook's) see none of the enclosing bodies' constants.
     barrier: bool,
+    /// `current_nesting()` skips this frame to reach the enclosing lexical
+    /// scope (concern `included do` blocks are lexical closures inside their
+    /// concern module).
+    transparent: bool,
 }
 
 impl ConstTable {
-    pub(super) fn of(owner: &ClassId, statements: &[Node<'_>]) -> Self {
+    fn build(
+        owner: &ClassId,
+        statements: &[Node<'_>],
+        nesting: Option<Vec<String>>,
+        allow_qualified_alias: bool,
+    ) -> Self {
         let mut map = HashMap::default();
         let mut written: HashMap<String, usize> = HashMap::default();
         for stmt in statements {
             let Some(write) = stmt.as_constant_write_node() else { continue };
             let name = constant_id_str(&write.name()).to_string();
             *written.entry(name.clone()).or_default() += 1;
-            if let Some(entries) = literal_entries(&write.value())
-                .or_else(|| written_path(&write.value()).and_then(|p| qualified_lookup(&p.join("::"))))
-            {
+            let entries = literal_entries(&write.value()).or_else(|| {
+                allow_qualified_alias
+                    .then(|| written_path(&write.value()))
+                    .flatten()
+                    .filter(|(_, p)| p.len() >= 2)
+                    .and_then(|(_, p)| qualified_lookup(&p.join("::")))
+            });
+            if let Some(entries) = entries {
                 map.insert(name, entries);
             }
         }
@@ -103,13 +123,57 @@ impl ConstTable {
             ruby_prism::Visit::visit(&mut mutated, stmt);
         }
         map.retain(|name, _| written.get(name) == Some(&1) && !mutated.names.contains(name));
-        ConstTable { owner: owner.0.as_str().split("::").map(str::to_string).collect(), map, named: named_visibility(statements), barrier: false }
+        ConstTable {
+            owner: owner.0.as_str().split("::").map(str::to_string).collect(),
+            map,
+            named: named_visibility(statements),
+            nesting,
+            barrier: false,
+            transparent: false,
+        }
+    }
+
+    pub(super) fn of(owner: &ClassId, statements: &[Node<'_>]) -> Self {
+        Self::build(owner, statements, None, true)
+    }
+
+    /// Literal constants only, without reading `QUALIFIED`: used inside
+    /// `prepare()` while rebuilding `QUALIFIED` so no prior ingest's table is read.
+    fn of_literals_only(owner: &ClassId, statements: &[Node<'_>]) -> Self {
+        Self::build(owner, statements, None, false)
+    }
+
+    /// Like [`ConstTable::of`], opting into lexical `Module.nesting` for
+    /// relative qualified constant paths (`Ownership::STATES` inside `module Sync`).
+    pub(super) fn with_nesting(
+        owner: &ClassId,
+        enclosing_nesting: &[String],
+        statements: &[Node<'_>],
+    ) -> Self {
+        let nesting = if owner.0.as_str().is_empty() {
+            None
+        } else {
+            Some(
+                std::iter::once(owner.0.as_str().to_string())
+                    .chain(enclosing_nesting.iter().cloned())
+                    .collect(),
+            )
+        };
+        Self::build(owner, statements, nesting, true)
     }
 
     /// A table that hides the enclosing bodies' constants: a load hook
     /// block spliced into a class body reads its initializer's, not the class's.
     pub(super) fn barrier() -> Self {
         ConstTable { barrier: true, ..Default::default() }
+    }
+
+    /// A frame for `class << self` bodies: bare constant lookup still walks
+    /// through to enclosing class constants, while `current_nesting()` stops
+    /// here and returns `None` so singleton-local constants cannot be shadowed
+    /// by lexical namespace lookup.
+    pub(super) fn singleton_no_nesting() -> Self {
+        ConstTable::default()
     }
 
     /// The Symbols a literal Array constant of this body holds (`KEYS = %i[a b].freeze`), for a `Struct.new(*KEYS)`
@@ -123,7 +187,7 @@ impl ConstTable {
 
     /// Only the visibility markers of a body whose constants another table already holds (an `included do` block).
     pub(super) fn named_only(statements: &[Node<'_>]) -> Self {
-        ConstTable { named: named_visibility(statements), ..Default::default() }
+        ConstTable { named: named_visibility(statements), transparent: true, ..Default::default() }
     }
 }
 
@@ -152,10 +216,37 @@ thread_local! {
     /// The literal constants another class body assigns, by qualified path (`ActiveJob::JobsRelation::STATUSES`),
     /// for a loop that names one by that path: `None` where two bodies assign the path.
     static QUALIFIED: RefCell<HashMap<String, Option<Entries>>> = RefCell::new(HashMap::default());
+    /// Every `(level, head)` path evaluated across the app by `prepare()`.
+    /// If a loop checks a `(level, head)` absent from this set, lexical lookup
+    /// falls back to plain top-level lookup instead of assuming "not declared".
+    static EVALUATED_HEADS: RefCell<HashSet<String>> = RefCell::new(HashSet::default());
+    /// Subset of `EVALUATED_HEADS` declared anywhere in the app (as a class,
+    /// module, or constant write).
+    static DECLARED: RefCell<HashSet<String>> = RefCell::new(HashSet::default());
+    /// Subset of `EVALUATED_HEADS` written, removed, or hidden as a constant
+    /// (which may alias or rebind the head namespace).
+    static REASSIGNED_HEADS: RefCell<HashSet<String>> = RefCell::new(HashSet::default());
+}
+
+/// Clears all prepared whole-app qualified constant tables on this thread.
+pub(super) fn clear_prepared() {
+    QUALIFIED.with(|q| q.borrow_mut().clear());
+    EVALUATED_HEADS.with(|e| e.borrow_mut().clear());
+    DECLARED.with(|d| d.borrow_mut().clear());
+    REASSIGNED_HEADS.with(|r| r.borrow_mut().clear());
+}
+
+fn qualify_owner(owner: &str, name: &str) -> String {
+    if owner.is_empty() {
+        name.to_string()
+    } else {
+        format!("{owner}::{name}")
+    }
 }
 
 /// Reads the literal constants the loops under `dirs` name by a qualified path, from whichever file assigns them.
 pub(super) fn prepare<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dirs: &[std::path::PathBuf]) {
+    clear_prepared();
     let mut files: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
     // (a PATH gem's `lib` is also under the app's `lib`: one copy, or its assignment counts twice)
     let mut seen: HashSet<std::path::PathBuf> = HashSet::default();
@@ -175,6 +266,7 @@ pub(super) fn prepare<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dirs: &[std::path::P
     let has = |text: &[u8], needle: &[u8]| text.windows(needle.len()).any(|w| w == needle);
     // Only paths a loop reads: the rest of the tree is not parsed twice.
     let mut wanted: HashSet<String> = HashSet::default();
+    let mut wanted_heads: HashSet<String> = HashSet::default();
     for (_, text) in files.iter().filter(|(_, t)| {
         has(t, b"::")
             && (has(t, b"define_method")
@@ -182,12 +274,28 @@ pub(super) fn prepare<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dirs: &[std::path::P
                     && (has(t, b"belongs_to") || has(t, b"has_many") || has(t, b"has_one") || has(t, b"scope"))))
     }) {
         let parsed = super::prism::parse_silent(text);
-        let mut loops = QualifiedLoops(&mut wanted);
+        let mut loops = QualifiedLoops {
+            wanted: &mut wanted,
+            wanted_heads: &mut wanted_heads,
+            scope: Vec::new(),
+            nesting: Vec::new(),
+            non_lexical: false,
+        };
         ruby_prism::Visit::visit(&mut loops, &parsed.node());
     }
     let mut table: HashMap<String, Option<Entries>> = HashMap::default();
+    let mut declared: HashSet<String> = HashSet::default();
+    let mut reassigned_heads: HashSet<String> = HashSet::default();
     if !wanted.is_empty() {
-        let names: HashSet<String> = wanted.iter().filter_map(|p| p.rsplit("::").next().map(str::to_string)).collect();
+        let mut names: HashSet<String> = wanted
+            .iter()
+            .filter_map(|p| p.rsplit("::").next().map(str::to_string))
+            .collect();
+        names.extend(
+            wanted_heads
+                .iter()
+                .filter_map(|p| p.rsplit("::").next().map(str::to_string)),
+        );
         // The written path a full one is, and whether it is that path itself rather than one nested under another
         // module, which a loop written inside that module would read instead.
         let written = |full: &str| -> Vec<(String, bool)> {
@@ -207,11 +315,22 @@ pub(super) fn prepare<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dirs: &[std::path::P
             let root = parsed.node();
             let mut changed = QualifiedMutations(Vec::new());
             ruby_prism::Visit::visit(&mut changed, &root);
-            for path in changed.0 {
-                for (w, _) in written(&path) {
-                    table.insert(w, None);
+            for (mut_rooted, mut_segs) in changed.0 {
+                let m = mut_segs.join("::");
+                if mut_rooted {
+                    if wanted.contains(&m) {
+                        table.insert(m, None);
+                    }
+                } else {
+                    let m_suffix = format!("::{m}");
+                    for w in &wanted {
+                        if w == &m || m.ends_with(&format!("::{w}")) || w.ends_with(&m_suffix) {
+                            table.insert(w.clone(), None);
+                        }
+                    }
                 }
             }
+            let mut direct_write_spans: HashSet<usize> = HashSet::default();
             let bodies = super::util::find_all_classes_with_scope(&root)
                 .into_iter()
                 .filter_map(|(scope, c)| Some((scope, super::util::constant_path_of(&c.constant_path())?, c.body()?)))
@@ -221,21 +340,33 @@ pub(super) fn prepare<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dirs: &[std::path::P
             for (scope, path, body) in bodies {
                 let owner = scope.into_iter().chain(path).collect::<Vec<String>>().join("::");
                 let statements = flatten_statements(body);
-                let consts = ConstTable::of(&ClassId(Symbol::from(owner.as_str())), &statements);
+                let consts = ConstTable::of_literals_only(&ClassId(Symbol::from(owner.as_str())), &statements);
                 let mut mutated = Mutations { names: HashSet::default() };
                 for stmt in &statements {
                     ruby_prism::Visit::visit(&mut mutated, stmt);
                 }
                 for name in &mutated.names {
-                    for (w, _) in written(&format!("{owner}::{name}")) {
+                    for (w, _) in written(&qualify_owner(&owner, name)) {
                         table.insert(w, None);
                     }
                 }
                 // Every assignment counts, a literal one or not: a second one anywhere leaves the path unread.
                 for stmt in &statements {
                     let Some(write) = stmt.as_constant_write_node() else { continue };
+                    direct_write_spans.insert(write.location().start_offset());
                     let name = constant_id_str(&write.name());
-                    for (w, exact) in written(&format!("{owner}::{name}")) {
+                    let full = qualify_owner(&owner, name);
+                    if wanted_heads.contains(&full) {
+                        declared.insert(full.clone());
+                        reassigned_heads.insert(full.clone());
+                    }
+                    let full_prefix = format!("{full}::");
+                    for w in &wanted {
+                        if w.starts_with(&full_prefix) {
+                            table.insert(w.clone(), None);
+                        }
+                    }
+                    for (w, exact) in written(&full) {
                         let entries = if exact { consts.map.get(name).cloned() } else { None };
                         match table.get_mut(&w) {
                             Some(e) => *e = None,
@@ -246,60 +377,637 @@ pub(super) fn prepare<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dirs: &[std::path::P
                     }
                 }
             }
+            let mut scanner = FileScanner {
+                wanted: &wanted,
+                wanted_heads: &wanted_heads,
+                direct_write_spans: &direct_write_spans,
+                table: &mut table,
+                declared: &mut declared,
+                reassigned_heads: &mut reassigned_heads,
+                scope: Vec::new(),
+                nesting: Vec::new(),
+                skip_lexical_decls: false,
+            };
+            ruby_prism::Visit::visit(&mut scanner, &root);
         }
     }
     QUALIFIED.with(|q| *q.borrow_mut() = table);
+    EVALUATED_HEADS.with(|e| *e.borrow_mut() = wanted_heads);
+    DECLARED.with(|d| *d.borrow_mut() = declared);
+    REASSIGNED_HEADS.with(|r| *r.borrow_mut() = reassigned_heads);
 }
 
-/// The qualified constants a call that changes its receiver in place is made on (`StatusList::STATUSES << :x`).
-struct QualifiedMutations(Vec<String>);
+/// Whole-file scan recording class/module declarations (`DECLARED`),
+/// non-direct/compound/qualified constant writes (`REASSIGNED_HEADS` + table
+/// poisoning), `const_set`, `remove_const`, and `private_constant`.
+struct FileScanner<'a> {
+    wanted: &'a HashSet<String>,
+    wanted_heads: &'a HashSet<String>,
+    direct_write_spans: &'a HashSet<usize>,
+    table: &'a mut HashMap<String, Option<Entries>>,
+    declared: &'a mut HashSet<String>,
+    reassigned_heads: &'a mut HashSet<String>,
+    scope: Vec<String>,
+    nesting: Vec<String>,
+    skip_lexical_decls: bool,
+}
 
-impl<'pr> ruby_prism::Visit<'pr> for QualifiedMutations {
+impl FileScanner<'_> {
+    fn current_owner(&self) -> String {
+        self.scope.join("::")
+    }
+
+    fn poison_written(&mut self, full: &str) {
+        let prefix = format!("{full}::");
+        for w in self.wanted.iter() {
+            if w == full || full.ends_with(&format!("::{w}")) || w.starts_with(&prefix) {
+                self.table.insert(w.clone(), None);
+            }
+        }
+    }
+
+    fn record_declared_prefixes(&mut self, rooted: bool, name_path: &[String]) {
+        let owner = self.current_owner();
+        let wanted_heads = self.wanted_heads;
+        let declared = &mut *self.declared;
+        let mut record = |prefix: Option<&str>| {
+            let mut acc = prefix.unwrap_or("").to_string();
+            for seg in name_path {
+                acc = qualify_owner(&acc, seg);
+                if wanted_heads.contains(&acc) {
+                    declared.insert(acc.clone());
+                }
+            }
+        };
+        if rooted {
+            record(None);
+        } else if name_path.len() == 1 {
+            record((!owner.is_empty()).then_some(owner.as_str()));
+        } else {
+            if !owner.is_empty() {
+                record(Some(owner.as_str()));
+            }
+            for ns in &self.nesting {
+                if ns != &owner {
+                    record(Some(ns.as_str()));
+                }
+            }
+            record(None);
+        }
+    }
+
+    fn record_bare_write(&mut self, name: &str, direct_span: Option<usize>) {
+        if self.skip_lexical_decls {
+            return;
+        }
+        let owner = self.current_owner();
+        let full = qualify_owner(&owner, name);
+        if self.wanted_heads.contains(&full) {
+            self.declared.insert(full.clone());
+            self.reassigned_heads.insert(full.clone());
+        }
+        if direct_span.is_none_or(|off| !self.direct_write_spans.contains(&off)) {
+            self.poison_written(&full);
+        }
+    }
+
+    fn record_qualified_write(&mut self, w_rooted: bool, w_segs: &[String], marks_declared: bool) {
+        let path = w_segs.join("::");
+        if w_rooted {
+            if self.wanted_heads.contains(&path) {
+                if marks_declared {
+                    self.declared.insert(path.clone());
+                }
+                self.reassigned_heads.insert(path.clone());
+            }
+            if self.wanted.contains(&path) {
+                self.table.insert(path.clone(), None);
+            }
+            let prefix = format!("{path}::");
+            for w in self.wanted.iter() {
+                if w.starts_with(&prefix) {
+                    self.table.insert(w.clone(), None);
+                }
+            }
+        } else {
+            for ns in self.nesting.iter().map(String::as_str).chain(std::iter::once("")) {
+                let cand = qualify_owner(ns, &path);
+                if self.wanted_heads.contains(&cand) {
+                    if marks_declared {
+                        self.declared.insert(cand.clone());
+                    }
+                    self.reassigned_heads.insert(cand);
+                }
+            }
+            let suffix = format!("::{path}");
+            let prefix = format!("{path}::");
+            let mid = format!("::{path}::");
+            for w in self.wanted.iter() {
+                if w == &path
+                    || path.ends_with(&format!("::{w}"))
+                    || w.ends_with(&suffix)
+                    || w.starts_with(&prefix)
+                    || w.contains(&mid)
+                {
+                    self.table.insert(w.clone(), None);
+                }
+            }
+        }
+    }
+
+    fn handle_const_op_call(&mut self, receiver: Option<Node<'_>>, const_name: &str, marks_declared: bool) {
+        if receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
+            let full = qualify_owner(&self.current_owner(), const_name);
+            if self.wanted_heads.contains(&full) {
+                if marks_declared {
+                    self.declared.insert(full.clone());
+                }
+                self.reassigned_heads.insert(full.clone());
+            }
+            self.poison_written(&full);
+            return;
+        }
+        let Some(recv) = receiver else { return };
+        let recv_path = if let Some(read) = recv.as_constant_read_node() {
+            Some((false, vec![constant_id_str(&read.name()).to_string()]))
+        } else {
+            written_path(&recv)
+        };
+        if let Some((w_rooted, mut w_segs)) = recv_path {
+            if w_segs.as_slice() == ["Object"] {
+                self.record_qualified_write(true, &[const_name.to_string()], marks_declared);
+            }
+            w_segs.push(const_name.to_string());
+            self.record_qualified_write(w_rooted, &w_segs, marks_declared);
+        }
+    }
+
+    fn handle_private_constant(&mut self, receiver: Option<Node<'_>>, const_name: &str) {
+        if receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
+            let full = qualify_owner(&self.current_owner(), const_name);
+            if self.wanted_heads.contains(&full) {
+                self.reassigned_heads.insert(full.clone());
+            }
+            self.poison_written(&full);
+            return;
+        }
+        let Some(recv) = receiver else { return };
+        let recv_path = if let Some(read) = recv.as_constant_read_node() {
+            Some((false, vec![constant_id_str(&read.name()).to_string()]))
+        } else {
+            written_path(&recv)
+        };
+        if let Some((w_rooted, mut w_segs)) = recv_path {
+            w_segs.push(const_name.to_string());
+            self.record_qualified_write(w_rooted, &w_segs, false);
+        }
+    }
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for FileScanner<'_> {
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        if let Some(superclass) = node.superclass() {
+            ruby_prism::Visit::visit(self, &superclass);
+        }
+        if self.skip_lexical_decls {
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            return;
+        }
+        let rooted = super::util::is_rooted(&node.constant_path());
+        let Some(name_path) = super::util::class_name_path(node) else {
+            let prev = self.skip_lexical_decls;
+            self.skip_lexical_decls = true;
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.skip_lexical_decls = prev;
+            return;
+        };
+        self.record_declared_prefixes(rooted, &name_path);
+        let base_scope: &[String] = if rooted { &[] } else { &self.scope };
+        let mut inner_scope = base_scope.to_vec();
+        inner_scope.extend(name_path);
+        let mut inner_nesting = Vec::with_capacity(self.nesting.len() + 1);
+        inner_nesting.push(inner_scope.join("::"));
+        inner_nesting.extend(self.nesting.iter().cloned());
+        let prev_scope = std::mem::replace(&mut self.scope, inner_scope);
+        let prev_nesting = std::mem::replace(&mut self.nesting, inner_nesting);
+        if let Some(body) = node.body() {
+            ruby_prism::Visit::visit(self, &body);
+        }
+        self.scope = prev_scope;
+        self.nesting = prev_nesting;
+    }
+
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        if self.skip_lexical_decls {
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            return;
+        }
+        let rooted = super::util::is_rooted(&node.constant_path());
+        let Some(name_path) = super::util::module_name_path(node) else {
+            let prev = self.skip_lexical_decls;
+            self.skip_lexical_decls = true;
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.skip_lexical_decls = prev;
+            return;
+        };
+        self.record_declared_prefixes(rooted, &name_path);
+        let base_scope: &[String] = if rooted { &[] } else { &self.scope };
+        let mut inner_scope = base_scope.to_vec();
+        inner_scope.extend(name_path);
+        let mut inner_nesting = Vec::with_capacity(self.nesting.len() + 1);
+        inner_nesting.push(inner_scope.join("::"));
+        inner_nesting.extend(self.nesting.iter().cloned());
+        let prev_scope = std::mem::replace(&mut self.scope, inner_scope);
+        let prev_nesting = std::mem::replace(&mut self.nesting, inner_nesting);
+        if let Some(body) = node.body() {
+            ruby_prism::Visit::visit(self, &body);
+        }
+        self.scope = prev_scope;
+        self.nesting = prev_nesting;
+    }
+
+    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+        let prev = self.skip_lexical_decls;
+        self.skip_lexical_decls = true;
+        ruby_prism::visit_def_node(self, node);
+        self.skip_lexical_decls = prev;
+    }
+
+    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+        ruby_prism::Visit::visit(self, &node.expression());
+        let prev = self.skip_lexical_decls;
+        self.skip_lexical_decls = true;
+        if let Some(body) = node.body() {
+            ruby_prism::Visit::visit(self, &body);
+        }
+        self.skip_lexical_decls = prev;
+    }
+
+    fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+        self.record_bare_write(constant_id_str(&node.name()), Some(node.location().start_offset()));
+        ruby_prism::visit_constant_write_node(self, node);
+    }
+
+    fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
+        self.record_bare_write(constant_id_str(&node.name()), None);
+        ruby_prism::visit_constant_or_write_node(self, node);
+    }
+
+    fn visit_constant_and_write_node(&mut self, node: &ruby_prism::ConstantAndWriteNode<'pr>) {
+        self.record_bare_write(constant_id_str(&node.name()), None);
+        ruby_prism::visit_constant_and_write_node(self, node);
+    }
+
+    fn visit_constant_operator_write_node(&mut self, node: &ruby_prism::ConstantOperatorWriteNode<'pr>) {
+        self.record_bare_write(constant_id_str(&node.name()), None);
+        ruby_prism::visit_constant_operator_write_node(self, node);
+    }
+
+    fn visit_constant_target_node(&mut self, node: &ruby_prism::ConstantTargetNode<'pr>) {
+        self.record_bare_write(constant_id_str(&node.name()), None);
+    }
+
+    fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
+        let target = node.target();
+        if let Some((w_rooted, w_segs)) = written_path_from_parts(target.parent(), target.name()) {
+            self.record_qualified_write(w_rooted, &w_segs, true);
+        }
+        ruby_prism::visit_constant_path_write_node(self, node);
+    }
+
+    fn visit_constant_path_or_write_node(&mut self, node: &ruby_prism::ConstantPathOrWriteNode<'pr>) {
+        let target = node.target();
+        if let Some((w_rooted, w_segs)) = written_path_from_parts(target.parent(), target.name()) {
+            self.record_qualified_write(w_rooted, &w_segs, true);
+        }
+        ruby_prism::visit_constant_path_or_write_node(self, node);
+    }
+
+    fn visit_constant_path_and_write_node(&mut self, node: &ruby_prism::ConstantPathAndWriteNode<'pr>) {
+        let target = node.target();
+        if let Some((w_rooted, w_segs)) = written_path_from_parts(target.parent(), target.name()) {
+            self.record_qualified_write(w_rooted, &w_segs, true);
+        }
+        ruby_prism::visit_constant_path_and_write_node(self, node);
+    }
+
+    fn visit_constant_path_operator_write_node(&mut self, node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>) {
+        let target = node.target();
+        if let Some((w_rooted, w_segs)) = written_path_from_parts(target.parent(), target.name()) {
+            self.record_qualified_write(w_rooted, &w_segs, true);
+        }
+        ruby_prism::visit_constant_path_operator_write_node(self, node);
+    }
+
+    fn visit_constant_path_target_node(&mut self, node: &ruby_prism::ConstantPathTargetNode<'pr>) {
+        if let Some((w_rooted, w_segs)) = written_path_from_parts(node.parent(), node.name()) {
+            self.record_qualified_write(w_rooted, &w_segs, true);
+        }
+        ruby_prism::visit_constant_path_target_node(self, node);
+    }
+
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if let Some(path) = node.receiver().and_then(|r| written_path(&r))
-            && MUTATORS.contains(&constant_id_str(&node.name()))
-        {
-            self.0.push(path.join("::"));
+        let call_name = constant_id_str(&node.name());
+        let args: Vec<Node<'_>> = node
+            .arguments()
+            .map(|a| a.arguments().iter().collect())
+            .unwrap_or_default();
+        let (op, op_args): (&str, &[Node<'_>]) =
+            if matches!(call_name, "send" | "public_send" | "__send__") {
+                match args.first().and_then(literal_key) {
+                    Some(k) if k.text() == "const_set" => ("const_set", &args[1..]),
+                    Some(k) if k.text() == "remove_const" => ("remove_const", &args[1..]),
+                    Some(k) if k.text() == "private_constant" => ("private_constant", &args[1..]),
+                    _ => ("", &[]),
+                }
+            } else {
+                (call_name, &args[..])
+            };
+        match op {
+            "const_set" => {
+                if let Some(const_name) = op_args.first().and_then(literal_key) {
+                    let const_name = const_name.text().to_string();
+                    self.handle_const_op_call(node.receiver(), &const_name, true);
+                }
+            }
+            "remove_const" => {
+                if let Some(const_name) = op_args.first().and_then(literal_key) {
+                    let const_name = const_name.text().to_string();
+                    self.handle_const_op_call(node.receiver(), &const_name, false);
+                }
+            }
+            "private_constant" => {
+                for arg in op_args {
+                    if let Some(const_name) = literal_key(arg) {
+                        let const_name = const_name.text().to_string();
+                        self.handle_private_constant(node.receiver(), &const_name);
+                    }
+                }
+            }
+            _ => {}
         }
         ruby_prism::visit_call_node(self, node);
     }
 }
 
-/// The qualified constant paths `X::Y.each do … define_method … end` loops read.
-struct QualifiedLoops<'a>(&'a mut HashSet<String>);
+/// The qualified constants a call that changes its receiver in place is made on (`StatusList::STATUSES << :x`).
+struct QualifiedMutations(Vec<(bool, Vec<String>)>);
+
+impl<'pr> ruby_prism::Visit<'pr> for QualifiedMutations {
+    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+        if let Some((rooted, path)) = node.receiver().and_then(|r| written_path(&r))
+            && path.len() >= 2
+            && MUTATORS.contains(&constant_id_str(&node.name()))
+        {
+            self.0.push((rooted, path));
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
+}
+
+/// The qualified constant paths `X::Y.each do … define_method … end` loops read,
+/// plus the `(level, head)` pairs reachable via their lexical `Module.nesting`.
+struct QualifiedLoops<'a> {
+    wanted: &'a mut HashSet<String>,
+    wanted_heads: &'a mut HashSet<String>,
+    scope: Vec<String>,
+    nesting: Vec<String>,
+    non_lexical: bool,
+}
 
 impl<'pr> ruby_prism::Visit<'pr> for QualifiedLoops<'_> {
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        if let Some(superclass) = node.superclass() {
+            ruby_prism::Visit::visit(self, &superclass);
+        }
+        if self.non_lexical {
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            return;
+        }
+        let rooted = super::util::is_rooted(&node.constant_path());
+        let Some(name_path) = super::util::class_name_path(node) else {
+            let prev = self.non_lexical;
+            self.non_lexical = true;
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.non_lexical = prev;
+            return;
+        };
+        let base_scope: &[String] = if rooted { &[] } else { &self.scope };
+        let mut inner_scope = base_scope.to_vec();
+        inner_scope.extend(name_path);
+        let mut inner_nesting = Vec::with_capacity(self.nesting.len() + 1);
+        inner_nesting.push(inner_scope.join("::"));
+        inner_nesting.extend(self.nesting.iter().cloned());
+        let prev_scope = std::mem::replace(&mut self.scope, inner_scope);
+        let prev_nesting = std::mem::replace(&mut self.nesting, inner_nesting);
+        if let Some(body) = node.body() {
+            ruby_prism::Visit::visit(self, &body);
+        }
+        self.scope = prev_scope;
+        self.nesting = prev_nesting;
+    }
+
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        if self.non_lexical {
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            return;
+        }
+        let rooted = super::util::is_rooted(&node.constant_path());
+        let Some(name_path) = super::util::module_name_path(node) else {
+            let prev = self.non_lexical;
+            self.non_lexical = true;
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.non_lexical = prev;
+            return;
+        };
+        if !rooted && !self.scope.is_empty() && name_path.as_slice() == ["ClassMethods"] {
+            let prev = self.non_lexical;
+            self.non_lexical = true;
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.non_lexical = prev;
+            return;
+        }
+        let base_scope: &[String] = if rooted { &[] } else { &self.scope };
+        let mut inner_scope = base_scope.to_vec();
+        inner_scope.extend(name_path);
+        let mut inner_nesting = Vec::with_capacity(self.nesting.len() + 1);
+        inner_nesting.push(inner_scope.join("::"));
+        inner_nesting.extend(self.nesting.iter().cloned());
+        let prev_scope = std::mem::replace(&mut self.scope, inner_scope);
+        let prev_nesting = std::mem::replace(&mut self.nesting, inner_nesting);
+        if let Some(body) = node.body() {
+            ruby_prism::Visit::visit(self, &body);
+        }
+        self.scope = prev_scope;
+        self.nesting = prev_nesting;
+    }
+
+    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+        ruby_prism::Visit::visit(self, &node.expression());
+        let prev = self.non_lexical;
+        self.non_lexical = true;
+        if let Some(body) = node.body() {
+            ruby_prism::Visit::visit(self, &body);
+        }
+        self.non_lexical = prev;
+    }
+
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
         if constant_id_str(&node.name()) == "each"
-            && let Some(path) = node.receiver().and_then(|r| written_path(&r))
+            && let Some((rooted, segments)) = node.receiver().and_then(|r| written_path(&r))
+            && segments.len() >= 2
         {
-            self.0.insert(path.join("::"));
+            let raw = segments.join("::");
+            self.wanted.insert(raw.clone());
+            if !rooted && !self.non_lexical && !self.nesting.is_empty() {
+                let head = &segments[0];
+                for ns in &self.nesting {
+                    self.wanted.insert(format!("{ns}::{raw}"));
+                    self.wanted_heads.insert(format!("{ns}::{head}"));
+                }
+                self.wanted_heads.insert(head.clone());
+            }
         }
         ruby_prism::visit_call_node(self, node);
     }
 
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
-        if let Some(path) = written_path(&node.value()) {
-            self.0.insert(path.join("::"));
+        if let Some((_, path)) = written_path(&node.value())
+            && path.len() >= 2
+        {
+            self.wanted.insert(path.join("::"));
         }
         ruby_prism::visit_constant_write_node(self, node);
     }
 }
 
-/// `A::B::C` as written, every segment a constant: not `self.class::C`, whose owner only the run time knows.
-fn written_path(node: &Node<'_>) -> Option<Vec<String>> {
-    let path = node.as_constant_path_node()?;
-    let mut out = match path.parent() {
-        None => Vec::new(),
-        Some(parent) if parent.as_constant_read_node().is_some() => vec![constant_id_str(&parent.as_constant_read_node()?.name()).to_string()],
-        Some(parent) => written_path(&parent)?,
+fn written_path_from_parts(
+    parent: Option<Node<'_>>,
+    name: Option<ruby_prism::ConstantId<'_>>,
+) -> Option<(bool, Vec<String>)> {
+    let (rooted, mut out) = match parent {
+        None => (true, Vec::new()),
+        Some(parent) => {
+            if let Some(read) = parent.as_constant_read_node() {
+                (false, vec![constant_id_str(&read.name()).to_string()])
+            } else {
+                written_path(&parent)?
+            }
+        }
     };
-    out.push(constant_id_str(&path.name()?).to_string());
-    Some(out)
+    out.push(constant_id_str(&name?).to_string());
+    Some((rooted, out))
+}
+
+/// `A::B::C` (or `::A::B::C`) as written, every segment a constant: not `self.class::C`,
+/// whose owner only the run time knows. Returns `(rooted, segments)` where `rooted` is true
+/// iff the path starts with a leading `::`.
+fn written_path(node: &Node<'_>) -> Option<(bool, Vec<String>)> {
+    let path = node.as_constant_path_node()?;
+    written_path_from_parts(path.parent(), path.name())
 }
 
 fn qualified_lookup(path: &str) -> Option<Entries> {
     QUALIFIED.with(|q| q.borrow().get(path).cloned().flatten())
+}
+
+fn current_nesting() -> Option<Vec<String>> {
+    SCOPES.with(|s| {
+        for t in s.borrow().iter().rev() {
+            if t.transparent {
+                continue;
+            }
+            return t.nesting.clone();
+        }
+        None
+    })
+}
+
+/// Resolve a written qualified constant path (`A::B` or `::A::B`) to its entries
+/// and, when resolved through an enclosing lexical namespace `ns`, the fully
+/// qualified path (`"{ns}::A::B"`).
+fn resolve_qualified(rooted: bool, segments: &[String]) -> Option<(Entries, Option<String>)> {
+    if segments.len() < 2 {
+        return None;
+    }
+    let raw = segments.join("::");
+    if rooted {
+        return qualified_lookup(&raw).map(|entries| (entries, None));
+    }
+    let head = &segments[0];
+    let Some(nesting) = current_nesting().filter(|n| !n.is_empty()) else {
+        return qualified_lookup(&raw).map(|entries| (entries, None));
+    };
+    let levels: Vec<Option<&str>> = nesting
+        .iter()
+        .map(|ns| Some(ns.as_str()))
+        .chain(std::iter::once(None))
+        .collect();
+    let head_at = |level: Option<&str>| match level {
+        Some(ns) => format!("{ns}::{head}"),
+        None => head.clone(),
+    };
+    // Evaluated-set gate: if any level of `Module.nesting` (plus top-level)
+    // was not scanned by `prepare()`, never mistake "unevaluated" for
+    // "not declared" — fall back to plain top-level lookup.
+    let all_evaluated = EVALUATED_HEADS.with(|e| {
+        let e = e.borrow();
+        levels.iter().all(|level| e.contains(&head_at(*level)))
+    });
+    if !all_evaluated {
+        return qualified_lookup(&raw).map(|entries| (entries, None));
+    }
+    let matching_levels: Vec<Option<&str>> = DECLARED.with(|d| {
+        let d = d.borrow();
+        levels
+            .iter()
+            .copied()
+            .filter(|level| d.contains(&head_at(*level)))
+            .collect()
+    });
+    match matching_levels.as_slice() {
+        [Some(ns)] => {
+            let head_key = format!("{ns}::{head}");
+            if REASSIGNED_HEADS.with(|r| r.borrow().contains(&head_key)) {
+                return None;
+            }
+            let full = format!("{ns}::{raw}");
+            qualified_lookup(&full).map(|entries| (entries, Some(full)))
+        }
+        [None] => {
+            // Conservatively refuse if the top-level head was assigned as a
+            // constant (e.g. `Head = Struct.new(...)` paired with a reopened
+            // `class Head` or a top-level alias rebinding `Head`).
+            if REASSIGNED_HEADS.with(|r| r.borrow().contains(head)) {
+                return None;
+            }
+            qualified_lookup(&raw).map(|entries| (entries, None))
+        }
+        [] => qualified_lookup(&raw).map(|entries| (entries, None)),
+        // Multi-level ambiguity: `head` is declared at more than one level of
+        // `Module.nesting` (or both inside and at top-level, e.g. `::User`
+        // alongside `Admin::User < ::User` for `User::...` inside `module Admin`).
+        // Refuse conservatively rather than assuming load order or inheritance.
+        _ => None,
+    }
 }
 
 /// Keeps `table` in scope until dropped.
@@ -403,10 +1111,11 @@ fn integer_range(value: &Node<'_>) -> Option<std::ops::RangeInclusive<i64>> {
 
 /// A recognized loop: what it iterates and the `define_method`s it runs.
 struct Plan<'pr> {
-    /// The constant as written, read back where the loop reads it (its
-    /// span is a source reference the resolver knows). `None` for a
-    /// literal Array written in place.
-    constant: Option<(Vec<String>, Span)>,
+    /// The constant read back for Hash values (`CONST.fetch(key)`), with
+    /// whether it is top-level rooted (`::A::B`, stored with a leading `""`
+    /// segment in `ExprNode::Const`), its path segments, and its source span.
+    /// `None` for a literal Array written in place.
+    constant: Option<(bool, Vec<String>, Span)>,
     entries: Entries,
     key_param: String,
     value_param: Option<String>,
@@ -459,10 +1168,20 @@ fn plan<'pr>(stmt: &Node<'pr>, file: &str, named: &HashSet<String>, allow_macros
     let (constant, entries) = if let Some(read) = recv.as_constant_read_node() {
         let name = constant_id_str(&read.name()).to_string();
         let (_, entries) = lookup(&name)?;
-        (Some((vec![name], node_span(&recv, file))), entries)
-    } else if let Some(path) = written_path(&recv) {
-        let entries = qualified_lookup(&path.join("::"))?;
-        (Some((path, node_span(&recv, file))), entries)
+        (Some((false, vec![name], node_span(&recv, file))), entries)
+    } else if let Some((rooted, path)) = written_path(&recv) {
+        let (entries, resolved_full) = resolve_qualified(rooted, &path)?;
+        let (const_rooted, const_path) = match resolved_full {
+            // Resolved through an enclosing lexical namespace `ns` (e.g.
+            // `Ownership::MAP` inside `module Sync` -> `::Sync::Ownership::MAP`).
+            // Using the rooted full path keeps Hash `.fetch(key)` resolving to
+            // the same constant when spliced into a concern includer in a
+            // different namespace (even if that namespace shadows `Sync`), while
+            // keeping the source span so Rubydex resolves the leaf reference.
+            Some(full) => (true, full.split("::").map(str::to_string).collect()),
+            None => (rooted, path),
+        };
+        (Some((const_rooted, const_path, node_span(&recv, file))), entries)
     } else {
         (None, Entries::Array(literal_entries(&recv).and_then(|e| match e {
             Entries::Array(keys) => Some(keys),
@@ -1119,12 +1838,22 @@ fn substitute(expr: &mut Expr, plan: &Plan<'_>, key: &Key) {
             return;
         }
         if plan.value_param.as_deref() == Some(name.as_str())
-            && let Some((constant, constant_span)) = &plan.constant
+            && let Some((rooted, constant, constant_span)) = &plan.constant
         {
             // The constant read where the loop reads it: its span is a
             // source reference, so it resolves (and a concern splice
-            // qualifies it) as the loop's own receiver does.
-            let recv = Expr::new(*constant_span, ExprNode::Const { path: constant.iter().map(|s| Symbol::from(s.as_str())).collect() });
+            // qualifies it) as the loop's own receiver does. When `rooted`
+            // is true (written with leading `::` or resolved through an
+            // enclosing lexical namespace), prepend the `""` root sentinel
+            // matching `util::rooted_constant_path_segments`.
+            let path = if *rooted {
+                std::iter::once(Symbol::from(""))
+                    .chain(constant.iter().map(|s| Symbol::from(s.as_str())))
+                    .collect()
+            } else {
+                constant.iter().map(|s| Symbol::from(s.as_str())).collect()
+            };
+            let recv = Expr::new(*constant_span, ExprNode::Const { path });
             *expr = Expr::new(
                 span,
                 ExprNode::Send { recv: Some(recv), method: Symbol::from("fetch"), args: vec![key.expr(span)], block: None, parenthesized: true },

@@ -129,3 +129,425 @@ end
     assert!(!ruby.contains("public :initialize_copy"), "{ruby}");
     assert!(ruby.contains("private :initialize_copy"), "{ruby}");
 }
+
+fn ingest_tree(files: &[(&str, &str)]) -> Result<roundhouse::App, roundhouse::ingest::IngestError> {
+    let tree: HashMap<PathBuf, Vec<u8>> = files
+        .iter()
+        .map(|(path, source)| (PathBuf::from(path), source.as_bytes().to_vec()))
+        .collect();
+    roundhouse::ingest::ingest_app_from_tree(tree)
+}
+
+fn refusal_tree(files: &[(&str, &str)]) -> String {
+    match ingest_tree(files) {
+        Err(err) => err.to_string(),
+        Ok(mut app) => format!("{:?}", errors(&mut app)),
+    }
+}
+
+fn method_names(app: &roundhouse::App, class_name: &str) -> Vec<String> {
+    app.library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == class_name)
+        .map(|c| c.methods().map(|m| m.name.as_str().to_string()).collect())
+        .unwrap_or_default()
+}
+
+const LEXICAL_QUALIFIED_DATA: &str = r##"module Sync
+  class Ownership
+    STATES = %i[scheduled queued running].freeze
+
+    Result = Data.define(:state_counts) do
+      Ownership::STATES.each do |candidate|
+        define_method("#{candidate}_count") { state_counts.fetch(candidate) }
+      end
+    end
+  end
+end
+"##;
+
+#[test]
+fn lexically_nested_qualified_constant_in_data_define_unrolls_and_emits_cleanly() {
+    for path in ["app/models/sync/ownership.rb", "lib/sync/ownership.rb"] {
+        let mut app = ingest(LEXICAL_QUALIFIED_DATA, path);
+        let diagnostics = errors(&mut app);
+        assert!(diagnostics.is_empty(), "{path}: {diagnostics:?}");
+        let names = method_names(&app, "Sync::Ownership::Result");
+        for expected in ["scheduled_count", "queued_count", "running_count"] {
+            assert!(names.iter().any(|n| n == expected), "{path}: {names:?}");
+        }
+        let files = roundhouse::emit::ruby::emit_library(&app);
+        let ruby = &files
+            .iter()
+            .find(|f| f.path.to_string_lossy().ends_with("ownership.rb"))
+            .unwrap()
+            .content;
+        for expected in ["def scheduled_count", "def queued_count", "def running_count"] {
+            assert!(ruby.contains(expected), "{path}: {ruby}");
+        }
+        assert!(!ruby.contains("define_method"), "{path}: {ruby}");
+    }
+}
+
+#[test]
+fn sibling_class_in_shared_namespace_unrolls_relative_qualified_loop() {
+    let files = [
+        (
+            "app/models/nested/status_list.rb",
+            "module Nested\n  class StatusList\n    STATUSES = %i[ready done].freeze\n  end\nend\n",
+        ),
+        (
+            "app/models/nested/proxy.rb",
+            "module Nested\n  class Proxy\n    attr_accessor :status\n\n    StatusList::STATUSES.each do |s|\n      define_method(\"#{s}?\") { status == s }\n    end\n  end\nend\n",
+        ),
+    ];
+    let mut app = ingest_tree(&files).expect("ingest");
+    let diagnostics = errors(&mut app);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let names = method_names(&app, "Nested::Proxy");
+    for expected in ["ready?", "done?"] {
+        assert!(names.iter().any(|n| n == expected), "{names:?}");
+    }
+}
+
+#[test]
+fn class_hoisted_from_singleton_does_not_resolve_relative_qualified_loop() {
+    // Library class hoisted out of `class << self` with singleton-local `Kinds = Other::Kinds`.
+    let lib_files = [
+        (
+            "app/models/sync/kinds.rb",
+            "module Sync\n  class Kinds\n    STATES = %i[outer_a outer_b].freeze\n  end\nend\n",
+        ),
+        (
+            "app/models/other/kinds.rb",
+            "module Other\n  class Kinds\n    STATES = %i[other_a].freeze\n  end\nend\n",
+        ),
+        (
+            "app/models/sync/thing.rb",
+            "module Sync\n  class Thing\n    class << self\n      Kinds = Other::Kinds\n      class Helper\n        Kinds::STATES.each do |s|\n          define_method(\"#{s}?\") { true }\n        end\n      end\n    end\n  end\nend\n",
+        ),
+    ];
+    let app = ingest_tree(&lib_files).expect("ingest");
+    let names = method_names(&app, "Sync::Thing::Helper");
+    assert!(
+        !names.iter().any(|n| n == "outer_a?" || n == "outer_b?"),
+        "hoisted singleton class must stay refused: {names:?}"
+    );
+
+    // Model class hoisted out of `class << self`, even when another loop evaluates the same head levels.
+    let model_files = [
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[8.0].define do\n  create_table \"helpers\", force: :cascade do |t|\n    t.string \"name\"\n  end\nend\n",
+        ),
+        (
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        ),
+        (
+            "app/models/sync/kinds.rb",
+            "module Sync\n  class Kinds\n    STATES = %i[outer_a outer_b].freeze\n  end\nend\n",
+        ),
+        (
+            "app/models/other/kinds.rb",
+            "module Other\n  class Kinds\n    STATES = %i[other_a].freeze\n  end\nend\n",
+        ),
+        (
+            "app/models/sync/helper_probe.rb",
+            "module Sync\n  class Helper\n    def self.probe\n      Kinds::STATES.each { |s| define_method(\"#{s}?\") { true } }\n    end\n  end\nend\n",
+        ),
+        (
+            "app/models/sync/helper.rb",
+            "module Sync\n  class << self\n    Kinds = Other::Kinds\n    class Helper < ApplicationRecord\n      self.table_name = \"helpers\"\n      Kinds::STATES.each do |s|\n        define_method(\"#{s}?\") { true }\n      end\n    end\n  end\nend\n",
+        ),
+    ];
+    let app = ingest_tree(&model_files).expect("ingest");
+    let model = app
+        .models
+        .iter()
+        .find(|m| m.name.0.as_str() == "Sync::Helper")
+        .expect("Sync::Helper model");
+    let model_methods: Vec<String> = model
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            roundhouse::dialect::ModelBodyItem::Method { method, .. } => Some(method.name.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !model_methods.iter().any(|n| n == "outer_a?" || n == "outer_b?"),
+        "hoisted singleton model must stay refused: {model_methods:?}"
+    );
+}
+
+#[test]
+fn validates_only_model_skipped_by_prefilter_stays_refused_with_inner_shadow() {
+    let files = [
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[8.0].define do\n  create_table \"audits\", force: :cascade do |t|\n    t.string \"ready_flag\"\n    t.string \"done_flag\"\n  end\nend\n",
+        ),
+        (
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        ),
+        (
+            "app/models/sync/ownership.rb",
+            "module Sync\n  class Ownership\n    STATES = %i[ready done].freeze\n  end\nend\n",
+        ),
+        (
+            "app/models/sync/thing.rb",
+            "module Sync\n  class Thing\n    Ownership::STATES.each do |s|\n      define_method(\"#{s}?\") { true }\n    end\n  end\nend\n",
+        ),
+        (
+            "app/models/sync/audit.rb",
+            "module Sync\n  class Audit < ApplicationRecord\n    self.table_name = \"audits\"\n    module Ownership\n    end\n\n    Ownership::STATES.each do |s|\n      validates :\"#{s}_flag\", presence: true\n    end\n  end\nend\n",
+        ),
+    ];
+    let app = ingest_tree(&files).expect("ingest");
+    let thing_methods = method_names(&app, "Sync::Thing");
+    assert!(thing_methods.iter().any(|n| n == "ready?"), "{thing_methods:?}");
+    let audit = app
+        .models
+        .iter()
+        .find(|m| m.name.0.as_str() == "Sync::Audit")
+        .expect("Sync::Audit model");
+    let has_validation = audit
+        .body
+        .iter()
+        .any(|item| matches!(item, roundhouse::dialect::ModelBodyItem::Validation { .. }));
+    assert!(
+        !has_validation,
+        "validates-only file with unevaluated inner shadow must stay refused: {:?}",
+        audit.body
+    );
+}
+
+#[test]
+fn compact_nesting_and_shadowing_or_reassignment_stay_refused() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "compact class Sync::Ownership",
+            &[(
+                "app/models/sync/ownership.rb",
+                "class Sync::Ownership\n  STATES = %i[scheduled queued].freeze\n\n  Result = Data.define(:state_counts) do\n    Ownership::STATES.each do |c|\n      define_method(\"#{c}_count\") { state_counts.fetch(c) }\n    end\n  end\nend\n",
+            )],
+        ),
+        (
+            "post-loop inner module Ownership",
+            &[(
+                "app/models/sync/ownership.rb",
+                "module Sync\n  class Ownership\n    STATES = %i[scheduled queued].freeze\n\n    Result = Data.define(:state_counts) do\n      Ownership::STATES.each do |c|\n        define_method(\"#{c}_count\") { state_counts.fetch(c) }\n      end\n    end\n\n    module Ownership\n      STATES = %i[inner].freeze\n    end\n  end\nend\n",
+            )],
+        ),
+        (
+            "pre-loop inner module Ownership in same file",
+            &[(
+                "app/models/sync/ownership.rb",
+                "module Sync\n  class Ownership\n    STATES = %i[scheduled queued].freeze\n    module Ownership\n    end\n\n    Result = Data.define(:state_counts) do\n      Ownership::STATES.each do |c|\n        define_method(\"#{c}_count\") { state_counts.fetch(c) }\n      end\n    end\n  end\nend\n",
+            )],
+        ),
+        (
+            "inner module Ownership in separate file without mentioning STATES",
+            &[
+                ("app/models/sync/ownership.rb", LEXICAL_QUALIFIED_DATA),
+                (
+                    "app/models/sync/ownership/ownership.rb",
+                    "module Sync\n  class Ownership\n    module Ownership\n    end\n  end\nend\n",
+                ),
+            ],
+        ),
+        (
+            "top-level file-root Ownership constant write",
+            &[
+                ("app/models/sync/ownership.rb", LEXICAL_QUALIFIED_DATA),
+                ("lib/ownership_alias.rb", "Ownership = Object\n"),
+            ],
+        ),
+        (
+            "cross-file relative mutation",
+            &[
+                ("app/models/sync/ownership.rb", LEXICAL_QUALIFIED_DATA),
+                ("lib/sync/mutate.rb", "module Sync\n  Ownership::STATES << :extra\nend\n"),
+            ],
+        ),
+        (
+            "cross-file ConstantPathWriteNode reassignment",
+            &[
+                ("app/models/sync/ownership.rb", LEXICAL_QUALIFIED_DATA),
+                ("lib/sync/reassign.rb", "Sync::Ownership::STATES = %i[other].freeze\n"),
+            ],
+        ),
+        (
+            "conditional first-segment reassignment",
+            &[
+                ("app/models/sync/ownership.rb", LEXICAL_QUALIFIED_DATA),
+                (
+                    "lib/sync/rebind.rb",
+                    "module Sync\n  Ownership = Legacy::Ownership if defined?(Legacy)\nend\n",
+                ),
+            ],
+        ),
+        (
+            "direct first-segment constant write",
+            &[
+                ("app/models/sync/ownership.rb", LEXICAL_QUALIFIED_DATA),
+                ("lib/sync/direct_rebind.rb", "module Sync\n  Ownership = Legacy::Ownership\nend\n"),
+            ],
+        ),
+        (
+            "const_set reassignment",
+            &[
+                ("app/models/sync/ownership.rb", LEXICAL_QUALIFIED_DATA),
+                ("lib/sync/set_states.rb", "module Sync\n  Ownership.const_set(:STATES, %i[other])\nend\n"),
+            ],
+        ),
+        (
+            "remove_const on constant",
+            &[
+                ("app/models/sync/ownership.rb", LEXICAL_QUALIFIED_DATA),
+                ("lib/sync/remove_states.rb", "module Sync\n  Ownership.send(:remove_const, :STATES)\nend\n"),
+            ],
+        ),
+        (
+            "Object.const_set top-level head shadow",
+            &[
+                ("app/models/sync/ownership.rb", LEXICAL_QUALIFIED_DATA),
+                ("lib/object_const_set.rb", "Object.const_set(:Ownership, Object)\n"),
+            ],
+        ),
+        (
+            "private_constant :STATES",
+            &[(
+                "app/models/sync/ownership.rb",
+                "module Sync\n  class Ownership\n    STATES = %i[scheduled queued].freeze\n    private_constant :STATES\n\n    Result = Data.define(:state_counts) do\n      Ownership::STATES.each do |c|\n        define_method(\"#{c}_count\") { state_counts.fetch(c) }\n      end\n    end\n  end\nend\n",
+            )],
+        ),
+    ];
+
+    for (label, files) in cases {
+        let message = refusal_tree(files);
+        assert!(
+            message.contains("Data.define blocks support only"),
+            "{label}: expected Data.define refusal, got: {message}"
+        );
+    }
+}
+
+#[test]
+fn two_level_ambiguity_and_non_lexical_scopes_stay_refused() {
+    // Two-level ambiguity: both `::StatusList` and `Nested::StatusList` declared.
+    let two_level = [
+        (
+            "app/models/status_list.rb",
+            "class StatusList\n  STATUSES = %i[top].freeze\nend\n",
+        ),
+        (
+            "app/models/nested/status_list.rb",
+            "module Nested\n  class StatusList\n    STATUSES = %i[inner].freeze\n  end\nend\n",
+        ),
+        (
+            "app/models/nested/proxy.rb",
+            "module Nested\n  class Proxy\n    StatusList::STATUSES.each do |s|\n      define_method(\"#{s}?\") { true }\n    end\n  end\nend\n",
+        ),
+    ];
+    let app = ingest_tree(&two_level).expect("ingest");
+    let names = method_names(&app, "Nested::Proxy");
+    assert!(
+        !names.iter().any(|n| n == "top?" || n == "inner?"),
+        "two-level ambiguity must stay refused: {names:?}"
+    );
+
+    // Regression guard for the `nesting = None` default on `ConstTable::of`:
+    // library `class << self` must not opt into enclosing lexical nesting.
+    let singleton_lib = [
+        (
+            "app/models/sync/kinds.rb",
+            "module Sync\n  class Kinds\n    STATES = %i[a b].freeze\n  end\nend\n",
+        ),
+        (
+            "app/models/sync/holder.rb",
+            "module Sync\n  class Holder\n    class << self\n      Kinds = Other::Kinds\n      Kinds::STATES.each do |s|\n        define_method(\"#{s}?\") { true }\n      end\n    end\n  end\nend\n",
+        ),
+    ];
+    let app = ingest_tree(&singleton_lib).expect("ingest");
+    let names = method_names(&app, "Sync::Holder");
+    assert!(
+        !names.iter().any(|n| n == "a?" || n == "b?"),
+        "library class << self must stay refused: {names:?}"
+    );
+
+    // Regression guard for the `nesting = None` default on `ConstTable::of`:
+    // `module ClassMethods` must not opt into enclosing lexical nesting.
+    let class_methods_mod = [
+        (
+            "app/models/sync/kinds.rb",
+            "module Sync\n  class Kinds\n    STATES = %i[a b].freeze\n  end\nend\n",
+        ),
+        (
+            "app/models/sync/feature.rb",
+            "module Sync\n  module Feature\n    extend ActiveSupport::Concern\n    module ClassMethods\n      Kinds = Other::Kinds\n      Kinds::STATES.each do |s|\n        define_method(\"#{s}?\") { true }\n      end\n    end\n  end\nend\n",
+        ),
+    ];
+    let app = ingest_tree(&class_methods_mod).expect("ingest");
+    let names = method_names(&app, "Sync::Feature");
+    assert!(
+        !names.iter().any(|n| n == "a?" || n == "b?"),
+        "module ClassMethods must stay refused: {names:?}"
+    );
+
+    // Regression guard for the `nesting = None` default on `ConstTable::of`:
+    // `Class.new` and `Struct.new` block walks must not treat the built class as a lexical scope.
+    let block_walks = [
+        (
+            "app/models/sync/built_inner.rb",
+            "module Sync\n  class Built\n    class Inner\n      STATES = %i[a b].freeze\n    end\n  end\n  class Box\n    class Inner\n      STATES = %i[a b].freeze\n    end\n  end\nend\n",
+        ),
+        (
+            "app/models/sync/factories.rb",
+            "module Sync\n  class Base; end\n  Built = Class.new(Base) do\n    Inner::STATES.each do |s|\n      define_method(\"#{s}?\") { true }\n    end\n  end\n  Box = Struct.new(:x) do\n    Inner::STATES.each do |s|\n      define_method(\"#{s}?\") { true }\n    end\n  end\nend\n",
+        ),
+    ];
+    let app = ingest_tree(&block_walks).expect("ingest");
+    for class_name in ["Sync::Built", "Sync::Box"] {
+        let names = method_names(&app, class_name);
+        assert!(
+            !names.iter().any(|n| n == "a?" || n == "b?"),
+            "{class_name} block walk must not treat built class as lexical scope: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn sequential_multi_app_ingest_does_not_leak_prepared_state() {
+    // App 1 populates QUALIFIED / EVALUATED_HEADS / DECLARED with Sync::Ownership::STATES.
+    let app1 = ingest(LEXICAL_QUALIFIED_DATA, "app/models/sync/ownership.rb");
+    assert!(
+        method_names(&app1, "Sync::Ownership::Result")
+            .iter()
+            .any(|n| n == "scheduled_count")
+    );
+
+    // App 2 on the same thread has no Sync::Ownership at all: Consumer aliases
+    // Sync::Ownership::STATES and Reader loops over Sync::Consumer::LOCAL.
+    // Without clear_prepared() and ConstTable::of_literals_only inside prepare(),
+    // prepare() would resolve Sync::Consumer::LOCAL from App 1's stale QUALIFIED
+    // and Reader would unroll `scheduled?`.
+    let app2_files = [
+        (
+            "app/models/sync/consumer.rb",
+            "module Sync\n  class Consumer\n    LOCAL = Sync::Ownership::STATES\n  end\nend\n",
+        ),
+        (
+            "app/models/reader.rb",
+            "class Reader\n  Sync::Consumer::LOCAL.each do |s|\n    define_method(\"#{s}?\") { true }\n  end\nend\n",
+        ),
+    ];
+    let app2 = ingest_tree(&app2_files).expect("ingest app2");
+    let names = method_names(&app2, "Reader");
+    assert!(
+        !names.iter().any(|n| n == "scheduled?"),
+        "stale QUALIFIED state leaked across sequential ingests: {names:?}"
+    );
+}

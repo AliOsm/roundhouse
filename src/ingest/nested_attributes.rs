@@ -19,6 +19,7 @@
 //! through `assign_attributes`, as in Rails: each key by the record's writer. `reject_if:`
 //! (`:all_blank`, a method name or a one-parameter lambda) skips an entry,
 //! #1335 part 3. `update_only:` gives an entry the `id` of the record there.
+//! A has_many `through:` a plain join is written by `through_source`.
 //! Another option keeps the whole declaration a reported gap, as does a name that is not a plain
 //! has_many/has_one/belongs_to of this model. Other targets keep the
 //! declaration as the reported gap it was.
@@ -207,6 +208,8 @@ enum Replace {
 #[derive(PartialEq, Clone, Copy)]
 enum Kind {
     HasMany,
+    /// A has_many `through:` a join that `has_many_hold` writes the rows of.
+    Through,
     HasOne,
     BelongsTo,
 }
@@ -281,6 +284,11 @@ fn targets(
                 Association::HasMany { target, foreign_key, through: None, primary_key: None, as_interface, .. } => {
                     (Kind::HasMany, target, foreign_key, as_interface, Replace::No)
                 }
+                Association::HasMany { target, foreign_key, through: Some(_), .. }
+                    if super::has_many_hold::plain_join(models, model, assoc).is_some() && models.iter().any(|m| &m.name == target) =>
+                {
+                    (Kind::Through, target, foreign_key, &None, Replace::No)
+                }
                 Association::HasOne { target, foreign_key, through: None, primary_key: None, as_interface, dependent, .. } => {
                     let replace = match dependent {
                         Dependent::Destroy => Replace::Destroy,
@@ -317,7 +325,7 @@ fn targets(
             // `as: :addressable`: the target's `belongs_to :addressable,
             // polymorphic: true` is the inverse, and its `_type` column holds
             // the owner's `polymorphic_name` (its STI base class).
-            let inverse = (kind != Kind::BelongsTo)
+            let inverse = matches!(kind, Kind::HasMany | Kind::HasOne)
                 .then(|| inverse_name(model, name, foreign_key, as_interface.as_ref(), target_model, sources))
                 .flatten();
             let polymorphic_type = as_interface.as_ref().map(|as_name| {
@@ -335,7 +343,7 @@ fn targets(
                 reject_if: resolved_reject_if.clone(),
                 polymorphic_type,
                 replace,
-                limit: if kind == Kind::HasMany { options.limit.clone() } else { None },
+                limit: if matches!(kind, Kind::HasMany | Kind::Through) { options.limit.clone() } else { None },
                 update_only: options.update_only,
             })
         })
@@ -431,7 +439,7 @@ fn source(target: &Target) -> String {
     // association lacks raises `RecordNotFound` even when rejected. So
     // the skip sits at the start of the build branch and after the
     // lookup, not before the `id` is read.
-    let skip = |indent: &str| match (reject_if.is_some(), *kind == Kind::HasMany) {
+    let skip = |indent: &str| match (reject_if.is_some(), matches!(kind, Kind::HasMany | Kind::Through)) {
         (false, _) => String::new(),
         (true, true) => format!("{indent}next if rejected\n"),
         (true, false) => format!("{indent}return if rejected\n"),
@@ -454,7 +462,11 @@ fn source(target: &Target) -> String {
     } else {
         String::new()
     };
-    let writer = if *kind == Kind::HasMany {
+    let writer = if *kind == Kind::Through {
+        format!(
+            "  def {name}_attributes=(attributes)\n    entries = attributes.is_a?(Hash) ? attributes.values : attributes\n{limit_check}    entries.each do |entry|\n      {decode}      if id.nil? || id.to_s.empty?\n{skip_inner}        {name}.build(attrs) unless destroy\n      else\n        # Not read without keeping it: each read of the list makes its records again.\n        _preload_{name}({name}.to_a) unless {name}_loaded?\n        existing = nil\n        {name}.each {{ |record| existing = record if record.id.to_s == id.to_s }}\n        {not_found} if existing.nil?\n{skip_inner}        if destroy\n          existing.mark_for_destruction\n        else\n          existing.assign_attributes(attrs)\n        end\n      end\n    end\n  end\n\n"
+        )
+    } else if *kind == Kind::HasMany {
         format!(
             "  def {name}_attributes=(attributes)\n    {ivar} = [] if {ivar}.nil?\n    {doomed} = [] if {doomed}.nil?\n    entries = attributes.is_a?(Hash) ? attributes.values : attributes\n{limit_check}    entries.each do |entry|\n      {decode}      if id.nil? || id.to_s.empty?\n{skip_inner}        unless destroy\n          child = {class}.new(attrs)\n          child.{foreign_key} = self.id unless new_record?\n          {ivar} << child\n        end\n      else\n        existing = nil\n        {name}.each {{ |record| existing = record if record.id.to_s == id.to_s }}\n        {not_found} if existing.nil?\n{skip_inner}        if destroy\n          existing.mark_for_destruction\n          {doomed} << existing\n        else\n          existing.assign_attributes(attrs)\n          {ivar} << existing\n        end\n      end\n    end\n  end\n\n"
         )
@@ -487,9 +499,9 @@ fn source(target: &Target) -> String {
         .map(|inverse| format!("        next if attribute == \"{inverse}\" && error.type.to_s == \"blank\"\n"))
         .unwrap_or_default();
     let copied = copied_errors(name, &human, &skip_inverse);
-    let validate = format!(
+    let validate = if *kind == Kind::Through { String::new() } else { format!(
         "  def __nested_{name}_valid\n    return if {ivar}.nil?\n    added = []\n    {ivar}.each do |entry|\n      next unless entry.is_a?({class})\n      child = entry\n      next if child.marked_for_destruction?\n      next if child.valid?\n{copied}    end\n  end\n\n  validate :__nested_{name}_valid\n\n"
-    );
+    ) };
     let validate = if *kind == Kind::HasMany { validate + &autosave_source(name, class, &human, &skip_inverse, true) } else { validate };
     // Rails destroys a has_many's records with `destroy!`, so one that refuses rolls the save back, and a singular
     // target with `destroy`.
@@ -513,6 +525,7 @@ fn source(target: &Target) -> String {
             "  def __nested_{name}_save\n    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      begin\n        children.each do |child|\n          next if child.marked_for_destruction?\n          child.save!\n          self.{foreign_key} = child.id\n        end\n      rescue StandardError\n        {ivar} = children\n        raise\n      end\n    end\n{destroy_target}    self.{foreign_key} = nil if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n  end\n\n  before_save :__nested_{name}_save\n\n  def __nested_{name}_destroy\n{destroy_doomed}  end\n\n  after_save :__nested_{name}_destroy\n\n  def __nested_{name}_given\n    !{ivar}.nil? && {ivar}.any? {{ |record| !record.marked_for_destruction? }}\n  end\n\n  def __nested_{name}_marked\n    return true if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n    return false unless {name}_loaded?\n    __rh_target = {name}\n    !__rh_target.nil? && __rh_target.marked_for_destruction?\n  end\n\n",
             destroy_target = destroy_marked(&format!("        self.{foreign_key} = nil\n"), "throw :abort if __rh_target.persisted? && !__rh_target.destroy")
         ),
+        Kind::Through => through_source(name, &copied),
         Kind::HasMany | Kind::HasOne => {
             // Not on every save: Rails leaves a list alone that the save was given nothing for, unread or as it was read.
             let given = if *kind == Kind::HasMany { format!("    __rh_given = !{ivar}.nil? || !{doomed}.nil?\n") } else { String::new() };
@@ -548,7 +561,7 @@ fn source(target: &Target) -> String {
         }
     };
     // The save ends the built record's time as the pending target.
-    let save = if *kind == Kind::HasMany {
+    let save = if matches!(kind, Kind::HasMany | Kind::Through) {
         save
     } else {
         save.replacen(&format!("  def __nested_{name}_save\n"), &format!("  def __nested_{name}_save\n    __rh_built = {built}\n    {built} = nil\n"), 1).replacen(
@@ -567,6 +580,38 @@ fn source(target: &Target) -> String {
     // The declaration's limit replaces this placeholder's body once ingested (`expand`).
     let limit_method = if limit.is_some() { format!("  def __nested_{name}_limit\n    0\n  end\n\n") } else { String::new() };
     writer + &reject_method + &limit_method + &validate + &save
+}
+
+/// The checks and the save of a list through a join, whose new records and rows `has_many_hold` keeps. `__nested_<name>_save` is
+/// called back from there, before the new records are saved, as Rails takes the marked ones off first.
+fn through_source(name: &str, copied: &str) -> String {
+    format!(
+        r#"  def __nested_{name}_valid
+    return if @__nested_{name}_validating
+    @__nested_{name}_validating = true
+    begin
+      added = []
+      known = __known_{name}
+      (known + __unsaved_{name}.reject {{ |one| known.any? {{ |other| other.equal?(one) }} }}).each do |child|
+        next if child.destroyed? || child.marked_for_destruction?
+        next unless new_record? || child.new_record? || child.changed?
+        next if child.valid?
+{copied}      end
+    ensure
+      @__nested_{name}_validating = false
+    end
+  end
+
+  validate :__nested_{name}_valid
+
+  def __nested_{name}_save
+    # Not `destroy` on the record: only its row in the join goes.
+    __known_{name}.select {{ |child| child.marked_for_destruction? }}.each {{ |child| {name}.destroy(child) }}
+    __known_{name}.each {{ |child| child.save! if !child.new_record? && child.changed? }}
+  end
+
+"#
+    )
 }
 
 /// Expand every reproducible declaration into model source, in place.

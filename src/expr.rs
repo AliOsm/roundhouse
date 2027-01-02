@@ -208,6 +208,12 @@ pub const SINGLETON_BODY: u64 = 1 << 28;
 /// read it as `X.singleton_class::NAME`, where it lives.
 pub const SINGLETON_CONSTANT_REF: u64 = 1 << 29;
 
+/// On a class method's call on its own `self` that only subclasses answer (`self.noun` in `ApplicationRecord.described`):
+/// the class the call runs on is known while the program runs, which the ruby family and spinel dispatch by.
+/// `project::report_ruby_only_sends` refuses it elsewhere. Shares its bit with [`SINGLETON_CONSTANT_REF`], which only a
+/// constant carries: every bit is taken.
+pub const SUBCLASS_CLASS_METHOD: u64 = SINGLETON_CONSTANT_REF;
+
 /// Analysis admitted this receiverless send as Kernel's `Rational(...)`,
 /// `Pathname(...)` or `URI(...)`: its own class, on its own side, defines
 /// no method of that name. Only the ruby family and spinel have the

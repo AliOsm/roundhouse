@@ -987,3 +987,262 @@ fn spinel_emit_and_rbs_signature_are_valid() {
         String::from_utf8_lossy(&check_rbs.stderr)
     );
 }
+
+const MULTI_MODEL_SCHEMA: &str = r#"ActiveRecord::Schema.define(version: 1) do
+  create_table :articles do |t|
+    t.string :title
+    t.text :body
+  end
+  create_table :comments do |t|
+    t.integer :article_id
+    t.string :commenter
+    t.text :body
+  end
+end
+"#;
+
+const MULTI_MODEL_VIEW: &str = "<% if @pagy.last > 1 %>\n  <%== @pagy.series_nav %>\n<% end %>\n<%= @pagy.info_tag %>\n<p><%= @pagy.count %> / <%= @pagy.page %> / <%= @pagy.limit %> / <%= @pagy.in %> / <%= @pagy.next %></p>\n<% @records.each do |record| %>\n  <%= record.body %>\n<% end %>\n";
+
+const PAGY9_MULTI_MODEL_VIEW: &str = "<p><%= @pagy.count %> / <%= @pagy.page %> / <%= @pagy.limit %> / <%= @pagy.last %> / <%= @pagy.next %></p>\n<% @records.each do |record| %>\n  <%= record.body %>\n<% end %>\n";
+
+fn multi_model_tree(lock: &str, view: &str, extra: &[(&str, &str)]) -> HashMap<PathBuf, Vec<u8>> {
+    let mut overrides: Vec<(&str, &str)> = vec![
+        ("db/schema.rb", MULTI_MODEL_SCHEMA),
+        ("app/models/comment.rb", "class Comment < ApplicationRecord\nend\n"),
+        ("app/views/articles/index.html.erb", view),
+    ];
+    overrides.extend_from_slice(extra);
+    tree(Some(lock), &overrides)
+}
+
+#[test]
+fn multi_model_relation_unions_type_in_pagy43_offset_and_countless() {
+    let lock = lock_version("43.8.8");
+
+    let valid_cases = [
+        (
+            "implicit offset over two-model relation union",
+            "scope = params[:kind] == \"comments\" ? Comment.order(:id) : Article.order(:id)\n    @pagy, @records = pagy(scope, limit: 2)\n    @bodies = @records.map(&:body)",
+        ),
+        (
+            "explicit offset with count_over over two-model relation union",
+            "scope = params[:kind] == \"comments\" ? Comment.order(:id) : Article.order(:id)\n    @pagy, @records = pagy(:offset, scope, limit: 2, count_over: true)\n    @bodies = @records.map(&:body)",
+        ),
+        (
+            "offset over two-model relation plus Array union",
+            "scope = if params[:kind] == \"comments\"\n      Comment.order(:id)\n    elsif params[:kind] == \"array\"\n      Article.order(:id).to_a\n    else\n      Article.order(:id)\n    end\n    @pagy, @records = pagy(scope, limit: 2)\n    @bodies = @records.map(&:body)",
+        ),
+        (
+            "countless over two-model relation union",
+            "scope = params[:kind] == \"comments\" ? Comment.order(:id) : Article.order(:id)\n    @pagy, @records = pagy(:countless, scope, limit: 2)\n    @bodies = @records.map(&:body)",
+        ),
+    ];
+
+    for (label, body) in valid_cases {
+        let (path, src) = articles_controller(body);
+        let errs = errors(multi_model_tree(&lock, MULTI_MODEL_VIEW, &[(path, src.as_str())]));
+        assert!(errs.is_empty(), "{label}: {errs:?}");
+    }
+
+    // Calling a method missing on EVERY arm of the union is still rejected for
+    // both `:offset` and `:countless`.
+    for (label, call) in [
+        ("offset", "pagy(scope, limit: 2)"),
+        ("countless", "pagy(:countless, scope, limit: 2)"),
+    ] {
+        let body = format!(
+            "scope = params[:kind] == \"comments\" ? Comment.order(:id) : Article.order(:id)\n    @pagy, @records = {call}\n    @bad = @records.map(&:no_such_attr)"
+        );
+        let (path, src) = articles_controller(&body);
+        let errs = errors(multi_model_tree(&lock, MULTI_MODEL_VIEW, &[(path, src.as_str())]));
+        assert!(
+            errs.iter().any(|e| e.contains("no_such_attr")),
+            "{label} missing method on all arms should be rejected: {errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|e| e.contains("pagy")),
+            "{label} should not emit a pagy refusal: {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn multi_model_relation_union_refusals_and_pagy9() {
+    let lock43 = lock_version("43.8.8");
+
+    // `:countless` still refuses any union containing an Array arm.
+    let (path, src) = articles_controller(
+        "scope = if params[:kind] == \"comments\"\n      Comment.order(:id)\n    elsif params[:kind] == \"array\"\n      Article.order(:id).to_a\n    else\n      Article.order(:id)\n    end\n    @pagy, @records = pagy(:countless, scope, limit: 2)",
+    );
+    let errs = errors(multi_model_tree(&lock43, MULTI_MODEL_VIEW, &[(path, src.as_str())]));
+    assert!(
+        errs.iter().any(|e| e.contains("pagy") && e.contains("paginating an Array with `:countless` is not modeled")),
+        "countless with array arm should be refused: {errs:?}"
+    );
+
+    // `:offset` still refuses any union containing `nil`.
+    let (path, src) = articles_controller(
+        "scope = if params[:kind] == \"comments\"\n      Comment.order(:id)\n    elsif params[:kind] == \"articles\"\n      Article.order(:id)\n    else\n      nil\n    end\n    @pagy, @records = pagy(scope, limit: 2)",
+    );
+    let errs = errors(multi_model_tree(&lock43, MULTI_MODEL_VIEW, &[(path, src.as_str())]));
+    assert!(
+        errs.iter().any(|e| e.contains("pagy") && e.contains("must be an ActiveRecord scope or an Array")),
+        "offset with nil arm should be refused: {errs:?}"
+    );
+
+    // Pagy 9 accepts a multi-model Relation union and still refuses Relation | Array.
+    let lock9 = lock_version("9.3.5");
+    let app_ctrl = "class ApplicationController < ActionController::Base\n  include Pagy::Backend\nend\n";
+
+    let (path, src) = articles_controller(
+        "scope = params[:kind] == \"comments\" ? Comment.order(:id) : Article.order(:id)\n    @pagy, @records = pagy(scope, limit: 2)\n    @bodies = @records.map(&:body)",
+    );
+    let errs = errors(multi_model_tree(
+        &lock9,
+        PAGY9_MULTI_MODEL_VIEW,
+        &[
+            ("app/controllers/application_controller.rb", app_ctrl),
+            (path, src.as_str()),
+        ],
+    ));
+    assert!(errs.is_empty(), "pagy 9 multi-model relation union: {errs:?}");
+
+    let (path, src) = articles_controller(
+        "scope = params[:kind] == \"comments\" ? Comment.order(:id) : Article.order(:id)\n    @pagy, @records = pagy(scope, limit: 2)\n    @bad = @records.map(&:no_such_attr)",
+    );
+    let errs = errors(multi_model_tree(
+        &lock9,
+        PAGY9_MULTI_MODEL_VIEW,
+        &[
+            ("app/controllers/application_controller.rb", app_ctrl),
+            (path, src.as_str()),
+        ],
+    ));
+    assert!(
+        errs.iter().any(|e| e.contains("no_such_attr")),
+        "pagy 9 missing method on all arms should be rejected: {errs:?}"
+    );
+
+    let (path, src) = articles_controller(
+        "scope = params[:kind] == \"comments\" ? Comment.order(:id).to_a : Article.order(:id)\n    @pagy, @records = pagy(scope, limit: 2)",
+    );
+    let errs = errors(multi_model_tree(
+        &lock9,
+        PAGY9_MULTI_MODEL_VIEW,
+        &[
+            ("app/controllers/application_controller.rb", app_ctrl),
+            (path, src.as_str()),
+        ],
+    ));
+    assert!(
+        errs.iter().any(|e| e.contains("pagy") && e.contains("must be an ActiveRecord scope the analysis can type")),
+        "pagy 9 Relation | Array should be refused: {errs:?}"
+    );
+}
+
+#[test]
+fn partly_untyped_multi_model_relation_union_is_not_a_second_error() {
+    let lock = lock_version("43.8.8");
+    for (label, call) in [
+        ("offset", "pagy(visible(params[:kind]), limit: 2)"),
+        ("countless", "pagy(:countless, visible(params[:kind]), limit: 2)"),
+    ] {
+        let src = format!(
+            "class ArticlesController < ApplicationController\n  def index\n    @pagy, @records = {call}\n  end\n\n  private\n\n  def visible(kind)\n    return Article.order(:id) if kind == \"articles\"\n    return Comment.order(:id) if kind == \"comments\"\n    Article.no_such_scope(kind)\n  end\nend\n"
+        );
+        let errs = errors(multi_model_tree(
+            &lock,
+            MULTI_MODEL_VIEW,
+            &[("app/controllers/articles_controller.rb", src.as_str())],
+        ));
+        assert!(
+            errs.iter().any(|e| e.contains("no_such_scope")),
+            "{label}: expected root error for no_such_scope, got {errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|e| e.contains("pagy")),
+            "{label}: expected no second pagy refusal, got {errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|e| e.contains("@records has no known type") || e.contains("@pagy has no known type")),
+            "{label}: expected @pagy and @records to stay typed, got {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn multi_model_relation_union_spinel_emit_is_valid() {
+    use roundhouse::project::{target_files, BuildTarget};
+    let lock = lock_version("43.8.8");
+
+    let cases = [
+        (
+            "offset_union",
+            "scope = if params[:kind] == \"comments\"\n      Comment.order(:id)\n    elsif params[:kind] == \"array\"\n      Article.order(:id).to_a\n    else\n      Article.order(:id)\n    end\n    @pagy, @records = pagy(scope, limit: 2)",
+        ),
+        (
+            "countless_union",
+            "scope = params[:kind] == \"comments\" ? Comment.order(:id) : Article.order(:id)\n    @pagy, @records = pagy(:countless, scope, limit: 2)",
+        ),
+    ];
+
+    for (label, body) in cases {
+        let (path, src) = articles_controller(body);
+        let mut app = ingest_app_from_tree(multi_model_tree(
+            &lock,
+            MULTI_MODEL_VIEW,
+            &[(path, src.as_str())],
+        ))
+        .expect("ingest");
+        let lower_diags = roundhouse::session::analyze_and_lower(&mut app);
+        let analysis_errs: Vec<_> = diagnose(&app)
+            .into_iter()
+            .chain(lower_diags)
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.message)
+            .collect();
+        assert!(analysis_errs.is_empty(), "{label} analysis errors: {analysis_errs:?}");
+
+        let (files_res, emit_diags) = roundhouse::emit::diagnostics::scope(|| {
+            target_files(&app, std::path::Path::new("."), BuildTarget::Spinel)
+        });
+        let files = files_res.expect("spinel target files");
+        let emit_errs: Vec<_> = emit_diags
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.message)
+            .collect();
+        assert!(emit_errs.is_empty(), "{label} spinel emit errors: {emit_errs:?}");
+
+        let mut checked_controller = false;
+        let mut checked_view = false;
+        let mut checked_pagy = false;
+        for (rel, content) in &files {
+            let is_target = rel == "runtime/action_controller/pagy.rb"
+                || rel == "app/controllers/articles_controller.rb"
+                || (rel.ends_with(".rb") && rel.contains("views") && rel.contains("articles"));
+            if !is_target {
+                continue;
+            }
+            if rel == "runtime/action_controller/pagy.rb" {
+                checked_pagy = true;
+            } else if rel == "app/controllers/articles_controller.rb" {
+                checked_controller = true;
+            } else {
+                checked_view = true;
+            }
+            let check = std::process::Command::new("ruby")
+                .args(["-c", "-e", content])
+                .output()
+                .expect("ruby -c");
+            assert!(
+                check.status.success(),
+                "{label}: emitted Spinel {rel} failed `ruby -c`:\n{}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+        }
+        assert!(checked_pagy, "{label}: missing runtime/action_controller/pagy.rb");
+        assert!(checked_controller, "{label}: missing app/controllers/articles_controller.rb");
+        assert!(checked_view, "{label}: missing emitted Spinel view for articles");
+    }
+}

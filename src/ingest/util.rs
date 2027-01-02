@@ -232,13 +232,21 @@ pub(super) fn find_all_classes_with_scope<'pr>(
 pub(super) fn primary_class_with_nesting<'pr>(
     node: &Node<'pr>,
 ) -> Option<(Vec<String>, Vec<String>, ruby_prism::ClassNode<'pr>)> {
-    let mut classes = find_all_classes_with_nesting(node).into_iter();
+    primary_class_with_lexical_nesting(node).map(|(scope, nesting, _, c)| (scope, nesting, c))
+}
+
+/// Like [`primary_class_with_nesting`], also reporting whether the class was
+/// hoisted out of a `class << self` body (`from_singleton == true`).
+pub(super) fn primary_class_with_lexical_nesting<'pr>(
+    node: &Node<'pr>,
+) -> Option<(Vec<String>, Vec<String>, bool, ruby_prism::ClassNode<'pr>)> {
+    let mut classes = find_all_classes_with_lexical_nesting(node).into_iter();
     let mut primary = classes.next()?;
-    while is_namespace_wrapper(&primary.2) {
-        let inside = primary.2.location();
+    while is_namespace_wrapper(&primary.3) {
+        let inside = primary.3.location();
         match classes.next() {
             Some(next)
-                if next.2.location().start_offset() < inside.end_offset() =>
+                if next.3.location().start_offset() < inside.end_offset() =>
             {
                 primary = next
             }
@@ -268,9 +276,20 @@ pub(super) fn is_namespace_wrapper(class: &ruby_prism::ClassNode<'_>) -> bool {
 pub(super) fn find_all_classes_with_nesting<'pr>(
     node: &Node<'pr>,
 ) -> Vec<(Vec<String>, Vec<String>, ruby_prism::ClassNode<'pr>)> {
+    find_all_classes_with_lexical_nesting(node)
+        .into_iter()
+        .map(|(scope, nesting, _, c)| (scope, nesting, c))
+        .collect()
+}
+
+/// Like [`find_all_classes_with_nesting`], also reporting whether each class
+/// was hoisted out of a `class << self` body (`from_singleton == true`).
+pub(super) fn find_all_classes_with_lexical_nesting<'pr>(
+    node: &Node<'pr>,
+) -> Vec<(Vec<String>, Vec<String>, bool, ruby_prism::ClassNode<'pr>)> {
     let mut out = Vec::new();
-    collect_classes(node, &[], &[], &mut |scope, nesting, c| {
-        out.push((scope.to_vec(), nesting.to_vec(), c));
+    collect_classes(node, &[], &[], false, &mut |scope, nesting, from_singleton, c| {
+        out.push((scope.to_vec(), nesting.to_vec(), from_singleton, c));
     });
     out
 }
@@ -280,10 +299,11 @@ fn push_nesting(inner: &[String], nesting: &[String]) -> Vec<String> {
     std::iter::once(inner.join("::")).chain(nesting.iter().cloned()).collect()
 }
 
-fn collect_classes<'pr, F: FnMut(&[String], &[String], ruby_prism::ClassNode<'pr>)>(
+fn collect_classes<'pr, F: FnMut(&[String], &[String], bool, ruby_prism::ClassNode<'pr>)>(
     node: &Node<'pr>,
     scope: &[String],
     nesting: &[String],
+    from_singleton: bool,
     out: &mut F,
 ) {
     if let Some(c) = node.as_class_node() {
@@ -299,33 +319,33 @@ fn collect_classes<'pr, F: FnMut(&[String], &[String], ruby_prism::ClassNode<'pr
         if let Some(name_path) = class_name_path(&c) {
             inner.extend(name_path);
         }
-        out(scope, nesting, c);
+        out(scope, nesting, from_singleton, c);
         if let Some(b) = body {
-            collect_classes(&b, &inner, &push_nesting(&inner, nesting), out);
+            collect_classes(&b, &inner, &push_nesting(&inner, nesting), from_singleton, out);
         }
         return;
     }
     if let Some(p) = node.as_program_node() {
-        collect_classes(&p.statements().as_node(), scope, nesting, out);
+        collect_classes(&p.statements().as_node(), scope, nesting, from_singleton, out);
         return;
     }
     if let Some(s) = node.as_statements_node() {
         for stmt in s.body().iter() {
-            collect_classes(&stmt, scope, nesting, out);
+            collect_classes(&stmt, scope, nesting, from_singleton, out);
         }
         return;
     }
     if let Some(body) = hoisted_singleton_body(node) {
-        collect_classes(&body, scope, nesting, out);
+        collect_classes(&body, scope, nesting, true, out);
         return;
     }
     if let Some(decl) = self_guarded_body(node, Some(scope)) {
-        collect_classes(&decl, scope, nesting, out);
+        collect_classes(&decl, scope, nesting, from_singleton, out);
         return;
     }
     if let Some(taken) = framework_defined_branch(node) {
         for stmt in &taken {
-            collect_classes(stmt, scope, nesting, out);
+            collect_classes(stmt, scope, nesting, from_singleton, out);
         }
         return;
     }
@@ -339,7 +359,7 @@ fn collect_classes<'pr, F: FnMut(&[String], &[String], ruby_prism::ClassNode<'pr
             inner.extend(name_path);
         }
         if let Some(body) = m.body() {
-            collect_classes(&body, &inner, &push_nesting(&inner, nesting), out);
+            collect_classes(&body, &inner, &push_nesting(&inner, nesting), from_singleton, out);
         }
     }
 }
@@ -383,7 +403,7 @@ pub(super) fn declared_inside(node: &Node<'_>, outer: &str) -> crate::det::HashS
             out.insert(full(&scope, path));
         }
     }
-    collect_modules(node, &[], &[], &mut |scope, nesting, module| {
+    collect_modules(node, &[], &[], false, &mut |scope, nesting, _, module| {
         if nesting.iter().any(|n| n == outer) && let Some(path) = module_name_path(&module) {
             out.insert(full(scope, path));
         }
@@ -396,11 +416,21 @@ pub(super) fn declared_inside(node: &Node<'_>, outer: &str) -> crate::det::HashS
 pub(super) fn find_all_modules_with_nesting<'pr>(
     node: &Node<'pr>,
 ) -> Vec<(Vec<String>, Vec<String>, ruby_prism::ModuleNode<'pr>)> {
-    let mut out = Vec::new();
-    collect_modules(node, &[], &[], &mut |scope, nesting, m| {
-        out.push((scope.to_vec(), nesting.to_vec(), m));
-    });
-    out.into_iter().filter(|(_, _, module)| module_has_direct_def(module)).collect()
+    find_all_modules_with_lexical_nesting(node)
+        .into_iter()
+        .map(|(scope, nesting, _, module)| (scope, nesting, module))
+        .collect()
+}
+
+/// Like [`find_all_modules_with_nesting`], also reporting whether each module
+/// was hoisted out of a `class << self` body (`from_singleton == true`).
+pub(super) fn find_all_modules_with_lexical_nesting<'pr>(
+    node: &Node<'pr>,
+) -> Vec<(Vec<String>, Vec<String>, bool, ruby_prism::ModuleNode<'pr>)> {
+    find_all_module_declarations_with_lexical_nesting(node)
+        .into_iter()
+        .filter(|(_, _, _, module)| module_has_direct_def(module))
+        .collect()
 }
 
 /// Every source module declaration, including effect-only reopenings that
@@ -408,17 +438,29 @@ pub(super) fn find_all_modules_with_nesting<'pr>(
 pub(super) fn find_all_module_declarations_with_scope<'pr>(
     node: &Node<'pr>,
 ) -> Vec<(Vec<String>, ruby_prism::ModuleNode<'pr>)> {
+    find_all_module_declarations_with_lexical_nesting(node)
+        .into_iter()
+        .map(|(scope, _, _, m)| (scope, m))
+        .collect()
+}
+
+/// Like [`find_all_module_declarations_with_scope`], also reporting each
+/// module's lexical nesting and whether it was hoisted out of `class << self`.
+pub(super) fn find_all_module_declarations_with_lexical_nesting<'pr>(
+    node: &Node<'pr>,
+) -> Vec<(Vec<String>, Vec<String>, bool, ruby_prism::ModuleNode<'pr>)> {
     let mut out = Vec::new();
-    collect_modules(node, &[], &[], &mut |scope, _, m| {
-        out.push((scope.to_vec(), m));
+    collect_modules(node, &[], &[], false, &mut |scope, nesting, from_singleton, m| {
+        out.push((scope.to_vec(), nesting.to_vec(), from_singleton, m));
     });
     out
 }
 
-fn collect_modules<'pr, F: FnMut(&[String], &[String], ruby_prism::ModuleNode<'pr>)>(
+fn collect_modules<'pr, F: FnMut(&[String], &[String], bool, ruby_prism::ModuleNode<'pr>)>(
     node: &Node<'pr>,
     scope: &[String],
     nesting: &[String],
+    from_singleton: bool,
     out: &mut F,
 ) {
     if let Some(m) = node.as_module_node() {
@@ -429,9 +471,9 @@ fn collect_modules<'pr, F: FnMut(&[String], &[String], ruby_prism::ModuleNode<'p
         if let Some(name_path) = module_name_path(&m) {
             inner.extend(name_path);
         }
-        out(scope, nesting, m);
+        out(scope, nesting, from_singleton, m);
         if let Some(b) = body {
-            collect_modules(&b, &inner, &push_nesting(&inner, nesting), out);
+            collect_modules(&b, &inner, &push_nesting(&inner, nesting), from_singleton, out);
         }
         return;
     }
@@ -442,26 +484,26 @@ fn collect_modules<'pr, F: FnMut(&[String], &[String], ruby_prism::ModuleNode<'p
             inner.extend(name_path);
         }
         if let Some(body) = c.body() {
-            collect_modules(&body, &inner, &push_nesting(&inner, nesting), out);
+            collect_modules(&body, &inner, &push_nesting(&inner, nesting), from_singleton, out);
         }
         return;
     }
     if let Some(p) = node.as_program_node() {
-        collect_modules(&p.statements().as_node(), scope, nesting, out);
+        collect_modules(&p.statements().as_node(), scope, nesting, from_singleton, out);
         return;
     }
     if let Some(s) = node.as_statements_node() {
         for stmt in s.body().iter() {
-            collect_modules(&stmt, scope, nesting, out);
+            collect_modules(&stmt, scope, nesting, from_singleton, out);
         }
         return;
     }
     if let Some(body) = hoisted_singleton_body(node) {
-        collect_modules(&body, scope, nesting, out);
+        collect_modules(&body, scope, nesting, true, out);
         return;
     }
     if let Some(decl) = self_guarded_body(node, Some(scope)) {
-        collect_modules(&decl, scope, nesting, out);
+        collect_modules(&decl, scope, nesting, from_singleton, out);
     }
 }
 
