@@ -249,10 +249,15 @@ module Paperclip
     def queued_for_write
       _queued.each do |style, data|
         name = @given_name.to_s
-        name = File.basename(name, ".*") + "." + _extension(style) unless style == "original"
+        # Not `_extension`: it asks `styles`, and a lambda there may be what is reading this.
+        name = File.basename(name, ".*") + "." + _formats[style].to_s unless style == "original"
         _waiting[style.to_sym] ||= Source.new(name, data, Paperclip.detect(name, data))
       end
       _waiting
+    end
+
+    def _formats
+      @formats ||= {}
     end
 
     def _waiting
@@ -359,6 +364,7 @@ module Paperclip
       (names.select { |name| name == "original" } + names.reject { |name| name == "original" }).each do |name|
         begin
           format = _extension(name)
+          _formats[name] = format
           _queued[name] = _thumbnail(_queued["original"], styles[name.to_sym].geometry.to_s, format)
           @converted = format if name == "original"
         rescue Errors::NotIdentifiedByImageMagickError => e

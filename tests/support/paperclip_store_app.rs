@@ -23,6 +23,15 @@ end
 "#,
         )
         .write(
+            "app/models/seal.rb",
+            r#"class Seal < ApplicationRecord
+  self.table_name = "stamps"
+  has_attached_file :file, path: ":rails_root/tmp/store_probe/seals/:style.:extension", styles: ->(file) { file.queued_for_write[:original] ? { small: "4x4>" } : {} }
+  validates_attachment_content_type :file, content_type: /\Aimage/
+end
+"#,
+        )
+        .write(
             "app/models/doc.rb",
             r#"class Doc < ApplicationRecord
   has_attached_file :file, path: ":rails_root/tmp/store_probe/:id/:style/:filename"
@@ -137,6 +146,7 @@ if ENV["PATH"].to_s.split(":").any? { |folder| File.executable?(folder + "/ident
   check "a geometry the record picks", (big = Stamp.new(name: "big"); big.file = Doc.upload("s.png", png); big.save!; File.binread(big.file.path(:small)).unpack("@16NN")), [4, 8]
   waits = Stamp.new(file: Doc.upload("s.png", png)).file.queued_for_write
   check "each style waits", [waits.keys.sort, waits[:small].read.unpack("@16NN"), File.extname(waits[:jpg].path), waits[:jpg].content_type], [[:crop, :jpg, :original, :small], [2, 4], ".jpg", "image/jpeg"]
+  check "styles that ask what waits", Seal.new(file: Doc.upload("s.png", png)).file.queued_for_write.keys.sort, [:original, :small]
   fake = Stamp.new(file: Doc.upload("s.png", "\x89PNG\r\n\x1A\n0000"))
   check "a picture that is none", [fake.valid?, fake.errors.to_a.uniq], [false, ["File Could not identify image size"]]
 end
