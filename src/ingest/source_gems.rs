@@ -485,6 +485,8 @@ fn required_files<V: Vfs + ?Sized>(
             at_boot.insert(rel.clone());
         }
         let text = vfs.read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        // Not as written: the other engine's arm (httpclient's `if defined? JRUBY_VERSION`) requires a file no tree runs.
+        let text = super::ruby_conditions::settled_for(&text, false).unwrap_or(text);
         // Not carried: on the Spinel tree its require raises LoadError, and a `rescue LoadError` takes the other file (addressable's IDNA picks pure.rb).
         if requires_native(&text, native) {
             seen.remove(&rel);
@@ -1480,6 +1482,31 @@ require \"#{dir}/gone\"
         let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["widgets".to_string()]).unwrap();
         let files: Vec<_> = gems[0].files.iter().map(|p| p.display().to_string()).collect();
         assert_eq!(files, vec!["lib/widgets/base.rb", "lib/widgets.rb"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_only_another_engine_requires_is_not_compiled() {
+        let root = std::env::temp_dir().join(format!("rh-source-gems-engine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |path: &str, text: &str| {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        };
+        write("app/.bundle/config", "---\nBUNDLE_PATH: \"vendor/bundle\"\n");
+        let gem = "app/vendor/bundle/ruby/3.4.0/gems/widgets-1.0";
+        write(
+            &format!("{gem}/lib/widgets.rb"),
+            "if defined? JRUBY_VERSION\n  require \"widgets/java\"\nelse\n  require \"widgets/plain\"\nend\nrequire \"widgets/old\" if RUBY_VERSION < \"2.0\"\nrequire \"widgets/unknown\" if Widgets::WIDE\n",
+        );
+        for file in ["java", "plain", "old", "unknown"] {
+            write(&format!("{gem}/lib/widgets/{file}.rb"), "module Widgets; end\n");
+        }
+        let lock = Lockfile::parse("GEM\n  remote: https://rubygems.org/\n  specs:\n    widgets (1.0)\n\nDEPENDENCIES\n  widgets\n");
+        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["widgets".to_string()]).unwrap();
+        let files: Vec<_> = gems[0].files.iter().map(|p| p.display().to_string()).collect();
+        assert_eq!(files, vec!["lib/widgets/plain.rb", "lib/widgets/unknown.rb", "lib/widgets.rb"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
