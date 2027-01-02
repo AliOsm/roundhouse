@@ -20861,6 +20861,11 @@ fn require_path_for_body_const(
     if joined == "ActiveSupport::Duration" {
         return Some("runtime/active_support_duration".to_string());
     }
+    if joined == "ActiveSupport::Duration::ISO8601Parser"
+        || joined.starts_with("ActiveSupport::Duration::ISO8601Parser::")
+    {
+        return Some("runtime/active_support_duration_iso8601".to_string());
+    }
     // Not lazily: mission_control-jobs reads `ActiveSupport::Logger.new(nil)` as its module loads.
     if joined == "ActiveSupport::Logger" {
         return Some("runtime/logger".to_string());

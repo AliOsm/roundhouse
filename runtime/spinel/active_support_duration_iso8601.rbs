@@ -1,0 +1,32 @@
+module ActiveSupport
+  class Duration
+    def self.parse: (untyped iso8601duration) -> Duration
+
+    class ISO8601Parser
+      class ParsingError < ArgumentError
+      end
+    end
+
+    class ISO8601Scanner
+      @str: String
+      @len: Integer
+      @pos: Integer
+      @sign: Integer
+      @mode: Symbol
+      @units: Array[Symbol]
+      @counts: Array[Integer | Float]
+
+      def self.parse_duration: (String str) -> Duration
+      def initialize: (String str) -> void
+      def run: () -> Duration
+      def parse_component: (bool is_time) -> void
+      def record_part: (Symbol unit, (Integer | Float) amount) -> void
+      def date_unit: (String designator) -> Symbol?
+      def time_unit: (String designator) -> Symbol?
+      def unit_seconds: (Symbol unit) -> Integer
+      def validate!: () -> void
+      def build_duration: () -> Duration
+      def parsing_error_message: (?String? reason) -> String
+    end
+  end
+end

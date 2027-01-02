@@ -41,6 +41,26 @@ module ActiveSupport
       @counts
     end
 
+    def self.from_iso8601_parts(total, units, counts)
+      new(total, units, counts)
+    end
+
+    def self.coerce_iso8601_input(value)
+      return value if value.is_a?(String)
+
+      label =
+        if value.nil?
+          "nil"
+        elsif value == true
+          "true"
+        elsif value == false
+          "false"
+        else
+          value.class.to_s
+        end
+      raise TypeError, "no implicit conversion of #{label} into String"
+    end
+
     def self.time_plus(time, other)
       other.is_a?(Duration) ? other.moved(time, 1) : time + other
     end
@@ -342,7 +362,7 @@ module ActiveSupport
         at = @units.index(unit)
         next if at.nil?
 
-        shown << (@counts[at] == 1 ? "1 #{unit.to_s.chop}" : "#{@counts[at]} #{unit}")
+        shown << (@counts[at] == 1 ? "#{@counts[at]} #{unit.to_s.chop}" : "#{@counts[at]} #{unit}")
       end
       return "#{@seconds} seconds" if shown.empty?
       return shown[0] if shown.length == 1

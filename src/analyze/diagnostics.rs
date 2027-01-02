@@ -2788,6 +2788,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(app.superclass_refusals.iter().cloned());
     cache_store_uses(app, &mut out);
     query_parser_uses(app, &mut out);
+    duration_iso8601_uses(app, &mut out);
     out.extend(app.current_attribute_refusals.iter().cloned());
     out.extend(app.gem_route_gaps.iter().cloned());
     out.extend(app.sitemap_gaps.iter().cloned());
@@ -2875,6 +2876,128 @@ fn query_parser_uses(app: &App, out: &mut Vec<Diagnostic>) {
         e.node.for_each_child(&mut |c| walk(c, out));
     }
     crate::lower::for_each_emit_body_ref(app, &mut |body| walk(body, out));
+}
+
+/// True when the app declares `name` as its own class/module, aligned with
+/// `ClassInfo::app_declared || ClassInfo::test_declared`.
+fn app_defines_class_named(app: &App, name: &str) -> bool {
+    app.library_classes.iter().any(|c| c.name.0.as_str() == name)
+        || app.models.iter().any(|m| m.name.0.as_str() == name)
+        || app.controllers.iter().any(|c| {
+            c.name.0.as_str() == name
+                || c.sibling_classes.iter().any(|s| s.name.as_str() == name)
+        })
+        || app.test_modules.iter().any(|m| {
+            m.inner_classes.iter().any(|c| c.name.0.as_str() == name)
+        })
+}
+
+/// `ActiveSupport::Duration::ISO8601Parser` is registered for its
+/// `ParsingError` exception only, and `ActiveSupport::Duration.parse` requires
+/// a single String argument on the class object (never an instance receiver).
+/// Enforce both across every emitted body (models, controllers, library/service
+/// classes, views).
+fn duration_iso8601_uses(app: &App, out: &mut Vec<Diagnostic>) {
+    const DURATION_NAME: &str = "ActiveSupport::Duration";
+    const PARSER_NAME: &str = "ActiveSupport::Duration::ISO8601Parser";
+    let parser_app_defined = app_defines_class_named(app, PARSER_NAME);
+    if !parser_app_defined {
+        for class in &app.library_classes {
+            if class.parent.as_ref().is_some_and(|p| p.0.as_str().trim_start_matches("::") == PARSER_NAME) {
+                let detail = format!("`{}` inherits {PARSER_NAME}, whose parser methods the runtime does not have", class.name.0.as_str());
+                out.push(Diagnostic::unsupported(class.parent_span, None, "superclass", detail));
+            }
+        }
+        for model in &app.models {
+            if model.parent.as_ref().is_some_and(|p| p.0.as_str().trim_start_matches("::") == PARSER_NAME) {
+                let detail = format!("`{}` inherits {PARSER_NAME}, whose parser methods the runtime does not have", model.name.0.as_str());
+                out.push(Diagnostic::unsupported(model.parent_span, None, "superclass", detail));
+            }
+        }
+        for sibling in app.controllers.iter().flat_map(|c| &c.sibling_classes) {
+            if sibling.parent.as_str().trim_start_matches("::") == PARSER_NAME {
+                let detail = format!("`{}` inherits {PARSER_NAME}, whose parser methods the runtime does not have", sibling.name.as_str());
+                out.push(Diagnostic::unsupported(sibling.parent_span, None, "superclass", detail));
+            }
+        }
+    }
+    let duration_id = ClassId(Symbol::from(DURATION_NAME));
+    let app_defines_class_parse = crate::analyze::source_class_method(app, &duration_id, "parse");
+    let app_defines_instance_parse = crate::analyze::source_instance_method(app, &duration_id, "parse");
+
+    fn is_const_duration(expr: &Expr) -> bool {
+        matches!(&*expr.node, ExprNode::Const { path }
+            if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["ActiveSupport", "Duration"]))
+    }
+    fn is_const_parser(expr: &Expr) -> bool {
+        matches!(&*expr.node, ExprNode::Const { path }
+            if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["ActiveSupport", "Duration", "ISO8601Parser"]))
+    }
+    fn is_numeric_duration_builder(expr: &Expr) -> bool {
+        matches!(
+            &*expr.node,
+            ExprNode::Send { recv: Some(num), method, args, block: None, .. }
+                if args.is_empty()
+                    && matches!(&num.ty, Some(Ty::Int | Ty::Float))
+                    && matches!(
+                        method.as_str(),
+                        "second" | "seconds" | "minute" | "minutes" | "hour" | "hours"
+                            | "day" | "days" | "week" | "weeks" | "fortnight" | "fortnights"
+                            | "month" | "months" | "year" | "years"
+                    )
+        )
+    }
+
+    fn walk(
+        e: &Expr,
+        parser_app_defined: bool,
+        app_defines_class_parse: bool,
+        app_defines_instance_parse: bool,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node {
+            if !parser_app_defined
+                && !matches!(method.as_str(), "===" | "==" | "name" | "to_s")
+                && (is_const_parser(recv)
+                    || matches!(&recv.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == PARSER_NAME))
+            {
+                out.push(Diagnostic::unsupported(
+                    e.span,
+                    None,
+                    format!("{PARSER_NAME}.{method}"),
+                    "the runtime has the class's ParsingError exception, not its parser methods",
+                ));
+            }
+            if method.as_str() == "parse" {
+                let is_duration_ty = matches!(&recv.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == DURATION_NAME);
+                let is_duration_class = is_const_duration(recv)
+                    || (is_duration_ty && recv.decisions & crate::expr::CLASS_OBJECT_VALUE != 0);
+                if is_duration_class {
+                    if !app_defines_class_parse && !super::body::send::duration_parse_args_valid(args) {
+                        out.push(Diagnostic::unsupported(
+                            e.span,
+                            None,
+                            "ActiveSupport::Duration.parse",
+                            "ActiveSupport::Duration.parse expects a single String argument",
+                        ));
+                    }
+                } else if (is_duration_ty || is_numeric_duration_builder(recv)) && !app_defines_instance_parse {
+                    out.push(Diagnostic::unsupported(
+                        e.span,
+                        None,
+                        "ActiveSupport::Duration#parse",
+                        "ActiveSupport::Duration.parse is a class method, not an instance method",
+                    ));
+                }
+            }
+        }
+        e.node.for_each_child(&mut |c| {
+            walk(c, parser_app_defined, app_defines_class_parse, app_defines_instance_parse, out)
+        });
+    }
+    crate::lower::for_each_emit_body_ref(app, &mut |body| {
+        walk(body, parser_app_defined, app_defines_class_parse, app_defines_instance_parse, out)
+    });
 }
 
 /// A test that names a member of a Ruby core or standard-library

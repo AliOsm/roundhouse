@@ -313,6 +313,8 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
      ActiveSupport::IsolatedExecutionState, ActiveSupport::Notifications,
      ActiveSupport::Notifications::Event, ActiveSupport::ConfigurationFile,
      ActiveSupport::OrderedOptions, ActiveSupport::Gzip,
+     ActiveSupport::Duration::ISO8601Parser,
+     ActiveSupport::Duration::ISO8601Parser::ParsingError,
      ActiveStorage::Attached::One, ActiveStorage::Attached::Many,
      ActiveStorage::Analyzer, ActiveStorage::Analyzer::NullAnalyzer,
      ActiveStorage::Transformers, ActiveStorage::Transformers::Transformer,

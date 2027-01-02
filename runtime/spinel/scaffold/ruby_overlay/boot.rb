@@ -111,6 +111,7 @@ require_relative "runtime/rails_cache"
 require_relative "runtime/rails_application_routes"
 require_relative "runtime/gem_middleware"
 require_relative "runtime/active_support_duration"
+require_relative "runtime/active_support_duration_iso8601"
 require_relative "runtime/active_support_time_parsing"
 require_relative "runtime/active_support_core_ext"
 # type_toolkit's `not_nil!` (Kernel / NilClass reopen, CRuby overlay only).

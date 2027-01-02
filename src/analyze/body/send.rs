@@ -3098,6 +3098,20 @@ impl<'a> BodyTyper<'a> {
                         };
                     }
                 }
+                if !instance_receiver
+                    && id.0.as_str() == "ActiveSupport::Duration"
+                    && method.as_str() == "parse"
+                    && !self.classes().get(id).is_some_and(|c| c.source_class_methods.contains(method))
+                {
+                    return if duration_parse_args_valid(call_args) {
+                        Ty::Class {
+                            id: ClassId(Symbol::from("ActiveSupport::Duration")),
+                            args: vec![].into(),
+                        }
+                    } else {
+                        unknown()
+                    };
+                }
                 if id.0.as_str() == "Date" {
                     if let Some(ty) = date_constructor(method, call_args) {
                         return ty;
@@ -3809,6 +3823,15 @@ impl<'a> BodyTyper<'a> {
                 // block universal `.new` so even aliased `k = Rack::QueryParser; k.new(...)`
                 // stays refused alongside `diagnostics::query_parser_uses`.
                 if method.as_str() == "new" && id.0.as_str() == "Rack::QueryParser" {
+                    return unknown();
+                }
+                // `ActiveSupport::Duration::ISO8601Parser` is registered for its
+                // `ParsingError` exception only; block universal `.new` unless
+                // the app declares its own class of that name.
+                if method.as_str() == "new"
+                    && id.0.as_str() == "ActiveSupport::Duration::ISO8601Parser"
+                    && !self.classes().get(id).is_some_and(|c| c.app_declared || c.test_declared)
+                {
                     return unknown();
                 }
                 if method.as_str() == "new" {
@@ -4998,6 +5021,36 @@ fn locator_only_class(args: &[crate::expr::Expr]) -> Option<ClassId> {
         }
     }
     None
+}
+
+pub(crate) fn duration_parse_args_valid(args: &[crate::expr::Expr]) -> bool {
+    let [arg] = args else {
+        return false;
+    };
+    if matches!(
+        &*arg.node,
+        ExprNode::KeywordSplat { .. } | ExprNode::Hash { kwargs: true, .. }
+    ) {
+        return false;
+    }
+    if !matches!(&*arg.node, ExprNode::Splat { .. })
+        && arg.decisions & crate::expr::CLASS_OBJECT_VALUE != 0
+    {
+        return false;
+    }
+    let ty = match (&*arg.node, arg.ty.as_ref()) {
+        (ExprNode::Splat { .. }, Some(Ty::Array { elem })) => Some(elem.as_ref()),
+        (ExprNode::Splat { .. }, _) => None,
+        (_, ty) => ty,
+    };
+    match ty {
+        None | Some(Ty::Var { .. } | Ty::Untyped | Ty::Str) => true,
+        Some(ty) if is_param_value(ty) => true,
+        Some(Ty::Union { variants }) => variants.iter().any(|v| {
+            matches!(v, Ty::Str | Ty::Var { .. } | Ty::Untyped) || is_param_value(v)
+        }),
+        Some(_) => false,
+    }
 }
 
 fn date_constructor(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {

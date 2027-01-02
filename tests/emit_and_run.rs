@@ -26324,6 +26324,10 @@ mod predicate_alias_narrowing;
 mod request_accepts_app;
 #[path = "emit_and_run/request_accepts.rs"]
 mod request_accepts;
+#[path = "support/duration_parse_app.rs"]
+mod duration_parse_app;
+#[path = "emit_and_run/duration_parse.rs"]
+mod duration_parse;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]

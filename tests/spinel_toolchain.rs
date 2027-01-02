@@ -2672,3 +2672,7 @@ mod predicate_alias_narrowing;
 mod request_accepts_app;
 #[path = "spinel_toolchain/request_accepts.rs"]
 mod request_accepts;
+#[path = "support/duration_parse_app.rs"]
+mod duration_parse_app;
+#[path = "spinel_toolchain/duration_parse.rs"]
+mod duration_parse;

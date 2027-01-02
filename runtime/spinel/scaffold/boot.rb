@@ -79,6 +79,7 @@ require_relative "runtime/importmap"
 # on every tree (the CRuby overlay swaps in its Time-reopen-augmented
 # sibling at the same path).
 require_relative "runtime/active_support_duration"
+require_relative "runtime/active_support_duration_iso8601"
 # Blank-predicate helper for receivers `src/lower/blank.rs` had no static
 # type to ground on. Before anything that can hold a `present?` site.
 require_relative "runtime/active_support_ext"

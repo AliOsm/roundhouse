@@ -233,6 +233,8 @@ pub(in crate::analyze) fn register_beside(classes: &mut HashMap<ClassId, ClassIn
     ];
     let mut class_side: Vec<(&str, Ty)> = units.iter().map(|u| (*u, duration_ty())).collect();
     // What `lower::duration` writes for `x + 1.day`.
+    // `ActiveSupport::Duration.parse` is validated in `send.rs` and
+    // `diagnostics.rs` (do not duplicate an unvalidated entry here).
     class_side.extend([("add", Ty::Untyped), ("sub", Ty::Untyped), ("after_time", time_ty()), ("before_time", time_ty())]);
     let int_or_float = || Ty::Union { variants: vec![Ty::Int, Ty::Float].into() };
     register_stdlib_class(classes, "ActiveSupport::Duration", &class_side, &[
@@ -1452,11 +1454,17 @@ pub(in crate::analyze) fn register_beside(classes: &mut HashMap<ClassId, ClassIn
         ("Rack::Utils::ParameterTypeError", "Rack::QueryParser::ParameterTypeError"),
         ("Rack::Utils::InvalidParameterError", "Rack::QueryParser::InvalidParameterError"),
         ("Rack::Utils::ParamsTooDeepError", "Rack::QueryParser::QueryLimitError"),
+        // ActiveSupport::Duration ISO 8601 parsing error.
+        ("ActiveSupport::Duration::ISO8601Parser::ParsingError", "ArgumentError"),
     ] {
         register_stdlib_class(classes, exc, &[], &exception_surface);
         classes.entry(ClassId(Symbol::from(exc))).or_default().parent =
             Some(ClassId(Symbol::from(parent)));
     }
+    // `ActiveSupport::Duration::ISO8601Parser` — pure enclosing class owning
+    // `ParsingError` (`# :nodoc:` internal parser surface in Rails is refused
+    // unless the app declares its own class of that name).
+    classes.entry(ClassId(Symbol::from("ActiveSupport::Duration::ISO8601Parser"))).or_default();
     // `Rack::QueryParser` — class owning Rack 3's query-parser error hierarchy.
     // Kept with `is_module = false` (a class in Rack) and `gem_boundary = false`
     // (avoiding the `via_undeclared` subclass escape hatch); constructing or

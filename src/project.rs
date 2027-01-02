@@ -13611,6 +13611,10 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActiveSupport::OrderedOptions",
     // A String gzipped and back (lucide-rails' icon bundle): the CRuby overlay's, and Spinel's on its zlib package.
     "ActiveSupport::Gzip",
+    // ISO 8601 duration parsing exception and its enclosing class
+    // (`runtime/spinel/active_support_duration_iso8601.rb`).
+    "ActiveSupport::Duration::ISO8601Parser",
+    "ActiveSupport::Duration::ISO8601Parser::ParsingError",
     // Exception classes and their newly exposed owners in
     // `runtime/ruby/active_storage.rb`. Registering a nested error also
     // resolves its enclosing namespace as a value, which needs the same
@@ -16103,6 +16107,9 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         let rbs = crate::runtime_files::read_to_string("runtime/spinel/active_support_duration.rbs")
             .map_err(|e| format!("read runtime/spinel/active_support_duration.rbs: {e}"))?;
         files.push(("sig/runtime/active_support_duration.rbs".to_string(), rbs));
+        let iso_rbs = crate::runtime_files::read_to_string("runtime/spinel/active_support_duration_iso8601.rbs")
+            .map_err(|e| format!("read runtime/spinel/active_support_duration_iso8601.rbs: {e}"))?;
+        files.push(("sig/runtime/active_support_duration_iso8601.rbs".to_string(), iso_rbs));
     }
 
     // CGI sidecar — the flat walk emits runtime/cgi_spinel.rb but only

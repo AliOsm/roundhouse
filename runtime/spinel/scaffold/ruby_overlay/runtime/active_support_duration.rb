@@ -35,6 +35,33 @@ module ActiveSupport
 
     def parts = @parts.dup
 
+    def self.from_iso8601_parts(total, units, counts)
+      parts = {}
+      units.each_with_index { |unit, i| parts[unit] = counts[i] }
+      new(total, parts)
+    end
+
+    def self.coerce_iso8601_input(value)
+      str = String.try_convert(value)
+      if str.nil?
+        label =
+          if value.nil?
+            "nil"
+          elsif value == true
+            "true"
+          elsif value == false
+            "false"
+          else
+            value.class.to_s
+          end
+        raise TypeError, "no implicit conversion of #{label} into String"
+      end
+      if !str.empty? && str.valid_encoding? && !str.encoding.ascii_compatible?
+        raise Encoding::CompatibilityError, "incompatible encoding regexp match (US-ASCII regexp with #{str.encoding} string)"
+      end
+      str
+    end
+
     # Rails' `Duration.build`: a length in seconds, told as the largest units it holds.
     def self.build(value)
       rest = value

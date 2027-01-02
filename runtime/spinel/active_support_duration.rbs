@@ -12,6 +12,8 @@ module ActiveSupport
     def initialize: ((Integer | Float) seconds, ?Array[Symbol]? units, ?Array[Integer | Float]? counts) -> void
     def units: () -> Array[Symbol]
     def counts: () -> Array[Integer | Float]
+    def self.from_iso8601_parts: ((Integer | Float) total, Array[Symbol] units, Array[Integer | Float] counts) -> Duration
+    def self.coerce_iso8601_input: (untyped value) -> String
     def self.time_plus: (Time time, untyped other) -> untyped
     def self.time_minus: (Time time, untyped other) -> untyped
     def self.after_time: (Time time, Duration duration) -> Time
