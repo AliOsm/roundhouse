@@ -2622,3 +2622,7 @@ mod data_factory_qualified_regex;
 mod controller_data_factory_contract;
 #[path = "spinel_toolchain/controller_data_factory.rs"]
 mod controller_data_factory;
+#[path = "support/predicate_alias_narrowing_app.rs"]
+mod predicate_alias_narrowing_app;
+#[path = "spinel_toolchain/predicate_alias_narrowing.rs"]
+mod predicate_alias_narrowing;
