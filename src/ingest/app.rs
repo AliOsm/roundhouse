@@ -853,6 +853,7 @@ fn owns_rack_call(source: &str, target: &str, start: u32) -> bool {
 
 pub fn ingest_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<App> {
     super::model::reset_deferred_state_machines();
+    super::define_method_loop::clear_prepared();
     // Front-end dispatch: a rack app with no config/routes.rb whose
     // app.rb subclasses Roda takes the Roda + Sequel walker (issue
     // #67); everything else is a Rails-convention tree.
@@ -943,6 +944,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     super::sources::reset();
     super::library_class::reset_conditional_constants();
     super::each_validator::reset();
+    super::define_method_loop::clear_prepared();
     let _source_root = super::sources::set_root(dir);
     let _frameworks = super::util::loading_frameworks(
         vfs.read_to_string(&dir.join("config/application.rb"))
