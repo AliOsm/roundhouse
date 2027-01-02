@@ -919,6 +919,10 @@ mod job_rest_params;
 mod regexp_constants;
 #[path = "emit_and_run/upsert.rs"]
 mod upsert;
+#[path = "support/inherited_action_app.rs"]
+mod inherited_action_app;
+#[path = "emit_and_run/inherited_action.rs"]
+mod inherited_action;
 #[path = "support/partial_prefixes_app.rs"]
 mod partial_prefixes_app;
 #[path = "emit_and_run/partial_prefixes.rs"]

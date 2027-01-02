@@ -2141,6 +2141,10 @@ mod find_a_list_app;
 mod find_a_list;
 #[path = "spinel_toolchain/bare_render.rs"]
 mod bare_render;
+#[path = "support/inherited_action_app.rs"]
+mod inherited_action_app;
+#[path = "spinel_toolchain/inherited_action.rs"]
+mod inherited_action;
 #[path = "support/partial_prefixes_app.rs"]
 mod partial_prefixes_app;
 #[path = "spinel_toolchain/partial_prefixes.rs"]

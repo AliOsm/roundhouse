@@ -2497,10 +2497,22 @@ fn add_format_kwarg(args: &[Expr], fmt: &str, span: Span) -> Vec<Expr> {
 /// action with both a jbuilder and a `.turbo_stream.erb` template gets
 /// both. Empty means html only.
 pub fn synthesize_implicit_render(body: &Expr, action_name: &str, variants: &[&str]) -> Expr {
-    synthesize_implicit_render_with_html(body, action_name, variants, true, true, false, false)
+    synthesize_implicit_render_with_html(body, action_name, variants, Templates::Own, true, false, false)
 }
 
-/// `html_template_exists = false` makes the HTML fallback `head
+/// Where an action's template is: the controller that defines the action has one in some format, only a controller that
+/// inherits it has (`HAS_TEMPLATE` asks which at run time), or none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Templates {
+    None,
+    Subclass,
+    Own,
+}
+
+/// The method each such controller answers whether it has the template with (`subclass_template_hooks`).
+pub const HAS_TEMPLATE: &str = "__has_template_";
+
+/// `Templates::None` makes the HTML fallback `head
 /// :no_content` instead of a render that would resolve to nothing.
 ///
 /// Rails' `default_render` raises `MissingTemplate` only for an EXPLICIT
@@ -2519,7 +2531,7 @@ pub fn synthesize_implicit_render_with_html(
     body: &Expr,
     action_name: &str,
     variants: &[&str],
-    html_template_exists: bool,
+    templates: Templates,
     html_exists: bool,
     negotiate: bool,
     may_have_responded: bool,
@@ -2528,7 +2540,7 @@ pub fn synthesize_implicit_render_with_html(
         body,
         action_name,
         variants,
-        html_template_exists,
+        templates,
         html_exists,
         negotiate,
         may_have_responded,
@@ -2542,7 +2554,7 @@ pub fn synthesize_guarded_implicit_render(
     body: &Expr,
     action_name: &str,
     variants: &[&str],
-    html_template_exists: bool,
+    templates: Templates,
     html_exists: bool,
     negotiate: bool,
 ) -> Expr {
@@ -2550,7 +2562,7 @@ pub fn synthesize_guarded_implicit_render(
         body,
         action_name,
         variants,
-        html_template_exists,
+        templates,
         html_exists,
         negotiate,
         true,
@@ -2561,7 +2573,7 @@ fn synthesize_implicit_render_inner(
     body: &Expr,
     action_name: &str,
     variants: &[&str],
-    html_template_exists: bool,
+    templates: Templates,
     html_exists: bool,
     negotiate: bool,
     always_guard: bool,
@@ -2569,7 +2581,7 @@ fn synthesize_implicit_render_inner(
     if returns_early(body) && returns_inside_ensure(body) {
         let span = body.span;
         let terminal = implicit_terminal(
-            action_name, span, variants, html_template_exists, html_exists, negotiate,
+            action_name, span, variants, templates, html_exists, negotiate,
         );
         let raised_sym = Symbol::from("__rh_action_raised");
         let raised_var = || {
@@ -2629,7 +2641,7 @@ fn synthesize_implicit_render_inner(
     }
     let routed;
     let body = if returns_early(body) {
-        let terminal = implicit_terminal(action_name, body.span, variants, html_template_exists, html_exists, negotiate);
+        let terminal = implicit_terminal(action_name, body.span, variants, templates, html_exists, negotiate);
         routed = render_before_returns(body, &performed_guard(body.span, terminal));
         &routed
     } else {
@@ -2639,7 +2651,7 @@ fn synthesize_implicit_render_inner(
         return body.clone();
     }
     let terminal = implicit_terminal(
-        action_name, body.span, variants, html_template_exists, html_exists, negotiate,
+        action_name, body.span, variants, templates, html_exists, negotiate,
     );
     // A body with SOME response terminal that isn't guaranteed at top
     // level (a render inside begin/rescue, or behind a condition the
@@ -2676,12 +2688,32 @@ fn implicit_terminal(
     action_name: &str,
     span: Span,
     variants: &[&str],
-    any_template_exists: bool,
+    templates: Templates,
     html_exists: bool,
     negotiate: bool,
 ) -> Expr {
+    if templates == Templates::Subclass {
+        // Not the render alone: a controller with no template of its own answers 204, as Rails does.
+        return Expr::new(
+            span,
+            ExprNode::If {
+                cond: Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(Expr::new(span, ExprNode::SelfRef)),
+                        method: Symbol::from(format!("{HAS_TEMPLATE}{action_name}")),
+                        args: Vec::new(),
+                        block: None,
+                        parenthesized: false,
+                    },
+                ),
+                then_branch: implicit_terminal(action_name, span, variants, Templates::Own, html_exists, negotiate),
+                else_branch: head_no_content(span),
+            },
+        );
+    }
     if !negotiate {
-        let mut terminal = html_fallback(action_name, span, variants, any_template_exists, html_exists);
+        let mut terminal = html_fallback(action_name, span, variants, templates == Templates::Own, html_exists);
         for fmt in variants.iter().rev() {
             let branch = mark_render_format(&render_symbol_send(action_name, span), fmt);
             terminal = Expr::new(
@@ -2821,12 +2853,12 @@ pub fn synthesize_deferred_implicit_render(
     body: &Expr,
     action_name: &str,
     variants: &[&str],
-    html_template_exists: bool,
+    templates: Templates,
     html_exists: bool,
     negotiate: bool,
 ) -> Expr {
     match implicit_render_statement(
-        body, action_name, variants, html_template_exists, html_exists, negotiate,
+        body, action_name, variants, templates, html_exists, negotiate,
     ) {
         Some(tail) => append_statement(body, tail),
         None => body.clone(),
@@ -2837,7 +2869,7 @@ pub fn implicit_render_statement(
     body: &Expr,
     action_name: &str,
     variants: &[&str],
-    html_template_exists: bool,
+    templates: Templates,
     html_exists: bool,
     negotiate: bool,
 ) -> Option<Expr> {
@@ -2845,7 +2877,7 @@ pub fn implicit_render_statement(
         return None;
     }
     let terminal = implicit_terminal(
-        action_name, body.span, variants, html_template_exists, html_exists, negotiate,
+        action_name, body.span, variants, templates, html_exists, negotiate,
     );
     Some(Expr::new(
         body.span,
