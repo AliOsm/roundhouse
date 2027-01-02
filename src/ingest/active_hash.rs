@@ -1159,7 +1159,7 @@ fn psych_value(value: &str, file: &str) -> Option<String> {
     let quoted =
         file.matches(&format!("\"{value}\"")).count() + file.matches(&format!("'{value}'")).count();
     if quoted > 0 {
-        return (quoted == file.matches(value).count()).then(|| ruby_text(value));
+        return (!written_plain(value, file)).then(|| ruby_text(value));
     }
     if let Some(name) = value.strip_prefix(':') {
         return is_field(name).then(|| value.to_string());
@@ -1182,6 +1182,21 @@ fn psych_value(value: &str, file: &str) -> Option<String> {
         date(month)?,
         date(day)?
     ))
+}
+
+/// Whether `value` stands somewhere in the file as a scalar without quotes.
+// Not anywhere its letters do: `No` is in `Note` too.
+fn written_plain(value: &str, file: &str) -> bool {
+    file.match_indices(value).any(|(at, _)| {
+        let before = file[..at].trim_end_matches([' ', '\t']);
+        // An anchor or a tag may stand ahead of it.
+        let word = before.rsplit(char::is_whitespace).next().unwrap_or_default();
+        let opens = before.is_empty()
+            || before.ends_with(['\n', ':', '-', '?', '[', '{', ','])
+            || word.starts_with(['&', '!']);
+        let after = file[at + value.len()..].trim_start_matches([' ', '\t']);
+        opens && (after.is_empty() || after.starts_with(['\n', '\r', '#', ':', ',', ']', '}']))
+    })
 }
 
 fn psych_reads(text: &str) -> bool {
