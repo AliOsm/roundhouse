@@ -76,6 +76,12 @@ const RESPELLED: &[(&str, &[(&str, &str)])] = &[
             "if left.respond_to?(right.method_name)\n          return left.send(right.method_name)\n        else\n          return nil\n        end",
             "return left.blank? if right.method_name == :blank?\n        return left.respond_to?(:empty?) ? left.empty? : nil\n\n\n",
         ),
+        ("value.send(method_name)", "(method_name == :blank? ? value.blank? : value.empty?)"),
+        // The names Liquid's own operators give: a call by any name would keep every method of every class.
+        (
+            "left.send(operation, right)",
+            "(case operation when :< then left < right when :> then left > right when :<= then left <= right when :>= then left >= right else raise(NotImplementedError, \"a Liquid operator registered by a method's name is not supported: #{operation}; register a lambda\") end)",
+        ),
     ]),
     // The caller's line is not known to a compiled program; the warning is given without it.
     ("liquid/deprecations.rb", &[
@@ -97,12 +103,8 @@ const RESPELLED: &[(&str, &[(&str, &str)])] = &[
             "\n\n\n\n\n\n\n",
         ),
     ]),
-    // Spinel refuses a `send` of a built name, and a `to_enum` of another method with arguments, in a tree that keeps them.
-    ("chunky_png/chunk.rb", &[
-        ("ChunkyPNG::Canvas.send(decode_method_name, c)", "case bit_depth when 16 then ChunkyPNG::Canvas.send(:decode_png_resample_16bit_value, c) when 8 then ChunkyPNG::Canvas.send(:decode_png_resample_8bit_value, c) when 4 then ChunkyPNG::Canvas.send(:decode_png_resample_4bit_value, c) when 2 then ChunkyPNG::Canvas.send(:decode_png_resample_2bit_value, c) when 1 then ChunkyPNG::Canvas.send(:decode_png_resample_1bit_value, c) else raise(NoMethodError, \"undefined method 'decode_png_resample_#{bit_depth}bit_value' for class ChunkyPNG::Canvas\") end"),
-        ("ChunkyPNG::Canvas.send(:\"decode_png_resample_#{bit_depth}bit_value\", content.unpack(\"n\")[0])", "case bit_depth when 16 then ChunkyPNG::Canvas.send(:decode_png_resample_16bit_value, content.unpack(\"n\")[0]) when 8 then ChunkyPNG::Canvas.send(:decode_png_resample_8bit_value, content.unpack(\"n\")[0]) when 4 then ChunkyPNG::Canvas.send(:decode_png_resample_4bit_value, content.unpack(\"n\")[0]) when 2 then ChunkyPNG::Canvas.send(:decode_png_resample_2bit_value, content.unpack(\"n\")[0]) when 1 then ChunkyPNG::Canvas.send(:decode_png_resample_1bit_value, content.unpack(\"n\")[0]) else raise(NoMethodError, \"undefined method 'decode_png_resample_#{bit_depth}bit_value' for class ChunkyPNG::Canvas\") end"),
-    ]),
-    ("chunky_png/vector.rb", &[("to_enum(:each_edge, close)", "Enumerator.new { |y| each_edge(close) { |a, b| y.yield(a, b) } }")]),
+    // `lookup_command?` has let through COMMAND_METHODS alone, which the call's reader cannot see: by any name, it would keep every method of every class.
+    ("liquid/variable_lookup.rb", &[("object.send(key)", "(case key when \"size\" then object.size when \"first\" then object.first else object.last end)")]),
     // matz/spinel#22085: a bare `include?(M)` is refused beside a class with an `include?` of its own. Delete once the pin has it.
     ("liquid/drop.rb", &[("if include?(Enumerable)", "if ancestors.include?(Enumerable)")]),
     // The bounds of a 64-bit Integer, written without the one past them that Spinel's has not.

@@ -118,8 +118,9 @@ impl<'pr> Visit<'pr> for Passed {
 }
 
 fn text(modules: &[String]) -> String {
+    // Not `part.send` in the strainer: on a receiver of no known class it is a call of every gem's methods.
     let class = |name: &str, module: &str, others: &str| {
-        format!("  class {name} < StrainerTemplate\n    include StandardFilters\n{others}    NAMES = {module}.public_instance_methods.map(&:to_s)\n    def names = NAMES\n  end\n\n")
+        format!("  class {name} < StrainerTemplate\n    include StandardFilters\n{others}    NAMES = {module}.public_instance_methods.map(&:to_s)\n    def names = NAMES\n    def rh_call(method, *args) = send(method, *args)\n  end\n\n")
     };
     let mut classes = class("StandardStrainer", "StandardFilters", "");
     let mut whens = String::from("      when \"Liquid::StandardFilters\" then StandardStrainer.new(context)\n");
@@ -159,7 +160,7 @@ module Liquid
     def invoke(method, *args)
       part = @parts.find {{ |candidate| candidate.invokable?(method) }}
       if part
-        part.send(method, *args)
+        part.rh_call(method, *args)
       elsif @context.strict_filters
         raise Liquid::UndefinedFilter, "undefined filter #{{method}}"
       else
