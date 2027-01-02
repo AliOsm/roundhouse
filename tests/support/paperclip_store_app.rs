@@ -26,7 +26,7 @@ end
             "app/models/seal.rb",
             r#"class Seal < ApplicationRecord
   self.table_name = "stamps"
-  has_attached_file :file, path: ":rails_root/tmp/store_probe/seals/:style.:extension", styles: ->(file) { file.queued_for_write[:original] ? { small: "4x4>" } : {} }
+  has_attached_file :file, storage: :filesystem, path: ":rails_root/tmp/store_probe/seals/:style.:extension", styles: ->(file) { file.queued_for_write[:original] ? { small: "4x4>" } : {} }
   validates_attachment_content_type :file, content_type: /\Aimage/
 end
 "#,
