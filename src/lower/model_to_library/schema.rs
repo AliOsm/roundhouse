@@ -4812,10 +4812,24 @@ fn synth_initialize(
                     parenthesized: false,
                 },
             ));
-            if overrides_default(model, col, has_default, cruby_target) && json_assign_is_none {
-                // A boolean's writer knows every text Rails reads as false, which the cast here does not.
-                let boolean = matches!(col.col_type, crate::schema::ColumnType::Boolean);
-                let given_expr = if (cruby_target || (boolean && runtime_relation == super::RuntimeRelation::Present))
+            // The Ruby family's writer of a number or a boolean casts as Rails does: nil and an empty text are nil, "off"
+            // is false. The cast here knows neither, nor does the default above give way to a nil.
+            let cast_by_writer = runtime_relation == super::RuntimeRelation::Present
+                && matches!(
+                    col.col_type,
+                    crate::schema::ColumnType::Integer
+                        | crate::schema::ColumnType::BigInt
+                        | crate::schema::ColumnType::Float
+                        | crate::schema::ColumnType::Decimal { .. }
+                        | crate::schema::ColumnType::Boolean
+                )
+                && !col.primary_key
+                && col.in_database.is_none()
+                && !col.array
+                && !col.array_stored
+                && !model.enums.contains_key(&col.name);
+            if overrides_default(model, col, has_default, cruby_target || cast_by_writer) && json_assign_is_none {
+                let given_expr = if (cruby_target || cast_by_writer)
                     && !col.primary_key
                     && col.in_database.is_none()
                     // A String column's writer stores what it is given: `Tag.new(name: 999)` holds "999" on Rails.
