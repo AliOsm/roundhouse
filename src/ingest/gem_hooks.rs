@@ -86,8 +86,26 @@ const RESPELLED: &[(&str, &[(&str, &str)])] = &[
         ("singleton_class.send(:attr_accessor, :cache_classes)", "class << self; attr_accessor :cache_classes; end"),
         ("StringScanner.instance_methods.include?(:scan_byte)", "false"),
     ]),
+    // matz/spinel#22070: a computed `send` in the same class is refused over this method's declared Integer. Delete once the pin has it.
+    ("chunky_png/canvas.rb", &[
+        (
+            "assert_y!(y) && assert_width!(vector.length)",
+            "assert_y!(y) && (width == vector.length || raise(ChunkyPNG::ExpectationFailed, \"The length of the vector (#{vector.length}) does not match the canvas width (#{width})!\"))",
+        ),
+        (
+            "    def assert_width!(vector_length)\n      if width != vector_length\n        raise ChunkyPNG::ExpectationFailed,\n          \"The length of the vector (#{vector_length}) does not match the canvas width (#{width})!\"\n      end\n      true\n    end\n",
+            "\n\n\n\n\n\n\n",
+        ),
+    ]),
+    // matz/spinel#22085: a bare `include?(M)` is refused beside a class with an `include?` of its own. Delete once the pin has it.
+    ("liquid/drop.rb", &[("if include?(Enumerable)", "if ancestors.include?(Enumerable)")]),
     // The bounds of a 64-bit Integer, written without the one past them that Spinel's has not.
-    ("liquid/standardfilters.rb", &[("-(1 << 63)", "-9223372036854775807 - 1"), ("(1 << 63) - 1", "9223372036854775807")]),
+    // matz/spinel#22086: `input_str[0...l]` is read as what `Dir[]` gives too. Delete that line once the pin has it.
+    ("liquid/standardfilters.rb", &[
+        ("input_str[0...l].concat(", "input_str.slice(0, l).concat("),
+        ("-(1 << 63)", "-9223372036854775807 - 1"),
+        ("(1 << 63) - 1", "9223372036854775807"),
+    ]),
     // Whose `to_s` a Hash's class answers: Ruby's for the two classes an app's hashes are of.
     ("liquid/utils.rb", &[
         ("obj.class.instance_method(:to_s) == HASH_TO_S_METHOD", "[\"Hash\", \"ActiveSupport::HashWithIndifferentAccess\"].include?(obj.class.name)"),
