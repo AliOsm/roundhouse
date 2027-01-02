@@ -24,6 +24,7 @@ pub(super) fn add(app: &mut App) {
         || app.view_visible_controller_methods.contains(&fields_sym);
     let (named, object_only) = named_partials(app, app_defines_fields);
     let indexed = indexed_partials(app, &named);
+    let read = read_names(app);
     let mut added: Vec<(String, Symbol)> = Vec::new();
     let mut object_partials: crate::det::HashSet<(String, Symbol)> =
         named.iter().cloned().collect();
@@ -31,7 +32,7 @@ pub(super) fn add(app: &mut App) {
         let own_dir = view.name.as_str().rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
         let mut found = Vec::new();
         let mut seeded = Vec::new();
-        let scope = Scope { own_dir: &own_dir, named: &named, object_only: &object_only, indexed: &indexed, app_defines_fields };
+        let scope = Scope { own_dir: &own_dir, named: &named, object_only: &object_only, indexed: &indexed, read: &read, app_defines_fields };
         scopes(&mut view.body, &scope, &mut found, &mut seeded);
         for (path, local) in found {
             added.push((partial_name(&path, &own_dir), local));
@@ -61,7 +62,7 @@ pub(super) fn add(app: &mut App) {
                 let own_dir = view.name.as_str().rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
                 let mut found = Vec::new();
                 let mut seeded = Vec::new();
-                let scope = Scope { own_dir: &own_dir, named: &named, object_only: &object_only, indexed: &indexed, app_defines_fields };
+                let scope = Scope { own_dir: &own_dir, named: &named, object_only: &object_only, indexed: &indexed, read: &read, app_defines_fields };
                 renders(&mut view.body, &local, None, &scope, RenderOrigin::ForwardedPartial, &mut found, &mut seeded);
                 for (path, injected) in found {
                     added.push((partial_name(&path, &own_dir), injected));
@@ -102,6 +103,8 @@ struct Scope<'a> {
     object_only: &'a [String],
     /// Those of them that read its `index`, or hand it on to one that does.
     indexed: &'a [String],
+    /// The names each partial without a locals signature reads.
+    read: &'a crate::det::HashMap<String, crate::det::HashSet<Symbol>>,
     /// True when the app defines its own `fields` helper (excluding bare `fields` from Rails form-builder handling).
     app_defines_fields: bool,
 }
@@ -194,6 +197,31 @@ fn reads(e: &Expr, name: &Symbol) -> bool {
         ExprNode::Send { recv: None, method, args, block: None, .. } => args.is_empty() && method == name,
         _ => false,
     }
+}
+
+/// What each partial reads by name, over its formats. Not one that declares its locals, nor one that may read any
+/// through `local_assigns` or `binding`.
+fn read_names(app: &App) -> crate::det::HashMap<String, crate::det::HashSet<Symbol>> {
+    fn names(e: &Expr, out: &mut crate::det::HashSet<Symbol>) {
+        match &*e.node {
+            ExprNode::Var { name, .. } => _ = out.insert(name.clone()),
+            ExprNode::Send { recv: None, method, .. } => _ = out.insert(method.clone()),
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| names(c, out));
+    }
+    let mut read: crate::det::HashMap<String, crate::det::HashSet<Symbol>> = crate::det::HashMap::default();
+    let mut any: Vec<String> = Vec::new();
+    for view in &app.views {
+        let name = view.name.as_str().to_string();
+        let own = read.entry(name.clone()).or_default();
+        names(&view.body, own);
+        if view.strict_locals.is_some() || ["local_assigns", "binding"].iter().any(|n| own.contains(&Symbol::from(*n))) {
+            any.push(name);
+        }
+    }
+    read.retain(|name, _| !any.contains(name));
+    read
 }
 
 /// `local_assigns[:f]`, or a method of it given the name.
@@ -594,6 +622,12 @@ fn renders(
     }) else {
         return;
     };
+    // Not handed on to a partial that never reads it: lowered as a form's, it would ask the record another render has not.
+    let unread = path.as_ref().and_then(|p| scope.read.get(&partial_name(p, scope.own_dir))).is_some_and(|read| !read.contains(&form_local));
+    if unread {
+        locals.retain(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if *value == form_local));
+        return;
+    }
     let with_names = path.as_ref().is_some_and(|p| scope.named.contains(&(partial_name(p, scope.own_dir), form_local.clone())));
     if (origin == RenderOrigin::FieldsFor && !with_names)
         || path.as_ref().is_some_and(|p| scope.object_only.contains(&partial_name(p, scope.own_dir)))
