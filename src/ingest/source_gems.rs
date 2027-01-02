@@ -1508,7 +1508,7 @@ require \"#{dir}/gone\"
             write(&format!("{gem}/lib/widgets/{file}.rb"), "module Widgets; end\n");
         }
         let lock = Lockfile::parse("GEM\n  remote: https://rubygems.org/\n  specs:\n    widgets (1.0)\n\nDEPENDENCIES\n  widgets\n");
-        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["widgets".to_string()]).unwrap();
+        let gems = resolve(&crate::vfs::FsVfs::new(), &root.join("app"), Some(&lock), &["widgets".to_string()], false).unwrap();
         let files: Vec<_> = gems[0].files.iter().map(|p| p.display().to_string()).collect();
         assert_eq!(files, vec!["lib/widgets/plain.rb", "lib/widgets/unknown.rb", "lib/widgets.rb"]);
         let _ = std::fs::remove_dir_all(&root);
