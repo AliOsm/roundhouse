@@ -1192,7 +1192,7 @@ fn written_plain(value: &str, file: &str) -> bool {
         // An anchor or a tag may stand ahead of it.
         let word = before.rsplit(char::is_whitespace).next().unwrap_or_default();
         let opens = before.is_empty()
-            || before.ends_with(['\n', ':', '-', '?', '[', '{', ','])
+            || before.ends_with(['\n', '\r', ':', '-', '?', '[', '{', ','])
             || word.starts_with(['&', '!']);
         let after = file[at + value.len()..].trim_start_matches([' ', '\t']);
         opens && (after.is_empty() || after.starts_with(['\n', '\r', '#', ':', ',', ']', '}']))
@@ -1884,5 +1884,20 @@ impl<'pr> Visit<'pr> for Sets<'_> {
             );
         ruby_prism::visit_call_node(self, node);
         self.validating = outer;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::written_plain;
+
+    /// Psych 5 reads the second `No` as false and the first as text.
+    #[test]
+    fn a_value_is_found_unquoted_after_any_line_break() {
+        for end in ["\n", "\r\n", "\r"] {
+            let file = ["- id: 1", "  sign: \"No\"", "  note: Note", "- id: 2", "  sign:", "    No", ""].join(end);
+            assert!(written_plain("No", &file), "{file:?}");
+            assert!(!written_plain("No", &file.replace("    No", "    \"No\"")), "{file:?}");
+        }
     }
 }
