@@ -1314,7 +1314,7 @@ fn data_method_statement(stmt: &Node<'_>) -> bool {
 
 pub(super) fn data_literal(value: &Expr) -> bool {
     match &*value.node {
-        ExprNode::Lit { value } => !matches!(value, Literal::Regex { .. }),
+        ExprNode::Lit { .. } => true,
         ExprNode::Array { elements, .. } => elements.iter().all(data_literal),
         ExprNode::Hash { entries, .. } => entries.iter().all(|(key, value)| data_literal(key) && data_literal(value)),
         // `"this side up".freeze`: a literal's own `freeze` answers the literal.

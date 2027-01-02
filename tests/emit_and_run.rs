@@ -1510,6 +1510,8 @@ mod respond_to_fold;
 mod attribute_api_boolean_cast;
 #[path = "emit_and_run/hash_fetch_one_arg.rs"]
 mod hash_fetch_one_arg;
+#[path = "support/data_factory_qualified_regex_app.rs"]
+mod data_factory_qualified_regex_app;
 #[path = "emit_and_run/data_factory_qualified_constant.rs"]
 mod data_factory_qualified_constant;
 #[path = "emit_and_run/numericality_unknown_option.rs"]
