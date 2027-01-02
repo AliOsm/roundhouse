@@ -9906,30 +9906,13 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                 let Some((to, from)) = alias_symbols(call) else {
                     let mut call = call.clone();
                     // Not left to `delegate`'s own check: it compares places in one file, and the hook's is the concern's.
-                    if let Some(at) = include_at(module)
-                        && let crate::expr::ExprNode::Send { method, args, .. } = &mut *call.node
-                        && method.as_str() == "delegate"
-                    {
-                        let symbol = |arg: &crate::expr::Expr| match &*arg.node {
-                            crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.clone()),
-                            _ => None,
-                        };
-                        let prefixed = args.iter().any(|arg| {
-                            matches!(&*arg.node, crate::expr::ExprNode::Hash { entries, .. }
-                                if entries.iter().any(|(key, _)| symbol(key).is_some_and(|k| k.as_str() == "prefix")))
-                        });
-                        if !prefixed {
-                            args.retain(|arg| {
-                                symbol(arg).is_none_or(|name| {
-                                    !controller.body[at..].iter().any(|item| {
-                                        matches!(item, ControllerBodyItem::Action { action, .. } if action.name == name)
-                                    })
-                                })
-                            });
-                            if !args.iter().any(|arg| symbol(arg).is_some()) {
-                                continue;
-                            }
-                        }
+                    let below = include_at(module).map_or(&[][..], |at| &controller.body[at..]).iter().filter_map(|item| match item {
+                        ControllerBodyItem::Action { action, .. } => Some(&action.name),
+                        _ => None,
+                    });
+                    let later = hooks[ran + 1..].iter().flat_map(|hook| hook_methods.get(hook).into_iter().flatten()).map(|def| &def.name);
+                    if !below.chain(later).all(|name| super::delegate::declarations::drop_forwarder(&mut call, name)) {
+                        continue;
                     }
                     methods.push(ControllerBodyItem::Unknown { expr: call, leading_comments: Vec::new(), leading_blank_line: false });
                     continue;

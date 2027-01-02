@@ -85,3 +85,28 @@ fn a_controllers_def_wins_over_an_included_delegate_only_from_below() {
             .assert_passes();
     }
 }
+
+/// Two concerns' hooks run in the order of their `include`s, and a prefixed forwarder goes by the name it defines.
+#[test]
+fn the_later_hooks_method_wins_and_a_prefixed_delegate_gives_way_to_its_own_name() {
+    let printing = |options: &str| {
+        format!("module CardPrinting\n  extend ActiveSupport::Concern\n\n  included do\n    delegate :label, to: :printer{options}\n  end\nend\n")
+    };
+    let own = "module OwnLabel\n  extend ActiveSupport::Concern\n\n  included do\n    def label(size = 3)\n      \"own \" + size.to_s\n    end\n  end\nend\n";
+    let rest = "  delegate :stamp, :fold, to: :printer\n";
+    let prefixed = "  include CardPrinting\n\n  def printer_label(size = 3)\n    \"own \" + size.to_s\n  end\n";
+    for (body, options, calls, want) in [
+        ("  include CardPrinting\n  include OwnLabel\n", "", "label, label(4)", "own 3, own 4"),
+        ("  include OwnLabel\n  include CardPrinting\n", "", "label, label(4)", "card 3, card 4"),
+        (prefixed, ", prefix: true", "printer_label, printer_label(4)", "own 3, own 4"),
+    ] {
+        super::controller_delegate_shapes_app::app()
+            .write("app/controllers/concerns/card_printing.rb", &printing(options))
+            .write("app/controllers/concerns/own_label.rb", own)
+            .edit("app/controllers/articles_controller.rb", "  delegate :label, :stamp, :fold, to: :printer\n", &format!("{body}{rest}"))
+            .edit("app/controllers/articles_controller.rb", "label, label(4)", calls)
+            .edit("test/controllers/articles_controller_test.rb", "card 3, card 4", want)
+            .run_test("test/controllers/articles_controller_test.rb")
+            .assert_passes();
+    }
+}
