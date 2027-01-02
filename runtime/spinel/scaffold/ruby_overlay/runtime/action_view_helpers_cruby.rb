@@ -1550,15 +1550,23 @@ module ActionView
       ""
     end
 
-    MARKUP_HELPERS = %i[button_to link_to link_to_if mail_to].freeze
+    # Not every `_tag` helper: one listed here escapes each of its own arguments (`MARKUP_OUTSIDE_A_VIEW` in the emitter too).
+    MARKUP_OUTSIDE_A_VIEW = %i[
+      button_to check_box_tag color_field_tag content_tag date_field_tag datetime_local_field_tag email_field_tag
+      favicon_link_tag file_field_tag form_tag hidden_field_tag image_tag javascript_tag label_tag link_to link_to_if mail_to
+      month_field_tag number_field_tag password_field_tag radio_button_tag range_field_tag search_field_tag select_tag
+      submit_tag telephone_field_tag text_area_tag text_field_tag time_field_tag url_field_tag week_field_tag
+    ].freeze
 
     # Not marked in the helpers themselves: a lowered view knows their markup is safe and appends the plain String.
     def self.answer_outside_a_view(name, args, kwargs, block)
       return truncate_text(*args, **kwargs, &block) if name == :truncate
       return simple_format_text(*args, **kwargs) if name == :simple_format
-      value = kwargs.empty? ? public_send(name, *args, &block) : public_send(name, *args, **kwargs, &block)
-      return value unless value.instance_of?(String) && (MARKUP_HELPERS.include?(name) || name.end_with?("_tag"))
-      SafeString.new(value)
+      marked = MARKUP_OUTSIDE_A_VIEW.include?(name)
+      # Not the block's own value, which a lowered view has escaped by here: Rails' `capture` escapes it.
+      inside = marked && block ? proc { |*yielded| (value = block.call(*yielded)).is_a?(String) ? SafeString.new(html_escape(value)) : "" } : block
+      value = kwargs.empty? ? public_send(name, *args, &inside) : public_send(name, *args, **kwargs, &inside)
+      marked && value.instance_of?(String) ? SafeString.new(value) : value
     end
   end
 end

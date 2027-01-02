@@ -9953,6 +9953,15 @@ fn pluralize_receiver_may_be_string(ty: &crate::ty::Ty) -> bool {
     }
 }
 
+// Not every `_tag` helper: one listed here escapes each of its own arguments (the runtime's `MARKUP_OUTSIDE_A_VIEW` too).
+const MARKUP_OUTSIDE_A_VIEW: &[&str] = &[
+    "button_to", "check_box_tag", "color_field_tag", "content_tag", "date_field_tag", "datetime_local_field_tag",
+    "email_field_tag", "favicon_link_tag", "file_field_tag", "form_tag", "hidden_field_tag", "image_tag", "javascript_tag",
+    "label_tag", "link_to", "link_to_if", "mail_to", "month_field_tag", "number_field_tag", "password_field_tag",
+    "radio_button_tag", "range_field_tag", "search_field_tag", "select_tag", "submit_tag", "telephone_field_tag",
+    "text_area_tag", "text_field_tag", "time_field_tag", "url_field_tag", "week_field_tag",
+];
+
 #[allow(clippy::too_many_arguments)]
 fn rewrite_helper_calls(
     expr: &mut Expr,
@@ -9969,10 +9978,10 @@ fn rewrite_helper_calls(
 ) {
     // Read before the receiver is rewritten: a template's own call reads the same then, and needs no mark.
     let outside_a_view = MARKS_AT_RUN_TIME.with(|m| m.get())
-        && matches!(&*expr.node, ExprNode::Send { recv: Some(r), method, .. }
+        && matches!(&*expr.node, ExprNode::Send { recv: Some(r), method, block: None, .. }
             if !index.contains_key(method)
                 && !view_visible.contains(method)
-                && (matches!(method.as_str(), "button_to" | "link_to" | "link_to_if" | "mail_to") || method.as_str().ends_with("_tag"))
+                && MARKUP_OUTSIDE_A_VIEW.contains(&method.as_str())
                 && (is_base_dot_helpers(&r.node)
                     || !own_methods.contains(&Symbol::from("helpers"))
                         && matches!(&*r.node, ExprNode::Send { recv: None, method, args, block: None, .. }
