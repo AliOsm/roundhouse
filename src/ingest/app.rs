@@ -5413,7 +5413,7 @@ pub(crate) const APP_REQUIRABLE_STDLIB: &[&str] = &[
     "base64", "benchmark", "bigdecimal", "cgi", "csv", "date", "delegate", "digest",
     "digest/md5", "digest/sha1", "digest/sha2", "English", "erb", "etc", "fileutils", "find",
     "forwardable", "io/console", "io/nonblock", "io/wait", "ipaddr", "json", "logger",
-    "monitor", "net/http", "observer", "open3", "openssl", "optparse", "ostruct", "pathname",
+    "monitor", "net/http", "observer", "open-uri", "open3", "openssl", "optparse", "ostruct", "pathname",
     "pp", "prism", "pty", "securerandom", "set", "shellwords", "singleton", "socket", "stringio",
     "strscan", "tempfile", "time", "timeout", "tmpdir", "uri", "weakref", "yaml", "zlib",
 ];

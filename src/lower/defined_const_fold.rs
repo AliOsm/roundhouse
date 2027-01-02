@@ -110,7 +110,7 @@ const RUNTIME_PROVIDED: &[&str] = &[
     "FalseClass", "Time", "Date", "DateTime", "Range", "Regexp", "Proc", "Struct", "Data",
     "Exception", "StandardError", "Set", "JSON", "URI", "Net", "Logger", "Digest", "OpenSSL",
     "SecureRandom", "Timeout", "StringIO", "FileUtils", "Tempfile", "YAML", "Psych", "CSV",
-    "ERB", "Benchmark", "Forwardable", "Singleton", "Observable", "Open3", "Shellwords", "Zlib",
+    "ERB", "Benchmark", "Forwardable", "Singleton", "Observable", "Open3", "OpenURI", "Shellwords", "Zlib",
     "Socket", "BigDecimal", "Rational", "Complex", "Thread", "Mutex", "Process", "Signal",
     "Marshal", "ObjectSpace", "GC", "File", "Dir", "IO", "Math", "Random", "Encoding", "Errno",
     "Etc", "Monitor", "RbConfig", "Gem", "Bundler", "Pathname", "Ractor", "Fiber", "Method",
