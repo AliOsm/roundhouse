@@ -11,11 +11,13 @@ pub fn app() -> Overlay {
         .write("app/models/slip.rb", "class Slip < ApplicationRecord\n  belongs_to :book\nend\n")
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("app/controllers/books_controller.rb", CONTROLLER)
-        .write("app/views/books/edit.html.erb", "<%= form_with model: @book do |f| %>\n  <%= render \"books/title/#{@book.kind}\", form: f %>\n  <% @book.slips.each_with_index do |slip, i| %>\n    <%= f.fields_for :slips, slip, child_index: i do |slip_form| %>\n      <%= render \"books/slips/#{slip.kind}\", slip_form: slip_form, place: i %>\n    <% end %>\n  <% end %>\n<% end %>\n")
+        .write("app/views/books/edit.html.erb", "<%= form_with model: @book do |f| %>\n  <%= render \"books/title/#{@book.kind}\", form: f %>\n  <%= render partial: \"books/title/#{@prefix}note\" %>\n  <% @book.slips.each_with_index do |slip, i| %>\n    <%= f.fields_for :slips, slip, child_index: i do |slip_form| %>\n      <%= render \"books/slips/#{slip.kind}\", slip_form: slip_form, place: i %>\n    <% end %>\n  <% end %>\n<% end %>\n")
         .write("app/views/books/title/_long.html.erb", "<%= form.text_area :title %>\n")
         .write("app/views/books/title/_short.html.erb", "<%= form.text_field :title %>\n")
         .write("app/views/books/slips/_line.html.erb", "<%= slip_form.text_field :note, class: \"line-#{place}\" %>\n<%= slip_form.hidden_field :kind, value: slip_form.object.kind %>\n")
         .write("app/views/books/slips/_mark.html.erb", "<%= slip_form.check_box :note, { id: \"#{slip_form.object_name}_mark\" }, \"y\", \"n\" %>\n")
+        .write("app/views/books/title/_note.html.erb", "<i>plain</i>\n")
+        .write("app/views/books/title/_footnote.html.erb", "<i>foot</i>\n")
         .write(TEST, ANSWERS)
 }
 
@@ -38,6 +40,7 @@ end
 const CONTROLLER: &str = r##"class BooksController < ApplicationController
   def edit
     @book = Book.find(params[:id])
+    @prefix = params[:prefix].to_s
   end
 end
 "##;
@@ -56,8 +59,10 @@ class BooksControllerTest < ActionDispatch::IntegrationTest
     assert_select "input[type=hidden][name='book[slips_attributes][0][kind]'][value=line]", 1
     assert_select "input[type=checkbox][name='book[slips_attributes][1][note]'][value=y][checked=checked]", 1
     assert_select "input[type=hidden][name='book[slips_attributes][1][id]']", 1
+    assert_select "i", text: "plain", count: 1
     book.update!(kind: "long")
-    get "/books/#{book.id}/edit"
+    get "/books/#{book.id}/edit?prefix=foot"
+    assert_select "i", text: "foot", count: 1
     assert_select "textarea[name='book[title]']", 1
   end
 end
