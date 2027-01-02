@@ -7,6 +7,7 @@ impl<M> ModelDescriptor<M> {
 #[derive(Clone, Default)]
 struct Entry {
     id: i64,
+    title: String,
     rank: i64,
     notes: Vec<i64>,
 }
@@ -34,12 +35,14 @@ fn entries() -> Relation<Entry> {
             rows
         }),
         build: Some(|attrs| Entry {
+            title: attrs["title"].as_str().unwrap().to_owned(),
             rank: attrs["rank"].as_i64().unwrap(),
             ..Default::default()
         }),
         persist: Some(|mut row| {
             row.id = read(format!(
-                "INSERT INTO entries(title, published, rank) VALUES ('new', 1, {}) RETURNING id",
+                "INSERT INTO entries(title, published, rank) VALUES ({}, 1, {}) RETURNING id",
+                ActiveRecord::adapter().escape_value(row.title.as_str()),
                 row.rank
             ))[0];
             row
