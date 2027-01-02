@@ -4813,10 +4813,11 @@ fn synth_initialize(
                 },
             ));
             if overrides_default(model, col, has_default, cruby_target) && json_assign_is_none {
-                let given_expr = if cruby_target
+                // A boolean's writer knows every text Rails reads as false, which the cast here does not.
+                let boolean = matches!(col.col_type, crate::schema::ColumnType::Boolean);
+                let given_expr = if (cruby_target || (boolean && runtime_relation == super::RuntimeRelation::Present))
                     && !col.primary_key
                     && col.in_database.is_none()
-                    && !matches!(col.col_type, crate::schema::ColumnType::Boolean)
                     // A String column's writer stores what it is given: `Tag.new(name: 999)` holds "999" on Rails.
                     && !matches!(col_ty, Ty::Str)
                 {
