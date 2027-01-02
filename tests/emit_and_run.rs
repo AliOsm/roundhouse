@@ -43,6 +43,8 @@ mod concern_block_variables_app;
 mod concern_block_variables;
 #[path = "support/macro_argument_block_app.rs"]
 mod macro_argument_block_app;
+#[path = "support/controller_delegate_shapes_app.rs"]
+mod controller_delegate_shapes_app;
 #[path = "emit_and_run/macro_argument_block.rs"]
 mod macro_argument_block;
 #[path = "support/macro_names_app.rs"]
@@ -23288,6 +23290,10 @@ mod app_middleware;
 mod addressable_gem;
 #[path = "emit_and_run/addressable.rs"]
 mod addressable;
+#[path = "support/jwt_gem.rs"]
+mod jwt_gem;
+#[path = "emit_and_run/jwt.rs"]
+mod jwt;
 #[path = "emit_and_run/solid_queue_worker.rs"]
 mod solid_queue_worker;
 #[path = "emit_and_run/recurring_task_api.rs"]

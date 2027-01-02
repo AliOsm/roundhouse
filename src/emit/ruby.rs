@@ -29,7 +29,7 @@ mod frozen_literals;
 mod inverse_seating;
 mod library;
 mod list_writes;
-pub(crate) use view_helpers::{is_view_helper_element, is_view_helper_markup};
+pub(crate) use view_helpers::{is_view_helper, is_view_helper_element, is_view_helper_markup};
 mod par_render;
 pub(crate) use library::{install_lookup_indexes, UserInputTrackingGuard};
 pub(crate) use library::app_presents_time_zoned;

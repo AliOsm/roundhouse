@@ -36,6 +36,9 @@ gem install --no-document --ignore-dependencies rack-attack -v 6.7.0
 # addressable and its public_suffix, compiled from source (tests/emit_and_run/addressable.rs).
 gem install --no-document --ignore-dependencies public_suffix -v 7.0.5
 gem install --no-document --ignore-dependencies addressable -v 2.9.0
+# jwt's two majors, compiled from source (tests/emit_and_run/jwt.rs).
+gem install --no-document --ignore-dependencies jwt -v 2.10.3
+gem install --no-document --ignore-dependencies jwt -v 3.3.1
 # webmock, over that addressable: what an emitted RSpec suite's stub_request runs through (tests/emit_and_run/rspec_specs.rs).
 gem install --no-document webmock
 # faker, over the emitted I18n (tests/emit_and_run/rspec_specs.rs).

@@ -129,6 +129,10 @@ const CORE_VALUE_CONSTS: &[(&str, &str, fn() -> Ty)] = &[
     // The openssl library's on the ruby family, spinel's
     // `packages/openssl` (same values) on spinel.
     ("OpenSSL::SSL", "VERIFY_NONE", || Ty::Int),
+    ("OpenSSL", "VERSION", || Ty::Str),
+    ("OpenSSL", "OPENSSL_VERSION", || Ty::Str),
+    ("OpenSSL", "OPENSSL_LIBRARY_VERSION", || Ty::Str),
+    ("OpenSSL", "OPENSSL_VERSION_NUMBER", || Ty::Int),
     ("OpenSSL::SSL", "VERIFY_PEER", || Ty::Int),
     // ActionMailer's SMTP `openssl_verify_mode` names (runtime/ruby/action_mailer_delivery.rb).
     ("OpenSSL::SSL", "VERIFY_FAIL_IF_NO_PEER_CERT", || Ty::Int),
@@ -190,7 +194,7 @@ fn uri_rfc3986_parser() -> Ty {
 }
 
 /// Owners of value Consts that Ruby defines as modules, not classes.
-const CORE_VALUE_MODULES: &[&str] = &["URI", "Math", "Zlib", "RbConfig", "Nokogiri", "Loofah", "Process"];
+const CORE_VALUE_MODULES: &[&str] = &["URI", "Math", "Zlib", "RbConfig", "Nokogiri", "Loofah", "Process", "OpenSSL"];
 
 /// Ruby's top-level value Consts: `STDERR.puts "…"` (discourse's
 /// warnings) reads the process's own stream, which `$stderr` is only

@@ -129,6 +129,10 @@ pub(super) fn mark(app: &mut App) {
             // to: the emitted body loads that constant's file, and the
             // app's top-level `Format` is not the gem's `Kitgem::Format`.
             let on_app_class = app_class_called(&owner, recv.as_ref(), method, &singletons);
+            if registers_each(expr, &direct) && !expr.span.is_synthetic() {
+                expr.decisions |= crate::expr::REPLAYED_CLASS_BODY;
+                continue;
+            }
             let replays = own_call || through_own_reader || on_app_class.is_some();
             // A block only to the class's own class method (OmniAuth's `uid do … end`, spliced from the Strategy's
             // ClassMethods), which takes it as Ruby hands it over.
@@ -416,6 +420,26 @@ fn inherited_class_methods(
         if before == after { break; }
     }
     (parents, methods, redefined, dispatching)
+}
+
+/// A walk of a collection that calls the class's own class methods for each element (jwt's
+/// `NAMED_CURVES.each_value { |v| register_algorithm(new(v[:algorithm], v[:digest])) }`).
+// Not any call with a block: `ActiveSupport.on_load(:active_record) { … }` runs its block later, or with another self.
+fn registers_each(expr: &crate::expr::Expr, direct: &HashSet<String>) -> bool {
+    let ExprNode::Send { recv: Some(recv), method, block: Some(block), .. } = &*expr.node else { return false };
+    if matches!(&*recv.node, ExprNode::SelfRef)
+        || !matches!(method.as_str(), "each" | "each_value" | "each_key" | "each_pair" | "each_with_index" | "each_slice" | "times")
+        || !whole_statement(expr, &|name| direct.contains(name) || name == "new")
+    {
+        return false;
+    }
+    let mut calls_own = false;
+    walk(block, &mut |e| {
+        if let ExprNode::Send { recv, method, .. } = &*e.node {
+            calls_own |= recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) && direct.contains(method.as_str());
+        }
+    });
+    calls_own
 }
 
 /// A condition or loop whose every call on the class is to an extended
