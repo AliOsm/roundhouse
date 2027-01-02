@@ -222,6 +222,16 @@ module ActiveStorage
   # .path_for(key)`); keeping the shape means the call site needs no
   # rewrite when a real service is present.
   class Service
+    def root
+      raise NotImplementedError,
+            "ActiveStorage::Service#root: no storage service on this " \
+            "target — the shared runtime does no file I/O"
+    end
+
+    def public?
+      false
+    end
+
     def path_for(key)
       raise NotImplementedError,
             "ActiveStorage::Service#path_for: no storage service on this " \
@@ -1073,6 +1083,10 @@ module ActiveStorage
 
     def self.service
       Service.new
+    end
+
+    def service
+      Blob.service
     end
 
     # A value for the `key` column, which is NOT NULL and uniquely

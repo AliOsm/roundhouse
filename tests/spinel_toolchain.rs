@@ -2664,3 +2664,7 @@ mod pagy_multi_model;
 mod predicate_alias_narrowing_app;
 #[path = "spinel_toolchain/predicate_alias_narrowing.rs"]
 mod predicate_alias_narrowing;
+#[path = "support/active_storage_disk_service_app.rs"]
+mod active_storage_disk_service_app;
+#[path = "spinel_toolchain/active_storage_disk_service.rs"]
+mod active_storage_disk_service;

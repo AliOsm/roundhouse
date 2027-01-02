@@ -21,6 +21,8 @@ module ActiveStorage
   def self.url_filename: (String filename) -> String
 
   class Service
+    def root: () -> String
+    def public?: () -> bool
     def path_for: (String key) -> String
     def upload: (String key, String data) -> void
     def download: (String key) -> String
@@ -79,6 +81,7 @@ module ActiveStorage
     def self.find_signed: (String signed_id) -> ActiveStorage::Blob?
     def signed_id: () -> String
     def self.service: () -> ActiveStorage::Service
+    def service: () -> ActiveStorage::Service
     def self.generate_key: (String filename, Integer byte_size) -> String
     def self.compute_checksum: (String data) -> String
     # `data` is the file's CONTENTS — the lowering reads the io at the

@@ -322,6 +322,7 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
      ActiveStorage::Analyzer, ActiveStorage::Analyzer::NullAnalyzer,
      ActiveStorage::Transformers, ActiveStorage::Transformers::Transformer,
      ActiveStorage::Transformers::ImageProcessingTransformer,
+     ActiveStorage::Service::DiskService,
      ActiveStorage::Service::GCSService,
      ActiveStorage::Error, ActiveStorage::InvariableError,
      ActiveStorage::UnpreviewableError, ActiveStorage::UnrepresentableError,
