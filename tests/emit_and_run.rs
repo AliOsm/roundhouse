@@ -22864,6 +22864,10 @@ mod jbuilder_record_values;
 mod jbuilder_trees_app;
 #[path = "emit_and_run/jbuilder_trees.rs"]
 mod jbuilder_trees;
+#[path = "support/jbuilder_names_app.rs"]
+mod jbuilder_names_app;
+#[path = "emit_and_run/jbuilder_names.rs"]
+mod jbuilder_names;
 #[path = "support/jbuilder_cases.rs"]
 mod jbuilder_cases;
 #[path = "emit_and_run/jbuilder_extract_temporal.rs"]
