@@ -1407,6 +1407,7 @@ pub(in crate::analyze) fn register_beside(classes: &mut HashMap<ClassId, ClassIn
     for (exc, parent) in [
         ("Date::Error", "ArgumentError"),
         ("Zlib::Error", "StandardError"),
+        ("Zlib::BufError", "Zlib::Error"),
         ("Psych::Exception", "RuntimeError"),
         ("Psych::SyntaxError", "Psych::Exception"),
         ("Psych::DisallowedClass", "Psych::Exception"),
@@ -2987,6 +2988,9 @@ const ERRNO_CLASSES: &[&str] = &[
     "EADDRNOTAVAIL", "ENETDOWN", "ENETUNREACH", "ENETRESET", "ECONNABORTED", "ECONNRESET",
     "ENOBUFS", "EISCONN", "ENOTCONN", "ETIMEDOUT", "ECONNREFUSED", "EHOSTUNREACH",
     "EALREADY", "EINPROGRESS", "ESTALE", "EDQUOT", "ECANCELED", "EOVERFLOW", "EILSEQ",
+    "EBADMSG", "EDESTADDRREQ", "EHOSTDOWN", "EIDRM", "EMULTIHOP", "ENODATA", "ENOLINK", "ENOMSG", "ENOSR", "ENOSTR",
+    "ENOTBLK", "ENOTRECOVERABLE", "EOWNERDEAD", "EPFNOSUPPORT", "EPROTO", "EREMOTE", "ESHUTDOWN", "ESOCKTNOSUPPORT",
+    "ETIME", "ETOOMANYREFS", "ETXTBSY", "EUSERS",
 ];
 
 /// The formats `Mime::Type` answers a predicate for (`runtime/ruby/mime.rb` SYMBOLS).
