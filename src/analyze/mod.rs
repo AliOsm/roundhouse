@@ -1609,12 +1609,17 @@ impl Analyzer {
             crate::gems::is_stdlib_namespace(name.split("::").next().unwrap_or(name))
                 || app.gem_lock.as_ref().is_some_and(|lock| lock.names_gem(name) || !crate::gems::lock_gems_owning_constant(lock, name).is_empty())
         };
-        for name in app.library_classes.iter().map(|lc| &lc.name).chain(app.models.iter().map(|model| &model.name)) {
-            for (end, _) in name.0.as_str().match_indices("::").filter(|(end, _)| *end > 0) {
-                let id = ClassId(Symbol::from(&name.0.as_str()[..end]));
-                if !classes.contains_key(&id) && !opened_elsewhere(id.0.as_str()) {
-                    classes.insert(id, ClassInfo { app_declared: true, is_module: true, ..Default::default() });
-                }
+        let namespaces: std::collections::BTreeSet<&str> = app
+            .library_classes
+            .iter()
+            .map(|lc| &lc.name)
+            .chain(app.models.iter().map(|model| &model.name))
+            .flat_map(|name| name.0.as_str().match_indices("::").filter(|(end, _)| *end > 0).map(|(end, _)| &name.0.as_str()[..end]))
+            .collect();
+        for name in namespaces {
+            let id = ClassId(Symbol::from(name));
+            if !classes.contains_key(&id) && !opened_elsewhere(name) {
+                classes.insert(id, ClassInfo { app_declared: true, is_module: true, ..Default::default() });
             }
         }
         let mut by_name: HashMap<&ClassId, Vec<&crate::dialect::LibraryClass>> = HashMap::default();
