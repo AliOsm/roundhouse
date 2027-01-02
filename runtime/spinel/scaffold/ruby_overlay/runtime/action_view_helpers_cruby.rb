@@ -1560,7 +1560,7 @@ module ActionView
       url_field_tag video_tag week_field_tag
     ].freeze
 
-    BLOCK_IS_THE_CONTENT = %i[button_tag button_to content_tag label_tag link_to_if link_to_unless mail_to].freeze
+    BLOCK_IS_THE_CONTENT = %i[button_to content_tag label_tag link_to_if link_to_unless mail_to].freeze
 
     # Not the helpers' own block: a template's is captured as it is lowered, so these take none.
     def self._around_a_block(name, args, kwargs, inside)
@@ -1571,7 +1571,6 @@ module ActionView
       opts = (args.find { |arg| arg.is_a?(Hash) } || {}).merge(kwargs)
       case name
       when :content_tag then content_tag_html(args[0], inside.call, opts)
-      when :button_tag then content_tag_html(:button, inside.call, { name: "button", type: "submit" }.merge(opts))
       when :label_tag
         target = args[0].to_s.delete("]").gsub(/[^-a-zA-Z0-9:.]/, "_")
         content_tag_html(:label, inside.call, target.empty? ? opts : { for: target }.merge(opts))
