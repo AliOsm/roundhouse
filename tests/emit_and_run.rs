@@ -37,6 +37,10 @@ mod child_form_model;
 mod route_params_app;
 #[path = "emit_and_run/route_params.rs"]
 mod route_params;
+#[path = "support/namespace_as_value_app.rs"]
+mod namespace_as_value_app;
+#[path = "emit_and_run/namespace_as_value.rs"]
+mod namespace_as_value;
 #[path = "support/concern_block_variables_app.rs"]
 mod concern_block_variables_app;
 #[path = "emit_and_run/concern_block_variables.rs"]
@@ -55,6 +59,10 @@ mod macro_names;
 mod superclass_constants_app;
 #[path = "emit_and_run/superclass_constants.rs"]
 mod superclass_constants;
+#[path = "support/builder_computed_partial_app.rs"]
+mod builder_computed_partial_app;
+#[path = "emit_and_run/builder_computed_partial.rs"]
+mod builder_computed_partial;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "emit_and_run/relation_argument_forms.rs"]
@@ -73,6 +81,10 @@ mod render_strings;
 mod collection_check_box_values_app;
 #[path = "emit_and_run/collection_check_box_values.rs"]
 mod collection_check_box_values;
+#[path = "support/undecided_owner_argument_app.rs"]
+mod undecided_owner_argument_app;
+#[path = "emit_and_run/undecided_owner_argument.rs"]
+mod undecided_owner_argument;
 #[path = "support/freshness_app.rs"]
 mod freshness_app;
 #[path = "emit_and_run/freshness.rs"]
@@ -94,6 +106,10 @@ mod scratch;
 mod emit_and_run;
 #[path = "emit_and_run/session_read_untyped.rs"]
 mod session_read_untyped;
+#[path = "support/form_list_of_reads_app.rs"]
+mod form_list_of_reads_app;
+#[path = "emit_and_run/form_list_of_reads.rs"]
+mod form_list_of_reads;
 #[path = "support/native_http.rs"]
 #[allow(dead_code)]
 mod native_http;
@@ -255,10 +271,18 @@ mod singleton_url_options;
 mod sti_nested_attributes_app;
 #[path = "emit_and_run/sti_nested_attributes.rs"]
 mod sti_nested_attributes;
+#[path = "support/resource_defaults_app.rs"]
+mod resource_defaults_app;
+#[path = "emit_and_run/resource_defaults.rs"]
+mod resource_defaults;
 #[path = "support/nested_through_app.rs"]
 mod nested_through_app;
 #[path = "emit_and_run/nested_through.rs"]
 mod nested_through;
+#[path = "support/inherited_concern_macro_app.rs"]
+mod inherited_concern_macro_app;
+#[path = "emit_and_run/inherited_concern_macro.rs"]
+mod inherited_concern_macro;
 #[path = "support/layout_controller_name_app.rs"]
 mod layout_controller_name_app;
 #[path = "emit_and_run/layout_controller_name.rs"]

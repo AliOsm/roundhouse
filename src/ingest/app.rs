@@ -251,7 +251,7 @@ fn names_root_constant(text: &str, name: &str) -> bool {
 }
 
 /// Top-level namespaces the framework defines before any app file loads.
-pub(super) const FRAMEWORK_ROOTS: &[&str] = &[
+pub(crate) const FRAMEWORK_ROOTS: &[&str] = &[
     "Rails", "ActiveRecord", "ActiveSupport", "ActiveModel", "ActiveJob",
     "ActiveStorage", "ActionController", "ActionDispatch", "ActionView",
     "ActionMailer", "ActionMailbox", "ActionCable", "ActionText", "Rack",
@@ -4911,6 +4911,8 @@ end
     // The sources do not change between the two: one word index serves both.
     let mentions = super::class_macros::Mentions::new(&sources);
     super::class_macros::expand_class_macros(&mut app, &sources, &mentions);
+    // After the macros: an association one declares is the model's by now.
+    super::tableless_inheritance::inherit_association_calls(&mut app);
     // After the macros: a configured object's readers and its builder's writers are methods by now.
     super::configured_superclass::fold(vfs, dir, &mut app);
     super::configured_superclass::fold_class_names(vfs, dir, &mut app);
@@ -4960,6 +4962,8 @@ end
     super::form_record_lists::specialize_view_locals(&mut app);
     super::form_record_lists::specialize(&mut app);
     super::view_defs::lower(&mut app);
+    // Not only the later call: what a builder hands on goes to partials named by then.
+    super::interpolated_renders::expand(&mut app);
     super::form_partial_record::add(&mut app);
     super::yield_partials::specialize(&mut app);
     super::computed_partials::dispatch(&mut app);

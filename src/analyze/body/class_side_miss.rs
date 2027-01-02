@@ -22,6 +22,11 @@ use crate::ty::Ty;
 static CLASS_OBJECT_NAMES: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| include_str!("class_object_names.txt").lines().filter(|l| !l.is_empty()).collect());
 
+/// Whether every class object answers `method` itself (`name`, `superclass`).
+pub(super) fn every_class_answers(method: &Symbol) -> bool {
+    CLASS_OBJECT_NAMES.contains(method.as_str())
+}
+
 impl<'a> BodyTyper<'a> {
     /// The dispatch miss for a class-side call nothing answers, or `None`
     /// when something the analyzer cannot see may still answer it.
