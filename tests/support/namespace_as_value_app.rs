@@ -7,6 +7,7 @@ pub fn app() -> Overlay {
         .write("app/models/press.rb", PRESS)
         .write("app/models/press/papers/bond.rb", "class Press::Papers::Bond\nend\n")
         .write("app/models/press/papers/thin.rb", "class Press::Papers::Thin\n  def sheets\n    5\n  end\nend\n")
+        .write("app/models/press/maps/wall.rb", "class Press::Maps::Wall\n  def folds\n    7\n  end\nend\n")
         .write("app/models/desk.rb", DESK)
         .write("app/models/catalog/entry.rb", ENTRY)
         .write("app/models/shelf.rb", SHELF)
@@ -63,6 +64,7 @@ const DESK: &str = r##"class Desk
   KIT = Press::Forms
   LIST = Catalog
   ITEM = Press::Papers.const_get(:Thin)
+  MAPS = Press::Maps.freeze
 
   def self.kit
     Press::Forms
@@ -93,6 +95,7 @@ class DeskTest < ActiveSupport::TestCase
 
   test "a class of the module is asked for as the file loads" do
     assert_equal 5, Desk::ITEM.new.sheets
+    assert_equal 7, Desk::MAPS::Wall.new.folds
   end
 
   test "a class of the module inherits from the class that reads it" do

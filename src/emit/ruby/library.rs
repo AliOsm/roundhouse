@@ -18939,7 +18939,8 @@ fn namespace_files(name: &str, app: &App, classes: ClassScope<'_>) -> BTreeSet<S
         .collect()
 }
 
-/// Whether running `expr` asks the module for its classes by name (`Press::Forms.const_get(:Sheet)`).
+/// Whether running `expr` needs the module to hold its classes already: one looked up (`Press::Forms.const_get(:Sheet)`),
+/// or the module copied or closed (`Press::Forms.freeze`).
 // Not every call on it: `Press::Forms.name` is answered without them, and a class that inherits from the reader could not load yet.
 fn asks_for_members(expr: &Expr, name: &str) -> bool {
     let names = |e: &Expr, wanted: &str| {
@@ -18950,7 +18951,7 @@ fn asks_for_members(expr: &Expr, name: &str) -> bool {
         // Not a closure's body: one stored as the file loads runs later.
         ExprNode::Lambda { .. } => false,
         ExprNode::Send { recv, method, args, block, .. } => {
-            if matches!(method.as_str(), "const_get" | "const_defined?" | "constants") && recv.as_ref().is_some_and(|r| names(r, name)) {
+            if matches!(method.as_str(), "const_get" | "const_defined?" | "constants" | "freeze" | "dup" | "clone") && recv.as_ref().is_some_and(|r| names(r, name)) {
                 return true;
             }
             let run = |closure: &Expr| match &*closure.node {
