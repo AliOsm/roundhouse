@@ -101,7 +101,6 @@ fn emit_send_base(
             || matches!(&*r.node,ExprNode::Var{name,..} if super::param_ty(name.as_str())==Some(crate::Ty::Untyped)))
     {
         match method {
-            "to_i" => return format!("crate::relation::to_integer(&({}))", super::emit_expr(r)),
             "empty?" => return format!("crate::param_value::is_empty(&({}))", super::emit_expr(r)),
             _ => {}
         }

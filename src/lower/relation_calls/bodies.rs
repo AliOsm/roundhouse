@@ -472,7 +472,7 @@ impl<'a> Read<'a> {
         };
         let decision = if rollback { "rollback" } else { "commit" };
         let ty = Ty::Class {
-            id: ClassId("TransactionOutcome".into()),
+            id: ClassId("ActiveRecord::TransactionOutcome".into()),
             args: Default::default(),
         };
         let result = Expr::new(
@@ -481,7 +481,7 @@ impl<'a> Read<'a> {
                 recv: Some(Expr::new(
                     stmt.span,
                     N::Const {
-                        path: vec!["TransactionOutcome".into()],
+                        path: vec!["ActiveRecord".into(), "TransactionOutcome".into()],
                     },
                 )),
                 method: decision.into(),
@@ -593,6 +593,11 @@ impl<'a> Read<'a> {
             terminal
         };
         if let N::Array { elements, .. } = &mut *terminal.node {
+            // A write result is represented by a tuple. The empty Ruby
+            // array is a vector, not the unit value emitted for Tuple[].
+            if self.write && elements.is_empty() {
+                return None;
+            }
             for item in elements.iter_mut() {
                 // A count can share an array with nullable extrema. Mark both
                 // forms so the provider can lift the integer into the element type.
@@ -861,7 +866,7 @@ impl Read<'_> {
                 && matches!(&*r.node,N::Const{path} if matches!(path.as_slice(),[id] if id.as_str()=="ActiveSupport")) =>
             {
                 *r.node = N::Const {
-                    path: vec!["QueryParameter".into()],
+                    path: vec!["ActiveRecord".into(), "QueryParameter".into()],
                 };
                 &mut args[0]
             }

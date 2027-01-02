@@ -574,6 +574,7 @@ impl<'a> Read<'a> {
                         }
                         N::Send { method, .. } if method.as_str() == "to_i" => {
                             self.conversion(arg, &Ty::Int)?;
+                            cast_parameter(arg, "integer_bind");
                         }
                         N::Var { name, .. } if self.checked.contains(&arg.span) => {
                             if !self.inferred.iter().any(|(n, _)| n == name) {
@@ -721,6 +722,9 @@ impl<'a> Read<'a> {
                 continue;
             }
             if self.conversion(value, &ty).is_some() {
+                if ty == Ty::Int {
+                    cast_parameter(value, "integer_key");
+                }
                 continue;
             }
             match &*value.node {
@@ -748,23 +752,30 @@ impl<'a> Read<'a> {
                     if matches!(value.ty, Some(Ty::Var { .. } | Ty::Untyped))
                         || (self.controller && self.dynamic.contains(param)) =>
                 {
-                    let ty = if self.dynamic.contains(param)
+                    let input_ty = if self.dynamic.contains(param)
                         || (self.instance
                             && (name == "id" || name.ends_with(".id") || ty == Ty::Str))
                     {
                         Ty::Untyped
                     } else {
-                        ty
+                        ty.clone()
                     };
                     let name = param;
                     if let Some((_, prior)) = self.inferred.iter().find(|(n, _)| n == name) {
-                        if *prior != ty {
+                        if *prior != input_ty {
                             return None;
                         }
                     } else {
-                        self.inferred.push((name.clone(), ty.clone()));
+                        self.inferred.push((name.clone(), input_ty.clone()));
                     }
-                    value.ty = Some(ty);
+                    value.ty = Some(input_ty);
+                    if value.ty == Some(Ty::Untyped) {
+                        match ty {
+                            Ty::Int => cast_parameter(value, "integer"),
+                            Ty::Bool => cast_parameter(value, "boolean"),
+                            _ => (),
+                        }
+                    }
                 }
                 _ => return None,
             }
@@ -773,12 +784,50 @@ impl<'a> Read<'a> {
     }
 }
 
+// Specialization removes column_bound_value for already typed hashes.
+// At a dynamic boundary the column still determines the cast. Keep the
+// input dynamic (it can be a list), and cast only at this use site.
+fn cast_parameter(value: &mut Expr, method: &str) {
+    let arg = match &*value.node {
+        N::Send { recv: Some(input), .. } => input.clone(), // validated to_i
+        _ => value.clone(),
+    };
+    *value.node = N::Send {
+        recv: Some(Expr::new(
+            value.span,
+            N::Const {
+                path: vec!["ActiveRecord".into(), "QueryParameter".into()],
+            },
+        )),
+        method: method.into(),
+        args: vec![arg],
+        block: None,
+        parenthesized: true,
+    };
+    value.ty = Some(Ty::Untyped);
+}
+
 pub(crate) fn parameter_library() -> Result<Vec<LibraryClass>, String> {
-    crate::runtime_src::parse_library_with_rbs(
+    let mut classes = crate::runtime_src::parse_library_with_rbs(
         include_bytes!("relation_calls/parameter.rb"),
         "class QueryParameter\n  def self.present?: (untyped value) -> bool\nend",
         "parameter.rb",
-    )
+    )?;
+    // Use the Ruby runtime's false-value set, including its case semantics.
+    let mut support = crate::runtime_src::parse_library_with_rbs(
+        include_bytes!("../../runtime/ruby/active_support_ext.rb"),
+        include_str!("../../runtime/ruby/active_support_ext.rbs"),
+        "active_support_ext.rb",
+    )?
+    .into_iter()
+    .find(|class| class.name.0.as_str() == "ActiveSupport")
+    .ok_or("missing ActiveSupport")?;
+    support.retain_methods(|method| method.name.as_str() == "cast_boolean");
+    if support.methods().count() != 1 {
+        return Err("expected ActiveSupport.cast_boolean".into());
+    }
+    classes.push(support);
+    Ok(classes)
 }
 
 fn operand_ty() -> Ty {

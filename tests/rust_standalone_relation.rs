@@ -154,6 +154,24 @@ const CALLS: &str = r#"
     Article.where(id: key).where.not(subtitle: nil).first
   end
 
+  def flagged(flag)
+    rows = Article.where(rank: [0, 2])
+    rows = rows.where(published: flag) if flag.present?
+    rows.order(:id).pluck(:id)
+  end
+
+  def cast(key)
+    Article.where(id: key.to_i).first
+  end
+
+  def comparison(key)
+    Article.where("rank + 0 >= ?", key.to_i).count
+  end
+
+  def excluding(key)
+    Article.where.not(id: key).count
+  end
+
   def self.by_title
     Article.where("title" => "O'Hare").first
   end
@@ -169,7 +187,29 @@ const CALLS: &str = r#"
 
 fn linked_project(flags: &[&str]) -> PathBuf {
     let dir = scratch::dir("linked-relation");
-    let input = app(CALLS, SCHEMA, RECORD, "");
+    let methods = format!("{CALLS}{}", r#"
+  def change_rows
+    Article.transaction do
+      Article.where(rank: 1).update_all(rank: 42)
+      Article.where(rank: 42, id: 2).delete_all
+    end
+    Article.order(:id).pluck(:id, :rank)
+  end
+"#);
+    let mut schema = SCHEMA.strip_suffix("end\n").unwrap().to_string();
+    let names = [
+        ("query_parameter", "QueryParameter"),
+        ("relation", "Relation"),
+        ("transaction_outcome", "TransactionOutcome"),
+    ];
+    for (stem, _) in names {
+        schema.push_str(&format!("  create_table :{stem}s do |t|\n    t.string :label\n  end\n"));
+    }
+    let input = app(&methods, &(schema + "end\n"), RECORD, "");
+    for (stem, name) in names {
+        fs::write(input.join(format!("app/models/{stem}.rb")),
+            format!("class {name} < ApplicationRecord\nend\n")).unwrap();
+    }
     run(&mut cli(&input, &dir, "rust", flags));
     let model = fs::read_to_string(dir.join("src/models/article.rs")).unwrap();
     let lookup = model
@@ -425,6 +465,16 @@ fn a_second_filter_cannot_replace_the_first_filters_state_class() {
 }
 
 #[test]
+fn empty_write_result_keeps_the_unsupported_diagnostic() {
+    let source = "def cleanup(ids); n = Article.where(id: ids).delete_all; []; end";
+    let input = app(source, SCHEMA, RECORD, "");
+    for mode in ["--query-optimization=off", "--query-optimization=on"] {
+        let error = rejected(&input, "rust", &[FLAG, mode]);
+        assert!(error.contains("relation chain stays dynamic"), "{error}");
+    }
+}
+
+#[test]
 fn rejected_conditions_leave_the_original_diagnostic() {
     for call in [
         r#"where(" ")"#,
@@ -473,6 +523,17 @@ fn main() {
     let row = hit.unwrap();
     assert_eq!((row.id, row.title.as_str(), row.subtitle, row.published, row.rank), (7, "draft", None, false, 0));
     assert!(Article::lookup(9).is_none());
+    use serde_json::json;
+    assert_eq!(Article::flagged(json!("true")), [8]);
+    assert_eq!(Article::flagged(json!("OFF")), [7]);
+    assert_eq!(Article::flagged(json!(2)), [8]);
+    assert_eq!(Article::flagged(json!(2.1)), [8]);
+    assert_eq!(Article::flagged(json!(false)), [7, 8]);
+    assert_eq!(Article::flagged(json!(["true", "0"])), [7, 8]);
+    assert_eq!(Article::cast(json!(" +8posts")).unwrap().id, 8);
+    assert_eq!(Article::excluding(json!(["7a", "8b"])), 0);
+    assert_eq!(Article::excluding(json!("bogus")), 0);
+    assert_eq!(Article::change_rows(), [(7, 0), (8, 2)]);
     let others = Article::find(7).others();
     assert_eq!(others.iter().map(|r| r.id).collect::<Vec<_>>(), [8]);
     assert_eq!(Article::lookup_list(7).unwrap().id, 7);
@@ -497,6 +558,16 @@ fn main() {
     assert_eq!(Article::mixed().into_iter().map(|r| r.id).collect::<Vec<_>>(), [9]);
     Db::exec("UPDATE entries SET title = 'edited' WHERE id = 7");
     assert_eq!(Article::lookup(7).unwrap().title, "edited");
+    Db::exec("INSERT INTO entries VALUES (9223372036854775807, 'max', NULL, 0, 0), (-9223372036854775808, 'min', NULL, 0, 0)");
+    for key in ["9223372036854775808", "-9223372036854775809"] {
+        assert!(Article::cast(json!(key)).is_none());
+        assert_eq!(Article::excluding(json!(key)), 5);
+    }
+    assert_eq!(Article::comparison(json!("-9223372036854775809")), 5);
+    assert_eq!(Article::comparison(json!("9223372036854775808")), 0);
+    assert_eq!(Article::excluding(json!(["9223372036854775808", "-9223372036854775809"])), 0);
+    assert_eq!(Article::cast(json!(i64::MAX.to_string())).unwrap().id, i64::MAX);
+    assert_eq!(Article::cast(json!(i64::MIN.to_string())).unwrap().id, i64::MIN);
 }
 "#).unwrap();
     run(Command::new("cargo").current_dir(&dir).args(["run", "--quiet", "--bin", "read"]));

@@ -984,7 +984,7 @@ pub(crate) fn emit_project(
         &fixture_lcs,
         &runtime_lcs,
     );
-    let relation_import = if files.iter().any(|f| f.path == std::path::Path::new("src/relation.rs"))
+    if files.iter().any(|f| f.path == std::path::Path::new("src/relation.rs"))
     {
         if let Some(calls) = relation.as_deref_mut() {
             emit_ctx.shared_relations = true;
@@ -1014,17 +1014,7 @@ pub(crate) fn emit_project(
                 }
             }
         }
-        emit_ctx
-            .generic_classes
-            .insert("Relation".into(), ctx::GenericClass { arity: 1, ..Default::default() });
-        if relation.as_ref().is_some_and(|c| !c.transactions.is_empty()) {
-            "#[allow(unused_imports)]\nuse crate::relation::{Relation,QueryParameter,TransactionOutcome};\n"
-        } else {
-            "#[allow(unused_imports)]\nuse crate::relation::{Relation,QueryParameter};\n"
-        }
-    } else {
-        ""
-    };
+    }
     // Ty-coerce-insertion lowerer — wraps Send args in `Cast { value,
     // target_ty }` per the Hash-widening / Option-Some-wrap /
     // Value→primitive coerce families. Each per-category call passes
@@ -1386,7 +1376,7 @@ pub(crate) fn emit_project(
                 .filter(|(call, _)| body.contains(call))
                 .map(|(_, import)| *import)
                 .collect::<String>();
-            let content = format!("{MODEL_IMPORTS}{MODEL_JSON_IMPORT}{relation_import}{trait_imports}{body}{ar_shim}");
+            let content = format!("{MODEL_IMPORTS}{MODEL_JSON_IMPORT}{trait_imports}{body}{ar_shim}");
             let content = content
                 .replace("self.errors().push(", "crate::errors_ext::validation_errors_push(")
                 .replace("self.error_details().push(", "Self::push_error_detail(");
@@ -1601,7 +1591,7 @@ pub(crate) fn emit_project(
                     sets_action_name,
                 );
                 // Not only the models: `render json:` of a writer's text calls `JsonBuilder::render_json_text` from the action (#2631).
-                let content = format!("{CONTROLLER_IMPORTS}{relation_import}{MODEL_JSON_IMPORT}{body}{ac_shim}{axum_wrappers}");
+                let content = format!("{CONTROLLER_IMPORTS}{MODEL_JSON_IMPORT}{body}{ac_shim}{axum_wrappers}");
                 files.push(EmittedFile {
                     path: PathBuf::from(format!("src/controllers/{stem}.rs")),
                     content,

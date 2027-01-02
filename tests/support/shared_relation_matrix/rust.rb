@@ -73,7 +73,7 @@ def shared_call?(project, article, method)
     return true if body.include?(".notes_relation(") && body.include?(".first_or_create(")
     body.scan(/(?:Article::|Self::|self\.)(\w+)\(/).flatten.each do |name|
       helper = article[/pub fn #{name}\(.*?\n    }/m]
-      pending << helper if helper&.include?("-> Relation<Article>")
+      pending << helper if helper&.include?("-> crate::relation::Relation<Article>")
     end
     body.scan(/(Article\w+)::new\(/).flatten.each do |class_name|
       file = class_name.gsub(/([a-z])([A-Z])/, '\1_\2').downcase

@@ -2,7 +2,7 @@
 
 Run the Rails reference on its own with `cargo test --test shared_relation_matrix`.
 It uses the repository's Rails oracle and SQLite (see `../rails_oracle.rb`).
-The 77 synthetic applications include 188 calls. Each case has a fresh model
+The 77 synthetic applications include 197 calls. Each case has a fresh model
 namespace and database. Each call starts with the same seed data and a new
 Article receiver with ID 1. Expected records use class and primary key. Arrays
 preserve order and duplicates. The test exercises model methods and services.

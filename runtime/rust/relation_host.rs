@@ -1,6 +1,7 @@
 // SQLite host for the typed read. The model lowerer already supplies
 // projection order, the table name and the matching statement reader.
 use crate::db::Db;
+use crate::http::RubyToS;
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -52,7 +53,10 @@ impl ActiveRecord {
         match value.into() {
             Value::String(s) => Db::escape_string(&s),
             Value::Bool(v) => Db::escape_bool(v),
-            Value::Number(v) => Db::escape_int(v.as_i64().expect("expected an integer")),
+            Value::Number(v) => v.to_string(),
+            // An uncastable integer binds SQL NULL in an equality, unlike
+            // a Ruby nil, which the Relation handles earlier as IS NULL.
+            Value::Object(map) if map.is_empty() => "NULL".into(),
             _ => panic!("expected a non-null scalar"),
         }
     }
@@ -207,8 +211,8 @@ impl<M: Clone> Relation<M> {
     }
     pub fn having_values(&mut self, condition: &str, args: Vec<serde_json::Value>) -> Self {
         assert!(
-            args.iter().all(|v| v.is_i64() || v.is_string()),
-            "expected integer or string bind"
+            args.iter().all(|v| v.is_number() || v.is_string()),
+            "expected numeric or string bind"
         );
         self.having(condition, args)
     }
@@ -217,8 +221,8 @@ impl<M: Clone> Relation<M> {
     }
     pub fn where_values(&mut self, condition: &str, args: Vec<serde_json::Value>) -> Self {
         assert!(
-            args.iter().all(|v| v.is_i64() || v.is_string()),
-            "expected integer or string bind"
+            args.iter().all(|v| v.is_number() || v.is_string()),
+            "expected numeric or string bind"
         );
         self.bind_values(condition, args)
     }
@@ -327,26 +331,111 @@ fn integer_prefix(text: &str) -> String {
         .collect()
 }
 
-/// Ruby Integer/Float/String/NilClass#to_i at a JSON boundary.
-pub fn to_integer(value: &Value) -> i64 {
-    match value {
-        Value::Null => 0,
-        Value::Number(n) => n.as_i64().unwrap_or_else(|| {
-            let f = n.as_f64().unwrap();
-            assert!(
-                (i64::MIN as f64..-(i64::MIN as f64)).contains(&f),
-                "integer out of range"
-            );
-            f as i64
-        }),
-        Value::String(s) => {
-            let prefix = integer_prefix(s);
-            if matches!(prefix.as_str(), "" | "+" | "-") {
-                0
-            } else {
-                prefix.parse().expect("integer out of range")
+// A decimal prefix can exceed the range of a SQLite integer. Only SQL
+// placeholders use SQLite's real-number fallback. A key must stay exact.
+enum IntegerInput {
+    Invalid,
+    Exact(i64),
+    Overflow(f64),
+}
+
+impl IntegerInput {
+    fn parse(value: Value) -> Self {
+        match value {
+            Value::Null => Self::Exact(0),
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    return Self::Exact(i);
+                }
+                let f = n.as_f64().unwrap().trunc();
+                if (i64::MIN as f64..-(i64::MIN as f64)).contains(&f) {
+                    Self::Exact(f as i64)
+                } else {
+                    Self::Overflow(f)
+                }
             }
+            Value::String(s) => {
+                let digits = integer_prefix(&s);
+                if let Ok(i) = digits.parse() {
+                    Self::Exact(i)
+                } else if let Ok(f) = digits.parse::<f64>() {
+                    Self::Overflow(f)
+                } else {
+                    Self::Invalid
+                }
+            }
+            _ => panic!("undefined method to_i for {value}"),
         }
-        _ => panic!("undefined method to_i for {value}"),
+    }
+
+    fn key(self, explicit: bool) -> Value {
+        match self {
+            Self::Exact(i) => i.into(),
+            // Ruby String#to_i returns zero for a missing decimal prefix.
+            Self::Invalid if explicit => 0.into(),
+            Self::Invalid => QueryParameter::sql_null(),
+            // An empty IN list has the right semantics even under NOT.
+            Self::Overflow(_) => Value::Array(vec![]),
+        }
+    }
+}
+
+// The JSON boundary can carry a scalar or an IN list. Keep nil distinct
+// from non-numeric text, and never clamp an out-of-range key to a real ID.
+impl QueryParameter {
+    pub fn boolean(value: Value) -> Value {
+        match value {
+            Value::Array(values) => Value::Array(values.into_iter().map(Self::boolean).collect()),
+            Value::Null => Value::Null,
+            other => ActiveSupport::cast_boolean(other)
+                .map(Value::Bool)
+                .unwrap_or_else(Self::sql_null),
+        }
+    }
+
+    // The closed hash contract never accepts a nested object. Use an empty
+    // object for a failed scalar cast, distinct from an actual nil input.
+    fn sql_null() -> Value {
+        Value::Object(Default::default())
+    }
+
+    pub fn integer_bind(value: Value) -> Value {
+        match IntegerInput::parse(value) {
+            IntegerInput::Overflow(f) => Value::from(f.clamp(f64::MIN, f64::MAX)),
+            IntegerInput::Exact(i) => i.into(),
+            IntegerInput::Invalid => 0.into(),
+        }
+    }
+
+    pub fn integer_key(value: Value) -> Value {
+        IntegerInput::parse(value).key(true)
+    }
+
+    pub fn integer(value: Value) -> Value {
+        match value {
+            Value::Null => Value::Null,
+            Value::Bool(b) => i64::from(b).into(),
+            Value::Array(values) => {
+                let mut kept = Vec::with_capacity(values.len());
+                let mut scalars = 0;
+                let mut invalid = false;
+                for item in values {
+                    scalars += usize::from(!item.is_null());
+                    match Self::integer(item) {
+                        Value::Array(_) => (),
+                        Value::Object(_) => invalid = true,
+                        item => kept.push(item),
+                    }
+                }
+                // Rails builds an IN (NULL) when no scalar survives a
+                // multi-value list, but a single overflowing key is 1=0.
+                if (invalid || scalars > 1) && !kept.iter().any(Value::is_number) {
+                    kept.push(Self::sql_null());
+                }
+                Value::Array(kept)
+            }
+            Value::Object(_) => Self::sql_null(),
+            other => IntegerInput::parse(other).key(false),
+        }
     }
 }
