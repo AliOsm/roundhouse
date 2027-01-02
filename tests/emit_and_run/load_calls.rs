@@ -1,4 +1,4 @@
-//! What a file runs as it loads beside its classes, and two forms a class's own text lost.
+//! What a file runs as it loads beside its classes, and forms a class's own text lost.
 
 use roundhouse::build_target::BuildTarget;
 
@@ -57,6 +57,11 @@ end
 end
 "#,
         )
+        .write(
+            "app/models/built.rb",
+            "class Built\n  class << self\n    def build(name) = new(name)\n\n    private :new\n  end\n\n  def initialize(name)\n    @name = name\n  end\n\n  def show = \"#{self.class} #{@name}\"\nend\n",
+        )
+        .write("app/models/built_loud.rb", "class BuiltLoud < Built\n  def show = super + \"!\"\nend\n")
 }
 
 const SCRIPT: &str = r#"puts Shop::Registry.all.keys.sort.join(",")
@@ -67,8 +72,10 @@ puts Shelf.labels.inspect
 shelf = Shelf.new
 shelf.add(+"milk  ")
 puts shelf.trim.inspect
+puts Built.build("a").show
+puts BuiltLoud.build("b").show
 "#;
-const EXPECTED: &str = "apple,pear\nmild\nsweet\nStandardError\n[\"top\"]\n[\"milk.\"]\n";
+const EXPECTED: &str = "apple,pear\nmild\nsweet\nStandardError\n[\"top\"]\n[\"milk.\"]\nBuilt a\nBuiltLoud b!\n";
 
 #[test]
 fn a_call_beside_a_class_runs_as_its_file_loads() {
