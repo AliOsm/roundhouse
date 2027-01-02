@@ -14,6 +14,8 @@ const SCHEMA: &str = "ActiveRecord::Schema[8.1].define(version: 1) do
   create_table :tickets do |t|
     t.string :name
     t.string :mark, null: false, default: \"m\"
+    t.string :seal
+    t.references :shelf, null: false, default: 3
     t.integer :owner_id
     t.integer :giver_id
     t.string :owner_code
@@ -30,6 +32,7 @@ end
 const TICKET: &str = "class Ticket < Owned
   belongs_to :giver, class_name: \"Owner\", optional: true
   belongs_to :subject, polymorphic: true, optional: true
+  attribute :seal, :string
 
   def self.seen(record, owner)
     [record.persisted?, record.owner_id == owner&.id, record.owner_id.nil?, owner&.persisted?, Owner.count].inspect
@@ -89,6 +92,16 @@ const TICKET: &str = "class Ticket < Owned
   def self.marked(mark)
     ticket = Ticket.where(mark: mark).first_or_initialize
     [ticket.mark, Ticket.new(mark: mark).mark, Ticket.new.mark].inspect
+  end
+
+  def self.sealed(seal)
+    ticket = Ticket.where(seal: seal).first_or_initialize
+    [ticket.seal, Ticket.new(seal: seal).seal].inspect
+  end
+
+  def self.shelved(shelf)
+    ticket = Ticket.where(shelf_id: shelf).first_or_initialize
+    [ticket.shelf_id, Ticket.new(shelf_id: shelf).shelf_id].inspect
   end
 
   # The variable stays a relation, whatever else is asked of it.
@@ -172,6 +185,13 @@ check.call("a text for a number", "[2, 2]") { Ticket.ranked("2") }
 check.call("an empty text for a number", "[nil, nil]") { Ticket.counted("") }
 check.call("nil for a text", %q([nil, nil, "m"])) { Ticket.marked(nil) }
 check.call("a number for a text", %q(["5", "5", "m"])) { Ticket.marked(5) }
+check.call("false for a text", %q(["f", "f", "m"])) { Ticket.marked(false) }
+check.call("a declared text", %q(["t", "t"])) { Ticket.sealed(true) }
+check.call("nil for a declared text", "[nil, nil]") { Ticket.sealed(nil) }
+check.call("nil for a reference", "[nil, nil]") { Ticket.shelved(nil) }
+check.call("a reference", "[8, 8]") { Ticket.shelved(8) }
+check.call("a text for a reference", "[8, 8]") { Ticket.shelved("8") }
+check.call("false for a reference", "[0, 0]") { Ticket.shelved(false) }
 check.call("sorted", "[[3, 2, 1], 3, 3, [1, 2, 3]]") { Ticket.sorted(false) }
 check.call("a text for false", "[false, false, false]") { Ticket.opened("off") }
 check.call("a text for true", "[true, true, true]") { Ticket.opened("1") }
@@ -240,6 +260,12 @@ got = Ticket.counted("")
 raise "empty #{got}" unless got == "[nil, nil]"
 got = Ticket.marked(nil)
 raise "nil text #{got}" unless got == %q([nil, nil, "m"])
+got = Ticket.sealed(true)
+raise "declared text #{got}" unless got == %q(["t", "t"])
+got = Ticket.shelved(nil)
+raise "reference #{got}" unless got == "[nil, nil]"
+got = Ticket.marked(false)
+raise "false text #{got}" unless got == %q(["f", "f", "m"])
 Ticket.delete_all
 got = Ticket.sorted(false)
 raise "sorted #{got}" unless got == "[[3, 2, 1], 3, 3, [1, 2, 3]]"
