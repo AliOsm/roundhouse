@@ -15,8 +15,9 @@ pub(super) fn retains_class_args(id: &crate::ident::ClassId) -> bool {
     let short = name.rsplit("::").next().unwrap_or(name);
     // External and erased declarations keep the original bare type.
     // Only a class emitted with a binder can accept Rust type arguments.
-    name != "Time" && super::expr::current_emit_ctx()
-        .is_none_or(|ctx| ctx.generic_classes.contains_key(short))
+    name != "Time"
+        && super::expr::current_emit_ctx()
+            .is_none_or(|ctx| ctx.generic_classes.get(short).is_some_and(|class| class.arity != 0))
 }
 
 pub(super) fn visit_rendered(ty: &Ty, visit: &mut dyn FnMut(&Ty)) {

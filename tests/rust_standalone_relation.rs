@@ -73,7 +73,7 @@ fn app(methods: &str, schema: &str, record: &str, ancestor: &str) -> PathBuf {
         ("app/models/application_record.rb", record),
         ("app/models/scoped_base.rb", ancestor),
         ("app/models/article.rb", &model),
-        ("sig/article.rbs", "class Article\n  def self.lookup: (Integer key) -> Article?\nend\n"),
+        ("sig/article.rbs", "class Article\n  def self.lookup: (Integer key) -> Article?\n  def self.lookup_list: (Integer key) -> Article?\nend\n"),
     ] {
         if body.is_empty() {
             continue;
@@ -111,6 +111,18 @@ end
 const CALLS: &str = r#"
   def self.lookup(key)
     Article.where("id = ?", key).first
+  end
+
+  def self.lookup_list(key)
+    Article.where(id: [key]).first
+  end
+
+  def self.ranked
+    Article.where(rank: [1, 2]).first
+  end
+
+  def self.count_key
+    Article.where("id = ?", 7).count
   end
 
   def self.featured
@@ -210,7 +222,7 @@ fn ordinary_optimized_reads_do_not_link_the_runtime() {
 
 #[test]
 fn only_successfully_bound_sites_lose_their_diagnostic() {
-    let mixed = format!("{CALLS}\n def self.other; Article.where(\"id = ?\", 4).count; end");
+    let mixed = format!("{CALLS}\n def self.other; Article.where(\"id = ?\", 4).maximum(:title); end");
     let input = app(&mixed, SCHEMA, RECORD, "");
     let normal = rejected(&input, "rust", &[]);
     let shared = rejected(&input, "rust", &[FLAG]);
@@ -295,7 +307,7 @@ fn unsupported_reads_keep_the_regular_errors() {
     }
     for (methods, schema) in [
         (CALLS.replace("\"id = ?\"", "\"id = ? OR id = ?\""), SCHEMA.to_owned()),
-        (CALLS.replace("\"id = ?\", key", "id: [key]"), SCHEMA.to_owned()),
+        (CALLS.replace("\"id = ?\", key", "id: [key, nil]"), SCHEMA.to_owned()),
         (format!("default_scope {{ where(published: true) }}\n{CALLS}"), SCHEMA.to_owned()),
         (CALLS.to_owned(), SCHEMA.replace(":entries do", ":entries, id: false do")),
         (CALLS.to_owned(), SCHEMA.replace(":entries do", ":entries, id: :uuid do")),
@@ -311,7 +323,7 @@ fn unsupported_reads_keep_the_regular_errors() {
 fn rejected_conditions_leave_the_original_diagnostic() {
     for call in [
         r#"where(" ")"#,
-        "where(rank: [1, 2])",
+        "where(rank: [1, 'bad'])",
         "where.not(rank: '1')",
         "where(rank: 1).where.not(other: 2)",
         "where(title: { one: 1 })",
@@ -356,6 +368,10 @@ fn main() {
     let row = hit.unwrap();
     assert_eq!((row.id, row.title.as_str(), row.subtitle, row.published, row.rank), (7, "draft", None, false, 0));
     assert!(Article::lookup(9).is_none());
+    assert_eq!(Article::lookup_list(7).unwrap().id, 7);
+    assert!(Article::lookup_list(9).is_none());
+    assert_eq!(Article::ranked().unwrap().id, 8);
+    assert_eq!(Article::count_key(), 1);
     let post = Article::featured().unwrap();
     assert_eq!((post.id, post.subtitle.as_deref()), (8, Some("sub")));
     let drafts = Article::drafts();

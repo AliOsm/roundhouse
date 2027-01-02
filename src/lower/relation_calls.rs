@@ -1,16 +1,28 @@
-//! Bind the closed read contract after model lowering. The regular model
-//! lowerer treats relation results as arrays. Here the builders stay lazy
-//! and only the terminal has the inferred record or array result.
+//! Bind validated calls to the typed Relation API after model lowering.
+//! Keep relations lazy across helper calls and leave unmatched sites in
+//! the diagnostics ledger.
 use crate::{
     App, Ty,
     det::HashSet,
     diagnostic::{Diagnostic, DiagnosticKind},
     dialect::{LibraryClass, Model, ModelBodyItem},
-    expr::{ArrayStyle, Expr, ExprNode as N, Literal},
+    expr::{Expr, ExprNode as N, Literal},
     ident::{ClassId, Symbol},
     schema::{ColumnType, Table},
     span::Span,
 };
+
+mod associations;
+mod bodies;
+mod readers;
+pub(crate) use associations::inverse;
+fn is_relation(ty: &Option<Ty>, model: &Model) -> bool {
+    matches!(ty,Some(Ty::Class{id,args}) if id.0.as_str()=="ActiveRecord::Relation" && matches!(args.as_slice(),[Ty::Class{id,..}] if id==&model.name))
+}
+use super::relation_api::RelationApi;
+static API: std::sync::LazyLock<RelationApi> = std::sync::LazyLock::new(|| {
+    RelationApi::parse(super::shared_relation::CONTRACT).expect("checked read contract")
+});
 
 fn dynamic_read(d: &Diagnostic) -> bool {
     matches!(&d.kind, DiagnosticKind::LowerResidue { pass, construct, .. }
@@ -20,8 +32,22 @@ fn dynamic_read(d: &Diagnostic) -> bool {
 /// Keep normal SQL lowering and diagnostics for every site the runtime
 /// cannot handle. Never generalize a successful binding to a whole model.
 pub(crate) struct RelationCalls {
+    pub(crate) writes: bool,
+    pub(crate) transactions: HashSet<ClassId>,
+    association_sites: HashSet<(Span, ClassId)>,
+    pub(crate) creates: Vec<(ClassId, Symbol)>,
+    pub(crate) preloads: Vec<(ClassId, Symbol)>,
+    pub(crate) joins: Vec<(ClassId, Symbol)>,
+    pub(crate) join_methods: Vec<(ClassId, Symbol)>,
+    pub(crate) filters: HashSet<ClassId>,
+    pub(crate) instances: HashSet<Span>,
+    pub(crate) fluent: HashSet<Span>,
     candidates: HashSet<Span>,
+    ambiguous: HashSet<Span>,
+    linked: crate::det::HashMap<ClassId, (bool, HashSet<Symbol>)>,
+    pub(crate) inputs: HashSet<Span>,
     bound: HashSet<Span>,
+    rejected: Vec<Diagnostic>,
 }
 
 impl RelationCalls {
@@ -37,23 +63,60 @@ impl RelationCalls {
             }
         }
         candidates.retain(|span| !shared.contains(span));
-        Self { candidates, bound: HashSet::default() }
+        Self {
+            writes: false,
+            transactions: Default::default(),
+            filters: Default::default(),
+            instances: Default::default(),
+            fluent: Default::default(),
+            candidates,
+            ambiguous: shared,
+            linked: Default::default(),
+            inputs: Default::default(),
+            association_sites: Default::default(),
+            creates: vec![],
+            preloads: vec![],
+            joins: vec![],
+            join_methods: vec![],
+            bound: HashSet::default(),
+            rejected: vec![],
+        }
+    }
+
+    // With optimization on, the initial assignment may already have been
+    // folded to SQL. Rebind the complete validated method only when some
+    // call still needs the provider, and no diagnostic has multiple owners.
+    fn needs_binding(&self, sites: &HashSet<Span>) -> bool {
+        !sites.is_disjoint(&self.candidates) && sites.is_disjoint(&self.ambiguous)
     }
 
     pub(crate) fn retain_unbound(&self, diagnostics: &mut Vec<Diagnostic>) {
+        diagnostics.retain(|d| !matches!(&d.kind,DiagnosticKind::SendDispatchFailed{method,recv_ty:Ty::Relation{of}} if method.as_str()=="associated" && self.association_sites.contains(&(d.span,of.clone()))));
         diagnostics.retain(|d| !dynamic_read(d) || !self.bound.contains(&d.span));
+        for precise in &self.rejected {
+            if let Some(rejection) = diagnostics
+                .iter_mut()
+                .find(|d| dynamic_read(d) && d.span == precise.span)
+            {
+                *rejection = precise.clone();
+            }
+        }
     }
 
-    pub(crate) fn bind(&mut self, app: &App, classes: &mut [LibraryClass]) -> Vec<ClassId> {
+    pub(crate) fn bind(&mut self, app: &App, classes: &mut Vec<LibraryClass>) -> Vec<ClassId> {
         let mut models = Vec::new();
-        for class in classes {
-            let Some(model) = app.models.iter().find(|m| m.name == class.name) else { continue };
+        let mut eligible = Vec::new();
+        for class in classes.iter_mut() {
+            let Some(model) = app.models.iter().find(|m| m.name == class.name) else {
+                continue;
+            };
             let name = model.name.0.as_str();
-            let plain = model
-                .parent
-                .as_ref()
-                .is_some_and(|p| matches!(p.0.as_str(), "ApplicationRecord" | "ActiveRecord::Base"));
-            let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+            let plain = model.parent.as_ref().is_some_and(|p| {
+                matches!(p.0.as_str(), "ApplicationRecord" | "ActiveRecord::Base")
+            });
+            let Some(table) = app.schema.tables.get(&model.table.0) else {
+                continue;
+            };
             let keyed = !table.known_keyless
                 && table.primary_key_columns.len() <= 1
                 && table.columns.iter().any(|c| {
@@ -62,83 +125,76 @@ impl RelationCalls {
                         && matches!(c.col_type, ColumnType::Integer | ColumnType::BigInt)
                 })
                 && !table.columns.iter().any(|c| c.name.as_str() == "type");
-            let parent = app.models.iter().find(|m| Some(&m.name) == model.parent.as_ref());
+            let parent = app
+                .models
+                .iter()
+                .find(|m| Some(&m.name) == model.parent.as_ref());
             let is_abstract = super::model_to_library::markers::is_abstract_class;
             if !plain
                 || is_abstract(model)
                 || parent.is_some_and(|p| {
                     !is_abstract(p)
-                        || p.parent.as_ref().is_none_or(|base| base.0.as_str() != "ActiveRecord::Base")
+                        || p.parent
+                            .as_ref()
+                            .is_none_or(|base| base.0.as_str() != "ActiveRecord::Base")
                         || super::default_scope::declarations(p).next().is_some()
                         || p.methods().any(conflicts_with_binding)
                 })
                 || !keyed
                 || name.contains("::")
                 || !model.sti_subclass_names.is_empty()
-                || model.primary_key.as_ref().is_some_and(|k| k.as_str() != "id")
+                || model
+                    .primary_key
+                    .as_ref()
+                    .is_some_and(|k| k.as_str() != "id")
                 || super::default_scope::declarations(model).next().is_some()
                 || class.methods().any(conflicts_with_binding)
             {
                 continue;
             }
             let flat = plain_columns(model) && parent.is_none_or(plain_columns);
-            let mut used = false;
-            for method in class.methods_mut() {
-                if method.name_span.is_synthetic() {
-                    continue;
-                }
-                let N::Send { recv: Some(rows), method: terminal, args, block: None, .. } =
-                    &mut *method.body.node
-                else {
-                    continue;
-                };
-                if !matches!(terminal.as_str(), "first" | "to_a")
-                    || !args.is_empty()
-                    || rows.span.is_synthetic()
-                    || !self.candidates.contains(&rows.span)
-                {
-                    continue;
-                }
-                // Validate a copy so a rejected suffix or an inconsistent parameter
-                // leaves both the original method and the diagnostic unchanged.
-                let mut candidate = rows.clone();
-                let mut read = Read { model, table, flat, inferred: vec![] };
-                if read.bind(&mut candidate).is_some() {
-                    if !read.inferred.is_empty() {
-                        if method.signature.is_some() {
-                            continue;
-                        }
-                        let Some(ret) = method.body.ty.clone() else { continue };
-                        let params = method
-                            .params
-                            .iter()
-                            .map(|p| {
-                                if p.keyword || p.rest || p.default.is_some() || p.forwarding {
-                                    return None;
-                                }
-                                read.inferred.iter().find(|(name, _)| name == &p.name).cloned()
-                            })
-                            .collect::<Option<Vec<_>>>();
-                        let Some(params) = params.filter(|p| p.len() == read.inferred.len()) else {
-                            continue;
-                        };
-                        method.signature = Some(super::typing::fn_sig(params, ret));
-                    }
-                    *rows = candidate;
-                    self.bound.insert(rows.span);
-                    used = true;
-                }
-            }
-            if used {
+            eligible.push((model, table, flat));
+        }
+        for class in classes.iter_mut() {
+            let Some(&(model, table, flat)) =
+                eligible.iter().find(|(m, _, _)| m.name == class.name)
+            else {
+                continue;
+            };
+            if self.bind_bodies(app, model, class, table, flat, &eligible, &mut models)
+                && !models.contains(&model.name)
+            {
                 models.push(model.name.clone());
             }
         }
+        for &(model, table, flat) in &eligible {
+            if self.bind_helpers(app, classes, model, table, flat) && !models.contains(&model.name)
+            {
+                models.push(model.name.clone());
+            }
+        }
+        self.bind_row_groups(app, classes, &eligible, &mut models);
+        associations::bind(self, app, classes, &eligible, &mut models);
+        readers::bind(app, classes, &eligible, &mut models, &self.joins);
         models
     }
 }
 
 fn conflicts_with_binding(method: &crate::dialect::MethodDef) -> bool {
-    matches!(method.name.as_str(), "where" | "where_sql" | "where_not" | "_shared_relation")
+    matches!(
+        method.name.as_str(),
+        "where"
+            | "where_subquery"
+            | "where_not_subquery"
+            | "order_key"
+            | "group_column"
+            | "having_values"
+            | "having_sql"
+            | "where_values"
+            | "where_sql"
+            | "where_not"
+            | "_shared_relation"
+    )
 }
 
 // These declarations can change how a column name or value is interpreted.
@@ -149,76 +205,497 @@ fn plain_columns(model: &Model) -> bool {
 }
 
 struct Read<'a> {
+    app: Option<&'a App>,
+    associated: Vec<Span>,
+    paths: Vec<(Symbol, Symbol)>,
     model: &'a Model,
     table: &'a Table,
     flat: bool,
     inferred: Vec<(Symbol, Ty)>,
+    scopes: &'a HashSet<Symbol>,
+    locals: HashSet<Symbol>,
+    projected: Option<Symbol>,
+    write: bool,
+    transaction: bool,
+    counts: HashSet<Symbol>,
+    checked: HashSet<Span>,
+    dynamic: HashSet<Symbol>,
+    request_vars: HashSet<Symbol>,
+    inputs: HashSet<Span>,
+    sites: HashSet<Span>,
+    instance: bool,
+    controller: bool,
+    helpers: crate::det::HashMap<Symbol, Vec<Ty>>,
+    field: Option<Symbol>,
+    handoff: Option<Span>,
+    lazy_tail: bool,
+    used_helper: bool,
+    preloading: bool,
 }
 
-impl Read<'_> {
-    fn bind(&mut self, e: &mut Expr) -> Option<()> {
-        let N::Send { recv: Some(recv), method, args, block: None, .. } = &mut *e.node else { return None };
-        match (method.as_str(), args.as_mut_slice()) {
-            ("where" | "not", [condition]) if matches!(&*condition.node, N::Hash { .. }) => {
-                self.conditions(condition)?;
-                if method.as_str() == "not" {
-                    // Only the empty, blockless where in where.not is a marker.
-                    let N::Send { recv: Some(base), method: marker, args, block: None, .. } = &*recv.node
-                    else {
-                        return None;
-                    };
-                    if marker.as_str() != "where" || !args.is_empty() {
-                        return None;
-                    }
-                    *recv = base.clone();
-                    *method = "where_not".into();
-                }
+impl<'a> Read<'a> {
+    fn validate(&mut self, e: &mut Expr) -> Option<()> {
+        if self.handoff == Some(e.span) && is_relation(&e.ty, self.model) {
+            return Some(());
+        }
+        if let N::Ivar { name } = &*e.node {
+            return (self.field.as_ref() == Some(name) && is_relation(&e.ty, self.model))
+                .then_some(());
+        }
+        if let N::Send {
+            recv,
+            method,
+            args,
+            block: None,
+            ..
+        } = &mut *e.node
+            && recv.as_ref().is_none_or(|r| matches!(&*r.node, N::SelfRef))
+            && let Some(params) = self.helpers.get(method).cloned()
+        {
+            if !is_relation(&e.ty, self.model) || params.len() != args.len() {
+                return None;
             }
-            ("where", [condition, binds @ ..]) => {
-                let N::Lit { value: Literal::Str { value } } = &*condition.node else { return None };
-                if (!value.is_empty() && value.trim().is_empty())
-                    || value.matches('?').count() != binds.len()
-                    || binds.iter().any(|arg| arg.ty != Some(Ty::Int))
+            self.used_helper = true;
+            if recv.is_none() {
+                *recv = Some(super::typing::with_ty(
+                    Expr::new(e.span, N::SelfRef),
+                    Ty::Class {
+                        id: self.model.name.clone(),
+                        args: Default::default(),
+                    },
+                ));
+            }
+            for (p, a) in params.into_iter().zip(args) {
+                self.param(a, p)?
+            }
+            return Some(());
+        }
+        if let N::Var { name, .. } = &*e.node {
+            return self.locals.contains(name).then_some(());
+        }
+        let N::Send {
+            recv: Some(base),
+            method,
+            args,
+            block: None,
+            ..
+        } = &mut *e.node
+        else {
+            return None;
+        };
+        let class =
+            matches!(&*base.node, N::Const { path } if *path == self.model.name.const_path());
+        match (method.as_str(), args.as_mut_slice()) {
+            ("preload" | "includes", [arg]) if self.locals.is_empty() && self.preloading => {
+                let N::Lit {
+                    value: Literal::Sym { value },
+                } = &*arg.node
+                else {
+                    return None;
+                };
+                self.paths.push((method.clone(), value.clone()));
+                let mut path = super::typing::lit_str(value.to_string());
+                path.span = arg.span;
+                if !class {
+                    self.inputs.insert(arg.span);
+                }
+                *arg = if class {
+                    path
+                } else {
+                    super::typing::with_ty(
+                        Expr::new(
+                            arg.span,
+                            N::Array {
+                                elements: vec![path],
+                                style: Default::default(),
+                            },
+                        ),
+                        Ty::Array {
+                            elem: Ty::Str.into(),
+                        },
+                    )
+                };
+            }
+            ("offset" | "limit", [n])
+                if !class && matches!(&*n.node,N::Lit{value:Literal::Int{value}} if *value>=0) => {}
+            ("all", []) if class => *method = "_shared_relation".into(),
+            ("none", []) => {}
+            (
+                "joins" | "left_joins" | "left_outer_joins" | "where_associated" | "where_missing",
+                [arg],
+            ) if class => {
+                let N::Lit {
+                    value: Literal::Sym { value },
+                } = &*arg.node
+                else {
+                    return None;
+                };
+                let edges =
+                    super::relation_api::join_path(self.app?, &self.model.name, value.as_str())?;
+                if !self.flat
+                    || edges.iter().any(|e| {
+                        !plain_columns(e.target)
+                            || !e.target.sti_subclass_names.is_empty()
+                            || super::default_scope::declarations(e.target)
+                                .next()
+                                .is_some()
+                    })
                 {
                     return None;
                 }
-                *method = "where_sql".into();
-                let elements = args.split_off(1);
-                args.push(super::typing::with_ty(
-                    Expr::new(e.span, N::Array { elements, style: ArrayStyle::Brackets }),
-                    Ty::Array { elem: Ty::Int.into() },
-                ));
+                if method.as_str() == "where_associated" {
+                    self.associated.push(e.span);
+                }
+                self.paths.push((method.clone(), value.clone()));
+                *arg = super::typing::lit_str(value.to_string());
+            }
+            // Both sides are independent relation roots. Validate and retain
+            // the right-hand site for the same all-or-nothing binding.
+            ("or", [other]) if !class => self.root(other)?,
+            ("group", [arg]) => {
+                let N::Lit {
+                    value: Literal::Sym { value },
+                } = &*arg.node
+                else {
+                    return None;
+                };
+                if !self.flat
+                    || !self
+                        .table
+                        .columns
+                        .iter()
+                        .any(|c| c.name == *value && !c.array)
+                    || !value
+                        .as_str()
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return None;
+                }
+                *arg = super::typing::lit_str(value.to_string());
+                *method = "group_column".into();
+            }
+            ("distinct", []) if !class => {}
+            ("order" | "reorder", terms) => {
+                let mut next = if method.as_str() == "reorder" {
+                    "reorder_column"
+                } else {
+                    "order_column"
+                };
+                if !class {
+                    self.validate(base)?;
+                }
+                let mut rows = base.clone();
+                for term in terms {
+                    let keys = match &*term.node {
+                        N::Lit {
+                            value: Literal::Sym { value },
+                        } => vec![(value, "ASC")],
+                        N::Hash { entries, .. } => entries
+                            .iter()
+                            .map(|(key, dir)| {
+                                let N::Lit {
+                                    value: Literal::Sym { value },
+                                } = &*key.node
+                                else {
+                                    return None;
+                                };
+                                let N::Lit {
+                                    value: Literal::Sym { value: d },
+                                } = &*dir.node
+                                else {
+                                    return None;
+                                };
+                                Some((value, d.as_str()))
+                            })
+                            .collect::<Option<Vec<_>>>()?,
+                        _ => return None,
+                    };
+                    for (name, dir) in keys {
+                        if !self.table.columns.iter().any(|c| c.name == *name) {
+                            return None;
+                        }
+                        let call = N::Send {
+                            recv: Some(rows),
+                            method: next.into(),
+                            args: vec![
+                                super::typing::lit_str(name.to_string()),
+                                super::typing::lit_str(dir.to_ascii_uppercase()),
+                            ],
+                            block: None,
+                            parenthesized: true,
+                        };
+                        rows = Expr::new(e.span, call);
+                        rows.ty = e.ty.clone();
+                        next = "order_column";
+                    }
+                }
+                *e = rows;
+                return Some(());
+            }
+            (_, [arg])
+                if class
+                    && self.scopes.contains(method)
+                    && self
+                        .model
+                        .scopes()
+                        .any(|s| s.name == *method && s.params.len() == 1) =>
+            {
+                self.param(arg, Ty::Str)?
+            }
+            (_, []) if class && self.scopes.contains(method) => {}
+            ("where", [condition])
+                if matches!(&*condition.node,N::Hash{entries,..}
+                if matches!(entries.as_slice(), [(_, value)] if matches!(&*value.node, N::Range {..}))) =>
+            {
+                let N::Hash { entries, .. } = &*condition.node else {
+                    return None;
+                };
+                let (key, value) = &entries[0];
+                let N::Lit {
+                    value: Literal::Sym { value: column },
+                } = &*key.node
+                else {
+                    return None;
+                };
+                if !self.flat
+                    || !self.table.columns.iter().any(|c| {
+                        c.name == *column
+                            && !c.array
+                            && c.integer_limit.is_none()
+                            && matches!(c.col_type, ColumnType::Integer | ColumnType::BigInt)
+                    })
+                {
+                    return None;
+                }
+                let N::Range {
+                    begin: Some(lower),
+                    end: None,
+                    ..
+                } = &*value.node
+                else {
+                    return None;
+                };
+                let mut lower = lower.clone();
+                self.param(&mut lower, Ty::Int)?;
+                *args = vec![super::typing::lit_str(column.to_string()), lower];
+                *method = "where_from".into();
+            }
+            ("where" | "where_not", [condition])
+                if self.projected.is_some()
+                    && matches!(&*condition.node,N::Hash{entries,..} if matches!(entries.as_slice(), [(_, item)]
+                    if matches!(&*item.node, N::Var{name,..} if Some(name)==self.projected.as_ref()))) =>
+            {
+                let N::Hash { entries, .. } = &*condition.node else {
+                    return None;
+                };
+                let (key, item) = &entries[0];
+                let N::Lit {
+                    value: Literal::Sym { value },
+                } = &*key.node
+                else {
+                    return None;
+                };
+                if !self.flat
+                    || self.model.associations().any(|a| a.name() == value)
+                    || !self.table.columns.iter().any(|c| {
+                        c.name == *value
+                            && !c.array
+                            && c.integer_limit.is_none()
+                            && c.in_database.is_none()
+                            && matches!(c.col_type, ColumnType::Integer | ColumnType::BigInt)
+                    })
+                {
+                    return None;
+                }
+                let mut operand = item.clone();
+                operand.ty = Some(operand_ty());
+                *args = vec![super::typing::lit_str(value.to_string()), operand];
+                *method = if method.as_str() == "where" {
+                    "where_subquery"
+                } else {
+                    "where_not_subquery"
+                }
+                .into();
+                self.projected = None;
+            }
+            ("where" | "where_not", [condition]) => self.conditions_on(condition, Some(base))?,
+            ("where_sql" | "having", [condition, values]) => {
+                let having = method.as_str() == "having";
+                if having && class {
+                    return None;
+                }
+                let N::Lit {
+                    value: Literal::Str { value },
+                } = &*condition.node
+                else {
+                    return None;
+                };
+                let N::Array { elements, .. } = &mut *values.node else {
+                    return None;
+                };
+                if (!value.is_empty() && value.trim().is_empty())
+                    || value.matches('?').count() != elements.len()
+                {
+                    return None;
+                }
+                for arg in elements.iter_mut() {
+                    if let N::StringInterp { parts } = &mut *arg.node {
+                        for part in parts {
+                            if let crate::expr::InterpPart::Expr { expr } = part {
+                                self.param(expr, Ty::Str)?;
+                            }
+                        }
+                    } else if matches!(&*arg.node,N::Send {method,..} if method.as_str()=="to_i") {
+                        self.conversion(arg, &Ty::Int)?;
+                    }
+                }
+                if elements.iter().any(|a| a.ty != Some(Ty::Int)) {
+                    for a in elements {
+                        match &mut *a.node {
+                            N::Var { name, .. } if self.checked.contains(&a.span) => {
+                                if !self.inferred.iter().any(|(n, _)| n == name) {
+                                    self.inferred.push((name.clone(), Ty::Untyped));
+                                }
+                                a.ty = Some(Ty::Untyped);
+                            }
+                            N::Send {
+                                recv,
+                                method,
+                                args,
+                                block: None,
+                                ..
+                            } if self.instance
+                                && method.as_str() == "id"
+                                && args.is_empty()
+                                && recv.is_none()
+                                && !self.model.methods().any(|m| m.name.as_str() == "id") =>
+                            {
+                                *recv = Some(Expr::new(a.span, N::SelfRef));
+                            }
+                            N::StringInterp { .. } | N::Var { .. } | N::Lit { .. }
+                                if matches!(a.ty, Some(Ty::Int | Ty::Str)) => {}
+                            _ => return None,
+                        }
+                    }
+                    values.ty = Some(Ty::Array {
+                        elem: Ty::Union {
+                            variants: vec![Ty::Int, Ty::Str].into(),
+                        }
+                        .into(),
+                    });
+                    *method = if having {
+                        "having_values"
+                    } else {
+                        "where_values"
+                    }
+                    .into();
+                } else if having {
+                    *method = "having_sql".into();
+                }
             }
             _ => return None,
         }
-        if !matches!(&*recv.node, N::Const { path } if *path == self.model.name.const_path()) {
-            self.bind(recv)?;
+        if !class {
+            self.validate(base)?;
         }
-        let row = Ty::Class { id: self.model.name.clone(), args: vec![].into() };
-        e.ty =
-            Some(Ty::Class { id: ClassId(Symbol::from("ActiveRecord::Relation")), args: vec![row].into() });
         Some(())
     }
 
+    fn param(&mut self, arg: &mut Expr, ty: Ty) -> Option<()> {
+        if let N::Var { name, .. } = &*arg.node {
+            if let Some((_, prior)) = self.inferred.iter().find(|(k, _)| k == name) {
+                if prior != &ty {
+                    return None;
+                }
+            } else {
+                self.inferred.push((name.clone(), ty.clone()));
+            }
+            arg.ty = Some(ty);
+            Some(())
+        } else {
+            (matches!(&*arg.node, N::Lit { .. }) && arg.ty.as_ref() == Some(&ty)).then_some(())
+        }
+    }
+
     fn conditions(&mut self, condition: &mut Expr) -> Option<()> {
-        let N::Hash { entries, .. } = &mut *condition.node else { return None };
+        self.conditions_on(condition, None)
+    }
+
+    // Only the validated receiver can make a joined table available.
+    fn column_on(&self, mut rows: Option<&Expr>, label: &str) -> Option<&'a crate::schema::Column> {
+        let Some((table, field)) = label.split_once('.') else {
+            return self.table.columns.iter().find(|c| c.name.as_str() == label);
+        };
+        let app = self.app?;
+        while let Some(row) = rows {
+            let N::Send {
+                recv: Some(base),
+                method,
+                args,
+                block: None,
+                ..
+            } = &*row.node
+            else {
+                return None;
+            };
+            match method.as_str() {
+                "joins" | "left_joins" | "left_outer_joins" => {
+                    let [arg] = args.as_slice() else { return None };
+                    let N::Lit {
+                        value: Literal::Sym { value },
+                    } = &*arg.node
+                    else {
+                        return None;
+                    };
+                    let path =
+                        super::relation_api::join_path(app, &self.model.name, value.as_str())?;
+                    let target = if self.model.table.0.as_str() == table {
+                        self.model
+                    } else {
+                        path.iter()
+                            .find(|step| step.target.table.0.as_str() == table)?
+                            .target
+                    };
+                    return app
+                        .schema
+                        .tables
+                        .get(&target.table.0)?
+                        .columns
+                        .iter()
+                        .find(|c| c.name.as_str() == field);
+                }
+                "where" | "where_not" | "order" | "reorder" | "limit" | "offset" | "distinct" => {
+                    rows = Some(base)
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn conditions_on(&mut self, condition: &mut Expr, rows: Option<&Expr>) -> Option<()> {
+        let N::Hash { entries, .. } = &mut *condition.node else {
+            return None;
+        };
         if !self.flat || entries.is_empty() {
             return None;
         }
         let mut seen = HashSet::default();
         for (key, value) in entries {
             let name = match &*key.node {
-                N::Lit { value: Literal::Sym { value } } => value.as_str(),
-                N::Lit { value: Literal::Str { value } } => value.as_str(),
+                N::Lit {
+                    value: Literal::Sym { value },
+                } => value.as_str(),
+                N::Lit {
+                    value: Literal::Str { value },
+                } => value.as_str(),
                 _ => return None,
             };
-            if !seen.insert(name)
-                || name.contains('.')
-                || self.model.associations().any(|a| a.name().as_str() == name)
-            {
+            if !seen.insert(name) || self.model.associations().any(|a| a.name().as_str() == name) {
                 return None;
             }
-            let col = self.table.columns.iter().find(|c| c.name.as_str() == name)?;
+            let col = self.column_on(rows, name)?;
             if col.array || col.in_database.is_some() || col.integer_limit.is_some() {
                 return None;
             }
@@ -228,10 +705,50 @@ impl Read<'_> {
                 ColumnType::String { .. } | ColumnType::Text => Ty::Str,
                 _ => return None,
             };
+            if let N::Array { elements, .. } = &mut *value.node {
+                for arg in elements {
+                    self.param(arg, ty.clone())?;
+                }
+                value.ty = Some(Ty::Array { elem: ty.into() });
+                continue;
+            }
+            if self.conversion(value, &ty).is_some() {
+                continue;
+            }
             match &*value.node {
-                N::Lit { value: Literal::Nil } => (),
+                N::Lit {
+                    value: Literal::Nil,
+                } => (),
                 N::Lit { .. } | N::Var { .. } if value.ty.as_ref() == Some(&ty) => (),
-                N::Var { name, .. } if matches!(value.ty, Some(Ty::Var { .. })) => {
+                N::Send {
+                    recv: Some(this),
+                    method,
+                    args,
+                    block: None,
+                    ..
+                } if self.instance
+                    && matches!(&*this.node, N::SelfRef)
+                    && method.as_str() == "id"
+                    && args.is_empty()
+                    && ty == Ty::Int
+                    && value.ty == Some(Ty::Int)
+                    && !self.model.methods().any(|m| m.name.as_str() == "id") =>
+                {
+                    ()
+                }
+                N::Var { name: param, .. }
+                    if matches!(value.ty, Some(Ty::Var { .. } | Ty::Untyped))
+                        || (self.controller && self.dynamic.contains(param)) =>
+                {
+                    let ty = if self.dynamic.contains(param)
+                        || (self.instance
+                            && (name == "id" || name.ends_with(".id") || ty == Ty::Str))
+                    {
+                        Ty::Untyped
+                    } else {
+                        ty
+                    };
+                    let name = param;
                     if let Some((_, prior)) = self.inferred.iter().find(|(n, _)| n == name) {
                         if *prior != ty {
                             return None;
@@ -245,5 +762,20 @@ impl Read<'_> {
             }
         }
         Some(())
+    }
+}
+
+pub(crate) fn parameter_library() -> Result<Vec<LibraryClass>, String> {
+    crate::runtime_src::parse_library_with_rbs(
+        include_bytes!("relation_calls/parameter.rb"),
+        "class QueryParameter\n  def self.present?: (untyped value) -> bool\nend",
+        "parameter.rb",
+    )
+}
+
+fn operand_ty() -> Ty {
+    Ty::Class {
+        id: ClassId("Subquery".into()),
+        args: Default::default(),
     }
 }

@@ -1277,11 +1277,12 @@ fn report_delegate_classes(app: &App, target: BuildTarget) {
     }
 }
 
-fn report_unemitted_library_classes(app: &App, target: BuildTarget) {
+fn report_unemitted_library_classes(app: &App, target: BuildTarget, calls:Option<&crate::lower::relation_calls::RelationCalls>) {
     if target_emits_app_library_classes(target) {
         return;
     }
     for lc in &app.library_classes {
+        if calls.is_some_and(|c|c.filters.contains(&lc.name)){continue}
         if lc.is_module || lc.origin.is_some() || !is_plain_ruby_class(app, lc) {
             continue;
         }
@@ -5576,6 +5577,10 @@ pub fn target_files_with_shared_ar_runtime(
     target: BuildTarget,
     diagnostics: &mut Vec<crate::diagnostic::Diagnostic>,
 ) -> Result<Vec<(String, String)>, String> {
+    // Skip even the diagnostic scan on targets without a linked provider.
+    if target != BuildTarget::Rust {
+        return target_files_lowering_in_place(app, fixture, target);
+    }
     let mut calls = crate::lower::relation_calls::RelationCalls::new(diagnostics);
     let files = target_files_lent(Lent::Own(app), fixture, target, Some(&mut calls))?;
     calls.retain_unbound(diagnostics);
@@ -5994,7 +5999,7 @@ fn target_files_inner(
     report_current_page_calls(app, target);
     report_view_request_reads(app, target);
     report_time_tag_calls(app, target);
-    report_unemitted_library_classes(app, target);
+    if relation.is_none(){report_unemitted_library_classes(app,target,None);}
     report_relation_class_calls(app, target);
     report_typescript_error_class(app, target);
     report_typescript_enumerable(app, target);
@@ -6267,7 +6272,12 @@ fn target_files_inner(
         BuildTarget::Go => Ok(sort_files(emit::go::emit(app))),
         BuildTarget::Kotlin => Ok(sort_files(emit::kotlin::emit(app))),
         BuildTarget::Python => Ok(sort_files(emit::python::emit(app))),
-        BuildTarget::Rust => Ok(sort_files(emit::rust::emit_project(app, relation)?)),
+        BuildTarget::Rust => {
+            let mut relation=relation;
+            let files=emit::rust::emit_project(app, relation.as_deref_mut())?;
+            if relation.is_some(){report_unemitted_library_classes(app,target,relation.as_deref());}
+            Ok(sort_files(files))
+        },
         BuildTarget::Swift => Ok(sort_files(emit::swift::emit(app))),
         BuildTarget::CSharp => Ok(sort_files(emit::csharp::emit(app))),
         BuildTarget::Typescript => Ok(sort_files(emit::typescript::emit(app))),

@@ -92,6 +92,20 @@ fn emit_send_base(
     expr: &Expr,
     bindings: &mut Option<(String, String)>,
 ) -> String {
+    if args.is_empty()
+        && block.is_none()
+        && let Some(r) = recv
+        && super::current_emit_ctx()
+            .is_some_and(|c| c.bound_library || c.bound_inputs.contains(&expr.span))
+        && (matches!(r.ty, Some(crate::Ty::Untyped))
+            || matches!(&*r.node,ExprNode::Var{name,..} if super::param_ty(name.as_str())==Some(crate::Ty::Untyped)))
+    {
+        match method {
+            "to_i" => return format!("crate::relation::to_integer(&({}))", super::emit_expr(r)),
+            "empty?" => return format!("crate::param_value::is_empty(&({}))", super::emit_expr(r)),
+            _ => {}
+        }
+    }
     // Bound library symbols are identifiers. Preserve the leading colon
     // when the library includes the symbol in a diagnostic.
     if method == "inspect" && args.is_empty() && block.is_none()

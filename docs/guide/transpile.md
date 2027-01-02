@@ -52,17 +52,28 @@ roundhouse --target ruby --query-optimization=off -o out/runtime /path/to/app
 roundhouse --target rust --with-ar-shared-runtime -o out/rust /path/to/app
 ```
 
-For a single transpile target, `--with-ar-shared-runtime` lets supported
-reads that remain after SQL optimization call the compiled Ruby Relation.
-Rust supports direct model reads such as
-`Article.where(published: true).where.not(rank: 0).first` and
-`Article.where("id = ?", key).first` with an integer key. The [example](../../examples/standalone_relation/README.md) lists the
-supported model shapes and shows the emitted Rust.
+For a single Rust build, `--with-ar-shared-runtime` connects supported
+queries to the compiled Ruby Relation and the generated SQLite adapter.
+For example, the model can keep a filtered relation across a conditional
+assignment and run a query only when the method asks for the first row.
 
-Other targets keep their existing behavior. Unsupported reads still produce
-the usual diagnostics. To exercise the Rust binding without SQL optimization,
-combine the flag with `--query-optimization=off`. This can expose unsupported
-queries that the optimizer would normally handle.
+```ruby
+rows = Article.where(published: true)
+rows = rows.where(group_id: group) if group
+rows.first
+```
+
+The binding checks the method body, schema and declared types. It supports
+selected filters, projections, joins, aggregates, batch writes and collection
+loads. Use literal column names for `pluck` so Rust can type the result.
+Unsupported queries keep their diagnostics. The flag leaves other targets
+unchanged.
+
+SQL optimization stays on by default. To exercise the binding without
+optimization, combine the flag with `--query-optimization=off`. This can
+expose unsupported cases the optimizer normally handles. The [standalone
+example](../../examples/standalone_relation/README.md) shows the lower-level
+contract for a single model.
 
 ## Configuration
 
