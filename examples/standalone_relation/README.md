@@ -148,3 +148,47 @@ The host wraps the single-column SQL returned by the Ruby
 private projection helpers cannot be used to hydrate partial rows through
 the host API. The caller must validate the column and model before using
 this overload. The example does not enable it for CLI-generated apps.
+
+## Standalone writes
+
+`emit_write_relation_library()` extends the hash reader. Compile it with
+the same read host and the following hooks, as in [write_driver.rs](write_driver.rs).
+
+* `Relation<M>::ids(&self) -> Vec<i64>` reads the current page of primary
+  keys. Execute `self.pluck_projection_sql(vec![self.key_sql()])` on
+  the same database. Keep all filters, the ascending integer key order,
+  the cursor and the limit. Returning a cached list of all keys can
+  skip rows or repeat a page.
+* The adapter's `execute_ddl` executes a statement and `changes` returns
+  its affected row count on that same connection.
+* The model descriptor supplies `table_name`, `_written_sql` for validated
+  scalar values, `_lock_column` and `_lock_bump_sql`. The example has no
+  optimistic locking column.
+
+The SQLite test compiles these two host files with the generated library.
+It checks reusing a loaded relation after updates and deletes, and batches
+whose updates remove rows from the filter.
+
+## Collection loads and scoped creation
+
+`emit_collection_relation_library(false)` adds `includes` and `preload` to
+the standalone write library. The caller must pass one literal collection
+name per call. The binding checks both edges of a through collection and
+requires unscoped `has_many` associations with integer keys. Filters and
+ordering refer only to the owners. Joining an included table, nested
+hashes and dynamic names fall outside this contract.
+
+The host's `preload_associations` returns the same owners in the same order
+with the requested association caches populated. The Ruby method checks
+for an empty page and caches the result. The [collection test](collection_driver.rs)
+checks that loading a page leaves its sibling unchanged.
+
+Passing `true` also compiles blockless `first_or_create()`. The caller must
+limit creation to scalar equalities on physical columns of the current
+model. An association host must supply the owner key and check persistence
+before building a child on a miss. The descriptor builds a record from
+the scope attributes and returns the saved value from `persist` so that
+the caller sees its generated key. The [creation test](creation_driver.rs)
+exercises an insert followed by a lookup. It uses a fixed SQLite model
+without callbacks or validation failures. These standalone contracts
+do not enable an application target.

@@ -613,14 +613,12 @@ fn active_storage_exception_owner_derived_class_constructors_keep_the_refusal() 
             ))
                 .write("app/models/storage_child.rb", &format!("class StorageChild < {owner}\nend\n"))
                 .check_errors();
-            let refused = if form == "FactoryChild.new({})" {
-                // This model constant factory already lies outside the indexed
-                // class-factory surface. Preserve its existing constant refusal.
-                !errors.is_empty()
-            } else {
-                errors.iter().any(|e| e.contains(".new lacks a shared runtime constructor implementation"))
-            };
-            assert!(refused, "{owner}: {form}: {errors:#?}");
+            // Promoted `FactoryChild = Class.new(owner)` classes keep the same
+            // shared-runtime constructor refusal as every other derived form.
+            assert!(
+                errors.iter().any(|e| e.contains(".new lacks a shared runtime constructor implementation")),
+                "{owner}: {form}: {errors:#?}"
+            );
         }
     }
     for receiver in [

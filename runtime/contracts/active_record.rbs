@@ -35,6 +35,8 @@ module ActiveRecord
     def to_a: () -> Array[M]
     %a{roundhouse:public}
     def first: () -> M?
+    %a{roundhouse:public create}
+    def first_or_create: (?Hash[Symbol, untyped] attributes) ?{ (M) -> void } -> M
     %a{roundhouse:public}
     def take: () -> M?
     %a{roundhouse:public}
@@ -75,6 +77,10 @@ module ActiveRecord
     def minimum: (String | Symbol expr) -> Integer?
     %a{roundhouse:public integer_column}
     def maximum: (String | Symbol expr) -> Integer?
+    %a{roundhouse:public preload}
+    def preload: (*(Symbol | Hash[Symbol, Symbol | EagerFilter]) names) -> Relation[M]
+    %a{roundhouse:public preload}
+    def includes: (*(Symbol | Hash[Symbol, Symbol | EagerFilter]) names) -> Relation[M]
     %a{roundhouse:public join}
     def joins: (*(String | Symbol) specs) -> Relation[M]
     %a{roundhouse:public join}
@@ -87,6 +93,12 @@ module ActiveRecord
     def where_associated: (Symbol association) -> Relation[M]
     %a{roundhouse:public integer_ids}
     def ids: () -> Array[Integer]
+    %a{roundhouse:public}
+    def delete_all: () -> Integer
+    %a{roundhouse:public batch}
+    def in_batches: (?of: Integer, ?order: Symbol) ?{ (Relation[M]) -> void } -> Relation[M]
+    %a{roundhouse:public update}
+    def update_all: (Hash[Symbol, untyped] | String | Array[untyped] updates) -> Integer
     %a{roundhouse:public projection}
     def pluck: (*(String | Symbol | Arel::Nodes::SqlLiteral) cols) -> Array[untyped]
   end

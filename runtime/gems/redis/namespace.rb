@@ -130,10 +130,20 @@ class Redis
     end
 
     def blpop(*keys, timeout: 0)
+      last = keys.last
+      if last.is_a?(Hash)
+        timeout = last[:timeout] || 0
+        keys = keys[0..-2]
+      end
       popped(@redis.blpop(*keys.flatten.map { |key| add_namespace(key) }, timeout: timeout))
     end
 
     def brpop(*keys, timeout: 0)
+      last = keys.last
+      if last.is_a?(Hash)
+        timeout = last[:timeout] || 0
+        keys = keys[0..-2]
+      end
       popped(@redis.brpop(*keys.flatten.map { |key| add_namespace(key) }, timeout: timeout))
     end
 

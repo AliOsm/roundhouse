@@ -968,7 +968,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         }
         lock
     });
-    let mut source_gems = super::source_gems::resolve(vfs, dir, lock.as_ref(), &extensions.source_gems)
+    let mut source_gems = super::source_gems::resolve(vfs, dir, lock.as_ref(), &extensions.source_gems, false)
         .map_err(|message| IngestError::Parse { file: dir.join("roundhouse.yml").display().to_string(), message })?;
     // The queue's records: on solid_queue the compiler runs the jobs, but the records Rails keeps of them are
     // solid_queue's own models, read from its installed source over a separate or primary queue schema.
@@ -986,8 +986,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     // Not fatal for an automatic one: the gem stays a reported boundary, as it was.
     let mut auto_sourced: Vec<String> = Vec::new();
     for gem in auto_source_gems {
-        if let Ok(mut resolved) = super::source_gems::resolve(vfs, dir, lock.as_ref(), std::slice::from_ref(gem)) {
-            resolved.iter_mut().for_each(|g| g.spinel_only = true);
+        if let Ok(mut resolved) = super::source_gems::resolve(vfs, dir, lock.as_ref(), std::slice::from_ref(gem), true) {
             source_gems.append(&mut resolved);
             auto_sourced.push(gem.clone());
         }
@@ -5143,6 +5142,8 @@ end
     super::config_for::lift(vfs, dir, &mut app);
     collect_binary_assets(vfs, dir, &mut app);
     collect_source_gem_data(vfs, dir, auto_source_gems, &mut app);
+    super::gem_hooks::stub_unasked_classes(&mut app);
+    super::gem_hooks::guard_collected_classes(&mut app);
     let mut require_roots: Vec<PathBuf> = roots.iter().map(|root| dir.join(root)).collect();
     require_roots.extend(
         support_roots(vfs, dir, &roots, &path_gems, &lib_ignores, &pushed_roots)
@@ -5413,7 +5414,7 @@ pub(crate) const APP_REQUIRABLE_STDLIB: &[&str] = &[
     "base64", "benchmark", "bigdecimal", "cgi", "csv", "date", "delegate", "digest",
     "digest/md5", "digest/sha1", "digest/sha2", "English", "erb", "etc", "fileutils", "find",
     "forwardable", "io/console", "io/nonblock", "io/wait", "ipaddr", "json", "logger",
-    "monitor", "net/http", "observer", "open3", "openssl", "optparse", "ostruct", "pathname",
+    "monitor", "net/http", "observer", "open-uri", "open3", "openssl", "optparse", "ostruct", "pathname",
     "pp", "prism", "pty", "securerandom", "set", "shellwords", "singleton", "socket", "stringio",
     "strscan", "tempfile", "time", "timeout", "tmpdir", "uri", "weakref", "yaml", "zlib",
 ];
@@ -9904,7 +9905,17 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         for (ran, module) in hooks.iter().enumerate() {
             for call in module_delegates.get(module).into_iter().flatten().filter(|call| alias_runs_here(module, call)) {
                 let Some((to, from)) = alias_symbols(call) else {
-                    methods.push(ControllerBodyItem::Unknown { expr: call.clone(), leading_comments: Vec::new(), leading_blank_line: false });
+                    let mut call = call.clone();
+                    // Not left to `delegate`'s own check: it compares places in one file, and the hook's is the concern's.
+                    let below = include_at(module).map_or(&[][..], |at| &controller.body[at..]).iter().filter_map(|item| match item {
+                        ControllerBodyItem::Action { action, .. } => Some(&action.name),
+                        _ => None,
+                    });
+                    let later = hooks[ran + 1..].iter().flat_map(|hook| hook_methods.get(hook).into_iter().flatten()).map(|def| &def.name);
+                    if !below.chain(later).all(|name| super::delegate::declarations::drop_forwarder(&mut call, name)) {
+                        continue;
+                    }
+                    methods.push(ControllerBodyItem::Unknown { expr: call, leading_comments: Vec::new(), leading_blank_line: false });
                     continue;
                 };
                 let unsupported = |why: &str| {

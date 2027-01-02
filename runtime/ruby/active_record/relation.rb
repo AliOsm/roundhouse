@@ -847,6 +847,11 @@ module ActiveRecord
       @scope_attributes
     end
 
+    def merge_scalar_scope(values)
+      @scope_attributes = @scope_attributes.merge(values)
+      nil
+    end
+
     # Equality predicates from `where(hash)` that a new record can carry.
     # Later keys win. Arrays / ranges / nested hashes / relations and
     # another table's `table.col` keys are filters only, but for an Array of
@@ -892,7 +897,7 @@ module ActiveRecord
         end
         # Not the record itself: the key was renamed to the foreign key at lower time (`where(story: s)` → `story_id`), so the column wants its id.
         seed = val.is_a?(Base) ? val._primary_key_value : val
-        @scope_attributes = @scope_attributes.merge({ name.to_sym => seed })
+        merge_scalar_scope({ name.to_sym => seed })
       end
     end
 
@@ -2783,7 +2788,11 @@ module ActiveRecord
     # Not left to the next read: rows already loaded are not read again.
     def hold_in_list(record)
       target = @list_target
-      target << record unless target.nil?
+      return if target.nil?
+      target << record
+      # After a bulk write the owner's list and the reloaded query can differ.
+      # Reapply the query's scope rather than appending a row it may exclude.
+      unload_records unless @list_target.equal?(@records)
     end
 
     # A relation built off `owner`'s has_many `name` (`owner.items.where(…)`)
@@ -3475,6 +3484,34 @@ module ActiveRecord
       rel.order_sql!(term).loaded_records
     end
 
+    # Blockless in_batches writes for an unwindowed relation with one integer
+    # primary key. Reapply the original filter on every page and do not use
+    # OFFSET, since an update or a delete can shrink that filter.
+    def write_in_batches(size, updates, deleting)
+      raise ArgumentError, "Batch size must be positive" if size <= 0
+      ordered = reorder_sql(key_order("ASC")).limit(size)
+      keys = ordered.ids
+      total = 0
+      while !keys.empty?
+        batch = spawn
+        batch.where_args!(key_list_condition(keys), [])
+        if deleting
+          total += batch.delete_all
+        else
+          total += batch.update_all(updates)
+        end
+        unload_records
+        return total if keys.length < size
+        cursor = ActiveRecord.adapter.escape_value(keys[keys.length - 1])
+        page = ordered.spawn
+        page.where_args!("#{key_sql} > #{cursor}", [])
+        keys = page.ids
+      end
+      total
+    end
+
+    private :write_in_batches
+
     # Without a block this relation stands for Rails' BatchEnumerator, whose bulk writes (`in_batches.delete_all`) answer alike.
     def in_batches(of: 1000, order: :asc)
       # Not an owner's whole list, whose `delete_all` takes the records off it: the batches delete the records.
@@ -3815,7 +3852,7 @@ module ActiveRecord
 
     # The key as SQL. `composite_key.rb` answers these for a key of several columns.
     def key_sql
-      "#{@table}.#{@model.primary_key}"
+      qualified_column_sql(@model.primary_key)
     end
 
     def key_order(direction)
@@ -3864,7 +3901,7 @@ module ActiveRecord
 
     # The key as `scoped_write_where` compares it, names it in the subquery, and selects it there under a window.
     def key_row_sql
-      @model.primary_key.to_s
+      key_names_sql
     end
 
     def quoted_key_columns
@@ -3872,7 +3909,7 @@ module ActiveRecord
     end
 
     def key_names_sql
-      @model.primary_key.to_s
+      ActiveRecord.adapter.quote_column_name(@model.primary_key)
     end
 
     def windowed_key_sql
@@ -4674,7 +4711,9 @@ module ActiveRecord
       return 0 if @null
       sql = "DELETE FROM #{quoted_table}#{scoped_write_where(true)}"
       ActiveRecord.adapter.execute_ddl(sql)
-      ActiveRecord.adapter.changes
+      affected = ActiveRecord.adapter.changes
+      unload_records
+      affected
     end
 
     # `destroy_all` — load the scoped records and destroy each one, so
@@ -4764,10 +4803,11 @@ module ActiveRecord
       table = ActiveRecord.adapter.quote_column_name(@model.table_name)
       sql = "UPDATE #{table} SET #{set_sql}#{scoped_write_where(false)}"
       ActiveRecord.adapter.execute_ddl(sql)
-      changed = ActiveRecord.adapter.changes
+      affected = ActiveRecord.adapter.changes
+      unload_records
       # An owner's list is read again, as Rails' `update_all` resets it: the records in hand have what was there before.
       reset if @whole_list.equal?(self)
-      changed
+      affected
     end
 
     # What a bulk write gives every row. Rails refuses one on an owner's list that runs `through:` a join, or on a part of it.
@@ -5154,7 +5194,7 @@ module ActiveRecord
         return cached.map { |row| row.is_a?(Base) ? row._primary_key_value : row }
       end
       prior = @select_sql
-      key = @model.primary_key
+      key = ActiveRecord.adapter.quote_column_name(@model.primary_key)
       @select_sql = from_names_table? ? "#{@table}.#{key} AS v" : "#{key} AS v"
       rows = ActiveRecord.adapter.select_rows(bound_sql)
       @select_sql = prior

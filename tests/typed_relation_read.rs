@@ -65,6 +65,9 @@ fn check_reads(exports: &str) -> Result<(), String> {
         "not",
         "all",
         "first",
+        "first_or_create",
+        "includes",
+        "preload",
         "to_a",
         "take",
         "second",
@@ -92,6 +95,9 @@ fn check_reads(exports: &str) -> Result<(), String> {
         "where_associated",
         "ids",
         "pluck",
+        "update_all",
+        "delete_all",
+        "in_batches",
     ];
     assert_eq!(methods.len(), reads.len());
     for name in reads {
@@ -104,8 +110,14 @@ fn check_reads(exports: &str) -> Result<(), String> {
             .params
             .iter()
             .map(|p| {
-                assert!(!p.keyword);
-                if p.rest {
+                // runtime_src flattens keyword defaults to optional positionals.
+                // Compare both RBS signatures exactly below, and check the
+                // original keyword names and defaults against that projection.
+                if name == "in_batches" && matches!(p.name.as_str(), "of" | "order") {
+                    ParamKind::Keyword {
+                        required: p.default.is_none(),
+                    }
+                } else if p.rest {
                     ParamKind::Rest
                 } else if p.default.is_some() {
                     ParamKind::Optional
@@ -140,25 +152,35 @@ fn check_reads(exports: &str) -> Result<(), String> {
             raw.ty = typed.ty.clone();
         }
         let mut block = original.block.clone();
-        if name == "count" {
+        if name == "in_batches" {
             let Some(Ty::Fn(raw)) = block.as_mut().map(std::sync::Arc::make_mut) else {
-                return Err("missing count block".into());
+                return Err("missing batch block".into());
+            };
+            if print_ty(&raw.params[0].ty) != "ActiveRecord::Relation" {
+                return Err("batch row".into());
+            }
+            raw.params[0].ty = sig.ret.clone();
+            expected[2].ty = block.clone().unwrap();
+        }
+        if matches!(name, "count" | "first_or_create") {
+            let Some(Ty::Fn(raw)) = block.as_mut().map(std::sync::Arc::make_mut) else {
+                return Err(format!("missing {name} block"));
             };
             let Some(Ty::Fn(typed)) = sig.block.as_deref() else {
-                return Err("missing typed count block".into());
+                return Err(format!("missing typed {name} block"));
             };
             if print_ty(&raw.params[0].ty) != "ActiveRecord::Base"
                 || print_ty(&typed.params[0].ty) != "M"
             {
-                return Err("count block parameter".into());
+                return Err(format!("{name} block parameter"));
             }
             raw.params[0].ty = typed.params[0].ty.clone();
-            expected[0].ty = block.clone().unwrap();
+            expected.last_mut().unwrap().ty = block.clone().unwrap();
         }
         if (name != "initialize" && m.visibility != MethodVisibility::Public)
             || sig.params != expected
             || sig.block != block
-            || m.block_param.is_some()
+            || m.block_param.is_some() != (name == "first_or_create")
             || !sig.params.iter().filter(|p| p.kind != ParamKind::Block).map(|p| &p.kind).eq(&ruby)
         {
             return Err(format!("arguments of {name}"));
@@ -167,9 +189,10 @@ fn check_reads(exports: &str) -> Result<(), String> {
             "initialize" => ("nil", "nil"),
             "model" | "klass" => ("Class", "ActiveRecord::ModelDescriptor[M]"),
             "first" | "take" | "second" | "last" | "find_by" => ("ActiveRecord::Base?", "M?"),
+            "first_or_create" => ("ActiveRecord::Base", "M"),
             "ids" => ("Array[Integer]", "Array[Integer]"),
             "pluck" => ("Array[untyped]", "Array[untyped]"),
-            "count" | "sum_integer" => ("Integer", "Integer"),
+            "count" | "update_all" | "delete_all" | "sum_integer" => ("Integer", "Integer"),
             "minimum" | "maximum" => ("untyped", "Integer?"),
             "exists?" => ("bool", "bool"),
             "to_a" => ("Array[ActiveRecord::Base]", "Array[M]"),

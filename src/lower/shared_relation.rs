@@ -22,6 +22,8 @@ pub const METHODS: &str = "
 mod hash;
 #[path = "shared_relation/copies.rs"]
 mod copies;
+#[path = "shared_relation/write.rs"]
+mod write;
 
 use super::specialize::{Fact, Facts};
 
@@ -34,6 +36,7 @@ const DEFAULTS: &[(&str, Fact)] = &[
     ("from", Fact::Nil),
     ("inverse_owner", Fact::Nil),
     ("inverse_name", Fact::Nil),
+    ("whole_list", Fact::Nil),
     ("lock_clause", Fact::EmptyString),
     ("includes", Fact::EmptyList),
     ("annotations", Fact::EmptyList),
@@ -157,11 +160,18 @@ fn reselection(m: &MethodDef) -> bool {
     }
 }
 
-fn check_inputs(relation: &LibraryClass, window: bool) -> Result<(), String> {
-    let invariant =
-        |name: &str| invariant(name).or_else(|| if window { None } else { fixed_field(name) });
+fn check_inputs(relation: &LibraryClass, window: bool, collections: bool) -> Result<(), String> {
+    let invariant = |name: &str| {
+        if collections && name == "includes" {
+            return None;
+        }
+        invariant(name).or_else(|| if window { None } else { fixed_field(name) })
+    };
     let mut pending: std::collections::BTreeSet<_> =
         DEFAULTS.iter().map(|(name, _)| *name).collect();
+    if collections {
+        pending.remove("includes");
+    }
     pending.insert("model");
     if !window {
         pending.extend(FIXED.iter().map(|(name, _)| *name));
@@ -674,7 +684,38 @@ fn projected_methods(relation: &mut LibraryClass, source: &LibraryClass) -> Resu
 }
 
 pub(crate) fn prepare_hash() -> Result<LibraryClass, String> {
-    let mut relation = prepare_read(SOURCE, true)?;
+    let mut relation = prepare_library(SOURCE, Contract::HashRead)?;
+    hash::extend(&mut relation, SOURCE)?;
+    Ok(relation)
+}
+
+fn collection_input(e: &Expr) -> Option<Fact> {
+    if matches!(&*e.node, N::Ivar { name } if name.as_str() == "includes") {
+        None
+    } else {
+        input(e)
+    }
+}
+
+#[path = "shared_relation/creation.rs"]
+mod creation;
+
+fn creation_input(e: &Expr) -> Option<Fact> {
+    if matches!(own_call(e, "list_owner"), Some([])) { Some(Fact::Nil) } else { collection_input(e) }
+}
+
+pub(crate) fn prepare_collections(create: bool) -> Result<LibraryClass, String> {
+    let contract = if create { Contract::Creation } else { Contract::Collections };
+    let mut relation = prepare_library(SOURCE, contract)?;
+    hash::extend(&mut relation, SOURCE)?;
+    if create {
+        creation::seed(&mut relation)?;
+    }
+    Ok(relation)
+}
+
+pub(crate) fn prepare_write() -> Result<LibraryClass, String> {
+    let mut relation = prepare_library(SOURCE, Contract::Write)?;
     hash::extend(&mut relation, SOURCE)?;
     Ok(relation)
 }
@@ -684,7 +725,7 @@ pub(crate) fn prepare() -> Result<crate::dialect::LibraryClass, String> {
 }
 
 fn prepare_source(source: &str) -> Result<LibraryClass, String> {
-    prepare_read(source, false)
+    prepare_library(source, Contract::Read)
 }
 
 const WINDOW: &str = "
@@ -703,9 +744,24 @@ const WINDOW: &str = "
     count count_rows capped_limit windowed_count bound_count_sql exists? probe_existence bound_exists_sql
 ";
 
-fn prepare_read(source: &str, window: bool) -> Result<LibraryClass, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Contract {
+    Read,
+    HashRead,
+    Write,
+    Collections,
+    Creation,
+}
+
+fn prepare_library(source: &str, contract: Contract) -> Result<LibraryClass, String> {
+    let window = contract != Contract::Read;
     let extra = if window { WINDOW } else { "" };
-    let methods = format!("{METHODS} {extra}");
+    let collections = matches!(contract, Contract::Collections | Contract::Creation);
+    let writes = contract == Contract::Write || collections;
+    let write_methods = if writes { write::METHODS } else { "" };
+    let preload = if collections { "includes preload include_names! own_includes" } else { "" };
+    let create = if contract == Contract::Creation { "first_or_create new_in_scope merge_scalar_scope" } else { "" };
+    let methods = format!("{METHODS} {extra} {write_methods} {preload} {create}");
     let sig = format!(
         "{}\n{CONTRACT}\n{}",
         include_str!("../../runtime/ruby/active_record/relation.rbs"),
@@ -713,6 +769,24 @@ fn prepare_read(source: &str, window: bool) -> Result<LibraryClass, String> {
     );
     let sig = if window {
         format!("{sig}\n{}", include_str!("../../runtime/contracts/active_record_window.rbs"))
+    } else {
+        sig
+    };
+    let sig = if writes {
+        format!(
+            "{sig}\n{}",
+            include_str!("../../runtime/contracts/active_record_write.rbs")
+        )
+    } else {
+        sig
+    };
+    let sig = if collections {
+        format!("{sig}\n{}", include_str!("../../runtime/contracts/active_record_collections.rbs"))
+    } else {
+        sig
+    };
+    let sig = if contract == Contract::Creation {
+        format!("{sig}\n{}", include_str!("../../runtime/contracts/active_record_creation.rbs"))
     } else {
         sig
     };
@@ -732,22 +806,41 @@ fn prepare_read(source: &str, window: bool) -> Result<LibraryClass, String> {
             return Err(format!("expected a single source definition for Relation#{name}"));
         }
     }
-    if window {
+    if window && !collections {
         copies::specialize(&mut relation)?;
     }
-    check_inputs(&relation, window)?;
+    check_inputs(&relation, window, collections)?;
     for m in relation.methods_mut() {
+        if m.name.as_str() == "update_all" {
+            write::prepare_update(m)?;
+            continue;
+        }
         if window && matches!(m.name.as_str(), "predicate_column_sql" | "association_join_tail" | "reselect" | "select_specs!" | "format_select_specs"
             | "extreme" | "extreme_cast_column" | "cast_schema_value") {
             m.visibility = crate::dialect::MethodVisibility::Private;
         }
         let facts = match m.name.as_str() {
+            "delete_all" => write::input,
             "select_sql_with" if window => selected_input,
             "extreme" | "extreme_cast_column" | "cast_schema_value" if window => integer_input,
+            // The closed preload contract admits only predicates on the root
+            // model, never eager joins or references to an included table.
+            "new_in_scope" if collections => creation_input,
+            "rendered_joins" if collections => input,
+            _ if collections => collection_input,
             _ if window => input,
             _ => fixed_read,
         };
+        if m.name.as_str() == "first_or_create" {
+            creation::prepare(m)?;
+        }
         specialize_read(m, facts)?;
+        if collections && m.name.as_str() == "load_records" {
+            creation::preload(m)?;
+        }
+        if matches!(m.name.as_str(), "write_in_batches" | "key_list_condition") {
+            write::string_facts(&mut m.body, &mut Default::default());
+        }
     }
     if window {
         copies::refine_fields(&mut relation)?;

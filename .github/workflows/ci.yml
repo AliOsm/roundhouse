@@ -2331,6 +2331,9 @@ jobs:
           # addressable and its public_suffix, built natively (tests/spinel_toolchain/addressable.rs).
           gem install --no-document --ignore-dependencies public_suffix -v 7.0.5
           gem install --no-document --ignore-dependencies addressable -v 2.9.0
+          # jwt's two majors, compiled from source (tests/spinel_toolchain/jwt.rs).
+          gem install --no-document --ignore-dependencies jwt -v 2.10.3
+          gem install --no-document --ignore-dependencies jwt -v 3.3.1
           # view_component and method_source, built natively (tests/spinel_toolchain/view_component.rs).
           gem install --no-document --ignore-dependencies view_component -v 3.23.2
           gem install --no-document --ignore-dependencies method_source -v 1.1.0
