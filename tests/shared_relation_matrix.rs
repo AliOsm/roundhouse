@@ -24,7 +24,7 @@ fn relation_examples_match_rails() {
     );
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
-        "77 cases, 197 inputs"
+        "78 cases, 216 inputs"
     );
 }
 

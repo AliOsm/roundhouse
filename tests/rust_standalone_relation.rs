@@ -160,6 +160,12 @@ const CALLS: &str = r#"
     rows.order(:id).pluck(:id)
   end
 
+  def unflagged(flag)
+    rows = Article.where(rank: [0, 2])
+    rows = rows.where.not(published: flag) if flag.present?
+    rows.order(:id).pluck(:id)
+  end
+
   def cast(key)
     Article.where(id: key.to_i).first
   end
@@ -530,7 +536,15 @@ fn main() {
     assert_eq!(Article::flagged(json!(2.1)), [8]);
     assert_eq!(Article::flagged(json!(false)), [7, 8]);
     assert_eq!(Article::flagged(json!(["true", "0"])), [7, 8]);
+    assert_eq!(Article::unflagged(json!(["true", ""])), [7]);
+    assert_eq!(Article::unflagged(json!(["", "0", null])), [8]);
+    assert!(Article::unflagged(json!(["", ""])).is_empty());
+    assert_eq!(Article::flagged(json!([[false]])), [7]);
+    assert_eq!(Article::flagged(json!([[false], true])), [8]);
     assert_eq!(Article::cast(json!(" +8posts")).unwrap().id, 8);
+    assert_eq!(Article::excluding(json!([[7]])), 1);
+    assert_eq!(Article::excluding(json!([[7, 8], null])), 0);
+    assert_eq!(Article::excluding(json!([[7], 8])), 1);
     assert_eq!(Article::excluding(json!(["7a", "8b"])), 0);
     assert_eq!(Article::excluding(json!("bogus")), 0);
     assert_eq!(Article::change_rows(), [(7, 0), (8, 2)]);

@@ -384,13 +384,11 @@ impl IntegerInput {
 // from non-numeric text, and never clamp an out-of-range key to a real ID.
 impl QueryParameter {
     pub fn boolean(value: Value) -> Value {
-        match value {
-            Value::Array(values) => Value::Array(values.into_iter().map(Self::boolean).collect()),
-            Value::Null => Value::Null,
-            other => ActiveSupport::cast_boolean(other)
+        Self::predicate(value, |item| {
+            ActiveSupport::cast_boolean(item)
                 .map(Value::Bool)
-                .unwrap_or_else(Self::sql_null),
-        }
+                .unwrap_or_else(Self::sql_null)
+        })
     }
 
     // The closed hash contract never accepts a nested object. Use an empty
@@ -412,30 +410,52 @@ impl QueryParameter {
     }
 
     pub fn integer(value: Value) -> Value {
-        match value {
-            Value::Null => Value::Null,
+        Self::predicate(value, |item| match item {
             Value::Bool(b) => i64::from(b).into(),
-            Value::Array(values) => {
-                let mut kept = Vec::with_capacity(values.len());
-                let mut scalars = 0;
-                let mut invalid = false;
-                for item in values {
-                    scalars += usize::from(!item.is_null());
-                    match Self::integer(item) {
-                        Value::Array(_) => (),
-                        Value::Object(_) => invalid = true,
-                        item => kept.push(item),
-                    }
-                }
-                // Rails builds an IN (NULL) when no scalar survives a
-                // multi-value list, but a single overflowing key is 1=0.
-                if (invalid || scalars > 1) && !kept.iter().any(Value::is_number) {
-                    kept.push(Self::sql_null());
-                }
-                Value::Array(kept)
-            }
-            Value::Object(_) => Self::sql_null(),
+            Value::Object(_) | Value::Array(_) => Self::sql_null(),
             other => IntegerInput::parse(other).key(false),
+        })
+    }
+
+    fn predicate(value: Value, cast: fn(Value) -> Value) -> Value {
+        let mut values = match value {
+            Value::Null => return Value::Null,
+            Value::Array(values) => values,
+            scalar => return cast(scalar),
+        };
+
+        // Rails separates explicit nils before rebuilding a singleton
+        // predicate. A nested array among multiple values is a scalar.
+        let mut has_nil = false;
+        loop {
+            let len = values.len();
+            values.retain(|v| !v.is_null());
+            has_nil |= len != values.len();
+            let [Value::Array(inner)] = values.as_mut_slice() else {
+                break;
+            };
+            values = std::mem::take(inner);
         }
+
+        // IN drops failed casts if any scalar survives. An entirely
+        // invalid list needs IN (NULL), even under NOT. A single
+        // overflowing integer instead represents a contradiction.
+        let multiple = values.len() > 1;
+        let mut invalid = false;
+        let mut kept = Vec::with_capacity(values.len() + usize::from(has_nil));
+        for item in values {
+            match cast(item) {
+                Value::Array(_) => (),
+                Value::Object(_) => invalid = true,
+                scalar => kept.push(scalar),
+            }
+        }
+        if kept.is_empty() && (invalid || multiple) {
+            kept.push(Self::sql_null());
+        }
+        if has_nil {
+            kept.push(Value::Null);
+        }
+        Value::Array(kept)
     }
 }

@@ -15,7 +15,7 @@ def canonical(value)
   end
 end
 
-# Use a fresh namespace and database per app, without booting Rails 77 times.
+# Use a fresh namespace and database per app, without booting Rails for each app.
 def verify(c, index)
   key = c.fetch("key")
   app = RelationMatrix.const_set("App#{index}", Module.new)
