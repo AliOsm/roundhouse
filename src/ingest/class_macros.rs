@@ -113,7 +113,8 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             {
                 if let Some(origin) = spliced_origins.get(&method.name) {
                     spliced_by_origin.entry(origin.clone()).or_default().push(method.clone());
-                } else {
+                } else if ancestor_table.get(&method.name).is_none_or(|inherited| inherited.name_span != method.name_span) {
+                    // Not a copy of what it inherits, which an earlier pass puts on a model: that overrides nothing.
                     model_own_class_defs.push((idx, method.clone()));
                 }
             }

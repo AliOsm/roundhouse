@@ -182,6 +182,10 @@ mod resource_defaults;
 mod nested_through_app;
 #[path = "spinel_toolchain/nested_through.rs"]
 mod nested_through;
+#[path = "support/inherited_concern_macro_app.rs"]
+mod inherited_concern_macro_app;
+#[path = "spinel_toolchain/inherited_concern_macro.rs"]
+mod inherited_concern_macro;
 #[path = "support/alias_delegated_method_app.rs"]
 mod alias_delegated_method_app;
 #[path = "spinel_toolchain/alias_delegated_method.rs"]
