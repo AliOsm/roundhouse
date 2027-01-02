@@ -4,7 +4,7 @@ use super::emit_and_run::{Overlay, empty_app};
 
 pub fn app() -> Overlay {
     empty_app()
-        .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :shelves, only: [:index, :show], defaults: { format: :json }\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :shelves, only: [:index, :show]\nend\n")
         .write("db/schema.rb", SCHEMA)
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/models/shelf.rb", "class Shelf < ApplicationRecord\nend\n")
@@ -51,9 +51,9 @@ const ANSWERS: &str = r##"require "test_helper"
 class ShelvesControllerTest < ActionDispatch::IntegrationTest
   test "names counted out in the template" do
     shelf = Shelf.create!(label: "a", room1: 1, room2: 2)
-    get "/shelves/#{shelf.id}"
+    get "/shelves/#{shelf.id}.json"
     assert_equal '{"all":{"label":"a","room1":1,"room2":2,"room3":null},"some":{"room1":1,"room2":2,"label":"a"},"short":{"room3":null,"room2":2},"strings":{"room1":1,"room2":2},"none":{"label":"a"}}', response.body
-    get "/shelves"
+    get "/shelves.json"
     assert_equal '[{"label":"a","room1":1,"room2":2}]', response.body
   end
 end
