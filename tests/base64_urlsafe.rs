@@ -79,6 +79,13 @@ all = (0..255).map(&:chr).join.b
   nopad = enc.tr("+/", "-_").delete("=")
   bad << "unpadded #{s.bytesize} bytes" if Base64.urlsafe_decode64(nopad).b != s
 end
+# One `=` too few or too many, a stray byte and leftover bits: what `urlsafe_decode64` and `strict_decode64` refuse.
+["YQ=", "YQ===", "YWI==", "Y", "YWJj=", "YW-j!", "YW\nJj", "YR==", "YR", "YWJ="].each do |s|
+  strict = s.end_with?("=") || s.length % 4 == 0 ? s : s.ljust((s.length + 3) / 4 * 4, "=")
+  want = begin; strict.tr("-_", "+/").unpack1("m0"); rescue ArgumentError; :refused; end
+  got = begin; Base64.urlsafe_decode64(s); rescue ArgumentError; :refused; end
+  bad << "urlsafe #{s.inspect}: #{got.inspect}, not #{want.inspect}" if got != want
+end
 (0..255).each do |b|
   s = b.chr.b
   bad << "byte #{b}" if Base64.strict_decode64([s].pack("m0")).b != s

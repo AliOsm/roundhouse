@@ -9,6 +9,76 @@ use crate::expr::{Expr, ExprNode, LValue, Literal};
 
 use super::configured_superclass::Val;
 
+/// What a gem's own predicate answers on Spinel, where its load-time branch asks: how jwt builds an RSA or EC key, and that RbNaCl is not loaded.
+pub(super) const SPINEL_ANSWERS: &[(&str, &str, bool)] = &[("JWT", "openssl_3?", true), ("JWT", "rbnacl?", false), ("JWT", "rbnacl_6_or_greater?", false)];
+
+/// A gem's class only one option of its calls reaches, and how an app writes that option or the class: jwt checks a token's certificate chain
+/// for `x5c:` alone, with the revocation lists Spinel's openssl has not.
+const BY_OPTION: &[(&str, &[&str])] = &[("JWT::X5cKeyFinder", &["x5c", "X5cKeyFinder"])];
+
+/// A class of `BY_OPTION` whose option no file of the app names raises in place of its bodies, which go unreported; named, what
+/// they need is reported as any code's.
+pub(super) fn stub_unasked_classes(app: &mut App) {
+    for (class, written) in BY_OPTION {
+        let from_gem = |file: crate::span::FileId| app.source_path(file).is_some_and(super::absence_guards::is_source_gem_path);
+        if !app.library_classes.iter().any(|c| c.name.0.as_str() == *class && c.methods().any(|m| from_gem(m.name_span.file)))
+            || app.sources.iter().any(|file| !super::absence_guards::is_source_gem_path(&file.path) && written.iter().any(|w| file.text.contains(w)))
+        {
+            continue;
+        }
+        for lc in app.library_classes.iter_mut().filter(|c| c.name.0.as_str() == *class) {
+            for m in lc.methods_mut() {
+                let span = m.body.span;
+                let mut class_ref = Expr::new(span, ExprNode::Const { path: vec![crate::ident::Symbol::from("NotImplementedError")] });
+                class_ref.decisions |= crate::expr::GENERATED_CONST_REF;
+                let error = Expr::new(span, ExprNode::Send {
+                    recv: Some(class_ref),
+                    method: crate::ident::Symbol::from("new"),
+                    args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Str { value: format!("{class}: no file of the app names `{}`", written[0]) } })],
+                    block: None,
+                    parenthesized: true,
+                });
+                m.body = Expr::new(span, ExprNode::Raise { value: error });
+            }
+        }
+    }
+}
+
+/// jwt's key classes collect themselves (`def self.inherited(klass) = ::JWT::JWK.classes << klass`) and a loop over the list asks each
+/// `klass.const_defined?('KTYS')`. No type here says an element is a class, so the loop asks that first; it always is one.
+pub(super) fn guard_collected_classes(app: &mut App) {
+    let from_gem: Vec<bool> = app.library_classes.iter().map(|c| {
+        c.name.0.as_str() == "JWT::JWK" && c.methods().any(|m| app.source_path(m.name_span.file).is_some_and(super::absence_guards::is_source_gem_path))
+    }).collect();
+    for (lc, _) in app.library_classes.iter_mut().zip(from_gem).filter(|(_, gem)| *gem) {
+        for m in lc.methods_mut().filter(|m| m.name.as_str() == "generate_mappings") {
+            guard_const_defined(&mut m.body);
+        }
+    }
+}
+
+fn guard_const_defined(e: &mut Expr) {
+    if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
+        && method.as_str() == "const_defined?"
+        && matches!(&*recv.node, ExprNode::Var { .. })
+    {
+        let span = e.span;
+        let mut class = Expr::new(span, ExprNode::Const { path: vec![crate::ident::Symbol::from("Class")] });
+        class.decisions |= crate::expr::GENERATED_CONST_REF;
+        let is_class = Expr::new(span, ExprNode::Send {
+            recv: Some(recv.clone()),
+            method: crate::ident::Symbol::from("is_a?"),
+            args: vec![class],
+            block: None,
+            parenthesized: true,
+        });
+        let asked = e.clone();
+        *e = Expr::new(span, ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: crate::expr::BoolOpSurface::Symbol, left: is_class, right: asked });
+        return;
+    }
+    e.node.for_each_child_mut(&mut guard_const_defined);
+}
+
 /// What the evaluator does with a call on the routing mapper in place of recording it.
 pub(super) enum RouterCall {
     /// Runs the call's block as though the call were not there.

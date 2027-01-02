@@ -968,7 +968,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         }
         lock
     });
-    let mut source_gems = super::source_gems::resolve(vfs, dir, lock.as_ref(), &extensions.source_gems)
+    let mut source_gems = super::source_gems::resolve(vfs, dir, lock.as_ref(), &extensions.source_gems, false)
         .map_err(|message| IngestError::Parse { file: dir.join("roundhouse.yml").display().to_string(), message })?;
     // The queue's records: on solid_queue the compiler runs the jobs, but the records Rails keeps of them are
     // solid_queue's own models, read from its installed source over a separate or primary queue schema.
@@ -986,8 +986,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     // Not fatal for an automatic one: the gem stays a reported boundary, as it was.
     let mut auto_sourced: Vec<String> = Vec::new();
     for gem in auto_source_gems {
-        if let Ok(mut resolved) = super::source_gems::resolve(vfs, dir, lock.as_ref(), std::slice::from_ref(gem)) {
-            resolved.iter_mut().for_each(|g| g.spinel_only = true);
+        if let Ok(mut resolved) = super::source_gems::resolve(vfs, dir, lock.as_ref(), std::slice::from_ref(gem), true) {
             source_gems.append(&mut resolved);
             auto_sourced.push(gem.clone());
         }
@@ -5143,6 +5142,8 @@ end
     super::config_for::lift(vfs, dir, &mut app);
     collect_binary_assets(vfs, dir, &mut app);
     collect_source_gem_data(vfs, dir, auto_source_gems, &mut app);
+    super::gem_hooks::stub_unasked_classes(&mut app);
+    super::gem_hooks::guard_collected_classes(&mut app);
     let mut require_roots: Vec<PathBuf> = roots.iter().map(|root| dir.join(root)).collect();
     require_roots.extend(
         support_roots(vfs, dir, &roots, &path_gems, &lib_ignores, &pushed_roots)

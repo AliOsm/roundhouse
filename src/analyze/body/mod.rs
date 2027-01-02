@@ -4638,6 +4638,15 @@ impl<'a> BodyTyper<'a> {
                 {
                     dispatched = answer;
                 }
+                // Not `Class`, as `Class.new` answers: a value known only to be a class makes an instance of whichever it is.
+                let any_class = |ty: &Ty| matches!(ty, Ty::Class { id, args } if id.0.as_str() == "Class" && args.is_empty());
+                if method.as_str() == "new"
+                    && recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::Const { .. } | ExprNode::SelfRef))
+                    && recv_ty.as_ref().is_some_and(|ty| any_class(ty.peel_nilable()))
+                    && any_class(dispatched.peel_nilable())
+                {
+                    dispatched = Ty::Untyped;
+                }
                 if let Some(rel) = self.coerced_operator(recv_ty.as_ref(), method, args) {
                     dispatched = rel;
                 }
@@ -7044,14 +7053,16 @@ fn empty_container_ty_uninformative(e: &Expr) -> bool {
 /// Anything else yields `None` (no usable signal — leave the target
 /// unbound rather than guess).
 pub(crate) fn multiassign_target_ty(rhs: &Expr, index: usize) -> Option<Ty> {
-    // Plain reads and literals have positional evidence that the Array union
-    // loses. Computed elements can rebind a later read, and splats move slots;
-    // both retain the conservative type-based fallback.
+    // Not past an element that assigns, which rebinds a later read, or a splat, which moves the slots.
     if let ExprNode::Array { elements, .. } = &*rhs.node {
-        if elements.iter().all(|e| matches!(&*e.node,
-            ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef | ExprNode::Const { .. } | ExprNode::Lit { .. }))
-        {
+        if !elements.iter().any(|e| matches!(&*e.node, ExprNode::Splat { .. }) || assigns_within(e)) {
             return Some(elements.get(index).map(|e| {
+                // `flag ? Kit : Kit.new` keeps both, as the Array's own element type does.
+                if let Some(ty) = matches!(&*e.node, ExprNode::If { .. } | ExprNode::BoolOp { .. } | ExprNode::Case { .. })
+                    .then(|| super::Analyzer::class_object_expr_ty(e)).flatten()
+                {
+                    return ty;
+                }
                 let ty = e.ty.clone().unwrap_or_else(unknown);
                 // A runtime class has a kind, but no proven named singleton.
                 if matches!(&ty, Ty::Class { id, .. } if matches!(id.0.as_str(), "Class" | "Module"))
@@ -7061,6 +7072,12 @@ pub(crate) fn multiassign_target_ty(rhs: &Expr, index: usize) -> Option<Ty> {
         }
     }
     multiassign_type_target_ty(&rhs.ty, index)
+}
+
+fn assigns_within(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Assign { .. } | ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. });
+    e.node.for_each_child(&mut |c| found = found || assigns_within(c));
+    found
 }
 
 fn multiassign_type_target_ty(rhs: &Option<Ty>, index: usize) -> Option<Ty> {

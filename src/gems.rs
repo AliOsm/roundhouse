@@ -3012,6 +3012,11 @@ pub(crate) fn ported_runtime_constants() -> &'static crate::det::HashSet<String>
     NAMES.get_or_init(|| declared_runtime_constants(&["runtime/spinel", "runtime/ruby"]))
 }
 
+/// Is a modeled gem compiled from its source on Spinel where it is installed? One whose façade only raises.
+pub(crate) fn compiles_over_its_model(gem: &str) -> bool {
+    stub_facade_namespaces().contains(&namespace_of(gem))
+}
+
 /// Top-level namespaces whose façade in `runtime/ruby/gem_facades.rb`
 /// answers a call by `GemFacade.fail!` (rotp's `ROTP`): the Spinel tree
 /// has no working body for them.
