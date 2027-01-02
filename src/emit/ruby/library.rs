@@ -18870,6 +18870,21 @@ fn first_module_bare_named<'a>(target: &str, app: &'a App, classes: ClassScope<'
 }
 
 /// Whether `name` is a model or a library class of this app.
+/// A file that opens a module holding only classes (`KIT = Press::Forms`): its first class's, no file being the module's own.
+fn namespace_member_file(name: &str, app: &App, classes: ClassScope<'_>, self_name: &str) -> Option<String> {
+    let inside = |full: &str| full.strip_prefix(name).is_some_and(|rest| rest.starts_with("::"));
+    if inside(self_name) {
+        return None;
+    }
+    let member = classes
+        .iter()
+        .map(|lc| lc.name.0.as_str())
+        .chain(app.models.iter().map(|model| model.name.0.as_str()))
+        .find(|full| inside(full))?;
+    let owner = file_owner_in(member, app, classes);
+    (owner != self_name).then(|| super::class_paths::class_anchor(&owner))
+}
+
 fn is_model_or_library_class(name: &str, app: &App, classes: ClassScope<'_>) -> bool {
     is_model_named(name, app) || !library_classes_named(name, app, classes).is_empty()
 }
@@ -20586,7 +20601,7 @@ fn require_path_for_body_const(
         // gem surface (see runtime/ruby/gem_facades.rb). One file
         // hosts every stubbed gem, so all their roots anchor here.
         _ if is_gem_facade_root(first.as_str()) => Some("runtime/gem_facades".to_string()),
-        _ => None,
+        _ => namespace_member_file(&joined, app, classes, self_name),
     }
 }
 

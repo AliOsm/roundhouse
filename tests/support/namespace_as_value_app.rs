@@ -6,6 +6,7 @@ pub fn app() -> Overlay {
     real_blog()
         .write("app/models/press.rb", PRESS)
         .write("app/models/desk.rb", DESK)
+        .write("app/models/catalog/entry.rb", ENTRY)
         .write(TEST, ANSWERS)
 }
 
@@ -24,8 +25,12 @@ const PRESS: &str = r##"module Press
 end
 "##;
 
+const ENTRY: &str =
+    "class Catalog::Entry < ApplicationRecord\n  self.table_name = \"articles\"\nend\n";
+
 const DESK: &str = r##"class Desk
   KIT = Press::Forms
+  LIST = Catalog
 
   def self.kit
     Press::Forms
@@ -51,6 +56,7 @@ class DeskTest < ActiveSupport::TestCase
     assert_equal 3, Desk.new.width
     assert_equal "Press::Forms", Desk::KIT.name
     assert_equal "Press::Forms", Desk.kit.name
+    assert_equal "Catalog", Desk::LIST.name
   end
 end
 "##;

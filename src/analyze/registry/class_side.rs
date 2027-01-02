@@ -150,6 +150,15 @@ pub(in crate::analyze) fn mark(
             closed.insert((*id).clone());
         }
     }
+    // A module holding only classes: nothing but code outside it could give it a method.
+    closed.extend(
+        classes
+            .iter()
+            .filter(|(id, info)| info.app_declared && info.is_module && !info.open && !declarations.contains_key(id) && !catalog.contains(*id))
+            .map(|(id, _)| id)
+            .filter(|id| !touched_from_outside(id))
+            .cloned(),
+    );
     for id in closed {
         if let Some(info) = classes.get_mut(&id) {
             info.class_side_closed = true;

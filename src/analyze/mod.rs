@@ -1606,9 +1606,9 @@ impl Analyzer {
         // A module holding only classes (`module Press; module Forms; class Sheet`) has no declaration of its own here,
         // though the app reads it as a value (`KIT = Press::Forms`). One a gem opens is that gem's to answer.
         let census = app.gem_lock.as_ref().map(crate::gems::GemCensus::of);
-        for lc in &app.library_classes {
-            for (end, _) in lc.name.0.as_str().match_indices("::") {
-                let id = ClassId(Symbol::from(&lc.name.0.as_str()[..end]));
+        for name in app.library_classes.iter().map(|lc| &lc.name).chain(app.models.iter().map(|model| &model.name)) {
+            for (end, _) in name.0.as_str().match_indices("::").filter(|(end, _)| *end > 0) {
+                let id = ClassId(Symbol::from(&name.0.as_str()[..end]));
                 if !classes.contains_key(&id)
                     && !census.as_ref().is_some_and(|census| !crate::gems::gems_owning_constant(census, id.0.as_str()).is_empty())
                 {
