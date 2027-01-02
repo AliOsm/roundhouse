@@ -891,6 +891,7 @@ module ActiveRecord
           @scope_attributes = @scope_attributes.merge({ name.to_sym => one.is_a?(Base) ? one._primary_key_value : one })
           next
         end
+        val = set_values(val) if val.is_a?(Set)
         if val.is_a?(Array) && !whole
           merge_seedable_scope({ name => val[0] }) if val.length == 1 && !val[0].is_a?(Array)
           next
