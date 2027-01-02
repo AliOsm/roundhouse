@@ -2606,6 +2606,10 @@ mod useragent_version_port;
 mod forwarded_anonymous_rest_app;
 #[path = "spinel_toolchain/forwarded_anonymous_rest.rs"]
 mod forwarded_anonymous_rest;
+#[path = "support/data_factory_qualified_regex_app.rs"]
+mod data_factory_qualified_regex_app;
+#[path = "spinel_toolchain/data_factory_qualified_regex.rs"]
+mod data_factory_qualified_regex;
 #[path = "support/controller_data_factory.rs"]
 mod controller_data_factory_contract;
 #[path = "spinel_toolchain/controller_data_factory.rs"]
