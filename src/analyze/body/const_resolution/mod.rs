@@ -129,6 +129,10 @@ const CORE_VALUE_CONSTS: &[(&str, &str, fn() -> Ty)] = &[
     // The openssl library's on the ruby family, spinel's
     // `packages/openssl` (same values) on spinel.
     ("OpenSSL::SSL", "VERIFY_NONE", || Ty::Int),
+    ("OpenSSL", "VERSION", || Ty::Str),
+    ("OpenSSL", "OPENSSL_VERSION", || Ty::Str),
+    ("OpenSSL", "OPENSSL_LIBRARY_VERSION", || Ty::Str),
+    ("OpenSSL", "OPENSSL_VERSION_NUMBER", || Ty::Int),
     ("OpenSSL::SSL", "VERIFY_PEER", || Ty::Int),
     // ActionMailer's SMTP `openssl_verify_mode` names (runtime/ruby/action_mailer_delivery.rb).
     ("OpenSSL::SSL", "VERIFY_FAIL_IF_NO_PEER_CERT", || Ty::Int),
@@ -149,6 +153,10 @@ const CORE_VALUE_CONSTS: &[(&str, &str, fn() -> Ty)] = &[
     ("Socket", "AF_UNSPEC", || Ty::Int),
     ("Socket", "SOCK_STREAM", || Ty::Int),
     ("Zlib", "BEST_COMPRESSION", || Ty::Int),
+    ("Zlib", "BEST_SPEED", || Ty::Int),
+    ("Zlib", "NO_COMPRESSION", || Ty::Int),
+    ("Zlib", "DEFAULT_COMPRESSION", || Ty::Int),
+    ("Zlib", "DEFAULT_STRATEGY", || Ty::Int),
     ("Zlib", "MAX_WBITS", || Ty::Int),
     ("Zlib", "FINISH", || Ty::Int),
     ("BigDecimal", "ROUND_UP", || Ty::Int),
@@ -190,7 +198,7 @@ fn uri_rfc3986_parser() -> Ty {
 }
 
 /// Owners of value Consts that Ruby defines as modules, not classes.
-const CORE_VALUE_MODULES: &[&str] = &["URI", "Math", "Zlib", "RbConfig", "Nokogiri", "Loofah", "Process"];
+const CORE_VALUE_MODULES: &[&str] = &["URI", "Math", "Zlib", "RbConfig", "Nokogiri", "Loofah", "Process", "OpenSSL"];
 
 /// Ruby's top-level value Consts: `STDERR.puts "…"` (discourse's
 /// warnings) reads the process's own stream, which `$stderr` is only
@@ -1023,6 +1031,13 @@ impl ConstResolver {
 
     pub(crate) fn has_source_namespace(&self, name: &str) -> bool {
         self.source_namespaces.contains(name)
+    }
+
+    pub(crate) fn has_source_constant(&self, name: &str) -> bool {
+        self.files
+            .iter()
+            .flatten()
+            .any(|file| file.constant_classes.values().any(|class| class.0.as_str() == name))
     }
 
     pub(crate) fn is_runtime_class(&self, span: Span, path: &[Symbol], name: &str) -> bool {

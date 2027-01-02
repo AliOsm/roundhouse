@@ -726,6 +726,13 @@ pub struct BodyTyper<'a> {
     /// dynamic `x.as_json` on an untyped receiver is not flagged as an
     /// unsupported ActiveSupport `Object#as_json` extension.
     app_defines_as_json: bool,
+    /// True when any app/test class body or load-time statement defines
+    /// `is_a?` / `kind_of?` dynamically or inside a test module.
+    app_defines_custom_is_a: bool,
+    /// Lazily checks whether any source class/module/model/controller defines
+    /// `is_a?` or `kind_of?` in `source_instance_methods` / `source_class_methods`;
+    /// evaluated only after the syntactic `||` `ActiveSupport::TimeWithZone` pre-check passes.
+    has_custom_is_a: std::cell::OnceCell<bool>,
     /// Per-controller Pagy 43 `def pagy` wrapper signature classification.
     pagy_wrappers: Option<&'a HashMap<ClassId, super::PagyWrapperKind>>,
     /// Default Pagy 43 page size (`Pagy::OPTIONS[:limit]` or 20).
@@ -1042,6 +1049,8 @@ impl<'a> BodyTyper<'a> {
             ractor_lowered: false,
             native_object_extend: false,
             app_defines_as_json: false,
+            app_defines_custom_is_a: false,
+            has_custom_is_a: std::cell::OnceCell::new(),
             pagy_wrappers: None,
             pagy_default_limit: 20,
             inquirers: None,
@@ -1327,6 +1336,27 @@ impl<'a> BodyTyper<'a> {
         self
     }
 
+    pub(super) fn with_app_defines_custom_is_a(mut self, defines: bool) -> Self {
+        self.app_defines_custom_is_a = defines;
+        self
+    }
+
+    fn has_custom_is_a(&self) -> bool {
+        if self.app_defines_custom_is_a {
+            return true;
+        }
+        *self.has_custom_is_a.get_or_init(|| {
+            let is_a = Symbol::from("is_a?");
+            let kind_of = Symbol::from("kind_of?");
+            self.classes.values().any(|info| {
+                info.source_instance_methods.contains(&is_a)
+                    || info.source_instance_methods.contains(&kind_of)
+                    || info.source_class_methods.contains(&is_a)
+                    || info.source_class_methods.contains(&kind_of)
+            })
+        })
+    }
+
     pub(super) fn with_pagy(
         mut self,
         wrappers: &'a HashMap<ClassId, super::PagyWrapperKind>,
@@ -1426,6 +1456,9 @@ impl<'a> BodyTyper<'a> {
         {
             let left = left.clone();
             *expr = left;
+        }
+        if matches!(&*expr.node, ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, .. }) {
+            self.fold_redundant_time_with_zone_or(expr, ctx);
         }
         // A direct self receiver keeps main's lookup type and identity evidence.
         let ty = if receiver && matches!(&*expr.node, ExprNode::SelfRef) {
@@ -4643,6 +4676,15 @@ impl<'a> BodyTyper<'a> {
                 {
                     dispatched = answer;
                 }
+                // Not `Class`, as `Class.new` answers: a value known only to be a class makes an instance of whichever it is.
+                let any_class = |ty: &Ty| matches!(ty, Ty::Class { id, args } if id.0.as_str() == "Class" && args.is_empty());
+                if method.as_str() == "new"
+                    && recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::Const { .. } | ExprNode::SelfRef))
+                    && recv_ty.as_ref().is_some_and(|ty| any_class(ty.peel_nilable()))
+                    && any_class(dispatched.peel_nilable())
+                {
+                    dispatched = Ty::Untyped;
+                }
                 if let Some(rel) = self.coerced_operator(recv_ty.as_ref(), method, args) {
                     dispatched = rel;
                 }
@@ -7049,14 +7091,16 @@ fn empty_container_ty_uninformative(e: &Expr) -> bool {
 /// Anything else yields `None` (no usable signal — leave the target
 /// unbound rather than guess).
 pub(crate) fn multiassign_target_ty(rhs: &Expr, index: usize) -> Option<Ty> {
-    // Plain reads and literals have positional evidence that the Array union
-    // loses. Computed elements can rebind a later read, and splats move slots;
-    // both retain the conservative type-based fallback.
+    // Not past an element that assigns, which rebinds a later read, or a splat, which moves the slots.
     if let ExprNode::Array { elements, .. } = &*rhs.node {
-        if elements.iter().all(|e| matches!(&*e.node,
-            ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef | ExprNode::Const { .. } | ExprNode::Lit { .. }))
-        {
+        if !elements.iter().any(|e| matches!(&*e.node, ExprNode::Splat { .. }) || assigns_within(e)) {
             return Some(elements.get(index).map(|e| {
+                // `flag ? Kit : Kit.new` keeps both, as the Array's own element type does.
+                if let Some(ty) = matches!(&*e.node, ExprNode::If { .. } | ExprNode::BoolOp { .. } | ExprNode::Case { .. })
+                    .then(|| super::Analyzer::class_object_expr_ty(e)).flatten()
+                {
+                    return ty;
+                }
                 let ty = e.ty.clone().unwrap_or_else(unknown);
                 // A runtime class has a kind, but no proven named singleton.
                 if matches!(&ty, Ty::Class { id, .. } if matches!(id.0.as_str(), "Class" | "Module"))
@@ -7066,6 +7110,12 @@ pub(crate) fn multiassign_target_ty(rhs: &Expr, index: usize) -> Option<Ty> {
         }
     }
     multiassign_type_target_ty(&rhs.ty, index)
+}
+
+fn assigns_within(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Assign { .. } | ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. });
+    e.node.for_each_child(&mut |c| found = found || assigns_within(c));
+    found
 }
 
 fn multiassign_type_target_ty(rhs: &Option<Ty>, index: usize) -> Option<Ty> {
@@ -10677,7 +10727,330 @@ fn time_parse_ty(recv: &Expr, method: &Symbol, args: &[Expr]) -> Option<Ty> {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum PureReceiver {
+    Local(Symbol),
+    Ivar(Symbol),
+    SelfRef,
+}
+
+fn pure_is_a_const_send(expr: &Expr) -> Option<(PureReceiver, &Expr)> {
+    let ExprNode::Send { recv, method, args, block: None, .. } = &*expr.node else {
+        return None;
+    };
+    if !matches!(method.as_str(), "is_a?" | "kind_of?") {
+        return None;
+    }
+    let [arg] = args.as_slice() else {
+        return None;
+    };
+    if !matches!(&*arg.node, ExprNode::Const { .. }) {
+        return None;
+    }
+    let pure_recv = match recv.as_ref().map(|r| &*r.node) {
+        None | Some(ExprNode::SelfRef) => PureReceiver::SelfRef,
+        Some(ExprNode::Var { name, .. }) => PureReceiver::Local(name.clone()),
+        Some(ExprNode::Ivar { name }) => PureReceiver::Ivar(name.clone()),
+        _ => return None,
+    };
+    Some((pure_recv, arg))
+}
+
+fn pure_is_a_const_send_mut(expr: &mut Expr) -> Option<(PureReceiver, &mut Expr)> {
+    let ExprNode::Send { recv, method, args, block: None, .. } = &mut *expr.node else {
+        return None;
+    };
+    if !matches!(method.as_str(), "is_a?" | "kind_of?") {
+        return None;
+    }
+    let [arg] = args.as_mut_slice() else {
+        return None;
+    };
+    if !matches!(&*arg.node, ExprNode::Const { .. }) {
+        return None;
+    }
+    let pure_recv = match recv.as_ref().map(|r| &*r.node) {
+        None | Some(ExprNode::SelfRef) => PureReceiver::SelfRef,
+        Some(ExprNode::Var { name, .. }) => PureReceiver::Local(name.clone()),
+        Some(ExprNode::Ivar { name }) => PureReceiver::Ivar(name.clone()),
+        _ => return None,
+    };
+    Some((pure_recv, arg))
+}
+
+fn flatten_or_leaves<'b>(expr: &'b Expr, out: &mut Vec<&'b Expr>) {
+    if let ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, left, right, .. } = &*expr.node {
+        flatten_or_leaves(left, out);
+        flatten_or_leaves(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+fn flatten_or_leaves_mut<'b>(expr: &'b mut Expr, out: &mut Vec<&'b mut Expr>) {
+    if matches!(&*expr.node, ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, .. }) {
+        if let ExprNode::BoolOp { left, right, .. } = &mut *expr.node {
+            flatten_or_leaves_mut(left, out);
+            flatten_or_leaves_mut(right, out);
+        }
+    } else {
+        out.push(expr);
+    }
+}
+
+fn prune_or_leaves(expr: Expr, drop: &[bool], cursor: &mut usize) -> Option<Expr> {
+    if matches!(&*expr.node, ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, .. }) {
+        let Expr { span, node, ty, effects, leading_blank_line, cold, decisions } = expr;
+        let ExprNode::BoolOp { op, surface, left, right } = *node else { unreachable!() };
+        let left_kept = prune_or_leaves(left, drop, cursor);
+        let right_kept = prune_or_leaves(right, drop, cursor);
+        match (left_kept, right_kept) {
+            (Some(l), Some(r)) => Some(Expr {
+                span,
+                node: Box::new(ExprNode::BoolOp { op, surface, left: l, right: r }),
+                ty,
+                effects,
+                leading_blank_line,
+                cold,
+                decisions,
+            }),
+            (Some(kept), None) | (None, Some(kept)) => Some(kept),
+            (None, None) => None,
+        }
+    } else {
+        let idx = *cursor;
+        *cursor += 1;
+        if drop[idx] { None } else { Some(expr) }
+    }
+}
+
 impl BodyTyper<'_> {
+    /// Whether `expr` is an unmodeled reference to `ActiveSupport::TimeWithZone`
+    /// (not an app-defined class, module, or value constant — even when a value
+    /// constant is still untyped in pass 1 or read from an unindexed ERB view).
+    fn is_unmodeled_time_with_zone_const(&self, expr: &Expr) -> bool {
+        let ExprNode::Const { path } = &*expr.node else {
+            return false;
+        };
+        if written_class_id(path).0.as_str() != "ActiveSupport::TimeWithZone" {
+            return false;
+        }
+        let Some(resolver) = self.const_resolver.as_ref() else {
+            return false;
+        };
+        let generated = expr.span.file.0 == 0
+            || expr.decisions & crate::expr::GENERATED_CONST_REF != 0;
+        if !generated
+            && matches!(
+                resolver.reference(expr.span, path),
+                Some(Some(ResolvedConstant::Value { .. } | ResolvedConstant::Namespace { .. }))
+            )
+        {
+            return false;
+        }
+        // Covers generated refs, unindexed files (e.g. ERB views where `reference` returns
+        // `None`), and load-order `Some(None)` misses whenever the app defines top-level
+        // `ActiveSupport::TimeWithZone` as a constant or namespace.
+        if resolver.has_source_constant("ActiveSupport::TimeWithZone")
+            || resolver.has_source_namespace("ActiveSupport::TimeWithZone")
+        {
+            return false;
+        }
+        matches!(expr.ty.as_ref(), Some(Ty::Var { .. }))
+            || (expr.decisions & crate::expr::RESOLVED_CLASS_REF == 0
+                && matches!(
+                    expr.ty.as_ref(),
+                    Some(Ty::Class { id, args })
+                        if args.is_empty() && id.0.as_str() == "ActiveSupport::TimeWithZone"
+                )
+                && !self
+                    .classes()
+                    .contains_key(&ClassId(Symbol::from("ActiveSupport::TimeWithZone"))))
+    }
+
+    fn is_ruby_time_class_const(&self, expr: &Expr, ctx: &Ctx) -> bool {
+        let ExprNode::Const { path } = &*expr.node else {
+            return false;
+        };
+        if written_class_id(path).0.as_str() != "Time" {
+            return false;
+        }
+        // In unindexed files (e.g. ERB views), `is_class_object` consults
+        // `ctx.constants.get_global("Time")`, so any app value constant whose
+        // bare/last segment is `Time` is conservatively rejected there rather
+        // than risking a false positive.
+        if expr.decisions & crate::expr::RESOLVED_CLASS_REF == 0
+            && let Some(resolver) = self.const_resolver.as_ref()
+            && resolver.has_source_constant("Time")
+            && !resolver.has_source_namespace("Time")
+        {
+            return false;
+        }
+        crate::expr::ExprCold::diagnostic(&expr.cold).is_none()
+            && self.is_class_object(expr, ctx)
+            && matches!(
+                expr.ty.as_ref(),
+                Some(Ty::Class { id, args }) if args.is_empty() && id.0.as_str() == "Time"
+            )
+    }
+
+    fn is_resolved_class_object_const(&self, expr: &Expr, ctx: &Ctx) -> bool {
+        let ExprNode::Const { path } = &*expr.node else {
+            return false;
+        };
+        if crate::expr::ExprCold::diagnostic(&expr.cold).is_some() || !self.is_class_object(expr, ctx) {
+            return false;
+        }
+        if expr.decisions & crate::expr::RESOLVED_CLASS_REF != 0 {
+            return true;
+        }
+        let id = written_class_id(path);
+        // Guard unindexed files (e.g. ERB views), where `is_class_object` falls back to
+        // `expr.ty == Ty::Class { id }` even for unknown or qualified value constants.
+        if let Some(resolver) = self.const_resolver.as_ref()
+            && resolver.has_source_constant(id.0.as_str())
+            && !resolver.has_source_namespace(id.0.as_str())
+        {
+            return false;
+        }
+        self.classes().contains_key(&id) || const_resolution::is_core_runtime_namespace(id.0.as_str())
+    }
+
+    /// Fold redundant `x.is_a?(ActiveSupport::TimeWithZone)` / `x.kind_of?(ActiveSupport::TimeWithZone)`
+    /// checks in an `||` / `or` chain that already checks Ruby's `Time` on the same pure receiver
+    /// (with only diagnostic-free class-object `is_a?`/`kind_of?` checks on that same receiver in
+    /// between). Roundhouse represents zoned times as `Time`, and on Rails `ActiveSupport::TimeWithZone`
+    /// both `is_a?(Time)` and `kind_of?(Time)` are true (`instance_of?(Time)` is false and stays excluded).
+    fn fold_redundant_time_with_zone_or(&self, expr: &mut Expr, ctx: &Ctx) {
+        // Fast syntactic pre-check before touching the `OnceCell` or analyzing any constant:
+        // require a syntactic `TWZ` leaf and a syntactic `Time` leaf on the same `PureReceiver`
+        // with only syntactic `is_a?`/`kind_of?(Const)` leaves on that same receiver in between.
+        let has_syntactic_candidate = {
+            let mut leaves = Vec::new();
+            flatten_or_leaves(expr, &mut leaves);
+            let parsed: Vec<Option<(PureReceiver, &str)>> = leaves
+                .iter()
+                .map(|leaf| {
+                    let (recv, arg) = pure_is_a_const_send(leaf)?;
+                    let ExprNode::Const { path } = &*arg.node else { return None };
+                    let name = match written_class_id(path).0.as_str() {
+                        "ActiveSupport::TimeWithZone" => "ActiveSupport::TimeWithZone",
+                        "Time" => "Time",
+                        _ => "",
+                    };
+                    Some((recv, name))
+                })
+                .collect();
+            parsed.iter().enumerate().any(|(i, item)| {
+                let Some((recv, "ActiveSupport::TimeWithZone")) = item else {
+                    return false;
+                };
+                parsed.iter().enumerate().any(|(j, other)| {
+                    if j == i {
+                        return false;
+                    }
+                    let Some((other_recv, "Time")) = other else {
+                        return false;
+                    };
+                    if other_recv != recv {
+                        return false;
+                    }
+                    let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                    parsed[lo + 1..hi]
+                        .iter()
+                        .all(|mid| matches!(mid, Some((mid_recv, _)) if mid_recv == recv))
+                })
+            })
+        };
+        if !has_syntactic_candidate || self.const_resolver.is_none() || self.has_custom_is_a() {
+            return;
+        }
+
+        // Analyze ONLY the candidate `Const` arguments (matching `Case` at `mod.rs:5441-5447`).
+        let mut leaves = Vec::new();
+        flatten_or_leaves_mut(expr, &mut leaves);
+        for leaf in leaves.iter_mut() {
+            if let Some((_, arg)) = pure_is_a_const_send_mut(leaf) {
+                self.analyze_expr(arg, ctx);
+            }
+        }
+
+        enum OrLeafKind {
+            Other,
+            Time(PureReceiver),
+            Twz(PureReceiver),
+            ClassConst(PureReceiver),
+        }
+
+        let kinds: Vec<OrLeafKind> = leaves
+            .iter()
+            .map(|leaf| {
+                let Some((recv, arg)) = pure_is_a_const_send(leaf) else {
+                    return OrLeafKind::Other;
+                };
+                if self.is_unmodeled_time_with_zone_const(arg) {
+                    return OrLeafKind::Twz(recv);
+                }
+                if self.is_ruby_time_class_const(arg, ctx) {
+                    return OrLeafKind::Time(recv);
+                }
+                if self.is_resolved_class_object_const(arg, ctx) {
+                    return OrLeafKind::ClassConst(recv);
+                }
+                OrLeafKind::Other
+            })
+            .collect();
+
+        let mut drop = vec![false; kinds.len()];
+        let mut any_dropped = false;
+        for (i, kind) in kinds.iter().enumerate() {
+            let OrLeafKind::Twz(recv) = kind else {
+                continue;
+            };
+            let has_sibling_time = kinds.iter().enumerate().any(|(j, other)| {
+                if j == i {
+                    return false;
+                }
+                let OrLeafKind::Time(other_recv) = other else {
+                    return false;
+                };
+                if other_recv != recv {
+                    return false;
+                }
+                let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                kinds[lo + 1..hi].iter().all(|mid| {
+                    matches!(
+                        mid,
+                        OrLeafKind::ClassConst(r) | OrLeafKind::Time(r) | OrLeafKind::Twz(r)
+                            if r == recv
+                    )
+                })
+            });
+            if has_sibling_time {
+                drop[i] = true;
+                any_dropped = true;
+            }
+        }
+        if !any_dropped {
+            return;
+        }
+
+        let root_span = expr.span;
+        let root_leading_blank_line = expr.leading_blank_line;
+        let root_stmt_decisions =
+            expr.decisions & (crate::expr::RUNS_IN_CLASS_BODY | crate::expr::DISCARDED_VALUE);
+        let placeholder = Expr::new(root_span, ExprNode::Lit { value: crate::expr::Literal::Nil });
+        let original = std::mem::replace(expr, placeholder);
+        let mut cursor = 0;
+        let mut pruned = prune_or_leaves(original, &drop, &mut cursor)
+            .expect("at least one sibling Time operand survives");
+        debug_assert_eq!(cursor, drop.len());
+        pruned.span = root_span;
+        pruned.leading_blank_line = root_leading_blank_line;
+        pruned.decisions |= root_stmt_decisions;
+        *expr = pruned;
+    }
+
     /// `when ActiveSupport::TimeWithZone, Time` shares one arm for both names:
     /// Roundhouse represents zoned times as `Time`, so when `ActiveSupport::TimeWithZone`
     /// is unmodeled (not an app-defined class) and shares a `when` clause with Ruby's
@@ -10693,19 +11066,7 @@ impl BodyTyper<'_> {
             let crate::expr::Pattern::Expr { expr } = &arm.pattern else {
                 return false;
             };
-            let ExprNode::Const { path } = &*expr.node else {
-                return false;
-            };
-            if written_class_id(path).0.as_str() != "ActiveSupport::TimeWithZone" {
-                return false;
-            }
-            matches!(expr.ty.as_ref(), Some(Ty::Var { .. }))
-                || (expr.decisions & crate::expr::RESOLVED_CLASS_REF == 0
-                    && matches!(
-                        expr.ty.as_ref(),
-                        Some(Ty::Class { id, args }) if args.is_empty() && id.0.as_str() == "ActiveSupport::TimeWithZone"
-                    )
-                    && !self.classes().contains_key(&ClassId(Symbol::from("ActiveSupport::TimeWithZone"))))
+            self.is_unmodeled_time_with_zone_const(expr)
         };
         let is_ruby_time = |arm: &crate::expr::Arm| -> bool {
             if arm.guard.is_some() {

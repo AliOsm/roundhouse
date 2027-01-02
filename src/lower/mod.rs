@@ -1308,7 +1308,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("signed_id");
     partial_qualify::apply_partial_qualification(app);
     ran!("partial_qualify");
-    diags.extend(first_or_create::apply_first_or_create_lowering(app));
+    diags.extend(first_or_create::apply_first_or_create_lowering(app, target.has_runtime_relation()));
     ran!("first_or_create");
     diags.extend(view_to_library::conflicting_partial_form_bindings(app));
     case_class_narrow::apply_case_class_narrowing(app);

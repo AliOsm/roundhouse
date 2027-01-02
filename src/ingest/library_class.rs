@@ -816,7 +816,12 @@ fn ingest_library_classes_impl(
         }
         let owner = lc.as_ref().map_or_else(|| ClassId(Symbol::from(nested_in.unwrap_or_default())), |lc| lc.name.clone());
         let structs = struct_constant_classes(&owner, &class.body(), file)?;
-        let made = super::class_new_factory::constant_classes(Some(&owner), class.body(), file);
+        // When `outer` is true, `values` already holds the model's admitted `Class.new` classes.
+        let made = if outer {
+            Vec::new()
+        } else {
+            super::class_new_factory::constant_classes(Some(&owner), class.body(), file)
+        };
         if let Some(lc) = lc.as_mut() {
             lc.retain_constants(|(name, _)| !structs.iter().any(|(s, _)| s == name));
             lc.retain_constants(|(name, _)| !made.iter().any(|(s, _)| s == name));
@@ -1309,7 +1314,7 @@ fn data_method_statement(stmt: &Node<'_>) -> bool {
 
 pub(super) fn data_literal(value: &Expr) -> bool {
     match &*value.node {
-        ExprNode::Lit { value } => !matches!(value, Literal::Regex { .. }),
+        ExprNode::Lit { .. } => true,
         ExprNode::Array { elements, .. } => elements.iter().all(data_literal),
         ExprNode::Hash { entries, .. } => entries.iter().all(|(key, value)| data_literal(key) && data_literal(value)),
         // `"this side up".freeze`: a literal's own `freeze` answers the literal.
@@ -1534,13 +1539,20 @@ fn kept_struct_class(statement: &ruby_prism::Node<'_>, enclosing: &[ruby_prism::
 }
 
 /// The classes [`model_value_class`] statements of `owner`'s body declare,
-/// and those of the structs it keeps, in source order.
+/// those of the structs it keeps, and admitted `X = Class.new(Parent)`
+/// constant classes, in source order.
 fn model_value_classes(owner: &ClassId, class: &ruby_prism::ClassNode<'_>, file: &str) -> Vec<LibraryClass> {
     let statements = class.body().map(flatten_statements).unwrap_or_default();
-    statements.iter()
+    let mut classes: Vec<LibraryClass> = statements.iter()
         .filter_map(|s| model_value_class_of(s, &statements, owner, file).or_else(|| kept_struct_class(s, &statements, owner, file)))
         .flatten()
-        .collect()
+        .collect();
+    classes.extend(
+        super::class_new_factory::constant_classes(Some(owner), class.body(), file)
+            .into_iter()
+            .map(|(_, c)| c),
+    );
+    classes
 }
 
 /// A file whose only statement is `X = Struct.new(…)` or `A::X = Struct.new(…)`,
@@ -3087,20 +3099,30 @@ fn struct_constant<'pr>(stmt: &ruby_prism::Node<'pr>, enclosing: &[ruby_prism::N
     Some(StructConstant { name: Symbol::from(name), ..spec })
 }
 
-/// Whether `statements` declare the constant `name` directly: `X = …` in any form, `class X` or `module X`.
-fn declares_constant(statements: &[ruby_prism::Node<'_>], name: &str) -> bool {
+/// How many times `statements` bind the constant `name` in this body's scope
+/// (via [`ConstantBindings`]).
+pub(super) fn constant_binding_count(statements: &[ruby_prism::Node<'_>], name: &str) -> usize {
     let mut bindings = ConstantBindings { name, count: 0, nested: false };
     for stmt in statements {
         ruby_prism::Visit::visit(&mut bindings, stmt);
     }
-    bindings.count > 0
-        || statements.iter().any(|stmt| {
-            let path = stmt
-                .as_class_node()
-                .and_then(|c| class_name_path(&c))
-                .or_else(|| stmt.as_module_node().and_then(|m| module_name_path(&m)));
-            path.is_some_and(|p| p.last().is_some_and(|last| last == name))
-        })
+    bindings.count
+}
+
+/// Whether `statements` declare a direct `class` or `module` whose path ends in `name`.
+pub(super) fn declares_class_or_module(statements: &[ruby_prism::Node<'_>], name: &str) -> bool {
+    statements.iter().any(|stmt| {
+        let path = stmt
+            .as_class_node()
+            .and_then(|c| class_name_path(&c))
+            .or_else(|| stmt.as_module_node().and_then(|m| module_name_path(&m)));
+        path.is_some_and(|p| p.last().is_some_and(|last| last == name))
+    })
+}
+
+/// Whether `statements` declare the constant `name` directly: `X = …` in any form, `class X` or `module X`.
+fn declares_constant(statements: &[ruby_prism::Node<'_>], name: &str) -> bool {
+    constant_binding_count(statements, name) > 0 || declares_class_or_module(statements, name)
 }
 
 /// `Struct.new(*KEYS)`: the Symbols `KEYS` holds, when the body the struct is
@@ -5723,6 +5745,27 @@ fn walk_decl_body_hosted<'pr>(
                         recv: None,
                         method: Symbol::from("alias_method"),
                         args: vec![sym(&to), sym(&from)],
+                        block: None,
+                        parenthesized: false,
+                    }));
+                    continue;
+                }
+                // One of Forwardable's, which the alias copies: the same forwarder under the new name.
+                if receiver == MethodReceiver::Instance
+                    && !visibility.changes_undefined(to.as_str())
+                    && !out.methods.iter().any(|method| method.name.as_str() == to && method.receiver == receiver)
+                    && let Some((target, method)) = out.unknown_calls.iter().rev().find_map(|call| super::forwardable::target_of(call, from.as_str()))
+                {
+                    let span = Span {
+                        file: super::sources::file_id(file),
+                        start: alias.location().start_offset() as u32,
+                        end: alias.location().end_offset() as u32,
+                    };
+                    let sym = |name: &str| crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: Symbol::from(name) } });
+                    out.unknown_calls.push(crate::expr::Expr::new(span, crate::expr::ExprNode::Send {
+                        recv: None,
+                        method: Symbol::from("def_delegator"),
+                        args: vec![sym(&target), sym(&method), sym(&to)],
                         block: None,
                         parenthesized: false,
                     }));

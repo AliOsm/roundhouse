@@ -300,6 +300,11 @@ pub struct Analyzer {
     /// Whether any source class/module/model defines an explicit `def as_json`
     /// instance method (distinct from ActiveRecord's synthesized `as_json`).
     app_defines_as_json: bool,
+    /// Whether any app/test class body or top-level statement dynamically defines
+    /// or aliases `is_a?` / `kind_of?` (via `define_method`, `define_singleton_method`,
+    /// `alias_method`, or test-only `def`), complementing the lazy `source_*_methods`
+    /// scan on `BodyTyper`.
+    app_defines_custom_is_a: bool,
     /// Per-controller Pagy 43 `def pagy` wrapper classification (own or concern-spliced).
     pagy_wrappers: HashMap<ClassId, PagyWrapperKind>,
     /// Default page size from `Pagy::OPTIONS[:limit]` (20 when unset), for the
@@ -1486,7 +1491,7 @@ impl Analyzer {
 
         // Rails/Time/Date singletons, Ruby stdlib singletons, and the
         // gem-ecosystem catalog fold — see `registry::stdlib`.
-        registry::stdlib::register(&mut classes);
+        registry::stdlib::register_beside(&mut classes, &crate::source_gem_shake::classes_from_source(app));
 
         // ActionController::Base.helpers proxy + the hardcoded
         // ApplicationController surface (params/session/render, flash,
@@ -1939,6 +1944,7 @@ impl Analyzer {
                         && !m.name_span.is_synthetic()
                 })
             }),
+            app_defines_custom_is_a: app_defines_dynamic_is_a(app),
             pagy_wrappers: if app.gem_lock.as_ref().is_some_and(|l| l.has("pagy"))
                 && !crate::ingest::pagy_locked_before_43(app)
             {
@@ -2022,7 +2028,7 @@ impl Analyzer {
         } else {
             typer
         };
-        let typer = typer.with_class_factories(&self.class_factories).with_class_object_readers(&self.class_object_readers).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_names_by_action(!self.action_names.is_empty()).with_ractor_lowered(self.ractor_lowered).with_native_object_extend(self.native_object_extend).with_app_defines_as_json(self.app_defines_as_json).with_pagy(&self.pagy_wrappers, self.pagy_default_limit);
+        let typer = typer.with_class_factories(&self.class_factories).with_class_object_readers(&self.class_object_readers).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_names_by_action(!self.action_names.is_empty()).with_ractor_lowered(self.ractor_lowered).with_native_object_extend(self.native_object_extend).with_app_defines_as_json(self.app_defines_as_json).with_app_defines_custom_is_a(self.app_defines_custom_is_a).with_pagy(&self.pagy_wrappers, self.pagy_default_limit);
         if self.source_indexed { typer.with_const_resolver(self.const_resolver.clone()) } else { typer }
     }
 
@@ -3271,7 +3277,7 @@ impl Analyzer {
             } else {
                 typer
             };
-            let typer = typer.with_class_factories(&self.class_factories).with_ractor_lowered(self.ractor_lowered).with_native_object_extend(self.native_object_extend).with_app_defines_as_json(self.app_defines_as_json);
+            let typer = typer.with_class_factories(&self.class_factories).with_ractor_lowered(self.ractor_lowered).with_native_object_extend(self.native_object_extend).with_app_defines_as_json(self.app_defines_as_json).with_app_defines_custom_is_a(self.app_defines_custom_is_a);
             let typer = if self.source_indexed { typer.with_const_resolver(self.const_resolver.clone()) } else { typer };
             for (self_ty, name, id, value, production) in entries.iter_mut() {
                 let ctx = Ctx {
@@ -7903,6 +7909,10 @@ impl Analyzer {
         for lc in &app.library_classes {
             for method in lc.methods() {
                 work.push(Work::method(&lc.name, method));
+            }
+            // What the emitted body runs as it loads, `register(new("HS256", OpenSSL::Digest::SHA256))` beside a `new` a method makes.
+            for expr in lc.calls().filter(|e| e.decisions & crate::expr::RUNS_IN_CLASS_BODY != 0) {
+                work.push(Work { owner: Some(&lc.name), roots: vec![(expr, true)], params: Vec::new(), caller: None });
             }
         }
         for controller in &app.controllers {
@@ -17909,6 +17919,87 @@ mod finder_reopening_tests {
     fn source_finder_reopenings_are_ambiguous_in_both_library_orders() { check(true); }
 }
 
+/// Whether any class/model/controller/test body or load-time statement defines
+/// `is_a?` / `kind_of?` dynamically (`define_method`, `define_singleton_method`,
+/// `alias_method`, nested `def`), via a model `ModelBodyItem::Alias` (keyword
+/// `alias` or unresolved `alias_method` in a model or concern `included do`),
+/// via a controller `ClassMethod`, or inside a test module/inner class. Regular
+/// `def` and unrolled `define_method` loops enter
+/// `ClassInfo::source_{instance,class}_methods` and are checked lazily in
+/// `BodyTyper::has_custom_is_a`. Note: method bodies are not scanned for
+/// runtime `self.class.define_method(:is_a?)`.
+fn app_defines_dynamic_is_a(app: &App) -> bool {
+    fn expr_defines_custom_is_a(expr: &Expr) -> bool {
+        if expr
+            .nested_def()
+            .is_some_and(|def| matches!(def.name.as_str(), "is_a?" | "kind_of?"))
+        {
+            return true;
+        }
+        if let ExprNode::Send { method, args, .. } = &*expr.node
+            && matches!(
+                method.as_str(),
+                "define_method" | "define_singleton_method" | "alias_method"
+            )
+            && let Some(first) = args.first()
+        {
+            let target = match &*first.node {
+                ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str()),
+                ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(value.as_str()),
+                _ => None,
+            };
+            if matches!(target, Some("is_a?" | "kind_of?")) {
+                return true;
+            }
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |child| {
+            if !found && expr_defines_custom_is_a(child) {
+                found = true;
+            }
+        });
+        found
+    }
+
+    app.library_classes
+        .iter()
+        .any(|lc| lc.calls().any(expr_defines_custom_is_a))
+        || app.models.iter().any(|model| {
+            model.body.iter().any(|item| match item {
+                ModelBodyItem::Alias { new, .. } => matches!(new.as_str(), "is_a?" | "kind_of?"),
+                ModelBodyItem::Unknown { expr, .. } => expr_defines_custom_is_a(expr),
+                _ => false,
+            })
+        })
+        || app.controllers.iter().any(|ctl| {
+            ctl.body.iter().any(|item| match item {
+                crate::dialect::ControllerBodyItem::ClassMethod { method, .. } => {
+                    matches!(method.name.as_str(), "is_a?" | "kind_of?")
+                }
+                crate::dialect::ControllerBodyItem::Unknown { expr, .. } => {
+                    expr_defines_custom_is_a(expr)
+                }
+                _ => false,
+            })
+        })
+        || app.test_modules.iter().any(|tm| {
+            tm.helpers
+                .iter()
+                .any(|m| matches!(m.name.as_str(), "is_a?" | "kind_of?"))
+                || tm.inner_classes.iter().any(|lc| {
+                    lc.methods()
+                        .any(|m| matches!(m.name.as_str(), "is_a?" | "kind_of?"))
+                        || lc.calls().any(expr_defines_custom_is_a)
+                })
+        })
+        || app.file_programs.iter().any(|fp| {
+            fp.items.iter().any(|item| {
+                matches!(item, crate::app::ProgramItem::Statement(expr) if expr_defines_custom_is_a(expr))
+            })
+        })
+        || app.boot_program.iter().any(expr_defines_custom_is_a)
+}
+
 #[cfg(feature = "memory-census")]
 impl Analyzer {
     /// Drop the analyzer one field at a time and report what each held
@@ -17917,7 +18008,7 @@ impl Analyzer {
     /// is measured on a copy. Destructured without `..`, so a new field has
     /// to be listed here; `Copy` fields own no heap.
     pub fn census_drop(self) -> HashMap<ClassId, ClassInfo> {
-        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, sidecar_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, action_names, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, strict_descendants_index, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, native_object_extend: _, app_defines_as_json: _, predicate_bodies, relation_params, class_object_params, class_object_readers, sole_includers, pagy_wrappers, pagy_default_limit: _ } = self;
+        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, sidecar_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, action_names, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, strict_descendants_index, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, native_object_extend: _, app_defines_as_json: _, app_defines_custom_is_a: _, predicate_bodies, relation_params, class_object_params, class_object_readers, sole_includers, pagy_wrappers, pagy_default_limit: _ } = self;
         let mut freed: Vec<(&str, i64)> = vec![
             ("classes (kept)", crate::memory_census::live_delta(|| classes.clone())),
             ("module_self_types", crate::memory_census::freed_by(|| drop(module_self_types))),

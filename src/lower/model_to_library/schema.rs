@@ -1390,7 +1390,7 @@ pub(super) fn push_schema_methods(
     // lobsters emits.)
 
     // def initialize(attrs = {}); super(); per-column self.col = attrs[:col] [|| 0 for id]; end
-    methods.push(synth_initialize(owner, table, model, &inherited_belongs_to(model, models, table), through_joins, runtime_relation, skips_defaults, cruby_target));
+    methods.push(synth_initialize(owner, table, model, &inherited_belongs_to(model, models, table, runtime_relation), through_joins, runtime_relation, skips_defaults, cruby_target));
 
     // def id; @identifier; end / def id=(value); @identifier = value; end
     // — when the key column is not called `id` and the table has no
@@ -2688,6 +2688,13 @@ fn synth_attr_writer(owner: &ClassId, col: &Column, model: &Model, raw_inputs: b
             mutates_self: false,
             block_param: None,
     }
+}
+
+/// Whether the column's writer stores what it is given, converting nothing.
+fn stores_as_given(owner: &ClassId, col: &Column, model: &Model) -> bool {
+    !ColumnSlot::classify(col, model).is_temporal()
+        && matches!(&*synth_attr_writer(owner, col, model, true).body.node,
+            ExprNode::Assign { value, .. } if matches!(&*value.node, ExprNode::Var { .. }))
 }
 
 /// Internal enum hydration accepts the typed DB slot without assignment
@@ -4035,12 +4042,6 @@ fn synth_column_dirty_pred(owner: &ClassId, col: &Column, name: Symbol) -> Metho
     }
 }
 
-/// True when the model's body declares an `after_initialize` hook —
-/// as a block-form callback (Unknown item, possibly concern-spliced;
-/// lobsters' Token concern) or its own `def after_initialize`. Gates
-/// the hook-call tails in `synth_initialize` and the hydration
-/// factories, so hook-free models (the whole blog fixture) emit
-/// nothing new on any target.
 /// The synthesized `initialize`'s second parameter, true when the caller runs the initialization callbacks itself.
 pub(crate) const DEFER_INITIALIZE_CALLBACKS: &str = "defer_initialize_callbacks";
 
@@ -4062,7 +4063,44 @@ pub(crate) fn factory_defers_callbacks(models: &[Model], model: &Model) -> bool 
             })
 }
 
+/// The models and classes whose `new` may run app code ahead of the synthesized `initialize`, or in its place: it need
+/// not take `HYDRATE_ATTRS` or a second argument.
+pub(crate) fn constructed_by_the_app(app: &crate::app::App) -> crate::det::HashSet<ClassId> {
+    let aliased = app.models.iter().filter(|m| m.body.iter().any(|item| {
+        matches!(item, crate::dialect::ModelBodyItem::Alias { new, .. } if new.as_str() == "initialize")
+    })).map(|m| m.name.clone());
+    // An initializer's `include` or `prepend` of a module that constructs, or may: one with modules of its own, or that
+    // the app does not define.
+    let constructs = |module: &Symbol| {
+        app.library_classes.iter().find(|lc| &lc.name.0 == module)
+            .is_none_or(|lc| lc.includes().next().is_some() || lc.methods().any(|m| matches!(m.name.as_str(), "initialize" | "new")))
+    };
+    let mixed_in = app.module_mixins.iter()
+        .filter(|mixin| constructs(&mixin.module))
+        .map(|mixin| ClassId(mixin.target.clone()));
+    crate::analyze::forwarding::constructor_contracts(app).into_keys().chain(aliased).chain(mixed_in).collect()
+}
+
+/// The models above `model`, the nearest first.
+pub(crate) fn ancestors<'a>(models: &'a [Model], model: &'a Model) -> impl Iterator<Item = &'a Model> {
+    std::iter::successors(Some(model), move |m| m.parent.as_ref().and_then(|parent| models.iter().find(|a| &a.name == parent)))
+        .skip(1)
+        .take(models.len())
+}
+
+/// True when the model runs an `after_initialize` hook: one of its own
+/// (`declares_own_after_initialize`) or one it is marked for
+/// (`mark_after_initialize`). Gates
+/// the hook-call tails in `synth_initialize` and the hydration
+/// factories, so hook-free models (the whole blog fixture) emit
+/// nothing new on any target.
 pub(crate) fn model_declares_after_initialize(model: &Model) -> bool {
+    model.runs_after_initialize || declares_own_after_initialize(model)
+}
+
+/// Whether the model's own body declares one as a symbol or a block
+/// (possibly concern-spliced; lobsters' Token concern) or as a method.
+pub(crate) fn declares_own_after_initialize(model: &Model) -> bool {
     use crate::dialect::ModelBodyItem;
     model.body.iter().any(|item| match item {
         ModelBodyItem::Method { method, .. } => {
@@ -4079,6 +4117,97 @@ pub(crate) fn model_declares_after_initialize(model: &Model) -> bool {
         }
         _ => false,
     })
+}
+
+fn is_the_hook(m: &MethodDef) -> bool {
+    m.receiver == MethodReceiver::Instance && m.name.as_str() == "after_initialize"
+}
+
+/// Whether the module, or one it includes, defines a method `after_initialize`.
+fn brings_the_hook(app: &crate::app::App, module: &ClassId, depth: usize) -> bool {
+    depth > 0 && app.library_classes.iter().filter(|lc| &lc.name == module).any(|lc| {
+        lc.methods().any(is_the_hook) || lc.includes().any(|id| brings_the_hook(app, id, depth - 1))
+    })
+}
+
+/// Mark the models that run an `after_initialize` callback beside the forms `declares_own_after_initialize` names: a
+/// lambda of their own, and one an abstract class above them registers. On the Ruby family alone: a Rust struct or an
+/// Elixir module has no method of its parent's, and the constructor of a strict target cannot run the hook. Not below
+/// a class with a table whose own constructor runs it, nor an abstract class itself, which no record is built from. Not
+/// a record of Active Storage's or Action Text's, which are not the app's `ApplicationRecord`, whatever parent ingest
+/// gave them. Not one whose `new` is the app's (`constructed_by_the_app`), nor the base of a class whose constructor or
+/// `def after_initialize` is: a loaded record would go through them. The callback stays unrun there. Not one way: one
+/// `App` may be lowered for several targets.
+pub(crate) fn mark_after_initialize(app: &mut crate::app::App, ruby_family: bool) {
+    use super::markers::{block_callback_shape, is_abstract_class};
+    use crate::dialect::ModelBodyItem;
+    let registers = |m: &Model| m.body.iter().any(|item| match item {
+        ModelBodyItem::Unknown { expr, .. } => block_callback_shape(expr).is_some_and(|shape| shape.hook_name == "after_initialize"),
+        ModelBodyItem::Callback { callback, .. } => callback.hook == crate::dialect::CallbackHook::AfterInitialize,
+        _ => false,
+    });
+    let given_a_lambda = |m: &Model| registers(m) && !declares_own_after_initialize(m);
+    let above = |m: &Model| ancestors(&app.models, m).any(registers);
+    let named_it = |item: &ModelBodyItem| match item {
+        ModelBodyItem::Method { method, .. } => is_the_hook(method),
+        ModelBodyItem::Alias { new, .. } => new.as_str() == "after_initialize",
+        _ => false,
+    };
+    // An initializer's mixin of a module that defines a method of the hook's name.
+    let mixed_in = |name: &ClassId| app.module_mixins.iter()
+        .any(|mixin| mixin.target == name.0 && brings_the_hook(app, &ClassId(mixin.module.clone()), 8));
+    // A method of the hook's name, in the model, a class above it or a module of theirs, would be taken for it. And a
+    // symbol registered again replaces the one above in Rails, with its conditions, where the chain would run both.
+    let muddled = |m: &Model| {
+        let chain = || std::iter::once(m).chain(ancestors(&app.models, m));
+        let mut targets: crate::det::HashSet<&Symbol> = Default::default();
+        let modules = |m: &Model| [crate::analyze::model_includes(m), crate::analyze::model_prepends(m)].concat();
+        chain().any(|m| m.body.iter().any(named_it) || mixed_in(&m.name))
+            || chain().flat_map(modules).any(|id| brings_the_hook(app, &id, 8))
+            || !chain().flat_map(|m| m.callbacks())
+                .filter(|c| c.hook == crate::dialect::CallbackHook::AfterInitialize)
+                .flat_map(|c| &c.targets)
+                .all(|target| targets.insert(target))
+    };
+    let runs_it = |m: &Model| {
+        app.schema.tables.contains_key(&m.table.0)
+            && (declares_own_after_initialize(m) || (!is_abstract_class(m) && (given_a_lambda(m) || above(m))))
+    };
+    let of_rails = |m: &Model| m.parent_span.is_synthetic() || m.name.0.as_str().starts_with("ActionText::");
+    let mut marks: Vec<bool> = app.models.iter().map(|model| {
+        ruby_family
+            && !is_abstract_class(model)
+            && (given_a_lambda(model) || (!of_rails(model) && above(model)))
+            && !muddled(model)
+            && !ancestors(&app.models, model).any(runs_it)
+    }).collect();
+    if marks.contains(&true) {
+        let by_the_app = constructed_by_the_app(app);
+        let parent_of = |name: &ClassId| app.library_classes.iter().find(|c| &c.name == name).and_then(|c| c.parent.as_ref());
+        // A plain subclass's own `prepend` of such a module, or its `define_method`.
+        let called_in = |lc: &crate::dialect::LibraryClass| lc.calls().any(|call| match &*call.node {
+            ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "prepend" => args.iter().any(|arg| {
+                matches!(&*arg.node, ExprNode::Const { path }
+                    if brings_the_hook(app, &ClassId(Symbol::from(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"))), 8))
+            }),
+            ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "define_method" => args.first().is_some_and(|arg| match &*arg.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str() == "after_initialize",
+                ExprNode::Lit { value: Literal::Str { value } } => value.as_str() == "after_initialize",
+                _ => false,
+            }),
+            _ => false,
+        });
+        let above_one: crate::det::HashSet<&ClassId> = app.library_classes.iter()
+            .filter(|lc| by_the_app.contains(&lc.name) || mixed_in(&lc.name) || called_in(lc) || lc.methods().any(is_the_hook) || lc.includes().any(|id| brings_the_hook(app, id, 8)))
+            .flat_map(|lc| std::iter::successors(lc.parent.as_ref(), |name| parent_of(name)).take(app.library_classes.len()))
+            .collect();
+        for (model, mark) in app.models.iter().zip(&mut marks) {
+            *mark &= !by_the_app.contains(&model.name) && !above_one.contains(&model.name);
+        }
+    }
+    for (model, mark) in app.models.iter_mut().zip(marks) {
+        model.runs_after_initialize = mark;
+    }
 }
 
 /// `self.<writer>(<lookup>) unless <lookup>.nil?` — the guarded
@@ -4135,7 +4264,7 @@ fn guard_unless_nil(lookup: Expr, action: Expr) -> Expr {
 }
 
 /// Not only the model's own: Rails routes `new(job: record)` through an ancestor's `belongs_to` writer too.
-fn inherited_belongs_to(model: &Model, models: &[Model], table: &Table) -> Vec<Association> {
+fn inherited_belongs_to(model: &Model, models: &[Model], table: &Table, runtime_relation: super::RuntimeRelation) -> Vec<Association> {
     let mut seen: crate::det::HashSet<Symbol> = model.associations().map(|a| a.name().clone()).collect();
     let mut visited: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
     let mut out = Vec::new();
@@ -4146,7 +4275,11 @@ fn inherited_belongs_to(model: &Model, models: &[Model], table: &Table) -> Vec<A
         }
         let Some(ancestor) = models.iter().find(|m| m.name == id) else { break };
         for assoc in ancestor.associations() {
-            let Association::BelongsTo { foreign_key, polymorphic: false, .. } = assoc else { continue };
+            let Association::BelongsTo { foreign_key, polymorphic, .. } = assoc else { continue };
+            // A polymorphic one only where the constructor assigns it.
+            if *polymorphic && runtime_relation != super::RuntimeRelation::Present {
+                continue;
+            }
             if table.columns.iter().any(|c| &c.name == foreign_key) && seen.insert(assoc.name().clone()) {
                 out.push(assoc.clone());
             }
@@ -4223,6 +4356,8 @@ fn synth_initialize(
             ));
         }
     };
+    // The columns that start at a value of their own.
+    let mut defaulted: Vec<Symbol> = Vec::new();
     for col in &table.columns {
         // Before the run it may stand in is closed.
         if let Some(start) = computed_default.take() {
@@ -4308,6 +4443,9 @@ fn synth_initialize(
             },
         };
         let has_default = schema_default.is_some();
+        if has_default {
+            defaulted.push(col.name.clone());
+        }
         let nullable = matches!(super::ty_of_column_slot(col), Ty::Union { .. })
             && (schema_default.is_none() || matches!(scoped, Some(crate::expr::Literal::Nil)));
         let default = schema_default.clone().unwrap_or_else(|| default_literal_for_ty(&col_ty));
@@ -4704,14 +4842,9 @@ fn synth_initialize(
             with_ty(Expr::new(Span::synthetic(), ExprNode::BoolOp { op: BoolOpKind::Or, surface: BoolOpSurface::Symbol, left, right }), Ty::Bool)
         };
         // `new(room: nil)` gives the key too, which the statement for the association below skips.
-        let by_association = model.associations().filter(|assoc| match assoc {
-            Association::BelongsTo { name, foreign_key, polymorphic, foreign_type, .. } => {
-                *foreign_key == col.name
-                    || *polymorphic && foreign_type.as_ref().map_or_else(|| format!("{name}_type"), |t| t.to_string()) == col.name.as_str()
-            }
-            _ => false,
-        });
-        let given = by_association
+        // Not an inherited polymorphic one, whose writer takes the flag down.
+        let given = model.associations().chain(inherited.iter().filter(|assoc| !matches!(assoc, Association::BelongsTo { polymorphic: true, .. })))
+            .filter(|assoc| belongs_to_writes(assoc, &col.name))
             .map(|assoc| with_ty(bool_send(var_ref(attrs.clone()), "key?", lit_sym(assoc.name().clone())), Ty::Bool))
             .fold(or(loaded, given), or);
         stmts.push(super::late_defaults::raise_flag(col, given));
@@ -4728,6 +4861,38 @@ fn synth_initialize(
                 ExprNode::Assign { target: LValue::Var { id: VarId(0), name: hydrating.clone() }, value: test },
             ),
         );
+    }
+
+    // An association given as nil takes the key's default away; the statements below skip a nil.
+    if runtime_relation == super::RuntimeRelation::Present && !in_turn {
+        for (assoc, own) in model.associations().map(|a| (a, true)).chain(inherited.iter().map(|a| (a, false))) {
+            let Association::BelongsTo { name, foreign_key, polymorphic, polymorphic_targets, .. } = assoc else { continue };
+            let writer = Symbol::from(format!("{}=", name.as_str()));
+            let written: Vec<&Column> = table.columns.iter().filter(|c| belongs_to_writes(assoc, &c.name)).collect();
+            if (*polymorphic && (!own || polymorphic_targets.is_empty()))
+                || super::associations::model_defines_instance_method(model, &writer)
+                || !written.iter().any(|c| defaulted.contains(&c.name))
+            {
+                continue;
+            }
+            let given = |name: &Symbol| with_ty(bool_send(var_ref(attrs.clone()), "key?", lit_sym(name.clone())), Ty::Bool);
+            let and = |left: Expr, right: Expr| {
+                with_ty(Expr::new(Span::synthetic(), ExprNode::BoolOp { op: BoolOpKind::And, surface: BoolOpSurface::Symbol, left, right }), Ty::Bool)
+            };
+            let value = Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: Some(var_ref(attrs.clone())), method: Symbol::from("[]"), args: vec![lit_sym(name.clone())], block: None, parenthesized: false },
+            );
+            let as_nil = and(given(name), with_ty(no_arg_send(value, "nil?"), Ty::Bool));
+            let cond = written.iter().fold(as_nil, |cond, c| and(cond, with_ty(no_arg_send(given(&c.name), "!"), Ty::Bool)));
+            // One a class above declares by its key, as below: that class's writer does not know how this one stores it.
+            let method = if own { writer } else { Symbol::from(format!("{}=", foreign_key.as_str())) };
+            let clear = Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: Some(self_ref()), method, args: vec![nil_lit()], block: None, parenthesized: false },
+            );
+            stmts.push(Expr::new(Span::synthetic(), ExprNode::If { cond, then_branch: clear, else_branch: nil_lit() }));
+        }
     }
 
     // Association-object keys: `Username.new(user: some_user)` — Rails
@@ -4775,6 +4940,36 @@ fn synth_initialize(
     let source = if in_turn { given.clone() } else { attrs.clone() };
     // A parent's, which `_assign_mass_attribute` does not know where the model has no writer of its own for it.
     let mut apart: Vec<(Symbol, Expr)> = Vec::new();
+    // A polymorphic one, and one with a writer of the app's, through the writer that class has for it, as the model's own
+    // above; a nil too, which takes the key and the type off. `by_app` is the latter, but not for a key which its own writer
+    // converts: the association's stores the record's as it is.
+    let by_app = |name: &Symbol, key: &Symbol| {
+        in_turn
+            && super::has_writer_elsewhere(&model.name, Some(name))
+            && table.columns.iter().any(|c| c.name == *key && stores_as_given(owner, c, model))
+    };
+    for assoc in inherited {
+        let Association::BelongsTo { name, foreign_key, polymorphic, polymorphic_targets, .. } = assoc else { continue };
+        let writer = Symbol::from(format!("{}=", name.as_str()));
+        let by_writer = if *polymorphic { !polymorphic_targets.is_empty() } else { by_app(name, foreign_key) };
+        if !by_writer || (in_turn && super::associations::model_defines_instance_method(model, &writer)) {
+            continue;
+        }
+        let value = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send { recv: Some(var_ref(source.clone())), method: Symbol::from("[]"), args: vec![lit_sym(name.clone())], block: None, parenthesized: false },
+        );
+        let assign = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send { recv: Some(self_ref()), method: writer, args: vec![value], block: None, parenthesized: false },
+        );
+        if in_turn {
+            apart.push((name.clone(), assign));
+        } else {
+            let given = with_ty(bool_send(var_ref(source.clone()), "key?", lit_sym(name.clone())), Ty::Bool);
+            stmts.push(Expr::new(Span::synthetic(), ExprNode::If { cond: given, then_branch: assign, else_branch: nil_lit() }));
+        }
+    }
     for assoc in model.associations().filter(|_| !in_turn).chain(inherited.iter()) {
         if let Association::BelongsTo { name, target, foreign_key, polymorphic: false, .. } = assoc
         {
@@ -4820,9 +5015,11 @@ fn synth_initialize(
             );
             if !in_turn {
                 stmts.push(guard_unless_nil(lookup, fk_assign));
-            } else if !super::associations::model_defines_instance_method(model, &Symbol::from(format!("{}=", name.as_str()))) {
-                // Rails takes the association off for a nil.
-                let nullable = table.columns.iter().any(|c| c.name == *foreign_key && matches!(super::ty_of_column_slot(c), Ty::Union { .. }));
+            } else if !by_app(name, foreign_key) && !super::associations::model_defines_instance_method(model, &Symbol::from(format!("{}=", name.as_str()))) {
+                // Rails takes the association off for a nil. Not through a writer of the app's for a key that may not be nil:
+                // Rails does not call it, and it may not take a nil.
+                let takes_nil = !(app_defines_writer(model, foreign_key) || super::has_writer_elsewhere(&model.name, Some(foreign_key)))
+                    || table.columns.iter().any(|c| c.name == *foreign_key && matches!(super::ty_of_column_slot(c), Ty::Union { .. }));
                 let cleared = Expr::new(
                     Span::synthetic(),
                     ExprNode::Send {
@@ -4835,7 +5032,7 @@ fn synth_initialize(
                 );
                 let is_nil = with_ty(no_arg_send(lookup, "nil?"), Ty::Bool);
                 let cond = with_ty(no_arg_send(is_nil, "!"), Ty::Bool);
-                let else_branch = if nullable { cleared } else { nil_lit() };
+                let else_branch = if takes_nil { cleared } else { nil_lit() };
                 apart.push((name.clone(), Expr::new(Span::synthetic(), ExprNode::If { cond, then_branch: fk_assign, else_branch })));
             }
         }
@@ -7245,7 +7442,7 @@ fn overrides_default(model: &Model, col: &Column, has_default: bool, cruby_targe
 
 /// Whether giving `new` this `belongs_to` writes the column: its foreign
 /// key, or a polymorphic one's type.
-fn belongs_to_writes(assoc: &Association, column: &Symbol) -> bool {
+pub(crate) fn belongs_to_writes(assoc: &Association, column: &Symbol) -> bool {
     let Association::BelongsTo { name, foreign_key, polymorphic, foreign_type, .. } = assoc else { return false };
     foreign_key == column
         || (*polymorphic

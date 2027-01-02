@@ -26,9 +26,13 @@
 //! `first_or_initialize` (blank-build residue) or fails resolution
 //! honestly.
 //!
-//! Purely shape-directed; runs on the post-analyze hook
-//! (`apply_post_analyze_lowerings`) with its siblings so every target
-//! consumes the grounded form.
+//! Where the target has the runtime `Relation`, a class whose
+//! `after_initialize` runs is given the pairs in `new`, which its
+//! callback reads. Its `where(..).first_or_*` is left to that relation,
+//! which drops the conditions Rails gives no new record: lists, ranges.
+//!
+//! Runs on the post-analyze hook (`apply_post_analyze_lowerings`)
+//! with its siblings so every target consumes the grounded form.
 
 use crate::app::App;
 use crate::expr::{Expr, ExprNode, LValue, Literal, Pattern};
@@ -72,15 +76,15 @@ fn hook_flags(models: &[crate::dialect::Model], model: &crate::dialect::Model) -
         crate::dialect::ModelBodyItem::Method { method, .. }
             if method.receiver == crate::dialect::MethodReceiver::Instance && method.name.as_str() == name));
     // Not a private or protected `def after_initialize`: the factory calls the hook on the record from the caller's scope, which both refuse.
-    let private_hook = model.body.iter().any(|item| matches!(item,
+    let private_hook = |model: &crate::dialect::Model| model.body.iter().any(|item| matches!(item,
         crate::dialect::ModelBodyItem::Method { method, .. }
             if method.receiver == crate::dialect::MethodReceiver::Instance && method.name.as_str() == "after_initialize"
                 && method.visibility != crate::dialect::MethodVisibility::Public));
-    let other_hook = defines(model, "initialize") || private_hook
-        || std::iter::successors(model.parent.as_ref().and_then(|p| models.iter().find(|m| &m.name == p)), |model| {
-            model.parent.as_ref().and_then(|parent| models.iter().find(|m| &m.name == parent))
-        }).take(models.len()).any(|ancestor| defines(ancestor, "initialize")
-            || crate::lower::model_to_library::schema::model_declares_after_initialize(ancestor));
+    // An abstract class's callback runs where the model's own does, and can wait as that one.
+    let marked = model.runs_after_initialize;
+    let other_hook = defines(model, "initialize") || private_hook(model)
+        || crate::lower::model_to_library::schema::ancestors(models, model).any(|ancestor| defines(ancestor, "initialize")
+            || if marked { private_hook(ancestor) } else { crate::lower::model_to_library::schema::model_declares_after_initialize(ancestor) });
     (initialization_hook, other_hook, own_hook)
 }
 
@@ -94,7 +98,140 @@ pub(crate) fn deferring_models(app: &App) -> crate::det::HashSet<ClassId> {
     app.models.iter().filter(|model| defers_initialize_callbacks(&app.models, model)).map(|model| model.name.clone()).collect()
 }
 
-pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::Diagnostic> {
+/// What is known of a second argument to `new`, for the models that defer and the classes below them.
+#[derive(Default)]
+pub(crate) struct FlagTakers {
+    /// The constructor is the one this compiler writes, and takes the flag.
+    pub(crate) takes: crate::det::HashSet<ClassId>,
+    /// It does not, or the app's `new` or `initialize` has no room for it.
+    pub(crate) refuses: crate::det::HashSet<ClassId>,
+}
+
+pub(crate) fn flag_takers(app: &App) -> FlagTakers {
+    use crate::analyze::forwarding::ConstructorContract;
+    use crate::dialect::MethodReceiver;
+    let mut out = FlagTakers { takes: deferring_models(app), refuses: Default::default() };
+    if out.takes.is_empty() {
+        return out;
+    }
+    let constructors = crate::analyze::forwarding::constructor_contracts(app);
+    for model in &app.models {
+        if matches!(constructors.get(&model.name), Some(ConstructorContract::CustomNew(Some(new))) if !takes_two(new)) {
+            out.takes.remove(&model.name);
+            out.refuses.insert(model.name.clone());
+        }
+    }
+    loop {
+        let known = out.takes.len() + out.refuses.len();
+        for lc in &app.library_classes {
+            if out.takes.contains(&lc.name) || out.refuses.contains(&lc.name) {
+                continue;
+            }
+            let Some(parent) = &lc.parent else { continue };
+            let own = |name: &str| lc.methods().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name);
+            // The constructor `sti_subclass_callbacks` wrote, in the class or one above it.
+            let written = own("initialize").filter(|m| m.name_span.is_synthetic());
+            let flagged = written.is_some_and(takes_the_flag)
+                || matches!(constructors.get(&lc.name), Some(ConstructorContract::Initialize(m)) if takes_the_flag(m));
+            let refuses = match (written, constructors.get(&lc.name)) {
+                (Some(_), _) => !flagged,
+                (None, Some(ConstructorContract::CustomNew(Some(m)) | ConstructorContract::Initialize(m))) => !takes_two(m),
+                (None, _) => own("initialize").is_some_and(|m| !takes_two(m)),
+            };
+            let plain = flagged || (written.is_none() && !constructors.contains_key(&lc.name));
+            if refuses && (out.takes.contains(parent) || out.refuses.contains(parent)) {
+                out.refuses.insert(lc.name.clone());
+            // Not a method of the subclass's in the hook's place, which Rails never calls.
+            } else if plain && out.takes.contains(parent) && own("after_initialize").is_none() {
+                out.takes.insert(lc.name.clone());
+            }
+        }
+        if out.takes.len() + out.refuses.len() == known {
+            return out;
+        }
+    }
+}
+
+/// Whether it is the constructor `sti_subclass_callbacks` writes, which takes `DEFER_INITIALIZE_CALLBACKS`.
+fn takes_the_flag(method: &crate::dialect::MethodDef) -> bool {
+    method.name.as_str() == "initialize"
+        && method.name_span.is_synthetic()
+        && method.params.iter().any(|p| p.name.as_str() == crate::lower::model_to_library::schema::DEFER_INITIALIZE_CALLBACKS)
+}
+
+/// Whether a `new` or `initialize` can be called with a second argument.
+fn takes_two(method: &crate::dialect::MethodDef) -> bool {
+    method.params.iter().any(|p| p.forwarding || (p.rest && !p.keyword)) || method.params.iter().filter(|p| !p.keyword).count() > 1
+}
+
+/// What the callbacks that run on initialization ask of the lookups, where the target has the runtime `Relation`.
+#[derive(Default)]
+struct Callbacks {
+    /// The classes with such a callback: `new` is given the attributes, which it reads.
+    classes: crate::det::HashSet<ClassId>,
+    /// The `belongs_to` names, by class, a relation gives no new record as Rails does: another column than the primary key
+    /// is the key.
+    other_keys: crate::det::HashSet<(ClassId, Symbol)>,
+}
+
+impl Callbacks {
+    /// `model`'s class, where it has such a callback.
+    fn class_of(&self, model: &Expr) -> Option<&ClassId> {
+        let ExprNode::Const { path } = &*model.node else { return None };
+        self.classes.get(&ClassId(Symbol::from(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"))))
+    }
+
+    /// Whether the call is a `where(..).first_or_*` left to the runtime relation, which knows the conditions Rails does
+    /// not give a new record: a list, a range.
+    fn to_runtime(&self, e: &Expr) -> bool {
+        let ExprNode::Send { recv: Some(relation), .. } = &*e.node else { return false };
+        let ExprNode::Send { recv: Some(model), args, .. } = &*relation.node else { return false };
+        let Some(ExprNode::Hash { entries, .. }) = args.first().map(|arg| &*arg.node) else { return false };
+        let Some(class) = self.class_of(model) else { return false };
+        claims(e).is_some()
+            && !entries.iter().any(|(key, _)| matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } }
+                if self.other_keys.contains(&(class.clone(), value.clone()))))
+    }
+}
+
+/// Whether the association's key holds another column of the target than its primary key.
+fn holds_another_column(app: &App, target: &ClassId, primary_key: Option<&Symbol>) -> bool {
+    super::scope_chain::association_primary_key(&app.models, target, primary_key)
+        != super::scope_chain::association_primary_key(&app.models, target, None)
+}
+
+/// `Callbacks::other_keys` for `classes`: each one's own associations and those it inherits, the nearest of a name.
+fn other_keys(app: &App, classes: &crate::det::HashSet<ClassId>) -> crate::det::HashSet<(ClassId, Symbol)> {
+    let mut out = crate::det::HashSet::default();
+    for class in classes {
+        let above = |id: &ClassId| match app.models.iter().find(|m| &m.name == id) {
+            Some(model) => model.parent.as_ref(),
+            None => app.library_classes.iter().find(|lc| &lc.name == id).and_then(|lc| lc.parent.as_ref()),
+        };
+        let mut named = crate::det::HashSet::default();
+        let associations = std::iter::successors(Some(class), |id| above(id))
+            .take(app.models.len() + app.library_classes.len())
+            .filter_map(|id| app.models.iter().find(|m| &m.name == id))
+            .flat_map(|model| model.associations())
+            .filter(|assoc| named.insert(assoc.name()));
+        for assoc in associations {
+            if let crate::dialect::Association::BelongsTo { name, target, polymorphic: false, primary_key, .. } = assoc
+                && holds_another_column(app, target, primary_key.as_ref())
+            {
+                out.insert((class.clone(), name.clone()));
+            }
+        }
+    }
+    out
+}
+
+pub fn apply_first_or_create_lowering(app: &mut App, runtime_relation: bool) -> Vec<crate::diagnostic::Diagnostic> {
+    let mut callbacks = Callbacks::default();
+    if runtime_relation {
+        let FlagTakers { takes, refuses } = flag_takers(app);
+        callbacks.classes.extend(takes.into_iter().chain(refuses));
+        callbacks.other_keys = other_keys(app, &callbacks.classes);
+    }
     let models = app.models.iter().map(|model| {
         let primary_key = model.primary_key.clone().unwrap_or_else(|| Symbol::from("id"));
         let mut fields: crate::det::HashMap<_, _> = model.attributes.fields.iter().filter(|(key, _)| **key != primary_key)
@@ -102,10 +239,10 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
         let mut foreign_keys = crate::det::HashMap::default();
         for assoc in model.associations() {
             // Not one whose key holds another column of the target than its primary key: the lookup reads a record by that.
-            if let crate::dialect::Association::BelongsTo { name, target, foreign_key, polymorphic: false, primary_key, .. } = assoc
-                && super::scope_chain::association_primary_key(&app.models, target, primary_key.as_ref())
-                    == super::scope_chain::association_primary_key(&app.models, target, None)
-            {
+            if let crate::dialect::Association::BelongsTo { name, target, foreign_key, polymorphic: false, primary_key, .. } = assoc {
+                if holds_another_column(app, target, primary_key.as_ref()) {
+                    continue;
+                }
                 fields.insert(name.clone(), Ty::Class { id: target.clone(), args: vec![].into() });
                 foreign_keys.insert(name.clone(), foreign_key.clone());
             }
@@ -113,7 +250,8 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
         let unsupported_initializer = model.body.iter().any(|item| matches!(item,
             crate::dialect::ModelBodyItem::Unknown { expr, .. }
                 if matches!(&*expr.node, ExprNode::Send { recv: None, method, block: None, .. }
-                    if method.as_str() == "after_initialize")));
+                    if method.as_str() == "after_initialize")
+                    && !(model.runs_after_initialize && crate::lower::model_to_library::markers::block_callback_shape(expr).is_some())));
         let (initialization_hook, other_hook, own_hook) = hook_flags(&app.models, model);
         let mut lists = crate::det::HashMap::default();
         for class in lineage(&app.models, model).collect::<Vec<_>>().into_iter().rev() {
@@ -149,11 +287,11 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
         // walk below never saw it — lobsters'
         // `def find_or_initialize_domain; @domain = Domain
         // .find_or_initialize_by(…); end`. Give it one to stand in.
-        if is_claimable_stmt(body) || scoped_statement_model(body, &models).is_some() {
+        if is_claimable_stmt(body, &callbacks) || scoped_statement_model(body, &models).is_some() {
             let stmt = body.clone();
             *body = Expr::new(stmt.span, ExprNode::Seq { exprs: vec![stmt] });
         }
-        rewrite(body, &models);
+        rewrite(body, &models, &callbacks);
         ledger_scoped_creations(body, owner, &models, diagnostics);
     };
     super::for_each_owned_hook_body(app, &mut |owner, body| claim(owner, body, &mut diagnostics));
@@ -164,19 +302,19 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
     diagnostics
 }
 
-fn is_claimable_stmt(e: &Expr) -> bool {
+fn is_claimable_stmt(e: &Expr, callbacks: &Callbacks) -> bool {
     match &*e.node {
-        ExprNode::Send { .. } => claims(&as_where_first(e)).is_some(),
-        ExprNode::Assign { value, .. } => claims(&as_where_first(value)).is_some(),
+        ExprNode::Send { .. } => claimed(e, callbacks).is_some(),
+        ExprNode::Assign { value, .. } => claimed(value, callbacks).is_some(),
         _ => false,
     }
 }
 
-fn rewrite(expr: &mut Expr, models: &ModelColumns) {
+fn rewrite(expr: &mut Expr, models: &ModelColumns, callbacks: &Callbacks) {
     // A one-statement branch is a statement position too. Give the inline
     // statements a Seq just as a one-statement method body gets above.
     let wrap = |body: &mut Expr| {
-        if is_claimable_stmt(body) || scoped_statement_model(body, models).is_some() {
+        if is_claimable_stmt(body, callbacks) || scoped_statement_model(body, models).is_some() {
             let stmt = body.clone();
             *body = Expr::new(stmt.span, ExprNode::Seq { exprs: vec![stmt] });
         }
@@ -194,7 +332,7 @@ fn rewrite(expr: &mut Expr, models: &ModelColumns) {
         }
         _ => {}
     }
-    expr.node.for_each_child_mut(&mut |child| rewrite(child, models));
+    expr.node.for_each_child_mut(&mut |child| rewrite(child, models, callbacks));
     let ExprNode::Seq { exprs } = &mut *expr.node else { return };
     for e in exprs {
         if let Some(model) = scoped_statement_model(e, models) {
@@ -225,23 +363,17 @@ fn rewrite(expr: &mut Expr, models: &ModelColumns) {
         // whole STATEMENT becomes the Seq — a Seq must never land in
         // the assign's value slot, the emitter renders that broken).
         let (save, reassign, send_expr) = match &*e.node {
-            ExprNode::Send { .. } => {
-                let e = as_where_first(e);
-                match claims(&e) {
-                    Some(save) => (save, None, e),
-                    None => continue,
-                }
-            }
-            ExprNode::Assign { target, value } => {
-                let value = as_where_first(value);
-                match claims(&value) {
-                    Some(save) => (save, Some(target.clone()), value),
-                    None => continue,
-                }
-            }
+            ExprNode::Send { .. } => match claimed(e, callbacks) {
+                Some((save, e)) => (save, None, e),
+                None => continue,
+            },
+            ExprNode::Assign { target, value } => match claimed(value, callbacks) {
+                Some((save, value)) => (save, Some(target.clone()), value),
+                None => continue,
+            },
             _ => continue,
         };
-        let mut stmts = inline(&send_expr, save);
+        let mut stmts = inline(&send_expr, save, callbacks);
         let span = send_expr.span;
         let rec_read = Expr::new(span, ExprNode::Var { id: VarId(0), name: Symbol::from("_rec") });
         stmts.push(match reassign {
@@ -349,7 +481,16 @@ fn claims(e: &Expr) -> Option<bool> {
     ok.then_some(save)
 }
 
-fn inline(e: &Expr, save: bool) -> Vec<Expr> {
+/// The call as `inline` takes it, and whether the record saves.
+fn claimed(e: &Expr, callbacks: &Callbacks) -> Option<(bool, Expr)> {
+    if callbacks.to_runtime(e) {
+        return None;
+    }
+    let e = as_where_first(e);
+    claims(&e).map(|save| (save, e))
+}
+
+fn inline(e: &Expr, save: bool, callbacks: &Callbacks) -> Vec<Expr> {
     let span = e.span;
     let ExprNode::Send { recv: Some(r), .. } = &*e.node else { unreachable!() };
     let ExprNode::Send { recv: Some(model), args: wargs, .. } = &*r.node else { unreachable!() };
@@ -402,14 +543,24 @@ fn inline(e: &Expr, save: bool) -> Vec<Expr> {
         },
     );
 
+    let at_once = callbacks.class_of(model).is_some();
+    let mut new = send(model.clone(), "new");
+    if at_once && let ExprNode::Send { args, parenthesized, .. } = &mut *new.node {
+        let mut attributes = wargs[0].clone();
+        if let ExprNode::Hash { kwargs, .. } = &mut *attributes.node {
+            *kwargs = false;
+        }
+        args.push(attributes);
+        *parenthesized = true;
+    }
     let mut build = vec![Expr::new(
         span,
         ExprNode::Assign {
             target: LValue::Var { id: VarId(0), name: Symbol::from("_rec") },
-            value: send(model.clone(), "new"),
+            value: new,
         },
     )];
-    for (k, v) in entries {
+    for (k, v) in entries.iter().filter(|_| !at_once) {
         let ExprNode::Lit { value: Literal::Sym { value: name } } = &*k.node else {
             unreachable!()
         };

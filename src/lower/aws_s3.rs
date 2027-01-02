@@ -12,7 +12,9 @@ use crate::ty::Ty;
 pub const GEM: &str = "aws-sdk-s3";
 
 /// The classes under `Aws::S3` the runtime defines, an app's own there aside.
-pub const CLASSES: &[&str] = &["Bucket", "Client", "CopyOutput", "CopyResult", "Listed", "ListOutput", "Object", "Output", "Presigner", "Resource"];
+pub const CLASSES: &[&str] = &[
+    "Bucket", "Client", "CopyOutput", "CopyResult", "DeleteError", "DeleteOutput", "DeletedObject", "Listed", "ListOutput", "Object", "Output", "Presigner", "Resource",
+];
 
 const HEADERS: &[&str] = &[
     "acl", "cache_control", "content_disposition", "content_encoding", "content_language", "content_type", "expires", "metadata_directive", "server_side_encryption",
@@ -21,6 +23,9 @@ const HEADERS: &[&str] = &[
 const SETTINGS: &[&str] = &["region", "credentials", "access_key_id", "secret_access_key", "session_token", "endpoint", "force_path_style"];
 const PLACE: &[&str] = &["bucket", "key"];
 const LIST: &[&str] = &["prefix", "delimiter", "max_keys", "start_after", "continuation_token"];
+const DELETE_BATCH: &[&str] = &["bucket", "delete"];
+const DELETE_SPEC: &[&str] = &["objects", "quiet"];
+const DELETE_OBJECT: &[&str] = &["key", "version_id"];
 const SIGN: &[&str] = &[
     "expires_in", "response_cache_control", "response_content_disposition", "response_content_encoding", "response_content_language",
     "response_content_type", "response_expires",
@@ -63,6 +68,7 @@ fn options(class: &str, method: &str) -> Option<Vec<&'static str>> {
         ("Client", "put_object") => &[PLACE, HEADERS, &["metadata", "body"]],
         ("Client", "get_object") => &[PLACE, &["range"]],
         ("Client", "head_object" | "delete_object") => &[PLACE],
+        ("Client", "delete_objects") => &[DELETE_BATCH],
         ("Client", "copy_object") => &[PLACE, HEADERS, &["metadata", "copy_source"]],
         ("Client", "list_objects_v2") => &[&["bucket"], LIST],
         ("Object", "put") => &[HEADERS, &["metadata", "body"]],
@@ -80,6 +86,33 @@ fn options(class: &str, method: &str) -> Option<Vec<&'static str>> {
     Some(sets.concat())
 }
 
+fn check_delete_spec(span: crate::span::Span, spec: &Expr, out: &mut Vec<Diagnostic>) {
+    let ExprNode::Hash { entries, .. } = &*spec.node else { return };
+    for (key, value) in entries {
+        let ExprNode::Lit { value: Literal::Sym { value: name } } = &*key.node else { continue };
+        if !DELETE_SPEC.contains(&name.as_str()) {
+            out.push(Diagnostic::unsupported(span, None, GEM, format!("`delete_objects` with `delete: {{ {name}: }}` is not modeled")));
+        } else if name.as_str() == "objects" {
+            let ExprNode::Array { elements, .. } = &*value.node else { continue };
+            for element in elements {
+                let ExprNode::Hash { entries: obj_entries, .. } = &*element.node else { continue };
+                for (obj_key, _) in obj_entries {
+                    if let ExprNode::Lit { value: Literal::Sym { value: obj_name } } = &*obj_key.node
+                        && !DELETE_OBJECT.contains(&obj_name.as_str())
+                    {
+                        out.push(Diagnostic::unsupported(
+                            span,
+                            None,
+                            GEM,
+                            format!("`delete_objects` with `delete: {{ objects: [{{ {obj_name}: }}] }}` is not modeled"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Each literal option of a call that the runtime does not carry out.
 pub fn unmodeled(app: &App) -> Vec<Diagnostic> {
     let mut out = Vec::new();
@@ -93,14 +126,17 @@ pub fn unmodeled(app: &App) -> Vec<Diagnostic> {
                 (_, Some(Ty::Class { id, .. })) => id.0.as_str().strip_prefix("Aws::S3::").map(str::to_string),
                 _ => None,
             };
-            if let Some(known) = class.and_then(|class| options(&class, method.as_str())) {
+            if let Some(class) = class
+                && let Some(known) = options(&class, method.as_str())
+            {
                 for arg in args {
                     let ExprNode::Hash { entries, .. } = &*arg.node else { continue };
-                    for (key, _) in entries {
-                        if let ExprNode::Lit { value: Literal::Sym { value } } = &*key.node
-                            && !known.contains(&value.as_str())
-                        {
-                            out.push(Diagnostic::unsupported(e.span, None, GEM, format!("`{method}` with `{value}:` is not modeled")));
+                    for (key, value) in entries {
+                        let ExprNode::Lit { value: Literal::Sym { value: name } } = &*key.node else { continue };
+                        if !known.contains(&name.as_str()) {
+                            out.push(Diagnostic::unsupported(e.span, None, GEM, format!("`{method}` with `{name}:` is not modeled")));
+                        } else if class == "Client" && method.as_str() == "delete_objects" && name.as_str() == "delete" {
+                            check_delete_spec(e.span, value, out);
                         }
                     }
                 }

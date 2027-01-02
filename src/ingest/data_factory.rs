@@ -321,7 +321,7 @@ pub(super) fn collect(
                 }
                 let value = ingest_expr(&write.value(), file)?;
                 // The value moves to the owner's body, where `self`, a bare call or an ivar is another object's.
-                if !super::library_class::data_literal(&value) && !matches!(&*value.node, ExprNode::Lit { .. }) {
+                if !super::library_class::data_literal(&value) {
                     return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{constant}` in a Data.define block is not a literal") });
                 }
                 constants.push((Symbol::from(constant), value));
