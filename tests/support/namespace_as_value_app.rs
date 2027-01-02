@@ -35,6 +35,8 @@ const ENTRY: &str =
 /// The module's only class inherits from the class that reads the module.
 const SHELF: &str = r##"class Shelf
   BOARDS = Fittings::Boards
+  TITLE = Fittings::Boards.name
+  LOOKUP = -> { Fittings::Boards.const_get(:Plank) }
 
   def plank
     BOARDS::Plank.new
@@ -95,6 +97,8 @@ class DeskTest < ActiveSupport::TestCase
 
   test "a class of the module inherits from the class that reads it" do
     assert_equal "Fittings::Boards", Shelf::BOARDS.name
+    assert_equal "Fittings::Boards", Shelf::TITLE
+    assert_equal 3, Shelf::LOOKUP.call.new.rows
     assert_equal 3, Shelf.new.plank.rows
     assert_equal 3, Fittings::Boards::Plank.new.rows
   end

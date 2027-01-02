@@ -16388,8 +16388,8 @@ fn emit_library_class_decl_inner(
         if let Some(namespace) = namespace_read(path, app, ClassScope::from_slice(require_classes))
             && namespace_member_file(&namespace, app, ClassScope::from_slice(require_classes), name).as_ref() == Some(&anchor)
         {
-            // Not a call as the file loads: it asks about the classes, which are loaded first.
-            if load_time && lc.constants().map(|(_, value)| value).chain(lc.calls()).chain(lc.ran.variables()).any(|e| calls_module(e, &namespace)) {
+            // Not where the file asks for the classes as it loads: they are loaded first.
+            if load_time && lc.constants().map(|(_, value)| value).chain(lc.calls()).chain(lc.ran.variables()).any(|e| asks_for_members(e, &namespace)) {
                 called_files.borrow_mut().extend(namespace_files(&namespace, app, ClassScope::from_slice(require_classes)));
             } else {
                 opened_namespaces.borrow_mut().insert(namespace, relpath(&out_dir, &anchor));
@@ -18939,12 +18939,36 @@ fn namespace_files(name: &str, app: &App, classes: ClassScope<'_>) -> BTreeSet<S
         .collect()
 }
 
-/// Whether `expr` calls the module itself (`Press::Forms.const_get(:Sheet)`).
-fn calls_module(expr: &Expr, name: &str) -> bool {
-    let mut found = matches!(&*expr.node, ExprNode::Send { recv: Some(recv), .. }
-        if matches!(&*recv.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::").trim_start_matches("::") == name));
-    expr.node.for_each_child(&mut |child| found = found || calls_module(child, name));
-    found
+/// Whether running `expr` asks the module for its classes by name (`Press::Forms.const_get(:Sheet)`).
+// Not every call on it: `Press::Forms.name` is answered without them, and a class that inherits from the reader could not load yet.
+fn asks_for_members(expr: &Expr, name: &str) -> bool {
+    let names = |e: &Expr, wanted: &str| {
+        matches!(&*e.node, ExprNode::Const { path }
+            if path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::").trim_start_matches("::") == wanted)
+    };
+    match &*expr.node {
+        // Not a closure's body: one stored as the file loads runs later.
+        ExprNode::Lambda { .. } => false,
+        ExprNode::Send { recv, method, args, block, .. } => {
+            if matches!(method.as_str(), "const_get" | "const_defined?" | "constants") && recv.as_ref().is_some_and(|r| names(r, name)) {
+                return true;
+            }
+            let run = |closure: &Expr| match &*closure.node {
+                ExprNode::Lambda { body, .. } => asks_for_members(body, name),
+                _ => asks_for_members(closure, name),
+            };
+            let stores = matches!(method.as_str(), "proc" | "lambda")
+                || (method.as_str() == "new" && recv.as_ref().is_some_and(|r| names(r, "Proc")));
+            recv.as_ref().is_some_and(&run)
+                || args.iter().any(|arg| asks_for_members(arg, name))
+                || (!stores && block.as_ref().is_some_and(&run))
+        }
+        _ => {
+            let mut found = false;
+            expr.node.for_each_child(&mut |child| found = found || asks_for_members(child, name));
+            found
+        }
+    }
 }
 
 /// Whether `name` is a model or a library class of this app.
