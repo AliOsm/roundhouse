@@ -156,6 +156,7 @@ module Paperclip
 
     # The assignment up to its styles, which a record's writer makes once its checks of the file pass.
     def stage(file)
+      @staged = false
       return self if file.is_a?(String) && file.empty?
       source = file.nil? || (file.is_a?(Attachment) && !file.file?) ? nil : Source.of(file)
       unless @instance.class.schema_columns.include?("#{@column}_file_name".to_sym)
@@ -176,13 +177,16 @@ module Paperclip
       _write("updated_at", now)
       @dirty = true
       @spoofed = _spoofed?(source)
+      @staged = true
       self
     end
 
     # Makes the styles, once the record's own checks of the file pass.
     def process
-      return nil unless dirty? && _queued.key?("original")
+      # Not for a file already made into its styles: an empty field assigned after it changes nothing.
+      return nil unless @staged && dirty? && _queued.key?("original")
       return nil if @spoofed && @options[:validate_media_type] != false
+      @staged = false
       _make_styles
       @waiting = {}
       if styles.key?(:original)
