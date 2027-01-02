@@ -891,6 +891,10 @@ mod job_rest_params;
 mod regexp_constants;
 #[path = "emit_and_run/upsert.rs"]
 mod upsert;
+#[path = "support/partial_prefixes_app.rs"]
+mod partial_prefixes_app;
+#[path = "emit_and_run/partial_prefixes.rs"]
+mod partial_prefixes;
 #[path = "support/active_hash_app.rs"]
 mod active_hash_app;
 #[path = "emit_and_run/active_hash.rs"]

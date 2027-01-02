@@ -263,6 +263,7 @@ pub mod spec;
 pub mod type_ascription;
 pub mod sql_functions;
 mod partial_name_locals;
+mod partial_prefixes;
 mod select_aliases;
 mod helper_method_delegates;
 pub(crate) mod formless_fields;

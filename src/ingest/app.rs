@@ -4948,6 +4948,7 @@ end
     super::impersonates::lower_impersonates(&mut app);
     super::inertia::lower_inertia(&mut app);
     super::vite::lower_vite_tags(&mut app);
+    super::partial_prefixes::spell(&mut app);
     super::rendered_builder::rewrite(&mut app);
     super::render_object_locals::rewrite(&mut app);
     super::collection_counters::rewrite(&mut app);
