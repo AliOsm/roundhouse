@@ -426,25 +426,32 @@ pub(super) fn inherit_association_calls(app: &mut App) {
         if above.is_empty() || own.is_empty() {
             continue;
         }
-        let mixed_in = mixed_in_methods(app, model);
-        let mut seen: crate::det::HashSet<&Symbol> = crate::det::HashSet::default();
-        for item in above.iter().flat_map(|m| m.body.iter().rev()) {
-            let Some(name) = instance_name(item).filter(|name| seen.insert(*name)) else { continue };
-            let ModelBodyItem::Method { method, .. } = item else { continue };
-            if instance_definition(model, name).is_none()
-                && !mixed_in.contains(name)
+        // What Ruby finds before it reaches the definition above: its name is taken.
+        let mut seen: crate::det::HashSet<Symbol> = own_names(model);
+        seen.extend(mixed_in_methods(app, model));
+        let constants = constant_names(app, model);
+        for (depth, ancestor) in above.iter().enumerate() {
+            seen.extend(mixed_in_methods(app, ancestor));
+            for item in ancestor.body.iter().rev() {
+                let Some(name) = instance_name(item).filter(|name| !seen.contains(*name)) else { continue };
+                let ModelBodyItem::Method { method, .. } = item else { continue };
                 // A copy's `super` would run the method it copies once more.
-                && !contains_super(&method.body)
-                && calls_on(&method.body, &own)
-            {
+                if contains_super(&method.body) || !calls_on(&method.body, &own) {
+                    continue;
+                }
                 let mut item = without_layout(item.clone());
                 if let ModelBodyItem::Method { method, leading_comments, leading_blank_line } = &mut item {
                     method.enclosing_class = Some(model.name.0.clone());
                     leading_comments.clear();
                     *leading_blank_line = false;
+                    let defaults = method.params.iter_mut().filter_map(|p| p.default.as_mut());
+                    if !defaults.chain(std::iter::once(&mut method.body)).all(|e| keep_constants(e, &constants, &above[depth..], app)) {
+                        continue;
+                    }
                 }
                 taken.push((child, item));
             }
+            seen.extend(own_names(ancestor));
         }
     }
     for (child, item) in taken {
@@ -462,6 +469,53 @@ fn instance_name(item: &ModelBodyItem) -> Option<&Symbol> {
 
 fn instance_definition<'a>(model: &'a Model, name: &Symbol) -> Option<&'a ModelBodyItem> {
     model.body.iter().find(|item| instance_name(item) == Some(name))
+}
+
+/// The instance methods a class body gives its class: written out, or named by a declaration (`attr_accessor :summary`).
+fn own_names(model: &Model) -> crate::det::HashSet<Symbol> {
+    let mut names: crate::det::HashSet<Symbol> = model.body.iter().filter_map(instance_name).cloned().collect();
+    names.extend(model.associations().map(|assoc| assoc.name().clone()));
+    for item in &model.body {
+        let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+        let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+        let calls_back = ["after_", "before_", "around_", "validate"].iter().any(|kind| method.as_str().starts_with(kind));
+        if !calls_back {
+            names.extend(args.iter().filter_map(|arg| match &*arg.node {
+                ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.clone()),
+                ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(Symbol::from(value.as_str())),
+                _ => None,
+            }));
+        }
+    }
+    names
+}
+
+/// The constants a class body itself holds, its nested classes included.
+fn constant_names(app: &App, model: &Model) -> crate::det::HashSet<Symbol> {
+    let mut names: crate::det::HashSet<Symbol> = crate::analyze::extract_const_assignments(&model.body).into_keys().collect();
+    let inside = format!("{}::", model.name.0.as_str());
+    let classes = app.library_classes.iter().map(|lc| &lc.name).chain(app.models.iter().map(|m| &m.name));
+    names.extend(classes.filter_map(|name| name.0.as_str().strip_prefix(&inside)).map(|rest| Symbol::from(rest.split("::").next().unwrap_or(rest))));
+    names
+}
+
+/// Each constant of `taken` that `expr` reads, written by the class above that holds it: in a copy the bare name is the
+/// model's own. False where none of them holds it.
+fn keep_constants(expr: &mut Expr, taken: &crate::det::HashSet<Symbol>, above: &[&Model], app: &App) -> bool {
+    if taken.is_empty() {
+        return true;
+    }
+    if let ExprNode::Const { path } = &mut *expr.node
+        && path.first().is_some_and(|head| taken.contains(head))
+    {
+        let Some(owner) = above.iter().find(|m| constant_names(app, m).contains(&path[0])) else { return false };
+        *path = owner.name.0.as_str().split("::").map(Symbol::from).chain(path.iter().cloned()).collect();
+        expr.decisions |= crate::expr::GENERATED_CONST_REF;
+        return true;
+    }
+    let mut all = true;
+    expr.node.for_each_child_mut(&mut |child| all &= keep_constants(child, taken, above, app));
+    all
 }
 
 /// What the modules the model still includes define, which are nearer than its parent.

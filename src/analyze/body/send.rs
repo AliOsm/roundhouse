@@ -3756,6 +3756,13 @@ impl<'a> BodyTyper<'a> {
                     });
                     if let Some(first) = answers.next() {
                         ANSWERED_BELOW.with(|c| c.set(true));
+                        // One of them may answer it with no definition of it, and with any value.
+                        let missing = Symbol::from("method_missing");
+                        if below.iter().filter_map(|sub| classes.get(sub)).any(|info| {
+                            !info.class_methods.contains_key(method) && (info.open || info.unknown_class_side_hook || info.class_methods.contains_key(&missing))
+                        }) {
+                            return Ty::Untyped;
+                        }
                         return answers.fold(first, |all, ty| match (&all, &ty) {
                             (Ty::Untyped | Ty::Var { .. }, _) | (_, Ty::Untyped | Ty::Var { .. }) => Ty::Untyped,
                             _ => crate::analyze::body::union_of(all, ty),
