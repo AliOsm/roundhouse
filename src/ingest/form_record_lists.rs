@@ -312,6 +312,12 @@ pub(super) fn names_partial(args: &[Expr], dir: &str, partial: &str) -> bool {
                     }
                 }
             }
+            // An object that renders itself (`render Button.new(id: "list-form")`): its arguments name no partial.
+            ExprNode::Send {
+                recv: Some(_),
+                method,
+                ..
+            } if method.as_str() == "new" => {}
             _ => targets.push(first),
         }
     }
@@ -357,7 +363,38 @@ fn local_entry<'a>(entries: &'a [(Expr, Expr)], local: &Symbol) -> Option<&'a Ex
     })
 }
 
-/// A literal list's shape, when each element is a Symbol or a named read (`@company`, `company`, `current_company`).
+/// The last name of a chain of reads (`current_reader.card` → `card`).
+fn reader(e: &Expr) -> Option<Symbol> {
+    fn plain(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Ivar { .. } => true,
+            ExprNode::Send {
+                recv: Some(recv),
+                args,
+                block: None,
+                ..
+            } => args.is_empty() && plain(recv),
+            _ => local_read(e).is_some(),
+        }
+    }
+    match &*e.node {
+        ExprNode::Send {
+            recv: Some(_),
+            method,
+            ..
+        } if plain(e)
+            && method
+                .as_str()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+        {
+            Some(method.clone())
+        }
+        _ => None,
+    }
+}
+
+/// A literal list's shape, when each element is a Symbol or a named read (`@card`, `card`, `current_reader.card`).
 fn shape_of(list: &Expr) -> Option<Shape> {
     let ExprNode::Array { elements, .. } = &*list.node else {
         let name = match &*list.node {
@@ -375,7 +412,7 @@ fn shape_of(list: &Expr) -> Option<Shape> {
             ExprNode::Ivar { name } => Some(Slot::Named(Symbol::from(
                 name.as_str().trim_start_matches('@'),
             ))),
-            _ => local_read(e).map(Slot::Named),
+            _ => local_read(e).or_else(|| reader(e)).map(Slot::Named),
         })
         .collect::<Option<Shape>>()
         // Not one name for two elements: the copy would read the first for both.

@@ -891,6 +891,10 @@ mod job_rest_params;
 mod regexp_constants;
 #[path = "emit_and_run/upsert.rs"]
 mod upsert;
+#[path = "support/form_list_of_reads_app.rs"]
+mod form_list_of_reads_app;
+#[path = "emit_and_run/form_list_of_reads.rs"]
+mod form_list_of_reads;
 #[path = "support/active_hash_app.rs"]
 mod active_hash_app;
 #[path = "emit_and_run/active_hash.rs"]
