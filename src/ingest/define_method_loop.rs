@@ -226,6 +226,10 @@ thread_local! {
     /// Subset of `EVALUATED_HEADS` written, removed, or hidden as a constant
     /// (which may alias or rebind the head namespace).
     static REASSIGNED_HEADS: RefCell<HashSet<String>> = RefCell::new(HashSet::default());
+    /// Constant-segment names written, set, removed, or hidden in any form
+    /// other than a plain direct class/module constant definition, or named in
+    /// a string passed to `eval` / `*_eval`.
+    static TAINTED: RefCell<HashSet<String>> = RefCell::new(HashSet::default());
 }
 
 /// Clears all prepared whole-app qualified constant tables on this thread.
@@ -234,6 +238,7 @@ pub(super) fn clear_prepared() {
     EVALUATED_HEADS.with(|e| e.borrow_mut().clear());
     DECLARED.with(|d| d.borrow_mut().clear());
     REASSIGNED_HEADS.with(|r| r.borrow_mut().clear());
+    TAINTED.with(|t| t.borrow_mut().clear());
 }
 
 fn qualify_owner(owner: &str, name: &str) -> String {
@@ -286,16 +291,26 @@ pub(super) fn prepare<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dirs: &[std::path::P
     let mut table: HashMap<String, Option<Entries>> = HashMap::default();
     let mut declared: HashSet<String> = HashSet::default();
     let mut reassigned_heads: HashSet<String> = HashSet::default();
+    let mut tainted: HashSet<String> = HashSet::default();
     if !wanted.is_empty() {
-        let mut names: HashSet<String> = wanted
+        let names: HashSet<String> = wanted
             .iter()
-            .filter_map(|p| p.rsplit("::").next().map(str::to_string))
+            .flat_map(|p| p.split("::"))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .collect();
-        names.extend(
-            wanted_heads
-                .iter()
-                .filter_map(|p| p.rsplit("::").next().map(str::to_string)),
-        );
+        let mut sorted_names: Vec<&str> = names.iter().map(String::as_str).collect();
+        sorted_names.sort_unstable();
+        let prefilter: Option<regex::bytes::Regex> = (!sorted_names.is_empty())
+            .then(|| {
+                let pattern = sorted_names
+                    .iter()
+                    .map(|n| regex::escape(n))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                regex::bytes::Regex::new(&pattern).ok()
+            })
+            .flatten();
         // The written path a full one is, and whether it is that path itself rather than one nested under another
         // module, which a loop written inside that module would read instead.
         let written = |full: &str| -> Vec<(String, bool)> {
@@ -310,7 +325,10 @@ pub(super) fn prepare<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dirs: &[std::path::P
                 })
                 .collect()
         };
-        for (_, text) in files.iter().filter(|(_, t)| names.iter().any(|n| has(t, n.as_bytes()))) {
+        for (_, text) in files
+            .iter()
+            .filter(|(_, t)| prefilter.as_ref().is_none_or(|re| re.is_match(t)))
+        {
             let parsed = super::prism::parse_silent(text);
             let root = parsed.node();
             let mut changed = QualifiedMutations(Vec::new());
@@ -364,6 +382,9 @@ pub(super) fn prepare<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dirs: &[std::path::P
                     for w in &wanted {
                         if w.starts_with(&full_prefix) {
                             table.insert(w.clone(), None);
+                            if names.contains(name) {
+                                tainted.insert(name.to_string());
+                            }
                         }
                     }
                     for (w, exact) in written(&full) {
@@ -378,12 +399,11 @@ pub(super) fn prepare<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dirs: &[std::path::P
                 }
             }
             let mut scanner = FileScanner {
-                wanted: &wanted,
+                names: &names,
                 wanted_heads: &wanted_heads,
                 direct_write_spans: &direct_write_spans,
-                table: &mut table,
                 declared: &mut declared,
-                reassigned_heads: &mut reassigned_heads,
+                tainted: &mut tainted,
                 scope: Vec::new(),
                 nesting: Vec::new(),
                 skip_lexical_decls: false,
@@ -395,18 +415,39 @@ pub(super) fn prepare<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dirs: &[std::path::P
     EVALUATED_HEADS.with(|e| *e.borrow_mut() = wanted_heads);
     DECLARED.with(|d| *d.borrow_mut() = declared);
     REASSIGNED_HEADS.with(|r| *r.borrow_mut() = reassigned_heads);
+    TAINTED.with(|t| *t.borrow_mut() = tainted);
 }
 
-/// Whole-file scan recording class/module declarations (`DECLARED`),
-/// non-direct/compound/qualified constant writes (`REASSIGNED_HEADS` + table
-/// poisoning), `const_set`, `remove_const`, and `private_constant`.
+fn collect_eval_string_bytes(node: &Node<'_>, out: &mut Vec<u8>) {
+    if let Some(s) = node.as_string_node() {
+        out.extend_from_slice(s.unescaped());
+    } else if let Some(interp) = node.as_interpolated_string_node() {
+        for part in interp.parts().iter() {
+            if part.as_string_node().is_some() || part.as_interpolated_string_node().is_some() {
+                collect_eval_string_bytes(&part, out);
+            } else {
+                out.extend_from_slice(part.location().as_slice());
+            }
+        }
+    }
+}
+
+/// Whole-file scan recording class/module declarations (`DECLARED`) and
+/// conservatively tainting any constant segment in `names` that is written,
+/// set, removed, or hidden in any form other than a plain direct class/module
+/// constant definition, or named in a string passed to `eval` / `*_eval`
+/// (whatever the receiver or scope).
+///
+/// Recorded gaps: non-literal constant names (`const_set(var, v)`),
+/// non-literal eval strings (`class_eval(src)`), runtime-built names,
+/// `config/initializers` outside the scanned directories, and mutation
+/// through an alias.
 struct FileScanner<'a> {
-    wanted: &'a HashSet<String>,
+    names: &'a HashSet<String>,
     wanted_heads: &'a HashSet<String>,
     direct_write_spans: &'a HashSet<usize>,
-    table: &'a mut HashMap<String, Option<Entries>>,
     declared: &'a mut HashSet<String>,
-    reassigned_heads: &'a mut HashSet<String>,
+    tainted: &'a mut HashSet<String>,
     scope: Vec<String>,
     nesting: Vec<String>,
     skip_lexical_decls: bool,
@@ -417,11 +458,22 @@ impl FileScanner<'_> {
         self.scope.join("::")
     }
 
-    fn poison_written(&mut self, full: &str) {
-        let prefix = format!("{full}::");
-        for w in self.wanted.iter() {
-            if w == full || full.ends_with(&format!("::{w}")) || w.starts_with(&prefix) {
-                self.table.insert(w.clone(), None);
+    fn taint(&mut self, name: &str) {
+        if self.names.contains(name) {
+            self.tainted.insert(name.to_string());
+        }
+    }
+
+    fn taint_eval_string(&mut self, arg: Option<&Node<'_>>) {
+        let Some(arg) = arg else { return };
+        let mut bytes = Vec::new();
+        collect_eval_string_bytes(arg, &mut bytes);
+        let is_ident = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || *b >= 0x80;
+        for tok in bytes.split(|b| !is_ident(b)) {
+            if !tok.is_empty()
+                && let Ok(s) = std::str::from_utf8(tok)
+            {
+                self.taint(s);
             }
         }
     }
@@ -457,109 +509,8 @@ impl FileScanner<'_> {
     }
 
     fn record_bare_write(&mut self, name: &str, direct_span: Option<usize>) {
-        if self.skip_lexical_decls {
-            return;
-        }
-        let owner = self.current_owner();
-        let full = qualify_owner(&owner, name);
-        if self.wanted_heads.contains(&full) {
-            self.declared.insert(full.clone());
-            self.reassigned_heads.insert(full.clone());
-        }
         if direct_span.is_none_or(|off| !self.direct_write_spans.contains(&off)) {
-            self.poison_written(&full);
-        }
-    }
-
-    fn record_qualified_write(&mut self, w_rooted: bool, w_segs: &[String], marks_declared: bool) {
-        let path = w_segs.join("::");
-        if w_rooted {
-            if self.wanted_heads.contains(&path) {
-                if marks_declared {
-                    self.declared.insert(path.clone());
-                }
-                self.reassigned_heads.insert(path.clone());
-            }
-            if self.wanted.contains(&path) {
-                self.table.insert(path.clone(), None);
-            }
-            let prefix = format!("{path}::");
-            for w in self.wanted.iter() {
-                if w.starts_with(&prefix) {
-                    self.table.insert(w.clone(), None);
-                }
-            }
-        } else {
-            for ns in self.nesting.iter().map(String::as_str).chain(std::iter::once("")) {
-                let cand = qualify_owner(ns, &path);
-                if self.wanted_heads.contains(&cand) {
-                    if marks_declared {
-                        self.declared.insert(cand.clone());
-                    }
-                    self.reassigned_heads.insert(cand);
-                }
-            }
-            let suffix = format!("::{path}");
-            let prefix = format!("{path}::");
-            let mid = format!("::{path}::");
-            for w in self.wanted.iter() {
-                if w == &path
-                    || path.ends_with(&format!("::{w}"))
-                    || w.ends_with(&suffix)
-                    || w.starts_with(&prefix)
-                    || w.contains(&mid)
-                {
-                    self.table.insert(w.clone(), None);
-                }
-            }
-        }
-    }
-
-    fn handle_const_op_call(&mut self, receiver: Option<Node<'_>>, const_name: &str, marks_declared: bool) {
-        if receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
-            let full = qualify_owner(&self.current_owner(), const_name);
-            if self.wanted_heads.contains(&full) {
-                if marks_declared {
-                    self.declared.insert(full.clone());
-                }
-                self.reassigned_heads.insert(full.clone());
-            }
-            self.poison_written(&full);
-            return;
-        }
-        let Some(recv) = receiver else { return };
-        let recv_path = if let Some(read) = recv.as_constant_read_node() {
-            Some((false, vec![constant_id_str(&read.name()).to_string()]))
-        } else {
-            written_path(&recv)
-        };
-        if let Some((w_rooted, mut w_segs)) = recv_path {
-            if w_segs.as_slice() == ["Object"] {
-                self.record_qualified_write(true, &[const_name.to_string()], marks_declared);
-            }
-            w_segs.push(const_name.to_string());
-            self.record_qualified_write(w_rooted, &w_segs, marks_declared);
-        }
-    }
-
-    fn handle_private_constant(&mut self, receiver: Option<Node<'_>>, const_name: &str) {
-        if receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
-            let full = qualify_owner(&self.current_owner(), const_name);
-            if self.wanted_heads.contains(&full) {
-                self.reassigned_heads.insert(full.clone());
-            }
-            self.poison_written(&full);
-            return;
-        }
-        let Some(recv) = receiver else { return };
-        let recv_path = if let Some(read) = recv.as_constant_read_node() {
-            Some((false, vec![constant_id_str(&read.name()).to_string()]))
-        } else {
-            written_path(&recv)
-        };
-        if let Some((w_rooted, mut w_segs)) = recv_path {
-            w_segs.push(const_name.to_string());
-            self.record_qualified_write(w_rooted, &w_segs, false);
+            self.taint(name);
         }
     }
 }
@@ -676,40 +627,36 @@ impl<'pr> ruby_prism::Visit<'pr> for FileScanner<'_> {
     }
 
     fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
-        let target = node.target();
-        if let Some((w_rooted, w_segs)) = written_path_from_parts(target.parent(), target.name()) {
-            self.record_qualified_write(w_rooted, &w_segs, true);
+        if let Some(name) = node.target().name() {
+            self.taint(constant_id_str(&name));
         }
         ruby_prism::visit_constant_path_write_node(self, node);
     }
 
     fn visit_constant_path_or_write_node(&mut self, node: &ruby_prism::ConstantPathOrWriteNode<'pr>) {
-        let target = node.target();
-        if let Some((w_rooted, w_segs)) = written_path_from_parts(target.parent(), target.name()) {
-            self.record_qualified_write(w_rooted, &w_segs, true);
+        if let Some(name) = node.target().name() {
+            self.taint(constant_id_str(&name));
         }
         ruby_prism::visit_constant_path_or_write_node(self, node);
     }
 
     fn visit_constant_path_and_write_node(&mut self, node: &ruby_prism::ConstantPathAndWriteNode<'pr>) {
-        let target = node.target();
-        if let Some((w_rooted, w_segs)) = written_path_from_parts(target.parent(), target.name()) {
-            self.record_qualified_write(w_rooted, &w_segs, true);
+        if let Some(name) = node.target().name() {
+            self.taint(constant_id_str(&name));
         }
         ruby_prism::visit_constant_path_and_write_node(self, node);
     }
 
     fn visit_constant_path_operator_write_node(&mut self, node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>) {
-        let target = node.target();
-        if let Some((w_rooted, w_segs)) = written_path_from_parts(target.parent(), target.name()) {
-            self.record_qualified_write(w_rooted, &w_segs, true);
+        if let Some(name) = node.target().name() {
+            self.taint(constant_id_str(&name));
         }
         ruby_prism::visit_constant_path_operator_write_node(self, node);
     }
 
     fn visit_constant_path_target_node(&mut self, node: &ruby_prism::ConstantPathTargetNode<'pr>) {
-        if let Some((w_rooted, w_segs)) = written_path_from_parts(node.parent(), node.name()) {
-            self.record_qualified_write(w_rooted, &w_segs, true);
+        if let Some(name) = node.name() {
+            self.taint(constant_id_str(&name));
         }
         ruby_prism::visit_constant_path_target_node(self, node);
     }
@@ -722,35 +669,34 @@ impl<'pr> ruby_prism::Visit<'pr> for FileScanner<'_> {
             .unwrap_or_default();
         let (op, op_args): (&str, &[Node<'_>]) =
             if matches!(call_name, "send" | "public_send" | "__send__") {
-                match args.first().and_then(literal_key) {
-                    Some(k) if k.text() == "const_set" => ("const_set", &args[1..]),
-                    Some(k) if k.text() == "remove_const" => ("remove_const", &args[1..]),
-                    Some(k) if k.text() == "private_constant" => ("private_constant", &args[1..]),
+                match args.first().and_then(literal_key).as_ref().map(Key::text) {
+                    Some("const_set") => ("const_set", &args[1..]),
+                    Some("remove_const") => ("remove_const", &args[1..]),
+                    Some("private_constant") => ("private_constant", &args[1..]),
+                    Some("eval") => ("eval", &args[1..]),
+                    Some("instance_eval") => ("instance_eval", &args[1..]),
+                    Some("class_eval") => ("class_eval", &args[1..]),
+                    Some("module_eval") => ("module_eval", &args[1..]),
                     _ => ("", &[]),
                 }
             } else {
                 (call_name, &args[..])
             };
         match op {
-            "const_set" => {
+            "const_set" | "remove_const" => {
                 if let Some(const_name) = op_args.first().and_then(literal_key) {
-                    let const_name = const_name.text().to_string();
-                    self.handle_const_op_call(node.receiver(), &const_name, true);
-                }
-            }
-            "remove_const" => {
-                if let Some(const_name) = op_args.first().and_then(literal_key) {
-                    let const_name = const_name.text().to_string();
-                    self.handle_const_op_call(node.receiver(), &const_name, false);
+                    self.taint(const_name.text());
                 }
             }
             "private_constant" => {
                 for arg in op_args {
                     if let Some(const_name) = literal_key(arg) {
-                        let const_name = const_name.text().to_string();
-                        self.handle_private_constant(node.receiver(), &const_name);
+                        self.taint(const_name.text());
                     }
                 }
+            }
+            "eval" | "instance_eval" | "class_eval" | "module_eval" => {
+                self.taint_eval_string(op_args.first());
             }
             _ => {}
         }
@@ -925,7 +871,17 @@ fn written_path(node: &Node<'_>) -> Option<(bool, Vec<String>)> {
     written_path_from_parts(path.parent(), path.name())
 }
 
+fn is_tainted_path(path: &str) -> bool {
+    TAINTED.with(|t| {
+        let t = t.borrow();
+        path.split("::").any(|seg| t.contains(seg))
+    })
+}
+
 fn qualified_lookup(path: &str) -> Option<Entries> {
+    if is_tainted_path(path) {
+        return None;
+    }
     QUALIFIED.with(|q| q.borrow().get(path).cloned().flatten())
 }
 
@@ -956,6 +912,9 @@ fn resolve_qualified(rooted: bool, segments: &[String]) -> Option<(Entries, Opti
     let Some(nesting) = current_nesting().filter(|n| !n.is_empty()) else {
         return qualified_lookup(&raw).map(|entries| (entries, None));
     };
+    if nesting.iter().any(|ns| is_tainted_path(ns)) {
+        return None;
+    }
     let levels: Vec<Option<&str>> = nesting
         .iter()
         .map(|ns| Some(ns.as_str()))
