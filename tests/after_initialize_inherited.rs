@@ -932,6 +932,17 @@ fn a_new_blob_is_saved_with_its_record() {
     t.string :checksum
     t.datetime :created_at, null: false
   end
+  create_table :active_storage_attachments do |t|
+    t.string :name, null: false
+    t.string :record_type, null: false
+    t.bigint :record_id, null: false
+    t.bigint :blob_id, null: false
+    t.datetime :created_at, null: false
+  end
+  create_table :active_storage_variant_records do |t|
+    t.bigint :blob_id, null: false
+    t.string :variation_digest, null: false
+  end
   create_table :assets do |t|
     t.integer :blob_id
   end
@@ -941,7 +952,7 @@ end
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
         .write("app/models/filed.rb", "class Filed < ApplicationRecord\n  self.abstract_class = true\n  belongs_to :blob, class_name: \"ActiveStorage::Blob\"\nend\n")
         .write("app/models/upload.rb", "class Upload < Filed\n  self.table_name = \"assets\"\nend\n")
-        .write("app/models/asset.rb", "class Asset < ApplicationRecord\n  belongs_to :blob, class_name: \"ActiveStorage::Blob\"\nend\n")
+        .write("app/models/asset.rb", "class Asset < ApplicationRecord\n  belongs_to :blob, class_name: \"ActiveStorage::Blob\"\n\n  def blob_state = [blob.new_record?, blob.destroyed?]\nend\n")
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
         .run_ruby(
@@ -954,7 +965,14 @@ end
   by_record = model.create!(blob: blob)
   raise "#{model}: saved" unless [by_key, by_record].all? { |one| one.blob.id == blob.id }
 end
-raise "count" unless ActiveStorage::Blob.count == 2"##,
+raise "count" unless ActiveStorage::Blob.count == 2
+asset = Asset.new(blob: ActiveStorage::Blob.new(filename: "b.txt", content_type: "text/plain", byte_size: 1, checksum: "c"))
+states = [asset.blob_state]
+asset.save!
+states << asset.blob_state
+asset.blob.purge
+states << asset.blob_state
+raise "states #{states}" unless states == [[true, false], [false, false], [false, true]]"##,
         )
         .assert_passes();
 }

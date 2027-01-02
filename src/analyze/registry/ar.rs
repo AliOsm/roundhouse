@@ -883,6 +883,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("metadata", class_ty(&metadata_id)),
             ("signed_id", Ty::Str),
             ("download", Ty::Str),
+            ("new_record?", Ty::Bool),
+            ("destroyed?", Ty::Bool),
             ("purge", Ty::Nil),
             ("purge_later", Ty::Nil),
             // `ActionText::Attachable` — the ruby-family Blob reopen

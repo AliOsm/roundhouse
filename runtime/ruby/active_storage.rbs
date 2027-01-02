@@ -61,6 +61,7 @@ module ActiveStorage
     @byte_size: Integer
     @metadata: ActiveStorage::BlobMetadata
     @checksum: String
+    @destroyed: bool
     def initialize: (Integer id, String key, String filename, String content_type, Integer byte_size, ActiveStorage::BlobMetadata metadata, String checksum) -> void
     def id: () -> Integer
     def key: () -> String
