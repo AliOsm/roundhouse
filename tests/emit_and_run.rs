@@ -94,6 +94,10 @@ mod scratch;
 mod emit_and_run;
 #[path = "emit_and_run/session_read_untyped.rs"]
 mod session_read_untyped;
+#[path = "support/form_list_of_reads_app.rs"]
+mod form_list_of_reads_app;
+#[path = "emit_and_run/form_list_of_reads.rs"]
+mod form_list_of_reads;
 #[path = "support/native_http.rs"]
 #[allow(dead_code)]
 mod native_http;
@@ -903,10 +907,6 @@ mod job_rest_params;
 mod regexp_constants;
 #[path = "emit_and_run/upsert.rs"]
 mod upsert;
-#[path = "support/form_list_of_reads_app.rs"]
-mod form_list_of_reads_app;
-#[path = "emit_and_run/form_list_of_reads.rs"]
-mod form_list_of_reads;
 #[path = "support/partial_prefixes_app.rs"]
 mod partial_prefixes_app;
 #[path = "emit_and_run/partial_prefixes.rs"]

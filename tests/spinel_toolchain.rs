@@ -128,6 +128,10 @@ fn rack_utils_port_runs_with_the_shared_port() {
 
 #[path = "spinel_toolchain/rack_mounts.rs"]
 mod rack_mounts;
+#[path = "support/form_list_of_reads_app.rs"]
+mod form_list_of_reads_app;
+#[path = "spinel_toolchain/form_list_of_reads.rs"]
+mod form_list_of_reads;
 #[path = "support/time_change_usec.rs"]
 mod time_change_usec_contract;
 #[path = "spinel_toolchain/time_change_usec.rs"]
@@ -2125,10 +2129,6 @@ mod find_a_list_app;
 mod find_a_list;
 #[path = "spinel_toolchain/bare_render.rs"]
 mod bare_render;
-#[path = "support/form_list_of_reads_app.rs"]
-mod form_list_of_reads_app;
-#[path = "spinel_toolchain/form_list_of_reads.rs"]
-mod form_list_of_reads;
 #[path = "support/partial_prefixes_app.rs"]
 mod partial_prefixes_app;
 #[path = "spinel_toolchain/partial_prefixes.rs"]
