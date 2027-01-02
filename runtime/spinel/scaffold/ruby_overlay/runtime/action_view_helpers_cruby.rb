@@ -1563,18 +1563,21 @@ module ActionView
     BLOCK_IS_THE_CONTENT = %i[button_to content_tag label_tag link_to_if link_to_unless mail_to].freeze
 
     # Not the helpers' own block: a template's is captured as it is lowered, so these take none.
-    def self._around_a_block(name, args, kwargs, inside)
+    def self._around_a_block(name, args, kwargs, inside, arity)
       if name == :link_to_if || name == :link_to_unless
         linked = name == :link_to_if ? args[0] : !args[0]
-        return linked ? link_to(*args.drop(1), **kwargs) : inside.call(args[1])
+        return link_to(*args.drop(1), **kwargs) if linked
+        return inside.call(args[1]) if arity <= 1
+        return inside.call(args[1], args[2] || {}, (args[3] || {}).merge(kwargs))
       end
-      opts = (args.find { |arg| arg.is_a?(Hash) } || {}).merge(kwargs)
+      # Not as given: a String key beside a default's Symbol would be written twice.
+      opts = (args.drop(1).find { |arg| arg.is_a?(Hash) } || {}).merge(kwargs).transform_keys(&:to_sym)
       case name
       when :content_tag then content_tag_html(args[0], inside.call, opts)
       when :label_tag
         target = args[0].to_s.delete("]").gsub(/[^-a-zA-Z0-9:.]/, "_")
         content_tag_html(:label, inside.call, target.empty? ? opts : { for: target }.merge(opts))
-      when :button_to then button_to_html(url_for(args[0]), inside.call, opts)
+      when :button_to then button_to_raw(inside.call, args[0], opts)
       else mail_to(args[0], inside.call, opts)
       end
     end
@@ -1587,7 +1590,7 @@ module ActionView
       # Not the block's own value, which a lowered view has escaped by here: Rails' `capture` escapes it.
       inside = marked && block ? proc { |*yielded| (value = block.call(*yielded)).is_a?(String) ? SafeString.new(html_escape(value)) : "" } : block
       if inside && BLOCK_IS_THE_CONTENT.include?(name)
-        value = _around_a_block(name, args, kwargs, inside)
+        value = _around_a_block(name, args, kwargs, inside, block.arity)
       else
         value = kwargs.empty? ? public_send(name, *args, &inside) : public_send(name, *args, **kwargs, &inside)
       end

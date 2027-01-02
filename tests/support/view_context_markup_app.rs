@@ -35,7 +35,10 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
     assert_select "div.boxed section.box", "a<b"
     assert_select "div.pressed form[action='/shelves'] button.go", "a<b"
     assert_select "div.mailed a.to[href='mailto:a@example.com']", "a<b"
-    assert_select "div.plain", "a<b"
+    assert_select "div.unlinked", "a<b"
+    assert_select "div.told", "no /shelves"
+    assert_select "div.formed form#finder button", "a<b"
+    assert_includes response.body, %(<label for="other">a&lt;b</label>)
     assert_select "div.labelled label.l[for='shelf_name']", "a<b"
     assert_select "div.nested form a[href='/shelves']", "a<b"
     assert_select "p.kept a[href='/shelves']", "a<b"
@@ -66,7 +69,10 @@ const CONTROLLER: &str = r##"class ShelvesController < ApplicationController
     @boxed = view_context.content_tag(:section, class: "box") { name }
     @pressed = helpers.button_to("/shelves", class: "go") { name }
     @mailed = helpers.mail_to("a@example.com", class: "to") { name }
-    @plain = helpers.link_to_if(false, "no", "/shelves") { name }
+    @unlinked = helpers.link_to_if(false, "no", "/shelves") { name }
+    @told = helpers.link_to_unless(true, "no", "/shelves") { |label, url| "#{label} #{url}" }
+    @formed = helpers.button_to("/shelves", form: { id: "finder" }) { name }
+    @aimed = helpers.label_tag("shelf", "for" => "other") { name }
     @labelled = view_context.label_tag("shelf[name]", class: "l") { name }
     @nested = view_context.form_tag("/shelves", method: :get) { view_context.link_to(name, "/shelves") }
     @list = [@card.image, view_context.simple_format(name)]
@@ -91,7 +97,10 @@ const PAGE: &str = r##"<p class="link"><%= @link %></p>
 <div class="boxed"><%= @boxed %></div>
 <div class="pressed"><%= @pressed %></div>
 <div class="mailed"><%= @mailed %></div>
-<div class="plain"><%= @plain %></div>
+<div class="unlinked"><%= @unlinked %></div>
+<div class="told"><%= @told %></div>
+<div class="formed"><%= @formed %></div>
+<div class="aimed"><%= @aimed %></div>
 <div class="labelled"><%= @labelled %></div>
 <div class="nested"><%= @nested %></div>
 <p class="kept"><%= @kept %></p>
