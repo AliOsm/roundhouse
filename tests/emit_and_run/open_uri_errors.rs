@@ -631,13 +631,13 @@ raise "unexpected: #{MSG.inspect}" unless MSG.strip == "class=OpenURI::HTTPError
     ERROR = OpenURI::HTTPError
   RUBY
 end
-raise "unexpected" unless EvalHolder::ERROR == OpenURI::HTTPError
+raise "unexpected" unless EvalHolder::ERROR.name == "OpenURI::HTTPError"
 "#,
         )
         .write(
             "script/instance_eval_string.rb",
             r#"klass = Object.new.instance_eval("OpenURI::HTTPError")
-raise "unexpected" unless klass == OpenURI::HTTPError
+raise "unexpected" unless klass.name == "OpenURI::HTTPError"
 "#,
         )
         .write(

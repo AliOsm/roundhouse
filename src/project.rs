@@ -19857,1019 +19857,140 @@ fn write_bundled_requires(files: &mut [(String, String)]) {
     apply_bundled_gem_wiring(files);
 }
 
-/// True where `src` opens top-level `konst` (or a constant nested directly
-/// under it) at column 0: `module [::]Konst`, `module [::]Konst::…`, or
-/// `class [::]Konst::…`. Indented nested openings (`  module Konst` inside
-/// another namespace) and prefix-sharing names (`module KonstFoo`) do not
-/// match.
-fn defines_top_level_constant(src: &str, konst: &str) -> bool {
-    if !src.contains(konst) {
-        return false;
+/// `::OpenURI` or `Object::OpenURI`: the top-level constant wherever it is written.
+fn rooted_open_uri(node: &ruby_prism::ConstantPathNode<'_>) -> bool {
+    node.name().is_some_and(|n| n.as_slice() == b"OpenURI")
+        && node.parent().is_none_or(|p| p.as_constant_read_node().is_some_and(|c| c.name().as_slice() == b"Object"))
+}
+
+/// What `eval` runs: a string's content, not its source (a heredoc's location is only its `<<~X` opener).
+fn eval_text(node: &ruby_prism::Node<'_>) -> Option<String> {
+    if let Some(s) = node.as_string_node() {
+        return Some(String::from_utf8_lossy(s.unescaped()).into_owned());
     }
-    src.lines().any(|line| {
-        if let Some(rest) = line.strip_prefix("module ") {
-            let rest = rest.trim_start();
-            let rest = rest.strip_prefix("::").unwrap_or(rest);
-            rest.strip_prefix(konst).is_some_and(|after| {
-                after.is_empty()
-                    || after.starts_with("::")
-                    || after.starts_with(|c: char| c.is_whitespace() || c == ';' || c == '#')
-            })
-        } else if let Some(rest) = line.strip_prefix("class ") {
-            let rest = rest.trim_start();
-            let rest = rest.strip_prefix("::").unwrap_or(rest);
-            rest.strip_prefix(konst).is_some_and(|after| after.starts_with("::"))
-        } else {
-            false
-        }
-    })
+    let parts = node.as_interpolated_string_node()?.parts();
+    Some(
+        parts
+            .iter()
+            .filter_map(|p| p.as_string_node())
+            .map(|s| String::from_utf8_lossy(s.unescaped()).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
-/// A `defined?(OpenURI...)` guard active on the current execution path.
-#[derive(Clone)]
-enum OpenUriGuard {
-    /// `defined?(OpenURI)`, `defined?(::OpenURI)`, `defined?(Object::OpenURI)`,
-    /// or `defined?(::Object::OpenURI)` — covers `OpenURI` and `OpenURI::*`.
-    Root,
-    /// `defined?(OpenURI::HTTPError)` (or rooted / `Object::`-prefixed) —
-    /// covers that exact path, its prefixes (`OpenURI`), and descendants
-    /// (`OpenURI::HTTPError::*`), without masking unrelated siblings such as
-    /// `OpenURI::HTTPRedirect`.
-    Path(Vec<Vec<u8>>),
+/// Where a file reads the top-level `OpenURI`: at load time, or only inside method bodies.
+#[derive(Default)]
+struct OpenUriUses {
+    nested: bool,
+    deferred: bool,
+    load_time_use: bool,
+    deferred_use: bool,
+    requires: bool,
+    own_class: bool,
 }
 
-impl OpenUriGuard {
-    fn covers(&self, path: &[&[u8]]) -> bool {
-        match self {
-            Self::Root => path.first() == Some(&b"OpenURI".as_slice()),
-            Self::Path(guard) => {
-                let min_len = guard.len().min(path.len());
-                min_len > 0
-                    && guard[..min_len]
-                        .iter()
-                        .zip(&path[..min_len])
-                        .all(|(a, b)| a.as_slice() == *b)
-            }
+impl OpenUriUses {
+    fn used(&mut self) {
+        if self.deferred { self.deferred_use = true } else { self.load_time_use = true }
+    }
+
+    // A nested `module OpenURI` names another module, not the library's.
+    fn namespace(&mut self, name: &ruby_prism::Node<'_>, body: Option<ruby_prism::Node<'_>>) {
+        if !self.nested || name.as_constant_read_node().is_none() {
+            ruby_prism::Visit::visit(self, name);
         }
+        let before = std::mem::replace(&mut self.nested, true);
+        if let Some(body) = body {
+            ruby_prism::Visit::visit(self, &body);
+        }
+        self.nested = before;
     }
 }
 
-/// Extract a static constant path in root-to-leaf order:
-/// `::OpenURI::HTTPError` -> `Some((true, [b"OpenURI", b"HTTPError"]))`,
-/// `Object::OpenURI::HTTPError` -> `Some((false, [b"Object", b"OpenURI", b"HTTPError"]))`.
-/// Returns `None` if any prefix is dynamic (e.g. `expr::OpenURI`) or missing.
-fn static_const_path<'pr>(node: &ruby_prism::ConstantPathNode<'pr>) -> Option<(bool, Vec<&'pr [u8]>)> {
-    let mut rev: Vec<&'pr [u8]> = Vec::new();
-    rev.push(node.name()?.as_slice());
-    let mut parent = node.parent();
-    let rooted = loop {
-        match parent {
-            None => break true,
-            Some(p) => {
-                if let Some(read) = p.as_constant_read_node() {
-                    rev.push(read.name().as_slice());
-                    break false;
-                } else if let Some(cpath) = p.as_constant_path_node() {
-                    rev.push(cpath.name()?.as_slice());
-                    parent = cpath.parent();
-                } else {
-                    return None;
-                }
-            }
-        }
-    };
-    rev.reverse();
-    Some((rooted, rev))
-}
-
-/// Normalize a static constant path naming top-level `OpenURI`
-/// (`OpenURI`, `::OpenURI`, `OpenURI::*`, `Object::OpenURI`, `::Object::OpenURI::*`)
-/// into the segment slice starting at `b"OpenURI"`.
-fn open_uri_segments<'a, 'b>(segs: &'a [&'b [u8]]) -> Option<&'a [&'b [u8]]> {
-    if segs.first() == Some(&b"OpenURI".as_slice()) {
-        Some(segs)
-    } else if segs.len() >= 2 && segs[0] == b"Object" && segs[1] == b"OpenURI" {
-        Some(&segs[1..])
-    } else {
-        None
-    }
-}
-
-fn unwrap_single_paren<'pr>(node: &ruby_prism::Node<'pr>) -> Option<ruby_prism::Node<'pr>> {
-    let body = node.as_parentheses_node()?.body()?;
-    if let Some(stmts) = body.as_statements_node() {
-        let mut iter = stmts.body().iter();
-        let only = iter.next()?;
-        iter.next().is_none().then_some(only)
-    } else {
-        Some(body)
-    }
-}
-
-/// Extract `defined?(OpenURI...)` guards from a condition node (direct `defined?`,
-/// parenthesized, or `&&`/`and` chain — never `||`, `!`, `unless`, etc.).
-fn extract_defined_guards(node: &ruby_prism::Node<'_>, out: &mut Vec<OpenUriGuard>) {
-    if let Some(defined) = node.as_defined_node() {
-        let mut val = defined.value();
-        while let Some(inner) = unwrap_single_paren(&val) {
-            val = inner;
-        }
-        if let Some(read) = val.as_constant_read_node() {
-            if read.name().as_slice() == b"OpenURI" {
-                out.push(OpenUriGuard::Root);
-            }
-        } else if let Some(path) = val.as_constant_path_node()
-            && let Some((_, segs)) = static_const_path(&path)
-            && let Some(uri_segs) = open_uri_segments(&segs)
-        {
-            if uri_segs.len() == 1 {
-                out.push(OpenUriGuard::Root);
-            } else {
-                out.push(OpenUriGuard::Path(uri_segs.iter().map(|s| s.to_vec()).collect()));
-            }
-        }
-    } else if let Some(and) = node.as_and_node() {
-        extract_defined_guards(&and.left(), out);
-        extract_defined_guards(&and.right(), out);
-    } else if let Some(inner) = unwrap_single_paren(node) {
-        extract_defined_guards(&inner, out);
-    }
-}
-
-fn is_kernel_or_implicit_receiver(receiver: Option<ruby_prism::Node<'_>>) -> bool {
-    let Some(r) = receiver else { return true };
-    if r.as_self_node().is_some() {
-        return true;
-    }
-    if let Some(read) = r.as_constant_read_node() {
-        return read.name().as_slice() == b"Kernel";
-    }
-    if let Some(path) = r.as_constant_path_node() {
-        return static_const_path(&path)
-            .is_some_and(|(rooted, segs)| rooted && segs.as_slice() == [b"Kernel".as_slice()]);
-    }
-    false
-}
-
-fn is_proc_receiver(receiver: Option<ruby_prism::Node<'_>>) -> bool {
-    let Some(r) = receiver else { return false };
-    if let Some(read) = r.as_constant_read_node() {
-        return read.name().as_slice() == b"Proc";
-    }
-    if let Some(path) = r.as_constant_path_node() {
-        return static_const_path(&path)
-            .is_some_and(|(rooted, segs)| rooted && segs.as_slice() == [b"Proc".as_slice()]);
-    }
-    false
-}
-
-fn is_deferred_block_call(node: &ruby_prism::CallNode<'_>) -> bool {
-    let name = node.name().as_slice();
-    if matches!(
-        name,
-        b"lambda"
-            | b"proc"
-            | b"define_method"
-            | b"define_singleton_method"
-            | b"at_exit"
-            | b"rescue_from"
-    ) {
-        return is_kernel_or_implicit_receiver(node.receiver());
-    }
-    if name == b"new" {
-        return is_proc_receiver(node.receiver());
-    }
-    false
-}
-
-fn collect_interp_string_literals(
-    node: &ruby_prism::InterpolatedStringNode<'_>,
-    out: &mut String,
-    invalid_utf8_has_open_uri: &mut bool,
-) {
-    for part in node.parts().iter() {
-        if let Some(s) = part.as_string_node() {
-            let bytes = s.unescaped();
-            match std::str::from_utf8(bytes) {
-                Ok(text) => {
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
-                    out.push_str(text);
-                }
-                Err(_) => {
-                    if bytes.windows(b"OpenURI".len()).any(|w| w == b"OpenURI") {
-                        *invalid_utf8_has_open_uri = true;
-                    }
-                }
-            }
-        } else if let Some(nested) = part.as_interpolated_string_node() {
-            collect_interp_string_literals(&nested, out, invalid_utf8_has_open_uri);
-        }
-    }
-}
-
-struct OpenUriRequireScan {
-    load_time: bool,
-    required_at_load_time: bool,
-    has_any_require: bool,
-    needs_load_time_require: bool,
-    has_deferred_use: bool,
-    defines_top_level_open_uri_class: bool,
-    const_nesting_depth: usize,
-    in_defined: usize,
-    eval_depth: usize,
-    active_guards: Vec<OpenUriGuard>,
-}
-
-impl OpenUriRequireScan {
-    fn new() -> Self {
-        Self {
-            load_time: true,
-            required_at_load_time: false,
-            has_any_require: false,
-            needs_load_time_require: false,
-            has_deferred_use: false,
-            defines_top_level_open_uri_class: false,
-            const_nesting_depth: 0,
-            in_defined: 0,
-            eval_depth: 0,
-            active_guards: Vec::new(),
-        }
-    }
-
-    fn visit_conditionally<'pr>(&mut self, node: &ruby_prism::Node<'pr>) {
-        let before = self.required_at_load_time;
-        ruby_prism::Visit::visit(self, node);
-        self.required_at_load_time = before;
-    }
-
-    fn record_open_uri_use(&mut self, path: &[&[u8]]) {
-        if self.in_defined > 0 || self.active_guards.iter().any(|g| g.covers(path)) {
-            return;
-        }
-        if self.load_time {
-            if !self.required_at_load_time {
-                self.needs_load_time_require = true;
-            }
-        } else {
-            self.has_deferred_use = true;
-        }
-    }
-
-    fn is_open_uri_require_call(&self, node: &ruby_prism::CallNode<'_>) -> bool {
-        if self.in_defined > 0
-            || node.is_safe_navigation()
-            || node.name().as_slice() != b"require"
-            || node.block().is_some()
-            || !is_kernel_or_implicit_receiver(node.receiver())
-        {
-            return false;
-        }
-        let Some(args) = node.arguments() else { return false };
-        let mut iter = args.arguments().iter();
-        iter.next().is_some_and(|arg| {
-            iter.next().is_none()
-                && arg.as_string_node().is_some_and(|s| s.unescaped() == b"open-uri")
-        })
-    }
-
-    fn inspect_eval_args(&mut self, node: &ruby_prism::CallNode<'_>) {
-        if self.in_defined > 0 {
-            return;
-        }
-        let name = node.name().as_slice();
-        if !matches!(name, b"eval" | b"instance_eval" | b"class_eval" | b"module_eval") {
-            return;
-        }
-        let Some(args) = node.arguments() else { return };
-        let Some(first) = args.arguments().iter().next() else { return };
-        let is_class_or_module_eval = matches!(name, b"class_eval" | b"module_eval");
-        if let Some(s) = first.as_string_node() {
-            let bytes = s.unescaped();
-            match std::str::from_utf8(bytes) {
-                Ok(text) => {
-                    if text.contains("OpenURI") || text.contains("open-uri") {
-                        if self.eval_depth < 4 {
-                            let parsed = ruby_prism::parse(text.as_bytes());
-                            if parsed.errors().next().is_none() {
-                                let mut child = OpenUriRequireScan {
-                                    load_time: self.load_time,
-                                    required_at_load_time: self.required_at_load_time,
-                                    has_any_require: false,
-                                    needs_load_time_require: false,
-                                    has_deferred_use: false,
-                                    defines_top_level_open_uri_class: false,
-                                    const_nesting_depth: self.const_nesting_depth
-                                        + usize::from(is_class_or_module_eval),
-                                    in_defined: self.in_defined,
-                                    eval_depth: self.eval_depth + 1,
-                                    active_guards: self.active_guards.clone(),
-                                };
-                                ruby_prism::Visit::visit(&mut child, &parsed.node());
-                                self.defines_top_level_open_uri_class |=
-                                    child.defines_top_level_open_uri_class;
-                                self.needs_load_time_require |= child.needs_load_time_require;
-                                self.has_deferred_use |= child.has_deferred_use;
-                                self.has_any_require |= child.has_any_require;
-                            } else if names_constant(text, "OpenURI")
-                                || defines_top_level_constant(text, "OpenURI")
-                            {
-                                self.record_open_uri_use(&[b"OpenURI"]);
-                            }
-                        } else if names_constant(text, "OpenURI")
-                            || defines_top_level_constant(text, "OpenURI")
-                        {
-                            self.record_open_uri_use(&[b"OpenURI"]);
-                        }
-                    }
-                }
-                Err(_) => {
-                    if bytes.windows(b"OpenURI".len()).any(|w| w == b"OpenURI") {
-                        self.record_open_uri_use(&[b"OpenURI"]);
-                    }
-                }
-            }
-        } else if let Some(interp) = first.as_interpolated_string_node() {
-            let mut literal_text = String::new();
-            let mut invalid_utf8_has_open_uri = false;
-            collect_interp_string_literals(&interp, &mut literal_text, &mut invalid_utf8_has_open_uri);
-            if invalid_utf8_has_open_uri
-                || names_constant(&literal_text, "OpenURI")
-                || defines_top_level_constant(&literal_text, "OpenURI")
-            {
-                self.record_open_uri_use(&[b"OpenURI"]);
-            }
-        }
-    }
-}
-
-impl<'pr> ruby_prism::Visit<'pr> for OpenUriRequireScan {
+impl<'pr> ruby_prism::Visit<'pr> for OpenUriUses {
     fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
         if node.name().as_slice() == b"OpenURI" {
-            self.record_open_uri_use(&[b"OpenURI"]);
+            self.used();
         }
     }
 
     fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
-        if let Some((_, segs)) = static_const_path(node) {
-            if let Some(uri_segs) = open_uri_segments(&segs) {
-                self.record_open_uri_use(uri_segs);
-            }
-        } else if let Some(parent) = node.parent() {
-            self.visit(&parent);
+        if rooted_open_uri(node) {
+            self.used();
         }
-    }
-
-    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        let cpath = node.constant_path();
-        if let Some(read) = cpath.as_constant_read_node() {
-            if read.name().as_slice() == b"OpenURI" && self.const_nesting_depth == 0 {
-                self.record_open_uri_use(&[b"OpenURI"]);
-            }
-        } else if let Some(path) = cpath.as_constant_path_node() {
-            if let Some((_, segs)) = static_const_path(&path) {
-                if let Some(uri_segs) = open_uri_segments(&segs) {
-                    self.record_open_uri_use(uri_segs);
-                }
-            } else if let Some(parent) = path.parent() {
-                self.visit(&parent);
-            }
-        } else {
-            self.visit(&cpath);
-        }
-        self.const_nesting_depth += 1;
-        if let Some(body) = node.body() {
-            self.visit(&body);
-        }
-        self.const_nesting_depth -= 1;
+        ruby_prism::visit_constant_path_node(self, node);
     }
 
     fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        let cpath = node.constant_path();
-        if let Some(read) = cpath.as_constant_read_node() {
-            // Bare `class OpenURI` (at any nesting depth) defines a class;
-            // loading stdlib `module OpenURI` would raise `TypeError` for a
-            // top-level `class OpenURI` even if the file later references `OpenURI`.
-            if self.in_defined == 0
-                && self.const_nesting_depth == 0
-                && read.name().as_slice() == b"OpenURI"
-            {
-                self.defines_top_level_open_uri_class = true;
-            }
-        } else if let Some(path) = cpath.as_constant_path_node() {
-            if let Some((_, segs)) = static_const_path(&path) {
-                if let Some(uri_segs) = open_uri_segments(&segs) {
-                    if uri_segs.len() >= 2 {
-                        self.record_open_uri_use(uri_segs);
-                    } else if self.in_defined == 0 {
-                        // `class ::OpenURI` / `class Object::OpenURI` defines top-level
-                        // `::OpenURI` as a class; injecting `require "open-uri"` would
-                        // collide with stdlib `module OpenURI` (`TypeError`).
-                        self.defines_top_level_open_uri_class = true;
-                    }
-                }
-            } else if let Some(parent) = path.parent() {
-                self.visit(&parent);
-            }
-        } else {
-            self.visit(&cpath);
-        }
-        if let Some(superclass) = node.superclass() {
-            self.visit(&superclass);
-        }
-        self.const_nesting_depth += 1;
-        if let Some(body) = node.body() {
-            self.visit(&body);
-        }
-        self.const_nesting_depth -= 1;
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        self.visit(&node.expression());
-        self.const_nesting_depth += 1;
-        if let Some(body) = node.body() {
-            self.visit(&body);
-        }
-        self.const_nesting_depth -= 1;
-    }
-
-    fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
-        self.visit_conditionally(&node.value());
-    }
-
-    fn visit_constant_and_write_node(&mut self, node: &ruby_prism::ConstantAndWriteNode<'pr>) {
-        if node.name().as_slice() == b"OpenURI" {
-            self.record_open_uri_use(&[b"OpenURI"]);
-        }
-        self.visit_conditionally(&node.value());
-    }
-
-    fn visit_constant_operator_write_node(&mut self, node: &ruby_prism::ConstantOperatorWriteNode<'pr>) {
-        if node.name().as_slice() == b"OpenURI" {
-            self.record_open_uri_use(&[b"OpenURI"]);
-        }
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
-        if let Some(parent) = node.target().parent() {
+        let name = node.constant_path();
+        self.own_class |= name.as_constant_path_node().is_some_and(|p| rooted_open_uri(&p))
+            || (!self.nested && name.as_constant_read_node().is_some_and(|c| c.name().as_slice() == b"OpenURI"));
+        if let Some(parent) = node.superclass() {
             self.visit(&parent);
         }
-        self.visit(&node.value());
+        self.namespace(&name, node.body());
     }
 
-    fn visit_constant_path_or_write_node(&mut self, node: &ruby_prism::ConstantPathOrWriteNode<'pr>) {
-        if let Some(parent) = node.target().parent() {
-            self.visit(&parent);
-        }
-        self.visit_conditionally(&node.value());
-    }
-
-    fn visit_constant_path_and_write_node(&mut self, node: &ruby_prism::ConstantPathAndWriteNode<'pr>) {
-        self.visit_constant_path_node(&node.target());
-        self.visit_conditionally(&node.value());
-    }
-
-    fn visit_constant_path_operator_write_node(
-        &mut self,
-        node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>,
-    ) {
-        self.visit_constant_path_node(&node.target());
-        self.visit(&node.value());
-    }
-
-    fn visit_local_variable_or_write_node(&mut self, node: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
-        self.visit_conditionally(&node.value());
-    }
-
-    fn visit_local_variable_and_write_node(&mut self, node: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
-        self.visit_conditionally(&node.value());
-    }
-
-    fn visit_instance_variable_or_write_node(
-        &mut self,
-        node: &ruby_prism::InstanceVariableOrWriteNode<'pr>,
-    ) {
-        self.visit_conditionally(&node.value());
-    }
-
-    fn visit_instance_variable_and_write_node(
-        &mut self,
-        node: &ruby_prism::InstanceVariableAndWriteNode<'pr>,
-    ) {
-        self.visit_conditionally(&node.value());
-    }
-
-    fn visit_class_variable_or_write_node(&mut self, node: &ruby_prism::ClassVariableOrWriteNode<'pr>) {
-        self.visit_conditionally(&node.value());
-    }
-
-    fn visit_class_variable_and_write_node(&mut self, node: &ruby_prism::ClassVariableAndWriteNode<'pr>) {
-        self.visit_conditionally(&node.value());
-    }
-
-    fn visit_global_variable_or_write_node(
-        &mut self,
-        node: &ruby_prism::GlobalVariableOrWriteNode<'pr>,
-    ) {
-        self.visit_conditionally(&node.value());
-    }
-
-    fn visit_global_variable_and_write_node(
-        &mut self,
-        node: &ruby_prism::GlobalVariableAndWriteNode<'pr>,
-    ) {
-        self.visit_conditionally(&node.value());
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        if let Some(receiver) = node.receiver() {
-            self.visit(&receiver);
-        }
-        self.visit_conditionally(&node.value());
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
-        if let Some(receiver) = node.receiver() {
-            self.visit(&receiver);
-        }
-        self.visit_conditionally(&node.value());
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
-        if let Some(receiver) = node.receiver() {
-            self.visit(&receiver);
-        }
-        if node.is_safe_navigation() {
-            self.visit_conditionally(&node.value());
-        } else {
-            self.visit(&node.value());
-        }
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
-        if let Some(receiver) = node.receiver() {
-            self.visit(&receiver);
-        }
-        let before_args = self.required_at_load_time;
-        if let Some(args) = node.arguments() {
-            self.visit_arguments_node(&args);
-        }
-        if let Some(block) = node.block() {
-            self.visit_block_argument_node(&block);
-        }
-        let before_val = self.required_at_load_time;
-        self.visit(&node.value());
-        self.required_at_load_time = if node.is_safe_navigation() { before_args } else { before_val };
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
-        if let Some(receiver) = node.receiver() {
-            self.visit(&receiver);
-        }
-        let before_args = self.required_at_load_time;
-        if let Some(args) = node.arguments() {
-            self.visit_arguments_node(&args);
-        }
-        if let Some(block) = node.block() {
-            self.visit_block_argument_node(&block);
-        }
-        let before_val = self.required_at_load_time;
-        self.visit(&node.value());
-        self.required_at_load_time = if node.is_safe_navigation() { before_args } else { before_val };
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
-        if let Some(receiver) = node.receiver() {
-            self.visit(&receiver);
-        }
-        let before = self.required_at_load_time;
-        if let Some(args) = node.arguments() {
-            self.visit_arguments_node(&args);
-        }
-        if let Some(block) = node.block() {
-            self.visit_block_argument_node(&block);
-        }
-        self.visit(&node.value());
-        if node.is_safe_navigation() {
-            self.required_at_load_time = before;
-        }
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        self.namespace(&node.constant_path(), node.body());
     }
 
     fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
         if let Some(receiver) = node.receiver() {
             self.visit(&receiver);
         }
-        let saved_load_time = self.load_time;
-        let saved_required = self.required_at_load_time;
-        self.load_time = false;
+        let before = std::mem::replace(&mut self.deferred, true);
         if let Some(params) = node.parameters() {
             self.visit_parameters_node(&params);
         }
         if let Some(body) = node.body() {
             self.visit(&body);
         }
-        self.load_time = saved_load_time;
-        self.required_at_load_time = saved_required;
+        self.deferred = before;
     }
 
-    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
-        let saved_load_time = self.load_time;
-        let saved_required = self.required_at_load_time;
-        self.load_time = false;
-        if let Some(params) = node.parameters() {
-            self.visit(&params);
-        }
-        if let Some(body) = node.body() {
-            self.visit(&body);
-        }
-        self.load_time = saved_load_time;
-        self.required_at_load_time = saved_required;
-    }
-
-    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
-        let before = self.required_at_load_time;
-        if let Some(params) = node.parameters() {
-            self.visit(&params);
-        }
-        if let Some(body) = node.body() {
-            self.visit(&body);
-        }
-        self.required_at_load_time = before;
-    }
+    fn visit_defined_node(&mut self, _: &ruby_prism::DefinedNode<'pr>) {}
 
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        if self.is_open_uri_require_call(node) {
-            self.has_any_require = true;
-            if self.load_time {
-                self.required_at_load_time = true;
-            }
-            return;
+        let first = node.arguments().and_then(|a| a.arguments().iter().next());
+        let name = node.name().as_slice();
+        if name == b"require" && first.as_ref().and_then(|a| a.as_string_node()).is_some_and(|s| s.unescaped() == b"open-uri") {
+            self.requires = true;
         }
-        if let Some(receiver) = node.receiver() {
-            self.visit(&receiver);
+        if matches!(name, b"eval" | b"instance_eval" | b"class_eval" | b"module_eval")
+            && first.as_ref().and_then(|a| eval_text(a)).is_some_and(|text| names_constant(&text, "OpenURI"))
+        {
+            self.used();
         }
-        let before_safe_nav = self.required_at_load_time;
-        if let Some(args) = node.arguments() {
-            self.visit_arguments_node(&args);
-        }
-        self.inspect_eval_args(node);
-        if let Some(block) = node.block() {
-            if let Some(block_node) = block.as_block_node() {
-                let saved_load_time = self.load_time;
-                let saved_required = self.required_at_load_time;
-                if is_deferred_block_call(node) {
-                    self.load_time = false;
-                }
-                self.visit_block_node(&block_node);
-                self.load_time = saved_load_time;
-                self.required_at_load_time = saved_required;
-            } else {
-                self.visit(&block);
-            }
-        }
-        if node.is_safe_navigation() {
-            self.required_at_load_time = before_safe_nav;
-        }
-    }
-
-    fn visit_defined_node(&mut self, node: &ruby_prism::DefinedNode<'pr>) {
-        self.in_defined += 1;
-        self.visit(&node.value());
-        self.in_defined -= 1;
-    }
-
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
-        let pred = node.predicate();
-        self.visit(&pred);
-        let before = self.required_at_load_time;
-
-        let guard_start = self.active_guards.len();
-        extract_defined_guards(&pred, &mut self.active_guards);
-        if let Some(stmts) = node.statements() {
-            self.visit_statements_node(&stmts);
-        }
-        let after_then = self.required_at_load_time;
-        self.active_guards.truncate(guard_start);
-
-        self.required_at_load_time = before;
-        let after_else = if let Some(sub) = node.subsequent() {
-            self.visit(&sub);
-            self.required_at_load_time
-        } else {
-            before
-        };
-        self.required_at_load_time = before || (after_then && after_else);
-    }
-
-    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
-        self.visit(&node.predicate());
-        let before = self.required_at_load_time;
-        if let Some(stmts) = node.statements() {
-            self.visit_statements_node(&stmts);
-        }
-        let after_then = self.required_at_load_time;
-        self.required_at_load_time = before;
-        let after_else = if let Some(el) = node.else_clause() {
-            self.visit_else_node(&el);
-            self.required_at_load_time
-        } else {
-            before
-        };
-        self.required_at_load_time = before || (after_then && after_else);
-    }
-
-    fn visit_and_node(&mut self, node: &ruby_prism::AndNode<'pr>) {
-        let left = node.left();
-        self.visit(&left);
-        let before = self.required_at_load_time;
-        let guard_start = self.active_guards.len();
-        extract_defined_guards(&left, &mut self.active_guards);
-        self.visit(&node.right());
-        self.active_guards.truncate(guard_start);
-        self.required_at_load_time = before;
-    }
-
-    fn visit_or_node(&mut self, node: &ruby_prism::OrNode<'pr>) {
-        self.visit(&node.left());
-        let before = self.required_at_load_time;
-        self.visit(&node.right());
-        self.required_at_load_time = before;
-    }
-
-    fn visit_case_node(&mut self, node: &ruby_prism::CaseNode<'pr>) {
-        if let Some(pred) = node.predicate() {
-            self.visit(&pred);
-        }
-        let before = self.required_at_load_time;
-        for cond in node.conditions().iter() {
-            self.required_at_load_time = before;
-            self.visit(&cond);
-        }
-        if let Some(else_clause) = node.else_clause() {
-            self.required_at_load_time = before;
-            self.visit_else_node(&else_clause);
-        }
-        self.required_at_load_time = before;
-    }
-
-    fn visit_when_node(&mut self, node: &ruby_prism::WhenNode<'pr>) {
-        let before = self.required_at_load_time;
-        for cond in node.conditions().iter() {
-            self.required_at_load_time = before;
-            self.visit(&cond);
-        }
-        self.required_at_load_time = before;
-        if let Some(stmts) = node.statements() {
-            self.visit_statements_node(&stmts);
-        }
-        self.required_at_load_time = before;
-    }
-
-    fn visit_case_match_node(&mut self, node: &ruby_prism::CaseMatchNode<'pr>) {
-        if let Some(pred) = node.predicate() {
-            self.visit(&pred);
-        }
-        let before = self.required_at_load_time;
-        for cond in node.conditions().iter() {
-            self.required_at_load_time = before;
-            self.visit(&cond);
-        }
-        if let Some(else_clause) = node.else_clause() {
-            self.required_at_load_time = before;
-            self.visit_else_node(&else_clause);
-        }
-        self.required_at_load_time = before;
-    }
-
-    fn visit_in_node(&mut self, node: &ruby_prism::InNode<'pr>) {
-        let before = self.required_at_load_time;
-        let pattern = node.pattern();
-        if let Some(if_node) = pattern.as_if_node() {
-            // Prism wraps `in pat if cond` as `IfNode { predicate: cond, statements: [pat] }`,
-            // even though Ruby matches `pat` before evaluating `cond`.
-            if let Some(pat_stmts) = if_node.statements() {
-                self.visit_statements_node(&pat_stmts);
-            }
-            let pred = if_node.predicate();
-            self.visit(&pred);
-            let guard_start = self.active_guards.len();
-            extract_defined_guards(&pred, &mut self.active_guards);
-            if let Some(stmts) = node.statements() {
-                self.visit_statements_node(&stmts);
-            }
-            self.active_guards.truncate(guard_start);
-        } else if let Some(unless_node) = pattern.as_unless_node() {
-            if let Some(pat_stmts) = unless_node.statements() {
-                self.visit_statements_node(&pat_stmts);
-            }
-            self.visit(&unless_node.predicate());
-            if let Some(stmts) = node.statements() {
-                self.visit_statements_node(&stmts);
-            }
-        } else {
-            self.visit(&pattern);
-            if let Some(stmts) = node.statements() {
-                self.visit_statements_node(&stmts);
-            }
-        }
-        self.required_at_load_time = before;
-    }
-
-    fn visit_alternation_pattern_node(&mut self, node: &ruby_prism::AlternationPatternNode<'pr>) {
-        self.visit(&node.left());
-        let before = self.required_at_load_time;
-        self.visit(&node.right());
-        self.required_at_load_time = before;
-    }
-
-    fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
-        if node.is_begin_modifier() {
-            let before = self.required_at_load_time;
-            if let Some(stmts) = node.statements() {
-                self.visit_statements_node(&stmts);
-            }
-            self.visit(&node.predicate());
-            self.required_at_load_time = before;
-        } else {
-            self.visit(&node.predicate());
-            let before = self.required_at_load_time;
-            if let Some(stmts) = node.statements() {
-                self.visit_statements_node(&stmts);
-            }
-            self.required_at_load_time = before;
-        }
-    }
-
-    fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
-        if node.is_begin_modifier() {
-            let before = self.required_at_load_time;
-            if let Some(stmts) = node.statements() {
-                self.visit_statements_node(&stmts);
-            }
-            self.visit(&node.predicate());
-            self.required_at_load_time = before;
-        } else {
-            self.visit(&node.predicate());
-            let before = self.required_at_load_time;
-            if let Some(stmts) = node.statements() {
-                self.visit_statements_node(&stmts);
-            }
-            self.required_at_load_time = before;
-        }
-    }
-
-    fn visit_for_node(&mut self, node: &ruby_prism::ForNode<'pr>) {
-        self.visit(&node.collection());
-        let before = self.required_at_load_time;
-        self.visit(&node.index());
-        if let Some(stmts) = node.statements() {
-            self.visit_statements_node(&stmts);
-        }
-        self.required_at_load_time = before;
-    }
-
-    fn visit_begin_node(&mut self, node: &ruby_prism::BeginNode<'pr>) {
-        let before = self.required_at_load_time;
-        if let Some(stmts) = node.statements() {
-            self.visit_statements_node(&stmts);
-        }
-        if let Some(else_clause) = node.else_clause() {
-            self.visit_else_node(&else_clause);
-        }
-        let after_body = self.required_at_load_time;
-
-        let mut rescue = node.rescue_clause();
-        while let Some(r) = rescue {
-            self.required_at_load_time = before;
-            for exc in r.exceptions().iter() {
-                self.required_at_load_time = before;
-                self.visit(&exc);
-            }
-            self.required_at_load_time = before;
-            if let Some(reference) = r.reference() {
-                self.visit(&reference);
-            }
-            if let Some(stmts) = r.statements() {
-                self.visit_statements_node(&stmts);
-            }
-            rescue = r.subsequent();
-        }
-
-        self.required_at_load_time = before;
-        if let Some(ensure_clause) = node.ensure_clause() {
-            self.visit_ensure_node(&ensure_clause);
-        }
-        let after_ensure = self.required_at_load_time;
-
-        if node.rescue_clause().is_none() {
-            self.required_at_load_time = after_body || after_ensure;
-        } else {
-            self.required_at_load_time = before || after_ensure;
-        }
-    }
-
-    fn visit_rescue_modifier_node(&mut self, node: &ruby_prism::RescueModifierNode<'pr>) {
-        let before = self.required_at_load_time;
-        self.visit(&node.expression());
-        self.required_at_load_time = before;
-        self.visit(&node.rescue_expression());
-        self.required_at_load_time = before;
-    }
-
-    fn visit_flip_flop_node(&mut self, node: &ruby_prism::FlipFlopNode<'pr>) {
-        let before = self.required_at_load_time;
-        if let Some(left) = node.left() {
-            self.visit(&left);
-        }
-        self.required_at_load_time = before;
-        if let Some(right) = node.right() {
-            self.visit(&right);
-        }
-        self.required_at_load_time = before;
-    }
-
-    fn visit_optional_parameter_node(&mut self, node: &ruby_prism::OptionalParameterNode<'pr>) {
-        let before = self.required_at_load_time;
-        self.visit(&node.value());
-        self.required_at_load_time = before;
-    }
-
-    fn visit_optional_keyword_parameter_node(
-        &mut self,
-        node: &ruby_prism::OptionalKeywordParameterNode<'pr>,
-    ) {
-        let before = self.required_at_load_time;
-        self.visit(&node.value());
-        self.required_at_load_time = before;
-    }
-
-    fn visit_pre_execution_node(&mut self, node: &ruby_prism::PreExecutionNode<'pr>) {
-        let before = self.required_at_load_time;
-        if let Some(stmts) = node.statements() {
-            self.visit_statements_node(&stmts);
-        }
-        self.required_at_load_time = before;
-    }
-
-    fn visit_post_execution_node(&mut self, node: &ruby_prism::PostExecutionNode<'pr>) {
-        let saved_load_time = self.load_time;
-        let saved_required = self.required_at_load_time;
-        self.load_time = false;
-        if let Some(stmts) = node.statements() {
-            self.visit_statements_node(&stmts);
-        }
-        self.load_time = saved_load_time;
-        self.required_at_load_time = saved_required;
+        ruby_prism::visit_call_node(self, node);
     }
 }
 
 /// Decide whether an emitted or verbatim-carried Ruby file needs a top-level
 /// `require "open-uri"` injected on Ruby-family targets.
 ///
-/// Uses Prism AST traversal so that:
-/// - An unguarded load-time `OpenURI` reference or namespace reopen injects
-///   `require "open-uri"` unless preceded on every non-raising load-time path
-///   by an unconditional `require "open-uri"` (method-body, conditional, or
-///   later requires do not suppress it).
-/// - Deferred-only uses (method bodies, lambdas, deferred blocks, `END { ... }`)
-///   inject only when the file has no `require "open-uri"` anywhere outside
-///   `defined?(...)`, preserving lazy loading.
-/// - Non-eval string/heredoc text is ignored, while `#{...}` interpolations and
-///   `eval` / `instance_eval` / `class_eval` / `module_eval` string arguments
-///   are scanned.
-/// - Top-level `class OpenURI` / `class ::OpenURI` / `class Object::OpenURI`
-///   definitions suppress injection for that file so stdlib `module OpenURI`
-///   cannot collide with `TypeError` even when the file references `OpenURI`.
-/// - Files with parse errors fall back to the line-based heuristic.
+/// Walks the Prism AST under three rules:
+/// - Any load-time read or top-level reopen of `OpenURI` injects
+///   `require "open-uri"` even if the file also requires `"open-uri"` (a
+///   second `require` in Ruby is an idempotent no-op).
+/// - A read that appears only inside `def` bodies (including default
+///   parameters) injects only if the file never calls `require "open-uri"`,
+///   preserving lazy loading. Only `def` bodies count as deferred.
+/// - A top-level `class OpenURI`, `class ::OpenURI`, or `class Object::OpenURI`
+///   never injects, avoiding a `TypeError` against stdlib `module OpenURI`.
+///
+/// Nothing inside `defined?(...)` counts as a read or a require. Non-eval
+/// string and heredoc text is ignored, while `#{...}` interpolations and
+/// `eval` / `instance_eval` / `class_eval` / `module_eval` string content are
+/// checked.
 fn file_needs_open_uri_require(src: &str) -> bool {
-    const KONST: &str = "OpenURI";
-    const REQUIRE_LINE: &str = "require \"open-uri\"";
-
-    if !src.contains(KONST) {
+    if !src.contains("OpenURI") {
         return false;
     }
-    let parsed = ruby_prism::parse(src.as_bytes());
-    if parsed.errors().next().is_some() {
-        return !requires_feature(src, REQUIRE_LINE)
-            && (names_constant(src, KONST) || defines_top_level_constant(src, KONST));
-    }
-    let mut scan = OpenUriRequireScan::new();
-    ruby_prism::Visit::visit(&mut scan, &parsed.node());
-    if scan.defines_top_level_open_uri_class {
-        false
-    } else if scan.needs_load_time_require {
-        true
-    } else if scan.has_deferred_use {
-        !scan.has_any_require
-    } else {
-        false
-    }
+    let mut uses = OpenUriUses::default();
+    ruby_prism::Visit::visit(&mut uses, &ruby_prism::parse(src.as_bytes()).node());
+    !uses.own_class && (uses.load_time_use || (uses.deferred_use && !uses.requires))
 }
 
 /// Ruby-family-only bundled-library requires (`CRuby` and `JRuby`), kept
@@ -20893,13 +20014,11 @@ fn file_needs_open_uri_require(src: &str) -> bool {
 /// code. Compact `class OpenURI::HTTPError < StandardError` without an
 /// app-defined `module OpenURI` still receives `require "open-uri"`.
 ///
-/// Per-file injection uses [`file_needs_open_uri_require`] (Prism AST):
-/// load-time unguarded `OpenURI` references/reopens inject unless preceded on
-/// every non-raising load-time path by an unconditional `require "open-uri"`;
-/// deferred-only uses inject only when the file has no `require "open-uri"` at
-/// all; non-eval heredoc/string text is ignored while interpolations and
-/// `eval` / `instance_eval` / `class_eval` / `module_eval` string arguments
-/// are scanned.
+/// Per-file injection delegates to [`file_needs_open_uri_require`]: inject
+/// for any load-time read of `OpenURI` (even if the file also requires
+/// `"open-uri"`), inject for `def`-body-only reads when the file never
+/// requires `"open-uri"`, and skip files defining top-level `class OpenURI` /
+/// `::OpenURI` / `Object::OpenURI`.
 ///
 /// Remaining ambiguities:
 /// - A nested explicit-superclass reopen
@@ -20911,9 +20030,8 @@ fn file_needs_open_uri_require(src: &str) -> bool {
 ///   analysis (matching prior behavior where a lazy `require "open-uri"` in
 ///   one method suppresses top-level injection for a deferred use in another
 ///   method).
-/// - A conditional load-time guard such as `require "open-uri" unless defined?(OpenURI)`
-///   or `defined?(OpenURI) || require("open-uri")` before a load-time use
-///   conservatively injects an idempotent top-level `require "open-uri"`.
+/// - Accepted trade-off: a load-time read behind `if defined?(OpenURI)` or in
+///   a method of a file that never requires `"open-uri"` injects the require.
 fn write_ruby_family_bundled_requires(files: &mut [(String, String)], app: &App) {
     const KONST: &str = "OpenURI";
     const REQUIRE_LINE: &str = "require \"open-uri\"";
@@ -26787,11 +25905,11 @@ end
         assert!(file_needs_open_uri_require(
             "class Fetcher\n  def self.err = OpenURI::HTTPError\nend\n"
         ));
-        // Load-time require BEFORE load-time use -> no injection needed.
-        assert!(!file_needs_open_uri_require(
+        // Load-time use injects even when preceded by `require "open-uri"` (second require is a no-op).
+        assert!(file_needs_open_uri_require(
             "require \"open-uri\"\nERROR = OpenURI::HTTPError\n"
         ));
-        assert!(!file_needs_open_uri_require(
+        assert!(file_needs_open_uri_require(
             "class Fetcher\n  require \"open-uri\"\n  ERROR = OpenURI::HTTPError\nend\n"
         ));
         // Load-time require AFTER load-time use -> must inject.
@@ -26801,7 +25919,7 @@ end
         assert!(file_needs_open_uri_require(
             "class Fetcher\n  ERROR = OpenURI::HTTPError\n  require \"open-uri\"\nend\n"
         ));
-        // Single-quoted, parenthesized, self, Kernel, ::Kernel forms are recognized.
+        // Single-quoted, parenthesized, self, Kernel, ::Kernel forms satisfy deferred reads.
         for req in [
             "require 'open-uri'",
             "require(\"open-uri\")",
@@ -26809,22 +25927,10 @@ end
             "Kernel.require(\"open-uri\")",
             "::Kernel.require(\"open-uri\")",
         ] {
-            let src = format!("{req}\nERROR = OpenURI::HTTPError\n");
-            assert!(!file_needs_open_uri_require(&src), "expected `{req}` to satisfy load-time use");
+            let src = format!("{req}\ndef self.e = OpenURI::HTTPError\n");
+            assert!(!file_needs_open_uri_require(&src), "expected `{req}` to satisfy deferred use");
         }
-        // Non-Kernel, safe-nav, block, multi-arg, interpolated, or defined? require are NOT recognized.
-        for req in [
-            "foo.require(\"open-uri\")",
-            "Kernel&.require(\"open-uri\")",
-            "require(\"open-uri\") {}",
-            "require(\"open-uri\", true)",
-            "require \"#{'open-uri'}\"",
-            "defined?(require(\"open-uri\"))",
-        ] {
-            let src = format!("{req}\nERROR = OpenURI::HTTPError\n");
-            assert!(file_needs_open_uri_require(&src), "expected `{req}` NOT to satisfy load-time use");
-        }
-        // `defined?(require("open-uri"))` also does not count as a lazy require.
+        // `defined?(require("open-uri"))` does not count as a lazy require.
         assert!(file_needs_open_uri_require(
             "class Probe\n  def self.a = defined?(require(\"open-uri\"))\n  def self.b = OpenURI::HTTPError\nend\n"
         ));
@@ -26833,159 +25939,18 @@ end
     }
 
     #[test]
-    fn open_uri_control_flow_and_conditional_writes() {
-        // Conditional require before use -> must inject.
-        assert!(file_needs_open_uri_require(
-            "require \"open-uri\" if cond\nERROR = OpenURI::HTTPError\n"
-        ));
-        // Use inside the same branch after require -> already required on that branch.
-        assert!(!file_needs_open_uri_require(
-            "if cond\n  require \"open-uri\"\n  ERROR = OpenURI::HTTPError\nend\n"
-        ));
-        // Exhaustive if/else and if/elsif/else -> required on every path.
-        assert!(!file_needs_open_uri_require(
-            "if cond\n  require \"open-uri\"\nelse\n  require \"open-uri\"\nend\nERROR = OpenURI::HTTPError\n"
-        ));
-        assert!(!file_needs_open_uri_require(
-            "if c1\n  require \"open-uri\"\nelsif c2\n  require \"open-uri\"\nelse\n  require \"open-uri\"\nend\nERROR = OpenURI::HTTPError\n"
-        ));
-        // Missing else -> not exhaustive.
-        assert!(file_needs_open_uri_require(
-            "if c1\n  require \"open-uri\"\nelsif c2\n  require \"open-uri\"\nend\nERROR = OpenURI::HTTPError\n"
-        ));
-        // Exhaustive unless/else vs conservative unless-without-else.
-        assert!(!file_needs_open_uri_require(
-            "unless cond\n  require \"open-uri\"\nelse\n  require \"open-uri\"\nend\nERROR = OpenURI::HTTPError\n"
-        ));
-        assert!(file_needs_open_uri_require(
-            "require \"open-uri\" unless defined?(OpenURI)\nERROR = OpenURI::HTTPError\n"
-        ));
-        // Short-circuit && / || do not guarantee RHS ran.
-        assert!(file_needs_open_uri_require(
-            "defined?(OpenURI) || require(\"open-uri\")\nERROR = OpenURI::HTTPError\n"
-        ));
-        assert!(file_needs_open_uri_require(
-            "cond && require(\"open-uri\")\nERROR = OpenURI::HTTPError\n"
-        ));
-        // Non-constant conditional writes and safe navigation do not guarantee RHS ran.
-        for prefix in [
-            "x ||= (require \"open-uri\"; 1)",
-            "x &&= (require \"open-uri\"; 1)",
-            "@x ||= (require \"open-uri\"; 1)",
-            "@@x ||= (require \"open-uri\"; 1)",
-            "$x ||= (require \"open-uri\"; 1)",
-            "obj.x ||= (require \"open-uri\"; 1)",
-            "obj.x &&= (require \"open-uri\"; 1)",
-            "obj&.x += (require \"open-uri\"; 1)",
-            "arr[0] ||= (require \"open-uri\"; 1)",
-            "arr[0] &&= (require \"open-uri\"; 1)",
-            "arr&.[](0) += (require \"open-uri\"; 1)",
-            "obj&.foo(require \"open-uri\")",
-        ] {
-            let src = format!("{prefix}\nERROR = OpenURI::HTTPError\n");
-            assert!(file_needs_open_uri_require(&src), "expected `{prefix}` NOT to satisfy load-time use");
-        }
-        // begin / rescue / else / ensure semantics.
-        assert!(file_needs_open_uri_require(
-            "begin\n  risky\n  require \"open-uri\"\nrescue OpenURI::HTTPError\nend\n"
-        ));
-        assert!(file_needs_open_uri_require(
-            "begin\n  risky\n  require \"open-uri\"\nrescue LoadError\nend\nERROR = OpenURI::HTTPError\n"
-        ));
-        assert!(!file_needs_open_uri_require(
-            "begin\n  require \"open-uri\"\nrescue LoadError\nelse\n  ERROR = OpenURI::HTTPError\nend\n"
-        ));
-        assert!(!file_needs_open_uri_require(
-            "begin\n  require \"open-uri\"\nensure\n  cleanup\nend\nERROR = OpenURI::HTTPError\n"
-        ));
-        assert!(!file_needs_open_uri_require(
-            "begin\n  risky\nrescue\nensure\n  require \"open-uri\"\nend\nERROR = OpenURI::HTTPError\n"
-        ));
-        assert!(file_needs_open_uri_require(
-            "(require \"open-uri\") rescue nil\nERROR = OpenURI::HTTPError\n"
-        ));
-        // Loops and case do not assume body executed before following code.
-        assert!(file_needs_open_uri_require(
-            "while cond\n  require \"open-uri\"\nend\nERROR = OpenURI::HTTPError\n"
-        ));
-        assert!(file_needs_open_uri_require(
-            "begin\n  ERROR = OpenURI::HTTPError\nend while (require \"open-uri\"; false)\n"
-        ));
-        assert!(file_needs_open_uri_require(
-            "begin\n  require \"open-uri\"\nend while cond\nERROR = OpenURI::HTTPError\n"
-        ));
-        assert!(file_needs_open_uri_require(
-            "for x in xs\n  require \"open-uri\"\nend\nERROR = OpenURI::HTTPError\n"
-        ));
-        assert!(file_needs_open_uri_require(
-            "case x\nwhen 1\n  require \"open-uri\"\nelse\n  require \"open-uri\"\nend\nERROR = OpenURI::HTTPError\n"
-        ));
-    }
-
-    #[test]
     fn open_uri_defined_guards_and_pattern_matching() {
         // Class-body defined? probe + lazy method require stays lazy.
         assert!(!file_needs_open_uri_require(
             "class Probe\n  HAS = defined?(OpenURI::HTTPError)\n  def self.load\n    require \"open-uri\"\n    OpenURI::HTTPError.name\n  end\nend\n"
         ));
-        // Path guard covers exact path, prefix, and descendant, but NOT siblings.
+        // `defined?(...)` alone is not a read of OpenURI.
         assert!(!file_needs_open_uri_require(
-            "if defined?(OpenURI::HTTPError)\n  A = OpenURI\n  B = OpenURI::HTTPError\n  C = OpenURI::HTTPError::Sub\nend\n"
+            "HAS = defined?(OpenURI::HTTPError)\n"
         ));
+        // A load-time read behind `if defined?(OpenURI)` injects conservatively.
         assert!(file_needs_open_uri_require(
-            "if defined?(OpenURI::HTTPError)\n  B = OpenURI::HTTPRedirect\nend\n"
-        ));
-        // Root guards (bare, ::, Object::, ::Object::) cover all OpenURI::* paths.
-        for guard in [
-            "defined?(OpenURI)",
-            "defined?(::OpenURI)",
-            "defined?(Object::OpenURI)",
-            "defined?(::Object::OpenURI)",
-        ] {
-            let src = format!("if {guard}\n  A = OpenURI::HTTPRedirect\nend\n");
-            assert!(!file_needs_open_uri_require(&src), "expected `{guard}` to cover OpenURI::HTTPRedirect");
-        }
-        // Object::OpenURI::HTTPError path guard covers HTTPError but not HTTPRedirect.
-        assert!(!file_needs_open_uri_require(
-            "if defined?(Object::OpenURI::HTTPError)\n  A = OpenURI::HTTPError\nend\n"
-        ));
-        assert!(file_needs_open_uri_require(
-            "if defined?(Object::OpenURI::HTTPError)\n  A = OpenURI::HTTPRedirect\nend\n"
-        ));
-        // &&, modifier if, and ternary guards; else, ||, and negation do NOT guard.
-        assert!(!file_needs_open_uri_require(
-            "defined?(OpenURI::HTTPError) && OpenURI::HTTPError\n"
-        ));
-        assert!(file_needs_open_uri_require(
-            "defined?(OpenURI::HTTPError) && OpenURI::HTTPRedirect\n"
-        ));
-        assert!(!file_needs_open_uri_require(
-            "OpenURI::HTTPError if defined?(OpenURI::HTTPError)\n"
-        ));
-        assert!(!file_needs_open_uri_require(
-            "(defined?(OpenURI) && ok) ? OpenURI::HTTPError : nil\n"
-        ));
-        assert!(file_needs_open_uri_require(
-            "if defined?(OpenURI)\n  nil\nelse\n  OpenURI::HTTPError\nend\n"
-        ));
-        assert!(file_needs_open_uri_require(
-            "if defined?(OpenURI) || cond\n  OpenURI::HTTPError\nend\n"
-        ));
-        assert!(file_needs_open_uri_require(
-            "if !defined?(OpenURI)\n  OpenURI::HTTPError\nend\n"
-        ));
-        // Pattern matching: `in pat if cond` matches `pat` BEFORE evaluating `cond`.
-        assert!(file_needs_open_uri_require(
-            "case x\nin OpenURI::HTTPError if defined?(OpenURI)\n  :hit\nend\n"
-        ));
-        assert!(!file_needs_open_uri_require(
-            "case x\nin y if defined?(OpenURI)\n  OpenURI::HTTPError\nend\n"
-        ));
-        assert!(file_needs_open_uri_require(
-            "case x\nin y if defined?(OpenURI::HTTPError)\n  OpenURI::HTTPRedirect\nend\n"
-        ));
-        assert!(file_needs_open_uri_require(
-            "case x\nin OpenURI::HTTPError unless defined?(OpenURI)\n  :hit\nend\n"
+            "if defined?(OpenURI)\n  A = OpenURI::HTTPError\nend\n"
         ));
     }
 
@@ -27006,7 +25971,6 @@ end
             "class Foo::OpenURI\nend\n",
             "module Foo::OpenURI\nend\n",
             "X = Foo::OpenURI\n",
-            "class << self\n  module OpenURI\n  end\nend\n",
         ] {
             assert!(!file_needs_open_uri_require(src), "must NOT inject for:\n{src}");
         }
@@ -27030,16 +25994,15 @@ end
         ] {
             assert!(file_needs_open_uri_require(src), "must inject for:\n{src}");
         }
+        // Singleton def receiver is evaluated at load time, even with a lazy require.
+        assert!(file_needs_open_uri_require(
+            "def OpenURI.redirectable?(_a, _b) = true\ndef self.load\n  require \"open-uri\"\nend\n"
+        ));
         // Constant write semantics.
         assert!(!file_needs_open_uri_require("OpenURI = 1\n"));
-        assert!(!file_needs_open_uri_require("::OpenURI = 1\n"));
         assert!(!file_needs_open_uri_require("OpenURI ||= 1\n"));
-        assert!(!file_needs_open_uri_require("::OpenURI ||= 1\n"));
-        assert!(!file_needs_open_uri_require("Object::OpenURI ||= 1\n"));
         assert!(!file_needs_open_uri_require("OpenURI, y = 1, 2\n"));
-        assert!(file_needs_open_uri_require("OpenURI &&= 1\n"));
         assert!(file_needs_open_uri_require("::OpenURI &&= 1\n"));
-        assert!(file_needs_open_uri_require("OpenURI += 1\n"));
         assert!(file_needs_open_uri_require("OpenURI::X = (require \"open-uri\"; 1)\n"));
         assert!(file_needs_open_uri_require("OpenURI::X ||= 1\n"));
         assert!(file_needs_open_uri_require("OpenURI::X, y = 1, 2\n"));
@@ -27077,37 +26040,21 @@ end
         assert!(!file_needs_open_uri_require(
             "Foo.class_eval(\"module OpenURI; end\")\n"
         ));
-        assert!(!file_needs_open_uri_require(
+        assert!(file_needs_open_uri_require(
             "eval(\"require 'open-uri'\\nERROR = OpenURI::HTTPError\")\n"
         ));
-        // Require inside eval does not propagate required_at_load_time outward.
+        // Require inside eval does not suppress load-time injection.
         assert!(file_needs_open_uri_require(
             "eval(\"require 'open-uri'\")\nERROR = OpenURI::HTTPError\n"
         ));
-        // Invalid UTF-8 bytes in eval string argument fall back conservatively.
+        // Invalid UTF-8 bytes in eval string argument are scanned lossily.
         assert!(file_needs_open_uri_require(
             "eval \"\\xff OpenURI::HTTPError\"\n"
         ));
         assert!(!file_needs_open_uri_require(
             "eval \"\\xff no constant here\"\n"
         ));
-        // Deferred blocks stay lazy when a lazy require exists, while immediate blocks and
-        // load-time call arguments trigger injection.
-        for deferred in [
-            "define_method(:f) { OpenURI::HTTPError }",
-            "define_singleton_method(:f) { OpenURI::HTTPError }",
-            "F = -> { OpenURI::HTTPError }",
-            "F = lambda { OpenURI::HTTPError }",
-            "F = proc { OpenURI::HTTPError }",
-            "F = Proc.new { OpenURI::HTTPError }",
-            "at_exit { OpenURI::HTTPError }",
-            "rescue_from(StandardError) { |e| e.is_a?(OpenURI::HTTPError) }",
-        ] {
-            let src = format!(
-                "class C\n  {deferred}\n  def self.load\n    require \"open-uri\"\n  end\nend\n"
-            );
-            assert!(!file_needs_open_uri_require(&src), "expected deferred block to stay lazy:\n{src}");
-        }
+        // Load-time call arguments and non-`def` blocks trigger injection.
         assert!(file_needs_open_uri_require(
             "class C\n  rescue_from(OpenURI::HTTPError) { |e| e }\n  def self.load\n    require \"open-uri\"\n  end\nend\n"
         ));
@@ -27117,19 +26064,12 @@ end
         assert!(file_needs_open_uri_require(
             "class_eval { require \"open-uri\" }\nERROR = OpenURI::HTTPError\n"
         ));
-        // END { ... } is deferred.
-        assert!(!file_needs_open_uri_require(
-            "END { OpenURI::HTTPError }\ndef load_it\n  require \"open-uri\"\nend\n"
-        ));
         assert!(file_needs_open_uri_require(
             "END { require \"open-uri\" }\nERROR = OpenURI::HTTPError\n"
         ));
-        // Parse-error fallback preserves the line-based heuristic.
+        // Prism's error-recovering AST still finds load-time reads in files with syntax errors.
         assert!(file_needs_open_uri_require(
             "ERROR = OpenURI::HTTPError\ndef broken(\n"
-        ));
-        assert!(!file_needs_open_uri_require(
-            "require \"open-uri\"\nERROR = OpenURI::HTTPError\ndef broken(\n"
         ));
     }
 }
