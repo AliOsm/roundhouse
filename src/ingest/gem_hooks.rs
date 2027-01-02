@@ -12,15 +12,35 @@ use super::configured_superclass::Val;
 /// What a gem's own predicate answers on Spinel, where its load-time branch asks: how jwt builds an RSA or EC key, and that RbNaCl is not loaded.
 pub(super) const SPINEL_ANSWERS: &[(&str, &str, bool)] = &[("JWT", "openssl_3?", true), ("JWT", "rbnacl?", false), ("JWT", "rbnacl_6_or_greater?", false)];
 
-/// What a gem computes from the width of an Integer, which Spinel's shift overflows at: rqrcode_core shifts `1` by a whole word. It gives the
-/// same codes at 32 bits, its own setting for a smaller word (`RQRCODE_CORE_ARCH_BITS`).
-const WORD_BITS: &[(&str, &[&str])] = &[("rqrcode_core/qrcode/qr_util.rb", &["1.size * 8", "num.size * 8"])];
+/// What a gem writes that Spinel has no way to run, and the same said another way: the file, then each text and what stands there.
+/// A text the file does not hold, as another version's may not, is left.
+const RESPELLED: &[(&str, &[(&str, &str)])] = &[
+    // Spinel's shift overflows at the width of an Integer. The gem gives the same codes at 32 bits, its own setting for a smaller word
+    // (`RQRCODE_CORE_ARCH_BITS`).
+    ("rqrcode_core/qrcode/qr_util.rb", &[("1.size * 8", "32"), ("num.size * 8", "32")]),
+    // A whole secret is shifted through one Integer, of which only the bits not yet taken, under 16, are ever read.
+    ("rotp/base32.rb", &[("buffer = buffer << SHIFT", "buffer = (buffer & 0xffff) << SHIFT"), ("buffer = buffer << 8", "buffer = (buffer & 0xffff) << 8")]),
+    // An encoder defines its two methods on itself, as text, for the instructions it is given.
+    ("htmlentities/encoder.rb", &[
+        ("instance_eval <<-END\n        def encode_basic(char)\n          #{method}(char)\n        end\n      END", "@basic = method\n\n\n\n"),
+        (
+            "instance_eval <<-END\n        def encode_extended(char)\n          #{operations.map{ |encoder| %{\n            encoded = encode_#{encoder}(char)\n            return encoded if encoded\n          }}.join(\"\\n\")}\n          char\n        end\n      END",
+            "@extended = operations\n\n\n\n\n\n\n\n",
+        ),
+        (
+            "    def encode_named(char)\n",
+            "    def encode_basic(char) = @basic == :encode_named ? encode_named(char) : @basic == :encode_decimal ? encode_decimal(char) : encode_hexadecimal(char); \
+             def encode_extended(char) = (@extended.include?(:named) && encode_named(char)) || (@extended.include?(:decimal) ? encode_decimal(char) : @extended.include?(:hexadecimal) ? encode_hexadecimal(char) : char); \
+             def encode_named(char)\n",
+        ),
+    ]),
+];
 
 /// The text of a gem's file as the Spinel tree compiles it, where that is not as written.
 pub(super) fn spinel_text(path: &std::path::Path, source: &[u8]) -> Option<Vec<u8>> {
-    let (_, widths) = WORD_BITS.iter().find(|(file, _)| path.ends_with(file))?;
+    let (_, spellings) = RESPELLED.iter().find(|(file, _)| path.ends_with(file))?;
     let text = std::str::from_utf8(source).ok()?;
-    let read = widths.iter().fold(text.to_string(), |text, width| text.replace(width, "32"));
+    let read = spellings.iter().fold(text.to_string(), |text, (written, read)| text.replace(written, read));
     (read != text).then(|| read.into_bytes())
 }
 

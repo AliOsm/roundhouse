@@ -5146,6 +5146,7 @@ end
     collect_source_gem_data(vfs, dir, auto_source_gems, &mut app);
     super::gem_hooks::stub_unasked_classes(&mut app);
     super::gem_hooks::guard_collected_classes(&mut app);
+    super::stored_entries::fold(&mut app);
     let mut require_roots: Vec<PathBuf> = roots.iter().map(|root| dir.join(root)).collect();
     require_roots.extend(
         support_roots(vfs, dir, &roots, &path_gems, &lib_ignores, &pushed_roots)

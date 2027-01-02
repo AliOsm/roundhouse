@@ -23286,10 +23286,10 @@ mod request_mixin_gem;
 mod app_middleware;
 #[path = "support/addressable_gem.rs"]
 mod addressable_gem;
-#[path = "support/rqrcode_gem.rs"]
-mod rqrcode_gem;
-#[path = "emit_and_run/rqrcode.rs"]
-mod rqrcode;
+#[path = "support/source_gem_forms.rs"]
+mod source_gem_forms_app;
+#[path = "emit_and_run/source_gem_forms.rs"]
+mod source_gem_forms;
 #[path = "emit_and_run/addressable.rs"]
 mod addressable;
 #[path = "support/jwt_gem.rs"]
