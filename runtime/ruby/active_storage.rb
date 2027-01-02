@@ -968,6 +968,7 @@ module ActiveStorage
       @byte_size = byte_size
       @metadata = metadata
       @checksum = checksum
+      @destroyed = false
     end
 
     def id
@@ -996,6 +997,15 @@ module ActiveStorage
 
     def checksum
       @checksum
+    end
+
+    # What a record asks of its `belongs_to` target before it saves it.
+    def new_record?
+      @id == 0
+    end
+
+    def destroyed?
+      @destroyed
     end
 
     # The columns every blob read selects, so the proxy's own join, the
@@ -1183,6 +1193,7 @@ module ActiveStorage
       # still referenced by another attachment raises InvalidForeignKey
       # and is left intact.
       ActiveRecord.adapter.delete("active_storage_blobs", @id)
+      @destroyed = true
       Blob.service.delete(@key)
       nil
     rescue ActiveRecord::InvalidForeignKey

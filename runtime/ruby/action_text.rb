@@ -413,6 +413,17 @@ module ActionText
       b.nil? ? self["filesize"].to_i : b.byte_size
     end
 
+    # Delegated as well. What an sgid names was read from the database.
+    def new_record?
+      b = blob
+      b.nil? ? false : b.new_record?
+    end
+
+    def destroyed?
+      b = blob
+      b.nil? ? false : b.destroyed?
+    end
+
     # The blob the sgid names, when it names one.
     def blob
       return nil unless resolved_model_name == "ActiveStorage::Blob"

@@ -61,6 +61,8 @@ module ActionText
     def caption: () -> String?
     def filename: () -> ActiveStorage::Filename
     def byte_size: () -> Integer
+    def new_record?: () -> bool
+    def destroyed?: () -> bool
     def blob: () -> ActiveStorage::Blob?
     def url: () -> String
     def to_plain_text: () -> String
