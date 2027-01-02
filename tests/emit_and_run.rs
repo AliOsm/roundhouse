@@ -891,6 +891,10 @@ mod job_rest_params;
 mod regexp_constants;
 #[path = "emit_and_run/upsert.rs"]
 mod upsert;
+#[path = "support/builder_computed_partial_app.rs"]
+mod builder_computed_partial_app;
+#[path = "emit_and_run/builder_computed_partial.rs"]
+mod builder_computed_partial;
 #[path = "support/active_hash_app.rs"]
 mod active_hash_app;
 #[path = "emit_and_run/active_hash.rs"]

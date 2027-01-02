@@ -2109,6 +2109,10 @@ mod find_a_list_app;
 mod find_a_list;
 #[path = "spinel_toolchain/bare_render.rs"]
 mod bare_render;
+#[path = "support/builder_computed_partial_app.rs"]
+mod builder_computed_partial_app;
+#[path = "spinel_toolchain/builder_computed_partial.rs"]
+mod builder_computed_partial;
 #[path = "support/active_hash_app.rs"]
 mod active_hash_app;
 #[path = "spinel_toolchain/active_hash.rs"]
