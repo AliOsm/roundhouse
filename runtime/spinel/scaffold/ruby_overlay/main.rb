@@ -196,8 +196,12 @@ module Main
           extension, env["HTTP_ACCEPT"].to_s, env["HTTP_X_REQUESTED_WITH"].to_s, env["CONTENT_TYPE"].to_s
         )
         cur = first
-        while !cur.nil? && cur.guard >= 0 && !RouteTable.guard_allows(cur.guard, asked)
-          cur = ActionDispatch::Router.match_from(request[:method], request_path, route_table, cur.index + 1)
+        begin
+          while !cur.nil? && cur.guard >= 0 && !RouteTable.guard_allows(cur.guard, asked)
+            cur = ActionDispatch::Router.match_from(request[:method], request_path, route_table, cur.index + 1)
+          end
+        rescue ActionDispatch::Http::MimeNegotiation::InvalidType
+          return [406, "", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
         end
         cur
       end
@@ -469,6 +473,10 @@ module Main
       # Rails' rescue_responses answer :not_acceptable, and
       # PublicExceptions renders the status page in the requested format.
       return [406, controller.unacceptable_body, controller.unacceptable_content_type, nil, {}, {}, {}, {}, {}]
+    rescue ActionDispatch::Http::MimeNegotiation::InvalidType
+      # Malformed Accept header (e.g. `request.accepts`): Rails' rescue_responses
+      # answer 406 Not Acceptable with an empty text/html body.
+      return [406, "", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
     rescue ActiveRecord::StaleObjectError
       return error_response(409, "Conflict", error_format, request_path, request, env)
     rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidAuthenticityToken, ActionController::InvalidCrossOriginRequest

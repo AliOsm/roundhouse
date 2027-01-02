@@ -15,7 +15,7 @@ module ActionDispatch
     end
 
     module MimeNegotiation
-      class InvalidType < StandardError
+      class InvalidType < ::Mime::Type::InvalidMimeType
       end
     end
   end

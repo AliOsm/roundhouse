@@ -577,7 +577,14 @@ module Main
       request_obj.user_agent = req.req_headers.fetch("user-agent", "")
       asked_params = Main.request_params(req, {})
       asked_params.each { |k, v| request_obj.params[k] = v } unless asked_params.nil?
-      matched = RouteTable.match_asking(verb, request_path, Main.route_table, request_obj)
+      begin
+        matched = RouteTable.match_asking(verb, request_path, Main.route_table, request_obj)
+      rescue ActionDispatch::Http::MimeNegotiation::InvalidType
+        res.status = 406
+        res.body = ""
+        res.headers["Content-Type"] = "text/html; charset=utf-8"
+        return
+      end
     end
     if matched.nil?
       # No route: the format is the `?format=` param, a trusted Accept,
@@ -806,6 +813,13 @@ module Main
       res.body = controller.unacceptable_body
       res.headers["Content-Type"] = controller.unacceptable_content_type
       return
+    rescue ActionDispatch::Http::MimeNegotiation::InvalidType
+      # Malformed Accept header (e.g. `request.accepts`): Rails' rescue_responses
+      # answer 406 Not Acceptable with an empty text/html body.
+      res.status = 406
+      res.body = ""
+      res.headers["Content-Type"] = "text/html; charset=utf-8"
+      return
     rescue ActiveRecord::StaleObjectError
       Main.render_error(res, 409, "Conflict", error_format, request_path, req)
       return
@@ -915,7 +929,14 @@ module Main
     request_obj.flash = flash
     request_format = request_obj.format.to_sym == :json ? :json : :html
     controller.assign_request_format(request_format)
-    controller.process_action(action)
+    begin
+      controller.process_action(action)
+    rescue ActionDispatch::Http::MimeNegotiation::InvalidType
+      res.status = 406
+      res.body = ""
+      res.headers["Content-Type"] = "text/html; charset=utf-8"
+      return nil
+    end
     rack = controller.rack_response
     if rack.nil?
       Main.write_response(controller, req, res, request_obj, request_format)

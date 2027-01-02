@@ -250,23 +250,11 @@ module ActionDispatch
       out
     end
 
-    # The mime types `Mime::Type.parse("<prefix>/*")` answers under
-    # actionpack 8.1.3.1 + turbo-rails 2.0.23, in order (a type matches
-    # when its string or a synonym contains the prefix: `text/xml` and
-    # `text/x-json` put xml and json under `text`; turbo_stream registers
-    # last).
+    # Delegates to `Mime::Type.trailing_star_strings` so the pinned
+    # actionpack 8.1.3.1 + turbo-rails 2.0.23 expansion table has a single
+    # source of truth.
     def self.trailing_star_mimes(item)
-      if item.start_with?("text/*")
-        return ["text/html", "text/plain", "text/javascript", "text/css", "text/calendar",
-                "text/csv", "text/vcard", "text/vtt", "text/markdown", "application/xml",
-                "application/x-yaml", "application/json", "text/vnd.turbo-stream.html"]
-      end
-      if item.start_with?("application/*")
-        return ["text/html", "text/javascript", "application/xml", "application/rss+xml",
-                "application/atom+xml", "application/x-yaml", "application/x-www-form-urlencoded",
-                "application/json", "application/pdf", "application/zip", "application/gzip"]
-      end
-      []
+      Mime::Type.trailing_star_strings(item)
     end
 
     def self.accept_item_names(items)

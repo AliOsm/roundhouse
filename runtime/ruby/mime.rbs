@@ -63,6 +63,10 @@ module Mime
     # well-formed string and raises for the rest. See the note in mime.rb.
     def self.lookup: (String string) -> Mime::Type
     def self.lookup_by_extension: ((String | Symbol) extension) -> Mime::Type?
+    def self.trailing_star_strings: (String item) -> Array[String]
+    def self.scale_q: (String q_str) -> Integer
+    def self.scan_accept_items: (String accept_header) -> Array[String]
+    def self.parse: (String accept_header) -> Array[Mime::Type]
     def self.symbol_for: (String media_type) -> Symbol?
     def self.valid?: (String? string) -> bool
   end

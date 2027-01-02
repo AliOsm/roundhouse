@@ -3167,9 +3167,26 @@ module RequestDispatch
       env.each { |k, v| asked.env[k] = v }
       # Not left at the test's own: a middleware above may have put another session in its place.
       @__session = asked.session = env["rack.session"] if env["rack.session"].is_a?(ActionDispatch::Session)
-      matched = RouteTable.match_asking(
-        method, match_path, [RouteTable.root] + RouteTable.table + ActiveStorage::Routes.table, asked
-      )
+      begin
+        matched = RouteTable.match_asking(
+          method, match_path, [RouteTable.root] + RouteTable.table + ActiveStorage::Routes.table, asked
+        )
+      rescue ActionDispatch::Http::MimeNegotiation::InvalidType => e
+        raise e if Rails.application.config_test_show_exceptions == "none"
+        @__answered_error = true
+        @__response = ActionResponse.new(
+          status: 406,
+          body: "",
+          location: nil,
+          flash: ActionDispatch::Flash.new,
+          cookies: ActionController::CookieJar.new({}),
+          content_type: "text/html; charset=utf-8",
+          headers: {},
+        )
+        @response = @__response
+        @__routed = true
+        next [406, { "Content-Type" => "text/html; charset=utf-8" }, [""]]
+      end
       if matched.nil?
         if Rails.application.config_test_show_exceptions == "rescuable"
           @__answered_error = true
@@ -3614,6 +3631,11 @@ module RequestDispatch
       raise e unless rescues
       handled_error = true
       controller.render(controller.unacceptable_body, status: 406, content_type: controller.unacceptable_content_type)
+    rescue ActionDispatch::Http::MimeNegotiation::InvalidType => e
+      raise e unless rescues
+      handled_error = true
+      @__answered_error = true
+      controller.render("", status: 406, content_type: "text/html; charset=utf-8")
     rescue ActiveRecord::StaleObjectError => e
       raise e unless rescues
       handled_error = true

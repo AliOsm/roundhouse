@@ -2668,3 +2668,7 @@ mod pagy_multi_model;
 mod predicate_alias_narrowing_app;
 #[path = "spinel_toolchain/predicate_alias_narrowing.rs"]
 mod predicate_alias_narrowing;
+#[path = "support/request_accepts_app.rs"]
+mod request_accepts_app;
+#[path = "spinel_toolchain/request_accepts.rs"]
+mod request_accepts;

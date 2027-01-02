@@ -26318,6 +26318,10 @@ mod open_uri_errors;
 mod predicate_alias_narrowing_app;
 #[path = "emit_and_run/predicate_alias_narrowing.rs"]
 mod predicate_alias_narrowing;
+#[path = "support/request_accepts_app.rs"]
+mod request_accepts_app;
+#[path = "emit_and_run/request_accepts.rs"]
+mod request_accepts;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
