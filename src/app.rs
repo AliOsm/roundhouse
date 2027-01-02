@@ -1161,6 +1161,10 @@ pub struct App {
     /// sets `config.action_view.remove_hidden_field_autocomplete = false`). Off, the runtime's default, is 8.1's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden_field_autocomplete: bool,
+    /// Rails finds no inverse for a `has_many` with a scope unless `inverse_of:` names it: the app's `config.load_defaults` is
+    /// before 7.0 (or it sets `config.active_record.automatic_scope_inversing = false`). Off, the runtime's default, is 8.1's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scopes_without_inverse: bool,
     /// Rails wraps every `ActiveSupport::TestCase` example in `Rails.application.executor`
     /// (enabling the ActiveRecord query cache across the test): on when `config.load_defaults`
     /// is 7.0 or later, unless `config.active_support.executor_around_test_case = false`.
@@ -2140,6 +2144,7 @@ impl App {
             sources: Vec::new(),
             wrap_parameters_by_default: false,
             hidden_field_autocomplete: false,
+            scopes_without_inverse: false,
             executor_around_test_case: false,
             active_job_retry_jitter: 0.0,
             yjit: Yjit::default(),

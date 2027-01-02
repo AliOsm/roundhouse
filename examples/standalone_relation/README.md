@@ -148,3 +148,23 @@ The host wraps the single-column SQL returned by the Ruby
 private projection helpers cannot be used to hydrate partial rows through
 the host API. The caller must validate the column and model before using
 this overload. The example does not enable it for CLI-generated apps.
+
+## Standalone writes
+
+`emit_write_relation_library()` extends the hash reader. Compile it with
+the same read host and the following hooks, as in [write_driver.rs](write_driver.rs).
+
+* `Relation<M>::ids(&self) -> Vec<i64>` reads the current page of primary
+  keys. Execute `self.pluck_projection_sql(vec![self.key_sql()])` on
+  the same database. Keep all filters, the ascending integer key order,
+  the cursor and the limit. Returning a cached list of all keys can
+  skip rows or repeat a page.
+* The adapter's `execute_ddl` executes a statement and `changes` returns
+  its affected row count on that same connection.
+* The model descriptor supplies `table_name`, `_written_sql` for validated
+  scalar values, `_lock_column` and `_lock_bump_sql`. The example has no
+  optimistic locking column.
+
+The SQLite test compiles these two host files with the generated library.
+It checks reusing a loaded relation after updates and deletes, and batches
+whose updates remove rows from the filter.

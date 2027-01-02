@@ -2656,6 +2656,8 @@ impl Run<'_> {
                 self.out.push(substituted);
                 Ok(false)
             }
+            // The macro's own answer (`name` as its last line), which the class body drops.
+            ExprNode::Var { .. } => Ok(false),
             _ => Err(format!("a statement is not one it can run: {}", describe(st))),
         }
     }
@@ -3190,6 +3192,12 @@ impl Run<'_> {
                     ("to_s", _, []) => lit_text(&Val::Lit(recv.clone())).map(|t| Val::Lit(lit(e.span, Literal::Str { value: t }))),
                     ("to_sym", _, []) => lit_text(&Val::Lit(recv.clone())).map(|t| Val::Lit(lit(e.span, Literal::Sym { value: Symbol::from(t.as_str()) }))),
                     ("nil?", v, []) => Some(Val::Lit(lit(e.span, Literal::Bool { value: matches!(v, Literal::Nil) }))),
+                    // Not `<<`, which changes the string every local holding it reads.
+                    ("+", Literal::Str { value: text }, [more]) => {
+                        let Val::Lit(more) = self.fold(more, env)? else { return None };
+                        let ExprNode::Lit { value: Literal::Str { value: more } } = &*more.node else { return None };
+                        Some(Val::Lit(lit(e.span, Literal::Str { value: format!("{text}{more}") })))
+                    }
                     ("==" | "!=", _, [other]) => {
                         let Val::Lit(other) = self.fold(other, env)? else { return None };
                         let ExprNode::Lit { value: o } = &*other.node else { return None };

@@ -23,20 +23,38 @@ module ActiveSupport
       attr_reader :pattern, :listener, :monotonic
 
       def initialize(pattern, listener, monotonic)
-        @pattern = pattern
+        if pattern.nil?
+          @all = true
+          @pattern = ""
+        else
+          @all = false
+          @pattern = pattern
+        end
         @listener = listener
         @monotonic = monotonic
+        @event_listener = event_listener_for?(listener)
       end
 
       def matches?(name)
+        return true if @all
         @pattern === name
       end
 
+      # Rails' Fanout hands an Event to a callable of exactly one parameter.
+      # Guard `arity` so 5-arg callable objects without `#arity` keep working,
+      # and guard `parameters` so targets without `Proc#parameters` fall back cleanly.
+      def event_listener_for?(listener)
+        return false unless listener.respond_to?(:arity)
+        return false unless listener.arity == 1
+        return listener.parameters.length == 1 if listener.respond_to?(:parameters)
+        true
+      end
+
       def notify(name, start, finish, wall, payload)
-        if @monotonic
-          @listener.call(name, start, finish, nil, payload)
-        elsif @listener.arity == 1
+        if @event_listener
           @listener.call(Event.new(name, Time.at(wall + start), Time.at(wall + finish), nil, payload, finish - start))
+        elsif @monotonic
+          @listener.call(name, start, finish, nil, payload)
         else
           @listener.call(name, Time.at(wall + start), Time.at(wall + finish), nil, payload)
         end
@@ -44,7 +62,7 @@ module ActiveSupport
       end
     end
 
-    def self.subscribe(pattern, callback = nil, monotonic: false, &block)
+    def self.subscribe(pattern = nil, callback = nil, monotonic: false, &block)
       listener = callback.nil? ? block : callback
       subscriber = Subscriber.new(pattern, listener, monotonic)
       SUBSCRIBERS << subscriber
@@ -52,7 +70,7 @@ module ActiveSupport
       subscriber
     end
 
-    def self.monotonic_subscribe(pattern, callback = nil, &block)
+    def self.monotonic_subscribe(pattern = nil, callback = nil, &block)
       subscribe(pattern, callback, monotonic: true, &block)
     end
 

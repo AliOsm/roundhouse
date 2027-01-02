@@ -22,7 +22,6 @@ module ActiveRecord
 
   class Relation
     def key_sql
-      return "#{key_table}.#{key_model.primary_key}" unless key_model.composite_primary_key?
       quoted_key_columns.join(", ")
     end
 
@@ -101,12 +100,11 @@ module ActiveRecord
     end
 
     def key_names_sql
-      return key_model.primary_key.to_s unless key_model.composite_primary_key?
       key_model._quoted_columns(key_model._key_columns)
     end
 
     def key_row_sql
-      key_model.composite_primary_key? ? "(#{key_names_sql})" : key_model.primary_key.to_s
+      key_model.composite_primary_key? ? "(#{key_names_sql})" : key_names_sql
     end
 
     def windowed_key_sql

@@ -756,8 +756,7 @@ module ActiveRecord
 
     def create_or_find_by(conditions, &block)
       refuse_unsaved_owner
-      # Not `build` where no association's: the block is given the record as `new` left it.
-      created = list_owner.nil? ? new_in_scope(conditions) : build(conditions)
+      created = new_in_scope(conditions)
       begin
         model.transaction(requires_new: true) do
           yield created if block_given?
@@ -772,8 +771,7 @@ module ActiveRecord
 
     def create_or_find_by!(conditions, &block)
       refuse_unsaved_owner
-      # Not `build` where no association's: the block is given the record as `new` left it.
-      created = list_owner.nil? ? new_in_scope(conditions) : build(conditions)
+      created = new_in_scope(conditions)
       begin
         model.transaction(requires_new: true) do
           yield created if block_given?
@@ -2171,8 +2169,10 @@ module ActiveRecord
     # `record.update_column(name, value)` — write one attribute straight
     # to the row, skipping validations and callbacks. Sets the in-memory
     # value via the `[]=` indexer, then persists via the same adapter
-    # path `save` uses.
+    # path `save` uses. A record with no row raises, as in Rails.
     def update_column(name, value)
+      raise ActiveRecordError, "cannot update a new record" if new_record?
+      raise ActiveRecordError, "cannot update a destroyed record" if destroyed?
       _raise_readonly_record_error if readonly?
       _enlist_direct_write
       key = name.to_s
@@ -2262,8 +2262,11 @@ module ActiveRecord
     # `touch: [:col, time: t]`, or `touch: { time: t }`).
     #
     # Only the named columns are written, and they stop being pending
-    # changes, as in Rails; other unsaved changes stay pending.
+    # changes, as in Rails; other unsaved changes stay pending. A record
+    # with no row raises.
     def update_columns(attributes)
+      raise ActiveRecordError, "cannot update a new record" if new_record?
+      raise ActiveRecordError, "cannot update a destroyed record" if destroyed?
       _raise_readonly_record_error if readonly?
       attributes.each { |name, _value| _verify_readonly_attribute(name.to_s) } if _readonly_attributes?
       _enlist_direct_write
@@ -3213,7 +3216,8 @@ module ActiveRecord
     # caught, as in Rails, where it escapes as UncaughtThrowError.
     def _perform_create_or_update
       _raise_readonly_record_error if readonly?
-      if _halted_by_abort { before_save }
+      # Rails asks whether the record is destroyed inside the save's callbacks, and writes nothing then.
+      if _halted_by_abort { before_save } || destroyed?
         @_save_halted = true
         return false
       end
@@ -3301,15 +3305,102 @@ module ActiveRecord
     # Save `record`, created through this record's has_many `name`, and
     # answer whether it was. A model with a has_many `through:` a join
     # answers it (generated): that list saves the join's row too.
-    # A record built through this owner's has_many `name` and not saved: a model whose association runs callbacks on an add
-    # overrides it.
-    def _add_in_list(_name, _record)
-      nil
-    end
-
     def _save_in_list(name, record, bang)
       record.save! if bang
       bang || record.save
+    end
+
+    # Give `record`, made through this record's has_many `name`, the key and the type of this one. A model that holds what is
+    # started on a list answers it (generated).
+    def _own_in_list(name, record)
+      nil
+    end
+
+    # Hold `record`, started through this record's has_many `name` or `given` to it, for its own save, and answer whether it
+    # is held. A model that holds one answers it (generated).
+    def _start_in_list(name, record, given)
+      false
+    end
+
+    # Let go of what was started on this record's has_many `name`, which is read again. A model that holds any answers it
+    # (generated).
+    def _drop_started(name)
+      nil
+    end
+
+    # What this record holds of its has_many `name` and has not saved, for the relation that reads the list. A model with one
+    # that runs `through:` a join answers it (generated); a list of the target's own rows adds its own.
+    def _waiting_in_list(name)
+      []
+    end
+
+    # Whether this record's has_many `name` runs `through:` a join. A model with one answers it (generated), as it does the
+    # next.
+    def _joins_list?(name)
+      false
+    end
+
+    # Delete the rows that join `records`, whose saved ones have `ids`, to this record's list `name`; how many went. `how` is
+    # the call: `:delete`, which the list's `dependent:` decides, `:destroy`, `:delete_all` or `:destroy_all`.
+    def _leave_list(name, records, ids, how)
+      0
+    end
+
+    # Rails' `replace` on a list that runs `through:` a join: the records of `current` that `wanted` leaves out go, those it
+    # adds come after, and the rows of the others stay as they are. The list as it is then. All the rows of a record go at
+    # once, so one that was there more often than it is wanted is added again.
+    def _replace_list(name, current, wanted)
+      gone = _left_out(current, wanted)
+      rest = _without(current, gone)
+      added = _left_out(wanted, rest)
+      ids = []
+      gone.each { |record| ids << record._primary_key_value unless record.new_record? }
+      self.class.transaction do
+        _leave_list(name, gone, ids, :delete) if gone.length > 0
+        added.each { |record| _save_in_list(name, record, true) }
+      end
+      given = {}
+      wanted.each { |record| given[record._primary_key_value] ||= record unless record.new_record? }
+      kept = rest.map { |record| record.new_record? ? record : given[record._primary_key_value] }
+      kept + added
+    end
+
+    # The records of `list` without one for each of `others`. By their keys, as the next: a list may have thousands.
+    def _left_out(list, others)
+      spare = {}
+      started = []
+      others.each do |record|
+        if record.new_record?
+          started << record
+        else
+          spare[record._primary_key_value] = (spare[record._primary_key_value] || 0) + 1
+        end
+      end
+      left = []
+      list.each do |record|
+        if record.new_record?
+          left << record unless started.include?(record)
+        elsif (spare[record._primary_key_value] || 0) > 0
+          spare[record._primary_key_value] -= 1
+        else
+          left << record
+        end
+      end
+      left
+    end
+
+    # The records of `list` without any of `others`.
+    def _without(list, others)
+      off = {}
+      started = []
+      others.each do |record|
+        if record.new_record?
+          started << record
+        else
+          off[record._primary_key_value] = true
+        end
+      end
+      list.reject { |record| record.new_record? ? started.include?(record) : off.key?(record._primary_key_value) }
     end
 
     # `destroy` in a transaction too, for the same reason: a dependent
@@ -4141,8 +4232,10 @@ module ActiveRecord
     # with a record the association already held (one created or built
     # through it) standing in for its row, and the held records the query
     # did not answer and that are not persisted (unsaved or destroyed
-    # ones, as Rails' `memory.reject(&:persisted?)`) after them. The held
-    # object is kept —
+    # ones, as Rails' `memory.reject(&:persisted?)`) after them. An owner
+    # not saved yet, whose `primary_key:` column finds rows, has given no
+    # row its key: every record it holds and the query did not answer is
+    # one it was given since. The held object is kept —
     # it is what the target answers — and takes the row's value of every
     # attribute it has not changed, keeping the changes it has.
     def _merge_target(rows, held)
@@ -4158,7 +4251,8 @@ module ActiveRecord
           merged << found
         end
       end
-      held.each { |h| merged << h unless h.persisted? }
+      held = _left_out(held, merged) if new_record?
+      held.each { |h| merged << h if new_record? || !h.persisted? }
       merged
     end
 

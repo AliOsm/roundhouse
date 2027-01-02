@@ -2614,16 +2614,22 @@ if defined?(ActiveSupport::Notifications)
       singleton_class.prepend(LazySqlPublishWrapper)
 
       class Subscriber
+        def event_listener_for?(listener)
+          return false if listener.nil?
+          procish = (listener.respond_to?(:arity) && listener.respond_to?(:parameters)) ? listener : listener.method(:call)
+          procish.arity == 1 && procish.parameters.length == 1
+        end
+
         def notify(name, start, finish, wall, payload)
           if name == "sql.active_record" && payload.is_a?(Hash) && !payload.is_a?(LazySqlPayload) && !payload.key?(:binds)
             payload = LazySqlPayload.from_hash(payload)
           end
-          if @monotonic
-            @listener.call(name, start, finish, nil, payload)
-          elsif (@listener.respond_to?(:arity) ? @listener.arity : @listener.method(:call).arity) == 1
+          if (@event_listener.nil? ? event_listener_for?(@listener) : @event_listener)
             cpu_ms = Thread.current[:active_support_event_cpu_ms] || 0.0
             gc_ms = Thread.current[:active_support_event_gc_ms] || 0.0
             @listener.call(Event.new(name, Time.at(wall + start), Time.at(wall + finish), nil, payload, finish - start, cpu_ms, gc_ms))
+          elsif @monotonic
+            @listener.call(name, start, finish, nil, payload)
           else
             @listener.call(name, Time.at(wall + start), Time.at(wall + finish), nil, payload)
           end

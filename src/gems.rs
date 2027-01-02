@@ -1251,6 +1251,71 @@ const FATES: &[(&str, GemFate)] = &[
     ("yard", GemFate::Infrastructure),
 ];
 
+/// How a tree's answers compared with the gem's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compared {
+    /// Over every form tried.
+    Same,
+    /// Over what `limits` leaves: some forms differ, are refused, or were not tried.
+    Partly,
+    Refused,
+    Untried,
+}
+
+/// What was compared with the gem itself, at which version, by hand: a record of that day, not a gate.
+/// To look again at one, run its own tests (`scripts/upstream-suite`, docs/development/upstream-suites.md).
+pub struct Checked {
+    pub gem: &'static str,
+    pub versions: &'static str,
+    /// The Ruby tree, which JRuby runs too.
+    pub ruby: Compared,
+    pub spinel: Compared,
+    pub limits: &'static str,
+}
+
+const fn checked(gem: &'static str, versions: &'static str, ruby: Compared, spinel: Compared, limits: &'static str) -> Checked {
+    Checked { gem, versions, ruby, spinel, limits }
+}
+
+/// Not columns of [`FATES`]: a row there changes how the gem compiles, and one compiled from its source (aasm) has none.
+/// Keep alphabetical.
+#[rustfmt::skip]
+pub const CHECKED: &[Checked] = {
+    use Compared::*;
+    &[
+        // gem, versions, ruby, spinel, limits
+        checked("aasm",                   "5.5.1",          Partly,  Partly,  "one state column, an event and a state's scope; Spinel's analysis of it can take over an hour"),
+        checked("active_hash",            "4.1.0",          Partly,  Partly,  "tests/upstream/active_hash/ledger.json lists what differs"),
+        checked("addressable",            "2.9.0",          Partly,  Partly,  "parsing, building, query values, IDNA and one Template; nothing else compared"),
+        checked("audited",                "5.8.0",          Partly,  Partly,  "tests/upstream/audited/ledger.json lists what differs"),
+        checked("connection_pool",        "3.0.3",          Same,    Partly,  "Spinel: no ConnectionPool.wrap"),
+        checked("delayed_job",            "4.2.0",          Partly,  Partly,  "no handle_asynchronously; tests/upstream/delayed_job/ledger.json"),
+        checked("devise",                 "4.9.4, 5.0.4",   Partly,  Untried, "its routes, URL helpers and sign-in; an omniauth provider is refused"),
+        checked("doorkeeper",             "5.8.2",          Partly,  Untried, "the client_credentials flow and token info"),
+        checked("globalid",               "1.5.0",          Partly,  Untried, "tests/upstream/globalid/ledger.json lists what differs"),
+        checked("haml",                   "7.5.2",          Partly,  Partly,  "tests/upstream/haml/ledger.json lists what differs"),
+        checked("importmap-rails",        "2.2.3",          Partly,  Partly,  "no loop in config/importmap.rb; Spinel: no `draw` of a file"),
+        checked("jbuilder",               "2.15.1",         Partly,  Partly,  "no outer builder read from an inner block, no object as key_formatter"),
+        checked("jwt",                    "2.10.3, 3.3.1",  Same,    Refused, "Spinel waits for matz/spinel#21917"),
+        checked("kaminari",               "1.2.2",          Partly,  Partly,  "no page_method_name or computed paginates_per; paginate_array ignores max_per_page"),
+        checked("kt-paperclip",           "8.0.0",          Partly,  Partly,  "no reprocess!; tests/upstream/kt-paperclip/ledger.json"),
+        checked("message_bus",            "5.0.0",          Partly,  Untried, "publish and backlog over the memory backend"),
+        checked("propshaft",              "1.3.2",          Partly,  Partly,  "a missing asset links as written where Rails raises"),
+        checked("rack-attack",            "6.7.0",          Partly,  Untried, "its initializer and its place on the middleware stack"),
+        checked("rails-settings-cached",  "2.9.6",          Partly,  Untried, "`field` readers, writers and predicates"),
+        checked("redis",                  "5.4.1",          Same,    Partly,  "Spinel: no TLS, unix socket, Sentinel or cluster; streams and geo only through `call`"),
+        checked("redis-namespace",        "1.11.0",         Same,    Partly,  "Spinel: not over a ConnectionPool"),
+        checked("rubyzip",                "2.4.1, 3.7.0",   Same,    Partly,  "Spinel: no encryption, ZIP64 writing, File.split or zip/filesystem"),
+        checked("simple_form",            "5.4.1",          Partly,  Untried, "one form with its validations and setup"),
+        checked("solid_cache",            "1.0.10",         Partly,  Partly,  "SQLite only; no shards, encryption or expiry_method: :job"),
+        checked("solid_queue",            "1.7.2",          Partly,  Partly,  "SQLite only; no batches; `set(priority:)` is dropped with a warning"),
+        checked("turbo-rails",            "2.0.23",         Partly,  Partly,  "no render_in component in a stream; Spinel: refreshes are not debounced"),
+        checked("view_component",         "3.23.2",         Partly,  Partly,  "templates, slots and collections; a polymorphic slot is refused"),
+        checked("warden",                 "1.2.9",          Partly,  Untried, "the proxy read from a route constraint"),
+        checked("webmock",                "3.41.0",         Partly,  Partly,  "some error messages differ; Spinel: no XML body matching, to_rack, global stub or Addressable::Template"),
+    ]
+};
+
 /// C-extension gems Spinel ships as Ruby packages, which the Spinel target may load in place of the carried gem
 /// when requested with `--spinel-package` (`ingest::spinel_packages`), each with the object under `packages/` Spinel
 /// loads the package only beside: fiddle's native layer is the ffi package's, built where Spinel found libffi.

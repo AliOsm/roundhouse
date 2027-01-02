@@ -7959,7 +7959,8 @@ fn ingest_library_method_inner(
                 // omitting `opts` see `undefined`, breaking
                 // downstream `Object.entries(opts)` /
                 // `opts.merge(...)` chains in framework code.
-                let mut default = ingest_expr(&op.value(), file)?;
+                let mut default =
+                    super::expr::with_anonymous_rest(None, || ingest_expr(&op.value(), file))?;
                 if unsupported_formals.is_none() {
                     default = super::expr::bind_destructured_locals_in_default(&pn, default);
                 }
@@ -8086,7 +8087,10 @@ fn ingest_library_method_inner(
                     // status: :found)` is the load-bearing case —
                     // without the default, every redirect loses
                     // its 302 status and the test client sees 200.
-                    let mut default = ingest_expr(&okp.value(), file)?;
+                    let mut default = super::expr::with_anonymous_rest(
+                        formals.forwarded_rest_name.clone(),
+                        || ingest_expr(&okp.value(), file),
+                    )?;
                     if unsupported_formals.is_none() {
                         default = super::expr::bind_destructured_locals_in_default(&pn, default);
                     }

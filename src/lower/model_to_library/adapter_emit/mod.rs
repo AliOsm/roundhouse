@@ -1131,6 +1131,7 @@ fn synth_adapter_reload(model: &Model, table: &Table, param: bool) -> MethodDef 
             if_body.push(reset);
         }
     }
+    if_body.extend(model.associations().flat_map(|assoc| super::associations::forget_kept_list(model, assoc.name())));
     if_body.push(Expr::new(
         Span::synthetic(),
         ExprNode::Send {

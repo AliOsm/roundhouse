@@ -1,5 +1,5 @@
-//! `record.save(validate: false)` / `record.save!(validate: false)` →
-//! `record.save_after_validation`.
+//! `record.save(validate: false)` → `record.save_after_validation`, and
+//! `record.save!(validate: false)` → `record.save_after_validation!`.
 //!
 //! Rails' `validate: false` skips validations and their callbacks and
 //! runs the save callbacks — which is exactly the post-validation half
@@ -17,10 +17,9 @@
 //! (`legacy.save!(validate: false)`) and then asserts the re-POST is
 //! rejected; the seed itself was rejected first.
 //!
-//! The bang form loses nothing: `save!(validate: false)` cannot raise
-//! `RecordInvalid` (nothing validated), and the runtime's
-//! `save_after_validation` has no abortable callbacks to turn into
-//! `RecordNotSaved`. A `validate: true` — Rails' default, written out —
+//! The bang form cannot raise `RecordInvalid` (nothing validated): a
+//! save that writes nothing, a destroyed record's, raises all the
+//! same (`RecordNotSaved` on the Ruby targets). A `validate: true` — Rails' default, written out —
 //! is the plain call it means, and a computed value picks between the
 //! two at run time. Any other kwarg is not this pass's to read.
 //!
@@ -31,6 +30,12 @@
 use crate::app::App;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
+
+/// Whether `save!(validate: false)` becomes `save_after_validation!` on `target`. Not on Elixir, where a method that answers the
+/// record leaves its caller with the one it had: `save_after_validation` gives it the saved one, with its key.
+pub fn raises(target: crate::build_target::BuildTarget) -> bool {
+    target != crate::build_target::BuildTarget::Elixir
+}
 
 // Not every bare `save(validate: false)`: outside a model's own instance method, or on a model defining `save` itself, it is another method that may take the kwarg.
 pub fn apply_bare_model_saves(app: &mut App) {

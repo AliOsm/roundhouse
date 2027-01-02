@@ -94,6 +94,17 @@ fn a_times_fraction_of_a_second_is_a_rational() {
 }
 
 #[test]
+fn time_to_r_is_a_rational() {
+    let found = errors(
+        "class Thing < ApplicationRecord\n  def go\n    Time.now.to_r.upcase\n  end\nend\n",
+    );
+    assert_eq!(
+        found,
+        [r#"SendDispatchFailed { method: Symbol("upcase"), recv_ty: Class { id: ClassId(Symbol("Rational")), args: Shared([]) } }"#],
+    );
+}
+
+#[test]
 fn a_rationals_digit_count_picks_its_class_like_cruby() {
     for (read, class) in [
         ("round", "Int"),

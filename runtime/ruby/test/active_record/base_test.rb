@@ -1106,6 +1106,26 @@ class BaseTest < Minitest::Test
     assert_equal "Scoped", HashItem.find(item.id).title
   end
 
+  def test_preloaded_relation_create_after_bulk_delete_and_reload
+    target = [HashItem.create!(title: "Old")]
+    relation = ActiveRecord::Relation.new(HashItem).preloaded(target, true)
+    assert_equal 1, relation.delete_all
+    assert_empty relation.to_a
+    created = relation.create(title: "New")
+    assert_same created, target.last
+    assert_equal [created.id], relation.to_a.map(&:id)
+  end
+
+  def test_preloaded_relation_create_after_bulk_update_and_reload
+    target = [HashItem.create!(title: "Scoped")]
+    relation = ActiveRecord::Relation.new(HashItem).where(title: "Scoped").preloaded(target, true)
+    assert_equal 1, relation.update_all(title: "Changed")
+    assert_empty relation.to_a
+    created = relation.create!
+    assert_same created, target.last
+    assert_equal [created.id], relation.to_a.map(&:id)
+  end
+
   def test_relation_create_explicit_attributes_override_scope_attributes
     relation = ActiveRecord::Relation.new(HashItem).where(title: "Scoped")
     assert_equal "Explicit", relation.create(title: "Explicit").title
