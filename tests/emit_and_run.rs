@@ -255,10 +255,18 @@ mod singleton_url_options;
 mod sti_nested_attributes_app;
 #[path = "emit_and_run/sti_nested_attributes.rs"]
 mod sti_nested_attributes;
+#[path = "support/resource_defaults_app.rs"]
+mod resource_defaults_app;
+#[path = "emit_and_run/resource_defaults.rs"]
+mod resource_defaults;
 #[path = "support/nested_through_app.rs"]
 mod nested_through_app;
 #[path = "emit_and_run/nested_through.rs"]
 mod nested_through;
+#[path = "support/inherited_concern_macro_app.rs"]
+mod inherited_concern_macro_app;
+#[path = "emit_and_run/inherited_concern_macro.rs"]
+mod inherited_concern_macro;
 #[path = "support/layout_controller_name_app.rs"]
 mod layout_controller_name_app;
 #[path = "emit_and_run/layout_controller_name.rs"]
