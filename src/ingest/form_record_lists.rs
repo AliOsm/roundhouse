@@ -147,6 +147,17 @@ pub(super) fn specialize(app: &mut App) {
         if assigns || declared {
             continue;
         }
+        // Not a name the partial reads and no render gives it: what answers it now is a helper, which the element would hide.
+        let hides = |n: &Symbol| {
+            variants.iter().any(|&i| reads_bare(&app.views[i].body, n))
+                && !app.views.iter().any(|v| passes_local(v, &partial, n))
+        };
+        if names.iter().any(|n| *n != local && hides(n)) {
+            for &i in variants {
+                report_form_sites(&app.views[i].body, &local);
+            }
+            continue;
+        }
         // Not a name the app already has.
         if (0..shapes.len()).any(|k| existing.contains(&format!("{partial}__rlist{k}"))) {
             continue;
@@ -192,6 +203,25 @@ pub(super) fn specialize(app: &mut App) {
     // Not left behind: no render names an original now, and one kept would share its spans with the copies, so its
     // reported unreachability would take theirs with it.
     app.views.retain(|v| !replaced.contains(v.name.as_str()));
+}
+
+fn reads_bare(e: &Expr, name: &Symbol) -> bool {
+    let mut found = local_read(e).as_ref() == Some(name);
+    e.node
+        .for_each_child(&mut |c| found = found || reads_bare(c, name));
+    found
+}
+
+fn passes_local(view: &View, partial: &str, name: &Symbol) -> bool {
+    fn walk(e: &Expr, dir: &str, partial: &str, name: &Symbol) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "render"
+            && render_target(args, dir).is_some_and(|(target, entries)| target == partial && local_entry(entries, name).is_some()));
+        e.node
+            .for_each_child(&mut |c| found = found || walk(c, dir, partial, name));
+        found
+    }
+    let dir = view.name.as_str().rsplit_once('/').map_or("", |(d, _)| d);
+    walk(&view.body, dir, partial, name)
 }
 
 fn report_form_sites(e: &Expr, local: &Symbol) {
@@ -301,6 +331,11 @@ pub(super) fn names_partial(args: &[Expr], dir: &str, partial: &str) -> bool {
         }
         e.node.for_each_child(&mut |c| pieces(c, out));
     }
+    let leaf = partial
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('_');
     let mut targets: Vec<&Expr> = Vec::new();
     if let Some(first) = args.first() {
         match &*first.node {
@@ -312,20 +347,23 @@ pub(super) fn names_partial(args: &[Expr], dir: &str, partial: &str) -> bool {
                     }
                 }
             }
-            // An object that renders itself (`render Button.new(id: "list-form")`): its arguments name no partial.
+            // Not its arguments (`render Button.new(id: "list-form")`): the class names the partial, if it has one.
             ExprNode::Send {
-                recv: Some(_),
+                recv: Some(class),
                 method,
                 ..
-            } if method.as_str() == "new" => {}
+            } if method.as_str() == "new" => {
+                if let ExprNode::Const { path } = &*class.node
+                    && path
+                        .last()
+                        .is_some_and(|name| crate::naming::snake_case(name.as_str()) == leaf)
+                {
+                    return true;
+                }
+            }
             _ => targets.push(first),
         }
     }
-    let leaf = partial
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .trim_start_matches('_');
     // The partial as a render spells it (`articles/list_form`), for a computed name's fixed prefix to match.
     let spelled = match partial.rsplit_once("/_") {
         Some((d, b)) => format!("{d}/{b}"),
@@ -442,19 +480,31 @@ fn hold_elements(e: &mut Expr, local: &Symbol, k: &mut usize) {
     }
     let mut held = held_elements(e, local, k);
     if held.is_empty() {
-        e.node.for_each_child_mut(&mut |c| hold_elements(c, local, k));
+        e.node
+            .for_each_child_mut(&mut |c| hold_elements(c, local, k));
         return;
     }
     let span = e.span;
-    held.push(std::mem::replace(e, Expr::new(span, ExprNode::Seq { exprs: vec![] })));
+    held.push(std::mem::replace(
+        e,
+        Expr::new(span, ExprNode::Seq { exprs: vec![] }),
+    ));
     *e = Expr::new(span, ExprNode::Seq { exprs: held });
 }
 
 /// The assignments of the elements of the list `e` assigns `local`, which now names them.
 fn held_elements(e: &mut Expr, local: &Symbol, k: &mut usize) -> Vec<Expr> {
     let span = e.span;
-    let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } = &mut *e.node else { return vec![] };
-    let ExprNode::Array { elements, .. } = &mut *value.node else { return vec![] };
+    let ExprNode::Assign {
+        target: crate::expr::LValue::Var { name, .. },
+        value,
+    } = &mut *e.node
+    else {
+        return vec![];
+    };
+    let ExprNode::Array { elements, .. } = &mut *value.node else {
+        return vec![];
+    };
     if name != local || !elements.iter().any(called) {
         return vec![];
     }
@@ -463,13 +513,31 @@ fn held_elements(e: &mut Expr, local: &Symbol, k: &mut usize) -> Vec<Expr> {
 
 /// A local for each element that is no literal, in their order, and the list naming those locals.
 fn hold(elements: &mut [Expr], of: &str, span: crate::span::Span, k: &mut usize) -> Vec<Expr> {
-    let held = elements.iter_mut().filter(|e| !matches!(&*e.node, ExprNode::Lit { .. })).map(|element| {
-        *k += 1;
-        let name = Symbol::from(format!("{HELD_ELEMENT}{of}_{k}"));
-        let read = Expr::new(element.span, ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
-        let value = std::mem::replace(element, read);
-        Expr::new(span, ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name }, value })
-    });
+    let held = elements
+        .iter_mut()
+        .filter(|e| !matches!(&*e.node, ExprNode::Lit { .. }))
+        .map(|element| {
+            *k += 1;
+            let name = Symbol::from(format!("{HELD_ELEMENT}{of}_{k}"));
+            let read = Expr::new(
+                element.span,
+                ExprNode::Var {
+                    id: crate::ident::VarId(0),
+                    name: name.clone(),
+                },
+            );
+            let value = std::mem::replace(element, read);
+            Expr::new(
+                span,
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Var {
+                        id: crate::ident::VarId(0),
+                        name,
+                    },
+                    value,
+                },
+            )
+        });
     held.collect()
 }
 
@@ -477,12 +545,24 @@ fn hold(elements: &mut [Expr], of: &str, span: crate::span::Span, k: &mut usize)
 fn hold_form_lists(e: &mut Expr, k: &mut usize) {
     fn ahead(stmt: &mut Expr, k: &mut usize) -> Vec<Expr> {
         let span = stmt.span;
-        let Some(ExprNode::Send { method, args, .. }) = output_form(stmt).map(|form| &mut *form.node) else { return vec![] };
+        let Some(ExprNode::Send { method, args, .. }) =
+            output_form(stmt).map(|form| &mut *form.node)
+        else {
+            return vec![];
+        };
         let form_with = method.as_str() == "form_with";
-        let Some(ExprNode::Array { elements, .. }) = form_model_mut(args, form_with).map(|model| &mut *model.node) else { return vec![] };
+        let Some(ExprNode::Array { elements, .. }) =
+            form_model_mut(args, form_with).map(|model| &mut *model.node)
+        else {
+            return vec![];
+        };
         // Not for the record alone, `[@article, Comment.new]`: the form binds that one itself.
         let parents = elements.len().saturating_sub(1).max(1);
-        if elements[..parents.min(elements.len())].iter().any(called) { hold(elements, "form", span, k) } else { vec![] }
+        if elements[..parents.min(elements.len())].iter().any(called) {
+            hold(elements, "form", span, k)
+        } else {
+            vec![]
+        }
     }
     if let ExprNode::Seq { exprs } = &mut *e.node {
         for mut stmt in std::mem::take(exprs) {
@@ -497,7 +577,10 @@ fn hold_form_lists(e: &mut Expr, k: &mut usize) {
         if !held.is_empty() {
             let span = e.span;
             hold_form_lists(e, k);
-            held.push(std::mem::replace(e, Expr::new(span, ExprNode::Seq { exprs: vec![] })));
+            held.push(std::mem::replace(
+                e,
+                Expr::new(span, ExprNode::Seq { exprs: vec![] }),
+            ));
             *e = Expr::new(span, ExprNode::Seq { exprs: held });
             return;
         }
@@ -512,8 +595,16 @@ fn output_form(e: &mut Expr) -> Option<&mut Expr> {
         return Some(e);
     }
     match &mut *e.node {
-        ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } if name.as_str() == "_buf" => output_form(value),
-        ExprNode::Send { recv: Some(recv), method, args, .. } => match method.as_str() {
+        ExprNode::Assign {
+            target: crate::expr::LValue::Var { name, .. },
+            value,
+        } if name.as_str() == "_buf" => output_form(value),
+        ExprNode::Send {
+            recv: Some(recv),
+            method,
+            args,
+            ..
+        } => match method.as_str() {
             "+" => args.first_mut().and_then(output_form),
             "to_s" if args.is_empty() => output_form(recv),
             _ => None,
@@ -529,7 +620,14 @@ pub(crate) fn held(e: &Expr) -> bool {
 
 /// `@card.loan`: a call on something.
 fn called(e: &Expr) -> bool {
-    matches!(&*e.node, ExprNode::Send { recv: Some(_), block: None, .. })
+    matches!(
+        &*e.node,
+        ExprNode::Send {
+            recv: Some(_),
+            block: None,
+            ..
+        }
+    )
 }
 
 /// A list's elements, or the record itself when the render passed it bare.
@@ -885,7 +983,10 @@ pub(super) fn specialize_view_locals(app: &mut App) {
         form_list_locals(&view.body, &mut used);
         let mut k = 0;
         hold_form_lists(&mut view.body, &mut k);
-        for local in used.iter().filter(|local| matches!(lists.get(*local), Some(Some(_)))) {
+        for local in used
+            .iter()
+            .filter(|local| matches!(lists.get(*local), Some(Some(_))))
+        {
             hold_elements(&mut view.body, local, &mut k);
         }
         lists.clear();
@@ -978,7 +1079,20 @@ fn list_assignments(
         } => {
             let entry = out.entry(name.clone()).or_insert_with(|| Some(Vec::new()));
             match (&*value.node, in_block, entry.as_mut()) {
-                (ExprNode::Array { elements, .. }, false, Some(lists)) if shape_of(value).is_some() || elements.iter().any(called) && elements.iter().all(|e| called(e) || matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { .. } } | ExprNode::Ivar { .. }) || local_read(e).is_some()) => {
+                (ExprNode::Array { elements, .. }, false, Some(lists))
+                    if shape_of(value).is_some()
+                        || elements.iter().any(called)
+                            && elements.iter().all(|e| {
+                                called(e)
+                                    || matches!(
+                                        &*e.node,
+                                        ExprNode::Lit {
+                                            value: Literal::Sym { .. }
+                                        } | ExprNode::Ivar { .. }
+                                    )
+                                    || local_read(e).is_some()
+                            }) =>
+                {
                     lists.push(value.clone())
                 }
                 _ => *entry = None,
@@ -1132,7 +1246,13 @@ fn only_element(list: &Expr) -> Option<&Expr> {
     match &*list.node {
         ExprNode::Array { elements, .. } => match elements.as_slice() {
             // Not a held one: the form lowering reads its model from the list.
-            [one] if !matches!(&*one.node, ExprNode::Lit { .. } | ExprNode::Splat { .. }) && !called(one) && !held(one) => Some(one),
+            [one]
+                if !matches!(&*one.node, ExprNode::Lit { .. } | ExprNode::Splat { .. })
+                    && !called(one)
+                    && !held(one) =>
+            {
+                Some(one)
+            }
             _ => None,
         },
         _ => None,
@@ -1140,7 +1260,12 @@ fn only_element(list: &Expr) -> Option<&Expr> {
 }
 
 fn unwrap_lists_of_one(e: &mut Expr) {
-    if let ExprNode::Send { recv: None, method, args, .. } = &mut *e.node
+    if let ExprNode::Send {
+        recv: None,
+        method,
+        args,
+        ..
+    } = &mut *e.node
         && matches!(method.as_str(), "form_with" | "form_for")
     {
         let form_with = method.as_str() == "form_with";
