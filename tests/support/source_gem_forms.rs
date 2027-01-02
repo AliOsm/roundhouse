@@ -41,10 +41,25 @@ pub fn app() -> Option<emit_and_run::Overlay> {
         .iter()
         .map(|(name, version, needs)| format!("    {name} ({version})\n") + &needs.iter().map(|need| format!("      {need}\n")).collect::<String>())
         .collect();
+    // Not beside the fixture's own entry for one of them: it locks whichever public_suffix was current.
+    let mut replaced = false;
+    let kept: String = std::fs::read_to_string(fixture.join("Gemfile.lock"))
+        .unwrap()
+        .lines()
+        .filter(|line| {
+            if !line.starts_with("      ") {
+                replaced = GEMS.iter().any(|(name, ..)| line.starts_with(&format!("    {name} (")));
+            }
+            !replaced
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let lock = kept
+        .replacen("\n\nPLATFORMS", &format!("\n{specs}\nPLATFORMS"), 1)
+        .replacen("DEPENDENCIES\n", &format!("DEPENDENCIES\n{}", listed(&|name| format!("  {name}\n"))), 1);
     let mut overlay = emit_and_run::real_blog()
         .write("Gemfile", &gemfile)
-        .edit("Gemfile.lock", "\n\nPLATFORMS", &format!("\n{specs}\nPLATFORMS"))
-        .edit("Gemfile.lock", "DEPENDENCIES\n", &format!("DEPENDENCIES\n{}", listed(&|name| format!("  {name}\n"))))
+        .write("Gemfile.lock", &lock)
         .write(".bundle/config", "---\nBUNDLE_PATH: \"vendor/bundle\"\n");
     for (name, _, forms, _) in FORMS {
         overlay = overlay.write(&format!("app/models/{name}_forms.rb"), forms);
