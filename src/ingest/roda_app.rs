@@ -143,6 +143,7 @@ pub fn ingest_roda_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestR
         shares_attributes_with_clones: false,
         imported_by_gem: false,
         commit_callbacks_reversed: false,
+        runs_after_initialize: false,
         suppressed_broadcasts: Vec::new(),
         singleton_coders: Vec::new(),
         sti_subclass_names: Vec::new(),

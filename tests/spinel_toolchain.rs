@@ -2606,3 +2606,7 @@ mod forwarded_anonymous_rest;
 mod data_factory_qualified_regex_app;
 #[path = "spinel_toolchain/data_factory_qualified_regex.rs"]
 mod data_factory_qualified_regex;
+#[path = "support/controller_data_factory.rs"]
+mod controller_data_factory_contract;
+#[path = "spinel_toolchain/controller_data_factory.rs"]
+mod controller_data_factory;

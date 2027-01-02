@@ -759,6 +759,7 @@ fn ingest_registered_model(
         shares_attributes_with_clones: false,
         imported_by_gem: false,
         commit_callbacks_reversed: false,
+        runs_after_initialize: false,
         suppressed_broadcasts: Vec::new(),
         singleton_coders: Vec::new(),
         span: Span {
@@ -972,11 +973,7 @@ pub(super) fn read_body_form(
             .methods
             .into_iter()
             .map(method)
-            .chain(singleton.class_body.into_iter().map(|mut expr| {
-                // Its constants live on the singleton class, where the Ruby trees read them (`expr::SINGLETON_BODY`).
-                if let ExprNode::Assign { target: crate::expr::LValue::Const { .. }, value } = &mut *expr.node {
-                    value.decisions |= crate::expr::SINGLETON_BODY;
-                }
+            .chain(singleton.class_body.into_iter().map(|expr| {
                 ModelBodyItem::Unknown { expr, leading_comments: Vec::new(), leading_blank_line: false }
             }))
             .collect()

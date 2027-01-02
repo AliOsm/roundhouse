@@ -58,6 +58,35 @@ pub(crate) fn app() -> emit_and_run::Overlay {
     bucket.object(key).delete
   end
 
+  def drop_many(objects)
+    res = @resource.client.delete_objects(bucket: "b", delete: { objects: objects })
+    [
+      res.deleted.map { |d| [d.key, d.version_id, d.delete_marker, d.delete_marker_version_id] },
+      res.errors.map { |e| [e.key, e.version_id, e.code, e.message] }
+    ]
+  end
+
+  def drop_quiet(objects)
+    res = @resource.client.delete_objects(bucket: "b", delete: { objects: objects, quiet: true })
+    [res.deleted.length, res.errors.map { |e| [e.key, e.version_id, e.code, e.message] }]
+  end
+
+  def drop_in_bucket(bucket_name, objects)
+    @resource.client.delete_objects(bucket: bucket_name, delete: { objects: objects })
+    "ok"
+  rescue Aws::S3::Errors::NoSuchBucket => e
+    e.code
+  end
+
+  def drop_raw(options)
+    @resource.client.delete_objects(options)
+    ["ok", ""]
+  rescue ArgumentError => e
+    ["ArgumentError", e.message]
+  rescue NotImplementedError => e
+    ["NotImplementedError", e.message]
+  end
+
   def upload_link(key)
     bucket.object(key).presigned_url(:put, content_disposition: "inline", acl: "private")
   end
@@ -85,6 +114,7 @@ server = TCPServer.new("127.0.0.1", 0)
 port = server.addr[1]
 kept = {}
 kinds = {}
+delete_md5s = []
 Thread.new do
   while true
     client = server.accept
@@ -102,6 +132,53 @@ Thread.new do
     if query.to_s.include?("list-type=2")
       listed = kept.keys.sort.select { |key| key.start_with?("/b/c/") }.map { |key| "<Contents><Key>#{key.delete_prefix("/b/")}</Key><Size>1</Size><LastModified>2026-01-02T03:04:05.000Z</LastModified></Contents>" }
       answer = "<ListBucketResult><IsTruncated>false</IsTruncated>#{listed.join}</ListBucketResult>"
+    elsif verb == "POST" && query == "delete"
+      delete_md5s << headers["content-md5"].to_s
+      if !headers["authorization"].to_s.start_with?("AWS4-HMAC-SHA256 Credential=AK/")
+        status = "403"
+        answer = "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>"
+      elsif headers["content-type"].to_s != "application/xml"
+        status = "400"
+        answer = "<Error><Code>InvalidRequest</Code><Message>bad content type</Message></Error>"
+      elsif (!headers.key?("content-md5") && !headers.key?("x-amz-checksum-crc32")) || (headers.key?("content-md5") && headers["content-md5"] != Digest::MD5.base64digest(body))
+        # Real aws-sdk-s3 1.250 defaults to x-amz-checksum-crc32; this runtime sends Content-MD5.
+        status = "400"
+        answer = "<Error><Code>BadDigest</Code><Message>bad digest</Message></Error>"
+      elsif path == "/missing"
+        status = "404"
+        answer = "<Error><Code>NoSuchBucket</Code><Message>no bucket</Message></Error>"
+      else
+        quiet = body.include?("<Quiet>true</Quiet>")
+        deleted_xml = []
+        error_xml = []
+        body.scan(%r{<Object>.*?</Object>}m).each do |one|
+          one = one.to_s
+          key = Aws::S3::Client.tag(one, "Key")
+          ver = Aws::S3::Client.tag(one, "VersionId")
+          escaped_key = Aws::S3::Client.escape_xml(key)
+          escaped_ver = ver == "" ? "" : "<VersionId>#{Aws::S3::Client.escape_xml(ver)}</VersionId>"
+          if key == "locked/1"
+            error_xml << "<Error><Key>#{escaped_key}</Key>#{escaped_ver}<Code>AccessDenied</Code><Message>denied</Message></Error>"
+          else
+            kept.delete("#{path}/#{Aws::S3::Signer.escape_path(key)}")
+            unless quiet
+              marker = if ver == "v-false"
+                         "<DeleteMarker>false</DeleteMarker>"
+                       elsif ver != ""
+                         "<DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>dm-#{Aws::S3::Client.escape_xml(ver)}</DeleteMarkerVersionId>"
+                       else
+                         ""
+                       end
+              deleted_xml << "<Deleted><Key>#{escaped_key}</Key>#{escaped_ver}#{marker}</Deleted>"
+            end
+          end
+        end
+        if quiet && error_xml.empty?
+          answer = "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>"
+        else
+          answer = "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">#{deleted_xml.join}#{error_xml.join}</DeleteResult>"
+        end
+      end
     elsif verb == "PUT"
       from = headers["x-amz-copy-source"]
       kept[path.to_s] = from.nil? ? body : kept["/" + from].to_s
@@ -145,4 +222,55 @@ check "its URL", plain, "http://127.0.0.1:#{port}/b/dir/a%20b.txt"
 check "a signed one", [signed.start_with?(plain + "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AK%2F"), signed.include?("&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature=")], [true, true]
 sent = store.upload_link("k")
 check "an upload's: what S3 names in the query, the rest signed", [sent.include?("?x-amz-acl=private&X-Amz-Algorithm="), sent.include?("&X-Amz-SignedHeaders=content-disposition%3Bhost&")], [true, true]
+check "xml escape and unescape", [Aws::S3::Client.escape_xml("a&b<c>\"'\r"), Aws::S3::Client.unescape("a&amp;b&lt;c&gt;&quot;&apos;&#xD;")], ["a&amp;b&lt;c&gt;&quot;&apos;&#xD;", "a&b<c>\"'\r"]
+special = "d/a&b<1>\"'.txt"
+store.put(special, "xml")
+store.put("d/false", "f")
+store.put("d/two", "two")
+store.put("locked/1", "keep")
+check "batch delete with special key, versions and partial error",
+  store.drop_many([{ key: special, version_id: "v1" }, { key: "d/false", version_id: "v-false" }, { key: "d/two" }, { key: "locked/1" }]),
+  [
+    [[special, "v1", true, "dm-v1"], ["d/false", "v-false", false, nil], ["d/two", nil, nil, nil]],
+    [["locked/1", nil, "AccessDenied", "denied"]]
+  ]
+check "batch deleted keys gone, locked kept", [store.there?(special), store.there?("d/false"), store.there?("d/two"), store.there?("locked/1")], [false, false, false, true]
+store.put("d/three", "three")
+check "quiet batch delete with partial error", store.drop_quiet([{ key: "d/three" }, { key: "locked/1", version_id: "v9" }]), [0, [["locked/1", "v9", "AccessDenied", "denied"]]]
+check "quiet deleted key gone", store.there?("d/three"), false
+store.put("d/four", "four")
+check "quiet batch delete self-closing DeleteResult", store.drop_quiet([{ key: "d/four" }]), [0, []]
+check "self-closing deleted key gone", store.there?("d/four"), false
+store.put("d/five", "five")
+check "explicit quiet false", store.drop_raw({ bucket: "b", delete: { objects: [{ key: "d/five" }], quiet: false } }), ["ok", ""]
+check "explicit quiet false deleted", store.there?("d/five"), false
+check "batch delete missing bucket error", store.drop_in_bucket("missing", [{ key: "x" }]), "NoSuchBucket"
+check "batch delete sent Content-MD5", [delete_md5s.length, delete_md5s.all? { |v| v != "" }], [5, true]
+check "batch delete validation errors", [
+  store.drop_raw({ bucket: "b" }),
+  store.drop_raw({ bucket: "  ", delete: { objects: [{ key: "a" }] } }),
+  store.drop_raw({ bucket: "b", delete: "nope" }),
+  store.drop_raw({ bucket: "b", delete: {} }),
+  store.drop_raw({ bucket: "b", delete: { objects: "nope" } }),
+  store.drop_raw({ bucket: "b", delete: { objects: [{ key: "a" }, "bad"] } }),
+  store.drop_raw({ bucket: "b", delete: { objects: [{ key: "a" }, {}] } }),
+  store.drop_raw({ bucket: "b", delete: { objects: [{ key: "" }] } }),
+  store.drop_raw({ bucket: "b", delete: { objects: [{ key: "a" }], quiet: "yes" } }),
+  store.drop_raw({ bucket: "b", delete: { objects: [{ key: "a" }] }, mfa: "123" }),
+  store.drop_raw({ bucket: "b", delete: { objects: [{ key: "a" }], extra: 1 } }),
+  store.drop_raw({ bucket: "b", delete: { objects: [{ key: "a", etag: "\"x\"" }] } })
+], [
+  ["ArgumentError", "missing required parameter params[:delete]"],
+  ["ArgumentError", ":bucket must not be blank"],
+  ["ArgumentError", "expected params[:delete] to be a Hash, got String"],
+  ["ArgumentError", "missing required parameter params[:delete][:objects]"],
+  ["ArgumentError", "expected params[:delete][:objects] to be an Array, got String"],
+  ["ArgumentError", "expected params[:delete][:objects][1] to be a Hash, got String"],
+  ["ArgumentError", "missing required parameter params[:delete][:objects][1][:key]"],
+  ["ArgumentError", ":key must not be blank"],
+  ["ArgumentError", "expected params[:delete][:quiet] to be a Boolean, got String"],
+  ["NotImplementedError", "aws-sdk-s3's `delete_objects` with `mfa:` is not modeled"],
+  ["NotImplementedError", "aws-sdk-s3's `delete_objects (delete:)` with `extra:` is not modeled"],
+  ["NotImplementedError", "aws-sdk-s3's `delete_objects (delete: objects:)` with `etag:` is not modeled"]
+]
 "##;

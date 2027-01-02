@@ -936,9 +936,13 @@ end
     assert_eq!(app.test_modules[0].inner_classes.len(), 1);
     let analyzer = Analyzer::new(&app);
     assert!(analyzer.class_registry().contains_key(&ClassId(Symbol::from("FactoryModel::Result"))));
+    assert!(
+        analyzer
+            .class_registry()
+            .contains_key(&ClassId(Symbol::from("FactoryOwnerController::Result")))
+    );
     for name in [
         "FactoryModel::Qualified",
-        "FactoryOwnerController::Result",
         "FactoryOwnerController::Qualified",
         "FactoryTest::Result",
         "FactoryCompanion::Result",
@@ -952,8 +956,13 @@ end
     }
     roundhouse::session::analyze_and_lower(&mut app);
     let diagnostics = roundhouse::analyze::diagnose(&app);
+    assert!(
+        !diagnostics.iter().any(|diagnostic| diagnostic.severity
+            == roundhouse::diagnostic::Severity::Error
+            && diagnostic.message.contains("FactoryOwnerController::Result")),
+        "{diagnostics:?}"
+    );
     for name in [
-        "FactoryOwnerController::Result",
         "FactoryTest::Result",
         "FactoryCompanion::Result",
     ] {

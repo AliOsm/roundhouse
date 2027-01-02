@@ -388,7 +388,7 @@ fn own_read_inputs(e: &mut crate::expr::Expr, borrowed: &[crate::Symbol]) {
         clone_read_value(value);
     }
     if let N::Send { recv, method, args, .. } = &mut *e.node {
-        if let Some(r) = recv && method.as_str() == "each"
+        if let Some(r) = recv && matches!(method.as_str(), "each" | "merge")
             && matches!(&*r.node, N::Ivar { .. })
             && matches!(r.ty.as_ref(), Some(Ty::Hash { .. }))
         {
@@ -425,6 +425,12 @@ pub fn emit_hash_relation_library() -> Result<String, String> {
 /// write hooks described in `examples/standalone_relation/README.md`.
 pub fn emit_write_relation_library() -> Result<String, String> {
     emit_prepared_relation(crate::lower::shared_relation::prepare_write()?)
+}
+
+/// Compile collection reads and, when requested, scoped creation.
+/// The descriptor host supplies association loading and persistence.
+pub fn emit_collection_relation_library(create: bool) -> Result<String, String> {
+    emit_prepared_relation(crate::lower::shared_relation::prepare_collections(create)?)
 }
 
 pub(crate) fn emit_prepared_relation(mut relation: crate::dialect::LibraryClass) -> Result<String, String> {
