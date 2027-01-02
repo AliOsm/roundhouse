@@ -2690,6 +2690,13 @@ fn synth_attr_writer(owner: &ClassId, col: &Column, model: &Model, raw_inputs: b
     }
 }
 
+/// Whether the column's writer stores what it is given, converting nothing.
+fn stores_as_given(owner: &ClassId, col: &Column, model: &Model) -> bool {
+    !ColumnSlot::classify(col, model).is_temporal()
+        && matches!(&*synth_attr_writer(owner, col, model, true).body.node,
+            ExprNode::Assign { value, .. } if matches!(&*value.node, ExprNode::Var { .. }))
+}
+
 /// Internal enum hydration accepts the typed DB slot without assignment
 /// validation. This is a method, not an additional public attribute/field.
 fn synth_enum_storage_writer(owner: &ClassId, col: &Column) -> MethodDef {
@@ -4828,14 +4835,15 @@ fn synth_initialize(
         close_run(&mut stmts, start);
     }
     // After the columns' own statements, which may write one not given, and before what `in_turn` assigns.
-    for &col in &late {
+    for col in late {
         let loaded = with_ty(bool_send(var_ref(attrs.clone()), "equal?", hydrate_attrs_const()), Ty::Bool);
         let given = with_ty(bool_send(var_ref(attrs.clone()), "key?", lit_sym(col.name.clone())), Ty::Bool);
         let or = |left: Expr, right: Expr| {
             with_ty(Expr::new(Span::synthetic(), ExprNode::BoolOp { op: BoolOpKind::Or, surface: BoolOpSurface::Symbol, left, right }), Ty::Bool)
         };
         // `new(room: nil)` gives the key too, which the statement for the association below skips.
-        let given = model.associations().chain(inherited.iter())
+        // Not an inherited polymorphic one, whose writer takes the flag down.
+        let given = model.associations().chain(inherited.iter().filter(|assoc| !matches!(assoc, Association::BelongsTo { polymorphic: true, .. })))
             .filter(|assoc| belongs_to_writes(assoc, &col.name))
             .map(|assoc| with_ty(bool_send(var_ref(attrs.clone()), "key?", lit_sym(assoc.name().clone())), Ty::Bool))
             .fold(or(loaded, given), or);
@@ -4932,12 +4940,19 @@ fn synth_initialize(
     let source = if in_turn { given.clone() } else { attrs.clone() };
     // A parent's, which `_assign_mass_attribute` does not know where the model has no writer of its own for it.
     let mut apart: Vec<(Symbol, Expr)> = Vec::new();
-    // A polymorphic one through the writer that class has for it, as the model's own above; a nil too, which takes the key and
-    // the type off.
+    // A polymorphic one, and one with a writer of the app's, through the writer that class has for it, as the model's own
+    // above; a nil too, which takes the key and the type off. `by_app` is the latter, but not for a key which its own writer
+    // converts: the association's stores the record's as it is.
+    let by_app = |name: &Symbol, key: &Symbol| {
+        in_turn
+            && super::has_writer_elsewhere(&model.name, Some(name))
+            && table.columns.iter().any(|c| c.name == *key && stores_as_given(owner, c, model))
+    };
     for assoc in inherited {
-        let Association::BelongsTo { name, polymorphic: true, polymorphic_targets, .. } = assoc else { continue };
+        let Association::BelongsTo { name, foreign_key, polymorphic, polymorphic_targets, .. } = assoc else { continue };
         let writer = Symbol::from(format!("{}=", name.as_str()));
-        if polymorphic_targets.is_empty() || (in_turn && super::associations::model_defines_instance_method(model, &writer)) {
+        let by_writer = if *polymorphic { !polymorphic_targets.is_empty() } else { by_app(name, foreign_key) };
+        if !by_writer || (in_turn && super::associations::model_defines_instance_method(model, &writer)) {
             continue;
         }
         let value = Expr::new(
@@ -4949,11 +4964,7 @@ fn synth_initialize(
             ExprNode::Send { recv: Some(self_ref()), method: writer, args: vec![value], block: None, parenthesized: false },
         );
         if in_turn {
-            // That writer does not know of a default of this model's that waits for the first read.
-            let mut body: Vec<Expr> =
-                late.iter().filter(|col| belongs_to_writes(assoc, &col.name)).map(|col| super::late_defaults::set_flag(&col.name, false)).collect();
-            body.push(assign);
-            apart.push((name.clone(), seq(body)));
+            apart.push((name.clone(), assign));
         } else {
             let given = with_ty(bool_send(var_ref(source.clone()), "key?", lit_sym(name.clone())), Ty::Bool);
             stmts.push(Expr::new(Span::synthetic(), ExprNode::If { cond: given, then_branch: assign, else_branch: nil_lit() }));
@@ -5004,7 +5015,7 @@ fn synth_initialize(
             );
             if !in_turn {
                 stmts.push(guard_unless_nil(lookup, fk_assign));
-            } else if !super::associations::model_defines_instance_method(model, &Symbol::from(format!("{}=", name.as_str()))) {
+            } else if !by_app(name, foreign_key) && !super::associations::model_defines_instance_method(model, &Symbol::from(format!("{}=", name.as_str()))) {
                 // Rails takes the association off for a nil. Not through a writer of the app's for a key that may not be nil:
                 // Rails does not call it, and it may not take a nil.
                 let takes_nil = !(app_defines_writer(model, foreign_key) || super::has_writer_elsewhere(&model.name, Some(foreign_key)))

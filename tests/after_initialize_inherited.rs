@@ -227,6 +227,29 @@ const COUPON: &str = "class Coupon < Linked
 end
 ";
 
+// The same with the associations' writers in a class between; one reads the key.
+const SIGNED: &str = "class Signed < Linked
+  self.abstract_class = true
+
+  def owner=(value)
+    self.account = \"was #{owner_id}\"
+    super
+  end
+
+  def user=(value)
+    self.name = value.name if value
+    super
+  end
+end
+";
+
+const TICKET: &str = "class Ticket < Signed
+  self.table_name = \"gifts\"
+  attribute :owner_id, default: -> { User.none.count + 50 }
+  after_initialize { self.name ||= \"ticket\" }
+end
+";
+
 // Has an association of the name of a column of `Gift`'s.
 const VISIT: &str = "class Visit < ApplicationRecord
   self.table_name = \"tags\"
@@ -469,6 +492,22 @@ const CONTROLLER: &str = r##"class NotesController < ApplicationController
     render plain: [coupon.user_id == user.id, coupon.account, other.user_id, Coupon.new.user_id, owned.owner_id == user.id].inspect
   end
 
+  def ticket_created
+    user = User.create!(name: "A")
+    ticket = Ticket.find(Ticket.create!(owner: user, user: user).id)
+    coupon = Coupon.new(user: nil)
+    coupon.owner = user
+    coupon.save!
+    render plain: [ticket.account, ticket.name, ticket.owner_id == user.id, Coupon.find(coupon.id).owner_id == user.id].inspect
+  end
+
+  def ticket_found_or_created
+    user = User.create!(name: "A")
+    ticket = Ticket.find_or_create_by(user: user)
+    same = Ticket.find_or_create_by(user: user)
+    render plain: [ticket.name, ticket.user_id == user.id, ticket.id == same.id].inspect
+  end
+
   def gift_first_of_accounts
     accounts = ["a", "b"]
     gift = Gift.where(account: accounts).first_or_initialize
@@ -611,6 +650,8 @@ const ANSWERS: &[(&str, &str, &str)] = &[
     ("holder_found_or_created", "", r#"[true, "W", true]"#),
     ("member_of_owner", "", r#"["User", true, true, nil, nil]"#),
     ("coupon_created", "", r#"[true, "A", nil, 40, true]"#),
+    ("ticket_created", "", r#"["was 50", "A", true, true]"#),
+    ("ticket_found_or_created", "", r#"["A", true, true]"#),
     ("gift_first_of_accounts", "", r#"app [7, 8, "Item", 9, nil] "#),
     ("visit_first_or_new", "", "app U "),
     ("tag_built", "tag[name]=abc", r#"["abc", "ABC", "app "]"#),
@@ -648,6 +689,8 @@ fn app(verb: &str) -> emit_and_run::Overlay {
         .write("app/models/concerns/keyed.rb", KEYED)
         .write("app/models/prize.rb", PRIZE)
         .write("app/models/coupon.rb", COUPON)
+        .write("app/models/signed.rb", SIGNED)
+        .write("app/models/ticket.rb", TICKET)
         .write("app/models/visit.rb", VISIT)
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  skip_forgery_protection\nend\n")
         .write("app/controllers/notes_controller.rb", CONTROLLER)
@@ -760,22 +803,27 @@ end
 
 /// The association writes its encrypted key in plain text, the key's own writer encrypts it. A model's own association
 /// compares what the key's reader answers for both, an inherited one compares nothing and decrypts nothing.
+/// One whose writer is the app's still has its key converted, an enum's too.
 #[test]
 fn an_encrypted_key_is_written_after_its_association() {
     let key = "k".repeat(32);
     let key = key.as_str();
     emit_and_run::empty_app()
-        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table :teams do |t|\n    t.string :slug\n  end\n  create_table :members do |t|\n    t.string :team_key\n  end\nend\n")
+        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table :teams, id: :string do |t|\n    t.string :slug\n  end\n  create_table :members do |t|\n    t.string :team_key\n  end\nend\n")
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
         .write("app/models/team.rb", "class Team < ApplicationRecord\nend\n")
         .write("app/models/member.rb", "class Member < ApplicationRecord\n  belongs_to :team, foreign_key: :team_key, primary_key: :slug, optional: true\n  encrypts :team_key, support_unencrypted_data: true\nend\n")
         .write("app/models/linked.rb", "class Linked < ApplicationRecord\n  self.abstract_class = true\n  belongs_to :team, foreign_key: :team_key, primary_key: :slug, optional: true\nend\n")
         .write("app/models/guest.rb", "class Guest < Linked\n  self.table_name = \"members\"\n  encrypts :team_key\nend\n")
+        .write("app/models/signed.rb", "class Signed < Joined\n  self.abstract_class = true\n\n  def team=(value)\n    super\n  end\nend\n")
+        .write("app/models/joined.rb", "class Joined < ApplicationRecord\n  self.abstract_class = true\n  belongs_to :team, foreign_key: :team_key, optional: true\nend\n")
+        .write("app/models/pass.rb", "class Pass < Signed\n  self.table_name = \"members\"\n  encrypts :team_key\nend\n")
+        .write("app/models/badge.rb", "class Badge < Signed\n  self.table_name = \"members\"\n  enum :team_key, { t1: \"first\" }\nend\n")
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
         .run_ruby_env(
             r#"Schema.statements.each { |sql| Db.exec(sql) }
-team = Team.create!(slug: "s1")
+team = Team.create!(id: "t1", slug: "s1")
 member = Member.new(team: team)
 member.team_key = "s1"
 raise "the key it has" unless member.team.equal?(team)
@@ -784,7 +832,11 @@ raise "no key" unless member.team.nil?
 guest = Guest.new
 guest.team = team
 guest.team_key = "s2"
-raise "another key" unless guest.team_key == "s2""#,
+raise "another key" unless guest.team_key == "s2"
+pass = Pass.create!(team: team)
+raise "encrypted" unless Pass.find(pass.id).team_key == "t1"
+badge = Badge.create!(team: team)
+raise "enum" unless Badge.find(badge.id).team_key == "t1""#,
             &[
                 ("ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY", key),
                 ("ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY", key),
@@ -849,6 +901,8 @@ got = answer(:holder_found_or_created, {})
 raise "holder_found_or_created #{got}" unless got == %q([true, "W", true])
 got = answer(:coupon_created, {})
 raise "coupon_created #{got}" unless got == %q([true, "A", nil, 40, true])
+got = answer(:ticket_created, {})
+raise "ticket_created #{got}" unless got == %q(["was 50", "A", true, true])
 puts "inherited"
 "##,
         )
