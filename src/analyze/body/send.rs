@@ -3747,7 +3747,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 // The same of a class's own `self`, which is the subclass the call runs on (`self.shelved_options`, which a macro
                 // gives each model that calls it, read by a class method of `ApplicationRecord`).
-                if !instance_receiver && IMPLICIT_SELF.with(|f| f.get()) && method_missing_ty.is_none() && !kernel_class_side && !class_dynamic_finder && !unknown_named_ancestor {
+                if !instance_receiver && !super::class_side_miss::every_class_answers(method) && IMPLICIT_SELF.with(|f| f.get()) && method_missing_ty.is_none() && !kernel_class_side && !class_dynamic_finder && !unknown_named_ancestor {
                     let classes = self.classes();
                     let below = self.strict_descendants(id);
                     let mut answers = below.iter().filter_map(|sub| {

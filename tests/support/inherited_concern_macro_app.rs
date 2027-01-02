@@ -8,7 +8,7 @@ pub fn app() -> Overlay {
         .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :books, only: :index\nend\n")
         .write("db/schema.rb", SCHEMA)
         .write("app/models/concerns/shelving.rb", SHELVING)
-        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n\n  include Shelving\n\n  PLACE = 9\n\n  def self.described\n    \"a \" + noun + \" of \" + self.noun_size.to_s\n  end\n\n  def file_slip(note)\n    filing(note).note\n  end\n\n  def slip_line\n    slips.map { |slip| slip.note }.join(\"+\")\n  end\n\n  private\n\n  def filing(note)\n    slips.create(place: PLACE, note: note)\n  end\nend\n")
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n\n  include Shelving\n\n  PLACE = 9\n\n  def self.described\n    \"a \" + noun + \" of \" + self.noun_size.to_s\n  end\n\n  def file_slip(note)\n    filing(note).note\n  end\n\n  def slip_total\n    slips.count\n  end\n\n  def slip_total\n    42\n  end\n\n  def slip_line\n    slips.map { |slip| slip.note }.join(\"+\")\n  end\n\n  private\n\n  def filing(note)\n    slips.create(place: PLACE, note: note)\n  end\nend\n")
         .write("app/models/slip.rb", "class Slip < ApplicationRecord\n  belongs_to :filed, polymorphic: true\nend\n")
         .write("app/models/book.rb", "class Book < ApplicationRecord\n  PLACE = 1\n\n  shelved({\n    columns: [:title].map(&:to_s),\n    under: :genre\n  })\n\n  def self.noun\n    \"book\"\n  end\n\n  def self.noun_size\n    4\n  end\nend\n")
         .write("app/models/titled.rb", "module Titled\n  def slip_line\n    \"titled\"\n  end\nend\n")
@@ -109,6 +109,7 @@ class BookTest < ActiveSupport::TestCase
     map = Map.create!(title: "m")
     map.slip_line = "own"
     assert_equal "own", map.slip_line
+    assert_equal 42, book.slip_total
     assert_equal "titled", Plan.create!(title: "p").slip_line
   end
 

@@ -433,10 +433,14 @@ pub(super) fn inherit_association_calls(app: &mut App) {
         for (depth, ancestor) in above.iter().enumerate() {
             seen.extend(mixed_in_methods(app, ancestor, &["prepend"]));
             for item in ancestor.body.iter().rev() {
-                let Some(name) = instance_name(item).filter(|name| !seen.contains(*name)) else { continue };
+                // Of several definitions, the last is the method: an earlier one is never taken in its place.
+                if !instance_name(item).is_some_and(|name| seen.insert(name.clone())) {
+                    continue;
+                }
                 let ModelBodyItem::Method { method, .. } = item else { continue };
                 // A copy's `super` would run the method it copies once more.
-                if contains_super(&method.body) || !calls_on(&method.body, &own) {
+                let in_default = method.params.iter().filter_map(|p| p.default.as_ref()).any(contains_super);
+                if in_default || contains_super(&method.body) || !calls_on(&method.body, &own) {
                     continue;
                 }
                 let mut item = without_layout(item.clone());
@@ -481,7 +485,12 @@ fn own_names(model: &Model) -> crate::det::HashSet<Symbol> {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
         let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
         let calls_back = ["after_", "before_", "around_", "validate"].iter().any(|kind| method.as_str().starts_with(kind));
-        if !calls_back {
+        // `delegate :title, to: :shelf, prefix: true` defines `shelf_title`.
+        let prefixed = method.as_str() == "delegate"
+            && args.iter().any(|arg| matches!(&*arg.node, ExprNode::Hash { entries, .. } if entries.iter().any(|(key, _)| {
+                matches!(&*key.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "prefix")
+            })));
+        if !calls_back && !prefixed {
             names.extend(args.iter().filter_map(|arg| match &*arg.node {
                 ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.clone()),
                 ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(Symbol::from(value.as_str())),
