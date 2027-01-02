@@ -73,6 +73,10 @@ mod render_strings;
 mod collection_check_box_values_app;
 #[path = "emit_and_run/collection_check_box_values.rs"]
 mod collection_check_box_values;
+#[path = "support/undecided_owner_argument_app.rs"]
+mod undecided_owner_argument_app;
+#[path = "emit_and_run/undecided_owner_argument.rs"]
+mod undecided_owner_argument;
 #[path = "support/freshness_app.rs"]
 mod freshness_app;
 #[path = "emit_and_run/freshness.rs"]

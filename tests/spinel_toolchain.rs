@@ -98,6 +98,10 @@ mod emit_and_run;
 mod collection_check_box_values_app;
 #[path = "spinel_toolchain/collection_check_box_values.rs"]
 mod collection_check_box_values;
+#[path = "support/undecided_owner_argument_app.rs"]
+mod undecided_owner_argument_app;
+#[path = "spinel_toolchain/undecided_owner_argument.rs"]
+mod undecided_owner_argument;
 #[path = "support/json_flash.rs"]
 mod json_flash_contract;
 #[path = "support/response_content_type.rs"]
