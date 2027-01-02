@@ -160,6 +160,13 @@ fn only_computes(node: &Node<'_>) -> bool {
         fn visit_return_node(&mut self, _: &ruby_prism::ReturnNode<'pr>) {
             self.only = false;
         }
+        // What it starts from is another block's once both are written in the class body.
+        fn visit_local_variable_or_write_node(&mut self, _: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
+            self.only = false;
+        }
+        fn visit_local_variable_and_write_node(&mut self, _: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
+            self.only = false;
+        }
         fn visit_next_node(&mut self, node: &ruby_prism::NextNode<'pr>) {
             self.only &= self.nested;
             ruby_prism::visit_next_node(self, node);
@@ -222,6 +229,7 @@ mod tests {
             "a = self\n    const_set(:A, a)",
             "a = 1\n    const_set(a, a)",
             "a = 1\n    next if a\n    const_set(:A, a)",
+            "a ||= [1]\n    const_set(:A, a)",
             "const_set(:A, 1)",
         ] {
             assert_eq!(read(&format!("class M\n  module_eval do\n    {block}\n  end\nend\n")), None, "{block}");
