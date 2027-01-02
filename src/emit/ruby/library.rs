@@ -16367,6 +16367,7 @@ fn emit_library_class_decl_inner(
     // `app/models/*` (which the aggregator loads).
     // Modules holding only classes that this file reads, each opened ahead of the class, with a member's file for the tail.
     let opened_namespaces: std::cell::RefCell<BTreeMap<String, String>> = Default::default();
+    let called_files: std::cell::RefCell<BTreeSet<String>> = Default::default();
     let resolve = |path: &Vec<String>, load_time: bool| -> Option<String> {
         let first = path.first()?;
         // Synthesized siblings (`<Model>Row`, `<Resource>Params`,
@@ -16387,7 +16388,12 @@ fn emit_library_class_decl_inner(
         if let Some(namespace) = namespace_read(path, app, ClassScope::from_slice(require_classes))
             && namespace_member_file(&namespace, app, ClassScope::from_slice(require_classes), name).as_ref() == Some(&anchor)
         {
-            opened_namespaces.borrow_mut().insert(namespace, relpath(&out_dir, &anchor));
+            // Not a call as the file loads: it asks about the classes, which are loaded first.
+            if load_time && lc.constants().map(|(_, value)| value).chain(lc.calls()).chain(lc.ran.variables()).any(|e| calls_module(e, &namespace)) {
+                called_files.borrow_mut().extend(namespace_files(&namespace, app, ClassScope::from_slice(require_classes)));
+            } else {
+                opened_namespaces.borrow_mut().insert(namespace, relpath(&out_dir, &anchor));
+            }
             return None;
         }
         // A view never requires the aggregator that loads it: views load
@@ -16879,6 +16885,7 @@ fn emit_library_class_decl_inner(
         }
     }
     let opened_namespaces = opened_namespaces.into_inner();
+    body_requires.extend(called_files.into_inner().iter().filter(|anchor| **anchor != self_anchor).map(|anchor| relpath(&out_dir, anchor)));
     for namespace in opened_namespaces.keys() {
         // The opening names the superclass of a class around the module.
         for (end, _) in namespace.match_indices("::") {
@@ -18919,6 +18926,25 @@ fn namespace_member_file(name: &str, app: &App, classes: ClassScope<'_>, self_na
         .find(|full| inside(full))?;
     let owner = file_owner_in(member, app, classes);
     (owner != self_name).then(|| super::class_paths::class_anchor(&owner))
+}
+
+/// The files of every class the module holds.
+fn namespace_files(name: &str, app: &App, classes: ClassScope<'_>) -> BTreeSet<String> {
+    classes
+        .iter()
+        .map(|lc| lc.name.0.as_str())
+        .chain(app.models.iter().map(|model| model.name.0.as_str()))
+        .filter(|full| full.strip_prefix(name).is_some_and(|rest| rest.starts_with("::")))
+        .map(|member| super::class_paths::class_anchor(&file_owner_in(member, app, classes)))
+        .collect()
+}
+
+/// Whether `expr` calls the module itself (`Press::Forms.const_get(:Sheet)`).
+fn calls_module(expr: &Expr, name: &str) -> bool {
+    let mut found = matches!(&*expr.node, ExprNode::Send { recv: Some(recv), .. }
+        if matches!(&*recv.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::").trim_start_matches("::") == name));
+    expr.node.for_each_child(&mut |child| found = found || calls_module(child, name));
+    found
 }
 
 /// Whether `name` is a model or a library class of this app.

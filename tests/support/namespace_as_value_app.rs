@@ -5,6 +5,8 @@ use super::emit_and_run::{Overlay, real_blog};
 pub fn app() -> Overlay {
     real_blog()
         .write("app/models/press.rb", PRESS)
+        .write("app/models/press/papers/bond.rb", "class Press::Papers::Bond\nend\n")
+        .write("app/models/press/papers/thin.rb", "class Press::Papers::Thin\n  def sheets\n    5\n  end\nend\n")
         .write("app/models/desk.rb", DESK)
         .write("app/models/catalog/entry.rb", ENTRY)
         .write("app/models/shelf.rb", SHELF)
@@ -58,6 +60,7 @@ end
 const DESK: &str = r##"class Desk
   KIT = Press::Forms
   LIST = Catalog
+  ITEM = Press::Papers.const_get(:Thin)
 
   def self.kit
     Press::Forms
@@ -84,6 +87,10 @@ class DeskTest < ActiveSupport::TestCase
     assert_equal "Press::Forms", Desk::KIT.name
     assert_equal "Press::Forms", Desk.kit.name
     assert_equal "Catalog", Desk::LIST.name
+  end
+
+  test "a class of the module is asked for as the file loads" do
+    assert_equal 5, Desk::ITEM.new.sheets
   end
 
   test "a class of the module inherits from the class that reads it" do
