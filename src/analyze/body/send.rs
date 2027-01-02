@@ -3895,6 +3895,13 @@ impl<'a> BodyTyper<'a> {
                     } else if instance_receiver && id.0.as_str() == "Time" && matches!(method.as_str(), "today" | "yesterday" | "tomorrow") {
                         // `Time.zone`'s, which is typed `Time` flat: a Date there, where a time's own `tomorrow` is a time.
                         Some(Ty::Date)
+                    } else if instance_receiver && method.as_str() == "to_r" {
+                        // `Time.zone` and RBS-declared `Time` values map to `Ty::Class { id: "Time" }` flat,
+                        // and `Time.zone` has no `#to_r` in Rails/runtime; admit zero-arg `#to_r` only on true
+                        // `Time` subclasses here (after the ancestor walk lets subclass overrides win).
+                        (id.0.as_str() != "Time" && call_args.is_empty())
+                            .then(|| time_method(method))
+                            .flatten()
                     } else if instance_receiver {
                         time_method(method)
                     } else {
@@ -4528,6 +4535,7 @@ impl<'a> BodyTyper<'a> {
             Some(Ty::Time) if method.as_str() == "formatted_offset" => {
                 if args.is_empty() { Ty::Str } else { unknown() }
             }
+            Some(Ty::Time) if method.as_str() == "to_r" && !args.is_empty() => unknown(),
             Some(Ty::Time)
                 if matches!(method.as_str(), "next_occurring" | "prev_occurring")
                     && !crate::lower::time_calendar::date_options_answered(method.as_str(), args) =>
@@ -4924,7 +4932,8 @@ pub(super) fn time_method(method: &Symbol) -> Option<Ty> {
         | "wday" | "yday" | "<=>" | "utc_offset" | "gmt_offset" | "gmtoff" => Ty::Int,
         "quarter" | "seconds_until_end_of_day" => Ty::Int,
         "to_f" | "seconds_since_midnight" => Ty::Float,
-        "sec_fraction" => rational(),
+        // `DateTime` shares `Ty::Time` with `Time` here (just as `Time` shares `sec_fraction`).
+        "sec_fraction" | "to_r" => rational(),
         // Time#subsec answers the Integer 0 on a whole second, a Rational otherwise.
         "subsec" => Ty::Union { variants: vec![Ty::Int, rational()].into() },
         // Predicates / comparisons that read as method calls.
