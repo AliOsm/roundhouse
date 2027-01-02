@@ -206,7 +206,15 @@ pub(super) fn specialize(app: &mut App) {
 }
 
 fn reads_bare(e: &Expr, name: &Symbol) -> bool {
-    let mut found = local_read(e).as_ref() == Some(name);
+    // Not `card()`, which stays a call beside a local of the name.
+    let called = matches!(
+        &*e.node,
+        ExprNode::Send {
+            parenthesized: true,
+            ..
+        }
+    );
+    let mut found = !called && local_read(e).as_ref() == Some(name);
     e.node
         .for_each_child(&mut |c| found = found || reads_bare(c, name));
     found
@@ -354,11 +362,15 @@ pub(super) fn names_partial(args: &[Expr], dir: &str, partial: &str) -> bool {
                 ..
             } if method.as_str() == "new" => {
                 if let ExprNode::Const { path } = &*class.node
-                    && path
-                        .last()
-                        .is_some_and(|name| crate::naming::snake_case(name.as_str()) == leaf)
+                    && let Some(name) = path.last()
                 {
-                    return true;
+                    let (dir, base) = (
+                        crate::naming::pluralize_snake(name.as_str()),
+                        crate::naming::snake_case(name.as_str()),
+                    );
+                    if format!("/{partial}").ends_with(&format!("/{dir}/_{base}")) {
+                        return true;
+                    }
                 }
             }
             _ => targets.push(first),
