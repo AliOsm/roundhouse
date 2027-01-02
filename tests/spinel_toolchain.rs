@@ -2664,3 +2664,7 @@ mod controller_data_factory;
 mod pagy_multi_model_app;
 #[path = "spinel_toolchain/pagy_multi_model.rs"]
 mod pagy_multi_model;
+#[path = "support/predicate_alias_narrowing_app.rs"]
+mod predicate_alias_narrowing_app;
+#[path = "spinel_toolchain/predicate_alias_narrowing.rs"]
+mod predicate_alias_narrowing;
