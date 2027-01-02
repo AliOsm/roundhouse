@@ -1487,7 +1487,7 @@ require \"#{dir}/gone\"
 
     #[test]
     fn a_file_only_another_engine_requires_is_not_compiled() {
-        let root = std::env::temp_dir().join(format!("rh-source-gems-engine-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rh-source-gems-other-engine-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let write = |path: &str, text: &str| {
             let full = root.join(path);
