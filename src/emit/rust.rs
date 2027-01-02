@@ -388,7 +388,7 @@ fn own_read_inputs(e: &mut crate::expr::Expr, borrowed: &[crate::Symbol]) {
         clone_read_value(value);
     }
     if let N::Send { recv, method, args, .. } = &mut *e.node {
-        if let Some(r) = recv && method.as_str() == "each"
+        if let Some(r) = recv && matches!(method.as_str(), "each" | "merge")
             && matches!(&*r.node, N::Ivar { .. })
             && matches!(r.ty.as_ref(), Some(Ty::Hash { .. }))
         {

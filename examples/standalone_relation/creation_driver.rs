@@ -13,7 +13,10 @@ impl<M> ModelDescriptor<M> {
 #[test]
 fn scoped_creation() {
     let mut entries = entries();
-    let mut scoped = entries.filter_hash(HashMap::from([("rank".into(), json!(42))]), vec![]);
+    let mut ranked = entries.filter_hash(HashMap::from([("rank".into(), json!(42))]), vec![]);
+    let mut scoped = ranked.filter_hash(HashMap::from([("title".into(), json!("new"))]), vec![]);
+    assert_eq!(scoped.scope_attributes()["title"], json!("new"));
+    assert!(!ranked.scope_attributes().contains_key("title"));
     let created = scoped.first_or_create();
     assert_eq!(created.id, 9);
     assert_eq!(scoped.first_or_create().id, created.id);

@@ -848,7 +848,7 @@ module ActiveRecord
     end
 
     def merge_scalar_scope(values)
-      @scope_attributes = scope_attributes.merge(values)
+      @scope_attributes = @scope_attributes.merge(values)
       nil
     end
 
