@@ -4553,7 +4553,79 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
             _ => false,
         }
     }
-    fn visit(expr: &crate::expr::Expr, target: BuildTarget, kernel: &[&str], jobs: &crate::det::HashSet<String>) {
+    // Time#to_r answers a Rational, which no strict runtime carries; Time subclasses inherit it unless
+    // they (or an ancestor/mixin below Time) define their own instance `to_r`.
+    let instance_to_r_definers: crate::det::HashSet<&str> = app
+        .library_classes
+        .iter()
+        .filter(|lc| {
+            lc.methods().any(|m| {
+                m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "to_r"
+            })
+        })
+        .map(|lc| lc.name.0.as_str())
+        .collect();
+    let mut library_includes: crate::det::HashMap<&str, Vec<&str>> = crate::det::HashMap::default();
+    for lc in &app.library_classes {
+        let entry = library_includes.entry(lc.name.0.as_str()).or_default();
+        for inc in lc.includes() {
+            entry.push(inc.0.as_str().trim_start_matches("::"));
+        }
+    }
+    let defines_instance_to_r = |class_name: &str| -> bool {
+        let mut stack = vec![class_name];
+        let mut seen = crate::det::HashSet::default();
+        while let Some(name) = stack.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            if instance_to_r_definers.contains(name) {
+                return true;
+            }
+            if let Some(mods) = library_includes.get(name) {
+                stack.extend(mods.iter().copied());
+            }
+        }
+        false
+    };
+    let time_to_r_classes: crate::det::HashSet<String> = app
+        .library_classes
+        .iter()
+        .filter(|lc| {
+            if lc.name.0.as_str() == "Time" {
+                return false;
+            }
+            let mut at = lc.name.0.as_str();
+            for _ in 0..32 {
+                if defines_instance_to_r(at) {
+                    return false;
+                }
+                match parents.get(at) {
+                    Some(&"Time") => return true,
+                    Some(p) => at = p,
+                    None => return false,
+                }
+            }
+            false
+        })
+        .map(|lc| lc.name.0.as_str().to_string())
+        .chain(std::iter::once("Time".to_string()))
+        .collect();
+    fn names_time(ty: &crate::ty::Ty, time_to_r_classes: &crate::det::HashSet<String>) -> bool {
+        match ty {
+            crate::ty::Ty::Time => true,
+            crate::ty::Ty::Class { id, .. } => time_to_r_classes.contains(id.0.as_str()),
+            crate::ty::Ty::Union { variants } => variants.iter().any(|v| names_time(v, time_to_r_classes)),
+            _ => false,
+        }
+    }
+    fn visit(
+        expr: &crate::expr::Expr,
+        target: BuildTarget,
+        kernel: &[&str],
+        jobs: &crate::det::HashSet<String>,
+        time_to_r_classes: &crate::det::HashSet<String>,
+    ) {
         use crate::expr::ExprNode;
         use crate::ty::Ty;
         if let ExprNode::Send { recv, method, args, .. } = &*expr.node {
@@ -4618,6 +4690,13 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (Some(_), "rationalize" | "to_r")
                     if matches!(recv_ty, Some(Ty::Int | Ty::Float))
                         || matches!(recv_ty, Some(Ty::Union { variants }) if variants.iter().all(|v| matches!(v, Ty::Int | Ty::Float))) => Some("Numeric#rationalize"),
+                (Some(r), "to_r")
+                    if r.decisions & crate::expr::CLASS_OBJECT_VALUE == 0
+                        && recv_ty.is_some_and(|t| names_time(t, time_to_r_classes)) => Some("Time#to_r"),
+                (Some(r), _)
+                    if sent_name == Some("to_r")
+                        && r.decisions & crate::expr::CLASS_OBJECT_VALUE == 0
+                        && recv_ty.is_some_and(|t| names_time(t, time_to_r_classes)) => Some("Time#to_r"),
                 // Not on Crystal: its own Array answers these two as Ruby's does.
                 (Some(_), "transpose") if !matches!(target, BuildTarget::Crystal) && matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#transpose"),
                 (Some(_), "shuffle") if !matches!(target, BuildTarget::Crystal) && matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#shuffle"),
@@ -4680,7 +4759,8 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                     if matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|c| c.as_str() == "ViewHelpers")) => Some("request variant template"),
                 (Some(_), "ip" | "scheme" | "standard_port?" | "port_string" | "delete?" | "options?" | "xml_http_request?" | "GET" | "POST"
                 | "has_header?" | "local?" | "cookies" | "origin" | "accept" | "accept_language" | "accept_encoding"
-                | "if_none_match" | "x_csrf_token" | "x_forwarded_for" | "variant" | "variant=" | "requested_variant")
+                | "if_none_match" | "x_csrf_token" | "x_forwarded_for" | "variant" | "variant=" | "requested_variant"
+                | "filtered_path")
                     if recv_ty.is_some_and(|t| matches!(t, Ty::Class { id, .. } if id.0.as_str() == "ActionDispatch::Request")) => Some("ActionDispatch::Request reader"),
                 _ => None,
             };
@@ -4691,9 +4771,9 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 );
             }
         }
-        expr.node.for_each_child(&mut |child| visit(child, target, kernel, jobs));
+        expr.node.for_each_child(&mut |child| visit(child, target, kernel, jobs, time_to_r_classes));
     }
-    crate::lower::for_each_emit_body_ref(app, &mut |expr| visit(expr, target, &kernel, &jobs));
+    crate::lower::for_each_emit_body_ref(app, &mut |expr| visit(expr, target, &kernel, &jobs, &time_to_r_classes));
 }
 
 /// `<=>` where the target's emit has no translation for it is refused here,

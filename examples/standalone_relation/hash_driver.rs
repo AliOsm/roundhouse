@@ -5,6 +5,9 @@ use std::collections::HashMap;
 
 mod errors_ext {
     pub struct ArgumentError;
+    pub fn raise_class(name: &str, message: String) -> ! {
+        panic!("{name} {message}")
+    }
     pub struct NotImplementedError;
     pub fn raise_msg<T>(_: T, message: String) -> ! {
         panic!("{message}")
@@ -37,7 +40,7 @@ impl ActiveRecord {
 }
 
 #[derive(Clone, Default)]
-pub struct ModelDescriptor<M>(Option<fn(String) -> Vec<M>>);
+pub struct ModelDescriptor<M>(Option<fn(String) -> Vec<M>>, &'static str);
 
 impl<M> ModelDescriptor<M> {
     fn decode_plucked(&self, _name: impl AsRef<str>, value: Option<i64>) -> Option<i64> {
@@ -57,7 +60,7 @@ impl<M> ModelDescriptor<M> {
         ["id", "title", "subtitle", "published", "rank", "order", "a.b"].map(String::from).to_vec()
     }
     fn primary_key(&self) -> String {
-        "id".into()
+        self.1.into()
     }
     fn _table_sql(&self) -> String {
         "entries".into()
@@ -100,7 +103,7 @@ fn cells(sql: String) -> Vec<String> {
 
 fn main() {
     read("INSERT INTO entries VALUES (9, 'O''Hare', NULL, 1, 0)".into());
-    let mut articles = Relation::new(ModelDescriptor(Some(read)));
+    let mut articles = Relation::new(ModelDescriptor(Some(read), "id"));
     let mut ranked = articles.filter_hash(HashMap::from([("rank".into(), json!(0))]), vec![]);
     let ids = ranked.select("id");
     let matches = HashMap::from([("id".into(), ids)]);

@@ -9,6 +9,29 @@ fn a_join_model_keyed_on_both_columns_runs_as_in_rails() {
     app().run_ruby(SCRIPT).assert_passes();
 }
 
+#[test]
+fn a_reserved_scalar_key_stays_quoted_beside_a_composite_key() {
+    app()
+        .edit(
+            "db/schema.rb",
+            "ActiveRecord::Schema.define do",
+            r#"ActiveRecord::Schema.define do
+  create_table "entries", primary_key: "order" do |t|
+    t.string "label"
+  end"#,
+        )
+        .write("app/models/entry.rb", "class Entry < ApplicationRecord\n  self.primary_key = :order\nend\n")
+        .run_ruby(
+            r#"Entry.create!(order: 1, label: "old")
+Entry.create!(order: 2, label: "old")
+raise unless Entry.where(label: "old").order(:order).limit(1).update_all(label: "new") == 1
+raise unless Entry.where(label: "old").limit(1).delete_all == 1
+raise unless Entry.pluck(:order, :label) == [[1, "new"]]
+"#,
+        )
+        .assert_passes();
+}
+
 /// The same calls inside the app, where the compiler lowers them.
 #[test]
 fn the_apps_own_code_reads_and_writes_by_the_key() {

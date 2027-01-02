@@ -45,6 +45,14 @@ mod concern_block_variables;
 mod macro_argument_block_app;
 #[path = "emit_and_run/macro_argument_block.rs"]
 mod macro_argument_block;
+#[path = "support/macro_names_app.rs"]
+mod macro_names_app;
+#[path = "emit_and_run/macro_names.rs"]
+mod macro_names;
+#[path = "support/superclass_constants_app.rs"]
+mod superclass_constants_app;
+#[path = "emit_and_run/superclass_constants.rs"]
+mod superclass_constants;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "emit_and_run/relation_argument_forms.rs"]
@@ -166,6 +174,8 @@ mod i18n_locales_app;
 mod pundit_app;
 #[path = "emit_and_run/render_notifications.rs"]
 mod render_notifications;
+#[path = "emit_and_run/notifications_monotonic_subscribe.rs"]
+mod notifications_monotonic_subscribe;
 #[path = "emit_and_run/session_cookie_key.rs"]
 mod session_cookie_key;
 #[path = "support/cookie_options_app.rs"]
@@ -907,6 +917,8 @@ mod controller_sibling_classes;
 mod concern_rescue_from;
 #[path = "emit_and_run/i18n_locales.rs"]
 mod i18n_locales;
+#[path = "emit_and_run/i18n_raise.rs"]
+mod i18n_raise;
 #[path = "emit_and_run/i18n_runtime.rs"]
 mod i18n_runtime;
 #[path = "emit_and_run/i18n_runtime_keys.rs"]
@@ -9413,7 +9425,7 @@ a = Article.create!(title: "A <b>", body: "Long enough body text")
   puts c.body
 end
 "##;
-    let run = json_values_app().run_spinel(script);
+    let run = json_values_app().built_apart("it prints every column of an article, and another app's schema adds some").run_spinel(script);
     run.assert_passes();
     let lines: Vec<&str> = run.stdout.lines().collect();
     assert_eq!(lines.len(), 14, "{}", run.stdout);
@@ -24602,6 +24614,22 @@ mod has_many_before_after_add;
 mod has_many_load_merges_held_records;
 #[path = "emit_and_run/has_many_through_before_add.rs"]
 mod has_many_through_before_add;
+#[path = "support/destroyed_record_save_app.rs"]
+mod destroyed_record_save_app;
+#[path = "emit_and_run/destroyed_record_save.rs"]
+mod destroyed_record_save;
+#[path = "support/has_many_through_writes_app.rs"]
+mod has_many_through_writes_app;
+#[path = "emit_and_run/has_many_waiting_records.rs"]
+mod has_many_waiting_records;
+#[path = "support/has_many_waiting_records_app.rs"]
+mod has_many_waiting_records_app;
+#[path = "emit_and_run/has_many_through_writes.rs"]
+mod has_many_through_writes;
+#[path = "support/has_many_direct_writes_app.rs"]
+mod has_many_direct_writes_app;
+#[path = "emit_and_run/has_many_direct_writes.rs"]
+mod has_many_direct_writes;
 #[path = "emit_and_run/has_many_writer_under_overridden_reader.rs"]
 mod has_many_writer_under_overridden_reader;
 #[path = "emit_and_run/has_one_create_bang_holds_record.rs"]
@@ -26222,6 +26250,8 @@ mod useragent_version_port;
 mod redis_client;
 #[path = "emit_and_run/arel_infix_and_math.rs"]
 mod arel_infix_and_math;
+#[path = "emit_and_run/time_to_r.rs"]
+mod time_to_r;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]

@@ -121,7 +121,36 @@ fn main() {
     run_hash_driver("hash-membership", &rust, driver, false);
 }
 
+#[test]
+fn standalone_writes_need_no_association_owner() {
+    let source = roundhouse::emit::rust::emit_write_relation_library().unwrap();
+    assert!(source.contains("pub fn update_all("));
+    assert!(source.contains("pub fn delete_all("));
+    for owner_only in ["joined_list_pred", "take_off_list", "whole_list", "self.reset("] {
+        assert!(!source.contains(owner_only), "unexpected owner dependency: {owner_only}");
+    }
+}
+
+#[test]
+#[ignore = "runs the separately compiled write surface against SQLite"]
+fn closed_writes_leave_the_read_only_host_unchanged() {
+    let reads = roundhouse::emit::rust::emit_hash_relation_library().unwrap();
+    assert!(!reads.contains("pub fn update_all("));
+    assert!(!reads.contains("pub fn delete_all("));
+    let source = roundhouse::emit::rust::emit_write_relation_library().unwrap();
+    let driver = concat!(
+        include_str!("../examples/standalone_relation/hash_driver.rs"),
+        "\n",
+        include_str!("../examples/standalone_relation/write_driver.rs")
+    );
+    run_driver("standalone-bulk-writes", &source, driver, true, "test");
+}
+
 fn run_hash_driver(name: &str, source: &str, driver: &str, seed: bool) {
+    run_driver(name, source, driver, seed, "run");
+}
+
+fn run_driver(name: &str, source: &str, driver: &str, seed: bool, command: &str) {
     let dir = scratch::dir(name);
     std::fs::write(dir.join("main.rs"), format!("{source}\n{driver}")).unwrap();
     std::fs::write(
@@ -145,7 +174,7 @@ serde_json = "1"
             .args(["entries.db", include_str!("../examples/standalone_relation/seed.sql")]));
     }
     run(Command::new("cargo").current_dir(&dir).args([
-        "run",
+        command,
         "--offline",
         "--quiet",
         "--target-dir",

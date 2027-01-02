@@ -15,9 +15,9 @@ use super::util::{
 use super::{IngestError, IngestResult};
 
 thread_local! {
-    /// The name the enclosing library method bound its forwarded anonymous
-    /// `*` to (`forwarding::Formals::forwarded_rest_name`); a bare `*` in
-    /// its body reads it.
+    /// The name the enclosing method bound its forwarded anonymous `*` to
+    /// (`forwarding::Formals::forwarded_rest_name`); a bare `*` in its
+    /// optional keyword defaults or body reads it.
     static ANONYMOUS_REST: std::cell::RefCell<Option<Symbol>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -4300,7 +4300,16 @@ fn ingest_call_block(
                     if let Some(blk) = call.block() {
                         if let Some(b) = blk.as_block_node() {
                             let is_lambda = constant_id_str(&call.name()) == "lambda";
-                            let mut lambda = ingest_block_node_as_lambda(&b, file, true, false)?;
+                            let keeps_anonymous_rest = is_lambda
+                                || matches!(
+                                    enclosing_method,
+                                    "lambda"
+                                        | "define_method"
+                                        | "define_singleton_method"
+                                        | "subscribe"
+                                        | "monotonic_subscribe"
+                                );
+                            let mut lambda = ingest_block_node_as_lambda(&b, file, true, keeps_anonymous_rest)?;
                             if is_lambda {
                                 lambda.set_hint(Some(crate::expr::IrHint::StrictLambdaBlock));
                             } else {
@@ -4320,7 +4329,7 @@ fn ingest_call_block(
                 refuse_block_capture(lam.parameters(), file)?;
                 let extra_params = block_extra_params(lam.parameters(), file)?;
                 let params = block_param_names(lam.parameters());
-                let mut rest_param = block_rest_param(lam.parameters());
+                let mut rest_param = lambda_rest_param_for(lam.parameters(), lam.body().as_ref());
                 let body = unless_shadowed(lam.parameters(), || ingest_block_body(|| lam.parameters(), lam.body(), &mut rest_param, file))?;
                 let block_style = block_style_from_opening(lam.opening_loc().as_slice());
                 let mut lambda = Expr::new(
@@ -4377,9 +4386,14 @@ fn ingest_call_block(
     // `define_method(name) { |*args, &block| … }` and `lambda`/`proc` literals
     // keep their named `&block` parameter so block forwarding works identically
     // to stabby `->(name, &block) { … }`.
-    // `lambda`, `define_method`, and `define_singleton_method` enforce method arity on their block, so an anonymous
-    // rest (`|*|`) must be preserved as a rest parameter rather than dropped to 0-arg arity.
-    let keeps_anonymous_rest = matches!(enclosing_method, "lambda" | "define_method" | "define_singleton_method");
+    // `lambda`, `define_method`, and `define_singleton_method` enforce method arity on their block,
+    // and `ActiveSupport::Notifications.subscribe` / `.monotonic_subscribe` dispatch on block arity
+    // (1-arg `Event` vs 5-arg positional), so an anonymous rest (`|*|`, `|name, *|`) must be
+    // preserved as a rest parameter rather than dropped.
+    let keeps_anonymous_rest = matches!(
+        enclosing_method,
+        "lambda" | "define_method" | "define_singleton_method" | "subscribe" | "monotonic_subscribe"
+    );
     let mut block = ingest_block_node_as_lambda(&b, file, true, keeps_anonymous_rest)?;
     mark_block_that_takes_a_row_apart(&mut block, enclosing_method, &b);
     Ok(Some(block))

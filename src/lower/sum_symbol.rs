@@ -327,31 +327,44 @@ pub(crate) fn rewrite_node(expr: &mut Expr, ctx: &SumContext, record: Option<&Cl
             parenthesized: false,
         },
     );
-    to_a.ty = materialized;
-    let record = Symbol::from("__r");
-    let read = Expr::new(
-        span,
-        ExprNode::Send {
-            recv: Some(Expr::new(
-                span,
-                ExprNode::Var { id: crate::ident::VarId(0), name: record.clone() },
-            )),
-            method: col,
-            args: vec![],
-            block: None,
-            parenthesized: false,
-        },
-    );
-    let lambda = Expr::new(
-        span,
-        ExprNode::Lambda { extra_params: Vec::new(), rest_param: None,
-            params: vec![record],
-            block_param: None,
-            block_locals: Vec::new(),
-            body: read,
-            block_style: crate::expr::BlockStyle::Brace,
-        },
-    );
+    to_a.ty = materialized.clone();
+    // `{ |__r| __r.<read> }`
+    let of_each = |read: Symbol| {
+        let record = Symbol::from("__r");
+        let read = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(Expr::new(
+                    span,
+                    ExprNode::Var { id: crate::ident::VarId(0), name: record.clone() },
+                )),
+                method: read,
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        Expr::new(
+            span,
+            ExprNode::Lambda { extra_params: Vec::new(), rest_param: None,
+                params: vec![record],
+                block_param: None,
+                block_locals: Vec::new(),
+                body: read,
+                block_style: crate::expr::BlockStyle::Brace,
+            },
+        )
+    };
+    // The list holds what was started on it too, which Rails' SQL does not add up.
+    if ctx.ruby_family {
+        let unsaved = of_each(Symbol::from("new_record?"));
+        to_a = Expr::new(
+            span,
+            ExprNode::Send { recv: Some(to_a), method: Symbol::from("reject"), args: vec![], block: Some(unsaved), parenthesized: false },
+        );
+        to_a.ty = materialized;
+    }
+    let lambda = of_each(col);
     // A Float-typed sum (float or decimal column) must return 0.0 on an empty
     // collection rather than Ruby's default integer 0, matching the inferred
     // Float return type and Relation#sum.

@@ -1708,7 +1708,14 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1732 with `ActionDispatch::ContentSecurityPolicy` full directive API and dynamic source mapping (+4 in
     // action_dispatch/content_security_policy.rb over main 671c482d1's 1728): `apply_mapping_value` and `report_uri` accept
     // arbitrary source values to map Symbols/Strings or reject invalid values as Rails does. The ceiling is the measure.
-    const CEILING: usize = 1763;
+    // MEASURED 1748 on `ActiveSupport::Notifications::Subscriber#event_listener_for?` (+7 in
+    // active_support_notifications.rb, 1741 -> 1748): `Subscriber#initialize` caches `@event_listener` by probing
+    // the untyped listener's `arity` and `parameters.length` once at subscribe time instead of per `notify`.
+    // MEASURED 1733 with `ActionDispatch::Request#filtered_path` (action_dispatch/request.rb), +1 over 1732: `filter_query_pair` stores
+    // an untyped query value into `pair` so it keeps the `Hash[String, untyped]` shape `ParameterFilter#filter` expects on Spinel;
+    // `filtered_path` and `filtered_query_string` add none, and `parameter_filter_list` moves the existing override site out of
+    // `filtered_parameters`.
+    const CEILING: usize = 1771;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

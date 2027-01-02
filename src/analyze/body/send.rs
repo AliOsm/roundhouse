@@ -1193,6 +1193,64 @@ impl<'a> BodyTyper<'a> {
             new_ctx.local_bindings.insert(name.clone(), item);
             return new_ctx;
         }
+        // `ActiveSupport::Notifications.subscribe` and `.monotonic_subscribe` dispatch
+        // by the subscriber block's signature: an exact 1-parameter block receives an
+        // `ActiveSupport::Notifications::Event`, while multi-arg / rest / optional forms
+        // receive the 5 positional arguments `(name, start, finish, id, payload)`.
+        if class_object_receiver
+            && matches!(method.as_str(), "subscribe" | "monotonic_subscribe")
+            && let Some(Ty::Class { id, .. }) = recv_ty
+            && id.0.as_str() == "ActiveSupport::Notifications"
+            && !self.source_class_side(id, method)
+        {
+            let exact_one = params.len() == 1
+                && extra_params.is_empty()
+                && rest_param.is_none()
+                && block_param.is_none();
+            if exact_one {
+                new_ctx.local_bindings.insert(
+                    params[0].clone(),
+                    Ty::Class {
+                        id: ClassId(Symbol::from("ActiveSupport::Notifications::Event")),
+                        args: vec![].into(),
+                    },
+                );
+                return new_ctx;
+            }
+            // Shapes with 1 required positional plus optionals, keywords, keyword-rest, or `&block`
+            // (e.g. `|a, b = 1|`, `|a, k: 1|`, `|a, **|`, `|a, &b|`) have Ruby `arity == 1` with
+            // `parameters.length > 1`. CRuby uses Rails' `parameters.length == 1` check, while targets
+            // lacking `Proc#parameters` fall back to `arity == 1`; leave them unbound rather than
+            // asserting a type that could disagree with Spinel.
+            if params.len() == 1 && rest_param.is_none() {
+                return new_ctx;
+            }
+            // Rails `subscribe` has no `monotonic:` keyword: `subscribe` always yields wall-clock `Time`
+            // (first-class `Ty::Time`, not `Ty::Class("Time")`), `monotonic_subscribe` yields `Float` seconds.
+            let ts_ty = if method.as_str() == "monotonic_subscribe" { Ty::Float } else { Ty::Time };
+            let yield_tys = [
+                Ty::Str,
+                ts_ty.clone(),
+                ts_ty,
+                union_of(Ty::Str, Ty::Nil),
+                Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) },
+            ];
+            for (i, name) in params.iter().enumerate() {
+                // Required positional params past the 5 yielded arguments receive `nil` in Ruby procs.
+                let ty = yield_tys.get(i).cloned().unwrap_or(Ty::Nil);
+                new_ctx.local_bindings.insert(name.clone(), ty);
+            }
+            // Optional positional params within the 5 yielded positions receive the yielded type;
+            // optionals at index >= 5 are omitted here so they keep their default value's type.
+            *self.block_optionals.borrow_mut() = optionals
+                .into_iter()
+                .enumerate()
+                .filter_map(|(offset, name)| {
+                    yield_tys.get(params.len() + offset).cloned().map(|ty| (name.clone(), OptionalSlot::Given(ty)))
+                })
+                .collect();
+            return new_ctx;
+        }
         // Untyped receiver: bind every block param to `Untyped` (the
         // gradual choice extends to the destructured params). Without
         // this, `untyped_hash.each { |k, v| ... }` would give k=Untyped
@@ -3837,6 +3895,13 @@ impl<'a> BodyTyper<'a> {
                     } else if instance_receiver && id.0.as_str() == "Time" && matches!(method.as_str(), "today" | "yesterday" | "tomorrow") {
                         // `Time.zone`'s, which is typed `Time` flat: a Date there, where a time's own `tomorrow` is a time.
                         Some(Ty::Date)
+                    } else if instance_receiver && method.as_str() == "to_r" {
+                        // `Time.zone` and RBS-declared `Time` values map to `Ty::Class { id: "Time" }` flat,
+                        // and `Time.zone` has no `#to_r` in Rails/runtime; admit zero-arg `#to_r` only on true
+                        // `Time` subclasses here (after the ancestor walk lets subclass overrides win).
+                        (id.0.as_str() != "Time" && call_args.is_empty())
+                            .then(|| time_method(method))
+                            .flatten()
                     } else if instance_receiver {
                         time_method(method)
                     } else {
@@ -4470,6 +4535,7 @@ impl<'a> BodyTyper<'a> {
             Some(Ty::Time) if method.as_str() == "formatted_offset" => {
                 if args.is_empty() { Ty::Str } else { unknown() }
             }
+            Some(Ty::Time) if method.as_str() == "to_r" && !args.is_empty() => unknown(),
             Some(Ty::Time)
                 if matches!(method.as_str(), "next_occurring" | "prev_occurring")
                     && !crate::lower::time_calendar::date_options_answered(method.as_str(), args) =>
@@ -4868,7 +4934,8 @@ pub(super) fn time_method(method: &Symbol) -> Option<Ty> {
         | "wday" | "yday" | "<=>" | "utc_offset" | "gmt_offset" | "gmtoff" => Ty::Int,
         "quarter" | "seconds_until_end_of_day" => Ty::Int,
         "to_f" | "seconds_since_midnight" => Ty::Float,
-        "sec_fraction" => rational(),
+        // `DateTime` shares `Ty::Time` with `Time` here (just as `Time` shares `sec_fraction`).
+        "sec_fraction" | "to_r" => rational(),
         // Time#subsec answers the Integer 0 on a whole second, a Rational otherwise.
         "subsec" => Ty::Union { variants: vec![Ty::Int, rational()].into() },
         // Predicates / comparisons that read as method calls.

@@ -229,6 +229,8 @@ module I18n
   # each locale of the fallback chain, then each `default:`, and the
   # missing answer when none is found.
   def self.translate_runtime(key, options, lazy_scope, in_view, raises)
+    strict = raises
+    strict = true if options[:raise]
     loc = options.key?(:locale) ? locale_name(options[:locale]) : locale.to_s
     scope = scope_text(options[:scope])
     name = key.to_s
@@ -265,11 +267,11 @@ module I18n
     html = in_view && html_safe_key?(full)
     if found.nil?
       shown = loc + "." + full
-      return missing_translation_tag(shown, "", raises) if in_view
+      return missing_translation_tag(shown, "", strict) if in_view
       if (defaults.is_a?(Array) || !fallback_full.empty?) && !considered.empty?
-        return missing_translation_among(shown, considered.map { |c| "\n- " + c }.join, raises)
+        return missing_translation_among(shown, considered.map { |c| "\n- " + c }.join, strict)
       end
-      return missing_translation(shown, raises)
+      return missing_translation(shown, strict)
     end
     out = interpolate_runtime(found, options, html)
     in_view && !html ? ActionView::ViewHelpers.html_escape(out) : out
