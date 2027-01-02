@@ -30,6 +30,8 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
     assert_select "p.proxy a[href='/shelves']", "a<b"
     assert_select "p.read a[href='/shelves']", "a<b"
     assert_includes response.body, "a&lt;b</form>"
+    assert_select "div.asked form[action='/shelves']", "a<b"
+    assert_select "div.set fieldset legend", "a<b"
     assert_select "div.nested form a[href='/shelves']", "a<b"
     assert_select "p.kept a[href='/shelves']", "a<b"
     assert_select "div.list img[src='/shelf.png']", 1
@@ -54,6 +56,8 @@ const CONTROLLER: &str = r##"class ShelvesController < ApplicationController
     @button = helpers.button_to(name, "/shelves")
     @kept = @card.link
     @form = view_context.form_tag("/shelves", method: :get) { name }
+    @asked = helpers.form_tag("/shelves", method: :get) { name }
+    @set = helpers.field_set_tag(name) { name }
     @nested = view_context.form_tag("/shelves", method: :get) { view_context.link_to(name, "/shelves") }
     @list = [@card.image, view_context.simple_format(name)]
   end
@@ -72,6 +76,8 @@ const PAGE: &str = r##"<p class="link"><%= @link %></p>
 <div class="button"><%= @button %></div>
 <p class="read"><%= @card.link %></p>
 <div class="form"><%= @form %></div>
+<div class="asked"><%= @asked %></div>
+<div class="set"><%= @set %></div>
 <div class="nested"><%= @nested %></div>
 <p class="kept"><%= @kept %></p>
 <div class="list"><% @list.each do |one| %><%= one %><% end %></div>

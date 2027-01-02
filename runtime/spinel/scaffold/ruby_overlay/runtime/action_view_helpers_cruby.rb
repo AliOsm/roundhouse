@@ -1552,14 +1552,16 @@ module ActionView
 
     # Not every `_tag` helper: one listed here escapes each of its own arguments (`MARKUP_OUTSIDE_A_VIEW` in the emitter too).
     MARKUP_OUTSIDE_A_VIEW = %i[
-      button_to check_box_tag color_field_tag content_tag date_field_tag datetime_local_field_tag email_field_tag
-      favicon_link_tag file_field_tag form_tag hidden_field_tag image_tag javascript_tag label_tag link_to link_to_if mail_to
-      month_field_tag number_field_tag password_field_tag radio_button_tag range_field_tag search_field_tag select_tag
-      submit_tag telephone_field_tag text_area_tag text_field_tag time_field_tag url_field_tag week_field_tag
+      audio_tag auto_discovery_link_tag button_to check_box_tag color_field_tag content_tag csp_meta_tag
+      date_field_tag datetime_local_field_tag email_field_tag favicon_link_tag field_set_tag file_field_tag form_tag
+      hidden_field_tag image_tag javascript_include_tag javascript_tag label_tag link_to link_to_if link_to_unless
+      mail_to month_field_tag number_field_tag password_field_tag radio_button_tag range_field_tag search_field_tag
+      select_tag stylesheet_link_tag submit_tag telephone_field_tag text_area_tag text_field_tag time_field_tag
+      url_field_tag video_tag week_field_tag
     ].freeze
 
     # Not marked in the helpers themselves: a lowered view knows their markup is safe and appends the plain String.
-    def self.answer_outside_a_view(name, args, kwargs, block)
+    def self.answer_outside_a_view(name, args, kwargs = {}, &block)
       return truncate_text(*args, **kwargs, &block) if name == :truncate
       return simple_format_text(*args, **kwargs) if name == :simple_format
       marked = MARKUP_OUTSIDE_A_VIEW.include?(name)
@@ -1621,7 +1623,7 @@ module ActionController
         return mod.public_send(name, *args, **kwargs, &block) if mod.respond_to?(name)
       end
       if ActionView::ViewHelpers.respond_to?(name)
-        return ActionView::ViewHelpers.answer_outside_a_view(name, args, kwargs, block)
+        return ActionView::ViewHelpers.answer_outside_a_view(name, args, kwargs, &block)
       end
       if defined?(RouteHelpers) && RouteHelpers.respond_to?(name)
         return RouteHelpers.public_send(name, *args, **kwargs, &block)
@@ -2026,7 +2028,7 @@ if defined?(ActionView::Base)
           return _rh_with_current_controller { kwargs.empty? ? @controller.public_send(name, *args, &block) : @controller.public_send(name, *args, **kwargs, &block) }
         end
         if ActionView::ViewHelpers.respond_to?(name)
-          return _rh_with_current_controller { ActionView::ViewHelpers.answer_outside_a_view(name, args, kwargs, block) }
+          return _rh_with_current_controller { ActionView::ViewHelpers.answer_outside_a_view(name, args, kwargs, &block) }
         end
         _rh_ensure_route_helpers
         if defined?(RouteHelpers) && RouteHelpers.respond_to?(name)
