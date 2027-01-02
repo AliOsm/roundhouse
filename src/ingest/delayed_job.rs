@@ -38,8 +38,12 @@ pub(super) fn names_the_job(app: &App) -> bool {
         e.node.for_each_child(&mut |child| found = found || names(child));
         found
     }
-    let mut found = false;
-    crate::lower::for_each_owned_hook_body_ref(app, &mut |_, body| found = found || names(body));
+    let mut found = app
+        .models
+        .iter()
+        .flat_map(|m| m.associations())
+        .any(|assoc| assoc.target().is_some_and(|target| target.0.as_str().trim_start_matches("::") == JOB));
+    crate::lower::for_each_forwarding_body_ref(app, &mut |body| found = found || names(body));
     found
 }
 

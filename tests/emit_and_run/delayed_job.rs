@@ -3,7 +3,7 @@
 use roundhouse::project::BuildTarget;
 
 use super::delayed_job_app::{LOCK, app, oracle, script};
-use super::emit_and_run::empty_app;
+use super::emit_and_run::{Overlay, empty_app};
 
 #[test]
 fn a_delayed_call_is_a_row_the_gem_s_worker_runs() {
@@ -111,18 +111,22 @@ fn a_gem_not_required_by_bundler_is_shipped() {
 /// An owner of any class: the gem's queue row is one only where the app says so.
 #[test]
 fn an_owner_of_any_class_is_not_taken_for_a_job() {
-    let errors = |call: &str| {
+    let owned = |call: &str| {
         app()
             // The shared app names the job in this one file.
             .write("app/models/enqueuer.rb", "class Enqueuer\nend\n")
             .write("app/models/slip.rb", "class Slip < ApplicationRecord\n  self.table_name = \"documents\"\n  belongs_to :owner, polymorphic: true, optional: true\nend\n")
             .write("app/models/caller.rb", &format!("class Caller\n  def self.call = {call}\nend\n"))
             .write("db/schema.rb", &include_str!("../support/delayed_job/schema.rb").replacen("create_table \"documents\", force: :cascade do |t|\n", "create_table \"documents\", force: :cascade do |t|\n    t.string \"owner_type\"\n    t.bigint \"owner_id\"\n", 1))
-            .emit(BuildTarget::Ruby)
-            .1
     };
-    let found = errors("Slip.first&.owner&.name");
-    assert!(found.is_empty(), "{found:#?}");
-    let found = errors("[Delayed::Job.first, Slip.first&.owner&.name]");
-    assert!(found.iter().any(|e| e.contains("`Delayed::Job`'s `name`")), "{found:#?}");
+    let read = "Slip.where.not(owner_type: nil).first&.owner&.name";
+    owned(read)
+        .run_ruby("raise \"none yet\" unless Caller.call.nil?\nSlip.create!(name: \"slip\", owner: Document.create!(name: \"paper\"))\nraise Caller.call.inspect unless Caller.call == \"paper\"\n")
+        .assert_passes();
+    let reported = |overlay: Overlay| {
+        let found = overlay.emit(BuildTarget::Ruby).1;
+        assert!(found.iter().any(|e| e.contains("`Delayed::Job`'s `name`")), "{found:#?}");
+    };
+    reported(owned(&format!("[Delayed::Job.first, {read}]")));
+    reported(owned(read).write("app/models/drawer.rb", "class Drawer < ApplicationRecord\n  self.table_name = \"documents\"\n  has_many :jobs, class_name: \"Delayed::Job\"\nend\n"));
 }
