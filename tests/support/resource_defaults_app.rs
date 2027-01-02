@@ -5,7 +5,7 @@ use super::emit_and_run::{Overlay, empty_app};
 pub fn app() -> Overlay {
     let mut app = empty_app()
         .write("config/routes.rb", ROUTES)
-        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  def answer\n    respond_to do |format|\n      format.html { render plain: \"html #{params[:kind]}\" }\n      format.json { render json: { kind: params[:kind] } }\n    end\n  end\nend\n")
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  def answer\n    respond_to do |format|\n      format.html { render plain: \"html #{params[:kind]}\" }\n      format.json { render plain: \"json #{params[:kind]}\" }\n    end\n  end\nend\n")
         .write(TEST, ANSWERS);
     for (file, class, actions) in [
         ("shelves", "Shelves", &["index", "show", "late"][..]),
@@ -48,9 +48,7 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
       get path
       response.body
     end
-    assert_equal [
-      '{"kind":null}', '{"kind":null}', "html ", '{"kind":null}', "html ", '{"kind":"q"}', "html q", '{"kind":null}', "html "
-    ], answers
+    assert_equal ["json ", "json ", "html ", "json ", "html ", "json q", "html q", "json ", "html "], answers
     assert_equal ["/shelves", "/shelves/1/books", "/desk"], [shelves_path, shelf_books_path(1), desk_path]
   end
 end
