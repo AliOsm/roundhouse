@@ -946,3 +946,339 @@ fn the_paginator_on_spinel() {
     run.assert_passes();
     assert!(run.stdout.contains("pagy43 spinel passed"), "{}", run.stdout);
 }
+
+/// Real-blog overlaid with Pagy 43.8.8, keeping `@articles = Article.none`
+/// for `index.json.jbuilder` while rendering neutral `@records` via shared
+/// `body` in `articles/index.html.erb`.
+fn multi_model_pagy43_app(index_body: &str) -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit(
+            "Gemfile.lock",
+            "    debug (1.11.1)\n",
+            "    pagy (43.8.8)\n      json\n      yaml\n    debug (1.11.1)\n",
+        )
+        .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  pagy (~> 43.0)\n")
+        .edit(
+            "app/controllers/articles_controller.rb",
+            "@articles = Article.includes(:comments).order(created_at: :desc)",
+            &format!("@articles = Article.none\n    {index_body}"),
+        )
+        .edit(
+            "app/views/articles/index.html.erb",
+            "  <div id=\"articles\" class=\"min-w-full divide-y divide-gray-200 space-y-5\">\n    <% if @articles.any? %>\n      <%= render @articles %>\n    <% else %>\n      <p class=\"text-center my-10\">No articles found.</p>\n    <% end %>\n  </div>\n</div>",
+            "  <div id=\"records\"><%= @records.map(&:body).join(\"|\") %></div>\n  <% if @pagy.last > 1 %>\n    <div id=\"nav\"><%== @pagy.series_nav %></div>\n  <% end %>\n  <div id=\"info\"><%== @pagy.info_tag %></div>\n  <div id=\"meta\"><%= @pagy.count %>|<%= @pagy.page %>|<%= @pagy.pages %>|<%= @pagy.last %></div>\n</div>",
+        )
+}
+
+/// End-to-end CRuby tests for multi-model `ActiveRecord::Relation` unions on
+/// Pagy 43: implicit `:offset`, `:offset` with `count_over: true` on grouped
+/// relations, `:offset` with a multi-relation + `Array` union, and `:countless`.
+#[test]
+fn multi_model_relation_unions_offset_count_over_array_and_countless() {
+    // 1. Implicit `:offset` over Relation(Article) | Relation(Comment).
+    multi_model_pagy43_app(
+        "scope = params[:kind] == \"comments\" ? Comment.order(:id) : Article.order(:id)\n    @pagy, @records = pagy(scope, limit: 2)",
+    )
+    .run_ruby(
+        r##"
+def get(query)
+  status, _h, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/articles", "QUERY_STRING" => query, "rack.input" => StringIO.new(""))
+  raise "GET /articles?#{query} answered #{status}" unless status == 200
+  body.join
+end
+def div(html, id)
+  m = html.match(%r{<div id="#{id}">(.*?)</div>}m)
+  m && m[1]
+end
+
+Comment.delete_all
+Article.delete_all
+a1 = Article.create!(title: "A1", body: "article body one")
+Article.create!(title: "A2", body: "article body two")
+Article.create!(title: "A3", body: "article body three")
+Article.create!(title: "A4", body: "article body four")
+Article.create!(title: "A5", body: "article body five")
+3.times { |i| Comment.create!(article_id: a1.id, commenter: "c#{i + 1}", body: "comment body #{i + 1}") }
+
+h1 = get("kind=articles")
+raise "articles p1 records: #{div(h1, "records").inspect}" unless div(h1, "records") == "article body one|article body two"
+raise "articles p1 meta: #{div(h1, "meta").inspect}" unless div(h1, "meta") == "5|1|3|3"
+raise "articles p1 info: #{div(h1, "info").inspect}" unless div(h1, "info") == %(<span class="pagy info">Displaying items 1-2 of 5 in total</span>)
+raise "articles p1 nav: #{div(h1, "nav").inspect}" unless div(h1, "nav").include?("kind=articles&amp;page=2")
+
+h3 = get("kind=articles&page=3")
+raise "articles p3 records: #{div(h3, "records").inspect}" unless div(h3, "records") == "article body five"
+raise "articles p3 meta: #{div(h3, "meta").inspect}" unless div(h3, "meta") == "5|3|3|3"
+
+c1 = get("kind=comments")
+raise "comments p1 records: #{div(c1, "records").inspect}" unless div(c1, "records") == "comment body 1|comment body 2"
+raise "comments p1 meta: #{div(c1, "meta").inspect}" unless div(c1, "meta") == "3|1|2|2"
+raise "comments p1 info: #{div(c1, "info").inspect}" unless div(c1, "info") == %(<span class="pagy info">Displaying items 1-2 of 3 in total</span>)
+raise "comments p1 nav: #{div(c1, "nav").inspect}" unless div(c1, "nav").include?("kind=comments&amp;page=2")
+
+c2 = get("kind=comments&page=2")
+raise "comments p2 records: #{div(c2, "records").inspect}" unless div(c2, "records") == "comment body 3"
+raise "comments p2 meta: #{div(c2, "meta").inspect}" unless div(c2, "meta") == "3|2|2|2"
+puts "PASS offset"
+"##,
+    )
+    .assert_passes();
+
+    // 2. Explicit `:offset` with `count_over: true` over grouped Relation(Article) | Relation(Comment).
+    multi_model_pagy43_app(
+        "scope = if params[:kind] == \"comments\"\n      Comment.select(\"body, MAX(id) AS latest_id\").group(:body).having(\"COUNT(*) >= 2\").order(\"latest_id DESC\")\n    else\n      Article.select(\"body, MAX(id) AS latest_id\").group(:body).having(\"COUNT(*) >= 2\").order(\"latest_id DESC\")\n    end\n    @pagy, @records = pagy(:offset, scope, limit: 2, count_over: true)",
+    )
+    .run_ruby(
+        r##"
+def get(query)
+  status, _h, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/articles", "QUERY_STRING" => query, "rack.input" => StringIO.new(""))
+  raise "GET /articles?#{query} answered #{status}" unless status == 200
+  body.join
+end
+def div(html, id)
+  m = html.match(%r{<div id="#{id}">(.*?)</div>}m)
+  m && m[1]
+end
+
+Comment.delete_all
+Article.delete_all
+a1 = nil
+%w[art_group_a art_group_b art_single_c art_group_d art_group_a art_group_d art_group_b].each_with_index do |grp, idx|
+  rec = Article.create!(title: "T#{idx}", body: grp)
+  a1 ||= rec
+end
+%w[cmt_group_x cmt_single_y cmt_group_z cmt_group_x cmt_group_z].each_with_index do |grp, idx|
+  Comment.create!(article_id: a1.id, commenter: "u#{idx}", body: grp)
+end
+
+ga1 = get("kind=articles&page=1")
+raise "grouped articles p1: #{div(ga1, "records").inspect} #{div(ga1, "meta").inspect}" unless div(ga1, "records") == "art_group_b|art_group_d" && div(ga1, "meta") == "3|1|2|2"
+ga2 = get("kind=articles&page=2")
+raise "grouped articles p2: #{div(ga2, "records").inspect} #{div(ga2, "meta").inspect}" unless div(ga2, "records") == "art_group_a" && div(ga2, "meta") == "3|2|2|2"
+
+gc1 = get("kind=comments&page=1")
+raise "grouped comments p1: #{div(gc1, "records").inspect} #{div(gc1, "meta").inspect}" unless div(gc1, "records") == "cmt_group_z|cmt_group_x" && div(gc1, "meta") == "2|1|1|1"
+puts "PASS count_over"
+"##,
+    )
+    .assert_passes();
+
+    // 3. `:offset` over Relation(Article) | Relation(Comment) | Array[Article].
+    multi_model_pagy43_app(
+        "scope = if params[:kind] == \"comments\"\n      Comment.order(:id)\n    elsif params[:kind] == \"array\"\n      Article.order(:id).to_a\n    else\n      Article.order(:id)\n    end\n    @pagy, @records = pagy(:offset, scope, limit: 2)",
+    )
+    .run_ruby(
+        r##"
+def get(query)
+  status, _h, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/articles", "QUERY_STRING" => query, "rack.input" => StringIO.new(""))
+  raise "GET /articles?#{query} answered #{status}" unless status == 200
+  body.join
+end
+def div(html, id)
+  m = html.match(%r{<div id="#{id}">(.*?)</div>}m)
+  m && m[1]
+end
+
+Comment.delete_all
+Article.delete_all
+a1 = Article.create!(title: "A1", body: "article body one")
+Article.create!(title: "A2", body: "article body two")
+Article.create!(title: "A3", body: "article body three")
+Comment.create!(article_id: a1.id, commenter: "c1", body: "comment body 1")
+Comment.create!(article_id: a1.id, commenter: "c2", body: "comment body 2")
+Comment.create!(article_id: a1.id, commenter: "c3", body: "comment body 3")
+
+for kind, page2_want in [["articles", "article body three"], ["array", "article body three"], ["comments", "comment body 3"]]
+  h2 = get("kind=#{kind}&page=2")
+  raise "#{kind} p2 records: #{div(h2, "records").inspect}" unless div(h2, "records") == page2_want
+  raise "#{kind} p2 meta: #{div(h2, "meta").inspect}" unless div(h2, "meta") == "3|2|2|2"
+  raise "#{kind} p2 info: #{div(h2, "info").inspect}" unless div(h2, "info") == %(<span class="pagy info">Displaying items 3-3 of 3 in total</span>)
+  raise "#{kind} p2 nav: #{div(h2, "nav").inspect}" unless div(h2, "nav").include?("kind=#{kind}")
+end
+puts "PASS offset+array"
+"##,
+    )
+    .assert_passes();
+
+    // 4. `:countless` over Relation(Article) | Relation(Comment), verifying zero COUNT queries on both models.
+    multi_model_pagy43_app(
+        "scope = params[:kind] == \"comments\" ? Comment.order(:id) : Article.order(:id)\n    @pagy, @records = pagy(:countless, scope, limit: 2)",
+    )
+    .run_ruby(
+        r##"
+def get(query)
+  status, _h, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/articles", "QUERY_STRING" => query, "rack.input" => StringIO.new(""))
+  raise "GET /articles?#{query} answered #{status}" unless status == 200
+  body.join
+end
+def div(html, id)
+  m = html.match(%r{<div id="#{id}">(.*?)</div>}m)
+  m && m[1]
+end
+
+Comment.delete_all
+Article.delete_all
+a1 = Article.create!(title: "A1", body: "article body one")
+Article.create!(title: "A2", body: "article body two")
+Article.create!(title: "A3", body: "article body three")
+3.times { |i| Comment.create!(article_id: a1.id, commenter: "c#{i + 1}", body: "comment body #{i + 1}") }
+
+queries = []
+adapter = ActiveRecord.adapter
+orig = adapter.method(:select_rows)
+adapter.define_singleton_method(:select_rows) do |sql, *a, **kw|
+  queries << sql
+  orig.call(sql, *a, **kw)
+end
+
+begin
+  for kind, p1_want, p2_want in [
+    ["articles", "article body one|article body two", "article body three"],
+    ["comments", "comment body 1|comment body 2", "comment body 3"],
+  ]
+    h1 = get("kind=#{kind}")
+    raise "#{kind} countless p1 records: #{div(h1, "records").inspect}" unless div(h1, "records") == p1_want
+    raise "#{kind} countless p1 nav: #{div(h1, "nav").inspect}" unless div(h1, "nav").include?("page=2+2")
+    raise "#{kind} countless p1 info: #{div(h1, "info").inspect}" unless div(h1, "info") == %(<span class="pagy info">Page 1 of 2</span>)
+
+    h2 = get("kind=#{kind}&page=2+2")
+    raise "#{kind} countless p2 records: #{div(h2, "records").inspect}" unless div(h2, "records") == p2_want
+    raise "#{kind} countless p2 meta: #{div(h2, "meta").inspect}" unless div(h2, "meta") == "|2|2|2"
+  end
+  raise "expected no COUNT query for countless, saw: #{queries.inspect}" if queries.any? { |q| q.match?(/COUNT\s*\(/i) }
+ensure
+  adapter.define_singleton_method(:select_rows) { |*a, **kw| orig.call(*a, **kw) }
+end
+puts "PASS countless"
+"##,
+    )
+    .assert_passes();
+}
+
+/// Multi-model Pagy 43 app shared by `multi_model_paginator_on_native_ruby` and
+/// `multi_model_paginator_on_spinel`:
+/// - `ArticlesController#index`: `:offset` over `Relation(Article) | Relation(Comment) | Array[Article]`
+/// - `ArticlesController#feed`: `:countless` over `Relation(Article) | Relation(Comment)`
+/// Both actions assign neutral `@records` and render shared `body`.
+fn spinel_multi_model_pagy43_app() -> emit_and_run::Overlay {
+    multi_model_pagy43_app(
+        "scope = if params[:kind] == \"comments\"\n      Comment.order(:id)\n    elsif params[:kind] == \"array\"\n      Article.order(:id).to_a\n    else\n      Article.order(:id)\n    end\n    @pagy, @records = pagy(scope, limit: 2)",
+    )
+    .edit(
+        "config/routes.rb",
+        "  root \"articles#index\"\n",
+        "  root \"articles#index\"\n  get \"/feed\", to: \"articles#feed\"\n",
+    )
+    .edit(
+        "app/controllers/articles_controller.rb",
+        "  # GET /articles/1 or /articles/1.json\n",
+        "  def feed\n    scope = params[:kind] == \"comments\" ? Comment.order(:id) : Article.order(:id)\n    @pagy, @records = pagy(:countless, scope, limit: 2)\n  end\n\n  # GET /articles/1 or /articles/1.json\n",
+    )
+    .write(
+        "app/views/articles/feed.html.erb",
+        "<div id=\"records\"><%= @records.map(&:body).join(\"|\") %></div>\n<% if @pagy.last > 1 %>\n  <div id=\"nav\"><%== @pagy.series_nav %></div>\n<% end %>\n<div id=\"info\"><%== @pagy.info_tag %></div>\n<div id=\"meta\"><%= @pagy.page %>|<%= @pagy.last %></div>\n",
+    )
+}
+
+const SPINEL_MULTI_MODEL_ASSERTIONS: &str = r##"
+Comment.delete_all
+Article.delete_all
+a1 = Article.create!(title: "A1", body: "article body one")
+Article.create!(title: "A2", body: "article body two")
+Article.create!(title: "A3", body: "article body three")
+3.times { |i| Comment.create!(article_id: a1.id, commenter: "c#{i + 1}", body: "comment body #{i + 1}") }
+
+def run_action(action, path, kind, query)
+  controller = ArticlesController.new
+  controller.request_method = "GET"
+  controller.request_path = path
+  controller.query_string = query
+  controller.params = { "kind" => kind }
+  controller.process_action(action)
+  controller.body
+end
+
+idx_art_1 = run_action(:index, "/articles", "articles", "kind=articles")
+raise "index articles p1: #{idx_art_1}" unless idx_art_1.include?(%(<div id="records">article body one|article body two</div>)) && idx_art_1.include?(%(<div id="meta">3|1|2|2</div>))
+
+idx_art_2 = run_action(:index, "/articles", "articles", "kind=articles&page=2")
+raise "index articles p2: #{idx_art_2}" unless idx_art_2.include?(%(<div id="records">article body three</div>)) && idx_art_2.include?(%(<div id="meta">3|2|2|2</div>))
+
+idx_cmt_1 = run_action(:index, "/articles", "comments", "kind=comments")
+raise "index comments p1: #{idx_cmt_1}" unless idx_cmt_1.include?(%(<div id="records">comment body 1|comment body 2</div>)) && idx_cmt_1.include?(%(<div id="meta">3|1|2|2</div>))
+
+idx_arr_2 = run_action(:index, "/articles", "array", "kind=array&page=2")
+raise "index array p2: #{idx_arr_2}" unless idx_arr_2.include?(%(<div id="records">article body three</div>)) && idx_arr_2.include?(%(<div id="meta">3|2|2|2</div>))
+
+feed_art_1 = run_action(:feed, "/feed", "articles", "kind=articles")
+raise "feed articles p1: #{feed_art_1}" unless feed_art_1.include?(%(<div id="records">article body one|article body two</div>)) && feed_art_1.include?("page=2+2") && feed_art_1.include?("Page 1 of 2")
+
+feed_cmt_2 = run_action(:feed, "/feed", "comments", "kind=comments&page=2+2")
+raise "feed comments p2: #{feed_cmt_2}" unless feed_cmt_2.include?(%(<div id="records">comment body 3</div>)) && feed_cmt_2.include?(%(<div id="meta">2|2</div>))
+
+puts "pagy43 multi-model spinel passed"
+"##;
+
+#[test]
+fn multi_model_paginator_on_native_ruby() {
+    let run = spinel_multi_model_pagy43_app().run_ruby(SPINEL_MULTI_MODEL_ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("pagy43 multi-model spinel passed"), "{}", run.stdout);
+
+    // Also verify Spinel emit succeeds cleanly with valid Ruby syntax across
+    // the runtime, controller, and emitted views.
+    let (emitted, errors) = spinel_multi_model_pagy43_app().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "Spinel emit reported errors: {errors:#?}");
+    for rel in [
+        "runtime/action_controller/pagy.rb",
+        "app/controllers/articles_controller.rb",
+    ] {
+        let path = emitted.join(rel);
+        let check = std::process::Command::new("ruby")
+            .args(["-c"])
+            .arg(&path)
+            .output()
+            .expect("ruby -c");
+        assert!(
+            check.status.success(),
+            "Spinel emitted {rel} failed `ruby -c`:\n{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+    let mut view_paths = Vec::new();
+    let mut stack = vec![emitted.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read_dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rb") {
+                let rel = path.strip_prefix(&emitted).unwrap().to_string_lossy().into_owned();
+                if rel.contains("views") && rel.contains("articles") {
+                    view_paths.push((rel, path));
+                }
+            }
+        }
+    }
+    assert!(!view_paths.is_empty(), "expected emitted Spinel view files for articles");
+    for (rel, path) in view_paths {
+        let check = std::process::Command::new("ruby")
+            .args(["-c"])
+            .arg(&path)
+            .output()
+            .expect("ruby -c");
+        assert!(
+            check.status.success(),
+            "Spinel emitted view {rel} failed `ruby -c`:\n{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn multi_model_paginator_on_spinel() {
+    let run = spinel_multi_model_pagy43_app().run_spinel_with_db(SPINEL_MULTI_MODEL_ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("pagy43 multi-model spinel passed"), "{}", run.stdout);
+}
