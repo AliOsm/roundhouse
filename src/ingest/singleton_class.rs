@@ -142,7 +142,11 @@ fn walk_statement(
             return Ok(());
         }
         return match ingest_expr(stmt, file) {
-            Ok(expr) => {
+            Ok(mut expr) => {
+                // Its constants live on the singleton class, where the Ruby trees read them (`expr::SINGLETON_BODY`).
+                if let ExprNode::Assign { target: crate::expr::LValue::Const { .. }, value } = &mut *expr.node {
+                    value.decisions |= crate::expr::SINGLETON_BODY;
+                }
                 out.class_body.push(expr);
                 Ok(())
             }

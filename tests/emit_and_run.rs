@@ -26242,6 +26242,10 @@ mod redis_client;
 mod arel_infix_and_math;
 #[path = "emit_and_run/time_to_r.rs"]
 mod time_to_r;
+#[path = "support/controller_data_factory.rs"]
+mod controller_data_factory_contract;
+#[path = "emit_and_run/controller_data_factory.rs"]
+mod controller_data_factory;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
