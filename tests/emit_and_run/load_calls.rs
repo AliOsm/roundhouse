@@ -61,6 +61,29 @@ end
             "app/models/built.rb",
             "class Built\n  class << self\n    def build(name) = new(name)\n\n    private :new\n  end\n\n  def initialize(name)\n    @name = name\n  end\n\n  def show = \"#{self.class} #{@name}\"\nend\n",
         )
+        // Indexed as a Hash is, by the callers alone.
+        .write(
+            "app/models/tags.rb",
+            r#"class Tags
+  class Names
+    def initialize = @held = {}
+    def [](name) = @held[name]
+    def []=(name, tag)
+      @held[name] = tag
+    end
+  end
+
+  class << self
+    attr_accessor :named
+
+    def add(name, tag)
+      named[name] = tag
+    end
+  end
+  self.named = Names.new
+end
+"#,
+        )
         .write("app/models/built_loud.rb", "class BuiltLoud < Built\n  def show = super + \"!\"\nend\n")
 }
 
@@ -74,8 +97,10 @@ shelf.add(+"milk  ")
 puts shelf.trim.inspect
 puts Built.build("a").show
 puts BuiltLoud.build("b").show
+Tags.add("a", 1)
+puts Tags.named["a"]
 "#;
-const EXPECTED: &str = "apple,pear\nmild\nsweet\nStandardError\n[\"top\"]\n[\"milk.\"]\nBuilt a\nBuiltLoud b!\n";
+const EXPECTED: &str = "apple,pear\nmild\nsweet\nStandardError\n[\"top\"]\n[\"milk.\"]\nBuilt a\nBuiltLoud b!\n1\n";
 
 #[test]
 fn a_call_beside_a_class_runs_as_its_file_loads() {
@@ -90,4 +115,6 @@ fn a_call_beside_a_class_is_the_spinel_trees_too() {
     assert!(errors.is_empty(), "{errors:#?}");
     let pear = std::fs::read_to_string(tree.join("app/models/shop_pear.rb")).unwrap();
     assert!(pear.contains("Shop::Registry.add(\"pear\", ShopPear)"), "{pear}");
+    let tags = std::fs::read_to_string(tree.join("app/models/tags.rbs")).unwrap();
+    assert!(tags.contains("def self.named: () -> Tags::Names?"), "{tags}");
 }

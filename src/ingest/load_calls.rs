@@ -111,7 +111,7 @@ fn call_end(statement: &Node<'_>) -> Option<usize> {
     let call = statement.as_call_node()?;
     constant_path_of(&call.receiver()?)?;
     let name = constant_id_str(&call.name());
-    (call.block().is_none() && !name.ends_with('=') && !READ_ELSEWHERE.contains(&name)).then(|| statement.location().end_offset())
+    (call.block().is_none() && !name.ends_with('=') && !READ_ELSEWHERE.contains(&name) && !super::file_program::names_self(statement)).then(|| statement.location().end_offset())
 }
 
 /// The constants the class's own body gives, which a call moved into it would read in place of the ones outside.
@@ -160,6 +160,7 @@ mod tests {
             "class A\nend\nA.include(Mix)\n",
             "class A\nend\nTags.each { |t| t.add(A) }\n",
             "class A\nend\nfind.add(A)\n",
+            "module M\n  class A\n  end\n  Tags.add(self)\nend\n",
             "Tags.add(:a)\nclass A\nend\n",
             "class A\nend\nX = 1\nTags.add(A)\n",
         ] {

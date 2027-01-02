@@ -8305,6 +8305,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                     rewrite_helper_ivars(default, ivars);
                 }
             }
+            bangs_to_reassigns(&mut m.body);
             rewrite_helper_calls(
                 &mut m.body,
                 &app.helper_method_index,
@@ -9801,15 +9802,79 @@ fn helper_content_for(
 ///      `ActionView::ViewHelpers.name(args)`.
 /// Only receiver-less Sends are rewritten in (3)/(4): a call with a receiver
 /// already resolves, and a bare identifier with no call shape is a local read.
+/// [`bang_to_reassign`] of each statement whose value nothing reads: `mod ||= path.gsub!(…)` tests the bang call's nil
+/// (addressable's normalize_path).
+fn bangs_to_reassigns(body: &mut Expr) {
+    fn any(expr: &Expr, found: &mut bool) {
+        *found |= matches!(&*expr.node, ExprNode::Send { recv: Some(_), method, block: None, .. } if reassigned_bang(method.as_str()).is_some());
+        if !*found {
+            expr.node.for_each_child(&mut |c| any(c, found));
+        }
+    }
+    let mut found = false;
+    any(body, &mut found);
+    if !found {
+        return;
+    }
+    let mut given = crate::det::HashSet::default();
+    given_to_a_record(body, &mut given);
+    fn walk(expr: &mut Expr, given: &crate::det::HashSet<Symbol>) {
+        expr.node.for_each_child_mut(&mut |c| walk(c, given));
+        if let ExprNode::Seq { exprs } = &mut *expr.node
+            && let Some((_, statements)) = exprs.split_last_mut()
+        {
+            for statement in statements {
+                bang_to_reassign(statement, given);
+            }
+        }
+    }
+    walk(body, &given);
+}
+
+/// The variables a call takes by name (`Article.create!(title: title)`) or an attribute is set to: a record may hold them.
+fn given_to_a_record(expr: &Expr, given: &mut crate::det::HashSet<Symbol>) {
+    let mut take = |value: &Expr| {
+        if let ExprNode::Var { name, .. } | ExprNode::Ivar { name } = &*value.node {
+            given.insert(name.clone());
+        }
+    };
+    match &*expr.node {
+        ExprNode::Send { args, .. } => {
+            for arg in args {
+                if let ExprNode::Hash { entries, .. } = &*arg.node {
+                    entries.iter().for_each(|(_, value)| take(value));
+                }
+            }
+        }
+        ExprNode::Assign { target: LValue::Attr { .. }, value } => take(value),
+        _ => {}
+    }
+    expr.node.for_each_child(&mut |c| given_to_a_record(c, given));
+}
+
+/// `strip` of `strip!`, for the bangs Spinel's frozen literals refuse.
+fn reassigned_bang(method: &str) -> Option<&str> {
+    method.strip_suffix('!').filter(|base| {
+        matches!(
+            *base,
+            "sub" | "gsub" | "chomp" | "chop" | "strip" | "lstrip"
+                | "rstrip" | "squeeze" | "upcase" | "downcase"
+                | "capitalize" | "swapcase" | "tr" | "tr_s" | "delete"
+                | "reverse"
+        )
+    })
+}
+
 /// Destructive `<lvalue>.<m>!(args)` on a frozen string raises under
 /// spinel (frozen literals). For the in-place string mutators whose bang
 /// form modifies self and returns self-or-nil, `<lvalue> = <lvalue>.<m>(args)`
 /// takes its place where the String is frozen and the bang's value is unused.
 /// Not where it is not frozen: another holder of the String has to see the
-/// change (Liquid trims the last of its `@nodelist` through a local).
+/// change (Liquid trims the last of its `@nodelist` through a local), unless
+/// it is `given` to a record: Rails' holds a copy of it, this one shares it.
 /// Not where `<lvalue>` never holds a String: a record's `delete!` is a method
 /// of its own, and an Array is reversed in place.
-fn bang_to_reassign(expr: &mut Expr) {
+fn bang_to_reassign(expr: &mut Expr, given: &crate::det::HashSet<Symbol>) {
     let bang_rewrite: Option<Symbol> =
         if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node
             && !r.ty.as_ref().is_some_and(never_a_string)
@@ -9826,20 +9891,7 @@ fn bang_to_reassign(expr: &mut Expr) {
                 ExprNode::Ivar { .. } => true,
                 _ => false,
             };
-            method
-                .as_str()
-                .strip_suffix('!')
-                .filter(|base| {
-                    is_lv
-                        && matches!(
-                            *base,
-                            "sub" | "gsub" | "chomp" | "chop" | "strip" | "lstrip"
-                                | "rstrip" | "squeeze" | "upcase" | "downcase"
-                                | "capitalize" | "swapcase" | "tr" | "tr_s" | "delete"
-                                | "reverse"
-                        )
-                })
-                .map(Symbol::from)
+            reassigned_bang(method.as_str()).filter(|_| is_lv).map(Symbol::from)
         } else {
             None
         };
@@ -9853,6 +9905,7 @@ fn bang_to_reassign(expr: &mut Expr) {
             span,
             ExprNode::Send { recv: Some(r.clone()), method: Symbol::from("frozen?"), args: vec![], block: None, parenthesized: false },
         );
+        let shared = matches!(&*r.node, ExprNode::Var { name, .. } | ExprNode::Ivar { name } if given.contains(name));
         let target = match &*r.node {
             ExprNode::Var { id, name } => LValue::Var { id: *id, name: name.clone() },
             ExprNode::Ivar { name } => LValue::Ivar { name: name.clone() },
@@ -9862,6 +9915,10 @@ fn bang_to_reassign(expr: &mut Expr) {
             span,
             ExprNode::Send { recv: Some(r), method: base, args, block: None, parenthesized },
         );
+        if shared {
+            *expr.node = ExprNode::Assign { target, value: call };
+            return;
+        }
         *expr.node = ExprNode::If {
             cond: frozen,
             then_branch: Expr::new(span, ExprNode::Assign { target, value: call }),
@@ -10040,15 +10097,6 @@ fn rewrite_helper_calls(
         {
             let ExprNode::Send { recv, .. } = &mut *expr.node else { unreachable!() };
             *recv = None;
-        }
-    }
-
-    // Only a statement whose value nothing reads: `mod ||= path.gsub!(…)` tests the bang call's nil (addressable's normalize_path).
-    if let ExprNode::Seq { exprs } = &mut *expr.node
-        && let Some((_, statements)) = exprs.split_last_mut()
-    {
-        for statement in statements {
-            bang_to_reassign(statement);
         }
     }
 

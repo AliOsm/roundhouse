@@ -715,6 +715,18 @@ fn nestings(stmt: &ruby_prism::Node<'_>) -> Vec<Vec<(String, bool)>> {
     out
 }
 
+pub(super) fn names_self(stmt: &ruby_prism::Node<'_>) -> bool {
+    struct Names(bool);
+    impl<'pr> ruby_prism::Visit<'pr> for Names {
+        fn visit_self_node(&mut self, _: &ruby_prism::SelfNode<'pr>) {
+            self.0 = true;
+        }
+    }
+    let mut names = Names(false);
+    ruby_prism::Visit::visit(&mut names, stmt);
+    names.0
+}
+
 /// The calls on a constant that stand in the body of a module `decl` opens. Not a class's: `LibraryClass::ran` holds those.
 fn module_body_calls(decl: &ruby_prism::Node<'_>, outer: &str, file: &str, out: &mut Vec<ProgramItem>) {
     let Some(module) = decl.as_module_node() else { return };
@@ -731,6 +743,8 @@ fn module_body_calls(decl: &ruby_prism::Node<'_>, outer: &str, file: &str, out: 
             && !is_on_load(&stmt)
             && !super::top_level_mixins::is_mixin(&stmt)
             && !declares_inside(&stmt)
+            // `self` is the module there, and the file's own outside it (devise's `Devise::Models.config(self, …)`).
+            && !names_self(&stmt)
             && let Ok(call) = ingest_expr(&stmt, file)
         {
             out.push(ProgramItem::InBody { scope: scope.clone(), call });
