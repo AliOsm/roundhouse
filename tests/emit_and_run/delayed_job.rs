@@ -2,7 +2,7 @@
 
 use roundhouse::project::BuildTarget;
 
-use super::delayed_job_app::{LOCK, app, oracle, script};
+use super::delayed_job_app::{LOCK, OWNER_SCRIPT, app, oracle, owned, script};
 use super::emit_and_run::empty_app;
 
 #[test]
@@ -106,4 +106,14 @@ fn a_gem_not_required_by_bundler_is_shipped() {
         .write("Gemfile", "source \"https://rubygems.org\"\ngem \"delayed_job\", require: false\ngem \"delayed_job_active_record\", require: false\n")
         .run_ruby("job = Document.create!(name: \"a\").later\nraise job.inspect unless job.persisted?\n");
     run.assert_passes();
+}
+
+/// An owner of any class may be the gem's queue row, whose methods the call is not meant for.
+#[test]
+fn an_owner_of_any_class_is_no_error_for_the_jobs_sake() {
+    owned("Slip.where.not(owner_type: nil).last&.owner&.name").run_ruby(OWNER_SCRIPT).assert_passes();
+    for call in ["Delayed::Job.first&.name", "(Document.count > 5 ? Delayed::Job.first : Document.first)&.name"] {
+        let found = owned(call).emit(BuildTarget::Ruby).1;
+        assert!(found.iter().any(|e| e.contains("`Delayed::Job`'s `name`")), "{call}: {found:#?}");
+    }
 }

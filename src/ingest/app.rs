@@ -14876,7 +14876,7 @@ fn resolve_inverse_foreign_keys(app: &mut App) {
 /// (`where(item_type: "Moderation")`) and raw-SQL fragments
 /// (`… item_type = 'Moderation' …`). Returns the class names in
 /// first-appearance order.
-fn scan_type_literals(
+pub(super) fn scan_type_literals(
     model: &crate::dialect::Model,
     assoc_name: &crate::ident::Symbol,
 ) -> Vec<crate::ident::ClassId> {

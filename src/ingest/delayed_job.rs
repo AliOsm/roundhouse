@@ -288,8 +288,9 @@ pub(crate) fn refusals(app: &App) -> Vec<Diagnostic> {
     let names = class_list(app);
     let mailers = mailers(app, &names);
     let own_delay = !classes_with_delay(app, &names).is_empty();
+    let owners = owners_of_any_class(app);
     crate::lower::for_each_owned_hook_body_ref(app, &mut |owner, body| {
-        left(body, &|path| mailers.contains(&resolve(path, owner, &names)), own_delay, &mut out)
+        left(body, &|path| mailers.contains(&resolve(path, owner, &names)), own_delay, &owners, &mut out)
     });
     out
 }
@@ -301,12 +302,37 @@ const JOB_METHODS: &[&str] = &[
     "failed?", "failed", "fail!", "unlock", "lock_exclusively!", "reschedule_at", "max_attempts", "max_run_time", "destroy_failed_jobs?",
 ];
 
-fn left(e: &Expr, mailer: &impl Fn(&[Symbol]) -> bool, own_delay: bool, out: &mut Vec<Diagnostic>) {
-    e.node.for_each_child(&mut |child| left(child, mailer, own_delay, out));
+/// The classes of each polymorphic owner that nothing in the app names, a job among them because it has a table.
+fn owners_of_any_class(app: &App) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for model in &app.models {
+        for assoc in model.associations() {
+            let crate::dialect::Association::BelongsTo { name, polymorphic: true, polymorphic_targets, .. } = assoc else { continue };
+            let said = app.models.iter().flat_map(|m| m.associations()).any(|inverse| {
+                matches!(inverse, crate::dialect::Association::HasMany { as_interface: Some(of), .. }
+                    | crate::dialect::Association::HasOne { as_interface: Some(of), .. } if of == name)
+            });
+            let classes: Vec<String> = polymorphic_targets.iter().map(|t| t.0.to_string()).collect();
+            if !said && classes.len() > 1 && classes.iter().any(|c| c == "Delayed::Job") && super::app::scan_type_literals(model, name).is_empty() {
+                out.push(classes);
+            }
+        }
+    }
+    out
+}
+
+fn left(e: &Expr, mailer: &impl Fn(&[Symbol]) -> bool, own_delay: bool, owners: &[Vec<String>], out: &mut Vec<Diagnostic>) {
+    e.node.for_each_child(&mut |child| left(child, mailer, own_delay, owners, out));
     let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node else { return };
     let job = |ty: &Option<Ty>| ty.as_ref().is_some_and(|ty| class_names(ty).iter().any(|name| name == "Delayed::Job"));
     if JOB_METHODS.contains(&method.as_str()) && job(&recv.ty) {
-        out.push(Diagnostic::unsupported(e.span, None, "delayed_job", format!("`Delayed::Job`'s `{}` is not modeled; the row is, and the worker is the gem's", method.as_str())));
+        let mut report = Diagnostic::unsupported(e.span, None, "delayed_job", format!("`Delayed::Job`'s `{}` is not modeled; the row is, and the worker is the gem's", method.as_str()));
+        // Not an error for an owner that may be any model: the call is meant for the others, and raises for a job.
+        let classes = recv.ty.as_ref().map(class_names).unwrap_or_default();
+        if owners.iter().any(|owner| owner.iter().all(|class| classes.iter().any(|c| c == class))) {
+            report.severity = crate::diagnostic::Severity::Warning;
+        }
+        out.push(report);
     }
     if method.as_str() != "delay" {
         return;

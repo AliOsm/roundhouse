@@ -21,6 +21,18 @@ pub fn app() -> Overlay {
     overlay
 }
 
+/// The app with a `Slip` whose owner is of any class, and `Caller.call`.
+pub fn owned(call: &str) -> Overlay {
+    let columns = "create_table \"documents\", force: :cascade do |t|\n";
+    let schema = include_str!("delayed_job/schema.rb").replacen(columns, &format!("{columns}    t.string \"owner_type\"\n    t.bigint \"owner_id\"\n"), 1);
+    app()
+        .write("app/models/slip.rb", "class Slip < ApplicationRecord\n  self.table_name = \"documents\"\n  belongs_to :owner, polymorphic: true, optional: true\nend\n")
+        .write("app/models/caller.rb", &format!("class Caller\n  def self.call = {call}\n\n  def self.told\n    call.to_s\n  rescue NoMethodError\n    \"no name\"\n  end\n\n  def self.keep(owner) = Slip.create!(name: \"slip\", owner: owner)\nend\n"))
+        .write("db/schema.rb", &schema)
+}
+
+pub const OWNER_SCRIPT: &str = "raise \"none yet\" unless Caller.told == \"\"\npaper = Document.create!(name: \"paper\")\nCaller.keep(paper)\nraise Caller.told unless Caller.told == \"paper\"\njob = paper.later\nslip = Caller.keep(job)\nraise Slip.find(slip.id).owner_type.to_s unless Slip.find(slip.id).owner_type == \"Delayed::Job\"\nraise Caller.told unless Caller.told == \"no name\"\nputs \"owner passed\"\n";
+
 /// The lines of the gem's own run, then the rows its worker is given.
 pub fn script() -> String {
     format!(
