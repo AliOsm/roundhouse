@@ -15,9 +15,9 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
     Loan.create!(desk_id: desk.id, reader_id: reader.id, title: "b")
     Loan.create!(desk_id: desk.id + 1, reader_id: reader.id, title: "c")
     get "/loans/0"
-    assert_equal "a|ab|ab|AB", response.body
+    assert_equal "a|ab|ab|AB|2,ab,b", response.body
     get "/loans/#{reader.id}"
-    assert_equal "|bc|bc|BC", response.body
+    assert_equal "|bc|bc|BC|1,c,c", response.body
   end
 end
 "##;
@@ -27,13 +27,19 @@ const LOANS: &str = r##"class LoansController < ApplicationController
     who = params[:id] == "0" ? desk : desk.readers.find(params[:id])
     first = who.loans.where(title: "a").order(:id)
     every = who.loans
-    render plain: [titles_of(first), titles_of(every), titles_of(who.loans), shouted(who.loans.order(:id))].join("|")
+    render plain: [titles_of(first), titles_of(every), titles_of(who.loans), shouted(who.loans.order(:id)), late_of(who)].join("|")
   end
 
   private
 
   def titles_of(scope)
     scope.reorder(:title).pluck(:title).join
+  end
+
+  # Asked again once the rows are loaded.
+  def late_of(who)
+    size = who.late_loans.to_a.size
+    [size, titles_of(who.late_loans), titles_of(who.late_loans.where.not(title: "a"))].join(",")
   end
 
   def shouted(loans)
@@ -49,8 +55,8 @@ pub fn app() -> Overlay {
         .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :loans, only: [:show]\nend\n")
         .write("db/schema.rb", "ActiveRecord::Schema.define(version: 1) do\n  create_table \"desks\" do |t|\n    t.string \"name\"\n  end\n\n  create_table \"readers\" do |t|\n    t.integer \"desk_id\"\n    t.string \"name\"\n  end\n\n  create_table \"loans\" do |t|\n    t.integer \"reader_id\"\n    t.integer \"desk_id\"\n    t.string \"title\"\n  end\nend\n")
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
-        .write("app/models/desk.rb", "class Desk < ApplicationRecord\n  has_many :readers\n  has_many :loans\nend\n")
-        .write("app/models/reader.rb", "class Reader < ApplicationRecord\n  has_many :loans\nend\n")
+        .write("app/models/desk.rb", "class Desk < ApplicationRecord\n  has_many :readers\n  has_many :loans\n  has_many :late_loans, class_name: \"Loan\"\nend\n")
+        .write("app/models/reader.rb", "class Reader < ApplicationRecord\n  has_many :loans\n  has_many :late_loans, -> { where(title: \"c\") }, class_name: \"Loan\"\nend\n")
         .write("app/models/loan.rb", "class Loan < ApplicationRecord\nend\n")
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("app/controllers/loans_controller.rb", LOANS)
