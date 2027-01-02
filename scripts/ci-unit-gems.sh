@@ -43,6 +43,10 @@ gem install --no-document --ignore-dependencies rqrcode -v 3.2.0
 # The same test's, each with no gem under it.
 gem install --no-document rotp -v 6.4.0
 gem install --no-document htmlentities -v 4.4.2
+gem install --no-document public_suffix -v 7.0.5
+gem install --no-document http_accept_language -v 2.1.1
+gem install --no-document --ignore-dependencies request_store -v 1.7.0
+gem install --no-document mini_mime -v 1.1.5
 # jwt's two majors, compiled from source (tests/emit_and_run/jwt.rs).
 gem install --no-document --ignore-dependencies jwt -v 2.10.3
 gem install --no-document --ignore-dependencies jwt -v 3.3.1

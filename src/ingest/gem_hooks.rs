@@ -18,6 +18,8 @@ const RESPELLED: &[(&str, &[(&str, &str)])] = &[
     // Spinel's shift overflows at the width of an Integer. The gem gives the same codes at 32 bits, its own setting for a smaller word
     // (`RQRCODE_CORE_ARCH_BITS`).
     ("rqrcode_core/qrcode/qr_util.rb", &[("1.size * 8", "32"), ("num.size * 8", "32")]),
+    // A reader put on the one `env` Hash. An app that calls it is told Hash has no such method; the controllers' own reads the entry.
+    ("http_accept_language/middleware.rb", &[("def env.http_accept_language\n        self[\"http_accept_language.parser\"]\n      end", "\n\n")]),
     // A whole secret is shifted through one Integer, of which only the bits not yet taken, under 16, are ever read.
     ("rotp/base32.rb", &[("buffer = buffer << SHIFT", "buffer = (buffer & 0xffff) << SHIFT"), ("buffer = buffer << 8", "buffer = (buffer & 0xffff) << 8")]),
     // An encoder defines its two methods on itself, as text, for the instructions it is given.

@@ -5581,6 +5581,7 @@ fn read_source_gem_sigs<V: Vfs + ?Sized>(
 fn collect_source_gem_data<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[String], app: &mut App) {
     const CODE_OR_DEVELOPMENT: &[&str] =
         &["lib", "app", "spec", "test", "tests", "bin", "exe", "sig", "rbi", "script", "gemfiles", "node_modules", "doc", "docs", "tmp", "coverage"];
+    const LIB_DATA: &[&str] = &["db", "json", "txt", "csv", "tsv", "dat", "data", "yml", "yaml", "marshal", "dump"];
     let Some(lock) = app.gem_lock.clone() else { return };
     let roots = crate::i18n::gems::gem_roots(vfs, dir);
     let mut names: Vec<&String> = lock.source.iter().chain(auto_source_gems.iter()).collect();
@@ -5594,9 +5595,10 @@ fn collect_source_gem_data<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gem
         for entry in entries {
             let Some(top) = entry.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
             // Not through a link: its target may lie outside the gem.
-            if vfs.is_symlink(&entry) || !vfs.is_dir(&entry) || top.starts_with('.') || CODE_OR_DEVELOPMENT.contains(&top.as_str()) {
+            if vfs.is_symlink(&entry) || !vfs.is_dir(&entry) || top.starts_with('.') || (top != "lib" && CODE_OR_DEVELOPMENT.contains(&top.as_str())) {
                 continue;
             }
+            let in_lib = top == "lib";
             let mut stack = vec![entry];
             while let Some(at) = stack.pop() {
                 let Ok(children) = vfs.read_dir(&at) else { continue };
@@ -5605,7 +5607,13 @@ fn collect_source_gem_data<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gem
                         continue;
                     }
                     if vfs.is_dir(&child) {
-                        stack.push(child);
+                        if !in_lib || child.file_name().is_none_or(|n| n != "generators") {
+                            stack.push(child);
+                        }
+                        continue;
+                    }
+                    // mini_mime's tables are beside its code (`lib/db/ext_mime.db`).
+                    if in_lib && !child.extension().is_some_and(|e| LIB_DATA.iter().any(|data| e == *data)) {
                         continue;
                     }
                     let Ok(bytes) = vfs.read(&child) else { continue };

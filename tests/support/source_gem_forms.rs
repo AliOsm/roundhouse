@@ -6,14 +6,27 @@ mod prerequisite;
 use super::emit_and_run;
 
 /// The forms' name, their class's and their text, and what the gem answers.
-const FORMS: [(&str, &str, &str, &str); 3] = [
+const FORMS: [(&str, &str, &str, &str); 7] = [
     ("rqrcode", "RqrcodeForms", include_str!("../source_gem_forms/rqrcode.rb"), include_str!("../source_gem_forms/rqrcode.expected")),
     ("rotp", "RotpForms", include_str!("../source_gem_forms/rotp.rb"), include_str!("../source_gem_forms/rotp.expected")),
     ("htmlentities", "HtmlentitiesForms", include_str!("../source_gem_forms/htmlentities.rb"), include_str!("../source_gem_forms/htmlentities.expected")),
+    ("public_suffix", "PublicSuffixForms", include_str!("../source_gem_forms/public_suffix.rb"), include_str!("../source_gem_forms/public_suffix.expected")),
+    ("http_accept_language", "HttpAcceptLanguageForms", include_str!("../source_gem_forms/http_accept_language.rb"), include_str!("../source_gem_forms/http_accept_language.expected")),
+    ("request_store", "RequestStoreForms", include_str!("../source_gem_forms/request_store.rb"), include_str!("../source_gem_forms/request_store.expected")),
+    ("mini_mime", "MiniMimeForms", include_str!("../source_gem_forms/mini_mime.rb"), include_str!("../source_gem_forms/mini_mime.expected")),
 ];
 /// Each gem to install, and what its lock entry says it needs.
-const GEMS: [(&str, &str, &[&str]); 5] =
-    [("rqrcode", "3.2.0", &["chunky_png", "rqrcode_core"]), ("rqrcode_core", "2.1.0", &[]), ("chunky_png", "1.4.0", &[]), ("rotp", "6.4.0", &[]), ("htmlentities", "4.4.2", &[])];
+const GEMS: [(&str, &str, &[&str]); 9] = [
+    ("rqrcode", "3.2.0", &["chunky_png", "rqrcode_core"]),
+    ("rqrcode_core", "2.1.0", &[]),
+    ("chunky_png", "1.4.0", &[]),
+    ("rotp", "6.4.0", &[]),
+    ("htmlentities", "4.4.2", &[]),
+    ("public_suffix", "7.0.5", &[]),
+    ("http_accept_language", "2.1.1", &[]),
+    ("request_store", "1.7.0", &[]),
+    ("mini_mime", "1.1.5", &[]),
+];
 
 /// Each gem's forms, after a line that says whose they are.
 pub fn assertions() -> String {
@@ -46,12 +59,12 @@ pub fn app() -> Option<emit_and_run::Overlay> {
             return None;
         }
         let gem = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).into_owned());
-        let mut dirs = vec![gem.join("lib")];
+        let mut dirs: Vec<_> = ["lib", "data"].map(|top| gem.join(top)).into_iter().filter(|dir| dir.is_dir()).collect();
         while let Some(dir) = dirs.pop() {
             for path in std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()) {
                 if path.is_dir() {
                     dirs.push(path);
-                } else if path.extension().is_some_and(|e| e == "rb") {
+                } else if path.extension().is_some_and(|e| e == "rb" || e == "db" || e == "txt") {
                     let rel = path.strip_prefix(&gem).unwrap().display().to_string();
                     overlay = overlay.write(&format!("vendor/bundle/ruby/3.4.0/gems/{name}-{version}/{rel}"), &std::fs::read_to_string(&path).unwrap());
                 }
