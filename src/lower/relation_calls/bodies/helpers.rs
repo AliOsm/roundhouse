@@ -167,6 +167,11 @@ impl RelationCalls {
             let Some((filter, entry, names)) = local_filter(app, model, entry) else {
                 continue;
             };
+            // An earlier entry may already have synthesized this model's
+            // state class. Never overwrite its fields and methods.
+            if classes.iter().any(|c| c.name == filter.class.name) {
+                continue;
+            }
             let Some((group, service)) = service_group(filter, &[entry], model, table, flat) else {
                 continue;
             };

@@ -32,6 +32,7 @@ fn dynamic_read(d: &Diagnostic) -> bool {
 /// Keep normal SQL lowering and diagnostics for every site the runtime
 /// cannot handle. Never generalize a successful binding to a whole model.
 pub(crate) struct RelationCalls {
+    target: Symbol,
     pub(crate) writes: bool,
     pub(crate) transactions: HashSet<ClassId>,
     association_sites: HashSet<(Span, ClassId)>,
@@ -51,7 +52,7 @@ pub(crate) struct RelationCalls {
 }
 
 impl RelationCalls {
-    pub(crate) fn new(diagnostics: &[Diagnostic]) -> Self {
+    pub(crate) fn new(diagnostics: &[Diagnostic], target: Symbol) -> Self {
         // A concern can copy one call into multiple owners. The residue
         // ledger records a span per copy but no owner. Only bind sites
         // where we can identify the exact diagnostic to retire.
@@ -64,6 +65,7 @@ impl RelationCalls {
         }
         candidates.retain(|span| !shared.contains(span));
         Self {
+            target,
             writes: false,
             transactions: Default::default(),
             filters: Default::default(),
@@ -149,6 +151,7 @@ impl RelationCalls {
                     .is_some_and(|k| k.as_str() != "id")
                 || super::default_scope::declarations(model).next().is_some()
                 || class.methods().any(conflicts_with_binding)
+                || model.scopes().any(|scope| reserved_entry_point(scope.name.as_str()))
             {
                 continue;
             }
@@ -181,9 +184,21 @@ impl RelationCalls {
 }
 
 fn conflicts_with_binding(method: &crate::dialect::MethodDef) -> bool {
+    reserved_entry_point(method.name.as_str())
+}
+
+// The model and the provider share an inherent method namespace, including
+// instance methods and attribute readers. Check scopes before adding them.
+fn reserved_entry_point(name: &str) -> bool {
     matches!(
-        method.name.as_str(),
-        "where"
+        name,
+        "none"
+            | "order_column"
+            | "reorder_column"
+            | "where_from"
+            | "_relation_path"
+            | "_load_path"
+            | "where"
             | "where_subquery"
             | "where_not_subquery"
             | "order_key"
@@ -539,45 +554,38 @@ impl<'a> Read<'a> {
                 {
                     return None;
                 }
+                // Resolve implicit receivers for integer-only binds as well as
+                // mixed ones. A bare id must keep this an instance method.
                 for arg in elements.iter_mut() {
-                    if let N::StringInterp { parts } = &mut *arg.node {
-                        for part in parts {
-                            if let crate::expr::InterpPart::Expr { expr } = part {
-                                self.param(expr, Ty::Str)?;
+                    match &mut *arg.node {
+                        N::Send { recv, method, args, block: None, .. }
+                            if self.instance && method.as_str() == "id" && args.is_empty()
+                                && recv.as_ref().is_none_or(|r| matches!(&*r.node, N::SelfRef))
+                                && !self.model.methods().any(|m| m.name.as_str() == "id") =>
+                        {
+                            *recv = Some(Expr::new(arg.span, N::SelfRef));
+                        }
+                        N::StringInterp { parts } => {
+                            for part in parts {
+                                if let crate::expr::InterpPart::Expr { expr } = part {
+                                    self.param(expr, Ty::Str)?;
+                                }
                             }
                         }
-                    } else if matches!(&*arg.node,N::Send {method,..} if method.as_str()=="to_i") {
-                        self.conversion(arg, &Ty::Int)?;
+                        N::Send { method, .. } if method.as_str() == "to_i" => {
+                            self.conversion(arg, &Ty::Int)?;
+                        }
+                        N::Var { name, .. } if self.checked.contains(&arg.span) => {
+                            if !self.inferred.iter().any(|(n, _)| n == name) {
+                                self.inferred.push((name.clone(), Ty::Untyped));
+                            }
+                            arg.ty = Some(Ty::Untyped);
+                        }
+                        N::Var { .. } | N::Lit { .. } if matches!(arg.ty, Some(Ty::Int | Ty::Str)) => {}
+                        _ => return None,
                     }
                 }
                 if elements.iter().any(|a| a.ty != Some(Ty::Int)) {
-                    for a in elements {
-                        match &mut *a.node {
-                            N::Var { name, .. } if self.checked.contains(&a.span) => {
-                                if !self.inferred.iter().any(|(n, _)| n == name) {
-                                    self.inferred.push((name.clone(), Ty::Untyped));
-                                }
-                                a.ty = Some(Ty::Untyped);
-                            }
-                            N::Send {
-                                recv,
-                                method,
-                                args,
-                                block: None,
-                                ..
-                            } if self.instance
-                                && method.as_str() == "id"
-                                && args.is_empty()
-                                && recv.is_none()
-                                && !self.model.methods().any(|m| m.name.as_str() == "id") =>
-                            {
-                                *recv = Some(Expr::new(a.span, N::SelfRef));
-                            }
-                            N::StringInterp { .. } | N::Var { .. } | N::Lit { .. }
-                                if matches!(a.ty, Some(Ty::Int | Ty::Str)) => {}
-                            _ => return None,
-                        }
-                    }
                     values.ty = Some(Ty::Array {
                         elem: Ty::Union {
                             variants: vec![Ty::Int, Ty::Str].into(),

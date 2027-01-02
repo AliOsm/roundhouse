@@ -222,6 +222,7 @@ impl RelationCalls {
             if read.sites.is_empty()
                 || !read.sites.is_disjoint(&self.ambiguous)
                 || (!lookup && !self.needs_binding(&read.sites))
+                || (read.transaction && occupied.iter().any(|m| m.as_str() == "transaction"))
                 || read.paths.iter().any(|(name, _)| occupied.contains(name))
             {
                 continue;
@@ -318,7 +319,7 @@ impl RelationCalls {
             || !args.iter().any(|arg| matches!(&*arg.node,N::Var{name,..} if source.params.iter().any(|p| p.name==*name))) {return false;}
         let error = Diagnostic::unsupported(
             rows.span,
-            Some("rust".into()),
+            Some(self.target.clone()),
             "dynamic_pluck",
             "cannot infer the result type of pluck from a runtime column. Use literal column names or branch into calls with fixed projections.",
         );

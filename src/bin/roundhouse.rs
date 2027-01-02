@@ -99,7 +99,7 @@ Options:
                        with --allow-unsupported to transpile an app that
                        is not fully covered yet.
       --with-ar-shared-runtime
-                       Bind supported Active Record reads to the shared
+                       Bind supported Active Record calls to the shared
                        Ruby runtime where available (currently Rust).
                        Other targets keep their usual behavior.
       --query-optimization on|off

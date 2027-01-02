@@ -113,6 +113,10 @@ const CALLS: &str = r#"
     Article.where("id = ?", key).first
   end
 
+  def others
+    Article.where("id != ?", id).to_a
+  end
+
   def self.lookup_list(key)
     Article.where(id: [key]).first
   end
@@ -320,6 +324,98 @@ fn unsupported_reads_keep_the_regular_errors() {
 }
 
 #[test]
+fn shared_model_methods_do_not_overwrite_application_methods() {
+    let query = "def self.featured; Article.where(published: true).first; end";
+    for declaration in [
+        "def self.none; 7; end",
+        "def where_from; 7; end",
+        "def self._load_path; 7; end",
+        "scope :order_column, -> { where(published: true) }",
+    ] {
+        let input = app(&format!("{declaration}\n{query}"), SCHEMA, RECORD, "");
+        let error = rejected(&input, "rust", &[FLAG, "--query-optimization=off"]);
+        assert!(error.contains("relation chain stays dynamic"), "{declaration}: {error}");
+    }
+    let schema = SCHEMA.replace(":rank", ":reorder_column");
+    let input = app(query, &schema, RECORD, "");
+    assert!(rejected(&input, "rust", &[FLAG, "--query-optimization=off"])
+        .contains("relation chain stays dynamic"));
+}
+
+#[test]
+fn optional_entry_points_respect_instance_methods() {
+    let schema = SCHEMA.replace(":entries", ":articles").replace(
+        "  end\nend", "  end\n  create_table :notes do |t|\n    t.integer :article_id\n  end\nend",
+    );
+    for (name, query) in [
+        ("transaction", r#"
+          Article.transaction do
+            Article.where(rank: 1).update_all(rank: 2)
+            Article.where(rank: 2, id: 2).delete_all
+          end
+          Article.order(:id).pluck(:id, :rank)"#),
+        ("preload", r#"
+          rows = Article.preload(:notes).order(:id).to_a
+          Note.delete_all
+          rows.map { |row| row.notes.map { |note| note.id }.sort }"#),
+    ] {
+        let input = app("", &schema, RECORD, "");
+        let models = input.join("app/models");
+        fs::write(models.join("note.rb"), "class Note < ApplicationRecord; belongs_to :article; end").unwrap();
+        let write = |custom: &str| fs::write(models.join("article.rb"), format!(r#"
+class Article < ApplicationRecord
+  has_many :notes
+  {custom}
+  def query_rows
+    {query}
+  end
+end
+"#)).unwrap();
+        write("");
+        let flags = &[FLAG, "--query-optimization=off"];
+        run(&mut cli(&input, &scratch::dir("available-entry"), "rust", flags));
+        write(&format!("def {name}; 7; end"));
+        let output = cli(&input, &scratch::dir("occupied-entry"), "rust", flags).output().unwrap();
+        assert!(!output.status.success(), "{name}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("relation chain stays dynamic"));
+    }
+}
+
+#[test]
+fn a_second_filter_cannot_replace_the_first_filters_state_class() {
+    let filter = |field: &str| format!(r#"
+  def keep_{field}
+    @{field} = @{field}.where(published: true)
+    self
+  end
+  def rank_{field}(rank)
+    @{field} = @{field}.where(rank: rank)
+    self
+  end
+  def read_{field}(rank)
+    @{field} = Article.all
+    keep_{field}.rank_{field}(rank)
+    @{field}.order(:id).pluck(:id)
+  end
+"#);
+    // Only unsigned models are eligible for the stateful helper path.
+    let unsigned = |methods: &str| {
+        let input = app(methods, SCHEMA, RECORD, "");
+        fs::remove_file(input.join("sig/article.rbs")).unwrap();
+        input
+    };
+    let first = filter("drafts");
+    let input = unsigned(&first);
+    let out = scratch::dir("first-query-state");
+    run(&mut cli(&input, &out, "rust", &[FLAG, "--query-optimization=off"]));
+    assert!(out.join("src/models/article_query_state.rs").is_file());
+
+    let input = unsigned(&(first + &filter("others")));
+    let error = rejected(&input, "rust", &[FLAG, "--query-optimization=off"]);
+    assert!(error.contains("relation chain stays dynamic"));
+}
+
+#[test]
 fn rejected_conditions_leave_the_original_diagnostic() {
     for call in [
         r#"where(" ")"#,
@@ -368,6 +464,8 @@ fn main() {
     let row = hit.unwrap();
     assert_eq!((row.id, row.title.as_str(), row.subtitle, row.published, row.rank), (7, "draft", None, false, 0));
     assert!(Article::lookup(9).is_none());
+    let others = Article::find(7).others();
+    assert_eq!(others.iter().map(|r| r.id).collect::<Vec<_>>(), [8]);
     assert_eq!(Article::lookup_list(7).unwrap().id, 7);
     assert!(Article::lookup_list(9).is_none());
     assert_eq!(Article::ranked().unwrap().id, 8);

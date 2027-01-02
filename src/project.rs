@@ -5581,7 +5581,7 @@ pub fn target_files_with_shared_ar_runtime(
     if target != BuildTarget::Rust {
         return target_files_lowering_in_place(app, fixture, target);
     }
-    let mut calls = crate::lower::relation_calls::RelationCalls::new(diagnostics);
+    let mut calls = crate::lower::relation_calls::RelationCalls::new(diagnostics, target.as_str().into());
     let files = target_files_lent(Lent::Own(app), fixture, target, Some(&mut calls))?;
     calls.retain_unbound(diagnostics);
     Ok(files)

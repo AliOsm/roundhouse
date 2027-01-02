@@ -17,7 +17,6 @@ pub(super) fn bind(
         };
         let occupied: HashSet<_> = class
             .methods()
-            .filter(|m| m.receiver == MethodReceiver::Class)
             .map(|m| m.name.clone())
             .collect();
         for method in class.methods_mut() {
