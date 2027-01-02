@@ -55,6 +55,10 @@ mod macro_names;
 mod superclass_constants_app;
 #[path = "emit_and_run/superclass_constants.rs"]
 mod superclass_constants;
+#[path = "support/builder_computed_partial_app.rs"]
+mod builder_computed_partial_app;
+#[path = "emit_and_run/builder_computed_partial.rs"]
+mod builder_computed_partial;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "emit_and_run/relation_argument_forms.rs"]

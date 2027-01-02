@@ -4962,6 +4962,8 @@ end
     super::form_record_lists::specialize_view_locals(&mut app);
     super::form_record_lists::specialize(&mut app);
     super::view_defs::lower(&mut app);
+    // Not only the later call: what a builder hands on goes to partials named by then.
+    super::interpolated_renders::expand(&mut app);
     super::form_partial_record::add(&mut app);
     super::yield_partials::specialize(&mut app);
     super::computed_partials::dispatch(&mut app);

@@ -156,13 +156,13 @@ fn rendered_as(partial: &str, written: &str, dir: &str) -> Option<String> {
     }
 }
 
-/// `*` stands for a nonempty run of any characters.
+/// `*` stands for any run of characters, none included (`"#{@prefix}card"`).
 fn glob_match(pattern: &str, value: &str) -> bool {
     match pattern.split_once('*') {
         None => pattern == value,
         Some((head, rest)) => {
             let Some(tail) = value.strip_prefix(head) else { return false };
-            (1..=tail.len()).filter(|i| tail.is_char_boundary(*i)).any(|i| glob_match(rest, &tail[i..]))
+            (0..=tail.len()).filter(|i| tail.is_char_boundary(*i)).any(|i| glob_match(rest, &tail[i..]))
         }
     }
 }
