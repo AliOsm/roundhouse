@@ -13661,7 +13661,6 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
 /// Ruby/Spinel bundled library objects (`bundled_constant`), and
 /// ruby-family runtime exception stubs (`ruby_family_runtime_constant`).
 fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'static str> {
-    // Spinel recognizes GeneratorError only as a literal rescue name.
     if target == "spinel" {
         // The Arel predicate nodes (`arel_predicates.rb`) and
         // ActiveModel/ActiveRecord overlay classes (`active_record_bang.rb`)
@@ -13695,45 +13694,14 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         }
         // `Observable` is `require "observer"`, and `OpenURI::*` is
         // `require "open-uri"`, both of which `SPINEL_LACKS` keeps out of
-        // the spinel boot.rb. `URI::MailTo` is omitted by spinel's
-        // `packages/uri`.
+        // the spinel boot.rb. Ruby 4.0's own net/http has no `UnprocessableContent`.
         return if matches!(
             name,
-            "JSON::GeneratorError"
-                | "Observable"
+            "Observable"
                 | "OpenURI::HTTPError"
                 | "OpenURI::HTTPRedirect"
                 | "OpenURI::TooManyRedirects"
-                | "URI::MailTo"
-                | "Date::Infinity"
-                | "Net::HTTPAccepted"
-                | "Net::HTTPNoContent"
-                | "Net::HTTPPartialContent"
-                | "Net::HTTPMovedPermanently"
-                | "Net::HTTPFound"
-                | "Net::HTTPSeeOther"
-                | "Net::HTTPNotModified"
-                | "Net::HTTPTemporaryRedirect"
-                | "Net::HTTPPermanentRedirect"
-                | "Net::HTTPBadRequest"
-                | "Net::HTTPUnauthorized"
-                | "Net::HTTPForbidden"
-                | "Net::HTTPNotFound"
-                | "Net::HTTPMethodNotAllowed"
-                | "Net::HTTPNotAcceptable"
-                | "Net::HTTPRequestTimeout"
-                | "Net::HTTPConflict"
-                | "Net::HTTPGone"
-                | "Net::HTTPPreconditionFailed"
-                | "Net::HTTPPayloadTooLarge"
-                | "Net::HTTPUnprocessableEntity"
                 | "Net::HTTPUnprocessableContent"
-                | "Net::HTTPTooManyRequests"
-                | "Net::HTTPInternalServerError"
-                | "Net::HTTPNotImplemented"
-                | "Net::HTTPBadGateway"
-                | "Net::HTTPServiceUnavailable"
-                | "Net::HTTPGatewayTimeout"
         ) {
             Some("bundled_constant")
         } else {
@@ -13769,7 +13737,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "Net::HTTPServiceUnavailable" | "Net::HTTPGatewayTimeout"
         | "Date::Infinity"
         // `packages/strscan` and `packages/zlib` on spinel; no strict runtime carries either.
-        | "StringScanner" | "Zlib::GzipWriter" | "Zlib::Deflate" | "Zlib::GzipReader" | "Zlib::Error"
+        | "StringScanner" | "Zlib::GzipWriter" | "Zlib::Deflate" | "Zlib::GzipReader" | "Zlib::Error" | "Zlib::BufError"
         | "Zlib::BEST_COMPRESSION" | "Zlib::MAX_WBITS" | "Zlib::FINISH"
         | "Nokogiri::VERSION"
         | "OpenSSL::Digest::SHA1" | "OpenSSL::Digest::SHA256"
@@ -14742,7 +14710,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         }
         if !matches!(target, "jruby" | "spinel")
             && let crate::expr::ExprNode::Const { path } = &*expr.node
-            && matches!(path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).collect::<Vec<_>>()[..], ["RUBY_VERSION" | "RUBY_PLATFORM" | "RUBY_ENGINE" | "RUBY_DESCRIPTION"] | ["Object", "RUBY_VERSION" | "RUBY_PLATFORM" | "RUBY_ENGINE" | "RUBY_DESCRIPTION"])
+            && matches!(path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).collect::<Vec<_>>()[..], ["RUBY_VERSION" | "RUBY_PLATFORM" | "RUBY_ENGINE" | "RUBY_DESCRIPTION" | "RUBY_RELEASE_DATE"] | ["Object", "RUBY_VERSION" | "RUBY_PLATFORM" | "RUBY_ENGINE" | "RUBY_DESCRIPTION" | "RUBY_RELEASE_DATE"])
         {
             emit::diagnostics::report_unsupported(
                 expr.span,

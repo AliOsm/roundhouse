@@ -227,13 +227,8 @@ end
             roundhouse::diagnostic::DiagnosticKind::Unsupported { construct, .. }
                 if construct.as_str() == "bundled_constant"
         )).collect();
-        if target == BuildTarget::Ruby {
+        if matches!(target, BuildTarget::Ruby | BuildTarget::Spinel) {
             assert!(gaps.is_empty(), "{target:?}: {gaps:?}");
-        } else if target == BuildTarget::Spinel {
-            assert_eq!(gaps.len(), 1, "{gaps:?}");
-            assert!(gaps[0].message.contains("JSON::GeneratorError"));
-            assert_eq!(gaps[0].severity, roundhouse::diagnostic::Severity::Error);
-            assert!(!gaps[0].span.is_synthetic(), "{gaps:?}");
         } else if target == BuildTarget::Jruby {
             assert_eq!(gaps.len(), 1, "{gaps:?}");
             assert!(gaps[0].message.contains("Rails::HTML5::SafeListSanitizer"));
@@ -656,7 +651,7 @@ end
 }
 
 #[test]
-fn spinel_json_generator_rescue_does_not_hide_class_values_in_its_branches() {
+fn json_generator_rescue_does_not_hide_class_values_in_its_branches() {
     let tree = [
         ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
         ("app/controllers/probes_controller.rb", r#"class ProbesController < ActionController::Base
@@ -680,7 +675,7 @@ end
     let mut analysis = roundhouse::session::analyze_and_lower(&mut app);
     analysis.extend(roundhouse::analyze::diagnose(&app));
     assert!(!analysis.iter().any(|d| d.severity == roundhouse::diagnostic::Severity::Error), "{analysis:?}");
-    for target in [BuildTarget::Ruby, BuildTarget::Spinel] {
+    for target in [BuildTarget::Ruby, BuildTarget::Spinel, BuildTarget::Rust] {
         let (files, diags) = roundhouse::emit::diagnostics::scope(|| target_files(&app, Path::new("."), target));
         files.expect("target files");
         let gaps: Vec<_> = diags.iter().filter(|d| matches!(
@@ -688,7 +683,7 @@ end
             roundhouse::diagnostic::DiagnosticKind::Unsupported { construct, .. }
                 if construct.as_str() == "bundled_constant"
         )).collect();
-        assert_eq!(gaps.len(), if target == BuildTarget::Spinel { 4 } else { 0 }, "{target:?}: {gaps:?}");
+        assert_eq!(gaps.len(), if target == BuildTarget::Rust { 6 } else { 0 }, "{target:?}: {gaps:?}");
         for gap in gaps {
             assert!(gap.message.contains("JSON::GeneratorError"));
             assert_eq!(gap.severity, roundhouse::diagnostic::Severity::Error);

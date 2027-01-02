@@ -18058,6 +18058,10 @@ mod aws_s3;
 mod paperclip_s3_app;
 #[path = "emit_and_run/paperclip_s3.rs"]
 mod paperclip_s3;
+#[path = "support/constants_both_have.rs"]
+mod constants_both_have_app;
+#[path = "emit_and_run/constants_both_have.rs"]
+mod constants_both_have;
 #[path = "support/paperclip_store_app.rs"]
 mod paperclip_store_app;
 #[path = "emit_and_run/paperclip_store.rs"]
