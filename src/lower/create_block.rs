@@ -69,6 +69,7 @@ pub fn apply_create_block_inline(app: &mut App) -> Vec<Diagnostic> {
 pub(crate) fn apply_create_block_inline_for(app: &mut App, tap: bool) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let mut deferred = super::first_or_create::deferring_models(app);
+    let takers = super::first_or_create::flag_takers(app);
     let called_back: crate::det::HashSet<(crate::ident::ClassId, String)> = app
         .models
         .iter()
@@ -115,7 +116,7 @@ pub(crate) fn apply_create_block_inline_for(app: &mut App, tap: bool) -> Vec<Dia
     if called_back.is_empty() && held.is_empty() && lists.is_empty() {
         let mut inline = |body: &mut Expr, tests: Option<&crate::det::HashSet<crate::ident::ClassId>>| {
             let names = local_name_counts(body);
-            let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &|_| None, holder: &|_| None, unknown: &|_| false, owner: None, lists: &lists, deferred: &deferred, tap, tests, names: &names };
+            let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &|_| None, holder: &|_| None, unknown: &|_| false, owner: None, lists: &lists, deferred: &deferred, takers: &takers, tap, tests, names: &names };
             rewrite_create_block(body, &cx, &mut diags)
         };
         super::for_each_hook_body(app, &mut |body| inline(body, None));
@@ -134,7 +135,7 @@ pub(crate) fn apply_create_block_inline_for(app: &mut App, tap: bool) -> Vec<Dia
                     && called_back.iter().any(|(_, name)| name == method.as_str()))
         };
         let names = local_name_counts(body);
-        let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &adder, holder: &holder, unknown: &unknown, owner: class, lists: &lists, deferred: &deferred, tap, tests, names: &names };
+        let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &adder, holder: &holder, unknown: &unknown, owner: class, lists: &lists, deferred: &deferred, takers: &takers, tap, tests, names: &names };
         rewrite_create_block(body, &cx, &mut diags)
     };
     super::for_each_owned_hook_body(app, &mut |class, body| inline(class, body, None));
@@ -284,6 +285,7 @@ struct Cx<'a> {
     owner: Option<&'a ClassId>,
     lists: &'a Lists,
     deferred: &'a crate::det::HashSet<crate::ident::ClassId>,
+    takers: &'a super::first_or_create::FlagTakers,
     tap: bool,
     /// The models that define a `create`, `create!` or `new` of their own, in a test's body: there it is that one that runs.
     tests: Option<&'a crate::det::HashSet<crate::ident::ClassId>>,
@@ -575,11 +577,21 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
     // Not `new` as written: Rails yields the record before its initialization callbacks (`lower::first_or_create`).
     // Nor a relation's `new` or `create`, which take no flag.
     let on_class = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef) || matches!(r.ty, Some(Ty::Class { .. })));
+    // The class it names: analysis types a subclass's `create` as its base, and a lookup over one writes it with no type.
+    let named = match recv.as_ref().map(|r| &*r.node) {
+        Some(ExprNode::Const { path }) => {
+            Some(crate::ident::ClassId(Symbol::from(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"))))
+        }
+        _ => None,
+    };
+    let named = |set: &crate::det::HashSet<crate::ident::ClassId>| named.as_ref().is_some_and(|id| set.contains(id));
     let defer = added.is_none()
-        && on_class
         && args.len() <= 1
         && method.as_str() != "build"
-        && matches!(&record_ty, Some(Ty::Class { id, .. }) if cx.deferred.contains(id));
+        && (named(&cx.takers.takes)
+            || (on_class
+                && matches!(&record_ty, Some(Ty::Class { id, .. }) if cx.deferred.contains(id))
+                && !named(&cx.takers.refuses)));
     if defer {
         if args.is_empty() {
             let ty = Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) };

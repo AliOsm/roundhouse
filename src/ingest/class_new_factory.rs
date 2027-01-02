@@ -22,8 +22,13 @@ use crate::ident::{ClassId, Symbol, VarId};
 use crate::library_class_order;
 use crate::span::Span;
 
-use super::library_class::{DeclBody, DeclBodyMode, walk_decl_body};
-use super::util::{constant_id_str, constant_path_of, flatten_statements, node_span, symbol_value};
+use super::library_class::{
+    DeclBody, DeclBodyMode, constant_binding_count, declares_class_or_module, walk_decl_body,
+};
+use super::util::{
+    constant_id_str, constant_path_has_value_parent, constant_path_is_rooted, constant_path_of,
+    flatten_statements, node_span, symbol_value,
+};
 
 /// Classes a body defines through `X = Class.new(…)`, with the constant names
 /// they replace. `owner` is `None` at file level (top-level class on Object).
@@ -34,35 +39,69 @@ pub(super) fn constant_classes(
 ) -> Vec<(Symbol, LibraryClass)> {
     let mut out: Vec<(Symbol, LibraryClass)> = Vec::new();
     let Some(body) = body else { return out };
+    let statements = flatten_statements(body);
+    let class_shadowed = constant_binding_count(&statements, "Class") > 0
+        || declares_class_or_module(&statements, "Class");
     let qualified = |name: &str| match owner {
         Some(owner) => format!("{}::{name}", owner.0.as_str()),
         None => name.to_string(),
     };
-    for stmt in flatten_statements(body) {
-        let Some(ClassNewFactory { name, parent: parent_node, body: block_body }) = factory(&stmt) else {
+    for stmt in &statements {
+        let Some(ClassNewFactory { name, recv_rooted, parent: parent_node, body: block_body }) =
+            factory(stmt)
+        else {
             continue;
         };
+        if !recv_rooted && class_shadowed {
+            continue;
+        }
+        if constant_binding_count(&statements, name.as_str()) != 1
+            || declares_class_or_module(&statements, name.as_str())
+        {
+            continue;
+        }
         let Some(written) = constant_path_of(&parent_node) else { continue };
         let rooted = parent_node
             .as_constant_path_node()
-            .is_some_and(|p| super::util::constant_path_is_rooted(&p));
+            .is_some_and(|p| constant_path_is_rooted(&p));
         let written: Vec<String> = written.into_iter().filter(|s| !s.is_empty()).collect();
-        let parent = match written.as_slice() {
-            [one] if !rooted && out.iter().any(|(n, _)| n.as_str() == one) => qualified(one),
+        let Some(first) = written.first().map(String::as_str) else { continue };
+        if !rooted {
+            // Do not count the candidate's own single binding when subclassing
+            // an outer constant of the same name (`Error = Class.new(Error)`).
+            let own_binding = usize::from(first == name.as_str());
+            if constant_binding_count(&statements, first) > own_binding
+                && !out.iter().any(|(n, _)| n.as_str() == first)
+            {
+                continue;
+            }
+        }
+        let parent = if !rooted && out.iter().any(|(n, _)| n.as_str() == first) {
+            if written.len() == 1 {
+                qualified(first)
+            } else {
+                format!("{}::{}", qualified(first), written[1..].join("::"))
+            }
+        } else if rooted && owner.is_some() {
             // Kept `::`-rooted: emitted inside the owner, a bare name would resolve to the sibling.
-            _ if rooted && owner.is_some() => format!("::{}", written.join("::")),
-            _ => written.join("::"),
+            format!("::{}", written.join("::"))
+        } else {
+            written.join("::")
         };
         let id = ClassId(Symbol::from(qualified(name.as_str())));
         // A block the class-body walk refuses stays a constant, as before.
         let Ok(DeclBody {
             includes,
-             mut ran,
+            mut ran,
             methods,
             constants,
             unknown_calls,
             class_body_calls: _,
-            class_attributes: _, noted: _, conditional_definitions, is_sorbet_generic, includes_view_helpers,
+            class_attributes: _,
+            noted: _,
+            conditional_definitions,
+            is_sorbet_generic,
+            includes_view_helpers,
         }) = walk_decl_body(block_body, &id, file, DeclBodyMode::Instance)
         else {
             continue;
@@ -73,12 +112,13 @@ pub(super) fn constant_classes(
             LibraryClass {
                 parent: Some(ClassId(Symbol::from(parent))),
                 parent_span: node_span(&parent_node, file),
-                 ran,
+                ran,
                 conditional_definitions,
                 is_sorbet_generic,
                 includes_view_helpers,
                 ..LibraryClass::new(id)
-            }.with_methods(methods),
+            }
+            .with_methods(methods),
         ));
     }
     out
@@ -125,6 +165,7 @@ pub(super) fn order_with_file_classes(
 /// constant for the checker's `Class.new` pass and its mutation guards.
 struct ClassNewFactory<'pr> {
     name: Symbol,
+    recv_rooted: bool,
     parent: ruby_prism::Node<'pr>,
     body: Option<ruby_prism::Node<'pr>>,
 }
@@ -132,18 +173,31 @@ struct ClassNewFactory<'pr> {
 fn factory<'pr>(stmt: &ruby_prism::Node<'pr>) -> Option<ClassNewFactory<'pr>> {
     let cw = stmt.as_constant_write_node()?;
     let call = cw.value().as_call_node()?;
+    let recv = call.receiver()?;
     if constant_id_str(&call.name()) != "new"
-        || constant_path_of(&call.receiver()?)?
+        || recv
+            .as_constant_path_node()
+            .is_some_and(|p| constant_path_has_value_parent(&p))
+        || constant_path_of(&recv)?
             .into_iter()
             .filter(|s| !s.is_empty())
             .ne(["Class".to_string()])
     {
         return None;
     }
+    let recv_rooted = recv
+        .as_constant_path_node()
+        .is_some_and(|p| constant_path_is_rooted(&p));
     let mut args = call.arguments()?.arguments().iter();
     let (Some(parent), None) = (args.next(), args.next()) else {
         return None;
     };
+    if parent
+        .as_constant_path_node()
+        .is_some_and(|p| constant_path_has_value_parent(&p))
+    {
+        return None;
+    }
     constant_path_of(&parent)?;
     let body = match call.block() {
         None => None,
@@ -162,9 +216,15 @@ fn factory<'pr>(stmt: &ruby_prism::Node<'pr>) -> Option<ClassNewFactory<'pr>> {
     };
     Some(ClassNewFactory {
         name: Symbol::from(constant_id_str(&cw.name())),
+        recv_rooted,
         parent,
         body,
     })
+}
+
+fn is_class_body_def(stmt: &ruby_prism::Node<'_>) -> bool {
+    stmt.as_def_node()
+        .is_some_and(|def| def.receiver().is_none_or(|r| r.as_self_node().is_some()))
 }
 
 /// A statement that does in a `Class.new` block what it does in a `class`
@@ -175,7 +235,7 @@ fn factory<'pr>(stmt: &ruby_prism::Node<'pr>) -> Option<ClassNewFactory<'pr>> {
 /// scope instead, so a block with one of those, or with any other
 /// statement, does not make the class a `class` body makes.
 fn class_body_statement(stmt: &ruby_prism::Node<'_>) -> bool {
-    if stmt.as_def_node().is_some() || stmt.as_alias_method_node().is_some() {
+    if is_class_body_def(stmt) || stmt.as_alias_method_node().is_some() {
         return true;
     }
     let Some(call) = stmt.as_call_node() else {
@@ -192,7 +252,7 @@ fn class_body_statement(stmt: &ruby_prism::Node<'_>) -> bool {
     match constant_id_str(&call.name()) {
         "attr_reader" | "attr_writer" | "attr_accessor" => !args.is_empty() && symbols(&args),
         "private" | "protected" | "public" => {
-            symbols(&args) || matches!(args.as_slice(), [def] if def.as_def_node().is_some())
+            symbols(&args) || matches!(args.as_slice(), [def] if is_class_body_def(def))
         }
         "include" | "extend" => !args.is_empty() && args.iter().all(|arg| constant_path_of(arg).is_some()),
         "alias_method" => args.len() == 2 && symbols(&args),

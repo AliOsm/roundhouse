@@ -1124,7 +1124,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("net-ssh", GemFate::Modeled),     // catalog/gems: Net::SSH; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target
     ("nokogiri", GemFate::Modeled),    // catalog/gems: Nokogiri
     ("oj", GemFate::Modeled),          // ingest/oj + lower/oj: under Oj.mimic_JSON, load/generate on ruby, jruby and spinel; dump and every other target refused
-    ("aws-sdk-s3", GemFate::Modeled), // lower/aws_s3 + runtime/gems/aws_sdk_s3: Client, Resource, Bucket, Object and Presigner for put/get/head/delete/copy/list and URLs, with their common options; every other operation and option reported
+    ("aws-sdk-s3", GemFate::Modeled), // lower/aws_s3 + runtime/gems/aws_sdk_s3: Client, Resource, Bucket, Object and Presigner for put/get/head/delete/batch-delete/copy/list and URLs, with their common options; every other operation and option reported
     ("audited", GemFate::Modeled), // ingest/audited + runtime/gems/audited: audited and has_associated_audits as model code, and Audited::Audit
     ("delayed_job", GemFate::Modeled), // ingest/delayed_job + runtime/gems/delayed_job: Delayed::Worker's settings, and x.delay.m as a row the gem's own worker runs
     ("delayed_job_active_record", GemFate::Modeled), // its table, as delayed_job
@@ -1395,7 +1395,7 @@ pub(crate) fn is_stdlib_namespace(root: &str) -> bool {
         "Abbrev", "Base64", "Benchmark", "BigDecimal", "Comparable", "Coverage", "CSV", "Date", "DateTime", "Digest", "DRb",
         "Encoding", "English", "ERB", "Errno", "Etc", "Fiber", "Fiddle", "FileUtils", "Find", "Forwardable", "GC",
         "GetoptLong", "IO", "IPAddr", "JSON", "Kernel", "Logger", "Marshal", "Math", "Matrix", "Monitor", "MonitorMixin",
-        "Mutex", "Net", "NKF", "ObjectSpace", "Observable", "Open3", "OpenSSL", "OpenStruct", "OptionParser", "PP",
+        "Mutex", "Net", "NKF", "ObjectSpace", "Observable", "Open3", "OpenSSL", "OpenStruct", "OpenURI", "OptionParser", "PP",
         "Pathname", "PrettyPrint", "Prime", "Process", "Psych", "Racc", "Ractor", "RbConfig", "RDoc", "Readline",
         "Reline", "Resolv", "Rinda", "Ripper", "RubyVM", "SecureRandom", "Set", "Shellwords", "Signal", "Singleton",
         "Socket", "StringIO", "StringScanner", "Syslog", "Tempfile", "Thread", "Time", "Timeout", "TracePoint",

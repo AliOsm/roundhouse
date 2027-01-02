@@ -31,6 +31,7 @@ fn unqualified_standard_libraries_keep_the_previous_source_choice() {
         "forwardable",
         "getoptlong",
         "net-protocol",
+        "open-uri",
         "open3",
         "optparse",
         "pathname",

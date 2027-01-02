@@ -232,6 +232,7 @@ pub(super) fn apply(methods: &mut Vec<MethodDef>, model: &Model, table: Option<&
 /// Every read and write of a waiting column's ivar in the model's methods, once all the passes that know a reader, a
 /// writer or a row's assignment by its shape have run, and those that write another (a `has_one :through` reader).
 pub(crate) fn guard_ivars(lcs: &mut [crate::dialect::LibraryClass], app: &crate::App) {
+    let mut lowered: crate::det::HashSet<(ClassId, String, Symbol)> = crate::det::HashSet::default();
     for model in &app.models {
         let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
         let late = columns(model, table, RuntimeRelation::Present);
@@ -253,6 +254,20 @@ pub(crate) fn guard_ivars(lcs: &mut [crate::dialect::LibraryClass], app: &crate:
             }
             let constructor = method.name.as_str() == "initialize";
             rewrite(&mut method.body, &slots, constructor);
+        }
+        // The writer of an association a class above declares writes the key there.
+        for ancestor in super::schema::ancestors(&app.models, model) {
+            let Some(lc) = lcs.iter_mut().find(|lc| lc.name == ancestor.name) else { continue };
+            for assoc in ancestor.associations() {
+                let writer = format!("{}=", assoc.name().as_str());
+                for slot in slots.iter().filter(|(_, col)| super::schema::belongs_to_writes(assoc, &col.name)) {
+                    if lowered.insert((ancestor.name.clone(), writer.clone(), slot.0.clone()))
+                        && let Some(method) = lc.methods_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == writer)
+                    {
+                        rewrite(&mut method.body, std::slice::from_ref(slot), false);
+                    }
+                }
+            }
         }
     }
 }

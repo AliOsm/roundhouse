@@ -42,6 +42,10 @@ mod concern_block_variables_app;
 mod concern_block_variables;
 #[path = "support/macro_argument_block_app.rs"]
 mod macro_argument_block_app;
+#[path = "support/controller_delegate_shapes_app.rs"]
+mod controller_delegate_shapes_app;
+#[path = "spinel_toolchain/controller_delegate_shapes.rs"]
+mod controller_delegate_shapes;
 #[path = "spinel_toolchain/macro_argument_block.rs"]
 mod macro_argument_block;
 #[path = "support/macro_names_app.rs"]
@@ -2602,3 +2606,7 @@ mod useragent_version_port;
 mod forwarded_anonymous_rest_app;
 #[path = "spinel_toolchain/forwarded_anonymous_rest.rs"]
 mod forwarded_anonymous_rest;
+#[path = "support/controller_data_factory.rs"]
+mod controller_data_factory_contract;
+#[path = "spinel_toolchain/controller_data_factory.rs"]
+mod controller_data_factory;

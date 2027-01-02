@@ -1142,7 +1142,7 @@ fn a_dead_jruby_mixin_keeps_model_factory_constants() {
             ),
             (
                 "app/models/article.rb",
-                "class Article < ApplicationRecord\n  Boom = Class.new(StandardError)\n\n  def explode!\n    raise Boom, \"no\"\n  end\nend\n",
+                "class Article < ApplicationRecord\n  Boom = Class.new(StandardError) {}\n\n  def explode!\n    raise Boom, \"no\"\n  end\nend\n",
             ),
             (
                 "lib/namespace.rb",
@@ -1159,6 +1159,34 @@ fn a_dead_jruby_mixin_keeps_model_factory_constants() {
     };
     assert_eq!(boom_errors("    def namespace = name"), 0);
     assert_ne!(boom_errors("    def new(*) = 7"), 0);
+
+    // Blockless `Boom = Class.new(StandardError)` inside an ActiveRecord model
+    // is promoted at ingest and present in `Analyzer::new(&app).class_registry()`.
+    let blockless = ingest_files(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema.define(version: 1) do\n  create_table \"articles\" do |t|\n    t.string \"title\"\n  end\nend\n",
+        ),
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\nend\n",
+        ),
+        (
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+        ),
+        (
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n  Boom = Class.new(StandardError)\n\n  def explode!\n    raise Boom, \"no\"\n  end\nend\n",
+        ),
+    ]);
+    let (main_app, main_analyzer) = analyzed(blockless, false);
+    assert!(
+        main_analyzer
+            .class_registry()
+            .contains_key(&ClassId(Symbol::from("Article::Boom")))
+    );
+    assert!(errors(&main_app).is_empty(), "{:?}", errors(&main_app));
 }
 
 #[test]

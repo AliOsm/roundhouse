@@ -19,7 +19,21 @@ fn what_the_client_lacks_is_reported() {
     has("client.put_object(bucket: \"b\", key: \"k\", body: \"\", sse_customer_key: \"s\")", "`put_object` with `sse_customer_key:` is not modeled");
     has("Aws::S3::Client.new(region: \"x\", profile: \"p\")", "`new` with `profile:` is not modeled");
     has("Aws::S3::Client.new(region: \"x\", client: client)", "`new` with `client:` is not modeled");
+    has("client.delete_objects(bucket: \"b\", delete: { objects: [{ key: \"k\" }] }, bypass_governance_retention: true)", "`delete_objects` with `bypass_governance_retention:` is not modeled");
+    has("client.delete_objects(bucket: \"b\", delete: { objects: [{ key: \"k\" }] }, mfa: \"s\")", "`delete_objects` with `mfa:` is not modeled");
+    has("client.delete_objects(bucket: \"b\", delete: { objects: [{ key: \"k\" }] }, checksum_algorithm: \"CRC32\")", "`delete_objects` with `checksum_algorithm:` is not modeled");
+    has("client.delete_objects(bucket: \"b\", delete: { objects: [], bogus: true })", "`delete_objects` with `delete: { bogus: }` is not modeled");
+    has("client.delete_objects(bucket: \"b\", delete: { objects: [{ key: \"k\", etag: \"\\\"abc\\\"\" }] })", "`delete_objects` with `delete: { objects: [{ etag: }] }` is not modeled");
+    has("client.delete_objects(bucket: \"b\", delete: { objects: [{ key: \"k\", last_modified_time: Time.now }] })", "`delete_objects` with `delete: { objects: [{ last_modified_time: }] }` is not modeled");
+    has("client.delete_objects(bucket: \"b\", delete: { objects: [{ key: \"k\" }] }).request_charged", "request_charged");
     assert_eq!(refused("client.put_object(bucket: \"b\", key: \"k\", body: \"\", acl: \"private\")"), Vec::<String>::new());
+    assert_eq!(
+        refused(
+            "out = client.delete_objects(bucket: \"b\", delete: { objects: [{ key: \"k\", version_id: \"v1\" }], quiet: true })\n    \
+             [out.deleted.map { |d| [d.key, d.version_id, d.delete_marker, d.delete_marker_version_id] }, out.errors.map { |e| [e.key, e.version_id, e.code, e.message] }]"
+        ),
+        Vec::<String>::new()
+    );
 }
 
 /// A superclass alone brings the client along.

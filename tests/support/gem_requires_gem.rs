@@ -1,5 +1,6 @@
 //! A gem whose entry file is an empty module, its files required by the gem that uses them, as google-apis-core's are by
-//! google-apis-storage_v1. The answers are Ruby 4.0.9's on the gems as written.
+//! google-apis-storage_v1, and a file of a gem only that gem depends on, as google-cloud-storage requires
+//! google-cloud-errors' through google-cloud-core. The answers are Ruby 4.0.9's on the gems as written.
 
 use super::emit_and_run;
 
@@ -9,7 +10,7 @@ pub fn app() -> emit_and_run::Overlay {
     let fixture = roundhouse::fixtures::real_blog();
     let lock = std::fs::read_to_string(fixture.join("Gemfile.lock")).unwrap();
     let lock = lock
-        .replacen("\n    rack (", "\n    paper-base (1.0.0)\n    paper-cards (1.0.0)\n      paper-base (~> 1.0)\n    rack (", 1)
+        .replacen("\n    rack (", "\n    paper-base (1.0.0)\n      paper-errors (~> 1.0)\n    paper-cards (1.0.0)\n      paper-base (~> 1.0)\n    paper-errors (1.0.0)\n    rack (", 1)
         .replacen("DEPENDENCIES\n", "DEPENDENCIES\n  paper-cards\n", 1);
     assert!(lock.contains("paper-base (~> 1.0)") && lock.contains("  paper-cards\n"), "the fixture's Gemfile.lock changed shape");
     emit_and_run::real_blog()
@@ -21,6 +22,7 @@ pub fn app() -> emit_and_run::Overlay {
         .write(&format!("{GEMS}/paper-base-1.0.0/lib/paper/base/trim.rb"), TRIM)
         .write(&format!("{GEMS}/paper-base-1.0.0/lib/paper/base/unused.rb"), UNUSED)
         .write(&format!("{GEMS}/paper-cards-1.0.0/lib/paper/cards.rb"), CARDS)
+        .write(&format!("{GEMS}/paper-errors-1.0.0/lib/paper/errors.rb"), ERRORS)
         .write("app/models/reader_card.rb", READER_CARD)
 }
 
@@ -41,7 +43,10 @@ const TRIM: &str = "module Paper\n  module Base\n    module Trim\n      def self
 
 const UNUSED: &str = "module Paper\n  module Base\n    module Unused\n    end\n  end\nend\n";
 
+const ERRORS: &str = "module Paper\n  class BlankError < StandardError\n  end\nend\n";
+
 const CARDS: &str = r##"require "paper/base/format"
+require "paper/errors"
 
 module Paper
   module Cards
@@ -51,6 +56,8 @@ module Paper
       attr_reader :text
 
       def initialize(text:)
+        raise Paper::BlankError, "no text" if text.strip.empty?
+
         @text = text
       end
     end
@@ -62,5 +69,11 @@ const READER_CARD: &str = "class ReaderCard\n  def self.label(name) = Paper::Car
 
 pub const ASSERTIONS: &str = r##"got = ReaderCard.label(" Ann ")
 raise "label #{got.inspect}" unless got == "<Ann>"
+blank = begin
+  ReaderCard.label(" ")
+rescue Paper::BlankError => e
+  e.message
+end
+raise "blank #{blank.inspect}" unless blank == "no text"
 puts "gem requires gem OK"
 "##;
