@@ -255,6 +255,10 @@ mod singleton_url_options;
 mod sti_nested_attributes_app;
 #[path = "emit_and_run/sti_nested_attributes.rs"]
 mod sti_nested_attributes;
+#[path = "support/resource_defaults_app.rs"]
+mod resource_defaults_app;
+#[path = "emit_and_run/resource_defaults.rs"]
+mod resource_defaults;
 #[path = "support/nested_through_app.rs"]
 mod nested_through_app;
 #[path = "emit_and_run/nested_through.rs"]

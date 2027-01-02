@@ -77,7 +77,7 @@ fn defaults_the_table_has_no_slot_for_are_refused() {
         ("get '/feed', to: 'catalog#show', defaults: { format: :rss }, defaults: { page: 1 }", 2),
         ("root to: 'catalog#show', defaults: { format: :json }", 2),
         ("resources :catalog, only: [:show], defaults: { kind: 'fixed' }", 2),
-        ("resource :catalog, only: [:show], controller: 'catalog', defaults: { format: :json }", 2),
+        ("resource :catalog, only: [:show], controller: 'catalog', defaults: { format: nil }", 2),
         ("namespace :admin, defaults: { format: nil } do\nend", 2),
         ("namespace :admin, defaults: { user_id: 1 } do\nend", 2),
         ("scope defaults: { user_id: 1 } do\nend", 2),
@@ -85,6 +85,16 @@ fn defaults_the_table_has_no_slot_for_are_refused() {
         ("concern :catalog do |options|\n  options[:format] = :html\n  get '/catalog', to: 'catalog#show', defaults: { format: options[:format] }\nend\nconcerns :catalog, format: :json", 4),
     ] {
         refused(&drawn(body), "route defaults", &format!("config/routes.rb:{line}:"));
+    }
+}
+
+#[test]
+fn a_resources_format_default_is_kept() {
+    for body in [
+        "resource :catalog, only: [:show], controller: 'catalog', defaults: { format: :json }",
+        "resources :catalog, only: [:show], defaults: { format: 'json' }",
+    ] {
+        kept(&drawn(body));
     }
 }
 
