@@ -550,4 +550,193 @@ fn sequential_multi_app_ingest_does_not_leak_prepared_state() {
         !names.iter().any(|n| n == "scheduled?"),
         "stale QUALIFIED state leaked across sequential ingests: {names:?}"
     );
+
+    // App 3 taints "Sync" via a non-plain constant write, refusing Sync::Ownership::Result.
+    let app3_files = [
+        ("app/models/sync/ownership.rb", LEXICAL_QUALIFIED_DATA),
+        ("lib/rebind_sync.rb", "Sync = Alternate if true\n"),
+    ];
+    let app3_msg = refusal_tree(&app3_files);
+    assert!(
+        app3_msg.contains("Data.define blocks support only"),
+        "expected Sync rebinding refusal in app3, got: {app3_msg}"
+    );
+
+    // App 4 on the same thread has no Sync rebinding: clear_prepared() must
+    // clear TAINTED so Sync::Ownership::Result unrolls cleanly again.
+    let mut app4 = ingest(LEXICAL_QUALIFIED_DATA, "app/models/sync/ownership.rb");
+    let diagnostics = errors(&mut app4);
+    assert!(diagnostics.is_empty(), "stale TAINTED leaked into app4: {diagnostics:?}");
+    assert!(
+        method_names(&app4, "Sync::Ownership::Result")
+            .iter()
+            .any(|n| n == "scheduled_count")
+    );
+}
+
+#[test]
+fn non_plain_constant_writes_and_eval_strings_refuse_qualified_loop() {
+    let cases: &[(&str, &str)] = &[
+        // Non-plain writes, sets, removals, and visibility changes:
+        (
+            "class_eval const_set",
+            "module Sync\n  Ownership.class_eval { const_set(:STATES, [:new]) }\nend\n",
+        ),
+        (
+            "dynamic parent klass::STATES =",
+            "def patch(klass)\n  klass::STATES = [:new]\nend\n",
+        ),
+        (
+            "dynamic receiver klass.private_constant",
+            "def patch(klass)\n  klass.private_constant(:STATES)\nend\n",
+        ),
+        (
+            "Other.class_eval bare write",
+            "module Sync\n  Other.class_eval { STATES = [:new] }\nend\n",
+        ),
+        (
+            "included self::STATES ||=",
+            "module PatchConcern\n  extend ActiveSupport::Concern\n  included do\n    self::STATES ||= [:new]\n  end\nend\n",
+        ),
+        (
+            "class << Ownership define_method remove_const",
+            "module Sync\n  class << Ownership\n    define_method(:r) { remove_const(:STATES) }\n  end\nend\n",
+        ),
+        (
+            "Other.send(:remove_const, :STATES)",
+            "Other.send(:remove_const, :STATES)\n",
+        ),
+        (
+            "enclosing namespace rebinding in separate file",
+            "Sync = Alternate if true\n",
+        ),
+        // Eval strings naming wanted segments:
+        (
+            "class_eval string",
+            "module Sync\n  Ownership.class_eval(\"STATES = [:new]\")\nend\n",
+        ),
+        (
+            "multi-line class_eval heredoc",
+            "module Sync\n  Ownership.class_eval <<~RUBY\n    STATES = %i[new]\n    def helper; 1; end\n  RUBY\nend\n",
+        ),
+        (
+            "bare eval string",
+            "eval(\"Sync::Ownership::STATES.clear\")\n",
+        ),
+        (
+            "interpolated module_eval string",
+            "def patch(base, v)\n  base.module_eval(\"#{v}; STATES << :x\")\nend\n",
+        ),
+        (
+            "Kernel.send(:eval, ...)",
+            "Kernel.send(:eval, \"Ownership = nil\")\n",
+        ),
+    ];
+
+    for (label, patch) in cases {
+        let files = [
+            ("app/models/sync/ownership.rb", LEXICAL_QUALIFIED_DATA),
+            ("lib/patch.rb", patch),
+        ];
+        let message = refusal_tree(&files);
+        assert!(
+            message.contains("Data.define blocks support only"),
+            "{label}: expected refusal, got: {message}"
+        );
+    }
+}
+
+#[test]
+fn enclosing_namespace_rebinding_refuses_top_level_fallback_loop() {
+    for (label, patch) in [
+        ("outer Sync = Alternate if true", "Sync = Alternate if true\n"),
+        ("qualified Sync::Reader = Alt if true", "Sync::Reader = Alt if true\n"),
+        ("direct module Sync; Reader = Alt; end", "module Sync\n  Reader = Alt\nend\n"),
+    ] {
+        let files = [
+            (
+                "app/models/ownership.rb",
+                "class Ownership\n  STATES = %i[old].freeze\nend\n",
+            ),
+            (
+                "app/models/alternate.rb",
+                "module Alternate\n  class NewOwnership\n    STATES = %i[new].freeze\n  end\n  Ownership = NewOwnership\nend\n",
+            ),
+            (
+                "app/models/sync/reader.rb",
+                "module Sync\n  class Reader\n    Ownership::STATES.each do |s|\n      define_method(\"#{s}?\") { true }\n    end\n  end\nend\n",
+            ),
+            ("lib/rebind.rb", patch),
+        ];
+        let app = ingest_tree(&files).expect("ingest");
+        let names = method_names(&app, "Sync::Reader");
+        assert!(
+            !names.iter().any(|n| n == "old?"),
+            "{label}: expected top-level fallback refusal, got: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn qualified_alias_constant_respects_tainted_segments() {
+    let clean = [
+        (
+            "app/models/kinds.rb",
+            "class Kinds\n  KINDS = %i[a b].freeze\nend\n",
+        ),
+        (
+            "app/models/holder.rb",
+            "class Holder\n  LOCAL = Kinds::KINDS\n  LOCAL.each do |k|\n    define_method(\"#{k}?\") { true }\n  end\nend\n",
+        ),
+    ];
+    let mut app = ingest_tree(&clean).expect("ingest clean alias");
+    let diagnostics = errors(&mut app);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(
+        method_names(&app, "Holder").iter().any(|n| n == "a?"),
+        "clean qualified alias should unroll"
+    );
+
+    let tainted = [
+        clean[0],
+        clean[1],
+        ("lib/patch_kinds.rb", "Kinds.const_set(:KINDS, %i[c])\n"),
+    ];
+    let app = ingest_tree(&tainted).expect("ingest tainted alias");
+    assert!(
+        !method_names(&app, "Holder").iter().any(|n| n == "a?"),
+        "tainted qualified alias must stay refused"
+    );
+}
+
+#[test]
+fn plain_definitions_and_unrelated_eval_strings_still_unroll() {
+    for (label, extra) in [
+        (
+            "plain same-name definition in unrelated class",
+            "module Other\n  class Thing\n    STATES = %i[x].freeze\n  end\nend\n",
+        ),
+        (
+            "reopened module Sync helper",
+            "module Sync\n  def self.helper = 1\nend\n",
+        ),
+        (
+            "eval string naming no wanted constant",
+            "Other.class_eval(\"def helper; 1; end\")\n",
+        ),
+    ] {
+        let files = [
+            ("app/models/sync/ownership.rb", LEXICAL_QUALIFIED_DATA),
+            ("lib/extra.rb", extra),
+        ];
+        let mut app = ingest_tree(&files).expect("ingest control");
+        let diagnostics = errors(&mut app);
+        assert!(diagnostics.is_empty(), "{label}: {diagnostics:?}");
+        assert!(
+            method_names(&app, "Sync::Ownership::Result")
+                .iter()
+                .any(|n| n == "scheduled_count"),
+            "{label}: control must still unroll"
+        );
+    }
 }
