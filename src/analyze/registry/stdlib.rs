@@ -1926,6 +1926,7 @@ pub(in crate::analyze) fn register_beside(classes: &mut HashMap<ClassId, ClassIn
         ("lookup_by_extension", Ty::Union {
             variants: vec![mime_type.clone(), Ty::Nil].into(),
         }),
+        ("parse", Ty::Array { elem: std::sync::Arc::new(mime_type.clone()) }),
         ("valid?", Ty::Bool),
     ], &[
         ("symbol", Ty::Union { variants: vec![Ty::Sym, Ty::Nil].into() }),

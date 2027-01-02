@@ -852,6 +852,10 @@ if defined?(Mime::Type) && Mime::Type.const_defined?(:CANONICAL, false) && Mime:
       def self.lookup_by_extension(extension)
         RH_BY_EXTENSION[extension.to_s]
       end
+
+      def self.scale_q(q_str)
+        (q_str.to_f * 100.0).to_i
+      end
     end
   end
 end

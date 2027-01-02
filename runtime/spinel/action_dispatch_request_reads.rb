@@ -88,6 +88,33 @@ module ActionDispatch
       header_value("HTTP_ACCEPT")
     end
 
+    # Rails' `request.accepts`: parsed HTTP_ACCEPT Mime::Types in preference order,
+    # or `[content_mime_type]` when HTTP_ACCEPT is absent or blank. Cached per
+    # Request instance (Spinel reuses the Request across route guard and action;
+    # CRuby builds a separate Request for route guards).
+    def accepts
+      cached = @accepts
+      return cached unless cached.nil?
+      raw = @env["HTTP_ACCEPT"]
+      header = raw.nil? ? "" : raw.to_s.strip
+      result = []
+      if header.empty?
+        result << content_mime_type
+      else
+        parsed = Mime::Type.parse(header)
+        i = 0
+        while i < parsed.length
+          result << parsed[i]
+          i += 1
+        end
+      end
+      @accepts = result
+      stored = @accepts
+      stored.nil? ? result : stored
+    rescue Mime::Type::InvalidMimeType => e
+      raise ActionDispatch::Http::MimeNegotiation::InvalidType, e.message
+    end
+
     def accept_language
       header_value("HTTP_ACCEPT_LANGUAGE")
     end

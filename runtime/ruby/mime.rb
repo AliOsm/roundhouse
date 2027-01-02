@@ -13,12 +13,12 @@
 # The Turbo Rails `:turbo_stream` registration is included as well,
 # since the controller runtime already negotiates that format.
 #
-# Only `lookup`, `lookup_by_extension`, `Mime.[]`, and `Mime::ALL`
-# (`Mime::AllType`) are implemented; a call beyond them stays an honest
-# gap rather than a method that types and then raises. Absent on purpose:
-# `register` (the table is frozen at port time, so an app cannot add to
-# it), `parse` and the Accept-header machinery, `SET`/`symbols`, and the
-# `===`/`=~` comparison surface.
+# `lookup`, `lookup_by_extension`, `parse`, `Mime.[]`, and `Mime::ALL`
+# (`Mime::AllType`) are implemented (trailing-star expansion is pinned to
+# actionpack 8.1.3.1 + turbo-rails 2.0.23); a call beyond them stays an
+# honest gap rather than a method that types and then raises. Absent on
+# purpose: `register` (the table is frozen at port time, so an app cannot
+# add to it), `SET`/`symbols`, and the `===`/`=~` comparison surface.
 module Mime
   class Type
     class InvalidMimeType < StandardError; end
@@ -402,6 +402,226 @@ module Mime
     def self.lookup_by_extension(extension)
       canonical = EXTENSIONS[extension.to_s]
       canonical.nil? ? nil : new(canonical, SYMBOLS[canonical])
+    end
+
+    # The mime types `Mime::Type.parse("<prefix>/*")` answers under
+    # actionpack 8.1.3.1 + turbo-rails 2.0.23, in registration order (a type
+    # matches when its string or a synonym contains the prefix: `text/xml`
+    # and `text/x-json` put xml and json under `text`; turbo_stream registers
+    # last). Shared by `Mime::Type.parse` and `ActionDispatch::MimeNegotiation`.
+    def self.trailing_star_strings(item)
+      out = []
+      if item.start_with?("text/*")
+        out << "text/html"
+        out << "text/plain"
+        out << "text/javascript"
+        out << "text/css"
+        out << "text/calendar"
+        out << "text/csv"
+        out << "text/vcard"
+        out << "text/vtt"
+        out << "text/markdown"
+        out << "application/xml"
+        out << "application/x-yaml"
+        out << "application/json"
+        out << "text/vnd.turbo-stream.html"
+      elsif item.start_with?("application/*")
+        out << "text/html"
+        out << "text/javascript"
+        out << "application/xml"
+        out << "application/rss+xml"
+        out << "application/atom+xml"
+        out << "application/x-yaml"
+        out << "application/x-www-form-urlencoded"
+        out << "application/json"
+        out << "application/pdf"
+        out << "application/zip"
+        out << "application/gzip"
+      end
+      out
+    end
+
+    # Spinel-safe q scaling matching Rails' `(q.to_f * 100).to_i`: rejects
+    # non-finite values and magnitudes beyond ±9.0e18 (safely within signed
+    # 64-bit integer range) so Spinel never triggers C float-to-int UB.
+    # CRuby/JRuby reopens this in `runtime/action_dispatch_request.rb` to
+    # `(q_str.to_f * 100.0).to_i` for exact Bignum / `FloatDomainError` parity.
+    def self.scale_q(q_str)
+      scaled = q_str.to_f * 100.0
+      return scaled.to_i if scaled >= -9.0e18 && scaled <= 9.0e18
+      raise RangeError, "q value out of 64-bit integer range"
+    end
+
+    # O(bytesize) scanner matching Rails' `ACCEPT_HEADER_REGEXP =
+    # /[^,\s"](?:[^,"]|"[^"]*")*/`. Byte-indexed so non-ASCII UTF-8 headers
+    # stay linear instead of O(n^2) under CRuby character indexing.
+    def self.scan_accept_items(accept_header)
+      items = []
+      n = accept_header.bytesize
+      pos = 0
+      while pos < n
+        while pos < n
+          b = accept_header.getbyte(pos)
+          break unless b == 44 || b == 34 || b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+          pos += 1
+        end
+        break if pos >= n
+        start = pos
+        while pos < n
+          b = accept_header.getbyte(pos)
+          break if b == 44
+          if b == 34
+            close = pos + 1
+            while close < n && accept_header.getbyte(close) != 34
+              close += 1
+            end
+            break if close >= n
+            pos = close + 1
+          else
+            pos += 1
+          end
+        end
+        items << accept_header.byteslice(start, pos - start).to_s if pos > start
+      end
+      items
+    end
+
+    # Rails 8.1.3/8.1.4 `Mime::Type.parse(accept_header)`: parses an HTTP
+    # Accept header into deduplicated `Mime::Type`s in preference order
+    # (highest truncated integer q first, header order on ties, with Rails'
+    # `text/xml` / `application/xml` / `+xml` fixups and trailing-star
+    # expansion).
+    def self.parse(accept_header)
+      unless accept_header.include?(",")
+        q_idx = accept_header.index(/;\s*q="?/)
+        header = if q_idx.nil?
+          accept_header.strip
+        else
+          accept_header[0, q_idx].to_s.strip
+        end
+        return [] if header.empty?
+        star = trailing_star_strings(header)
+        unless star.empty?
+          expanded_out = []
+          si = 0
+          while si < star.length
+            expanded_out << lookup(star[si].to_s)
+            si += 1
+          end
+          return expanded_out
+        end
+        return [lookup(header)]
+      end
+
+      raw_items = scan_accept_items(accept_header)
+      names = []
+      qs = []
+      indices = []
+      order = 0
+      ri = 0
+      while ri < raw_items.length
+        parts = raw_items[ri].to_s.split(/;\s*q="?/)
+        raw_params = parts[0]
+        if raw_params.nil?
+          ri += 1
+          next
+        end
+        params = raw_params.strip
+        if params.empty?
+          ri += 1
+          next
+        end
+        q_str = parts[1]
+        expanded = trailing_star_strings(params)
+        if expanded.empty?
+          expanded = [params]
+        end
+        ei = 0
+        while ei < expanded.length
+          m = expanded[ei].to_s
+          q = if q_str.nil?
+            m == "*/*" ? 0 : 100
+          else
+            scale_q(q_str.to_s)
+          end
+          names << m
+          qs << q
+          indices << order
+          order += 1
+          ei += 1
+        end
+        ri += 1
+      end
+
+      ranked = indices.sort_by { |i| [-qs[i], i] }
+      names = ranked.map { |i| names[i] }
+      qs = ranked.map { |i| qs[i] }
+
+      # Rails' `AcceptList.sort!` XML fixups: merge or rename `text/xml`
+      # into `application/xml`, then swap equal-or-higher-q `+xml` types
+      # ahead of `application/xml` (only when `application/xml` was present).
+      text_xml_idx = -1
+      app_xml_idx = -1
+      xi = 0
+      while xi < names.length
+        nm = names[xi].to_s
+        text_xml_idx = xi if text_xml_idx < 0 && nm == "text/xml"
+        app_xml_idx = xi if app_xml_idx < 0 && nm == "application/xml"
+        xi += 1
+      end
+
+      if text_xml_idx >= 0 && app_xml_idx >= 0
+        tx_q = qs[text_xml_idx].to_i
+        ax_q = qs[app_xml_idx].to_i
+        qs[app_xml_idx] = tx_q if tx_q > ax_q
+        if app_xml_idx > text_xml_idx
+          tmp_name = names[app_xml_idx].to_s
+          names[app_xml_idx] = names[text_xml_idx].to_s
+          names[text_xml_idx] = tmp_name
+          tmp_q = qs[app_xml_idx].to_i
+          qs[app_xml_idx] = qs[text_xml_idx].to_i
+          qs[text_xml_idx] = tmp_q
+          swap_idx = app_xml_idx
+          app_xml_idx = text_xml_idx
+          text_xml_idx = swap_idx
+        end
+        names.delete_at(text_xml_idx)
+        qs.delete_at(text_xml_idx)
+      elsif text_xml_idx >= 0
+        names[text_xml_idx] = "application/xml"
+      end
+
+      if app_xml_idx >= 0
+        app_q = qs[app_xml_idx].to_i
+        idx = app_xml_idx
+        while idx < names.length
+          cur_q = qs[idx].to_i
+          break if cur_q < app_q
+          cur_name = names[idx].to_s
+          if cur_name.end_with?("+xml")
+            names[idx] = names[app_xml_idx].to_s
+            names[app_xml_idx] = cur_name
+            qs[idx] = qs[app_xml_idx].to_i
+            qs[app_xml_idx] = cur_q
+            app_xml_idx = idx
+          end
+          idx += 1
+        end
+      end
+
+      out = []
+      seen = {}
+      oi = 0
+      while oi < names.length
+        mt = lookup(names[oi].to_s)
+        key = mt.to_s
+        unless seen.key?(key)
+          seen[key] = true
+          out << mt
+        end
+        oi += 1
+      end
+      out
     end
 
     # Structural, not RFC-exact. Upstream validates with a single

@@ -1,6 +1,7 @@
 module ActionDispatch
   class Request
     @variant: Array[Symbol]
+    @accepts: Array[Mime::Type?]?
     def variant=: (untyped value) -> untyped
     def variant: () -> Array[Symbol]
     def ip: () -> String
@@ -19,6 +20,7 @@ module ActionDispatch
     def header_value: (String name) -> String?
     def origin: () -> String?
     def accept: () -> String?
+    def accepts: () -> Array[Mime::Type?]
     def accept_language: () -> String?
     def accept_encoding: () -> String?
     def if_none_match: () -> String?

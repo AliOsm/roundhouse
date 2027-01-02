@@ -1,9 +1,10 @@
 # frozen_string_literal: true
 # Exceptions Rails raises from the request layer, defined so the
-# `rescue_from` clauses that name them resolve. Nothing in the runtime
-# raises these: remote-IP spoof detection and Accept-header MIME
-# validation are middleware work the emitted dispatcher does not do,
-# and malformed JSON is rejected before controller dispatch.
+# `rescue_from` clauses that name them resolve. `InvalidType` is raised by
+# `ActionDispatch::Request#accepts` on malformed `Accept` headers (and
+# subclasses `::Mime::Type::InvalidMimeType`, matching Rails); remote-IP
+# spoof detection is not performed by the emitted dispatcher, and malformed
+# JSON is rejected before controller dispatch.
 # They exist because a rescue clause evaluates its class list whenever
 # an exception passes through it, so an undefined name turns every
 # other error the action raises into a NameError that hides the real
@@ -31,7 +32,7 @@ module ActionDispatch
     end
 
     module MimeNegotiation
-      class InvalidType < StandardError
+      class InvalidType < ::Mime::Type::InvalidMimeType
       end
     end
   end

@@ -4760,7 +4760,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (Some(r), "requested_variant")
                     if matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|c| c.as_str() == "ViewHelpers")) => Some("request variant template"),
                 (Some(_), "ip" | "scheme" | "standard_port?" | "port_string" | "delete?" | "options?" | "xml_http_request?" | "GET" | "POST"
-                | "has_header?" | "local?" | "cookies" | "origin" | "accept" | "accept_language" | "accept_encoding"
+                | "has_header?" | "local?" | "cookies" | "origin" | "accept" | "accepts" | "accept_language" | "accept_encoding"
                 | "if_none_match" | "x_csrf_token" | "x_forwarded_for" | "variant" | "variant=" | "requested_variant"
                 | "filtered_path")
                     if recv_ty.is_some_and(|t| matches!(t, Ty::Class { id, .. } if id.0.as_str() == "ActionDispatch::Request")) => Some("ActionDispatch::Request reader"),
@@ -13980,6 +13980,8 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport", "errors_copy"),
     ("ActiveJob::Arguments", "serialize"),
     ("ActiveJob::Arguments", "ruby2_keywords_hash"),
+    // `runtime/ruby/mime.rb` ships to the ruby family and spinel only.
+    ("Mime::Type", "parse"),
 ];
 
 /// Instance methods only the ruby family and spinel can answer: a model's

@@ -452,6 +452,18 @@ pub(in crate::analyze) fn register(
                 .into(),
             },
         );
+        request.instance_methods.insert(
+            Symbol::from("accepts"),
+            Ty::Array {
+                elem: std::sync::Arc::new(Ty::Union {
+                    variants: vec![
+                        Ty::Class { id: ClassId(Symbol::from("Mime::Type")), args: vec![].into() },
+                        Ty::Nil,
+                    ]
+                    .into(),
+                }),
+            },
+        );
         // An empty class is a key two middlewares write differently: no type is its.
         for (key, class) in app.rack_env_writes.iter().filter(|(_, class)| !class.is_empty()) {
             request.env_keys.insert(key.clone(), Ty::Class { id: ClassId(Symbol::from(class.as_str())), args: vec![].into() });
@@ -466,7 +478,7 @@ pub(in crate::analyze) fn register(
         );
         for m in ["headers", "cookie_jar", "session",
                   "path_parameters", "body", "variant",
-                  "flash", "subdomains", "accepts", "mime_type", "authorization",
+                  "flash", "subdomains", "mime_type", "authorization",
                   // The app's key generator, and the controller CLASS the
                   // request routed to (`Request#controller_class`).
                   "key_generator", "controller_class"] {
