@@ -1,11 +1,13 @@
 //! An app with rqrcode in its bundle, and what the gem itself answers to the same forms (`tests/rqrcode_forms.rb`).
 
+#[path = "prerequisite.rs"]
+mod prerequisite;
 use super::emit_and_run;
 
 const GEMS: [(&str, &str); 3] = [("rqrcode", "3.2.0"), ("rqrcode_core", "2.1.0"), ("chunky_png", "1.4.0")];
 pub const ASSERTIONS: &str = "QrForms.new.run\n";
 
-pub fn app() -> emit_and_run::Overlay {
+pub fn app() -> Option<emit_and_run::Overlay> {
     let fixture = roundhouse::fixtures::real_blog();
     let gemfile = std::fs::read_to_string(fixture.join("Gemfile")).unwrap() + "gem \"rqrcode\"\n";
     let specs = "\n    chunky_png (1.4.0)\n    rqrcode (3.2.0)\n      chunky_png (~> 1.0)\n      rqrcode_core (~> 2.0)\n    rqrcode_core (2.1.0)\n\nPLATFORMS";
@@ -20,7 +22,10 @@ pub fn app() -> emit_and_run::Overlay {
             .args(["-e", &format!("print Gem::Specification.find_by_name('{name}', '{version}').gem_dir")])
             .output()
             .expect("spawn ruby");
-        assert!(out.status.success(), "{name} {version} is not installed: {}", String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() {
+            prerequisite::missing(&format!("{name} {version} installed"));
+            return None;
+        }
         let gem = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).into_owned());
         let mut dirs = vec![gem.join("lib")];
         while let Some(dir) = dirs.pop() {
@@ -34,7 +39,7 @@ pub fn app() -> emit_and_run::Overlay {
             }
         }
     }
-    overlay
+    Some(overlay)
 }
 
 pub fn expected() -> &'static str {

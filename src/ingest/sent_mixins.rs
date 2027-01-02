@@ -106,7 +106,18 @@ impl Sent<'_> {
 
 impl<'pr> Visit<'pr> for Sent<'_> {
     fn visit_program_node(&mut self, node: &ruby_prism::ProgramNode<'pr>) {
-        self.sends(&node.statements(), true);
+        struct Defines(bool);
+        impl<'pr> Visit<'pr> for Defines {
+            fn visit_def_node(&mut self, def: &ruby_prism::DefNode<'pr>) {
+                self.0 |= matches!(constant_id_str(&def.name()), "send" | "__send__" | "public_send");
+            }
+        }
+        // Not where the file gives some class a `send` of its own: it may be the receiver's.
+        let mut defines = Defines(false);
+        ruby_prism::visit_program_node(&mut defines, node);
+        if !defines.0 {
+            self.sends(&node.statements(), true);
+        }
         ruby_prism::visit_program_node(self, node);
     }
     fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
@@ -144,6 +155,7 @@ mod tests {
         for call in ["post.send :include, A", "send :include, A", "Post&.send(:include, a)", "Post.send(:define_method, :include) { 1 }"] {
             assert_eq!(read(&of(call)), None, "{call}");
         }
+        assert_eq!(read("class Post\n  def self.send(*) = nil\nend\nPost.send :include, A\n"), None);
     }
 
     #[test]
