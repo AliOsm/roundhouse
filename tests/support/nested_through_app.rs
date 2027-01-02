@@ -110,6 +110,22 @@ class ReaderTest < ActiveSupport::TestCase
     assert_equal [%w[y2 z], 3], [Reader.find(reader.id).titles, Book.count]
   end
 
+  test "a new reader lets go of a book it was given" do
+    first = Book.create!(title: "x")
+    last = Book.create!(title: "y")
+    reader = Reader.new(name: "a")
+    reader.books = [first, last]
+    reader.books_attributes = [{ id: first.id, _destroy: true }, { id: last.id, title: "y2" }]
+    reader.save!
+    assert_equal [%w[y2], %w[y2]], [reader.titles, Reader.find(reader.id).titles]
+    assert_equal [[[reader.id, last.id]], 2], [rows, Book.count]
+    alone = Reader.new(name: "b")
+    alone.books = [first]
+    alone.books_attributes = [{ id: first.id, _destroy: "1" }]
+    alone.save!
+    assert_equal [[], [], 1, 2], [alone.titles, Reader.find(alone.id).titles, rows.size, Book.count]
+  end
+
   test "another reader keeps a book one lets go" do
     reader = Reader.find(reader_of("x").id)
     other = Reader.create!(name: "b")

@@ -962,6 +962,10 @@ pub(crate) fn expand(app: &mut App) {
                     // Nested attributes autosave the list: theirs is the check, and their save comes before the new records'.
                     if model.methods().any(|m| m.name.as_str() == format!("__nested_{n}_save")) {
                         held = held.replacen(&format!("  validate :__staged_{n}_valid\n"), "", 1).replacen(
+                            &format!("  after_create :__held_{n}_created\n"),
+                            &format!("  after_create :__nested_{n}_save\n  after_create :__held_{n}_created\n"),
+                            1,
+                        ).replacen(
                             &format!("  after_update :__held_{n}_save\n"),
                             &format!("  after_update :__nested_{n}_save\n  after_update :__held_{n}_save\n"),
                             1,
