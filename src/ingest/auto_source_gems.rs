@@ -83,7 +83,7 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
         // Not an unlisted transitive gem: the fate table classifies direct app and in-repo engine dependencies, so an external gem's transitive dep reads as unknown whatever it is (rack).
         let direct = direct_deps.contains(gem);
         // A dependency a sourced gem declares (typeid's uuid7) comes with it, whatever the table says of it.
-        let needed_by_source = from_gem && sourced.iter().any(|s| lock.spec_deps.get(*s).is_some_and(|deps| deps.iter().any(|d| d == gem)));
+        let needed_by_source = required || from_gem && sourced.iter().any(|s| lock.spec_deps.get(*s).is_some_and(|deps| deps.iter().any(|d| d == gem)));
         match crate::gems::fate_of(gem) {
             GemFate::Unknown if direct || needed_by_source => {}
             // Not left to its façade: raising façades like rotp's `ROTP` or marcel's `Marcel`
@@ -174,21 +174,21 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
         let Some(owner) = lock.source.iter().find(|g| lock.version_of(g).is_some_and(|v| super::source_gems::file_of(&program.source, g, v))) else {
             continue;
         };
-        let Some(deps) = lock.spec_deps.get(owner.as_str()) else { continue };
+        let deps = all_dependencies(lock, owner);
         let mut features = Vec::new();
         required_features(&program.items, &mut features);
         if features.is_empty() {
             continue;
         }
         for dep in deps {
-            if required.contains(dep.as_str()) {
+            if required.contains(dep) {
                 continue;
             }
             let lib = libs
-                .entry(dep.as_str())
+                .entry(dep)
                 .or_insert_with(|| lock.version_of(dep).and_then(|v| crate::i18n::gems::installed_gem(vfs, &roots, dep, v)).map(|dir| dir.join("lib")));
             if lib.as_ref().is_some_and(|lib| features.iter().any(|f| vfs.exists(&lib.join(format!("{f}.rb"))))) {
-                required.insert(dep.as_str());
+                required.insert(dep);
             }
         }
     }
@@ -315,7 +315,7 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
                         return;
                     }
                     let direct = direct_deps.contains(gem);
-                    let needed_by_owner = deps.iter().any(|d| d == gem);
+                    let needed_by_owner = is_required || deps.iter().any(|d| d == gem);
                     match crate::gems::fate_of(gem) {
                         GemFate::Unknown if direct || needed_by_owner => {}
                         GemFate::Modeled if (direct || needed_by_owner) && crate::gems::compiles_over_its_model(gem) => {}
@@ -346,8 +346,8 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
                     try_admit_dep(path, false);
                 }
                 if !gem_requires.is_empty() {
-                    for dep in deps {
-                        let lib = dep_libs.entry(dep.clone()).or_insert_with(|| {
+                    for dep in all_dependencies(lock, owner) {
+                        let lib = dep_libs.entry(dep.to_string()).or_insert_with(|| {
                             lock.version_of(dep)
                                 .and_then(|v| crate::i18n::gems::installed_gem(vfs, &roots, dep, v))
                                 .map(|d| d.join("lib"))
@@ -364,6 +364,25 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
     }
 
     Candidates { gems: out.into_iter().collect(), extensions: extensions.into_iter().collect(), extenders }
+}
+
+/// What `gem` depends on, and what that depends on in turn.
+// Not its own dependencies alone for a `require`: RubyGems has all of these on the load path (google-cloud-storage
+// requires google-cloud-errors' file, and declares google-cloud-core, which declares google-cloud-errors).
+fn all_dependencies<'a>(lock: &'a crate::gems::Lockfile, gem: &str) -> Vec<&'a str> {
+    let mut all: Vec<&str> = Vec::new();
+    let mut next = lock.spec_deps.get(gem).into_iter().flatten();
+    let mut walked = 0;
+    loop {
+        for dep in next {
+            if dep != gem && !all.contains(&dep.as_str()) {
+                all.push(dep);
+            }
+        }
+        let Some(dep) = all.get(walked) else { return all };
+        walked += 1;
+        next = lock.spec_deps.get(*dep).into_iter().flatten();
+    }
 }
 
 /// Whether a Railtie includes a module into `ActionDispatch::Request` once Rails has loaded it, in the form
