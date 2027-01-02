@@ -193,6 +193,7 @@ pub(crate) fn lower_model_delegates(app: &mut crate::App) {
                 &app.sources,
                 &[],
                 false,
+                false,
                 &app_calls,
             );
             if generated.is_empty() {

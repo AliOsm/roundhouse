@@ -17,13 +17,15 @@
 //!
 //! ## Where it declines
 //!
-//! Only an instance variable the class assigns a `Const.new` to is
-//! read as the target (the class body's `@configuration =
+//! The target's class is known where the class assigns the instance
+//! variable a `Const.new` (the class body's `@configuration =
 //! Configuration.new` for the singleton side, `initialize`'s for the
-//! instance side), and only the names that class defines (a method or
-//! an `attr_*`); a call to any other name is a send nothing answers, the
-//! NoMethodError Ruby's forwarder raises. A declaration with no such
-//! target stays in `LibraryClass::calls`, reported as before.
+//! instance side): only the names that class defines (a method or an
+//! `attr_*`) are forwarded, and a call to any other name is a send
+//! nothing answers, the NoMethodError Ruby's forwarder raises. Any other
+//! target (jwt's `@keys = case jwks …`, a reader's name) forwards every
+//! name with `(...)`. A target written as an expression stays in
+//! `LibraryClass::calls`, reported as before.
 
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
 use crate::expr::{Expr, ExprNode, LValue, Literal, SINGLETON_BODY};
@@ -58,12 +60,23 @@ pub fn lower_forwardable(app: &mut crate::App) {
             }
             let side = decl.0;
             let target = match side {
+                _ if !decl.1.starts_with('@') => None,
                 MethodReceiver::Class => class_ivar_target(lc, &decl.1),
                 MethodReceiver::Instance => instance_ivar_target(lc, &decl.1),
             };
-            let Some(target) = target.and_then(|k| resolve(&app.library_classes, &lc.name, &k)) else { continue };
+            let target = target.and_then(|k| resolve(&app.library_classes, &lc.name, &k));
             // A name the target lacks stays a send nothing answers, as Ruby's forwarder raises NoMethodError when called.
-            let pairs: Vec<(String, String)> = decl.2.into_iter().filter(|(method, _)| defines(target, method)).collect();
+            // Nor one a `def` below the declaration writes over; one above it goes, as Ruby's does.
+            let pairs: Vec<(String, String)> = decl
+                .2
+                .into_iter()
+                .filter(|(method, name)| match target {
+                    Some(target) => defines(target, method),
+                    None => !lc.methods().any(|m| {
+                        m.receiver == side && m.name.as_str() == name && (m.name_span.file != call.span.file || m.name_span.start > call.span.start)
+                    }),
+                })
+                .collect();
             if pairs.is_empty() {
                 continue;
             }
@@ -71,7 +84,7 @@ pub fn lower_forwardable(app: &mut crate::App) {
             forwards.extend(pairs.into_iter().map(|(method, name)| Forward {
                 side,
                 ivar: decl.1.clone(),
-                params: target_method(target, &method).and_then(written_params),
+                params: target.and_then(|t| target_method(t, &method)).and_then(written_params),
                 method,
                 name,
                 span: call.span,
@@ -85,6 +98,7 @@ pub fn lower_forwardable(app: &mut crate::App) {
             continue;
         }
         let lc = &mut app.library_classes[i];
+        lc.retain_methods(|m| !methods.iter().any(|new| new.name == m.name && new.receiver == m.receiver));
         lc.remove_calls(&taken);
         generated.push((i, methods));
     }
@@ -106,6 +120,13 @@ fn name_of(e: &Expr) -> Option<String> {
     }
 }
 
+/// The target and its method that `name` is forwarded to, where `e` declares an instance's forwarder of that name.
+pub(super) fn target_of(e: &Expr, name: &str) -> Option<(String, String)> {
+    let (side, target, pairs) = declaration(e)?;
+    let (method, _) = pairs.into_iter().rev().find(|(_, under)| under == name)?;
+    (side == MethodReceiver::Instance).then_some((target, method))
+}
+
 /// The side the forwarders land on, the target ivar, and `(method, name)` pairs.
 fn declaration(e: &Expr) -> Option<(MethodReceiver, String, Vec<(String, String)>)> {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*e.node else { return None };
@@ -113,7 +134,9 @@ fn declaration(e: &Expr) -> Option<(MethodReceiver, String, Vec<(String, String)
     let names: Option<Vec<String>> = args.iter().map(name_of).collect();
     let names = names?;
     let (ivar, rest) = names.split_first()?;
-    if !ivar.starts_with('@') || ivar.starts_with("@@") {
+    // An ivar, or a method of the object's own (`def_delegators :records, :each`).
+    let (plain, is_ivar) = ivar.strip_prefix('@').map_or((ivar.as_str(), false), |name| (name, true));
+    if !plain.starts_with(|c: char| c == '_' || c.is_lowercase() || (is_ivar && c.is_alphabetic())) || !plain.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return None;
     }
     let pairs = match method.as_str() {

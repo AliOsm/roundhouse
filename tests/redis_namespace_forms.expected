@@ -24,6 +24,7 @@ named: ["ns", "ns", "<Redis::Namespace v1.11.0 with client v5.4.1 for URL/ns>", 
 a name that changes: ["1", "2"]
 a Symbol: ["OK", "1"]
 as it is: ["1", nil, true]
+a hash of options: [["popq", "1"], ["popq", "2"], nil]
 anything that answers call: "3"
 strict: true
 clear: [[], ["sym:k", "t1:x", "t2:x"]]

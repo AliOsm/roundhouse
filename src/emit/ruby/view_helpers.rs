@@ -132,3 +132,7 @@ pub(crate) fn is_view_helper_element(name: &str) -> bool {
 pub(crate) fn is_view_helper_markup(name: &str) -> bool {
     view_helper(name).is_some_and(|helper| helper.answers == Answers::Markup)
 }
+
+pub(crate) fn is_view_helper(name: &str) -> bool {
+    view_helper(name).is_some()
+}
