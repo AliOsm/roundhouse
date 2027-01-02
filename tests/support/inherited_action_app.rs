@@ -4,11 +4,11 @@ use super::emit_and_run::{Overlay, empty_app};
 
 pub fn app() -> Overlay {
     empty_app()
-        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/shelving/stock\", to: \"shelving#stock\"\n  get \"/books/stock\", to: \"books#stock\"\n  get \"/maps/stock\", to: \"maps#stock\"\n  get \"/books/about\", to: \"books#about\"\n  get \"/maps/about\", to: \"maps#about\"\n  resources :books, only: [:index, :show, :edit, :new] do\n    get :shelf, on: :collection\n  end\n  resources :maps, only: [:index, :show, :edit] do\n    get :shelf, on: :collection\n  end\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/shelving/stock\", to: \"shelving#stock\"\n  get \"/books/stock\", to: \"books#stock\"\n  get \"/maps/stock\", to: \"maps#stock\"\n  get \"/books/about\", to: \"books#about\"\n  get \"/maps/about\", to: \"maps#about\"\n  get \"/books/terms\", to: \"books#terms\"\n  get \"/maps/terms\", to: \"maps#terms\"\n  resources :books, only: [:index, :show, :edit, :new] do\n    get :shelf, on: :collection\n  end\n  resources :maps, only: [:index, :show, :edit] do\n    get :shelf, on: :collection\n  end\nend\n")
         .write("db/schema.rb", "ActiveRecord::Schema.define(version: 1) do\n  create_table \"books\" do |t|\n    t.string \"title\"\n  end\nend\n")
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/models/book.rb", "class Book < ApplicationRecord\nend\n")
-        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  def about\n    @heading = \"about\"\n  end\nend\n")
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  def about\n    @heading = \"about\"\n  end\n\n  def terms\n    @heading = \"terms\"\n  end\nend\n")
         .write("app/controllers/shelving_controller.rb", SHELVING)
         .write("app/controllers/books_controller.rb", "class BooksController < ShelvingController\n  def new\n  end\n\n  private\n\n  def heading\n    \"books\"\n  end\nend\n")
         .write("app/controllers/maps_controller.rb", "class MapsController < ShelvingController\n  private\n\n  def heading\n    \"maps\"\n  end\nend\n")
@@ -18,6 +18,8 @@ pub fn app() -> Overlay {
         .write("app/views/books/new.html.erb", "<h4>new</h4>\n")
         .write("app/views/maps/index.html.erb", "<h1>maps</h1>\n")
         .write("app/views/books/stock.html.erb", "<h6>stock <%= @heading %></h6>\n")
+        .write("app/views/application/terms.html.erb", "<h6>all <%= @heading %></h6>\n")
+        .write("app/views/maps/terms.html.erb", "<h6>maps <%= @heading %></h6>\n")
         .write("app/views/books/about.html.erb", "<h6><%= @heading %></h6>\n")
         .write("app/views/books/shelf.html.erb", "<h5>books <%= @heading %></h5>\n")
         .write("app/views/maps/shelf.html.erb", "<h5>maps <%= @heading %></h5>\n")
@@ -99,6 +101,10 @@ class BooksControllerTest < ActionDispatch::IntegrationTest
     assert_select "h6", text: "about", count: 1
     get "/maps/about", xhr: true
     assert_response :no_content
+    get "/books/terms"
+    assert_select "h6", text: "all terms", count: 1
+    get "/maps/terms"
+    assert_select "h6", text: "maps terms", count: 1
   end
 end
 "##;

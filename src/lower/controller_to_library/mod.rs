@@ -5112,7 +5112,8 @@ fn lower_action_body(
     // Only a genuinely templateless action, like campfire's
     // `Messages::Boosts#destroy`, reaches `head :no_content`.
     // A subclass's template counts: the action it inherits renders it (`rewrite_render_to_views`' subclass hook).
-    let module_key = views_module_name(controller).unwrap_or_default();
+    let application = (is_public && controller.name.0.as_str() == "ApplicationController").then(|| APPLICATION_VIEWS.to_string());
+    let module_key = views_module_name(controller).or_else(|| application.clone()).unwrap_or_default();
     let has_template = |module: &String, name: &str| view_ivars.contains_key(&(module.clone(), name.to_string()));
     let own_html = has_template(&module_key, action_name);
     let html_exists = own_html || inheritor_modules.iter().any(|module| has_template(module, action_name));
@@ -5142,7 +5143,7 @@ fn lower_action_body(
         )
     };
     let module_name = views_module_name(controller)
-        .or_else(|| (is_public && templates == Templates::Subclass).then(|| APPLICATION_VIEWS.to_string()));
+        .or_else(|| application.filter(|_| templates != Templates::None));
     // Lower polymorphic `location: @ivar` BEFORE `rewrite_render_to_views`
     // so option hoisting captures the lowered route expression (in original
     // source evaluation order) instead of turning `@ivar` into a temp var
