@@ -35,6 +35,15 @@ fn base() -> emit_and_run::Overlay {
     end
   end
 
+  def self.tally(counts)
+    Jbuilder.encode do |json|
+      json.counts counts do |name, count|
+        json.name name
+        json.count count
+      end
+    end
+  end
+
   def self.stepwise
     j = Jbuilder.new
     j.first_name "A"
@@ -44,7 +53,7 @@ fn base() -> emit_and_run::Overlay {
 end
 "##,
         )
-        .write("app/controllers/builders_controller.rb", "class BuildersController < ApplicationController\n  def show\n    @member = Member.new(\"A\", 3)\n    @none = nil\n  end\n\n  def late\n  end\n\n  def seen\n    @viewer = params[:viewer].to_s\n    @members = [Member.new(\"#{@viewer} on visit #{params[:visit]}\", 1)]\n  end\n\n  def page\n    @member = Member.new(\"A\", 3)\n  end\n\n  def cached\n    @title = params[:title].to_s\n  end\nend\n")
+        .write("app/controllers/builders_controller.rb", "class BuildersController < ApplicationController\n  def show\n    @member = Member.new(\"A\", 3)\n    @none = nil\n  end\n\n  def late\n  end\n\n  def days\n    @days = { \"mon\" => 2, \"tue\" => 3 }\n    @rows = [[\"a\", 1, \"x\"], [\"b\", 2]]\n  end\n\n  def totals\n    @days = { \"mon\" => 2, \"tue\" => 3 }\n  end\n\n  def seen\n    @viewer = params[:viewer].to_s\n    @members = [Member.new(\"#{@viewer} on visit #{params[:visit]}\", 1)]\n  end\n\n  def page\n    @member = Member.new(\"A\", 3)\n  end\n\n  def cached\n    @title = params[:title].to_s\n  end\nend\n")
         .write("app/views/members/_member.json.jbuilder", "json.extract! member, :name\njson.is_marked local_assigns.fetch(:marked, false)\n")
         .write(
             "app/views/builders/show.json.jbuilder",
@@ -66,11 +75,16 @@ end
         .write("app/views/builders/seen.json.jbuilder", "viewer = @viewer\njson.array! @members, partial: \"members/member\", as: :member, cached: ->(_member) { [\"member\", viewer] }\n")
         .write("app/views/builders/page.html.erb", "<script>window.member = <%= raw(Jbuilder.encode { |json| json.first_name @member.name; json.last_name nil }) %>;</script>\n<p><%= @member.to_builder.target! %></p>\n")
         .write("app/views/builders/cached.json.jbuilder", "json.cache_root! \"builders\" do\n  json.title @title\nend\n")
+        .write("app/views/builders/totals.json.jbuilder", "json.array! @days do |day, count|\n  json.day day\n  json.count count\nend\n")
+        .write(
+            "app/views/builders/days.json.jbuilder",
+            "json.days @days do |day, count|\n  json.day day.upcase\n  json.more count + 1 if count > 2\nend\njson.rows(@rows) do |name, size, note|\n  json.name name\n  json.size size\n  json.note note\nend\n",
+        )
         .write("app/views/builders/late.json.jbuilder", "json.title \"t\"\njson.cache_root! \"late\" do\n  json.title \"u\"\nend\n")
         .edit(
             "config/routes.rb",
             "Rails.application.routes.draw do\n",
-            "Rails.application.routes.draw do\n  get \"/builders/show\", to: \"builders#show\", defaults: { format: :json }\n  get \"/builders/page\", to: \"builders#page\"\n  get \"/builders/late\", to: \"builders#late\", defaults: { format: :json }\n  get \"/builders/seen\", to: \"builders#seen\", defaults: { format: :json }\n  get \"/builders/cached\", to: \"builders#cached\", defaults: { format: :json }\n",
+            "Rails.application.routes.draw do\n  get \"/builders/show\", to: \"builders#show\", defaults: { format: :json }\n  get \"/builders/days\", to: \"builders#days\", defaults: { format: :json }\n  get \"/builders/totals\", to: \"builders#totals\", defaults: { format: :json }\n  get \"/builders/page\", to: \"builders#page\"\n  get \"/builders/late\", to: \"builders#late\", defaults: { format: :json }\n  get \"/builders/seen\", to: \"builders#seen\", defaults: { format: :json }\n  get \"/builders/cached\", to: \"builders#cached\", defaults: { format: :json }\n",
         )
 }
 
@@ -91,6 +105,14 @@ class BuildersControllerTest < ActionDispatch::IntegrationTest
     assert_equal '{"first_name":"A","last_name":null,"list_of":[{"the_number":1},{"the_number":2}]}', Member.report
     assert_equal '{"first_name":"A","nested_part":{"inner_key":1}}', Member.stepwise
     assert_equal '{"name":"B","first_age":4}', Member.new("B", 4).to_builder.target!
+  end
+
+  test "a block that takes its element apart" do
+    get "/builders/days"
+    assert_equal '{"days":[{"day":"MON"},{"day":"TUE","more":4}],"rows":[{"name":"a","size":1,"note":"x"},{"name":"b","size":2,"note":null}]}', response.body
+    get "/builders/totals"
+    assert_equal '[{"day":"mon","count":2},{"day":"tue","count":3}]', response.body
+    assert_equal '{"counts":[{"name":"a","count":1},{"name":"b","count":2}]}', Member.tally({ "a" => 1, "b" => 2 })
   end
 
   test "a page that embeds its JSON" do

@@ -114,6 +114,7 @@ pub(super) fn unread_class_parameter(block: &ruby_prism::BlockNode<'_>) -> bool 
 pub(super) fn collect(
     body: Option<Node<'_>>,
     owner: &ClassId,
+    enclosing_nesting: Option<&[String]>,
     file: &str,
 ) -> IngestResult<(Vec<LibraryClass>, Vec<(Symbol, Expr)>)> {
     let mut factories = Vec::new();
@@ -125,7 +126,11 @@ pub(super) fn collect(
     // The block's constants are the owner body's: Ruby resolves `STATES` in
     // `Data.define(...) do STATES.each { … } end` lexically, from the class
     // the constant is written in, not from the new Data class.
-    let _constants = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::of(owner, &statements));
+    let table = match enclosing_nesting {
+        Some(nesting) => super::define_method_loop::ConstTable::with_nesting(owner, nesting, &statements),
+        None => super::define_method_loop::ConstTable::of(owner, &statements),
+    };
+    let _constants = super::define_method_loop::Scope::enter(table);
     let data_names = statements.iter().filter_map(|stmt| stmt.as_constant_write_node()).filter(|write| write.value().as_call_node().is_some_and(|call| constant_id_str(&call.name()) == "define" && call.receiver().and_then(|recv| constant_path_of(&recv)).is_some_and(|path| path == ["Data"]))).map(|write| constant_id_str(&write.name()).to_string()).collect::<Vec<_>>();
     // Read from the source: the owner's walk has already taken a Struct or `Class.new` constant out of its list.
     let owner_names: Vec<String> = statements.iter().filter_map(|stmt| {
@@ -321,7 +326,7 @@ pub(super) fn collect(
                 }
                 let value = ingest_expr(&write.value(), file)?;
                 // The value moves to the owner's body, where `self`, a bare call or an ivar is another object's.
-                if !super::library_class::data_literal(&value) && !matches!(&*value.node, ExprNode::Lit { .. }) {
+                if !super::library_class::data_literal(&value) {
                     return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{constant}` in a Data.define block is not a literal") });
                 }
                 constants.push((Symbol::from(constant), value));

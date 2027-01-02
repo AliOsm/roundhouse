@@ -168,12 +168,14 @@ impl Plan {
                     let defers = conditional_array(body).is_none();
                     self.list(&flatten_cache_blocks(stmts_of(body)), defers, &inner);
                 }
-                JbStmt::PairBlock { collection, item_var, body, .. } | JbStmt::ArrayBlock { collection, item_var, body } => {
+                JbStmt::PairBlock { collection, item_vars, body, .. } | JbStmt::ArrayBlock { collection, item_vars, body } => {
                     for r in refs(collection) {
                         let place = Place { element: r.place.element || !r.held, ..r.place };
-                        self.link(&item_var, &Ref { place, held: false });
+                        for var in &item_vars {
+                            self.link(var, &Ref { place: place.clone(), held: false });
+                        }
                     }
-                    self.round(body, std::slice::from_ref(&item_var), inner);
+                    self.round(body, &item_vars, inner);
                 }
                 JbStmt::Around { call, body } => {
                     let params: &[Symbol] = match &*call.node {

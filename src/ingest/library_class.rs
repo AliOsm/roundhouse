@@ -172,8 +172,9 @@ fn collect_block_includes(node: &Node<'_>, out: &mut Vec<String>) {
 use super::visibility::{self, Visibility};
 use super::util::{
     class_name_path, constant_id_str, constant_path_is_rooted, constant_path_of,
-    find_all_classes_with_nesting, find_all_classes_with_scope,
-    find_all_module_declarations_with_scope, find_all_modules_with_nesting, find_all_modules_with_scope, find_first_class,
+    find_all_classes_with_lexical_nesting, find_all_classes_with_nesting, find_all_classes_with_scope,
+    find_all_module_declarations_with_lexical_nesting, find_all_module_declarations_with_scope,
+    find_all_modules_with_lexical_nesting, find_all_modules_with_scope, find_first_class,
     flatten_statements, module_name_path, symbol_value,
 };
 use super::{IngestError, IngestResult};
@@ -782,10 +783,11 @@ fn ingest_library_classes_impl(
             out.extend(model_value_classes(&ClassId(Symbol::from(nested_in.unwrap_or_default())), &class, file));
         }
     }
-    for (scope, nesting, class) in find_all_classes_with_nesting(&root)
+    for (scope, nesting, from_singleton, class) in find_all_classes_with_lexical_nesting(&root)
         .into_iter()
-        .filter(|(scope, nesting, class)| walked(scope, nesting, class_name_path(class)))
+        .filter(|(scope, nesting, _, class)| walked(scope, nesting, class_name_path(class)))
     {
+        let lexical_nesting = (!from_singleton).then_some(nesting.as_slice());
         let outer = is_outer(&scope, &class);
         let values = match outer {
             true => model_value_classes(&ClassId(Symbol::from(nested_in.unwrap_or_default())), &class, file),
@@ -801,7 +803,7 @@ fn ingest_library_classes_impl(
         let (mut lc, struct_base) = match outer {
             true => (None, None),
             false => {
-                let (mut lc, base) = library_class_and_struct_base(&class, &scope, file)
+                let (mut lc, base) = library_class_and_struct_base_with_nesting(&class, &scope, lexical_nesting, file)
                     .map_err(|err| super::error_site::at(err, &class.as_node()))?;
                 if let Some(path) = class_name_path(&class) {
                     record_unopened_name_segments(&mut lc, &scope, &path, &nesting);
@@ -826,7 +828,7 @@ fn ingest_library_classes_impl(
             lc.retain_constants(|(name, _)| !structs.iter().any(|(s, _)| s == name));
             lc.retain_constants(|(name, _)| !made.iter().any(|(s, _)| s == name));
         }
-        let (factories, block_constants) = super::data_factory::collect(class.body(), &owner, file)?;
+        let (factories, block_constants) = super::data_factory::collect(class.body(), &owner, lexical_nesting, file)?;
         if let Some(lc) = lc.as_mut() {
             hoist_block_constants(lc, block_constants, file)?;
         } else if !block_constants.is_empty() {
@@ -840,9 +842,9 @@ fn ingest_library_classes_impl(
         out.extend(made.into_iter().map(|(_, c)| c));
         out.extend(values);
     }
-    for (scope, nesting, module) in find_all_modules_with_nesting(&root)
+    for (scope, nesting, from_singleton, module) in find_all_modules_with_lexical_nesting(&root)
         .into_iter()
-        .filter(|(scope, nesting, module)| walked(scope, nesting, module_name_path(module)))
+        .filter(|(scope, nesting, _, module)| walked(scope, nesting, module_name_path(module)))
     {
         // A nested `ClassMethods` is not a namespace of its own — it's
         // ActiveSupport::Concern's class-side carrier, already folded
@@ -853,7 +855,8 @@ fn ingest_library_classes_impl(
         {
             continue;
         }
-        let mut lc = library_class_from_module_node_with_scope(&module, &scope, file)
+        let lexical_nesting = (!from_singleton).then_some(nesting.as_slice());
+        let mut lc = library_class_from_module_node_with_nesting(&module, &scope, lexical_nesting, file)
             .map_err(|err| super::error_site::at(err, &module.as_node()))?;
         if let Some(path) = module_name_path(&module) {
             record_unopened_name_segments(&mut lc, &scope, &path, &nesting);
@@ -863,7 +866,7 @@ fn ingest_library_classes_impl(
         lc.retain_constants(|(name, _)| !structs.iter().any(|(s, _)| s == name));
         let made = super::class_new_factory::constant_classes(Some(&owner), module.body(), file);
         lc.retain_constants(|(name, _)| !made.iter().any(|(s, _)| s == name));
-        let (factories, block_constants) = super::data_factory::collect(module.body(), &owner, file)?;
+        let (factories, block_constants) = super::data_factory::collect(module.body(), &owner, lexical_nesting, file)?;
         hoist_block_constants(&mut lc, block_constants, file)?;
         out.extend(factories);
         out.push(lc);
@@ -1314,7 +1317,7 @@ fn data_method_statement(stmt: &Node<'_>) -> bool {
 
 pub(super) fn data_literal(value: &Expr) -> bool {
     match &*value.node {
-        ExprNode::Lit { value } => !matches!(value, Literal::Regex { .. }),
+        ExprNode::Lit { .. } => true,
         ExprNode::Array { elements, .. } => elements.iter().all(data_literal),
         ExprNode::Hash { entries, .. } => entries.iter().all(|(key, value)| data_literal(key) && data_literal(value)),
         // `"this side up".freeze`: a literal's own `freeze` answers the literal.
@@ -1885,6 +1888,15 @@ pub(super) fn library_class_and_struct_base(
     scope: &[String],
     file: &str,
 ) -> IngestResult<(LibraryClass, Option<LibraryClass>)> {
+    library_class_and_struct_base_with_nesting(class, scope, None, file)
+}
+
+fn library_class_and_struct_base_with_nesting(
+    class: &ruby_prism::ClassNode<'_>,
+    scope: &[String],
+    enclosing_nesting: Option<&[String]>,
+    file: &str,
+) -> IngestResult<(LibraryClass, Option<LibraryClass>)> {
     let name_path = class_name_path(class).ok_or_else(|| IngestError::Unsupported {
         file: file.into(),
         message: "library class name must be a simple constant or path".into(),
@@ -1945,7 +1957,7 @@ pub(super) fn library_class_and_struct_base(
         class_attributes: _, noted: _, conditional_definitions,
         is_sorbet_generic,
         includes_view_helpers,
-    } = walk_decl_body(class.body(), &owner, file, DeclBodyMode::Instance)?;
+    } = walk_decl_body_with_nesting(class.body(), &owner, file, DeclBodyMode::Instance, enclosing_nesting)?;
     // Not the write under a superclass: Ruby skips `X = … unless defined?(X)` when the parent holds `X`, which this body cannot see.
     if class.superclass().is_some()
         && let Some(stmts) = class.body().and_then(|b| b.as_statements_node())
@@ -3600,6 +3612,15 @@ pub(super) fn library_class_from_module_node_with_scope(
     scope: &[String],
     file: &str,
 ) -> IngestResult<LibraryClass> {
+    library_class_from_module_node_with_nesting(module, scope, None, file)
+}
+
+fn library_class_from_module_node_with_nesting(
+    module: &ruby_prism::ModuleNode<'_>,
+    scope: &[String],
+    enclosing_nesting: Option<&[String]>,
+    file: &str,
+) -> IngestResult<LibraryClass> {
     let name_path = module_name_path(module).ok_or_else(|| IngestError::Unsupported {
         file: file.into(),
         message: "library module name must be a simple constant or path".into(),
@@ -3619,7 +3640,14 @@ pub(super) fn library_class_from_module_node_with_scope(
         class_attributes: _, noted: _, conditional_definitions,
         is_sorbet_generic: _,
         includes_view_helpers,
-    } = walk_decl_body_with_visibility(module.body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
+    } = walk_decl_body_with_visibility_and_nesting(
+        module.body(),
+        &owner,
+        file,
+        DeclBodyMode::Instance,
+        &visibility,
+        enclosing_nesting,
+    )?;
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     let mut methods = methods;
     drop_followed_autoload_registrations(module, &mut methods);
@@ -4840,8 +4868,18 @@ pub(super) fn walk_decl_body<'pr>(
     file: &str,
     mode: DeclBodyMode,
 ) -> IngestResult<DeclBody> {
+    walk_decl_body_with_nesting(body, owner, file, mode, None)
+}
+
+fn walk_decl_body_with_nesting<'pr>(
+    body: Option<ruby_prism::Node<'pr>>,
+    owner: &ClassId,
+    file: &str,
+    mode: DeclBodyMode,
+    enclosing_nesting: Option<&[String]>,
+) -> IngestResult<DeclBody> {
     let visibility = Visibility::resolve_library_carrying(body.as_ref(), file, None, Some(owner))?;
-    walk_decl_body_with_visibility(body, owner, file, mode, &visibility)
+    walk_decl_body_with_visibility_and_nesting(body, owner, file, mode, &visibility, enclosing_nesting)
 }
 
 /// Walk the Prism statement body of an `ActiveSupport.on_load(:turbo_streams_tag_builder)`
@@ -4882,6 +4920,9 @@ pub(super) fn walk_tag_builder_block(
 /// `def`s, visibility markers and `define_method` loops the decl walk
 /// unrolls (`define_method_loop`). Any other statement the walk would drop.
 fn only_defs(body: Option<ruby_prism::Node<'_>>) -> bool {
+    let _no_nesting = super::define_method_loop::Scope::enter(
+        super::define_method_loop::ConstTable::singleton_no_nesting(),
+    );
     body.is_none_or(|body| {
         // The walk unrolls a loop only before any bare visibility marker;
         // one after it would be hoisted and then dropped.
@@ -4946,7 +4987,18 @@ fn walk_decl_body_with_visibility<'pr>(
     mode: DeclBodyMode,
     visibility: &Visibility,
 ) -> IngestResult<DeclBody> {
-    walk_decl_body_hosted(body, owner, file, mode, visibility, None)
+    walk_decl_body_hosted(body, owner, file, mode, visibility, None, None)
+}
+
+fn walk_decl_body_with_visibility_and_nesting<'pr>(
+    body: Option<ruby_prism::Node<'pr>>,
+    owner: &ClassId,
+    file: &str,
+    mode: DeclBodyMode,
+    visibility: &Visibility,
+    enclosing_nesting: Option<&[String]>,
+) -> IngestResult<DeclBody> {
+    walk_decl_body_hosted(body, owner, file, mode, visibility, None, enclosing_nesting)
 }
 
 /// `walk_decl_body_with_visibility` for a `class_eval` loop's string in a concern body (#2278): `host_defs` are
@@ -4959,6 +5011,7 @@ fn walk_decl_body_hosted<'pr>(
     mode: DeclBodyMode,
     visibility: &Visibility,
     host_defs: Option<&HashSet<String>>,
+    enclosing_nesting: Option<&[String]>,
 ) -> IngestResult<DeclBody> {
     let mut out = DeclBody::default();
     let mut class_attributes: HashSet<Symbol> = HashSet::default();
@@ -4995,7 +5048,11 @@ fn walk_decl_body_hosted<'pr>(
     let (statements, evaled) = if matches!(mode, DeclBodyMode::Instance | DeclBodyMode::ClassMethods) { unroll_class_eval_loops(statements) } else { (statements, Vec::new()) };
     // This body's literal constants, for the `define_method` loops in it
     // and in the bodies it encloses (`class << self`, `included do`).
-    let _constants = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::of(owner, &statements));
+    let loop_table = match enclosing_nesting.filter(|_| matches!(mode, DeclBodyMode::Instance)) {
+        Some(nesting) => super::define_method_loop::ConstTable::with_nesting(owner, nesting, &statements),
+        None => super::define_method_loop::ConstTable::of(owner, &statements),
+    };
+    let _constants = super::define_method_loop::Scope::enter(loop_table);
     let mut bare_visibility_marker = false;
     let named_visibility = super::define_method_loop::named_visibility(&statements);
     // Instance method names the body defines anywhere, for an alias of a
@@ -6551,7 +6608,7 @@ fn walk_decl_body_hosted<'pr>(
                     };
                     let owner = ClassId(Symbol::from("RoundhouseClassEval"));
                     let visibility = Visibility::resolve_library_carrying(class.body().as_ref(), file, None, Some(&owner))?;
-                    walk_decl_body_hosted(class.body(), &owner, file, DeclBodyMode::Instance, &visibility, Some(direct)).map(Some)
+                    walk_decl_body_hosted(class.body(), &owner, file, DeclBodyMode::Instance, &visibility, Some(direct), None).map(Some)
                 });
                 let Some(mut walked) = walked? else { continue };
                 // As a class body's are: its `@x = …` statements are not class-body calls.
@@ -8718,16 +8775,25 @@ pub(super) fn primary_model_class_with_nesting<'pr>(
     root: &ruby_prism::Node<'pr>,
     bases: &ModelBases,
 ) -> Option<(Vec<String>, Vec<String>, ruby_prism::ClassNode<'pr>)> {
-    if let Some((scope, nesting, class)) = super::util::primary_class_with_nesting(root)
+    primary_model_class_with_lexical_nesting(root, bases).map(|(scope, nesting, _, class)| (scope, nesting, class))
+}
+
+/// Like [`primary_model_class_with_nesting`], also reporting whether the model
+/// class was hoisted out of a `class << self` body (`from_singleton == true`).
+pub(super) fn primary_model_class_with_lexical_nesting<'pr>(
+    root: &ruby_prism::Node<'pr>,
+    bases: &ModelBases,
+) -> Option<(Vec<String>, Vec<String>, bool, ruby_prism::ClassNode<'pr>)> {
+    if let Some((scope, nesting, from_singleton, class)) = super::util::primary_class_with_lexical_nesting(root)
         && is_model_class(&scope, &nesting, &class, bases)
     {
-        return Some((scope, nesting, class));
+        return Some((scope, nesting, from_singleton, class));
     }
-    let all = super::util::find_all_classes_with_nesting(root);
+    let all = super::util::find_all_classes_with_lexical_nesting(root);
     let non_wrapper_spans: Vec<(usize, usize)> = all
         .iter()
-        .filter(|(_, _, class)| !super::util::is_namespace_wrapper(class))
-        .map(|(_, _, class)| {
+        .filter(|(_, _, _, class)| !super::util::is_namespace_wrapper(class))
+        .map(|(_, _, _, class)| {
             let loc = class.location();
             (loc.start_offset(), loc.end_offset())
         })
@@ -8739,10 +8805,10 @@ pub(super) fn primary_model_class_with_nesting<'pr>(
     };
     let all_names: Vec<(usize, Option<String>)> = all
         .iter()
-        .map(|(scope, _, class)| (class.location().start_offset(), qualified_name(scope, class)))
+        .map(|(scope, _, _, class)| (class.location().start_offset(), qualified_name(scope, class)))
         .collect();
-    let mut selected: Option<(String, usize, Vec<String>, Vec<String>, ruby_prism::ClassNode<'pr>)> = None;
-    for (scope, nesting, class) in all {
+    let mut selected: Option<(String, usize, Vec<String>, Vec<String>, bool, ruby_prism::ClassNode<'pr>)> = None;
+    for (scope, nesting, from_singleton, class) in all {
         let loc = class.location();
         let nested_in_real_class = non_wrapper_spans
             .iter()
@@ -8755,12 +8821,12 @@ pub(super) fn primary_model_class_with_nesting<'pr>(
             continue;
         }
         match &selected {
-            None => selected = Some((full_name, loc.start_offset(), scope, nesting, class)),
-            Some((existing, _, _, _, _)) if *existing == full_name => {}
+            None => selected = Some((full_name, loc.start_offset(), scope, nesting, from_singleton, class)),
+            Some((existing, _, _, _, _, _)) if *existing == full_name => {}
             Some(_) => return None,
         }
     }
-    let (full_name, first_offset, scope, nesting, class) = selected?;
+    let (full_name, first_offset, scope, nesting, from_singleton, class) = selected?;
     // Do not promote when an earlier non-model opening in the same file has the same name:
     // `model_reopen::merged` only merges subsequent openings and beside-class ingestion skips `full_name`.
     let has_earlier_same_name = all_names
@@ -8769,7 +8835,7 @@ pub(super) fn primary_model_class_with_nesting<'pr>(
     if has_earlier_same_name {
         return None;
     }
-    Some((scope, nesting, class))
+    Some((scope, nesting, from_singleton, class))
 }
 
 /// What a file's primary class is, wherever the file lives: a model on the
@@ -9208,7 +9274,7 @@ pub fn ingest_concern_class_method_spans(
     let result = parse(source);
     let root = result.node();
     let mut out = Vec::new();
-    for (scope, module) in find_all_module_declarations_with_scope(&root) {
+    for (scope, nesting, from_singleton, module) in find_all_module_declarations_with_lexical_nesting(&root) {
         let Some(name_path) = module_name_path(&module) else { continue };
         // A nested `ClassMethods` is reported under its PARENT, which is
         // the module an app actually includes.
@@ -9220,7 +9286,13 @@ pub fn ingest_concern_class_method_spans(
         let id = ClassId(Symbol::from(full_path.join("::")));
 
         let Some(body) = module.body() else { continue };
-        let _constants = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::of(&id, &flatten_statements(module.body().unwrap())));
+        let module_stmts = flatten_statements(module.body().unwrap());
+        let loop_table = if from_singleton {
+            super::define_method_loop::ConstTable::of(&id, &module_stmts)
+        } else {
+            super::define_method_loop::ConstTable::with_nesting(&id, &nesting, &module_stmts)
+        };
+        let _constants = super::define_method_loop::Scope::enter(loop_table);
         let mut spans: Vec<Span> = Vec::new();
         let lists = class_attribute_lists(&flatten_statements(module.body().unwrap()));
         let mut bridges: Vec<Span> = Vec::new();
@@ -10587,7 +10659,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
     let mut hook_aliases_out: Vec<(ClassId, Vec<Expr>)> = Vec::new();
     let mut hook_definers_out: Vec<(ClassId, Vec<(Option<Symbol>, Span)>)> = Vec::new();
     let mut dropped_out: Vec<(ClassId, Vec<Span>)> = Vec::new();
-    for (scope, module) in super::util::find_all_module_declarations_with_scope(&root) {
+    for (scope, nesting, from_singleton, module) in super::util::find_all_module_declarations_with_lexical_nesting(&root) {
         let Some(name_path) = module_name_path(&module) else { continue };
         let mut full_path: Vec<String> = scope.clone();
         full_path.extend(name_path);
@@ -10607,10 +10679,16 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         // concern wins over an includer's own, and an includer-only one
         // is a NameError there): the module body's constants, under the
         // class-body folding rules.
-        let concern_consts = super::model::ClassConsts::collect(&flatten_statements(module.body().unwrap()), file)
+        let module_stmts = flatten_statements(module.body().unwrap());
+        let concern_consts = super::model::ClassConsts::collect(&module_stmts, file)
             .for_deferred_hook();
         let block_visibility = super::visibility::Visibility::resolve(Some(&body), file, Some(&id)).ok();
-        let _constants = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::of(&id, &flatten_statements(module.body().unwrap())));
+        let loop_table = if from_singleton {
+            super::define_method_loop::ConstTable::of(&id, &module_stmts)
+        } else {
+            super::define_method_loop::ConstTable::with_nesting(&id, &nesting, &module_stmts)
+        };
+        let _constants = super::define_method_loop::Scope::enter(loop_table);
         let mut items: Vec<ModelBodyItem> = Vec::new();
         let mut enums: Vec<ConcernEnumDecl> = Vec::new();
         // `self.extend ActiveSupport::Concern` is the same `extend` on the module.

@@ -853,6 +853,7 @@ fn owns_rack_call(source: &str, target: &str, start: u32) -> bool {
 
 pub fn ingest_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<App> {
     super::model::reset_deferred_state_machines();
+    super::define_method_loop::clear_prepared();
     // Front-end dispatch: a rack app with no config/routes.rb whose
     // app.rb subclasses Roda takes the Roda + Sequel walker (issue
     // #67); everything else is a Rails-convention tree.
@@ -943,6 +944,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     super::sources::reset();
     super::library_class::reset_conditional_constants();
     super::each_validator::reset();
+    super::define_method_loop::clear_prepared();
     let _source_root = super::sources::set_root(dir);
     let _frameworks = super::util::loading_frameworks(
         vfs.read_to_string(&dir.join("config/application.rb"))
@@ -999,7 +1001,9 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     let mut path_gems = path_gem_dirs(&mount_vfs, dir);
     path_gems.extend(source_gems.iter().map(|gem| gem.mount.clone()));
     let source_vfs = PathGemVfs::new(&mount_vfs, dir, &path_gems);
-    let sent_vfs = super::sent_mixins::expand(&source_vfs, dir);
+    let mounts: Vec<PathBuf> = source_gems.iter().filter(|gem| gem.spinel_only).map(|gem| gem.mount.clone()).collect();
+    let body_vfs = super::gem_class_bodies::expand(&source_vfs, &mounts);
+    let sent_vfs = super::sent_mixins::expand(&body_vfs, dir, &mounts);
     let mut factory_vfs = super::module_factory::expand(&sent_vfs, dir);
     let dumped = named_schema.primary.is_some() || ["db/schema.rb", "db/structure.sql"].iter().any(|file| factory_vfs.exists(&dir.join(file)));
     let audits = super::audited::model_files(&factory_vfs, dir, lock.as_ref(), || {
@@ -4948,6 +4952,7 @@ end
     super::impersonates::lower_impersonates(&mut app);
     super::inertia::lower_inertia(&mut app);
     super::vite::lower_vite_tags(&mut app);
+    super::partial_prefixes::spell(&mut app);
     super::rendered_builder::rewrite(&mut app);
     super::render_object_locals::rewrite(&mut app);
     super::collection_counters::rewrite(&mut app);
