@@ -544,7 +544,7 @@ pub(crate) fn const_gets_as_constantize(app: &mut App, known: &HashMap<ClassId, 
     {
         let app = &*app;
         let classes = classes(app);
-        let constants = Constants::of(app, known.keys());
+        let constants = Constants::of(app, known.iter().filter(|(_, info)| !info.holds_only_classes).map(|(id, _)| id));
         for id in classes.keys() {
             let table = table(id, &classes);
             for (_, def) in table.methods.values().filter_map(|d| d.first()) {
@@ -618,7 +618,7 @@ impl ActionNames {
             return Self::default();
         }
         let classes = classes(app);
-        let constants = Constants::of(app, known.keys());
+        let constants = Constants::of(app, known.iter().filter(|(_, info)| !info.holds_only_classes).map(|(id, _)| id));
         let mut routes: BTreeMap<&str, BTreeSet<Symbol>> = BTreeMap::new();
         let flat = crate::lower::routes::flatten_routes_reachable(app);
         for r in &flat {

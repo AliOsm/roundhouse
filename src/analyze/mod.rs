@@ -1619,7 +1619,7 @@ impl Analyzer {
         for name in namespaces {
             let id = ClassId(Symbol::from(name));
             if !classes.contains_key(&id) && !opened_elsewhere(name) {
-                classes.insert(id, ClassInfo { app_declared: true, is_module: true, ..Default::default() });
+                classes.insert(id, ClassInfo { app_declared: true, is_module: true, holds_only_classes: true, ..Default::default() });
             }
         }
         let mut by_name: HashMap<&ClassId, Vec<&crate::dialect::LibraryClass>> = HashMap::default();

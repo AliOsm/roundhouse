@@ -517,6 +517,9 @@ pub struct ClassInfo {
     /// lookup (the lexical scope, then the ancestors), never by its last
     /// segment alone.
     pub app_declared: bool,
+    /// A module no file says anything of but the classes in it (`module Press; class Sheet`): a value where it is read,
+    /// and no type a name in a signature could mean, nor a class a built name could find.
+    pub holds_only_classes: bool,
     /// Declared inside a test file or test support file (`TestModule::inner_classes`),
     /// such as a `Struct.new(...)` or `Data.define(...)` helper class. Kept distinct
     /// from `app_declared` so `respond_to?` folding still treats test classes as open,
@@ -680,7 +683,7 @@ impl ClassInfo {
 /// resolved lexically: `scope::name`, then each enclosing namespace,
 /// and finally the name as written. `None` when no registered class
 /// answers, so an unknown name (a gem's class) is left as written.
-pub(crate) fn lexical_class<T>(
+pub(crate) fn lexical_class<T: NamedInTypes>(
     written: &ClassId,
     scope: &str,
     classes: &HashMap<ClassId, T>,
@@ -689,12 +692,29 @@ pub(crate) fn lexical_class<T>(
     let mut parts: Vec<&str> = scope.split("::").filter(|s| !s.is_empty()).collect();
     while !parts.is_empty() {
         let candidate = ClassId(Symbol::from(format!("{}::{name}", parts.join("::")).as_str()));
-        if classes.contains_key(&candidate) {
+        if classes.get(&candidate).is_some_and(T::named) {
             return Some(candidate);
         }
         parts.pop();
     }
-    classes.contains_key(written).then(|| written.clone())
+    classes.get(written).is_some_and(T::named).then(|| written.clone())
+}
+
+/// What a name written in a signature or a mixin can mean.
+pub(crate) trait NamedInTypes {
+    fn named(&self) -> bool;
+}
+
+impl NamedInTypes for () {
+    fn named(&self) -> bool {
+        true
+    }
+}
+
+impl NamedInTypes for ClassInfo {
+    fn named(&self) -> bool {
+        !self.holds_only_classes
+    }
 }
 
 /// Reusable body-type walker. Holds a borrow of the dispatch table so
@@ -11134,7 +11154,7 @@ pub(crate) fn resolve_declared_type(
         let normalized = ClassId(Symbol::from(trimmed));
         match scope {
             Some(s) if !id.0.as_str().starts_with("::") => lexical_class(&normalized, s, classes),
-            _ => classes.contains_key(&normalized).then_some(normalized),
+            _ => classes.get(&normalized).is_some_and(NamedInTypes::named).then_some(normalized),
         }
     };
     let go = |inner: &Ty| resolve_declared_type(inner, scope, classes);
