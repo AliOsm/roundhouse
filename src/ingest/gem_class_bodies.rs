@@ -171,6 +171,9 @@ fn only_computes(node: &Node<'_>) -> bool {
             self.only &= self.nested;
             ruby_prism::visit_next_node(self, node);
         }
+        fn visit_redo_node(&mut self, _: &ruby_prism::RedoNode<'pr>) {
+            self.only &= self.nested;
+        }
         fn visit_break_node(&mut self, node: &ruby_prism::BreakNode<'pr>) {
             self.only &= self.nested;
             ruby_prism::visit_break_node(self, node);
@@ -229,6 +232,7 @@ mod tests {
             "a = self\n    const_set(:A, a)",
             "a = 1\n    const_set(a, a)",
             "a = 1\n    next if a\n    const_set(:A, a)",
+            "a = 1\n    redo if a == 2\n    const_set(:A, a)",
             "a ||= [1]\n    const_set(:A, a)",
             "const_set(:A, 1)",
         ] {
