@@ -26,6 +26,27 @@ fn run_case(index: usize) {
 }
 #[test] fn nil_delegation_preserves_rails_errors() { run_case(9); }
 #[test] fn literal_initializer_spellings_and_prior_constants() { run_case(10); }
+#[test] fn qualified_regex_constant() { run_case(13); }
+#[test] fn reopened_regex_constants_and_constructor_literal() { run_case(14); }
+
+#[test]
+fn interpolated_regex_and_regexp_new_stay_refused_as_data_initializers() {
+    for source in [
+        "PREFIX = \"a\"\nPoint = Data.define(:re)\nPoint::PATTERN = /\\A#{PREFIX}\\z/\n",
+        "PREFIX = \"a\"\nPoint = Data.define(:re)\nPoint::PATTERN = /\\A#{PREFIX}\\z/o\n",
+        "Point = Data.define(:re)\nPoint::PATTERN = Regexp.new(\"a\")\n",
+        "Point = Data.define(:re)\nclass Point\n  PREFIX = \"a\"\n  PATTERN = /\\A#{PREFIX}\\z/\nend\n",
+        "Point = Data.define(:re)\nclass Point\n  PATTERN = Regexp.new(\"a\")\nend\n",
+        "Point = Data.define(:re)\nclass Point\n  PREFIX = \"a\"\n  DEFAULT = new(re: /\\A#{PREFIX}\\z/)\nend\n",
+        "Point = Data.define(:re)\nclass Point\n  DEFAULT = new(re: Regexp.new(\"a\"))\nend\n",
+    ] {
+        let (_, errors) = contract::app(source).emit(roundhouse::project::BuildTarget::Spinel);
+        assert!(
+            errors.iter().any(|error| error.contains("Data constant initializer is not a literal or a constructor call")),
+            "{source}: {errors:?}"
+        );
+    }
+}
 
 #[test]
 fn source_no_method_errors_keep_a_named_native_refusal() {

@@ -83,6 +83,7 @@ pub(super) fn ingest_singleton_body(
             .map(|()| out);
     }
     let Some(body) = sc.body() else { return Ok(out) };
+    let _no_nesting = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::singleton_no_nesting());
     let statements = flatten_statements(body);
     let named = super::define_method_loop::named_visibility(&statements);
     // The block's own constants shadow the class's, and the loop table
@@ -142,7 +143,11 @@ fn walk_statement(
             return Ok(());
         }
         return match ingest_expr(stmt, file) {
-            Ok(expr) => {
+            Ok(mut expr) => {
+                // Its constants live on the singleton class, where the Ruby trees read them (`expr::SINGLETON_BODY`).
+                if let ExprNode::Assign { target: crate::expr::LValue::Const { .. }, value } = &mut *expr.node {
+                    value.decisions |= crate::expr::SINGLETON_BODY;
+                }
                 out.class_body.push(expr);
                 Ok(())
             }

@@ -31,16 +31,16 @@ impl<'a> BodyTyper<'a> {
             Some(_) => return false,
             None => self_ty,
         };
-        // A nilable owner (`Article.first`) reads its id as Rails' would, raising on nil.
-        let owner_id = match owner_ty {
-            Some(Ty::Class { id, .. }) => id,
-            Some(Ty::Union { variants }) => match variants.iter().filter(|v| !matches!(v, Ty::Nil)).collect::<Vec<_>>().as_slice() {
-                [Ty::Class { id, .. }] => id,
-                _ => return false,
-            },
-            _ => return false,
+        // A nilable owner (`Article.first`) reads its id as Rails' would, raising on nil. One of several models is told
+        // apart where the query runs (`scope_chain::dispatch_undecided_owner`).
+        let owners = match owner_ty {
+            Some(Ty::Union { variants }) => &variants[..],
+            Some(one) => std::slice::from_ref(one),
+            None => return false,
         };
-        self.reads_has_many(owner_id, assoc, elem)
+        let mut models = owners.iter().filter(|v| !matches!(v, Ty::Nil)).peekable();
+        models.peek().is_some()
+            && models.all(|model| matches!(model, Ty::Class { id, .. } if self.reads_has_many(id, assoc, elem)))
     }
 
     /// [`Self::relation_argument`] on what the call is handed: either branch of a condition, each marked on its own.

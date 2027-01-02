@@ -1415,6 +1415,11 @@ pub(in crate::analyze) fn register_beside(classes: &mut HashMap<ClassId, ClassIn
         ("Psych::AnchorNotDefined", "Psych::BadAlias"),
         // `rescue WeakRef::RefError` around a read of a collected referent.
         ("WeakRef::RefError", "StandardError"),
+        // `open-uri` exception hierarchy (`require "open-uri"` on the Ruby family;
+        // unavailable on Spinel and strict targets).
+        ("OpenURI::HTTPError", "StandardError"),
+        ("OpenURI::HTTPRedirect", "OpenURI::HTTPError"),
+        ("OpenURI::TooManyRedirects", "OpenURI::HTTPError"),
         // (parented: a bare `rescue` must not catch these as it catches a StandardError)
         ("ScriptError", "Exception"),
         ("SyntaxError", "ScriptError"),
@@ -1493,6 +1498,9 @@ pub(in crate::analyze) fn register_beside(classes: &mut HashMap<ClassId, ClassIn
     }
     register_stdlib_class(classes, "SystemExit", &[], &[("status", Ty::Int), ("success?", Ty::Bool)]);
     register_stdlib_class(classes, "SignalException", &[], &[("signo", Ty::Int), ("signm", Ty::Str)]);
+    register_stdlib_class(classes, "OpenURI::HTTPError", &[], &[("io", Ty::Untyped)]);
+    register_stdlib_class(classes, "OpenURI::HTTPRedirect", &[], &[("io", Ty::Untyped), ("uri", Ty::Untyped)]);
+    register_stdlib_class(classes, "OpenURI::TooManyRedirects", &[], &[("io", Ty::Untyped)]);
     // ECError aliases PKeyError; source may reopen either spelling with different returns.
     let gradual_errors: Vec<_> = exception_surface.iter().map(|(name, _)| (*name, Ty::Untyped)).collect();
     for (exc, parent) in [

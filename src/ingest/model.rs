@@ -99,14 +99,14 @@ fn ingest_registered_model(
     // spelling already carries its path). Falls back to the scopeless
     // finder for shapes the scoped walk doesn't cover.
     let picked = if allow_sibling_model {
-        super::library_class::primary_model_class_with_nesting(&root, model_bases)
-            .or_else(|| super::util::primary_class_with_nesting(&root))
+        super::library_class::primary_model_class_with_lexical_nesting(&root, model_bases)
+            .or_else(|| super::util::primary_class_with_lexical_nesting(&root))
     } else {
-        super::util::primary_class_with_nesting(&root)
+        super::util::primary_class_with_lexical_nesting(&root)
     };
-    let (scope, nesting, class) = match picked {
-        Some((s, n, c)) => (s, n, Some(c)),
-        None => (Vec::new(), Vec::new(), find_first_class(&root)),
+    let (scope, nesting, from_singleton, class) = match picked {
+        Some((s, n, fs, c)) => (s, n, fs, Some(c)),
+        None => (Vec::new(), Vec::new(), true, find_first_class(&root)),
     };
     let Some(class) = class else {
         return Ok(None);
@@ -280,7 +280,12 @@ fn ingest_registered_model(
         let hook_consts = ClassConsts::default();
         let resolve_hook_constant = |node: &Node<'_>| enum_constants.resolve(node, &[]);
         // As the library walk does: a `define_method` loop over a literal list unrolls into the `def`s it makes.
-        let _loop_constants = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::of(&owner, &stmts));
+        let loop_table = if from_singleton {
+            super::define_method_loop::ConstTable::of(&owner, &stmts)
+        } else {
+            super::define_method_loop::ConstTable::with_nesting(&owner, &nesting, &stmts)
+        };
+        let _loop_constants = super::define_method_loop::Scope::enter(loop_table);
         let loop_visibility = super::define_method_loop::named_visibility(&stmts);
         let declared_attributes: Vec<Symbol> = stmts
             .iter()
@@ -309,6 +314,15 @@ fn ingest_registered_model(
         }
         // The body's own statements, which a `Struct.new(*KEYS)` among them reads.
         let enclosing = class.body().map(flatten_statements).unwrap_or_default();
+        // Both `model.rs` and the nested library-class walk run outside
+        // `inherited_alias::capturing`, so computing admitted `Class.new`
+        // constant names once from the raw `class.body()` matches what
+        // `library_class::model_value_classes` registers.
+        let admitted_class_new: crate::det::HashSet<Symbol> =
+            super::class_new_factory::constant_classes(Some(&owner), class.body(), file)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
         let multi_constants = super::multi_constants::ClassSide::of(&owner, &enclosing);
         let mut walk: Vec<WalkStmt<'_>> = Vec::with_capacity(stmts.len());
         let mut scopes = 1;
@@ -589,6 +603,18 @@ fn ingest_registered_model(
                 note_end(&mut prev_end, spliced, stmt);
                 continue;
             }
+            // `X = Class.new(Parent)` (blockless or with a parameterless
+            // class-body block) declares a class registered by the nested
+            // library pass (`model_value_classes`), so omit it from the model
+            // body and record any `serialize` lexical shadow (e.g. `JSON`).
+            if !spliced && let Some(cw) = stmt.as_constant_write_node() {
+                let name = Symbol::from(constant_id_str(&cw.name()));
+                if admitted_class_new.contains(&name) {
+                    body_shadows.extend(crate::lower::serialize::bare_names_shadowed(&[name], owner.0.as_str()));
+                    note_end(&mut prev_end, spliced, stmt);
+                    continue;
+                }
+            }
             let classified = {
                 let was = CLASSIFYING_MODEL_BODY.with(|c| c.replace(true));
                 let consts = if spliced { &hook_consts } else { &class_consts };
@@ -738,6 +764,7 @@ fn ingest_registered_model(
         shares_attributes_with_clones: false,
         imported_by_gem: false,
         commit_callbacks_reversed: false,
+        runs_after_initialize: false,
         suppressed_broadcasts: Vec::new(),
         singleton_coders: Vec::new(),
         span: Span {
@@ -951,11 +978,7 @@ pub(super) fn read_body_form(
             .methods
             .into_iter()
             .map(method)
-            .chain(singleton.class_body.into_iter().map(|mut expr| {
-                // Its constants live on the singleton class, where the Ruby trees read them (`expr::SINGLETON_BODY`).
-                if let ExprNode::Assign { target: crate::expr::LValue::Const { .. }, value } = &mut *expr.node {
-                    value.decisions |= crate::expr::SINGLETON_BODY;
-                }
+            .chain(singleton.class_body.into_iter().map(|expr| {
                 ModelBodyItem::Unknown { expr, leading_comments: Vec::new(), leading_blank_line: false }
             }))
             .collect()

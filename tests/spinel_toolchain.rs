@@ -42,6 +42,10 @@ mod concern_block_variables_app;
 mod concern_block_variables;
 #[path = "support/macro_argument_block_app.rs"]
 mod macro_argument_block_app;
+#[path = "support/controller_delegate_shapes_app.rs"]
+mod controller_delegate_shapes_app;
+#[path = "spinel_toolchain/controller_delegate_shapes.rs"]
+mod controller_delegate_shapes;
 #[path = "spinel_toolchain/macro_argument_block.rs"]
 mod macro_argument_block;
 #[path = "support/macro_names_app.rs"]
@@ -94,6 +98,10 @@ mod emit_and_run;
 mod collection_check_box_values_app;
 #[path = "spinel_toolchain/collection_check_box_values.rs"]
 mod collection_check_box_values;
+#[path = "support/undecided_owner_argument_app.rs"]
+mod undecided_owner_argument_app;
+#[path = "spinel_toolchain/undecided_owner_argument.rs"]
+mod undecided_owner_argument;
 #[path = "support/json_flash.rs"]
 mod json_flash_contract;
 #[path = "support/response_content_type.rs"]
@@ -170,6 +178,18 @@ mod loaded_framework_branch;
 mod sti_nested_attributes_app;
 #[path = "spinel_toolchain/sti_nested_attributes.rs"]
 mod sti_nested_attributes;
+#[path = "support/resource_defaults_app.rs"]
+mod resource_defaults_app;
+#[path = "spinel_toolchain/resource_defaults.rs"]
+mod resource_defaults;
+#[path = "support/nested_through_app.rs"]
+mod nested_through_app;
+#[path = "spinel_toolchain/nested_through.rs"]
+mod nested_through;
+#[path = "support/inherited_concern_macro_app.rs"]
+mod inherited_concern_macro_app;
+#[path = "spinel_toolchain/inherited_concern_macro.rs"]
+mod inherited_concern_macro;
 #[path = "support/alias_delegated_method_app.rs"]
 mod alias_delegated_method_app;
 #[path = "spinel_toolchain/alias_delegated_method.rs"]
@@ -2111,6 +2131,10 @@ mod find_a_list_app;
 mod find_a_list;
 #[path = "spinel_toolchain/bare_render.rs"]
 mod bare_render;
+#[path = "support/partial_prefixes_app.rs"]
+mod partial_prefixes_app;
+#[path = "spinel_toolchain/partial_prefixes.rs"]
+mod partial_prefixes;
 #[path = "support/active_hash_app.rs"]
 mod active_hash_app;
 #[path = "spinel_toolchain/active_hash.rs"]
@@ -2262,6 +2286,10 @@ mod jbuilder_cases;
 mod jbuilder_trees_app;
 #[path = "spinel_toolchain/jbuilder_trees.rs"]
 mod jbuilder_trees;
+#[path = "support/jbuilder_names_app.rs"]
+mod jbuilder_names_app;
+#[path = "spinel_toolchain/jbuilder_names.rs"]
+mod jbuilder_names;
 #[path = "support/job_keyword_defaults_app.rs"]
 mod job_keyword_defaults_app;
 #[path = "spinel_toolchain/job_keyword_defaults.rs"]
@@ -2604,3 +2632,11 @@ mod useragent_version_port;
 mod forwarded_anonymous_rest_app;
 #[path = "spinel_toolchain/forwarded_anonymous_rest.rs"]
 mod forwarded_anonymous_rest;
+#[path = "support/data_factory_qualified_regex_app.rs"]
+mod data_factory_qualified_regex_app;
+#[path = "spinel_toolchain/data_factory_qualified_regex.rs"]
+mod data_factory_qualified_regex;
+#[path = "support/controller_data_factory.rs"]
+mod controller_data_factory_contract;
+#[path = "spinel_toolchain/controller_data_factory.rs"]
+mod controller_data_factory;

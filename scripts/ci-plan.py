@@ -190,6 +190,7 @@ SPINEL_TESTS = [
     "params_chained_merges",
     "params_merge_date_parts",
     "has_many_create_hash_var_spinel",
+    "after_initialize_inherited",
     "after_initialize_typed_params",
 ]
 # Inputs of the Sidekiq push gate (tests/sidekiq_push.rs): the files its

@@ -853,6 +853,7 @@ fn owns_rack_call(source: &str, target: &str, start: u32) -> bool {
 
 pub fn ingest_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<App> {
     super::model::reset_deferred_state_machines();
+    super::define_method_loop::clear_prepared();
     // Front-end dispatch: a rack app with no config/routes.rb whose
     // app.rb subclasses Roda takes the Roda + Sequel walker (issue
     // #67); everything else is a Rails-convention tree.
@@ -943,6 +944,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     super::sources::reset();
     super::library_class::reset_conditional_constants();
     super::each_validator::reset();
+    super::define_method_loop::clear_prepared();
     let _source_root = super::sources::set_root(dir);
     let _frameworks = super::util::loading_frameworks(
         vfs.read_to_string(&dir.join("config/application.rb"))
@@ -4909,6 +4911,8 @@ end
     // The sources do not change between the two: one word index serves both.
     let mentions = super::class_macros::Mentions::new(&sources);
     super::class_macros::expand_class_macros(&mut app, &sources, &mentions);
+    // After the macros: an association one declares is the model's by now.
+    super::tableless_inheritance::inherit_association_calls(&mut app);
     // After the macros: a configured object's readers and its builder's writers are methods by now.
     super::configured_superclass::fold(vfs, dir, &mut app);
     super::configured_superclass::fold_class_names(vfs, dir, &mut app);
@@ -4950,6 +4954,7 @@ end
     super::impersonates::lower_impersonates(&mut app);
     super::inertia::lower_inertia(&mut app);
     super::vite::lower_vite_tags(&mut app);
+    super::partial_prefixes::spell(&mut app);
     super::rendered_builder::rewrite(&mut app);
     super::render_object_locals::rewrite(&mut app);
     super::collection_counters::rewrite(&mut app);
@@ -5416,7 +5421,7 @@ pub(crate) const APP_REQUIRABLE_STDLIB: &[&str] = &[
     "base64", "benchmark", "bigdecimal", "cgi", "csv", "date", "delegate", "digest",
     "digest/md5", "digest/sha1", "digest/sha2", "English", "erb", "etc", "fileutils", "find",
     "forwardable", "io/console", "io/nonblock", "io/wait", "ipaddr", "json", "logger",
-    "monitor", "net/http", "observer", "open3", "openssl", "optparse", "ostruct", "pathname",
+    "monitor", "net/http", "observer", "open-uri", "open3", "openssl", "optparse", "ostruct", "pathname",
     "pp", "prism", "pty", "securerandom", "set", "shellwords", "singleton", "socket", "stringio",
     "strscan", "tempfile", "time", "timeout", "tmpdir", "uri", "weakref", "yaml", "zlib",
 ];
@@ -9907,7 +9912,17 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         for (ran, module) in hooks.iter().enumerate() {
             for call in module_delegates.get(module).into_iter().flatten().filter(|call| alias_runs_here(module, call)) {
                 let Some((to, from)) = alias_symbols(call) else {
-                    methods.push(ControllerBodyItem::Unknown { expr: call.clone(), leading_comments: Vec::new(), leading_blank_line: false });
+                    let mut call = call.clone();
+                    // Not left to `delegate`'s own check: it compares places in one file, and the hook's is the concern's.
+                    let below = include_at(module).map_or(&[][..], |at| &controller.body[at..]).iter().filter_map(|item| match item {
+                        ControllerBodyItem::Action { action, .. } => Some(&action.name),
+                        _ => None,
+                    });
+                    let later = hooks[ran + 1..].iter().flat_map(|hook| hook_methods.get(hook).into_iter().flatten()).map(|def| &def.name);
+                    if !below.chain(later).all(|name| super::delegate::declarations::drop_forwarder(&mut call, name)) {
+                        continue;
+                    }
+                    methods.push(ControllerBodyItem::Unknown { expr: call, leading_comments: Vec::new(), leading_blank_line: false });
                     continue;
                 };
                 let unsupported = |why: &str| {

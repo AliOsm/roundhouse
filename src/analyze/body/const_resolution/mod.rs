@@ -1033,6 +1033,13 @@ impl ConstResolver {
         self.source_namespaces.contains(name)
     }
 
+    pub(crate) fn has_source_constant(&self, name: &str) -> bool {
+        self.files
+            .iter()
+            .flatten()
+            .any(|file| file.constant_classes.values().any(|class| class.0.as_str() == name))
+    }
+
     pub(crate) fn is_runtime_class(&self, span: Span, path: &[Symbol], name: &str) -> bool {
         matches!(self.reference(span, path),
             Some(Some(ResolvedConstant::Namespace { class, runtime: true }))

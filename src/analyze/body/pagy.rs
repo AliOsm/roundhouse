@@ -2,17 +2,21 @@
 //! typed at the call.
 //!
 //! `@pagy, @records = pagy(collection, ...)` answers `[Pagy, <collection>]`
-//! (or `[Pagy::Countless, Array[Model]]` for `:countless`): the second
-//! element depends on the collection argument's own type, which a static
-//! registry entry cannot express. So the call is typed here, from the
-//! arguments, for the shapes `runtime/ruby/action_controller/pagy.rb` models:
+//! (or `[Pagy::Countless, Array[Model]]` / `[Pagy::Countless, Array[ModelA | ModelB]]`
+//! for `:countless`): the second element depends on the collection argument's
+//! own type, which a static registry entry cannot express. So the call is typed
+//! here, from the arguments, for the shapes `runtime/ruby/action_controller/pagy.rb`
+//! models:
 //!
 //! * default (`:offset`) or explicit `:offset`: an ActiveRecord `Relation`,
-//!   an `Array` (natively supported by Pagy 43's `OffsetPaginator`), or a
-//!   gradual (`Untyped`) collection;
-//! * explicit `:countless`: an ActiveRecord `Relation` or gradual collection
-//!   (not a known `Array`, which raises `NoMethodError` in the gem), returning
-//!   `[Pagy::Countless, Array[Model]]` (or `Untyped` when gradual);
+//!   an `Array` (natively supported by Pagy 43's `OffsetPaginator`), a union of
+//!   them (including multi-model `Relation` unions), or a gradual (`Untyped`)
+//!   collection;
+//! * explicit `:countless`: an ActiveRecord `Relation`, a union of `Relation`s
+//!   (including across models), or gradual collection (not a known `Array`,
+//!   which raises `NoMethodError` in the gem), returning `[Pagy::Countless,
+//!   Array[Model]]` (or `Array[ModelA | ModelB | ...]` for a multi-model
+//!   relation union, or `Untyped` when gradual);
 //! * optional trailing keyword options (`kwargs: true`):
 //!   - `limit:`: an Integer, Float, String, nil, bool, or `ParamValue`
 //!     expression (literal `<= 0` stays refused at analysis; dynamic invalid
@@ -38,79 +42,107 @@ enum Pagy43Paginator {
 }
 
 impl<'a> BodyTyper<'a> {
+    fn collect_pagy_scope_relations(ty: Option<&Ty>, rels: &mut Vec<ClassId>) -> bool {
+        match ty {
+            None | Some(Ty::Untyped) | Some(Ty::Var { .. }) => true,
+            Some(Ty::Relation { of }) => {
+                if !rels.contains(of) {
+                    rels.push(of.clone());
+                }
+                true
+            }
+            Some(Ty::Union { variants }) => variants
+                .iter()
+                .all(|v| Self::collect_pagy_scope_relations(Some(v), rels)),
+            _ => false,
+        }
+    }
+
     /// What `pagy` (v9 and v43 `:countless`) expects as a scope: a Relation,
-    /// the unique Relation across closed union variants, or `Untyped` when the
+    /// a union of Relations (including across models), or `Untyped` when the
     /// analysis could not type the scope at all (gradual). `None` for an Array
     /// or any other known non-scope type.
-    fn pagy_scope_ty(&self, ty: Option<&Ty>) -> Option<Ty> {
+    fn pagy_scope_ty(ty: Option<&Ty>) -> Option<Ty> {
+        let mut rels = Vec::new();
+        if !Self::collect_pagy_scope_relations(ty, &mut rels) {
+            return None;
+        }
+        Some(
+            rels.into_iter()
+                .map(|of| Ty::Relation { of })
+                .reduce(union_of)
+                .unwrap_or(Ty::Untyped),
+        )
+    }
+
+    fn collect_pagy_offset_collection(
+        ty: Option<&Ty>,
+        rels: &mut Vec<ClassId>,
+        arr_elem: &mut Option<Ty>,
+        has_arr: &mut bool,
+    ) -> bool {
         match ty {
-            None | Some(Ty::Untyped) | Some(Ty::Var { .. }) => Some(Ty::Untyped),
-            Some(Ty::Relation { of }) => Some(Ty::Relation { of: of.clone() }),
-            Some(Ty::Array { .. }) => None,
-            Some(Ty::Union { variants }) => {
-                let mut closed: Option<Ty> = None;
-                for variant in variants {
-                    match self.pagy_scope_ty(Some(variant))? {
-                        Ty::Untyped => {}
-                        known => match &closed {
-                            Some(prev) if *prev != known => return None,
-                            _ => closed = Some(known),
-                        },
-                    }
+            None | Some(Ty::Untyped) | Some(Ty::Var { .. }) => true,
+            Some(Ty::Relation { of }) => {
+                if !rels.contains(of) {
+                    rels.push(of.clone());
                 }
-                Some(closed.unwrap_or(Ty::Untyped))
+                true
             }
-            _ => None,
+            Some(Ty::Array { elem }) => {
+                *has_arr = true;
+                if !matches!(&**elem, Ty::Untyped | Ty::Var { .. }) {
+                    *arr_elem = Some(match arr_elem.take() {
+                        Some(prev) => union_of(prev, (**elem).clone()),
+                        None => (**elem).clone(),
+                    });
+                }
+                true
+            }
+            Some(Ty::Union { variants }) => variants.iter().all(|v| {
+                Self::collect_pagy_offset_collection(Some(v), rels, arr_elem, has_arr)
+            }),
+            _ => false,
         }
     }
 
     /// What Pagy 43 `:offset` (implicit or explicit) accepts as a collection:
-    /// a Relation, an Array, a compatible union of them (e.g. `Array[T] |
-    /// Array[Untyped]` from an early `return []`), or `Untyped` (gradual).
-    fn pagy_offset_collection_ty(&self, ty: Option<&Ty>) -> Option<Ty> {
+    /// a Relation, an Array, a union of them (including multi-model Relation
+    /// unions and e.g. `Array[T] | Array[Untyped]` from an early `return []`),
+    /// or `Untyped` (gradual).
+    fn pagy_offset_collection_ty(ty: Option<&Ty>) -> Option<Ty> {
         match ty {
             None | Some(Ty::Untyped) | Some(Ty::Var { .. }) => Some(Ty::Untyped),
             Some(Ty::Relation { of }) => Some(Ty::Relation { of: of.clone() }),
             Some(Ty::Array { elem }) => Some(Ty::Array { elem: elem.clone() }),
             Some(Ty::Union { variants }) => {
-                let mut rel: Option<Ty> = None;
-                let mut arr_elems: Vec<Ty> = Vec::new();
+                let mut rels = Vec::new();
+                let mut arr_elem: Option<Ty> = None;
                 let mut has_arr = false;
-                for variant in variants {
-                    match self.pagy_offset_collection_ty(Some(variant))? {
-                        Ty::Untyped => {}
-                        Ty::Relation { of } => {
-                            let r = Ty::Relation { of };
-                            match &rel {
-                                Some(prev) if *prev != r => return None,
-                                _ => rel = Some(r),
-                            }
-                        }
-                        Ty::Array { elem } => {
-                            has_arr = true;
-                            if !matches!(&*elem, Ty::Untyped | Ty::Var { .. })
-                                && !arr_elems.contains(&*elem)
-                            {
-                                arr_elems.push((*elem).clone());
-                            }
-                        }
-                        other => return Some(other),
-                    }
+                if !variants.iter().all(|v| {
+                    Self::collect_pagy_offset_collection(
+                        Some(v),
+                        &mut rels,
+                        &mut arr_elem,
+                        &mut has_arr,
+                    )
+                }) {
+                    return None;
                 }
-                let arr = has_arr.then(|| {
-                    let elem = match arr_elems.len() {
-                        0 => Ty::Untyped,
-                        1 => arr_elems.pop().unwrap(),
-                        _ => Ty::Union { variants: arr_elems.into() },
+                let mut acc: Option<Ty> = rels
+                    .into_iter()
+                    .map(|of| Ty::Relation { of })
+                    .reduce(union_of);
+                if has_arr {
+                    let arr = Ty::Array {
+                        elem: std::sync::Arc::new(arr_elem.unwrap_or(Ty::Untyped)),
                     };
-                    Ty::Array { elem: std::sync::Arc::new(elem) }
-                });
-                match (rel, arr) {
-                    (Some(r), Some(a)) => Some(Ty::Union { variants: vec![r, a].into() }),
-                    (Some(r), None) => Some(r),
-                    (None, Some(a)) => Some(a),
-                    (None, None) => Some(Ty::Untyped),
+                    acc = Some(match acc {
+                        Some(prev) => union_of(prev, arr),
+                        None => arr,
+                    });
                 }
+                Some(acc.unwrap_or(Ty::Untyped))
             }
             _ => None,
         }
@@ -369,7 +401,7 @@ impl<'a> BodyTyper<'a> {
         let scope_ty = collection_expr.ty.as_ref();
         let records = match paginator {
             Pagy43Paginator::Offset => {
-                let rec = self.pagy_offset_collection_ty(scope_ty);
+                let rec = Self::pagy_offset_collection_ty(scope_ty);
                 if rec.is_none() {
                     refuse(
                         format!(
@@ -381,22 +413,37 @@ impl<'a> BodyTyper<'a> {
                 }
                 rec.unwrap_or(Ty::Untyped)
             }
-            Pagy43Paginator::Countless => match self.pagy_scope_ty(scope_ty) {
-                Some(Ty::Relation { of }) => Ty::Array {
-                    elem: std::sync::Arc::new(Ty::Class { id: of, args: vec![].into() }),
-                },
-                Some(Ty::Untyped) => Ty::Untyped,
-                _ => {
-                    refuse(
-                        format!(
-                            "the collection for `:countless` must be an ActiveRecord scope (got {}); paginating an Array with `:countless` is not modeled",
-                            scope_ty.map_or("an untyped value".to_string(), |t| format!("{t:?}")),
-                        ),
-                        refusal,
-                    );
-                    Ty::Untyped
+            Pagy43Paginator::Countless => {
+                let countless_records = match Self::pagy_scope_ty(scope_ty) {
+                    Some(Ty::Relation { of }) => Some(Ty::Array {
+                        elem: std::sync::Arc::new(Ty::Class { id: of, args: vec![].into() }),
+                    }),
+                    Some(Ty::Union { variants }) => variants
+                        .iter()
+                        .map(|v| match v {
+                            Ty::Relation { of } => Some(Ty::Class { id: of.clone(), args: vec![].into() }),
+                            _ => None,
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .and_then(|es| es.into_iter().reduce(union_of))
+                        .map(|elem| Ty::Array { elem: std::sync::Arc::new(elem) }),
+                    Some(Ty::Untyped) => Some(Ty::Untyped),
+                    _ => None,
+                };
+                match countless_records {
+                    Some(rec) => rec,
+                    None => {
+                        refuse(
+                            format!(
+                                "the collection for `:countless` must be an ActiveRecord scope (got {}); paginating an Array with `:countless` is not modeled",
+                                scope_ty.map_or("an untyped value".to_string(), |t| format!("{t:?}")),
+                            ),
+                            refusal,
+                        );
+                        Ty::Untyped
+                    }
                 }
-            },
+            }
         };
 
         let mut ignored_items = false;
@@ -569,7 +616,7 @@ impl<'a> BodyTyper<'a> {
                 _ => None,
             }
         } else {
-            self.pagy_scope_ty(collection.ty.as_ref())
+            Self::pagy_scope_ty(collection.ty.as_ref())
         };
         if records.is_none() {
             let wanted = if array { "an Array the analysis can type" } else { "an ActiveRecord scope the analysis can type" };
@@ -632,5 +679,159 @@ impl<'a> BodyTyper<'a> {
             && matches!(&pagy.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Pagy")
             && matches!(args, [k] if matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } }
                 if matches!(value.as_str(), "count" | "limit" | "page" | "items" | "outset" | "size")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ident::TyVar;
+
+    fn rel(name: &str) -> Ty {
+        Ty::Relation { of: ClassId(Symbol::from(name)) }
+    }
+
+    fn cls(name: &str) -> Ty {
+        Ty::Class { id: ClassId(Symbol::from(name)), args: vec![].into() }
+    }
+
+    fn arr(elem: Ty) -> Ty {
+        Ty::Array { elem: std::sync::Arc::new(elem) }
+    }
+
+    fn raw_union(variants: Vec<Ty>) -> Ty {
+        Ty::Union { variants: variants.into() }
+    }
+
+    #[test]
+    fn pagy_scope_ty_accepts_multi_model_relation_unions_in_canonical_order() {
+        let var = Ty::Var { var: TyVar(0) };
+
+        assert_eq!(BodyTyper::pagy_scope_ty(None), Some(Ty::Untyped));
+        assert_eq!(BodyTyper::pagy_scope_ty(Some(&Ty::Untyped)), Some(Ty::Untyped));
+        assert_eq!(BodyTyper::pagy_scope_ty(Some(&var)), Some(Ty::Untyped));
+        assert_eq!(BodyTyper::pagy_scope_ty(Some(&rel("Article"))), Some(rel("Article")));
+        assert_eq!(BodyTyper::pagy_scope_ty(Some(&raw_union(vec![]))), Some(Ty::Untyped));
+
+        let expected = union_of(rel("Article"), rel("Comment"));
+        let reversed = raw_union(vec![rel("Comment"), rel("Article")]);
+        assert_eq!(BodyTyper::pagy_scope_ty(Some(&reversed)), Some(expected.clone()));
+
+        let partly_untyped = raw_union(vec![rel("Comment"), Ty::Untyped, rel("Article"), var]);
+        assert_eq!(BodyTyper::pagy_scope_ty(Some(&partly_untyped)), Some(expected.clone()));
+
+        let nested = raw_union(vec![
+            raw_union(vec![rel("Article"), rel("Comment")]),
+            rel("Comment"),
+        ]);
+        assert_eq!(BodyTyper::pagy_scope_ty(Some(&nested)), Some(expected));
+    }
+
+    #[test]
+    fn pagy_scope_ty_refuses_non_relations_arrays_nil_and_bottom() {
+        let cases = [
+            arr(cls("Article")),
+            raw_union(vec![rel("Article"), arr(cls("Comment"))]),
+            raw_union(vec![rel("Article"), rel("Comment"), Ty::Nil]),
+            raw_union(vec![raw_union(vec![rel("Article"), rel("Comment")]), Ty::Int]),
+            Ty::Int,
+            Ty::Bottom,
+            raw_union(vec![rel("Article"), Ty::Bottom]),
+        ];
+        for ty in cases {
+            assert_eq!(BodyTyper::pagy_scope_ty(Some(&ty)), None, "should refuse {ty:?}");
+        }
+    }
+
+    #[test]
+    fn pagy_offset_collection_ty_accepts_multi_model_relations_and_arrays_canonically() {
+        let var = Ty::Var { var: TyVar(0) };
+
+        assert_eq!(BodyTyper::pagy_offset_collection_ty(None), Some(Ty::Untyped));
+        assert_eq!(BodyTyper::pagy_offset_collection_ty(Some(&Ty::Untyped)), Some(Ty::Untyped));
+        assert_eq!(BodyTyper::pagy_offset_collection_ty(Some(&var)), Some(Ty::Untyped));
+        assert_eq!(BodyTyper::pagy_offset_collection_ty(Some(&rel("Article"))), Some(rel("Article")));
+        assert_eq!(
+            BodyTyper::pagy_offset_collection_ty(Some(&arr(cls("Article")))),
+            Some(arr(cls("Article")))
+        );
+        assert_eq!(BodyTyper::pagy_offset_collection_ty(Some(&raw_union(vec![]))), Some(Ty::Untyped));
+
+        // Multi-model Relation union produces canonical sorted order.
+        let expected_rels = union_of(rel("Article"), rel("Comment"));
+        let reversed = raw_union(vec![rel("Comment"), rel("Article")]);
+        assert_eq!(
+            BodyTyper::pagy_offset_collection_ty(Some(&reversed)),
+            Some(expected_rels.clone())
+        );
+
+        // Partly untyped multi-model Relation union drops Untyped cleanly.
+        let partly_untyped = raw_union(vec![rel("Comment"), Ty::Untyped, rel("Article")]);
+        assert_eq!(
+            BodyTyper::pagy_offset_collection_ty(Some(&partly_untyped)),
+            Some(expected_rels.clone())
+        );
+
+        // Multi-model Relation union + Array[Tag] + Array[Untyped] keeps empty-array elision.
+        let mixed = raw_union(vec![
+            rel("Comment"),
+            arr(Ty::Untyped),
+            rel("Article"),
+            arr(cls("Tag")),
+        ]);
+        let expected_mixed = union_of(expected_rels, arr(cls("Tag")));
+        assert_eq!(BodyTyper::pagy_offset_collection_ty(Some(&mixed)), Some(expected_mixed));
+
+        // Array[Union[A, B]] | Array[B] flattens and canonicalizes via union_of.
+        let arr_union = raw_union(vec![
+            arr(raw_union(vec![cls("Comment"), cls("Article")])),
+            arr(cls("Comment")),
+        ]);
+        assert_eq!(
+            BodyTyper::pagy_offset_collection_ty(Some(&arr_union)),
+            Some(arr(union_of(cls("Article"), cls("Comment"))))
+        );
+
+        // Union of only untyped/var arrays stays Array[Untyped].
+        let untyped_arrs = raw_union(vec![arr(Ty::Untyped), arr(var)]);
+        assert_eq!(
+            BodyTyper::pagy_offset_collection_ty(Some(&untyped_arrs)),
+            Some(arr(Ty::Untyped))
+        );
+    }
+
+    #[test]
+    fn pagy_offset_collection_ty_validates_nested_unions_without_early_return() {
+        // Latent line-97 bug regression: a nested Relation|Array union followed by Int must be refused.
+        let nested_with_invalid = raw_union(vec![
+            raw_union(vec![rel("Article"), arr(cls("Comment"))]),
+            Ty::Int,
+        ]);
+        assert_eq!(BodyTyper::pagy_offset_collection_ty(Some(&nested_with_invalid)), None);
+
+        // A nested Relation|Array union followed by another Relation must preserve all three.
+        let nested_with_sibling = raw_union(vec![
+            raw_union(vec![rel("Article"), arr(cls("Comment"))]),
+            rel("Tag"),
+        ]);
+        let expected = union_of(union_of(rel("Article"), rel("Tag")), arr(cls("Comment")));
+        assert_eq!(
+            BodyTyper::pagy_offset_collection_ty(Some(&nested_with_sibling)),
+            Some(expected)
+        );
+
+        // Invalid arms are still refused.
+        for ty in [
+            raw_union(vec![rel("Article"), rel("Comment"), Ty::Nil]),
+            Ty::Int,
+            Ty::Bottom,
+            raw_union(vec![rel("Article"), Ty::Bottom]),
+        ] {
+            assert_eq!(
+                BodyTyper::pagy_offset_collection_ty(Some(&ty)),
+                None,
+                "should refuse {ty:?}"
+            );
+        }
     }
 }

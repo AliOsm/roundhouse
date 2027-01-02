@@ -847,6 +847,11 @@ module ActiveRecord
       @scope_attributes
     end
 
+    def merge_scalar_scope(values)
+      @scope_attributes = @scope_attributes.merge(values)
+      nil
+    end
+
     # Equality predicates from `where(hash)` that a new record can carry.
     # Later keys win. Arrays / ranges / nested hashes / relations and
     # another table's `table.col` keys are filters only, but for an Array of
@@ -886,13 +891,14 @@ module ActiveRecord
           @scope_attributes = @scope_attributes.merge({ name.to_sym => one.is_a?(Base) ? one._primary_key_value : one })
           next
         end
+        val = set_values(val) if val.is_a?(Set)
         if val.is_a?(Array) && !whole
           merge_seedable_scope({ name => val[0] }) if val.length == 1 && !val[0].is_a?(Array)
           next
         end
         # Not the record itself: the key was renamed to the foreign key at lower time (`where(story: s)` → `story_id`), so the column wants its id.
         seed = val.is_a?(Base) ? val._primary_key_value : val
-        @scope_attributes = @scope_attributes.merge({ name.to_sym => seed })
+        merge_scalar_scope({ name.to_sym => seed })
       end
     end
 

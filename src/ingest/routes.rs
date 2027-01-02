@@ -1968,7 +1968,7 @@ fn ingest_route_stmts<'pr>(
                 Err(err) if super::survey::is_active() => super::survey::record(&err),
                 Err(err) => return Err(err),
             },
-            Ok(Some(spec)) => entries.push(spec),
+            Ok(Some(spec)) => entries.push(with_resource_defaults(spec, &call, &method, file)),
             Ok(None) if cx.strict && (method == "root" || http_method_from(&method).is_some()) => {
                 return Err(IngestError::Unsupported { file: file.into(), message: format!("`{method}` route dropped from an engine's route set") });
             }
@@ -2073,7 +2073,9 @@ fn route_reserved_option(key: &str) -> bool {
 fn route_options_kept(call: &ruby_prism::CallNode<'_>, method: &str) -> bool {
     let default_kept = |default: Node<'_>| empty_route_splat(&default) || default.as_assoc_node().is_some_and(|pair| symbol_value(&pair.key()).is_some_and(|key|
         if http_method_from(method).is_some() && matches!(key.as_str(), "controller" | "action") { false } else
-        if matches!(method, "scope" | "namespace") || key == "format" { symbol_or_string_value(&pair.value()).is_some() && (matches!(method, "scope" | "namespace") || http_method_from(method).is_some()) }
+        if matches!(method, "scope" | "namespace" | "resources" | "resource") || key == "format" {
+            symbol_or_string_value(&pair.value()).is_some() && (matches!(method, "scope" | "namespace" | "resources" | "resource") || http_method_from(method).is_some())
+        }
         else { http_method_from(method).is_some() && route_default_literal(&pair.value()).is_some() }));
     let literal_format = |value: Node<'_>| symbol_or_string_value(&value).is_some() || bool_value(&value).is_some()
         || value.as_nil_node().is_some() || value.as_regular_expression_node().is_some();
@@ -4064,6 +4066,25 @@ fn parse_scope_defaults(
             defaults.insert(Symbol::from(k.as_str()), (v, super::util::node_span(value, file)));
         }
     }
+}
+
+/// `resources :shelves, defaults: { format: :json }` as `scope(defaults: …) { resources :shelves }`, which is how Rails
+/// takes an option that is none of a resource's own (`apply_common_behavior_for`).
+fn with_resource_defaults(spec: RouteSpec, call: &ruby_prism::CallNode<'_>, method: &str, file: &str) -> RouteSpec {
+    let mut defaults = IndexMap::new();
+    if matches!(method, "resources" | "resource") {
+        for arg in call.arguments().iter().flat_map(|args| args.arguments().iter()) {
+            for pair in arg.as_keyword_hash_node().iter().flat_map(|options| options.elements().iter()).filter_map(|option| option.as_assoc_node()) {
+                if symbol_value(&pair.key()).as_deref() == Some("defaults") {
+                    parse_scope_defaults(&pair.value(), file, &mut defaults);
+                }
+            }
+        }
+    }
+    if defaults.is_empty() {
+        return spec;
+    }
+    RouteSpec::Scope { path: None, module: None, as_prefix: None, defaults, nest: false, suppress_helpers: false, mount: false, within: ResourceScope::Nested, entries: vec![spec] }
 }
 
 /// `namespace :admin do … end` — `scope` with path, controller module,
