@@ -594,7 +594,10 @@ impl<'a> Read<'a> {
         };
         if let N::Array { elements, .. } = &mut *terminal.node {
             for item in elements.iter_mut() {
+                // A count can share an array with nullable extrema. Mark both
+                // forms so the provider can lift the integer into the element type.
                 if matches!(&*item.node,N::Var{name,..} if self.counts.contains(name)) {
+                    self.inputs.insert(item.span);
                     item.ty = Some(Ty::Int);
                     continue;
                 }
@@ -603,6 +606,9 @@ impl<'a> Read<'a> {
                     return None;
                 }
                 self.terminal(item)?;
+                if item.ty == Some(Ty::Int) {
+                    self.inputs.insert(item.span);
+                }
             }
             if self.write {
                 let t = Ty::Tuple {

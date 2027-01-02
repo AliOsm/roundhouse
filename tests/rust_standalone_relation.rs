@@ -129,6 +129,15 @@ const CALLS: &str = r#"
     Article.where("id = ?", 7).count
   end
 
+  def self.stats
+    [Article.where("rank >= ?", 0).count, Article.where("rank >= ?", 0).minimum(:rank)]
+  end
+
+  def self.empty_stats
+    n = Article.where("rank > ?", 2).count
+    [Article.where("rank > ?", 2).maximum(:rank), n]
+  end
+
   def self.featured
     Article.where("published = ?", 1).where("rank >= ? AND rank < ?", 1, 3).first
   end
@@ -470,6 +479,8 @@ fn main() {
     assert!(Article::lookup_list(9).is_none());
     assert_eq!(Article::ranked().unwrap().id, 8);
     assert_eq!(Article::count_key(), 1);
+    assert_eq!(Article::stats(), vec![Some(2), Some(0)]);
+    assert_eq!(Article::empty_stats(), vec![None, Some(0)]);
     let post = Article::featured().unwrap();
     assert_eq!((post.id, post.subtitle.as_deref()), (8, Some("sub")));
     let drafts = Article::drafts();
