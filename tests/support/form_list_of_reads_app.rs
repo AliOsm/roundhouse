@@ -28,7 +28,7 @@ pub fn app() -> Overlay {
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/models/reader.rb", "class Reader < ApplicationRecord\n  has_one :card\nend\n")
         .write("app/models/card.rb", "class Card < ApplicationRecord\n  belongs_to :reader\nend\n")
-        .write("app/models/badge.rb", "class Badge\n  def initialize(id:)\n    @id = id\n  end\n\n  def render_in(view_context)\n    view_context.tag.b(@id)\n  end\nend\n")
+        .write("app/models/badge.rb", "class Badge\n  def initialize(id:)\n    @id = id\n  end\n\n  def render_in(_view_context)\n    ActiveSupport::SafeBuffer.new(\"<b>list-form</b>\")\n  end\nend\n")
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  helper_method :current_reader\n\n  private\n\n  def current_reader\n    @current_reader ||= Reader.first\n  end\nend\n")
         .write("app/controllers/cards_controller.rb", "class CardsController < ApplicationController\n  def show\n  end\n\n  def edit\n    @card = Card.find(params[:id])\n  end\nend\n")
         .write("app/controllers/desk/cards_controller.rb", "class Desk::CardsController < ApplicationController\n  def edit\n  end\nend\n")
