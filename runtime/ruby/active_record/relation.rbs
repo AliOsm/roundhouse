@@ -449,7 +449,7 @@ module ActiveRecord
     def partition: () { (Base) -> bool } -> Array[Array[Base]]
     def detect: () { (Base) -> bool } -> Base?
     def sort_by: () ?{ (Base) -> untyped } -> (Array[Base] | Enumerator[Base, Array[Base]])
-    def sort: () -> Array[Base]
+    def sort: () ?{ (Base, Base) -> Integer? } -> Array[Base]
     def inject: (untyped initial) { (untyped, Base) -> untyped } -> untyped
     def reduce: (untyped initial) { (untyped, Base) -> untyped } -> untyped
     def each_with_object: (untyped memo) { (Base, untyped) -> untyped } -> untyped

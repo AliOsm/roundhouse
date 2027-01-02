@@ -1715,7 +1715,8 @@ fn every_runtime_method_body_concretely_typed() {
     // an untyped query value into `pair` so it keeps the `Hash[String, untyped]` shape `ParameterFilter#filter` expects on Spinel;
     // `filtered_path` and `filtered_query_string` add none, and `parameter_filter_list` moves the existing override site out of
     // `filtered_parameters`.
-    const CEILING: usize = 1771;
+    // MEASURED 1772 with `sort`'s block (relation.rb), +1: what a `yield` answers is untyped, as in `sort_by`.
+    const CEILING: usize = 1772;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

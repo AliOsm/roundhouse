@@ -4812,9 +4812,16 @@ fn synth_initialize(
                     parenthesized: false,
                 },
             ));
-            // The Ruby family's writer of a number or a boolean casts as Rails does: nil and an empty text are nil, "off"
-            // is false. The cast here knows neither, nor does the default above give way to a nil.
-            let cast_by_writer = runtime_relation == super::RuntimeRelation::Present
+            // On the Ruby family the default above does not give way to an explicit nil, which Rails keeps.
+            let plain = runtime_relation == super::RuntimeRelation::Present
+                && !col.primary_key
+                && col.in_database.is_none()
+                && !col.array
+                && !col.array_stored
+                && !model.enums.contains_key(&col.name);
+            // There the writer of a number or a boolean casts as Rails does: an empty text is nil, "off" is false. The
+            // cast here knows neither.
+            let cast_by_writer = plain
                 && matches!(
                     col.col_type,
                     crate::schema::ColumnType::Integer
@@ -4822,13 +4829,9 @@ fn synth_initialize(
                         | crate::schema::ColumnType::Float
                         | crate::schema::ColumnType::Decimal { .. }
                         | crate::schema::ColumnType::Boolean
-                )
-                && !col.primary_key
-                && col.in_database.is_none()
-                && !col.array
-                && !col.array_stored
-                && !model.enums.contains_key(&col.name);
-            if overrides_default(model, col, has_default, cruby_target || cast_by_writer) && json_assign_is_none {
+                );
+            let text = plain && matches!(col.col_type, crate::schema::ColumnType::String { .. } | crate::schema::ColumnType::Text);
+            if overrides_default(model, col, has_default, cruby_target || cast_by_writer || text) && json_assign_is_none {
                 let given_expr = if (cruby_target || cast_by_writer)
                     && !col.primary_key
                     && col.in_database.is_none()
@@ -4836,6 +4839,9 @@ fn synth_initialize(
                     && !matches!(col_ty, Ty::Str)
                 {
                     given
+                } else if text {
+                    let target_ty = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+                    Expr::new(Span::synthetic(), ExprNode::Cast { value: given, target_ty })
                 } else {
                     slot_cast(col, given)
                 };

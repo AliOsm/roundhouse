@@ -13,6 +13,7 @@ const SCHEMA: &str = "ActiveRecord::Schema[8.1].define(version: 1) do
   end
   create_table :tickets do |t|
     t.string :name
+    t.string :mark, null: false, default: \"m\"
     t.integer :owner_id
     t.integer :giver_id
     t.string :owner_code
@@ -85,6 +86,20 @@ const TICKET: &str = "class Ticket < Owned
     [ticket.hits, Ticket.new(hits: hits).hits].inspect
   end
 
+  def self.marked(mark)
+    ticket = Ticket.where(mark: mark).first_or_initialize
+    [ticket.mark, Ticket.new(mark: mark).mark, Ticket.new.mark].inspect
+  end
+
+  # The variable stays a relation, whatever else is asked of it.
+  def self.sorted(make)
+    [1, 3, 2].each { |id| Ticket.create!(giver_id: id) }
+    list = Ticket.where(giver_id: 1..3)
+    sorted = list.sort { |a, b| b.giver_id <=> a.giver_id }
+    list.first_or_create if make
+    [sorted.map { |ticket| ticket.giver_id }, list.sort.length, list.sort(&:<=>).length, [3, 1, 2].sort(&:<=>)].inspect
+  end
+
   def self.opened(open)
     ticket = Ticket.where(open: open).first_or_initialize
     made = Ticket.where(open: open).first_or_create
@@ -155,6 +170,9 @@ check.call("names", "nil") { Ticket.named(["a", "b"]) }
 check.call("nil for a number", "[nil, nil]") { Ticket.ranked(nil) }
 check.call("a text for a number", "[2, 2]") { Ticket.ranked("2") }
 check.call("an empty text for a number", "[nil, nil]") { Ticket.counted("") }
+check.call("nil for a text", %q([nil, nil, "m"])) { Ticket.marked(nil) }
+check.call("a number for a text", %q(["5", "5", "m"])) { Ticket.marked(5) }
+check.call("sorted", "[[3, 2, 1], 3, 3, [1, 2, 3]]") { Ticket.sorted(false) }
 check.call("a text for false", "[false, false, false]") { Ticket.opened("off") }
 check.call("a text for true", "[true, true, true]") { Ticket.opened("1") }
 check.call("an empty text", "[nil, nil]") { Ticket.watched("") }
@@ -220,6 +238,11 @@ got = Ticket.ranked("2")
 raise "text #{got}" unless got == "[2, 2]"
 got = Ticket.counted("")
 raise "empty #{got}" unless got == "[nil, nil]"
+got = Ticket.marked(nil)
+raise "nil text #{got}" unless got == %q([nil, nil, "m"])
+Ticket.delete_all
+got = Ticket.sorted(false)
+raise "sorted #{got}" unless got == "[[3, 2, 1], 3, 3, [1, 2, 3]]"
 got = Ticket.opened("off")
 raise "off #{got}" unless got == "[false, false, false]"
 "##,
