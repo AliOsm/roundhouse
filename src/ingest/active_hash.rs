@@ -397,6 +397,18 @@ struct Lines<'a> {
 }
 
 impl<'pr> Visit<'pr> for Lines<'_> {
+    // Not in the hook below: a branch's statements are visited without it.
+    fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
+        let ends: Vec<usize> = node
+            .body()
+            .iter()
+            .map(|s| s.location().end_offset() - self.start)
+            .collect();
+        self.ends
+            .extend(ends.iter().take(ends.len().saturating_sub(1)));
+        ruby_prism::visit_statements_node(self, node);
+    }
+
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
         let spans = source_in(&node, self.start, self.text).contains('\n');
         if let Some(block) = node.as_block_node() {
@@ -413,13 +425,6 @@ impl<'pr> Visit<'pr> for Lines<'_> {
                     .iter()
                     .map(|l| super::util::constant_id_str(&l).to_string()),
             );
-        } else if let Some(body) = node.as_statements_node() {
-            let ends = body
-                .body()
-                .iter()
-                .map(|s| s.location().end_offset() - self.start);
-            let count = body.body().iter().count();
-            self.ends.extend(ends.take(count.saturating_sub(1)));
         } else if spans
             && (node.as_for_node().is_some()
                 || node.as_case_match_node().is_some()
@@ -1154,7 +1159,7 @@ fn psych_value(value: &str, file: &str) -> Option<String> {
     let quoted =
         file.matches(&format!("\"{value}\"")).count() + file.matches(&format!("'{value}'")).count();
     if quoted > 0 {
-        return (quoted == file.matches(value).count()).then(|| ruby_text(value));
+        return (!written_plain(value, file)).then(|| ruby_text(value));
     }
     if let Some(name) = value.strip_prefix(':') {
         return is_field(name).then(|| value.to_string());
@@ -1177,6 +1182,21 @@ fn psych_value(value: &str, file: &str) -> Option<String> {
         date(month)?,
         date(day)?
     ))
+}
+
+/// Whether `value` stands somewhere in the file as a scalar without quotes.
+// Not anywhere its letters do: `No` is in `Note` too.
+fn written_plain(value: &str, file: &str) -> bool {
+    file.match_indices(value).any(|(at, _)| {
+        let before = file[..at].trim_end_matches([' ', '\t']);
+        // An anchor or a tag may stand ahead of it.
+        let word = before.rsplit(char::is_whitespace).next().unwrap_or_default();
+        let opens = before.is_empty()
+            || before.ends_with(['\n', '\r', ':', '-', '?', '[', '{', ','])
+            || word.starts_with(['&', '!']);
+        let after = file[at + value.len()..].trim_start_matches([' ', '\t']);
+        opens && (after.is_empty() || after.starts_with(['\n', '\r', '#', ':', ',', ']', '}']))
+    })
 }
 
 fn psych_reads(text: &str) -> bool {
@@ -1864,5 +1884,20 @@ impl<'pr> Visit<'pr> for Sets<'_> {
             );
         ruby_prism::visit_call_node(self, node);
         self.validating = outer;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::written_plain;
+
+    /// Psych 5 reads the second `No` as false and the first as text.
+    #[test]
+    fn a_value_is_found_unquoted_after_any_line_break() {
+        for end in ["\n", "\r\n", "\r"] {
+            let file = ["- id: 1", "  sign: \"No\"", "  note: Note", "- id: 2", "  sign:", "    No", ""].join(end);
+            assert!(written_plain("No", &file), "{file:?}");
+            assert!(!written_plain("No", &file.replace("    No", "    \"No\"")), "{file:?}");
+        }
     }
 }

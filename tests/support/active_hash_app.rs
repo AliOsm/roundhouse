@@ -31,7 +31,7 @@ pub fn app() -> Overlay {
         .write("app/models/library/opening.rb", OPENING)
         .write(
             "db/fixtures/library/openings.yml",
-            "early:\n  id: 1\n  hour: 8\n  days: [1, 2]\n  since: 1990-04-01\n  kind: :day\n  code: \"2020-01-02\"\nlate:\n  id: 2\n  hour: 12\n  days: []\n",
+            "early:\n  id: 1\n  hour: 8\n  days: [1, 2]\n  since: 1990-04-01\n  kind: :day\n  code: \"2020-01-02\"\n  sign: \"No\"\n  note: \"Notes: No. 1, None\"\nlate:\n  id: 2\n  hour: 12\n  days: []\n",
         )
         .write("app/models/library/closing.rb", "class Library::Closing < YamlRecord\n  field :hour\nend\n")
         .write("db/fixtures/library/closings.yml", "")
@@ -80,6 +80,14 @@ const ROOM: &str = r##"class Room < ActiveHash::Base
         where(id: least)
       else where(kind: "loud")
       end
+    end
+  }
+
+  scope :marked, -> mark {
+    if mark.present?
+      mark = mark.to_s
+      mark = mark.gsub(/_\d+/, "")
+      where(kind: mark)
     end
   }
 
@@ -375,6 +383,7 @@ class GenreTest < ActiveSupport::TestCase
   test "a class written over several lines reads as it is written" do
     assert_equal [6, 4], Room.wide.map(&:id)
     assert_equal [4], Room.where(floor: 1).wide.where(kind: "quiet").map(&:id)
+    assert_equal [4, 5], Room.marked("quiet_12").map(&:id)
     assert_equal [[4], [5], [], [6]], [21, "0", 2, 9].map { |least| Room.sized(least).map(&:id) }
     assert_equal({ pens: 2, "caps" => [1, 2] }, Library::Colour.find(1).tools)
   end
@@ -402,6 +411,7 @@ class GenreTest < ActiveSupport::TestCase
   test "a file's rows may each have a key" do
     assert_equal ["early", "late"], Library::Opening.pluck(:key)
     assert_equal [1, 2], Library::Opening.find_by(hour: 8).days
+    assert_equal ["No", "Notes: No. 1, None"], [Library::Opening.find(1).sign, Library::Opening.find(1).note]
   end
 
   test "a record reads through its row" do

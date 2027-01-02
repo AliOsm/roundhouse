@@ -26252,6 +26252,8 @@ mod redis_client;
 mod arel_infix_and_math;
 #[path = "emit_and_run/time_to_r.rs"]
 mod time_to_r;
+#[path = "emit_and_run/open_uri_errors.rs"]
+mod open_uri_errors;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
