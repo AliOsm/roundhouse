@@ -170,6 +170,10 @@ mod loaded_framework_branch;
 mod sti_nested_attributes_app;
 #[path = "spinel_toolchain/sti_nested_attributes.rs"]
 mod sti_nested_attributes;
+#[path = "support/inherited_concern_macro_app.rs"]
+mod inherited_concern_macro_app;
+#[path = "spinel_toolchain/inherited_concern_macro.rs"]
+mod inherited_concern_macro;
 #[path = "support/alias_delegated_method_app.rs"]
 mod alias_delegated_method_app;
 #[path = "spinel_toolchain/alias_delegated_method.rs"]

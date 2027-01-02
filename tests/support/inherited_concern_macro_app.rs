@@ -1,0 +1,102 @@
+//! A class macro in the concern that `ApplicationRecord` includes, which declares a scope and a list with an order on the
+//! model that calls it, and a class method beside it that reads what the macro set. The test passes on Rails 8.1.4.
+
+use super::emit_and_run::{Overlay, empty_app};
+
+pub fn app() -> Overlay {
+    empty_app()
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :books, only: :index\nend\n")
+        .write("db/schema.rb", SCHEMA)
+        .write("app/models/concerns/shelving.rb", SHELVING)
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n\n  include Shelving\n\n  def self.described\n    \"a \" + noun + \" of \" + self.noun_size.to_s\n  end\nend\n")
+        .write("app/models/slip.rb", "class Slip < ApplicationRecord\n  belongs_to :filed, polymorphic: true\nend\n")
+        .write("app/models/book.rb", "class Book < ApplicationRecord\n  shelved({\n    columns: [:title].map(&:to_s),\n    under: :genre\n  })\n\n  def self.noun\n    \"book\"\n  end\n\n  def self.noun_size\n    4\n  end\nend\n")
+        .write("app/models/map.rb", "class Map < ApplicationRecord\n  shelved\n\n  def self.noun\n    \"map\"\n  end\n\n  def self.noun_size\n    3\n  end\nend\n")
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+        .write("app/controllers/books_controller.rb", "class BooksController < ApplicationController\n  def index\n    render plain: \"books\"\n  end\nend\n")
+        .write(TEST, ANSWERS)
+}
+
+pub const TEST: &str = "test/models/book_test.rb";
+
+const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
+  create_table "books" do |t|
+    t.string "title"
+    t.string "genre"
+  end
+
+  create_table "maps" do |t|
+    t.string "title"
+  end
+
+  create_table "slips" do |t|
+    t.string "filed_type"
+    t.integer "filed_id"
+    t.integer "place"
+    t.string "note"
+  end
+end
+"##;
+
+const SHELVING: &str = r##"module Shelving
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def shelved(options = {})
+      class_attribute :shelved_options
+      class_attribute :shelved_under
+      keep_shelved_options options
+
+      has_many :slips, -> { order(place: :asc) }, as: :filed, inverse_of: :filed, dependent: nil
+      scope :by_title, -> { order(title: :desc) }
+
+      after_create :write_slip
+    end
+
+    def keep_shelved_options(options)
+      self.shelved_options = options
+      self.shelved_under = options[:under]
+    end
+
+    def shelved_columns
+      self.shelved_options[:columns]
+    end
+  end
+
+  included do
+    def write_slip
+      slips.create(place: 2, note: shelf_note)
+    end
+
+    def shelf_note
+      columns = self.class.shelved_columns
+      columns.nil? ? "all" : columns.join(",")
+    end
+  end
+end
+"##;
+
+const ANSWERS: &str = r##"require "test_helper"
+
+class BookTest < ActiveSupport::TestCase
+  test "what the macro declares on a model" do
+    book = Book.create!(title: "a", genre: "g")
+    Slip.create!(filed: book, place: 1, note: "first")
+    assert_equal %w[first title], Book.find(book.id).slips.map { |slip| slip.note }
+    Book.create!(title: "b", genre: "g")
+    assert_equal %w[b a], Book.by_title.map { |one| one.title }
+  end
+
+  test "a class method of the base calls one that each model defines" do
+    assert_equal ["a book of 4", "a map of 3"], [Book.described, Map.described]
+  end
+
+  test "each model keeps its own options" do
+    map = Map.create!(title: "m")
+    assert_equal ["all"], map.slips.map { |slip| slip.note }
+    assert_equal [["title"], :genre], [Book.shelved_columns, Book.shelved_under]
+    assert_nil Map.shelved_columns
+    assert_nil Map.shelved_under
+  end
+end
+"##;

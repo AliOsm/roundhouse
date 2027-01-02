@@ -253,6 +253,10 @@ mod singleton_url_options;
 mod sti_nested_attributes_app;
 #[path = "emit_and_run/sti_nested_attributes.rs"]
 mod sti_nested_attributes;
+#[path = "support/inherited_concern_macro_app.rs"]
+mod inherited_concern_macro_app;
+#[path = "emit_and_run/inherited_concern_macro.rs"]
+mod inherited_concern_macro;
 #[path = "support/layout_controller_name_app.rs"]
 mod layout_controller_name_app;
 #[path = "emit_and_run/layout_controller_name.rs"]

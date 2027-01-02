@@ -3745,6 +3745,23 @@ impl<'a> BodyTyper<'a> {
                         return below.into_iter().fold(Ty::Bottom, crate::analyze::body::union_of);
                     }
                 }
+                // The same of a class's own `self`, which is the subclass the call runs on (`self.shelved_options`, which a macro
+                // gives each model that calls it, read by a class method of `ApplicationRecord`).
+                if !instance_receiver && IMPLICIT_SELF.with(|f| f.get()) && method_missing_ty.is_none() && !kernel_class_side && !class_dynamic_finder && !unknown_named_ancestor {
+                    let classes = self.classes();
+                    let below = self.strict_descendants(id);
+                    let mut answers = below.iter().filter_map(|sub| {
+                        let ty = classes.get(sub)?.class_methods.get(method)?;
+                        Some(unwrap_fn_ret(&ty.subst_self(&Ty::Class { id: sub.clone(), args: Vec::new().into() })))
+                    });
+                    if let Some(first) = answers.next() {
+                        ANSWERED_BELOW.with(|c| c.set(true));
+                        return answers.fold(first, |all, ty| match (&all, &ty) {
+                            (Ty::Untyped | Ty::Var { .. }, _) | (_, Ty::Untyped | Ty::Var { .. }) => Ty::Untyped,
+                            _ => crate::analyze::body::union_of(all, ty),
+                        });
+                    }
+                }
                 // Rails synthesizes the same per-column finders on the model
                 // class as on its relations. Keep source definitions above
                 // authoritative; an instance does not get this class-side API.
@@ -6667,6 +6684,8 @@ pub(crate) const ENUMERABLE_METHODS: &[&str] = &[
 thread_local! {
     /// Set while a receiverless or `self.` call dispatches (`implicit_self_dispatch`).
     static IMPLICIT_SELF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by such a dispatch of a class's own `self` that only its subclasses answer.
+    static ANSWERED_BELOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `f` with the dispatch it runs marked as a call on self.
@@ -6675,6 +6694,11 @@ pub(super) fn implicit_self_dispatch<T>(on_self: bool, f: impl FnOnce() -> T) ->
     let out = f();
     IMPLICIT_SELF.with(|c| c.set(before));
     out
+}
+
+/// Whether the last dispatch on self was answered by subclasses alone; asked once.
+pub(super) fn answered_below() -> bool {
+    ANSWERED_BELOW.with(|c| c.replace(false))
 }
 
 pub(super) fn unwrap_fn_ret(ty: &Ty) -> Ty {
