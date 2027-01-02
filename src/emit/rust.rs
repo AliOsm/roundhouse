@@ -447,6 +447,12 @@ pub(crate) fn emit_prepared_relation(mut relation: crate::dialect::LibraryClass)
 }
 
 pub fn emit(app: &App) -> Vec<EmittedFile> {
+    emit_project(app, None).expect("no optional Relation binding to validate")
+}
+
+pub(crate) fn emit_project(
+    app: &App, relation: Option<&mut crate::lower::relation_calls::RelationCalls>,
+) -> Result<Vec<EmittedFile>, String> {
     // Wedge 2b: route-bearing apps get a real `src/main.rs` that
     // boots tokio + axum and calls `server::start(router::router(),
     // …)`. Apps with no routes (empty fixtures, library-only
@@ -706,6 +712,24 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         let (mut lcs, registry) = crate::lower::model_to_library::lower_with_generic_classes(
             app, vec![], &params_specs,
         );
+        if let Some(calls) = relation
+            && let models = calls.bind(app, &mut lcs)
+            && !models.is_empty()
+        {
+            // Rust cannot overload where by arity. Keep where for maps and
+            // expose the positional-bind method as where_sql, as in the caller.
+            let mut library = crate::lower::shared_relation::prepare_hash()?;
+            for m in library.methods_mut() {
+                if m.name.as_str() == "where" { m.name = "where_sql".into(); }
+            }
+            let source = emit_prepared_relation(library)?;
+            let host = include_str!("../../runtime/rust/relation_host.rs");
+            let mut content = format!("{host}\n{source}\n");
+            for model in models {
+                content.push_str(&format!("bind_model!(crate::models::{});\n", model.0.as_str()));
+            }
+            files.push(EmittedFile { path: "src/relation.rs".into(), content });
+        }
         let str_color_registry = crate::emit::rust::decide::str_color::build_registry(&lcs, &[]);
         crate::emit::rust::decide::str_color::color_classes(&mut lcs, &str_color_registry);
         crate::analyze::mutates_self::propagate(&mut lcs);
@@ -1835,7 +1859,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         }
     }
     rev_kept.reverse();
-    rev_kept
+    Ok(rev_kept)
 }
 
 /// Does a method of `lc` call `method` on `self`?
