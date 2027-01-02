@@ -891,6 +891,10 @@ mod job_rest_params;
 mod regexp_constants;
 #[path = "emit_and_run/upsert.rs"]
 mod upsert;
+#[path = "support/undecided_owner_argument_app.rs"]
+mod undecided_owner_argument_app;
+#[path = "emit_and_run/undecided_owner_argument.rs"]
+mod undecided_owner_argument;
 #[path = "support/active_hash_app.rs"]
 mod active_hash_app;
 #[path = "emit_and_run/active_hash.rs"]

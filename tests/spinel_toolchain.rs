@@ -2109,6 +2109,10 @@ mod find_a_list_app;
 mod find_a_list;
 #[path = "spinel_toolchain/bare_render.rs"]
 mod bare_render;
+#[path = "support/undecided_owner_argument_app.rs"]
+mod undecided_owner_argument_app;
+#[path = "spinel_toolchain/undecided_owner_argument.rs"]
+mod undecided_owner_argument;
 #[path = "support/active_hash_app.rs"]
 mod active_hash_app;
 #[path = "spinel_toolchain/active_hash.rs"]
